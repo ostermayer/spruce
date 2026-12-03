@@ -205,7 +205,13 @@
           "imageWidth": 200
         }
       ],
-      "./plugins/withCloudBackup"
+      "./plugins/withCloudBackup",
+      [
+        "./plugins/withCarPlay",
+        {
+          "enableEntitlement": false
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

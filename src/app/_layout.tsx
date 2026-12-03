@@ -29,6 +29,7 @@ import {
   enqueueIncomingUrl,
   registerIncomingUrlListener,
 } from '../engine/utils/incomingFileBus';
+import { startCarPlayBridge } from '../engine/carplay/carplayBridge';
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
@@ -299,10 +300,14 @@ export default function RootLayout() {
   const [importProgress, setImportProgress] = useState<ImportBannerState | null>(null);
 
   useEffect(() => {
+    const stopCarPlay = startCarPlayBridge();
     initialize().finally(() => {
       SplashScreen.hideAsync().catch(() => {});
       usePineNotesStore.getState().initializeNotes().catch(() => {});
     });
+    return () => {
+      stopCarPlay();
+    };
   }, [initialize]);
 
   const handleIncomingDocumentFile = useCallback(async (uri: string) => {

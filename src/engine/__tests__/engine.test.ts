@@ -71,6 +71,11 @@ import {
   VOICE_BOOST_SPECS,
   VoiceBoostLeveler,
 } from '../playback/voiceBoost';
+import {
+  buildCarPlayLibrarySnapshot,
+  formatCarPlayEpisodeSubtitle,
+  getNextCarPlaySpeed,
+} from '../carplay/carplayModel';
 import { resolveEpisodeArtwork, resolvePodcastArtwork } from '../utils/artwork';
 import {
   ACCENT_TINT_OPTIONS,
@@ -2754,5 +2759,109 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       sortedUndated.map((e) => e.id),
       ['u_new', 'u_old']
     );
+  });
+
+  it('builds bounded Apple CarPlay Audio library snapshots, speed cycles, chapters, and up-next queues', () => {
+    assert.equal(getNextCarPlaySpeed(1.0), 1.25);
+    assert.equal(getNextCarPlaySpeed(1.25), 1.5);
+    assert.equal(getNextCarPlaySpeed(1.5), 1.75);
+    assert.equal(getNextCarPlaySpeed(1.75), 2.0);
+    assert.equal(getNextCarPlaySpeed(2.0), 1.0);
+    assert.equal(getNextCarPlaySpeed(1.1), 1.25);
+
+    const podA = makePodcast({
+      id: 'cp_pod_a',
+      title: 'Beta Show',
+      artworkUrl: 'https://cdn.example.com/beta.jpg',
+      explicit: true,
+    });
+    const podB = makePodcast({
+      id: 'cp_pod_b',
+      title: 'Alpha Show',
+      artworkUrl: 'http://insecure.example.com/alpha.jpg',
+    });
+
+    const ep1 = makeEpisode({
+      id: 'cp_ep_1',
+      podcastId: 'cp_pod_a',
+      title: 'First Drive',
+      durationMs: 3600_000,
+      positionMs: 1800_000,
+      pubDate: Date.now() - 3600_000,
+      downloadStatus: 'downloaded',
+      isPlayed: false,
+      isStarred: true,
+      chapters: [
+        { id: 'c2', title: 'Deep Dive', startMs: 600_000 },
+        { id: 'c1', title: 'Intro', startMs: 0 },
+      ],
+    });
+    const ep2 = makeEpisode({
+      id: 'cp_ep_2',
+      podcastId: 'cp_pod_b',
+      title: 'Second Drive',
+      durationMs: 1800_000,
+      positionMs: 0,
+      pubDate: Date.now(),
+      downloadStatus: 'not_downloaded',
+      isPlayed: false,
+      isStarred: false,
+    });
+    const epPlayed = makeEpisode({
+      id: 'cp_ep_3',
+      podcastId: 'cp_pod_a',
+      title: 'Already Done',
+      durationMs: 1200_000,
+      positionMs: 1200_000,
+      pubDate: Date.now() - 86_400_000,
+      downloadStatus: 'not_downloaded',
+      isPlayed: true,
+      isStarred: false,
+    });
+
+    const playlists = createBuiltInPlaylists();
+    const snap = buildCarPlayLibrarySnapshot({
+      podcasts: [podA, podB],
+      episodes: [ep1, ep2, epPlayed],
+      playlists,
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      playback: {
+        currentEpisodeId: 'cp_ep_1',
+        queueEpisodeIds: ['cp_ep_1', 'cp_ep_2'],
+        isPlaying: true,
+        positionMs: 1800_000,
+        durationMs: 3600_000,
+        playbackSpeed: 1.5,
+      },
+    });
+
+    assert.equal(snap.unplayedPlaylistId, 'pl_unplayed');
+    assert.deepEqual(snap.unplayedEpisodeIds, ['cp_ep_2', 'cp_ep_1']);
+    assert.deepEqual(snap.downloadedEpisodeIds, ['cp_ep_1']);
+    // Podcasts sorted alphabetically; insecure http artwork filtered to null
+    assert.deepEqual(
+      snap.podcasts.map((p) => p.title),
+      ['Alpha Show', 'Beta Show']
+    );
+    assert.equal(snap.podcasts[0].artworkUrl, null);
+    assert.equal(snap.podcasts[1].artworkUrl, 'https://cdn.example.com/beta.jpg');
+    assert.equal(snap.podcasts[1].subtitle, '1 unplayed');
+
+    // Episode dictionary contains progress, explicit flag, and compact subtitle
+    assert.equal(snap.episodes['cp_ep_1'].progress, 0.5);
+    assert.equal(snap.episodes['cp_ep_1'].isExplicit, true);
+    assert.equal(snap.episodes['cp_ep_1'].isDownloaded, true);
+    assert.match(formatCarPlayEpisodeSubtitle(ep1, podA, 1.0), /Beta Show/);
+
+    // Now Playing includes sorted chapters & upcoming queue without repeating current episode
+    assert.equal(snap.nowPlaying.episodeId, 'cp_ep_1');
+    assert.equal(snap.nowPlaying.isPlaying, true);
+    assert.equal(snap.nowPlaying.isStarred, true);
+    assert.equal(snap.nowPlaying.playbackSpeed, 1.5);
+    assert.deepEqual(
+      snap.nowPlaying.chapters.map((c) => c.title),
+      ['Intro', 'Deep Dive']
+    );
+    assert.deepEqual(snap.nowPlaying.upNextEpisodeIds, ['cp_ep_2']);
   });
 });

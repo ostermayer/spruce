@@ -1,0 +1,9 @@
+{
+  "name": "spruce-carplay",
+  "version": "1.0.0",
+  "description": "Native Apple CarPlay Audio integration (CPTabBarTemplate, CPListTemplate, CPNowPlayingTemplate) for Spruce",
+  "main": "index.ts",
+  "license": "GPL-3.0-or-later",
+  "author": "Spruce",
+  "homepage": "https://spruceapp.fm"
+}
