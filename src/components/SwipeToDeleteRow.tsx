@@ -1,19 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  Dimensions,
+  Easing,
   Pressable,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import {
+  GestureDetector,
+  type PanGestureConfig,
+  usePanGesture,
+} from 'react-native-gesture-handler';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../store/usePineStore';
 import { clampSwipeTranslation, resolveSwipeOutcome } from './swipeMath';
 
 const IOS_DESTRUCTIVE_RED = '#FF3B30';
+const RUBBER_BAND_SLOPE = 0.72;
 
 // Single-open-row coordinator so only one swipe row is open at a time and scrolling closes it.
 let activeCloseRowFn: (() => void) | null = null;
@@ -35,17 +42,17 @@ export interface SwipeToDeleteRowProps {
   children: React.ReactNode;
 }
 
+type SwipeableRowInnerProps = Omit<SwipeToDeleteRowProps, 'enabled'>;
+
 /**
- * Native-feeling iOS & Android Swipe-Left-to-Delete Row built on RNGH 3 `Gesture.Pan()`
- * + React Native `Animated` (`useNativeDriver: true`).
+ * 120 FPS Native-Driven iOS & Android Swipe-Left-to-Delete Row built on RNGH v3
+ * `usePanGesture({ useAnimated: true })` + `Animated.event(..., { useNativeDriver: true })`.
  *
- * - Horizontal-only activation (`activeOffsetX([-14, 14])`, `failOffsetY([-10, 10])`) so
- *   `FlatList` / `SectionList` / `ScrollView` vertical scrolling stays 100% buttery smooth.
- * - Enforces single-open-row across lists and auto-closes via `closeAllOpenSwipeRows()`.
- * - Supports both tap-to-confirm red action button AND full-left-swipe instant delete.
+ * Zero JS callbacks execute during touch movement: UIKit's pan recognizer drives
+ * `dragX` directly on the native UI thread, composed with `baseOffsetX` and native
+ * rubber-band `interpolate(...)`. JS runs only once on gesture begin/end.
  */
-export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
-  enabled,
+const SwipeableRowInner = React.memo(function SwipeableRowInner({
   actionLabel,
   actionIcon = 'trash-outline',
   actionWidth = 88,
@@ -53,20 +60,25 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
   accessibilityLabel,
   onAction,
   children,
-}: SwipeToDeleteRowProps) {
-  const translateX = useRef(new Animated.Value(0)).current;
-  const offsetRef = useRef(0);
-  const startOffsetRef = useRef(0);
-  const fullSwipeHapticFiredRef = useRef(false);
+}: SwipeableRowInnerProps) {
+  const baseOffsetX = useRef(new Animated.Value(0)).current;
+  const dragX = useRef(new Animated.Value(0)).current;
+  const baseOffsetRef = useRef(0);
+  const didDeactivateRef = useRef(false);
   const [isOpen, setIsOpen] = useState(false);
 
   const onActionRef = useRef(onAction);
   onActionRef.current = onAction;
 
-  const fullSwipeThreshold = Math.max(176, actionWidth * 2.05);
+  const safeAction = Math.max(40, actionWidth);
+  const fullSwipeThreshold = Math.max(176, safeAction * 2.05);
+  const screenWidth = Dimensions.get('window').width || 390;
   const maxLeftDrag = allowFullSwipe
-    ? Math.max(fullSwipeThreshold + 44, actionWidth * 2.5)
-    : actionWidth + 28;
+    ? Math.max(screenWidth, fullSwipeThreshold + 44, safeAction * 2.5)
+    : safeAction + 28;
+  // Raw drag distance that maps cleanly to `-maxLeftDrag` through the 0.72 rubber-band slope.
+  const maxRawDrag =
+    safeAction + (maxLeftDrag - safeAction) / RUBBER_BAND_SLOPE;
 
   const fireHaptic = useCallback((style: Haptics.ImpactFeedbackStyle) => {
     if (usePineStore.getState().settings.hapticFeedback) {
@@ -74,53 +86,77 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
     }
   }, []);
 
-  const closeRow = useCallback(() => {
-    offsetRef.current = 0;
-    setIsOpen(false);
-    Animated.spring(translateX, {
-      toValue: 0,
-      useNativeDriver: true,
-      tension: 120,
-      friction: 16,
-    }).start();
-  }, [translateX]);
+  const springTo = useCallback(
+    (target: number, velocityX = 0) => {
+      const clampedVel = Math.max(-1800, Math.min(1800, velocityX));
+      Animated.spring(baseOffsetX, {
+        toValue: target,
+        velocity: clampedVel,
+        stiffness: 320,
+        damping: 30,
+        mass: 0.85,
+        useNativeDriver: true,
+      }).start();
+    },
+    [baseOffsetX]
+  );
 
-  const openRow = useCallback(() => {
-    if (activeCloseRowFn && activeCloseRowFn !== closeRow) {
-      activeCloseRowFn();
-    }
-    activeCloseRowFn = closeRow;
-    offsetRef.current = -actionWidth;
-    setIsOpen(true);
-    Animated.spring(translateX, {
-      toValue: -actionWidth,
-      useNativeDriver: true,
-      tension: 120,
-      friction: 16,
-    }).start();
-  }, [actionWidth, closeRow, translateX]);
-
-  const triggerAction = useCallback(() => {
-    if (activeCloseRowFn === closeRow) {
-      activeCloseRowFn = null;
-    }
-    closeRow();
-    fireHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    onActionRef.current();
-  }, [closeRow, fireHaptic]);
-
-  // Reset synchronously when disabled so an interrupted close spring never leaves stale offset if re-enabled
-  useEffect(() => {
-    if (!enabled) {
+  const closeRow = useCallback(
+    (velocityX = 0) => {
       if (activeCloseRowFn === closeRow) {
         activeCloseRowFn = null;
       }
-      offsetRef.current = 0;
+      baseOffsetRef.current = 0;
       setIsOpen(false);
-      translateX.stopAnimation();
-      translateX.setValue(0);
-    }
-  }, [enabled, closeRow, translateX]);
+      dragX.setValue(0);
+      springTo(0, velocityX);
+    },
+    [dragX, springTo]
+  );
+
+  const openRow = useCallback(
+    (velocityX = 0) => {
+      if (activeCloseRowFn && activeCloseRowFn !== closeRow) {
+        activeCloseRowFn();
+      }
+      activeCloseRowFn = closeRow;
+      baseOffsetRef.current = -safeAction;
+      setIsOpen(true);
+      dragX.setValue(0);
+      springTo(-safeAction, velocityX);
+    },
+    [closeRow, dragX, safeAction, springTo]
+  );
+
+  const triggerAction = useCallback(
+    (slideOutFirst: boolean) => {
+      if (activeCloseRowFn === closeRow) {
+        activeCloseRowFn = null;
+      }
+      fireHaptic(Haptics.ImpactFeedbackStyle.Medium);
+
+      if (slideOutFirst && allowFullSwipe) {
+        baseOffsetRef.current = 0;
+        setIsOpen(false);
+        Animated.timing(baseOffsetX, {
+          toValue: -maxRawDrag,
+          duration: 135,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start(() => {
+          onActionRef.current();
+          // Reset cleanly in case the row remains mounted (e.g., error alert)
+          dragX.setValue(0);
+          baseOffsetX.setValue(0);
+        });
+        return;
+      }
+
+      closeRow();
+      onActionRef.current();
+    },
+    [allowFullSwipe, baseOffsetX, closeRow, dragX, fireHaptic, maxRawDrag]
+  );
 
   useEffect(() => {
     return () => {
@@ -130,108 +166,132 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
     };
   }, [closeRow]);
 
-  const panGesture = useMemo(() => {
-    const pan = Gesture.Pan()
-      .enabled(enabled)
-      .failOffsetY([-18, 18])
-      .runOnJS(true);
+  // Native-driven event: runs strictly on UIKit / Android UI thread at 120 FPS (zero JS bridge ticks!)
+  const nativeOnUpdate = useMemo(
+    () =>
+      Animated.event(
+        [{ nativeEvent: { handlerData: { translationX: dragX } } }],
+        { useNativeDriver: true }
+      ) as unknown as PanGestureConfig['onUpdate'],
+    [dragX]
+  );
 
-    // When closed, only activate on leftward drags (and fail quickly on rightward drags so
-    // iOS native stack edge swipe-back works effortlessly). When open, allow dragging both ways.
-    if (isOpen) {
-      pan.activeOffsetX([-10, 10]);
-    } else {
-      pan.activeOffsetX(-10).failOffsetX(10);
-    }
-
-    return pan
-      .onBegin(() => {
+  const panConfig = useMemo<PanGestureConfig>(
+    () => ({
+      useAnimated: true,
+      activeOffsetX: isOpen ? [-10, 10] : -10,
+      failOffsetX: isOpen ? undefined : 10,
+      failOffsetY: [-18, 18],
+      onBegin: () => {
+        didDeactivateRef.current = false;
         if (activeCloseRowFn && activeCloseRowFn !== closeRow) {
           activeCloseRowFn();
           activeCloseRowFn = null;
         }
-        startOffsetRef.current = offsetRef.current;
-        fullSwipeHapticFiredRef.current = false;
-      })
-      .onUpdate((e) => {
-        const next = clampSwipeTranslation(
-          startOffsetRef.current + e.translationX,
-          actionWidth,
-          maxLeftDrag
-        );
-        offsetRef.current = next;
-        translateX.setValue(next);
-        if (allowFullSwipe) {
-          if (next <= -fullSwipeThreshold && !fullSwipeHapticFiredRef.current) {
-            fullSwipeHapticFiredRef.current = true;
-            fireHaptic(Haptics.ImpactFeedbackStyle.Light);
-          } else if (next > -fullSwipeThreshold + 12) {
-            fullSwipeHapticFiredRef.current = false;
+      },
+      onUpdate: nativeOnUpdate,
+      onDeactivate: (e) => {
+        didDeactivateRef.current = true;
+        const rawCombined = baseOffsetRef.current + e.translationX;
+        const clampedRaw = Math.max(-maxRawDrag, Math.min(0, rawCombined));
+        // Seamless zero-jump handoff from native drag to native spring
+        baseOffsetX.setValue(clampedRaw);
+        dragX.setValue(0);
+
+        if (e.canceled) {
+          if (baseOffsetRef.current < 0) {
+            openRow(0);
+          } else {
+            closeRow(0);
           }
+          return;
         }
-      })
-      .onEnd((e) => {
+
+        const visualX = clampSwipeTranslation(rawCombined, safeAction, maxLeftDrag);
         const outcome = resolveSwipeOutcome({
-          currentX: offsetRef.current,
+          currentX: visualX,
           velocityX: e.velocityX,
-          actionWidth,
+          actionWidth: safeAction,
           fullSwipeThreshold,
           allowFullSwipe,
         });
+
         if (outcome === 'full_trigger') {
-          triggerAction();
+          triggerAction(true);
         } else if (outcome === 'open') {
-          openRow();
+          openRow(e.velocityX);
         } else {
-          if (activeCloseRowFn === closeRow) {
-            activeCloseRowFn = null;
-          }
-          closeRow();
+          closeRow(e.velocityX);
         }
-      })
-      .onFinalize((_, success) => {
-        if (!success && offsetRef.current !== 0 && offsetRef.current !== -actionWidth) {
-          if (activeCloseRowFn === closeRow) {
-            activeCloseRowFn = null;
-          }
-          closeRow();
+      },
+      onFinalize: () => {
+        if (!didDeactivateRef.current) {
+          dragX.setValue(0);
         }
-      });
-  }, [
-    enabled,
-    isOpen,
-    actionWidth,
-    maxLeftDrag,
-    fullSwipeThreshold,
-    allowFullSwipe,
-    closeRow,
-    openRow,
-    triggerAction,
-    fireHaptic,
-    translateX,
-  ]);
+      },
+    }),
+    [
+      isOpen,
+      closeRow,
+      openRow,
+      baseOffsetX,
+      dragX,
+      nativeOnUpdate,
+      maxRawDrag,
+      safeAction,
+      maxLeftDrag,
+      fullSwipeThreshold,
+      allowFullSwipe,
+      triggerAction,
+    ]
+  );
 
-  if (!enabled) {
-    return <>{children}</>;
-  }
+  const panGesture = usePanGesture(panConfig);
 
-  const underlayOpacity = translateX.interpolate({
-    inputRange: [-4, 0],
-    outputRange: [1, 0],
-    extrapolate: 'clamp',
-  });
+  const rawTotalX = useMemo(
+    () => Animated.add(baseOffsetX, dragX),
+    [baseOffsetX, dragX]
+  );
 
-  const actionOpacity = translateX.interpolate({
-    inputRange: [-actionWidth, -18, 0],
-    outputRange: [1, 0.85, 0],
-    extrapolate: 'clamp',
-  });
+  const translateX = useMemo(
+    () =>
+      rawTotalX.interpolate({
+        inputRange: [-maxRawDrag, -safeAction, 0, 1],
+        outputRange: [-maxLeftDrag, -safeAction, 0, 0],
+        extrapolate: 'clamp',
+      }),
+    [rawTotalX, maxRawDrag, safeAction, maxLeftDrag]
+  );
 
-  const actionScale = translateX.interpolate({
-    inputRange: [-actionWidth, -24, 0],
-    outputRange: [1, 0.88, 0.78],
-    extrapolate: 'clamp',
-  });
+  const underlayOpacity = useMemo(
+    () =>
+      translateX.interpolate({
+        inputRange: [-4, 0],
+        outputRange: [1, 0],
+        extrapolate: 'clamp',
+      }),
+    [translateX]
+  );
+
+  const actionOpacity = useMemo(
+    () =>
+      translateX.interpolate({
+        inputRange: [-safeAction, -18, 0],
+        outputRange: [1, 0.85, 0],
+        extrapolate: 'clamp',
+      }),
+    [translateX, safeAction]
+  );
+
+  const actionScale = useMemo(
+    () =>
+      translateX.interpolate({
+        inputRange: [-safeAction, -24, 0],
+        outputRange: [1, 0.88, 0.78],
+        extrapolate: 'clamp',
+      }),
+    [translateX, safeAction]
+  );
 
   return (
     <View style={styles.container}>
@@ -242,10 +302,10 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
       >
         <TouchableOpacity
           activeOpacity={0.82}
-          onPress={triggerAction}
+          onPress={() => triggerAction(true)}
           accessibilityRole="button"
           accessibilityLabel={accessibilityLabel || actionLabel.replace(/\n/g, ' ')}
-          style={[styles.actionBtn, { width: actionWidth }]}
+          style={[styles.actionBtn, { width: safeAction }]}
         >
           <Animated.View
             style={[
@@ -267,12 +327,7 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
           {children}
           {isOpen ? (
             <Pressable
-              onPress={() => {
-                if (activeCloseRowFn === closeRow) {
-                  activeCloseRowFn = null;
-                }
-                closeRow();
-              }}
+              onPress={() => closeRow()}
               style={StyleSheet.absoluteFill}
               accessibilityLabel="Close swipe actions"
             />
@@ -281,6 +336,16 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
       </GestureDetector>
     </View>
   );
+});
+
+export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
+  enabled,
+  ...rest
+}: SwipeToDeleteRowProps) {
+  if (!enabled) {
+    return <>{rest.children}</>;
+  }
+  return <SwipeableRowInner {...rest} />;
 });
 
 const styles = StyleSheet.create({
