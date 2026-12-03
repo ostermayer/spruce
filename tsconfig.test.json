@@ -13,6 +13,7 @@
   },
   "include": [
     "src/models/types.ts",
+    "src/engine/utils/artwork.ts",
     "src/engine/utils/formatters.ts",
     "src/engine/parser/feedParser.ts",
     "src/engine/parser/opml.ts",

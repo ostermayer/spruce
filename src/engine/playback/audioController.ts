@@ -44,6 +44,7 @@ import {
   volumeFromAdjustment,
 } from '../utils/formatters';
 import { localFileExists } from '../downloads/downloadManager';
+import { resolveEpisodeArtwork } from '../utils/artwork';
 import { computePcmRms, SilenceTrimmer } from './silenceTrimmer';
 import { VoiceBoostLeveler } from './voiceBoost';
 
@@ -75,6 +76,7 @@ class PinePlaybackController {
   private pendingSeekMs: number | null = null;
   private pendingSeekGen = 0;
   private pendingAutoPlay = false;
+  private pendingVideoPlaybackRate: number | null = null;
   private seekCancelled = false;
   private appliedAudioRateForGen = 0;
 
@@ -452,6 +454,11 @@ class PinePlaybackController {
           }
           if (shouldPlay) {
             this.videoPlayer.play();
+            if (this.pendingVideoPlaybackRate !== null) {
+              this.videoPlayer.preservesPitch = true;
+              this.videoPlayer.playbackRate = this.pendingVideoPlaybackRate;
+              this.pendingVideoPlaybackRate = null;
+            }
           } else {
             this.videoPlayer.pause();
           }
@@ -533,7 +540,9 @@ class PinePlaybackController {
       setNativeVoiceBoostEnabled(params.voiceBoost);
     }
     this.silenceTrimmer.reset();
+    this.onSmartSpeedCallback?.(0, false);
     this.voiceBoostLeveler.reset();
+    this.pendingVideoPlaybackRate = null;
     this.lastVolume = this.baseVolume;
 
     const effectiveMediaType: MediaType =
@@ -559,9 +568,7 @@ class PinePlaybackController {
 
     const showArtwork = params.showLockScreenArtwork !== false;
     const artworkUrl = showArtwork
-      ? params.episode.artworkUrl ||
-        params.podcast?.settings.customArtworkUrl ||
-        params.podcast?.artworkUrl
+      ? resolveEpisodeArtwork(params.episode, params.podcast)
       : undefined;
     const remoteSkip = params.remoteMediaSkip !== false;
 
@@ -626,9 +633,9 @@ class PinePlaybackController {
         return { generation: gen, effectiveRate: clampedRate, superseded: true };
       }
 
-      // Apply playback rate only AFTER replaceAsync (setting playbackRate on iOS AVPlayer sets rate > 0)
+      // Defer setting vp.playbackRate until play() — on iOS AVPlayer, setting playbackRate > 0 triggers playback!
       vp.preservesPitch = true;
-      vp.playbackRate = clampedRate;
+      this.pendingVideoPlaybackRate = clampedRate;
 
       if (this.pendingSeekMs !== null && vp.status === 'readyToPlay') {
         vp.currentTime = this.pendingSeekMs / 1000;
@@ -636,6 +643,8 @@ class PinePlaybackController {
       }
       if (this.pendingAutoPlay && this.pendingSeekMs === null && !this.seekCancelled) {
         vp.play();
+        vp.playbackRate = clampedRate;
+        this.pendingVideoPlaybackRate = null;
         this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
         this.pendingAutoPlay = false;
       } else {
@@ -741,6 +750,11 @@ class PinePlaybackController {
         this.lastVolume = this.baseVolume;
       }
       this.videoPlayer.play();
+      if (this.pendingVideoPlaybackRate !== null) {
+        this.videoPlayer.preservesPitch = true;
+        this.videoPlayer.playbackRate = this.pendingVideoPlaybackRate;
+        this.pendingVideoPlaybackRate = null;
+      }
       this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
       return;
     }
@@ -762,6 +776,7 @@ class PinePlaybackController {
     this.syncNativeSampling(false);
     this.syncNativeVoiceBoostActive(false);
     const { restoreRate } = this.silenceTrimmer.reset();
+    this.onSmartSpeedCallback?.(0, false);
     if (restoreRate !== null && this.audioPlayer) {
       try {
         this.audioPlayer.setPlaybackRate(restoreRate, 'medium');
@@ -781,9 +796,11 @@ class PinePlaybackController {
     this.activeEpisodeId = null;
     this.pendingSeekMs = null;
     this.pendingAutoPlay = false;
+    this.pendingVideoPlaybackRate = null;
     this.syncNativeSampling(false);
     this.syncNativeVoiceBoostActive(false);
     this.silenceTrimmer.reset();
+    this.onSmartSpeedCallback?.(0, false);
     this.voiceBoostLeveler.reset();
     this.audioPlayer?.pause();
     if (this.videoPlayer) {
@@ -804,6 +821,7 @@ class PinePlaybackController {
   async seekToMs(positionMs: number): Promise<void> {
     const clampedSec = Math.max(0, positionMs / 1000);
     const { restoreRate } = this.silenceTrimmer.reset();
+    this.onSmartSpeedCallback?.(0, false);
     if (restoreRate !== null && this.activeBackend === 'audio' && this.audioPlayer) {
       try {
         this.audioPlayer.setPlaybackRate(restoreRate, 'medium');
@@ -845,13 +863,19 @@ class PinePlaybackController {
       const clamped = Math.min(VIDEO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, rate));
       if (this.videoPlayer) {
         this.videoPlayer.preservesPitch = true;
-        this.videoPlayer.playbackRate = clamped;
+        if (this.videoPlayer.playing) {
+          this.videoPlayer.playbackRate = clamped;
+          this.pendingVideoPlaybackRate = null;
+        } else {
+          this.pendingVideoPlaybackRate = clamped;
+        }
       }
       return clamped;
     }
     const clamped = Math.min(AUDIO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, rate));
     this.silenceTrimmer.setBaseRate(clamped);
     this.silenceTrimmer.reset();
+    this.onSmartSpeedCallback?.(0, false);
     if (this.audioPlayer) {
       this.audioPlayer.shouldCorrectPitch = true;
       try {
@@ -902,9 +926,7 @@ class PinePlaybackController {
     const showArtwork = options?.showLockScreenArtwork !== false;
     const remoteSkip = options?.remoteMediaSkip !== false;
     const artworkUrl = showArtwork
-      ? episode.artworkUrl ||
-        podcast?.settings.customArtworkUrl ||
-        podcast?.artworkUrl
+      ? resolveEpisodeArtwork(episode, podcast)
       : undefined;
 
     if (this.activeBackend === 'video') {

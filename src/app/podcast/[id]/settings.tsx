@@ -73,7 +73,7 @@ const PRIORITY_OPTIONS: Array<{ val: number; label: string }> = [
   { val: 10, label: '10 — High' },
   { val: 25, label: '25 — Above Normal' },
   { val: 50, label: '50 — Normal' },
-  { val: 100, label: '100 — Low' },
+  { val: 100, label: '100 — Default' },
   { val: 200, label: '200 — Lowest Priority' },
 ];
 
@@ -118,6 +118,7 @@ export default function PodcastSettingsScreen() {
   );
   const settings = usePineStore((s) => s.settings);
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
+  const refreshPodcast = usePineStore((s) => s.refreshPodcast);
   const runRetentionCleanupForPodcast = usePineStore(
     (s) => s.runRetentionCleanupForPodcast
   );
@@ -333,25 +334,31 @@ export default function PodcastSettingsScreen() {
   const pickerConfig = getPickerConfig();
 
   const handleSaveCustomFields = async () => {
+    const nextUsername = usernameInput.trim() || undefined;
+    const credentialsChanged =
+      passwordInput.length > 0 || nextUsername !== podcast.settings.username;
     await updatePodcastSettings(
       podcastId,
       {
         customArtworkUrl: customArtInput.trim() || undefined,
-        username: usernameInput.trim() || undefined,
+        username: nextUsername,
       },
       passwordInput.length > 0 ? passwordInput : undefined
     );
     setPasswordInput('');
+    if (credentialsChanged && !podcast.isImportedMedia) {
+      refreshPodcast(podcastId, true).catch(() => {});
+    }
     Alert.alert(
       'Saved',
-      'Custom artwork and feed credentials updated (passwords are stored securely in your OS Keychain).'
+      'Custom artwork and feed credentials updated (passwords are stored securely on this device).'
     );
   };
 
   const handleClearStoredPassword = async () => {
     await updatePodcastSettings(podcastId, {}, null);
     setPasswordInput('');
-    Alert.alert('Password Removed', 'Stored feed password deleted from Keychain.');
+    Alert.alert('Password Removed', 'Stored feed password removed from this device.');
   };
 
   const handleToggleNotifications = async (enabled: boolean) => {
@@ -605,14 +612,14 @@ export default function PodcastSettingsScreen() {
           </View>
           <View style={styles.inputRow}>
             <Text style={[styles.inputLabel, { color: theme.colors.textSecondary }]}>
-              Feed Password (Optional • Stored in OS Keychain)
+              Feed Password (Optional • Stored securely on this device)
             </Text>
             <TextInput
               value={passwordInput}
               onChangeText={setPasswordInput}
               placeholder={
                 ps.hasPassword
-                  ? 'Saved securely in Keychain (enter new to replace)'
+                  ? 'Stored securely on this device (enter new to replace)'
                   : 'Private feed password'
               }
               placeholderTextColor={theme.colors.textTertiary}
@@ -648,7 +655,7 @@ export default function PodcastSettingsScreen() {
               ]}
             >
               <Text style={{ color: theme.colors.destructive, fontWeight: '600', fontSize: 13.5 }}>
-                Clear Stored Keychain Password
+                Clear Saved Feed Password
               </Text>
             </TouchableOpacity>
           ) : null}

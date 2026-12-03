@@ -20,6 +20,10 @@ import {
   SwipeToDeleteRow,
 } from '../../components/SwipeToDeleteRow';
 import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionRules';
+import {
+  resolveEpisodeArtwork,
+  resolvePodcastArtwork,
+} from '../../engine/utils/artwork';
 import { formatFileSize } from '../../engine/utils/formatters';
 
 function formatEtaShort(remainingSeconds: number): string {
@@ -240,8 +244,8 @@ export default function DownloadsTabScreen() {
             >
               {activeDownloads.map((ep, idx) => {
                 const pod = podcastsById[ep.podcastId];
-                const artUri =
-                  ep.artworkUrl || pod?.settings.customArtworkUrl || pod?.artworkUrl;
+                const artUri = resolveEpisodeArtwork(ep, pod);
+                const podcastArtUri = resolvePodcastArtwork(pod);
                 const metrics = downloadMetricsById[ep.id];
                 const pct = downloadProgressById[ep.id] ?? ep.downloadProgress ?? 0;
                 const totalBytes = metrics?.totalBytes || ep.fileSizeBytes || 0;
@@ -302,7 +306,7 @@ export default function DownloadsTabScreen() {
 
                     <PodcastArtwork
                       uri={artUri}
-                      fallbackUri={pod?.settings.customArtworkUrl || pod?.artworkUrl}
+                      fallbackUri={podcastArtUri}
                       title={pod?.title ?? ep.title}
                       size={66}
                       radius={7}
@@ -362,8 +366,8 @@ export default function DownloadsTabScreen() {
 
               {queuedDownloads.map((ep, idx) => {
                 const pod = podcastsById[ep.podcastId];
-                const artUri =
-                  ep.artworkUrl || pod?.settings.customArtworkUrl || pod?.artworkUrl;
+                const artUri = resolveEpisodeArtwork(ep, pod);
+                const podcastArtUri = resolvePodcastArtwork(pod);
                 const queueStatusLabel = settings.downloadQueuePaused
                   ? 'Paused'
                   : networkBlockKind === 'offline'
@@ -407,7 +411,7 @@ export default function DownloadsTabScreen() {
 
                     <PodcastArtwork
                       uri={artUri}
-                      fallbackUri={pod?.settings.customArtworkUrl || pod?.artworkUrl}
+                      fallbackUri={podcastArtUri}
                       title={pod?.title ?? ep.title}
                       size={56}
                       radius={7}
@@ -486,8 +490,8 @@ export default function DownloadsTabScreen() {
             <GroupedSection title="Failed Downloads" theme={theme}>
               {failedDownloads.map((ep, idx) => {
                 const pod = podcastsById[ep.podcastId];
-                const artUri =
-                  ep.artworkUrl || pod?.settings.customArtworkUrl || pod?.artworkUrl;
+                const artUri = resolveEpisodeArtwork(ep, pod);
+                const podcastArtUri = resolvePodcastArtwork(pod);
                 return (
                   <SwipeToDeleteRow
                     key={ep.id}
@@ -517,7 +521,7 @@ export default function DownloadsTabScreen() {
                         ) : null}
                         <PodcastArtwork
                           uri={artUri}
-                          fallbackUri={pod?.settings.customArtworkUrl || pod?.artworkUrl}
+                          fallbackUri={podcastArtUri}
                           title={pod?.title ?? ep.title}
                           size={46}
                           radius={6}

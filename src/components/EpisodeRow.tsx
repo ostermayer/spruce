@@ -19,6 +19,7 @@ import {
   formatRemainingCompact,
   formatTimeMs,
 } from '../engine/utils/formatters';
+import { resolveEpisodeArtwork, resolvePodcastArtwork } from '../engine/utils/artwork';
 
 interface EpisodeRowProps {
   episode: Episode;
@@ -157,13 +158,12 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   const dateStr = formatRelativeDate(episode.pubDate || episode.addedAt);
 
   const rightMetaParts: string[] = [];
-  if (totalDurStr) rightMetaParts.push(totalDurStr);
   if (remainingStr) rightMetaParts.push(remainingStr);
+  else if (totalDurStr) rightMetaParts.push(totalDurStr);
   if (dateStr) rightMetaParts.push(dateStr);
 
-  const podcastArtworkUri =
-    podcast?.settings.customArtworkUrl || podcast?.artworkUrl;
-  const artworkUri = episode.artworkUrl || podcastArtworkUri;
+  const podcastArtworkUri = resolvePodcastArtwork(podcast);
+  const artworkUri = resolveEpisodeArtwork(episode, podcast);
 
   return (
     <SwipeToDeleteRow

@@ -47,7 +47,10 @@ import {
 import {
   buildCaptureInputFromStoreEpisode,
   computeEpisodeKey,
+  loadPersistedCreditKey,
+  NotesApiError,
   normalizeCreditKey,
+  registerNotesWalletBackupCallback,
   savePersistedCreditKey,
   usePineNotesStore,
 } from '../engine/notes/notesService';
@@ -92,6 +95,7 @@ import {
 import {
   getNetworkDownloadBlockKind,
   isHlsStreamUrl,
+  isNetworkDefinitelyCellular,
   NetworkBlockKind,
   SimpleNetworkState,
 } from '../engine/downloads/networkPolicy';
@@ -138,6 +142,7 @@ import {
   PearSyncSnapshot,
 } from '../engine/sync/pearSyncModel';
 import { pearSyncClient, PearSwarmStatus } from '../engine/sync/pearSyncClient';
+import { registerHapticsEnabledGetter } from '../engine/utils/haptics';
 import {
   extractCredentialsFromUrl,
   generateUid,
@@ -256,7 +261,11 @@ export interface PineStoreState {
 
   // Episodes
   toggleEpisodePlayed: (episodeId: string) => Promise<void>;
-  setEpisodePlayed: (episodeId: string, played: boolean) => Promise<void>;
+  setEpisodePlayed: (
+    episodeId: string,
+    played: boolean,
+    options?: { preservePositionMs?: boolean }
+  ) => Promise<void>;
   toggleEpisodeStarred: (episodeId: string) => Promise<void>;
   addBookmark: (episodeId: string, positionMs: number, note: string) => Promise<void>;
   deleteBookmark: (episodeId: string, bookmarkId: string) => Promise<void>;
@@ -331,7 +340,7 @@ export interface PineStoreState {
     endMs: number
   ) => Promise<void>;
   setActiveClipEndMs: (endMs: number | null) => void;
-  playPlaylist: (playlistId: string, startEpisodeId?: string) => Promise<void>;
+  playPlaylist: (playlistId: string, startEpisodeId?: string) => Promise<boolean>;
   playNextInQueue: (episodeId: string) => void;
   addToQueueEnd: (episodeId: string) => void;
   removeFromQueue: (episodeId: string) => void;
@@ -374,6 +383,11 @@ export interface PineStoreState {
     playlistsRestored: number;
     episodeStatesApplied: number;
   }>;
+  restoreFromOsCloudBackup: () => Promise<{
+    podcastsRestored: number;
+    playlistsRestored: number;
+    episodeStatesApplied: number;
+  }>;
 
   // Pear / Holepunch P2P Sync (Primary Zero-Server Sync)
   createPearSyncGroup: () => Promise<{ syncKey: string; pairingLink: string }>;
@@ -393,7 +407,9 @@ export interface PineStoreState {
   importFullBackupJson: (
     jsonText: string
   ) => Promise<{ podcastsRestored: number; playlistsRestored: number }>;
-  syncWithGPodder: () => Promise<{ added: number; removed: number; actionsApplied: number }>;
+  syncWithGPodder: (
+    options?: { allowManual?: boolean }
+  ) => Promise<{ added: number; removed: number; actionsApplied: number }>;
 }
 
 // Module-level coordination state
@@ -437,6 +453,8 @@ let smartSkipLastAdCacheRef: unknown = null;
 let smartSkipLastNoteAdRef: unknown = null;
 let smartSkipCachedSegments: SmartSkipSegment[] = [];
 let thresholdFiredForEpisodeId: string | null = null;
+let archiveFallbackTriedForGen = 0;
+let usingArchivedMediaForGen = 0;
 let pearPushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudBackupDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudBackupWriteChain: Promise<unknown> = Promise.resolve();
@@ -451,6 +469,11 @@ function buildPodcastsMap(podcasts: Podcast[]): Record<string, Podcast> {
 }
 
 export const usePineStore = create<PineStoreState>((set, get) => {
+  registerHapticsEnabledGetter(() => get().settings.hapticFeedback);
+  registerNotesWalletBackupCallback(() => {
+    scheduleCloudBackupSnapshot(true);
+  });
+
   const recordLog = (
     level: DiagnosticLogEntry['level'],
     category: string,
@@ -625,12 +648,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     get()
       .getPodcastIndexCredentials()
       .then((creds) =>
-        creds
-          ? lookupPodcastIndexValueBlock(feedUrl, {
-              podcastIndexCreds: creds,
-              settings,
-            })
-          : undefined
+        lookupPodcastIndexValueBlock(feedUrl, {
+          podcastIndexCreds: creds,
+          settings,
+        })
       )
       .then(async (piValueBlock) => {
         if (!piValueBlock) return;
@@ -1060,6 +1081,174 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return smartSkipCachedSegments;
   };
 
+  const restoreNotesCreditKeyFromSnapshot = async (
+    rawSnapshotKey: string | undefined
+  ): Promise<void> => {
+    const restoredCreditKey = rawSnapshotKey ? normalizeCreditKey(rawSnapshotKey) : null;
+    if (!restoredCreditKey) return;
+
+    const notesStore = usePineNotesStore.getState();
+    // Never overwrite an active wallet that already holds a key with positive credits
+    if (notesStore.wallet.creditKey && notesStore.wallet.balanceMicros > 0) {
+      return;
+    }
+    if (notesStore.wallet.creditKey === restoredCreditKey) {
+      if (!notesStore.initialized) {
+        notesStore.initializeNotes().catch(() => {});
+      }
+      return;
+    }
+
+    try {
+      await notesStore.restoreCreditKey(restoredCreditKey);
+    } catch (err) {
+      if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') {
+        recordLog(
+          'warn',
+          'CloudBackup',
+          'Skipped unrecognized recovery key from device backup.'
+        );
+        return;
+      }
+      // Transient offline / network failure: store the key without zeroing cached balance
+      await savePersistedCreditKey(restoredCreditKey).catch(() => {});
+      usePineNotesStore.setState((ns) => ({
+        wallet: {
+          ...ns.wallet,
+          creditKey: restoredCreditKey,
+        },
+      }));
+    }
+  };
+
+  const syncSmartSkipPlaybackState = (onlyPodcastId?: string) => {
+    const st = get();
+    const curEp = st.episodes.find((e) => e.id === st.playback.currentEpisodeId);
+    if (!curEp) return;
+    if (onlyPodcastId && curEp.podcastId !== onlyPodcastId) return;
+    const curPod = st.podcasts.find((p) => p.id === curEp.podcastId);
+    const rules = resolveEffectivePlaybackRules(
+      curPod,
+      st.settings,
+      st.playback.activeMediaType
+    );
+    if (rules.smartSkipMode !== 'manual') {
+      set((s) => ({
+        playback: {
+          ...s.playback,
+          activeAdSegment: null,
+          ...(rules.smartSkipMode === 'off' ? { lastSmartSkipNotice: null } : {}),
+        },
+      }));
+    } else if (st.playback.clipEndMs === null) {
+      const effectiveDur = st.playback.durationMs || curEp.durationMs;
+      const segments = getSmartSkipSegmentsForEpisode(curEp, curPod, effectiveDur);
+      const active = findActiveManualAdSegment(st.playback.positionMs / 1000, segments);
+      set((s) => ({ playback: { ...s.playback, activeAdSegment: active } }));
+    }
+    if (rules.smartSkipMode !== 'off') {
+      const isLocal =
+        curEp.downloadStatus === 'downloaded' && localFileExists(curEp.localFileUri);
+      usePineNotesStore
+        .getState()
+        .ensureAdTimestampsForEpisode({
+          ...buildCaptureInputFromStoreEpisode(curEp, curPod),
+          localFilePath: isLocal ? curEp.localFileUri : undefined,
+        })
+        .catch(() => {});
+    }
+  };
+
+  const pauseActiveStreamForWifiPolicy = (reason?: string) => {
+    const st = get();
+    if (!st.playback.isPlaying || !st.playback.currentEpisodeId) return;
+    if (usingArchivedMediaForGen === activePlaybackGen) return;
+    const curEp = st.episodes.find((e) => e.id === st.playback.currentEpisodeId);
+    if (!curEp) return;
+    const isLocal =
+      curEp.downloadStatus === 'downloaded' && localFileExists(curEp.localFileUri);
+    if (isLocal) return;
+    audioController.pause();
+    set((s) => ({
+      playback: {
+        ...s.playback,
+        isPlaying: false,
+        playbackError: reason || 'Streaming paused because Stream on Wi-Fi Only is enabled.',
+      },
+    }));
+    recordLog('info', 'Playback', 'Paused cellular stream (Stream on Wi-Fi Only enabled).');
+  };
+
+  const resolveNextEpisodeSelection = (
+    currentEpisodeId: string,
+    curState: PineStoreState,
+    options: { allowLoop: boolean; queueIds?: string[] }
+  ): { nextId: string | null; queueIds: string[]; looped: boolean } => {
+    const queueIds = options.queueIds ?? curState.playback.queueEpisodeIds;
+    const activePlaylist = curState.playback.activePlaylistId
+      ? curState.playlists.find((pl) => pl.id === curState.playback.activePlaylistId)
+      : undefined;
+    const epById = new Map<string, Episode>();
+    for (const ep of curState.episodes) epById.set(ep.id, ep);
+    const podMap = buildPodcastsMap(curState.podcasts);
+
+    let nextId: string | null = null;
+    let effectiveQueueIds = queueIds;
+
+    if (curState.settings.priorityPlay) {
+      if (activePlaylist) {
+        const refreshedList = evaluatePlaylist(activePlaylist, curState.episodes, podMap);
+        if (refreshedList.length > 0) {
+          effectiveQueueIds = refreshedList.map((e) => e.id);
+        }
+        const prioritizedUnplayed = sortByPriorityThenNewest(
+          refreshedList.filter((e) => e.id !== currentEpisodeId && !e.isPlayed),
+          podMap
+        );
+        if (prioritizedUnplayed.length > 0) {
+          nextId = prioritizedUnplayed[0].id;
+        }
+      } else {
+        const queuedUnplayed = queueIds
+          .map((id) => epById.get(id))
+          .filter(
+            (e): e is Episode =>
+              e !== undefined && e.id !== currentEpisodeId && !e.isPlayed
+          );
+        const distinctShows = new Set(queuedUnplayed.map((e) => e.podcastId));
+        if (distinctShows.size > 1) {
+          const prioritized = sortByPriorityThenNewest(queuedUnplayed, podMap);
+          if (prioritized.length > 0) {
+            nextId = prioritized[0].id;
+          }
+        }
+      }
+    }
+
+    if (!nextId) {
+      const idx = effectiveQueueIds.indexOf(currentEpisodeId);
+      if (idx >= 0 && idx + 1 < effectiveQueueIds.length) {
+        for (let i = idx + 1; i < effectiveQueueIds.length; i++) {
+          if (epById.has(effectiveQueueIds[i])) {
+            nextId = effectiveQueueIds[i];
+            break;
+          }
+        }
+      }
+    }
+
+    let looped = false;
+    if (!nextId && options.allowLoop && curState.settings.loopLists && effectiveQueueIds.length > 0) {
+      const firstValid = effectiveQueueIds.find((id) => epById.has(id)) ?? null;
+      if (firstValid) {
+        nextId = firstValid;
+        looped = true;
+      }
+    }
+
+    return { nextId, queueIds: effectiveQueueIds, looped };
+  };
+
   const handleEpisodeCompleted = async (episodeId: string) => {
     if (finishingGuardEpisodeId === episodeId) return;
     finishingGuardEpisodeId = episodeId;
@@ -1072,13 +1261,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       flushListeningStats(episode.podcastId, true);
       flushSmartSpeedSaved(true);
-
-      // Determine next episode in queue BEFORE running cleanup so finished episode isn't shielded
-      const idx = state.playback.queueEpisodeIds.indexOf(episodeId);
-      const nextId =
-        idx >= 0 && idx + 1 < state.playback.queueEpisodeIds.length
-          ? state.playback.queueEpisodeIds[idx + 1]
-          : null;
 
       await get().setEpisodePlayed(episodeId, true);
       triggerPineNotesCapture(episode, podcast);
@@ -1113,7 +1295,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       // Sleep timer: consume BOTH end_of_episode AND end_of_chapter on episode boundary!
-      const sleepType = get().playback.sleepTimer.type;
+      const latestBeforeSleep = get();
+      const sleepType = latestBeforeSleep.playback.sleepTimer.type;
       if (sleepType === 'end_of_episode' || sleepType === 'end_of_chapter') {
         audioController.pause();
         chapterSleepArmed = false;
@@ -1132,46 +1315,29 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         return;
       }
 
-      const activePlaylist = state.playback.activePlaylistId
-        ? state.playlists.find((pl) => pl.id === state.playback.activePlaylistId)
+      // Re-read LATEST store state after async awaits so settings / queue / playlist toggles take effect
+      const latestState = get();
+      const activePlaylist = latestState.playback.activePlaylistId
+        ? latestState.playlists.find((pl) => pl.id === latestState.playback.activePlaylistId)
         : undefined;
       const shouldContinue = activePlaylist
         ? activePlaylist.continuousPlay
-        : state.settings.continuousPlayback;
+        : latestState.settings.continuousPlayback;
 
-      // Downcast Priority Play: when finishing an episode inside a playlist, pick the
-      // highest-priority unplayed episode currently in the playlist (sorted by Podcast Priority then Newest)!
-      let chosenNextId = nextId;
-      let chosenQueueIds = state.playback.queueEpisodeIds;
-      let loopedToStart = false;
-
-      if (shouldContinue && activePlaylist && state.settings.priorityPlay) {
-        const podMap = buildPodcastsMap(get().podcasts);
-        const refreshedList = evaluatePlaylist(activePlaylist, get().episodes, podMap);
-        const prioritizedUnplayed = sortByPriorityThenNewest(
-          refreshedList.filter((e) => e.id !== episodeId && !e.isPlayed),
-          podMap
-        );
-        if (prioritizedUnplayed.length > 0) {
-          chosenNextId = prioritizedUnplayed[0].id;
-          chosenQueueIds = prioritizedUnplayed.map((e) => e.id);
-        }
-      }
-
-      if (
-        shouldContinue &&
-        !chosenNextId &&
-        state.settings.loopLists &&
-        state.playback.queueEpisodeIds.length > 0
-      ) {
-        chosenNextId = state.playback.queueEpisodeIds[0];
-        loopedToStart = true;
-      }
+      const {
+        nextId: chosenNextId,
+        queueIds: chosenQueueIds,
+        looped: loopedToStart,
+      } = shouldContinue
+        ? resolveNextEpisodeSelection(episodeId, latestState, {
+            allowLoop: latestState.settings.loopLists,
+          })
+        : { nextId: null, queueIds: latestState.playback.queueEpisodeIds, looped: false };
 
       if (shouldContinue && chosenNextId) {
         try {
           await get().playEpisode(chosenNextId, {
-            playlistId: state.playback.activePlaylistId,
+            playlistId: latestState.playback.activePlaylistId,
             queueIds: chosenQueueIds,
             startPositionMs: loopedToStart ? 0 : undefined,
           });
@@ -1319,6 +1485,68 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       },
     }));
 
+    // 3a. If streaming a public episode hits a playback error (e.g., dead CDN 404/410),
+    // automatically fall back once per generation to the user's Archived MP3 if available!
+    if (
+      status.error &&
+      archiveFallbackTriedForGen !== status.generation &&
+      usingArchivedMediaForGen !== status.generation &&
+      !localFileExists(ep.localFileUri) &&
+      podcast &&
+      !podcast.isImportedMedia
+    ) {
+      archiveFallbackTriedForGen = status.generation;
+      const fallbackGen = status.generation;
+      const epKey = computeEpisodeKey({
+        feedUrl: podcast.feedUrl,
+        guid: ep.guid || ep.id,
+        mediaUrl: ep.mediaUrl,
+      });
+      usePineNotesStore
+        .getState()
+        .getArchivedMediaUrl(epKey)
+        .then(async (archivedUrl) => {
+          if (!archivedUrl || activePlaybackGen !== fallbackGen) return;
+          const liveState = get();
+          if (liveState.playback.currentEpisodeId !== ep.id) return;
+          const liveRules = resolveEffectivePlaybackRules(
+            podcast,
+            liveState.settings,
+            liveState.playback.activeMediaType
+          );
+          const feedPassword = podcast.settings.hasPassword
+            ? await SecureSecrets.getPodcastPassword(podcast.id)
+            : undefined;
+          const res = await audioController.loadAndPlay({
+            episode: ep,
+            podcast,
+            feedPassword,
+            startPositionMs: liveState.playback.positionMs || ep.positionMs,
+            playbackRate: liveRules.playbackSpeed,
+            skipForwardSeconds: liveRules.skipForwardSeconds,
+            skipBackwardSeconds: liveRules.skipBackwardSeconds,
+            autoPlay: true,
+            showLockScreenArtwork: liveState.settings.lockScreenArtwork,
+            remoteMediaSkip: liveState.settings.remoteMediaSkip,
+            volumeAdjustment: liveState.settings.volumeAdjustment,
+            smartSpeed: liveState.settings.smartSpeed,
+            smartSpeedLevel: liveState.settings.smartSpeedLevel ?? 'gentle',
+            voiceBoost: liveRules.voiceBoost,
+            overrideMediaUrl: archivedUrl,
+          });
+          if (!res.superseded) {
+            activePlaybackGen = res.generation;
+            archiveFallbackTriedForGen = res.generation;
+            usingArchivedMediaForGen = res.generation;
+            set((s) => ({
+              playback: { ...s.playback, isPlaying: true, playbackError: null },
+            }));
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
     // 3b. Active AI Audio Clip boundary auto-pause
     if (
       status.isPlaying &&
@@ -1438,6 +1666,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
 
     if (
+      status.isLoaded &&
+      !status.isBuffering &&
       status.isPlaying &&
       state.playback.clipEndMs === null &&
       effectiveRules.skipOutroSeconds > 0 &&
@@ -1447,6 +1677,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       audioController.pause();
       handleEpisodeCompleted(ep.id).catch(() => {});
       return;
+    }
+
+    // Check mark-played threshold once per episode independently of the 3.5s DB write throttle
+    const pct =
+      effectiveDuration > 0 ? (status.positionMs / effectiveDuration) * 100 : 0;
+    if (
+      status.isLoaded &&
+      !ep.isPlayed &&
+      effectiveDuration > 15_000 &&
+      pct >= state.settings.markPlayedThresholdPercent &&
+      thresholdFiredForEpisodeId !== ep.id
+    ) {
+      thresholdFiredForEpisodeId = ep.id;
+      get()
+        .setEpisodePlayed(ep.id, true, { preservePositionMs: true })
+        .catch(() => {});
     }
 
     // 5. Narrow SQLite position persistence every ~4s (without re-rendering library screens!)
@@ -1464,19 +1710,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ep.isPlayed,
         ep.playedAt
       ).catch(() => {});
-
-      // Check mark-played threshold once per episode
-      const pct =
-        effectiveDuration > 0 ? (status.positionMs / effectiveDuration) * 100 : 0;
-      if (
-        !ep.isPlayed &&
-        effectiveDuration > 15_000 &&
-        pct >= state.settings.markPlayedThresholdPercent &&
-        thresholdFiredForEpisodeId !== ep.id
-      ) {
-        thresholdFiredForEpisodeId = ep.id;
-        get().setEpisodePlayed(ep.id, true).catch(() => {});
-      }
     }
 
     if (status.didJustFinish) {
@@ -1655,6 +1888,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               } else if (block === 'wifi_only' || block === 'offline') {
                 pauseActiveDownloadsBackToQueue().catch(() => {});
               }
+              if (get().settings.wifiOnlyStreaming && isNetworkDefinitelyCellular(netState)) {
+                pauseActiveStreamForWifiPolicy(
+                  'Streaming paused — switched to cellular with Stream on Wi-Fi Only enabled.'
+                );
+              }
             });
           }
 
@@ -1706,12 +1944,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   })
                 ) {
                   await get().restoreFromCloudBackupSnapshot();
-                } else if (
-                  !snap &&
-                  isAnyCloudBackupEnabled(cur.settings.cloudBackup) &&
-                  (localPodcastCount > 0 || localCustomPlaylistCount > 0)
-                ) {
-                  scheduleCloudBackupSnapshot(false);
+                } else {
+                  if (
+                    snap?.notesCreditKey &&
+                    !usePineNotesStore.getState().wallet.creditKey &&
+                    !(await loadPersistedCreditKey())
+                  ) {
+                    await restoreNotesCreditKeyFromSnapshot(snap.notesCreditKey);
+                  }
+                  if (
+                    !snap &&
+                    isAnyCloudBackupEnabled(cur.settings.cloudBackup) &&
+                    (localPodcastCount > 0 || localCustomPlaylistCount > 0)
+                  ) {
+                    scheduleCloudBackupSnapshot(false);
+                  }
                 }
               })
               .catch(() => {});
@@ -2230,7 +2477,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               // ignore directory lookup failure
             }
           }
-          // Resolve Value-for-Value block: RSS <podcast:value> primary, Podcast Index API fallback
+          // Resolve Value-for-Value block: RSS <podcast:value> primary, Podcast Index API / proxy fallback
           let resolvedValueBlock = res.parsed.podcast.valueBlock;
           if (
             !resolvedValueBlock &&
@@ -2238,15 +2485,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ) {
             try {
               const creds = await get().getPodcastIndexCredentials();
-              if (creds) {
-                resolvedValueBlock = await lookupPodcastIndexValueBlock(
-                  latestPodcast.feedUrl,
-                  {
-                    podcastIndexCreds: creds,
-                    settings: latestPodcast.settings,
-                  }
-                );
-              }
+              resolvedValueBlock = await lookupPodcastIndexValueBlock(
+                latestPodcast.feedUrl,
+                {
+                  podcastIndexCreds: creds,
+                  settings: latestPodcast.settings,
+                }
+              );
             } catch {
               // ignore Podcast Index fallback error
             }
@@ -2367,6 +2612,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             for (const epId of downloadTargets) {
               get()
                 .downloadEpisode(epId, { automatic: true })
+                .catch(() => {});
+            }
+
+            const newArchivable = allShowEps.filter((e) => newEpisodeIds.has(e.id));
+            for (const newEp of newArchivable) {
+              usePineNotesStore
+                .getState()
+                .maybeAutoArchiveEpisode(
+                  buildCaptureInputFromStoreEpisode(newEp, mergedPodcast)
+                )
                 .catch(() => {});
             }
           }
@@ -2699,6 +2954,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }));
       }
 
+      if (patch.smartSkipMode !== undefined || patch.smartSkip !== undefined) {
+        syncSmartSkipPlaybackState(podcastId);
+      }
+
+      if (
+        !options?.fromRemote &&
+        (patch.episodesToKeep !== undefined || patch.autoDeletePlayed !== undefined)
+      ) {
+        get().runRetentionCleanupForPodcast(podcastId).catch(() => {});
+      }
+
       // If user explicitly enabled auto-download for this show, immediately evaluate matching unplayed episodes
       if (!options?.fromRemote && patch.autoDownload && patch.autoDownload !== 'off') {
         const showEps = get().episodes.filter((e) => e.podcastId === podcastId);
@@ -2914,12 +3180,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await get().setEpisodePlayed(episodeId, !ep.isPlayed);
     },
 
-    setEpisodePlayed: async (episodeId, played) => {
+    setEpisodePlayed: async (episodeId, played, options) => {
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep) return;
       const podcast = get().podcasts.find((p) => p.id === ep.podcastId);
       const now = Date.now();
-      const nextPosition = played ? ep.durationMs || ep.positionMs : 0;
+      const livePos =
+        get().playback.currentEpisodeId === episodeId
+          ? get().playback.positionMs
+          : ep.positionMs;
+      const nextPosition = played
+        ? options?.preservePositionMs
+          ? Math.max(ep.positionMs, livePos)
+          : ep.durationMs || ep.positionMs
+        : 0;
 
       // If manually marking the currently loaded episode UNPLAYED, reset player to 0 so
       // the next status tick won't immediately re-mark it played!
@@ -2928,6 +3202,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         lastPersistedPosMs = 0;
         await audioController.seekToMs(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
+      } else if (
+        played &&
+        options?.preservePositionMs &&
+        get().playback.currentEpisodeId === episodeId
+      ) {
+        thresholdFiredForEpisodeId = episodeId;
       }
 
       const updated: Episode = {
@@ -2954,12 +3234,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       const totalSec = Math.round((updated.durationMs || 0) / 1000);
+      const reportPosSec = played
+        ? options?.preservePositionMs
+          ? Math.round(nextPosition / 1000)
+          : totalSec
+        : 0;
       enqueueGPodderAction(
         podcast,
         updated,
         played ? 'play' : 'new',
         0,
-        played ? totalSec : 0,
+        reportPosSec,
         totalSec
       );
 
@@ -2982,6 +3267,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       await PineDatabase.updateEpisodeStarred(episodeId, nextStarred);
+      if (nextStarred) {
+        const smartIds = selectSmartPlaylistAutoDownloadIds(
+          get().playlists,
+          get().episodes,
+          buildPodcastsMap(get().podcasts)
+        );
+        if (smartIds.includes(episodeId)) {
+          get().downloadEpisode(episodeId, { automatic: true }).catch(() => {});
+        }
+      }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
     },
@@ -3421,6 +3716,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               skipAdLookup: dlRules.smartSkipMode === 'off',
             })
             .catch(() => {});
+          usePineNotesStore
+            .getState()
+            .maybeAutoArchiveEpisode({
+              ...buildCaptureInputFromStoreEpisode(latestEp, podcast),
+              localFilePath: outcome.localFileUri,
+            })
+            .catch(() => {});
         }
         recordLog('info', 'Downloads', `Downloaded "${ep.title}".`);
         if (podcast) {
@@ -3677,6 +3979,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const targets = episodes.filter(
         (e) =>
           e.downloadStatus === 'downloaded' &&
+          !e.isStarred &&
           e.id !== playback.currentEpisodeId &&
           e.podcastId !== IMPORTED_MEDIA_PODCAST_ID
       );
@@ -3715,7 +4018,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           (e.downloadStatus === 'downloaded' || Boolean(e.localFileUri))
       );
       const skippedCurrent = matching.some((e) => e.id === playback.currentEpisodeId);
-      const targets = matching.filter((e) => e.id !== playback.currentEpisodeId);
+      const targets = matching.filter(
+        (e) => e.id !== playback.currentEpisodeId && !e.isStarred
+      );
       if (targets.length === 0) {
         return { deletedCount: 0, skippedCurrent };
       }
@@ -3875,6 +4180,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       await PineDatabase.upsertEpisode(episode);
       set((s) => ({ episodes: [episode, ...s.episodes] }));
+      syncAppIconBadge();
       recordLog('info', 'Import', `Imported local media file "${name}".`);
       return episode;
     },
@@ -3964,6 +4270,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       };
       await PineDatabase.upsertPlaylist(playlist);
       set((s) => ({ playlists: [...s.playlists, playlist] }));
+      if (playlist.isSmart && playlist.rules?.autoDownloadMatching) {
+        const autoIds = selectSmartPlaylistAutoDownloadIds(
+          [playlist],
+          get().episodes,
+          buildPodcastsMap(get().podcasts)
+        ).slice(0, 10);
+        for (const epId of autoIds) {
+          get().downloadEpisode(epId, { automatic: true }).catch(() => {});
+        }
+      }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
       return playlist;
@@ -3981,6 +4297,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       set((s) => ({
         playlists: s.playlists.map((p) => (p.id === playlistId ? updated : p)),
       }));
+      if (
+        updated.isSmart &&
+        updated.rules?.autoDownloadMatching &&
+        (patch.isSmart !== undefined || patch.rules !== undefined)
+      ) {
+        const autoIds = selectSmartPlaylistAutoDownloadIds(
+          [updated],
+          get().episodes,
+          buildPodcastsMap(get().podcasts)
+        ).slice(0, 10);
+        for (const epId of autoIds) {
+          get().downloadEpisode(epId, { automatic: true }).catch(() => {});
+        }
+      }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
     },
@@ -4120,8 +4450,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             ? 0
             : episode.positionMs;
 
-      if (startPos === 0 && rules.skipIntroSeconds > 0) {
-        startPos = rules.skipIntroSeconds * 1000;
+      if (
+        options?.startPositionMs === undefined &&
+        startPos === 0 &&
+        rules.skipIntroSeconds > 0
+      ) {
+        const skipIntroMs = rules.skipIntroSeconds * 1000;
+        if (episode.durationMs <= 0 || skipIntroMs < episode.durationMs - 5000) {
+          startPos = skipIntroMs;
+        }
       }
 
       // Build playback queue from full sorted podcast list if no explicit queue passed
@@ -4150,12 +4487,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
             }
           });
-        const idx = sameShow.findIndex((e) => e.id === episodeId);
-        // Include current + subsequent unplayed episodes
-        const tail = sameShow
-          .slice(Math.max(0, idx))
-          .filter((e, i) => i === 0 || !e.isPlayed);
-        queueIds = tail.map((e) => e.id);
+        // Preserve full unplayed show list (plus current episode) so Loop Lists never loops 1 track!
+        queueIds = sameShow
+          .filter((e) => e.id === episodeId || !e.isPlayed)
+          .map((e) => e.id);
       }
 
       // Default ad-hoc playback clears stale activePlaylistId unless explicitly provided
@@ -4168,36 +4503,62 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (reqId !== playRequestCounter) return;
 
       // Load native controller FIRST to get the authoritative generation token!
-      let loadRes: Awaited<ReturnType<typeof audioController.loadAndPlay>>;
+      let loadRes: Awaited<ReturnType<typeof audioController.loadAndPlay>> | null = null;
+      let usedArchivedFallback = false;
+      const playParams = {
+        episode,
+        podcast,
+        feedPassword,
+        startPositionMs: startPos,
+        playbackRate: rules.playbackSpeed,
+        skipForwardSeconds: rules.skipForwardSeconds,
+        skipBackwardSeconds: rules.skipBackwardSeconds,
+        autoPlay: true,
+        showLockScreenArtwork: state.settings.lockScreenArtwork,
+        remoteMediaSkip: state.settings.remoteMediaSkip,
+        volumeAdjustment: state.settings.volumeAdjustment,
+        smartSpeed: state.settings.smartSpeed,
+        smartSpeedLevel: state.settings.smartSpeedLevel ?? 'gentle',
+        voiceBoost: rules.voiceBoost,
+      };
       try {
-        loadRes = await audioController.loadAndPlay({
-          episode,
-          podcast,
-          feedPassword,
-          startPositionMs: startPos,
-          playbackRate: rules.playbackSpeed,
-          skipForwardSeconds: rules.skipForwardSeconds,
-          skipBackwardSeconds: rules.skipBackwardSeconds,
-          autoPlay: true,
-          showLockScreenArtwork: state.settings.lockScreenArtwork,
-          remoteMediaSkip: state.settings.remoteMediaSkip,
-          volumeAdjustment: state.settings.volumeAdjustment,
-          smartSpeed: state.settings.smartSpeed,
-          smartSpeedLevel: state.settings.smartSpeedLevel ?? 'gentle',
-          voiceBoost: rules.voiceBoost,
-        });
+        loadRes = await audioController.loadAndPlay(playParams);
       } catch (err) {
         if (reqId !== playRequestCounter) return;
-        const msg = err instanceof Error ? err.message : 'Unable to start playback.';
-        set((s) => ({
-          playback: {
-            ...s.playback,
-            isPlaying: false,
-            isBuffering: false,
-            playbackError: msg,
-          },
-        }));
-        throw err;
+        if (!isLocal && !podcast?.isImportedMedia) {
+          try {
+            const epKey = computeEpisodeKey({
+              feedUrl: podcast?.feedUrl,
+              guid: episode.guid || episode.id,
+              mediaUrl: episode.mediaUrl,
+            });
+            const archivedUrl = await usePineNotesStore
+              .getState()
+              .getArchivedMediaUrl(epKey);
+            if (reqId !== playRequestCounter) return;
+            if (archivedUrl) {
+              loadRes = await audioController.loadAndPlay({
+                ...playParams,
+                overrideMediaUrl: archivedUrl,
+              });
+              usedArchivedFallback = true;
+            }
+          } catch {
+            // Preserve original load failure below
+          }
+        }
+        if (!loadRes) {
+          const msg = err instanceof Error ? err.message : 'Unable to start playback.';
+          set((s) => ({
+            playback: {
+              ...s.playback,
+              isPlaying: false,
+              isBuffering: false,
+              playbackError: msg,
+            },
+          }));
+          throw err;
+        }
       }
 
       if (reqId !== playRequestCounter || loadRes.superseded) {
@@ -4209,6 +4570,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const { generation, effectiveRate } = loadRes;
 
       activePlaybackGen = generation;
+      archiveFallbackTriedForGen = usedArchivedFallback ? generation : 0;
+      usingArchivedMediaForGen = usedArchivedFallback ? generation : 0;
       lastPersistedPosMs = startPos;
       lastPosDbWriteAt = Date.now();
       pausedAtMs = null;
@@ -4260,27 +4623,33 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       // Seamlessly cache remote non-HLS episodes quietly in the background while streaming
-      // so the user hears instant playback AND gets offline continuity without download chrome.
+      // (respecting Wi-Fi Only Downloads and skipping when already playing from Archive)
       if (
+        !usedArchivedFallback &&
         !isLocal &&
         episode.podcastId !== IMPORTED_MEDIA_PODCAST_ID &&
         !isHlsStreamUrl(episode.mediaUrl, episode.mimeType)
       ) {
-        const freshEp = get().episodes.find((e) => e.id === episodeId);
-        if (
-          freshEp &&
-          freshEp.downloadStatus !== 'downloaded' &&
-          freshEp.downloadStatus !== 'downloading'
-        ) {
-          const alreadyQueued = freshEp.downloadStatus === 'queued';
-          get()
-            .downloadEpisode(episodeId, {
-              automatic: true,
-              bypassWifiCheck: true,
-              bypassQueueLimit: true,
-              silentStreamCache: !alreadyQueued,
-            })
-            .catch(() => {});
+        const netDl = await canDownloadOnCurrentNetwork(
+          get().settings.wifiOnlyDownloads
+        );
+        if (netDl.allowed) {
+          const freshEp = get().episodes.find((e) => e.id === episodeId);
+          if (
+            freshEp &&
+            freshEp.downloadStatus !== 'downloaded' &&
+            freshEp.downloadStatus !== 'downloading'
+          ) {
+            const alreadyQueued = freshEp.downloadStatus === 'queued';
+            get()
+              .downloadEpisode(episodeId, {
+                automatic: true,
+                bypassWifiCheck: false,
+                bypassQueueLimit: true,
+                silentStreamCache: !alreadyQueued,
+              })
+              .catch(() => {});
+          }
         }
       }
 
@@ -4294,6 +4663,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           })
           .catch(() => {});
       }
+
+      usePineNotesStore
+        .getState()
+        .maybeAutoArchiveEpisode({
+          ...buildCaptureInputFromStoreEpisode(episode, podcast),
+          localFilePath: isLocal ? episode.localFileUri : undefined,
+        })
+        .catch(() => {});
 
       recordLog('info', 'Playback', `Playing "${episode.title}" at ${effectiveRate}x.`);
     },
@@ -4347,28 +4724,32 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     playPlaylist: async (playlistId, startEpisodeId) => {
       const state = get();
       const playlist = state.playlists.find((p) => p.id === playlistId);
-      if (!playlist) return;
+      if (!playlist) return false;
 
-      const list = evaluatePlaylist(
-        playlist,
-        state.episodes,
-        buildPodcastsMap(state.podcasts)
-      );
-      if (list.length === 0) return;
+      const podMap = buildPodcastsMap(state.podcasts);
+      const list = evaluatePlaylist(playlist, state.episodes, podMap);
+      if (list.length === 0) return false;
 
-      const startIdx = startEpisodeId
-        ? Math.max(
-            0,
-            list.findIndex((e) => e.id === startEpisodeId)
-          )
-        : 0;
-      const target = list[startIdx];
-      const queueIds = list.slice(startIdx).map((e) => e.id);
+      let target = list[0];
+      if (startEpisodeId) {
+        const match = list.find((e) => e.id === startEpisodeId);
+        if (match) target = match;
+      } else if (state.settings.priorityPlay) {
+        const unplayed = list.filter((e) => !e.isPlayed);
+        const prioritized = sortByPriorityThenNewest(
+          unplayed.length > 0 ? unplayed : list,
+          podMap
+        );
+        if (prioritized.length > 0) target = prioritized[0];
+      }
+
+      const queueIds = list.map((e) => e.id);
 
       await get().playEpisode(target.id, {
         playlistId,
         queueIds,
       });
+      return true;
     },
 
     playNextInQueue: (episodeId) => {
@@ -4519,6 +4900,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     seekToMs: async (positionMs) => {
       clipOpSeq++;
       const { playback, episodes, podcasts, settings } = get();
+      if (!playback.currentEpisodeId) return;
       const prevPosMs = playback.positionMs;
       const maxMs = playback.durationMs > 0 ? playback.durationMs : Number.MAX_SAFE_INTEGER;
       const clamped = Math.max(0, Math.min(maxMs, Math.round(positionMs)));
@@ -4639,27 +5021,32 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playNextEpisode: async () => {
-      const { playback, settings } = get();
-      const idx = playback.currentEpisodeId
-        ? playback.queueEpisodeIds.indexOf(playback.currentEpisodeId)
-        : -1;
-      let nextId =
-        idx >= 0 && idx + 1 < playback.queueEpisodeIds.length
-          ? playback.queueEpisodeIds[idx + 1]
-          : null;
-      let looped = false;
-      if (!nextId && settings.loopLists && playback.queueEpisodeIds.length > 0) {
-        nextId = playback.queueEpisodeIds[0];
-        looped = true;
+      const state = get();
+      if (!state.playback.currentEpisodeId) {
+        if (state.playback.queueEpisodeIds.length === 0) {
+          audioController.pause();
+          set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
+          return;
+        }
+        await get().playEpisode(state.playback.queueEpisodeIds[0], {
+          playlistId: state.playback.activePlaylistId,
+          queueIds: state.playback.queueEpisodeIds,
+        });
+        return;
       }
+      const { nextId, queueIds, looped } = resolveNextEpisodeSelection(
+        state.playback.currentEpisodeId,
+        state,
+        { allowLoop: true }
+      );
       if (!nextId) {
         audioController.pause();
         set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
         return;
       }
       await get().playEpisode(nextId, {
-        playlistId: playback.activePlaylistId,
-        queueIds: playback.queueEpisodeIds,
+        playlistId: state.playback.activePlaylistId,
+        queueIds,
         startPositionMs: looped ? 0 : undefined,
       });
     },
@@ -4720,19 +5107,27 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     cyclePlaybackSpeed: async () => {
       const { settings, playback, episodes } = get();
       const ep = episodes.find((e) => e.id === playback.currentEpisodeId);
-      const maxRate = playback.activeMediaType === 'video' ? 3.0 : AUDIO_MAX_SPEED;
-      const presets = (
+      const basePresets =
         settings.speedCyclePresets.length > 0
           ? settings.speedCyclePresets
-          : [1.0, 1.25, 1.5, 1.75, 2.0]
-      ).filter((p) => p <= maxRate);
+          : [1.0, 1.25, 1.5, 1.75, 2.0];
+      const presets =
+        playback.activeMediaType === 'video'
+          ? Array.from(new Set([...basePresets, 2.5, 3.0]))
+              .filter((p) => p <= 3.0)
+              .sort((a, b) => a - b)
+          : basePresets.filter((p) => p <= AUDIO_MAX_SPEED);
       const current = playback.playbackSpeed;
       const nextPreset = presets.find((p) => p > current + 0.01) ?? presets[0] ?? 1.0;
 
       // Apply to current session + preserve whether this show has a per-podcast override
       const podcast = ep ? get().podcasts.find((p) => p.id === ep.podcastId) : undefined;
-      const isPerShow = podcast?.settings.playbackSpeed !== null;
-      await get().setPlaybackSpeed(nextPreset, Boolean(isPerShow));
+      const isPerShow = Boolean(
+        podcast &&
+          podcast.settings.playbackSpeed !== null &&
+          podcast.settings.playbackSpeed !== undefined
+      );
+      await get().setPlaybackSpeed(nextPreset, isPerShow);
       return nextPreset;
     },
 
@@ -4767,29 +5162,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         });
       }
 
-      if (mode !== 'manual') {
-        set((s) => ({
-          playback: {
-            ...s.playback,
-            activeAdSegment: null,
-            ...(mode === 'off' ? { lastSmartSkipNotice: null } : {}),
-          },
-        }));
-      } else {
-        // Immediately reflect active ad button if currently positioned inside an ad
-        const st = get();
-        const ep = st.episodes.find((e) => e.id === st.playback.currentEpisodeId);
-        if (ep && st.playback.clipEndMs === null) {
-          const pod = st.podcasts.find((p) => p.id === ep.podcastId);
-          const segments = getSmartSkipSegmentsForEpisode(
-            ep,
-            pod,
-            st.playback.durationMs || ep.durationMs
-          );
-          const active = findActiveManualAdSegment(st.playback.positionMs / 1000, segments);
-          set((s) => ({ playback: { ...s.playback, activeAdSegment: active } }));
-        }
-      }
+      syncSmartSkipPlaybackState();
     },
 
     skipActiveAdSegment: async () => {
@@ -5099,27 +5472,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (snap.unlockReceipt && isValidUnlockReceipt(snap.unlockReceipt)) {
           await savePersistedUnlockReceipt(snap.unlockReceipt).catch(() => {});
         }
-        const restoredCreditKey = snap.notesCreditKey
-          ? normalizeCreditKey(snap.notesCreditKey)
-          : null;
-        if (restoredCreditKey) {
-          await savePersistedCreditKey(restoredCreditKey).catch(() => {});
-          const notesStore = usePineNotesStore.getState();
-          if (notesStore.wallet.creditKey !== restoredCreditKey) {
-            await notesStore
-              .restoreCreditKey(restoredCreditKey)
-              .catch(() =>
-                notesStore
-                  .applyTopupResult({
-                    creditKey: restoredCreditKey,
-                    balanceMicros: 0,
-                  })
-                  .catch(() => {})
-              );
-          } else if (!notesStore.initialized) {
-            notesStore.initializeNotes().catch(() => {});
-          }
-        }
+        await restoreNotesCreditKeyFromSnapshot(snap.notesCreditKey);
 
         // 1. Settings (preserving this device's P2P identity/key; never leak old gPodder password onto a different server/account)
         if (snap.categories.settings?.included && snap.settings) {
@@ -5341,6 +5694,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       } finally {
         cloudBackupRestoreInFlight = false;
       }
+    },
+
+    restoreFromOsCloudBackup: async () => {
+      return get().restoreFromCloudBackupSnapshot();
     },
 
     // --- Pear / Holepunch Zero-Server P2P Sync ---
@@ -5584,6 +5941,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         syncAppIconBadge();
       }
 
+      if (patch.wifiOnlyStreaming === true) {
+        const streamNet = await canStreamOnCurrentNetwork(true);
+        if (!streamNet.allowed) {
+          pauseActiveStreamForWifiPolicy(
+            streamNet.reason ||
+              'Streaming paused because Stream on Wi-Fi Only is enabled.'
+          );
+        }
+      }
+
       if (patch.wifiOnlyDownloads !== undefined) {
         const net = await canDownloadOnCurrentNetwork(next.wifiOnlyDownloads);
         const block: NetworkBlockKind = net.allowed
@@ -5609,6 +5976,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         get().drainQueuedDownloads().catch(() => {});
       }
 
+      if (patch.smartSkipMode !== undefined || patch.smartSkip !== undefined) {
+        syncSmartSkipPlaybackState();
+      }
+
+      if (
+        patch.episodesToKeepDefault !== undefined ||
+        patch.autoDeletePlayedDefault !== undefined
+      ) {
+        get().runRetentionCleanupAll().catch(() => {});
+      }
+
       const curEp = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
       if (curEp) {
         const podcast = get().podcasts.find((p) => p.id === curEp.podcastId);
@@ -5619,7 +5997,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         );
         if (
           patch.defaultPlaybackSpeed !== undefined &&
-          podcast?.settings.playbackSpeed === null
+          (podcast?.settings.playbackSpeed === null ||
+            podcast?.settings.playbackSpeed === undefined)
         ) {
           const appliedRate = audioController.applyPlaybackRate(rules.playbackSpeed);
           set((s) => ({ playback: { ...s.playback, playbackSpeed: appliedRate } }));
@@ -5764,7 +6143,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               fallbackArtworkUrl: pod.artworkUrl,
               skipAutoDownload: true,
             });
-            await get().updatePodcastSettings(subscribed.id, mergedSettings);
+            await get().updatePodcastSettings(subscribed.id, mergedSettings, undefined, {
+              fromRemote: true,
+            });
             podcastsRestored++;
           } catch {
             const fallbackPod: Podcast = {
@@ -5859,7 +6240,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
     },
 
-    syncWithGPodder: async () => {
+    syncWithGPodder: async (options) => {
       const state = get();
       if (state.isSyncingGPodder) return { added: 0, removed: 0, actionsApplied: 0 };
 
@@ -5884,7 +6265,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           password,
           localAdds,
           localRemoves,
-          pendingActions
+          pendingActions,
+          { allowWhenDisabled: Boolean(options?.allowManual) }
         );
 
         let added = 0;

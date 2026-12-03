@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   FlatList,
   ScrollView,
   StyleSheet,
@@ -49,8 +50,6 @@ export default function AddTabScreen() {
   const navigation = useNavigation();
   const podcasts = usePineStore((s) => s.podcasts);
   const settings = usePineStore((s) => s.settings);
-  const podcastIndexConfigured = usePineStore((s) => s.podcastIndexConfigured);
-  const getPodcastIndexCredentials = usePineStore((s) => s.getPodcastIndexCredentials);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const importOpmlXml = usePineStore((s) => s.importOpmlXml);
   const importLocalMediaFile = usePineStore((s) => s.importLocalMediaFile);
@@ -103,6 +102,18 @@ export default function AddTabScreen() {
     };
   }, []);
 
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (!navigation.isFocused()) return false;
+      if (view.kind !== 'home') {
+        navigateToView({ kind: 'home' });
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [navigation, view.kind, navigateToView]);
+
   const subscribedFeedUrls = useMemo(
     () => new Set(podcasts.map((p) => normalizeFeedUrl(p.feedUrl))),
     [podcasts]
@@ -150,21 +161,17 @@ export default function AddTabScreen() {
     const seq = ++searchSeqRef.current;
 
     setLoadingDirectory(true);
-    getPodcastIndexCredentials()
-      .then((creds) =>
-        fetchTopPodcastsChart(
-          view.kind === 'genre' ? view.genre.itunesGenreId : undefined,
-          30,
-          settings.discoveryRegion || 'us',
-          controller.signal,
-          {
-            genreKey: view.kind === 'genre' ? view.genre.id : undefined,
-            podcastIndexCategory:
-              view.kind === 'genre' ? view.genre.podcastIndexCategory : undefined,
-            podcastIndexCreds: creds,
-          }
-        )
-      )
+    fetchTopPodcastsChart(
+      view.kind === 'genre' ? view.genre.itunesGenreId : undefined,
+      30,
+      settings.discoveryRegion || 'us',
+      controller.signal,
+      {
+        genreKey: view.kind === 'genre' ? view.genre.id : undefined,
+        podcastIndexCategory:
+          view.kind === 'genre' ? view.genre.podcastIndexCategory : undefined,
+      }
+    )
       .then((list) => {
         if (!controller.signal.aborted && searchSeqRef.current === seq) {
           setResults(list);
@@ -182,7 +189,7 @@ export default function AddTabScreen() {
       });
 
     return () => controller.abort();
-  }, [view, settings.discoveryRegion, podcastIndexConfigured, getPodcastIndexCredentials]);
+  }, [view, settings.discoveryRegion]);
 
   const executeSearch = async (searchText: string, filter: MediaFilter) => {
     const trimmed = searchText.trim();
@@ -195,14 +202,12 @@ export default function AddTabScreen() {
     setHasSearched(true);
     setLoadingDirectory(true);
     try {
-      const creds = await getPodcastIndexCredentials();
       const found = await searchPodcastsDirectory(
         trimmed,
         30,
         controller.signal,
         settings.discoveryRegion || 'us',
         {
-          podcastIndexCreds: creds,
           mediaFilter: filter,
         }
       );
@@ -292,6 +297,7 @@ export default function AddTabScreen() {
   };
 
   const handlePickOpmlFile = async () => {
+    if (importingOpml) return;
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['text/xml', 'application/xml', 'text/x-opml', '*/*'],
@@ -338,6 +344,7 @@ export default function AddTabScreen() {
   };
 
   const handleImportMediaFiles = async () => {
+    if (importingMedia) return;
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['audio/*', 'video/*'],
@@ -552,11 +559,7 @@ export default function AddTabScreen() {
         <GroupedSection theme={theme}>
           <SettingsRow
             title="Trending Podcasts"
-            subtitle={
-              podcastIndexConfigured
-                ? 'Live charts via Podcast Index + Apple'
-                : 'Live charts via Apple Podcasts'
-            }
+            subtitle="Live regional podcast charts"
             onPress={() => navigateToView({ kind: 'trending' })}
             theme={theme}
           />
@@ -583,49 +586,6 @@ export default function AddTabScreen() {
             theme={theme}
           />
         </GroupedSection>
-
-        <View
-          style={[
-            styles.directoryStatusBanner,
-            {
-              backgroundColor: theme.colors.surface,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <View style={{ flex: 1 }}>
-            <Text style={[styles.directoryStatusTitle, { color: theme.colors.text }]}>
-              Directory: {podcastIndexConfigured ? 'Podcast Index + Apple' : 'Apple + fyyd'}
-            </Text>
-            <Text
-              style={[
-                styles.directoryStatusSub,
-                { color: theme.colors.textSecondary },
-              ]}
-            >
-              {podcastIndexConfigured
-                ? '4M+ live podcasts & fresh artwork lookup active'
-                : 'Add a free Podcast Index API key for 4M+ shows & live charts'}
-            </Text>
-          </View>
-          <TouchableOpacity
-            onPress={() => router.push('/settings/global?openPodcastIndex=1')}
-            style={[
-              styles.directoryConfigBtn,
-              { backgroundColor: theme.colors.accentSubtle },
-            ]}
-          >
-            <Text
-              style={{
-                color: theme.colors.accent,
-                fontSize: 12,
-                fontWeight: '700',
-              }}
-            >
-              {podcastIndexConfigured ? 'Manage' : 'Set Key'}
-            </Text>
-          </TouchableOpacity>
-        </View>
 
         <GroupedSection title="Top Podcasts" theme={theme}>
           {PODCAST_GENRES.map((genre, idx) => (
@@ -740,26 +700,6 @@ export default function AddTabScreen() {
               );
             })}
           </View>
-
-          <TouchableOpacity
-            onPress={() => router.push('/settings/global?openPodcastIndex=1')}
-            style={[
-              styles.dirSourcePill,
-              {
-                backgroundColor: theme.colors.accentSubtle,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <Ionicons
-              name={podcastIndexConfigured ? 'checkmark-circle' : 'key-outline'}
-              size={12}
-              color={theme.colors.accent}
-            />
-            <Text style={[styles.dirSourcePillText, { color: theme.colors.accent }]}>
-              {podcastIndexConfigured ? 'Podcast Index + Apple' : 'Apple + fyyd'}
-            </Text>
-          </TouchableOpacity>
         </View>
         {renderDirectoryList()}
       </View>
@@ -828,7 +768,7 @@ export default function AddTabScreen() {
           </View>
           <View style={styles.manualInputRow}>
             <Text style={[styles.manualLabel, { color: theme.colors.textSecondary }]}>
-              Password (Optional — stored in Keychain)
+              Password (Optional — stored securely on this device)
             </Text>
             <TextInput
               value={manualPassword}
@@ -917,13 +857,24 @@ export default function AddTabScreen() {
               styles.bigActionBtn,
               {
                 marginTop: 10,
-                backgroundColor: opmlPasteText.trim()
-                  ? theme.colors.accent
-                  : theme.colors.border,
+                backgroundColor:
+                  !importingOpml && opmlPasteText.trim()
+                    ? theme.colors.accent
+                    : theme.colors.border,
               },
             ]}
           >
-            <Text style={[styles.bigActionText, { color: theme.colors.accentText }]}>
+            <Text
+              style={[
+                styles.bigActionText,
+                {
+                  color:
+                    !importingOpml && opmlPasteText.trim()
+                      ? theme.colors.accentText
+                      : theme.colors.textTertiary,
+                },
+              ]}
+            >
               {importingOpml
                 ? opmlProgress
                   ? `Importing (${opmlProgress.done}/${opmlProgress.total})…`
@@ -1019,15 +970,29 @@ export default function AddTabScreen() {
             ]}
           >
             {importingMediaUrl ? (
-              <ActivityIndicator size="small" color={theme.colors.accentText} />
+              <ActivityIndicator size="small" color={theme.colors.textTertiary} />
             ) : (
               <Ionicons
                 name="cloud-download-outline"
                 size={18}
-                color={theme.colors.accentText}
+                color={
+                  directMediaUrl.trim()
+                    ? theme.colors.accentText
+                    : theme.colors.textTertiary
+                }
               />
             )}
-            <Text style={[styles.bigActionText, { color: theme.colors.accentText }]}>
+            <Text
+              style={[
+                styles.bigActionText,
+                {
+                  color:
+                    !importingMediaUrl && directMediaUrl.trim()
+                      ? theme.colors.accentText
+                      : theme.colors.textTertiary,
+                },
+              ]}
+            >
               {importingMediaUrl
                 ? `Downloading… ${Math.round(mediaUrlProgress * 100)}%`
                 : 'Download to Imported Media'}
@@ -1102,30 +1067,6 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 0.4,
   },
-  directoryStatusBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    marginHorizontal: 16,
-    marginTop: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-    borderRadius: 10,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  directoryStatusTitle: {
-    fontSize: 13.5,
-    fontWeight: '700',
-  },
-  directoryStatusSub: {
-    fontSize: 12,
-    marginTop: 2,
-  },
-  directoryConfigBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 7,
-  },
   searchMetaBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1145,19 +1086,6 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
-  },
-  dirSourcePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  dirSourcePillText: {
-    fontSize: 11,
-    fontWeight: '700',
   },
   dirAuthor: { fontSize: 12.5, marginTop: 2 },
   dirGenre: { fontSize: 11.5, marginTop: 2 },

@@ -11,12 +11,15 @@
  */
 
 import { DirectoryPodcast, ValueBlock } from '../../models/types';
+import { getNotesApiUrl } from '../notes/notesModel';
 import { normalizeFeedUrl } from '../utils/formatters';
 import {
   fetchPodcastIndexTrending,
   fetchWithTimeout,
   lookupPodcastIndexByFeedUrl,
+  mapPodcastIndexFeed,
   PodcastIndexCredentials,
+  PodcastIndexFeedRaw,
   searchPodcastIndex,
 } from './podcastIndexClient';
 
@@ -329,7 +332,9 @@ async function searchFyydDirectory(
     10_000,
     signal
   );
-  if (!res.ok) return [];
+  if (!res.ok) {
+    throw new Error(`fyyd directory search failed (HTTP ${res.status})`);
+  }
 
   const data = (await res.json()) as { data?: FyydPodcastItem[] };
   return (data.data ?? [])
@@ -353,9 +358,103 @@ async function searchFyydDirectory(
     });
 }
 
+async function searchProxyDirectory(
+  query: string,
+  limit = 30,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  try {
+    const base = getNotesApiUrl();
+    const max = Math.max(1, Math.min(60, limit));
+    const url = `${base}/directory/search?q=${encodeURIComponent(trimmed)}&max=${max}`;
+    const res = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, 6_000, signal);
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      available?: boolean;
+      feeds?: PodcastIndexFeedRaw[];
+    };
+    if (data.available === false || !Array.isArray(data.feeds)) return [];
+    const mapped: DirectoryPodcast[] = [];
+    for (const raw of data.feeds) {
+      const item = mapPodcastIndexFeed(raw);
+      if (item) mapped.push(item);
+    }
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchProxyTrending(options?: {
+  max?: number;
+  cat?: string;
+  lang?: string;
+  signal?: AbortSignal;
+}): Promise<DirectoryPodcast[]> {
+  try {
+    const base = getNotesApiUrl();
+    const max = Math.max(1, Math.min(60, options?.max ?? 30));
+    const params = new URLSearchParams({ max: String(max) });
+    if (options?.cat) params.set('cat', options.cat);
+    if (options?.lang) params.set('lang', options.lang);
+    const url = `${base}/directory/trending?${params.toString()}`;
+    const res = await fetchWithTimeout(
+      url,
+      { headers: { Accept: 'application/json' } },
+      6_000,
+      options?.signal
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      available?: boolean;
+      feeds?: PodcastIndexFeedRaw[];
+    };
+    if (data.available === false || !Array.isArray(data.feeds)) return [];
+    const mapped: DirectoryPodcast[] = [];
+    for (const raw of data.feeds) {
+      const item = mapPodcastIndexFeed(raw);
+      if (item) mapped.push(item);
+    }
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
+async function lookupProxyByFeedUrl(
+  feedUrl: string,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast | null> {
+  try {
+    const base = getNotesApiUrl();
+    const url = `${base}/directory/byfeedurl?url=${encodeURIComponent(feedUrl)}`;
+    const res = await fetchWithTimeout(
+      url,
+      { headers: { Accept: 'application/json' } },
+      6_000,
+      signal
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      available?: boolean;
+      feed?: PodcastIndexFeedRaw | PodcastIndexFeedRaw[];
+      feeds?: PodcastIndexFeedRaw[];
+    };
+    if (data.available === false) return null;
+    const raw = Array.isArray(data.feed)
+      ? data.feed[0]
+      : (data.feed ?? (Array.isArray(data.feeds) ? data.feeds[0] : undefined));
+    return raw ? mapPodcastIndexFeed(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Unified up-to-date Podcast Directory search:
- *  - Uses Podcast Index API v1.0 as primary source whenever credentials are provided
+ *  - Uses Podcast Index API v1.0 (or optional zero-key server proxy) when available
  *  - Merges with Apple iTunes Search + fyyd.de open directory for maximal coverage
  *  - Supports optional `'video'` / `'audio'` filtering
  */
@@ -378,6 +477,10 @@ export async function searchPodcastsDirectory(
       ? `${trimmed} video`
       : trimmed;
 
+  const proxyPromise = creds
+    ? Promise.resolve<DirectoryPodcast[]>([])
+    : searchProxyDirectory(effectiveQuery, limit, signal);
+
   const tasks: Array<Promise<DirectoryPodcast[]>> = [];
   if (creds) {
     tasks.push(searchPodcastIndex(effectiveQuery, creds, { limit, signal }));
@@ -385,7 +488,10 @@ export async function searchPodcastsDirectory(
   tasks.push(searchITunesDirectory(effectiveQuery, limit, signal, country));
   tasks.push(searchFyydDirectory(effectiveQuery, Math.min(20, limit), signal));
 
-  const settled = await Promise.allSettled(tasks);
+  const [proxyResults, settled] = await Promise.all([
+    proxyPromise,
+    Promise.allSettled(tasks),
+  ]);
   const succeeded: DirectoryPodcast[][] = [];
   let firstError: unknown = null;
 
@@ -397,14 +503,17 @@ export async function searchPodcastsDirectory(
     }
   }
 
-  if (succeeded.length === 0) {
+  if (succeeded.length === 0 && proxyResults.length === 0) {
     throw firstError instanceof Error
       ? firstError
       : new Error('Unable to reach podcast directories.');
   }
 
-  // Merge in priority order: Podcast Index -> Apple iTunes -> fyyd.de
+  // Merge in priority order: Podcast Index (or zero-key server proxy) -> Apple iTunes -> fyyd.de
   let merged: DirectoryPodcast[] = [];
+  if (proxyResults.length > 0) {
+    merged = mergeDirectoryResults(merged, proxyResults, limit + 10);
+  }
   for (const list of succeeded) {
     merged = mergeDirectoryResults(merged, list, limit + 10);
   }
@@ -420,9 +529,9 @@ export async function searchPodcastsDirectory(
 
 /**
  * Fetches live Trending / Top Podcasts:
- *  - Podcast Index `/podcasts/trending` when credentials are available
+ *  - Podcast Index `/podcasts/trending` (or optional zero-key server proxy) when available
  *  - Apple Podcasts Marketing Tools v2 JSON + iTunes Top Charts fallback
- *  - Special `video` genre returns active video podcasts + Podcast Index/iTunes video shows
+ *  - Special `video` genre returns active video podcasts + directory video shows
  */
 export async function fetchTopPodcastsChart(
   genreId?: number,
@@ -451,6 +560,9 @@ export async function fetchTopPodcastsChart(
       } catch {
         // fall through
       }
+    } else {
+      const proxyVideo = await searchProxyDirectory('video podcast', 20, signal);
+      discovered.push(...proxyVideo.filter((p) => p.hasVideo));
     }
     try {
       const itVideo = await searchITunesDirectory('video podcast', 20, signal, safeCountry);
@@ -461,7 +573,7 @@ export async function fetchTopPodcastsChart(
     return mergeDirectoryResults(STARTER_VIDEO_PODCASTS, discovered, limit);
   }
 
-  // 1. Primary: Podcast Index live Trending when credentials are configured
+  // 1. Primary: Podcast Index live Trending when credentials or server proxy are available
   let piResults: DirectoryPodcast[] = [];
   if (creds) {
     try {
@@ -473,6 +585,12 @@ export async function fetchTopPodcastsChart(
     } catch {
       piResults = [];
     }
+  } else {
+    piResults = await fetchProxyTrending({
+      max: limit,
+      cat: options?.podcastIndexCategory,
+      signal,
+    });
   }
 
   // 2. Apple Podcasts live charts (modern Marketing Tools v2 for 'All', iTunes RSS for genres)
@@ -549,7 +667,7 @@ export async function fetchTopPodcastsChart(
     }
 
     if (ids.length > 0) {
-      const lookupUrl = `https://itunes.apple.com/lookup?id=${ids.slice(0, 50).join(',')}&entity=podcast`;
+      const lookupUrl = `https://itunes.apple.com/lookup?id=${ids.slice(0, 50).join(',')}&entity=podcast&country=${encodeURIComponent(safeCountry)}`;
       const lookupRes = await fetchWithTimeout(lookupUrl, {}, 10_000, signal);
       const feedById = new Map<string, ITunesSearchItem>();
       if (lookupRes.ok) {
@@ -630,7 +748,7 @@ export async function lookupFreshPodcastArtwork(
   const normTarget = normalizeFeedUrl(feedUrl);
   const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
 
-  // 1. Podcast Index direct feed URL lookup (exact canonical match + live updated artwork)
+  // 1. Podcast Index direct feed URL lookup (or zero-key server proxy)
   if (creds) {
     try {
       const pi = await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal);
@@ -638,6 +756,9 @@ export async function lookupFreshPodcastArtwork(
     } catch {
       // fall through
     }
+  } else {
+    const proxyHit = await lookupProxyByFeedUrl(feedUrl, options?.signal);
+    if (proxyHit?.artworkUrl) return upgradeArtworkResolution(proxyHit.artworkUrl);
   }
 
   // 2. iTunes exact feed match via title hint
@@ -694,7 +815,10 @@ export async function lookupPodcastIndexValueBlock(
     return undefined;
   }
   const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
-  if (!creds) return undefined;
+  if (!creds) {
+    const proxyHit = await lookupProxyByFeedUrl(feedUrl, options?.signal);
+    return proxyHit?.valueBlock;
+  }
   try {
     const pi = await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal);
     return pi?.valueBlock;

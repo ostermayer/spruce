@@ -21,11 +21,11 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DARK_THEME, PineTheme } from '../theme/theme';
 import { PineLogo } from './PineLogo';
+import { hapticImpact, hapticNotification, hapticSelection } from '../engine/utils/haptics';
 import {
   buildLightningPaymentUri,
   formatCountdown,
   formatSatsAmount,
-  truncateMiddle,
 } from '../engine/unlock/zapstoreUnlock';
 import {
   checkNotesHealthApi,
@@ -34,6 +34,7 @@ import {
   formatUsdFromMicros,
   MAX_TOPUP_USD,
   MIN_TOPUP_USD,
+  normalizeCreditKey,
   NOTES_TOPUP_POLL_INTERVAL_MS,
   NotesApiError,
   NotesStorage,
@@ -69,19 +70,14 @@ type TopupPhase =
   | 'invoice_ready'
   | 'invoice_expired'
   | 'not_configured'
+  | 'other_wallet'
   | 'settled'
   | 'error';
 
 /**
- * Notes & Transcripts Pay-As-You-Go Top-Up Credits Modal (50% gross margin model).
- *
- * Exported as both `NotesCreditsModal` and `NotesPaywallModal`:
- *  - Pine Podcast Player is 100% free & open-source — ZERO subscriptions!
- *  - Shows live anonymous credit balance (`pine_...` key) & transparent per-episode costs.
- *  - 1-tap Top-Up Packs ($2 / $5 / $10 / $25 or custom $1–$100) via BTCPay Server Lightning
- *    (`lightning:<bolt11>`, live 3s settlement poll, foreground re-check, QR checkout link).
- *  - Store consumable credit pack option on App Store / Google Play builds.
- *  - Backup & Restore anonymous `pine_...` credit key across devices with zero account.
+ * Pay-as-you-go credits modal (exported as both `NotesCreditsModal` and `NotesPaywallModal`).
+ * Shows the live balance, 1-tap Lightning top-up packs, and a plain-language
+ * Backup & Restore section for the private Recovery Key.
  */
 export function NotesCreditsModal({
   visible,
@@ -98,6 +94,7 @@ export function NotesCreditsModal({
   const applyTopupResult = usePineNotesStore((s) => s.applyTopupResult);
   const restoreCreditKey = usePineNotesStore((s) => s.restoreCreditKey);
   const disconnectCreditKey = usePineNotesStore((s) => s.disconnectCreditKey);
+  const walletInvalid = usePineNotesStore((s) => s.walletInvalid);
 
   const packs = useMemo(
     () =>
@@ -225,7 +222,7 @@ export function NotesCreditsModal({
       try {
         if (Clipboard && typeof Clipboard.setString === 'function') {
           Clipboard.setString(text);
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+          hapticNotification(Haptics.NotificationFeedbackType.Success);
           flashCopied(key);
           return;
         }
@@ -271,39 +268,43 @@ export function NotesCreditsModal({
     try {
       const health = await checkNotesHealthApi();
       if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
-      if (!health.btcpayConfigured) {
+      if (!health.configured) {
         setPhase('not_configured');
         return;
       }
 
-      const created = await createTopupInvoiceApi({
-        creditKey: usePineNotesStore.getState().wallet.creditKey,
+      // Create + persist the private recovery key BEFORE any payment exists, so credits can
+      // never be paid for without a saved key to receive them.
+      const walletKey = await usePineNotesStore.getState().ensureWalletCreated();
+      if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+
+      const createdRaw = await createTopupInvoiceApi({
+        creditKey: walletKey,
         amountUsd: amount,
       });
       if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+      const created: TopupInvoice = { ...createdRaw, creditKey: walletKey };
 
-      // Persist newly minted anonymous wallet key immediately before payment so user can't lose it!
-      const effectiveKey =
-        created.creditKey || usePineNotesStore.getState().wallet.creditKey || undefined;
-      if (created.creditKey && !usePineNotesStore.getState().wallet.creditKey) {
-        await applyTopupResult({
-          creditKey: created.creditKey,
-          balanceMicros: 0,
-          balanceUsd: 0,
+      // Persist the pending top-up so closing/restarting the app after paying never strands credits.
+      try {
+        await NotesStorage.upsertPendingTopup({
+          invoiceId: created.invoiceId,
+          creditKey: walletKey,
+          amountUsd: created.amountUsd,
+          amountSats: created.amountSats,
+          bolt11: created.bolt11,
+          checkoutLink: created.checkoutLink,
+          expiresAtMs: created.expiresAtMs,
+          createdAt: Date.now(),
         });
+      } catch {
+        if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+        setErrorMessage(
+          "We couldn't safely save this payment on your device, so nothing was charged. Please try again."
+        );
+        setPhase('error');
+        return;
       }
-
-      // Persist pending top-up so closing/restarting Pine after external Lightning payment never strands sats!
-      await NotesStorage.upsertPendingTopup({
-        invoiceId: created.invoiceId,
-        creditKey: effectiveKey,
-        amountUsd: created.amountUsd,
-        amountSats: created.amountSats,
-        bolt11: created.bolt11,
-        checkoutLink: created.checkoutLink,
-        expiresAtMs: created.expiresAtMs,
-        createdAt: Date.now(),
-      }).catch(() => {});
 
       invoiceRef.current = created;
       setInvoice(created);
@@ -319,11 +320,11 @@ export function NotesCreditsModal({
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : 'Could not create Lightning top-up invoice right now.'
+          : "Couldn't get a Lightning quote right now."
       );
       setPhase('error');
     }
-  }, [effectiveAmountUsd, wallet.pricing.minTopupUsd, wallet.pricing.maxTopupUsd, applyTopupResult]);
+  }, [effectiveAmountUsd, wallet.pricing.minTopupUsd, wallet.pricing.maxTopupUsd]);
 
   const checkInvoiceStatus = useCallback(
     async (manual = false, expireIfUnsettled = false) => {
@@ -339,21 +340,33 @@ export function NotesCreditsModal({
       if (manual && mountedRef.current) setCheckingNow(true);
 
       try {
-        const currentKey =
-          usePineNotesStore.getState().wallet.creditKey ?? activeInv.creditKey ?? null;
+        const currentKey = usePineNotesStore.getState().wallet.creditKey ?? null;
+        // ALWAYS poll with the key this invoice was created for, never a different wallet.
+        const invoiceKey = activeInv.creditKey ?? currentKey;
         const res = await pollTopupInvoiceStatusApi({
           invoiceId: activeInv.invoiceId,
-          creditKey: currentKey,
+          creditKey: invoiceKey,
         });
         if (!isStillSameInvoice()) {
           return;
         }
 
+        const liveKey = usePineNotesStore.getState().wallet.creditKey ?? null;
+        const belongsToActiveWallet = !liveKey || !invoiceKey || invoiceKey === liveKey;
+
         setInvoiceStatus(res.status);
         if (res.settled || res.credited) {
+          if (!belongsToActiveWallet) {
+            // Keep the pending record: those credits live under the earlier recovery key.
+            setErrorMessage(
+              'This payment went to a different recovery key than the one on this device. Restore that key to use these credits.'
+            );
+            setPhase('other_wallet');
+            return;
+          }
           await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
           const updatedWallet = await applyTopupResult({
-            creditKey: res.creditKey ?? activeInv.creditKey ?? currentKey ?? undefined,
+            creditKey: invoiceKey ?? undefined,
             balanceMicros:
               res.balanceMicros ??
               usePineNotesStore.getState().wallet.balanceMicros +
@@ -363,19 +376,21 @@ export function NotesCreditsModal({
           setLastSettledAmountUsd(res.amountUsd ?? activeInv.amountUsd);
           setPhase('settled');
           setWalletHint(null);
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+          hapticNotification(Haptics.NotificationFeedbackType.Success);
           onTopupCompleted?.(updatedWallet);
           return;
         }
 
         // Never treat in-flight `Processing` payments as expired!
         if (res.status === 'Processing') {
-          setWalletHint('Payment detected on Lightning — confirming settlement…');
+          setWalletHint('Payment detected — confirming…');
           return;
         }
 
         if (res.status === 'Expired' || res.status === 'Invalid') {
-          await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
+          if (belongsToActiveWallet) {
+            await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
+          }
           setInvoiceStatus(res.status);
           setPhase('invoice_expired');
           return;
@@ -394,7 +409,7 @@ export function NotesCreditsModal({
           setWalletHint(
             err instanceof Error
               ? err.message
-              : 'Could not reach server to verify payment. Tap Check Payment Status once back online.'
+              : "Couldn't verify the payment yet. Tap Check once you're back online."
           );
         }
       } finally {
@@ -440,14 +455,14 @@ export function NotesCreditsModal({
   const handlePayWithWallet = useCallback(async () => {
     if (!invoice) return;
     setWalletHint(null);
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    hapticImpact(Haptics.ImpactFeedbackStyle.Medium);
     try {
       const uri = buildLightningPaymentUri(invoice.bolt11);
       await Linking.openURL(uri);
     } catch {
       setShowInvoiceDetails(true);
       setWalletHint(
-        'No Lightning wallet app opened automatically. Copy the BOLT11 invoice or open the BTCPay Checkout QR below.'
+        'No Lightning wallet opened automatically. Copy the invoice or open the checkout QR below.'
       );
     }
   }, [invoice]);
@@ -457,56 +472,111 @@ export function NotesCreditsModal({
     try {
       await Linking.openURL(invoice.checkoutLink);
     } catch {
-      setWalletHint('Could not open browser checkout. Copy the BOLT11 invoice instead.');
+      setWalletHint("Couldn't open the checkout page. Copy the invoice instead.");
     }
   }, [invoice]);
 
+  const performRestore = useCallback(
+    async (key: string) => {
+      setRestoreBusy(true);
+      setRestoreError(null);
+      try {
+        const restored = await restoreCreditKey(key);
+        if (!mountedRef.current) return;
+        setRestoreKeyInput('');
+        hapticNotification(Haptics.NotificationFeedbackType.Success);
+        Alert.alert(
+          'Credits Restored',
+          `Your balance is ${formatUsdFromMicros(restored.balanceMicros)}.`
+        );
+        if (restored.balanceMicros > 0) {
+          onTopupCompleted?.(restored);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setRestoreError(
+          err instanceof Error ? err.message : "We couldn't verify that recovery key."
+        );
+      } finally {
+        if (mountedRef.current) setRestoreBusy(false);
+      }
+    },
+    [restoreCreditKey, onTopupCompleted]
+  );
+
   const handleRestoreKey = useCallback(async () => {
-    const trimmed = restoreKeyInput.trim();
-    if (!trimmed) {
-      setRestoreError('Paste your anonymous pine_... credit key.');
+    if (!restoreKeyInput.trim()) {
+      setRestoreError('Paste your Recovery Key first.');
       return;
     }
-    setRestoreBusy(true);
-    setRestoreError(null);
-    try {
-      const restored = await restoreCreditKey(trimmed);
-      if (!mountedRef.current) return;
-      setRestoreKeyInput('');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      Alert.alert(
-        'Credit Key Restored',
-        `Loaded balance: ${formatUsdFromMicros(restored.balanceMicros)}.`
-      );
-      if (restored.balanceMicros > 0) {
-        onTopupCompleted?.(restored);
-      }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setRestoreError(
-        err instanceof Error ? err.message : 'Could not verify that credit key.'
-      );
-    } finally {
-      if (mountedRef.current) setRestoreBusy(false);
+    const normalized = normalizeCreditKey(restoreKeyInput);
+    if (!normalized) {
+      setRestoreError("That doesn't look like a valid recovery key. Please paste the full key.");
+      return;
     }
-  }, [restoreKeyInput, restoreCreditKey, onTopupCompleted]);
+    setRestoreError(null);
+
+    const current = usePineNotesStore.getState().wallet;
+    if (current.creditKey && current.creditKey !== normalized) {
+      const pending = await NotesStorage.loadPendingTopups().catch(() => []);
+      const hasPendingForCurrent = pending.some((p) => p.creditKey === current.creditKey);
+      if (current.balanceMicros > 0 || hasPendingForCurrent) {
+        const currentKey = current.creditKey;
+        Alert.alert(
+          'Replace Your Current Credits?',
+          current.balanceMicros > 0
+            ? `This device already has ${formatUsdFromMicros(current.balanceMicros)} in credits. Restoring a different key switches to that key, and you can only get these credits back by restoring this key again.\n\nCopy your current key first so nothing is lost.`
+            : 'This device has a top-up that is still being confirmed. Restoring a different key switches to that key, and you can only get those credits back by restoring the current key again.\n\nCopy your current key first so nothing is lost.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Copy Current Key First',
+              onPress: () => {
+                copyTextSafe(currentKey, 'walletKey', 'Spruce Recovery Key').catch(() => {});
+              },
+            },
+            {
+              text: 'Replace Anyway',
+              style: 'destructive',
+              onPress: () => {
+                performRestore(normalized).catch(() => {});
+              },
+            },
+          ]
+        );
+        return;
+      }
+    }
+    await performRestore(normalized);
+  }, [restoreKeyInput, performRestore, copyTextSafe]);
 
   const handleDisconnectKey = useCallback(() => {
+    const keyToCopy = usePineNotesStore.getState().wallet.creditKey;
     Alert.alert(
-      'Remove Credit Key from Device?',
-      'Make sure you copied your pine_... backup key first so you never lose remaining credits.\n\nAll your existing notes, transcripts, and Obsidian .md files will remain saved on this device forever.',
+      'Remove Recovery Key from This Device?',
+      'Make sure you copied your Recovery Key first so you never lose remaining credits.\n\nAll your existing notes and transcripts stay saved on this device.',
       [
         { text: 'Cancel', style: 'cancel' },
+        ...(keyToCopy
+          ? [
+              {
+                text: 'Copy Key First',
+                onPress: () => {
+                  copyTextSafe(keyToCopy, 'walletKey', 'Spruce Recovery Key').catch(() => {});
+                },
+              },
+            ]
+          : []),
         {
           text: 'Remove Key',
-          style: 'destructive',
+          style: 'destructive' as const,
           onPress: () => {
             disconnectCreditKey().catch(() => {});
           },
         },
       ]
     );
-  }, [disconnectCreditKey]);
+  }, [disconnectCreditKey, copyTextSafe]);
 
   const resetToPackPicker = useCallback(() => {
     loadSeqRef.current += 1;
@@ -562,7 +632,7 @@ export function NotesCreditsModal({
               onPress={onClose}
               style={styles.closeBtn}
               accessibilityRole="button"
-              accessibilityLabel="Close Notes & Transcripts credits modal"
+              accessibilityLabel="Close credits"
             >
               <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
             </TouchableOpacity>
@@ -573,9 +643,9 @@ export function NotesCreditsModal({
             <View style={styles.heroLogoRow}>
               <PineLogo size={56} />
               <View style={styles.heroTitleCol}>
-                <Text style={styles.heroTitle}>Notes & Transcripts Credits</Text>
+                <Text style={styles.heroTitle}>Spruce Credits</Text>
                 <Text style={styles.heroSubtitle}>
-                  No subscriptions • Credits never expire • Zero tracking
+                  Pay only for what you use • Credits never expire
                 </Text>
               </View>
             </View>
@@ -602,12 +672,28 @@ export function NotesCreditsModal({
                 {formatUsdFromMicros(wallet.balanceMicros)}
               </Text>
               <Text style={styles.balanceMeta}>
-                ~{formatUsd(wallet.pricing.estPerHourAudioUsd, { showSubCent: true })}/hr fresh
-                episode • {formatUsd(wallet.pricing.cacheHitUsd, { showSubCent: true })} cached
-                instant • {wallet.pricing.marginPct}% margin funds free Spruce
+                About {formatUsd(wallet.pricing.estPerHourAudioUsd, { showSubCent: true })} per
+                hour of audio • Episodes other listeners already have cost half
               </Text>
             </View>
           </View>
+
+          {walletInvalid ? (
+            <View
+              style={[
+                styles.warningBanner,
+                {
+                  backgroundColor: theme.colors.surface,
+                  borderColor: theme.colors.warning,
+                },
+              ]}
+            >
+              <Ionicons name="warning-outline" size={18} color={theme.colors.warning} />
+              <Text style={[styles.warningBannerText, { color: theme.colors.text }]}>
+                Your recovery key wasn't recognized. Restore a valid key or remove it.
+              </Text>
+            </View>
+          ) : null}
 
           {/* SETTLED CONFIRMATION */}
           {phase === 'settled' ? (
@@ -629,8 +715,8 @@ export function NotesCreditsModal({
                     +{formatUsd(lastSettledAmountUsd)} Credits Added!
                   </Text>
                   <Text style={[styles.panelSubtext, { color: theme.colors.textSecondary }]}>
-                    New balance: {formatUsdFromMicros(wallet.balanceMicros)}. Episodes now
-                    transcribe automatically in real time with Whisper + DeepSeek 4.1.
+                    New balance: {formatUsdFromMicros(wallet.balanceMicros)}. Your episodes can
+                    now get notes and transcripts automatically.
                   </Text>
                 </View>
               </View>
@@ -649,7 +735,7 @@ export function NotesCreditsModal({
                     copyTextSafe(
                       wallet.creditKey!,
                       'backupKey',
-                      'Notes & Transcripts Backup Credit Key'
+                      'Spruce Recovery Key'
                     )
                   }
                 >
@@ -660,8 +746,8 @@ export function NotesCreditsModal({
                   />
                   <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                     {copiedKey === 'backupKey'
-                      ? 'Backup Credit Key Copied'
-                      : 'Copy Anonymous Backup Key'}
+                      ? 'Recovery Key Copied'
+                      : 'Copy Recovery Key'}
                   </Text>
                 </TouchableOpacity>
               ) : null}
@@ -704,11 +790,11 @@ export function NotesCreditsModal({
               ]}
             >
               <Text style={[styles.panelTitle, { color: theme.colors.text }]}>
-                Top Up Notes & Transcripts Credits
+                Add Credits
               </Text>
               <Text style={[styles.panelSubtext, { color: theme.colors.textSecondary }]}>
-                Pay only for episodes you transcribe. Already-transcribed episodes load
-                instantly from the global cache!
+                Pay only for what you use. Episodes other listeners already have cost half as
+                much.
               </Text>
 
               <View style={styles.packGrid}>
@@ -721,7 +807,7 @@ export function NotesCreditsModal({
                       onPress={() => {
                         setSelectedUsd(amt);
                         setCustomUsdText('');
-                        Haptics.selectionAsync().catch(() => {});
+                        hapticSelection();
                       }}
                       style={[
                         styles.packChip,
@@ -775,11 +861,11 @@ export function NotesCreditsModal({
               </View>
 
               <Text style={[styles.estLine, { color: theme.colors.textSecondary }]}>
-                {formatUsd(effectiveAmountUsd)} covers roughly{' '}
+                {formatUsd(effectiveAmountUsd)} lasts a long time — covers roughly{' '}
                 <Text style={{ color: theme.colors.text, fontWeight: '700' }}>
                   {estHoursForPack}+ hours
                 </Text>{' '}
-                of fresh Whisper + DeepSeek 4.1 notes (or hundreds of cached episodes).
+                of notes, transcripts, and podcast archiving.
               </Text>
 
               <TouchableOpacity
@@ -787,11 +873,11 @@ export function NotesCreditsModal({
                 onPress={startLightningTopup}
                 activeOpacity={0.85}
                 accessibilityRole="button"
-                accessibilityLabel={`Top up ${formatUsd(effectiveAmountUsd)} with Bitcoin Lightning`}
+                accessibilityLabel={`Add ${formatUsd(effectiveAmountUsd)} in credits with Lightning`}
               >
                 <Ionicons name="flash" size={19} color="#061A0E" />
                 <Text style={styles.primaryBtnText}>
-                  Top Up {formatUsd(effectiveAmountUsd)} via Lightning
+                  Add {formatUsd(effectiveAmountUsd)} with Lightning
                 </Text>
               </TouchableOpacity>
               {showStoreButton ? null : null}
@@ -812,7 +898,7 @@ export function NotesCreditsModal({
             >
               <ActivityIndicator size="large" color={PINE_LIGHTNING_GREEN} />
               <Text style={[styles.panelTitle, { color: theme.colors.text, marginTop: 12 }]}>
-                Creating Lightning Invoice…
+                Getting the latest Lightning quote…
               </Text>
               <Text
                 style={[
@@ -820,8 +906,7 @@ export function NotesCreditsModal({
                   { color: theme.colors.textSecondary, textAlign: 'center' },
                 ]}
               >
-                Fetching live {formatUsd(effectiveAmountUsd)} satoshi rate from BTCPay Server
-                Server…
+                Preparing your {formatUsd(effectiveAmountUsd)} top-up…
               </Text>
             </View>
           ) : null}
@@ -842,7 +927,7 @@ export function NotesCreditsModal({
                   {formatSatsAmount(invoice.amountSats)}
                 </Text>
                 <Text style={[styles.invoiceUsdMeta, { color: theme.colors.textSecondary }]}>
-                  {formatUsd(invoice.amountUsd)} Top-Up • Expires in{' '}
+                  {formatUsd(invoice.amountUsd)} in credits • Expires in{' '}
                   {formatCountdown(remainingMs)}
                 </Text>
               </View>
@@ -873,7 +958,7 @@ export function NotesCreditsModal({
                       : 'Waiting for Lightning settlement…'}
                   </Text>
                   <Text style={[styles.statusSub, { color: theme.colors.textSecondary }]}>
-                    Auto-credits your anonymous wallet as soon as payment settles.
+                    Your credits are added automatically as soon as payment goes through.
                   </Text>
                 </View>
                 <TouchableOpacity
@@ -909,7 +994,7 @@ export function NotesCreditsModal({
                     copyTextSafe(
                       invoice.bolt11,
                       'bolt11',
-                      'Notes & Transcripts Lightning Top-Up Invoice'
+                      'Spruce Lightning Invoice'
                     )
                   }
                 >
@@ -919,7 +1004,7 @@ export function NotesCreditsModal({
                     color={theme.colors.accent}
                   />
                   <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
-                    {copiedKey === 'bolt11' ? 'Copied BOLT11' : 'Copy BOLT11'}
+                    {copiedKey === 'bolt11' ? 'Copied Invoice' : 'Copy Invoice'}
                   </Text>
                 </TouchableOpacity>
 
@@ -947,7 +1032,7 @@ export function NotesCreditsModal({
                 style={styles.textLinkBtn}
               >
                 <Text style={[styles.textLink, { color: theme.colors.textSecondary }]}>
-                  {showInvoiceDetails ? 'Hide raw invoice' : 'Show invoice details'}
+                  {showInvoiceDetails ? 'Hide payment code' : 'Show payment code'}
                 </Text>
               </TouchableOpacity>
 
@@ -969,7 +1054,7 @@ export function NotesCreditsModal({
 
               <TouchableOpacity onPress={resetToPackPicker} style={styles.textLinkBtn}>
                 <Text style={[styles.textLink, { color: theme.colors.accent }]}>
-                  Change top-up amount
+                  Change amount
                 </Text>
               </TouchableOpacity>
             </View>
@@ -978,6 +1063,7 @@ export function NotesCreditsModal({
           {/* EXPIRED / ERROR / NOT CONFIGURED */}
           {phase === 'invoice_expired' ||
           phase === 'error' ||
+          phase === 'other_wallet' ||
           phase === 'not_configured' ? (
             <View
               style={[
@@ -990,16 +1076,18 @@ export function NotesCreditsModal({
             >
               <Text style={[styles.panelTitle, { color: theme.colors.text }]}>
                 {phase === 'invoice_expired'
-                  ? 'Lightning Invoice Expired'
+                  ? 'Lightning Quote Expired'
                   : phase === 'not_configured'
-                    ? 'Lightning Top-Ups Coming Right Up'
-                    : 'Could Not Load Top-Up'}
+                    ? 'Top-Ups Are Almost Ready'
+                    : phase === 'other_wallet'
+                      ? 'Payment Received on Another Key'
+                      : "Couldn't Load Top-Up"}
               </Text>
               <Text style={[styles.panelSubtext, { color: theme.colors.textSecondary }]}>
                 {phase === 'invoice_expired'
-                  ? 'Lightning quotes expire after 15 minutes to guarantee accurate exchange rates. If you just paid, tap Check Payment Status first; otherwise generate a fresh invoice.'
+                  ? 'Lightning quotes expire after 15 minutes so the price stays accurate. If you just paid, tap Check Payment Status first; otherwise get a fresh quote.'
                   : phase === 'not_configured'
-                    ? 'The Notes & Transcripts BTCPay Server is finishing initial setup. Your existing notes, local search, and Obsidian exports work 100% offline in the meantime.'
+                    ? 'Top-ups are almost ready. Your existing notes, search, and exports keep working in the meantime.'
                     : errorMessage || 'Please check your connection and try again.'}
               </Text>
               {phase === 'invoice_expired' && invoice ? (
@@ -1068,9 +1156,9 @@ export function NotesCreditsModal({
                   Keep Your Notes Forever
                 </Text>
                 <Text style={[styles.promiseBody, { color: theme.colors.textSecondary }]}>
-                  Every transcript and Obsidian-ready `.md` note is saved permanently on your
-                  device (`Documents/pine_notes/` + iCloud/Google Backup). At $0.00 balance,
-                  100% of existing notes & local search stay yours forever.
+                  Every note and transcript is saved on your device and included in your regular
+                  device backup. Even at $0.00, everything you already have — and search — stays
+                  yours forever.
                 </Text>
               </View>
             </View>
@@ -1079,11 +1167,11 @@ export function NotesCreditsModal({
               <Ionicons name="shield-checkmark-outline" size={18} color={theme.colors.accent} />
               <View style={{ flex: 1 }}>
                 <Text style={[styles.promiseTitle, { color: theme.colors.text }]}>
-                  Zero Accounts, Zero Tracking
+                  No Accounts, No Tracking
                 </Text>
                 <Text style={[styles.promiseBody, { color: theme.colors.textSecondary }]}>
-                  No email, no login, no IP logging, and private/subscriber feeds are skipped
-                  automatically. Only an anonymous `pine_...` credit key tracks your balance.
+                  No email and no login. Private and subscriber feeds are skipped automatically.
+                  Your balance is tied only to a private Recovery Key.
                 </Text>
               </View>
             </View>
@@ -1106,7 +1194,7 @@ export function NotesCreditsModal({
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
                 <Ionicons name="key-outline" size={18} color={theme.colors.accent} />
                 <Text style={[styles.accordionTitle, { color: theme.colors.text }]}>
-                  Backup / Restore Credit Key
+                  Backup & Restore Credits
                 </Text>
               </View>
               <Ionicons
@@ -1118,6 +1206,14 @@ export function NotesCreditsModal({
 
             {showKeyPanel ? (
               <View style={{ marginTop: 12 }}>
+                <Text
+                  style={[styles.panelSubtext, { color: theme.colors.textSecondary, marginTop: 0 }]}
+                >
+                  Your credits are backed up automatically with your device backup (iCloud or
+                  Google). To use the same credits on another phone or tablet, copy your private
+                  Recovery Key here and paste it there. Keep it private — anyone with the key can
+                  spend your credits.
+                </Text>
                 {wallet.creditKey ? (
                   <View
                     style={[
@@ -1129,13 +1225,13 @@ export function NotesCreditsModal({
                     ]}
                   >
                     <Text style={[styles.metaLabel, { color: theme.colors.textSecondary }]}>
-                      Your Anonymous Credit Key
+                      Your Recovery Key
                     </Text>
                     <Text
                       selectable
                       style={[styles.monoPreview, { color: theme.colors.text }]}
                     >
-                      {truncateMiddle(wallet.creditKey, 14, 10)}
+                      Ending in …{wallet.creditKey.slice(-6)}
                     </Text>
                     <View style={[styles.inlineActionRow, { marginTop: 10 }]}>
                       <TouchableOpacity
@@ -1150,7 +1246,7 @@ export function NotesCreditsModal({
                           copyTextSafe(
                             wallet.creditKey!,
                             'walletKey',
-                            'Notes & Transcripts Anonymous Credit Key'
+                            'Spruce Recovery Key'
                           )
                         }
                       >
@@ -1160,7 +1256,7 @@ export function NotesCreditsModal({
                           color={theme.colors.accent}
                         />
                         <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
-                          {copiedKey === 'walletKey' ? 'Copied Key' : 'Copy Key'}
+                          {copiedKey === 'walletKey' ? 'Copied' : 'Copy Key'}
                         </Text>
                       </TouchableOpacity>
 
@@ -1206,7 +1302,7 @@ export function NotesCreditsModal({
                     onChangeText={setRestoreKeyInput}
                     autoCapitalize="none"
                     autoCorrect={false}
-                    placeholder="pine_..."
+                    placeholder="Paste your Recovery Key"
                     placeholderTextColor={theme.colors.textTertiary}
                     style={[
                       styles.restoreInput,
@@ -1266,6 +1362,15 @@ export const NotesPaywallModal = NotesCreditsModal;
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  warningBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  warningBannerText: { flex: 1, fontSize: 14, lineHeight: 19 },
   scrollContent: { paddingHorizontal: 16, gap: 14 },
   topBar: {
     flexDirection: 'row',

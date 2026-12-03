@@ -65,6 +65,20 @@ import {
   toggleExcludedFeedUrl,
   validateClipWindow,
 } from '../notes/notesModel';
+import {
+  archiveEpisodeApi,
+  daysUntil,
+  DEFAULT_ARCHIVE_PREFERENCES,
+  estimateArchiveMonthlyMicros,
+  estimateEpisodeCostMicros,
+  formatArchiveMonthlyCost,
+  formatArchiveSize,
+  getArchiveDownloadUrlApi,
+  listArchivedEpisodesApi,
+  normalizeArchivePreferences,
+  normalizeCreditKey,
+  removeArchivedEpisodeApi,
+} from '../notes/notesModel';
 
 const SAMPLE_CREDIT_KEY =
   'pine_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -1753,5 +1767,249 @@ describe('Smart Skip Ad Segments, DAI Audio Fingerprint & Ad-Free Transcripts (#
       isImportedMedia: true,
     });
     assert.deepEqual(blockedLocalFile, { action: 'skip', reason: 'local_media' });
+  });
+});
+
+describe('Half-off cached pricing, strict recovery keys & jargon-free errors', () => {
+  it('prices cached episodes at exactly half of fresh (min 1 micro)', () => {
+    const fresh = estimateEpisodeCostMicros(3600, false, false);
+    const cached = estimateEpisodeCostMicros(3600, false, true);
+    assert.equal(cached, Math.max(1, Math.ceil(fresh * 0.5)));
+    assert.ok(cached < fresh);
+    const freshTranscript = estimateEpisodeCostMicros(3600, true, false);
+    assert.equal(estimateEpisodeCostMicros(3600, true, true), Math.ceil(freshTranscript * 0.5));
+  });
+
+  it('exposes archive pricing defaults and tolerates servers omitting margin fields', async () => {
+    assert.equal(DEFAULT_NOTES_PRICING.archiveMicrosPerGbMonth, 30_000);
+    assert.equal(DEFAULT_NOTES_PRICING.archiveUsdPerGbMonth, 0.03);
+    assert.equal(DEFAULT_NOTES_PRICING.archiveGraceDays, 30);
+    assert.equal('marginPct' in DEFAULT_NOTES_PRICING, false);
+
+    const health = await checkNotesHealthApi(
+      undefined,
+      makeMockFetch(() => ({
+        status: 200,
+        body: { ok: true, ready: true, pricing: { estPerHourAudioUsd: 0.03, archiveUsdPerGbMonth: 0.03 } },
+      }))
+    );
+    assert.equal(health.configured, true);
+    assert.equal(health.pricing.marginPct, undefined);
+    assert.equal(health.pricing.archiveMicrosPerGbMonth, 30_000);
+    assert.equal(health.pricing.archiveGraceDays, 30);
+  });
+
+  it('normalizeCreditKey strips whitespace, quotes, zero-width chars, lowercases and is strict', () => {
+    const hex = '0123456789abcdef'.repeat(4);
+    const key = `pine_${hex}`;
+    assert.equal(normalizeCreditKey(key), key);
+    assert.equal(normalizeCreditKey(`  “${key.toUpperCase().replace('PINE_', 'pine_')}”\n`), key);
+    assert.equal(normalizeCreditKey(`Bearer ${key}`), key);
+    assert.equal(normalizeCreditKey(`pine_\u200B${hex.slice(0, 32)} ${hex.slice(32)}`), key);
+    assert.equal(normalizeCreditKey(`'${key}'`), key);
+    assert.equal(normalizeCreditKey(`pine_${hex.slice(0, 63)}`), null);
+    assert.equal(normalizeCreditKey(`pine_${hex}0`), null);
+    assert.equal(normalizeCreditKey(`pine_${'g'.repeat(64)}`), null);
+    assert.equal(normalizeCreditKey('pine_abcdefghijklmnopqrstuvwxyz'), null);
+    assert.equal(normalizeCreditKey(null), null);
+    assert.equal(isValidCreditKey(key), true);
+    assert.equal(isValidCreditKey('pine_short'), false);
+  });
+
+  it('maps raw server errors to plain language', async () => {
+    const unauthorized = makeMockFetch(() => ({ status: 401, body: { error: 'BAD_KEY' } }));
+    await assert.rejects(
+      getNotesWalletBalanceApi(SAMPLE_CREDIT_KEY, undefined, unauthorized),
+      (err: unknown) =>
+        err instanceof NotesApiError &&
+        err.code === 'UNAUTHORIZED' &&
+        err.message === "That recovery key wasn't recognized."
+    );
+    const insufficient = makeMockFetch(() => ({
+      status: 402,
+      body: { error: 'INSUFFICIENT_CREDITS', balanceMicros: 0 },
+    }));
+    await assert.rejects(
+      getNotesWalletBalanceApi(SAMPLE_CREDIT_KEY, undefined, insufficient),
+      (err: unknown) =>
+        err instanceof NotesApiError &&
+        err.code === 'INSUFFICIENT_CREDITS' &&
+        err.message === 'Add credits to continue.'
+    );
+    const notConfigured = makeMockFetch(() => ({
+      status: 503,
+      body: { error: 'NOT_CONFIGURED', message: 'BTCPay Server is not configured' },
+    }));
+    await assert.rejects(
+      createTopupInvoiceApi({ amountUsd: 5, fetchImpl: notConfigured }),
+      (err: unknown) =>
+        err instanceof NotesApiError &&
+        err.code === 'NOT_CONFIGURED' &&
+        err.message === 'Top-ups are almost ready.'
+    );
+    const leaky = makeMockFetch(() => ({
+      status: 500,
+      body: { message: 'DeepInfra Whisper provider exploded' },
+    }));
+    await assert.rejects(
+      getNotesWalletBalanceApi(SAMPLE_CREDIT_KEY, undefined, leaky),
+      (err: unknown) => err instanceof NotesApiError && !/deepinfra|whisper/i.test(err.message)
+    );
+  });
+
+  it('exported markdown digest no longer mentions internal folder paths', () => {
+    const md = generateBulkMarkdownDigest([makeSampleNote()]);
+    assert.equal(md.includes('pine_notes'), false);
+    assert.equal(md.includes('Documents/'), false);
+  });
+});
+
+describe('Archive Mode client models & API', () => {
+  const EP_KEY = 'a'.repeat(64);
+  const GB = 1024 * 1024 * 1024;
+
+  it('has safe archive preference defaults and normalization', () => {
+    assert.deepEqual(DEFAULT_ARCHIVE_PREFERENCES, { enabled: false, excludedFeedUrls: [] });
+    assert.deepEqual(normalizeArchivePreferences(null), { enabled: false, excludedFeedUrls: [] });
+    const prefs = normalizeArchivePreferences({
+      enabled: true,
+      excludedFeedUrls: ['https://Feeds.Example.com/a.xml/', 'https://feeds.example.com/a.xml', 42],
+    });
+    assert.equal(prefs.enabled, true);
+    assert.equal(prefs.excludedFeedUrls.length, 1);
+    assert.equal(
+      isPodcastExcludedFromNotes('https://feeds.example.com/a.xml', prefs.excludedFeedUrls),
+      true
+    );
+  });
+
+  it('formats size, monthly cost and grace days', () => {
+    assert.equal(formatArchiveSize(0), '0 MB');
+    assert.equal(formatArchiveSize(1.42 * GB), '1.42 GB');
+    assert.equal(formatArchiveSize(1.25 * 1024 * GB), '1.25 TB');
+    assert.equal(estimateArchiveMonthlyMicros(GB), 30_000);
+    assert.equal(estimateArchiveMonthlyMicros(GB, 30_000, true), 15_000);
+    assert.equal(estimateArchiveMonthlyMicros(0), 0);
+    assert.equal(formatArchiveMonthlyCost(0), '$0.00/mo');
+    assert.equal(formatArchiveMonthlyCost(30_000), '$0.03/mo');
+    assert.equal(formatArchiveMonthlyCost(4), '<$0.01/mo');
+    assert.equal(daysUntil(Date.UTC(2026, 0, 31), Date.UTC(2026, 0, 1)), 30);
+    assert.equal(daysUntil(0, 10), 0);
+  });
+
+  it('calls /archive/store, /list, /remove and /download-url with the bearer key', async () => {
+    const calls: Array<{ url: string; method?: string; auth?: string; body?: string }> = [];
+    const fetchImpl = makeMockFetch((url, init) => {
+      calls.push({ url, method: init?.method, auth: init?.headers?.Authorization, body: init?.body });
+      if (url.endsWith('/archive/store')) {
+        return {
+          status: 200,
+          body: {
+            archived: true,
+            item: {
+              episodeKey: EP_KEY,
+              sizeBytes: 50 * 1024 * 1024,
+              archivedAt: '2026-07-01T00:00:00.000Z',
+              graceUntilMs: null,
+              inGrace: false,
+              monthlyCostMicros: 1_465,
+            },
+            balanceMicros: 4_000_000,
+          },
+        };
+      }
+      if (url.endsWith('/archive/list')) {
+        return {
+          status: 200,
+          body: {
+            configured: true,
+            items: [
+              { episodeKey: EP_KEY, sizeBytes: GB, monthlyCostMicros: 30_000, inGrace: false },
+              {
+                episodeKey: 'b'.repeat(64),
+                sizeBytes: GB / 2,
+                monthlyCostMicros: 15_000,
+                inGrace: true,
+                graceUntilMs: Date.UTC(2026, 7, 1),
+              },
+              { episodeKey: 'not-valid', sizeBytes: 5 },
+            ],
+            totalBytes: 1.5 * GB,
+            monthlyCostMicros: 45_000,
+            inGraceCount: 1,
+            earliestGraceUntilMs: Date.UTC(2026, 7, 1),
+            graceDays: 30,
+          },
+        };
+      }
+      if (url.endsWith('/archive/remove')) return { status: 200, body: { removed: true } };
+      if (url.endsWith('/archive/download-url')) {
+        return { status: 200, body: { url: 'https://store.example.com/x?sig=1', expiresInSec: 900 } };
+      }
+      return { status: 404, body: {} };
+    });
+
+    const stored = await archiveEpisodeApi({
+      creditKey: SAMPLE_CREDIT_KEY,
+      input: { episodeKey: EP_KEY, mediaUrl: 'https://cdn.example.com/ep.mp3', podcastTitle: 'Show' },
+      fetchImpl,
+    });
+    assert.equal(stored.item?.episodeKey, EP_KEY);
+    assert.equal(stored.item?.bytes, 50 * 1024 * 1024);
+    assert.equal(stored.item?.status, 'active');
+    assert.equal(stored.balanceMicros, 4_000_000);
+
+    const list = await listArchivedEpisodesApi({ creditKey: SAMPLE_CREDIT_KEY, fetchImpl });
+    assert.equal(list.items.length, 2);
+    assert.equal(list.inGraceCount, 1);
+    assert.equal(list.earliestGraceUntilMs, Date.UTC(2026, 7, 1));
+    assert.equal(list.totalBytes, 1.5 * GB);
+    assert.equal(list.items[1].status, 'grace');
+
+    await removeArchivedEpisodeApi({ creditKey: SAMPLE_CREDIT_KEY, episodeKey: EP_KEY, fetchImpl });
+    const dl = await getArchiveDownloadUrlApi({
+      creditKey: SAMPLE_CREDIT_KEY,
+      episodeKey: EP_KEY,
+      fetchImpl,
+    });
+    assert.equal(dl.url, 'https://store.example.com/x?sig=1');
+    assert.ok(dl.expiresAtMs && dl.expiresAtMs > Date.now());
+
+    assert.deepEqual(
+      calls.map((c) => [c.method, c.url.split('/api/notes')[1]]),
+      [
+        ['POST', '/archive/store'],
+        ['GET', '/archive/list'],
+        ['POST', '/archive/remove'],
+        ['POST', '/archive/download-url'],
+      ]
+    );
+    for (const c of calls) assert.equal(c.auth, `Bearer ${SAMPLE_CREDIT_KEY}`);
+  });
+
+  it('rejects archive calls without a valid key and maps 402 cleanly', async () => {
+    await assert.rejects(
+      listArchivedEpisodesApi({ creditKey: 'nope' }),
+      (err: unknown) => err instanceof NotesApiError && err.code === 'UNAUTHORIZED'
+    );
+    await assert.rejects(
+      archiveEpisodeApi({
+        creditKey: SAMPLE_CREDIT_KEY,
+        input: { episodeKey: EP_KEY, mediaUrl: 'file:///local.mp3' },
+        fetchImpl: makeMockFetch(() => ({ status: 200, body: {} })),
+      }),
+      (err: unknown) => err instanceof NotesApiError && err.code === 'INVALID_INPUT'
+    );
+    await assert.rejects(
+      archiveEpisodeApi({
+        creditKey: SAMPLE_CREDIT_KEY,
+        input: { episodeKey: EP_KEY, mediaUrl: 'https://cdn.example.com/ep.mp3' },
+        fetchImpl: makeMockFetch(() => ({ status: 402, body: { error: 'INSUFFICIENT_CREDITS' } })),
+      }),
+      (err: unknown) =>
+        err instanceof NotesApiError &&
+        err.code === 'INSUFFICIENT_CREDITS' &&
+        err.message === 'Add credits to continue.'
+    );
   });
 });

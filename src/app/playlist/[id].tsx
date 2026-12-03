@@ -1,9 +1,10 @@
-import React, { useLayoutEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActionSheetIOS,
   Alert,
   FlatList,
   Platform,
+  RefreshControl,
   Share,
   StyleSheet,
   Text,
@@ -12,7 +13,6 @@ import {
 } from 'react-native';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
@@ -28,6 +28,7 @@ import {
 } from '../../components/DowncastUI';
 import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionRules';
 import { safeDecodeParam } from '../../engine/utils/formatters';
+import { hapticSelection } from '../../engine/utils/haptics';
 
 const SORT_OPTIONS: Array<{ value: PlaylistSortOrder; label: string }> = [
   { value: 'newest_first', label: 'Newest First' },
@@ -77,6 +78,7 @@ export default function PlaylistDetailScreen() {
   );
   const batchDownloadEpisodes = usePineStore((s) => s.batchDownloadEpisodes);
   const cycleEpisodeListSize = usePineStore((s) => s.cycleEpisodeListSize);
+  const refreshAllPodcasts = usePineStore((s) => s.refreshAllPodcasts);
 
   const theme = usePineTheme(settings.theme);
 
@@ -84,6 +86,14 @@ export default function PlaylistDetailScreen() {
   const [sortSheetVisible, setSortSheetVisible] = useState(false);
   const [actionsModalVisible, setActionsModalVisible] = useState(false);
   const [reorderMode, setReorderMode] = useState(false);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const pullRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
+    };
+  }, []);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
@@ -293,9 +303,7 @@ export default function PlaylistDetailScreen() {
   };
 
   const handleCycleListSize = () => {
-    if (settings.hapticFeedback) {
-      Haptics.selectionAsync().catch(() => {});
-    }
+    hapticSelection();
     cycleEpisodeListSize().catch(() => {});
   };
 
@@ -318,7 +326,22 @@ export default function PlaylistDetailScreen() {
       <FlatList
         data={matchedEpisodes}
         keyExtractor={(ep) => ep.id}
+        contentInsetAdjustmentBehavior="never"
         onScrollBeginDrag={closeAllOpenSwipeRows}
+        refreshControl={
+          <RefreshControl
+            refreshing={pullRefreshing}
+            onRefresh={() => {
+              setPullRefreshing(true);
+              refreshAllPodcasts().catch(() => {});
+              if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
+              pullRefreshTimerRef.current = setTimeout(() => {
+                setPullRefreshing(false);
+              }, 450);
+            }}
+            tintColor={theme.colors.accent}
+          />
+        }
         ListEmptyComponent={
           <View style={styles.emptyBox}>
             <Ionicons

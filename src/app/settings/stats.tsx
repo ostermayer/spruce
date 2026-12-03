@@ -4,6 +4,7 @@ import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { GroupedSection } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
+import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { formatDurationCompact } from '../../engine/utils/formatters';
 
 /**
@@ -150,11 +151,12 @@ export default function ListeningStatsScreen() {
                 ]}
               >
                 <PodcastArtwork
-                  uri={pod?.settings.customArtworkUrl || pod?.artworkUrl}
+                  uri={resolvePodcastArtwork(pod)}
                   title={pod?.title ?? 'Podcast'}
                   size={42}
                   radius={6}
                   theme={theme}
+                  isImportedMedia={pod?.isImportedMedia}
                 />
                 <View style={{ flex: 1, marginLeft: 11 }}>
                   <View style={styles.statTopLine}>

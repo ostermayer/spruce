@@ -13,6 +13,7 @@ import {
   createBuiltInPlaylists,
   DEFAULT_SMART_RULES,
   evaluatePlaylist,
+  sortEpisodesForPlaylist,
 } from '../playlists/smartPlaylistEngine';
 import {
   clampSpeedForMediaType,
@@ -70,6 +71,7 @@ import {
   VOICE_BOOST_SPECS,
   VoiceBoostLeveler,
 } from '../playback/voiceBoost';
+import { resolveEpisodeArtwork, resolvePodcastArtwork } from '../utils/artwork';
 import {
   ACCENT_TINT_OPTIONS,
   BASE_THEME_OPTIONS,
@@ -653,7 +655,7 @@ describe('Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules
     assert.deepEqual(playedOnlyCleanup, ['ep_played_old']);
 
     // With episodesToKeep='all_unplayed', ALL unplayed episodes (even auto-downloaded excess) stay kept,
-    // played episodes obey autoDeletePlayed grace window, and when autoDeletePlayed='never' played are purged!
+    // and played episodes strictly obey autoDeletePlayed (including 'never' keeping them forever!).
     const keepAllUnplayedPod: Podcast = {
       ...basePod,
       settings: { ...basePod.settings, episodesToKeep: 'all_unplayed' },
@@ -684,8 +686,25 @@ describe('Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules
         DEFAULT_GLOBAL_SETTINGS,
         null,
         now
-      ).sort(),
-      ['ep_played_no_timestamp', 'ep_played_old']
+      ),
+      []
+    );
+
+    // Numeric episodesToKeep caps selectEpisodesForAutoDownload so Latest 5 + Keep 2 queues at most 2!
+    const keepCappedPod: Podcast = {
+      ...basePod,
+      settings: {
+        ...basePod.settings,
+        autoDownload: 'latest_5',
+        episodesToKeep: '2',
+      },
+    };
+    const fiveFreshEps = [1, 2, 3, 4, 5].map((n) =>
+      makeEpisode({ id: `cap_${n}`, podcastId: 'pod_r', pubDate: now - n * hour })
+    );
+    assert.deepEqual(
+      selectEpisodesForAutoDownload(keepCappedPod, fiveFreshEps, DEFAULT_GLOBAL_SETTINGS),
+      ['cap_1', 'cap_2']
     );
   });
 
@@ -750,7 +769,28 @@ describe('Adaptive Battery-Friendly Background Refresh Scheduler', () => {
       adaptiveEnabled: true,
       nowMs: now,
     });
-    assert.equal(dailyNext.nextRefreshAt, now + 30 * 60_000); // Daily show stays crisp (<= 30m)
+    assert.equal(dailyNext.nextRefreshAt, now + 30 * 60_000); // Daily show stays crisp when base <= 2h
+
+    // When user deliberately picks a slower base refresh (> 2h, e.g. 6h), respect baseMs instead of overriding down to 30m
+    const slowBaseDailyNext = computeNextRefreshAtSuccess({
+      podcastEpisodes: dailyEps,
+      baseIntervalMinutes: 360,
+      adaptiveEnabled: true,
+      nowMs: now,
+    });
+    assert.equal(slowBaseDailyNext.nextRefreshAt, now + 360 * 60_000);
+
+    // Weekly show far from expected drop: relaxed = Math.max(baseMs, Math.min(4h, baseMs * 2))
+    const weeklyEps = [0, 1, 2, 3].map((w) =>
+      makeEpisode({ id: `w_${w}`, pubDate: now - (w * 7 + 1) * day })
+    );
+    const weeklyNext = computeNextRefreshAtSuccess({
+      podcastEpisodes: weeklyEps,
+      baseIntervalMinutes: 360,
+      adaptiveEnabled: true,
+      nowMs: now,
+    });
+    assert.equal(weeklyNext.nextRefreshAt, now + 360 * 60_000);
 
     const dormantEps = [makeEpisode({ id: 'old', pubDate: now - 120 * day })];
     const dormantNext = computeNextRefreshAtSuccess({
@@ -2518,6 +2558,32 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       assert.equal(res.subscriptionsTimestamp, 1000);
       assert.equal(res.actionsTimestamp, 1200);
       assert.equal(calls.length, 4);
+
+      // Manual Sync Now MUST still be permitted with { allowWhenDisabled: true } when enabled=false
+      const disabledCfg = {
+        ...DEFAULT_GLOBAL_SETTINGS.gpodder,
+        enabled: false,
+        serverUrl: 'https://gpodder.example.com',
+        username: 'alice',
+        hasPassword: true,
+        deviceId: 'spruce-test',
+        lastSyncedAt: null,
+        lastSubscriptionsTimestamp: 500,
+        lastActionsTimestamp: 600,
+      };
+      await assert.rejects(
+        () => performGPodderSync(disabledCfg, 'test-secret-pw', [], [], []),
+        /not configured/i
+      );
+      const manualRes = await performGPodderSync(
+        disabledCfg,
+        'test-secret-pw',
+        [],
+        [],
+        [],
+        { allowWhenDisabled: true }
+      );
+      assert.equal(manualRes.subscriptionsTimestamp, 1000);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -2571,5 +2637,60 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       dismissedRanges
     );
     assert.equal(secondTarget?.sponsor, 'CloudHost');
+  });
+
+  it('resolves custom podcast artwork override above episode artwork and handles case-insensitive pairing links', () => {
+    const pod = makePodcast({
+      id: 'art_pod',
+      artworkUrl: 'https://cdn.example.com/pod.jpg',
+      settings: {
+        ...DEFAULT_PODCAST_SETTINGS,
+        customArtworkUrl: 'https://cdn.example.com/custom.jpg',
+      },
+    });
+    const ep = makeEpisode({
+      id: 'art_ep',
+      podcastId: 'art_pod',
+      artworkUrl: 'https://cdn.example.com/ep.jpg',
+    });
+    assert.equal(resolvePodcastArtwork(pod), 'https://cdn.example.com/custom.jpg');
+    assert.equal(resolveEpisodeArtwork(ep, pod), 'https://cdn.example.com/custom.jpg');
+
+    const noCustomPod = makePodcast({
+      id: 'art_pod_2',
+      artworkUrl: 'https://cdn.example.com/pod2.jpg',
+    });
+    assert.equal(resolveEpisodeArtwork(ep, noCustomPod), 'https://cdn.example.com/ep.jpg');
+    assert.equal(
+      resolveEpisodeArtwork({ ...ep, artworkUrl: '  ' }, noCustomPod),
+      'https://cdn.example.com/pod2.jpg'
+    );
+
+    const sampleKey = 'a'.repeat(64);
+    assert.equal(parsePearPairingInput(`SPRUCE://pair?key=${sampleKey}`), sampleKey);
+    assert.equal(parsePearPairingInput(`PINE-SYNC://pair?key=${sampleKey}`), sampleKey);
+
+    // Smart Playlist date tie-breaker falls back cleanly to addedAt when pubDate is 0
+    const undatedOld = makeEpisode({
+      id: 'u_old',
+      podcastId: 'art_pod',
+      pubDate: 0,
+      addedAt: 1000,
+    });
+    const undatedNew = makeEpisode({
+      id: 'u_new',
+      podcastId: 'art_pod',
+      pubDate: 0,
+      addedAt: 5000,
+    });
+    const sortedUndated = sortEpisodesForPlaylist(
+      [undatedOld, undatedNew],
+      'newest_first',
+      { art_pod: pod }
+    );
+    assert.deepEqual(
+      sortedUndated.map((e) => e.id),
+      ['u_new', 'u_old']
+    );
   });
 });

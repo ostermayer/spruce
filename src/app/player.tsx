@@ -22,7 +22,6 @@ import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import Slider from '@react-native-community/slider';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import * as Haptics from 'expo-haptics';
 import { VideoAirPlayButton } from 'expo-video';
 import {
   addSystemVolumeListener,
@@ -33,7 +32,12 @@ import {
   setSystemVolume,
 } from '../../modules/pine-system-volume';
 import { selectPodcastsById, usePineStore } from '../store/usePineStore';
-import { usePineTheme } from '../theme/theme';
+import { getAccentTintOption, usePineTheme } from '../theme/theme';
+import {
+  resolveEpisodeArtwork,
+  resolvePodcastArtwork,
+} from '../engine/utils/artwork';
+import { hapticImpact } from '../engine/utils/haptics';
 import {
   AUDIO_MAX_SPEED,
   Chapter,
@@ -166,8 +170,10 @@ export default function PlayerScreen() {
   const topSafePad =
     insets.top > 0 ? insets.top + 4 : Platform.OS === 'ios' ? 54 : 10;
   const theme = usePineTheme(settings.theme);
-  const playerAccent = theme.colors.accent;
-  const playerAccentDim = theme.colors.accentSubtle;
+  const darkPlayerAccent = getAccentTintOption(settings.accentTint).dark;
+  const playerAccent = darkPlayerAccent.accent;
+  const playerAccentDim = darkPlayerAccent.accentSubtle;
+  const playerAccentText = darkPlayerAccent.accentText;
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
   const episodesById = useMemo(
@@ -377,9 +383,7 @@ export default function PlayerScreen() {
   };
 
   const haptic = () => {
-    if (settings.hapticFeedback) {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    }
+    hapticImpact();
   };
 
   const quickSkipBySeconds = (deltaSeconds: number, label: string) => {
@@ -533,9 +537,7 @@ export default function PlayerScreen() {
           if (now - lastCenterTapAtRef.current <= 320) {
             lastCenterTapAtRef.current = 0;
             scheduleGuardedTapAction(() => {
-              if (settings.hapticFeedback) {
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-              }
+              hapticImpact();
               const willPlay = !usePineStore.getState().playback.isPlaying;
               togglePlayPause().catch(() => {});
               showHud(willPlay ? 'Playing' : 'Paused');
@@ -549,17 +551,13 @@ export default function PlayerScreen() {
         lastCenterTapAtRef.current = 0;
         if (zone === 'left') {
           scheduleGuardedTapAction(() => {
-            if (settings.hapticFeedback) {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-            }
+            hapticImpact();
             skipBackward().catch(() => {});
             showHud(`-${effectiveRules.skipBackwardSeconds}s`);
           });
         } else {
           scheduleGuardedTapAction(() => {
-            if (settings.hapticFeedback) {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-            }
+            hapticImpact();
             skipForward().catch(() => {});
             showHud(`+${effectiveRules.skipForwardSeconds}s`);
           });
@@ -574,9 +572,7 @@ export default function PlayerScreen() {
       .enabled(settings.gesturesEnabled)
       .onEnd((_evt, success) => {
         if (!success) return;
-        if (settings.hapticFeedback) {
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-        }
+        hapticImpact();
         const willPlay = !usePineStore.getState().playback.isPlaying;
         togglePlayPause().catch(() => {});
         showHud(willPlay ? 'Playing' : 'Paused');
@@ -585,19 +581,16 @@ export default function PlayerScreen() {
     const swipeSkip = Gesture.Pan()
       .minPointers(settings.singleFingerSwipeSkip ? 1 : 2)
       .activeOffsetX([-32, 32])
+      .failOffsetY([-18, 18])
       .runOnJS(true)
       .enabled(settings.gesturesEnabled)
       .onEnd((evt) => {
         if (evt.translationX > 45) {
-          if (settings.hapticFeedback) {
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-          }
+          hapticImpact();
           skipForward().catch(() => {});
           showHud(`+${effectiveRules.skipForwardSeconds}s`);
         } else if (evt.translationX < -45) {
-          if (settings.hapticFeedback) {
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-          }
+          hapticImpact();
           skipBackward().catch(() => {});
           showHud(`-${effectiveRules.skipBackwardSeconds}s`);
         }
@@ -668,10 +661,9 @@ export default function PlayerScreen() {
   const effectiveSpeed = Math.max(0.5, playback.playbackSpeed || 1);
   const remainingMs = Math.round(rawRemainingMs / effectiveSpeed);
 
-  const podcastArtworkUri =
-    podcast?.settings.customArtworkUrl || podcast?.artworkUrl;
+  const podcastArtworkUri = resolvePodcastArtwork(podcast);
   const artworkUri =
-    activeChapter?.imageUrl || episode.artworkUrl || podcastArtworkUri;
+    activeChapter?.imageUrl || resolveEpisodeArtwork(episode, podcast);
 
   const queueIdx = playback.queueEpisodeIds.indexOf(episode.id);
   const queueLen = playback.queueEpisodeIds.length;
@@ -1243,14 +1235,8 @@ export default function PlayerScreen() {
                   ]}
                 >
                   <PodcastArtwork
-                    uri={
-                      qEp.artworkUrl ||
-                      qPod?.settings.customArtworkUrl ||
-                      qPod?.artworkUrl
-                    }
-                    fallbackUri={
-                      qPod?.settings.customArtworkUrl || qPod?.artworkUrl
-                    }
+                    uri={resolveEpisodeArtwork(qEp, qPod)}
+                    fallbackUri={resolvePodcastArtwork(qPod)}
                     title={qPod?.title ?? qEp.title}
                     size={40}
                     radius={6}
@@ -1416,8 +1402,8 @@ export default function PlayerScreen() {
               accessibilityRole="button"
               accessibilityLabel="Skip active sponsor ad"
             >
-              <Ionicons name="play-skip-forward" size={16} color={theme.colors.accentText} />
-              <Text style={[styles.manualSkipAdText, { color: theme.colors.accentText }]}>
+              <Ionicons name="play-skip-forward" size={16} color={playerAccentText} />
+              <Text style={[styles.manualSkipAdText, { color: playerAccentText }]}>
                 {playback.activeAdSegment.sponsor
                   ? `Skip ${playback.activeAdSegment.sponsor} Ad`
                   : 'Skip Ad'}
@@ -1613,7 +1599,13 @@ export default function PlayerScreen() {
               onPress={() => {
                 haptic();
                 setSpeedDraft(null);
-                setSaveSpeedPerPodcast(podcast?.settings.playbackSpeed !== null);
+                setSaveSpeedPerPodcast(
+                  Boolean(
+                    podcast &&
+                      podcast.settings.playbackSpeed !== null &&
+                      podcast.settings.playbackSpeed !== undefined
+                  )
+                );
                 setSpeedSheetVisible(true);
               }}
               onLongPress={async () => {
@@ -2011,9 +2003,18 @@ export default function PlayerScreen() {
                     <Text
                       style={{ color: theme.colors.textSecondary, fontSize: 12, marginTop: 2 }}
                     >
-                      {settings.smartSpeedSavedSeconds >= 5
-                        ? `Shortens dead air gently • Saved ${formatSavedDuration(settings.smartSpeedSavedSeconds)}`
-                        : 'Shortens long dead air gently without clipping voices'}
+                      {(() => {
+                        const lvl = settings.smartSpeedLevel ?? 'gentle';
+                        const desc =
+                          lvl === 'strong'
+                            ? 'Aggressively shortens pauses for maximum time saved'
+                            : lvl === 'balanced'
+                              ? 'Trims dead air noticeably without clipping voices'
+                              : 'Shortens long dead air gently without clipping voices';
+                        return settings.smartSpeedSavedSeconds >= 5
+                          ? `${desc} • Saved ${formatSavedDuration(settings.smartSpeedSavedSeconds)}`
+                          : desc;
+                      })()}
                     </Text>
                   </View>
                   <Switch

@@ -38,7 +38,7 @@ export function redirectSystemPath({
       return initial ? '/' : null;
     }
 
-    if (path.startsWith('spruce://') || path.startsWith('pine://')) {
+    if (/^(spruce|pine):\/\//i.test(path)) {
       const parsed = new URL(path);
       if (CUSTOM_ACTION_HOSTS.has(parsed.hostname.toLowerCase())) {
         enqueueIncomingUrl(path);

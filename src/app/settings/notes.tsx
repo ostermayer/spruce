@@ -7,7 +7,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { useNavigation } from 'expo-router';
+import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
@@ -36,6 +36,8 @@ export default function NotesSettingsScreen() {
   const initialized = usePineNotesStore((s) => s.initialized);
   const wallet = usePineNotesStore((s) => s.wallet);
   const preferences = usePineNotesStore((s) => s.preferences);
+  const walletInvalid = usePineNotesStore((s) => s.walletInvalid);
+  const archiveEnabled = usePineNotesStore((s) => s.archivePreferences.enabled);
   const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
   const updatePreferences = usePineNotesStore((s) => s.updatePreferences);
   const setPodcastExcluded = usePineNotesStore((s) => s.setPodcastExcluded);
@@ -93,10 +95,28 @@ export default function NotesSettingsScreen() {
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
       >
+        {walletInvalid ? (
+          <View
+            style={[
+              styles.warningBanner,
+              {
+                backgroundColor: theme.colors.warning + '22',
+                borderColor: theme.colors.warning,
+              },
+            ]}
+            accessibilityRole="alert"
+          >
+            <Ionicons name="warning-outline" size={18} color={theme.colors.warning} />
+            <Text style={[styles.warningText, { color: theme.colors.text }]}>
+              Your recovery key wasn't recognized. Restore a valid key or remove it.
+            </Text>
+          </View>
+        ) : null}
+
         {/* CREDITS */}
         <GroupedSection
           title="Credits"
-          footer="Notes and transcripts stay permanently on your device and remain readable even at $0.00."
+          footer="Your notes and transcripts stay on this device and remain readable even with no credits. Credits are backed up automatically with your device backup. To share your credits across devices, copy your private Recovery Key and paste it on the other device."
           theme={theme}
         >
           <SettingsRow
@@ -104,7 +124,7 @@ export default function NotesSettingsScreen() {
             title={formatUsdFromMicros(wallet.balanceMicros)}
             subtitle={
               hasCredits
-                ? 'Pay-as-you-go balance • Credits never expire'
+                ? 'Pay only for what you use • Credits never expire'
                 : 'Add credits to start transcribing'
             }
             onPress={() => setCreditsModalVisible(true)}
@@ -133,7 +153,7 @@ export default function NotesSettingsScreen() {
         {/* TRANSCRIPTION & SEARCH */}
         <GroupedSection
           title="Transcription & Search"
-          footer="On-device search always works offline at no cost. AI-Enhanced Search adds semantic recall and reranking when credits are available."
+          footer="Searching on your device always works offline and is free. AI-Enhanced Search understands what you mean, not just the words you type, when you have credits."
           theme={theme}
         >
           <SettingsRow
@@ -156,11 +176,25 @@ export default function NotesSettingsScreen() {
           />
           <SettingsRow
             title="Skip Private / Authenticated Feeds"
-            subtitle="Never send password-protected or token-gated feeds to the server"
+            subtitle="Never send password-protected or private subscriber feeds for transcription"
             switchValue={preferences.skipPrivateFeeds}
             onSwitchChange={(val) => {
               updatePreferences({ skipPrivateFeeds: val }).catch(() => {});
             }}
+            isLast
+            theme={theme}
+          />
+        </GroupedSection>
+
+        {/* ARCHIVE */}
+        <GroupedSection title="Archive" theme={theme}>
+          <SettingsRow
+            icon="archive-outline"
+            title="Archive Podcasts"
+            subtitle="Keep copies of your favorite shows"
+            value={archiveEnabled ? 'On' : 'Off'}
+            onPress={() => router.push('/settings/archive')}
+            showChevron
             isLast
             theme={theme}
           />
@@ -352,6 +386,22 @@ const styles = StyleSheet.create({
   },
   content: {
     paddingBottom: 48,
+  },
+  warningBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 16,
+    marginTop: 16,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  warningText: {
+    flex: 1,
+    fontSize: 13.5,
+    lineHeight: 19,
+    fontWeight: '600',
   },
   addCreditsBtn: {
     paddingHorizontal: 11,

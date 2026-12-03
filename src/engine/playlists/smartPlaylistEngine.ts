@@ -244,31 +244,33 @@ export function sortEpisodesForPlaylist(
 
   switch (sortOrder) {
     case 'newest_first':
-      return list.sort((a, b) => b.pubDate - a.pubDate || b.addedAt - a.addedAt);
+      return list.sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt));
     case 'oldest_first':
-      return list.sort((a, b) => a.pubDate - b.pubDate || a.addedAt - b.addedAt);
+      return list.sort((a, b) => (a.pubDate || a.addedAt) - (b.pubDate || b.addedAt));
     case 'priority_then_newest':
       return list.sort((a, b) => {
         const diff = getPriority(a.podcastId) - getPriority(b.podcastId);
-        return diff !== 0 ? diff : b.pubDate - a.pubDate || b.addedAt - a.addedAt;
+        return diff !== 0 ? diff : (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
       });
     case 'priority_then_oldest':
       return list.sort((a, b) => {
         const diff = getPriority(a.podcastId) - getPriority(b.podcastId);
-        return diff !== 0 ? diff : a.pubDate - b.pubDate || a.addedAt - b.addedAt;
+        return diff !== 0 ? diff : (a.pubDate || a.addedAt) - (b.pubDate || b.addedAt);
       });
     case 'shortest_first':
       return list.sort((a, b) => {
         const da = a.durationMs || Number.MAX_SAFE_INTEGER;
         const db = b.durationMs || Number.MAX_SAFE_INTEGER;
-        return da - db || b.pubDate - a.pubDate;
+        return da - db || (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
       });
     case 'longest_first':
-      return list.sort((a, b) => b.durationMs - a.durationMs || b.pubDate - a.pubDate);
+      return list.sort(
+        (a, b) => b.durationMs - a.durationMs || (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt)
+      );
     case 'podcast_title':
       return list.sort((a, b) => {
         const cmp = getPodcastTitle(a.podcastId).localeCompare(getPodcastTitle(b.podcastId));
-        return cmp !== 0 ? cmp : b.pubDate - a.pubDate;
+        return cmp !== 0 ? cmp : (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
       });
     case 'manual':
     default:
@@ -331,6 +333,7 @@ export function describeSmartRulesSummary(rules: SmartPlaylistRules): string {
   else if (rules.mediaType === 'video') parts.push('Video');
 
   if (rules.starred === 'starred') parts.push('Starred');
+  else if (rules.starred === 'unstarred') parts.push('Unstarred');
   if (rules.age !== 'any') parts.push(`Last ${rules.age}`);
   if (rules.duration !== 'any') parts.push(rules.duration.replace('_', ' '));
 

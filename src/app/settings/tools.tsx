@@ -42,6 +42,8 @@ export default function ToolsScreen() {
   const theme = usePineTheme(settings.theme);
 
   const [busyOpml, setBusyOpml] = useState(false);
+  const [busyMedia, setBusyMedia] = useState(false);
+  const [busyBackup, setBusyBackup] = useState(false);
   const [opmlProgress, setOpmlProgress] = useState<{ done: number; total: number } | null>(
     null
   );
@@ -51,6 +53,8 @@ export default function ToolsScreen() {
   const [urlImportProgress, setUrlImportProgress] = useState(0);
 
   const handleExportOpml = async () => {
+    if (busyOpml) return;
+    setBusyOpml(true);
     try {
       const xml = exportOpmlXml();
       await shareTextAsFile(
@@ -61,17 +65,20 @@ export default function ToolsScreen() {
       );
     } catch (err) {
       Alert.alert('Export Error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyOpml(false);
     }
   };
 
   const handleImportOpml = async () => {
+    if (busyOpml) return;
+    setBusyOpml(true);
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['text/xml', 'application/xml', 'text/x-opml', '*/*'],
         copyToCacheDirectory: true,
       });
       if (picked.canceled || !picked.assets?.[0]) return;
-      setBusyOpml(true);
       setOpmlProgress(null);
       const xml = await readTextFileFromUri(picked.assets[0].uri);
       const res = await importOpmlXml(xml, (done, total) =>
@@ -90,6 +97,8 @@ export default function ToolsScreen() {
   };
 
   const handleImportMedia = async () => {
+    if (busyMedia) return;
+    setBusyMedia(true);
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['audio/*', 'video/*'],
@@ -111,6 +120,8 @@ export default function ToolsScreen() {
       );
     } catch (err) {
       Alert.alert('Import Failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyMedia(false);
     }
   };
 
@@ -157,6 +168,8 @@ export default function ToolsScreen() {
   };
 
   const handleExportBackup = async () => {
+    if (busyBackup) return;
+    setBusyBackup(true);
     try {
       const json = exportFullBackupJson();
       await shareTextAsFile(
@@ -167,10 +180,14 @@ export default function ToolsScreen() {
       );
     } catch (err) {
       Alert.alert('Backup Error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyBackup(false);
     }
   };
 
   const handleImportBackup = async () => {
+    if (busyBackup) return;
+    setBusyBackup(true);
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['application/json', '*/*'],
@@ -185,6 +202,8 @@ export default function ToolsScreen() {
       );
     } catch (err) {
       Alert.alert('Restore Error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyBackup(false);
     }
   };
 
@@ -304,7 +323,15 @@ export default function ToolsScreen() {
               <ActivityIndicator size="small" color={theme.colors.accentText} />
             ) : null}
             <Text
-              style={[styles.downloadUrlBtnText, { color: theme.colors.accentText }]}
+              style={[
+                styles.downloadUrlBtnText,
+                {
+                  color:
+                    !importingUrl && directMediaUrl.trim()
+                      ? theme.colors.accentText
+                      : theme.colors.textTertiary,
+                },
+              ]}
             >
               {importingUrl
                 ? `Downloading… ${Math.round(urlImportProgress * 100)}%`

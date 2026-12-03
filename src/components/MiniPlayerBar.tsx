@@ -2,10 +2,11 @@ import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
-import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../store/usePineStore';
 import { usePineTheme } from '../theme/theme';
 import { PodcastArtwork } from './PodcastArtwork';
+import { resolveEpisodeArtwork, resolvePodcastArtwork } from '../engine/utils/artwork';
+import { hapticSelection } from '../engine/utils/haptics';
 import {
   formatRemainingCompact,
   formatSpeed,
@@ -32,9 +33,8 @@ export function MiniPlayerBar() {
   if (!episode) return null;
 
   const podcast = podcasts.find((p) => p.id === episode.podcastId);
-  const podcastArtworkUri =
-    podcast?.settings.customArtworkUrl || podcast?.artworkUrl;
-  const artworkUri = episode.artworkUrl || podcastArtworkUri;
+  const podcastArtworkUri = resolvePodcastArtwork(podcast);
+  const artworkUri = resolveEpisodeArtwork(episode, podcast);
   const rules = resolveEffectivePlaybackRules(
     podcast,
     settings,
@@ -65,9 +65,7 @@ export function MiniPlayerBar() {
           : '';
 
   const triggerHaptic = () => {
-    if (settings.hapticFeedback) {
-      Haptics.selectionAsync().catch(() => {});
-    }
+    hapticSelection();
   };
 
   return (

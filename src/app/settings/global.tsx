@@ -1,22 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Alert,
-  KeyboardAvoidingView,
-  Linking,
-  Modal,
-  Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router } from 'expo-router';
 import Slider from '@react-native-community/slider';
-import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
 import {
@@ -35,9 +27,9 @@ import {
 } from '../../components/DowncastUI';
 import { formatSpeed } from '../../engine/utils/formatters';
 import { requestNotificationPermissionIfNeeded } from '../../engine/refresh/backgroundTask';
-import { testPodcastIndexCredentials } from '../../engine/discovery/podcastIndexClient';
 import {
   formatUsdFromMicros,
+  isPodcastExcludedFromNotes,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 
@@ -167,135 +159,34 @@ function StepperControl({
  *  - MISCELLANEOUS
  */
 export default function GlobalSettingsScreen() {
-  const { openPodcastIndex } = useLocalSearchParams<{ openPodcastIndex?: string }>();
   const settings = usePineStore((s) => s.settings);
-  const podcastIndexConfigured = usePineStore((s) => s.podcastIndexConfigured);
+  const podcasts = usePineStore((s) => s.podcasts);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
-  const savePodcastIndexCredentials = usePineStore((s) => s.savePodcastIndexCredentials);
-  const clearPodcastIndexCredentials = usePineStore((s) => s.clearPodcastIndexCredentials);
-  const getPodcastIndexCredentials = usePineStore((s) => s.getPodcastIndexCredentials);
   const notesWallet = usePineNotesStore((s) => s.wallet);
-  const notesExcludedCount = usePineNotesStore(
-    (s) => s.preferences.excludedFeedUrls?.length ?? 0
+  const notesExcludedFeedUrls = usePineNotesStore(
+    (s) => s.preferences.excludedFeedUrls
+  );
+  const archiveEnabled = usePineNotesStore(
+    (s) => s.archivePreferences?.enabled ?? false
   );
   const theme = usePineTheme(settings.theme);
+
+  const notesExcludedCount = useMemo(
+    () =>
+      podcasts
+        .filter((p) => !p.isImportedMedia && Boolean(p.feedUrl?.trim()))
+        .reduce(
+          (count, pod) =>
+            count +
+            (isPodcastExcludedFromNotes(pod.feedUrl, notesExcludedFeedUrls) ? 1 : 0),
+          0
+        ),
+    [podcasts, notesExcludedFeedUrls]
+  );
 
   const [picker, setPicker] = useState<SettingsPicker>(null);
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
   const displayedVolume = volumeDraft ?? settings.volumeAdjustment;
-
-  // Podcast Index API credentials modal state
-  const [piModalVisible, setPiModalVisible] = useState(false);
-  const [piKeyInput, setPiKeyInput] = useState('');
-  const [piSecretInput, setPiSecretInput] = useState('');
-  const [piBusy, setPiBusy] = useState(false);
-  const initialPiKeyRef = useRef('');
-
-  const openPodcastIndexModal = async () => {
-    setPiModalVisible(true);
-    try {
-      const existing = await getPodcastIndexCredentials();
-      const loadedKey = existing?.apiKey ?? '';
-      initialPiKeyRef.current = loadedKey;
-      setPiKeyInput(loadedKey);
-      setPiSecretInput('');
-    } catch {
-      initialPiKeyRef.current = '';
-      setPiKeyInput('');
-      setPiSecretInput('');
-    }
-  };
-
-  useEffect(() => {
-    if (openPodcastIndex === '1') {
-      openPodcastIndexModal().catch(() => {});
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openPodcastIndex]);
-
-  const resolveEffectivePiCreds = async (): Promise<{
-    apiKey: string;
-    apiSecret: string;
-    secretRequiredForNewKey?: boolean;
-  }> => {
-    const existing = await getPodcastIndexCredentials();
-    const typedKey = piKeyInput.trim();
-    const typedSecret = piSecretInput.trim();
-    const keyChanged = Boolean(typedKey && typedKey !== initialPiKeyRef.current);
-    if (keyChanged && !typedSecret) {
-      return { apiKey: typedKey, apiSecret: '', secretRequiredForNewKey: true };
-    }
-    return {
-      apiKey: typedKey || existing?.apiKey || '',
-      apiSecret: typedSecret || existing?.apiSecret || '',
-    };
-  };
-
-  const handleTestPodcastIndex = async () => {
-    setPiBusy(true);
-    try {
-      const creds = await resolveEffectivePiCreds();
-      if (creds.secretRequiredForNewKey) {
-        Alert.alert(
-          'API Secret Required',
-          'You changed the API Key — please also enter the matching API Secret.'
-        );
-        return;
-      }
-      const res = await testPodcastIndexCredentials(creds);
-      Alert.alert(res.ok ? 'Podcast Index Connected' : 'Connection Failed', res.message);
-    } finally {
-      setPiBusy(false);
-    }
-  };
-
-  const handleSavePodcastIndex = async () => {
-    setPiBusy(true);
-    try {
-      const creds = await resolveEffectivePiCreds();
-      if (creds.secretRequiredForNewKey) {
-        Alert.alert(
-          'API Secret Required',
-          'You changed the API Key — please also enter the matching API Secret.'
-        );
-        return;
-      }
-      if (!creds.apiKey || !creds.apiSecret) {
-        Alert.alert(
-          'Missing Credentials',
-          'Enter both your Podcast Index API Key and API Secret.'
-        );
-        return;
-      }
-      await savePodcastIndexCredentials(creds.apiKey, creds.apiSecret);
-      initialPiKeyRef.current = creds.apiKey;
-      setPiSecretInput('');
-      setPiModalVisible(false);
-      Alert.alert(
-        'Saved to Keychain',
-        'Podcast Index API v1.0 is now active for live podcast search, trending charts, and fresh artwork lookup.'
-      );
-    } catch (err) {
-      Alert.alert('Save Error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setPiBusy(false);
-    }
-  };
-
-  const handleClearPodcastIndex = async () => {
-    setPiBusy(true);
-    try {
-      await clearPodcastIndexCredentials();
-      setPiKeyInput('');
-      setPiSecretInput('');
-      Alert.alert(
-        'Credentials Cleared',
-        'Podcast Index credentials removed from OS Keychain. Spruce will use Apple Podcasts + fyyd.'
-      );
-    } finally {
-      setPiBusy(false);
-    }
-  };
 
   const formatSavedShort = (sec: number) => {
     const s = Math.max(0, Math.round(sec));
@@ -329,6 +220,13 @@ export default function GlobalSettingsScreen() {
     SMART_SPEED_LEVEL_OPTIONS.find(
       (o) => o.val === (settings.smartSpeedLevel ?? 'gentle')
     )?.label ?? 'Gentle (Natural)';
+
+  const smartSpeedLevelSubtitle =
+    (settings.smartSpeedLevel ?? 'gentle') === 'strong'
+      ? 'Strong aggressively shortens pauses for maximum time saved'
+      : settings.smartSpeedLevel === 'balanced'
+        ? 'Balanced trims moderate pauses while keeping natural rhythm'
+        : 'Gentle preserves natural pacing with zero voice clipping';
 
   const adjustIntro = (delta: number) => {
     const next = Math.max(0, Math.min(600, settings.defaultSkipIntroSeconds + delta));
@@ -478,7 +376,16 @@ export default function GlobalSettingsScreen() {
             {
               label: 'Unplayed Count',
               selected: settings.showTabBadges,
-              onPress: () => updateGlobalSettings({ showTabBadges: true }),
+              onPress: async () => {
+                const granted = await requestNotificationPermissionIfNeeded();
+                if (!granted) {
+                  Alert.alert(
+                    'Notification Permission Needed',
+                    'Allow notifications for Spruce in device settings so the unplayed count badge can appear on the app icon.'
+                  );
+                }
+                await updateGlobalSettings({ showTabBadges: true });
+              },
             },
             {
               label: 'None',
@@ -523,6 +430,14 @@ export default function GlobalSettingsScreen() {
           subtitle="Credits, auto-transcription & excluded podcasts"
           value={notesRowValue}
           onPress={() => router.push('/settings/notes')}
+          theme={theme}
+        />
+        <SettingsRow
+          icon="archive-outline"
+          title="Archive Podcasts"
+          subtitle="Back up episodes privately across feeds"
+          value={archiveEnabled ? 'On' : 'Off'}
+          onPress={() => router.push('/settings/archive')}
           isLast
           theme={theme}
         />
@@ -677,7 +592,7 @@ export default function GlobalSettingsScreen() {
         />
         <SettingsRow
           title="Smart Speed Strength"
-          subtitle="Gentle preserves natural pacing with zero voice clipping"
+          subtitle={smartSpeedLevelSubtitle}
           value={smartSpeedLevelLabel}
           onPress={() => setPicker('smartSpeedLevel')}
           theme={theme}
@@ -827,7 +742,11 @@ export default function GlobalSettingsScreen() {
         />
         <SettingsRow
           title="Single-Finger Swipe Skip"
-          subtitle="Use 1-finger swipe instead of 2-finger swipe in Player"
+          subtitle={
+            settings.gesturesEnabled
+              ? 'Use 1-finger swipe instead of 2-finger swipe in Player (requires Gestures)'
+              : 'Requires Gestures above to be enabled'
+          }
           switchValue={settings.singleFingerSwipeSkip}
           onSwitchChange={(v) => updateGlobalSettings({ singleFingerSwipeSkip: v })}
           theme={theme}
@@ -954,19 +873,6 @@ export default function GlobalSettingsScreen() {
           theme={theme}
         />
         <SettingsRow
-          title="Podcast Directory (Podcast Index)"
-          subtitle={
-            podcastIndexConfigured
-              ? 'Podcast Index API v1.0 + Apple active'
-              : 'Optional free API key for 4M+ shows & live artwork'
-          }
-          value={podcastIndexConfigured ? 'Connected' : 'Optional'}
-          onPress={() => {
-            openPodcastIndexModal().catch(() => {});
-          }}
-          theme={theme}
-        />
-        <SettingsRow
           title="Haptic Feedback"
           switchValue={settings.hapticFeedback}
           onSwitchChange={(v) => updateGlobalSettings({ hapticFeedback: v })}
@@ -982,160 +888,6 @@ export default function GlobalSettingsScreen() {
         onClose={() => setPicker(null)}
         theme={theme}
       />
-
-      {/* Podcast Index API Key & Secret Modal (stored in OS Keychain) */}
-      <Modal
-        visible={piModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setPiModalVisible(false)}
-      >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={{ flex: 1 }}
-        >
-          <Pressable
-            style={styles.modalBackdrop}
-            onPress={() => setPiModalVisible(false)}
-          >
-            <Pressable
-              style={[
-                styles.piCard,
-                {
-                  backgroundColor: theme.colors.surfaceElevated,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-              onPress={(e) => e.stopPropagation()}
-            >
-            <View style={styles.piHeaderRow}>
-              <Text style={[styles.piTitle, { color: theme.colors.text }]}>
-                Podcast Index Directory
-              </Text>
-              <TouchableOpacity
-                onPress={() => setPiModalVisible(false)}
-                hitSlop={8}
-              >
-                <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
-
-            <Text style={[styles.piDesc, { color: theme.colors.textSecondary }]}>
-              Add a free API Key &amp; Secret from Podcast Index for 4M+ open podcasts,
-              real-time trending charts, video shows, and fresh cover artwork. Stored
-              encrypted in your OS Keychain.
-            </Text>
-
-            <TouchableOpacity
-              onPress={() =>
-                Linking.openURL('https://api.podcastindex.org').catch(() => {})
-              }
-              style={styles.piLinkBtn}
-            >
-              <Ionicons name="open-outline" size={14} color={theme.colors.accent} />
-              <Text style={[styles.piLinkText, { color: theme.colors.accent }]}>
-                Get a free key at https://api.podcastindex.org
-              </Text>
-            </TouchableOpacity>
-
-            <Text style={[styles.piLabel, { color: theme.colors.textSecondary }]}>
-              API Key
-            </Text>
-            <TextInput
-              value={piKeyInput}
-              onChangeText={setPiKeyInput}
-              placeholder="Podcast Index API Key"
-              placeholderTextColor={theme.colors.textTertiary}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={[
-                styles.piInput,
-                {
-                  color: theme.colors.text,
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            />
-
-            <Text style={[styles.piLabel, { color: theme.colors.textSecondary }]}>
-              API Secret
-            </Text>
-            <TextInput
-              value={piSecretInput}
-              onChangeText={setPiSecretInput}
-              placeholder={
-                podcastIndexConfigured
-                  ? 'Saved in Keychain (enter new to replace)'
-                  : 'Podcast Index API Secret'
-              }
-              placeholderTextColor={theme.colors.textTertiary}
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={[
-                styles.piInput,
-                {
-                  color: theme.colors.text,
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            />
-
-            <View style={styles.piBtnRow}>
-              <TouchableOpacity
-                onPress={handleTestPodcastIndex}
-                disabled={piBusy}
-                style={[
-                  styles.piHalfBtn,
-                  {
-                    backgroundColor: theme.colors.accentSubtle,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                {piBusy ? (
-                  <ActivityIndicator size="small" color={theme.colors.accent} />
-                ) : (
-                  <Text style={{ color: theme.colors.accent, fontWeight: '700' }}>
-                    Test
-                  </Text>
-                )}
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                onPress={handleSavePodcastIndex}
-                disabled={piBusy}
-                style={[styles.piHalfBtn, { backgroundColor: theme.colors.accent }]}
-              >
-                <Text style={{ color: theme.colors.accentText, fontWeight: '700' }}>
-                  Save to Keychain
-                </Text>
-              </TouchableOpacity>
-            </View>
-
-            {podcastIndexConfigured ? (
-              <TouchableOpacity
-                onPress={handleClearPodcastIndex}
-                disabled={piBusy}
-                style={styles.piClearBtn}
-              >
-                <Text
-                  style={{
-                    color: theme.colors.destructive,
-                    fontSize: 13.5,
-                    fontWeight: '600',
-                  }}
-                >
-                  Clear Saved Credentials
-                </Text>
-              </TouchableOpacity>
-            ) : null}
-            </Pressable>
-          </Pressable>
-        </KeyboardAvoidingView>
-      </Modal>
     </ScrollView>
   );
 }
@@ -1182,76 +934,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     marginTop: 4,
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.52)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  piCard: {
-    width: '100%',
-    maxWidth: 400,
-    borderRadius: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 18,
-  },
-  piHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  piTitle: {
-    fontSize: 17,
-    fontWeight: '700',
-  },
-  piDesc: {
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  piLinkBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginTop: 8,
-    marginBottom: 12,
-  },
-  piLinkText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  piLabel: {
-    fontSize: 12,
-    fontWeight: '600',
-    marginTop: 6,
-    marginBottom: 4,
-  },
-  piInput: {
-    height: 40,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 10,
-    fontSize: 14,
-  },
-  piBtnRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginTop: 16,
-  },
-  piHalfBtn: {
-    flex: 1,
-    height: 40,
-    borderRadius: 9,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'transparent',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  piClearBtn: {
-    alignItems: 'center',
-    paddingTop: 14,
   },
   smartSkipRow: {
     paddingHorizontal: 16,

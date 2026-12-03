@@ -16,7 +16,7 @@ import {
 } from 'react-native';
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
+import { hapticImpact, hapticNotification, hapticSelection } from '../../engine/utils/haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
@@ -264,9 +264,9 @@ export default function NotesTabScreen() {
     try {
       const res = await runBackfillForPending();
       setBackfillModalVisible(false);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      hapticNotification();
       const parts: string[] = [];
-      if (res.readyCount > 0) parts.push(`${res.readyCount} loaded instantly from cache`);
+      if (res.readyCount > 0) parts.push(`${res.readyCount} ready now`);
       if (res.queuedCount > 0) parts.push(`${res.queuedCount} transcribing now`);
       if (res.stoppedForCredits) {
         parts.push('paused early because credit balance reached $0.00');
@@ -294,12 +294,12 @@ export default function NotesTabScreen() {
     setExportingAll(true);
     try {
       const res = await exportAllNotesMarkdown(notes);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      hapticNotification();
       Alert.alert(
         'Obsidian Export Ready',
         `Saved ${res.exportedCount} individual .md file${
           res.exportedCount === 1 ? '' : 's'
-        } in Documents/pine_notes/ and opened the share sheet.`
+        } and opened the share sheet.`
       );
     } catch (err) {
       Alert.alert(
@@ -335,7 +335,7 @@ export default function NotesTabScreen() {
           return;
         }
         if (res.action === 'downloaded') {
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+          hapticNotification();
           Alert.alert('Download Started', `Redownloading "${note.episodeTitle}"…`);
           return;
         }
@@ -399,7 +399,7 @@ export default function NotesTabScreen() {
     try {
       const res = await playClipFromNote(note, clip.startSec, clip.endSec);
       if (res.action === 'played') {
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+        hapticImpact();
         router.push('/player');
         return;
       }
@@ -441,7 +441,7 @@ export default function NotesTabScreen() {
     setExportingClipKey(clipId);
     try {
       const res = await exportAudioClipMp3(note, clip);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      hapticNotification();
       if (res.method === 'quote_fallback' && res.reason === 'private_feed') {
         // Private feed already opened quote share sheet gracefully
       }
@@ -479,7 +479,7 @@ export default function NotesTabScreen() {
       try {
         const note = await captureEpisodeNow(input);
         setCapturePickerVisible(false);
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        hapticNotification();
         if (note.status === 'ready') {
           router.push(`/note/${encodeURIComponent(note.id)}`);
         }
@@ -1039,15 +1039,15 @@ export default function NotesTabScreen() {
         {item.status === 'ready' ? (
           <View style={styles.cardFooterRow}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              {item.cachedHit ? (
+              {item.costMicros !== undefined && item.costMicros > 0 ? (
                 <Text style={[styles.microTag, { color: theme.colors.textTertiary }]}>
-                  Instant cache
+                  {formatUsdFromMicros(item.costMicros, { showSubCent: true })}
                 </Text>
-              ) : item.provider ? (
+              ) : (
                 <Text style={[styles.microTag, { color: theme.colors.textTertiary }]}>
-                  {item.provider}
+                  Ready
                 </Text>
-              ) : null}
+              )}
             </View>
             <TouchableOpacity
               onPress={(e) => {
@@ -1110,7 +1110,7 @@ export default function NotesTabScreen() {
           onPress={() => {
             const nextVal = !preferences.aiSearchEnabled;
             updatePreferences({ aiSearchEnabled: nextVal }).catch(() => {});
-            Haptics.selectionAsync().catch(() => {});
+            hapticSelection();
           }}
           style={[
             styles.aiTogglePill,
@@ -1125,7 +1125,7 @@ export default function NotesTabScreen() {
                   : theme.colors.border,
             },
           ]}
-          accessibilityLabel="Toggle AI semantic search"
+          accessibilityLabel="Toggle AI-enhanced search"
         >
           <Text
             style={[
@@ -1502,7 +1502,7 @@ export default function NotesTabScreen() {
               <View style={styles.dialogLoading}>
                 <ActivityIndicator color={theme.colors.accent} />
                 <Text style={{ color: theme.colors.textSecondary, marginTop: 8, fontSize: 13 }}>
-                  Checking global cache hits & calculating exact cost…
+                  Calculating your cost…
                 </Text>
               </View>
             ) : backfillEstimate ? (
@@ -1533,21 +1533,11 @@ export default function NotesTabScreen() {
 
                 <View style={styles.estimateRow}>
                   <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                    Instant Global Cache Hits
-                  </Text>
-                  <Text style={{ color: theme.colors.accent, fontWeight: '700', fontSize: 13 }}>
-                    {backfillEstimate.cachedCount} episode
-                    {backfillEstimate.cachedCount === 1 ? '' : 's'}
-                  </Text>
-                </View>
-
-                <View style={styles.estimateRow}>
-                  <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                    Fresh Whisper + DeepSeek 4.1
+                    Episodes to process
                   </Text>
                   <Text style={{ color: theme.colors.text, fontWeight: '600', fontSize: 13 }}>
-                    {backfillEstimate.freshCount} episode
-                    {backfillEstimate.freshCount === 1 ? '' : 's'}
+                    {backfillEstimate.cachedCount + backfillEstimate.freshCount} episode
+                    {backfillEstimate.cachedCount + backfillEstimate.freshCount === 1 ? '' : 's'}
                   </Text>
                 </View>
 

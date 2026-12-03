@@ -41,6 +41,10 @@ import {
   safeDecodeParam,
   tokenizeShowNotesHtml,
 } from '../../engine/utils/formatters';
+import {
+  resolveEpisodeArtwork,
+  resolvePodcastArtwork,
+} from '../../engine/utils/artwork';
 
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
 
@@ -292,9 +296,8 @@ export default function EpisodeDetailScreen() {
     );
   }
 
-  const podcastArtUri =
-    podcast?.settings.customArtworkUrl || podcast?.artworkUrl;
-  const artUri = episode.artworkUrl || podcastArtUri;
+  const podcastArtUri = resolvePodcastArtwork(podcast);
+  const artUri = resolveEpisodeArtwork(episode, podcast);
 
   const jumpToTimestamp = async (ms: number) => {
     try {

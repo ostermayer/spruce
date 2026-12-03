@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
+import { hapticNotification } from '../../engine/utils/haptics';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
@@ -249,7 +249,7 @@ export default function NoteDetailScreen() {
           return;
         }
         if (res.action === 'downloaded') {
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+          hapticNotification();
           Alert.alert('Download Started', `Downloading "${note.episodeTitle}"…`);
           return;
         }
@@ -332,7 +332,7 @@ export default function NoteDetailScreen() {
     if (!note) return;
     try {
       const res = await exportNoteToObsidian(note, episodeBookmarks);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      hapticNotification();
       if (res.method === 'obsidian_uri') {
         Alert.alert('Opened in Obsidian', `Sent "${res.filename}" directly to Obsidian.`);
       }
@@ -361,7 +361,7 @@ export default function NoteDetailScreen() {
     try {
       const copied = await copyNoteMarkdown(note, episodeBookmarks);
       if (copied) {
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        hapticNotification();
         setCopiedMd(true);
         if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = setTimeout(() => setCopiedMd(false), 2200);
@@ -379,7 +379,7 @@ export default function NoteDetailScreen() {
     setRetrying(true);
     try {
       await retryNote(note.episodeKey);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      hapticNotification();
     } catch (err) {
       if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
         setCreditsModalVisible(true);
@@ -482,14 +482,9 @@ export default function NoteDetailScreen() {
               </Text>
               {note.costMicros !== undefined ? (
                 <Text style={[styles.metaSub, { color: theme.colors.textTertiary }]}>
-                  {note.cachedHit
-                    ? `Instant global cache hit (${formatUsdFromMicros(note.costMicros, {
-                        showSubCent: true,
-                      })})`
-                    : `Generated via ${note.provider || 'DeepSeek 4.1'} (${formatUsdFromMicros(
-                        note.costMicros,
-                        { showSubCent: true }
-                      )})`}
+                  {note.costMicros > 0
+                    ? formatUsdFromMicros(note.costMicros, { showSubCent: true })
+                    : 'Ready'}
                 </Text>
               ) : null}
             </View>
@@ -627,13 +622,11 @@ export default function NoteDetailScreen() {
             <ActivityIndicator size="large" color={theme.colors.accent} />
             <Text style={[styles.stateTitle, { color: theme.colors.text }]}>
               {note.status === 'processing'
-                ? 'Transcribing & Writing Notes…'
-                : 'Queued for Real-Time Transcription…'}
+                ? 'Generating notes and transcript…'
+                : 'Getting your notes ready…'}
             </Text>
             <Text style={[styles.stateBody, { color: theme.colors.textSecondary }]}>
-              {note.provider
-                ? `Running on ${note.provider} (Whisper + DeepSeek 4.1). Usually ready in seconds.`
-                : 'Real-time Whisper + DeepSeek 4.1 processing. Usually ready in seconds.'}
+              Generating notes and transcript — usually ready in under a minute.
             </Text>
             <TouchableOpacity
               disabled={checkingJob}
@@ -734,7 +727,7 @@ export default function NoteDetailScreen() {
                   icon="bookmark"
                   iconColor={theme.colors.starred}
                   title={`Your Bookmarks (${correlatedBookmarks.length})`}
-                  subtitle="Correlated 100% on-device"
+                  subtitle="Matched from your own bookmarks"
                   theme={theme}
                 />
 
@@ -1142,11 +1135,10 @@ export default function NoteDetailScreen() {
                     lineHeight: 17,
                   }}
                 >
-                  Saved permanently on-device as{' '}
                   <Text style={{ color: theme.colors.text, fontWeight: '600' }}>
-                    Documents/pine_notes/{mdFilename}
+                    Saved on this device
                   </Text>{' '}
-                  (yours forever, even at $0.00 balance).
+                  — yours to keep, even with no credits left.
                 </Text>
               </View>
 

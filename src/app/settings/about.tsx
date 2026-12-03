@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
@@ -56,10 +56,18 @@ export default function AboutDiagnosticsScreen() {
         </Text>
       </View>
 
-      <GroupedSection title="Downcast Player Gesture Guide" theme={theme}>
+      <GroupedSection
+        title="Player Gestures & Controls"
+        footer={
+          settings.gesturesEnabled
+            ? `Swipe skip currently requires ${settings.singleFingerSwipeSkip ? '1 finger' : '2 fingers'} (configurable in Settings → Player Controls).`
+            : 'Player gestures are currently turned off in Settings → Player Controls.'
+        }
+        theme={theme}
+      >
         <SettingsRow
           icon="finger-print-outline"
-          title="Double-Tap Notes or Artwork"
+          title="Double-Tap Center or 2-Finger Tap (2x)"
           subtitle="Toggle Play / Pause without looking at controls"
           theme={theme}
         />
@@ -67,8 +75,8 @@ export default function AboutDiagnosticsScreen() {
           icon="arrow-forward-outline"
           title={
             settings.singleFingerSwipeSkip
-              ? 'Single-Finger Swipe Right'
-              : 'Two-Finger Swipe Right'
+              ? 'Tap Right or 1-Finger Swipe Right'
+              : 'Tap Right or 2-Finger Swipe Right'
           }
           subtitle={`Skip forward ${settings.skipForwardSeconds}s`}
           theme={theme}
@@ -77,8 +85,8 @@ export default function AboutDiagnosticsScreen() {
           icon="arrow-back-outline"
           title={
             settings.singleFingerSwipeSkip
-              ? 'Single-Finger Swipe Left'
-              : 'Two-Finger Swipe Left'
+              ? 'Tap Left or 1-Finger Swipe Left'
+              : 'Tap Left or 2-Finger Swipe Left'
           }
           subtitle={`Skip backward ${settings.skipBackwardSeconds}s`}
           theme={theme}
@@ -86,7 +94,18 @@ export default function AboutDiagnosticsScreen() {
         <SettingsRow
           icon="speedometer-outline"
           title="Speed (1¼X) & Smart Speed (⚡)"
-          subtitle="Tap speed for granular 0.5x–2.0x audio (3.0x video) & Smart Speed; hold speed to cycle presets; tap ⚡ to toggle silence trimming"
+          subtitle="Tap speed for 0.5x–3.0x controls; hold to cycle presets; tap ⚡ for silence trimming"
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
+
+      <GroupedSection title="Website & Support" theme={theme}>
+        <SettingsRow
+          icon="globe-outline"
+          title="Spruce Website"
+          value="spruceapp.fm"
+          onPress={() => Linking.openURL('https://spruceapp.fm').catch(() => {})}
           isLast
           theme={theme}
         />

@@ -17,9 +17,14 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
+import { NotificationFeedbackType, ImpactFeedbackStyle } from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PineTheme } from '../theme/theme';
+import {
+  hapticImpact,
+  hapticNotification,
+  hapticSelection,
+} from '../engine/utils/haptics';
 import {
   buildBoostagramPayload,
   buildKeysendFallbackInfo,
@@ -314,9 +319,7 @@ export function BoostZapModal({
         const key = awaitingReturnKeyRef.current;
         awaitingReturnKeyRef.current = null;
         setPaidKeys((prev) => ({ ...prev, [key]: true }));
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
-          () => {}
-        );
+        hapticNotification(NotificationFeedbackType.Success);
       }
     });
 
@@ -347,9 +350,7 @@ export function BoostZapModal({
     async (text: string, label: string, shareTitle: string) => {
       try {
         Clipboard.setString(text);
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
-          () => {}
-        );
+        hapticNotification(NotificationFeedbackType.Success);
         flashCopied(label);
       } catch {
         // Fallback to native share sheet if OS clipboard is unavailable
@@ -366,7 +367,7 @@ export function BoostZapModal({
   const handleSelectPreset = useCallback((sats: number) => {
     setSelectedSats(sats);
     setCustomSatsInput(String(sats));
-    Haptics.selectionAsync().catch(() => {});
+    hapticSelection();
   }, []);
 
   const handleCustomSatsChange = useCallback((text: string) => {
@@ -413,9 +414,7 @@ export function BoostZapModal({
             ? err.message
             : 'Unable to fetch Lightning invoice for this recipient.';
         setErrorMessage(`${entry.alloc.recipient.name}: ${msg}`);
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(
-          () => {}
-        );
+        hapticNotification(NotificationFeedbackType.Error);
         return null;
       } finally {
         if (abortRef.current === controller) {
@@ -463,7 +462,7 @@ export function BoostZapModal({
       entry: { alloc: ValueSplitAllocation; key: string },
       forceFresh = false
     ) => {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      hapticImpact(ImpactFeedbackStyle.Medium);
       const invoice = await ensureInvoiceForRecipient(entry, forceFresh);
       if (!invoice) return;
       await launchBolt11InWallet(
@@ -503,7 +502,7 @@ export function BoostZapModal({
       const preferZeus = selectedWallet.id === 'zeusln' || zeusInstalled;
       const primaryUrl = preferZeus ? info.zeusDeepLinkUrl : info.deepLinkUrl;
 
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      hapticImpact(ImpactFeedbackStyle.Medium);
       // Copy optional Boostagram message to clipboard so users can paste it
       // directly into Zeus's Keysend message field after entering the sat amount.
       const trimmedBoostMsg = message.trim();
@@ -561,7 +560,7 @@ export function BoostZapModal({
 
   const togglePaidManually = useCallback((key: string) => {
     setPaidKeys((prev) => ({ ...prev, [key]: !prev[key] }));
-    Haptics.selectionAsync().catch(() => {});
+    hapticSelection();
   }, []);
 
   const nextUnpaidEntry = useMemo(
@@ -947,7 +946,7 @@ export function BoostZapModal({
                       activeOpacity={0.75}
                       onPress={() => {
                         setSelectedWalletId(wallet.id);
-                        Haptics.selectionAsync().catch(() => {});
+                        hapticSelection();
                       }}
                       style={[
                         styles.walletChip,

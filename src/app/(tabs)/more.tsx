@@ -16,6 +16,7 @@ import { getDeviceDiskInfo } from '../../engine/downloads/downloadManager';
 import { isAnyCloudBackupEnabled } from '../../engine/storage/cloudBackup';
 import {
   formatUsdFromMicros,
+  isPodcastExcludedFromNotes,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { formatFileSize } from '../../engine/utils/formatters';
@@ -32,12 +33,25 @@ export default function MoreTabScreen() {
   const settings = usePineStore((s) => s.settings);
   const pearRuntime = usePineStore((s) => s.pearRuntime);
   const notesWallet = usePineNotesStore((s) => s.wallet);
-  const notesExcludedCount = usePineNotesStore(
-    (s) => s.preferences.excludedFeedUrls?.length ?? 0
+  const notesExcludedFeedUrls = usePineNotesStore(
+    (s) => s.preferences.excludedFeedUrls
+  );
+  const notesArchiveEnabled = usePineNotesStore(
+    (s) => s.archivePreferences?.enabled ?? false
   );
   const notesInitialized = usePineNotesStore((s) => s.initialized);
   const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
   const theme = usePineTheme(settings.theme);
+
+  const notesExcludedCount = useMemo(
+    () =>
+      podcasts.filter(
+        (p) =>
+          !p.isImportedMedia &&
+          isPodcastExcludedFromNotes(p.feedUrl, notesExcludedFeedUrls)
+      ).length,
+    [podcasts, notesExcludedFeedUrls]
+  );
 
   useEffect(() => {
     if (!notesInitialized) {
@@ -74,7 +88,8 @@ export default function MoreTabScreen() {
 
   const syncValue = useMemo(() => {
     if (!settings.pearSync.enabled) {
-      return settings.gpodder.enabled ? 'gPodder' : 'Off';
+      if (!settings.gpodder.enabled) return 'Off';
+      return settings.gpodder.serverType === 'nextcloud' ? 'Nextcloud' : 'gPodder';
     }
     if (pearRuntime.status === 'connected') {
       return `${pearRuntime.peerCount} peer${pearRuntime.peerCount === 1 ? '' : 's'}`;
@@ -92,10 +107,10 @@ export default function MoreTabScreen() {
     const cb = settings.cloudBackup;
     if (!isAnyCloudBackupEnabled(cb)) return 'Off';
     const hasBackup =
-      cb.settings.lastBackedUpAt ||
-      cb.episodes.lastBackedUpAt ||
-      cb.podcasts.lastBackedUpAt ||
-      cb.playlists.lastBackedUpAt;
+      (cb.settings.enabled && cb.settings.lastBackedUpAt) ||
+      (cb.episodes.enabled && cb.episodes.lastBackedUpAt) ||
+      (cb.podcasts.enabled && cb.podcasts.lastBackedUpAt) ||
+      (cb.playlists.enabled && cb.playlists.lastBackedUpAt);
     return hasBackup ? 'Up to date' : 'On';
   }, [settings.cloudBackup]);
 
@@ -127,6 +142,7 @@ export default function MoreTabScreen() {
         <SettingsRow
           title="Appearance & Style"
           onPress={() => router.push('/settings/appearance')}
+          showChevron
           rightElement={
             <View style={styles.styleSwatchRow}>
               <View
@@ -181,6 +197,12 @@ export default function MoreTabScreen() {
           title="Notes & Transcripts"
           value={notesSummaryValue}
           onPress={() => router.push('/settings/notes')}
+          theme={theme}
+        />
+        <SettingsRow
+          title="Archive Podcasts"
+          value={notesArchiveEnabled ? 'On' : 'Off'}
+          onPress={() => router.push('/settings/archive')}
           theme={theme}
         />
         <SettingsRow

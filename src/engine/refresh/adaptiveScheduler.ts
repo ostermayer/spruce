@@ -84,9 +84,12 @@ export function computeNextRefreshAtSuccess(params: {
     };
   }
 
-  // Daily / news feeds (cadence <= 36h) stay crisp at base interval (capped at 30m)
+  // Daily / news feeds (cadence <= 36h) stay crisp at base interval (capped at 30m only when base <= 2h)
   if (cadenceMs !== undefined && cadenceMs <= 36 * HOUR_MS) {
-    const brisk = Math.max(MIN_REFRESH_INTERVAL_MS, Math.min(baseMs, 30 * MINUTE_MS));
+    const brisk =
+      baseMs <= 2 * HOUR_MS
+        ? Math.max(MIN_REFRESH_INTERVAL_MS, Math.min(baseMs, 30 * MINUTE_MS))
+        : baseMs;
     return { nextRefreshAt: now + brisk, estimatedCadenceMs: cadenceMs };
   }
 
@@ -98,7 +101,7 @@ export function computeNextRefreshAtSuccess(params: {
     if (msUntilExpected <= 6 * HOUR_MS) {
       return { nextRefreshAt: now + baseMs, estimatedCadenceMs: cadenceMs };
     }
-    const relaxed = Math.min(4 * HOUR_MS, Math.max(baseMs, baseMs * 2));
+    const relaxed = Math.max(baseMs, Math.min(4 * HOUR_MS, baseMs * 2));
     return { nextRefreshAt: now + relaxed, estimatedCadenceMs: cadenceMs };
   }
 

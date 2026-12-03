@@ -137,7 +137,9 @@ function handleCustomSchemeLink(url: string) {
       ? store.podcasts.find((p) => p.id === currentEpForSpeed.podcastId)
       : undefined;
     const preservePerShowSpeed = Boolean(
-      currentPodForSpeed && currentPodForSpeed.settings.playbackSpeed !== null
+      currentPodForSpeed &&
+        currentPodForSpeed.settings.playbackSpeed !== null &&
+        currentPodForSpeed.settings.playbackSpeed !== undefined
     );
 
     if (host === 'set-speed') {
@@ -171,7 +173,9 @@ function handleCustomSchemeLink(url: string) {
     if (host === 'play-playlist' && pathId) {
       store
         .playPlaylist(pathId)
-        .then(() => router.push('/player'))
+        .then((ok) => {
+          if (ok) router.push('/player');
+        })
         .catch(() => {});
       return;
     }
@@ -479,7 +483,7 @@ export default function RootLayout() {
     (url: string) => {
       if (url.startsWith('file://') || url.startsWith('content://')) {
         handleIncomingDocumentFile(url).catch(() => {});
-      } else if (url.startsWith('spruce://') || url.startsWith('pine://')) {
+      } else if (/^(spruce|pine):\/\//i.test(url)) {
         handleCustomSchemeLink(url);
       }
     },
@@ -601,6 +605,10 @@ export default function RootLayout() {
               <Stack.Screen
                 name="settings/notes"
                 options={{ title: 'Notes & Transcripts', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
+                name="settings/archive"
+                options={{ title: 'Archive Podcasts', headerBackTitle: 'Back' }}
               />
               <Stack.Screen
                 name="settings/tools"

@@ -17,6 +17,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
+import { hapticImpact, hapticNotification } from '../engine/utils/haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DARK_THEME, PineTheme } from '../theme/theme';
 import { PineLogo } from './PineLogo';
@@ -166,9 +167,7 @@ export function ZapstoreUnlockModal({
       try {
         if (Clipboard && typeof Clipboard.setString === 'function') {
           Clipboard.setString(text);
-          Haptics.notificationAsync(
-            Haptics.NotificationFeedbackType.Success
-          ).catch(() => {});
+          hapticNotification();
           flashCopied(key);
           return;
         }
@@ -208,9 +207,7 @@ export function ZapstoreUnlockModal({
       setInvoiceStatus('Settled');
       setPhase('unlocked');
       setErrorMessage(null);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
-        () => {}
-      );
+      hapticNotification();
       onUnlocked(normalized);
     },
     [isPreview, onUnlocked]
@@ -413,7 +410,7 @@ export function ZapstoreUnlockModal({
   const handlePayWithWallet = useCallback(async () => {
     if (!invoice) return;
     setWalletHint(null);
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    hapticImpact(Haptics.ImpactFeedbackStyle.Medium);
 
     try {
       const uri = buildLightningPaymentUri(invoice.bolt11);
@@ -421,7 +418,7 @@ export function ZapstoreUnlockModal({
     } catch {
       setShowInvoiceDetails(true);
       setWalletHint(
-        'No Lightning wallet app handled the link automatically. Copy the BOLT11 invoice or open the BTCPay Checkout QR below.'
+        'No Lightning wallet app handled the link automatically. Copy the Lightning invoice or open the payment QR below.'
       );
     }
   }, [invoice]);
@@ -431,14 +428,14 @@ export function ZapstoreUnlockModal({
     try {
       await Linking.openURL(invoice.checkoutLink);
     } catch {
-      setWalletHint('Could not open browser checkout. Copy the BOLT11 invoice instead.');
+      setWalletHint('Could not open browser checkout. Copy the Lightning invoice instead.');
     }
   }, [invoice]);
 
   const handleRestore = useCallback(async () => {
     const trimmed = restoreInput.trim();
     if (!trimmed) {
-      setRestoreError('Paste your BTCPay Invoice ID or PINE1 receipt code.');
+      setRestoreError('Paste your invoice ID or receipt code.');
       return;
     }
 
@@ -540,8 +537,8 @@ export function ZapstoreUnlockModal({
               <View style={styles.heroTitleCol}>
                 <Text style={styles.heroTitle}>
                   {phase === 'unlocked'
-                    ? 'Pine Unlocked'
-                    : `Unlock Pine — ${formattedPriceUsd} in sats`}
+                    ? 'Spruce Unlocked'
+                    : `Unlock Spruce — ${formattedPriceUsd} in sats`}
                 </Text>
                 <Text style={styles.heroSubtitle}>
                   One-time payment • No subscription • Zero tracking
@@ -555,7 +552,7 @@ export function ZapstoreUnlockModal({
                   {formatSatsAmount(invoice.amountSats)}
                 </Text>
                 <Text style={styles.satsQuoteSub}>
-                  Live {formattedPriceUsd} USD rate via BTCPay Server
+                  Based on the live {formattedPriceUsd} USD rate
                 </Text>
               </View>
             ) : phase === 'loading' ? (
@@ -684,7 +681,7 @@ export function ZapstoreUnlockModal({
                     copyTextSafe(
                       receipt.invoiceId,
                       'invoiceId',
-                      'Pine Unlock Invoice ID'
+                      'Spruce Unlock Invoice ID'
                     )
                   }
                 >
@@ -711,7 +708,7 @@ export function ZapstoreUnlockModal({
                       copyTextSafe(
                         receiptCode,
                         'receiptCode',
-                        'Pine Zapstore Unlock Receipt'
+                        'Spruce Unlock Receipt'
                       )
                     }
                   >
@@ -733,7 +730,7 @@ export function ZapstoreUnlockModal({
                 style={[styles.helperFootnote, { color: theme.colors.textTertiary }]}
               >
                 Save your Invoice ID or Receipt Code (or enable Google Backup) to
-                restore Pine free on any future device.
+                restore Spruce free on any future device.
               </Text>
 
               {onClose ? (
@@ -843,7 +840,7 @@ export function ZapstoreUnlockModal({
                     color={theme.colors.accent}
                   />
                   <Text style={[styles.disclosureText, { color: theme.colors.text }]}>
-                    Copy BOLT11 Invoice or Open QR Checkout
+                    Copy Lightning Invoice or Open QR Code
                   </Text>
                 </View>
                 <Ionicons
@@ -886,7 +883,7 @@ export function ZapstoreUnlockModal({
                         copyTextSafe(
                           invoice.bolt11,
                           'bolt11',
-                          'Pine Lightning Unlock Invoice'
+                          'Spruce Lightning Unlock Invoice'
                         )
                       }
                     >
@@ -961,7 +958,7 @@ export function ZapstoreUnlockModal({
                 style={[styles.panelSubtext, { color: theme.colors.textSecondary }]}
               >
                 Lightning invoices expire after 15 minutes to keep the satoshi quote
-                accurate. Generate a fresh invoice to unlock Pine.
+                accurate. Generate a fresh invoice to unlock Spruce.
               </Text>
               <TouchableOpacity
                 style={[styles.primaryBtn, { marginTop: 14 }]}
@@ -998,9 +995,8 @@ export function ZapstoreUnlockModal({
               <Text
                 style={[styles.panelSubtext, { color: theme.colors.textSecondary }]}
               >
-                Spruce&apos;s BTCPay Server unlock endpoint is online, waiting on
-                final store activation. Please retry shortly, or restore an existing
-                unlock receipt below.
+                Unlock isn&apos;t available just yet. Please try again shortly, or
+                restore an existing unlock receipt below.
               </Text>
               <TouchableOpacity
                 style={[styles.primaryBtn, { marginTop: 14 }]}
@@ -1086,8 +1082,8 @@ export function ZapstoreUnlockModal({
                       { color: theme.colors.textSecondary },
                     ]}
                   >
-                    Already unlocked Pine on another device? Paste your BTCPay Invoice
-                    ID or PINE1 receipt code to unlock immediately.
+                    Already unlocked Spruce on another device? Paste your invoice ID
+                    or receipt code to unlock immediately.
                   </Text>
                   <TextInput
                     value={restoreInput}
@@ -1095,7 +1091,7 @@ export function ZapstoreUnlockModal({
                       setRestoreInput(t);
                       if (restoreError) setRestoreError(null);
                     }}
-                    placeholder="Invoice ID or PINE1.…"
+                    placeholder="Invoice ID or receipt code"
                     placeholderTextColor={theme.colors.textTertiary}
                     autoCapitalize="none"
                     autoCorrect={false}
@@ -1152,8 +1148,8 @@ export function ZapstoreUnlockModal({
           ) : null}
 
           <Text style={[styles.footerNote, { color: theme.colors.textTertiary }]}>
-            Powered by BTCPay Server • Non-custodial Lightning checkout • Paid
-            App Store & Google Play builds are unlocked automatically.
+            Secure Lightning checkout • Paid App Store & Google Play builds are
+            unlocked automatically.
           </Text>
         </ScrollView>
       </KeyboardAvoidingView>

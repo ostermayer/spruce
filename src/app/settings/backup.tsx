@@ -84,6 +84,7 @@ export default function CloudBackupScreen() {
     (s) => s.setCloudBackupCategoryEnabled
   );
   const runCloudBackupNow = usePineStore((s) => s.runCloudBackupNow);
+  const restoreFromOsCloudBackup = usePineStore((s) => s.restoreFromOsCloudBackup);
   const exportFullBackupJson = usePineStore((s) => s.exportFullBackupJson);
   const importFullBackupJson = usePineStore((s) => s.importFullBackupJson);
 
@@ -170,8 +171,8 @@ export default function CloudBackupScreen() {
 
   const backupFooter =
     Platform.OS === 'ios'
-      ? 'Automatic iCloud Device Backup protects your Spruce library if you lose or replace your iPhone. Downloaded audio/video files and Pear sync cache are automatically excluded from iCloud Backup so backups stay tiny and reliable. This is for lost-phone backup & restore — not live multi-device sync.'
-      : 'Automatic Google Auto Backup protects your Spruce library if you lose or replace your Android phone. Downloaded audio/video files and Pear sync cache are excluded so backups always stay well inside Google Backup’s 25 MB quota. This is for lost-phone backup & restore — not live multi-device sync.';
+      ? 'Automatic iCloud Device Backup protects your Spruce library and your Pine Notes Credits recovery key if you lose or replace your iPhone. Downloaded audio/video files and temporary sync data are automatically excluded so backups stay tiny and reliable. This is for lost-phone backup & restore — not live multi-device sync.'
+      : 'Automatic Google Auto Backup protects your Spruce library and your Pine Notes Credits recovery key if you lose or replace your Android phone. Downloaded audio/video files and temporary sync data are excluded so backups stay compact. This is for lost-phone backup & restore — not live multi-device sync.';
 
   return (
     <ScrollView
@@ -257,15 +258,27 @@ export default function CloudBackupScreen() {
           ]}
         >
           {backingUp ? (
-            <ActivityIndicator size="small" color={theme.colors.accentText} />
+            <ActivityIndicator
+              size="small"
+              color={anyEnabled ? theme.colors.accentText : theme.colors.textTertiary}
+            />
           ) : (
             <Ionicons
               name="cloud-upload-outline"
               size={19}
-              color={theme.colors.accentText}
+              color={anyEnabled ? theme.colors.accentText : theme.colors.textTertiary}
             />
           )}
-          <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+          <Text
+            style={[
+              styles.primaryBtnText,
+              {
+                color: anyEnabled
+                  ? theme.colors.accentText
+                  : theme.colors.textTertiary,
+              },
+            ]}
+          >
             {backingUp ? 'Updating Backup…' : 'Back Up Now'}
           </Text>
         </TouchableOpacity>
@@ -277,10 +290,52 @@ export default function CloudBackupScreen() {
         ) : null}
       </View>
 
+      {snapshotInfo.exists ? (
+        <GroupedSection title="Device Recovery Snapshot" theme={theme}>
+          <SettingsRow
+            icon="cloud-download-outline"
+            title={`Restore from ${providerLabel}`}
+            subtitle="Restore saved settings, shows, playlists, progress & Credits key"
+            onPress={() => {
+              if (backingUp || driveBusy) return;
+              Alert.alert(
+                `Restore from ${providerLabel}`,
+                'Restore your Spruce library, settings, and Pine Notes Credits key from the saved device backup snapshot?',
+                [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Restore',
+                    onPress: async () => {
+                      setBackingUp(true);
+                      try {
+                        const res = await restoreFromOsCloudBackup();
+                        Alert.alert(
+                          'Backup Restored',
+                          `Restored ${res.podcastsRestored} podcast(s), ${res.playlistsRestored} playlist(s), and ${res.episodeStatesApplied} episode state(s).`
+                        );
+                      } catch (err) {
+                        Alert.alert(
+                          'Restore Error',
+                          err instanceof Error ? err.message : String(err)
+                        );
+                      } finally {
+                        setBackingUp(false);
+                      }
+                    },
+                  },
+                ]
+              );
+            }}
+            isLast
+            theme={theme}
+          />
+        </GroupedSection>
+      ) : null}
+
       {/* 1-Tap Manual File Export / Restore to iCloud Drive or Google Drive */}
       <GroupedSection
         title={`Manual ${driveLabel} Copy`}
-        footer={`Save a portable .json copy directly to ${driveLabel} or Files, or restore a previous backup file anytime. Private feed passwords and P2P keys stay encrypted in OS Keychain.`}
+        footer={`Save a portable .json copy directly to ${driveLabel} or Files, or restore a previous backup file anytime. Private feed passwords and P2P keys remain stored securely on this device.`}
         theme={theme}
       >
         <SettingsRow

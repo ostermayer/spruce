@@ -17,11 +17,14 @@ import * as SecureStore from 'expo-secure-store';
 import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import {
   AUDIO_FP_FULL_THRESHOLD,
+  ArchivedEpisodeItem,
+  ArchivePreferences,
   AUDIO_FP_SLICE_BYTES,
   BookmarkLike,
   buildObsidianFilename,
   canonicalizeUrlWithoutQuery,
   computeAudioFingerprintHash,
+  DEFAULT_ARCHIVE_PREFERENCES,
   DEFAULT_NOTES_PREFERENCES,
   DEFAULT_NOTES_PRICING,
   EMPTY_NOTES_WALLET,
@@ -31,6 +34,8 @@ import {
   isValidEpisodeKey,
   microsToUsd,
   normalizeAdSegments,
+  normalizeArchivedEpisodeItem,
+  normalizeArchivePreferences,
   normalizeCreditKey,
   normalizeExcludedFeedUrls,
   NOTES_CREDIT_KEY_STORAGE_KEY,
@@ -53,6 +58,8 @@ const NOTES_SCHEMA_VERSION = 3;
 export const PINE_NOTES_DIR_NAME = 'pine_notes';
 const CREDIT_KEY_FALLBACK_FILENAME = `${NOTES_CREDIT_KEY_STORAGE_KEY}.json`;
 const NOTES_PENDING_TOPUPS_KEY = 'pine_notes_pending_topups_v1';
+const NOTES_ARCHIVE_PREFS_KEY = 'pine_notes_archive_prefs_v1';
+const NOTES_ARCHIVE_CACHE_KEY = 'pine_notes_archive_cache_v1';
 
 export interface PendingTopupRecord {
   invoiceId: string;
@@ -468,7 +475,7 @@ export async function computeLocalFileAudioHash(
 }
 
 // ---------------------------------------------------------------------------
-// Anonymous Credit Key (`pine_...`) Resilient Persistence
+// Anonymous Credit Key Resilient Persistence
 // ---------------------------------------------------------------------------
 
 function getFallbackCreditKeyFile(): File | null {
@@ -505,7 +512,7 @@ export async function loadPersistedCreditKey(): Promise<string | null> {
 export async function savePersistedCreditKey(creditKey: string): Promise<void> {
   const valid = normalizeCreditKey(creditKey);
   if (!valid) {
-    throw new Error('Cannot save invalid Notes & Transcripts credit key.');
+    throw new Error('Cannot save an invalid recovery key.');
   }
 
   let savedSecure = false;
@@ -813,6 +820,56 @@ export const NotesStorage = {
       await db.runAsync(
         'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         [NOTES_PREFS_KEY, JSON.stringify(normalized)]
+      );
+    });
+  },
+
+  async loadArchivePreferences(): Promise<ArchivePreferences> {
+    const db = await getNotesDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM notes_kv WHERE key = ?',
+      [NOTES_ARCHIVE_PREFS_KEY]
+    );
+    if (!row?.value) {
+      return { ...DEFAULT_ARCHIVE_PREFERENCES, excludedFeedUrls: [] };
+    }
+    return normalizeArchivePreferences(safeJsonParse<unknown>(row.value, null));
+  },
+
+  async saveArchivePreferences(prefs: ArchivePreferences): Promise<void> {
+    const normalized = normalizeArchivePreferences(prefs);
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      await db.runAsync(
+        'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        [NOTES_ARCHIVE_PREFS_KEY, JSON.stringify(normalized)]
+      );
+    });
+  },
+
+  /** Local cache of the last known archive list so the Archive screen opens instantly/offline. */
+  async loadArchivedEpisodes(): Promise<ArchivedEpisodeItem[]> {
+    const db = await getNotesDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM notes_kv WHERE key = ?',
+      [NOTES_ARCHIVE_CACHE_KEY]
+    );
+    const parsed = safeJsonParse<unknown[]>(row?.value, []);
+    if (!Array.isArray(parsed)) return [];
+    const out: ArchivedEpisodeItem[] = [];
+    for (const raw of parsed) {
+      const item = normalizeArchivedEpisodeItem(raw);
+      if (item) out.push(item);
+    }
+    return out;
+  },
+
+  async saveArchivedEpisodes(items: ArchivedEpisodeItem[]): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      await db.runAsync(
+        'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        [NOTES_ARCHIVE_CACHE_KEY, JSON.stringify(items.slice(0, 5000))]
       );
     });
   },

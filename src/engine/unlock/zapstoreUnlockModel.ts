@@ -395,7 +395,7 @@ export function parseRestoreInput(raw: string): ParsedRestoreInput | null {
 export function buildLightningPaymentUri(bolt11: string): string {
   const cleaned = bolt11.trim().replace(/^lightning:/i, '');
   if (!BOLT11_RE.test(cleaned)) {
-    throw new Error('Invalid BOLT11 Lightning invoice.');
+    throw new Error('Invalid Lightning invoice.');
   }
   return `lightning:${cleaned}`;
 }
@@ -432,7 +432,7 @@ export function parseUnlockInvoiceResponse(raw: unknown): UnlockInvoice {
   if (!isValidBolt11Invoice(obj.bolt11)) {
     throw new UnlockApiError(
       'SERVER_ERROR',
-      'Server returned an invalid Lightning BOLT11 invoice.'
+      'Server returned an invalid Lightning invoice.'
     );
   }
   const bolt11 = obj.bolt11.trim().replace(/^lightning:/i, '');
@@ -711,7 +711,7 @@ export async function restoreUnlockPurchase(
     if (!parsed) {
       throw new UnlockApiError(
         'INVALID_INPUT',
-        'Enter a valid BTCPay Invoice ID or PINE1 receipt code.'
+        'Enter a valid invoice ID or receipt code.'
       );
     }
     payload =

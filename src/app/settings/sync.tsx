@@ -78,6 +78,7 @@ export default function SyncBackupSettingsScreen() {
   const [password, setPassword] = useState('');
   const [deviceId, setDeviceId] = useState(settings.gpodder.deviceId);
   const [testingGPodder, setTestingGPodder] = useState(false);
+  const [ioBusy, setIoBusy] = useState(false);
 
   // Sync local form state when backup restore changes settings
   useEffect(() => {
@@ -98,6 +99,7 @@ export default function SyncBackupSettingsScreen() {
 
   // ── Pear / Holepunch P2P Actions ────────────────────────────────────────────
   const handleCreatePearGroup = async () => {
+    if (pearBusy) return;
     setPearBusy(true);
     try {
       const { pairingLink } = await createPearSyncGroup();
@@ -125,6 +127,7 @@ export default function SyncBackupSettingsScreen() {
   };
 
   const handleJoinPearGroup = async () => {
+    if (pearBusy) return;
     const trimmed = joinKeyInput.trim();
     if (!trimmed) {
       Alert.alert(
@@ -176,9 +179,17 @@ export default function SyncBackupSettingsScreen() {
   };
 
   const handleTriggerPearSync = async () => {
+    if (pearBusy) return;
     setPearBusy(true);
     try {
       await triggerPearSyncNow();
+      const peers = usePineStore.getState().pearRuntime.peerCount;
+      Alert.alert(
+        peers > 0 ? 'P2P Sync Sent' : 'Sync Queued',
+        peers > 0
+          ? `Shared latest library snapshot with ${peers} connected peer${peers === 1 ? '' : 's'}.`
+          : 'No peers are currently connected. Your latest changes will sync automatically when another device comes online.'
+      );
     } catch (err) {
       Alert.alert('Pear Sync Error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -210,34 +221,44 @@ export default function SyncBackupSettingsScreen() {
   };
 
   // ── Optional gPodder / Nextcloud Actions ────────────────────────────────────
-  const isSameSavedGPodderIdentity = (nextUrl: string, nextUser: string): boolean =>
-    canonicalizeGPodderServerUrl(nextUrl) ===
-      canonicalizeGPodderServerUrl(settings.gpodder.serverUrl) &&
-    nextUser.trim() === (settings.gpodder.username || '').trim();
+  const isSameSavedGPodderIdentity = (nextUrl: string, nextUser: string): boolean => {
+    const live = usePineStore.getState().settings.gpodder;
+    return (
+      canonicalizeGPodderServerUrl(nextUrl) ===
+        canonicalizeGPodderServerUrl(live.serverUrl) &&
+      nextUser.trim() === (live.username || '').trim()
+    );
+  };
 
-  const persistGPodderFields = async (enabledOverride?: boolean) => {
-    const nextUrl = serverUrl.trim() || 'https://gpodder.net';
+  const persistGPodderFields = async (opts?: {
+    enabledOverride?: boolean;
+    serverType?: GPodderServerType;
+    serverUrl?: string;
+  }) => {
+    const live = usePineStore.getState().settings.gpodder;
+    const effectiveType = opts?.serverType ?? serverType;
+    const rawUrl = opts?.serverUrl !== undefined ? opts.serverUrl : serverUrl;
+    const nextUrl =
+      rawUrl.trim() || (effectiveType === 'gpodder' ? 'https://gpodder.net' : '');
     const nextUser = username.trim();
     const sameIdentity = isSameSavedGPodderIdentity(nextUrl, nextUser);
 
-    let hasPassword = sameIdentity ? settings.gpodder.hasPassword : false;
+    let hasPassword = sameIdentity ? live.hasPassword : false;
     if (password.length > 0) {
       await SecureSecrets.setGPodderPassword(password);
+      setPassword('');
       hasPassword = true;
-    } else if (!sameIdentity) {
-      await SecureSecrets.setGPodderPassword(undefined);
-      hasPassword = false;
     }
 
     await updateGlobalSettings({
       gpodder: {
-        ...settings.gpodder,
-        enabled: hasPassword ? (enabledOverride ?? settings.gpodder.enabled) : false,
-        serverType,
+        ...live,
+        enabled: hasPassword ? (opts?.enabledOverride ?? live.enabled) : false,
+        serverType: effectiveType,
         serverUrl: nextUrl,
         username: nextUser,
         hasPassword,
-        deviceId: deviceId.trim() || settings.gpodder.deviceId,
+        deviceId: deviceId.trim() || live.deviceId,
         ...(!sameIdentity
           ? {
               lastSyncedAt: null,
@@ -252,7 +273,8 @@ export default function SyncBackupSettingsScreen() {
   const handleTestGPodder = async () => {
     setTestingGPodder(true);
     try {
-      const nextUrl = serverUrl.trim() || 'https://gpodder.net';
+      const nextUrl =
+        serverUrl.trim() || (serverType === 'gpodder' ? 'https://gpodder.net' : '');
       const nextUser = username.trim();
       const sameIdentity = isSameSavedGPodderIdentity(nextUrl, nextUser);
 
@@ -270,12 +292,13 @@ export default function SyncBackupSettingsScreen() {
           : sameIdentity
             ? (await SecureSecrets.getGPodderPassword()) ?? ''
             : '';
+      const live = usePineStore.getState().settings.gpodder;
       const cfg = {
-        ...settings.gpodder,
+        ...live,
         serverType,
         serverUrl: nextUrl,
         username: nextUser,
-        deviceId: deviceId.trim() || settings.gpodder.deviceId,
+        deviceId: deviceId.trim() || live.deviceId,
       };
       // Test BEFORE enabling sync
       const res = await testGPodderConnection(cfg, effectivePassword);
@@ -289,8 +312,13 @@ export default function SyncBackupSettingsScreen() {
   };
 
   const handleGPodderSyncNow = async () => {
-    const nextUrl = serverUrl.trim() || 'https://gpodder.net';
+    const nextUrl =
+      serverUrl.trim() || (serverType === 'gpodder' ? 'https://gpodder.net' : '');
     const nextUser = username.trim();
+    if (!nextUrl) {
+      Alert.alert('Server URL Required', 'Enter your server URL before syncing.');
+      return;
+    }
     if (password.length === 0 && !isSameSavedGPodderIdentity(nextUrl, nextUser)) {
       Alert.alert(
         'Password Required',
@@ -300,9 +328,9 @@ export default function SyncBackupSettingsScreen() {
     }
     await persistGPodderFields();
     try {
-      const res = await syncWithGPodder();
-      if (!settings.gpodder.enabled) {
-        await persistGPodderFields(true);
+      const res = await syncWithGPodder({ allowManual: true });
+      if (!usePineStore.getState().settings.gpodder.enabled) {
+        await persistGPodderFields({ enabledOverride: true });
       }
       Alert.alert(
         'Sync Complete',
@@ -316,18 +344,24 @@ export default function SyncBackupSettingsScreen() {
   const handleClearGPodderPassword = async () => {
     await SecureSecrets.setGPodderPassword(undefined);
     setPassword('');
+    const live = usePineStore.getState().settings.gpodder;
     await updateGlobalSettings({
       gpodder: {
-        ...settings.gpodder,
+        ...live,
         enabled: false,
         hasPassword: false,
       },
     });
-    Alert.alert('Password Cleared', 'Stored gPodder / Nextcloud password deleted from Keychain.');
+    Alert.alert(
+      'Password Cleared',
+      'Stored gPodder / Nextcloud password removed from this device.'
+    );
   };
 
   // ── OPML & Backup Actions ───────────────────────────────────────────────────
   const handleExportOpml = async () => {
+    if (ioBusy) return;
+    setIoBusy(true);
     try {
       const xml = exportOpmlXml();
       await shareTextAsFile(
@@ -338,10 +372,14 @@ export default function SyncBackupSettingsScreen() {
       );
     } catch (err) {
       Alert.alert('Export Error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setIoBusy(false);
     }
   };
 
   const handleImportOpmlFile = async () => {
+    if (ioBusy) return;
+    setIoBusy(true);
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['text/xml', 'application/xml', '*/*'],
@@ -356,10 +394,14 @@ export default function SyncBackupSettingsScreen() {
       );
     } catch (err) {
       Alert.alert('Import Error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setIoBusy(false);
     }
   };
 
   const handleExportBackup = async () => {
+    if (ioBusy) return;
+    setIoBusy(true);
     try {
       const json = exportFullBackupJson();
       await shareTextAsFile(
@@ -370,10 +412,14 @@ export default function SyncBackupSettingsScreen() {
       );
     } catch (err) {
       Alert.alert('Backup Error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setIoBusy(false);
     }
   };
 
   const handleImportBackup = async () => {
+    if (ioBusy) return;
+    setIoBusy(true);
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: ['application/json', '*/*'],
@@ -388,6 +434,8 @@ export default function SyncBackupSettingsScreen() {
       );
     } catch (err) {
       Alert.alert('Restore Error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setIoBusy(false);
     }
   };
 
@@ -653,7 +701,7 @@ export default function SyncBackupSettingsScreen() {
       {/* ── FULL PINE JSON BACKUP ──────────────────────────────────────────── */}
       <GroupedSection
         title="Full Spruce Backup & Restore"
-        footer="Exports your subscriptions, custom Smart Playlists, per-podcast overrides, bookmarks, playback positions, and preferences as JSON (passwords & P2P keys stay safely in OS Keychain)."
+        footer="Exports your subscriptions, custom Smart Playlists, per-podcast overrides, bookmarks, playback positions, and preferences as JSON (passwords & P2P keys stay stored securely on this device)."
         theme={theme}
       >
         <SettingsRow
@@ -693,7 +741,23 @@ export default function SyncBackupSettingsScreen() {
               title="Enable Server Sync"
               switchValue={settings.gpodder.enabled}
               onSwitchChange={(v) => {
-                persistGPodderFields(v).catch(() => {});
+                if (v) {
+                  if (serverType === 'nextcloud' && !serverUrl.trim()) {
+                    Alert.alert(
+                      'Server URL Required',
+                      'Enter your Nextcloud server URL before enabling server sync.'
+                    );
+                    return;
+                  }
+                  if (password.length === 0 && !settings.gpodder.hasPassword) {
+                    Alert.alert(
+                      'Password Required',
+                      'Enter your gPodder or Nextcloud app password before enabling server sync.'
+                    );
+                    return;
+                  }
+                }
+                persistGPodderFields({ enabledOverride: v }).catch(() => {});
               }}
               theme={theme}
             />
@@ -707,9 +771,18 @@ export default function SyncBackupSettingsScreen() {
                   value={serverType}
                   onChange={(t) => {
                     setServerType(t);
-                    if (t === 'gpodder' && !serverUrl.trim()) {
-                      setServerUrl('https://gpodder.net');
+                    const curUrl = serverUrl.trim();
+                    let nextUrl = curUrl;
+                    if (t === 'nextcloud' && curUrl === 'https://gpodder.net') {
+                      nextUrl = '';
+                      setServerUrl('');
+                    } else if (t === 'gpodder' && !curUrl) {
+                      nextUrl = 'https://gpodder.net';
+                      setServerUrl(nextUrl);
                     }
+                    persistGPodderFields({ serverType: t, serverUrl: nextUrl }).catch(
+                      () => {}
+                    );
                   }}
                   theme={theme}
                   options={[
@@ -758,7 +831,7 @@ export default function SyncBackupSettingsScreen() {
 
             <View style={[styles.fieldRow, { borderBottomColor: theme.colors.separator }]}>
               <Text style={[styles.fieldLabel, { color: theme.colors.textSecondary }]}>
-                Password / App Password (Stored in OS Keychain)
+                Password / App Password (Stored securely on this device)
               </Text>
               <TextInput
                 value={password}
@@ -766,7 +839,7 @@ export default function SyncBackupSettingsScreen() {
                 onBlur={() => persistGPodderFields().catch(() => {})}
                 placeholder={
                   settings.gpodder.hasPassword
-                    ? 'Saved in Keychain (enter new to update)'
+                    ? 'Stored securely on this device (enter new to update)'
                     : 'Password or Nextcloud App Password'
                 }
                 placeholderTextColor={theme.colors.textTertiary}

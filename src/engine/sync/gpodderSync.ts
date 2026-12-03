@@ -169,9 +169,15 @@ export async function performGPodderSync(
   password: string,
   localAddedFeedUrls: string[],
   localRemovedFeedUrls: string[],
-  pendingActions: SyncEpisodeAction[]
+  pendingActions: SyncEpisodeAction[],
+  options?: { allowWhenDisabled?: boolean }
 ): Promise<GPodderSyncResult> {
-  if (!config.enabled || !config.serverUrl || !config.username || !password) {
+  if (
+    (!config.enabled && !options?.allowWhenDisabled) ||
+    !config.serverUrl ||
+    !config.username ||
+    !password
+  ) {
     throw new Error('Sync credentials are not configured.');
   }
 

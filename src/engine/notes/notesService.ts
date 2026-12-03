@@ -17,8 +17,13 @@ import * as Sharing from 'expo-sharing';
 import { create } from 'zustand';
 import { Episode, EpisodeBookmark, Podcast } from '../../models/types';
 import { usePineStore } from '../../store/usePineStore';
+import { resolveEpisodeArtwork } from '../utils/artwork';
 import {
   applyServerNoteToLocal,
+  archiveEpisodeApi,
+  ArchivedEpisodeItem,
+  ArchiveListResponse,
+  ArchivePreferences,
   BackfillEpisodeInput,
   BackfillEstimateResult,
   BookmarkLike,
@@ -28,6 +33,7 @@ import {
   computeEpisodeKey,
   createLocalEpisodeNoteStub,
   createNotesWalletApi,
+  DEFAULT_ARCHIVE_PREFERENCES,
   DEFAULT_NOTES_PREFERENCES,
   EMPTY_NOTES_WALLET,
   EpisodeNote,
@@ -36,6 +42,7 @@ import {
   formatTimestampSec,
   generateBulkMarkdownDigest,
   generateObsidianMarkdown,
+  getArchiveDownloadUrlApi,
   getNotesApiUrl,
   getNotesWalletBalanceApi,
   hasUsableCredits,
@@ -43,6 +50,7 @@ import {
   isPodcastExcludedFromNotes,
   isPrivateEpisodeForNotes,
   isValidAudioHash,
+  listArchivedEpisodesApi,
   lookupAdTimestampsApi,
   lookupEpisodeNoteApi,
   microsToUsd,
@@ -58,6 +66,7 @@ import {
   pollNoteJobApi,
   pollTopupInvoiceStatusApi,
   queueEpisodeNoteApi,
+  removeArchivedEpisodeApi,
   searchNotesHybridPure,
   shouldAutoQueueEpisodeForNotes,
   toggleExcludedFeedUrl,
@@ -119,8 +128,7 @@ export function buildCaptureInputFromStoreEpisode(
     podcastId: episode.podcastId,
     podcastTitle: podcast?.title || 'Unknown Podcast',
     episodeTitle: episode.title,
-    artworkUrl:
-      episode.artworkUrl || podcast?.settings.customArtworkUrl || podcast?.artworkUrl,
+    artworkUrl: resolveEpisodeArtwork(episode, podcast),
     feedUrl: podcast?.feedUrl || '',
     episodeGuid: episode.guid || episode.id,
     mediaUrl: episode.mediaUrl,
@@ -797,6 +805,27 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
 // Reactive Zustand Store (`usePineNotesStore`)
 // ---------------------------------------------------------------------------
 
+let walletBackupCallback: (() => void) | null = null;
+
+/**
+ * Registers a callback fired whenever the credits wallet key is created, restored, or
+ * disconnected so the app can immediately refresh its iCloud / Google device backup.
+ */
+export function registerNotesWalletBackupCallback(cb: () => void): void {
+  walletBackupCallback = cb;
+}
+
+function notifyWalletBackupChanged(): void {
+  try {
+    walletBackupCallback?.();
+  } catch {
+    // Backup refresh must never break wallet flows.
+  }
+}
+
+const WALLET_INVALID_MESSAGE =
+  "Your recovery key wasn't recognized. Restore a valid key or remove it.";
+
 export interface PineNotesStoreState {
   initialized: boolean;
   notes: EpisodeNote[];
@@ -815,7 +844,17 @@ export interface PineNotesStoreState {
   /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
   adSegmentsByKey: Record<string, NoteAdSegment[]>;
   wallet: NotesWalletState;
+  /** True when the server rejected the stored recovery key (401). The key is never auto-deleted. */
+  walletInvalid: boolean;
   preferences: NotesPreferences;
+  archivePreferences: ArchivePreferences;
+  archivedEpisodes: ArchivedEpisodeItem[];
+  archiveTotalBytes: number;
+  archiveMonthlyCostMicros: number;
+  archiveInGraceCount: number;
+  archiveEarliestGraceUntilMs: number | null;
+  archiveConfigured: boolean;
+  isRefreshingArchive: boolean;
   isRefreshingBalance: boolean;
   isPollingJobs: boolean;
   lastError: string | null;
@@ -839,6 +878,19 @@ export interface PineNotesStoreState {
    * while preserving already-completed notes forever.
    */
   setPodcastExcluded: (feedUrl: string, excluded: boolean) => Promise<void>;
+
+  setArchiveEnabled: (enabled: boolean) => Promise<void>;
+  setArchivePodcastExcluded: (feedUrl: string, excluded: boolean) => Promise<void>;
+  /** Re-enables archiving for every podcast (clears all per-podcast opt-outs). */
+  setAllArchivePodcastsEnabled: () => Promise<void>;
+  refreshArchiveList: () => Promise<void>;
+  /** Explicit user action: archives an episode now. Throws NotesApiError for credit/network issues. */
+  archiveEpisodeNow: (input: EpisodeCaptureInput) => Promise<ArchivedEpisodeItem | null>;
+  /** Silent best-effort auto-archive; never throws and never blocks. */
+  maybeAutoArchiveEpisode: (input: EpisodeCaptureInput) => Promise<void>;
+  removeArchivedEpisode: (episodeKey: string) => Promise<void>;
+  /** Presigned download URL for an archived episode, or `null` if unavailable. */
+  getArchivedMediaUrl: (episodeKey: string) => Promise<string | null>;
 
   /**
    * Called automatically when a user listens to / finishes an episode.
@@ -897,6 +949,10 @@ let initNotesPromise: Promise<void> | null = null;
 let jobPollTimer: ReturnType<typeof setInterval> | null = null;
 let jobPollInFlight = false;
 let reconcileTopupsInFlight = false;
+let ensureWalletInFlight: Promise<string> | null = null;
+const archiveInFlight = new Set<string>();
+const archiveFailureCooldown = new Map<string, number>();
+const ARCHIVE_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
 // Monotonic wallet mutation sequence: prevents stale in-flight balance/health fetches
 // from overwriting a newly restored, topped-up, created, or disconnected wallet!
 let walletMutationSeq = 0;
@@ -1042,6 +1098,30 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     await NotesStorage.saveWalletState(nextWallet).catch(() => {});
   };
 
+  const applyArchiveSnapshot = (
+    items: ArchivedEpisodeItem[],
+    extras?: Partial<Pick<ArchiveListResponse, 'totalBytes' | 'monthlyCostMicros' | 'inGraceCount' | 'earliestGraceUntilMs' | 'configured'>>
+  ) => {
+    const grace = items.filter((it) => it.status === 'grace');
+    const graceTimes = grace
+      .map((it) => it.graceUntilMs)
+      .filter((v): v is number => typeof v === 'number')
+      .sort((a, b) => a - b);
+    set({
+      archivedEpisodes: items,
+      archiveTotalBytes: extras?.totalBytes ?? items.reduce((n, it) => n + it.bytes, 0),
+      archiveMonthlyCostMicros:
+        extras?.monthlyCostMicros ?? items.reduce((n, it) => n + it.monthlyCostMicros, 0),
+      archiveInGraceCount: extras?.inGraceCount ?? grace.length,
+      archiveEarliestGraceUntilMs:
+        extras?.earliestGraceUntilMs !== undefined
+          ? extras.earliestGraceUntilMs
+          : (graceTimes[0] ?? null),
+      ...(extras?.configured !== undefined ? { archiveConfigured: extras.configured } : {}),
+    });
+    NotesStorage.saveArchivedEpisodes(items).catch(() => {});
+  };
+
   const isPolledItemStillLive = (
     episodeKey: string,
     expectedJobId: string,
@@ -1067,7 +1147,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     episodeAudioHashByKey: {},
     adSegmentsByKey: {},
     wallet: { ...EMPTY_NOTES_WALLET },
+    walletInvalid: false,
     preferences: { ...DEFAULT_NOTES_PREFERENCES },
+    archivePreferences: { ...DEFAULT_ARCHIVE_PREFERENCES, excludedFeedUrls: [] },
+    archivedEpisodes: [],
+    archiveTotalBytes: 0,
+    archiveMonthlyCostMicros: 0,
+    archiveInGraceCount: 0,
+    archiveEarliestGraceUntilMs: null,
+    archiveConfigured: true,
+    isRefreshingArchive: false,
     isRefreshingBalance: false,
     isPollingJobs: false,
     lastError: null,
@@ -1077,10 +1166,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (get().initialized) return;
       if (!initNotesPromise) {
         initNotesPromise = (async () => {
-          const [notes, wallet, preferences, cachedSplit] = await Promise.all([
+          const [notes, wallet, preferences, archivePreferences, archivedCache, cachedSplit] =
+            await Promise.all([
             NotesStorage.loadAllNotes(),
             NotesStorage.loadWalletState(),
             NotesStorage.loadPreferences(),
+            NotesStorage.loadArchivePreferences().catch(() => ({
+              ...DEFAULT_ARCHIVE_PREFERENCES,
+              excludedFeedUrls: [] as string[],
+            })),
+            NotesStorage.loadArchivedEpisodes().catch(() => [] as ArchivedEpisodeItem[]),
             NotesStorage.loadCachedAdTimestampsSplit().catch(() => ({
               byEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
@@ -1102,8 +1197,15 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             adSegmentsByKey: mergedEpisodeAds,
             wallet,
             preferences,
+            archivePreferences,
           });
+          applyArchiveSnapshot(archivedCache);
           syncJobPollingTimer();
+          if (wallet.creditKey && (archivePreferences.enabled || archivedCache.length > 0)) {
+            get()
+              .refreshArchiveList()
+              .catch(() => {});
+          }
 
           // Reconcile any persisted pending Lightning top-ups from before an app restart
           get()
@@ -1140,6 +1242,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         if (pending.length === 0) return { settledCount: 0 };
 
         for (const rec of pending) {
+          // ALWAYS poll with the wallet key the invoice was created for (legacy records without
+          // a key fall back to the active wallet).
           const key = rec.creditKey ?? get().wallet.creditKey;
           if (!key) continue;
           try {
@@ -1147,9 +1251,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               invoiceId: rec.invoiceId,
               creditKey: key,
             });
+            const activeKey = get().wallet.creditKey;
+            const belongsToActiveWallet = !activeKey || key === activeKey;
             if (res.settled || res.credited) {
+              // Never silently overwrite a different active wallet; keep the record so the
+              // credits remain recoverable by restoring that key.
+              if (!belongsToActiveWallet) continue;
               await get().applyTopupResult({
-                creditKey: res.creditKey ?? key,
+                creditKey: key,
                 balanceMicros:
                   res.balanceMicros ??
                   get().wallet.balanceMicros + Math.round(rec.amountUsd * 1_000_000),
@@ -1158,8 +1267,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               await NotesStorage.removePendingTopup(rec.invoiceId);
               settledCount++;
             } else if (
-              res.status === 'Invalid' ||
-              (res.status === 'Expired' && Date.now() > rec.expiresAtMs + 5 * 60_000)
+              belongsToActiveWallet &&
+              (res.status === 'Invalid' ||
+                (res.status === 'Expired' && Date.now() > rec.expiresAtMs + 5 * 60_000))
             ) {
               await NotesStorage.removePendingTopup(rec.invoiceId);
             }
@@ -1179,7 +1289,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       const startSeq = walletMutationSeq;
       const current = get().wallet;
       const startKey = current.creditKey;
-      set({ isRefreshingBalance: true, lastError: null });
+      set({ isRefreshingBalance: true, lastError: get().walletInvalid ? get().lastError : null });
       try {
         if (startKey) {
           const fresh = await getNotesWalletBalanceApi(startKey);
@@ -1187,7 +1297,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           if (walletMutationSeq !== startSeq || get().wallet.creditKey !== startKey) {
             return get().wallet;
           }
-          set({ wallet: fresh });
+          set({ wallet: fresh, walletInvalid: false });
           await NotesStorage.saveWalletState(fresh);
           syncJobPollingTimer();
           return fresh;
@@ -1213,7 +1323,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           walletMutationSeq === startSeq &&
           get().wallet.creditKey === startKey
         ) {
-          set({ lastError: err.message });
+          set({ walletInvalid: true, lastError: WALLET_INVALID_MESSAGE });
         }
         return get().wallet;
       } finally {
@@ -1224,11 +1334,25 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     async ensureWalletCreated() {
       const existingKey = get().wallet.creditKey;
       if (existingKey) return existingKey;
-      const created = await createNotesWalletApi();
-      walletMutationSeq += 1;
-      set({ wallet: created, lastError: null });
-      await NotesStorage.saveWalletState(created);
-      return created.creditKey!;
+      // In-flight lock: concurrent callers share one creation so we never mint duplicate wallets.
+      if (ensureWalletInFlight) return ensureWalletInFlight;
+      ensureWalletInFlight = (async () => {
+        const created = await createNotesWalletApi();
+        // A key may have been restored while we were creating; never overwrite it.
+        const concurrentKey = get().wallet.creditKey;
+        if (concurrentKey) return concurrentKey;
+        // Persist BEFORE exposing/returning so a payment can never outlive its key.
+        await NotesStorage.saveWalletState(created);
+        walletMutationSeq += 1;
+        set({ wallet: created, walletInvalid: false, lastError: null });
+        notifyWalletBackupChanged();
+        return created.creditKey!;
+      })();
+      try {
+        return await ensureWalletInFlight;
+      } finally {
+        ensureWalletInFlight = null;
+      }
     },
 
     async applyTopupResult(params) {
@@ -1248,9 +1372,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             : microsToUsd(safeMicros),
         lastSyncedAt: Date.now(),
       };
-      set({ wallet: nextWallet, lastError: null });
+      set({ wallet: nextWallet, walletInvalid: false, lastError: null });
       await NotesStorage.saveWalletState(nextWallet);
       syncJobPollingTimer();
+      if (nextWallet.creditKey !== prev.creditKey) notifyWalletBackupChanged();
       return nextWallet;
     },
 
@@ -1259,14 +1384,18 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (!valid) {
         throw new NotesApiError(
           'INVALID_INPUT',
-          'Enter a valid Notes & Transcripts credit key starting with "pine_".'
+          "That doesn't look like a valid recovery key. Please paste the full key."
         );
       }
       const verified = await getNotesWalletBalanceApi(valid);
       walletMutationSeq += 1;
-      set({ wallet: verified, lastError: null });
+      set({ wallet: verified, walletInvalid: false, lastError: null });
       await NotesStorage.saveWalletState(verified);
       syncJobPollingTimer();
+      notifyWalletBackupChanged();
+      get()
+        .refreshArchiveList()
+        .catch(() => {});
       return verified;
     },
 
@@ -1277,9 +1406,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         ...EMPTY_NOTES_WALLET,
         pricing: get().wallet.pricing,
       };
-      set({ wallet: nextWallet, lastError: null });
+      set({ wallet: nextWallet, walletInvalid: false, lastError: null });
       await NotesStorage.saveWalletState(nextWallet);
       syncJobPollingTimer();
+      notifyWalletBackupChanged();
     },
 
     async updatePreferences(patch) {
@@ -1328,6 +1458,207 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             )
           )
         );
+      }
+    },
+
+    async setArchiveEnabled(enabled) {
+      if (!get().initialized) await get().initializeNotes();
+      const next: ArchivePreferences = { ...get().archivePreferences, enabled };
+      set({ archivePreferences: next });
+      await NotesStorage.saveArchivePreferences(next);
+      if (enabled && get().wallet.creditKey) {
+        get()
+          .refreshArchiveList()
+          .catch(() => {});
+      }
+    },
+
+    async setArchivePodcastExcluded(feedUrl, excluded) {
+      if (!get().initialized) await get().initializeNotes();
+      const target = canonicalizeUrlWithoutQuery(feedUrl, true);
+      if (!target) return;
+      const prev = get().archivePreferences;
+      const next: ArchivePreferences = {
+        ...prev,
+        excludedFeedUrls: toggleExcludedFeedUrl(prev.excludedFeedUrls, target, excluded),
+      };
+      set({ archivePreferences: next });
+      await NotesStorage.saveArchivePreferences(next);
+    },
+
+    async setAllArchivePodcastsEnabled() {
+      if (!get().initialized) await get().initializeNotes();
+      const next: ArchivePreferences = { ...get().archivePreferences, excludedFeedUrls: [] };
+      set({ archivePreferences: next });
+      await NotesStorage.saveArchivePreferences(next);
+    },
+
+    async refreshArchiveList() {
+      const startKey = get().wallet.creditKey;
+      if (!startKey) return;
+      if (get().isRefreshingArchive) return;
+      set({ isRefreshingArchive: true });
+      try {
+        const res = await listArchivedEpisodesApi({ creditKey: startKey });
+        if (get().wallet.creditKey !== startKey) return;
+        applyArchiveSnapshot(res.items, {
+          totalBytes: res.totalBytes,
+          monthlyCostMicros: res.monthlyCostMicros,
+          inGraceCount: res.inGraceCount,
+          earliestGraceUntilMs: res.earliestGraceUntilMs,
+          configured: res.configured,
+        });
+      } catch (err) {
+        if (get().wallet.creditKey !== startKey) return;
+        if (err instanceof NotesApiError) {
+          if (err.code === 'NOT_CONFIGURED') set({ archiveConfigured: false });
+          if (err.code === 'UNAUTHORIZED') {
+            set({ walletInvalid: true, lastError: WALLET_INVALID_MESSAGE });
+          }
+        }
+        // Offline: keep the cached list.
+      } finally {
+        set({ isRefreshingArchive: false });
+      }
+    },
+
+    async archiveEpisodeNow(input) {
+      if (!get().initialized) await get().initializeNotes();
+      const creditKey = get().wallet.creditKey;
+      if (!creditKey || get().wallet.balanceMicros <= 0) {
+        throw new NotesApiError('INSUFFICIENT_CREDITS', 'Add credits to continue.');
+      }
+      const mediaUrl = (input.mediaUrl ?? '').trim();
+      if (input.isImportedMedia || !/^https?:\/\//i.test(mediaUrl)) return null;
+      if (
+        get().preferences.skipPrivateFeeds &&
+        isPrivateEpisodeForNotes({
+          feedUrl: input.feedUrl,
+          mediaUrl,
+          username: input.username,
+          hasPassword: input.hasPassword,
+          isImportedMedia: input.isImportedMedia,
+        })
+      ) {
+        return null;
+      }
+      const episodeKey = computeEpisodeKey({
+        feedUrl: input.feedUrl,
+        guid: input.episodeGuid,
+        mediaUrl,
+      });
+      const already = get().archivedEpisodes.find((it) => it.episodeKey === episodeKey);
+      if (already) return already;
+      if (archiveInFlight.has(episodeKey)) return null;
+      archiveInFlight.add(episodeKey);
+      try {
+        const res = await archiveEpisodeApi({
+          creditKey,
+          input: {
+            episodeKey,
+            mediaUrl,
+            feedUrl: input.feedUrl || undefined,
+            guid: input.episodeGuid || undefined,
+            podcastTitle: input.podcastTitle,
+            episodeTitle: input.episodeTitle,
+            durationSec: input.durationSec,
+            artworkUrl: input.artworkUrl,
+          },
+        });
+        if (get().wallet.creditKey === creditKey) {
+          await persistBalanceUpdate(creditKey, res.balanceMicros);
+        }
+        const item: ArchivedEpisodeItem | null = res.item
+          ? {
+              ...res.item,
+              podcastTitle: res.item.podcastTitle ?? input.podcastTitle,
+              episodeTitle: res.item.episodeTitle ?? input.episodeTitle,
+              feedUrl: res.item.feedUrl ?? (input.feedUrl || undefined),
+              artworkUrl: res.item.artworkUrl ?? input.artworkUrl,
+            }
+          : null;
+        if (item) {
+          const rest = get().archivedEpisodes.filter((it) => it.episodeKey !== item.episodeKey);
+          applyArchiveSnapshot([item, ...rest]);
+        }
+        get()
+          .refreshArchiveList()
+          .catch(() => {});
+        return item;
+      } catch (err) {
+        if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+          await persistBalanceUpdate(creditKey, 0);
+        }
+        throw err;
+      } finally {
+        archiveInFlight.delete(episodeKey);
+      }
+    },
+
+    async maybeAutoArchiveEpisode(input) {
+      try {
+        if (!get().initialized) await get().initializeNotes();
+        const state = get();
+        if (!state.archivePreferences.enabled || !state.archiveConfigured) return;
+        if (!state.wallet.creditKey || state.wallet.balanceMicros <= 0) return;
+        if (isPodcastExcludedFromNotes(input.feedUrl, state.archivePreferences.excludedFeedUrls)) {
+          return;
+        }
+        const mediaUrl = (input.mediaUrl ?? '').trim();
+        if (input.isImportedMedia || !/^https?:\/\//i.test(mediaUrl)) return;
+        if (
+          state.preferences.skipPrivateFeeds &&
+          isPrivateEpisodeForNotes({
+            feedUrl: input.feedUrl,
+            mediaUrl,
+            username: input.username,
+            hasPassword: input.hasPassword,
+            isImportedMedia: input.isImportedMedia,
+          })
+        ) {
+          return;
+        }
+        const episodeKey = computeEpisodeKey({
+          feedUrl: input.feedUrl,
+          guid: input.episodeGuid,
+          mediaUrl,
+        });
+        if (state.archivedEpisodes.some((it) => it.episodeKey === episodeKey)) return;
+        const failedAt = archiveFailureCooldown.get(episodeKey);
+        if (failedAt !== undefined && Date.now() - failedAt < ARCHIVE_FAILURE_COOLDOWN_MS) return;
+        try {
+          await get().archiveEpisodeNow(input);
+          archiveFailureCooldown.delete(episodeKey);
+        } catch {
+          archiveFailureCooldown.set(episodeKey, Date.now());
+        }
+      } catch {
+        // Silent by design.
+      }
+    },
+
+    async removeArchivedEpisode(episodeKey) {
+      const creditKey = get().wallet.creditKey;
+      if (!creditKey) {
+        throw new NotesApiError('UNAUTHORIZED', "That recovery key wasn't recognized.");
+      }
+      await removeArchivedEpisodeApi({ creditKey, episodeKey });
+      applyArchiveSnapshot(get().archivedEpisodes.filter((it) => it.episodeKey !== episodeKey));
+      get()
+        .refreshArchiveList()
+        .catch(() => {});
+    },
+
+    async getArchivedMediaUrl(episodeKey) {
+      try {
+        if (!get().initialized) await get().initializeNotes();
+        const creditKey = get().wallet.creditKey;
+        if (!creditKey) return null;
+        if (!get().archivedEpisodes.some((it) => it.episodeKey === episodeKey)) return null;
+        const res = await getArchiveDownloadUrlApi({ creditKey, episodeKey });
+        return res.url;
+      } catch {
+        return null;
       }
     },
 

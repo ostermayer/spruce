@@ -18,7 +18,6 @@ import {
 } from 'react-native';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
@@ -34,8 +33,11 @@ import {
 import { EpisodeRow } from '../../components/EpisodeRow';
 import { EpisodeActionSheet } from '../../components/EpisodeActionSheet';
 import { closeAllOpenSwipeRows } from '../../components/SwipeToDeleteRow';
+import { canDownloadOnCurrentNetwork } from '../../engine/downloads/downloadManager';
 import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionRules';
+import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { safeDecodeParam } from '../../engine/utils/formatters';
+import { hapticSelection } from '../../engine/utils/haptics';
 
 type EpisodeFilterTab = 'unplayed' | 'all' | 'downloaded';
 
@@ -77,7 +79,15 @@ export default function PodcastDetailScreen() {
   const [batchActionsSheetVisible, setBatchActionsSheetVisible] = useState(false);
   const [infoModalVisible, setInfoModalVisible] = useState(false);
   const [zapModalVisible, setZapModalVisible] = useState(false);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const pullRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const v4vCheckedPodcastIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
+    };
+  }, []);
 
   const podcastEpisodes = useMemo(
     () => episodes.filter((e) => e.podcastId === podcastId && !e.isArchived),
@@ -148,13 +158,30 @@ export default function PodcastDetailScreen() {
   );
 
   // One-time silent refresh when opening a show with no cached V4V block so pre-v4 subscriptions
-  // bypass stale HTTP 304 caches and populate <podcast:value> automatically.
+  // bypass stale HTTP 304 caches and populate <podcast:value> automatically (respects Manual Only & Wi-Fi Only).
   useEffect(() => {
     if (!podcast || podcast.isImportedMedia || effectiveShowValueBlock) return;
+    if (settings.autoRefreshIntervalMinutes <= 0) return;
     if (v4vCheckedPodcastIdRef.current === podcast.id) return;
     v4vCheckedPodcastIdRef.current = podcast.id;
-    refreshPodcast(podcast.id, false).catch(() => {});
-  }, [podcast, effectiveShowValueBlock, refreshPodcast]);
+    let cancelled = false;
+    canDownloadOnCurrentNetwork(settings.wifiOnlyRefresh)
+      .then((net) => {
+        if (!cancelled && net.allowed) {
+          refreshPodcast(podcast.id, false).catch(() => {});
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    podcast,
+    effectiveShowValueBlock,
+    settings.autoRefreshIntervalMinutes,
+    settings.wifiOnlyRefresh,
+    refreshPodcast,
+  ]);
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -189,17 +216,15 @@ export default function PodcastDetailScreen() {
     );
   }
 
-  const artUri = podcast.settings.customArtworkUrl || podcast.artworkUrl;
+  const artUri = resolvePodcastArtwork(podcast);
 
   const handlePlayEpisode = (ep: Episode) => {
     if (playback.currentEpisodeId === ep.id) {
       togglePlayPause().catch(() => {});
       return;
     }
-    const idx = sortedPodcastEpisodes.findIndex((item) => item.id === ep.id);
     const queueIds = sortedPodcastEpisodes
-      .slice(Math.max(0, idx))
-      .filter((item, i) => i === 0 || !item.isPlayed)
+      .filter((item) => item.id === ep.id || !item.isPlayed)
       .map((item) => item.id);
     playEpisode(ep.id, { playlistId: null, queueIds }).catch((err) =>
       Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
@@ -247,12 +272,18 @@ export default function PodcastDetailScreen() {
       <FlatList
         data={filteredEpisodes}
         keyExtractor={(ep) => ep.id}
+        contentInsetAdjustmentBehavior="never"
         onScrollBeginDrag={closeAllOpenSwipeRows}
         refreshControl={
           <RefreshControl
-            refreshing={isRefreshing}
+            refreshing={pullRefreshing}
             onRefresh={() => {
+              setPullRefreshing(true);
               refreshPodcast(podcastId, true).catch(() => {});
+              if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
+              pullRefreshTimerRef.current = setTimeout(() => {
+                setPullRefreshing(false);
+              }, 450);
             }}
             tintColor={theme.colors.accent}
           />
@@ -561,7 +592,7 @@ export default function PodcastDetailScreen() {
 
         <TouchableOpacity
           onPress={() => {
-            if (settings.hapticFeedback) Haptics.selectionAsync().catch(() => {});
+            hapticSelection();
             cycleEpisodeListSize().catch(() => {});
           }}
           style={styles.toolbarBtn}

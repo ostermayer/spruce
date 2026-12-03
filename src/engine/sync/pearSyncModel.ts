@@ -110,12 +110,7 @@ export function parsePearPairingInput(input: string): string {
   }
 
   let candidate = trimmed;
-  if (
-    trimmed.startsWith('spruce://') ||
-    trimmed.startsWith('spruce-sync://') ||
-    trimmed.startsWith('pine://') ||
-    trimmed.startsWith('pine-sync://')
-  ) {
+  if (/^(spruce|spruce-sync|pine|pine-sync):\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
       candidate =

@@ -142,7 +142,9 @@ export default function PlaylistEditorScreen() {
     existing?.continuousPlay ?? true
   );
   const [rules, setRules] = useState<SmartPlaylistRules>(
-    existing?.rules ? { ...existing.rules } : { ...DEFAULT_SMART_RULES }
+    existing?.rules
+      ? { ...DEFAULT_SMART_RULES, ...existing.rules }
+      : { ...DEFAULT_SMART_RULES }
   );
   const [picker, setPicker] = useState<PickerKind>(null);
 
@@ -388,7 +390,13 @@ export default function PlaylistEditorScreen() {
           >
             <SegmentedBar<'smart' | 'manual'>
               value={isSmart ? 'smart' : 'manual'}
-              onChange={(v) => setIsSmart(v === 'smart')}
+              onChange={(v) => {
+                const smart = v === 'smart';
+                setIsSmart(smart);
+                if (smart && sortOrder === 'manual') {
+                  setSortOrder('newest_first');
+                }
+              }}
               theme={theme}
               options={[
                 { value: 'smart', label: 'Smart Playlist (Rules)' },
@@ -588,6 +596,7 @@ export default function PlaylistEditorScreen() {
           <SettingsRow
             icon="arrow-down-circle-outline"
             title="Auto-Download Matching"
+            subtitle="Automatically download unplayed episodes matching these rules"
             switchValue={rules.autoDownloadMatching}
             onSwitchChange={(v) =>
               setRules((r) => ({ ...r, autoDownloadMatching: v }))

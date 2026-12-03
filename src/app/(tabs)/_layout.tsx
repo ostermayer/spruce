@@ -25,11 +25,6 @@ const TAB_META: Record<
     icon: 'list-outline',
     iconFocused: 'list',
   },
-  notes: {
-    label: 'Notes',
-    icon: 'document-text-outline',
-    iconFocused: 'document-text',
-  },
   add: {
     label: 'Add',
     icon: 'add',
@@ -40,6 +35,11 @@ const TAB_META: Record<
     icon: 'download-outline',
     iconFocused: 'download',
   },
+  notes: {
+    label: 'Notes',
+    icon: 'document-text-outline',
+    iconFocused: 'document-text',
+  },
   more: {
     label: 'More',
     icon: 'ellipsis-horizontal',
@@ -48,8 +48,8 @@ const TAB_META: Record<
 };
 
 /**
- * Exact Downcast 5-Tab Mobile Navigation Layout:
- *   Podcasts | Playlists | Add | Downloads | More
+ * Exact Downcast 6-Tab Mobile Navigation Layout:
+ *   Podcasts | Playlists | Add | Downloads | Notes | More
  * With Downcast's persistent Mini-Player docked directly above the tab bar.
  */
 export default function TabsLayout() {
@@ -162,9 +162,9 @@ export default function TabsLayout() {
     >
       <Tabs.Screen name="podcasts" options={{ title: 'Podcasts' }} />
       <Tabs.Screen name="playlists" options={{ title: 'Playlists' }} />
-      <Tabs.Screen name="notes" options={{ title: 'Notes' }} />
       <Tabs.Screen name="add" options={{ title: 'Add Podcasts' }} />
       <Tabs.Screen name="downloads" options={{ title: 'Downloads' }} />
+      <Tabs.Screen name="notes" options={{ title: 'Notes' }} />
       <Tabs.Screen name="more" options={{ title: 'More' }} />
     </Tabs>
   );

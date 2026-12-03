@@ -14,6 +14,10 @@ import { usePineTheme } from '../theme/theme';
 import { Episode } from '../models/types';
 import { getDeviceDiskInfo } from '../engine/downloads/downloadManager';
 import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRules';
+import {
+  resolveEpisodeArtwork,
+  resolvePodcastArtwork,
+} from '../engine/utils/artwork';
 import { formatFileSize } from '../engine/utils/formatters';
 import {
   DownloadProgressRing,
@@ -104,6 +108,7 @@ export default function OfflineStorageScreen() {
     () =>
       downloadedEpisodes.filter(
         (e) =>
+          !e.isStarred &&
           e.id !== playback.currentEpisodeId &&
           !podcastsById[e.podcastId]?.isImportedMedia
       ).length,
@@ -241,7 +246,7 @@ export default function OfflineStorageScreen() {
         <SettingsRow
           icon="trash-outline"
           title="Delete All Downloaded Episodes"
-          subtitle="Keeps imported local files & currently playing episode"
+          subtitle="Keeps starred, imported local files & currently playing episode"
           value={deletableDownloadedCount > 0 ? `${deletableDownloadedCount}` : 'None'}
           destructive={deletableDownloadedCount > 0}
           showChevron={false}
@@ -250,7 +255,7 @@ export default function OfflineStorageScreen() {
             if (deletableDownloadedCount === 0) return;
             Alert.alert(
               'Delete All Downloads',
-              `Remove ${deletableDownloadedCount} locally downloaded podcast media file(s)? Your subscriptions, imported files, and play progress are preserved.`,
+              `Remove ${deletableDownloadedCount} locally downloaded podcast media file(s)? Your subscriptions, starred episodes, imported files, and play progress are preserved.`,
               [
                 { text: 'Cancel', style: 'cancel' },
                 {
@@ -273,8 +278,7 @@ export default function OfflineStorageScreen() {
         <GroupedSection title={`Active Transfers (${activeDownloads.length})`} theme={theme}>
           {activeDownloads.map((ep, idx) => {
             const pod = podcastsById[ep.podcastId];
-            const artUri =
-              ep.artworkUrl || pod?.settings.customArtworkUrl || pod?.artworkUrl;
+            const artUri = resolveEpisodeArtwork(ep, pod);
             const pct = downloadProgressById[ep.id] ?? ep.downloadProgress ?? 0;
             return (
               <SwipeToDeleteRow
@@ -348,8 +352,7 @@ export default function OfflineStorageScreen() {
         >
           {queuedDownloads.map((ep, idx) => {
             const pod = podcastsById[ep.podcastId];
-            const artUri =
-              ep.artworkUrl || pod?.settings.customArtworkUrl || pod?.artworkUrl;
+            const artUri = resolveEpisodeArtwork(ep, pod);
             const queueLabel = settings.downloadQueuePaused
               ? 'Paused'
               : networkBlockKind === 'offline'
@@ -443,8 +446,7 @@ export default function OfflineStorageScreen() {
         <GroupedSection title={`Failed Downloads (${failedDownloads.length})`} theme={theme}>
           {failedDownloads.map((ep, idx) => {
             const pod = podcastsById[ep.podcastId];
-            const artUri =
-              ep.artworkUrl || pod?.settings.customArtworkUrl || pod?.artworkUrl;
+            const artUri = resolveEpisodeArtwork(ep, pod);
             return (
               <SwipeToDeleteRow
                 key={ep.id}
@@ -499,7 +501,7 @@ export default function OfflineStorageScreen() {
         <GroupedSection title="Storage by Podcast" theme={theme}>
           {storageByPodcast.breakdown.map((item, idx) => {
             const pod = podcastsById[item.podcastId];
-            const artUri = pod?.settings.customArtworkUrl || pod?.artworkUrl;
+            const artUri = resolvePodcastArtwork(pod);
             return (
               <SwipeToDeleteRow
                 key={item.podcastId}

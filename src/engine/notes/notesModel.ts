@@ -155,35 +155,46 @@ export interface EpisodeNote {
 }
 
 export interface NotesPricingInfo {
-  marginPct: number;
-  marginMultiplier: number;
-  /** Estimated USD per 1 hour of fresh Whisper STT + DeepSeek 4.1 notes (includes 50% gross margin). */
+  /** Optional: older servers may report these; they are never shown to users. */
+  marginPct?: number;
+  marginMultiplier?: number;
+  /** Estimated USD per 1 hour of fresh notes + transcript generation. */
   estPerHourAudioUsd: number;
   /** Estimated USD per 1 hour when Podcasting 2.0 `<podcast:transcript>` skips STT. */
   estPerHourWithTranscriptUsd: number;
-  /** Minimal fee for instant global cache hits (default $0.001 = 1,000 micros). */
+  /** Minimal fee when an episode is already prepared (default $0.001 = 1,000 micros). */
   cacheHitUsd: number;
   /** Estimated USD per 2-stage AI semantic search query (default ~$0.0006). */
   searchUsd: number;
+  /** Podcast archive storage price in micros per GB per month (default 30,000 = $0.03). */
+  archiveMicrosPerGbMonth: number;
+  archiveUsdPerGbMonth: number;
+  /** Days an archived episode is kept after credits reach $0 before deletion. */
+  archiveGraceDays: number;
   topupPacksUsd: number[];
   minTopupUsd: number;
   maxTopupUsd: number;
 }
 
+export const DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH = 30_000;
+export const DEFAULT_ARCHIVE_USD_PER_GB_MONTH = 0.03;
+export const DEFAULT_ARCHIVE_GRACE_DAYS = 30;
+
 export const DEFAULT_NOTES_PRICING: NotesPricingInfo = {
-  marginPct: DEFAULT_MARGIN_PCT,
-  marginMultiplier: 2.0,
   estPerHourAudioUsd: 0.028,
   estPerHourWithTranscriptUsd: 0.004,
   cacheHitUsd: 0.001,
   searchUsd: 0.0006,
+  archiveMicrosPerGbMonth: DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH,
+  archiveUsdPerGbMonth: DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
+  archiveGraceDays: DEFAULT_ARCHIVE_GRACE_DAYS,
   topupPacksUsd: [...TOPUP_PACK_AMOUNTS_USD],
   minTopupUsd: MIN_TOPUP_USD,
   maxTopupUsd: MAX_TOPUP_USD,
 };
 
 export interface NotesWalletState {
-  /** Anonymous high-entropy bearer credit key (`pine_...`), never tied to any account/email. */
+  /** Anonymous high-entropy bearer credit key, never tied to any account/email. */
   creditKey: string | null;
   balanceMicros: number;
   balanceUsd: number;
@@ -850,18 +861,25 @@ export function isPrivateEpisodeForNotes(input: {
 // Anonymous Pay-As-You-Go Credit Wallet & Pricing Helpers
 // ---------------------------------------------------------------------------
 
-const CREDIT_KEY_RE = /^pine_[A-Za-z0-9_-]{16,128}$/;
+/** Exact match to the server's credit key format: `pine_` + 64 lowercase hex chars. */
+const CREDIT_KEY_RE = /^pine_[a-f0-9]{64}$/;
 const INVOICE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const BOLT11_RE = /^ln(bc|tb|bcrt)[a-z0-9]+$/i;
 
 export function isValidCreditKey(value: unknown): value is string {
-  return typeof value === 'string' && CREDIT_KEY_RE.test(value.trim());
+  return typeof value === 'string' && normalizeCreditKey(value) !== null;
 }
 
 export function normalizeCreditKey(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim().replace(/^Bearer\s+/i, '').trim();
-  return CREDIT_KEY_RE.test(trimmed) ? trimmed : null;
+  const cleaned = raw
+    .replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, '')
+    .trim()
+    .replace(/^["'“”‘’`]+/, '')
+    .replace(/^Bearer\s+/i, '')
+    .replace(/[\s"'“”‘’`]+/g, '')
+    .toLowerCase();
+  return CREDIT_KEY_RE.test(cleaned) ? cleaned : null;
 }
 
 export function microsToUsd(micros: number): number {
@@ -1023,7 +1041,7 @@ export function shouldAutoQueueEpisodeForNotes(params: {
 
 /**
  * Estimates per-episode credit cost in micros using the active pricing schedule
- * (including Pine's 50% margin). Used for instant offline backfill previews.
+ * Used for instant offline backfill previews.
  */
 export function estimateEpisodeCostMicros(
   durationSec: number,
@@ -1031,15 +1049,14 @@ export function estimateEpisodeCostMicros(
   cached = false,
   pricing: NotesPricingInfo = DEFAULT_NOTES_PRICING
 ): number {
-  if (cached) {
-    return usdToMicros(pricing.cacheHitUsd);
-  }
   const safeDuration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 1800;
   const hours = Math.max(0.05, safeDuration / 3600);
   const rateUsd = hasTranscriptUrl
     ? pricing.estPerHourWithTranscriptUsd
     : pricing.estPerHourAudioUsd;
-  return Math.max(usdToMicros(0.002), usdToMicros(hours * rateUsd));
+  const fresh = Math.max(usdToMicros(0.002), usdToMicros(hours * rateUsd));
+  // Episodes someone has already prepared are half price.
+  return cached ? Math.max(1, Math.ceil(fresh * 0.5)) : fresh;
 }
 
 export function estimateBackfillLocally(
@@ -1492,8 +1509,6 @@ export function generateBulkMarkdownDigest(
     '---',
     '',
     `# Notes & Transcripts Archive (${ready.length} Episode${ready.length === 1 ? '' : 's'})`,
-    '',
-    'Each individual `.md` file is also permanently saved in `Documents/pine_notes/`.',
     '',
   ].join('\n');
 
@@ -2792,8 +2807,14 @@ function normalizePricing(raw: unknown): NotesPricingInfo {
     ? o.topupPacksUsd.filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0)
     : [];
   return {
-    marginPct: num(o.marginPct, DEFAULT_NOTES_PRICING.marginPct),
-    marginMultiplier: num(o.marginMultiplier, DEFAULT_NOTES_PRICING.marginMultiplier),
+    ...(typeof o.marginPct === 'number' && Number.isFinite(o.marginPct) && o.marginPct >= 0
+      ? { marginPct: o.marginPct }
+      : {}),
+    ...(typeof o.marginMultiplier === 'number' &&
+    Number.isFinite(o.marginMultiplier) &&
+    o.marginMultiplier >= 0
+      ? { marginMultiplier: o.marginMultiplier }
+      : {}),
     estPerHourAudioUsd: microsOrUsd(
       o.estPerHourAudioUsd,
       o.estPerHourAudioMicros,
@@ -2814,6 +2835,26 @@ function normalizePricing(raw: unknown): NotesPricingInfo {
       o.estSearchMicros,
       DEFAULT_NOTES_PRICING.searchUsd
     ),
+    archiveMicrosPerGbMonth: (() => {
+      const m = o.archiveMicrosPerGbMonth;
+      if (typeof m === 'number' && Number.isFinite(m) && m > 0) return Math.round(m);
+      const u = o.archiveUsdPerGbMonth;
+      if (typeof u === 'number' && Number.isFinite(u) && u > 0) return Math.round(u * MICROS_PER_USD);
+      return DEFAULT_NOTES_PRICING.archiveMicrosPerGbMonth;
+    })(),
+    archiveUsdPerGbMonth: (() => {
+      const u = o.archiveUsdPerGbMonth;
+      if (typeof u === 'number' && Number.isFinite(u) && u > 0) return u;
+      const m = o.archiveMicrosPerGbMonth;
+      if (typeof m === 'number' && Number.isFinite(m) && m > 0) return m / MICROS_PER_USD;
+      return DEFAULT_NOTES_PRICING.archiveUsdPerGbMonth;
+    })(),
+    archiveGraceDays: (() => {
+      const g = o.archiveGraceDays;
+      return typeof g === 'number' && Number.isFinite(g) && g > 0
+        ? Math.round(g)
+        : DEFAULT_NOTES_PRICING.archiveGraceDays;
+    })(),
     topupPacksUsd: packsRaw.length > 0 ? packsRaw : [...TOPUP_PACK_AMOUNTS_USD],
     minTopupUsd: num(o.minTopupUsd, DEFAULT_NOTES_PRICING.minTopupUsd),
     maxTopupUsd: num(o.maxTopupUsd, DEFAULT_NOTES_PRICING.maxTopupUsd),
@@ -3258,12 +3299,20 @@ async function fetchNotesJson(
     throw new NotesApiError(
       'NETWORK',
       isAbort
-        ? 'Notes & Transcripts request timed out. Check your connection and try again.'
-        : 'Could not reach Notes & Transcripts server. Your existing notes remain available offline.'
+        ? 'The request timed out. Check your connection and try again.'
+        : "Couldn't connect right now. Your existing notes remain available offline."
     );
   } finally {
     clearTimeout(timer);
   }
+}
+
+const TECHNICAL_MESSAGE_RE =
+  /margin|whisper|deepseek|deepinfra|fireworks|btcpay|bolt11|pine_|linode|\bs3\b|bucket|\bcache|stack|undefined|exception|ECONN|ETIMEDOUT|^[A-Z0-9_]{4,}$|[{}<>]/i;
+
+function isPlainFriendlyMessage(msg: string): boolean {
+  if (!msg || msg.length > 160) return false;
+  return !TECHNICAL_MESSAGE_RE.test(msg);
 }
 
 function throwForNotesError(
@@ -3272,12 +3321,14 @@ function throwForNotesError(
   fallbackMsg: string,
   retryAfterSec?: number
 ): never {
-  const serverMsg =
+  const rawServerMsg =
     typeof json?.message === 'string' && json.message.trim()
       ? json.message.trim()
       : typeof json?.error === 'string' && json.error.trim()
         ? json.error.trim()
-        : fallbackMsg;
+        : '';
+  // Never surface raw server codes or technical wording to people.
+  const serverMsg = isPlainFriendlyMessage(rawServerMsg) ? rawServerMsg : fallbackMsg;
 
   const balanceMicros =
     typeof json?.balanceMicros === 'number' && Number.isFinite(json.balanceMicros)
@@ -3291,14 +3342,14 @@ function throwForNotesError(
   if (status === 402 || json?.error === 'INSUFFICIENT_CREDITS') {
     throw new NotesApiError(
       'INSUFFICIENT_CREDITS',
-      'Out of Notes & Transcripts credits. Top up to transcribe new episodes — your existing notes stay forever.',
+      'Add credits to continue.',
       { statusCode: status, balanceMicros: balanceMicros ?? 0, requiredMicros }
     );
   }
   if (status === 401 || status === 403) {
     throw new NotesApiError(
       'UNAUTHORIZED',
-      serverMsg || 'Invalid or unrecognized Notes & Transcripts credit key.',
+      "That recovery key wasn't recognized.",
       { statusCode: status }
     );
   }
@@ -3316,10 +3367,12 @@ function throwForNotesError(
     json?.configured === false ||
     json?.btcpayConfigured === false
   ) {
-    throw new NotesApiError('NOT_CONFIGURED', serverMsg, { statusCode: status });
+    throw new NotesApiError('NOT_CONFIGURED', 'Top-ups are almost ready.', {
+      statusCode: status,
+    });
   }
   if (status === 429) {
-    throw new NotesApiError('RATE_LIMITED', serverMsg, {
+    throw new NotesApiError('RATE_LIMITED', 'Too many requests — please try again in a moment.', {
       statusCode: status,
       retryAfterSec,
     });
@@ -3346,7 +3399,7 @@ export async function checkNotesHealthApi(
     throwForNotesError(
       res.status,
       res.json,
-      'Could not reach Notes & Transcripts server status.',
+      "Couldn't check status right now.",
       res.retryAfterSec
     );
   }
@@ -3355,7 +3408,9 @@ export async function checkNotesHealthApi(
     configured:
       res.json.configured !== undefined
         ? Boolean(res.json.configured)
-        : Boolean(res.json.btcpayConfigured ?? res.json.ok),
+        : res.json.ready !== undefined
+          ? Boolean(res.json.ready)
+          : Boolean(res.json.btcpayConfigured ?? res.json.ok),
     btcpayConfigured: Boolean(res.json.btcpayConfigured ?? res.json.configured),
     btcpayUrl: typeof res.json.btcpayUrl === 'string' ? res.json.btcpayUrl : null,
     sttProviders: toStringArray(res.json.sttProviders),
@@ -3378,7 +3433,7 @@ export async function createNotesWalletApi(
     throwForNotesError(
       res.status,
       res.json,
-      'Could not create anonymous Notes & Transcripts wallet.',
+      "Couldn't set up your credits just now. Please try again.",
       res.retryAfterSec
     );
   }
@@ -3388,7 +3443,7 @@ export async function createNotesWalletApi(
   if (!key) {
     throw new NotesApiError(
       'SERVER_ERROR',
-      'Server did not return a valid anonymous credit key.'
+"Couldn't set up your credits just now. Please try again."
     );
   }
   const balanceMicros =
@@ -3416,7 +3471,7 @@ export async function getNotesWalletBalanceApi(
 ): Promise<NotesWalletState> {
   const validKey = normalizeCreditKey(creditKey);
   if (!validKey) {
-    throw new NotesApiError('INVALID_INPUT', 'Invalid Notes & Transcripts credit key.');
+    throw new NotesApiError('INVALID_INPUT', 'That recovery key is not valid.');
   }
   const base = getNotesApiUrl(apiBaseUrl);
   const res = await fetchNotesJson(
@@ -3428,7 +3483,7 @@ export async function getNotesWalletBalanceApi(
     throwForNotesError(
       res.status,
       res.json,
-      'Could not refresh Notes & Transcripts credit balance.',
+      "Couldn't refresh your balance right now.",
       res.retryAfterSec
     );
   }
@@ -3478,7 +3533,7 @@ export async function createTopupInvoiceApi(params: {
     throwForNotesError(
       res.status,
       res.json,
-      'Could not create Lightning top-up invoice.',
+      "Couldn't get a Lightning quote. Please try again.",
       res.retryAfterSec
     );
   }
@@ -3490,7 +3545,7 @@ export async function createTopupInvoiceApi(params: {
   if (!INVOICE_ID_RE.test(invoiceId) || !BOLT11_RE.test(rawBolt11)) {
     throw new NotesApiError(
       'SERVER_ERROR',
-      'Server returned an invalid Lightning invoice payload.'
+"Couldn't read the Lightning quote. Please try again."
     );
   }
 
@@ -3892,7 +3947,7 @@ export async function queueEpisodeNoteApi(params: {
     throwForNotesError(
       res.status,
       res.json,
-      'Could not queue episode for Notes & Transcripts.',
+      "Couldn't start notes for this episode. Please try again.",
       res.retryAfterSec
     );
   }
@@ -4479,4 +4534,311 @@ export function applyServerNoteToLocal(
   // Leave `localMdFilename` unassigned until `writeNoteMarkdownFile` checks disk collisions!
   merged.notesMarkdown = generateObsidianMarkdown(merged);
   return merged;
+}
+
+// ---------------------------------------------------------------------------
+// Podcast Archive Mode (paid cloud storage of episode audio)
+// ---------------------------------------------------------------------------
+
+export interface ArchivePreferences {
+  enabled: boolean;
+  /** Canonicalized feed URLs of podcasts the user turned OFF for archiving. */
+  excludedFeedUrls: string[];
+}
+
+export const DEFAULT_ARCHIVE_PREFERENCES: ArchivePreferences = {
+  enabled: false,
+  excludedFeedUrls: [],
+};
+
+export interface ArchivedEpisodeItem {
+  episodeKey: string;
+  podcastTitle?: string;
+  episodeTitle?: string;
+  feedUrl?: string;
+  artworkUrl?: string;
+  /** Stored audio size in bytes. */
+  bytes: number;
+  archivedAtMs: number;
+  /** Estimated monthly storage cost for this episode in micros. */
+  monthlyCostMicros: number;
+  /** True when other listeners also archive this episode (half-price storage). */
+  isShared: boolean;
+  status: 'active' | 'grace';
+  /** When in grace: epoch ms after which the episode is deleted unless credits are added. */
+  graceUntilMs?: number;
+}
+
+export interface ArchiveListResponse {
+  configured: boolean;
+  items: ArchivedEpisodeItem[];
+  totalBytes: number;
+  monthlyCostMicros: number;
+  inGraceCount: number;
+  earliestGraceUntilMs: number | null;
+  standardUsdPerGbMonth: number;
+  sharedUsdPerGbMonth: number;
+  graceDays: number;
+}
+
+export interface ArchiveStoreInput {
+  episodeKey: string;
+  mediaUrl: string;
+  feedUrl?: string;
+  guid?: string;
+  podcastTitle?: string;
+  episodeTitle?: string;
+  durationSec?: number;
+  artworkUrl?: string;
+}
+
+const BYTES_PER_GB = 1024 * 1024 * 1024;
+
+/** Monthly storage cost in micros for `bytes` at `microsPerGbMonth` (minimum 1 micro if non-empty). */
+export function estimateArchiveMonthlyMicros(
+  bytes: number,
+  microsPerGbMonth: number = DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH,
+  shared = false
+): number {
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
+  const base = (bytes / BYTES_PER_GB) * microsPerGbMonth;
+  const rate = shared ? base * 0.5 : base;
+  return Math.max(1, Math.ceil(rate));
+}
+
+/** Formats bytes as KB / MB / GB / TB (e.g. `0 MB`, `1.42 GB`, `1.25 TB`). */
+export function formatArchiveSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  const MB = 1024 * 1024;
+  const GB = MB * 1024;
+  const TB = GB * 1024;
+  if (bytes >= TB) return `${(bytes / TB).toFixed(2)} TB`;
+  if (bytes >= GB) return `${(bytes / GB).toFixed(2)} GB`;
+  if (bytes >= MB) return `${(bytes / MB).toFixed(bytes >= 100 * MB ? 0 : 1)} MB`;
+  return '< 1 MB';
+}
+
+/** Formats a monthly cost like `$0.01/mo` (sub-cent values show as `<$0.01/mo`). */
+export function formatArchiveMonthlyCost(micros: number): string {
+  if (!Number.isFinite(micros) || micros <= 0) return '$0.00/mo';
+  const usd = micros / MICROS_PER_USD;
+  if (usd < 0.01) return '<$0.01/mo';
+  return `$${usd.toFixed(2)}/mo`;
+}
+
+/** Whole days remaining (rounded up, min 0) until `untilMs`. */
+export function daysUntil(untilMs: number, nowMs: number = Date.now()): number {
+  if (!Number.isFinite(untilMs)) return 0;
+  return Math.max(0, Math.ceil((untilMs - nowMs) / 86_400_000));
+}
+
+export function normalizeArchivePreferences(raw: unknown): ArchivePreferences {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_ARCHIVE_PREFERENCES, excludedFeedUrls: [] };
+  const o = raw as Record<string, unknown>;
+  return {
+    enabled: o.enabled === true,
+    excludedFeedUrls: normalizeExcludedFeedUrls(o.excludedFeedUrls),
+  };
+}
+
+function finiteNonNeg(v: unknown, fb = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fb;
+}
+
+function toEpochMs(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v > 1e12 ? Math.round(v) : Math.round(v * 1000);
+  if (typeof v === 'string' && v.trim()) {
+    const p = Date.parse(v);
+    if (Number.isFinite(p)) return p;
+  }
+  return undefined;
+}
+
+export function normalizeArchivedEpisodeItem(
+  raw: unknown,
+  microsPerGbMonth: number = DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH
+): ArchivedEpisodeItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const episodeKey = typeof o.episodeKey === 'string' ? o.episodeKey.trim().toLowerCase() : '';
+  if (!isValidEpisodeKey(episodeKey)) return null;
+  const bytes = Math.round(finiteNonNeg(o.bytes ?? o.sizeBytes ?? o.size));
+  const isShared = Boolean(o.isShared) || finiteNonNeg(o.ownerCount) >= 2;
+  const graceUntilMs = toEpochMs(o.graceUntilMs ?? o.graceUntil ?? o.graceEndsAt);
+  const status: 'active' | 'grace' =
+    o.status === 'grace' ||
+    o.inGrace === true ||
+    (o.inGrace === undefined && graceUntilMs !== undefined && o.status !== 'active')
+      ? 'grace'
+      : 'active';
+  const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const monthly = finiteNonNeg(o.monthlyCostMicros, -1);
+  return {
+    episodeKey,
+    podcastTitle: str(o.podcastTitle),
+    episodeTitle: str(o.episodeTitle),
+    feedUrl: str(o.feedUrl),
+    artworkUrl: str(o.artworkUrl),
+    bytes,
+    archivedAtMs: toEpochMs(o.archivedAtMs ?? o.archivedAt ?? o.createdAt) ?? Date.now(),
+    monthlyCostMicros:
+      monthly >= 0 ? Math.round(monthly) : estimateArchiveMonthlyMicros(bytes, microsPerGbMonth, isShared),
+    isShared,
+    status,
+    ...(status === 'grace' && graceUntilMs !== undefined ? { graceUntilMs } : {}),
+  };
+}
+
+export function normalizeArchiveListResponse(raw: Record<string, unknown>): ArchiveListResponse {
+  const pricing = normalizePricing(raw.pricing ?? raw);
+  const rawItems = Array.isArray(raw.items) ? raw.items : Array.isArray(raw.episodes) ? raw.episodes : [];
+  const items: ArchivedEpisodeItem[] = [];
+  const seen = new Set<string>();
+  for (const r of rawItems) {
+    const it = normalizeArchivedEpisodeItem(r, pricing.archiveMicrosPerGbMonth);
+    if (it && !seen.has(it.episodeKey)) {
+      seen.add(it.episodeKey);
+      items.push(it);
+    }
+  }
+  const totalBytes = Math.round(
+    finiteNonNeg(raw.totalBytes, items.reduce((n, it) => n + it.bytes, 0))
+  );
+  const monthlyCostMicros = Math.round(
+    finiteNonNeg(raw.monthlyCostMicros, items.reduce((n, it) => n + it.monthlyCostMicros, 0))
+  );
+  const graceItems = items.filter((it) => it.status === 'grace');
+  const earliestFromItems = graceItems
+    .map((it) => it.graceUntilMs)
+    .filter((v): v is number => typeof v === 'number')
+    .sort((a, b) => a - b)[0];
+  const earliestRaw = toEpochMs(raw.earliestGraceUntilMs ?? raw.earliestGraceUntil);
+  return {
+    configured: raw.configured === undefined ? true : Boolean(raw.configured),
+    items,
+    totalBytes,
+    monthlyCostMicros,
+    inGraceCount: Math.round(finiteNonNeg(raw.inGraceCount, graceItems.length)),
+    earliestGraceUntilMs: earliestRaw ?? earliestFromItems ?? null,
+    standardUsdPerGbMonth: finiteNonNeg(raw.standardUsdPerGbMonth, pricing.archiveUsdPerGbMonth) || DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
+    sharedUsdPerGbMonth:
+      finiteNonNeg(raw.sharedUsdPerGbMonth, pricing.archiveUsdPerGbMonth / 2) ||
+      DEFAULT_ARCHIVE_USD_PER_GB_MONTH / 2,
+    graceDays: pricing.archiveGraceDays,
+  };
+}
+
+function requireCreditKeyForArchive(creditKey: string | null | undefined): string {
+  const key = normalizeCreditKey(creditKey);
+  if (!key) throw new NotesApiError('UNAUTHORIZED', 'Add credits to use Archive Podcasts.');
+  return key;
+}
+
+export async function archiveEpisodeApi(params: {
+  creditKey: string;
+  input: ArchiveStoreInput;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<{ item: ArchivedEpisodeItem | null; balanceMicros?: number }> {
+  const key = requireCreditKeyForArchive(params.creditKey);
+  if (!isValidEpisodeKey(params.input.episodeKey)) {
+    throw new NotesApiError('INVALID_INPUT', 'Invalid episode.');
+  }
+  if (!/^https?:\/\//i.test((params.input.mediaUrl ?? '').trim())) {
+    throw new NotesApiError('INVALID_INPUT', 'Only podcast episodes with a web link can be archived.');
+  }
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/archive/store`,
+    { method: 'POST', creditKey: key, body: JSON.stringify(params.input) },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(res.status, res.json, "Couldn't archive this episode right now.", res.retryAfterSec);
+  }
+  const itemRaw = res.json.item ?? res.json.episode ?? res.json;
+  const item = normalizeArchivedEpisodeItem(
+    typeof itemRaw === 'object' && itemRaw && !('episodeKey' in (itemRaw as object))
+      ? { ...(itemRaw as object), episodeKey: params.input.episodeKey }
+      : itemRaw
+  );
+  const bal = res.json.balanceMicros;
+  return {
+    item,
+    balanceMicros:
+      typeof bal === 'number' && Number.isFinite(bal) ? Math.max(0, Math.round(bal)) : undefined,
+  };
+}
+
+export async function listArchivedEpisodesApi(params: {
+  creditKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<ArchiveListResponse> {
+  const key = requireCreditKeyForArchive(params.creditKey);
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/archive/list`,
+    { method: 'GET', creditKey: key },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(res.status, res.json, "Couldn't load your archive right now.", res.retryAfterSec);
+  }
+  return normalizeArchiveListResponse(res.json);
+}
+
+export async function removeArchivedEpisodeApi(params: {
+  creditKey: string;
+  episodeKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<void> {
+  const key = requireCreditKeyForArchive(params.creditKey);
+  if (!isValidEpisodeKey(params.episodeKey)) {
+    throw new NotesApiError('INVALID_INPUT', 'Invalid episode.');
+  }
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/archive/remove`,
+    { method: 'POST', creditKey: key, body: JSON.stringify({ episodeKey: params.episodeKey }) },
+    params.fetchImpl
+  );
+  if (!res.ok) {
+    throwForNotesError(res.status, res.json, "Couldn't remove this episode right now.", res.retryAfterSec);
+  }
+}
+
+export async function getArchiveDownloadUrlApi(params: {
+  creditKey: string;
+  episodeKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<{ url: string; expiresAtMs: number | null }> {
+  const key = requireCreditKeyForArchive(params.creditKey);
+  if (!isValidEpisodeKey(params.episodeKey)) {
+    throw new NotesApiError('INVALID_INPUT', 'Invalid episode.');
+  }
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/archive/download-url`,
+    { method: 'POST', creditKey: key, body: JSON.stringify({ episodeKey: params.episodeKey }) },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(res.status, res.json, "Couldn't open this archived episode.", res.retryAfterSec);
+  }
+  const url = typeof res.json.url === 'string' ? res.json.url.trim() : '';
+  if (!/^https:\/\//i.test(url)) {
+    throw new NotesApiError('SERVER_ERROR', "Couldn't open this archived episode.");
+  }
+  const expiresInSec = res.json.expiresInSec;
+  return {
+    url,
+    expiresAtMs:
+      toEpochMs(res.json.expiresAtMs ?? res.json.expiresAt) ??
+      (typeof expiresInSec === 'number' && Number.isFinite(expiresInSec)
+        ? Date.now() + expiresInSec * 1000
+        : null),
+  };
 }

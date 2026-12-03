@@ -1,5 +1,14 @@
 import React from 'react';
-import { Alert, Linking, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
+import {
+  Alert,
+  Linking,
+  Platform,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
@@ -33,21 +42,27 @@ export default function ShortcutsSettingsScreen() {
   const theme = usePineTheme(settings.theme);
 
   const shareShortcutUrl = (label: string, url: string) => {
-    Alert.alert(
-      label,
-      `Shortcut URL:\n${url}\n\nIn Apple Shortcuts, add an "Open URLs" action with this link to trigger "${label}" via Siri.`,
-      [
-        {
-          text: 'Test Now',
-          onPress: () => Linking.openURL(url).catch(() => {}),
-        },
-        {
-          text: 'Share / Copy URL',
-          onPress: () => Share.share({ message: url, title: label }).catch(() => {}),
-        },
-        { text: 'Close', style: 'cancel' },
-      ]
-    );
+    const howTo =
+      Platform.OS === 'ios'
+        ? `In Apple Shortcuts, add an "Open URLs" action with this link to trigger "${label}" via Siri.`
+        : `Add this deep link to your launcher, Tasker, or Android Automation app to trigger "${label}".`;
+    Alert.alert(label, `Shortcut URL:\n${url}\n\n${howTo}`, [
+      {
+        text: 'Test Now',
+        onPress: () =>
+          Linking.openURL(url).catch((err) =>
+            Alert.alert(
+              'Unable to Open Shortcut',
+              err instanceof Error ? err.message : `Could not open ${url}`
+            )
+          ),
+      },
+      {
+        text: 'Share / Copy URL',
+        onPress: () => Share.share({ message: url, title: label }).catch(() => {}),
+      },
+      { text: 'Close', style: 'cancel' },
+    ]);
   };
 
   return (
@@ -57,7 +72,7 @@ export default function ShortcutsSettingsScreen() {
     >
       <View style={styles.introBlock}>
         <Text style={[styles.introHeading, { color: theme.colors.textSecondary }]}>
-          INSTALLED SHORTCUTS
+          HOW SHORTCUTS WORK
         </Text>
         <Text style={[styles.introBody, { color: theme.colors.textSecondary }]}>
           The "play" and "pause" shortcuts can be performed at any time. That

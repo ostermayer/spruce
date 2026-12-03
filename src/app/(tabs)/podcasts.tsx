@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -23,6 +23,7 @@ import {
   SwipeToDeleteRow,
 } from '../../components/SwipeToDeleteRow';
 import { STARTER_PODCASTS } from '../../engine/discovery/directoryService';
+import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { formatRelativeDate } from '../../engine/utils/formatters';
 
 interface PodcastListItem {
@@ -82,6 +83,14 @@ export default function PodcastsTabScreen() {
   const [sortSheetVisible, setSortSheetVisible] = useState(false);
   const [addingStarters, setAddingStarters] = useState(false);
   const [nowTick, setNowTick] = useState(0);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const pullRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (podcasts.length === 0 && editMode) {
@@ -485,6 +494,7 @@ export default function PodcastsTabScreen() {
         sections={sections}
         keyExtractor={(item) => item.podcast.id}
         stickySectionHeadersEnabled={false}
+        contentInsetAdjustmentBehavior="never"
         onScrollBeginDrag={closeAllOpenSwipeRows}
         ListEmptyComponent={
           filterQuery.trim().length > 0 ? (
@@ -505,9 +515,14 @@ export default function PodcastsTabScreen() {
         }
         refreshControl={
           <RefreshControl
-            refreshing={isRefreshingAll}
+            refreshing={pullRefreshing}
             onRefresh={() => {
+              setPullRefreshing(true);
               refreshAllPodcasts().catch(() => {});
+              if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
+              pullRefreshTimerRef.current = setTimeout(() => {
+                setPullRefreshing(false);
+              }, 450);
             }}
             tintColor={theme.colors.accent}
           />
@@ -529,7 +544,7 @@ export default function PodcastsTabScreen() {
         )}
         renderItem={({ item, index, section }) => {
           const { podcast } = item;
-          const artUri = podcast.settings.customArtworkUrl || podcast.artworkUrl;
+          const artUri = resolvePodcastArtwork(podcast);
           const muted = section.isPlayedSection;
           const canSwipeDeleteDownloads =
             !editMode && item.downloadedCount > 0 && !podcast.isImportedMedia;
