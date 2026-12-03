@@ -264,8 +264,14 @@ export interface PineStoreState {
   setEpisodePlayed: (
     episodeId: string,
     played: boolean,
-    options?: { preservePositionMs?: boolean }
+    options?: { preservePositionMs?: boolean; skipNotesCapture?: boolean }
   ) => Promise<void>;
+  /**
+   * Downcast-style Delete on an episode list (Unplayed, Smart Playlists, Podcast Detail):
+   * stops playback if current, deletes any local download file, and marks played without
+   * triggering paid Notes transcription so the episode clears cleanly from Unplayed.
+   */
+  dismissEpisode: (episodeId: string) => Promise<void>;
   toggleEpisodeStarred: (episodeId: string) => Promise<void>;
   addBookmark: (episodeId: string, positionMs: number, note: string) => Promise<void>;
   deleteBookmark: (episodeId: string, bookmarkId: string) => Promise<void>;
@@ -3229,7 +3235,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         updated.playedAt
       );
 
-      if (played) {
+      if (played && !options?.skipNotesCapture) {
         triggerPineNotesCapture(updated, podcast);
       }
 
@@ -3253,6 +3259,39 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
+    },
+
+    dismissEpisode: async (episodeId) => {
+      const ep = get().episodes.find((e) => e.id === episodeId);
+      if (!ep) return;
+      if (get().playback.currentEpisodeId === episodeId) {
+        clipOpSeq++;
+        audioController.stopAndClear();
+        set((s) => ({
+          playback: {
+            ...s.playback,
+            currentEpisodeId: null,
+            activeMediaType: 'audio',
+            usingAlternateMedia: false,
+            isPlaying: false,
+            isBuffering: false,
+            positionMs: 0,
+            durationMs: 0,
+            clipEndMs: null,
+            activeAdSegment: null,
+          },
+        }));
+      }
+      if (ep.podcastId !== IMPORTED_MEDIA_PODCAST_ID) {
+        if (ep.downloadStatus === 'downloading' || ep.downloadStatus === 'queued') {
+          get().cancelDownload(episodeId);
+        }
+        const liveEp = get().episodes.find((e) => e.id === episodeId);
+        if (liveEp && (liveEp.downloadStatus === 'downloaded' || Boolean(liveEp.localFileUri))) {
+          await get().deleteDownload(episodeId);
+        }
+      }
+      await get().setEpisodePlayed(episodeId, true, { skipNotesCapture: true });
     },
 
     toggleEpisodeStarred: async (episodeId) => {

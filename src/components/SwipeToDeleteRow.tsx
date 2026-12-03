@@ -130,78 +130,86 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
     };
   }, [closeRow]);
 
-  const panGesture = useMemo(
-    () =>
-      Gesture.Pan()
-        .enabled(enabled)
-        .activeOffsetX([-14, 14])
-        .failOffsetY([-10, 10])
-        .runOnJS(true)
-        .onBegin(() => {
-          if (activeCloseRowFn && activeCloseRowFn !== closeRow) {
-            activeCloseRowFn();
+  const panGesture = useMemo(() => {
+    const pan = Gesture.Pan()
+      .enabled(enabled)
+      .failOffsetY([-18, 18])
+      .runOnJS(true);
+
+    // When closed, only activate on leftward drags (and fail quickly on rightward drags so
+    // iOS native stack edge swipe-back works effortlessly). When open, allow dragging both ways.
+    if (isOpen) {
+      pan.activeOffsetX([-10, 10]);
+    } else {
+      pan.activeOffsetX(-10).failOffsetX(10);
+    }
+
+    return pan
+      .onBegin(() => {
+        if (activeCloseRowFn && activeCloseRowFn !== closeRow) {
+          activeCloseRowFn();
+          activeCloseRowFn = null;
+        }
+        startOffsetRef.current = offsetRef.current;
+        fullSwipeHapticFiredRef.current = false;
+      })
+      .onUpdate((e) => {
+        const next = clampSwipeTranslation(
+          startOffsetRef.current + e.translationX,
+          actionWidth,
+          maxLeftDrag
+        );
+        offsetRef.current = next;
+        translateX.setValue(next);
+        if (allowFullSwipe) {
+          if (next <= -fullSwipeThreshold && !fullSwipeHapticFiredRef.current) {
+            fullSwipeHapticFiredRef.current = true;
+            fireHaptic(Haptics.ImpactFeedbackStyle.Light);
+          } else if (next > -fullSwipeThreshold + 12) {
+            fullSwipeHapticFiredRef.current = false;
+          }
+        }
+      })
+      .onEnd((e) => {
+        const outcome = resolveSwipeOutcome({
+          currentX: offsetRef.current,
+          velocityX: e.velocityX,
+          actionWidth,
+          fullSwipeThreshold,
+          allowFullSwipe,
+        });
+        if (outcome === 'full_trigger') {
+          triggerAction();
+        } else if (outcome === 'open') {
+          openRow();
+        } else {
+          if (activeCloseRowFn === closeRow) {
             activeCloseRowFn = null;
           }
-          startOffsetRef.current = offsetRef.current;
-          fullSwipeHapticFiredRef.current = false;
-        })
-        .onUpdate((e) => {
-          const next = clampSwipeTranslation(
-            startOffsetRef.current + e.translationX,
-            actionWidth,
-            maxLeftDrag
-          );
-          offsetRef.current = next;
-          translateX.setValue(next);
-          if (allowFullSwipe) {
-            if (next <= -fullSwipeThreshold && !fullSwipeHapticFiredRef.current) {
-              fullSwipeHapticFiredRef.current = true;
-              fireHaptic(Haptics.ImpactFeedbackStyle.Light);
-            } else if (next > -fullSwipeThreshold + 12) {
-              fullSwipeHapticFiredRef.current = false;
-            }
+          closeRow();
+        }
+      })
+      .onFinalize((_, success) => {
+        if (!success && offsetRef.current !== 0 && offsetRef.current !== -actionWidth) {
+          if (activeCloseRowFn === closeRow) {
+            activeCloseRowFn = null;
           }
-        })
-        .onEnd((e) => {
-          const outcome = resolveSwipeOutcome({
-            currentX: offsetRef.current,
-            velocityX: e.velocityX,
-            actionWidth,
-            fullSwipeThreshold,
-            allowFullSwipe,
-          });
-          if (outcome === 'full_trigger') {
-            triggerAction();
-          } else if (outcome === 'open') {
-            openRow();
-          } else {
-            if (activeCloseRowFn === closeRow) {
-              activeCloseRowFn = null;
-            }
-            closeRow();
-          }
-        })
-        .onFinalize((_, success) => {
-          if (!success && offsetRef.current !== 0 && offsetRef.current !== -actionWidth) {
-            if (activeCloseRowFn === closeRow) {
-              activeCloseRowFn = null;
-            }
-            closeRow();
-          }
-        }),
-    [
-      enabled,
-      actionWidth,
-      maxLeftDrag,
-      fullSwipeThreshold,
-      allowFullSwipe,
-      closeRow,
-      openRow,
-      triggerAction,
-      fireHaptic,
-      translateX,
-    ]
-  );
+          closeRow();
+        }
+      });
+  }, [
+    enabled,
+    isOpen,
+    actionWidth,
+    maxLeftDrag,
+    fullSwipeThreshold,
+    allowFullSwipe,
+    closeRow,
+    openRow,
+    triggerAction,
+    fireHaptic,
+    translateX,
+  ]);
 
   if (!enabled) {
     return <>{children}</>;

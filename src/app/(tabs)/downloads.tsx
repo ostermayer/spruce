@@ -610,6 +610,7 @@ export default function DownloadsTabScreen() {
                   effectiveSpeed={effectiveSpeed}
                   density={settings.rowDensity}
                   theme={theme}
+                  swipeMode="download_only"
                   onPressPlay={() => {
                     if (playback.currentEpisodeId === ep.id) {
                       togglePlayPause().catch(() => {});

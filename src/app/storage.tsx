@@ -588,6 +588,7 @@ export default function OfflineStorageScreen() {
               effectiveSpeed={effectiveSpeed}
               density={settings.rowDensity}
               theme={theme}
+              swipeMode="download_only"
               onPressPlay={() => {
                 if (playback.currentEpisodeId === item.id) {
                   togglePlayPause().catch(() => {});

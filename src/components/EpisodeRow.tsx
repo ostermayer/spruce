@@ -12,7 +12,7 @@ import { PineTheme } from '../theme/theme';
 import { DownloadProgressRing, PlayStatusDot } from './DowncastUI';
 import { PodcastArtwork } from './PodcastArtwork';
 import { SwipeToDeleteRow } from './SwipeToDeleteRow';
-import { getEpisodeSwipeActionConfig } from './swipeMath';
+import { EpisodeSwipeMode, getEpisodeSwipeActionConfig } from './swipeMath';
 import { usePineStore } from '../store/usePineStore';
 import {
   formatRelativeDate,
@@ -37,6 +37,8 @@ interface EpisodeRowProps {
   onPressDetails: () => void;
   onPressDownloadAction: () => void;
   onOpenMenu: () => void;
+  swipeMode?: EpisodeSwipeMode;
+  onRemoveFromPlaylist?: () => void;
   reorderControls?: {
     canMoveUp: boolean;
     canMoveDown: boolean;
@@ -70,6 +72,8 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   onPressDetails,
   onPressDownloadAction,
   onOpenMenu,
+  swipeMode = 'episode',
+  onRemoveFromPlaylist,
   reorderControls,
 }: EpisodeRowProps) {
   const liveProgress = usePineStore((s) => s.downloadProgressById[episode.id]);
@@ -79,8 +83,10 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   const storeListSize = usePineStore((s) => s.settings.episodeListSize ?? 2);
   const downloadEpisode = usePineStore((s) => s.downloadEpisode);
   const deleteDownload = usePineStore((s) => s.deleteDownload);
+  const dismissEpisode = usePineStore((s) => s.dismissEpisode);
   const deleteImportedEpisode = usePineStore((s) => s.deleteImportedEpisode);
   const cancelDownload = usePineStore((s) => s.cancelDownload);
+  const toggleEpisodeStarred = usePineStore((s) => s.toggleEpisodeStarred);
   const activeListSize = listSize !== undefined ? listSize : storeListSize;
   const downloadProgress =
     liveProgress !== undefined ? liveProgress : episode.downloadProgress;
@@ -93,14 +99,23 @@ export const EpisodeRow = React.memo(function EpisodeRow({
           : episode,
         podcast,
         isCurrentEpisode,
-        Boolean(reorderControls)
+        Boolean(reorderControls),
+        swipeMode
       ),
-    [episode, isSilentStreamCache, podcast, isCurrentEpisode, reorderControls]
+    [episode, isSilentStreamCache, podcast, isCurrentEpisode, reorderControls, swipeMode]
   );
 
   const handleSwipeAction = useCallback(() => {
     if (swipeConfig.kind === 'cancel') {
       cancelDownload(episode.id);
+      return;
+    }
+    if (swipeConfig.kind === 'remove_from_playlist') {
+      onRemoveFromPlaylist?.();
+      return;
+    }
+    if (swipeConfig.kind === 'unstar') {
+      toggleEpisodeStarred(episode.id).catch(() => {});
       return;
     }
     if (swipeConfig.kind === 'delete_imported') {
@@ -118,6 +133,15 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       );
       return;
     }
+    if (swipeConfig.kind === 'delete_episode') {
+      dismissEpisode(episode.id).catch((err) =>
+        Alert.alert(
+          'Cannot Delete Episode',
+          err instanceof Error ? err.message : String(err)
+        )
+      );
+      return;
+    }
     if (swipeConfig.kind === 'delete') {
       deleteDownload(episode.id).catch((err) =>
         Alert.alert(
@@ -131,7 +155,10 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     episode.id,
     episode.title,
     cancelDownload,
+    onRemoveFromPlaylist,
+    toggleEpisodeStarred,
     deleteImportedEpisode,
+    dismissEpisode,
     deleteDownload,
   ]);
 
@@ -175,7 +202,11 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       accessibilityLabel={
         swipeConfig.kind === 'cancel'
           ? `Cancel download for ${episode.title}`
-          : `Delete downloaded episode ${episode.title}`
+          : swipeConfig.kind === 'remove_from_playlist'
+            ? `Remove ${episode.title} from playlist`
+            : swipeConfig.kind === 'unstar'
+              ? `Unstar ${episode.title}`
+              : `Delete ${episode.title}`
       }
       onAction={handleSwipeAction}
     >

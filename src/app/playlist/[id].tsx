@@ -378,6 +378,13 @@ export default function PlaylistDetailScreen() {
             settings,
             item.mediaType
           ).playbackSpeed;
+          const playlistSwipeMode = !playlist.isSmart
+            ? 'manual_playlist'
+            : playlist.rules?.downloadStatus === 'downloaded'
+              ? 'download_only'
+              : playlist.rules?.starred === 'starred' && playlist.rules?.playStatus === 'any'
+                ? 'starred'
+                : 'episode';
           return (
             <EpisodeRow
               episode={item}
@@ -391,6 +398,13 @@ export default function PlaylistDetailScreen() {
               density={settings.rowDensity}
               listSize={settings.episodeListSize}
               theme={theme}
+              swipeMode={playlistSwipeMode}
+              onRemoveFromPlaylist={
+                !playlist.isSmart
+                  ? () =>
+                      removeEpisodeFromManualPlaylist(playlist.id, item.id).catch(() => {})
+                  : undefined
+              }
               onPressPlay={() => handlePlayRow(item)}
               onPressDetails={() =>
                 router.push(`/episode/${encodeURIComponent(item.id)}`)

@@ -1889,25 +1889,87 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       'open'
     );
 
-    // Episode action eligibility
-    const notDl = getEpisodeSwipeActionConfig(
-      { downloadStatus: 'not_downloaded', localFileUri: undefined },
+    // Episode action eligibility (default 'episode' mode for Unplayed / Smart playlists & Podcast detail)
+    const unplayedStream = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'not_downloaded', localFileUri: undefined, isPlayed: false },
       { isImportedMedia: false },
       false
     );
-    assert.equal(notDl.enabled, false);
+    assert.equal(unplayedStream.enabled, true);
+    assert.equal(unplayedStream.kind, 'delete_episode');
+    assert.equal(unplayedStream.label, 'Delete');
+    assert.equal(unplayedStream.allowFullSwipe, true);
 
-    const downloaded = getEpisodeSwipeActionConfig(
-      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3' },
+    const unplayedDownloaded = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3', isPlayed: false },
       { isImportedMedia: false },
       false
     );
-    assert.equal(downloaded.enabled, true);
-    assert.equal(downloaded.kind, 'delete');
-    assert.equal(downloaded.allowFullSwipe, true);
+    assert.equal(unplayedDownloaded.enabled, true);
+    assert.equal(unplayedDownloaded.kind, 'delete_episode');
+    assert.equal(unplayedDownloaded.allowFullSwipe, true);
+
+    const playedStream = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'not_downloaded', localFileUri: undefined, isPlayed: true },
+      { isImportedMedia: false },
+      false
+    );
+    assert.equal(playedStream.enabled, false);
+
+    const playedDownloaded = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3', isPlayed: true },
+      { isImportedMedia: false },
+      false
+    );
+    assert.equal(playedDownloaded.enabled, true);
+    assert.equal(playedDownloaded.kind, 'delete');
+    assert.equal(playedDownloaded.allowFullSwipe, true);
+
+    // download_only mode (Downloads tab, Offline Storage, Downloaded playlist)
+    const dlOnlyNotDl = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'not_downloaded', localFileUri: undefined, isPlayed: false },
+      { isImportedMedia: false },
+      false,
+      false,
+      'download_only'
+    );
+    assert.equal(dlOnlyNotDl.enabled, false);
+
+    const dlOnlyDownloaded = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3', isPlayed: false },
+      { isImportedMedia: false },
+      false,
+      false,
+      'download_only'
+    );
+    assert.equal(dlOnlyDownloaded.enabled, true);
+    assert.equal(dlOnlyDownloaded.kind, 'delete');
+
+    // manual_playlist & starred modes
+    const manualItem = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'not_downloaded', localFileUri: undefined, isPlayed: true },
+      { isImportedMedia: false },
+      false,
+      false,
+      'manual_playlist'
+    );
+    assert.equal(manualItem.enabled, true);
+    assert.equal(manualItem.kind, 'remove_from_playlist');
+    assert.equal(manualItem.label, 'Remove');
+
+    const starredStream = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'not_downloaded', localFileUri: undefined, isPlayed: true, isStarred: true },
+      { isImportedMedia: false },
+      false,
+      false,
+      'starred'
+    );
+    assert.equal(starredStream.enabled, true);
+    assert.equal(starredStream.kind, 'unstar');
+    assert.equal(starredStream.label, 'Unstar');
 
     const currentPlaying = getEpisodeSwipeActionConfig(
-      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3' },
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3', isPlayed: false },
       { isImportedMedia: false },
       true
     );
@@ -1915,7 +1977,7 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(currentPlaying.allowFullSwipe, false);
 
     const imported = getEpisodeSwipeActionConfig(
-      { downloadStatus: 'downloaded', localFileUri: 'file:///imp.mp3' },
+      { downloadStatus: 'downloaded', localFileUri: 'file:///imp.mp3', isPlayed: false },
       { isImportedMedia: true },
       false
     );
@@ -1924,7 +1986,7 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(imported.allowFullSwipe, false);
 
     const activeDl = getEpisodeSwipeActionConfig(
-      { downloadStatus: 'downloading', localFileUri: undefined },
+      { downloadStatus: 'downloading', localFileUri: undefined, isPlayed: false },
       { isImportedMedia: false },
       false
     );
@@ -1934,7 +1996,7 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
 
     // Reorder mode disables swipe cleanly
     const inReorder = getEpisodeSwipeActionConfig(
-      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3' },
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3', isPlayed: false },
       { isImportedMedia: false },
       false,
       true

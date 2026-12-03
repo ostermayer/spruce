@@ -7,11 +7,23 @@ import { Episode, Podcast } from '../models/types';
 
 export type SwipeGestureOutcome = 'closed' | 'open' | 'full_trigger';
 
+export type EpisodeSwipeMode =
+  | 'episode'
+  | 'download_only'
+  | 'manual_playlist'
+  | 'starred';
+
 export interface EpisodeSwipeActionConfig {
   enabled: boolean;
-  kind?: 'delete' | 'delete_imported' | 'cancel';
+  kind?:
+    | 'delete'
+    | 'delete_episode'
+    | 'delete_imported'
+    | 'cancel'
+    | 'remove_from_playlist'
+    | 'unstar';
   label: string;
-  icon: 'trash-outline' | 'close-circle-outline';
+  icon: 'trash-outline' | 'close-circle-outline' | 'star-outline';
   allowFullSwipe: boolean;
   actionWidth: number;
 }
@@ -77,15 +89,24 @@ export function resolveSwipeOutcome(params: {
 /**
  * Determines the swipe-left action for an episode row:
  *  - `downloading` / `queued` -> red "Cancel" (full swipe allowed)
- *  - `downloaded` (or has localFileUri) -> red "Delete" (full swipe allowed for regular episodes
- *    not currently playing; imported local media & active episode snap open safely first)
- *  - Otherwise -> swipe disabled (zero gesture overhead)
+ *  - `manual_playlist` -> red "Remove" (removes from that manual playlist)
+ *  - `download_only` (Downloads tab, Offline Storage, Downloaded playlist) -> red "Delete"
+ *    deletes the local download (or imported file with confirmation); disabled if not downloaded.
+ *  - `starred` (Starred playlist) -> red "Delete" if downloaded, else red "Unstar" if starred.
+ *  - `episode` (default: Unplayed / Smart playlists & Podcast detail) ->
+ *      - imported local media -> red "Delete" (confirms permanent deletion)
+ *      - unplayed / in-progress (streamed OR downloaded!) -> red "Delete" (deletes any local
+ *        download AND marks played so it disappears immediately from Unplayed, matching Downcast)
+ *      - played & downloaded -> red "Delete" (frees local download file)
+ *      - played & not downloaded -> disabled
  */
 export function getEpisodeSwipeActionConfig(
-  episode: Pick<Episode, 'downloadStatus' | 'localFileUri'>,
+  episode: Pick<Episode, 'downloadStatus' | 'localFileUri'> &
+    Partial<Pick<Episode, 'isPlayed' | 'isStarred'>>,
   podcast: Pick<Podcast, 'isImportedMedia'> | undefined,
   isCurrentEpisode: boolean,
-  disabled = false
+  disabled = false,
+  mode: EpisodeSwipeMode = 'episode'
 ): EpisodeSwipeActionConfig {
   if (disabled) {
     return {
@@ -108,17 +129,96 @@ export function getEpisodeSwipeActionConfig(
     };
   }
 
-  if (episode.downloadStatus === 'downloaded' || Boolean(episode.localFileUri)) {
-    if (podcast?.isImportedMedia) {
+  if (mode === 'manual_playlist') {
+    return {
+      enabled: true,
+      kind: 'remove_from_playlist',
+      label: 'Remove',
+      icon: 'trash-outline',
+      allowFullSwipe: true,
+      actionWidth: 88,
+    };
+  }
+
+  const hasLocalDownload =
+    episode.downloadStatus === 'downloaded' || Boolean(episode.localFileUri);
+
+  if (hasLocalDownload && podcast?.isImportedMedia) {
+    return {
+      enabled: true,
+      kind: 'delete_imported',
+      label: 'Delete',
+      icon: 'trash-outline',
+      allowFullSwipe: false,
+      actionWidth: 88,
+    };
+  }
+
+  if (mode === 'download_only') {
+    if (hasLocalDownload) {
       return {
         enabled: true,
-        kind: 'delete_imported',
+        kind: 'delete',
         label: 'Delete',
         icon: 'trash-outline',
-        allowFullSwipe: false,
+        allowFullSwipe: !isCurrentEpisode,
         actionWidth: 88,
       };
     }
+    return {
+      enabled: false,
+      label: '',
+      icon: 'trash-outline',
+      allowFullSwipe: false,
+      actionWidth: 88,
+    };
+  }
+
+  if (mode === 'starred') {
+    if (hasLocalDownload) {
+      return {
+        enabled: true,
+        kind: 'delete',
+        label: 'Delete',
+        icon: 'trash-outline',
+        allowFullSwipe: !isCurrentEpisode,
+        actionWidth: 88,
+      };
+    }
+    if (episode.isStarred) {
+      return {
+        enabled: true,
+        kind: 'unstar',
+        label: 'Unstar',
+        icon: 'star-outline',
+        allowFullSwipe: true,
+        actionWidth: 88,
+      };
+    }
+    return {
+      enabled: false,
+      label: '',
+      icon: 'trash-outline',
+      allowFullSwipe: false,
+      actionWidth: 88,
+    };
+  }
+
+  // Default `episode` mode (Unplayed / Smart Playlists / Podcast Detail):
+  // Any unplayed/in-progress episode (streamed OR downloaded) can be swiped left to Delete
+  // (removes any local file + marks played so it clears cleanly from Unplayed!).
+  if (episode.isPlayed === false) {
+    return {
+      enabled: true,
+      kind: 'delete_episode',
+      label: 'Delete',
+      icon: 'trash-outline',
+      allowFullSwipe: !isCurrentEpisode,
+      actionWidth: 88,
+    };
+  }
+
+  if (hasLocalDownload) {
     return {
       enabled: true,
       kind: 'delete',
