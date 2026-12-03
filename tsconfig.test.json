@@ -1,0 +1,43 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "ignoreDeprecations": "6.0",
+    "esModuleInterop": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "outDir": ".test-dist",
+    "rootDir": "src"
+  },
+  "include": [
+    "src/models/types.ts",
+    "src/engine/utils/formatters.ts",
+    "src/engine/parser/feedParser.ts",
+    "src/engine/parser/opml.ts",
+    "src/engine/playlists/smartPlaylistEngine.ts",
+    "src/engine/downloads/networkPolicy.ts",
+    "src/engine/downloads/retentionRules.ts",
+    "src/engine/downloads/urlImportUtils.ts",
+    "src/engine/discovery/podcastIndexClient.ts",
+    "src/engine/discovery/directoryService.ts",
+    "src/engine/storage/cloudBackupModel.ts",
+    "src/engine/playback/silenceTrimmer.ts",
+    "src/engine/playback/voiceBoost.ts",
+    "src/engine/playback/smartSkip.ts",
+    "src/engine/playback/chapterNavigation.ts",
+    "src/engine/refresh/adaptiveScheduler.ts",
+    "src/engine/sync/gpodderSync.ts",
+    "src/engine/sync/pearSyncModel.ts",
+    "src/engine/v4v/value4value.ts",
+    "src/engine/unlock/zapstoreUnlockModel.ts",
+    "src/engine/notes/notesModel.ts",
+    "src/theme/themeModel.ts",
+    "src/components/swipeMath.ts",
+    "src/engine/__tests__/engine.test.ts",
+    "src/engine/__tests__/v4v.test.ts",
+    "src/engine/__tests__/unlock.test.ts",
+    "src/engine/__tests__/notes.test.ts"
+  ]
+}

@@ -1,0 +1,451 @@
+/**
+ * Smart Skip — Auto-Skip Ads & Sponsor Reads Engine (Pure TypeScript, zero RN/Expo imports).
+ *
+ * 3-Layer High-Precision Detection:
+ *  1. AI-detected sponsor reads (`adSegments` piggybacked on Notes & Transcripts, confidence >= 0.75)
+ *  2. Chapter markers clearly titled as Sponsor / Ad Break / Commercial / Mid-roll / Promo
+ *  3. Conservative on-device transcript cue scanner ("brought to you by", "sponsored by",
+ *     "use promo code", "% off your first", "dot com slash", closing on "back to the show")
+ *
+ * Never traps listeners who want to hear a promo code:
+ *  - Tracks `dismissedKeys` per episode; tapping Undo or manually seeking backward into a
+ *    segment dismisses its key so it won't re-skip.
+ */
+
+import { Chapter } from '../../models/types';
+
+export type SmartSkipSource = 'ai' | 'chapter' | 'transcript';
+
+export interface SmartSkipRawSegment {
+  startSec: number;
+  endSec: number;
+  sponsor?: string;
+  confidence?: number;
+  source?: SmartSkipSource;
+}
+
+export interface SmartSkipSegment {
+  key: string;
+  startSec: number;
+  endSec: number;
+  sponsor?: string;
+  confidence: number;
+  source: SmartSkipSource;
+}
+
+export interface SmartSkipNotice {
+  segmentKey: string;
+  startSec: number;
+  endSec: number;
+  sponsor?: string;
+  savedSec: number;
+  atMs: number;
+}
+
+export interface SmartSkipDismissedRange {
+  startSec: number;
+  endSec: number;
+}
+
+export interface SmartSkipTranscriptCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+const MIN_AD_SEC = 10;
+const MAX_AD_SEC = 360;
+const MIN_TRANSCRIPT_AD_SEC = 15;
+const MAX_TRANSCRIPT_AD_SEC = 240;
+const MIN_AI_CONFIDENCE = 0.75;
+const MAX_SEGMENTS = 12;
+
+const SOURCE_PRIORITY: Record<SmartSkipSource, number> = {
+  ai: 3,
+  chapter: 2,
+  transcript: 1,
+};
+
+const SPONSOR_CHAPTER_RE =
+  /\b(sponsor(?:ed|s|ship)?|advertisement|ad\s*break|ad\s*read|commercial(?:\s*break|s)?|mid-?roll|pre-?roll|post-?roll|paid\s*promotion|promo(?:tion)?\s*break|brought\s+to\s+you\s+by)\b/i;
+const SPONSOR_CHAPTER_PREFIX_RE =
+  /^\s*(?:\[ad\]|\(ad\)|ad\s*[:\-–—]|sponsor\s*[:\-–—]|promo\s*[:\-–—])/i;
+
+const TRANSCRIPT_STRONG_START_RE =
+  /\b(this\s+(?:episode|podcast|show)\s+is\s+(?:brought\s+to\s+you|sponsored)\s+by|today'?s\s+(?:episode|show)\s+is\s+(?:brought\s+to\s+you|sponsored)\s+by|brought\s+to\s+you\s+by|sponsored\s+by|(?:a\s+)?quick\s+(?:word|message)\s+from\s+our\s+sponsor|word\s+from\s+our\s+sponsor|support\s+for\s+(?:this\s+)?(?:show|podcast|episode)\s+comes\s+from|let'?s\s+take\s+a\s+quick\s+(?:ad\s+)?break\s+for\s+our\s+sponsor)\b/i;
+
+const TRANSCRIPT_CTA_RE =
+  /\b(use\s+(?:promo\s+|offer\s+|discount\s+)?code\b|promo\s+code\b|(?:\d+|ten|fifteen|twenty|twenty[- ]five|thirty|forty|fifty)\s*(?:%|percent)\s+off\s+(?:your\s+first|at\b)|(?:visit|go\s+to|head\s+(?:over\s+)?to)\s+[a-z0-9][a-z0-9 .-]{1,36}\s*(?:dot\s+com\s+slash|\.com\/)|link\s+in\s+the\s+show\s+notes\s+to\s+(?:save|get)|free\s+trial\s+at\s+[a-z0-9]|thanks?\s+(?:again\s+)?to\s+[a-z0-9][a-z0-9 .&-]{1,36}\s+for\s+sponsoring)\b/i;
+
+const TRANSCRIPT_AD_END_RE =
+  /\b((?:now\s+)?back\s+to\s+the\s+(?:show|episode|interview|conversation|podcast)|welcome\s+back\s+to\s+(?:the\s+)?(?:show|episode|podcast)|let'?s\s+get\s+back\s+to\s+(?:the\s+|our\s+)?(?:show|episode|conversation|interview)|and\s+now\s+back\s+to)\b/i;
+
+const SPONSOR_NAME_RE =
+  /\b(?:brought\s+to\s+you\s+by|sponsored\s+by|support\s+for\s+(?:this\s+)?(?:show|podcast|episode)\s+comes\s+from)\s+([A-Z][A-Za-z0-9&'.-]+(?:\s+[A-Z0-9][A-Za-z0-9&'.-]+){0,2})/;
+
+export function makeSmartSkipSegmentKey(startSec: number, endSec: number): string {
+  return `ad_${Math.round(startSec)}_${Math.round(endSec)}`;
+}
+
+function cleanSponsorName(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/^(?:sponsor(?:ed\s+by)?|ad(?:\s+break|\s+read)?|promo|commercial)\s*[:\-–—]?\s*/i, '')
+    .replace(/[.,;:!?]+$/, '')
+    .trim();
+  if (cleaned.length < 2 || cleaned.length > 48) return undefined;
+  return cleaned;
+}
+
+function extractSponsorFromText(text: string): string | undefined {
+  const m = text.match(SPONSOR_NAME_RE);
+  if (!m?.[1]) return undefined;
+  return cleanSponsorName(m[1]);
+}
+
+function clampSegmentBounds(
+  startSec: number,
+  endSec: number,
+  durationSec: number,
+  minDur = MIN_AD_SEC,
+  maxDur = MAX_AD_SEC
+): { startSec: number; endSec: number } | null {
+  if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) return null;
+  const maxBound = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : Number.POSITIVE_INFINITY;
+  const s = Math.max(0, Math.min(maxBound, startSec));
+  const e = Math.max(0, Math.min(maxBound, endSec));
+  const dur = e - s;
+  if (dur < minDur || dur > maxDur) return null;
+  return {
+    startSec: Math.round(s * 10) / 10,
+    endSec: Math.round(e * 10) / 10,
+  };
+}
+
+/**
+ * Layer 2: Detects sponsor / commercial chapters from Podlove, Podcasting 2.0, or show-notes chapters.
+ */
+export function detectSponsorChapters(
+  chapters: Chapter[],
+  durationSec: number
+): SmartSkipSegment[] {
+  if (!Array.isArray(chapters) || chapters.length === 0) return [];
+  const sorted = [...chapters].sort((a, b) => a.startMs - b.startMs);
+  const out: SmartSkipSegment[] = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const ch = sorted[i];
+    const title = (ch.title || '').trim();
+    if (!title) continue;
+    if (!SPONSOR_CHAPTER_RE.test(title) && !SPONSOR_CHAPTER_PREFIX_RE.test(title)) {
+      continue;
+    }
+
+    const startSec = ch.startMs / 1000;
+    const nextStartSec =
+      i + 1 < sorted.length
+        ? sorted[i + 1].startMs / 1000
+        : durationSec > startSec
+          ? durationSec
+          : startSec + 60;
+
+    const bounds = clampSegmentBounds(startSec, nextStartSec, durationSec);
+    if (!bounds) continue;
+
+    const sponsor = cleanSponsorName(title);
+    out.push({
+      key: makeSmartSkipSegmentKey(bounds.startSec, bounds.endSec),
+      startSec: bounds.startSec,
+      endSec: bounds.endSec,
+      sponsor,
+      confidence: 0.92,
+      source: 'chapter',
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Layer 3: High-precision on-device transcript sponsor-read detector.
+ * Requires either an explicit sponsor intro phrase OR 2+ promo-code/CTA cues within 45s.
+ */
+export function detectSponsorTranscriptSegments(
+  transcript: SmartSkipTranscriptCue[],
+  durationSec: number
+): SmartSkipSegment[] {
+  if (!Array.isArray(transcript) || transcript.length === 0) return [];
+  const cues = [...transcript]
+    .filter((c) => Number.isFinite(c.startSec) && typeof c.text === 'string' && c.text.trim().length > 0)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const out: SmartSkipSegment[] = [];
+  let inAd = false;
+  let adStartSec = 0;
+  let lastSignalEndSec = 0;
+  let adSponsor: string | undefined;
+  let pendingCtaCue: { startSec: number; endSec: number; sponsor?: string } | null = null;
+
+  const finalizeSpan = (endSec: number) => {
+    const clampedEnd = Math.min(endSec, adStartSec + MAX_TRANSCRIPT_AD_SEC);
+    const bounds = clampSegmentBounds(
+      adStartSec,
+      clampedEnd,
+      durationSec,
+      MIN_TRANSCRIPT_AD_SEC,
+      MAX_TRANSCRIPT_AD_SEC
+    );
+    if (bounds) {
+      out.push({
+        key: makeSmartSkipSegmentKey(bounds.startSec, bounds.endSec),
+        startSec: bounds.startSec,
+        endSec: bounds.endSec,
+        sponsor: adSponsor,
+        confidence: 0.82,
+        source: 'transcript',
+      });
+    }
+    inAd = false;
+    adStartSec = 0;
+    lastSignalEndSec = 0;
+    adSponsor = undefined;
+  };
+
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    const text = cue.text;
+    const cueEnd =
+      Number.isFinite(cue.endSec) && cue.endSec > cue.startSec
+        ? cue.endSec
+        : cue.startSec + 4;
+
+    const isStrongStart = TRANSCRIPT_STRONG_START_RE.test(text);
+    const isCta = TRANSCRIPT_CTA_RE.test(text);
+    const isEnd = TRANSCRIPT_AD_END_RE.test(text);
+
+    if (!inAd) {
+      if (isStrongStart) {
+        inAd = true;
+        adStartSec = pendingCtaCue && cue.startSec - pendingCtaCue.startSec <= 15
+          ? pendingCtaCue.startSec
+          : cue.startSec;
+        lastSignalEndSec = cueEnd;
+        adSponsor = extractSponsorFromText(text) ?? pendingCtaCue?.sponsor;
+        pendingCtaCue = null;
+      } else if (isCta) {
+        if (pendingCtaCue && cue.startSec - pendingCtaCue.startSec <= 45) {
+          inAd = true;
+          adStartSec = pendingCtaCue.startSec;
+          lastSignalEndSec = cueEnd;
+          adSponsor = pendingCtaCue.sponsor ?? extractSponsorFromText(text);
+          pendingCtaCue = null;
+        } else {
+          pendingCtaCue = {
+            startSec: cue.startSec,
+            endSec: cueEnd,
+            sponsor: extractSponsorFromText(text),
+          };
+        }
+      } else if (pendingCtaCue && cue.startSec - pendingCtaCue.startSec > 45) {
+        pendingCtaCue = null;
+      }
+      continue;
+    }
+
+    // Currently inside an open sponsor read span
+    if (isEnd) {
+      finalizeSpan(cue.startSec);
+      continue;
+    }
+
+    if (cue.startSec - adStartSec >= MAX_TRANSCRIPT_AD_SEC) {
+      finalizeSpan(Math.min(lastSignalEndSec + 6, adStartSec + MAX_TRANSCRIPT_AD_SEC));
+      continue;
+    }
+
+    if (isStrongStart || isCta) {
+      lastSignalEndSec = cueEnd;
+      if (!adSponsor) {
+        adSponsor = extractSponsorFromText(text);
+      }
+      continue;
+    }
+
+    // Allow natural narrative sentences inside a sponsor read for up to 35s past the last ad signal
+    if (cue.startSec - lastSignalEndSec > 35) {
+      finalizeSpan(lastSignalEndSec + 6);
+    }
+  }
+
+  if (inAd) {
+    finalizeSpan(lastSignalEndSec + 6);
+  }
+
+  return out;
+}
+
+/**
+ * Merges and deduplicates AI, chapter, and transcript ad segments cleanly.
+ * Prefers higher-priority sources (`ai > chapter > transcript`) when ranges overlap.
+ */
+export function resolveEpisodeAdSegments(params: {
+  aiSegments?: SmartSkipRawSegment[];
+  chapters?: Chapter[];
+  transcript?: SmartSkipTranscriptCue[];
+  durationSec: number;
+}): SmartSkipSegment[] {
+  const { aiSegments, chapters, transcript, durationSec } = params;
+  const candidates: SmartSkipSegment[] = [];
+
+  if (Array.isArray(aiSegments)) {
+    for (const seg of aiSegments) {
+      const conf = typeof seg.confidence === 'number' ? seg.confidence : 0.9;
+      if (!Number.isFinite(conf) || conf < MIN_AI_CONFIDENCE) continue;
+      const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec);
+      if (!bounds) continue;
+      const source: SmartSkipSource = seg.source ?? 'ai';
+      candidates.push({
+        key: makeSmartSkipSegmentKey(bounds.startSec, bounds.endSec),
+        startSec: bounds.startSec,
+        endSec: bounds.endSec,
+        sponsor: cleanSponsorName(seg.sponsor),
+        confidence: Math.min(1, Math.max(0, conf)),
+        source,
+      });
+    }
+  }
+
+  if (Array.isArray(chapters) && chapters.length > 0) {
+    candidates.push(...detectSponsorChapters(chapters, durationSec));
+  }
+
+  // Run on-device transcript scanner as fallback (or to catch segments missed when no AI segments exist)
+  if (Array.isArray(transcript) && transcript.length > 0 && candidates.length === 0) {
+    candidates.push(...detectSponsorTranscriptSegments(transcript, durationSec));
+  }
+
+  if (candidates.length === 0) return [];
+
+  candidates.sort(
+    (a, b) =>
+      a.startSec - b.startSec ||
+      SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source] ||
+      b.confidence - a.confidence
+  );
+
+  const merged: SmartSkipSegment[] = [];
+  for (const seg of candidates) {
+    const prev = merged[merged.length - 1];
+    if (!prev || seg.startSec > prev.endSec + 3) {
+      merged.push({ ...seg });
+      continue;
+    }
+
+    const prevWins =
+      SOURCE_PRIORITY[prev.source] > SOURCE_PRIORITY[seg.source] ||
+      (SOURCE_PRIORITY[prev.source] === SOURCE_PRIORITY[seg.source] &&
+        prev.confidence >= seg.confidence);
+
+    const nextStart = Math.min(prev.startSec, seg.startSec);
+    const nextEnd = Math.min(
+      nextStart + MAX_AD_SEC,
+      Math.max(prev.endSec, seg.endSec)
+    );
+
+    prev.startSec = nextStart;
+    prev.endSec = nextEnd;
+    prev.key = makeSmartSkipSegmentKey(nextStart, nextEnd);
+    prev.source = prevWins ? prev.source : seg.source;
+    prev.confidence = Math.max(prev.confidence, seg.confidence);
+    prev.sponsor = prevWins ? prev.sponsor || seg.sponsor : seg.sponsor || prev.sponsor;
+  }
+
+  return merged.slice(0, MAX_SEGMENTS);
+}
+
+/**
+ * Returns true if `seg` matches a dismissed key OR overlaps any dismissed time range
+ * (so updated AI timestamps arriving after Undo / rewind still remain dismissed).
+ */
+export function isSmartSkipSegmentDismissed(
+  seg: Pick<SmartSkipSegment, 'key' | 'startSec' | 'endSec'>,
+  dismissedKeys: ReadonlySet<string>,
+  dismissedRanges?: readonly SmartSkipDismissedRange[]
+): boolean {
+  if (dismissedKeys.has(seg.key)) return true;
+  if (!dismissedRanges || dismissedRanges.length === 0) return false;
+  for (const r of dismissedRanges) {
+    if (!Number.isFinite(r.startSec) || !Number.isFinite(r.endSec)) continue;
+    const overlapStart = Math.max(seg.startSec, r.startSec);
+    const overlapEnd = Math.min(seg.endSec, r.endSec);
+    if (overlapEnd - overlapStart >= 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns the active sponsor segment to skip if `positionSec` is inside an un-dismissed
+ * segment with at least 2 seconds remaining.
+ */
+export function findSmartSkipTarget(
+  positionSec: number,
+  segments: SmartSkipSegment[],
+  dismissedKeys: ReadonlySet<string>,
+  dismissedRanges?: readonly SmartSkipDismissedRange[]
+): SmartSkipSegment | null {
+  if (!Number.isFinite(positionSec) || segments.length === 0) return null;
+  for (const seg of segments) {
+    if (isSmartSkipSegmentDismissed(seg, dismissedKeys, dismissedRanges)) continue;
+    if (positionSec >= seg.startSec && positionSec < seg.endSec - 2) {
+      return seg;
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds any ad segment containing `positionSec` (used when a user manually seeks backward
+ * into an ad so we mark it dismissed and never loop-skip them out of a promo code).
+ */
+export function findContainingAdSegment(
+  positionSec: number,
+  segments: SmartSkipSegment[]
+): SmartSkipSegment | null {
+  if (!Number.isFinite(positionSec) || segments.length === 0) return null;
+  for (const seg of segments) {
+    if (positionSec >= seg.startSec && positionSec < seg.endSec) {
+      return seg;
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns the active ad segment for Manual Smart Skip mode when at least 1 second
+ * remains in the ad read (so the floating "Skip Ad" button hides cleanly as playback exits).
+ */
+export function findActiveManualAdSegment(
+  positionSec: number,
+  segments: SmartSkipSegment[]
+): SmartSkipSegment | null {
+  if (!Number.isFinite(positionSec) || segments.length === 0) return null;
+  for (const seg of segments) {
+    if (positionSec >= seg.startSec && positionSec < seg.endSec - 1) {
+      return seg;
+    }
+  }
+  return null;
+}
+
+/**
+ * Compact duration formatter for Smart Skip pills/buttons ("45s", "1m 15s", "2m").
+ */
+export function formatAdDurationShort(seconds: number): string {
+  const s = Math.max(1, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}

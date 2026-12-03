@@ -1,0 +1,22 @@
+repository: https://github.com/ostermayer/spruce
+release_source: https://github.com/ostermayer/spruce
+release_filter: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+match: 'arm64.*\.apk$'
+
+name: Spruce
+summary: Free, open-source power-user podcast player with Smart Speed, Smart Skip, Voice Boost, video podcasts, Notes & Transcripts, V4V Zaps, and P2P sync.
+description: |
+  **Spruce** is a 100% free, open-source, privacy-first audio and video podcast player built for listeners who want power-user control without ads, tracking, or required accounts.
+
+  - **Smart Speed, Smart Skip & 2-Stage Voice Boost**: Gently trims dead air (`Gentle | Balanced | Strong`), automatically skips sponsor reads (`Auto | Manual | Off` with 1-tap Undo), and levels loud and quiet speakers for consistent volume.
+  - **Automatic Notes & Transcripts (Optional Pay-As-You-Go Credits)**: Searchable, ad-free transcripts and Obsidian-ready `.md` notes so you never forget what you learned while listening — with natural-language search, on-device voice dictation, clip playback, per-podcast transcription controls, and anonymous Bitcoin Lightning top-up credits. Keep 100% of your notes forever even at $0 balance.
+  - **Power-User UX, Swipe-to-Delete & Appearance Studio**: Smart & Manual Playlists, swipe-left to delete downloads, 4-level episode list density, bulk episode actions, touch gestures, per-podcast overrides, 7 Style Combos / 6 Base Themes / 8 Accent Tints, and a dark player with scrollable show notes, chapters, and bookmarks.
+  - **Audio & Video Podcasts**: MP4 and HLS video playback with Picture-in-Picture, Fullscreen landscape, background playback, direct URL media import, and seamless dual Audio/Video variant switching.
+  - **Open Discovery, Voice Search & V4V Lightning Zaps**: Search Podcast Index, Apple Podcasts, and fyyd.de with private on-device voice dictation, keep artwork fresh automatically, and send one-time Episode & Podcast Lightning Zaps directly to Podcasting 2.0 creators using any Lightning wallet on your phone.
+  - **Your Data, Everywhere**: End-to-end encrypted Pear / Holepunch zero-server P2P sync for live multi-device sync, automatic Google Backup / iCloud Backup for lost-phone recovery, optional gPodder / Nextcloud sync, and full JSON/OPML backup & restore.
+license: GPL-3.0-or-later
+website: https://spruceapp.fm
+tags: [podcasts, audio, media]
+
+icon: ./assets/icon.png
+release_notes: ./CHANGELOG.md

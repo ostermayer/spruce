@@ -1,0 +1,344 @@
+/**
+ * Downcast Smart Playlist & Manual Playlist Evaluation Engine.
+ * Supports full multi-criteria filtering (All/Any match mode, Include/Exclude podcasts,
+ * Play status, Download status, Media type, Starred, Age, Duration), Podcast Priority
+ * sorting, episode limits, and built-in default Downcast playlists.
+ */
+
+import {
+  Episode,
+  getEpisodePlayStatus,
+  Playlist,
+  PlaylistSortOrder,
+  Podcast,
+  SmartPlaylistRules,
+} from '../../models/types';
+
+export const DEFAULT_SMART_RULES: SmartPlaylistRules = {
+  matchMode: 'all',
+  podcastScope: 'all',
+  podcastIds: [],
+  playStatus: 'unplayed_or_in_progress',
+  downloadStatus: 'any',
+  mediaType: 'any',
+  starred: 'any',
+  age: 'any',
+  duration: 'any',
+  maxEpisodes: null,
+  autoDownloadMatching: false,
+};
+
+export function createBuiltInPlaylists(): Playlist[] {
+  const now = Date.now();
+  return [
+    {
+      id: 'pl_unplayed',
+      name: 'Unplayed',
+      icon: 'ellipse',
+      isSmart: true,
+      isBuiltIn: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'unplayed_or_in_progress',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 0,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'pl_downloaded',
+      name: 'Downloaded',
+      icon: 'arrow-down-circle',
+      isSmart: true,
+      isBuiltIn: true,
+      sortOrder: 'priority_then_newest',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'unplayed_or_in_progress',
+        downloadStatus: 'downloaded',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 1,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'pl_in_progress',
+      name: 'In Progress',
+      icon: 'time',
+      isSmart: true,
+      isBuiltIn: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'in_progress',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 2,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'pl_recent',
+      name: 'Recent (7 Days)',
+      icon: 'calendar',
+      isSmart: true,
+      isBuiltIn: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'unplayed_or_in_progress',
+        age: '7d',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 3,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'pl_starred',
+      name: 'Starred',
+      icon: 'star',
+      isSmart: true,
+      isBuiltIn: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'any',
+        starred: 'starred',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 4,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'pl_video',
+      name: 'Video Podcasts',
+      icon: 'videocam',
+      isSmart: true,
+      isBuiltIn: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'unplayed_or_in_progress',
+        mediaType: 'video',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 5,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+}
+
+function matchesPlayStatus(episode: Episode, filter: SmartPlaylistRules['playStatus']): boolean {
+  if (filter === 'any') return true;
+  const status = getEpisodePlayStatus(episode);
+  if (filter === 'unplayed') return status === 'unplayed';
+  if (filter === 'in_progress') return status === 'in_progress';
+  if (filter === 'played') return status === 'played';
+  if (filter === 'unplayed_or_in_progress') {
+    return status === 'unplayed' || status === 'in_progress';
+  }
+  return true;
+}
+
+function matchesDownloadStatus(
+  episode: Episode,
+  filter: SmartPlaylistRules['downloadStatus']
+): boolean {
+  if (filter === 'any') return true;
+  if (filter === 'downloaded') return episode.downloadStatus === 'downloaded';
+  if (filter === 'not_downloaded') return episode.downloadStatus !== 'downloaded';
+  return true;
+}
+
+function matchesAge(
+  episode: Episode,
+  filter: SmartPlaylistRules['age'],
+  nowMs: number
+): boolean {
+  if (filter === 'any') return true;
+  const dayMs = 86400000;
+  const ageMs = nowMs - episode.pubDate;
+  if (filter === '24h') return ageMs <= dayMs;
+  if (filter === '7d') return ageMs <= 7 * dayMs;
+  if (filter === '30d') return ageMs <= 30 * dayMs;
+  if (filter === '90d') return ageMs <= 90 * dayMs;
+  return true;
+}
+
+function matchesDuration(
+  episode: Episode,
+  filter: SmartPlaylistRules['duration']
+): boolean {
+  if (filter === 'any') return true;
+  if (episode.durationMs <= 0) return false;
+  const mins = episode.durationMs / 60000;
+  if (filter === 'under_15m') return mins < 15;
+  if (filter === 'under_30m') return mins < 30;
+  if (filter === 'under_60m') return mins < 60;
+  if (filter === 'over_60m') return mins >= 60;
+  return true;
+}
+
+export function episodeMatchesSmartRules(
+  episode: Episode,
+  rules: SmartPlaylistRules,
+  nowMs = Date.now()
+): boolean {
+  // Podcast scope ALWAYS applies as a hard filter (matching Downcast's Include/Exclude list)
+  if (rules.podcastScope === 'include') {
+    if (!rules.podcastIds.includes(episode.podcastId)) return false;
+  } else if (rules.podcastScope === 'exclude') {
+    if (rules.podcastIds.includes(episode.podcastId)) return false;
+  }
+
+  const activeChecks: boolean[] = [];
+
+  if (rules.playStatus !== 'any') {
+    activeChecks.push(matchesPlayStatus(episode, rules.playStatus));
+  }
+  if (rules.downloadStatus !== 'any') {
+    activeChecks.push(matchesDownloadStatus(episode, rules.downloadStatus));
+  }
+  if (rules.mediaType !== 'any') {
+    activeChecks.push(episode.mediaType === rules.mediaType);
+  }
+  if (rules.starred !== 'any') {
+    activeChecks.push(rules.starred === 'starred' ? episode.isStarred : !episode.isStarred);
+  }
+  if (rules.age !== 'any') {
+    activeChecks.push(matchesAge(episode, rules.age, nowMs));
+  }
+  if (rules.duration !== 'any') {
+    activeChecks.push(matchesDuration(episode, rules.duration));
+  }
+
+  if (activeChecks.length === 0) return true;
+  return rules.matchMode === 'all'
+    ? activeChecks.every(Boolean)
+    : activeChecks.some(Boolean);
+}
+
+export function sortEpisodesForPlaylist(
+  episodes: Episode[],
+  sortOrder: PlaylistSortOrder,
+  podcastsById: Record<string, Podcast>
+): Episode[] {
+  const list = [...episodes];
+
+  const getPriority = (podcastId: string) =>
+    podcastsById[podcastId]?.settings.priority ?? 100;
+  const getPodcastTitle = (podcastId: string) =>
+    podcastsById[podcastId]?.title ?? '';
+
+  switch (sortOrder) {
+    case 'newest_first':
+      return list.sort((a, b) => b.pubDate - a.pubDate || b.addedAt - a.addedAt);
+    case 'oldest_first':
+      return list.sort((a, b) => a.pubDate - b.pubDate || a.addedAt - b.addedAt);
+    case 'priority_then_newest':
+      return list.sort((a, b) => {
+        const diff = getPriority(a.podcastId) - getPriority(b.podcastId);
+        return diff !== 0 ? diff : b.pubDate - a.pubDate || b.addedAt - a.addedAt;
+      });
+    case 'priority_then_oldest':
+      return list.sort((a, b) => {
+        const diff = getPriority(a.podcastId) - getPriority(b.podcastId);
+        return diff !== 0 ? diff : a.pubDate - b.pubDate || a.addedAt - b.addedAt;
+      });
+    case 'shortest_first':
+      return list.sort((a, b) => {
+        const da = a.durationMs || Number.MAX_SAFE_INTEGER;
+        const db = b.durationMs || Number.MAX_SAFE_INTEGER;
+        return da - db || b.pubDate - a.pubDate;
+      });
+    case 'longest_first':
+      return list.sort((a, b) => b.durationMs - a.durationMs || b.pubDate - a.pubDate);
+    case 'podcast_title':
+      return list.sort((a, b) => {
+        const cmp = getPodcastTitle(a.podcastId).localeCompare(getPodcastTitle(b.podcastId));
+        return cmp !== 0 ? cmp : b.pubDate - a.pubDate;
+      });
+    case 'manual':
+    default:
+      return list;
+  }
+}
+
+export function sortByPriorityThenNewest(
+  episodes: Episode[],
+  podcastsById: Record<string, Podcast>
+): Episode[] {
+  return sortEpisodesForPlaylist(episodes, 'priority_then_newest', podcastsById);
+}
+
+/**
+ * Evaluates either a Smart Playlist or a Manual Playlist against the library.
+ */
+export function evaluatePlaylist(
+  playlist: Playlist,
+  allEpisodes: Episode[],
+  podcastsById: Record<string, Podcast>,
+  nowMs = Date.now()
+): Episode[] {
+  if (!playlist.isSmart) {
+    const byId = new Map<string, Episode>();
+    for (const ep of allEpisodes) byId.set(ep.id, ep);
+    const manualList: Episode[] = [];
+    for (const id of playlist.manualEpisodeIds) {
+      const ep = byId.get(id);
+      if (ep) manualList.push(ep);
+    }
+    if (playlist.sortOrder === 'manual') return manualList;
+    return sortEpisodesForPlaylist(manualList, playlist.sortOrder, podcastsById);
+  }
+
+  const rules = playlist.rules ?? DEFAULT_SMART_RULES;
+  const matched = allEpisodes.filter(
+    (ep) => !ep.isArchived && episodeMatchesSmartRules(ep, rules, nowMs)
+  );
+  const sorted = sortEpisodesForPlaylist(matched, playlist.sortOrder, podcastsById);
+
+  if (rules.maxEpisodes && rules.maxEpisodes > 0) {
+    return sorted.slice(0, rules.maxEpisodes);
+  }
+  return sorted;
+}
+
+export function describeSmartRulesSummary(rules: SmartPlaylistRules): string {
+  const parts: string[] = [];
+
+  if (rules.playStatus === 'unplayed') parts.push('Unplayed');
+  else if (rules.playStatus === 'in_progress') parts.push('In Progress');
+  else if (rules.playStatus === 'unplayed_or_in_progress') parts.push('Unplayed');
+  else if (rules.playStatus === 'played') parts.push('Played');
+
+  if (rules.downloadStatus === 'downloaded') parts.push('Downloaded');
+  else if (rules.downloadStatus === 'not_downloaded') parts.push('Streaming');
+
+  if (rules.mediaType === 'audio') parts.push('Audio');
+  else if (rules.mediaType === 'video') parts.push('Video');
+
+  if (rules.starred === 'starred') parts.push('Starred');
+  if (rules.age !== 'any') parts.push(`Last ${rules.age}`);
+  if (rules.duration !== 'any') parts.push(rules.duration.replace('_', ' '));
+
+  if (rules.podcastScope === 'include') {
+    parts.push(`${rules.podcastIds.length} shows`);
+  } else if (rules.podcastScope === 'exclude') {
+    parts.push(`Excl. ${rules.podcastIds.length}`);
+  }
+
+  return parts.length > 0 ? parts.join(' • ') : 'All Episodes';
+}

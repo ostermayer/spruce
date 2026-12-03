@@ -1,0 +1,4482 @@
+/**
+ * Pine Notes — Pure Domain Model, Canonical Episode Hashing, Obsidian Markdown Exporter,
+ * Temporal & BM25 On-Device Search, 2-Stage Privacy-Preserving LLM Hybrid Search,
+ * Pay-As-You-Go Top-Up Credits, and Backfill Estimator.
+ *
+ * ZERO React Native / Expo native imports so this module compiles & tests cleanly
+ * in both Expo (`tsc --noEmit`) and Node (`node --test`).
+ *
+ * Privacy Invariants:
+ *  - ZERO user accounts, emails, device IDs, IP logs, or server-side listening histories.
+ *  - Authentication uses ONLY an anonymous high-entropy bearer credit key (`pine_...`).
+ *  - Private / password-protected / query-token RSS feeds & imported local files are
+ *    NEVER auto-sent to the server.
+ *  - Stage-1 search runs 100% on-device (offline & forever after $0 balance).
+ *  - Stage-2 LLM search sends ONLY `{ query, nowIso }` to `/search-expand` and ONLY
+ *    the top matching candidate excerpts (<=12, <=1200 chars each) to `/search-rerank`.
+ */
+
+export const DEFAULT_NOTES_API_URL = 'https://spruceapp.fm/api/notes';
+export const NOTES_CREDIT_KEY_STORAGE_KEY = 'pine_notes_credit_key_v1';
+export const NOTES_WALLET_META_KEY = 'pine_notes_wallet_meta_v1';
+export const NOTES_PREFS_KEY = 'pine_notes_prefs_v1';
+
+export const MICROS_PER_USD = 1_000_000;
+export const DEFAULT_MARGIN_PCT = 50;
+export const TOPUP_PACK_AMOUNTS_USD = [2, 5, 10, 25] as const;
+export const MIN_TOPUP_USD = 1;
+export const MAX_TOPUP_USD = 100;
+
+export const NOTES_TOPUP_POLL_INTERVAL_MS = 3_000;
+export const NOTES_JOB_POLL_INTERVAL_MS = 2_500;
+export const NOTES_FETCH_TIMEOUT_MS = 20_000;
+export const OBSIDIAN_URL_MAX_CHARS = 12_000;
+export const MAX_RERANK_CANDIDATES = 12;
+export const MAX_RERANK_EXCERPT_CHARS = 1_200;
+export const MAX_RERANK_SLICES_PER_CANDIDATE = 8;
+export const MAX_RERANK_SLICE_CHARS = 400;
+export const MAX_AUDIO_CLIP_DURATION_SEC = 180;
+export const AUDIO_FP_SLICE_BYTES = 65_536;
+export const AUDIO_FP_FULL_THRESHOLD = 196_608; // 3 * 65_536
+
+// ---------------------------------------------------------------------------
+// Core Types
+// ---------------------------------------------------------------------------
+
+export type NoteStatus =
+  | 'pending_backfill'
+  | 'queued'
+  | 'processing'
+  | 'ready'
+  | 'failed';
+
+export interface NoteHighlight {
+  timeSec: number;
+  text: string;
+}
+
+export interface NoteLink {
+  label: string;
+  url: string;
+}
+
+export interface NoteQuote {
+  text: string;
+  speaker?: string;
+  timeSec?: number;
+}
+
+export interface NoteTranscriptSegment {
+  startSec: number;
+  endSec: number;
+  speaker?: string;
+  text: string;
+}
+
+export interface NoteAdSegment {
+  startSec: number;
+  endSec: number;
+  sponsor?: string;
+  confidence?: number;
+  source?: 'ai' | 'chapter' | 'transcript';
+}
+
+export interface BookmarkLike {
+  id: string;
+  episodeId?: string;
+  positionMs: number;
+  label?: string;
+  note?: string;
+  createdAt: number;
+}
+
+export interface CorrelatedBookmark {
+  bookmark: BookmarkLike;
+  positionSec: number;
+  displayLabel: string;
+  /** Index into `note.transcript` of the exact or closest matching segment. */
+  matchedSegmentIndex: number | null;
+  matchedSegment: NoteTranscriptSegment | null;
+  /** Surrounding transcript quote within ±contextWindowSec (default ±18s). */
+  contextQuote: string;
+  contextStartSec: number | null;
+  /** Nearest note highlight within ±highlightWindowSec (default ±45s), if any. */
+  nearestHighlight: NoteHighlight | null;
+  nearestHighlightDeltaSec: number | null;
+}
+
+/** Alias exported for interoperability with consumers expecting `EpisodeNoteRecord`. */
+export type EpisodeNoteRecord = EpisodeNote;
+
+export interface EpisodeNote {
+  /** Canonical 64-char hex SHA-256 `episodeKey` (globally unique & stable across resubscribes). */
+  id: string;
+  episodeKey: string;
+  /** Local Pine `Episode.id` if currently present in library. */
+  episodeId?: string;
+  podcastId?: string;
+  podcastTitle: string;
+  episodeTitle: string;
+  artworkUrl?: string;
+  feedUrl: string;
+  episodeGuid: string;
+  mediaUrl: string;
+  transcriptUrl?: string;
+  /** Unix epoch ms (0 if unknown). */
+  publishedAt: number;
+  /** Unix epoch ms when user listened / captured the episode. */
+  listenedAt: number;
+  durationSec: number;
+
+  status: NoteStatus;
+  jobId?: string;
+  provider?: string;
+  etaSeconds?: number;
+  errorMessage?: string;
+
+  summary: string;
+  highlights: NoteHighlight[];
+  booksAndTools: string[];
+  peopleAndOrgs: string[];
+  links: NoteLink[];
+  figuresAndQuotes: NoteQuote[];
+  tags: string[];
+  transcript: NoteTranscriptSegment[];
+  adSegments?: NoteAdSegment[];
+  /** Optional 64-char hex O(1) audio fingerprint hash for exact DAI ad-timestamp matching. */
+  audioHash?: string;
+  notesMarkdown: string;
+  localMdFilename?: string;
+
+  costMicros?: number;
+  cachedHit?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NotesPricingInfo {
+  marginPct: number;
+  marginMultiplier: number;
+  /** Estimated USD per 1 hour of fresh Whisper STT + DeepSeek 4.1 notes (includes 50% gross margin). */
+  estPerHourAudioUsd: number;
+  /** Estimated USD per 1 hour when Podcasting 2.0 `<podcast:transcript>` skips STT. */
+  estPerHourWithTranscriptUsd: number;
+  /** Minimal fee for instant global cache hits (default $0.001 = 1,000 micros). */
+  cacheHitUsd: number;
+  /** Estimated USD per 2-stage AI semantic search query (default ~$0.0006). */
+  searchUsd: number;
+  topupPacksUsd: number[];
+  minTopupUsd: number;
+  maxTopupUsd: number;
+}
+
+export const DEFAULT_NOTES_PRICING: NotesPricingInfo = {
+  marginPct: DEFAULT_MARGIN_PCT,
+  marginMultiplier: 2.0,
+  estPerHourAudioUsd: 0.028,
+  estPerHourWithTranscriptUsd: 0.004,
+  cacheHitUsd: 0.001,
+  searchUsd: 0.0006,
+  topupPacksUsd: [...TOPUP_PACK_AMOUNTS_USD],
+  minTopupUsd: MIN_TOPUP_USD,
+  maxTopupUsd: MAX_TOPUP_USD,
+};
+
+export interface NotesWalletState {
+  /** Anonymous high-entropy bearer credit key (`pine_...`), never tied to any account/email. */
+  creditKey: string | null;
+  balanceMicros: number;
+  balanceUsd: number;
+  pricing: NotesPricingInfo;
+  lastSyncedAt: number | null;
+}
+
+export const EMPTY_NOTES_WALLET: NotesWalletState = {
+  creditKey: null,
+  balanceMicros: 0,
+  balanceUsd: 0,
+  pricing: { ...DEFAULT_NOTES_PRICING },
+  lastSyncedAt: null,
+};
+
+export interface NotesPreferences {
+  autoCaptureListened: boolean;
+  aiSearchEnabled: boolean;
+  skipPrivateFeeds: boolean;
+  /** Canonicalized feed URLs of podcasts the user never wants transcribed. */
+  excludedFeedUrls: string[];
+}
+
+export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
+  autoCaptureListened: true,
+  aiSearchEnabled: true,
+  skipPrivateFeeds: true,
+  excludedFeedUrls: [],
+};
+
+export interface NotesHealthInfo {
+  ok: boolean;
+  configured: boolean;
+  btcpayConfigured: boolean;
+  btcpayUrl: string | null;
+  sttProviders: string[];
+  llmProviders: string[];
+  pricing: NotesPricingInfo;
+}
+
+export type TopupInvoiceStatus =
+  | 'New'
+  | 'Processing'
+  | 'Settled'
+  | 'Expired'
+  | 'Invalid';
+
+export interface TopupInvoice {
+  invoiceId: string;
+  bolt11: string;
+  amountSats: number;
+  amountUsd: number;
+  expiresAt: string;
+  expiresAtMs: number;
+  checkoutLink: string | null;
+  /** If server auto-provisioned a fresh anonymous wallet key alongside the first top-up. */
+  creditKey?: string;
+}
+
+export interface TopupStatusResult {
+  status: TopupInvoiceStatus;
+  settled: boolean;
+  credited: boolean;
+  amountUsd?: number;
+  amountSats?: number;
+  creditedMicros?: number;
+  balanceMicros?: number;
+  balanceUsd?: number;
+  creditKey?: string;
+  error?: string;
+}
+
+export interface BackfillEpisodeInput {
+  episodeKey: string;
+  durationSec: number;
+  hasTranscriptUrl?: boolean;
+}
+
+export interface BackfillPerEpisodeEstimate {
+  episodeKey: string;
+  cached: boolean;
+  estimatedMicros: number;
+}
+
+export interface BackfillEstimateResult {
+  totalEstimatedMicros: number;
+  totalEstimatedUsd: number;
+  cachedCount: number;
+  freshCount: number;
+  source: 'server' | 'local_estimate';
+  perEpisode: BackfillPerEpisodeEstimate[];
+}
+
+export interface QueueNoteRequestPayload {
+  episodeKey: string;
+  /** Optional 64-char hex fast audio fingerprint hash for DAI-accurate ad timestamp indexing. */
+  audioHash?: string;
+  mediaUrl: string;
+  feedUrl?: string;
+  guid?: string;
+  podcastTitle: string;
+  episodeTitle: string;
+  publishedAt?: string | number;
+  durationSec?: number;
+  transcriptUrl?: string;
+}
+
+export interface AdTimestampsLookupResult {
+  hit: boolean;
+  matchType?: 'audioHash' | 'episodeKey';
+  adSegments: NoteAdSegment[];
+  updatedAt?: number;
+}
+
+export interface ServerNoteContent {
+  episodeKey: string;
+  podcastTitle?: string;
+  episodeTitle?: string;
+  publishedAt?: number;
+  durationSec?: number;
+  summary: string;
+  highlights: NoteHighlight[];
+  booksAndTools: string[];
+  peopleAndOrgs: string[];
+  links: NoteLink[];
+  figuresAndQuotes: NoteQuote[];
+  tags: string[];
+  transcript: NoteTranscriptSegment[];
+  adSegments?: NoteAdSegment[];
+  notesMarkdown: string;
+  provider?: string;
+  createdAt?: number;
+  costMicros?: number;
+  balanceMicros?: number;
+  balanceUsd?: number;
+  cachedHit?: boolean;
+}
+
+export type LookupNoteResponse =
+  | {
+      status: 'ready';
+      note: ServerNoteContent;
+      costMicros?: number;
+      balanceMicros?: number;
+      balanceUsd?: number;
+    }
+  | {
+      status: 'queued' | 'processing';
+      jobId: string;
+      episodeKey: string;
+      provider?: string;
+      etaSeconds?: number;
+    }
+  | {
+      status: 'miss';
+      episodeKey: string;
+    };
+
+export type QueueNoteResponse =
+  | {
+      status: 'ready';
+      note: ServerNoteContent;
+      costMicros?: number;
+      balanceMicros?: number;
+      balanceUsd?: number;
+    }
+  | {
+      status: 'queued' | 'processing';
+      jobId: string;
+      episodeKey: string;
+      provider?: string;
+      etaSeconds?: number;
+      estimatedCostMicros?: number;
+    };
+
+export interface PollNoteJobResponse {
+  jobId: string;
+  episodeKey: string;
+  status: 'queued' | 'processing' | 'ready' | 'failed';
+  provider?: string;
+  etaSeconds?: number;
+  note?: ServerNoteContent;
+  costMicros?: number;
+  balanceMicros?: number;
+  balanceUsd?: number;
+  error?: string;
+}
+
+export interface SearchDateRange {
+  startMs?: number;
+  endMs?: number;
+  startIso?: string;
+  endIso?: string;
+  label?: string;
+}
+
+export interface ParsedTemporalQuery {
+  originalQuery: string;
+  cleanedQuery: string;
+  dateRange?: SearchDateRange;
+}
+
+export interface NoteTranscriptSlice {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface NoteAudioClip {
+  startSec: number;
+  endSec: number;
+  title: string;
+  quote: string;
+}
+
+export interface ParsedNaturalSearchIntent {
+  originalQuery: string;
+  cleanedQuery: string;
+  dateRange?: SearchDateRange;
+  guestFilters: string[];
+  topicFilters: string[];
+  wantsTopics: boolean;
+  wantsClips: boolean;
+}
+
+export interface SearchExpandResult {
+  keywords: string[];
+  synonyms: string[];
+  entities: string[];
+  guestFilters?: string[];
+  topicFilters?: string[];
+  wantsTopics?: boolean;
+  wantsClips?: boolean;
+  dateRange?: SearchDateRange;
+  intentSummary?: string;
+  provider?: string;
+  costMicros?: number;
+  balanceMicros?: number;
+  balanceUsd?: number;
+}
+
+export interface SearchRerankCandidate {
+  episodeKey: string;
+  podcastTitle: string;
+  episodeTitle: string;
+  publishedAt: string;
+  durationSec?: number;
+  excerpt: string;
+  summary?: string;
+  highlights?: NoteHighlight[];
+  transcriptSlices?: NoteTranscriptSlice[];
+}
+
+export interface SearchRerankItem {
+  episodeKey: string;
+  relevanceScore: number;
+  matchReason: string;
+  topicsCovered?: string[];
+  bestTimestampSec?: number;
+  matchedQuote?: string;
+  clips?: NoteAudioClip[];
+}
+
+export interface SearchRerankResponse {
+  answer: string;
+  allTopicsCovered?: string[];
+  ranked: SearchRerankItem[];
+  provider?: string;
+  costMicros?: number;
+  balanceMicros?: number;
+  balanceUsd?: number;
+}
+
+export interface NoteSearchHit {
+  note: EpisodeNote;
+  score: number;
+  matchReason: string;
+  matchedQuote?: string;
+  bestTimestampSec?: number;
+  matchedDateRange?: boolean;
+  quoteFromBookmark?: boolean;
+  topicsCovered?: string[];
+  clips?: NoteAudioClip[];
+  source: 'local' | 'ai_rerank';
+}
+
+export interface HybridSearchResult {
+  query: string;
+  mode: 'local' | 'ai_enhanced' | 'ai_expanded_local';
+  aiAnswer?: string;
+  allTopicsCovered?: string[];
+  wantsClips?: boolean;
+  wantsTopics?: boolean;
+  dateRangeLabel?: string;
+  hits: NoteSearchHit[];
+  degradedReason?: string;
+  updatedBalanceMicros?: number;
+  updatedBalanceUsd?: number;
+  totalCostMicros?: number;
+}
+
+export type NotesApiErrorCode =
+  | 'INSUFFICIENT_CREDITS'
+  | 'NOT_CONFIGURED'
+  | 'UNAUTHORIZED'
+  | 'RATE_LIMITED'
+  | 'NETWORK'
+  | 'INVALID_INPUT'
+  | 'NOT_FOUND'
+  | 'SERVER_ERROR';
+
+export class NotesApiError extends Error {
+  readonly code: NotesApiErrorCode;
+  readonly statusCode?: number;
+  readonly retryAfterSec?: number;
+  readonly balanceMicros?: number;
+  readonly requiredMicros?: number;
+
+  constructor(
+    code: NotesApiErrorCode,
+    message: string,
+    opts?: {
+      statusCode?: number;
+      retryAfterSec?: number;
+      balanceMicros?: number;
+      requiredMicros?: number;
+    }
+  ) {
+    super(message);
+    this.name = 'NotesApiError';
+    this.code = code;
+    this.statusCode = opts?.statusCode;
+    this.retryAfterSec = opts?.retryAfterSec;
+    this.balanceMicros = opts?.balanceMicros;
+    this.requiredMicros = opts?.requiredMicros;
+  }
+}
+
+export type NotesFetchLike = (
+  input: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  }
+) => Promise<{
+  ok: boolean;
+  status: number;
+  headers?: { get(name: string): string | null };
+  text(): Promise<string>;
+}>;
+
+// ---------------------------------------------------------------------------
+// Pure-JS SHA-256 (FIPS 180-4 / RFC 6234) — Zero native or Node crypto imports
+// ---------------------------------------------------------------------------
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+  0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+  0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+  0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+  0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+  0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+  0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+  0xc67178f2,
+]);
+
+function utf8Encode(str: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+        cp = 0x10000 + (((cp & 0x3ff) << 10) | (next & 0x3ff));
+        bytes.push(
+          0xf0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3f),
+          0x80 | ((cp >> 6) & 0x3f),
+          0x80 | (cp & 0x3f)
+        );
+      } else {
+        bytes.push(0xef, 0xbf, 0xbd);
+      }
+    } else if (cp >= 0xd800 && cp <= 0xdfff) {
+      bytes.push(0xef, 0xbf, 0xbd);
+    } else {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function rotr(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
+}
+
+/**
+ * Pure-JS RFC 6234 SHA-256 over arbitrary bytes returning a 64-character lowercase hex digest.
+ */
+export function sha256BytesHex(msg: Uint8Array): string {
+  const bitLen = msg.length * 8;
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg);
+  padded[msg.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  const hiBits = Math.floor(bitLen / 0x100000000);
+  const loBits = bitLen >>> 0;
+  view.setUint32(paddedLen - 8, hiBits, false);
+  view.setUint32(paddedLen - 4, loBits, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => n.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+/**
+ * Pure-JS RFC 6234 SHA-256 returning a 64-character lowercase hex digest.
+ */
+export function sha256Hex(input: string): string {
+  return sha256BytesHex(utf8Encode(input));
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Episode Key & Privacy Guards
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalizes a URL for global cache deduplication:
+ *  - Lowercases scheme & hostname
+ *  - Strips userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`)
+ *  - Optionally trims trailing path slashes (keeping `/` for root)
+ */
+export function canonicalizeUrlWithoutQuery(
+  rawUrl: string,
+  trimTrailingSlash = true
+): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const scheme = parsed.protocol.toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    const port = parsed.port ? `:${parsed.port}` : '';
+    let pathname = parsed.pathname || '/';
+    if (trimTrailingSlash && pathname.length > 1) {
+      pathname = pathname.replace(/\/+$/, '') || '/';
+    }
+    return `${scheme}//${host}${port}${pathname}`;
+  } catch {
+    const noQuery = trimmed.split('#')[0].split('?')[0];
+    return trimTrailingSlash && noQuery.length > 1
+      ? noQuery.replace(/\/+$/, '')
+      : noQuery;
+  }
+}
+
+/**
+ * Computes the canonical 64-char hex SHA-256 `episodeKey` shared across all Pine
+ * users for instant global deduplication without exposing any private tokens:
+ *  1. Preferred: `feedUrl` + `guid` -> `sha256("pine-ep-v1|feed:<canonFeed>|guid:<guid>")`
+ *  2. Fallback: `mediaUrl` -> `sha256("pine-ep-v1|media:<canonMedia>")`
+ */
+export function computeEpisodeKey(input: {
+  feedUrl?: string;
+  guid?: string;
+  mediaUrl?: string;
+}): string {
+  const feed = (input.feedUrl ?? '').trim();
+  const guid = (input.guid ?? '').trim();
+  const media = (input.mediaUrl ?? '').trim();
+
+  if (feed && guid) {
+    const canonFeed = canonicalizeUrlWithoutQuery(feed, true);
+    return sha256Hex(`pine-ep-v1|feed:${canonFeed}|guid:${guid}`);
+  }
+  if (media) {
+    const canonMedia = canonicalizeUrlWithoutQuery(media, true);
+    return sha256Hex(`pine-ep-v1|media:${canonMedia}`);
+  }
+  return sha256Hex(`pine-ep-v1|fallback:${feed}|${guid}`);
+}
+
+const EPISODE_KEY_RE = /^[a-f0-9]{64}$/;
+export function isValidEpisodeKey(value: unknown): value is string {
+  return typeof value === 'string' && EPISODE_KEY_RE.test(value);
+}
+
+export function isValidAudioHash(value: unknown): value is string {
+  return typeof value === 'string' && EPISODE_KEY_RE.test(value);
+}
+
+/**
+ * Shared fast O(1) audio fingerprint hash (byte-for-byte identical to `notes-server/cacheStore.mjs`):
+ *   `sha256(concat("spruce-audio-fp-v1|" + fileSize + "|", head, mid, tail))`
+ *   - If `fileSize <= 196_608`: pass full file bytes as `headBytes` (mid/tail empty).
+ *   - Else: pass 65,536-byte slices from offset `0`, `floor((fileSize - 65536) / 2)`, and `fileSize - 65536`.
+ */
+export function computeAudioFingerprintHash(
+  fileSize: number,
+  headBytes: Uint8Array,
+  midBytes?: Uint8Array,
+  tailBytes?: Uint8Array
+): string {
+  const size = Math.trunc(Number(fileSize));
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new Error('fileSize must be a non-negative safe integer.');
+  }
+  const prefix = utf8Encode(`spruce-audio-fp-v1|${size}|`);
+  const head = headBytes && headBytes.byteLength > 0 ? headBytes : new Uint8Array(0);
+  const mid = midBytes && midBytes.byteLength > 0 ? midBytes : new Uint8Array(0);
+  const tail = tailBytes && tailBytes.byteLength > 0 ? tailBytes : new Uint8Array(0);
+
+  const combined = new Uint8Array(
+    prefix.byteLength + head.byteLength + mid.byteLength + tail.byteLength
+  );
+  let offset = 0;
+  combined.set(prefix, offset);
+  offset += prefix.byteLength;
+  if (head.byteLength > 0) {
+    combined.set(head, offset);
+    offset += head.byteLength;
+  }
+  if (mid.byteLength > 0) {
+    combined.set(mid, offset);
+    offset += mid.byteLength;
+  }
+  if (tail.byteLength > 0) {
+    combined.set(tail, offset);
+  }
+  return sha256BytesHex(combined);
+}
+
+/**
+ * Strict privacy guard: returns true if an episode belongs to a private,
+ * authenticated, token-gated, or locally-imported feed that must NEVER be
+ * auto-sent to an external transcription/notes server.
+ */
+export function isPrivateEpisodeForNotes(input: {
+  feedUrl?: string;
+  mediaUrl?: string;
+  username?: string;
+  hasPassword?: boolean;
+  isImportedMedia?: boolean;
+}): boolean {
+  if (input.isImportedMedia) return true;
+  if (input.username?.trim() || input.hasPassword) return true;
+
+  const feed = (input.feedUrl ?? '').trim();
+  if (!feed) return true;
+  if (feed.startsWith('local://') || feed.startsWith('file://') || feed.startsWith('content://')) {
+    return true;
+  }
+
+  try {
+    const parsedFeed = new URL(feed);
+    if (parsedFeed.protocol !== 'https:' && parsedFeed.protocol !== 'http:') {
+      return true;
+    }
+    if (parsedFeed.username || parsedFeed.password) return true;
+    // Query parameters on RSS feeds commonly carry private Patreon/Memberful/Supercast auth tokens
+    if (parsedFeed.search.length > 0) return true;
+  } catch {
+    return true;
+  }
+
+  const media = (input.mediaUrl ?? '').trim();
+  if (media) {
+    if (media.startsWith('file://') || media.startsWith('content://')) {
+      return true;
+    }
+    try {
+      const parsedMedia = new URL(media);
+      if (parsedMedia.protocol !== 'https:' && parsedMedia.protocol !== 'http:') {
+        return true;
+      }
+      if (parsedMedia.username || parsedMedia.password) return true;
+      // Detect explicit private token query params on enclosure URLs
+      const lowerSearch = parsedMedia.search.toLowerCase();
+      if (
+        /(?:^|[?&])(token|auth|secret|key|pass|password|apikey|api_key|sig|signature|access_token)=/.test(
+          lowerSearch
+        )
+      ) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Anonymous Pay-As-You-Go Credit Wallet & Pricing Helpers
+// ---------------------------------------------------------------------------
+
+const CREDIT_KEY_RE = /^pine_[A-Za-z0-9_-]{16,128}$/;
+const INVOICE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const BOLT11_RE = /^ln(bc|tb|bcrt)[a-z0-9]+$/i;
+
+export function isValidCreditKey(value: unknown): value is string {
+  return typeof value === 'string' && CREDIT_KEY_RE.test(value.trim());
+}
+
+export function normalizeCreditKey(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^Bearer\s+/i, '').trim();
+  return CREDIT_KEY_RE.test(trimmed) ? trimmed : null;
+}
+
+export function microsToUsd(micros: number): number {
+  if (!Number.isFinite(micros) || micros <= 0) return 0;
+  return micros / MICROS_PER_USD;
+}
+
+export function usdToMicros(usd: number): number {
+  if (!Number.isFinite(usd) || usd <= 0) return 0;
+  return Math.round(usd * MICROS_PER_USD);
+}
+
+export function formatUsd(usd: number, opts?: { showSubCent?: boolean }): string {
+  const safe = Number.isFinite(usd) && usd > 0 ? usd : 0;
+  if (opts?.showSubCent && safe > 0 && safe < 0.01) {
+    return `$${safe.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
+  }
+  return `$${safe.toFixed(2)}`;
+}
+
+export function formatUsdFromMicros(
+  micros: number,
+  opts?: { showSubCent?: boolean }
+): string {
+  return formatUsd(microsToUsd(micros), opts);
+}
+
+export function hasUsableCredits(wallet: NotesWalletState | null | undefined): boolean {
+  if (!wallet) return false;
+  return Boolean(isValidCreditKey(wallet.creditKey) && wallet.balanceMicros > 0);
+}
+
+/**
+ * Determines whether Pine may submit a NEW episode to the Pine Notes server.
+ * When balance hits $0 (or no credit key), new server jobs are blocked — while
+ * 100% of existing notes, transcripts, local search, and Obsidian exports remain
+ * accessible forever!
+ */
+export function canQueueNewNoteJob(
+  wallet: NotesWalletState | null | undefined,
+  options?: { allowZeroBalanceLookupOnly?: boolean }
+): boolean {
+  if (!wallet || !isValidCreditKey(wallet.creditKey)) return false;
+  if (options?.allowZeroBalanceLookupOnly) return true;
+  return wallet.balanceMicros > 0;
+}
+
+/**
+ * Deduplicates and canonicalizes a list of excluded podcast feed URLs
+ * (stripping query tokens/userinfo/trailing slashes so persisted preferences
+ * stay compact and never store private feed credentials).
+ */
+export function normalizeExcludedFeedUrls(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const canon = canonicalizeUrlWithoutQuery(item, true);
+    if (!canon || seen.has(canon)) continue;
+    seen.add(canon);
+    out.push(canon);
+  }
+  return out;
+}
+
+/**
+ * Returns true if the given podcast `feedUrl` matches any feed in `excludedFeedUrls`
+ * using canonicalized URL comparison (case-insensitive scheme/host, ignoring query
+ * strings, fragments, userinfo, and trailing slashes).
+ */
+export function isPodcastExcludedFromNotes(
+  feedUrl: string | null | undefined,
+  excludedFeedUrls: readonly string[] | null | undefined
+): boolean {
+  if (!feedUrl || !excludedFeedUrls || excludedFeedUrls.length === 0) {
+    return false;
+  }
+  const target = canonicalizeUrlWithoutQuery(feedUrl, true);
+  if (!target) return false;
+  return excludedFeedUrls.some(
+    (entry) => typeof entry === 'string' && canonicalizeUrlWithoutQuery(entry, true) === target
+  );
+}
+
+/**
+ * Pure helper that toggles (or explicitly sets) exclusion for a canonicalized
+ * podcast `feedUrl`, returning a new deduplicated `excludedFeedUrls` array.
+ */
+export function toggleExcludedFeedUrl(
+  excludedFeedUrls: readonly string[] | null | undefined,
+  feedUrl: string,
+  excluded?: boolean
+): string[] {
+  const existing = normalizeExcludedFeedUrls(excludedFeedUrls ?? []);
+  const target = canonicalizeUrlWithoutQuery(feedUrl, true);
+  if (!target) return existing;
+
+  const isCurrentlyExcluded = existing.includes(target);
+  const shouldExclude = excluded !== undefined ? excluded : !isCurrentlyExcluded;
+
+  if (shouldExclude) {
+    return isCurrentlyExcluded ? existing : [...existing, target];
+  }
+  return existing.filter((u) => u !== target);
+}
+
+export function shouldAutoQueueEpisodeForNotes(params: {
+  wallet: NotesWalletState | null | undefined;
+  preferences: NotesPreferences;
+  feedUrl?: string;
+  mediaUrl?: string;
+  username?: string;
+  hasPassword?: boolean;
+  isImportedMedia?: boolean;
+  existingNoteStatus?: NoteStatus;
+}): {
+  action: 'queue_now' | 'record_backfill_only' | 'skip';
+  reason: string;
+} {
+  if (params.existingNoteStatus === 'ready' || params.existingNoteStatus === 'queued' || params.existingNoteStatus === 'processing') {
+    return { action: 'skip', reason: 'already_captured' };
+  }
+
+  if (isPodcastExcludedFromNotes(params.feedUrl, params.preferences.excludedFeedUrls)) {
+    return { action: 'skip', reason: 'podcast_excluded' };
+  }
+
+  const mediaTrimmed = (params.mediaUrl ?? '').trim();
+  if (
+    params.isImportedMedia ||
+    !mediaTrimmed ||
+    !/^https?:\/\//i.test(mediaTrimmed)
+  ) {
+    return { action: 'skip', reason: 'local_media' };
+  }
+
+  const isPrivate = isPrivateEpisodeForNotes({
+    feedUrl: params.feedUrl,
+    mediaUrl: params.mediaUrl,
+    username: params.username,
+    hasPassword: params.hasPassword,
+    isImportedMedia: params.isImportedMedia,
+  });
+  if (isPrivate && params.preferences.skipPrivateFeeds) {
+    return { action: 'skip', reason: 'private_feed' };
+  }
+
+  if (!params.preferences.autoCaptureListened) {
+    return { action: 'skip', reason: 'auto_capture_disabled' };
+  }
+
+  if (!hasUsableCredits(params.wallet)) {
+    return { action: 'record_backfill_only', reason: 'insufficient_credits' };
+  }
+
+  return { action: 'queue_now', reason: 'credits_available' };
+}
+
+/**
+ * Estimates per-episode credit cost in micros using the active pricing schedule
+ * (including Pine's 50% margin). Used for instant offline backfill previews.
+ */
+export function estimateEpisodeCostMicros(
+  durationSec: number,
+  hasTranscriptUrl = false,
+  cached = false,
+  pricing: NotesPricingInfo = DEFAULT_NOTES_PRICING
+): number {
+  if (cached) {
+    return usdToMicros(pricing.cacheHitUsd);
+  }
+  const safeDuration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 1800;
+  const hours = Math.max(0.05, safeDuration / 3600);
+  const rateUsd = hasTranscriptUrl
+    ? pricing.estPerHourWithTranscriptUsd
+    : pricing.estPerHourAudioUsd;
+  return Math.max(usdToMicros(0.002), usdToMicros(hours * rateUsd));
+}
+
+export function estimateBackfillLocally(
+  episodes: BackfillEpisodeInput[],
+  pricing: NotesPricingInfo = DEFAULT_NOTES_PRICING
+): BackfillEstimateResult {
+  const perEpisode: BackfillPerEpisodeEstimate[] = episodes.map((ep) => ({
+    episodeKey: ep.episodeKey,
+    cached: false,
+    estimatedMicros: estimateEpisodeCostMicros(
+      ep.durationSec,
+      Boolean(ep.hasTranscriptUrl),
+      false,
+      pricing
+    ),
+  }));
+  const totalEstimatedMicros = perEpisode.reduce(
+    (sum, item) => sum + item.estimatedMicros,
+    0
+  );
+  return {
+    totalEstimatedMicros,
+    totalEstimatedUsd: microsToUsd(totalEstimatedMicros),
+    cachedCount: 0,
+    freshCount: perEpisode.length,
+    source: 'local_estimate',
+    perEpisode,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Obsidian-Ready Markdown Generator & Export Utilities
+// ---------------------------------------------------------------------------
+
+export function formatTimestampSec(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00';
+  const total = Math.floor(sec);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${pad(mins)}:${pad(secs)}`;
+  }
+  return `${pad(mins)}:${pad(secs)}`;
+}
+
+function yamlEscapeScalar(value: string): string {
+  const cleaned = value.replace(/\r?\n/g, ' ').trim();
+  const escaped = cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+function stripMarkdownImageBeacons(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<img\b[^>]*>/gi, '');
+}
+
+function escapeMarkdownInline(raw: string): string {
+  return stripMarkdownImageBeacons(raw).replace(/[\r\n]+/g, ' ').trim();
+}
+
+function escapeMarkdownLinkLabel(raw: string): string {
+  return escapeMarkdownInline(raw).replace(/([\[\]])/g, '\\$1');
+}
+
+function escapeMarkdownLinkUrl(raw: string): string {
+  return raw.trim().replace(/\s+/g, '%20').replace(/\)/g, '%29');
+}
+
+function formatIsoDateOnly(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return '';
+  try {
+    return new Date(epochMs).toISOString().slice(0, 10);
+  } catch {
+    return '';
+  }
+}
+
+function formatIsoTimestamp(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return '';
+  try {
+    return new Date(epochMs).toISOString();
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeTag(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, '')
+    .replace(/[^a-z0-9/_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+/**
+ * Generates a clean, filesystem-safe Obsidian `.md` filename:
+ * e.g. `2025-05-14 - Darknet Diaries - Episode Title.md`
+ */
+export function buildObsidianFilename(
+  note: Pick<EpisodeNote, 'podcastTitle' | 'episodeTitle' | 'publishedAt' | 'episodeKey'>
+): string {
+  const datePrefix = formatIsoDateOnly(note.publishedAt);
+  const cleanPart = (s: string, maxLen: number) =>
+    s
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, maxLen)
+      .trim();
+
+  const podcastPart = cleanPart(note.podcastTitle || 'Podcast', 40);
+  const episodePart = cleanPart(note.episodeTitle || note.episodeKey.slice(0, 12), 68);
+  const parts = [datePrefix, podcastPart, episodePart].filter(Boolean);
+  const base = parts.join(' - ') || `spruce-note-${note.episodeKey.slice(0, 10)}`;
+  return `${base}.md`;
+}
+
+/**
+ * Resolves a collision-free Obsidian `.md` filename when another episode already
+ * occupies `baseFilename` on disk. Returns `baseFilename` if unclaimed or owned
+ * by the same `episodeKey`, otherwise appends a short deterministic key suffix.
+ */
+export function resolveUniqueObsidianFilename(
+  baseFilename: string,
+  episodeKey: string,
+  existingContentAtBase: string | null | undefined
+): string {
+  if (
+    !existingContentAtBase ||
+    existingContentAtBase.includes(`episode_key: "${episodeKey}"`)
+  ) {
+    return baseFilename;
+  }
+  const stem = baseFilename.replace(/\.md$/i, '');
+  const suffix = ` (${episodeKey.slice(0, 6)})`;
+  if (stem.endsWith(suffix)) {
+    return `${stem}.md`;
+  }
+  return `${stem}${suffix}.md`;
+}
+
+/**
+ * 100% On-Device Bookmark <-> Notes & Transcript Correlation (ZERO bookmark data
+ * ever leaves the device!).
+ *
+ * For each saved episode bookmark, finds:
+ *  - The exact transcript segment containing `positionSec = positionMs / 1000`
+ *    (or closest segment within ±contextWindowSec)
+ *  - Immediate surrounding transcript context (±18s by default)
+ *  - Nearest note highlight within ±45s (if any)
+ */
+export function correlateBookmarksWithNote(
+  bookmarks: BookmarkLike[],
+  note: EpisodeNote,
+  options?: {
+    contextWindowSec?: number;
+    highlightWindowSec?: number;
+  }
+): CorrelatedBookmark[] {
+  if (!bookmarks || bookmarks.length === 0) return [];
+
+  const contextWindowSec = options?.contextWindowSec ?? 18;
+  const highlightWindowSec = options?.highlightWindowSec ?? 45;
+  const transcript = note.transcript ?? [];
+  const highlights = note.highlights ?? [];
+
+  const sorted = [...bookmarks].sort((a, b) => a.positionMs - b.positionMs);
+
+  return sorted.map((bookmark) => {
+    const positionSec = Math.max(0, (bookmark.positionMs || 0) / 1000);
+    const labelText = (bookmark.label ?? '').trim();
+    const noteText = (bookmark.note ?? '').trim();
+    const displayLabel =
+      labelText && noteText && labelText !== noteText
+        ? `${labelText} — ${noteText}`
+        : labelText || noteText || `Bookmark at ${formatTimestampSec(positionSec)}`;
+
+    // 1. Find exact containing transcript segment or closest segment within context window
+    let matchedSegmentIndex: number | null = null;
+    let bestDist = Infinity;
+
+    for (let i = 0; i < transcript.length; i++) {
+      const seg = transcript[i];
+      const segStart = seg.startSec;
+      const segEnd = seg.endSec > segStart ? seg.endSec : segStart + 5;
+      if (positionSec >= segStart && positionSec <= segEnd) {
+        matchedSegmentIndex = i;
+        bestDist = 0;
+        break;
+      }
+      const dist =
+        positionSec < segStart ? segStart - positionSec : positionSec - segEnd;
+      if (dist < bestDist && dist <= contextWindowSec) {
+        bestDist = dist;
+        matchedSegmentIndex = i;
+      }
+    }
+
+    const matchedSegment =
+      matchedSegmentIndex !== null ? transcript[matchedSegmentIndex] : null;
+
+    // 2. Gather immediate surrounding context window (±contextWindowSec)
+    const winStart = Math.max(0, positionSec - contextWindowSec);
+    const winEnd = positionSec + contextWindowSec;
+    const contextSegments = transcript.filter((seg) => {
+      const segEnd = seg.endSec > seg.startSec ? seg.endSec : seg.startSec + 4;
+      return segEnd >= winStart && seg.startSec <= winEnd;
+    });
+
+    let contextQuote = '';
+    let contextStartSec: number | null = null;
+    if (contextSegments.length > 0) {
+      contextStartSec = contextSegments[0].startSec;
+      const joined = contextSegments
+        .map((s) => s.text.trim())
+        .filter(Boolean)
+        .join(' ');
+      contextQuote = joined.length > 320 ? `${joined.slice(0, 317)}…` : joined;
+    } else if (matchedSegment) {
+      contextStartSec = matchedSegment.startSec;
+      contextQuote = matchedSegment.text.trim();
+    }
+
+    // 3. Find nearest highlight within ±highlightWindowSec
+    let nearestHighlight: NoteHighlight | null = null;
+    let nearestHighlightDeltaSec: number | null = null;
+
+    for (const hl of highlights) {
+      const delta = Math.abs(hl.timeSec - positionSec);
+      if (
+        delta <= highlightWindowSec &&
+        (nearestHighlightDeltaSec === null || delta < nearestHighlightDeltaSec)
+      ) {
+        nearestHighlight = hl;
+        nearestHighlightDeltaSec = Math.round(delta);
+      }
+    }
+
+    return {
+      bookmark,
+      positionSec,
+      displayLabel,
+      matchedSegmentIndex,
+      matchedSegment,
+      contextQuote,
+      contextStartSec,
+      nearestHighlight,
+      nearestHighlightDeltaSec,
+    };
+  });
+}
+
+/**
+ * Generates an Obsidian-ready Markdown (`.md`) document with clean YAML frontmatter
+ * and all canonical Pine Notes sections (including `## Your Bookmarks` when the user
+ * has saved on-device bookmarks for this episode!):
+ *  - `## TL;DR`
+ *  - `## Key Highlights` (with `[MM:SS]` timestamps)
+ *  - `## Your Bookmarks` (optional, when episode bookmarks exist)
+ *  - `## Books, Tools & People Mentioned`
+ *  - `## Important Links & Resources`
+ *  - `## Figures, Stats & Notable Quotes`
+ *  - `## Full Transcript` (timestamped `[MM:SS]` segments)
+ */
+export function generateObsidianMarkdown(
+  note: EpisodeNote,
+  bookmarks?: BookmarkLike[]
+): string {
+  const baseTags = ['podcast', 'spruce-notes'];
+  const extraTags = (note.tags ?? []).map(sanitizeTag).filter(Boolean);
+  const allTags = Array.from(new Set([...baseTags, ...extraTags]));
+
+  const frontmatterLines = [
+    '---',
+    `title: ${yamlEscapeScalar(note.episodeTitle || 'Untitled Episode')}`,
+    `podcast: ${yamlEscapeScalar(note.podcastTitle || 'Unknown Podcast')}`,
+    `published: ${yamlEscapeScalar(formatIsoDateOnly(note.publishedAt))}`,
+    `listened_at: ${yamlEscapeScalar(formatIsoTimestamp(note.listenedAt || note.createdAt))}`,
+    `episode_key: ${yamlEscapeScalar(note.episodeKey)}`,
+    `audio_url: ${yamlEscapeScalar(note.mediaUrl || '')}`,
+    `feed_url: ${yamlEscapeScalar(note.feedUrl || '')}`,
+    'generator: "Spruce"',
+    `tags: [${allTags.join(', ')}]`,
+    '---',
+  ];
+
+  const sections: string[] = [
+    frontmatterLines.join('\n'),
+    '',
+    `# ${escapeMarkdownInline(note.episodeTitle || 'Untitled Episode')}`,
+    '',
+    `> **Podcast:** ${escapeMarkdownInline(note.podcastTitle || 'Unknown Podcast')}${
+      note.publishedAt ? ` • **Published:** ${formatIsoDateOnly(note.publishedAt)}` : ''
+    }${note.durationSec > 0 ? ` • **Duration:** ${formatTimestampSec(note.durationSec)}` : ''}`,
+    '',
+    '## TL;DR',
+    '',
+    stripMarkdownImageBeacons(note.summary?.trim() || '') || '_No summary available yet._',
+    '',
+    '## Key Highlights',
+    '',
+  ];
+
+  if (note.highlights && note.highlights.length > 0) {
+    for (const h of note.highlights) {
+      const ts = formatTimestampSec(h.timeSec);
+      sections.push(`- **[${ts}]** ${escapeMarkdownInline(h.text)}`);
+    }
+  } else {
+    sections.push('- _No key highlights extracted._');
+  }
+
+  const correlatedBookmarks =
+    bookmarks && bookmarks.length > 0
+      ? correlateBookmarksWithNote(bookmarks, note)
+      : [];
+  if (correlatedBookmarks.length > 0) {
+    sections.push('', '## Your Bookmarks', '');
+    for (const cb of correlatedBookmarks) {
+      const ts = formatTimestampSec(cb.positionSec);
+      sections.push(`- **[${ts}]** ${escapeMarkdownInline(cb.displayLabel)}`);
+      if (cb.contextQuote) {
+        sections.push(`  > "${escapeMarkdownInline(cb.contextQuote)}"`);
+      }
+      if (cb.nearestHighlight) {
+        sections.push(
+          `  - _Related highlight [${formatTimestampSec(cb.nearestHighlight.timeSec)}]:_ ${escapeMarkdownInline(cb.nearestHighlight.text)}`
+        );
+      }
+    }
+  }
+
+  sections.push('', '## Books, Tools & People Mentioned', '');
+  const books = (note.booksAndTools ?? []).map((b) => escapeMarkdownInline(b)).filter(Boolean);
+  const people = (note.peopleAndOrgs ?? []).map((p) => escapeMarkdownInline(p)).filter(Boolean);
+  if (books.length > 0) {
+    sections.push('### Books & Tools', '');
+    for (const item of books) {
+      sections.push(`- ${item}`);
+    }
+    if (people.length > 0) sections.push('');
+  }
+  if (people.length > 0) {
+    sections.push('### People & Organizations', '');
+    for (const person of people) {
+      sections.push(`- ${person}`);
+    }
+  }
+  if (books.length === 0 && people.length === 0) {
+    sections.push('- _None noted._');
+  }
+
+  sections.push('', '## Important Links & Resources', '');
+  if (note.links && note.links.length > 0) {
+    for (const link of note.links) {
+      const label = escapeMarkdownLinkLabel(link.label || link.url);
+      const url = escapeMarkdownLinkUrl(link.url);
+      if (url) {
+        sections.push(`- [${label}](${url})`);
+      }
+    }
+  } else {
+    sections.push('- _No external links extracted._');
+  }
+
+  sections.push('', '## Figures, Stats & Notable Quotes', '');
+  if (note.figuresAndQuotes && note.figuresAndQuotes.length > 0) {
+    for (const q of note.figuresAndQuotes) {
+      const prefix =
+        q.timeSec !== undefined && Number.isFinite(q.timeSec)
+          ? `**[${formatTimestampSec(q.timeSec)}]** `
+          : '';
+      const speaker = q.speaker?.trim() ? ` — _${escapeMarkdownInline(q.speaker)}_` : '';
+      sections.push(`> ${prefix}${escapeMarkdownInline(q.text)}${speaker}`, '');
+    }
+  } else {
+    sections.push('_No notable figures or quotes extracted._', '');
+  }
+
+  sections.push('## Full Transcript', '');
+  const cleanTranscript = stripAdSegmentsFromTranscript(note.transcript, note.adSegments);
+  if (cleanTranscript.length > 0) {
+    for (const seg of cleanTranscript) {
+      const ts = formatTimestampSec(seg.startSec);
+      const speaker = seg.speaker?.trim() ? `**${escapeMarkdownInline(seg.speaker)}:** ` : '';
+      sections.push(`**[${ts}]** ${speaker}${escapeMarkdownInline(seg.text)}`, '');
+    }
+  } else {
+    sections.push('_Transcript unavailable._', '');
+  }
+
+  return sections.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
+}
+
+/** Alias matching `renderEpisodeNoteMarkdown(note, bookmarks?)`. */
+export const renderEpisodeNoteMarkdown = generateObsidianMarkdown;
+
+/**
+ * Builds an `obsidian://new?name=...&content=...` deep link when content fits safely
+ * within OS URL scheme limits; otherwise signals `exceedsUrlLimit: true` so the caller
+ * falls back cleanly to the native OS Share Sheet with the `.md` file.
+ */
+export function buildObsidianNewUri(
+  note: EpisodeNote,
+  markdownOverride?: string,
+  bookmarks?: BookmarkLike[]
+): {
+  uri: string | null;
+  exceedsUrlLimit: boolean;
+  filename: string;
+  markdown: string;
+} {
+  const filename = note.localMdFilename || buildObsidianFilename(note);
+  const markdown = markdownOverride?.trim()
+    ? markdownOverride
+    : generateObsidianMarkdown(note, bookmarks);
+  const noteName = filename.replace(/\.md$/i, '');
+  const encodedName = encodeURIComponent(noteName);
+  const encodedContent = encodeURIComponent(markdown);
+  const uri = `obsidian://new?name=${encodedName}&content=${encodedContent}`;
+  if (uri.length > OBSIDIAN_URL_MAX_CHARS) {
+    return { uri: null, exceedsUrlLimit: true, filename, markdown };
+  }
+  return { uri, exceedsUrlLimit: false, filename, markdown };
+}
+
+/**
+ * Generates a consolidated Obsidian-compatible Markdown archive of all ready notes
+ * for 1-tap bulk export via the OS Share Sheet.
+ */
+export function generateBulkMarkdownDigest(
+  notes: EpisodeNote[],
+  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>
+): string {
+  const ready = notes.filter((n) => n.status === 'ready');
+  const exportedAt = new Date().toISOString();
+  const header = [
+    '---',
+    'title: "Notes & Transcripts Export"',
+    `exported_at: "${exportedAt}"`,
+    `note_count: ${ready.length}`,
+    'generator: "Spruce"',
+    'tags: [podcast, spruce-notes, export]',
+    '---',
+    '',
+    `# Notes & Transcripts Archive (${ready.length} Episode${ready.length === 1 ? '' : 's'})`,
+    '',
+    'Each individual `.md` file is also permanently saved in `Documents/pine_notes/`.',
+    '',
+  ].join('\n');
+
+  if (ready.length === 0) return header;
+
+  const bodies = ready.map((note) => {
+    const bms = bookmarksByEpisodeKey?.[note.episodeKey];
+    const md = generateObsidianMarkdown(note, bms);
+    return `<!-- FILE: ${buildObsidianFilename(note)} -->\n\n${md}`;
+  });
+
+  return `${header}\n---\n\n${bodies.join('\n---\n\n')}`;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: Temporal Natural-Language Query Parser + Local BM25 / Phrase Search
+// ---------------------------------------------------------------------------
+
+const MONTH_NAMES: Record<string, number> = {
+  january: 0,
+  jan: 0,
+  february: 1,
+  feb: 1,
+  march: 2,
+  mar: 2,
+  april: 3,
+  apr: 3,
+  may: 4,
+  june: 5,
+  jun: 5,
+  july: 6,
+  jul: 6,
+  august: 7,
+  aug: 7,
+  september: 8,
+  sept: 8,
+  sep: 8,
+  october: 9,
+  oct: 9,
+  november: 10,
+  nov: 10,
+  december: 11,
+  dec: 11,
+};
+
+const WORD_NUMBERS: Record<string, number> = {
+  a: 1,
+  an: 1,
+  one: 1,
+  couple: 2,
+  two: 2,
+  few: 3,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  eighteen: 18,
+};
+
+function makeDateRange(startMs: number, endMs: number, label: string): SearchDateRange {
+  return {
+    startMs,
+    endMs,
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+    label,
+  };
+}
+
+/**
+ * Parses natural-language temporal expressions from a query like:
+ *  - `"the podcast that mentioned cutting knives some time last year"`
+ *  - `"in 2025"`, `"last month"`, `"6 months ago"`, `"two weeks ago"`, `"January 2025"`
+ * Returns the resolved UTC date window AND the cleaned semantic query string.
+ */
+export function parseTemporalQuery(
+  query: string,
+  nowMs = Date.now()
+): ParsedTemporalQuery {
+  const originalQuery = query.trim();
+  if (!originalQuery) {
+    return { originalQuery: '', cleanedQuery: '' };
+  }
+
+  const now = new Date(nowMs);
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+
+  let dateRange: SearchDateRange | undefined;
+  let cleaned = originalQuery;
+
+  const stripMatch = (re: RegExp, fn: (m: RegExpMatchArray) => SearchDateRange | undefined) => {
+    if (dateRange) return;
+    const m = cleaned.match(re);
+    if (!m) return;
+    const range = fn(m);
+    if (range) {
+      dateRange = range;
+      cleaned = cleaned.replace(re, ' ').replace(/\s+/g, ' ').trim();
+    }
+  };
+
+  // 1. "<Month> <YYYY>" e.g. "in January 2025" or "March 2024"
+  stripMatch(
+    /\b(?:in\s+|during\s+|from\s+|around\s+)?(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\s+(20\d{2})\b/i,
+    (m) => {
+      const mIdx = MONTH_NAMES[m[1].toLowerCase()];
+      const y = parseInt(m[2], 10);
+      if (mIdx === undefined || !Number.isFinite(y)) return undefined;
+      const start = Date.UTC(y, mIdx, 1, 0, 0, 0, 0);
+      const end = Date.UTC(y, mIdx + 1, 0, 23, 59, 59, 999);
+      return makeDateRange(start, end, `${m[1]} ${y}`);
+    }
+  );
+
+  // 2. "<Month> (of) last year"
+  stripMatch(
+    /\b(?:in\s+|during\s+)?(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)(?:\s+of)?\s+last\s+year\b/i,
+    (m) => {
+      const mIdx = MONTH_NAMES[m[1].toLowerCase()];
+      if (mIdx === undefined) return undefined;
+      const y = year - 1;
+      const start = Date.UTC(y, mIdx, 1, 0, 0, 0, 0);
+      const end = Date.UTC(y, mIdx + 1, 0, 23, 59, 59, 999);
+      return makeDateRange(start, end, `${m[1]} ${y}`);
+    }
+  );
+
+  // 3. "N days/weeks/months/years ago" or "a couple months ago"
+  stripMatch(
+    /\b(?:about\s+|around\s+|roughly\s+)?(?:a\s+couple(?:\s+of)?\s+|(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|eighteen|couple|few)\s+)(day|days|week|weeks|month|months|year|years)\s+ago\b/i,
+    (m) => {
+      const rawQty = (m[1] ?? 'couple').toLowerCase();
+      const qty = /^\d+$/.test(rawQty) ? parseInt(rawQty, 10) : (WORD_NUMBERS[rawQty] ?? 1);
+      const unit = m[2].toLowerCase();
+      const dayMs = 86_400_000;
+      let centerOffsetMs = 0;
+      let windowPadMs = 0;
+      if (unit.startsWith('day')) {
+        centerOffsetMs = qty * dayMs;
+        windowPadMs = Math.max(2, Math.ceil(qty * 0.5)) * dayMs;
+      } else if (unit.startsWith('week')) {
+        centerOffsetMs = qty * 7 * dayMs;
+        windowPadMs = Math.max(7, Math.ceil(qty * 3.5)) * dayMs;
+      } else if (unit.startsWith('month')) {
+        centerOffsetMs = qty * 30 * dayMs;
+        windowPadMs = Math.max(30, Math.ceil(qty * 15)) * dayMs;
+      } else if (unit.startsWith('year')) {
+        centerOffsetMs = qty * 365 * dayMs;
+        windowPadMs = 180 * dayMs;
+      }
+      const center = nowMs - centerOffsetMs;
+      return makeDateRange(
+        center - windowPadMs,
+        Math.min(nowMs, center + windowPadMs),
+        `${qty} ${unit} ago`
+      );
+    }
+  );
+
+  // 4. "(some time / sometime) last year"
+  stripMatch(/\b(?:some\s*time\s+|back\s+|during\s+|in\s+)?last\s+year\b/i, () => {
+    const targetYear = year - 1;
+    return makeDateRange(
+      Date.UTC(targetYear, 0, 1, 0, 0, 0, 0),
+      Date.UTC(targetYear, 11, 31, 23, 59, 59, 999),
+      `Last year (${targetYear})`
+    );
+  });
+
+  // 5. "this year"
+  stripMatch(/\b(?:some\s*time\s+|earlier\s+|during\s+|in\s+)?this\s+year\b/i, () => {
+    return makeDateRange(
+      Date.UTC(year, 0, 1, 0, 0, 0, 0),
+      Date.UTC(year, 11, 31, 23, 59, 59, 999),
+      `This year (${year})`
+    );
+  });
+
+  // 6. "last month"
+  stripMatch(/\b(?:some\s*time\s+|during\s+|in\s+)?last\s+month\b/i, () => {
+    const start = Date.UTC(year, month - 1, 1, 0, 0, 0, 0);
+    const end = Date.UTC(year, month, 0, 23, 59, 59, 999);
+    return makeDateRange(start, end, 'Last month');
+  });
+
+  // 7. "this month"
+  stripMatch(/\b(?:during\s+|in\s+)?this\s+month\b/i, () => {
+    const start = Date.UTC(year, month, 1, 0, 0, 0, 0);
+    const end = Date.UTC(year, month + 1, 0, 23, 59, 59, 999);
+    return makeDateRange(start, end, 'This month');
+  });
+
+  // 8. "last week"
+  stripMatch(/\b(?:during\s+|in\s+)?last\s+week\b/i, () => {
+    return makeDateRange(nowMs - 14 * 86_400_000, nowMs - 3 * 86_400_000, 'Last week');
+  });
+
+  // 9. "this week"
+  stripMatch(/\b(?:earlier\s+|during\s+)?this\s+week\b/i, () => {
+    return makeDateRange(nowMs - 7 * 86_400_000, nowMs, 'This week');
+  });
+
+  // 10. "yesterday"
+  stripMatch(/\byesterday\b/i, () => {
+    const start = Date.UTC(year, month, now.getUTCDate() - 1, 0, 0, 0, 0);
+    const end = Date.UTC(year, month, now.getUTCDate() - 1, 23, 59, 59, 999);
+    return makeDateRange(start, end, 'Yesterday');
+  });
+
+  // 11. Explicit 4-digit year ("in 2025", "from 2024", "during 2023")
+  stripMatch(/\b(?:in|from|during|around|circa)\s+(20\d{2})\b/i, (m) => {
+    const y = parseInt(m[1], 10);
+    if (y < 2000 || y > year + 1) return undefined;
+    return makeDateRange(
+      Date.UTC(y, 0, 1, 0, 0, 0, 0),
+      Date.UTC(y, 11, 31, 23, 59, 59, 999),
+      `In ${y}`
+    );
+  });
+
+  // Remove conversational lead-in filler phrases so BM25 focuses on real concepts
+  const cleanedQuery = cleaned
+    .replace(
+      /^(?:find\s+|search\s+for\s+|show\s+me\s+|what\s+was\s+|which\s+was\s+)?(?:the\s+)?(?:podcast|episode|show|one)\s+(?:that|where|which|about)\s+(?:they\s+|someone\s+|the\s+host\s+)?(?:mentioned|talked\s+about|discussed|spoke\s+about|covered|recommended)?\s*/i,
+      ''
+    )
+    .replace(/\b(?:some\s*time|sometime)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return {
+    originalQuery,
+    cleanedQuery: dateRange ? cleanedQuery : cleanedQuery || cleaned || originalQuery,
+    dateRange,
+  };
+}
+
+const SEARCH_STOP_WORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
+  'by', 'from', 'as', 'is', 'was', 'were', 'are', 'be', 'been', 'being', 'that', 'this',
+  'these', 'those', 'it', 'its', 'they', 'them', 'their', 'we', 'our', 'you', 'your',
+  'he', 'him', 'his', 'she', 'her', 'me', 'my', 'i', 'all', 'give', 'list', 'get',
+  'about', 'into', 'over', 'after', 'before', 'some', 'sometime', 'time', 'times',
+  'podcast', 'podcasts', 'episode', 'episodes', 'show', 'shows', 'audio', 'clip', 'clips',
+  'topic', 'topics', 'covered', 'listened', 'listen', 'mentioned', 'mention', 'talked',
+  'talking', 'discussed', 'spoke', 'said', 'where', 'when', 'which', 'what', 'who',
+  'how', 'did', 'does', 'do', 'has', 'have', 'had', 'can', 'could', 'would', 'should',
+  'find', 'search',
+]);
+
+const SHORT_TOPIC_EXPANSIONS: Record<string, string[]> = {
+  ai: ['ai', 'artificial intelligence', 'llm', 'llms', 'machine learning', 'neural', 'model', 'models', 'agent', 'agents', 'gpt', 'claude', 'deepseek'],
+  btc: ['btc', 'bitcoin'],
+  ln: ['lightning', 'bolt11', 'sats'],
+};
+
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Matches a term against text safely:
+ *  - For short terms (<= 3 chars, like `"AI"` or `"BTC"`), enforces strict word boundaries
+ *    so `"AI"` NEVER false-matches `"said"`, `"chair"`, `"email"`, or `"wait"`!
+ *  - For longer terms, supports case-insensitive substring or normalized token match.
+ */
+export function matchesTermInText(text: string, term: string): boolean {
+  const cleanTerm = term.trim().toLowerCase();
+  if (!cleanTerm || !text) return false;
+  if (cleanTerm.length <= 3) {
+    const re = new RegExp(`\\b${escapeRegexLiteral(cleanTerm)}\\b`, 'i');
+    return re.test(text);
+  }
+  const lower = text.toLowerCase();
+  if (lower.includes(cleanTerm)) return true;
+  const termTokens = tokenizeSearchText(cleanTerm);
+  if (termTokens.length === 0) return false;
+  const textTokenSet = new Set(tokenizeSearchText(text));
+  return termTokens.every((t) => textTokenSet.has(t));
+}
+
+function expandTopicTermLocally(term: string): string[] {
+  const lower = term.trim().toLowerCase();
+  if (!lower) return [];
+  const expanded = SHORT_TOPIC_EXPANSIONS[lower];
+  return expanded ? [...expanded] : [term.trim()];
+}
+
+function cleanCapturedPhrase(raw: string): string {
+  return raw
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+    .replace(/[?.!,;:]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Parses multi-facet natural-language queries locally (100% offline-capable!), e.g.:
+ *  `"give me all the podcasts i listened to that \"calle\" was on and all the topics covered and give me clips of the audio for the times he talked about AI"`
+ */
+export function parseNaturalSearchIntent(
+  query: string,
+  nowMs = Date.now()
+): ParsedNaturalSearchIntent {
+  const temporal = parseTemporalQuery(query, nowMs);
+  const raw = query.trim();
+  const guestFilters: string[] = [];
+  const topicFilters: string[] = [];
+
+  const pushUnique = (arr: string[], val: string) => {
+    const cleaned = cleanCapturedPhrase(val);
+    if (!cleaned || cleaned.length < 2) return;
+    if (SEARCH_STOP_WORDS.has(cleaned.toLowerCase())) return;
+    if (!arr.some((x) => x.toLowerCase() === cleaned.toLowerCase())) {
+      arr.push(cleaned);
+    }
+  };
+
+  // 1. Detect guest/person filter clauses: `that "calle" was on`, `with "calle"`, `featuring calle`, etc.
+  const guestPatterns: RegExp[] = [
+    /\b(?:that|where|which)\s+["'“”]?([A-Za-z0-9][A-Za-z0-9._ -]{1,36}?)["'“”]?\s+(?:was\s+on|appeared\s+on|joined|hosted|guested|is\s+on)\b/gi,
+    /\b(?:featuring|guest(?:ing)?|interview(?:ing)?\s+with|podcasts?\s+with|episodes?\s+with)\s+["'“”]?([A-Za-z0-9][A-Za-z0-9._ -]{1,36}?)["'“”]?(?=\s+(?:and|about|covering|where|that|in|from|last|this)\b|[?.!,]|$)/gi,
+    /["“]([A-Za-z0-9][A-Za-z0-9._ -]{1,36}?)["”]\s+(?:was\s+on|appeared|episode|podcast)/gi,
+  ];
+  for (const re of guestPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(raw)) !== null) {
+      pushUnique(guestFilters, m[1]);
+    }
+  }
+
+  // 2. Detect explicit topic clauses for clips/highlights: `talked about AI`, `discussed bitcoin`, `clips ... about AI`
+  const topicPatterns: RegExp[] = [
+    /\b(?:times\s+(?:he|she|they|[a-z]+)\s+)?(?:talked\s+about|talks?\s+about|discussed|discusses|spoke\s+about|mentions?|mentioned|covered)\s+["'“”]?([A-Za-z0-9][A-Za-z0-9+#/ -]{1,48}?)["'“”]?(?=\s+(?:and\s+(?:give|show|list|find)|some\s*time|last\s+year|this\s+year|in\s+20\d{2})\b|[?.!,]|$)/gi,
+    /\b(?:clips?|snippets?|excerpts?|moments?)\s+(?:of\s+the\s+audio\s+)?(?:for|about|on|of)\s+(?:the\s+times\s+(?:he|she|they)\s+(?:talked\s+about|discussed)\s+)?["'“”]?([A-Za-z0-9][A-Za-z0-9+#/ -]{1,48}?)["'“”]?(?=$|[?.!,])/gi,
+  ];
+  for (const re of topicPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(raw)) !== null) {
+      const candidate = cleanCapturedPhrase(m[1]);
+      // Skip generic filler matches like "the audio" or "it"
+      if (
+        candidate &&
+        !/^(?:it|that|this|them|everything|all|the\s+audio|topics?)$/i.test(candidate)
+      ) {
+        pushUnique(topicFilters, candidate);
+      }
+    }
+  }
+
+  const wantsTopics =
+    /\b(topics?\s+covered|all\s+(?:the\s+)?topics|what\s+topics|subjects?\s+covered|themes?\s+covered)\b/i.test(
+      raw
+    ) || /\btopics?\b/i.test(raw);
+
+  const wantsClips =
+    /\b(audio\s+clips?|clips?\s+of|give\s+me\s+clips|snippets?|excerpts?|times\s+(?:he|she|they)\s+(?:talked|discussed|mentioned))\b/i.test(
+      raw
+    ) || /\bclips?\b/i.test(raw);
+
+  return {
+    originalQuery: temporal.originalQuery,
+    cleanedQuery: temporal.cleanedQuery,
+    dateRange: temporal.dateRange,
+    guestFilters,
+    topicFilters,
+    wantsTopics,
+    wantsClips,
+  };
+}
+
+/**
+ * Validates and clamps a `[startSec, endSec]` audio clip window:
+ *  - `0 <= startSec < endSec`
+ *  - `endSec - startSec <= MAX_AUDIO_CLIP_DURATION_SEC` (180s)
+ *  - Clamped to `maxDurationSec` when episode duration is known
+ */
+export function validateClipWindow(
+  startSec: number,
+  endSec: number,
+  maxDurationSec?: number
+): { startSec: number; endSec: number } | null {
+  if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) return null;
+  const start = Math.max(0, Math.floor(startSec));
+  let end = Math.ceil(endSec);
+  if (maxDurationSec && Number.isFinite(maxDurationSec) && maxDurationSec > 0) {
+    if (start >= maxDurationSec) return null;
+    end = Math.min(end, Math.ceil(maxDurationSec));
+  }
+  if (end <= start) return null;
+  if (end - start > MAX_AUDIO_CLIP_DURATION_SEC) {
+    end = start + MAX_AUDIO_CLIP_DURATION_SEC;
+  }
+  return { startSec: start, endSec: end };
+}
+
+/**
+ * Sanitizes and clamps server-returned or locally-extracted audio clips so
+ * hallucinated, inverted, or >180s clip timestamps are impossible.
+ */
+export function sanitizeAudioClips(
+  rawClips: unknown,
+  maxDurationSec?: number,
+  maxClips = 8
+): NoteAudioClip[] {
+  if (!Array.isArray(rawClips)) return [];
+  const out: NoteAudioClip[] = [];
+  for (const item of rawClips) {
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Record<string, unknown>;
+    const win = validateClipWindow(
+      Number(o.startSec),
+      Number(o.endSec),
+      maxDurationSec
+    );
+    if (!win) continue;
+    const quote =
+      typeof o.quote === 'string' && o.quote.trim()
+        ? o.quote.trim().slice(0, 260)
+        : '';
+    const title =
+      typeof o.title === 'string' && o.title.trim()
+        ? o.title.trim().slice(0, 100)
+        : `Clip ${formatTimestampSec(win.startSec)} – ${formatTimestampSec(win.endSec)}`;
+    out.push({
+      startSec: win.startSec,
+      endSec: win.endSec,
+      title,
+      quote,
+    });
+    if (out.length >= maxClips) break;
+  }
+  return out;
+}
+
+const GENERIC_NOTE_TAGS = new Set(['podcast', 'spruce-notes', 'pine-notes', 'export', 'notes']);
+const UPPERCASE_ACRONYMS = new Set(['ai', 'llm', 'llms', 'btc', 'ln', 'os', 'ui', 'ux', 'api', 'rss', 'p2p', 'ios', 'v4v', 'ml', 'gpu']);
+
+function formatTopicLabel(raw: string): string {
+  const clean = raw.trim().replace(/^#+/, '').replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
+  if (!clean) return '';
+  return clean
+    .split(' ')
+    .map((word) => {
+      const lower = word.toLowerCase();
+      if (UPPERCASE_ACRONYMS.has(lower)) return lower.toUpperCase();
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(' ');
+}
+
+/**
+ * Extracts clean, deduplicated human-readable topics covered in a note
+ * (works 100% offline from `tags`, `booksAndTools`, and concise `highlights`).
+ */
+export function extractNoteTopicsCovered(
+  note: EpisodeNote,
+  maxTopics = 6
+): string[] {
+  const seen = new Set<string>();
+  const topics: string[] = [];
+
+  const push = (raw: string) => {
+    const label = formatTopicLabel(raw);
+    const key = label.toLowerCase();
+    if (!label || key.length < 2 || GENERIC_NOTE_TAGS.has(key) || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    topics.push(label);
+  };
+
+  for (const tag of note.tags ?? []) {
+    push(tag);
+    if (topics.length >= maxTopics) return topics;
+  }
+  for (const tool of note.booksAndTools ?? []) {
+    if (tool.trim().length <= 40) push(tool);
+    if (topics.length >= maxTopics) return topics;
+  }
+  for (const hl of note.highlights ?? []) {
+    const concise = hl.text.split(/[:—–-]/)[0]?.trim() ?? '';
+    if (concise.length >= 3 && concise.length <= 44) {
+      push(concise);
+    }
+    if (topics.length >= maxTopics) return topics;
+  }
+  return topics;
+}
+
+/**
+ * Extracts topic-specific timestamped transcript slices (`<= 400` chars each, `<= maxSlices`)
+ * with ±10s surrounding context AND matching playable `NoteAudioClip[]` windows (clamped `<= 180s`).
+ * Runs purely on `note.transcript` (NEVER reads user bookmarks!).
+ */
+export function extractMatchingTranscriptSlices(
+  note: EpisodeNote,
+  topicTerms: string[],
+  maxSlices = MAX_RERANK_SLICES_PER_CANDIDATE,
+  maxSliceChars = MAX_RERANK_SLICE_CHARS
+): { slices: NoteTranscriptSlice[]; clips: NoteAudioClip[] } {
+  const transcript = stripAdSegmentsFromTranscript(note.transcript, note.adSegments);
+  if (transcript.length === 0) return { slices: [], clips: [] };
+
+  const expandedTerms = Array.from(
+    new Set(topicTerms.flatMap((t) => expandTopicTermLocally(t)).filter(Boolean))
+  );
+  if (expandedTerms.length === 0) return { slices: [], clips: [] };
+
+  const matchedIndices: number[] = [];
+  for (let i = 0; i < transcript.length; i++) {
+    const segText = transcript[i].text;
+    if (expandedTerms.some((term) => matchesTermInText(segText, term))) {
+      matchedIndices.push(i);
+    }
+  }
+
+  if (matchedIndices.length === 0) return { slices: [], clips: [] };
+
+  // Group adjacent/nearby matching segments (within 15s gap) into coherent clip windows
+  const clusters: Array<{ startIdx: number; endIdx: number }> = [];
+  for (const idx of matchedIndices) {
+    const prev = clusters[clusters.length - 1];
+    if (prev) {
+      const prevEndSec = Math.max(
+        transcript[prev.endIdx].endSec,
+        transcript[prev.endIdx].startSec + 4
+      );
+      if (transcript[idx].startSec - prevEndSec <= 15) {
+        prev.endIdx = idx;
+        continue;
+      }
+    }
+    clusters.push({ startIdx: idx, endIdx: idx });
+  }
+
+  const slices: NoteTranscriptSlice[] = [];
+  const clips: NoteAudioClip[] = [];
+  const primaryTopicLabel = topicTerms[0] ? formatTopicLabel(topicTerms[0]) : 'Topic';
+
+  for (const cluster of clusters.slice(0, maxSlices)) {
+    const coreStart = transcript[cluster.startIdx].startSec;
+    const coreEnd = Math.max(
+      transcript[cluster.endIdx].endSec,
+      transcript[cluster.endIdx].startSec + 6
+    );
+
+    // Include ±10s immediate surrounding transcript context
+    let ctxStartIdx = cluster.startIdx;
+    while (
+      ctxStartIdx > 0 &&
+      coreStart - transcript[ctxStartIdx - 1].startSec <= 10
+    ) {
+      ctxStartIdx--;
+    }
+    let ctxEndIdx = cluster.endIdx;
+    while (
+      ctxEndIdx + 1 < transcript.length &&
+      transcript[ctxEndIdx + 1].startSec - coreEnd <= 10
+    ) {
+      ctxEndIdx++;
+    }
+
+    const rawStartSec = Math.max(0, Math.floor(transcript[ctxStartIdx].startSec));
+    const lastSeg = transcript[ctxEndIdx];
+    const rawEndSec = Math.ceil(Math.max(lastSeg.endSec, lastSeg.startSec + 6));
+    const win = validateClipWindow(rawStartSec, rawEndSec, note.durationSec || undefined);
+    if (!win) continue;
+
+    const combinedText = transcript
+      .slice(ctxStartIdx, ctxEndIdx + 1)
+      .map((s) => s.text.trim())
+      .filter(Boolean)
+      .join(' ');
+    const sliceText =
+      combinedText.length > maxSliceChars
+        ? `${combinedText.slice(0, maxSliceChars - 1)}…`
+        : combinedText;
+
+    const coreQuote = transcript
+      .slice(cluster.startIdx, cluster.endIdx + 1)
+      .map((s) => s.text.trim())
+      .filter(Boolean)
+      .join(' ');
+    const quote =
+      coreQuote.length > 220 ? `${coreQuote.slice(0, 217)}…` : coreQuote;
+
+    slices.push({
+      startSec: win.startSec,
+      endSec: win.endSec,
+      text: sliceText,
+    });
+    clips.push({
+      startSec: win.startSec,
+      endSec: win.endSec,
+      title: `${primaryTopicLabel} (${formatTimestampSec(win.startSec)}–${formatTimestampSec(win.endSec)})`,
+      quote,
+    });
+  }
+
+  return { slices, clips };
+}
+
+function noteMatchesGuestFilters(note: EpisodeNote, guestFilters: string[]): boolean {
+  if (guestFilters.length === 0) return true;
+  const haystack = [
+    ...(note.peopleAndOrgs ?? []),
+    note.episodeTitle || '',
+    note.podcastTitle || '',
+    note.summary || '',
+    ...(note.highlights ?? []).map((h) => h.text),
+    ...(note.transcript ?? []).map((s) => `${s.speaker ?? ''} ${s.text}`),
+  ].join(' ');
+  return guestFilters.some((guest) => matchesTermInText(haystack, guest));
+}
+
+function normalizeToken(raw: string): string {
+  let t = raw.toLowerCase().replace(/^'+|'+$/g, '');
+  if (t.length <= 2) return t;
+  // Common English irregulars / plurals / gerunds for resilient podcast search
+  if (t.endsWith('ves') && t.length > 4) {
+    // knives -> knife, leaves -> leaf (keep stem 'knif' so knife & knives both match!)
+    return `${t.slice(0, -3)}f`;
+  }
+  if (t.endsWith('fe') && t.length > 3) {
+    // knife -> knif
+    return `${t.slice(0, -2)}f`;
+  }
+  if (t.endsWith('ies') && t.length > 4) {
+    return `${t.slice(0, -3)}y`;
+  }
+  if (t.endsWith('ing') && t.length > 5) {
+    const base = t.slice(0, -3);
+    // cutting -> cutt -> cut
+    if (base.length >= 3 && base[base.length - 1] === base[base.length - 2]) {
+      return base.slice(0, -1);
+    }
+    return base;
+  }
+  if (t.endsWith('ed') && t.length > 4) {
+    const base = t.slice(0, -2);
+    if (base.length >= 3 && base[base.length - 1] === base[base.length - 2]) {
+      return base.slice(0, -1);
+    }
+    return base;
+  }
+  if (t.endsWith('es') && t.length > 4) {
+    return t.slice(0, -2);
+  }
+  if (t.endsWith('s') && !t.endsWith('ss') && t.length > 3) {
+    return t.slice(0, -1);
+  }
+  return t;
+}
+
+export function tokenizeSearchText(
+  text: string,
+  options?: { keepStopWords?: boolean }
+): string[] {
+  if (!text) return [];
+  const rawMatches = text.toLowerCase().match(/[a-z0-9][a-z0-9'_-]*/g);
+  if (!rawMatches) return [];
+  const out: string[] = [];
+  for (const raw of rawMatches) {
+    if (!options?.keepStopWords && SEARCH_STOP_WORDS.has(raw)) continue;
+    const norm = normalizeToken(raw);
+    if (norm.length >= 2 || /^\d+$/.test(norm)) {
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function noteMatchesDateRange(note: EpisodeNote, range?: SearchDateRange): boolean {
+  if (!range || (range.startMs === undefined && range.endMs === undefined)) {
+    return true;
+  }
+  const candidates = [note.listenedAt, note.publishedAt].filter(
+    (t) => Number.isFinite(t) && t > 0
+  );
+  if (candidates.length === 0 && Number.isFinite(note.createdAt) && note.createdAt > 0) {
+    candidates.push(note.createdAt);
+  }
+  if (candidates.length === 0) return false;
+  return candidates.some((ts) => {
+    if (range.startMs !== undefined && ts < range.startMs) return false;
+    if (range.endMs !== undefined && ts > range.endMs) return false;
+    return true;
+  });
+}
+
+function parseIsoDateRange(raw?: SearchDateRange): SearchDateRange | undefined {
+  if (!raw) return undefined;
+  const startMs =
+    raw.startMs !== undefined
+      ? raw.startMs
+      : raw.startIso
+        ? Date.parse(raw.startIso)
+        : undefined;
+  const endMs =
+    raw.endMs !== undefined
+      ? raw.endMs
+      : raw.endIso
+        ? Date.parse(raw.endIso)
+        : undefined;
+  const validStart = startMs !== undefined && Number.isFinite(startMs) ? startMs : undefined;
+  const validEnd = endMs !== undefined && Number.isFinite(endMs) ? endMs : undefined;
+  if (validStart === undefined && validEnd === undefined) return undefined;
+  return {
+    startMs: validStart,
+    endMs: validEnd,
+    startIso: validStart !== undefined ? new Date(validStart).toISOString() : undefined,
+    endIso: validEnd !== undefined ? new Date(validEnd).toISOString() : undefined,
+    label: raw.label,
+  };
+}
+
+function buildSearchFieldsForNote(
+  note: EpisodeNote,
+  bookmarks?: BookmarkLike[]
+): Array<{
+  name: string;
+  weight: number;
+  text: string;
+  tokens: string[];
+}> {
+  const bookmarkText =
+    bookmarks && bookmarks.length > 0
+      ? `bookmark bookmarked ${bookmarks
+          .map((bm) => `${bm.label ?? ''} ${bm.note ?? ''}`.trim())
+          .filter(Boolean)
+          .join(' ')}`
+      : '';
+
+  const fields = [
+    { name: 'episode title', weight: 3.5, text: note.episodeTitle || '' },
+    { name: 'podcast', weight: 2.2, text: note.podcastTitle || '' },
+    { name: 'TL;DR', weight: 2.8, text: note.summary || '' },
+    {
+      name: 'highlights',
+      weight: 3.0,
+      text: (note.highlights ?? []).map((h) => h.text).join(' '),
+    },
+    ...(bookmarkText
+      ? [{ name: 'bookmarks', weight: 3.4, text: bookmarkText }]
+      : []),
+    {
+      name: 'books & tools',
+      weight: 2.8,
+      text: (note.booksAndTools ?? []).join(' '),
+    },
+    {
+      name: 'people',
+      weight: 2.5,
+      text: (note.peopleAndOrgs ?? []).join(' '),
+    },
+    {
+      name: 'links',
+      weight: 2.0,
+      text: (note.links ?? []).map((l) => `${l.label} ${l.url}`).join(' '),
+    },
+    {
+      name: 'quotes',
+      weight: 2.6,
+      text: (note.figuresAndQuotes ?? []).map((q) => q.text).join(' '),
+    },
+    {
+      name: 'tags',
+      weight: 2.0,
+      text: (note.tags ?? []).join(' '),
+    },
+    {
+      name: 'transcript',
+      weight: 2.2,
+      text: stripAdSegmentsFromTranscript(note.transcript, note.adSegments)
+        .map((s) => s.text)
+        .join(' '),
+    },
+  ];
+
+  return fields.map((f) => ({
+    ...f,
+    tokens: tokenizeSearchText(f.text),
+  }));
+}
+
+function findBestSnippetAndTimestamp(
+  note: EpisodeNote,
+  queryTokens: string[],
+  phraseLower: string,
+  bookmarks?: BookmarkLike[]
+): { quote?: string; timestampSec?: number; matchedIn?: string } {
+  const tokenSet = new Set(queryTokens);
+
+  const scoreText = (text: string): number => {
+    const lower = text.toLowerCase();
+    let s = 0;
+    if (phraseLower.length >= 4 && lower.includes(phraseLower)) {
+      s += 10;
+    }
+    const toks = tokenizeSearchText(text);
+    const seen = new Set<string>();
+    for (const t of toks) {
+      if (tokenSet.has(t) && !seen.has(t)) {
+        seen.add(t);
+        s += 2;
+      }
+    }
+    return s;
+  };
+
+  let bestScore = 0;
+  let bestQuote: string | undefined;
+  let bestTs: number | undefined;
+  let matchedIn: string | undefined;
+
+  if (bookmarks && bookmarks.length > 0) {
+    const correlated = correlateBookmarksWithNote(bookmarks, note);
+    for (const cb of correlated) {
+      const combined = `bookmark bookmarked ${cb.displayLabel} ${cb.contextQuote}`;
+      const s = scoreText(combined) * 1.4;
+      if (s > bestScore) {
+        bestScore = s;
+        bestQuote = cb.contextQuote
+          ? `${cb.displayLabel}: "${cb.contextQuote.slice(0, 160)}"`
+          : cb.displayLabel;
+        bestTs = Math.floor(cb.positionSec);
+        matchedIn = 'bookmark';
+      }
+    }
+  }
+
+  for (const h of note.highlights ?? []) {
+    const s = scoreText(h.text) * 1.3;
+    if (s > bestScore) {
+      bestScore = s;
+      bestQuote = h.text.trim();
+      bestTs = h.timeSec;
+      matchedIn = 'key highlight';
+    }
+  }
+
+  for (const q of note.figuresAndQuotes ?? []) {
+    const s = scoreText(q.text) * 1.25;
+    if (s > bestScore) {
+      bestScore = s;
+      bestQuote = q.text.trim();
+      bestTs = q.timeSec;
+      matchedIn = 'quote';
+    }
+  }
+
+  const cleanTranscript = stripAdSegmentsFromTranscript(note.transcript, note.adSegments);
+  for (let i = 0; i < cleanTranscript.length; i++) {
+    const seg = cleanTranscript[i];
+    const s = scoreText(seg.text) * 1.15;
+    if (s > bestScore) {
+      bestScore = s;
+      // Include neighboring segment if current segment is very short
+      const nextSeg = cleanTranscript[i + 1];
+      const combined =
+        seg.text.length < 70 && nextSeg
+          ? `${seg.text.trim()} ${nextSeg.text.trim()}`
+          : seg.text.trim();
+      bestQuote = combined.length > 220 ? `${combined.slice(0, 217)}…` : combined;
+      bestTs = seg.startSec;
+      matchedIn = 'transcript';
+    }
+  }
+
+  if (!bestQuote && note.summary) {
+    const s = scoreText(note.summary);
+    if (s > 0) {
+      bestQuote =
+        note.summary.length > 220 ? `${note.summary.slice(0, 217)}…` : note.summary.trim();
+      matchedIn = 'TL;DR';
+    }
+  }
+
+  if (!bestQuote) {
+    const mentions = [...(note.booksAndTools ?? []), ...(note.peopleAndOrgs ?? [])];
+    for (const item of mentions) {
+      if (scoreText(item) > 0) {
+        bestQuote = `Mentioned: ${item}`;
+        matchedIn = 'mentions';
+        break;
+      }
+    }
+  }
+
+  return { quote: bestQuote, timestampSec: bestTs, matchedIn };
+}
+
+/**
+ * Stage 1 On-Device Hybrid BM25 + Phrase + Temporal Search.
+ * Works 100% offline and even when credit balance is $0.00!
+ */
+export function searchNotesLocally(
+  notes: EpisodeNote[],
+  query: string,
+  options?: {
+    nowMs?: number;
+    expanded?: SearchExpandResult;
+    limit?: number;
+    bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>;
+  }
+): NoteSearchHit[] {
+  const trimmed = query.trim();
+  if (!trimmed || notes.length === 0) return [];
+
+  const intent = parseNaturalSearchIntent(trimmed, options?.nowMs);
+  const expandedRange = parseIsoDateRange(options?.expanded?.dateRange);
+  const effectiveRange = expandedRange ?? intent.dateRange;
+
+  const guestFilters = Array.from(
+    new Set([
+      ...intent.guestFilters,
+      ...(options?.expanded?.guestFilters ?? []),
+    ].map((s) => s.trim()).filter(Boolean))
+  );
+  const topicFilters = Array.from(
+    new Set([
+      ...intent.topicFilters,
+      ...(options?.expanded?.topicFilters ?? []),
+    ].map((s) => s.trim()).filter(Boolean))
+  );
+  const wantsTopics = Boolean(intent.wantsTopics || options?.expanded?.wantsTopics);
+  const wantsClips = Boolean(intent.wantsClips || options?.expanded?.wantsClips);
+
+  // When explicit guest filters exist (e.g. `that "calle" was on`), restrict candidate pool to matching guests!
+  const candidateNotes =
+    guestFilters.length > 0
+      ? notes.filter((n) => noteMatchesGuestFilters(n, guestFilters))
+      : notes;
+
+  if (candidateNotes.length === 0) return [];
+
+  const primaryTokens = Array.from(
+    new Set([
+      ...tokenizeSearchText(intent.cleanedQuery),
+      ...guestFilters.flatMap((g) => tokenizeSearchText(g)),
+      ...topicFilters.flatMap((t) => tokenizeSearchText(t)),
+    ])
+  );
+  const expandedTermsRaw = [
+    ...(options?.expanded?.keywords ?? []),
+    ...(options?.expanded?.synonyms ?? []),
+    ...(options?.expanded?.entities ?? []),
+    ...topicFilters.flatMap((t) => expandTopicTermLocally(t)),
+  ];
+  const expandedTokens = Array.from(
+    new Set(
+      expandedTermsRaw
+        .flatMap((term) => tokenizeSearchText(term))
+        .filter((t) => !primaryTokens.includes(t))
+    )
+  );
+  const allQueryTokens = [...primaryTokens, ...expandedTokens];
+  const phraseLower = intent.cleanedQuery.toLowerCase().trim();
+
+  // If the user ONLY typed a temporal phrase like "last year", return notes in that window
+  if (allQueryTokens.length === 0 && effectiveRange) {
+    return candidateNotes
+      .filter((n) => noteMatchesDateRange(n, effectiveRange))
+      .sort((a, b) => (b.listenedAt || b.publishedAt) - (a.listenedAt || a.publishedAt))
+      .slice(0, options?.limit ?? 30)
+      .map((note) => ({
+        note,
+        score: 1,
+        matchReason: `Matched date window (${effectiveRange.label || 'date filter'})`,
+        matchedQuote: note.summary ? note.summary.slice(0, 180) : undefined,
+        matchedDateRange: true,
+        topicsCovered: wantsTopics ? extractNoteTopicsCovered(note) : undefined,
+        source: 'local',
+      }));
+  }
+
+  if (allQueryTokens.length === 0) return [];
+
+  // Build corpus document frequency for BM25 IDF weighting
+  const fieldDocs = candidateNotes.map((note) => ({
+    note,
+    bookmarks: options?.bookmarksByEpisodeKey?.[note.episodeKey],
+    fields: buildSearchFieldsForNote(
+      note,
+      options?.bookmarksByEpisodeKey?.[note.episodeKey]
+    ),
+  }));
+
+  const docCount = fieldDocs.length;
+  const df = new Map<string, number>();
+  let totalDocLen = 0;
+
+  const docTokenCounts = fieldDocs.map(({ fields }) => {
+    const counts = new Map<string, number>();
+    let len = 0;
+    for (const f of fields) {
+      len += f.tokens.length;
+      for (const tok of f.tokens) {
+        counts.set(tok, (counts.get(tok) ?? 0) + 1);
+      }
+    }
+    totalDocLen += len;
+    for (const tok of counts.keys()) {
+      df.set(tok, (df.get(tok) ?? 0) + 1);
+    }
+    return { counts, len };
+  });
+
+  const avgDocLen = Math.max(1, totalDocLen / Math.max(1, docCount));
+  const k1 = 1.4;
+  const b = 0.65;
+
+  const clipTerms =
+    topicFilters.length > 0
+      ? topicFilters
+      : wantsClips
+        ? primaryTokens.filter(
+            (t) => !guestFilters.some((g) => g.toLowerCase().includes(t))
+          )
+        : [];
+
+  const hits: NoteSearchHit[] = [];
+
+  for (let i = 0; i < fieldDocs.length; i++) {
+    const { note, fields } = fieldDocs[i];
+    const { len: docLen } = docTokenCounts[i];
+
+    let score = 0;
+    const matchedFields = new Set<string>();
+    let primaryHitsCount = 0;
+
+    // Score each query token across weighted fields with BM25 TF saturation + IDF
+    for (const token of allQueryTokens) {
+      const isPrimary = primaryTokens.includes(token);
+      const tokenWeight = isPrimary ? 1.0 : 0.48;
+      const docFreq = df.get(token) ?? 0;
+      const idf = Math.log(1 + (docCount - docFreq + 0.5) / (docFreq + 0.5));
+
+      let tokenMatchedThisDoc = false;
+
+      for (const field of fields) {
+        let tf = 0;
+        for (const ft of field.tokens) {
+          if (ft === token) {
+            tf += 1;
+          } else if (token.length >= 4 && ft.startsWith(token)) {
+            tf += 0.65;
+          }
+        }
+        if (tf > 0) {
+          tokenMatchedThisDoc = true;
+          matchedFields.add(field.name);
+          const normTf = (tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * docLen) / avgDocLen));
+          score += normTf * idf * field.weight * tokenWeight;
+        }
+      }
+
+      if (tokenMatchedThisDoc && isPrimary) {
+        primaryHitsCount += 1;
+      }
+    }
+
+    // Explicit guest match bonus (especially when guest is listed in `peopleAndOrgs` or title)
+    if (guestFilters.length > 0) {
+      const inPeopleOrTitle = guestFilters.some((g) =>
+        matchesTermInText(
+          `${(note.peopleAndOrgs ?? []).join(' ')} ${note.episodeTitle} ${note.podcastTitle}`,
+          g
+        )
+      );
+      score += inPeopleOrTitle ? 6.0 : 2.5;
+      matchedFields.add('guest');
+    }
+
+    // Exact phrase match bonus
+    if (phraseLower.length >= 4) {
+      for (const field of fields) {
+        if (field.text.toLowerCase().includes(phraseLower)) {
+          score += 3.5 * field.weight;
+          matchedFields.add(field.name);
+        }
+      }
+    }
+
+    // Multi-term coverage boost (documents matching ALL primary keywords rank much higher!)
+    if (primaryTokens.length > 1 && primaryHitsCount > 0) {
+      const coverage = primaryHitsCount / primaryTokens.length;
+      score *= 0.7 + coverage * 0.9;
+    }
+
+    if (score <= 0) continue;
+
+    // Temporal weighting: strongly favor notes within the parsed date range,
+    // softly demote out-of-range matches rather than blindly hiding if dates were missing
+    let matchedDateRange: boolean | undefined;
+    if (effectiveRange) {
+      matchedDateRange = noteMatchesDateRange(note, effectiveRange);
+      if (matchedDateRange) {
+        score = score * 1.85 + 4.0;
+      } else {
+        score *= 0.25;
+      }
+    }
+
+    const snippet = findBestSnippetAndTimestamp(
+      note,
+      allQueryTokens,
+      phraseLower,
+      fieldDocs[i].bookmarks
+    );
+    const localExtracted =
+      wantsClips || topicFilters.length > 0
+        ? extractMatchingTranscriptSlices(note, clipTerms)
+        : { slices: [], clips: [] };
+
+    const topicsCovered = extractNoteTopicsCovered(note);
+    const clips = localExtracted.clips.length > 0 ? localExtracted.clips : undefined;
+    const fieldList = Array.from(matchedFields).slice(0, 3).join(', ');
+    const reasonParts: string[] = [];
+    if (guestFilters.length > 0) {
+      reasonParts.push(`Featured ${guestFilters[0]}`);
+    }
+    if (clips && clips.length > 0) {
+      reasonParts.push(`${clips.length} clip${clips.length === 1 ? '' : 's'} matched`);
+    } else if (snippet.matchedIn) {
+      reasonParts.push(`Matched in ${snippet.matchedIn}`);
+    } else if (fieldList) {
+      reasonParts.push(`Matched in ${fieldList}`);
+    }
+    if (matchedDateRange && effectiveRange?.label) {
+      reasonParts.push(effectiveRange.label);
+    }
+
+    hits.push({
+      note,
+      score,
+      matchReason: reasonParts.join(' • ') || 'Keyword match',
+      matchedQuote: clips?.[0]?.quote || snippet.quote,
+      bestTimestampSec:
+        clips?.[0]?.startSec !== undefined ? clips[0].startSec : snippet.timestampSec,
+      matchedDateRange,
+      quoteFromBookmark: !clips?.[0]?.quote && snippet.matchedIn === 'bookmark',
+      topicsCovered: topicsCovered.length > 0 ? topicsCovered : undefined,
+      clips,
+      source: 'local',
+    });
+  }
+
+  hits.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return (b.note.listenedAt || b.note.publishedAt) - (a.note.listenedAt || a.note.publishedAt);
+  });
+
+  return hits.slice(0, options?.limit ?? 30);
+}
+
+/**
+ * Builds compact, privacy-minimized candidate excerpts (capped at `maxCandidates` and
+ * `maxExcerptChars` per candidate) plus optional bounded `summary`, `highlights`, and
+ * topic-matched `transcriptSlices` (max 8 × 400 chars) for `POST /api/notes/search-rerank`.
+ * NEVER sends the user's entire library, full transcripts, or user bookmark text!
+ */
+export function buildRerankCandidates(
+  hits: NoteSearchHit[],
+  maxCandidates = MAX_RERANK_CANDIDATES,
+  maxExcerptChars = MAX_RERANK_EXCERPT_CHARS,
+  sliceTopicTerms?: string[]
+): SearchRerankCandidate[] {
+  return hits.slice(0, maxCandidates).map((hit) => {
+    const n = hit.note;
+    const parts: string[] = [];
+    // Privacy invariant: NEVER send user bookmark labels/notes to the server!
+    if (hit.matchedQuote && !hit.quoteFromBookmark) {
+      const tsPrefix =
+        hit.bestTimestampSec !== undefined
+          ? `[${formatTimestampSec(hit.bestTimestampSec)}] `
+          : '';
+      parts.push(`Match: ${tsPrefix}${hit.matchedQuote}`);
+    }
+    if (n.summary) {
+      parts.push(`Summary: ${n.summary}`);
+    }
+    if (n.highlights.length > 0) {
+      const topHl = n.highlights
+        .slice(0, 4)
+        .map((h) => `[${formatTimestampSec(h.timeSec)}] ${h.text}`)
+        .join(' | ');
+      parts.push(`Highlights: ${topHl}`);
+    }
+    if (n.booksAndTools.length > 0 || n.peopleAndOrgs.length > 0) {
+      parts.push(
+        `Mentions: ${[...n.booksAndTools, ...n.peopleAndOrgs].slice(0, 8).join(', ')}`
+      );
+    }
+    const rawExcerpt = parts.join('\n').trim();
+    const excerpt =
+      rawExcerpt.length > maxExcerptChars
+        ? `${rawExcerpt.slice(0, maxExcerptChars - 1)}…`
+        : rawExcerpt;
+
+    const boundedSummary = n.summary ? n.summary.slice(0, 400) : undefined;
+    const boundedHighlights =
+      n.highlights.length > 0
+        ? n.highlights.slice(0, 6).map((h) => ({
+            timeSec: Math.max(0, Math.floor(h.timeSec)),
+            text: h.text.slice(0, 160),
+          }))
+        : undefined;
+
+    let transcriptSlices: NoteTranscriptSlice[] | undefined;
+    if (sliceTopicTerms && sliceTopicTerms.length > 0) {
+      const extracted = extractMatchingTranscriptSlices(
+        n,
+        sliceTopicTerms,
+        MAX_RERANK_SLICES_PER_CANDIDATE,
+        MAX_RERANK_SLICE_CHARS
+      );
+      if (extracted.slices.length > 0) {
+        transcriptSlices = extracted.slices;
+      }
+    } else if (hit.clips && hit.clips.length > 0) {
+      transcriptSlices = hit.clips.slice(0, MAX_RERANK_SLICES_PER_CANDIDATE).map((c) => ({
+        startSec: c.startSec,
+        endSec: c.endSec,
+        text: c.quote.slice(0, MAX_RERANK_SLICE_CHARS),
+      }));
+    }
+
+    return {
+      episodeKey: n.episodeKey,
+      podcastTitle: n.podcastTitle,
+      episodeTitle: n.episodeTitle,
+      publishedAt: n.publishedAt > 0 ? new Date(n.publishedAt).toISOString() : '',
+      ...(n.durationSec > 0 ? { durationSec: Math.round(n.durationSec) } : {}),
+      excerpt,
+      ...(boundedSummary ? { summary: boundedSummary } : {}),
+      ...(boundedHighlights ? { highlights: boundedHighlights } : {}),
+      ...(transcriptSlices ? { transcriptSlices } : {}),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Stateless API Client (Zero-Tracking Bearer Credit Key)
+// ---------------------------------------------------------------------------
+
+export function getNotesApiUrl(envOverride?: string): string {
+  // Literal access ensures Expo Metro inlines EXPO_PUBLIC_NOTES_API_URL at build time.
+  const raw =
+    envOverride !== undefined
+      ? envOverride
+      : typeof process !== 'undefined' && process.env
+        ? process.env.EXPO_PUBLIC_NOTES_API_URL
+        : undefined;
+
+  const candidate = (raw ?? '').trim();
+  if (!candidate) return DEFAULT_NOTES_API_URL;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password) return DEFAULT_NOTES_API_URL;
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '10.0.2.2');
+    if (!isHttps && !isLocalHttp) return DEFAULT_NOTES_API_URL;
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return DEFAULT_NOTES_API_URL;
+  }
+}
+
+function normalizePricing(raw: unknown): NotesPricingInfo {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_NOTES_PRICING };
+  const o = raw as Record<string, unknown>;
+  const num = (v: unknown, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fb;
+  const microsOrUsd = (usdVal: unknown, microsVal: unknown, fb: number) => {
+    if (typeof usdVal === 'number' && Number.isFinite(usdVal) && usdVal >= 0) return usdVal;
+    if (typeof microsVal === 'number' && Number.isFinite(microsVal) && microsVal >= 0) {
+      return microsVal / MICROS_PER_USD;
+    }
+    return fb;
+  };
+  const packsRaw = Array.isArray(o.topupPacksUsd)
+    ? o.topupPacksUsd.filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0)
+    : [];
+  return {
+    marginPct: num(o.marginPct, DEFAULT_NOTES_PRICING.marginPct),
+    marginMultiplier: num(o.marginMultiplier, DEFAULT_NOTES_PRICING.marginMultiplier),
+    estPerHourAudioUsd: microsOrUsd(
+      o.estPerHourAudioUsd,
+      o.estPerHourAudioMicros,
+      DEFAULT_NOTES_PRICING.estPerHourAudioUsd
+    ),
+    estPerHourWithTranscriptUsd: microsOrUsd(
+      o.estPerHourWithTranscriptUsd,
+      o.estTranscriptOnlyMicros,
+      DEFAULT_NOTES_PRICING.estPerHourWithTranscriptUsd
+    ),
+    cacheHitUsd: microsOrUsd(
+      o.cacheHitUsd,
+      o.cacheHitMicros,
+      DEFAULT_NOTES_PRICING.cacheHitUsd
+    ),
+    searchUsd: microsOrUsd(
+      o.searchUsd,
+      o.estSearchMicros,
+      DEFAULT_NOTES_PRICING.searchUsd
+    ),
+    topupPacksUsd: packsRaw.length > 0 ? packsRaw : [...TOPUP_PACK_AMOUNTS_USD],
+    minTopupUsd: num(o.minTopupUsd, DEFAULT_NOTES_PRICING.minTopupUsd),
+    maxTopupUsd: num(o.maxTopupUsd, DEFAULT_NOTES_PRICING.maxTopupUsd),
+  };
+}
+
+function normalizeTopupStatus(raw: unknown): TopupInvoiceStatus {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  switch (s) {
+    case 'new':
+      return 'New';
+    case 'processing':
+      return 'Processing';
+    case 'settled':
+    case 'paid':
+    case 'complete':
+      return 'Settled';
+    case 'expired':
+      return 'Expired';
+    default:
+      return 'Invalid';
+  }
+}
+
+function toStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => {
+      if (typeof item === 'string') return item.trim();
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        const name = typeof obj.name === 'string' ? obj.name : typeof obj.title === 'string' ? obj.title : '';
+        return name.trim();
+      }
+      return '';
+    })
+    .filter(Boolean);
+}
+
+function normalizeHighlights(raw: unknown): NoteHighlight[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NoteHighlight[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ timeSec: 0, text: item.trim() });
+    } else if (item && typeof item === 'object') {
+      const o = item as Record<string, unknown>;
+      const text = typeof o.text === 'string' ? o.text.trim() : '';
+      if (!text) continue;
+      const rawSec = Number(o.timeSec ?? o.startSec ?? o.timestampSec ?? 0);
+      out.push({
+        timeSec: Number.isFinite(rawSec) && rawSec >= 0 ? Math.floor(rawSec) : 0,
+        text,
+      });
+    }
+  }
+  return out;
+}
+
+function normalizeLinks(raw: unknown): NoteLink[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NoteLink[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && /^https?:\/\//i.test(item.trim())) {
+      out.push({ label: item.trim(), url: item.trim() });
+    } else if (item && typeof item === 'object') {
+      const o = item as Record<string, unknown>;
+      const url = typeof o.url === 'string' ? o.url.trim() : '';
+      if (!/^https?:\/\//i.test(url)) continue;
+      const label =
+        typeof o.label === 'string' && o.label.trim()
+          ? o.label.trim()
+          : typeof o.title === 'string' && o.title.trim()
+            ? o.title.trim()
+            : url;
+      out.push({ label, url });
+    }
+  }
+  return out;
+}
+
+function normalizeQuotes(raw: unknown): NoteQuote[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NoteQuote[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ text: item.trim() });
+    } else if (item && typeof item === 'object') {
+      const o = item as Record<string, unknown>;
+      const text =
+        typeof o.text === 'string'
+          ? o.text.trim()
+          : typeof o.quote === 'string'
+            ? o.quote.trim()
+            : '';
+      if (!text) continue;
+      const rawSec = o.timeSec ?? o.startSec;
+      const parsedSec = typeof rawSec === 'number' && Number.isFinite(rawSec) ? Math.floor(rawSec) : undefined;
+      out.push({
+        text,
+        speaker: typeof o.speaker === 'string' && o.speaker.trim() ? o.speaker.trim() : undefined,
+        timeSec: parsedSec !== undefined && parsedSec >= 0 ? parsedSec : undefined,
+      });
+    }
+  }
+  return out;
+}
+
+function normalizeTranscriptSegments(raw: unknown): NoteTranscriptSegment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NoteTranscriptSegment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Record<string, unknown>;
+    const text = typeof o.text === 'string' ? o.text.trim() : '';
+    if (!text) continue;
+    const startSec = Number(o.startSec ?? o.start ?? 0);
+    const endSec = Number(o.endSec ?? o.end ?? startSec);
+    out.push({
+      startSec: Number.isFinite(startSec) && startSec >= 0 ? startSec : 0,
+      endSec: Number.isFinite(endSec) && endSec >= 0 ? endSec : Math.max(0, startSec),
+      speaker: typeof o.speaker === 'string' && o.speaker.trim() ? o.speaker.trim() : undefined,
+      text,
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalizes, validates, clamps, sorts, and merges overlapping ad/sponsor segments
+ * returned by the Notes & Transcripts server (or loaded from SQLite).
+ */
+export function normalizeAdSegments(
+  raw: unknown,
+  durationSec?: number,
+  defaultSource?: NoteAdSegment['source']
+): NoteAdSegment[] {
+  if (!Array.isArray(raw)) return [];
+  const maxDur =
+    typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : undefined;
+
+  const valid: NoteAdSegment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Record<string, unknown>;
+    const rawStart = Number(o.startSec ?? o.start);
+    const rawEnd = Number(o.endSec ?? o.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+
+    let startSec = Math.max(0, Math.round(rawStart));
+    let endSec = Math.round(rawEnd);
+    if (maxDur !== undefined) {
+      if (startSec >= maxDur) continue;
+      endSec = Math.min(endSec, Math.round(maxDur));
+    }
+    const span = endSec - startSec;
+    if (span < 5 || span > 600) continue;
+
+    let confidence: number | undefined;
+    if (typeof o.confidence === 'number' && Number.isFinite(o.confidence)) {
+      confidence = Math.max(0, Math.min(1, Number(o.confidence.toFixed(3))));
+      if (confidence < 0.5) continue;
+    }
+
+    const rawSponsor = o.sponsor ?? o.advertiser ?? o.brand;
+    const sponsor =
+      typeof rawSponsor === 'string' && rawSponsor.trim()
+        ? rawSponsor.trim().slice(0, 80)
+        : undefined;
+
+    const rawSource = o.source;
+    const source: NoteAdSegment['source'] =
+      rawSource === 'ai' || rawSource === 'chapter' || rawSource === 'transcript'
+        ? rawSource
+        : defaultSource;
+
+    valid.push({
+      startSec,
+      endSec,
+      ...(sponsor ? { sponsor } : {}),
+      ...(confidence !== undefined ? { confidence } : {}),
+      ...(source ? { source } : {}),
+    });
+  }
+
+  if (valid.length === 0) return [];
+
+  valid.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+
+  const merged: NoteAdSegment[] = [];
+  for (const seg of valid) {
+    const prev = merged[merged.length - 1];
+    if (prev && seg.startSec <= prev.endSec + 2) {
+      const nextEnd = Math.max(prev.endSec, seg.endSec);
+      if (nextEnd - prev.startSec <= 600) {
+        prev.endSec = nextEnd;
+        if (!prev.sponsor && seg.sponsor) prev.sponsor = seg.sponsor;
+        if (seg.confidence !== undefined) {
+          prev.confidence =
+            prev.confidence !== undefined
+              ? Math.max(prev.confidence, seg.confidence)
+              : seg.confidence;
+        }
+        if (seg.source === 'ai') prev.source = 'ai';
+        continue;
+      }
+    }
+    merged.push({ ...seg });
+  }
+
+  return merged.slice(0, 20);
+}
+
+/**
+ * Strips any transcript cues that fall inside (midpoint or >50% duration overlap)
+ * any validated ad/sponsor segment so ads NEVER appear in served transcripts,
+ * Obsidian `.md` exports, or note search results.
+ */
+export function stripAdSegmentsFromTranscript(
+  transcript: readonly NoteTranscriptSegment[] | null | undefined,
+  adSegments: readonly NoteAdSegment[] | null | undefined
+): NoteTranscriptSegment[] {
+  if (!Array.isArray(transcript) || transcript.length === 0) return [];
+  if (!Array.isArray(adSegments) || adSegments.length === 0) {
+    return [...transcript];
+  }
+
+  return transcript.filter((seg) => {
+    const segStart = Number.isFinite(seg.startSec) ? seg.startSec : 0;
+    const segEnd =
+      Number.isFinite(seg.endSec) && seg.endSec > segStart ? seg.endSec : segStart;
+    const midpoint = (segStart + segEnd) / 2;
+    const segDur = segEnd - segStart;
+
+    for (const ad of adSegments) {
+      if (
+        !Number.isFinite(ad.startSec) ||
+        !Number.isFinite(ad.endSec) ||
+        ad.endSec <= ad.startSec
+      ) {
+        continue;
+      }
+      if (midpoint >= ad.startSec && midpoint <= ad.endSec) {
+        return false;
+      }
+      if (segDur > 0) {
+        const overlap = Math.min(segEnd, ad.endSec) - Math.max(segStart, ad.startSec);
+        if (overlap > segDur * 0.5) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+}
+
+function formatProviderLabel(raw: unknown): string | undefined {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const o = raw as Record<string, unknown>;
+    const stt = typeof o.stt === 'string' && o.stt.trim() ? o.stt.trim() : '';
+    const llm = typeof o.llm === 'string' && o.llm.trim() ? o.llm.trim() : '';
+    if (stt && llm) return `${stt}+${llm}`;
+    if (stt) return stt;
+    if (llm) return llm;
+    if (typeof o.llmModel === 'string' && o.llmModel.trim()) return o.llmModel.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes a server note response (supporting both nested `{ note: {...} }` and flat formats).
+ */
+export function normalizeServerNotePayload(
+  raw: Record<string, unknown>,
+  fallbackEpisodeKey?: string
+): ServerNoteContent {
+  const src =
+    raw.note && typeof raw.note === 'object' && !Array.isArray(raw.note)
+      ? (raw.note as Record<string, unknown>)
+      : raw;
+
+  const entities =
+    src.entities && typeof src.entities === 'object' && !Array.isArray(src.entities)
+      ? (src.entities as Record<string, unknown>)
+      : undefined;
+
+  const booksAndTools = toStringArray(
+    src.booksAndTools ?? src.books_and_tools ?? entities?.booksAndTools ?? entities?.books
+  );
+  const peopleAndOrgs = toStringArray(
+    src.peopleAndOrgs ?? src.people_and_orgs ?? entities?.peopleAndOrgs ?? entities?.people
+  );
+
+  const rawPublished = src.publishedAt;
+  let publishedAt: number | undefined;
+  if (typeof rawPublished === 'number' && Number.isFinite(rawPublished)) {
+    publishedAt = rawPublished > 1e12 ? rawPublished : rawPublished * 1000;
+  } else if (typeof rawPublished === 'string' && rawPublished.trim()) {
+    const parsed = Date.parse(rawPublished);
+    if (Number.isFinite(parsed)) publishedAt = parsed;
+  }
+
+  const rawCreated = src.createdAt;
+  let createdAt: number | undefined;
+  if (typeof rawCreated === 'number' && Number.isFinite(rawCreated)) {
+    createdAt = rawCreated > 1e12 ? rawCreated : rawCreated * 1000;
+  } else if (typeof rawCreated === 'string' && rawCreated.trim()) {
+    const parsed = Date.parse(rawCreated);
+    if (Number.isFinite(parsed)) createdAt = parsed;
+  }
+
+  const costMicrosRaw = raw.costMicros ?? src.costMicros;
+  const balanceMicrosRaw = raw.balanceMicros ?? src.balanceMicros;
+  const balanceUsdRaw = raw.balanceUsd ?? src.balanceUsd;
+
+  const durationSec =
+    typeof src.durationSec === 'number' && Number.isFinite(src.durationSec)
+      ? src.durationSec
+      : undefined;
+
+  const adSegments = normalizeAdSegments(
+    src.adSegments ?? src.ad_segments,
+    durationSec,
+    'ai'
+  );
+  const cleanTranscript = stripAdSegmentsFromTranscript(
+    normalizeTranscriptSegments(src.transcript),
+    adSegments
+  );
+
+  return {
+    episodeKey:
+      typeof src.episodeKey === 'string' && src.episodeKey.trim()
+        ? src.episodeKey.trim()
+        : fallbackEpisodeKey ?? '',
+    podcastTitle: typeof src.podcastTitle === 'string' ? src.podcastTitle : undefined,
+    episodeTitle: typeof src.episodeTitle === 'string' ? src.episodeTitle : undefined,
+    publishedAt,
+    durationSec,
+    summary: typeof src.summary === 'string' ? src.summary.trim() : '',
+    highlights: normalizeHighlights(src.highlights),
+    booksAndTools,
+    peopleAndOrgs,
+    links: normalizeLinks(src.links),
+    figuresAndQuotes: normalizeQuotes(src.figuresAndQuotes ?? src.quotes),
+    tags: toStringArray(src.tags),
+    transcript: cleanTranscript,
+    adSegments,
+    notesMarkdown:
+      typeof src.notesMarkdown === 'string'
+        ? src.notesMarkdown
+        : typeof src.markdown === 'string'
+          ? src.markdown
+          : '',
+    provider: formatProviderLabel(src.provider ?? raw.provider),
+    createdAt,
+    costMicros:
+      typeof costMicrosRaw === 'number' && Number.isFinite(costMicrosRaw)
+        ? Math.max(0, Math.round(costMicrosRaw))
+        : undefined,
+    balanceMicros:
+      typeof balanceMicrosRaw === 'number' && Number.isFinite(balanceMicrosRaw)
+        ? Math.max(0, Math.round(balanceMicrosRaw))
+        : undefined,
+    balanceUsd:
+      typeof balanceUsdRaw === 'number' && Number.isFinite(balanceUsdRaw)
+        ? Math.max(0, balanceUsdRaw)
+        : undefined,
+    cachedHit: Boolean(raw.cached ?? src.cached ?? raw.cachedHit ?? src.cachedHit),
+  };
+}
+
+async function fetchNotesJson(
+  url: string,
+  init: {
+    method?: string;
+    body?: string;
+    headers?: Record<string, string>;
+    creditKey?: string | null;
+  },
+  fetchImpl?: NotesFetchLike
+): Promise<{
+  ok: boolean;
+  status: number;
+  json: Record<string, unknown> | null;
+  retryAfterSec?: number;
+}> {
+  const fn: NotesFetchLike = fetchImpl ?? (globalThis.fetch as unknown as NotesFetchLike);
+  if (typeof fn !== 'function') {
+    throw new NotesApiError('NETWORK', 'Network fetch is unavailable.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), NOTES_FETCH_TIMEOUT_MS);
+
+  try {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init.creditKey ? { Authorization: `Bearer ${init.creditKey}` } : {}),
+      ...(init.headers ?? {}),
+    };
+
+    const res = await fn(url, {
+      method: init.method ?? 'GET',
+      headers,
+      body: init.body,
+      signal: controller.signal,
+    });
+
+    const text = await res.text();
+    let json: Record<string, unknown> | null = null;
+    if (text.trim()) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          json = parsed as Record<string, unknown>;
+        }
+      } catch {
+        json = null;
+      }
+    }
+
+    const retryHeader = res.headers?.get('retry-after');
+    const retryAfterSec = retryHeader ? Number(retryHeader) : undefined;
+
+    return {
+      ok: res.ok,
+      status: res.status,
+      json,
+      retryAfterSec:
+        retryAfterSec && Number.isFinite(retryAfterSec) ? retryAfterSec : undefined,
+    };
+  } catch (err) {
+    if (err instanceof NotesApiError) throw err;
+    const isAbort =
+      err instanceof Error &&
+      (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'));
+    throw new NotesApiError(
+      'NETWORK',
+      isAbort
+        ? 'Notes & Transcripts request timed out. Check your connection and try again.'
+        : 'Could not reach Notes & Transcripts server. Your existing notes remain available offline.'
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function throwForNotesError(
+  status: number,
+  json: Record<string, unknown> | null,
+  fallbackMsg: string,
+  retryAfterSec?: number
+): never {
+  const serverMsg =
+    typeof json?.message === 'string' && json.message.trim()
+      ? json.message.trim()
+      : typeof json?.error === 'string' && json.error.trim()
+        ? json.error.trim()
+        : fallbackMsg;
+
+  const balanceMicros =
+    typeof json?.balanceMicros === 'number' && Number.isFinite(json.balanceMicros)
+      ? Math.max(0, Math.round(json.balanceMicros))
+      : undefined;
+  const requiredMicros =
+    typeof json?.requiredMicros === 'number' && Number.isFinite(json.requiredMicros)
+      ? Math.max(0, Math.round(json.requiredMicros))
+      : undefined;
+
+  if (status === 402 || json?.error === 'INSUFFICIENT_CREDITS') {
+    throw new NotesApiError(
+      'INSUFFICIENT_CREDITS',
+      'Out of Notes & Transcripts credits. Top up to transcribe new episodes — your existing notes stay forever.',
+      { statusCode: status, balanceMicros: balanceMicros ?? 0, requiredMicros }
+    );
+  }
+  if (status === 401 || status === 403) {
+    throw new NotesApiError(
+      'UNAUTHORIZED',
+      serverMsg || 'Invalid or unrecognized Notes & Transcripts credit key.',
+      { statusCode: status }
+    );
+  }
+  const errCodeUpper =
+    typeof json?.error === 'string' ? json.error.trim().toUpperCase() : '';
+  const isNotConfigured503 =
+    status === 503 &&
+    (json?.configured === false ||
+      json?.btcpayConfigured === false ||
+      errCodeUpper === 'NOT_CONFIGURED' ||
+      errCodeUpper.endsWith('_NOT_CONFIGURED'));
+  if (
+    status === 501 ||
+    isNotConfigured503 ||
+    json?.configured === false ||
+    json?.btcpayConfigured === false
+  ) {
+    throw new NotesApiError('NOT_CONFIGURED', serverMsg, { statusCode: status });
+  }
+  if (status === 429) {
+    throw new NotesApiError('RATE_LIMITED', serverMsg, {
+      statusCode: status,
+      retryAfterSec,
+    });
+  }
+  if (status === 404) {
+    throw new NotesApiError('NOT_FOUND', serverMsg, { statusCode: status });
+  }
+  if (status === 400) {
+    throw new NotesApiError('INVALID_INPUT', serverMsg, { statusCode: status });
+  }
+  throw new NotesApiError('SERVER_ERROR', serverMsg, {
+    statusCode: status,
+    retryAfterSec,
+  });
+}
+
+export async function checkNotesHealthApi(
+  apiBaseUrl?: string,
+  fetchImpl?: NotesFetchLike
+): Promise<NotesHealthInfo> {
+  const base = getNotesApiUrl(apiBaseUrl);
+  const res = await fetchNotesJson(`${base}/health`, { method: 'GET' }, fetchImpl);
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not reach Notes & Transcripts server status.',
+      res.retryAfterSec
+    );
+  }
+  return {
+    ok: Boolean(res.json.ok),
+    configured:
+      res.json.configured !== undefined
+        ? Boolean(res.json.configured)
+        : Boolean(res.json.btcpayConfigured ?? res.json.ok),
+    btcpayConfigured: Boolean(res.json.btcpayConfigured ?? res.json.configured),
+    btcpayUrl: typeof res.json.btcpayUrl === 'string' ? res.json.btcpayUrl : null,
+    sttProviders: toStringArray(res.json.sttProviders),
+    llmProviders: toStringArray(res.json.llmProviders),
+    pricing: normalizePricing(res.json.pricing),
+  };
+}
+
+export async function createNotesWalletApi(
+  apiBaseUrl?: string,
+  fetchImpl?: NotesFetchLike
+): Promise<NotesWalletState> {
+  const base = getNotesApiUrl(apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/wallet/create`,
+    { method: 'POST', body: '{}' },
+    fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not create anonymous Notes & Transcripts wallet.',
+      res.retryAfterSec
+    );
+  }
+  const key = normalizeCreditKey(
+    (res.json.creditKey ?? res.json.apiKey ?? res.json.walletKey) as string | undefined
+  );
+  if (!key) {
+    throw new NotesApiError(
+      'SERVER_ERROR',
+      'Server did not return a valid anonymous credit key.'
+    );
+  }
+  const balanceMicros =
+    typeof res.json.balanceMicros === 'number' && Number.isFinite(res.json.balanceMicros)
+      ? Math.max(0, Math.round(res.json.balanceMicros))
+      : 0;
+  const balanceUsd =
+    typeof res.json.balanceUsd === 'number' && Number.isFinite(res.json.balanceUsd)
+      ? Math.max(0, res.json.balanceUsd)
+      : microsToUsd(balanceMicros);
+
+  return {
+    creditKey: key,
+    balanceMicros,
+    balanceUsd,
+    pricing: normalizePricing(res.json.pricing),
+    lastSyncedAt: Date.now(),
+  };
+}
+
+export async function getNotesWalletBalanceApi(
+  creditKey: string,
+  apiBaseUrl?: string,
+  fetchImpl?: NotesFetchLike
+): Promise<NotesWalletState> {
+  const validKey = normalizeCreditKey(creditKey);
+  if (!validKey) {
+    throw new NotesApiError('INVALID_INPUT', 'Invalid Notes & Transcripts credit key.');
+  }
+  const base = getNotesApiUrl(apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/wallet/balance`,
+    { method: 'GET', creditKey: validKey },
+    fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not refresh Notes & Transcripts credit balance.',
+      res.retryAfterSec
+    );
+  }
+  const balanceMicros =
+    typeof res.json.balanceMicros === 'number' && Number.isFinite(res.json.balanceMicros)
+      ? Math.max(0, Math.round(res.json.balanceMicros))
+      : 0;
+  const balanceUsd =
+    typeof res.json.balanceUsd === 'number' && Number.isFinite(res.json.balanceUsd)
+      ? Math.max(0, res.json.balanceUsd)
+      : microsToUsd(balanceMicros);
+
+  return {
+    creditKey: validKey,
+    balanceMicros,
+    balanceUsd,
+    pricing: normalizePricing(res.json.pricing),
+    lastSyncedAt: Date.now(),
+  };
+}
+
+export async function createTopupInvoiceApi(params: {
+  creditKey?: string | null;
+  amountUsd: number;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<TopupInvoice> {
+  const amountUsd = Math.round(params.amountUsd * 100) / 100;
+  if (!Number.isFinite(amountUsd) || amountUsd < MIN_TOPUP_USD || amountUsd > MAX_TOPUP_USD) {
+    throw new NotesApiError(
+      'INVALID_INPUT',
+      `Top-up amount must be between $${MIN_TOPUP_USD} and $${MAX_TOPUP_USD}.`
+    );
+  }
+  const validKey = params.creditKey ? normalizeCreditKey(params.creditKey) : null;
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/topup/invoice`,
+    {
+      method: 'POST',
+      creditKey: validKey,
+      body: JSON.stringify({ amountUsd }),
+    },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not create Lightning top-up invoice.',
+      res.retryAfterSec
+    );
+  }
+
+  const obj = res.json;
+  const invoiceId = typeof obj.invoiceId === 'string' ? obj.invoiceId.trim() : '';
+  const rawBolt11 =
+    typeof obj.bolt11 === 'string' ? obj.bolt11.trim().replace(/^lightning:/i, '') : '';
+  if (!INVOICE_ID_RE.test(invoiceId) || !BOLT11_RE.test(rawBolt11)) {
+    throw new NotesApiError(
+      'SERVER_ERROR',
+      'Server returned an invalid Lightning invoice payload.'
+    );
+  }
+
+  const amountSats = Math.round(Number(obj.amountSats) || 0);
+  const resolvedUsd =
+    typeof obj.amountUsd === 'number' && Number.isFinite(obj.amountUsd) && obj.amountUsd > 0
+      ? obj.amountUsd
+      : amountUsd;
+
+  let expiresAtMs: number;
+  if (typeof obj.expiresAtMs === 'number' && Number.isFinite(obj.expiresAtMs)) {
+    expiresAtMs = Math.trunc(obj.expiresAtMs);
+  } else if (typeof obj.expiresAt === 'string' && obj.expiresAt.trim()) {
+    const parsed = Date.parse(obj.expiresAt);
+    expiresAtMs = Number.isFinite(parsed) ? parsed : Date.now() + 15 * 60_000;
+  } else {
+    expiresAtMs = Date.now() + 15 * 60_000;
+  }
+
+  let checkoutLink: string | null = null;
+  if (typeof obj.checkoutLink === 'string' && obj.checkoutLink.trim()) {
+    try {
+      const u = new URL(obj.checkoutLink.trim());
+      if (u.protocol === 'https:') checkoutLink = u.toString();
+    } catch {
+      checkoutLink = null;
+    }
+  }
+
+  const returnedKey = normalizeCreditKey(
+    (obj.creditKey ?? obj.apiKey) as string | undefined
+  );
+
+  return {
+    invoiceId,
+    bolt11: rawBolt11,
+    amountSats,
+    amountUsd: resolvedUsd,
+    expiresAt: new Date(expiresAtMs).toISOString(),
+    expiresAtMs,
+    checkoutLink,
+    creditKey: returnedKey ?? undefined,
+  };
+}
+
+export async function pollTopupInvoiceStatusApi(params: {
+  invoiceId: string;
+  creditKey?: string | null;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<TopupStatusResult> {
+  if (!INVOICE_ID_RE.test(params.invoiceId)) {
+    throw new NotesApiError('INVALID_INPUT', 'Invalid invoice ID.');
+  }
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/topup/status/${encodeURIComponent(params.invoiceId)}`,
+    { method: 'GET', creditKey: params.creditKey ?? undefined },
+    params.fetchImpl
+  );
+  if (!res.ok) {
+    if (res.status === 404) {
+      return {
+        status: 'Invalid',
+        settled: false,
+        credited: false,
+        error: typeof res.json?.error === 'string' ? res.json.error : 'Invoice not found.',
+      };
+    }
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not check Lightning top-up status.',
+      res.retryAfterSec
+    );
+  }
+
+  const j = res.json ?? {};
+  const status = normalizeTopupStatus(j.status);
+  const settled = Boolean(j.settled ?? status === 'Settled');
+  const credited = Boolean(j.credited ?? settled);
+  const balanceMicros =
+    typeof j.balanceMicros === 'number' && Number.isFinite(j.balanceMicros)
+      ? Math.max(0, Math.round(j.balanceMicros))
+      : undefined;
+  const balanceUsd =
+    typeof j.balanceUsd === 'number' && Number.isFinite(j.balanceUsd)
+      ? Math.max(0, j.balanceUsd)
+      : balanceMicros !== undefined
+        ? microsToUsd(balanceMicros)
+        : undefined;
+
+  return {
+    status,
+    settled,
+    credited,
+    amountUsd: typeof j.amountUsd === 'number' ? j.amountUsd : undefined,
+    amountSats: typeof j.amountSats === 'number' ? j.amountSats : undefined,
+    creditedMicros:
+      typeof j.creditedMicros === 'number'
+        ? j.creditedMicros
+        : typeof j.amountMicros === 'number'
+          ? j.amountMicros
+          : undefined,
+    balanceMicros,
+    balanceUsd,
+    creditKey:
+      normalizeCreditKey((j.creditKey ?? j.apiKey) as string | undefined) ?? undefined,
+    error: typeof j.error === 'string' ? j.error : undefined,
+  };
+}
+
+export async function exchangeIapTopupApi(params: {
+  creditKey?: string | null;
+  platform: 'ios' | 'android';
+  productId: string;
+  receipt: string;
+  amountUsd: number;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<{
+  creditKey?: string;
+  balanceMicros: number;
+  balanceUsd: number;
+  creditedMicros?: number;
+}> {
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/topup/iap`,
+    {
+      method: 'POST',
+      creditKey: params.creditKey ?? undefined,
+      body: JSON.stringify({
+        platform: params.platform,
+        productId: params.productId,
+        receipt: params.receipt,
+        amountUsd: params.amountUsd,
+      }),
+    },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not verify store credit top-up right now.',
+      res.retryAfterSec
+    );
+  }
+  const balanceMicros =
+    typeof res.json.balanceMicros === 'number' && Number.isFinite(res.json.balanceMicros)
+      ? Math.max(0, Math.round(res.json.balanceMicros))
+      : 0;
+  return {
+    creditKey:
+      normalizeCreditKey((res.json.creditKey ?? res.json.apiKey) as string | undefined) ??
+      undefined,
+    balanceMicros,
+    balanceUsd:
+      typeof res.json.balanceUsd === 'number'
+        ? res.json.balanceUsd
+        : microsToUsd(balanceMicros),
+    creditedMicros:
+      typeof res.json.creditedMicros === 'number'
+        ? res.json.creditedMicros
+        : typeof res.json.amountMicros === 'number'
+          ? res.json.amountMicros
+          : undefined,
+  };
+}
+
+/**
+ * Stateless backfill cost calculator (`POST /api/notes/estimate-backfill`):
+ * Checks which missed episodes are already instant global cache hits vs require fresh
+ * Whisper STT + DeepSeek 4.1 notes, returning the exact 50%-margin charge before billing.
+ */
+export async function estimateBackfillApi(params: {
+  episodes: BackfillEpisodeInput[];
+  creditKey?: string | null;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<BackfillEstimateResult> {
+  if (params.episodes.length === 0) {
+    return {
+      totalEstimatedMicros: 0,
+      totalEstimatedUsd: 0,
+      cachedCount: 0,
+      freshCount: 0,
+      source: 'server',
+      perEpisode: [],
+    };
+  }
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const batch = params.episodes.slice(0, 100);
+  const res = await fetchNotesJson(
+    `${base}/estimate-backfill`,
+    {
+      method: 'POST',
+      creditKey: params.creditKey ?? undefined,
+      body: JSON.stringify({
+        episodes: batch.map((ep) => ({
+          episodeKey: ep.episodeKey,
+          durationSec: Math.max(0, Math.round(ep.durationSec || 0)),
+          ...(ep.hasTranscriptUrl ? { hasTranscriptUrl: true } : {}),
+        })),
+      }),
+    },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not calculate backfill estimate from server.',
+      res.retryAfterSec
+    );
+  }
+
+  const j = res.json;
+  const rawPerEp = Array.isArray(j.perEpisode) ? j.perEpisode : [];
+  const perEpisode: BackfillPerEpisodeEstimate[] = rawPerEp
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      episodeKey: String(item.episodeKey ?? ''),
+      cached: Boolean(item.cached),
+      estimatedMicros: Math.max(0, Math.round(Number(item.estimatedMicros) || 0)),
+    }))
+    .filter((item) => Boolean(item.episodeKey));
+
+  const totalEstimatedMicros =
+    typeof j.totalEstimatedMicros === 'number' && Number.isFinite(j.totalEstimatedMicros)
+      ? Math.max(0, Math.round(j.totalEstimatedMicros))
+      : perEpisode.reduce((sum, item) => sum + item.estimatedMicros, 0);
+
+  const cachedCount =
+    typeof j.cachedCount === 'number'
+      ? j.cachedCount
+      : perEpisode.filter((p) => p.cached).length;
+  const freshCount =
+    typeof j.freshCount === 'number'
+      ? j.freshCount
+      : perEpisode.filter((p) => !p.cached).length;
+
+  return {
+    totalEstimatedMicros,
+    totalEstimatedUsd:
+      typeof j.totalEstimatedUsd === 'number' && Number.isFinite(j.totalEstimatedUsd)
+        ? j.totalEstimatedUsd
+        : microsToUsd(totalEstimatedMicros),
+    cachedCount,
+    freshCount,
+    source: 'server',
+    perEpisode,
+  };
+}
+
+/**
+ * Free, unauthenticated lookup against the global hashed ad-timestamps database
+ * (`POST /api/notes/ad-timestamps/lookup`). Checks exact `audioHash` first (DAI-accurate),
+ * then falls back to `episodeKey`. Sends ZERO PII or user/wallet identifiers.
+ */
+export async function lookupAdTimestampsApi(params: {
+  audioHash?: string;
+  episodeKey?: string;
+  durationSec?: number;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<AdTimestampsLookupResult> {
+  const validAudioHash = isValidAudioHash(params.audioHash) ? params.audioHash : undefined;
+  const validEpisodeKey = isValidEpisodeKey(params.episodeKey) ? params.episodeKey : undefined;
+  if (!validAudioHash && !validEpisodeKey) {
+    return { hit: false, adSegments: [] };
+  }
+
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/ad-timestamps/lookup`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(validAudioHash ? { audioHash: validAudioHash } : {}),
+        ...(validEpisodeKey ? { episodeKey: validEpisodeKey } : {}),
+      }),
+    },
+    params.fetchImpl
+  );
+
+  if (res.status === 404) {
+    return { hit: false, adSegments: [] };
+  }
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not look up ad timestamps.',
+      res.retryAfterSec
+    );
+  }
+
+  const j = res.json;
+  const adSegments = normalizeAdSegments(
+    j.adSegments ?? j.ad_segments,
+    params.durationSec,
+    'ai'
+  );
+  const matchType =
+    j.matchType === 'audioHash' || j.matchType === 'episodeKey' ? j.matchType : undefined;
+  const updatedAt =
+    typeof j.updatedAt === 'number' && Number.isFinite(j.updatedAt)
+      ? j.updatedAt
+      : typeof j.updatedAt === 'string' && j.updatedAt.trim()
+        ? Date.parse(j.updatedAt) || undefined
+        : undefined;
+
+  return {
+    hit: Boolean(j.hit),
+    matchType,
+    adSegments,
+    updatedAt,
+  };
+}
+
+export async function lookupEpisodeNoteApi(params: {
+  episodeKey: string;
+  creditKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<LookupNoteResponse> {
+  if (!isValidEpisodeKey(params.episodeKey)) {
+    throw new NotesApiError('INVALID_INPUT', 'Invalid episodeKey.');
+  }
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/lookup`,
+    {
+      method: 'POST',
+      creditKey: params.creditKey,
+      body: JSON.stringify({ episodeKey: params.episodeKey }),
+    },
+    params.fetchImpl
+  );
+
+  if (res.status === 404 || res.json?.status === 'miss' || res.json?.status === 'not_found') {
+    return { status: 'miss', episodeKey: params.episodeKey };
+  }
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not look up episode note.',
+      res.retryAfterSec
+    );
+  }
+
+  const st = String(res.json.status ?? '').toLowerCase();
+  if (st === 'queued' || st === 'processing') {
+    return {
+      status: st,
+      jobId: String(res.json.jobId ?? ''),
+      episodeKey: params.episodeKey,
+      provider: typeof res.json.provider === 'string' ? res.json.provider : undefined,
+      etaSeconds:
+        typeof res.json.etaSeconds === 'number' ? res.json.etaSeconds : undefined,
+    };
+  }
+
+  const note = normalizeServerNotePayload(res.json, params.episodeKey);
+  note.cachedHit = true;
+  return {
+    status: 'ready',
+    note,
+    costMicros: note.costMicros,
+    balanceMicros: note.balanceMicros,
+    balanceUsd: note.balanceUsd,
+  };
+}
+
+export async function queueEpisodeNoteApi(params: {
+  payload: QueueNoteRequestPayload;
+  creditKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<QueueNoteResponse> {
+  if (!isValidEpisodeKey(params.payload.episodeKey)) {
+    throw new NotesApiError('INVALID_INPUT', 'Invalid episodeKey.');
+  }
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/queue`,
+    {
+      method: 'POST',
+      creditKey: params.creditKey,
+      body: JSON.stringify(params.payload),
+    },
+    params.fetchImpl
+  );
+
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not queue episode for Notes & Transcripts.',
+      res.retryAfterSec
+    );
+  }
+
+  const st = String(res.json.status ?? '').toLowerCase();
+  if (st === 'ready') {
+    const note = normalizeServerNotePayload(res.json, params.payload.episodeKey);
+    return {
+      status: 'ready',
+      note,
+      costMicros: note.costMicros,
+      balanceMicros: note.balanceMicros,
+      balanceUsd: note.balanceUsd,
+    };
+  }
+
+  return {
+    status: st === 'processing' ? 'processing' : 'queued',
+    jobId: String(res.json.jobId ?? ''),
+    episodeKey: params.payload.episodeKey,
+    provider: typeof res.json.provider === 'string' ? res.json.provider : undefined,
+    etaSeconds: typeof res.json.etaSeconds === 'number' ? res.json.etaSeconds : undefined,
+    estimatedCostMicros:
+      typeof res.json.estimatedMicros === 'number'
+        ? res.json.estimatedMicros
+        : typeof res.json.estimatedCostMicros === 'number'
+          ? res.json.estimatedCostMicros
+          : undefined,
+  };
+}
+
+export async function pollNoteJobApi(params: {
+  jobId: string;
+  creditKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<PollNoteJobResponse> {
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/jobs/${encodeURIComponent(params.jobId)}`,
+    { method: 'GET', creditKey: params.creditKey },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'Could not check note transcription job.',
+      res.retryAfterSec
+    );
+  }
+
+  const j = res.json;
+  const st = String(j.status ?? 'processing').toLowerCase();
+  const status: PollNoteJobResponse['status'] =
+    st === 'ready' || st === 'failed' || st === 'queued' || st === 'processing'
+      ? st
+      : 'processing';
+
+  const note =
+    status === 'ready'
+      ? normalizeServerNotePayload(
+          j,
+          typeof j.episodeKey === 'string' ? j.episodeKey : undefined
+        )
+      : undefined;
+
+  return {
+    jobId: typeof j.jobId === 'string' ? j.jobId : params.jobId,
+    episodeKey: typeof j.episodeKey === 'string' ? j.episodeKey : note?.episodeKey ?? '',
+    status,
+    provider: formatProviderLabel(j.provider) ?? note?.provider,
+    etaSeconds: typeof j.etaSeconds === 'number' ? j.etaSeconds : undefined,
+    note,
+    costMicros:
+      typeof j.costMicros === 'number' ? j.costMicros : note?.costMicros,
+    balanceMicros:
+      typeof j.balanceMicros === 'number' ? j.balanceMicros : note?.balanceMicros,
+    balanceUsd:
+      typeof j.balanceUsd === 'number' ? j.balanceUsd : note?.balanceUsd,
+    error: typeof j.error === 'string' ? j.error : undefined,
+  };
+}
+
+export async function searchExpandApi(params: {
+  query: string;
+  nowIso: string;
+  creditKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<SearchExpandResult> {
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/search-expand`,
+    {
+      method: 'POST',
+      creditKey: params.creditKey,
+      body: JSON.stringify({
+        query: params.query.trim(),
+        nowIso: params.nowIso,
+      }),
+    },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'AI query expansion unavailable.',
+      res.retryAfterSec
+    );
+  }
+
+  const j = res.json;
+  const rawRange =
+    j.dateRange && typeof j.dateRange === 'object'
+      ? (j.dateRange as Record<string, unknown>)
+      : undefined;
+  const dateRange = rawRange
+    ? parseIsoDateRange({
+        startIso: typeof rawRange.startIso === 'string' ? rawRange.startIso : undefined,
+        endIso: typeof rawRange.endIso === 'string' ? rawRange.endIso : undefined,
+        label: typeof rawRange.label === 'string' ? rawRange.label : undefined,
+      })
+    : undefined;
+
+  return {
+    keywords: toStringArray(j.keywords),
+    synonyms: toStringArray(j.synonyms),
+    entities: toStringArray(j.entities),
+    guestFilters: toStringArray(j.guestFilters),
+    topicFilters: toStringArray(j.topicFilters),
+    wantsTopics: Boolean(j.wantsTopics),
+    wantsClips: Boolean(j.wantsClips),
+    dateRange,
+    intentSummary: typeof j.intentSummary === 'string' ? j.intentSummary : undefined,
+    provider: formatProviderLabel(j.provider),
+    costMicros: typeof j.costMicros === 'number' ? j.costMicros : undefined,
+    balanceMicros: typeof j.balanceMicros === 'number' ? j.balanceMicros : undefined,
+    balanceUsd: typeof j.balanceUsd === 'number' ? j.balanceUsd : undefined,
+  };
+}
+
+export async function searchRerankApi(params: {
+  query: string;
+  candidates: SearchRerankCandidate[];
+  creditKey: string;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<SearchRerankResponse> {
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const capped = params.candidates.slice(0, MAX_RERANK_CANDIDATES).map((c) => ({
+    episodeKey: c.episodeKey,
+    podcastTitle: c.podcastTitle,
+    episodeTitle: c.episodeTitle,
+    publishedAt: c.publishedAt,
+    ...(c.durationSec && c.durationSec > 0 ? { durationSec: Math.round(c.durationSec) } : {}),
+    excerpt: c.excerpt.slice(0, MAX_RERANK_EXCERPT_CHARS),
+    ...(c.summary ? { summary: c.summary.slice(0, 400) } : {}),
+    ...(c.highlights && c.highlights.length > 0
+      ? {
+          highlights: c.highlights.slice(0, 6).map((h) => ({
+            timeSec: Math.max(0, Math.floor(h.timeSec)),
+            text: h.text.slice(0, 160),
+          })),
+        }
+      : {}),
+    ...(c.transcriptSlices && c.transcriptSlices.length > 0
+      ? {
+          transcriptSlices: c.transcriptSlices
+            .slice(0, MAX_RERANK_SLICES_PER_CANDIDATE)
+            .map((s) => ({
+              startSec: Math.max(0, Math.floor(s.startSec)),
+              endSec: Math.ceil(s.endSec),
+              text: s.text.slice(0, MAX_RERANK_SLICE_CHARS),
+            })),
+        }
+      : {}),
+  }));
+
+  const res = await fetchNotesJson(
+    `${base}/search-rerank`,
+    {
+      method: 'POST',
+      creditKey: params.creditKey,
+      body: JSON.stringify({
+        query: params.query.trim(),
+        candidates: capped,
+      }),
+    },
+    params.fetchImpl
+  );
+  if (!res.ok || !res.json) {
+    throwForNotesError(
+      res.status,
+      res.json,
+      'AI search rerank unavailable.',
+      res.retryAfterSec
+    );
+  }
+
+  const j = res.json;
+  const rawRanked = Array.isArray(j.ranked) ? j.ranked : [];
+  const ranked: SearchRerankItem[] = rawRanked
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const rawSec = item.bestTimestampSec;
+      const parsedSec =
+        typeof rawSec === 'number' && Number.isFinite(rawSec) && rawSec >= 0
+          ? Math.floor(rawSec)
+          : undefined;
+      const topicsCovered = toStringArray(item.topicsCovered);
+      const clips = sanitizeAudioClips(item.clips);
+      return {
+        episodeKey: String(item.episodeKey ?? ''),
+        relevanceScore: Number(item.relevanceScore) || 0,
+        matchReason:
+          typeof item.matchReason === 'string' && item.matchReason.trim()
+            ? item.matchReason.trim()
+            : 'Semantic AI match',
+        topicsCovered: topicsCovered.length > 0 ? topicsCovered : undefined,
+        bestTimestampSec: parsedSec,
+        matchedQuote:
+          typeof item.matchedQuote === 'string' && item.matchedQuote.trim()
+            ? item.matchedQuote.trim()
+            : undefined,
+        clips: clips.length > 0 ? clips : undefined,
+      };
+    })
+    .filter((item) => Boolean(item.episodeKey));
+
+  const allTopicsCovered = toStringArray(j.allTopicsCovered);
+
+  return {
+    answer: typeof j.answer === 'string' ? j.answer.trim() : '',
+    allTopicsCovered: allTopicsCovered.length > 0 ? allTopicsCovered : undefined,
+    ranked,
+    provider: formatProviderLabel(j.provider),
+    costMicros: typeof j.costMicros === 'number' ? j.costMicros : undefined,
+    balanceMicros: typeof j.balanceMicros === 'number' ? j.balanceMicros : undefined,
+    balanceUsd: typeof j.balanceUsd === 'number' ? j.balanceUsd : undefined,
+  };
+}
+
+function aggregateTopicsFromHits(hits: NoteSearchHit[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const h of hits) {
+    for (const t of h.topicsCovered ?? []) {
+      const key = t.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(t);
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 2-Stage Privacy-Preserving Hybrid LLM Search Orchestrator (Pure / Testable)
+// ---------------------------------------------------------------------------
+
+/**
+ * Executes Pine's 2-Stage Privacy-Preserving Hybrid Search:
+ *  - Stage 1: Instant on-device temporal/guest/topic/clip intent parser + BM25 search.
+ *  - Stage 2 (if `useAi && creditKey && hasCredits`):
+ *     1. `POST /api/notes/search-expand` with ONLY `{ query, nowIso }`
+ *     2. Local multi-facet search + topic transcript slice extraction
+ *     3. `POST /api/notes/search-rerank` with ONLY top <= 12 compact excerpts & slices
+ *  - Gracefully degrades to local / expanded-local results on offline, $0 balance, or error.
+ */
+export async function searchNotesHybridPure(params: {
+  notes: EpisodeNote[];
+  query: string;
+  nowMs?: number;
+  useAi: boolean;
+  creditKey?: string | null;
+  hasCredits: boolean;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>;
+}): Promise<HybridSearchResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  const trimmed = params.query.trim();
+  const localIntent = parseNaturalSearchIntent(trimmed, nowMs);
+
+  const localHits = searchNotesLocally(params.notes, trimmed, {
+    nowMs,
+    bookmarksByEpisodeKey: params.bookmarksByEpisodeKey,
+  });
+
+  const localAllTopics = aggregateTopicsFromHits(localHits);
+
+  if (!trimmed || !params.useAi || !params.creditKey || !params.hasCredits) {
+    return {
+      query: trimmed,
+      mode: 'local',
+      allTopicsCovered: localAllTopics.length > 0 ? localAllTopics : undefined,
+      wantsClips: localIntent.wantsClips,
+      wantsTopics: localIntent.wantsTopics,
+      dateRangeLabel: localIntent.dateRange?.label,
+      hits: localHits,
+    };
+  }
+
+  let totalCostMicros = 0;
+  let updatedBalanceMicros: number | undefined;
+  let updatedBalanceUsd: number | undefined;
+
+  let expanded: SearchExpandResult | undefined;
+  try {
+    expanded = await searchExpandApi({
+      query: trimmed,
+      nowIso: new Date(nowMs).toISOString(),
+      creditKey: params.creditKey,
+      apiBaseUrl: params.apiBaseUrl,
+      fetchImpl: params.fetchImpl,
+    });
+    if (expanded.costMicros) totalCostMicros += expanded.costMicros;
+    if (expanded.balanceMicros !== undefined) {
+      updatedBalanceMicros = expanded.balanceMicros;
+      updatedBalanceUsd = expanded.balanceUsd ?? microsToUsd(expanded.balanceMicros);
+    }
+  } catch (err) {
+    if (err instanceof NotesApiError && err.balanceMicros !== undefined) {
+      updatedBalanceMicros = err.balanceMicros;
+      updatedBalanceUsd = microsToUsd(err.balanceMicros);
+    }
+    return {
+      query: trimmed,
+      mode: 'local',
+      allTopicsCovered: localAllTopics.length > 0 ? localAllTopics : undefined,
+      wantsClips: localIntent.wantsClips,
+      wantsTopics: localIntent.wantsTopics,
+      dateRangeLabel: localIntent.dateRange?.label,
+      hits: localHits,
+      degradedReason:
+        err instanceof Error ? err.message : 'Offline — showing instant on-device results.',
+      updatedBalanceMicros,
+      updatedBalanceUsd,
+    };
+  }
+
+  const expandedHits = searchNotesLocally(params.notes, trimmed, {
+    nowMs,
+    expanded,
+    limit: 24,
+    bookmarksByEpisodeKey: params.bookmarksByEpisodeKey,
+  });
+
+  const wantsClips = Boolean(localIntent.wantsClips || expanded.wantsClips);
+  const wantsTopics = Boolean(localIntent.wantsTopics || expanded.wantsTopics);
+  const resolvedDateLabel = expanded.dateRange?.label ?? localIntent.dateRange?.label;
+  const expandedAllTopics = aggregateTopicsFromHits(expandedHits);
+
+  if (expandedHits.length === 0) {
+    return {
+      query: trimmed,
+      mode: 'ai_expanded_local',
+      wantsClips,
+      wantsTopics,
+      dateRangeLabel: resolvedDateLabel,
+      hits: [],
+      totalCostMicros,
+      updatedBalanceMicros,
+      updatedBalanceUsd,
+    };
+  }
+
+  const sliceTopicTerms = Array.from(
+    new Set([
+      ...localIntent.topicFilters,
+      ...(expanded.topicFilters ?? []),
+      ...(wantsClips ? expanded.keywords : []),
+    ])
+  );
+  const candidates = buildRerankCandidates(
+    expandedHits,
+    MAX_RERANK_CANDIDATES,
+    MAX_RERANK_EXCERPT_CHARS,
+    sliceTopicTerms
+  );
+
+  try {
+    const reranked = await searchRerankApi({
+      query: trimmed,
+      candidates,
+      creditKey: params.creditKey,
+      apiBaseUrl: params.apiBaseUrl,
+      fetchImpl: params.fetchImpl,
+    });
+
+    if (reranked.costMicros) totalCostMicros += reranked.costMicros;
+    if (reranked.balanceMicros !== undefined) {
+      updatedBalanceMicros = reranked.balanceMicros;
+      updatedBalanceUsd = reranked.balanceUsd ?? microsToUsd(reranked.balanceMicros);
+    }
+
+    const hitByKey = new Map(expandedHits.map((h) => [h.note.episodeKey, h]));
+    const mergedHits: NoteSearchHit[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const item of reranked.ranked) {
+      const base = hitByKey.get(item.episodeKey);
+      if (!base || seenKeys.has(item.episodeKey)) continue;
+      seenKeys.add(item.episodeKey);
+      const clampedClips = item.clips
+        ? sanitizeAudioClips(item.clips, base.note.durationSec || undefined)
+        : [];
+      const mergedClips =
+        clampedClips.length > 0 ? clampedClips : base.clips;
+      const mergedTopics =
+        item.topicsCovered && item.topicsCovered.length > 0
+          ? item.topicsCovered
+          : base.topicsCovered;
+
+      mergedHits.push({
+        ...base,
+        score: item.relevanceScore > 0 ? item.relevanceScore : base.score,
+        matchReason: item.matchReason || base.matchReason,
+        matchedQuote: item.matchedQuote || mergedClips?.[0]?.quote || base.matchedQuote,
+        bestTimestampSec:
+          item.bestTimestampSec !== undefined
+            ? item.bestTimestampSec
+            : mergedClips?.[0]?.startSec !== undefined
+              ? mergedClips[0].startSec
+              : base.bestTimestampSec,
+        topicsCovered: mergedTopics,
+        clips: mergedClips,
+        source: 'ai_rerank',
+      });
+    }
+
+    // Append any remaining local hits not explicitly returned by reranker
+    for (const h of expandedHits) {
+      if (!seenKeys.has(h.note.episodeKey)) {
+        mergedHits.push(h);
+      }
+    }
+
+    const allTopics =
+      reranked.allTopicsCovered && reranked.allTopicsCovered.length > 0
+        ? reranked.allTopicsCovered
+        : aggregateTopicsFromHits(mergedHits);
+
+    return {
+      query: trimmed,
+      mode: 'ai_enhanced',
+      aiAnswer: reranked.answer || expanded.intentSummary || undefined,
+      allTopicsCovered: allTopics.length > 0 ? allTopics : undefined,
+      wantsClips,
+      wantsTopics,
+      dateRangeLabel: resolvedDateLabel,
+      hits: mergedHits,
+      totalCostMicros,
+      updatedBalanceMicros,
+      updatedBalanceUsd,
+    };
+  } catch (err) {
+    if (err instanceof NotesApiError && err.balanceMicros !== undefined) {
+      updatedBalanceMicros = err.balanceMicros;
+      updatedBalanceUsd = microsToUsd(err.balanceMicros);
+    }
+    return {
+      query: trimmed,
+      mode: 'ai_expanded_local',
+      allTopicsCovered: expandedAllTopics.length > 0 ? expandedAllTopics : undefined,
+      wantsClips,
+      wantsTopics,
+      dateRangeLabel: resolvedDateLabel,
+      hits: expandedHits,
+      degradedReason:
+        err instanceof Error ? err.message : 'AI rerank unavailable — showing expanded local matches.',
+      totalCostMicros,
+      updatedBalanceMicros,
+      updatedBalanceUsd,
+    };
+  }
+}
+
+/**
+ * Helper to create a clean local `EpisodeNote` stub when recording a listened episode
+ * (either `pending_backfill` at $0 balance or `queued` when credits are available).
+ */
+export function createLocalEpisodeNoteStub(params: {
+  episodeId?: string;
+  podcastId?: string;
+  podcastTitle: string;
+  episodeTitle: string;
+  artworkUrl?: string;
+  feedUrl: string;
+  episodeGuid: string;
+  mediaUrl: string;
+  transcriptUrl?: string;
+  publishedAt?: number;
+  listenedAt?: number;
+  durationSec?: number;
+  status?: NoteStatus;
+}): EpisodeNote {
+  const episodeKey = computeEpisodeKey({
+    feedUrl: params.feedUrl,
+    guid: params.episodeGuid,
+    mediaUrl: params.mediaUrl,
+  });
+  const now = Date.now();
+  return {
+    id: episodeKey,
+    episodeKey,
+    episodeId: params.episodeId,
+    podcastId: params.podcastId,
+    podcastTitle: params.podcastTitle || 'Unknown Podcast',
+    episodeTitle: params.episodeTitle || 'Untitled Episode',
+    artworkUrl: params.artworkUrl,
+    feedUrl: params.feedUrl,
+    episodeGuid: params.episodeGuid,
+    mediaUrl: params.mediaUrl,
+    transcriptUrl: params.transcriptUrl,
+    publishedAt: params.publishedAt ?? 0,
+    listenedAt: params.listenedAt ?? now,
+    durationSec: Math.max(0, Math.round(params.durationSec ?? 0)),
+    status: params.status ?? 'pending_backfill',
+    summary: '',
+    highlights: [],
+    booksAndTools: [],
+    peopleAndOrgs: [],
+    links: [],
+    figuresAndQuotes: [],
+    tags: [],
+    transcript: [],
+    notesMarkdown: '',
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+/**
+ * Merges a completed `ServerNoteContent` into a local `EpisodeNote`, regenerating
+ * canonical Obsidian Markdown & filename so every ready note has complete YAML frontmatter.
+ */
+export function applyServerNoteToLocal(
+  existing: EpisodeNote,
+  server: ServerNoteContent
+): EpisodeNote {
+  const now = Date.now();
+  const resolvedDuration = existing.durationSec || server.durationSec || 0;
+  const mergedAdSegments =
+    server.adSegments !== undefined
+      ? normalizeAdSegments(
+          server.adSegments,
+          resolvedDuration || undefined,
+          'ai'
+        )
+      : existing.adSegments;
+  const cleanTranscript = stripAdSegmentsFromTranscript(
+    server.transcript,
+    mergedAdSegments
+  );
+
+  const merged: EpisodeNote = {
+    ...existing,
+    podcastTitle: existing.podcastTitle || server.podcastTitle || 'Unknown Podcast',
+    episodeTitle: existing.episodeTitle || server.episodeTitle || 'Untitled Episode',
+    publishedAt: existing.publishedAt || server.publishedAt || 0,
+    durationSec: resolvedDuration,
+    status: 'ready',
+    jobId: undefined,
+    etaSeconds: undefined,
+    errorMessage: undefined,
+    provider: server.provider ?? existing.provider,
+    summary: server.summary,
+    highlights: server.highlights,
+    booksAndTools: server.booksAndTools,
+    peopleAndOrgs: server.peopleAndOrgs,
+    links: server.links,
+    figuresAndQuotes: server.figuresAndQuotes,
+    tags: server.tags,
+    transcript: cleanTranscript,
+    adSegments: mergedAdSegments,
+    costMicros: server.costMicros ?? existing.costMicros,
+    cachedHit: server.cachedHit ?? existing.cachedHit,
+    updatedAt: now,
+  };
+  // Leave `localMdFilename` unassigned until `writeNoteMarkdownFile` checks disk collisions!
+  merged.notesMarkdown = generateObsidianMarkdown(merged);
+  return merged;
+}

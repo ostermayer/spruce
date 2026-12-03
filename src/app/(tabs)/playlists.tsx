@@ -1,0 +1,389 @@
+import React, { useLayoutEffect, useMemo, useState } from 'react';
+import {
+  Alert,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { router, useNavigation } from 'expo-router';
+import { Ionicons } from '@expo/vector-icons';
+import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
+import { usePineTheme } from '../../theme/theme';
+import { Playlist } from '../../models/types';
+import { evaluatePlaylist } from '../../engine/playlists/smartPlaylistEngine';
+import { formatDurationCompact } from '../../engine/utils/formatters';
+
+/**
+ * Exact Downcast `Playlists` Tab:
+ *  - Header: Left "Edit" / "Done", Center "Playlists"
+ *  - Top centered accent link: "Create New Playlist"
+ *  - Grouped section "PLAYABLE" with rows: Title + "26 episodes: 43h 26m Left" + chevron
+ *  - Centered footer: "N Playlists" + "Tap to show empty" / "Tap to hide empty"
+ */
+export default function PlaylistsTabScreen() {
+  const navigation = useNavigation();
+  const playlists = usePineStore((s) => s.playlists);
+  const episodes = usePineStore((s) => s.episodes);
+  const podcasts = usePineStore((s) => s.podcasts);
+  const settings = usePineStore((s) => s.settings);
+  const deletePlaylist = usePineStore((s) => s.deletePlaylist);
+  const reorderPlaylists = usePineStore((s) => s.reorderPlaylists);
+
+  const theme = usePineTheme(settings.theme);
+  const [editMode, setEditMode] = useState(false);
+  const [showEmpty, setShowEmpty] = useState(false);
+
+  const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
+
+  const orderedPlaylists = useMemo(
+    () => [...playlists].sort((a, b) => a.displayOrder - b.displayOrder),
+    [playlists]
+  );
+
+  const { playable, empty, statsById } = useMemo(() => {
+    const map = new Map<string, { count: number; totalRemainingMs: number }>();
+    const playList: Playlist[] = [];
+    const emptyList: Playlist[] = [];
+
+    for (const pl of orderedPlaylists) {
+      const matched = evaluatePlaylist(pl, episodes, podcastsById);
+      const totalRemainingMs = matched.reduce((acc, ep) => {
+        if (ep.durationMs <= 0) return acc;
+        return acc + Math.max(0, ep.durationMs - (ep.isPlayed ? 0 : ep.positionMs));
+      }, 0);
+      map.set(pl.id, { count: matched.length, totalRemainingMs });
+      if (matched.length > 0) {
+        playList.push(pl);
+      } else {
+        emptyList.push(pl);
+      }
+    }
+    return { playable: playList, empty: emptyList, statsById: map };
+  }, [orderedPlaylists, episodes, podcastsById]);
+
+  useLayoutEffect(() => {
+    navigation.setOptions({
+      title: 'Playlists',
+      headerLeft: () => (
+        <TouchableOpacity
+          onPress={() => setEditMode((v) => !v)}
+          style={styles.headerBtnLeft}
+        >
+          <Text
+            style={[
+              styles.headerActionText,
+              {
+                color: editMode ? theme.colors.text : theme.colors.textSecondary,
+                fontWeight: editMode ? '600' : '400',
+              },
+            ]}
+          >
+            {editMode ? 'Done' : 'Edit'}
+          </Text>
+        </TouchableOpacity>
+      ),
+      headerRight: () => null,
+    });
+  }, [navigation, editMode, theme]);
+
+  const handleMove = (sectionList: Playlist[], sectionIdx: number, delta: number) => {
+    const nextSectionIdx = sectionIdx + delta;
+    if (sectionIdx < 0 || nextSectionIdx < 0 || nextSectionIdx >= sectionList.length) {
+      return;
+    }
+    const aId = sectionList[sectionIdx].id;
+    const bId = sectionList[nextSectionIdx].id;
+    const ids = orderedPlaylists.map((p) => p.id);
+    const posA = ids.indexOf(aId);
+    const posB = ids.indexOf(bId);
+    if (posA === -1 || posB === -1) return;
+    ids.splice(posA, 1);
+    ids.splice(posB, 0, aId);
+    reorderPlaylists(ids).catch(() => {});
+  };
+
+  const handleDelete = (pl: Playlist) => {
+    Alert.alert('Delete Playlist', `Delete "${pl.name}"? Episodes will not be deleted.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => deletePlaylist(pl.id).catch(() => {}),
+      },
+    ]);
+  };
+
+  const renderPlaylistRow = (
+    item: Playlist,
+    sectionList: Playlist[],
+    sectionIdx: number,
+    isLast: boolean
+  ) => {
+    const st = statsById.get(item.id) ?? { count: 0, totalRemainingMs: 0 };
+    const durationStr =
+      st.totalRemainingMs > 0 ? `${formatDurationCompact(st.totalRemainingMs)} Left` : '';
+    const subline =
+      st.count === 0
+        ? 'No episodes'
+        : `${st.count} episode${st.count === 1 ? '' : 's'}${durationStr ? `: ${durationStr}` : ''}`;
+
+    return (
+      <TouchableOpacity
+        key={item.id}
+        activeOpacity={editMode ? 1 : 0.65}
+        onPress={() => {
+          if (!editMode) {
+            router.push(`/playlist/${encodeURIComponent(item.id)}`);
+          }
+        }}
+        style={[
+          styles.row,
+          {
+            backgroundColor: theme.colors.surface,
+            borderBottomColor: theme.colors.separator,
+            borderBottomWidth: isLast ? 0 : StyleSheet.hairlineWidth,
+          },
+        ]}
+      >
+        {editMode ? (
+          !item.isBuiltIn ? (
+            <TouchableOpacity
+              onPress={() => handleDelete(item)}
+              hitSlop={6}
+              style={{ marginRight: 12 }}
+              accessibilityLabel={`Delete ${item.name}`}
+            >
+              <Ionicons
+                name="remove-circle"
+                size={23}
+                color={theme.colors.destructive}
+              />
+            </TouchableOpacity>
+          ) : (
+            <View style={{ width: 23, marginRight: 12, alignItems: 'center' }}>
+              <Ionicons
+                name="lock-closed-outline"
+                size={16}
+                color={theme.colors.textTertiary}
+              />
+            </View>
+          )
+        ) : (
+          <View
+            style={[
+              styles.iconBox,
+              { backgroundColor: theme.colors.accentSubtle },
+            ]}
+          >
+            <Ionicons
+              name={(item.icon as keyof typeof Ionicons.glyphMap) || 'list-outline'}
+              size={18}
+              color={theme.colors.accent}
+            />
+          </View>
+        )}
+
+        <View style={styles.textCol}>
+          <Text numberOfLines={1} style={[styles.name, { color: theme.colors.text }]}>
+            {item.name}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[styles.subtitle, { color: theme.colors.textSecondary }]}
+          >
+            {subline}
+          </Text>
+        </View>
+
+        {editMode ? (
+          <View style={styles.editActions}>
+            <TouchableOpacity
+              onPress={() =>
+                router.push(`/playlist/editor?id=${encodeURIComponent(item.id)}`)
+              }
+              style={styles.smallBtn}
+            >
+              <Ionicons name="settings-outline" size={18} color={theme.colors.accent} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => handleMove(sectionList, sectionIdx, -1)}
+              disabled={sectionIdx <= 0}
+              style={styles.smallBtn}
+            >
+              <Ionicons
+                name="chevron-up"
+                size={18}
+                color={sectionIdx <= 0 ? theme.colors.textTertiary : theme.colors.accent}
+              />
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => handleMove(sectionList, sectionIdx, 1)}
+              disabled={sectionIdx >= sectionList.length - 1}
+              style={styles.smallBtn}
+            >
+              <Ionicons
+                name="chevron-down"
+                size={18}
+                color={
+                  sectionIdx >= sectionList.length - 1
+                    ? theme.colors.textTertiary
+                    : theme.colors.accent
+                }
+              />
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <Ionicons
+            name="chevron-forward"
+            size={18}
+            color={theme.colors.textTertiary}
+          />
+        )}
+      </TouchableOpacity>
+    );
+  };
+
+  const showingEmptySection = showEmpty || editMode || playable.length === 0;
+  const visibleCount = showingEmptySection ? orderedPlaylists.length : playable.length;
+
+  return (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
+      contentContainerStyle={{ paddingBottom: 48 }}
+    >
+      {/* Top centered Downcast "Create New Playlist" button */}
+      <TouchableOpacity
+        activeOpacity={0.65}
+        onPress={() => router.push('/playlist/editor')}
+        style={styles.createTopBtn}
+      >
+        <Text style={[styles.createTopText, { color: theme.colors.accent }]}>
+          Create New Playlist
+        </Text>
+      </TouchableOpacity>
+
+      {/* PLAYABLE section */}
+      {playable.length > 0 ? (
+        <View style={styles.sectionBlock}>
+          <Text style={[styles.sectionHeader, { color: theme.colors.textSecondary }]}>
+            PLAYABLE
+          </Text>
+          <View
+            style={[
+              styles.groupCard,
+              {
+                backgroundColor: theme.colors.surface,
+                borderTopColor: theme.colors.separator,
+                borderBottomColor: theme.colors.separator,
+              },
+            ]}
+          >
+            {playable.map((pl, idx) =>
+              renderPlaylistRow(pl, playable, idx, idx === playable.length - 1)
+            )}
+          </View>
+        </View>
+      ) : null}
+
+      {/* EMPTY section (revealed when "Tap to show empty" or Edit mode is active) */}
+      {(showEmpty || editMode || playable.length === 0) && empty.length > 0 ? (
+        <View style={styles.sectionBlock}>
+          <Text style={[styles.sectionHeader, { color: theme.colors.textSecondary }]}>
+            EMPTY
+          </Text>
+          <View
+            style={[
+              styles.groupCard,
+              {
+                backgroundColor: theme.colors.surface,
+                borderTopColor: theme.colors.separator,
+                borderBottomColor: theme.colors.separator,
+              },
+            ]}
+          >
+            {empty.map((pl, idx) =>
+              renderPlaylistRow(pl, empty, idx, idx === empty.length - 1)
+            )}
+          </View>
+        </View>
+      ) : null}
+
+      {/* Centered Downcast playlist count + Tap to show/hide empty */}
+      <TouchableOpacity
+        activeOpacity={0.65}
+        onPress={() => setShowEmpty((v) => !v)}
+        disabled={empty.length === 0 || playable.length === 0}
+        style={styles.footerSummary}
+      >
+        <Text style={[styles.footerCount, { color: theme.colors.accent }]}>
+          {visibleCount} Playlist{visibleCount === 1 ? '' : 's'}
+        </Text>
+        {empty.length > 0 && playable.length > 0 && !editMode ? (
+          <Text style={[styles.footerToggle, { color: theme.colors.accent }]}>
+            {showEmpty ? 'Tap to hide empty' : 'Tap to show empty'}
+          </Text>
+        ) : null}
+      </TouchableOpacity>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  headerBtnLeft: { paddingHorizontal: 14, paddingVertical: 6 },
+  headerActionText: { fontSize: 16.5 },
+  createTopBtn: {
+    alignItems: 'center',
+    paddingVertical: 18,
+  },
+  createTopText: {
+    fontSize: 16.5,
+    fontWeight: '400',
+  },
+  sectionBlock: {
+    marginBottom: 14,
+  },
+  sectionHeader: {
+    fontSize: 12.5,
+    fontWeight: '500',
+    letterSpacing: 0.4,
+    paddingHorizontal: 16,
+    marginBottom: 6,
+  },
+  groupCard: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+  },
+  iconBox: {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12,
+  },
+  textCol: { flex: 1, marginRight: 8 },
+  name: { fontSize: 17.5, fontWeight: '500' },
+  subtitle: { fontSize: 13.5, marginTop: 3 },
+  editActions: { flexDirection: 'row', alignItems: 'center' },
+  smallBtn: { padding: 6 },
+  footerSummary: {
+    alignItems: 'center',
+    paddingVertical: 22,
+  },
+  footerCount: {
+    fontSize: 17,
+    fontWeight: '400',
+  },
+  footerToggle: {
+    fontSize: 12.5,
+    marginTop: 4,
+  },
+});

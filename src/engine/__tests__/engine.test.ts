@@ -1,0 +1,2526 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+
+import {
+  extractChaptersFromShowNotes,
+  parsePodcastFeedXml,
+  parsePodcasting20JsonChapters,
+  parseTranscript,
+} from '../parser/feedParser';
+import { exportOpml, parseOpml } from '../parser/opml';
+import {
+  createBuiltInPlaylists,
+  DEFAULT_SMART_RULES,
+  evaluatePlaylist,
+} from '../playlists/smartPlaylistEngine';
+import {
+  clampSpeedForMediaType,
+  normalizeSmartSkipMode,
+  resolveEffectiveDownloadRules,
+  resolveEffectivePlaybackRules,
+  selectEpisodesForAutoDownload,
+  selectEpisodesForRetentionCleanup,
+  selectSmartPlaylistAutoDownloadIds,
+} from '../downloads/retentionRules';
+import {
+  detectSponsorChapters,
+  detectSponsorTranscriptSegments,
+  findActiveManualAdSegment,
+  findContainingAdSegment,
+  findSmartSkipTarget,
+  formatAdDurationShort,
+  isSmartSkipSegmentDismissed,
+  resolveEpisodeAdSegments,
+} from '../playback/smartSkip';
+import {
+  findActiveChapterIndex,
+  findActiveTimestampIndex,
+  getNextChapter,
+  getPreviousChapter,
+  sortChaptersByStart,
+} from '../playback/chapterNavigation';
+import {
+  buildBasicAuthHeader,
+  buildScopedBasicAuthHeader,
+  extractCredentialsFromUrl,
+  formatDurationCompact,
+  formatRemainingCompact,
+  formatSpeedFraction,
+  formatTimeMs,
+  normalizeFeedUrl,
+  parseDurationToMs,
+  safeDecodeParam,
+  stripHtmlToText,
+  tokenizeShowNotes,
+  tokenizeShowNotesHtml,
+  volumeFromAdjustment,
+} from '../utils/formatters';
+import {
+  computePcmRms,
+  computeTrimBoostRate,
+  SilenceTrimmer,
+} from '../playback/silenceTrimmer';
+import {
+  applySoftLimiter,
+  computeBidirectionalAgcTargetDb,
+  computePeakProtectionDb,
+  designHighPassBiquad,
+  designPeakingEqBiquad,
+  VOICE_BOOST_SPECS,
+  VoiceBoostLeveler,
+} from '../playback/voiceBoost';
+import {
+  ACCENT_TINT_OPTIONS,
+  BASE_THEME_OPTIONS,
+  getActiveStyleLabel,
+  resolveTheme,
+  STYLE_COMBO_PRESETS,
+} from '../../theme/themeModel';
+import {
+  clampSwipeTranslation,
+  getEpisodeSwipeActionConfig,
+  resolveSwipeOutcome,
+} from '../../components/swipeMath';
+import {
+  extractFilenameFromContentDisposition,
+  inferImportedMediaMetadata,
+  looksLikeHtmlDocument,
+  validateDirectMediaUrl,
+  validateDownloadedMediaHeaders,
+} from '../downloads/urlImportUtils';
+import {
+  evaluateNetworkDownloadPolicy,
+  evaluateNetworkStreamPolicy,
+  getNetworkDownloadBlockKind,
+  isHlsStreamUrl,
+} from '../downloads/networkPolicy';
+import {
+  buildPodcastIndexHeaders,
+  mapPodcastIndexFeed,
+  sha1Hex,
+} from '../discovery/podcastIndexClient';
+import {
+  isPrivateFeedUrl,
+  lookupFreshPodcastArtwork,
+  mergeDirectoryResults,
+  upgradeArtworkResolution,
+} from '../discovery/directoryService';
+import {
+  buildCloudBackupSnapshot,
+  parseCloudBackupSnapshot,
+  serializeCloudBackupSnapshot,
+  shouldAutoRestoreCloudBackup,
+} from '../storage/cloudBackupModel';
+import {
+  canonicalizeGPodderServerUrl,
+  parsePineBackup,
+  performGPodderSync,
+  serializePineBackup,
+} from '../sync/gpodderSync';
+import {
+  buildLocalPearSnapshot,
+  formatPearPairingLink,
+  generatePearSyncKey,
+  mergePearSnapshots,
+  parsePearPairingInput,
+  PearSyncSnapshot,
+} from '../sync/pearSyncModel';
+import {
+  computeNextRefreshAtError,
+  computeNextRefreshAtSuccess,
+  DORMANT_INTERVAL_MS,
+  estimatePodcastCadenceMs,
+  selectDuePodcasts,
+} from '../refresh/adaptiveScheduler';
+import {
+  DEFAULT_GLOBAL_SETTINGS,
+  DEFAULT_PODCAST_SETTINGS,
+  Episode,
+  getEpisodePlayStatus,
+  Playlist,
+  Podcast,
+} from '../../models/types';
+
+const SAMPLE_RSS = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+  xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+  xmlns:podcast="https://podcastindex.org/namespace/1.0"
+  xmlns:psc="http://podlove.org/simple-chapters"
+  xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Pine Tech Weekly</title>
+    <link>https://pinetech.example.com</link>
+    <description><![CDATA[<p>Deep dives into <b>open-source</b> mobile audio.</p>]]></description>
+    <itunes:author>Forest Labs</itunes:author>
+    <itunes:image href="https://pinetech.example.com/cover.jpg" />
+    <itunes:explicit>no</itunes:explicit>
+    <itunes:category text="Technology" />
+    <podcast:funding url="https://pinetech.example.com/support">Support the Show</podcast:funding>
+    <item>
+      <title>Ep 10: Enhanced Chapters &amp; Transcripts</title>
+      <guid>ep-10-guid</guid>
+      <pubDate>Tue, 01 Dec 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>01:15:30</itunes:duration>
+      <itunes:season>2</itunes:season>
+      <itunes:episode>10</itunes:episode>
+      <enclosure url="https://cdn.example.com/ep10.mp3" length="45000000" type="audio/mpeg" />
+      <podcast:chapters url="https://cdn.example.com/ep10.chapters.json" type="application/json+chapters" />
+      <podcast:transcript url="https://cdn.example.com/ep10.srt" type="application/srt" />
+      <psc:chapters>
+        <psc:chapter start="00:00:00" title="Intro" />
+        <psc:chapter start="00:10:00" title="RSS Architecture" href="https://antennapod.org" />
+        <psc:chapter start="00:45:00" title="Downcast UX" />
+      </psc:chapters>
+      <description><![CDATA[<p>Check out <a href="https://downcastapp.com/">Downcast</a> at 10:00!</p>]]></description>
+    </item>
+    <item>
+      <title>Ep 9: Video Walkthrough</title>
+      <guid>ep-9-guid</guid>
+      <pubDate>Mon, 23 Nov 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>1800</itunes:duration>
+      <enclosure url="https://cdn.example.com/ep9.mp4" length="120000000" type="video/mp4" />
+      <description>00:00 Start
+05:30 Smart Playlists
+18:45 Wrap-up</description>
+    </item>
+    <item>
+      <title>Ep 10 Duplicate Should Be Ignored</title>
+      <guid>ep-10-guid</guid>
+      <enclosure url="https://cdn.example.com/ep10-dup.mp3" length="123" type="audio/mpeg" />
+    </item>
+    <item>
+      <title>Undated Bonus Clip</title>
+      <guid>ep-undated</guid>
+      <enclosure url="https://cdn.example.com/bonus.mp3" length="1234" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>`;
+
+const SAMPLE_ATOM = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom Radio</title>
+  <subtitle>Weekly Atom feed</subtitle>
+  <author><name>Jane Doe</name></author>
+  <link rel="alternate" href="https://atomradio.example.com" />
+  <entry>
+    <id>atom-entry-1</id>
+    <title>Pilot Broadcast</title>
+    <published>2026-11-30T12:00:00Z</published>
+    <link rel="enclosure" href="https://atomradio.example.com/ep1.m4a" type="audio/mp4" length="12000000" />
+    <summary>First atom episode</summary>
+  </entry>
+</feed>`;
+
+function makePodcast(overrides: Partial<Podcast> = {}): Podcast {
+  return {
+    id: 'pod_1',
+    feedUrl: 'https://example.com/feed.xml',
+    title: 'Sample Podcast',
+    author: 'Author',
+    description: '',
+    artworkUrl: '',
+    categories: [],
+    explicit: false,
+    lastRefreshedAt: 0,
+    subscribedAt: 0,
+    updatedAt: 1000,
+    settings: { ...DEFAULT_PODCAST_SETTINGS },
+    ...overrides,
+  };
+}
+
+function makeEpisode(overrides: Partial<Episode> = {}): Episode {
+  return {
+    id: 'ep_1',
+    podcastId: 'pod_1',
+    guid: 'guid_1',
+    title: 'Episode 1',
+    description: '',
+    pubDate: 1_800_000_000_000,
+    durationMs: 20 * 60_000,
+    positionMs: 0,
+    mediaUrl: 'https://cdn.example.com/ep1.mp3',
+    mediaType: 'audio',
+    mimeType: 'audio/mpeg',
+    fileSizeBytes: 10_000_000,
+    isPlayed: false,
+    isStarred: false,
+    downloadStatus: 'not_downloaded',
+    downloadProgress: 0,
+    chapters: [],
+    bookmarks: [],
+    addedAt: 1_800_000_000_000,
+    ...overrides,
+  };
+}
+
+describe('AntennaPod-inspired Feed Parser', () => {
+  it('parses RSS 2.0 with Podcasting 2.0 tags, Podlove chapters, video detection, GUID deduplication, and undated pubDate=0', () => {
+    const res = parsePodcastFeedXml(SAMPLE_RSS, 'https://pinetech.example.com/feed.xml');
+    assert.equal(res.podcast.title, 'Pine Tech Weekly');
+    assert.equal(res.podcast.author, 'Forest Labs');
+    assert.equal(res.podcast.artworkUrl, 'https://pinetech.example.com/cover.jpg');
+    assert.equal(res.podcast.fundingUrl, 'https://pinetech.example.com/support');
+    assert.equal(res.podcast.fundingLabel, 'Support the Show');
+    assert.deepEqual(res.podcast.categories, ['Technology']);
+
+    // Deduplicated: 3 unique items, duplicate guid ignored
+    assert.equal(res.episodes.length, 3);
+
+    const ep10 = res.episodes[0];
+    assert.equal(ep10.guid, 'ep-10-guid');
+    assert.equal(ep10.mediaType, 'audio');
+    assert.equal(ep10.durationMs, (3600 + 15 * 60 + 30) * 1000);
+    assert.equal(ep10.season, 2);
+    assert.equal(ep10.episodeNumber, 10);
+    assert.equal(ep10.chaptersUrl, 'https://cdn.example.com/ep10.chapters.json');
+    assert.equal(ep10.transcriptUrl, 'https://cdn.example.com/ep10.srt');
+    assert.equal(ep10.chapters.length, 3);
+    assert.equal(ep10.chapters[1].title, 'RSS Architecture');
+    assert.equal(ep10.chapters[1].startMs, 600000);
+    assert.equal(ep10.chapters[1].endMs, 2700000);
+
+    const ep9 = res.episodes[1];
+    assert.equal(ep9.mediaType, 'video');
+    assert.equal(ep9.durationMs, 1800000);
+    assert.equal(ep9.chapters.length, 3);
+    assert.equal(ep9.chapters[1].title, 'Smart Playlists');
+    assert.equal(ep9.chapters[1].startMs, 330000);
+
+    // Undated item must NOT jump to Date.now() — pubDate stays 0
+    const undated = res.episodes[2];
+    assert.equal(undated.guid, 'ep-undated');
+    assert.equal(undated.pubDate, 0);
+  });
+
+  it('parses Atom 1.0 feeds with enclosure links', () => {
+    const res = parsePodcastFeedXml(SAMPLE_ATOM, 'https://atomradio.example.com/atom.xml');
+    assert.equal(res.podcast.title, 'Atom Radio');
+    assert.equal(res.podcast.author, 'Jane Doe');
+    assert.equal(res.episodes.length, 1);
+    assert.equal(res.episodes[0].mediaUrl, 'https://atomradio.example.com/ep1.m4a');
+    assert.equal(res.episodes[0].fileSizeBytes, 12000000);
+  });
+
+  it('parses Podcasting 2.0 JSON chapters and skips toc=false items', () => {
+    const chapters = parsePodcasting20JsonChapters({
+      version: '1.2.0',
+      chapters: [
+        { startTime: 0, title: 'Opening' },
+        { startTime: 120, title: 'Hidden Ad', toc: false },
+        { startTime: 300, title: 'Main Topic', img: 'https://cdn.example.com/ch2.png' },
+      ],
+    });
+    assert.equal(chapters.length, 2);
+    assert.equal(chapters[0].endMs, 300000);
+    assert.equal(chapters[1].imageUrl, 'https://cdn.example.com/ch2.png');
+  });
+
+  it('parses SRT and Podcasting 2.0 JSON transcripts', () => {
+    const srt = `1
+00:00:01,000 --> 00:00:04,500
+Hello Pine listeners!
+
+2
+00:00:05,000 --> 00:00:09,000
+<v Host>Welcome back.`;
+
+    const cues = parseTranscript(srt, 'application/srt');
+    assert.equal(cues.length, 2);
+    assert.equal(cues[0].startMs, 1000);
+    assert.equal(cues[1].speaker, 'Host');
+    assert.equal(cues[1].text, 'Welcome back.');
+
+    const jsonCues = parseTranscript(
+      JSON.stringify({
+        segments: [{ startTime: 12.5, endTime: 15, speaker: 'Guest', body: 'Great!' }],
+      }),
+      'application/json'
+    );
+    assert.equal(jsonCues.length, 1);
+    assert.equal(jsonCues[0].startMs, 12500);
+    assert.equal(jsonCues[0].speaker, 'Guest');
+  });
+
+  it('extracts show-notes chapters only when >= 2 markers exist', () => {
+    assert.equal(extractChaptersFromShowNotes('01:00 Only one').length, 0);
+    const ch = extractChaptersFromShowNotes('00:00 Intro\n12:30 - Deep Dive');
+    assert.equal(ch.length, 2);
+    assert.equal(ch[1].title, 'Deep Dive');
+  });
+});
+
+describe('OPML Importer & Exporter', () => {
+  it('round-trips podcasts, strips credentials, preserves case-sensitive query tokens, and handles empty body', () => {
+    const podcasts: Podcast[] = [
+      makePodcast({
+        id: 'pod_1',
+        feedUrl: 'https://user:secret@Example.COM/Feed?token=AbCdEf123',
+        title: 'Show & Tell',
+      }),
+      makePodcast({
+        id: 'pod_imp',
+        feedUrl: 'pine://imported-media',
+        title: 'Imported Media',
+        isImportedMedia: true,
+      }),
+    ];
+
+    const xml = exportOpml(podcasts);
+    assert.ok(xml.includes('Show &amp; Tell'));
+    assert.ok(!xml.includes('pine://imported-media'));
+    assert.ok(!xml.includes('secret'));
+    assert.ok(xml.includes('token=AbCdEf123'));
+
+    const parsed = parseOpml(xml);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].title, 'Show & Tell');
+    assert.equal(parsed[0].xmlUrl, 'https://example.com/Feed?token=AbCdEf123');
+
+    // Empty OPML body returns [] instead of throwing
+    assert.deepEqual(parseOpml('<opml version="2.0"><body /></opml>'), []);
+  });
+});
+
+describe('Downcast Smart Playlist Engine', () => {
+  const now = 1_800_000_000_000;
+  const day = 86_400_000;
+
+  const podHigh = makePodcast({
+    id: 'p_high',
+    feedUrl: 'https://a.example/feed',
+    title: 'News Daily',
+    settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 10 },
+  });
+  const podLow = makePodcast({
+    id: 'p_low',
+    feedUrl: 'https://b.example/feed',
+    title: 'Long History',
+    settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 50 },
+  });
+  const podcastsById = { [podHigh.id]: podHigh, [podLow.id]: podLow };
+
+  const episodes: Episode[] = [
+    makeEpisode({
+      id: 'e1',
+      podcastId: 'p_low',
+      pubDate: now - 1000,
+      durationMs: 75 * 60_000,
+      downloadStatus: 'downloaded',
+    }),
+    makeEpisode({
+      id: 'e2',
+      podcastId: 'p_high',
+      pubDate: now - 2 * day,
+      durationMs: 12 * 60_000,
+      positionMs: 60_000,
+      downloadStatus: 'downloaded',
+    }),
+    makeEpisode({
+      id: 'e3',
+      podcastId: 'p_high',
+      pubDate: now - 15 * day,
+      isPlayed: true,
+      isStarred: true,
+      mediaType: 'video',
+    }),
+  ];
+
+  it('sorts by Podcast Priority then Newest and enforces Smart Playlist rules', () => {
+    const commute: Playlist = {
+      id: 'pl_commute',
+      name: 'Commute',
+      icon: 'car',
+      isSmart: true,
+      sortOrder: 'priority_then_newest',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'unplayed_or_in_progress',
+        downloadStatus: 'downloaded',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = evaluatePlaylist(commute, episodes, podcastsById, now);
+    assert.deepEqual(
+      result.map((e) => e.id),
+      ['e2', 'e1']
+    );
+  });
+
+  it('supports podcast include/exclude, duration, age, starred, video, play status threshold, and built-in playlists', () => {
+    assert.equal(getEpisodePlayStatus(makeEpisode({ positionMs: 0 })), 'unplayed');
+    assert.equal(getEpisodePlayStatus(makeEpisode({ positionMs: 500 })), 'in_progress');
+    assert.equal(getEpisodePlayStatus(makeEpisode({ isPlayed: true })), 'played');
+
+    const builtIns = createBuiltInPlaylists();
+    assert.equal(builtIns[0].id, 'pl_unplayed');
+    assert.equal(builtIns[0].name, 'Unplayed');
+    const starredPl = builtIns.find((p) => p.id === 'pl_starred')!;
+    assert.deepEqual(
+      evaluatePlaylist(starredPl, episodes, podcastsById, now).map((e) => e.id),
+      ['e3']
+    );
+
+    const shortRecent: Playlist = {
+      id: 'pl_short',
+      name: 'Quick',
+      icon: 'flash',
+      isSmart: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        podcastScope: 'exclude',
+        podcastIds: ['p_low'],
+        duration: 'under_15m',
+        age: '7d',
+      },
+      manualEpisodeIds: [],
+      displayOrder: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    assert.deepEqual(
+      evaluatePlaylist(shortRecent, episodes, podcastsById, now).map((e) => e.id),
+      ['e2']
+    );
+  });
+
+  it('preserves explicit manual ordering in manual playlists', () => {
+    const manual: Playlist = {
+      id: 'pl_manual',
+      name: 'Road Trip',
+      icon: 'list',
+      isSmart: false,
+      sortOrder: 'manual',
+      continuousPlay: true,
+      manualEpisodeIds: ['e3', 'e1'],
+      displayOrder: 2,
+      createdAt: now,
+      updatedAt: now,
+    };
+    assert.deepEqual(
+      evaluatePlaylist(manual, episodes, podcastsById, now).map((e) => e.id),
+      ['e3', 'e1']
+    );
+  });
+});
+
+describe('Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules', () => {
+  const now = 1_800_000_000_000;
+  const hour = 3_600_000;
+
+  const basePod = makePodcast({
+    id: 'pod_r',
+    feedUrl: 'https://r.example/feed',
+    title: 'Daily Show',
+    settings: {
+      ...DEFAULT_PODCAST_SETTINGS,
+      autoDownload: 'latest_1',
+      episodesToKeep: '1',
+      autoDeletePlayed: 'after_24h',
+      playbackSpeed: 2.5,
+      skipIntroSeconds: 30,
+    },
+  });
+
+  it('resolves per-podcast overrides and clamps native audio vs video speed ceilings', () => {
+    const pb = resolveEffectivePlaybackRules(basePod, DEFAULT_GLOBAL_SETTINGS);
+    assert.equal(pb.playbackSpeed, 2.0); // Audio ceiling is 2.0x in expo-audio SDK 58
+    assert.equal(clampSpeedForMediaType(2.5, 'audio'), 2.0);
+    assert.equal(clampSpeedForMediaType(2.5, 'video'), 2.5);
+    assert.equal(clampSpeedForMediaType(5.0, 'video'), 3.0);
+    assert.equal(pb.skipIntroSeconds, 30);
+
+    const dl = resolveEffectiveDownloadRules(basePod, DEFAULT_GLOBAL_SETTINGS);
+    assert.equal(dl.autoDownload, 'latest_1');
+    assert.equal(dl.episodesToKeep, '1');
+  });
+
+  it('protects starred, active, manually-downloaded, and unknown-playedAt episodes during retention cleanup', () => {
+    const eps: Episode[] = [
+      makeEpisode({
+        id: 'ep_new_not_dl',
+        podcastId: 'pod_r',
+        pubDate: now - hour,
+        downloadStatus: 'not_downloaded',
+      }),
+      makeEpisode({
+        id: 'ep_auto_latest',
+        podcastId: 'pod_r',
+        pubDate: now - 2 * hour,
+        downloadStatus: 'downloaded',
+        downloadedAutomatically: true,
+      }),
+      makeEpisode({
+        id: 'ep_auto_excess',
+        podcastId: 'pod_r',
+        pubDate: now - 3 * hour,
+        downloadStatus: 'downloaded',
+        downloadedAutomatically: true,
+      }),
+      makeEpisode({
+        id: 'ep_manual_protected',
+        podcastId: 'pod_r',
+        pubDate: now - 4 * hour,
+        downloadStatus: 'downloaded',
+        downloadedAutomatically: false, // user manually downloaded -> protected from episodesToKeep!
+      }),
+      makeEpisode({
+        id: 'ep_starred',
+        podcastId: 'pod_r',
+        pubDate: now - 5 * hour,
+        isStarred: true,
+        downloadStatus: 'downloaded',
+        downloadedAutomatically: true,
+      }),
+      makeEpisode({
+        id: 'ep_played_old',
+        podcastId: 'pod_r',
+        pubDate: now - 6 * hour,
+        isPlayed: true,
+        playedAt: now - 48 * hour,
+        downloadStatus: 'downloaded',
+        downloadedAutomatically: true,
+      }),
+      makeEpisode({
+        id: 'ep_played_no_timestamp',
+        podcastId: 'pod_r',
+        pubDate: now - 7 * hour,
+        isPlayed: true,
+        playedAt: undefined, // unknown playedAt -> must NOT immediately delete under after_24h!
+        downloadStatus: 'downloaded',
+        downloadedAutomatically: false,
+      }),
+    ];
+
+    assert.deepEqual(
+      selectEpisodesForAutoDownload(basePod, eps, DEFAULT_GLOBAL_SETTINGS),
+      ['ep_new_not_dl']
+    );
+
+    // Initial subscribe with autoDownload='all_new' caps to latest 1 instead of entire back catalog
+    const allNewPod: Podcast = {
+      ...basePod,
+      settings: { ...basePod.settings, autoDownload: 'all_new' },
+    };
+    const twoUnplayed = [
+      makeEpisode({ id: 'ep_newest', podcastId: 'pod_r', pubDate: now - hour }),
+      makeEpisode({ id: 'ep_older', podcastId: 'pod_r', pubDate: now - 10 * hour }),
+    ];
+    assert.deepEqual(
+      selectEpisodesForAutoDownload(allNewPod, twoUnplayed, DEFAULT_GLOBAL_SETTINGS, undefined, {
+        isInitialSubscribe: true,
+      }),
+      ['ep_newest']
+    );
+
+    const cleanupIds = selectEpisodesForRetentionCleanup(
+      basePod,
+      eps,
+      DEFAULT_GLOBAL_SETTINGS,
+      null,
+      now
+    );
+    // ep_auto_excess trimmed by episodesToKeep=1; ep_played_old purged by after_24h;
+    // ep_played_no_timestamp trimmed by episodesToKeep=1 (played & beyond cap),
+    // while ep_manual_protected (unplayed manual download) & ep_starred are PROTECTED.
+    assert.deepEqual(cleanupIds.sort(), [
+      'ep_auto_excess',
+      'ep_played_no_timestamp',
+      'ep_played_old',
+    ]);
+
+    // With episodesToKeep='all', delayed autoDeletePlayed='after_24h' MUST skip unknown playedAt!
+    const keepAllPod: Podcast = {
+      ...basePod,
+      settings: { ...basePod.settings, episodesToKeep: 'all' },
+    };
+    const playedOnlyCleanup = selectEpisodesForRetentionCleanup(
+      keepAllPod,
+      eps,
+      DEFAULT_GLOBAL_SETTINGS,
+      null,
+      now
+    );
+    assert.deepEqual(playedOnlyCleanup, ['ep_played_old']);
+  });
+
+  it('selects smart playlist auto-download candidates when autoDownloadMatching is true', () => {
+    const pl: Playlist = {
+      id: 'pl_auto',
+      name: 'Auto Commute',
+      icon: 'car',
+      isSmart: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: {
+        ...DEFAULT_SMART_RULES,
+        playStatus: 'unplayed',
+        autoDownloadMatching: true,
+      },
+      manualEpisodeIds: [],
+      displayOrder: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const eps = [
+      makeEpisode({ id: 'a1', podcastId: 'pod_r', downloadStatus: 'not_downloaded' }),
+      makeEpisode({ id: 'a2', podcastId: 'pod_r', downloadStatus: 'downloaded' }),
+    ];
+    const ids = selectSmartPlaylistAutoDownloadIds(
+      [pl],
+      eps,
+      { [basePod.id]: basePod },
+      5
+    );
+    assert.deepEqual(ids, ['a1']);
+  });
+});
+
+describe('Adaptive Battery-Friendly Background Refresh Scheduler', () => {
+  const now = 1_800_000_000_000;
+  const hour = 3_600_000;
+  const day = 86_400_000;
+
+  it('infers cadence, keeps daily shows crisp, relaxes dormant (>90d) shows to 24h, and backs off errors', () => {
+    const dailyEps = [0, 1, 2, 3].map((d) =>
+      makeEpisode({ id: `d_${d}`, pubDate: now - d * day })
+    );
+    assert.equal(estimatePodcastCadenceMs(dailyEps), day);
+
+    const dailyNext = computeNextRefreshAtSuccess({
+      podcastEpisodes: dailyEps,
+      baseIntervalMinutes: 60,
+      adaptiveEnabled: true,
+      nowMs: now,
+    });
+    assert.equal(dailyNext.nextRefreshAt, now + 30 * 60_000); // Daily show stays crisp (<= 30m)
+
+    const dormantEps = [makeEpisode({ id: 'old', pubDate: now - 120 * day })];
+    const dormantNext = computeNextRefreshAtSuccess({
+      podcastEpisodes: dormantEps,
+      baseIntervalMinutes: 60,
+      adaptiveEnabled: true,
+      nowMs: now,
+    });
+    assert.equal(dormantNext.nextRefreshAt, now + DORMANT_INTERVAL_MS);
+
+    const err1 = computeNextRefreshAtError(0, now);
+    const err2 = computeNextRefreshAtError(err1.consecutiveErrors, now);
+    const err3 = computeNextRefreshAtError(err2.consecutiveErrors, now);
+    assert.equal(err1.nextRefreshAt - now, 5 * 60_000);
+    assert.equal(err2.nextRefreshAt - now, 15 * 60_000);
+    assert.equal(err3.nextRefreshAt - now, 60 * 60_000);
+
+    // Due podcast selection prioritizes priority & skips fresh shows and imported media
+    const dueHigh = makePodcast({
+      id: 'p_high',
+      nextRefreshAt: now - 1000,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 1 },
+    });
+    const dueLow = makePodcast({
+      id: 'p_low',
+      nextRefreshAt: now - 5000,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 20 },
+    });
+    const fresh = makePodcast({
+      id: 'p_fresh',
+      nextRefreshAt: now + hour,
+    });
+    const imported = makePodcast({
+      id: 'p_imp',
+      isImportedMedia: true,
+      nextRefreshAt: 0,
+    });
+    const due = selectDuePodcasts([dueLow, fresh, imported, dueHigh], 60, now);
+    assert.deepEqual(
+      due.map((p) => p.id),
+      ['p_high', 'p_low']
+    );
+  });
+});
+
+describe('Pear / Holepunch Zero-Server P2P Sync CRDT Model', () => {
+  it('generates and parses 256-bit keys & spruce://pair (plus legacy pine://pair) links', () => {
+    const key = generatePearSyncKey();
+    assert.match(key, /^[0-9a-f]{64}$/);
+    const link = formatPearPairingLink(key);
+    assert.ok(link.startsWith('spruce://pair?key='));
+    assert.equal(parsePearPairingInput(link), key);
+    assert.equal(parsePearPairingInput(`pine://pair?key=${key}`), key);
+    assert.equal(parsePearPairingInput(key.toUpperCase()), key);
+    assert.throws(() => parsePearPairingInput('not-a-valid-key'));
+  });
+
+  it('merges subscriptions, tombstones, episode progress, bookmark unions, and playlists deterministically without leaking secrets', () => {
+    const podA = makePodcast({
+      id: 'pod_a',
+      feedUrl: 'https://ShowA.example/Feed?k=CaseSensitive',
+      title: 'Show A',
+      updatedAt: 2000,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, playbackSpeed: 1.5, hasPassword: true },
+    });
+    const epA = makeEpisode({
+      id: 'ep_a',
+      podcastId: 'pod_a',
+      guid: 'g1',
+      positionMs: 120_000,
+      updatedAt: 2000,
+      bookmarks: [{ id: 'bm_local', episodeId: 'ep_a', positionMs: 60_000, note: 'Local note', createdAt: 1500 }],
+    });
+
+    const local = buildLocalPearSnapshot({
+      deviceId: 'dev_ios',
+      podcasts: [podA],
+      episodes: [epA],
+      playlists: createBuiltInPlaylists(),
+      tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} },
+    });
+
+    // Security check: hasPassword / passwords never appear in snapshot
+    assert.ok(!JSON.stringify(local).includes('hasPassword'));
+
+    const remotePodB = makePodcast({
+      id: 'pod_b',
+      feedUrl: 'https://showb.example/rss',
+      title: 'Show B',
+      updatedAt: 3000,
+    });
+    const remoteEpA = makeEpisode({
+      id: 'ep_a_rem',
+      podcastId: 'pod_a',
+      guid: 'g1',
+      positionMs: 360_000, // newer position on Android phone
+      isStarred: true,
+      updatedAt: 4000,
+      bookmarks: [{ id: 'bm_remote', episodeId: 'ep_a_rem', positionMs: 300_000, note: 'Remote note', createdAt: 3500 }],
+    });
+    const customPl: Playlist = {
+      id: 'pl_custom_remote',
+      name: 'Workout',
+      icon: 'fitness',
+      isSmart: true,
+      sortOrder: 'newest_first',
+      continuousPlay: true,
+      rules: { ...DEFAULT_SMART_RULES, duration: 'under_30m' },
+      manualEpisodeIds: [],
+      displayOrder: 10,
+      createdAt: 3000,
+      updatedAt: 3000,
+    };
+
+    const remote = buildLocalPearSnapshot({
+      deviceId: 'dev_android',
+      podcasts: [podA, remotePodB],
+      episodes: [remoteEpA],
+      playlists: [customPl],
+      tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} },
+    });
+
+    const res = mergePearSnapshots(local, remote);
+    assert.equal(res.changed, true);
+    assert.deepEqual(
+      res.feedsToSubscribe.map((f) => f.feedUrl),
+      ['https://showb.example/rss']
+    );
+    assert.equal(res.episodeStatesToApply.length, 1);
+    assert.equal(res.episodeStatesToApply[0].positionMs, 360_000);
+    assert.equal(res.episodeStatesToApply[0].isStarred, true);
+    // Bookmarks from BOTH devices are preserved (CRDT set union)!
+    assert.deepEqual(
+      res.episodeStatesToApply[0].bookmarks.map((b) => b.id),
+      ['bm_local', 'bm_remote']
+    );
+    assert.deepEqual(
+      res.playlistsToUpsert.map((p) => p.id),
+      ['pl_custom_remote']
+    );
+
+    // Bookmark deletion tombstones & unplay propagation work cleanly across devices
+    const localUnplayed = buildLocalPearSnapshot({
+      deviceId: 'dev_ios',
+      podcasts: [podA],
+      episodes: [
+        makeEpisode({
+          id: 'ep_a',
+          podcastId: 'pod_a',
+          guid: 'g1',
+          isPlayed: false,
+          positionMs: 0,
+          updatedAt: 5000,
+          bookmarks: [],
+        }),
+      ],
+      playlists: [],
+      tombstones: {
+        unsubscribedFeeds: {},
+        deletedPlaylists: {},
+        deletedBookmarks: { bm_remote: 5000 },
+      },
+    });
+    assert.equal(Object.keys(localUnplayed.episodes).length, 1);
+    const mergeBack = mergePearSnapshots(remote, localUnplayed);
+    assert.equal(mergeBack.episodeStatesToApply.length, 1);
+    assert.equal(mergeBack.episodeStatesToApply[0].isPlayed, false);
+    assert.deepEqual(mergeBack.episodeStatesToApply[0].bookmarks, []);
+    assert.equal(mergeBack.mergedTombstones.deletedBookmarks.bm_remote, 5000);
+  });
+});
+
+describe('Formatters, Security Scopes, HTML Links & Strictly Validated Backup', () => {
+  it('safely handles invalid Unicode entities, named HTML entities, durations, speed-adjusted remaining time, and safeDecodeParam', () => {
+    assert.equal(formatTimeMs(3661_000), '1:01:01');
+    assert.equal(formatDurationCompact(5_400_000), '1h 30m');
+    assert.equal(formatRemainingCompact(3_600_000, 0, 2.0), '30m');
+    assert.equal(formatRemainingCompact(3_600_000, 120_000, 2.0), '29m left');
+    assert.equal(parseDurationToMs('01:02:03'), 3723_000);
+    assert.equal(parseDurationToMs('1h 2m 3s'), 3723_000);
+    assert.equal(parseDurationToMs('90m'), 5400_000);
+
+    // Invalid code point must NOT throw RangeError — replaces with U+FFFD per HTML5 spec
+    assert.equal(
+      stripHtmlToText('Safe &#1114112; &#x110000; &mdash; &rsquo;ok'),
+      'Safe \uFFFD \uFFFD — ’ok'
+    );
+
+    // Malformed percent encoding must NOT throw URIError
+    assert.equal(safeDecodeParam('%E0%A4%A'), '%E0%A4%A');
+  });
+
+  it('preserves case-sensitive tokens in normalizeFeedUrl, strips embedded credentials, and scopes Basic Auth to HTTPS same-origin', () => {
+    assert.equal(
+      normalizeFeedUrl('HTTPS://user:pass@Feeds.Example.COM/Path/Feed?Token=AbC123'),
+      'https://feeds.example.com/Path/Feed?Token=AbC123'
+    );
+    const extracted = extractCredentialsFromUrl('https://alice:pw%21@private.example.com/rss');
+    assert.equal(extracted.username, 'alice');
+    assert.equal(extracted.password, 'pw!');
+    assert.equal(extracted.cleanUrl, 'https://private.example.com/rss');
+
+    assert.equal(buildBasicAuthHeader('user', 'pass'), 'Basic dXNlcjpwYXNz');
+    // Same HTTPS origin -> allowed
+    assert.equal(
+      buildScopedBasicAuthHeader(
+        'https://private.example.com/media/ep1.mp3',
+        'https://private.example.com/feed.xml',
+        'user',
+        'pass'
+      ),
+      'Basic dXNlcjpwYXNz'
+    );
+    // Different host (CDN redirect) -> blocked (no credential leakage!)
+    assert.equal(
+      buildScopedBasicAuthHeader(
+        'https://thirdparty-cdn.example.net/ep1.mp3',
+        'https://private.example.com/feed.xml',
+        'user',
+        'pass'
+      ),
+      undefined
+    );
+    // Cleartext HTTP -> blocked
+    assert.equal(
+      buildScopedBasicAuthHeader(
+        'http://private.example.com/ep1.mp3',
+        'http://private.example.com/feed.xml',
+        'user',
+        'pass'
+      ),
+      undefined
+    );
+  });
+
+  it('preserves HTML <a href> hyperlinks, strips trailing punctuation, and bounds timestamps by duration', () => {
+    const htmlTokens = tokenizeShowNotesHtml(
+      '<p>Read <a href="https://docs.pears.com/">Pear Docs</a> at 05:00 (not 99:00)!</p>',
+      '',
+      600_000 // 10 min episode
+    );
+    const link = htmlTokens.find((t) => t.type === 'url');
+    assert.equal(link?.value, 'Pear Docs');
+    assert.equal(link?.href, 'https://docs.pears.com/');
+    const ts = htmlTokens.filter((t) => t.type === 'timestamp');
+    assert.equal(ts.length, 1);
+    assert.equal(ts[0].ms, 300_000);
+
+    // Balanced parentheses in Wikipedia-style URLs
+    const plain = tokenizeShowNotes('See (https://en.wikipedia.org/wiki/Podcast_(audio)).');
+    assert.equal(
+      plain.find((t) => t.type === 'url')?.value,
+      'https://en.wikipedia.org/wiki/Podcast_(audio)'
+    );
+  });
+
+  it('serializes backups cleanly and rejects malformed backup payloads before mutation', () => {
+    const json = serializePineBackup(
+      DEFAULT_GLOBAL_SETTINGS,
+      [makePodcast()],
+      [],
+      createBuiltInPlaylists()
+    );
+    const restored = parsePineBackup(json);
+    assert.equal(restored.schemaVersion, 1);
+    assert.equal(restored.podcasts.length, 1);
+    assert.ok(restored.playlists.length >= 6);
+
+    assert.throws(() => parsePineBackup('{"schemaVersion": 999}'));
+    assert.throws(() => parsePineBackup('{"schemaVersion": 1, "podcasts": "bad"}'));
+  });
+
+  it('allows Wi-Fi, VPN/UNKNOWN, and cellular (when Wi-Fi Only disabled) while blocking offline and cellular-only under Wi-Fi Only', () => {
+    // Wi-Fi with VPN / Private Relay reports UNKNOWN on iOS NWPathMonitor -> MUST allow!
+    assert.equal(
+      evaluateNetworkDownloadPolicy({ isConnected: true, type: 'UNKNOWN' }, true).allowed,
+      true
+    );
+    assert.equal(
+      evaluateNetworkDownloadPolicy({ isConnected: true, type: 'VPN' }, true).allowed,
+      true
+    );
+    assert.equal(
+      evaluateNetworkDownloadPolicy({ isConnected: true, type: 'WIFI' }, true).allowed,
+      true
+    );
+    // Cellular blocked ONLY when wifiOnly === true
+    const celBlocked = evaluateNetworkDownloadPolicy(
+      { isConnected: true, type: 'CELLULAR' },
+      true
+    );
+    assert.equal(celBlocked.allowed, false);
+    assert.equal(celBlocked.wifiBlocked, true);
+    assert.equal(
+      getNetworkDownloadBlockKind({ isConnected: true, type: 'CELLULAR' }, true),
+      'wifi_only'
+    );
+    // Cellular ALLOWED when wifiOnly === false!
+    assert.equal(
+      evaluateNetworkDownloadPolicy({ isConnected: true, type: 'CELLULAR' }, false).allowed,
+      true
+    );
+    // Strictly offline blocked either way (including isInternetReachable === false)
+    const offline = evaluateNetworkDownloadPolicy(
+      { isConnected: false, type: 'NONE' },
+      false
+    );
+    assert.equal(offline.allowed, false);
+    assert.equal(offline.offline, true);
+    const unreachable = evaluateNetworkDownloadPolicy(
+      { isConnected: true, isInternetReachable: false, type: 'WIFI' },
+      false
+    );
+    assert.equal(unreachable.allowed, false);
+    assert.equal(unreachable.offline, true);
+    assert.equal(
+      evaluateNetworkStreamPolicy({ isConnected: true, type: 'CELLULAR' }, true).allowed,
+      false
+    );
+    assert.equal(
+      evaluateNetworkStreamPolicy({ isConnected: true, type: 'UNKNOWN' }, true).allowed,
+      true
+    );
+  });
+
+  it('maps Downcast -3..+3 volume adjustment with true unity at 0 and formats Downcast fractional speeds', () => {
+    assert.equal(volumeFromAdjustment(-3), 0.4);
+    assert.equal(volumeFromAdjustment(-2), 0.6);
+    assert.equal(volumeFromAdjustment(-1), 0.8);
+    assert.equal(volumeFromAdjustment(0), 1.0);
+    assert.equal(volumeFromAdjustment(3), 1.0);
+    assert.equal(volumeFromAdjustment(-99), 0.4);
+    assert.equal(volumeFromAdjustment(99), 1.0);
+
+    assert.equal(formatSpeedFraction(1.0), '1X');
+    assert.equal(formatSpeedFraction(1.25), '1¼X');
+    assert.equal(formatSpeedFraction(1.5), '1½X');
+    assert.equal(formatSpeedFraction(1.75), '1¾X');
+    assert.equal(formatSpeedFraction(0.75), '¾X');
+    assert.equal(formatSpeedFraction(2.0), '2X');
+  });
+
+  it('Smart Speed preserves natural pauses, soft speech, and stereo panned guests, ignores empty frames, gently accelerates long dead air, wakes in 1 frame, and obeys dwell cooldown', () => {
+    const trimmer = new SilenceTrimmer();
+    trimmer.setEnabled(true);
+    trimmer.setLevel('gentle');
+    trimmer.setBaseRate(1.0);
+
+    // Empty / buffering PCM frames MUST return null (never falsely treated as 0.0 silence!)
+    assert.equal(computePcmRms([]), null);
+    assert.equal(computePcmRms([{ frames: [] }]), null);
+
+    // Stereo panned guest (left channel completely silent, right channel talking) MUST NOT be silence
+    const pannedStereoRms = computePcmRms([
+      { frames: [0, 0, 0, 0, 0, 0, 0, 0] },
+      { frames: [0.12, -0.12, 0.14, -0.14, 0.12, -0.12, 0.14, -0.14] },
+    ]);
+    assert.ok(pannedStereoRms !== null && pannedStereoRms > 0.1);
+
+    const deadAirRms = computePcmRms([{ frames: [0.001, -0.001, 0.001, -0.001] }])!; // ~ -60 dBFS
+    const softSpeechRms = 0.016; // ~ -35.9 dBFS (quiet speaker / trailing consonant)
+    const normalSpeechRms = 0.2; // ~ -14 dBFS
+
+    // Gentle boost is smooth 1.45x (balanced 1.6x, strong 1.75x)
+    assert.equal(computeTrimBoostRate(1.0, 'gentle'), 1.45);
+    assert.equal(computeTrimBoostRate(1.0, 'balanced'), 1.6);
+    assert.equal(computeTrimBoostRate(1.0, 'strong'), 1.75);
+
+    // Normal speech and soft -36 dBFS speech NEVER trigger silence trimming
+    let out = trimmer.processRms(normalSpeechRms, 1000);
+    assert.equal(out.isTrimming, false);
+    assert.equal(out.nextRate, null);
+    assert.equal(out.seekForwardSec, 0);
+
+    for (let t = 1100; t <= 2000; t += 100) {
+      out = trimmer.processRms(softSpeechRms, t);
+      assert.equal(out.isTrimming, false, `soft speech at -36 dBFS should never clip at t=${t}`);
+      assert.equal(out.nextRate, null);
+    }
+
+    // Normal 250–400ms inter-word breathing pauses stay completely untouched (onset is 550ms on Gentle)
+    out = trimmer.processRms(deadAirRms, 2100);
+    assert.equal(out.isTrimming, false);
+    out = trimmer.processRms(deadAirRms, 2350);
+    assert.equal(out.isTrimming, false);
+    out = trimmer.processRms(deadAirRms, 2500);
+    assert.equal(out.isTrimming, false);
+
+    // Genuine dead air (>= 550ms) activates gentle 1.45x boost with ZERO seek skips
+    out = trimmer.processRms(deadAirRms, 2700);
+    assert.equal(out.isTrimming, true);
+    assert.equal(out.nextRate, 1.45);
+    assert.equal(out.seekForwardSec, 0);
+
+    // Continued dead air accumulates exact wall-clock time saved: dtMs * (appliedRate / baseRate - 1)
+    out = trimmer.processRms(deadAirRms, 2880);
+    assert.equal(out.isTrimming, true);
+    assert.equal(out.seekForwardSec, 0);
+    assert.ok(
+      Math.abs(out.savedDeltaMs - 180 * (1.45 / 1.0 - 1)) < 0.01,
+      `expected exact wall-clock saved time 81ms, got ${out.savedDeltaMs}`
+    );
+
+    // First speech frame snaps back to baseRate immediately (0ms lag)
+    out = trimmer.processRms(softSpeechRms, 2920);
+    assert.equal(out.isTrimming, false);
+    assert.equal(out.nextRate, 1.0);
+
+    // Post-wake 650ms dwell cooldown prevents AVPlayer rate chatter between words
+    out = trimmer.processRms(deadAirRms, 3000);
+    assert.equal(out.isTrimming, false);
+    out = trimmer.processRms(deadAirRms, 3500);
+    assert.equal(out.isTrimming, false);
+  });
+});
+
+describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS & Cloud Backup', () => {
+  it('computes RFC 3174 / FIPS 180-4 SHA-1 vectors and signs Podcast Index API v1.0 headers accurately', () => {
+    // Official FIPS 180-4 SHA-1 test vectors
+    assert.equal(sha1Hex(''), 'da39a3ee5e6b4b0d3255bfef95601890afd80709');
+    assert.equal(sha1Hex('abc'), 'a9993e364706816aba3e25717850c26c9cd0d89d');
+    assert.equal(
+      sha1Hex('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'),
+      '84983e441c3bd26ebaae4aa1f95129e5e54670f1'
+    );
+    // Multi-byte UTF-8 + emoji surrogate pair verified byte-for-byte against OpenSSL SHA-1
+    assert.equal(
+      sha1Hex('pine🌲'),
+      createHash('sha1').update('pine🌲', 'utf8').digest('hex')
+    );
+    assert.equal(
+      sha1Hex('a'.repeat(1000)),
+      createHash('sha1').update('a'.repeat(1000), 'utf8').digest('hex')
+    );
+
+    const headers = buildPodcastIndexHeaders(
+      { apiKey: 'testKey', apiSecret: 'testSecret' },
+      1700000000
+    );
+    assert.equal(headers['X-Auth-Key'], 'testKey');
+    assert.equal(headers['X-Auth-Date'], '1700000000');
+    assert.equal(headers.Authorization, sha1Hex('testKeytestSecret1700000000'));
+    assert.ok(headers['User-Agent'].includes('SprucePodcastPlayer'));
+  });
+
+  it('merges multi-source directory results by normalized feed URL and upgrades Apple artwork resolution', () => {
+    assert.equal(
+      upgradeArtworkResolution('https://is1-ssl.mzstatic.com/image/thumb/Podcasts/v4/aa/bb/100x100bb.jpg'),
+      'https://is1-ssl.mzstatic.com/image/thumb/Podcasts/v4/aa/bb/600x600bb.jpg'
+    );
+    // Protocol-relative mzstatic thumbnail normalizes scheme AND upgrades resolution
+    assert.equal(
+      upgradeArtworkResolution('//is1-ssl.mzstatic.com/image/170x170bb.png'),
+      'https://is1-ssl.mzstatic.com/image/600x600bb.png'
+    );
+    // High-res mzstatic artwork (>=600px) is NEVER downgraded
+    assert.equal(
+      upgradeArtworkResolution('https://is1-ssl.mzstatic.com/image/1400x1400bb.jpg'),
+      'https://is1-ssl.mzstatic.com/image/1400x1400bb.jpg'
+    );
+    assert.equal(
+      upgradeArtworkResolution('//cdn.example.com/art.png'),
+      'https://cdn.example.com/art.png'
+    );
+    assert.equal(upgradeArtworkResolution(''), '');
+
+    const primary = [
+      {
+        id: 'pi_1',
+        title: 'Pine Video Live',
+        author: '',
+        artworkUrl: '',
+        feedUrl: 'HTTPS://Feeds.Example.COM/Show.xml',
+        genres: ['Technology'],
+        hasVideo: true,
+        source: 'podcastindex' as const,
+      },
+    ];
+    const secondary = [
+      {
+        id: 'it_1',
+        title: 'Pine Video Live (Apple)',
+        author: 'Forest Studios',
+        artworkUrl: 'https://is1-ssl.mzstatic.com/image/100x100bb.jpg',
+        feedUrl: 'https://feeds.example.com/Show.xml',
+        genres: ['Tech'],
+        episodeCount: 42,
+        source: 'itunes' as const,
+      },
+      {
+        id: 'fyyd_2',
+        title: 'Audio Only Show',
+        author: 'Host B',
+        artworkUrl: 'https://cdn.example.com/b.jpg',
+        feedUrl: 'https://feeds.example.com/audio.xml',
+        genres: ['News'],
+        source: 'fyyd' as const,
+      },
+    ];
+
+    const merged = mergeDirectoryResults(primary, secondary, 10);
+    assert.equal(merged.length, 2);
+    // Deduped entry preserves Podcast Index title & video flag while backfilling author & upgraded artwork from Apple!
+    assert.equal(merged[0].title, 'Pine Video Live');
+    assert.equal(merged[0].author, 'Forest Studios');
+    assert.equal(
+      merged[0].artworkUrl,
+      'https://is1-ssl.mzstatic.com/image/600x600bb.jpg'
+    );
+    assert.equal(merged[0].hasVideo, true);
+    assert.equal(merged[0].episodeCount, 42);
+    assert.equal(merged[1].id, 'fyyd_2');
+  });
+
+  it('parses podcast:images srcset, media:group thumbnails/video, podcast:alternateEnclosure dual audio/video, and HLS .m3u8 streams', () => {
+    const dualFeedXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+  xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+  xmlns:podcast="https://podcastindex.org/namespace/1.0"
+  xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Dual Format Show</title>
+    <podcast:images srcset="https://cdn.example.com/cover-400.jpg 400w, https://cdn.example.com/cover-1500.jpg 1500w" />
+    <itunes:image href="https://cdn.example.com/fallback.jpg" />
+    <item>
+      <title>Ep 1: Audio with Alternate HD Video</title>
+      <guid>dual-1</guid>
+      <enclosure url="https://cdn.example.com/ep1.mp3" length="24000000" type="audio/mpeg" />
+      <podcast:alternateEnclosure type="video/mp4" length="180000000" bitrate="2500000">
+        <podcast:source uri="https://cdn.example.com/ep1-1080p.mp4" />
+      </podcast:alternateEnclosure>
+      <podcast:alternateEnclosure type="video/mp4" length="90000000" bitrate="1000000">
+        <podcast:source uri="https://cdn.example.com/ep1-720p.mp4" />
+      </podcast:alternateEnclosure>
+    </item>
+    <item>
+      <title>Ep 2: Media Group Video + Thumbnail</title>
+      <guid>mg-2</guid>
+      <media:group>
+        <media:content url="https://cdn.example.com/ep2.m4v" type="video/x-m4v" medium="video" duration="1234" />
+        <media:thumbnail url="https://cdn.example.com/ep2-sm.jpg" width="320" />
+        <media:thumbnail url="https://cdn.example.com/ep2-hd.jpg" width="1280" />
+      </media:group>
+    </item>
+    <item>
+      <title>Ep 3: Adaptive HLS Stream</title>
+      <guid>hls-3</guid>
+      <enclosure url="https://stream.example.com/ep3/master.m3u8?token=abc" type="application/vnd.apple.mpegurl" />
+    </item>
+  </channel>
+</rss>`;
+
+    const parsed = parsePodcastFeedXml(dualFeedXml, 'https://dual.example.com/feed.xml');
+    // Highest-width podcast:images srcset wins
+    assert.equal(parsed.podcast.artworkUrl, 'https://cdn.example.com/cover-1500.jpg');
+    assert.equal(parsed.episodes.length, 3);
+
+    // Ep 1: Primary audio + highest-bitrate alternate video!
+    const ep1 = parsed.episodes[0];
+    assert.equal(ep1.mediaType, 'audio');
+    assert.equal(ep1.mediaUrl, 'https://cdn.example.com/ep1.mp3');
+    assert.equal(ep1.alternateMediaType, 'video');
+    assert.equal(ep1.alternateMediaUrl, 'https://cdn.example.com/ep1-1080p.mp4');
+    assert.equal(ep1.alternateMimeType, 'video/mp4');
+
+    // Ep 2: media:group video + largest media:thumbnail + duration fallback
+    const ep2 = parsed.episodes[1];
+    assert.equal(ep2.mediaType, 'video');
+    assert.equal(ep2.mediaUrl, 'https://cdn.example.com/ep2.m4v');
+    assert.equal(ep2.artworkUrl, 'https://cdn.example.com/ep2-hd.jpg');
+    assert.equal(ep2.durationMs, 1234000);
+
+    // Ep 3: HLS stream detected as video and flagged by isHlsStreamUrl
+    const ep3 = parsed.episodes[2];
+    assert.equal(ep3.mediaType, 'video');
+    assert.equal(isHlsStreamUrl(ep3.mediaUrl, ep3.mimeType), true);
+    assert.equal(isHlsStreamUrl('https://cdn.example.com/video.mp4', 'video/mp4'), false);
+    assert.equal(isHlsStreamUrl('https://cdn.example.com/manifest.mpd', ''), true);
+
+    // Cloudinary-style comma URLs inside srcset + multiple media:group blocks + relative Atom enclosure URL
+    const commaSrcsetXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Comma Art Show</title>
+    <podcast:images srcset="https://res.cloudinary.com/demo/image/upload/w_400,h_400/cover.jpg 400w, https://res.cloudinary.com/demo/image/upload/w_1400,h_1400,c_fill/cover.jpg 1400w" />
+    <item>
+      <title>Multi Group Ep</title>
+      <guid>mg-multi</guid>
+      <media:group><media:thumbnail url="https://cdn.example.com/sm.jpg" width="320" /></media:group>
+      <media:group><media:content url="https://cdn.example.com/vid.mp4" type="video/mp4" medium="video" /><media:thumbnail url="https://cdn.example.com/hd.jpg" width="1280" /></media:group>
+    </item>
+  </channel>
+</rss>`;
+    const commaParsed = parsePodcastFeedXml(commaSrcsetXml, 'https://comma.example.com/feed.xml');
+    assert.equal(
+      commaParsed.podcast.artworkUrl,
+      'https://res.cloudinary.com/demo/image/upload/w_1400,h_1400,c_fill/cover.jpg'
+    );
+    assert.equal(commaParsed.episodes.length, 1);
+    assert.equal(commaParsed.episodes[0].artworkUrl, 'https://cdn.example.com/hd.jpg');
+    assert.equal(commaParsed.episodes[0].mediaUrl, 'https://cdn.example.com/vid.mp4');
+
+    const relativeAtomXml = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Relative Atom</title>
+  <entry>
+    <id>rel-1</id>
+    <title>Rel Ep</title>
+    <link rel="enclosure" href="/media/ep1.mp3" type="audio/mpeg" />
+  </entry>
+</feed>`;
+    const relAtom = parsePodcastFeedXml(relativeAtomXml, 'https://atom.example.com/feeds/main.xml');
+    assert.equal(relAtom.episodes[0].mediaUrl, 'https://atom.example.com/media/ep1.mp3');
+
+    // audio/mp4 with .mp4 extension must stay 'audio', and alternateEnclosure must skip .torrent / magnet: / bittorrent
+    const audioMp4AndTorrentXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>Audio MP4 &amp; BitTorrent Filter Show</title>
+    <item>
+      <title>AAC-in-MP4 Audio Ep</title>
+      <guid>aac-mp4-1</guid>
+      <enclosure url="https://cdn.example.com/ep1.mp4" length="12000000" type="audio/mp4" />
+      <podcast:alternateEnclosure type="video/mp4" length="95000000" bitrate="2000000">
+        <podcast:source uri="https://cdn.example.com/ep1.torrent" contentType="application/x-bittorrent" />
+        <podcast:source uri="magnet:?xt=urn:btih:abcdef1234567890" contentType="application/x-bittorrent" />
+        <podcast:source uri="https://cdn.example.com/ep1-fallback.torrent" />
+        <podcast:source uri="https://cdn.example.com/ep1-hls/master.m3u8" contentType="application/vnd.apple.mpegurl" />
+      </podcast:alternateEnclosure>
+    </item>
+  </channel>
+</rss>`;
+    const mp4Parsed = parsePodcastFeedXml(
+      audioMp4AndTorrentXml,
+      'https://mp4.example.com/feed.xml'
+    );
+    assert.equal(mp4Parsed.episodes.length, 1);
+    assert.equal(mp4Parsed.episodes[0].mediaType, 'audio');
+    assert.equal(mp4Parsed.episodes[0].mimeType, 'audio/mp4');
+    assert.equal(
+      mp4Parsed.episodes[0].alternateMediaUrl,
+      'https://cdn.example.com/ep1-hls/master.m3u8'
+    );
+    assert.equal(mp4Parsed.episodes[0].alternateMediaType, 'video');
+    assert.equal(
+      mp4Parsed.episodes[0].alternateMimeType,
+      'application/vnd.apple.mpegurl'
+    );
+  });
+
+  it('flags private feeds with auth settings or query tokens and blocks external artwork lookup', async () => {
+    assert.equal(isPrivateFeedUrl('https://feeds.example.com/public.xml'), false);
+    assert.equal(
+      isPrivateFeedUrl('https://feeds.example.com/public.xml', {
+        username: '',
+        hasPassword: false,
+      }),
+      false
+    );
+    assert.equal(
+      isPrivateFeedUrl('https://www.patreon.com/rss/creator?auth=secret_token_xyz'),
+      true
+    );
+    assert.equal(
+      isPrivateFeedUrl('https://alice:pw@private.example.com/rss.xml'),
+      true
+    );
+    assert.equal(
+      isPrivateFeedUrl('https://private.example.com/rss.xml', { username: 'alice' }),
+      true
+    );
+    assert.equal(
+      isPrivateFeedUrl('https://private.example.com/rss.xml', { hasPassword: true }),
+      true
+    );
+
+    // Defense-in-depth: lookupFreshPodcastArtwork must return null immediately without calling fetch()
+    const origFetch = globalThis.fetch;
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      throw new Error('fetch should not be called for private feeds');
+    }) as typeof globalThis.fetch;
+    try {
+      const r1 = await lookupFreshPodcastArtwork(
+        'https://www.patreon.com/rss/creator?auth=secret_token_xyz',
+        {
+          titleHint: 'Private Patron Show',
+          podcastIndexCreds: { apiKey: 'k', apiSecret: 's' },
+        }
+      );
+      const r2 = await lookupFreshPodcastArtwork('https://private.example.com/feed.xml', {
+        titleHint: 'Password Show',
+        podcastIndexCreds: { apiKey: 'k', apiSecret: 's' },
+        settings: { hasPassword: true },
+      });
+      assert.equal(r1, null);
+      assert.equal(r2, null);
+      assert.equal(fetchCalled, false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('parses Podcasting 2.0 <podcast:value> channel and episode blocks end-to-end', () => {
+    const v4vXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>V4V Show</title>
+    <podcast:value type="lightning" method="keysend" suggested="0.00001">
+      <podcast:valueRecipient name="Host" type="lnaddress" address="host@example.com" split="90" />
+      <podcast:valueRecipient name="Host Infra" type="lnaddress" address="infra@example.com" split="10" fee="true" />
+    </podcast:value>
+    <item>
+      <title>Guest Episode</title>
+      <guid>v4v-ep-1</guid>
+      <enclosure url="https://cdn.example.com/ep1.mp3" length="10000" type="audio/mpeg" />
+      <podcast:value type="lightning" method="keysend">
+        <podcast:valueRecipient name="Host" type="lnaddress" address="host@example.com" split="50" />
+        <podcast:valueRecipient name="Guest" type="lnaddress" address="guest@example.com" split="50" />
+      </podcast:value>
+    </item>
+    <item>
+      <title>Regular Episode</title>
+      <guid>v4v-ep-2</guid>
+      <enclosure url="https://cdn.example.com/ep2.mp3" length="10000" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>`;
+    const parsed = parsePodcastFeedXml(v4vXml, 'https://v4v.example.com/feed.xml');
+    assert.equal(parsed.podcast.valueBlock?.recipients.length, 2);
+    assert.equal(parsed.podcast.valueBlock?.recipients[1].fee, true);
+    assert.equal(parsed.episodes[0].valueBlock?.recipients.length, 2);
+    assert.equal(parsed.episodes[0].valueBlock?.recipients[1].name, 'Guest');
+    assert.equal(parsed.episodes[1].valueBlock, undefined);
+  });
+
+  it('builds secret-free Cloud Backup snapshots respecting the 4 toggles and triggers auto-restore only on fresh replacement phones', () => {
+    const customSettings = {
+      ...DEFAULT_GLOBAL_SETTINGS,
+      cloudBackup: {
+        settings: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+        episodes: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+        podcasts: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+        playlists: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+      },
+      pearSync: { ...DEFAULT_GLOBAL_SETTINGS.pearSync, deviceId: 'dev_old', enabled: true, hasSyncKey: true },
+      gpodder: { ...DEFAULT_GLOBAL_SETTINGS.gpodder, hasPassword: true },
+    };
+    const pod = makePodcast({
+      id: 'p1',
+      feedUrl: 'https://user:secret@example.com/feed.xml',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true },
+    });
+    const ep = makeEpisode({ id: 'e1', podcastId: 'p1', positionMs: 45_000 });
+
+    const snap = buildCloudBackupSnapshot({
+      deviceId: 'dev_old',
+      settings: customSettings,
+      podcasts: [pod],
+      episodes: [ep],
+      playlists: createBuiltInPlaylists(),
+      unlockReceipt: {
+        invoiceId: 'inv_test_12345',
+        paidAt: 1_900_000_000_000,
+        amountSats: 3150,
+        signature: 'a'.repeat(64),
+      },
+      nowMs: 1_900_000_000_000,
+    });
+
+    const json = serializeCloudBackupSnapshot(snap);
+    assert.ok(!json.includes('secret'));
+    const parsed = parseCloudBackupSnapshot(json);
+    assert.equal(parsed.categories.settings.included, true);
+    assert.equal(parsed.categories.episodes.included, false);
+    assert.equal(parsed.episodeStates, undefined);
+    assert.equal(parsed.podcasts?.length, 1);
+    assert.equal(parsed.podcasts?.[0].settings.hasPassword, false);
+    assert.equal(parsed.settings?.pearSync.hasSyncKey, false);
+    assert.equal(parsed.unlockReceipt?.invoiceId, 'inv_test_12345');
+    assert.equal(parsed.unlockReceipt?.amountSats, 3150);
+
+    // Same device must NOT auto-restore
+    assert.equal(
+      shouldAutoRestoreCloudBackup({
+        snapshot: parsed,
+        localDeviceId: 'dev_old',
+        localPodcastCount: 0,
+        localCustomPlaylistCount: 0,
+      }),
+      false
+    );
+    // Replacement phone with empty SQLite MUST auto-restore!
+    assert.equal(
+      shouldAutoRestoreCloudBackup({
+        snapshot: parsed,
+        localDeviceId: 'dev_new_phone',
+        localPodcastCount: 0,
+        localCustomPlaylistCount: 0,
+      }),
+      true
+    );
+    // Device that already has shows in SQLite must NOT overwrite
+    assert.equal(
+      shouldAutoRestoreCloudBackup({
+        snapshot: parsed,
+        localDeviceId: 'dev_new_phone',
+        localPodcastCount: 2,
+        localCustomPlaylistCount: 0,
+      }),
+      false
+    );
+    // Receipt-only cloud snapshot still triggers auto-restore on a fresh replacement phone
+    const receiptOnlySnap = buildCloudBackupSnapshot({
+      deviceId: 'dev_old',
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        cloudBackup: {
+          settings: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+          episodes: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+          podcasts: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+          playlists: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+        },
+      },
+      podcasts: [],
+      episodes: [],
+      playlists: [],
+      unlockReceipt: {
+        invoiceId: 'inv_receipt_only',
+        paidAt: 1_900_000_000_000,
+        amountSats: 3150,
+        signature: 'b'.repeat(64),
+      },
+    });
+    assert.equal(
+      shouldAutoRestoreCloudBackup({
+        snapshot: receiptOnlySnap,
+        localDeviceId: 'dev_new_phone',
+        localPodcastCount: 0,
+        localCustomPlaylistCount: 0,
+      }),
+      true
+    );
+  });
+
+  it('computes 2-stage bidirectional Voice Boost & Leveling (loud down, quiet up, silence frozen), brickwall limiting, and per-podcast override', () => {
+    const hpf = designHighPassBiquad(48000);
+    assert.ok(Number.isFinite(hpf.b0) && hpf.b0 > 0.98 && hpf.b0 < 1.0);
+    assert.ok(hpf.b1 < -1.9);
+
+    const presence = designPeakingEqBiquad(48000, 3000, 0.85, 2.5);
+    assert.ok(Number.isFinite(presence.b0) && presence.b0 > 1.0);
+
+    // Stage 1 bidirectional AGC:
+    // - Loud shouting host (-8 dBFS) gets negative cut gain toward -16 dBFS
+    const loudTarget = computeBidirectionalAgcTargetDb(-8);
+    assert.ok(loudTarget !== null && loudTarget < -5 && loudTarget >= VOICE_BOOST_SPECS.maxCutDb);
+    // - Quiet remote guest (-32 dBFS) gets strong positive lift toward -16 dBFS
+    const quietTarget = computeBidirectionalAgcTargetDb(-32);
+    assert.ok(quietTarget !== null && quietTarget > 10 && quietTarget <= VOICE_BOOST_SPECS.maxBoostDb);
+    // - Room tone / silence (-60 dBFS) returns null (gain frozen so background hiss is NEVER pumped!)
+    assert.equal(computeBidirectionalAgcTargetDb(-60), null);
+    // - Fast peak protection kicks in above -6 dBFS
+    assert.equal(computePeakProtectionDb(-10), 0);
+    assert.ok(computePeakProtectionDb(-2) < -2.5);
+
+    // Brickwall limiter preserves normal signal cleanly and strictly bounds extreme peaks below -1 dBFS ceiling
+    assert.equal(applySoftLimiter(0.4), 0.4);
+    assert.equal(applySoftLimiter(-0.5), -0.5);
+    assert.ok(applySoftLimiter(3.5) <= VOICE_BOOST_SPECS.limiterCeilingLinear);
+    assert.ok(applySoftLimiter(-3.5) >= -VOICE_BOOST_SPECS.limiterCeilingLinear);
+
+    // Stateful VoiceBoostLeveler levels quiet speakers UP and loud speakers DOWN toward -16 dBFS
+    const quietLeveler = new VoiceBoostLeveler();
+    let quietRes = quietLeveler.processRms(0.025, 40); // ~ -32 dBFS
+    for (let i = 0; i < 60; i++) quietRes = quietLeveler.processRms(0.025, 40);
+    assert.ok(quietRes.agcGainDb > 9, `expected quiet speaker lift, got ${quietRes.agcGainDb} dB`);
+    assert.ok(
+      quietRes.outputDb > -21 && quietRes.outputDb < -14,
+      `expected quiet speaker leveled near -16 dBFS, got ${quietRes.outputDb} dBFS`
+    );
+
+    // Feeding -60 dBFS silence freezes gain instead of boosting hiss further
+    const gainBeforeSilence = quietLeveler.getCurrentGainDb();
+    const silenceRes = quietLeveler.processRms(0.001, 40);
+    assert.equal(silenceRes.gated, true);
+    assert.equal(quietLeveler.getCurrentGainDb(), gainBeforeSilence);
+
+    const loudLeveler = new VoiceBoostLeveler();
+    let loudRes = loudLeveler.processRms(0.4, 40); // ~ -8 dBFS
+    for (let i = 0; i < 40; i++) loudRes = loudLeveler.processRms(0.4, 40);
+    assert.ok(loudRes.agcGainDb < -5, `expected loud speaker cut, got ${loudRes.agcGainDb} dB`);
+    assert.ok(
+      loudRes.outputDb < -12 && loudRes.outputDb > -19,
+      `expected loud speaker leveled near -16 dBFS, got ${loudRes.outputDb} dBFS`
+    );
+    assert.ok(loudRes.targetLinearGain < 1.0 && loudRes.targetLinearGain >= 0.35);
+
+    // Per-podcast voiceBoost override cleanly beats GlobalSettings
+    const globalOn = { ...DEFAULT_GLOBAL_SETTINGS, voiceBoost: true };
+    const podOff = makePodcast({
+      id: 'pod_vb_off',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, voiceBoost: false },
+    });
+    const podInherit = makePodcast({
+      id: 'pod_vb_inh',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, voiceBoost: null },
+    });
+    assert.equal(resolveEffectivePlaybackRules(podOff, globalOn).voiceBoost, false);
+    assert.equal(resolveEffectivePlaybackRules(podInherit, globalOn).voiceBoost, true);
+  });
+
+  it('resolves relative <podcast:transcript> URLs in both RSS and Atom feeds and prefers srt/vtt/json', () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>Transcript Show</title>
+    <item>
+      <title>Relative Transcript Ep</title>
+      <guid>tr-1</guid>
+      <enclosure url="https://show.example.com/audio/ep1.mp3" length="1000" type="audio/mpeg" />
+      <podcast:transcript url="/transcripts/ep1.txt" type="text/plain" />
+      <podcast:transcript url="/transcripts/ep1.vtt" type="text/vtt" />
+    </item>
+  </channel>
+</rss>`;
+    const rssParsed = parsePodcastFeedXml(rssXml, 'https://show.example.com/feeds/rss.xml');
+    assert.equal(
+      rssParsed.episodes[0].transcriptUrl,
+      'https://show.example.com/transcripts/ep1.vtt'
+    );
+    assert.equal(rssParsed.episodes[0].transcriptType, 'text/vtt');
+
+    const atomXml = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <title>Atom Transcript Show</title>
+  <entry>
+    <id>atom-tr-1</id>
+    <title>Atom Ep</title>
+    <link rel="enclosure" href="/audio/ep1.mp3" type="audio/mpeg" />
+    <podcast:transcript url="captions/ep1.srt" type="application/srt" />
+  </entry>
+</feed>`;
+    const atomParsed = parsePodcastFeedXml(atomXml, 'https://atom.example.com/shows/feed.xml');
+    assert.equal(
+      atomParsed.episodes[0].transcriptUrl,
+      'https://atom.example.com/shows/captions/ep1.srt'
+    );
+
+    // Invalid/non-HTTP preferred transcript is skipped so later valid application/x-subrip wins
+    const subripXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>Subrip Show</title>
+    <item>
+      <title>Subrip Ep</title>
+      <guid>subrip-1</guid>
+      <enclosure url="https://show.example.com/ep1.mp3" length="1000" type="audio/mpeg" />
+      <podcast:transcript url="javascript:alert(1)" type="application/json" />
+      <podcast:transcript url="/subs/ep1.txt" type="text/plain" />
+      <podcast:transcript url="/subs/ep1.srt" type="application/x-subrip" />
+    </item>
+  </channel>
+</rss>`;
+    const subripParsed = parsePodcastFeedXml(subripXml, 'https://show.example.com/feed.xml');
+    assert.equal(
+      subripParsed.episodes[0].transcriptUrl,
+      'https://show.example.com/subs/ep1.srt'
+    );
+    assert.equal(subripParsed.episodes[0].transcriptType, 'application/x-subrip');
+  });
+
+  it('includes optional Pine Notes creditKey in Cloud Backup snapshots and triggers auto-restore on fresh devices', () => {
+    const notesKeySnap = buildCloudBackupSnapshot({
+      deviceId: 'dev_old',
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        cloudBackup: {
+          settings: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+          episodes: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+          podcasts: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+          playlists: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
+        },
+      },
+      podcasts: [],
+      episodes: [],
+      playlists: [],
+      notesCreditKey: 'pine_AbCdEf0123456789_-XyZ',
+    });
+    const parsed = parseCloudBackupSnapshot(serializeCloudBackupSnapshot(notesKeySnap));
+    assert.equal(parsed.app, 'Spruce');
+    assert.equal(parsed.notesCreditKey, 'pine_AbCdEf0123456789_-XyZ');
+    // Legacy 'Pine Podcast Player' cloud backups continue to parse seamlessly
+    const legacyParsed = parseCloudBackupSnapshot(
+      JSON.stringify({ ...notesKeySnap, app: 'Pine Podcast Player' })
+    );
+    assert.equal(legacyParsed.notesCreditKey, 'pine_AbCdEf0123456789_-XyZ');
+    assert.equal(
+      shouldAutoRestoreCloudBackup({
+        snapshot: parsed,
+        localDeviceId: 'dev_fresh',
+        localPodcastCount: 0,
+        localCustomPlaylistCount: 0,
+      }),
+      true
+    );
+    // Malformed / non-pine credit keys are stripped cleanly
+    const badKeySnap = buildCloudBackupSnapshot({
+      deviceId: 'dev_old',
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      podcasts: [],
+      episodes: [],
+      playlists: [],
+      notesCreditKey: 'not_a_valid_key',
+    });
+    assert.equal(badKeySnap.notesCreditKey, undefined);
+  });
+
+  it('resolves all Appearance Base Themes, Accent Tints, and One-Tap Style Combos cleanly', () => {
+    assert.equal(BASE_THEME_OPTIONS.length, 6);
+    assert.equal(ACCENT_TINT_OPTIONS.length, 8);
+    assert.equal(STYLE_COMBO_PRESETS.length, 7);
+
+    const oledBitcoin = resolveTheme('oled', 'light', 'bitcoin');
+    assert.equal(oledBitcoin.isDark, true);
+    assert.equal(oledBitcoin.colors.background, '#000000');
+    assert.equal(oledBitcoin.accentId, 'bitcoin');
+    assert.equal(getActiveStyleLabel('oled', 'bitcoin'), 'Bitcoin Midnight');
+
+    const sepiaWarm = resolveTheme('sepia', 'dark', 'overcast');
+    assert.equal(sepiaWarm.isDark, false);
+    assert.equal(sepiaWarm.colors.background, '#F8F3E8');
+    assert.equal(getActiveStyleLabel('sepia', 'overcast'), 'Warm Sepia');
+
+    const forestPine = resolveTheme('forest', 'light', 'pine');
+    assert.equal(forestPine.isDark, true);
+    assert.equal(forestPine.colors.background, '#081B12');
+    assert.equal(getActiveStyleLabel('forest', 'pine'), 'Spruce Forest');
+  });
+
+  it('computes swipe-left-to-delete thresholds, rubber-banding, and episode action eligibility cleanly', () => {
+    // Clamping never drags past 0 to the right, passes 1:1 up to actionWidth, and applies smooth resistance past it
+    assert.equal(clampSwipeTranslation(40, 88, 220), 0);
+    assert.equal(clampSwipeTranslation(-50, 88, 220), -50);
+    assert.equal(clampSwipeTranslation(-88, 88, 220), -88);
+    const resisted = clampSwipeTranslation(-188, 88, 220);
+    assert.ok(resisted < -88 && resisted > -188);
+    assert.equal(clampSwipeTranslation(-999, 88, 220), -220);
+
+    // Outcome resolution: small drag closes, half-width opens, full swipe triggers immediate delete
+    assert.equal(
+      resolveSwipeOutcome({
+        currentX: -20,
+        velocityX: 0,
+        actionWidth: 88,
+        allowFullSwipe: true,
+      }),
+      'closed'
+    );
+    assert.equal(
+      resolveSwipeOutcome({
+        currentX: -60,
+        velocityX: 0,
+        actionWidth: 88,
+        allowFullSwipe: true,
+      }),
+      'open'
+    );
+    assert.equal(
+      resolveSwipeOutcome({
+        currentX: -60,
+        velocityX: 500, // quick flick right closes
+        actionWidth: 88,
+        allowFullSwipe: true,
+      }),
+      'closed'
+    );
+    assert.equal(
+      resolveSwipeOutcome({
+        currentX: -190,
+        velocityX: 0,
+        actionWidth: 88,
+        allowFullSwipe: true,
+      }),
+      'full_trigger'
+    );
+    // When full swipe is disallowed (e.g. imported files / podcast bulk delete), deep drag stays safely 'open'
+    assert.equal(
+      resolveSwipeOutcome({
+        currentX: -220,
+        velocityX: -1200,
+        actionWidth: 112,
+        allowFullSwipe: false,
+      }),
+      'open'
+    );
+
+    // Episode action eligibility
+    const notDl = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'not_downloaded', localFileUri: undefined },
+      { isImportedMedia: false },
+      false
+    );
+    assert.equal(notDl.enabled, false);
+
+    const downloaded = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3' },
+      { isImportedMedia: false },
+      false
+    );
+    assert.equal(downloaded.enabled, true);
+    assert.equal(downloaded.kind, 'delete');
+    assert.equal(downloaded.allowFullSwipe, true);
+
+    const currentPlaying = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3' },
+      { isImportedMedia: false },
+      true
+    );
+    assert.equal(currentPlaying.enabled, true);
+    assert.equal(currentPlaying.allowFullSwipe, false);
+
+    const imported = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloaded', localFileUri: 'file:///imp.mp3' },
+      { isImportedMedia: true },
+      false
+    );
+    assert.equal(imported.enabled, true);
+    assert.equal(imported.kind, 'delete_imported');
+    assert.equal(imported.allowFullSwipe, false);
+
+    const activeDl = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloading', localFileUri: undefined },
+      { isImportedMedia: false },
+      false
+    );
+    assert.equal(activeDl.enabled, true);
+    assert.equal(activeDl.kind, 'cancel');
+    assert.equal(activeDl.label, 'Cancel');
+
+    // Reorder mode disables swipe cleanly
+    const inReorder = getEpisodeSwipeActionConfig(
+      { downloadStatus: 'downloaded', localFileUri: 'file:///ep.mp3' },
+      { isImportedMedia: false },
+      false,
+      true
+    );
+    assert.equal(inReorder.enabled, false);
+  });
+
+  it('validates direct media import URLs, infers titles/types from Content-Disposition & headers, and rejects HTML pages', () => {
+    assert.equal(validateDirectMediaUrl('https://cdn.example.com/talk.mp3').valid, true);
+    assert.equal(validateDirectMediaUrl('ftp://cdn.example.com/talk.mp3').valid, false);
+    assert.equal(validateDirectMediaUrl('https://cdn.example.com/live/master.m3u8').valid, false);
+
+    assert.equal(
+      extractFilenameFromContentDisposition('attachment; filename="Lecture_01.m4a"'),
+      'Lecture_01.m4a'
+    );
+    assert.equal(
+      extractFilenameFromContentDisposition(
+        "attachment; filename*=UTF-8''Keynote%202026%20HD.mp4"
+      ),
+      'Keynote 2026 HD.mp4'
+    );
+    // Traversal stripping
+    assert.equal(
+      extractFilenameFromContentDisposition('attachment; filename="../../etc/evil.mp3"'),
+      'evil.mp3'
+    );
+
+    // Header validation rejects HTML & HTTP 404, allows audio/mpeg & video/mp4
+    assert.equal(
+      validateDownloadedMediaHeaders({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        url: 'https://example.com/download/123',
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateDownloadedMediaHeaders({
+        status: 404,
+        contentType: 'audio/mpeg',
+        url: 'https://example.com/missing.mp3',
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateDownloadedMediaHeaders({
+        status: 200,
+        contentType: 'audio/mpeg',
+        url: 'https://example.com/download?id=42',
+      }).ok,
+      true
+    );
+    // Strict MIME allowlist rejects non-media types (PDF, image, zip) while allowing ogg & octet-stream
+    assert.equal(
+      validateDownloadedMediaHeaders({
+        status: 200,
+        contentType: 'application/pdf',
+        url: 'https://example.com/doc.pdf',
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateDownloadedMediaHeaders({
+        status: 200,
+        contentType: 'image/png',
+        url: 'https://example.com/cover.png',
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateDownloadedMediaHeaders({
+        status: 200,
+        contentType: 'application/ogg',
+        url: 'https://example.com/audio.ogg',
+      }).ok,
+      true
+    );
+    assert.equal(
+      validateDownloadedMediaHeaders({
+        status: 200,
+        contentType: 'application/octet-stream',
+        url: 'https://example.com/dl?id=43',
+      }).ok,
+      true
+    );
+
+    assert.equal(looksLikeHtmlDocument('  <!DOCTYPE html><html><body>404</body></html>'), true);
+    assert.equal(looksLikeHtmlDocument('ID3\x03\x00\x00'), false);
+
+    // Metadata inference: Content-Disposition + audio/mp4 stays audio; custom title wins
+    const inferredAudio = inferImportedMediaMetadata({
+      url: 'https://example.com/dl?id=99',
+      contentDisposition: 'attachment; filename="Deep_Dive_Episode.mp4"',
+      contentType: 'audio/mp4',
+    });
+    assert.equal(inferredAudio.title, 'Deep Dive Episode');
+    assert.equal(inferredAudio.mediaType, 'audio');
+    assert.equal(inferredAudio.mimeType, 'audio/mp4');
+
+    const inferredVideo = inferImportedMediaMetadata({
+      url: 'https://cdn.example.com/videos/demo-clip.mp4?token=abc',
+      customTitle: 'My Saved Talk',
+      contentType: 'video/mp4',
+    });
+    assert.equal(inferredVideo.title, 'My Saved Talk');
+    assert.equal(inferredVideo.mediaType, 'video');
+    assert.equal(inferredVideo.extension, '.mp4');
+  });
+
+  it('Smart Skip detects sponsor chapters, transcript sponsor reads, merges AI segments, and prevents undo/rewind loops', () => {
+    // 1. Chapter detection: catches Sponsor / Ad Break / Mid-roll, ignores normal chapters
+    const chapters = [
+      { id: 'c1', startMs: 0, title: 'Introduction' },
+      { id: 'c2', startMs: 120_000, title: 'Sponsor: Acme Coffee' },
+      { id: 'c3', startMs: 195_000, title: 'Main Interview' },
+      { id: 'c4', startMs: 900_000, title: 'Mid-roll Ad Break' },
+      { id: 'c5', startMs: 960_000, title: 'Closing Thoughts' },
+    ];
+    const chAds = detectSponsorChapters(chapters, 1800);
+    assert.equal(chAds.length, 2);
+    assert.equal(chAds[0].startSec, 120);
+    assert.equal(chAds[0].endSec, 195);
+    assert.equal(chAds[0].sponsor, 'Acme Coffee');
+    assert.equal(chAds[0].source, 'chapter');
+    assert.equal(chAds[1].startSec, 900);
+    assert.equal(chAds[1].endSec, 960);
+
+    // 2. Transcript detection: explicit sponsor intro -> back to the show, ignores casual single brand mention
+    const transcript = [
+      { startSec: 10, endSec: 20, text: 'Welcome to the show! Today we discuss Apple and Linux.' },
+      { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
+      { startSec: 212, endSec: 235, text: 'Fast servers for teams everywhere. Use promo code SPRUCE for 20% off your first month.' },
+      { startSec: 235, endSec: 245, text: 'Visit acme dot com slash spruce today.' },
+      { startSec: 246, endSec: 254, text: 'And now back to the show!' },
+      { startSec: 400, endSec: 412, text: 'I really like using Linear for issue tracking.' },
+    ];
+    const trAds = detectSponsorTranscriptSegments(transcript, 1800);
+    assert.equal(trAds.length, 1);
+    assert.equal(trAds[0].startSec, 200);
+    assert.equal(trAds[0].endSec, 246);
+    assert.equal(trAds[0].sponsor, 'Acme Cloud');
+    assert.equal(trAds[0].source, 'transcript');
+
+    // 3. Resolution merges AI + chapters cleanly, drops low-confidence (< 0.75) AI segments, prefers AI source
+    const resolved = resolveEpisodeAdSegments({
+      aiSegments: [
+        { startSec: 118, endSec: 196, sponsor: 'Acme Coffee', confidence: 0.96, source: 'ai' },
+        { startSec: 500, endSec: 540, sponsor: 'Uncertain Mention', confidence: 0.52, source: 'ai' },
+      ],
+      chapters,
+      transcript,
+      durationSec: 1800,
+    });
+    assert.equal(resolved.length, 2);
+    assert.equal(resolved[0].source, 'ai');
+    assert.equal(resolved[0].startSec, 118);
+    assert.equal(resolved[0].endSec, 196);
+    assert.equal(resolved[1].startSec, 900);
+
+    // 4. Auto skip target, Manual active button, and Undo / rewind dismissal loop guard
+    const dismissed = new Set<string>();
+    const autoHit = findSmartSkipTarget(125, resolved, dismissed);
+    assert.ok(autoHit);
+    assert.equal(autoHit.key, resolved[0].key);
+
+    // Too close to end (<2s left) does not auto-skip
+    assert.equal(findSmartSkipTarget(194.5, resolved, dismissed), null);
+
+    // Manual Smart Skip active button shows inside [startSec, endSec - 1) and hides on exit
+    const manualHit = findActiveManualAdSegment(150, resolved);
+    assert.ok(manualHit);
+    assert.equal(manualHit.key, resolved[0].key);
+    assert.equal(findActiveManualAdSegment(195.5, resolved), null);
+    assert.equal(findActiveManualAdSegment(300, resolved), null);
+
+    // Manual rewind into segment marks it dismissed so Auto mode never loops
+    const rewound = findContainingAdSegment(130, resolved);
+    assert.ok(rewound);
+    dismissed.add(rewound.key);
+    assert.equal(findSmartSkipTarget(131, resolved, dismissed), null);
+    // Subsequent un-dismissed ad segment still triggers
+    assert.equal(findSmartSkipTarget(905, resolved, dismissed)?.key, resolved[1].key);
+
+    // Compact duration formatting
+    assert.equal(formatAdDurationShort(45), '45s');
+    assert.equal(formatAdDurationShort(75), '1m 15s');
+    assert.equal(formatAdDurationShort(120), '2m');
+  });
+
+  it('resolves 3-state Smart Skip mode (auto/manual/off) with per-podcast overrides and legacy boolean fallback', () => {
+    const baseGlobal = { ...DEFAULT_GLOBAL_SETTINGS, smartSkipMode: 'auto' as const };
+    const podDefault: Podcast = {
+      id: 'p_ss_1',
+      feedUrl: 'https://example.com/ss1.xml',
+      title: 'Show 1',
+      author: 'Host',
+      description: '',
+      artworkUrl: '',
+      categories: [],
+      explicit: false,
+      lastRefreshedAt: 0,
+      subscribedAt: 0,
+      settings: { ...DEFAULT_PODCAST_SETTINGS },
+    };
+
+    // Default global is 'auto'
+    const rAuto = resolveEffectivePlaybackRules(podDefault, baseGlobal);
+    assert.equal(rAuto.smartSkipMode, 'auto');
+    assert.equal(rAuto.smartSkip, true);
+
+    // Global 'manual' inherited by podcast with null override
+    const rManual = resolveEffectivePlaybackRules(podDefault, {
+      ...baseGlobal,
+      smartSkipMode: 'manual',
+    });
+    assert.equal(rManual.smartSkipMode, 'manual');
+    assert.equal(rManual.smartSkip, true);
+
+    // Per-podcast override wins over global
+    const podManual: Podcast = {
+      ...podDefault,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, smartSkipMode: 'manual' },
+    };
+    assert.equal(resolveEffectivePlaybackRules(podManual, baseGlobal).smartSkipMode, 'manual');
+
+    const podOff: Podcast = {
+      ...podDefault,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, smartSkipMode: 'off' },
+    };
+    const rOff = resolveEffectivePlaybackRules(podOff, baseGlobal);
+    assert.equal(rOff.smartSkipMode, 'off');
+    assert.equal(rOff.smartSkip, false);
+
+    // Legacy boolean backward compatibility
+    assert.equal(normalizeSmartSkipMode(undefined, true), 'auto');
+    assert.equal(normalizeSmartSkipMode(undefined, false), 'off');
+    assert.equal(normalizeSmartSkipMode(null, null), null);
+  });
+
+  it('tracks active chapters across boundaries, unsorted/duplicate timestamps, next/prev navigation, and Show Notes timestamps', () => {
+    // Empty & invalid positions
+    assert.equal(findActiveChapterIndex([], 0), -1);
+    assert.equal(findActiveChapterIndex([{ id: 'c0', startMs: 10_000, title: 'Intro' }], -1), -1);
+    assert.equal(findActiveChapterIndex([{ id: 'c0', startMs: 10_000, title: 'Intro' }], Number.NaN), -1);
+
+    const chapters = [
+      { id: 'c1', startMs: 10_000, title: 'Intro' },
+      { id: 'c2', startMs: 60_000, title: 'Topic A' },
+      { id: 'c3', startMs: 180_000, title: 'Topic B' },
+      { id: 'c4', startMs: 300_000, title: 'Outro' },
+    ];
+
+    // Before first chapter
+    assert.equal(findActiveChapterIndex(chapters, 0), -1);
+    assert.equal(findActiveChapterIndex(chapters, 9_999), -1);
+
+    // Exact boundaries
+    assert.equal(findActiveChapterIndex(chapters, 10_000), 0);
+    assert.equal(findActiveChapterIndex(chapters, 60_000), 1);
+    assert.equal(findActiveChapterIndex(chapters, 180_000), 2);
+    assert.equal(findActiveChapterIndex(chapters, 300_000), 3);
+
+    // Mid-chapter & past last chapter
+    assert.equal(findActiveChapterIndex(chapters, 59_999), 0);
+    assert.equal(findActiveChapterIndex(chapters, 125_500), 1);
+    assert.equal(findActiveChapterIndex(chapters, 299_999), 2);
+    assert.equal(findActiveChapterIndex(chapters, 999_000), 3);
+
+    // Unsorted chapters + duplicate startMs
+    const unsorted = [
+      { id: 'u3', startMs: 120_000, title: 'Later' },
+      { id: 'u1', startMs: 0, title: 'Start A' },
+      { id: 'u2', startMs: 0, title: 'Start B (dup)' },
+      { id: 'u4', startMs: 60_000, title: 'Middle' },
+    ];
+    assert.equal(findActiveChapterIndex(unsorted, 30_000), 2); // latest dup at 0ms
+    assert.equal(findActiveChapterIndex(unsorted, 75_000), 3); // Middle (60s)
+    assert.equal(findActiveChapterIndex(unsorted, 150_000), 0); // Later (120s)
+
+    const sorted = sortChaptersByStart(unsorted);
+    assert.deepEqual(
+      sorted.map((c) => c.id),
+      ['u1', 'u2', 'u4', 'u3']
+    );
+
+    // Next & Previous chapter navigation work cleanly even on unsorted input
+    assert.equal(getNextChapter(unsorted, 10_000)?.id, 'u4');
+    assert.equal(getNextChapter(unsorted, 75_000)?.id, 'u3');
+    assert.equal(getNextChapter(unsorted, 150_000), null);
+    assert.equal(getPreviousChapter(unsorted, 61_000)?.id, 'u2'); // <=3s in -> previous chapter
+    assert.equal(getPreviousChapter(unsorted, 75_000)?.id, 'u4'); // >3s in -> restart current chapter
+
+    // Show Notes timestamp highlighting
+    const noteTimestamps = [0, 45_000, 120_000];
+    assert.equal(findActiveTimestampIndex(noteTimestamps, 0), 0);
+    assert.equal(findActiveTimestampIndex(noteTimestamps, 44_999), 0);
+    assert.equal(findActiveTimestampIndex(noteTimestamps, 45_000), 1);
+    assert.equal(findActiveTimestampIndex(noteTimestamps, 200_000), 2);
+  });
+
+  it('parses real-world V4V mixed node+lnaddress RSS feeds (This Week in Bitcoin structure) and preserves Podcast Index feed.value through directory merges', () => {
+    // Mirrors This Week in Bitcoin (Chris Fisher / Fountain) exact <podcast:value> channel + episode structure
+    const twibXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>This Week in Bitcoin</title>
+    <itunes:author>Chris Fisher</itunes:author>
+    <podcast:value type="lightning" method="keysend" suggested="0.00005000">
+      <podcast:valueRecipient name="Chris" type="node" address="037d284d2d7e6cec7623adbe600450a73b42fb90800989f05a862464b05408df39" split="90" />
+      <podcast:valueRecipient name="Jupiter Broadcasting" type="node" address="02d5c1bf8b940dc9cadca86d1b0a3c37fbe39cee4c7e839e33bef9174531d27f52" customKey="696969" customValue="twib" split="8" />
+      <podcast:valueRecipient name="Fountain" type="lnaddress" address="boostbot@fountain.fm" split="2" fee="true" />
+    </podcast:value>
+    <item>
+      <title>Episode 100: Mixed V4V Test</title>
+      <guid>twib-ep-100</guid>
+      <enclosure url="https://feeds.fountain.fm/audio/ep100.mp3" length="50000000" type="audio/mpeg" />
+      <podcast:value type="lightning" method="lnaddress">
+        <podcast:valueRecipient name="Guest Host" type="lnaddress" address="guest@fountain.fm" split="50" />
+        <podcast:valueRecipient name="Chris" type="node" address="037d284d2d7e6cec7623adbe600450a73b42fb90800989f05a862464b05408df39" split="50" />
+      </podcast:value>
+    </item>
+  </channel>
+</rss>`;
+
+    const parsed = parsePodcastFeedXml(
+      twibXml,
+      'https://feeds.fountain.fm/40huHEEF6JMPGYctMuUI'
+    );
+    assert.ok(parsed.podcast.valueBlock, 'channel valueBlock should parse cleanly');
+    assert.equal(parsed.podcast.valueBlock.method, 'keysend');
+    assert.equal(parsed.podcast.valueBlock.recipients.length, 3);
+    assert.equal(parsed.podcast.valueBlock.recipients[0].name, 'Chris');
+    assert.equal(parsed.podcast.valueBlock.recipients[0].type, 'node');
+    assert.equal(parsed.podcast.valueBlock.recipients[0].split, 90);
+    assert.equal(parsed.podcast.valueBlock.recipients[1].customKey, '696969');
+    assert.equal(parsed.podcast.valueBlock.recipients[2].type, 'lnaddress');
+    assert.equal(parsed.podcast.valueBlock.recipients[2].address, 'boostbot@fountain.fm');
+    assert.equal(parsed.podcast.valueBlock.recipients[2].fee, true);
+
+    assert.ok(parsed.episodes[0].valueBlock, 'episode valueBlock should parse cleanly');
+    assert.equal(parsed.episodes[0].valueBlock.method, 'lnaddress');
+    assert.equal(parsed.episodes[0].valueBlock.recipients.length, 2);
+
+    // Podcast Index API feed.value preserved through mapPodcastIndexFeed + mergeDirectoryResults
+    const piMapped = mapPodcastIndexFeed({
+      id: 6816288,
+      title: 'This Week in Bitcoin',
+      url: 'https://feeds.fountain.fm/40huHEEF6JMPGYctMuUI',
+      author: 'Chris Fisher',
+      artwork: 'https://cdn.example.com/twib.jpg',
+      value: {
+        model: { type: 'lightning', method: 'keysend', suggested: '0.00005000' },
+        destinations: [
+          {
+            name: 'Chris',
+            type: 'node',
+            address: '037d284d2d7e6cec7623adbe600450a73b42fb90800989f05a862464b05408df39',
+            split: 90,
+          },
+          {
+            name: 'Fountain',
+            type: 'lnaddress',
+            address: 'boostbot@fountain.fm',
+            split: 2,
+            fee: true,
+          },
+        ],
+      },
+    });
+    assert.ok(piMapped?.valueBlock);
+    assert.equal(piMapped.valueBlock.recipients.length, 2);
+
+    const merged = mergeDirectoryResults(
+      [
+        {
+          id: 'it_twib',
+          title: 'This Week in Bitcoin',
+          author: 'Chris Fisher',
+          artworkUrl: 'https://cdn.example.com/twib-apple.jpg',
+          feedUrl: 'https://feeds.fountain.fm/40huHEEF6JMPGYctMuUI',
+          genres: ['Technology'],
+          source: 'itunes',
+        },
+      ],
+      [piMapped],
+      10
+    );
+    assert.equal(merged.length, 1);
+    assert.ok(merged[0].valueBlock, 'Podcast Index valueBlock must survive merge with iTunes result');
+    assert.equal(merged[0].valueBlock.recipients[0].name, 'Chris');
+  });
+
+  it('resolves Pear P2P CRDT equal-updatedAt conflicts deterministically and symmetrically across subscriptions, episodes, and playlists', () => {
+    const tieTs = 1_750_000_000_000;
+    const feedUrl = 'https://feeds.example.com/crdt.xml';
+    const epKey = `${feedUrl}::ep-tie-1`;
+
+    const snapA: PearSyncSnapshot = {
+      version: 1,
+      deviceId: 'dev_alpha',
+      generatedAt: tieTs,
+      subscriptions: {
+        [feedUrl]: {
+          feedUrl,
+          subscribed: true,
+          title: 'Show A',
+          updatedAt: tieTs,
+          settings: {
+            ...DEFAULT_PODCAST_SETTINGS,
+            playbackSpeed: 1.5,
+          },
+        },
+      },
+      episodes: {
+        [epKey]: {
+          podcastFeedUrl: feedUrl,
+          guid: 'ep-tie-1',
+          positionMs: 120_000,
+          durationMs: 600_000,
+          isPlayed: false,
+          isStarred: true,
+          bookmarks: [
+            { id: 'bm_a', episodeId: 'e1', positionMs: 30_000, note: 'From A', createdAt: tieTs },
+          ],
+          updatedAt: tieTs,
+        },
+      },
+      playlists: {
+        pl_tie: {
+          id: 'pl_tie',
+          deleted: false,
+          updatedAt: tieTs,
+          playlist: {
+            id: 'pl_tie',
+            name: 'Alpha List',
+            icon: 'list',
+            isSmart: false,
+            isBuiltIn: false,
+            sortOrder: 'manual',
+            displayOrder: 5,
+            manualEpisodeIds: ['e1'],
+            continuousPlay: true,
+            createdAt: tieTs - 1000,
+            updatedAt: tieTs,
+          },
+        },
+      },
+      deletedBookmarks: {},
+    };
+
+    const snapB: PearSyncSnapshot = {
+      version: 1,
+      deviceId: 'dev_beta',
+      generatedAt: tieTs,
+      subscriptions: {
+        [feedUrl]: {
+          feedUrl,
+          subscribed: true,
+          title: 'Show B',
+          updatedAt: tieTs,
+          settings: {
+            ...DEFAULT_PODCAST_SETTINGS,
+            playbackSpeed: 2.0,
+          },
+        },
+      },
+      episodes: {
+        [epKey]: {
+          podcastFeedUrl: feedUrl,
+          guid: 'ep-tie-1',
+          positionMs: 240_000,
+          durationMs: 600_000,
+          isPlayed: true,
+          playedAt: tieTs,
+          isStarred: false,
+          bookmarks: [
+            { id: 'bm_b', episodeId: 'e1', positionMs: 90_000, note: 'From B', createdAt: tieTs },
+          ],
+          updatedAt: tieTs,
+        },
+      },
+      playlists: {
+        pl_tie: {
+          id: 'pl_tie',
+          deleted: false,
+          updatedAt: tieTs,
+          playlist: {
+            id: 'pl_tie',
+            name: 'Beta List',
+            icon: 'list',
+            isSmart: false,
+            isBuiltIn: false,
+            sortOrder: 'manual',
+            displayOrder: 5,
+            manualEpisodeIds: ['e2'],
+            continuousPlay: false,
+            createdAt: tieTs - 1000,
+            updatedAt: tieTs,
+          },
+        },
+      },
+      deletedBookmarks: {},
+    };
+
+    const ab = mergePearSnapshots(snapA, snapB);
+    const ba = mergePearSnapshots(snapB, snapA);
+
+    // Both devices MUST converge to identical winning values on equal updatedAt!
+    assert.deepEqual(ab.merged.subscriptions[feedUrl], ba.merged.subscriptions[feedUrl]);
+    assert.deepEqual(ab.merged.episodes[epKey], ba.merged.episodes[epKey]);
+    assert.deepEqual(ab.merged.playlists.pl_tie, ba.merged.playlists.pl_tie);
+
+    // Union of bookmarks from BOTH peers must survive regardless of which record won the LWW tie!
+    assert.deepEqual(
+      ab.merged.episodes[epKey].bookmarks.map((b) => b.id).sort(),
+      ['bm_a', 'bm_b']
+    );
+    assert.deepEqual(
+      ba.merged.episodes[epKey].bookmarks.map((b) => b.id).sort(),
+      ['bm_a', 'bm_b']
+    );
+
+    // Re-merging converged states is idempotent (changed === false)
+    const abAgain = mergePearSnapshots(ab.merged, ba.merged);
+    assert.equal(abAgain.changed, false);
+  });
+
+  it('canonicalizes gPodder server URLs consistently and advances sync cursors ONLY from GET pulls (never POST upload timestamps)', async () => {
+    assert.equal(
+      canonicalizeGPodderServerUrl('https://GPodder.Example.COM/'),
+      'https://gpodder.example.com'
+    );
+    assert.equal(
+      canonicalizeGPodderServerUrl('  https://cloud.example.com/index.php/apps/gpoddersync///  '),
+      'https://cloud.example.com/index.php/apps/gpoddersync'
+    );
+    assert.notEqual(
+      canonicalizeGPodderServerUrl('https://server-a.example.com'),
+      canonicalizeGPodderServerUrl('https://server-b.example.com')
+    );
+
+    const origFetch = globalThis.fetch;
+    const calls: Array<{ method: string; url: string }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      calls.push({ method, url });
+
+      // POST uploads deliberately return MUCH larger timestamps (9000 / 9500) than GET pulls (1000 / 1200)
+      if (method === 'POST' && url.includes('/subscriptions')) {
+        return new Response(JSON.stringify({ timestamp: 9000 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (method === 'GET' && url.includes('/subscriptions')) {
+        return new Response(
+          JSON.stringify({
+            add: ['https://remote.example.com/feed.xml'],
+            remove: [],
+            timestamp: 1000,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (method === 'POST' && url.includes('/episodes')) {
+        return new Response(JSON.stringify({ timestamp: 9500 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (method === 'GET' && url.includes('/episodes')) {
+        return new Response(
+          JSON.stringify({
+            actions: [],
+            timestamp: 1200,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof globalThis.fetch;
+
+    try {
+      const res = await performGPodderSync(
+        {
+          ...DEFAULT_GLOBAL_SETTINGS.gpodder,
+          enabled: true,
+          serverUrl: 'https://gpodder.example.com',
+          username: 'alice',
+          hasPassword: true,
+          deviceId: 'spruce-test',
+          lastSyncedAt: null,
+          lastSubscriptionsTimestamp: 500,
+          lastActionsTimestamp: 600,
+        },
+        'test-secret-pw',
+        ['https://local-add.example.com/feed.xml'],
+        [],
+        [
+          {
+            id: 'act_1',
+            podcastUrl: 'https://local-add.example.com/feed.xml',
+            episodeUrl: 'https://local-add.example.com/ep1.mp3',
+            guid: 'g1',
+            action: 'play',
+            timestamp: '2026-01-01T00:00:00.000Z',
+            started: 0,
+            position: 42,
+            total: 100,
+            synced: false,
+          },
+        ]
+      );
+
+      assert.equal(res.subscriptionsPushed, true);
+      assert.deepEqual(res.actionsUploadedIds, ['act_1']);
+      assert.deepEqual(res.addedFeedUrls, ['https://remote.example.com/feed.xml']);
+      // Pull cursors MUST reflect GET timestamps (1000 / 1200), NEVER POST upload timestamps (9000 / 9500)!
+      assert.equal(res.subscriptionsTimestamp, 1000);
+      assert.equal(res.actionsTimestamp, 1200);
+      assert.equal(calls.length, 4);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('keeps undone/rewound Smart Skip ad ranges dismissed even when AI boundaries shift slightly on refresh', () => {
+    const initialSegments = resolveEpisodeAdSegments({
+      aiSegments: [
+        { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 },
+        { startSec: 600, endSec: 645, sponsor: 'CloudHost', confidence: 0.9 },
+      ],
+      durationSec: 1800,
+    });
+    assert.equal(initialSegments.length, 2);
+
+    // User undoes the first auto-skip; session remembers both exact key AND [startSec, endSec] range
+    const dismissedKeys = new Set<string>([initialSegments[0].key]);
+    const dismissedRanges = [
+      { startSec: initialSegments[0].startSec, endSec: initialSegments[0].endSec },
+    ];
+
+    // Later, AI ad timestamps update slightly (118s-168s instead of 120s-165s -> brand-new key!)
+    const updatedSegments = resolveEpisodeAdSegments({
+      aiSegments: [
+        { startSec: 118, endSec: 168, sponsor: 'AcmeVPN', confidence: 0.96 },
+        { startSec: 600, endSec: 645, sponsor: 'CloudHost', confidence: 0.9 },
+      ],
+      durationSec: 1800,
+    });
+    assert.notEqual(updatedSegments[0].key, initialSegments[0].key);
+
+    // Overlapping updated ad MUST stay suppressed by dismissedRanges!
+    assert.equal(
+      isSmartSkipSegmentDismissed(updatedSegments[0], dismissedKeys, dismissedRanges),
+      true
+    );
+    assert.equal(
+      findSmartSkipTarget(125, updatedSegments, dismissedKeys, dismissedRanges),
+      null
+    );
+
+    // Disjoint second ad at 600s-645s MUST still trigger cleanly!
+    assert.equal(
+      isSmartSkipSegmentDismissed(updatedSegments[1], dismissedKeys, dismissedRanges),
+      false
+    );
+    const secondTarget = findSmartSkipTarget(
+      605,
+      updatedSegments,
+      dismissedKeys,
+      dismissedRanges
+    );
+    assert.equal(secondTarget?.sponsor, 'CloudHost');
+  });
+});

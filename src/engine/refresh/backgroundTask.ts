@@ -1,0 +1,135 @@
+/**
+ * Native OS-Scheduled Background Feed Refresh & Local New-Episode Notifications.
+ * Uses Expo SDK 58 `expo-background-task` (Apple BGTaskScheduler on iOS, WorkManager on Android),
+ * `expo-task-manager`, and `expo-notifications`.
+ */
+
+import * as BackgroundTask from 'expo-background-task';
+import * as TaskManager from 'expo-task-manager';
+import * as Notifications from 'expo-notifications';
+
+export const PINE_BACKGROUND_REFRESH_TASK = 'PINE_BACKGROUND_FEED_REFRESH';
+
+// Configure foreground notification banner presentation
+try {
+  Notifications.setNotificationHandler({
+    handleNotification: async () => ({
+      shouldShowAlert: true,
+      shouldPlaySound: false,
+      shouldSetBadge: false,
+      shouldShowBanner: true,
+      shouldShowList: true,
+    }),
+  });
+} catch {
+  // Non-native test runtime
+}
+
+export async function requestNotificationPermissionIfNeeded(): Promise<boolean> {
+  try {
+    const existing = await Notifications.getPermissionsAsync();
+    if (existing.granted) return true;
+    const req = await Notifications.requestPermissionsAsync();
+    return req.granted;
+  } catch {
+    return false;
+  }
+}
+
+export async function notifyNewEpisodes(
+  podcastTitle: string,
+  newEpisodeTitles: string[]
+): Promise<void> {
+  if (newEpisodeTitles.length === 0) return;
+  try {
+    const perms = await Notifications.getPermissionsAsync();
+    if (!perms.granted) return;
+
+    const body =
+      newEpisodeTitles.length === 1
+        ? newEpisodeTitles[0]
+        : `${newEpisodeTitles.length} new episodes, including "${newEpisodeTitles[0]}"`;
+
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: podcastTitle,
+        body,
+      },
+      trigger: null,
+    });
+  } catch {
+    // Ignore notification errors in headless/unsupported runtimes
+  }
+}
+
+export async function setAppBadgeCount(count: number): Promise<void> {
+  try {
+    await Notifications.setBadgeCountAsync(Math.max(0, Math.round(count)));
+  } catch {
+    // Ignore in unsupported/test runtimes
+  }
+}
+
+let registeredExecutor: (() => Promise<void>) | null = null;
+
+export function setBackgroundRefreshExecutor(executor: () => Promise<void>): void {
+  registeredExecutor = executor;
+}
+
+// Must be defined at global module scope per expo-task-manager contract.
+// Bootstraps usePineStore directly on cold headless wakes even when React root never mounted!
+try {
+  if (!TaskManager.isTaskDefined(PINE_BACKGROUND_REFRESH_TASK)) {
+    TaskManager.defineTask(PINE_BACKGROUND_REFRESH_TASK, async () => {
+      try {
+        if (registeredExecutor) {
+          await registeredExecutor();
+        } else {
+          // Cold headless wake: lazily bootstrap Zustand store without requiring UI mount
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { usePineStore } = require('../../store/usePineStore') as {
+            usePineStore: {
+              getState: () => {
+                initialize: () => Promise<void>;
+                refreshDuePodcasts: () => Promise<unknown>;
+                drainQueuedDownloads: () => Promise<void>;
+              };
+            };
+          };
+          const store = usePineStore.getState();
+          await store.initialize();
+          await store.refreshDuePodcasts();
+          await store.drainQueuedDownloads();
+        }
+        return BackgroundTask.BackgroundTaskResult.Success;
+      } catch {
+        return BackgroundTask.BackgroundTaskResult.Failed;
+      }
+    });
+  }
+} catch {
+  // Safe no-op in non-native test runtimes
+}
+
+export async function syncBackgroundRefreshRegistration(
+  intervalMinutes: number
+): Promise<void> {
+  try {
+    // Always honor unregister BEFORE checking availability (handles Restricted -> Manual Only!)
+    if (intervalMinutes <= 0) {
+      await BackgroundTask.unregisterTaskAsync(PINE_BACKGROUND_REFRESH_TASK).catch(
+        () => {}
+      );
+      return;
+    }
+    const status = await BackgroundTask.getStatusAsync();
+    if (status !== BackgroundTask.BackgroundTaskStatus.Available) {
+      return;
+    }
+    await BackgroundTask.registerTaskAsync(PINE_BACKGROUND_REFRESH_TASK, {
+      minimumInterval: Math.max(15, intervalMinutes),
+    });
+  } catch {
+    // Expected on iOS Simulator or Expo Go without background task entitlements
+  }
+}

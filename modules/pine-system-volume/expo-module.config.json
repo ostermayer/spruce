@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["PineSystemVolumeModule"]
+  },
+  "android": {
+    "modules": ["com.pinepodcast.systemvolume.PineSystemVolumeModule"]
+  }
+}

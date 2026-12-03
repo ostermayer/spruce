@@ -1,0 +1,214 @@
+{
+  "expo": {
+    "name": "Spruce",
+    "slug": "spruce",
+    "scheme": [
+      "spruce",
+      "pine"
+    ],
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "com.spruceapp.player",
+      "buildNumber": "1",
+      "supportsTablet": true,
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "audio",
+          "processing"
+        ],
+        "BGTaskSchedulerPermittedIdentifiers": [
+          "com.expo.modules.backgroundtask.processing"
+        ],
+        "ITSAppUsesNonExemptEncryption": false,
+        "LSSupportsOpeningDocumentsInPlace": false,
+        "NSMicrophoneUsageDescription": "Spruce uses the microphone for private on-device voice search.",
+        "NSSpeechRecognitionUsageDescription": "Spruce uses speech recognition so you can speak search queries for podcasts and notes.",
+        "LSApplicationQueriesSchemes": [
+          "lightning",
+          "bitcoin",
+          "zeusln",
+          "phoenix",
+          "breez",
+          "alby",
+          "walletofsatoshi",
+          "strike",
+          "primal",
+          "bluewallet",
+          "obsidian"
+        ],
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "OPML Podcast Subscriptions",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "org.opml.opml",
+              "public.opml",
+              "public.xml",
+              "public.plain-text"
+            ]
+          },
+          {
+            "CFBundleTypeName": "Spruce Backup File",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.json"
+            ]
+          },
+          {
+            "CFBundleTypeName": "Audio or Video Media",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.audio",
+              "public.mp3",
+              "public.mpeg-4-audio",
+              "public.mpeg-4",
+              "public.movie"
+            ]
+          }
+        ],
+        "UTImportedTypeDeclarations": [
+          {
+            "UTTypeIdentifier": "org.opml.opml",
+            "UTTypeDescription": "OPML Podcast Subscription List",
+            "UTTypeConformsTo": [
+              "public.xml",
+              "public.text"
+            ],
+            "UTTypeTagSpecification": {
+              "public.filename-extension": [
+                "opml"
+              ],
+              "public.mime-type": [
+                "text/x-opml",
+                "application/xml",
+                "text/xml"
+              ]
+            }
+          },
+          {
+            "UTTypeIdentifier": "public.opml",
+            "UTTypeDescription": "OPML Podcast Subscription List",
+            "UTTypeConformsTo": [
+              "public.xml",
+              "public.text"
+            ],
+            "UTTypeTagSpecification": {
+              "public.filename-extension": [
+                "opml"
+              ],
+              "public.mime-type": [
+                "text/x-opml"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "android": {
+      "package": "com.spruceapp.player",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#0D2B1D",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.WAKE_LOCK",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "category": [
+            "DEFAULT",
+            "BROWSABLE"
+          ],
+          "data": [
+            {
+              "mimeType": "text/x-opml"
+            },
+            {
+              "mimeType": "text/xml"
+            },
+            {
+              "mimeType": "application/xml"
+            },
+            {
+              "pathPattern": ".*\\.opml"
+            }
+          ]
+        }
+      ],
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Spruce uses the microphone for private on-device voice search.",
+          "recordAudioAndroid": true,
+          "enableBackgroundPlayback": true
+        }
+      ],
+      [
+        "expo-video",
+        {
+          "supportsBackgroundPlayback": true,
+          "supportsPictureInPicture": true
+        }
+      ],
+      "expo-sqlite",
+      "expo-sharing",
+      "expo-background-task",
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": false
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "enableRemoteNotifications": false
+        }
+      ],
+      [
+        "expo-bare-kit",
+        {
+          "workers": [
+            "workers/pear-sync.js"
+          ],
+          "ios": {
+            "engine": "javascriptcore"
+          },
+          "android": {
+            "engine": "quickjs"
+          }
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#0D2B1D",
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 200
+        }
+      ],
+      "./plugins/withCloudBackup"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

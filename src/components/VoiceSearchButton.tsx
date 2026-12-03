@@ -1,0 +1,212 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Alert,
+  Animated,
+  Linking,
+  StyleSheet,
+  TouchableOpacity,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
+import {
+  addVoiceErrorListener,
+  addVoiceResultListener,
+  addVoiceStateListener,
+  startVoiceRecognition,
+  stopVoiceRecognition,
+} from '../../modules/pine-system-volume';
+import { usePineStore } from '../store/usePineStore';
+
+export interface VoiceSearchButtonProps {
+  onTranscript: (text: string, isFinal: boolean) => void;
+  disabled?: boolean;
+  size?: number;
+}
+
+const RED_MIC_COLOR = '#E53935';
+const RED_MIC_ACTIVE_COLOR = '#C62828';
+
+/**
+ * Reusable red circular Voice-to-Text microphone button for Pine's Search bars.
+ * - Uses native on-device iOS Speech.framework & Android SpeechRecognizer
+ * - Automatically pauses podcast playback while listening so audio never bleeds into the mic
+ * - Streams live partial transcripts into `onTranscript(text, false)` and commits `onTranscript(text, true)` on stop/silence
+ */
+export function VoiceSearchButton({
+  onTranscript,
+  disabled = false,
+  size = 32,
+}: VoiceSearchButtonProps) {
+  const [listening, setListening] = useState(false);
+  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const listeningRef = useRef(false);
+  const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const ownsSessionRef = useRef(false);
+  const onTranscriptRef = useRef(onTranscript);
+  onTranscriptRef.current = onTranscript;
+
+  useEffect(() => {
+    if (!listening) {
+      pulseAnim.stopAnimation();
+      pulseAnim.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 1.14,
+          duration: 520,
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 1.0,
+          duration: 520,
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [listening, pulseAnim]);
+
+  useEffect(() => {
+    const resultSub = addVoiceResultListener(({ text, isFinal }) => {
+      if (!ownsSessionRef.current) return;
+      onTranscriptRef.current(text, isFinal);
+      if (isFinal) {
+        ownsSessionRef.current = false;
+        listeningRef.current = false;
+        setListening(false);
+      }
+    });
+
+    const stateSub = addVoiceStateListener(({ listening: nextListening }) => {
+      if (!ownsSessionRef.current && nextListening) return;
+      listeningRef.current = nextListening;
+      setListening(nextListening);
+      if (!nextListening) {
+        ownsSessionRef.current = false;
+      }
+    });
+
+    const errorSub = addVoiceErrorListener(({ message, denied }) => {
+      if (!ownsSessionRef.current) return;
+      ownsSessionRef.current = false;
+      listeningRef.current = false;
+      setListening(false);
+      if (denied) {
+        Alert.alert('Microphone Permission Needed', message, [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Open Settings',
+            onPress: () => Linking.openSettings().catch(() => {}),
+          },
+        ]);
+      } else if (message) {
+        Alert.alert('Voice Search', message);
+      }
+    });
+
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      resultSub?.remove();
+      stateSub?.remove();
+      errorSub?.remove();
+      if (ownsSessionRef.current) {
+        ownsSessionRef.current = false;
+        stopVoiceRecognition();
+      }
+    };
+  }, []);
+
+  const handlePress = async () => {
+    if (disabled || startingRef.current) return;
+    const store = usePineStore.getState();
+    if (store.settings.hapticFeedback) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    }
+
+    if (listeningRef.current) {
+      stopVoiceRecognition();
+      return;
+    }
+
+    // Pause active podcast audio so playback doesn't bleed into dictation
+    if (store.playback.isPlaying) {
+      store.pausePlayback();
+    }
+
+    startingRef.current = true;
+    ownsSessionRef.current = true;
+    try {
+      const res = await startVoiceRecognition();
+      if (!mountedRef.current) {
+        ownsSessionRef.current = false;
+        if (res.started) stopVoiceRecognition();
+        return;
+      }
+      if (!res.started) {
+        ownsSessionRef.current = false;
+        listeningRef.current = false;
+        setListening(false);
+        if (res.denied) {
+          Alert.alert(
+            'Microphone Permission Needed',
+            res.error || 'Enable microphone and speech recognition access in Settings.',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: 'Open Settings',
+                onPress: () => Linking.openSettings().catch(() => {}),
+              },
+            ]
+          );
+        } else if (res.error) {
+          Alert.alert('Voice Search Unavailable', res.error);
+        }
+      }
+    } finally {
+      startingRef.current = false;
+    }
+  };
+
+  return (
+    <Animated.View style={{ transform: [{ scale: pulseAnim }] }}>
+      <TouchableOpacity
+        onPress={() => {
+          handlePress().catch(() => {});
+        }}
+        disabled={disabled}
+        activeOpacity={0.78}
+        hitSlop={6}
+        accessibilityRole="button"
+        accessibilityLabel={listening ? 'Stop voice search' : 'Speak search query'}
+        style={[
+          styles.button,
+          {
+            width: size,
+            height: size,
+            borderRadius: size / 2,
+            backgroundColor: listening ? RED_MIC_ACTIVE_COLOR : RED_MIC_COLOR,
+            opacity: disabled ? 0.5 : 1,
+          },
+        ]}
+      >
+        <Ionicons
+          name={listening ? 'stop' : 'mic'}
+          size={Math.round(size * 0.54)}
+          color="#FFFFFF"
+        />
+      </TouchableOpacity>
+    </Animated.View>
+  );
+}
+
+const styles = StyleSheet.create({
+  button: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

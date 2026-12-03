@@ -1,0 +1,2193 @@
+/**
+ * Pine Notes — Runtime Orchestrator, Reactive Store, Obsidian Exporter,
+ * Missed-Episode Backfill Engine, and Player / MP3 Redownload Bridge.
+ *
+ * Strictly zero user-account / listening-history tracking:
+ *  - Only sends anonymous `Authorization: Bearer pine_...` + `episodeKey` (and
+ *    public `mediaUrl` on cache miss) when user has positive credits.
+ *  - At `$0.00` balance, records listened episodes strictly locally (`pending_backfill`)
+ *    with ZERO server requests and prompts for backfill with exact pre-calculated cost
+ *    whenever the user tops up.
+ *  - Bookmark <-> Note/Transcript correlation runs 100% on-device.
+ */
+
+import { Clipboard, Linking, Platform, Share } from 'react-native';
+import { Directory, File, Paths } from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
+import { create } from 'zustand';
+import { Episode, EpisodeBookmark, Podcast } from '../../models/types';
+import { usePineStore } from '../../store/usePineStore';
+import {
+  applyServerNoteToLocal,
+  BackfillEpisodeInput,
+  BackfillEstimateResult,
+  BookmarkLike,
+  buildObsidianNewUri,
+  canonicalizeUrlWithoutQuery,
+  checkNotesHealthApi,
+  computeEpisodeKey,
+  createLocalEpisodeNoteStub,
+  createNotesWalletApi,
+  DEFAULT_NOTES_PREFERENCES,
+  EMPTY_NOTES_WALLET,
+  EpisodeNote,
+  estimateBackfillApi,
+  estimateBackfillLocally,
+  formatTimestampSec,
+  generateBulkMarkdownDigest,
+  generateObsidianMarkdown,
+  getNotesApiUrl,
+  getNotesWalletBalanceApi,
+  hasUsableCredits,
+  HybridSearchResult,
+  isPodcastExcludedFromNotes,
+  isPrivateEpisodeForNotes,
+  isValidAudioHash,
+  lookupAdTimestampsApi,
+  lookupEpisodeNoteApi,
+  microsToUsd,
+  normalizeAdSegments,
+  normalizeCreditKey,
+  normalizeExcludedFeedUrls,
+  NoteAdSegment,
+  NoteAudioClip,
+  NOTES_JOB_POLL_INTERVAL_MS,
+  NotesApiError,
+  NotesPreferences,
+  NotesWalletState,
+  pollNoteJobApi,
+  pollTopupInvoiceStatusApi,
+  queueEpisodeNoteApi,
+  searchNotesHybridPure,
+  shouldAutoQueueEpisodeForNotes,
+  toggleExcludedFeedUrl,
+  validateClipWindow,
+} from './notesModel';
+import {
+  computeLocalFileAudioHash,
+  ensureNoteMarkdownFile,
+  NotesStorage,
+  PendingTopupRecord,
+  syncAllReadyNotesToMarkdownFiles,
+} from './notesStorage';
+
+export * from './notesModel';
+export {
+  computeLocalFileAudioHash,
+  ensureNoteMarkdownFile,
+  getPineNotesDirectory,
+  loadPersistedCreditKey,
+  NotesStorage,
+  PINE_NOTES_DIR_NAME,
+  savePersistedCreditKey,
+  syncAllReadyNotesToMarkdownFiles,
+  writeNoteMarkdownFile,
+} from './notesStorage';
+export type { PendingTopupRecord } from './notesStorage';
+
+export interface EpisodeCaptureInput {
+  episodeId?: string;
+  podcastId?: string;
+  podcastTitle: string;
+  episodeTitle: string;
+  artworkUrl?: string;
+  feedUrl: string;
+  episodeGuid: string;
+  mediaUrl: string;
+  transcriptUrl?: string;
+  publishedAt?: number;
+  listenedAt?: number;
+  durationSec?: number;
+  username?: string;
+  hasPassword?: boolean;
+  isImportedMedia?: boolean;
+  /** Optional local downloaded audio file path for O(1) DAI audio fingerprint hashing. */
+  localFilePath?: string;
+  /** Optional pre-computed 64-char hex audio fingerprint hash. */
+  audioHash?: string;
+}
+
+/**
+ * Convenience converter for `usePineStore` episodes & podcasts.
+ */
+export function buildCaptureInputFromStoreEpisode(
+  episode: Episode,
+  podcast?: Podcast
+): EpisodeCaptureInput {
+  return {
+    episodeId: episode.id,
+    podcastId: episode.podcastId,
+    podcastTitle: podcast?.title || 'Unknown Podcast',
+    episodeTitle: episode.title,
+    artworkUrl:
+      episode.artworkUrl || podcast?.settings.customArtworkUrl || podcast?.artworkUrl,
+    feedUrl: podcast?.feedUrl || '',
+    episodeGuid: episode.guid || episode.id,
+    mediaUrl: episode.mediaUrl,
+    transcriptUrl: episode.transcriptUrl,
+    publishedAt: episode.pubDate || episode.addedAt || 0,
+    listenedAt: episode.playedAt || Date.now(),
+    durationSec: episode.durationMs > 0 ? Math.round(episode.durationMs / 1000) : 0,
+    username: podcast?.settings.username,
+    hasPassword: podcast?.settings.hasPassword,
+    isImportedMedia: podcast?.isImportedMedia,
+  };
+}
+
+function sortNotesList(notes: EpisodeNote[]): EpisodeNote[] {
+  return [...notes].sort((a, b) => {
+    const tB = b.listenedAt || b.publishedAt || b.createdAt;
+    const tA = a.listenedAt || a.publishedAt || a.createdAt;
+    return tB - tA;
+  });
+}
+
+function indexNotesByKey(notes: EpisodeNote[]): Record<string, EpisodeNote> {
+  const map: Record<string, EpisodeNote> = {};
+  for (const n of notes) {
+    map[n.episodeKey] = n;
+  }
+  return map;
+}
+
+function upsertInList(list: EpisodeNote[], updated: EpisodeNote): EpisodeNote[] {
+  const idx = list.findIndex((n) => n.episodeKey === updated.episodeKey);
+  if (idx >= 0) {
+    const next = [...list];
+    next[idx] = updated;
+    return sortNotesList(next);
+  }
+  return sortNotesList([updated, ...list]);
+}
+
+function notesSlice(notes: EpisodeNote[]): {
+  notes: EpisodeNote[];
+  notesByKey: Record<string, EpisodeNote>;
+} {
+  return {
+    notes,
+    notesByKey: indexNotesByKey(notes),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// On-Device Bookmark & Library Episode Correlation Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Locates the matching Pine library `{ episode, podcast }` for an `EpisodeNote`
+ * using local `episodeId`, canonical `(feedUrl + guid)`, or canonical `mediaUrl`.
+ */
+export function findLibraryEpisodeForNote(note: EpisodeNote): {
+  episode?: Episode;
+  podcast?: Podcast;
+} {
+  const state = usePineStore.getState();
+  const podcastsById = new Map(state.podcasts.map((p) => [p.id, p]));
+
+  if (note.episodeId) {
+    const direct = state.episodes.find((e) => e.id === note.episodeId);
+    if (direct) {
+      return { episode: direct, podcast: podcastsById.get(direct.podcastId) };
+    }
+  }
+
+  const canonNoteFeed = canonicalizeUrlWithoutQuery(note.feedUrl, true);
+  const canonNoteMedia = canonicalizeUrlWithoutQuery(note.mediaUrl, false);
+
+  for (const ep of state.episodes) {
+    const pod = podcastsById.get(ep.podcastId);
+    if (
+      pod &&
+      canonNoteFeed &&
+      canonicalizeUrlWithoutQuery(pod.feedUrl, true) === canonNoteFeed &&
+      note.episodeGuid &&
+      ep.guid === note.episodeGuid
+    ) {
+      return { episode: ep, podcast: pod };
+    }
+    if (
+      canonNoteMedia &&
+      ep.mediaUrl &&
+      canonicalizeUrlWithoutQuery(ep.mediaUrl, false) === canonNoteMedia
+    ) {
+      return { episode: ep, podcast: pod };
+    }
+  }
+
+  const matchingPodcast = canonNoteFeed
+    ? state.podcasts.find(
+        (p) => canonicalizeUrlWithoutQuery(p.feedUrl, true) === canonNoteFeed
+      )
+    : undefined;
+
+  return { episode: undefined, podcast: matchingPodcast };
+}
+
+/**
+ * Returns the user's saved on-device bookmarks for an `EpisodeNote` (strictly local!).
+ */
+export function getBookmarksForNote(note: EpisodeNote): EpisodeBookmark[] {
+  const { episode } = findLibraryEpisodeForNote(note);
+  return episode?.bookmarks ?? [];
+}
+
+/**
+ * Builds a map of `episodeKey -> BookmarkLike[]` purely on-device for local search
+ * indexing and bulk Obsidian Markdown export.
+ */
+export function collectEpisodeBookmarksMap(): Record<string, BookmarkLike[]> {
+  const state = usePineStore.getState();
+  const podcastsById = new Map(state.podcasts.map((p) => [p.id, p]));
+  const map: Record<string, BookmarkLike[]> = {};
+
+  for (const ep of state.episodes) {
+    if (!ep.bookmarks || ep.bookmarks.length === 0) continue;
+    const pod = podcastsById.get(ep.podcastId);
+    const key = computeEpisodeKey({
+      feedUrl: pod?.feedUrl,
+      guid: ep.guid,
+      mediaUrl: ep.mediaUrl,
+    });
+    map[key] = ep.bookmarks;
+  }
+  return map;
+}
+
+// ---------------------------------------------------------------------------
+// Direct Play / Jump-to-Timestamp / Redownload MP3 Bridge
+// ---------------------------------------------------------------------------
+
+export interface PlayOrRedownloadResult {
+  action: 'played' | 'downloaded' | 'opened_stream_url' | 'needs_resubscribe';
+  episodeId?: string;
+  message?: string;
+}
+
+/**
+ * Plays an episode at an exact timestamp (or redownloads its MP3) straight from a
+ * Pine Note or Search Result — even if the MP3 was deleted or the show was
+ * unsubscribed a year ago!
+ */
+export async function playOrRedownloadFromNote(
+  note: EpisodeNote,
+  options: {
+    mode: 'play' | 'download';
+    startPositionSec?: number;
+    bypassWifiCheck?: boolean;
+    allowResubscribe?: boolean;
+  }
+): Promise<PlayOrRedownloadResult> {
+  const store = usePineStore.getState();
+  let { episode, podcast } = findLibraryEpisodeForNote(note);
+
+  // If the show is subscribed but the episode isn't currently loaded, refresh feed once
+  if (!episode && podcast && !podcast.isImportedMedia) {
+    try {
+      await store.refreshPodcast(podcast.id, true);
+      const afterRefresh = findLibraryEpisodeForNote(note);
+      episode = afterRefresh.episode;
+      podcast = afterRefresh.podcast;
+    } catch {
+      // Proceed to fallback below
+    }
+  }
+
+  // If unsubscribed and caller allowed re-subscribing, re-add the RSS feed to recover episode
+  if (!episode && !podcast && note.feedUrl && options.allowResubscribe) {
+    try {
+      await store.subscribeToFeed(note.feedUrl, undefined, {
+        fallbackArtworkUrl: note.artworkUrl,
+      });
+      const afterSub = findLibraryEpisodeForNote(note);
+      episode = afterSub.episode;
+      podcast = afterSub.podcast;
+    } catch {
+      // Proceed to direct audio URL fallback below
+    }
+  }
+
+  if (episode) {
+    const startMs =
+      options.startPositionSec !== undefined &&
+      Number.isFinite(options.startPositionSec) &&
+      options.startPositionSec >= 0
+        ? Math.round(options.startPositionSec * 1000)
+        : undefined;
+
+    if (options.mode === 'download') {
+      await store.downloadEpisode(episode.id, {
+        automatic: false,
+        bypassWifiCheck: options.bypassWifiCheck,
+      });
+      return { action: 'downloaded', episodeId: episode.id };
+    }
+
+    const currentId = usePineStore.getState().playback.currentEpisodeId;
+    if (currentId === episode.id && startMs !== undefined) {
+      await store.seekToMs(startMs);
+      if (!usePineStore.getState().playback.isPlaying) {
+        await store.togglePlayPause();
+      }
+    } else {
+      await store.playEpisode(episode.id, {
+        startPositionMs: startMs,
+      });
+    }
+    return { action: 'played', episodeId: episode.id };
+  }
+
+  // Episode not in library (e.g., feed unsubscribed and allowResubscribe not yet confirmed)
+  if (!podcast && note.feedUrl && !options.allowResubscribe) {
+    return {
+      action: 'needs_resubscribe',
+      message: `Re-subscribe to "${note.podcastTitle}" to redownload & play this episode in Spruce, or stream the original audio URL directly.`,
+    };
+  }
+
+  // Last-resort fallback: episode aged off the RSS feed, open stored enclosure URL directly!
+  if (note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl)) {
+    await Linking.openURL(note.mediaUrl);
+    return {
+      action: 'opened_stream_url',
+      message: 'Opened original audio URL directly (episode is no longer listed in the RSS feed).',
+    };
+  }
+
+  throw new Error('Original episode audio URL is unavailable.');
+}
+
+// Active JS clip-window stop watcher (used as seamless fallback if store lacks native `setActiveClipEndMs`)
+let activeClipUnsubscribe: (() => void) | null = null;
+
+export function clearActiveClipPlaybackWindow(): void {
+  if (activeClipUnsubscribe) {
+    activeClipUnsubscribe();
+    activeClipUnsubscribe = null;
+  }
+  const storeAny = usePineStore.getState() as unknown as {
+    setActiveClipEndMs?: (endMs: number | null) => void;
+  };
+  if (typeof storeAny.setActiveClipEndMs === 'function') {
+    storeAny.setActiveClipEndMs(null);
+  }
+}
+
+/**
+ * Plays an exact audio clip window (`[startSec..endSec]`) inside Pine's player,
+ * auto-pausing cleanly at `endSec` (using `usePineStore.setActiveClipEndMs` when wired
+ * by `@app-core`, with a leak-proof position subscriber fallback!).
+ */
+export async function playClipFromNote(
+  note: EpisodeNote,
+  startSec: number,
+  endSec: number,
+  options?: { allowResubscribe?: boolean }
+): Promise<PlayOrRedownloadResult> {
+  const win = validateClipWindow(startSec, endSec, note.durationSec || undefined);
+  if (!win) {
+    throw new Error('Invalid audio clip timestamp range.');
+  }
+
+  clearActiveClipPlaybackWindow();
+
+  const res = await playOrRedownloadFromNote(note, {
+    mode: 'play',
+    startPositionSec: win.startSec,
+    allowResubscribe: options?.allowResubscribe,
+  });
+
+  if (res.action === 'played' && res.episodeId) {
+    const startMs = win.startSec * 1000;
+    const endMs = win.endSec * 1000;
+    const targetEpisodeId = res.episodeId;
+    const storeAny = usePineStore.getState() as unknown as {
+      setActiveClipEndMs?: (clipEndMs: number | null) => void;
+    };
+
+    if (typeof storeAny.setActiveClipEndMs === 'function') {
+      storeAny.setActiveClipEndMs(endMs);
+    } else {
+      let seenPlaying = false;
+      activeClipUnsubscribe = usePineStore.subscribe((state) => {
+        const pb = state.playback;
+        if (pb.currentEpisodeId !== targetEpisodeId) {
+          clearActiveClipPlaybackWindow();
+          return;
+        }
+        if (pb.isPlaying) {
+          seenPlaying = true;
+        }
+        // If user manually scrubbed outside the clip window, stop constraining playback
+        if (
+          seenPlaying &&
+          (pb.positionMs < Math.max(0, startMs - 4000) || pb.positionMs > endMs + 4000)
+        ) {
+          clearActiveClipPlaybackWindow();
+          return;
+        }
+        if (seenPlaying && pb.positionMs >= endMs) {
+          clearActiveClipPlaybackWindow();
+          usePineStore.getState().pausePlayback();
+        }
+      });
+    }
+  }
+
+  return res;
+}
+
+const CLIP_EXPORT_TIMEOUT_MS = 45_000;
+
+function sanitizeClipFilename(note: EpisodeNote, clip: NoteAudioClip): string {
+  const clean = (s: string, max: number) =>
+    s
+      .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, max)
+      .trim();
+  const base =
+    clean(clip.title || note.episodeTitle, 48) ||
+    `spruce-clip-${note.episodeKey.slice(0, 8)}`;
+  const stamp = `${formatTimestampSec(clip.startSec)}-${formatTimestampSec(clip.endSec)}`.replace(
+    /:/g,
+    'm'
+  );
+  return `${base} (${stamp}).mp3`;
+}
+
+async function shareClipQuoteFallback(
+  note: EpisodeNote,
+  clip: NoteAudioClip,
+  reason: string
+): Promise<{ method: 'quote_fallback'; reason: string }> {
+  const tsLabel = `${formatTimestampSec(clip.startSec)}–${formatTimestampSec(clip.endSec)}`;
+  const lines = [
+    `${note.podcastTitle} — ${note.episodeTitle}`,
+    `Clip [${tsLabel}]${clip.title ? `: ${clip.title}` : ''}`,
+    clip.quote ? `\n“${clip.quote}”` : '',
+    note.mediaUrl ? `\nAudio: ${note.mediaUrl}` : '',
+  ].filter(Boolean);
+  await Share.share({
+    title: clip.title || note.episodeTitle,
+    message: lines.join('\n'),
+  });
+  return { method: 'quote_fallback', reason };
+}
+
+/**
+ * Exports a trimmed MP3 audio clip via stateless `POST /api/notes/clip` (zero server
+ * persistence; temp audio deleted immediately in `finally`) and opens the native OS
+ * Share Sheet (`expo-sharing`). Gracefully falls back to sharing the timestamped quote
+ * + audio URL if the episode is private/local, offline, or the clip endpoint is unavailable.
+ */
+export async function exportAudioClipMp3(
+  note: EpisodeNote,
+  clip: NoteAudioClip
+): Promise<{ method: 'mp3_share' | 'quote_fallback'; filename?: string; reason?: string }> {
+  const win = validateClipWindow(clip.startSec, clip.endSec, note.durationSec || undefined);
+  if (!win) {
+    throw new Error('Invalid audio clip timestamp range.');
+  }
+
+  // Privacy guard: NEVER send private/authenticated/local URLs to server
+  if (isPrivateEpisodeForNotes({ feedUrl: note.feedUrl, mediaUrl: note.mediaUrl })) {
+    return shareClipQuoteFallback(note, clip, 'private_feed');
+  }
+
+  const state = usePineNotesStore.getState();
+  if (!hasUsableCredits(state.wallet) || !state.wallet.creditKey) {
+    return shareClipQuoteFallback(note, clip, 'no_credits');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CLIP_EXPORT_TIMEOUT_MS);
+
+  try {
+    const base = getNotesApiUrl();
+    const res = await fetch(`${base}/clip`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${state.wallet.creditKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg, application/json',
+      },
+      body: JSON.stringify({
+        mediaUrl: note.mediaUrl,
+        startSec: win.startSec,
+        endSec: win.endSec,
+        title: clip.title || note.episodeTitle,
+      }),
+      signal: controller.signal,
+    });
+
+    if (res.status === 402) {
+      let actualBalanceMicros = state.wallet.balanceMicros;
+      let requiredMicros: number | undefined;
+      try {
+        const errText = await res.text();
+        if (errText.trim()) {
+          const parsed = JSON.parse(errText) as Record<string, unknown>;
+          if (
+            typeof parsed.balanceMicros === 'number' &&
+            Number.isFinite(parsed.balanceMicros)
+          ) {
+            actualBalanceMicros = Math.max(0, Math.round(parsed.balanceMicros));
+          } else {
+            actualBalanceMicros = 0;
+          }
+          if (
+            typeof parsed.requiredMicros === 'number' &&
+            Number.isFinite(parsed.requiredMicros)
+          ) {
+            requiredMicros = Math.max(0, Math.round(parsed.requiredMicros));
+          }
+        } else {
+          actualBalanceMicros = 0;
+        }
+      } catch {
+        actualBalanceMicros = 0;
+      }
+
+      if (usePineNotesStore.getState().wallet.creditKey === state.wallet.creditKey) {
+        await usePineNotesStore
+          .getState()
+          .applyTopupResult({
+            creditKey: state.wallet.creditKey,
+            balanceMicros: actualBalanceMicros,
+            balanceUsd: microsToUsd(actualBalanceMicros),
+          })
+          .catch(() => {});
+      }
+      throw new NotesApiError(
+        'INSUFFICIENT_CREDITS',
+        'Out of Notes & Transcripts credits to trim MP3 clips. Top up credits or share the timestamped quote instead.',
+        { statusCode: 402, balanceMicros: actualBalanceMicros, requiredMicros }
+      );
+    }
+
+    if (!res.ok) {
+      return shareClipQuoteFallback(note, clip, `server_status_${res.status}`);
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('audio')) {
+      return shareClipQuoteFallback(note, clip, 'non_audio_response');
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuf);
+    if (bytes.byteLength === 0) {
+      return shareClipQuoteFallback(note, clip, 'empty_audio');
+    }
+
+    const balanceHeader = res.headers.get('x-pine-balance-micros');
+    if (balanceHeader && /^\d+$/.test(balanceHeader.trim())) {
+      const nextMicros = Number(balanceHeader.trim());
+      if (
+        Number.isFinite(nextMicros) &&
+        usePineNotesStore.getState().wallet.creditKey === state.wallet.creditKey
+      ) {
+        usePineNotesStore
+          .getState()
+          .applyTopupResult({
+            creditKey: state.wallet.creditKey,
+            balanceMicros: nextMicros,
+          })
+          .catch(() => {});
+      }
+    } else {
+      state.refreshWalletBalance().catch(() => {});
+    }
+
+    const filename = sanitizeClipFilename(note, clip);
+    const exportDir = getTempNotesExportDirectory();
+    const mp3File = new File(exportDir, filename);
+    try {
+      if (mp3File.exists) mp3File.delete();
+    } catch {
+      // ignore
+    }
+    mp3File.create({ overwrite: true });
+    await mp3File.write(bytes);
+
+    const canShare = await Sharing.isAvailableAsync();
+    if (canShare) {
+      await Sharing.shareAsync(
+        mp3File.uri,
+        Platform.OS === 'android'
+          ? { mimeType: 'audio/mpeg', dialogTitle: `Share Audio Clip: ${clip.title}` }
+          : { UTI: 'public.mp3', dialogTitle: `Share Audio Clip: ${clip.title}` }
+      );
+      return { method: 'mp3_share', filename };
+    }
+
+    return shareClipQuoteFallback(note, clip, 'sharing_unavailable');
+  } catch (err) {
+    if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+      throw err;
+    }
+    return shareClipQuoteFallback(note, clip, 'network_fallback');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Obsidian & Native OS Markdown Exporters
+// ---------------------------------------------------------------------------
+
+function getTempNotesExportDirectory(): Directory {
+  const dir = new Directory(Paths.cache, 'pine_notes_exports');
+  if (!dir.exists) {
+    dir.create({ intermediates: true, idempotent: true });
+  }
+  return dir;
+}
+
+async function writeCacheShareFile(filename: string, content: string): Promise<File> {
+  const exportDir = getTempNotesExportDirectory();
+  const safeName = filename.replace(/[/\\]/g, '_');
+  const file = new File(exportDir, safeName);
+  try {
+    if (file.exists) file.delete();
+  } catch {
+    // ignore
+  }
+  file.create({ overwrite: true });
+  await file.write(content);
+  return file;
+}
+
+async function shareMarkdownFileNative(
+  filename: string,
+  markdown: string,
+  dialogTitle: string
+): Promise<void> {
+  const shareFile = await writeCacheShareFile(filename, markdown);
+  const canShare = await Sharing.isAvailableAsync();
+  if (canShare) {
+    // On iOS, omitting mimeType avoids expo-sharing appending a duplicate extension to `.md` files.
+    await Sharing.shareAsync(
+      shareFile.uri,
+      Platform.OS === 'android'
+        ? { mimeType: 'text/markdown', dialogTitle }
+        : { UTI: 'net.daringfireball.markdown', dialogTitle }
+    );
+    return;
+  }
+  await Share.share({ title: dialogTitle, message: markdown });
+}
+
+/**
+ * Exports a single note to Obsidian:
+ *  1. Ensures the `.md` file is saved permanently in `Documents/pine_notes/`
+ *  2. If Obsidian is installed AND the note fits safely inside OS URL limits, opens
+ *     `obsidian://new?name=...&content=...` directly!
+ *  3. Otherwise gracefully falls back to the native OS Share Sheet with the `.md` file!
+ */
+export async function exportNoteToObsidian(
+  note: EpisodeNote,
+  bookmarks?: BookmarkLike[]
+): Promise<{
+  method: 'obsidian_uri' | 'share_sheet';
+  filename: string;
+  reason?: string;
+}> {
+  const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
+  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks);
+  const { uri, exceedsUrlLimit, filename, markdown } = buildObsidianNewUri(
+    note,
+    saved.markdown,
+    resolvedBookmarks
+  );
+
+  if (uri && !exceedsUrlLimit) {
+    try {
+      const canOpenObsidian = await Linking.canOpenURL('obsidian://');
+      if (canOpenObsidian) {
+        await Linking.openURL(uri);
+        return { method: 'obsidian_uri', filename };
+      }
+    } catch {
+      // Fall through cleanly to Share Sheet
+    }
+  }
+
+  await shareMarkdownFileNative(
+    filename,
+    markdown,
+    `Export "${note.episodeTitle}" to Obsidian`
+  );
+  return {
+    method: 'share_sheet',
+    filename,
+    reason: exceedsUrlLimit ? 'note_exceeds_uri_limit' : 'obsidian_not_detected',
+  };
+}
+
+export async function shareNoteMarkdownFile(
+  note: EpisodeNote,
+  bookmarks?: BookmarkLike[]
+): Promise<{ filename: string }> {
+  const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
+  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks);
+  await shareMarkdownFileNative(
+    saved.filename,
+    saved.markdown,
+    `Share "${note.episodeTitle}" (.md)`
+  );
+  return { filename: saved.filename };
+}
+
+export async function copyNoteMarkdown(
+  note: EpisodeNote,
+  bookmarks?: BookmarkLike[]
+): Promise<boolean> {
+  const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
+  const markdown =
+    resolvedBookmarks.length > 0
+      ? generateObsidianMarkdown(note, resolvedBookmarks)
+      : note.notesMarkdown?.trim()
+        ? note.notesMarkdown
+        : generateObsidianMarkdown(note);
+
+  try {
+    if (Clipboard && typeof Clipboard.setString === 'function') {
+      Clipboard.setString(markdown);
+      return true;
+    }
+  } catch {
+    // Fall through to Share sheet
+  }
+  await Share.share({ title: note.episodeTitle, message: markdown });
+  return false;
+}
+
+/**
+ * Bulk-exports all ready notes:
+ *  - Syncs every individual `.md` file cleanly to `Documents/pine_notes/`
+ *  - Shares a consolidated Obsidian-ready `.md` collection file via native OS Share Sheet!
+ */
+export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
+  exportedCount: number;
+  directoryUri: string;
+}> {
+  const ready = notes.filter((n) => n.status === 'ready');
+  if (ready.length === 0) {
+    throw new Error('No ready notes to export yet.');
+  }
+  const bookmarksMap = collectEpisodeBookmarksMap();
+  const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap);
+  const digest = generateBulkMarkdownDigest(ready, bookmarksMap);
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  await shareMarkdownFileNative(
+    `spruce-notes-export-${dateStamp}.md`,
+    digest,
+    `Export All ${ready.length} Notes & Transcripts (.md)`
+  );
+  return {
+    exportedCount: ready.length,
+    directoryUri: synced.directoryUri,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Reactive Zustand Store (`usePineNotesStore`)
+// ---------------------------------------------------------------------------
+
+export interface PineNotesStoreState {
+  initialized: boolean;
+  notes: EpisodeNote[];
+  /** O(1) map of `episodeKey -> EpisodeNote` kept strictly synchronized with `notes`. */
+  notesByKey: Record<string, EpisodeNote>;
+  /**
+   * Authoritative exact DAI audio-hash matches (`matchType === 'audioHash'` ONLY).
+   * Key presence (`Object.prototype.hasOwnProperty.call(exactAdSegmentsByAudioHash, audioHash)`)
+   * — EVEN for `[]` — proves an exact-audio server match and suppresses `episodeKey` fallback!
+   */
+  exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
+  /** O(1) map of `episodeId -> 64-hex audioHash` resolved on download or playback start. */
+  episodeAudioHashById: Record<string, string>;
+  /** O(1) map of `episodeKey -> 64-hex audioHash` resolved on download or playback start. */
+  episodeAudioHashByKey: Record<string, string>;
+  /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
+  adSegmentsByKey: Record<string, NoteAdSegment[]>;
+  wallet: NotesWalletState;
+  preferences: NotesPreferences;
+  isRefreshingBalance: boolean;
+  isPollingJobs: boolean;
+  lastError: string | null;
+  lastDepletedAt: number | null;
+
+  initializeNotes: () => Promise<void>;
+  refreshWalletBalance: () => Promise<NotesWalletState>;
+  reconcilePendingTopups: () => Promise<{ settledCount: number }>;
+  ensureWalletCreated: () => Promise<string>;
+  applyTopupResult: (params: {
+    creditKey?: string;
+    balanceMicros: number;
+    balanceUsd?: number;
+  }) => Promise<NotesWalletState>;
+  restoreCreditKey: (rawKey: string) => Promise<NotesWalletState>;
+  disconnectCreditKey: () => Promise<void>;
+  updatePreferences: (patch: Partial<NotesPreferences>) => Promise<void>;
+  /**
+   * Excludes or re-includes a podcast feed from automatic transcription & queueing.
+   * When excluding, clears any un-transcribed `pending_backfill` entries for that feed
+   * while preserving already-completed notes forever.
+   */
+  setPodcastExcluded: (feedUrl: string, excluded: boolean) => Promise<void>;
+
+  /**
+   * Called automatically when a user listens to / finishes an episode.
+   * - Active credits: instant dedup cache lookup -> real-time DeepInfra/Fireworks job!
+   * - Zero credits: records locally as `pending_backfill` (ZERO server traffic!).
+   * - Private feeds & excluded shows: skipped automatically.
+   */
+  onEpisodeListened: (input: EpisodeCaptureInput) => Promise<EpisodeNote | null>;
+
+  /**
+   * Called non-blockingly when a podcast download completes:
+   *  1. Computes fast O(1) `audioHash` from `localFilePath` (at most 192 KiB read).
+   *  2. Checks free global hashed ad-timestamps DB (`POST /api/notes/ad-timestamps/lookup`).
+   *  3. On miss + auto-transcribe ON + credits > $0 + public & non-excluded show, queues
+   *     transcription/notes + ad-segment extraction right at download time!
+   */
+  onEpisodeDownloaded: (
+    input: EpisodeCaptureInput & { skipAdLookup?: boolean },
+    options?: { skipAdLookup?: boolean }
+  ) => Promise<{ audioHash?: string; adSegments: NoteAdSegment[]; queued: boolean }>;
+
+  /**
+   * Non-blocking free ad-timestamps lookup for Smart Skip (called at playback start so
+   * streamed or previously downloaded episodes immediately benefit from hashed ad timestamps).
+   */
+  ensureAdTimestampsForEpisode: (input: EpisodeCaptureInput) => Promise<NoteAdSegment[]>;
+
+  /**
+   * Explicit user action to generate/fetch notes for an episode immediately.
+   */
+  captureEpisodeNow: (
+    input: EpisodeCaptureInput,
+    options?: { allowPrivateOverride?: boolean; isAutoCapture?: boolean }
+  ) => Promise<EpisodeNote>;
+
+  pollPendingJobs: () => Promise<{ completed: number; failed: number }>;
+  retryNote: (episodeKey: string) => Promise<EpisodeNote>;
+  deleteNote: (episodeKey: string) => Promise<void>;
+
+  estimateBackfillForPending: () => Promise<BackfillEstimateResult>;
+  runBackfillForPending: (episodeKeys?: string[]) => Promise<{
+    readyCount: number;
+    queuedCount: number;
+    stoppedForCredits: boolean;
+    failedCount: number;
+  }>;
+  dismissPendingBackfill: () => Promise<number>;
+
+  searchNotes: (
+    query: string,
+    options?: { forceLocalOnly?: boolean; nowMs?: number }
+  ) => Promise<HybridSearchResult>;
+}
+
+let initNotesPromise: Promise<void> | null = null;
+let jobPollTimer: ReturnType<typeof setInterval> | null = null;
+let jobPollInFlight = false;
+let reconcileTopupsInFlight = false;
+// Monotonic wallet mutation sequence: prevents stale in-flight balance/health fetches
+// from overwriting a newly restored, topped-up, created, or disconnected wallet!
+let walletMutationSeq = 0;
+const AD_LOOKUP_MISS_TTL_MS = 15 * 60_000;
+const MAX_AD_LOOKUP_MISS_ENTRIES = 500;
+const adLookupMissTimestampByKey = new Map<string, number>();
+const adLookupInFlight = new Set<string>();
+const noteDeleteGenByKey = new Map<string, number>();
+
+function hasFreshAdLookupMiss(key: string): boolean {
+  const ts = adLookupMissTimestampByKey.get(key);
+  if (ts === undefined) return false;
+  if (Date.now() - ts >= AD_LOOKUP_MISS_TTL_MS) {
+    adLookupMissTimestampByKey.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function recordAdLookupMiss(key: string): void {
+  if (adLookupMissTimestampByKey.has(key)) {
+    adLookupMissTimestampByKey.delete(key);
+  }
+  adLookupMissTimestampByKey.set(key, Date.now());
+  while (adLookupMissTimestampByKey.size > MAX_AD_LOOKUP_MISS_ENTRIES) {
+    const oldestKey = adLookupMissTimestampByKey.keys().next().value;
+    if (oldestKey === undefined) break;
+    adLookupMissTimestampByKey.delete(oldestKey);
+  }
+}
+
+export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
+  const recordResolvedAudioHash = (
+    episodeKey: string,
+    episodeId: string | undefined,
+    audioHash: string | undefined
+  ) => {
+    if (!isValidAudioHash(audioHash)) return;
+    set((s) => {
+      const nextByKey =
+        s.episodeAudioHashByKey[episodeKey] === audioHash
+          ? s.episodeAudioHashByKey
+          : { ...s.episodeAudioHashByKey, [episodeKey]: audioHash };
+      const nextById =
+        episodeId && s.episodeAudioHashById[episodeId] !== audioHash
+          ? { ...s.episodeAudioHashById, [episodeId]: audioHash }
+          : s.episodeAudioHashById;
+      if (nextByKey === s.episodeAudioHashByKey && nextById === s.episodeAudioHashById) {
+        return s;
+      }
+      return {
+        episodeAudioHashByKey: nextByKey,
+        episodeAudioHashById: nextById,
+      };
+    });
+  };
+
+  const persistCachedAdSegments = async (params: {
+    episodeKey?: string;
+    audioHash?: string;
+    matchType: 'audioHash' | 'episodeKey';
+    adSegments?: NoteAdSegment[];
+    updatedAt?: number;
+  }): Promise<NoteAdSegment[]> => {
+    const normalized = normalizeAdSegments(params.adSegments);
+
+    if (params.matchType === 'audioHash') {
+      if (!isValidAudioHash(params.audioHash)) return normalized;
+      const hash = params.audioHash;
+      // Verified exact-audio match: persist EVEN `[]` so ad-free cuts suppress episodeKey fallback!
+      set((s) => ({
+        exactAdSegmentsByAudioHash: {
+          ...s.exactAdSegmentsByAudioHash,
+          [hash]: normalized,
+        },
+      }));
+      await NotesStorage.saveCachedAdSegments({
+        audioHash: hash,
+        matchType: 'audioHash',
+        adSegments: normalized,
+        updatedAt: params.updatedAt,
+      }).catch(() => {});
+      return normalized;
+    }
+
+    // Episode-level fallback or canonical note ads: NEVER store under `audioHash`!
+    if (normalized.length === 0 || !params.episodeKey) return [];
+    const epKey = params.episodeKey;
+    set((s) => ({
+      adSegmentsByKey: {
+        ...s.adSegmentsByKey,
+        [epKey]: normalized,
+      },
+    }));
+    await NotesStorage.saveCachedAdSegments({
+      episodeKey: epKey,
+      matchType: 'episodeKey',
+      adSegments: normalized,
+      updatedAt: params.updatedAt,
+    }).catch(() => {});
+    return normalized;
+  };
+  const syncJobPollingTimer = () => {
+    const state = get();
+    const hasActiveJobs = state.notes.some(
+      (n) => (n.status === 'queued' || n.status === 'processing') && Boolean(n.jobId)
+    );
+    if (hasActiveJobs && state.wallet.creditKey) {
+      if (!jobPollTimer) {
+        jobPollTimer = setInterval(() => {
+          get()
+            .pollPendingJobs()
+            .catch(() => {});
+        }, NOTES_JOB_POLL_INTERVAL_MS);
+      }
+    } else if (jobPollTimer) {
+      clearInterval(jobPollTimer);
+      jobPollTimer = null;
+    }
+  };
+
+  const persistBalanceUpdate = async (
+    expectedCreditKey: string | null | undefined,
+    balanceMicros?: number,
+    balanceUsd?: number
+  ): Promise<void> => {
+    if (balanceMicros === undefined || !expectedCreditKey) return;
+    const current = get().wallet;
+    // Discard stale responses from a previously active wallet after key restore/disconnect!
+    if (current.creditKey !== expectedCreditKey) return;
+    walletMutationSeq += 1;
+    const nextWallet: NotesWalletState = {
+      ...current,
+      balanceMicros: Math.max(0, Math.round(balanceMicros)),
+      balanceUsd:
+        balanceUsd !== undefined ? Math.max(0, balanceUsd) : microsToUsd(balanceMicros),
+      lastSyncedAt: Date.now(),
+    };
+    set({
+      wallet: nextWallet,
+      ...(nextWallet.balanceMicros <= 0 ? { lastDepletedAt: Date.now() } : {}),
+    });
+    await NotesStorage.saveWalletState(nextWallet).catch(() => {});
+  };
+
+  const isPolledItemStillLive = (
+    episodeKey: string,
+    expectedJobId: string,
+    startDeleteGen: number
+  ): boolean => {
+    if ((noteDeleteGenByKey.get(episodeKey) ?? 0) !== startDeleteGen) {
+      return false;
+    }
+    const live = get().notesByKey[episodeKey];
+    return Boolean(
+      live &&
+        live.jobId === expectedJobId &&
+        (live.status === 'queued' || live.status === 'processing')
+    );
+  };
+
+  return {
+    initialized: false,
+    notes: [],
+    notesByKey: {},
+    exactAdSegmentsByAudioHash: {},
+    episodeAudioHashById: {},
+    episodeAudioHashByKey: {},
+    adSegmentsByKey: {},
+    wallet: { ...EMPTY_NOTES_WALLET },
+    preferences: { ...DEFAULT_NOTES_PREFERENCES },
+    isRefreshingBalance: false,
+    isPollingJobs: false,
+    lastError: null,
+    lastDepletedAt: null,
+
+    async initializeNotes() {
+      if (get().initialized) return;
+      if (!initNotesPromise) {
+        initNotesPromise = (async () => {
+          const [notes, wallet, preferences, cachedSplit] = await Promise.all([
+            NotesStorage.loadAllNotes(),
+            NotesStorage.loadWalletState(),
+            NotesStorage.loadPreferences(),
+            NotesStorage.loadCachedAdTimestampsSplit().catch(() => ({
+              byEpisodeKey: {} as Record<string, NoteAdSegment[]>,
+              byAudioHash: {} as Record<string, NoteAdSegment[]>,
+            })),
+          ]);
+          const sorted = sortNotesList(notes);
+          const mergedEpisodeAds: Record<string, NoteAdSegment[]> = {
+            ...cachedSplit.byEpisodeKey,
+          };
+          for (const n of sorted) {
+            if (n.adSegments && n.adSegments.length > 0 && !mergedEpisodeAds[n.episodeKey]) {
+              mergedEpisodeAds[n.episodeKey] = n.adSegments;
+            }
+          }
+          set({
+            initialized: true,
+            ...notesSlice(sorted),
+            exactAdSegmentsByAudioHash: cachedSplit.byAudioHash,
+            adSegmentsByKey: mergedEpisodeAds,
+            wallet,
+            preferences,
+          });
+          syncJobPollingTimer();
+
+          // Reconcile any persisted pending Lightning top-ups from before an app restart
+          get()
+            .reconcilePendingTopups()
+            .catch(() => {});
+
+          // Quiet background sync of live balance & pricing (never blocks startup offline)
+          get()
+            .refreshWalletBalance()
+            .catch(() => {});
+          if (notes.some((n) => (n.status === 'queued' || n.status === 'processing') && n.jobId)) {
+            get()
+              .pollPendingJobs()
+              .catch(() => {});
+          }
+        })().catch((err) => {
+          // Keep `initialized: false` so a transient startup read error remains retryable!
+          initNotesPromise = null;
+          set({
+            initialized: false,
+            lastError: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+      await initNotesPromise;
+    },
+
+    async reconcilePendingTopups() {
+      if (reconcileTopupsInFlight) return { settledCount: 0 };
+      reconcileTopupsInFlight = true;
+      let settledCount = 0;
+      try {
+        const pending: PendingTopupRecord[] = await NotesStorage.loadPendingTopups();
+        if (pending.length === 0) return { settledCount: 0 };
+
+        for (const rec of pending) {
+          const key = rec.creditKey ?? get().wallet.creditKey;
+          if (!key) continue;
+          try {
+            const res = await pollTopupInvoiceStatusApi({
+              invoiceId: rec.invoiceId,
+              creditKey: key,
+            });
+            if (res.settled || res.credited) {
+              await get().applyTopupResult({
+                creditKey: res.creditKey ?? key,
+                balanceMicros:
+                  res.balanceMicros ??
+                  get().wallet.balanceMicros + Math.round(rec.amountUsd * 1_000_000),
+                balanceUsd: res.balanceUsd,
+              });
+              await NotesStorage.removePendingTopup(rec.invoiceId);
+              settledCount++;
+            } else if (
+              res.status === 'Invalid' ||
+              (res.status === 'Expired' && Date.now() > rec.expiresAtMs + 5 * 60_000)
+            ) {
+              await NotesStorage.removePendingTopup(rec.invoiceId);
+            }
+          } catch {
+            // Keep persisted so next foreground/startup retries once online
+          }
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        reconcileTopupsInFlight = false;
+      }
+      return { settledCount };
+    },
+
+    async refreshWalletBalance() {
+      const startSeq = walletMutationSeq;
+      const current = get().wallet;
+      const startKey = current.creditKey;
+      set({ isRefreshingBalance: true, lastError: null });
+      try {
+        if (startKey) {
+          const fresh = await getNotesWalletBalanceApi(startKey);
+          // Discard stale response if wallet was restored, topped up, or disconnected mid-flight!
+          if (walletMutationSeq !== startSeq || get().wallet.creditKey !== startKey) {
+            return get().wallet;
+          }
+          set({ wallet: fresh });
+          await NotesStorage.saveWalletState(fresh);
+          syncJobPollingTimer();
+          return fresh;
+        }
+        // No wallet yet: still fetch live pricing from `/health` without creating an account
+        const health = await checkNotesHealthApi();
+        if (walletMutationSeq !== startSeq || get().wallet.creditKey !== startKey) {
+          return get().wallet;
+        }
+        const updated: NotesWalletState = {
+          ...get().wallet,
+          pricing: health.pricing,
+          lastSyncedAt: Date.now(),
+        };
+        set({ wallet: updated });
+        await NotesStorage.saveWalletState(updated).catch(() => {});
+        return updated;
+      } catch (err) {
+        // Offline / transient network errors keep cached wallet & notes untouched
+        if (
+          err instanceof NotesApiError &&
+          err.code === 'UNAUTHORIZED' &&
+          walletMutationSeq === startSeq &&
+          get().wallet.creditKey === startKey
+        ) {
+          set({ lastError: err.message });
+        }
+        return get().wallet;
+      } finally {
+        set({ isRefreshingBalance: false });
+      }
+    },
+
+    async ensureWalletCreated() {
+      const existingKey = get().wallet.creditKey;
+      if (existingKey) return existingKey;
+      const created = await createNotesWalletApi();
+      walletMutationSeq += 1;
+      set({ wallet: created, lastError: null });
+      await NotesStorage.saveWalletState(created);
+      return created.creditKey!;
+    },
+
+    async applyTopupResult(params) {
+      walletMutationSeq += 1;
+      const prev = get().wallet;
+      const nextKey = params.creditKey
+        ? normalizeCreditKey(params.creditKey) ?? prev.creditKey
+        : prev.creditKey;
+      const safeMicros = Math.max(0, Math.round(params.balanceMicros));
+      const nextWallet: NotesWalletState = {
+        ...prev,
+        creditKey: nextKey,
+        balanceMicros: safeMicros,
+        balanceUsd:
+          params.balanceUsd !== undefined
+            ? Math.max(0, params.balanceUsd)
+            : microsToUsd(safeMicros),
+        lastSyncedAt: Date.now(),
+      };
+      set({ wallet: nextWallet, lastError: null });
+      await NotesStorage.saveWalletState(nextWallet);
+      syncJobPollingTimer();
+      return nextWallet;
+    },
+
+    async restoreCreditKey(rawKey) {
+      const valid = normalizeCreditKey(rawKey);
+      if (!valid) {
+        throw new NotesApiError(
+          'INVALID_INPUT',
+          'Enter a valid Notes & Transcripts credit key starting with "pine_".'
+        );
+      }
+      const verified = await getNotesWalletBalanceApi(valid);
+      walletMutationSeq += 1;
+      set({ wallet: verified, lastError: null });
+      await NotesStorage.saveWalletState(verified);
+      syncJobPollingTimer();
+      return verified;
+    },
+
+    async disconnectCreditKey() {
+      // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
+      walletMutationSeq += 1;
+      const nextWallet: NotesWalletState = {
+        ...EMPTY_NOTES_WALLET,
+        pricing: get().wallet.pricing,
+      };
+      set({ wallet: nextWallet, lastError: null });
+      await NotesStorage.saveWalletState(nextWallet);
+      syncJobPollingTimer();
+    },
+
+    async updatePreferences(patch) {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
+      const prev = get().preferences;
+      const next: NotesPreferences = {
+        ...prev,
+        ...patch,
+        excludedFeedUrls:
+          patch.excludedFeedUrls !== undefined
+            ? normalizeExcludedFeedUrls(patch.excludedFeedUrls)
+            : prev.excludedFeedUrls,
+      };
+      set({ preferences: next });
+      await NotesStorage.savePreferences(next);
+    },
+
+    async setPodcastExcluded(feedUrl, excluded) {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
+      const target = canonicalizeUrlWithoutQuery(feedUrl, true);
+      if (!target) return;
+
+      const prev = get().preferences;
+      const nextExcluded = toggleExcludedFeedUrl(prev.excludedFeedUrls, target, excluded);
+      const nextPrefs: NotesPreferences = {
+        ...prev,
+        excludedFeedUrls: nextExcluded,
+      };
+      set({ preferences: nextPrefs });
+      await NotesStorage.savePreferences(nextPrefs);
+
+      if (excluded) {
+        await NotesStorage.clearPendingBackfillNotesForFeed(target);
+        set((s) =>
+          notesSlice(
+            s.notes.filter(
+              (n) =>
+                !(
+                  n.status === 'pending_backfill' &&
+                  canonicalizeUrlWithoutQuery(n.feedUrl, true) === target
+                )
+            )
+          )
+        );
+      }
+    },
+
+    async ensureAdTimestampsForEpisode(input) {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
+      const episodeKey = computeEpisodeKey({
+        feedUrl: input.feedUrl,
+        guid: input.episodeGuid,
+        mediaUrl: input.mediaUrl,
+      });
+
+      const resolvedAudioHash = isValidAudioHash(input.audioHash)
+        ? input.audioHash
+        : await computeLocalFileAudioHash(input.localFilePath);
+
+      if (resolvedAudioHash) {
+        recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
+      }
+
+      const state = get();
+      // Authoritative exact DAI audioHash cache hit (even `[]` for verified ad-free cut!)
+      if (
+        resolvedAudioHash &&
+        Object.prototype.hasOwnProperty.call(
+          state.exactAdSegmentsByAudioHash,
+          resolvedAudioHash
+        )
+      ) {
+        return state.exactAdSegmentsByAudioHash[resolvedAudioHash];
+      }
+
+      const localFallback =
+        state.adSegmentsByKey[episodeKey] ??
+        state.notesByKey[episodeKey]?.adSegments ??
+        [];
+
+      // Respect privacy: never query public ad-timestamps DB for private/authenticated/local feeds
+      if (
+        isPrivateEpisodeForNotes({
+          feedUrl: input.feedUrl,
+          mediaUrl: input.mediaUrl,
+          username: input.username,
+          hasPassword: input.hasPassword,
+          isImportedMedia: input.isImportedMedia,
+        })
+      ) {
+        return localFallback;
+      }
+
+      const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
+      if (adLookupInFlight.has(attemptKey) || hasFreshAdLookupMiss(attemptKey)) {
+        return localFallback;
+      }
+      adLookupInFlight.add(attemptKey);
+
+      try {
+        const res = await lookupAdTimestampsApi({
+          audioHash: resolvedAudioHash,
+          episodeKey,
+          durationSec: input.durationSec,
+        });
+        if (res.hit && res.matchType === 'audioHash' && resolvedAudioHash) {
+          adLookupMissTimestampByKey.delete(attemptKey);
+          return await persistCachedAdSegments({
+            audioHash: resolvedAudioHash,
+            matchType: 'audioHash',
+            adSegments: res.adSegments,
+            updatedAt: res.updatedAt,
+          });
+        }
+        if (res.hit && res.matchType === 'episodeKey' && res.adSegments.length > 0) {
+          // Record miss for the exact audioHash attempt (with 15m TTL) while storing episodeKey fallback ONLY under episodeKey!
+          recordAdLookupMiss(attemptKey);
+          return await persistCachedAdSegments({
+            episodeKey,
+            matchType: 'episodeKey',
+            adSegments: res.adSegments,
+            updatedAt: res.updatedAt,
+          });
+        }
+        recordAdLookupMiss(attemptKey);
+      } catch {
+        // Offline / transient network error -> do NOT cache as miss so next play retries
+      } finally {
+        adLookupInFlight.delete(attemptKey);
+      }
+
+      return localFallback;
+    },
+
+    async onEpisodeDownloaded(input, options) {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
+
+      const skipAdLookup = Boolean(input.skipAdLookup ?? options?.skipAdLookup);
+      const isLocalOrImported =
+        Boolean(input.isImportedMedia) ||
+        !input.mediaUrl?.trim() ||
+        !/^https?:\/\//i.test(input.mediaUrl.trim());
+      if (isLocalOrImported) {
+        return { adSegments: [], queued: false };
+      }
+
+      const isPrivate = isPrivateEpisodeForNotes({
+        feedUrl: input.feedUrl,
+        mediaUrl: input.mediaUrl,
+        username: input.username,
+        hasPassword: input.hasPassword,
+        isImportedMedia: input.isImportedMedia,
+      });
+      if (isPrivate && get().preferences.skipPrivateFeeds) {
+        return { adSegments: [], queued: false };
+      }
+
+      const episodeKey = computeEpisodeKey({
+        feedUrl: input.feedUrl,
+        guid: input.episodeGuid,
+        mediaUrl: input.mediaUrl,
+      });
+      const resolvedAudioHash = isValidAudioHash(input.audioHash)
+        ? input.audioHash
+        : await computeLocalFileAudioHash(input.localFilePath);
+
+      if (resolvedAudioHash) {
+        recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
+      }
+
+      // Step 1: Free global hashed ad-timestamps DB lookup (ONLY for public feeds when Smart Skip is enabled!)
+      let hit = false;
+      let adSegments: NoteAdSegment[] = [];
+      if (!skipAdLookup && !isPrivate) {
+        const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
+        if (
+          resolvedAudioHash &&
+          Object.prototype.hasOwnProperty.call(
+            get().exactAdSegmentsByAudioHash,
+            resolvedAudioHash
+          )
+        ) {
+          hit = true;
+          adSegments = get().exactAdSegmentsByAudioHash[resolvedAudioHash];
+        } else if (!adLookupInFlight.has(attemptKey)) {
+          adLookupInFlight.add(attemptKey);
+          try {
+            const lookup = await lookupAdTimestampsApi({
+              audioHash: resolvedAudioHash,
+              episodeKey,
+              durationSec: input.durationSec,
+            });
+            if (lookup.hit && lookup.matchType === 'audioHash' && resolvedAudioHash) {
+              adLookupMissTimestampByKey.delete(attemptKey);
+              hit = true;
+              adSegments = await persistCachedAdSegments({
+                audioHash: resolvedAudioHash,
+                matchType: 'audioHash',
+                adSegments: lookup.adSegments,
+                updatedAt: lookup.updatedAt,
+              });
+            } else if (
+              lookup.hit &&
+              lookup.matchType === 'episodeKey' &&
+              lookup.adSegments.length > 0
+            ) {
+              recordAdLookupMiss(attemptKey);
+              hit = true;
+              adSegments = await persistCachedAdSegments({
+                episodeKey,
+                matchType: 'episodeKey',
+                adSegments: lookup.adSegments,
+                updatedAt: lookup.updatedAt,
+              });
+            } else {
+              recordAdLookupMiss(attemptKey);
+            }
+          } catch {
+            // Non-fatal: continue offline cleanly without poisoning miss cache
+          } finally {
+            adLookupInFlight.delete(attemptKey);
+          }
+        }
+      }
+
+      // Step 2: On miss + auto-transcribe ON + credits > $0 + eligible & not excluded -> queue at download time!
+      const existing = get().notesByKey[episodeKey];
+      const decision = shouldAutoQueueEpisodeForNotes({
+        wallet: get().wallet,
+        preferences: get().preferences,
+        feedUrl: input.feedUrl,
+        mediaUrl: input.mediaUrl,
+        username: input.username,
+        hasPassword: input.hasPassword,
+        isImportedMedia: input.isImportedMedia,
+        existingNoteStatus: existing?.status,
+      });
+
+      if (!hit && decision.action === 'queue_now') {
+        try {
+          const captured = await get().captureEpisodeNow(
+            {
+              ...input,
+              audioHash: resolvedAudioHash,
+            },
+            { isAutoCapture: true }
+          );
+          if (captured.adSegments && captured.adSegments.length > 0) {
+            adSegments = captured.adSegments;
+          }
+          return {
+            audioHash: resolvedAudioHash,
+            adSegments,
+            queued: captured.status === 'queued' || captured.status === 'processing',
+          };
+        } catch {
+          return { audioHash: resolvedAudioHash, adSegments, queued: false };
+        }
+      }
+
+      return { audioHash: resolvedAudioHash, adSegments, queued: false };
+    },
+
+    async onEpisodeListened(input) {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
+      const episodeKey = computeEpisodeKey({
+        feedUrl: input.feedUrl,
+        guid: input.episodeGuid,
+        mediaUrl: input.mediaUrl,
+      });
+      const existing = get().notes.find((n) => n.episodeKey === episodeKey);
+
+      const decision = shouldAutoQueueEpisodeForNotes({
+        wallet: get().wallet,
+        preferences: get().preferences,
+        feedUrl: input.feedUrl,
+        mediaUrl: input.mediaUrl,
+        username: input.username,
+        hasPassword: input.hasPassword,
+        isImportedMedia: input.isImportedMedia,
+        existingNoteStatus: existing?.status,
+      });
+
+      if (decision.action === 'skip') {
+        if (decision.reason === 'podcast_excluded') {
+          return existing ?? null;
+        }
+        // If already ready, just refresh `listenedAt` locally so temporal search ("last year") stays accurate
+        if (existing && existing.status === 'ready' && input.listenedAt) {
+          const refreshed: EpisodeNote = {
+            ...existing,
+            listenedAt: Math.max(existing.listenedAt, input.listenedAt),
+            episodeId: input.episodeId ?? existing.episodeId,
+            updatedAt: Date.now(),
+          };
+          const saved = await NotesStorage.upsertNote(refreshed);
+          set((s) => notesSlice(upsertInList(s.notes, saved)));
+          return saved;
+        }
+        return existing ?? null;
+      }
+
+      if (decision.action === 'record_backfill_only') {
+        // Strictly local — ZERO server requests while credit balance is $0.00!
+        const stub = existing
+          ? {
+              ...existing,
+              episodeId: input.episodeId ?? existing.episodeId,
+              listenedAt: input.listenedAt ?? Date.now(),
+              status: 'pending_backfill' as const,
+              updatedAt: Date.now(),
+            }
+          : createLocalEpisodeNoteStub({
+              ...input,
+              status: 'pending_backfill',
+            });
+        const saved = await NotesStorage.upsertNote(stub);
+        set((s) => notesSlice(upsertInList(s.notes, saved)));
+        return saved;
+      }
+
+      // Active credits available -> lookup global cache & queue if needed
+      try {
+        return await get().captureEpisodeNow(input, { isAutoCapture: true });
+      } catch (err) {
+        if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+          return get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
+        }
+        return get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
+      }
+    },
+
+    async captureEpisodeNow(input, options) {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
+
+      const isLocalOrImported =
+        Boolean(input.isImportedMedia) ||
+        !input.mediaUrl?.trim() ||
+        !/^https?:\/\//i.test(input.mediaUrl.trim());
+      if (isLocalOrImported) {
+        throw new NotesApiError(
+          'INVALID_INPUT',
+          'Local or imported media files cannot be sent to the remote transcription server.'
+        );
+      }
+
+      const isPrivate = isPrivateEpisodeForNotes({
+        feedUrl: input.feedUrl,
+        mediaUrl: input.mediaUrl,
+        username: input.username,
+        hasPassword: input.hasPassword,
+        isImportedMedia: input.isImportedMedia,
+      });
+      const allowPrivate = Boolean(
+        options?.allowPrivateOverride || !get().preferences.skipPrivateFeeds
+      );
+      if (isPrivate && !allowPrivate) {
+        throw new NotesApiError(
+          'INVALID_INPUT',
+          'Private, password-protected, or local media episodes are skipped by default to protect your feed credentials.'
+        );
+      }
+
+      const episodeKey = computeEpisodeKey({
+        feedUrl: input.feedUrl,
+        guid: input.episodeGuid,
+        mediaUrl: input.mediaUrl,
+      });
+      const existing = get().notes.find((n) => n.episodeKey === episodeKey);
+      if (existing?.status === 'ready') {
+        return existing;
+      }
+
+      const resolvedAudioHash = isValidAudioHash(input.audioHash)
+        ? input.audioHash
+        : input.localFilePath
+          ? await computeLocalFileAudioHash(input.localFilePath)
+          : undefined;
+
+      if (resolvedAudioHash) {
+        recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
+      }
+
+      const baseNote: EpisodeNote = existing
+        ? {
+            ...existing,
+            episodeId: input.episodeId ?? existing.episodeId,
+            podcastId: input.podcastId ?? existing.podcastId,
+            artworkUrl: input.artworkUrl ?? existing.artworkUrl,
+            transcriptUrl: input.transcriptUrl ?? existing.transcriptUrl,
+            audioHash: resolvedAudioHash ?? existing.audioHash,
+            listenedAt: input.listenedAt ?? existing.listenedAt ?? Date.now(),
+            updatedAt: Date.now(),
+          }
+        : {
+            ...createLocalEpisodeNoteStub({
+              ...input,
+              status: 'pending_backfill',
+            }),
+            audioHash: resolvedAudioHash,
+          };
+
+      const isAutoCaptureAborted = (): boolean => {
+        if (!options?.isAutoCapture) return false;
+        const livePrefs = get().preferences;
+        if (!livePrefs.autoCaptureListened) return true;
+        if (isPodcastExcludedFromNotes(baseNote.feedUrl, livePrefs.excludedFeedUrls)) {
+          return true;
+        }
+        return false;
+      };
+
+      if (isAutoCaptureAborted()) {
+        return existing ?? baseNote;
+      }
+
+      const wallet = get().wallet;
+      const requestCreditKey = wallet.creditKey;
+      if (!hasUsableCredits(wallet) || !requestCreditKey) {
+        const savedStub = await NotesStorage.upsertNote({
+          ...baseNote,
+          status: 'pending_backfill',
+        });
+        set((s) => ({
+          ...notesSlice(upsertInList(s.notes, savedStub)),
+          lastDepletedAt: Date.now(),
+        }));
+        throw new NotesApiError(
+          'INSUFFICIENT_CREDITS',
+          'Add Notes & Transcripts credits to generate transcripts & notes for new episodes.'
+        );
+      }
+
+      const publicFeedUrl =
+        baseNote.feedUrl && !isPrivateEpisodeForNotes({ feedUrl: baseNote.feedUrl })
+          ? canonicalizeUrlWithoutQuery(baseNote.feedUrl, true)
+          : undefined;
+      // Match server's canonical key verification: when private/token feedUrl is omitted, key by mediaUrl!
+      const serverEpisodeKey =
+        publicFeedUrl && baseNote.episodeGuid
+          ? episodeKey
+          : computeEpisodeKey({ mediaUrl: baseNote.mediaUrl });
+
+      try {
+        // Step 1: Instant global deduplication cache lookup (sends ONLY `episodeKey`!)
+        const lookup = await lookupEpisodeNoteApi({
+          episodeKey: serverEpisodeKey,
+          creditKey: requestCreditKey,
+        });
+
+        if (lookup.status === 'ready') {
+          await persistBalanceUpdate(
+            requestCreditKey,
+            lookup.balanceMicros,
+            lookup.balanceUsd
+          );
+          if (isAutoCaptureAborted()) {
+            return existing ?? baseNote;
+          }
+          const readyNote = applyServerNoteToLocal(baseNote, lookup.note);
+          const saved = await NotesStorage.upsertNote(readyNote);
+          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+          if (saved.adSegments && saved.adSegments.length > 0) {
+            // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!)
+            await persistCachedAdSegments({
+              episodeKey: saved.episodeKey,
+              matchType: 'episodeKey',
+              adSegments: saved.adSegments,
+            });
+          }
+          return saved;
+        }
+
+        if (lookup.status === 'queued' || lookup.status === 'processing') {
+          if (isAutoCaptureAborted()) {
+            return existing ?? baseNote;
+          }
+          const pending: EpisodeNote = {
+            ...baseNote,
+            status: lookup.status,
+            jobId: lookup.jobId,
+            provider: lookup.provider,
+            etaSeconds: lookup.etaSeconds,
+            errorMessage: undefined,
+            updatedAt: Date.now(),
+          };
+          const saved = await NotesStorage.upsertNote(pending);
+          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+          syncJobPollingTimer();
+          return saved;
+        }
+
+        // Re-check mid-flight exclusion / auto-capture toggle BEFORE submitting a paid queue job!
+        if (isAutoCaptureAborted()) {
+          return existing ?? baseNote;
+        }
+
+        // Step 2: Cache miss -> queue real-time Whisper + DeepSeek 4.1 job
+        const queued = await queueEpisodeNoteApi({
+          creditKey: requestCreditKey,
+          payload: {
+            episodeKey: serverEpisodeKey,
+            ...(isValidAudioHash(baseNote.audioHash) ? { audioHash: baseNote.audioHash } : {}),
+            mediaUrl: baseNote.mediaUrl,
+            ...(publicFeedUrl && baseNote.episodeGuid
+              ? { feedUrl: publicFeedUrl, guid: baseNote.episodeGuid }
+              : {}),
+            podcastTitle: baseNote.podcastTitle,
+            episodeTitle: baseNote.episodeTitle,
+            publishedAt:
+              baseNote.publishedAt > 0
+                ? new Date(baseNote.publishedAt).toISOString()
+                : undefined,
+            durationSec: baseNote.durationSec || undefined,
+            transcriptUrl: baseNote.transcriptUrl,
+          },
+        });
+
+        if (queued.status === 'ready') {
+          await persistBalanceUpdate(
+            requestCreditKey,
+            queued.balanceMicros,
+            queued.balanceUsd
+          );
+          const readyNote = applyServerNoteToLocal(baseNote, queued.note);
+          const saved = await NotesStorage.upsertNote(readyNote);
+          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+          if (saved.adSegments && saved.adSegments.length > 0) {
+            await persistCachedAdSegments({
+              episodeKey: saved.episodeKey,
+              matchType: 'episodeKey',
+              adSegments: saved.adSegments,
+            });
+          }
+          return saved;
+        }
+
+        const inFlight: EpisodeNote = {
+          ...baseNote,
+          status: queued.status,
+          jobId: queued.jobId,
+          provider: queued.provider,
+          etaSeconds: queued.etaSeconds,
+          errorMessage: undefined,
+          updatedAt: Date.now(),
+        };
+        const saved = await NotesStorage.upsertNote(inFlight);
+        set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+        syncJobPollingTimer();
+        return saved;
+      } catch (err) {
+        if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+          await persistBalanceUpdate(requestCreditKey, err.balanceMicros ?? 0, 0);
+          const backfilled = await NotesStorage.upsertNote({
+            ...baseNote,
+            status: 'pending_backfill',
+            errorMessage: undefined,
+            updatedAt: Date.now(),
+          });
+          set((s) => ({
+            ...notesSlice(upsertInList(s.notes, backfilled)),
+            lastDepletedAt: Date.now(),
+          }));
+          throw err;
+        }
+
+        const msg = err instanceof Error ? err.message : String(err);
+        const failed = await NotesStorage.upsertNote({
+          ...baseNote,
+          status: 'failed',
+          errorMessage: msg,
+          updatedAt: Date.now(),
+        });
+        set((s) => ({ ...notesSlice(upsertInList(s.notes, failed)), lastError: msg }));
+        throw err;
+      }
+    },
+
+    async pollPendingJobs() {
+      // Also reconcile any pending Lightning top-ups on foreground resume
+      get()
+        .reconcilePendingTopups()
+        .catch(() => {});
+
+      const creditKey = get().wallet.creditKey;
+      if (!creditKey || jobPollInFlight) return { completed: 0, failed: 0 };
+
+      const active = get().notes.filter(
+        (n) => (n.status === 'queued' || n.status === 'processing') && Boolean(n.jobId)
+      );
+      if (active.length === 0) {
+        syncJobPollingTimer();
+        return { completed: 0, failed: 0 };
+      }
+
+      jobPollInFlight = true;
+      set({ isPollingJobs: true });
+      let completed = 0;
+      let failed = 0;
+
+      try {
+        for (const item of active) {
+          if (!item.jobId) continue;
+          const expectedJobId = item.jobId;
+          const startDeleteGen = noteDeleteGenByKey.get(item.episodeKey) ?? 0;
+          if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+            continue;
+          }
+          try {
+            const poll = await pollNoteJobApi({
+              jobId: expectedJobId,
+              creditKey,
+            });
+
+            if (poll.status === 'ready' && poll.note) {
+              await persistBalanceUpdate(creditKey, poll.balanceMicros, poll.balanceUsd);
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                continue;
+              }
+              const merged = applyServerNoteToLocal(item, poll.note);
+              const saved = await NotesStorage.upsertNote(merged);
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
+                continue;
+              }
+              set((s) => notesSlice(upsertInList(s.notes, saved)));
+              if (saved.adSegments && saved.adSegments.length > 0) {
+                await persistCachedAdSegments({
+                  episodeKey: saved.episodeKey,
+                  matchType: 'episodeKey',
+                  adSegments: saved.adSegments,
+                });
+              }
+              completed++;
+            } else if (poll.status === 'failed') {
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                continue;
+              }
+              const failedNote: EpisodeNote = {
+                ...item,
+                status: 'failed',
+                errorMessage: poll.error || 'Transcription job failed. Tap Retry to try again.',
+                jobId: undefined,
+                updatedAt: Date.now(),
+              };
+              const saved = await NotesStorage.upsertNote(failedNote);
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
+                continue;
+              }
+              set((s) => notesSlice(upsertInList(s.notes, saved)));
+              failed++;
+            } else if (
+              poll.status !== item.status ||
+              poll.provider !== item.provider ||
+              poll.etaSeconds !== item.etaSeconds
+            ) {
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                continue;
+              }
+              const updated: EpisodeNote = {
+                ...item,
+                status: poll.status,
+                provider: poll.provider ?? item.provider,
+                etaSeconds: poll.etaSeconds,
+                updatedAt: Date.now(),
+              };
+              const saved = await NotesStorage.upsertNote(updated);
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
+                continue;
+              }
+              set((s) => notesSlice(upsertInList(s.notes, saved)));
+            }
+          } catch (err) {
+            if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+              await persistBalanceUpdate(creditKey, err.balanceMicros ?? 0, 0);
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                continue;
+              }
+              const pausedForCredits: EpisodeNote = {
+                ...item,
+                status: 'pending_backfill',
+                jobId: undefined,
+                errorMessage: undefined,
+                updatedAt: Date.now(),
+              };
+              const saved = await NotesStorage.upsertNote(pausedForCredits);
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
+                continue;
+              }
+              set((s) => ({
+                ...notesSlice(upsertInList(s.notes, saved)),
+                lastDepletedAt: Date.now(),
+              }));
+            } else if (err instanceof NotesApiError && err.code === 'NOT_FOUND') {
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                continue;
+              }
+              const reset: EpisodeNote = {
+                ...item,
+                status: 'failed',
+                jobId: undefined,
+                errorMessage: 'Job expired on server. Tap Retry to fetch or re-run.',
+                updatedAt: Date.now(),
+              };
+              const saved = await NotesStorage.upsertNote(reset);
+              if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
+                await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
+                continue;
+              }
+              set((s) => notesSlice(upsertInList(s.notes, saved)));
+              failed++;
+            }
+            // Ignore transient network errors; next poll tick will retry cleanly
+          }
+        }
+      } finally {
+        jobPollInFlight = false;
+        set({ isPollingJobs: false });
+        syncJobPollingTimer();
+      }
+
+      return { completed, failed };
+    },
+
+    async retryNote(episodeKey) {
+      const target = get().notes.find((n) => n.episodeKey === episodeKey);
+      if (!target) {
+        throw new Error('Note not found.');
+      }
+      return get().captureEpisodeNow({
+        episodeId: target.episodeId,
+        podcastId: target.podcastId,
+        podcastTitle: target.podcastTitle,
+        episodeTitle: target.episodeTitle,
+        artworkUrl: target.artworkUrl,
+        feedUrl: target.feedUrl,
+        episodeGuid: target.episodeGuid,
+        mediaUrl: target.mediaUrl,
+        transcriptUrl: target.transcriptUrl,
+        publishedAt: target.publishedAt,
+        listenedAt: target.listenedAt,
+        durationSec: target.durationSec,
+      });
+    },
+
+    async deleteNote(episodeKey) {
+      noteDeleteGenByKey.set(episodeKey, (noteDeleteGenByKey.get(episodeKey) ?? 0) + 1);
+      set((s) => notesSlice(s.notes.filter((n) => n.episodeKey !== episodeKey)));
+      await NotesStorage.deleteNote(episodeKey);
+      noteDeleteGenByKey.set(episodeKey, (noteDeleteGenByKey.get(episodeKey) ?? 0) + 1);
+      syncJobPollingTimer();
+    },
+
+    async estimateBackfillForPending() {
+      const excludedFeeds = get().preferences.excludedFeedUrls;
+      const pending = get().notes.filter(
+        (n) =>
+          n.status === 'pending_backfill' &&
+          !isPodcastExcludedFromNotes(n.feedUrl, excludedFeeds)
+      );
+      const inputs: BackfillEpisodeInput[] = pending.map((n) => ({
+        episodeKey: n.episodeKey,
+        durationSec: n.durationSec,
+        hasTranscriptUrl: Boolean(n.transcriptUrl),
+      }));
+      if (inputs.length === 0) {
+        return {
+          totalEstimatedMicros: 0,
+          totalEstimatedUsd: 0,
+          cachedCount: 0,
+          freshCount: 0,
+          source: 'local_estimate',
+          perEpisode: [],
+        };
+      }
+
+      try {
+        // Batch into chunks of 100 to match server's stateless max-100 cap
+        const perEpisode: BackfillEstimateResult['perEpisode'] = [];
+        let totalMicros = 0;
+        let cachedCount = 0;
+        let freshCount = 0;
+
+        for (let i = 0; i < inputs.length; i += 100) {
+          const chunk = inputs.slice(i, i + 100);
+          const res = await estimateBackfillApi({
+            episodes: chunk,
+            creditKey: get().wallet.creditKey,
+          });
+          perEpisode.push(...res.perEpisode);
+          totalMicros += res.totalEstimatedMicros;
+          cachedCount += res.cachedCount;
+          freshCount += res.freshCount;
+        }
+
+        return {
+          totalEstimatedMicros: totalMicros,
+          totalEstimatedUsd: microsToUsd(totalMicros),
+          cachedCount,
+          freshCount,
+          source: 'server',
+          perEpisode,
+        };
+      } catch {
+        // Offline or server unavailable -> clean transparent local pricing estimate
+        return estimateBackfillLocally(inputs, get().wallet.pricing);
+      }
+    },
+
+    async runBackfillForPending(episodeKeys) {
+      const keyFilter = episodeKeys ? new Set(episodeKeys) : null;
+      const excludedFeeds = get().preferences.excludedFeedUrls;
+      const pending = get().notes.filter(
+        (n) =>
+          n.status === 'pending_backfill' &&
+          !isPodcastExcludedFromNotes(n.feedUrl, excludedFeeds) &&
+          (!keyFilter || keyFilter.has(n.episodeKey))
+      );
+
+      let readyCount = 0;
+      let queuedCount = 0;
+      let failedCount = 0;
+      let stoppedForCredits = false;
+
+      for (const item of pending) {
+        try {
+          const result = await get().captureEpisodeNow({
+            episodeId: item.episodeId,
+            podcastId: item.podcastId,
+            podcastTitle: item.podcastTitle,
+            episodeTitle: item.episodeTitle,
+            artworkUrl: item.artworkUrl,
+            feedUrl: item.feedUrl,
+            episodeGuid: item.episodeGuid,
+            mediaUrl: item.mediaUrl,
+            transcriptUrl: item.transcriptUrl,
+            publishedAt: item.publishedAt,
+            listenedAt: item.listenedAt,
+            durationSec: item.durationSec,
+          });
+          if (result.status === 'ready') {
+            readyCount++;
+          } else if (result.status === 'queued' || result.status === 'processing') {
+            queuedCount++;
+          }
+        } catch (err) {
+          if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+            stoppedForCredits = true;
+            break;
+          }
+          failedCount++;
+        }
+      }
+
+      return { readyCount, queuedCount, stoppedForCredits, failedCount };
+    },
+
+    async dismissPendingBackfill() {
+      const removed = await NotesStorage.clearPendingBackfillNotes();
+      set((s) =>
+        notesSlice(s.notes.filter((n) => n.status !== 'pending_backfill'))
+      );
+      return removed;
+    },
+
+    async searchNotes(query, options) {
+      const state = get();
+      const requestCreditKey = state.wallet.creditKey;
+      const readyNotes = state.notes.filter((n) => n.status === 'ready');
+      const bookmarksByEpisodeKey = collectEpisodeBookmarksMap();
+      const useAi =
+        !options?.forceLocalOnly &&
+        state.preferences.aiSearchEnabled &&
+        hasUsableCredits(state.wallet);
+
+      const res = await searchNotesHybridPure({
+        notes: readyNotes,
+        query,
+        nowMs: options?.nowMs,
+        useAi,
+        creditKey: requestCreditKey,
+        hasCredits: hasUsableCredits(state.wallet),
+        bookmarksByEpisodeKey,
+      });
+
+      if (res.updatedBalanceMicros !== undefined) {
+        await persistBalanceUpdate(
+          requestCreditKey,
+          res.updatedBalanceMicros,
+          res.updatedBalanceUsd
+        );
+      }
+      return res;
+    },
+  };
+});

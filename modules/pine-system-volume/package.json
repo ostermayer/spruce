@@ -1,0 +1,9 @@
+{
+  "name": "pine-system-volume",
+  "version": "1.0.0",
+  "description": "Native iOS MPVolumeView/AVRoutePickerView and Android AudioManager hardware volume control for Spruce",
+  "main": "index.ts",
+  "license": "GPL-3.0-or-later",
+  "author": "Spruce",
+  "homepage": "https://spruceapp.fm"
+}

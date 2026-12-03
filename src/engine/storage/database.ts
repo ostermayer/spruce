@@ -1,0 +1,1385 @@
+/**
+ * AntennaPod-inspired SQLite Persistence Layer (`DBReader` / `DBWriter` pattern).
+ * Built on Expo SDK 58 `expo-sqlite` async APIs with:
+ *  - Serialized write queue (eliminates concurrent SQLite transaction collisions!)
+ *  - Safe `INSERT ... ON CONFLICT(id) DO UPDATE` on `podcasts` (NEVER triggers ON DELETE CASCADE!)
+ *  - `PRAGMA user_version` schema migrations
+ *  - Targeted narrow UPDATE statements for playback progress, downloads, stars, bookmarks, chapters
+ *  - Durable subscription delta outbox & tombstones for P2P / gPodder sync
+ */
+
+import * as SQLite from 'expo-sqlite';
+import { excludePodcastDatabaseFromICloudBackup } from '../../../modules/pine-system-volume';
+import {
+  Chapter,
+  DEFAULT_GLOBAL_SETTINGS,
+  DEFAULT_PODCAST_SETTINGS,
+  DiagnosticLogEntry,
+  DownloadStatus,
+  Episode,
+  EpisodeBookmark,
+  GlobalSettings,
+  ListeningStatEntry,
+  PendingSubscriptionDelta,
+  Playlist,
+  Podcast,
+  SyncEpisodeAction,
+} from '../../models/types';
+import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
+import { generateUid } from '../utils/formatters';
+
+const DB_NAME = 'pine_podcasts.db';
+const SCHEMA_VERSION = 4;
+
+let dbInstance: SQLite.SQLiteDatabase | null = null;
+let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+// Serialized async mutex for all DB writes & transactions so concurrent feed refreshes
+// and playback position ticks can NEVER collide on shared SQLite transaction state.
+let writeChain: Promise<unknown> = Promise.resolve();
+
+function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+  const next = writeChain.then(fn, fn);
+  writeChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
+  const verRow = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  let version = verRow?.user_version ?? 0;
+
+  if (version < 1) {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS podcasts (
+        id TEXT PRIMARY KEY NOT NULL,
+        feed_url TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        author TEXT NOT NULL,
+        description TEXT NOT NULL,
+        artwork_url TEXT NOT NULL,
+        link TEXT,
+        language TEXT,
+        categories_json TEXT NOT NULL,
+        explicit INTEGER NOT NULL DEFAULT 0,
+        is_imported_media INTEGER NOT NULL DEFAULT 0,
+        last_refreshed_at INTEGER NOT NULL,
+        artwork_updated_at INTEGER,
+        next_refresh_at INTEGER,
+        consecutive_errors INTEGER NOT NULL DEFAULT 0,
+        estimated_cadence_ms INTEGER,
+        subscribed_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        etag TEXT,
+        last_modified TEXT,
+        funding_url TEXT,
+        funding_label TEXT,
+        value_json TEXT,
+        settings_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS episodes (
+        id TEXT PRIMARY KEY NOT NULL,
+        podcast_id TEXT NOT NULL,
+        guid TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        description_html TEXT,
+        pub_date INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        position_ms INTEGER NOT NULL DEFAULT 0,
+        media_url TEXT NOT NULL,
+        media_type TEXT NOT NULL DEFAULT 'audio',
+        mime_type TEXT NOT NULL DEFAULT 'audio/mpeg',
+        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+        alternate_media_url TEXT,
+        alternate_media_type TEXT,
+        alternate_mime_type TEXT,
+        artwork_url TEXT,
+        link TEXT,
+        season INTEGER,
+        episode_number INTEGER,
+        episode_type TEXT,
+        explicit INTEGER NOT NULL DEFAULT 0,
+        is_played INTEGER NOT NULL DEFAULT 0,
+        played_at INTEGER,
+        is_starred INTEGER NOT NULL DEFAULT 0,
+        download_status TEXT NOT NULL DEFAULT 'not_downloaded',
+        download_progress REAL NOT NULL DEFAULT 0,
+        downloaded_automatically INTEGER NOT NULL DEFAULT 0,
+        local_file_uri TEXT,
+        downloaded_at INTEGER,
+        download_error TEXT,
+        chapters_url TEXT,
+        chapters_json TEXT NOT NULL DEFAULT '[]',
+        transcript_url TEXT,
+        transcript_type TEXT,
+        value_json TEXT,
+        bookmarks_json TEXT NOT NULL DEFAULT '[]',
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        added_at INTEGER NOT NULL,
+        FOREIGN KEY (podcast_id) REFERENCES podcasts(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_episodes_podcast_pub
+        ON episodes(podcast_id, pub_date DESC);
+
+      CREATE TABLE IF NOT EXISTS playlists (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL,
+        icon TEXT NOT NULL,
+        is_smart INTEGER NOT NULL DEFAULT 1,
+        is_built_in INTEGER NOT NULL DEFAULT 0,
+        sort_order TEXT NOT NULL,
+        continuous_play INTEGER NOT NULL DEFAULT 1,
+        rules_json TEXT,
+        manual_episode_ids_json TEXT NOT NULL DEFAULT '[]',
+        display_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS kv_store (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sync_actions (
+        id TEXT PRIMARY KEY NOT NULL,
+        podcast_url TEXT NOT NULL,
+        episode_url TEXT NOT NULL,
+        guid TEXT,
+        action TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        started INTEGER,
+        position INTEGER,
+        total INTEGER,
+        synced INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS subscription_deltas (
+        feed_url TEXT PRIMARY KEY NOT NULL,
+        op TEXT NOT NULL,
+        timestamp INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS listening_stats (
+        podcast_id TEXT PRIMARY KEY NOT NULL,
+        total_listened_seconds INTEGER NOT NULL DEFAULT 0,
+        episodes_completed INTEGER NOT NULL DEFAULT 0,
+        last_listened_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS diagnostic_logs (
+        id TEXT PRIMARY KEY NOT NULL,
+        timestamp INTEGER NOT NULL,
+        level TEXT NOT NULL,
+        category TEXT NOT NULL,
+        message TEXT NOT NULL
+      );
+
+      PRAGMA user_version = 4;
+    `);
+    version = 4;
+  }
+
+  const tryAlter = async (sql: string) => {
+    try {
+      await db.execAsync(sql);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      if (!msg.includes('duplicate column')) {
+        throw err;
+      }
+    }
+  };
+
+  if (version < 2) {
+    // Upgrade v1 installs cleanly without data loss; only ignore duplicate-column errors
+    await tryAlter('ALTER TABLE podcasts ADD COLUMN next_refresh_at INTEGER');
+    await tryAlter(
+      'ALTER TABLE podcasts ADD COLUMN consecutive_errors INTEGER NOT NULL DEFAULT 0'
+    );
+    await tryAlter('ALTER TABLE podcasts ADD COLUMN estimated_cadence_ms INTEGER');
+    await tryAlter(
+      'ALTER TABLE podcasts ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0'
+    );
+    await tryAlter(
+      'ALTER TABLE episodes ADD COLUMN downloaded_automatically INTEGER NOT NULL DEFAULT 0'
+    );
+    await tryAlter(
+      'ALTER TABLE episodes ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0'
+    );
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS subscription_deltas (
+        feed_url TEXT PRIMARY KEY NOT NULL,
+        op TEXT NOT NULL,
+        timestamp INTEGER NOT NULL
+      );
+      PRAGMA user_version = 2;
+    `);
+    version = 2;
+  }
+
+  if (version < 3) {
+    await tryAlter('ALTER TABLE podcasts ADD COLUMN artwork_updated_at INTEGER');
+    await tryAlter('ALTER TABLE episodes ADD COLUMN alternate_media_url TEXT');
+    await tryAlter('ALTER TABLE episodes ADD COLUMN alternate_media_type TEXT');
+    await tryAlter('ALTER TABLE episodes ADD COLUMN alternate_mime_type TEXT');
+    await db.execAsync('PRAGMA user_version = 3;');
+    version = 3;
+  }
+
+  if (version < 4) {
+    await tryAlter('ALTER TABLE podcasts ADD COLUMN value_json TEXT');
+    await tryAlter('ALTER TABLE episodes ADD COLUMN value_json TEXT');
+    await db.execAsync('PRAGMA user_version = 4;');
+    version = 4;
+  }
+
+  if (version < SCHEMA_VERSION) {
+    await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
+}
+
+async function getDb(): Promise<SQLite.SQLiteDatabase> {
+  if (dbInstance) return dbInstance;
+  if (!initPromise) {
+    initPromise = (async () => {
+      const db = await SQLite.openDatabaseAsync(DB_NAME);
+      await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+      await runMigrations(db);
+      excludePodcastDatabaseFromICloudBackup();
+      dbInstance = db;
+      return db;
+    })().catch((err) => {
+      // Never cache a rejected promise forever
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+interface PodcastRow {
+  id: string;
+  feed_url: string;
+  title: string;
+  author: string;
+  description: string;
+  artwork_url: string;
+  link: string | null;
+  language: string | null;
+  categories_json: string;
+  explicit: number;
+  is_imported_media: number;
+  last_refreshed_at: number;
+  artwork_updated_at: number | null;
+  next_refresh_at: number | null;
+  consecutive_errors: number;
+  estimated_cadence_ms: number | null;
+  subscribed_at: number;
+  updated_at: number;
+  etag: string | null;
+  last_modified: string | null;
+  funding_url: string | null;
+  funding_label: string | null;
+  value_json: string | null;
+  settings_json: string;
+}
+
+interface EpisodeRow {
+  id: string;
+  podcast_id: string;
+  guid: string;
+  title: string;
+  description: string;
+  description_html: string | null;
+  pub_date: number;
+  duration_ms: number;
+  position_ms: number;
+  media_url: string;
+  media_type: string;
+  mime_type: string;
+  file_size_bytes: number;
+  alternate_media_url: string | null;
+  alternate_media_type: string | null;
+  alternate_mime_type: string | null;
+  artwork_url: string | null;
+  link: string | null;
+  season: number | null;
+  episode_number: number | null;
+  episode_type: string | null;
+  explicit: number;
+  is_played: number;
+  played_at: number | null;
+  is_starred: number;
+  download_status: string;
+  download_progress: number;
+  downloaded_automatically: number;
+  local_file_uri: string | null;
+  downloaded_at: number | null;
+  download_error: string | null;
+  chapters_url: string | null;
+  chapters_json: string;
+  transcript_url: string | null;
+  transcript_type: string | null;
+  value_json: string | null;
+  bookmarks_json: string;
+  is_archived: number;
+  updated_at: number;
+  added_at: number;
+}
+
+interface PlaylistRow {
+  id: string;
+  name: string;
+  icon: string;
+  is_smart: number;
+  is_built_in: number;
+  sort_order: string;
+  continuous_play: number;
+  rules_json: string | null;
+  manual_episode_ids_json: string;
+  display_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+function mapPodcastRow(row: PodcastRow): Podcast {
+  const parsedSettings = safeJsonParse<Record<string, unknown>>(row.settings_json, {});
+  // Strip any legacy plaintext password field if migrating from v1
+  delete parsedSettings.password;
+  return {
+    id: row.id,
+    feedUrl: row.feed_url,
+    title: row.title,
+    author: row.author,
+    description: row.description,
+    artworkUrl: row.artwork_url,
+    link: row.link ?? undefined,
+    language: row.language ?? undefined,
+    categories: safeJsonParse(row.categories_json, []),
+    explicit: Boolean(row.explicit),
+    isImportedMedia: Boolean(row.is_imported_media),
+    lastRefreshedAt: row.last_refreshed_at,
+    artworkUpdatedAt: row.artwork_updated_at ?? undefined,
+    nextRefreshAt: row.next_refresh_at ?? undefined,
+    consecutiveErrors: row.consecutive_errors ?? 0,
+    estimatedCadenceMs: row.estimated_cadence_ms ?? undefined,
+    subscribedAt: row.subscribed_at,
+    updatedAt: row.updated_at || row.subscribed_at,
+    etag: row.etag ?? undefined,
+    lastModified: row.last_modified ?? undefined,
+    fundingUrl: row.funding_url ?? undefined,
+    fundingLabel: row.funding_label ?? undefined,
+    valueBlock: row.value_json
+      ? safeJsonParse<Podcast['valueBlock']>(row.value_json, undefined)
+      : undefined,
+    settings: {
+      ...DEFAULT_PODCAST_SETTINGS,
+      ...parsedSettings,
+    },
+  };
+}
+
+function mapEpisodeRow(row: EpisodeRow): Episode {
+  const status =
+    row.download_status === 'downloading'
+      ? ('queued' as DownloadStatus) // Interrupted download resumes automatically when network permits
+      : (row.download_status as DownloadStatus);
+  return {
+    id: row.id,
+    podcastId: row.podcast_id,
+    guid: row.guid,
+    title: row.title,
+    description: row.description,
+    descriptionHtml: row.description_html ?? undefined,
+    pubDate: row.pub_date,
+    durationMs: row.duration_ms,
+    positionMs: row.position_ms,
+    mediaUrl: row.media_url,
+    mediaType: row.media_type === 'video' ? 'video' : 'audio',
+    mimeType: row.mime_type,
+    fileSizeBytes: row.file_size_bytes,
+    alternateMediaUrl: row.alternate_media_url ?? undefined,
+    alternateMediaType:
+      row.alternate_media_type === 'video'
+        ? 'video'
+        : row.alternate_media_type === 'audio'
+          ? 'audio'
+          : undefined,
+    alternateMimeType: row.alternate_mime_type ?? undefined,
+    artworkUrl: row.artwork_url ?? undefined,
+    link: row.link ?? undefined,
+    season: row.season ?? undefined,
+    episodeNumber: row.episode_number ?? undefined,
+    episodeType: (row.episode_type as Episode['episodeType']) ?? undefined,
+    explicit: Boolean(row.explicit),
+    isPlayed: Boolean(row.is_played),
+    playedAt: row.played_at ?? undefined,
+    isStarred: Boolean(row.is_starred),
+    downloadStatus: status,
+    downloadProgress: status === 'downloaded' ? 1 : 0,
+    downloadedAutomatically: Boolean(row.downloaded_automatically),
+    localFileUri: row.local_file_uri ?? undefined,
+    downloadedAt: row.downloaded_at ?? undefined,
+    downloadError: row.download_error ?? undefined,
+    chaptersUrl: row.chapters_url ?? undefined,
+    chapters: safeJsonParse(row.chapters_json, []),
+    transcriptUrl: row.transcript_url ?? undefined,
+    transcriptType: row.transcript_type ?? undefined,
+    valueBlock: row.value_json
+      ? safeJsonParse<Episode['valueBlock']>(row.value_json, undefined)
+      : undefined,
+    bookmarks: safeJsonParse(row.bookmarks_json, []),
+    isArchived: Boolean(row.is_archived),
+    updatedAt: row.updated_at || row.added_at,
+    addedAt: row.added_at,
+  };
+}
+
+function mapPlaylistRow(row: PlaylistRow): Playlist {
+  return {
+    id: row.id,
+    name: row.name,
+    icon: row.icon,
+    isSmart: Boolean(row.is_smart),
+    isBuiltIn: Boolean(row.is_built_in),
+    sortOrder: row.sort_order as Playlist['sortOrder'],
+    continuousPlay: Boolean(row.continuous_play),
+    rules: row.rules_json ? safeJsonParse(row.rules_json, undefined) : undefined,
+    manualEpisodeIds: safeJsonParse(row.manual_episode_ids_json, []),
+    displayOrder: row.display_order,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export const PineDatabase = {
+  async loadAll(): Promise<{
+    podcasts: Podcast[];
+    episodes: Episode[];
+    playlists: Playlist[];
+    settings: GlobalSettings;
+    stats: Record<string, ListeningStatEntry>;
+    syncActions: SyncEpisodeAction[];
+    subscriptionDeltas: PendingSubscriptionDelta[];
+    tombstones: {
+      unsubscribedFeeds: Record<string, number>;
+      deletedPlaylists: Record<string, number>;
+      deletedBookmarks?: Record<string, number>;
+    };
+    logs: DiagnosticLogEntry[];
+    lastEpisodeId: string | null;
+    lastQueueIds: string[];
+    lastPlaylistId: string | null;
+  }> {
+    const db = await getDb();
+
+    const podcastRows = await db.getAllAsync<PodcastRow>(
+      'SELECT * FROM podcasts ORDER BY subscribed_at DESC'
+    );
+    const episodeRows = await db.getAllAsync<EpisodeRow>(
+      'SELECT * FROM episodes ORDER BY pub_date DESC, added_at DESC'
+    );
+    let playlistRows = await db.getAllAsync<PlaylistRow>(
+      'SELECT * FROM playlists ORDER BY display_order ASC'
+    );
+
+    // Ensure all built-in Downcast smart playlists exist (especially default "Unplayed" at the top!)
+    const builtIns = createBuiltInPlaylists();
+    const existingPlIds = new Set(playlistRows.map((r) => r.id));
+    const missingBuiltIns = builtIns.filter((b) => !existingPlIds.has(b.id));
+    if (missingBuiltIns.length > 0) {
+      const minOrder = playlistRows.reduce(
+        (min, r) => Math.min(min, r.display_order),
+        0
+      );
+      for (const pl of missingBuiltIns) {
+        // If backfilling `pl_unplayed` on an upgraded install, guarantee it lands first
+        const toInsert =
+          pl.id === 'pl_unplayed' && playlistRows.length > 0
+            ? { ...pl, displayOrder: minOrder - 1 }
+            : pl;
+        await this.upsertPlaylist(toInsert);
+      }
+      playlistRows = await db.getAllAsync<PlaylistRow>(
+        'SELECT * FROM playlists ORDER BY display_order ASC'
+      );
+    }
+
+    const settingsRow = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      ['global_settings']
+    );
+    const playbackRow = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      ['playback_session']
+    );
+    const tombstonesRow = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      ['sync_tombstones']
+    );
+
+    const parsedSettings = safeJsonParse<Partial<GlobalSettings>>(
+      settingsRow?.value,
+      {}
+    );
+
+    // Ensure every installation has a unique persistent random deviceId
+    const pearDeviceId =
+      parsedSettings.pearSync?.deviceId || generateUid('pine_dev');
+    const gpodderDeviceId =
+      parsedSettings.gpodder?.deviceId || `pine-${pearDeviceId.slice(-8)}`;
+
+    const normalizedSmartSkipMode =
+      parsedSettings.smartSkipMode === 'auto' ||
+      parsedSettings.smartSkipMode === 'manual' ||
+      parsedSettings.smartSkipMode === 'off'
+        ? parsedSettings.smartSkipMode
+        : typeof parsedSettings.smartSkip === 'boolean'
+          ? parsedSettings.smartSkip
+            ? 'auto'
+            : 'off'
+          : DEFAULT_GLOBAL_SETTINGS.smartSkipMode;
+
+    const settings: GlobalSettings = {
+      ...DEFAULT_GLOBAL_SETTINGS,
+      ...parsedSettings,
+      smartSkipMode: normalizedSmartSkipMode,
+      cloudBackup: {
+        settings: {
+          ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.settings,
+          ...(parsedSettings.cloudBackup?.settings ?? {}),
+        },
+        episodes: {
+          ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.episodes,
+          ...(parsedSettings.cloudBackup?.episodes ?? {}),
+        },
+        podcasts: {
+          ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.podcasts,
+          ...(parsedSettings.cloudBackup?.podcasts ?? {}),
+        },
+        playlists: {
+          ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.playlists,
+          ...(parsedSettings.cloudBackup?.playlists ?? {}),
+        },
+      },
+      pearSync: {
+        ...DEFAULT_GLOBAL_SETTINGS.pearSync,
+        ...(parsedSettings.pearSync ?? {}),
+        deviceId: pearDeviceId,
+      },
+      gpodder: {
+        ...DEFAULT_GLOBAL_SETTINGS.gpodder,
+        ...(parsedSettings.gpodder ?? {}),
+        deviceId: gpodderDeviceId,
+      },
+    };
+
+    if (!parsedSettings.pearSync?.deviceId || !parsedSettings.gpodder?.deviceId) {
+      await this.saveSettings(settings);
+    }
+
+    const playbackSession = safeJsonParse<{
+      lastEpisodeId?: string | null;
+      lastQueueIds?: string[];
+      lastPlaylistId?: string | null;
+    }>(playbackRow?.value, {});
+
+    const tombstones = safeJsonParse<{
+      unsubscribedFeeds: Record<string, number>;
+      deletedPlaylists: Record<string, number>;
+      deletedBookmarks?: Record<string, number>;
+    }>(tombstonesRow?.value, {
+      unsubscribedFeeds: {},
+      deletedPlaylists: {},
+      deletedBookmarks: {},
+    });
+
+    const statRows = await db.getAllAsync<{
+      podcast_id: string;
+      total_listened_seconds: number;
+      episodes_completed: number;
+      last_listened_at: number;
+    }>('SELECT * FROM listening_stats');
+
+    const stats: Record<string, ListeningStatEntry> = {};
+    for (const s of statRows) {
+      stats[s.podcast_id] = {
+        podcastId: s.podcast_id,
+        totalListenedSeconds: s.total_listened_seconds,
+        episodesCompleted: s.episodes_completed,
+        lastListenedAt: s.last_listened_at,
+      };
+    }
+
+    const syncRows = await db.getAllAsync<{
+      id: string;
+      podcast_url: string;
+      episode_url: string;
+      guid: string | null;
+      action: string;
+      timestamp: string;
+      started: number | null;
+      position: number | null;
+      total: number | null;
+      synced: number;
+    }>('SELECT * FROM sync_actions WHERE synced = 0 ORDER BY timestamp ASC');
+
+    const syncActions: SyncEpisodeAction[] = syncRows.map((r) => ({
+      id: r.id,
+      podcastUrl: r.podcast_url,
+      episodeUrl: r.episode_url,
+      guid: r.guid ?? undefined,
+      action: r.action as SyncEpisodeAction['action'],
+      timestamp: r.timestamp,
+      started: r.started ?? undefined,
+      position: r.position ?? undefined,
+      total: r.total ?? undefined,
+      synced: Boolean(r.synced),
+    }));
+
+    const deltaRows = await db.getAllAsync<{
+      feed_url: string;
+      op: string;
+      timestamp: number;
+    }>('SELECT * FROM subscription_deltas ORDER BY timestamp ASC');
+    const subscriptionDeltas: PendingSubscriptionDelta[] = deltaRows.map((r) => ({
+      feedUrl: r.feed_url,
+      op: r.op === 'remove' ? 'remove' : 'add',
+      timestamp: r.timestamp,
+    }));
+
+    const logRows = await db.getAllAsync<{
+      id: string;
+      timestamp: number;
+      level: string;
+      category: string;
+      message: string;
+    }>('SELECT * FROM diagnostic_logs ORDER BY timestamp DESC LIMIT 200');
+
+    const logs: DiagnosticLogEntry[] = logRows.map((r) => ({
+      id: r.id,
+      timestamp: r.timestamp,
+      level: r.level as DiagnosticLogEntry['level'],
+      category: r.category,
+      message: r.message,
+    }));
+
+    return {
+      podcasts: podcastRows.map(mapPodcastRow),
+      episodes: episodeRows.map(mapEpisodeRow),
+      playlists: playlistRows.map(mapPlaylistRow),
+      settings,
+      stats,
+      syncActions,
+      subscriptionDeltas,
+      tombstones,
+      logs,
+      lastEpisodeId: playbackSession.lastEpisodeId ?? null,
+      lastQueueIds: playbackSession.lastQueueIds ?? [],
+      lastPlaylistId: playbackSession.lastPlaylistId ?? null,
+    };
+  },
+
+  /**
+   * CRITICAL FIX: Uses `ON CONFLICT(id) DO UPDATE SET ...` instead of `INSERT OR REPLACE`
+   * so updating podcast settings, priorities, or refresh timestamps NEVER triggers
+   * `ON DELETE CASCADE` on child `episodes`!
+   */
+  async upsertPodcast(podcast: Podcast): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `INSERT INTO podcasts (
+          id, feed_url, title, author, description, artwork_url, link, language,
+          categories_json, explicit, is_imported_media, last_refreshed_at, artwork_updated_at,
+          next_refresh_at, consecutive_errors, estimated_cadence_ms,
+          subscribed_at, updated_at, etag, last_modified, funding_url, funding_label, value_json, settings_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          feed_url = excluded.feed_url,
+          title = excluded.title,
+          author = excluded.author,
+          description = excluded.description,
+          artwork_url = excluded.artwork_url,
+          link = excluded.link,
+          language = excluded.language,
+          categories_json = excluded.categories_json,
+          explicit = excluded.explicit,
+          is_imported_media = excluded.is_imported_media,
+          last_refreshed_at = excluded.last_refreshed_at,
+          artwork_updated_at = excluded.artwork_updated_at,
+          next_refresh_at = excluded.next_refresh_at,
+          consecutive_errors = excluded.consecutive_errors,
+          estimated_cadence_ms = excluded.estimated_cadence_ms,
+          updated_at = excluded.updated_at,
+          etag = excluded.etag,
+          last_modified = excluded.last_modified,
+          funding_url = excluded.funding_url,
+          funding_label = excluded.funding_label,
+          value_json = excluded.value_json,
+          settings_json = excluded.settings_json`,
+        [
+          podcast.id,
+          podcast.feedUrl,
+          podcast.title,
+          podcast.author,
+          podcast.description,
+          podcast.artworkUrl,
+          podcast.link ?? null,
+          podcast.language ?? null,
+          JSON.stringify(podcast.categories),
+          podcast.explicit ? 1 : 0,
+          podcast.isImportedMedia ? 1 : 0,
+          podcast.lastRefreshedAt,
+          podcast.artworkUpdatedAt ?? null,
+          podcast.nextRefreshAt ?? null,
+          podcast.consecutiveErrors ?? 0,
+          podcast.estimatedCadenceMs ?? null,
+          podcast.subscribedAt,
+          podcast.updatedAt ?? Date.now(),
+          podcast.etag ?? null,
+          podcast.lastModified ?? null,
+          podcast.fundingUrl ?? null,
+          podcast.fundingLabel ?? null,
+          podcast.valueBlock ? JSON.stringify(podcast.valueBlock) : null,
+          JSON.stringify(podcast.settings),
+        ]
+      );
+    });
+  },
+
+  async deletePodcast(podcastId: string): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('DELETE FROM podcasts WHERE id = ?', [podcastId]);
+    });
+  },
+
+  async deleteEpisode(episodeId: string): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('DELETE FROM episodes WHERE id = ?', [episodeId]);
+    });
+  },
+
+  async upsertEpisode(ep: Episode): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `INSERT INTO episodes (
+          id, podcast_id, guid, title, description, description_html, pub_date,
+          duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
+          alternate_media_url, alternate_media_type, alternate_mime_type,
+          artwork_url, link, season, episode_number, episode_type, explicit,
+          is_played, played_at, is_starred, download_status, download_progress,
+          downloaded_automatically, local_file_uri, downloaded_at, download_error,
+          chapters_url, chapters_json, transcript_url, transcript_type, value_json,
+          bookmarks_json, is_archived, updated_at, added_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          description = excluded.description,
+          description_html = excluded.description_html,
+          pub_date = excluded.pub_date,
+          duration_ms = excluded.duration_ms,
+          position_ms = excluded.position_ms,
+          media_url = excluded.media_url,
+          media_type = excluded.media_type,
+          mime_type = excluded.mime_type,
+          file_size_bytes = excluded.file_size_bytes,
+          alternate_media_url = excluded.alternate_media_url,
+          alternate_media_type = excluded.alternate_media_type,
+          alternate_mime_type = excluded.alternate_mime_type,
+          artwork_url = excluded.artwork_url,
+          link = excluded.link,
+          season = excluded.season,
+          episode_number = excluded.episode_number,
+          episode_type = excluded.episode_type,
+          explicit = excluded.explicit,
+          is_played = excluded.is_played,
+          played_at = excluded.played_at,
+          is_starred = excluded.is_starred,
+          download_status = excluded.download_status,
+          download_progress = excluded.download_progress,
+          downloaded_automatically = excluded.downloaded_automatically,
+          local_file_uri = excluded.local_file_uri,
+          downloaded_at = excluded.downloaded_at,
+          download_error = excluded.download_error,
+          chapters_url = excluded.chapters_url,
+          chapters_json = excluded.chapters_json,
+          transcript_url = excluded.transcript_url,
+          transcript_type = excluded.transcript_type,
+          value_json = excluded.value_json,
+          bookmarks_json = excluded.bookmarks_json,
+          is_archived = excluded.is_archived,
+          updated_at = excluded.updated_at`,
+        [
+          ep.id,
+          ep.podcastId,
+          ep.guid,
+          ep.title,
+          ep.description,
+          ep.descriptionHtml ?? null,
+          ep.pubDate,
+          ep.durationMs,
+          ep.positionMs,
+          ep.mediaUrl,
+          ep.mediaType,
+          ep.mimeType,
+          ep.fileSizeBytes,
+          ep.alternateMediaUrl ?? null,
+          ep.alternateMediaType ?? null,
+          ep.alternateMimeType ?? null,
+          ep.artworkUrl ?? null,
+          ep.link ?? null,
+          ep.season ?? null,
+          ep.episodeNumber ?? null,
+          ep.episodeType ?? null,
+          ep.explicit ? 1 : 0,
+          ep.isPlayed ? 1 : 0,
+          ep.playedAt ?? null,
+          ep.isStarred ? 1 : 0,
+          ep.downloadStatus,
+          ep.downloadProgress,
+          ep.downloadedAutomatically ? 1 : 0,
+          ep.localFileUri ?? null,
+          ep.downloadedAt ?? null,
+          ep.downloadError ?? null,
+          ep.chaptersUrl ?? null,
+          JSON.stringify(ep.chapters),
+          ep.transcriptUrl ?? null,
+          ep.transcriptType ?? null,
+          ep.valueBlock ? JSON.stringify(ep.valueBlock) : null,
+          JSON.stringify(ep.bookmarks),
+          ep.isArchived ? 1 : 0,
+          ep.updatedAt ?? Date.now(),
+          ep.addedAt,
+        ]
+      );
+    });
+  },
+
+  /**
+   * Serialized exclusive transaction for feed refresh batches — strictly updates ONLY
+   * feed-owned metadata columns on conflict, preserving user-owned playback position,
+   * played/starred/archived flags, bookmarks, and intact local downloads inside SQLite!
+   */
+  async upsertRefreshedEpisodesBatch(episodes: Episode[]): Promise<void> {
+    if (episodes.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const ep of episodes) {
+          await txn.runAsync(
+            `INSERT INTO episodes (
+              id, podcast_id, guid, title, description, description_html, pub_date,
+              duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
+              alternate_media_url, alternate_media_type, alternate_mime_type,
+              artwork_url, link, season, episode_number, episode_type, explicit,
+              is_played, played_at, is_starred, download_status, download_progress,
+              downloaded_automatically, local_file_uri, downloaded_at, download_error,
+              chapters_url, chapters_json, transcript_url, transcript_type, value_json,
+              bookmarks_json, is_archived, updated_at, added_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              title = excluded.title,
+              description = excluded.description,
+              description_html = excluded.description_html,
+              pub_date = CASE WHEN excluded.pub_date > 0 THEN excluded.pub_date ELSE episodes.pub_date END,
+              duration_ms = CASE
+                WHEN episodes.duration_ms > 0 AND episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type
+                  THEN episodes.duration_ms
+                ELSE excluded.duration_ms
+              END,
+              media_url = excluded.media_url,
+              media_type = excluded.media_type,
+              mime_type = excluded.mime_type,
+              file_size_bytes = excluded.file_size_bytes,
+              alternate_media_url = COALESCE(excluded.alternate_media_url, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_media_url ELSE NULL END),
+              alternate_media_type = COALESCE(excluded.alternate_media_type, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_media_type ELSE NULL END),
+              alternate_mime_type = COALESCE(excluded.alternate_mime_type, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_mime_type ELSE NULL END),
+              artwork_url = COALESCE(NULLIF(excluded.artwork_url, ''), episodes.artwork_url),
+              link = excluded.link,
+              season = excluded.season,
+              episode_number = excluded.episode_number,
+              episode_type = excluded.episode_type,
+              explicit = excluded.explicit,
+              download_status = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_status ELSE 'not_downloaded' END,
+              download_progress = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_progress ELSE 0 END,
+              downloaded_automatically = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_automatically ELSE 0 END,
+              local_file_uri = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.local_file_uri ELSE NULL END,
+              downloaded_at = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_at ELSE NULL END,
+              download_error = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_error ELSE NULL END,
+              chapters_url = excluded.chapters_url,
+              chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
+              transcript_url = excluded.transcript_url,
+              transcript_type = excluded.transcript_type,
+              value_json = excluded.value_json`,
+            [
+              ep.id,
+              ep.podcastId,
+              ep.guid,
+              ep.title,
+              ep.description,
+              ep.descriptionHtml ?? null,
+              ep.pubDate,
+              ep.durationMs,
+              ep.positionMs,
+              ep.mediaUrl,
+              ep.mediaType,
+              ep.mimeType,
+              ep.fileSizeBytes,
+              ep.alternateMediaUrl ?? null,
+              ep.alternateMediaType ?? null,
+              ep.alternateMimeType ?? null,
+              ep.artworkUrl ?? null,
+              ep.link ?? null,
+              ep.season ?? null,
+              ep.episodeNumber ?? null,
+              ep.episodeType ?? null,
+              ep.explicit ? 1 : 0,
+              ep.isPlayed ? 1 : 0,
+              ep.playedAt ?? null,
+              ep.isStarred ? 1 : 0,
+              ep.downloadStatus,
+              ep.downloadProgress,
+              ep.downloadedAutomatically ? 1 : 0,
+              ep.localFileUri ?? null,
+              ep.downloadedAt ?? null,
+              ep.downloadError ?? null,
+              ep.chaptersUrl ?? null,
+              JSON.stringify(ep.chapters),
+              ep.transcriptUrl ?? null,
+              ep.transcriptType ?? null,
+              ep.valueBlock ? JSON.stringify(ep.valueBlock) : null,
+              JSON.stringify(ep.bookmarks),
+              ep.isArchived ? 1 : 0,
+              ep.updatedAt ?? Date.now(),
+              ep.addedAt,
+            ]
+          );
+        }
+      });
+    });
+  },
+
+  /**
+   * Serialized exclusive transaction for full episode upserts (initial subscribe / restore / sync).
+   */
+  async upsertEpisodesBatch(episodes: Episode[]): Promise<void> {
+    if (episodes.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const ep of episodes) {
+          await txn.runAsync(
+            `INSERT INTO episodes (
+              id, podcast_id, guid, title, description, description_html, pub_date,
+              duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
+              alternate_media_url, alternate_media_type, alternate_mime_type,
+              artwork_url, link, season, episode_number, episode_type, explicit,
+              is_played, played_at, is_starred, download_status, download_progress,
+              downloaded_automatically, local_file_uri, downloaded_at, download_error,
+              chapters_url, chapters_json, transcript_url, transcript_type, value_json,
+              bookmarks_json, is_archived, updated_at, added_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              title = excluded.title,
+              description = excluded.description,
+              description_html = excluded.description_html,
+              pub_date = excluded.pub_date,
+              duration_ms = excluded.duration_ms,
+              position_ms = excluded.position_ms,
+              media_url = excluded.media_url,
+              media_type = excluded.media_type,
+              mime_type = excluded.mime_type,
+              file_size_bytes = excluded.file_size_bytes,
+              alternate_media_url = excluded.alternate_media_url,
+              alternate_media_type = excluded.alternate_media_type,
+              alternate_mime_type = excluded.alternate_mime_type,
+              artwork_url = excluded.artwork_url,
+              link = excluded.link,
+              season = excluded.season,
+              episode_number = excluded.episode_number,
+              episode_type = excluded.episode_type,
+              explicit = excluded.explicit,
+              is_played = excluded.is_played,
+              played_at = excluded.played_at,
+              is_starred = excluded.is_starred,
+              download_status = excluded.download_status,
+              download_progress = excluded.download_progress,
+              downloaded_automatically = excluded.downloaded_automatically,
+              local_file_uri = excluded.local_file_uri,
+              downloaded_at = excluded.downloaded_at,
+              download_error = excluded.download_error,
+              chapters_url = excluded.chapters_url,
+              chapters_json = excluded.chapters_json,
+              transcript_url = excluded.transcript_url,
+              transcript_type = excluded.transcript_type,
+              value_json = excluded.value_json,
+              bookmarks_json = excluded.bookmarks_json,
+              is_archived = excluded.is_archived,
+              updated_at = excluded.updated_at`,
+            [
+              ep.id,
+              ep.podcastId,
+              ep.guid,
+              ep.title,
+              ep.description,
+              ep.descriptionHtml ?? null,
+              ep.pubDate,
+              ep.durationMs,
+              ep.positionMs,
+              ep.mediaUrl,
+              ep.mediaType,
+              ep.mimeType,
+              ep.fileSizeBytes,
+              ep.alternateMediaUrl ?? null,
+              ep.alternateMediaType ?? null,
+              ep.alternateMimeType ?? null,
+              ep.artworkUrl ?? null,
+              ep.link ?? null,
+              ep.season ?? null,
+              ep.episodeNumber ?? null,
+              ep.episodeType ?? null,
+              ep.explicit ? 1 : 0,
+              ep.isPlayed ? 1 : 0,
+              ep.playedAt ?? null,
+              ep.isStarred ? 1 : 0,
+              ep.downloadStatus,
+              ep.downloadProgress,
+              ep.downloadedAutomatically ? 1 : 0,
+              ep.localFileUri ?? null,
+              ep.downloadedAt ?? null,
+              ep.downloadError ?? null,
+              ep.chaptersUrl ?? null,
+              JSON.stringify(ep.chapters),
+              ep.transcriptUrl ?? null,
+              ep.transcriptType ?? null,
+              ep.valueBlock ? JSON.stringify(ep.valueBlock) : null,
+              JSON.stringify(ep.bookmarks),
+              ep.isArchived ? 1 : 0,
+              ep.updatedAt ?? Date.now(),
+              ep.addedAt,
+            ]
+          );
+        }
+      });
+    });
+  },
+
+  /**
+   * Narrow, fast playback position persistence (avoids rewriting HTML/chapters/bookmarks).
+   */
+  async updateEpisodePlaybackPosition(
+    episodeId: string,
+    positionMs: number,
+    durationMs: number,
+    isPlayed: boolean,
+    playedAt: number | undefined
+  ): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `UPDATE episodes
+         SET position_ms = ?, duration_ms = ?, is_played = ?, played_at = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          Math.max(0, Math.round(positionMs)),
+          Math.max(0, Math.round(durationMs)),
+          isPlayed ? 1 : 0,
+          playedAt ?? null,
+          Date.now(),
+          episodeId,
+        ]
+      );
+    });
+  },
+
+  async updateEpisodeStarred(episodeId: string, isStarred: boolean): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'UPDATE episodes SET is_starred = ?, updated_at = ? WHERE id = ?',
+        [isStarred ? 1 : 0, Date.now(), episodeId]
+      );
+    });
+  },
+
+  async updateEpisodeBookmarks(
+    episodeId: string,
+    bookmarks: EpisodeBookmark[]
+  ): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'UPDATE episodes SET bookmarks_json = ?, updated_at = ? WHERE id = ?',
+        [JSON.stringify(bookmarks), Date.now(), episodeId]
+      );
+    });
+  },
+
+  async updateEpisodeChapters(episodeId: string, chapters: Chapter[]): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'UPDATE episodes SET chapters_json = ? WHERE id = ?',
+        [JSON.stringify(chapters), episodeId]
+      );
+    });
+  },
+
+  async updateEpisodeDownloadState(params: {
+    episodeId: string;
+    downloadStatus: DownloadStatus;
+    downloadProgress: number;
+    localFileUri?: string;
+    fileSizeBytes?: number;
+    downloadedAt?: number;
+    downloadError?: string;
+    downloadedAutomatically?: boolean;
+  }): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `UPDATE episodes
+         SET download_status = ?, download_progress = ?, local_file_uri = ?,
+             file_size_bytes = COALESCE(?, file_size_bytes), downloaded_at = ?,
+             download_error = ?, downloaded_automatically = COALESCE(?, downloaded_automatically)
+         WHERE id = ?`,
+        [
+          params.downloadStatus,
+          params.downloadProgress,
+          params.localFileUri ?? null,
+          params.fileSizeBytes ?? null,
+          params.downloadedAt ?? null,
+          params.downloadError ?? null,
+          params.downloadedAutomatically === undefined
+            ? null
+            : params.downloadedAutomatically
+              ? 1
+              : 0,
+          params.episodeId,
+        ]
+      );
+    });
+  },
+
+  async clearDownloadsBatch(episodeIds: string[]): Promise<void> {
+    if (episodeIds.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const id of episodeIds) {
+          await txn.runAsync(
+            `UPDATE episodes
+             SET download_status = 'not_downloaded', download_progress = 0,
+                 local_file_uri = NULL, downloaded_at = NULL, download_error = NULL,
+                 downloaded_automatically = 0
+             WHERE id = ?`,
+            [id]
+          );
+        }
+      });
+    });
+  },
+
+  async upsertPlaylist(playlist: Playlist): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `INSERT INTO playlists (
+          id, name, icon, is_smart, is_built_in, sort_order, continuous_play,
+          rules_json, manual_episode_ids_json, display_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          icon = excluded.icon,
+          is_smart = excluded.is_smart,
+          is_built_in = excluded.is_built_in,
+          sort_order = excluded.sort_order,
+          continuous_play = excluded.continuous_play,
+          rules_json = excluded.rules_json,
+          manual_episode_ids_json = excluded.manual_episode_ids_json,
+          display_order = excluded.display_order,
+          updated_at = excluded.updated_at`,
+        [
+          playlist.id,
+          playlist.name,
+          playlist.icon,
+          playlist.isSmart ? 1 : 0,
+          playlist.isBuiltIn ? 1 : 0,
+          playlist.sortOrder,
+          playlist.continuousPlay ? 1 : 0,
+          playlist.rules ? JSON.stringify(playlist.rules) : null,
+          JSON.stringify(playlist.manualEpisodeIds),
+          playlist.displayOrder,
+          playlist.createdAt,
+          playlist.updatedAt,
+        ]
+      );
+    });
+  },
+
+  async deletePlaylist(playlistId: string): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('DELETE FROM playlists WHERE id = ?', [playlistId]);
+    });
+  },
+
+  async saveSettings(settings: GlobalSettings): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+        ['global_settings', JSON.stringify(settings)]
+      );
+    });
+  },
+
+  async savePlaybackSession(session: {
+    lastEpisodeId: string | null;
+    lastQueueIds: string[];
+    lastPlaylistId: string | null;
+  }): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+        ['playback_session', JSON.stringify(session)]
+      );
+    });
+  },
+
+  async saveSyncTombstones(tombstones: {
+    unsubscribedFeeds: Record<string, number>;
+    deletedPlaylists: Record<string, number>;
+    deletedBookmarks?: Record<string, number>;
+  }): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+        ['sync_tombstones', JSON.stringify(tombstones)]
+      );
+    });
+  },
+
+  async upsertStat(stat: ListeningStatEntry): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `INSERT INTO listening_stats (
+          podcast_id, total_listened_seconds, episodes_completed, last_listened_at
+        ) VALUES (?, ?, ?, ?)
+        ON CONFLICT(podcast_id) DO UPDATE SET
+          total_listened_seconds = excluded.total_listened_seconds,
+          episodes_completed = excluded.episodes_completed,
+          last_listened_at = excluded.last_listened_at`,
+        [
+          stat.podcastId,
+          stat.totalListenedSeconds,
+          stat.episodesCompleted,
+          stat.lastListenedAt,
+        ]
+      );
+    });
+  },
+
+  async recordSubscriptionDelta(delta: PendingSubscriptionDelta): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `INSERT OR REPLACE INTO subscription_deltas (feed_url, op, timestamp) VALUES (?, ?, ?)`,
+        [delta.feedUrl, delta.op, delta.timestamp]
+      );
+    });
+  },
+
+  async clearSubscriptionDeltas(deltas: PendingSubscriptionDelta[]): Promise<void> {
+    if (deltas.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const d of deltas) {
+          await txn.runAsync(
+            'DELETE FROM subscription_deltas WHERE feed_url = ? AND op = ? AND timestamp <= ?',
+            [d.feedUrl, d.op, d.timestamp]
+          );
+        }
+      });
+    });
+  },
+
+  async enqueueSyncAction(action: SyncEpisodeAction): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        `INSERT OR REPLACE INTO sync_actions (
+          id, podcast_url, episode_url, guid, action, timestamp, started, position, total, synced
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          action.id,
+          action.podcastUrl,
+          action.episodeUrl,
+          action.guid ?? null,
+          action.action,
+          action.timestamp,
+          action.started ?? null,
+          action.position ?? null,
+          action.total ?? null,
+          action.synced ? 1 : 0,
+        ]
+      );
+    });
+  },
+
+  async markSyncActionsSynced(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const id of ids) {
+          await txn.runAsync('DELETE FROM sync_actions WHERE id = ?', [id]);
+        }
+      });
+    });
+  },
+
+  async addLog(entry: DiagnosticLogEntry): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'INSERT OR REPLACE INTO diagnostic_logs (id, timestamp, level, category, message) VALUES (?, ?, ?, ?, ?)',
+        [entry.id, entry.timestamp, entry.level, entry.category, entry.message]
+      );
+      await db.runAsync(
+        'DELETE FROM diagnostic_logs WHERE id NOT IN (SELECT id FROM diagnostic_logs ORDER BY timestamp DESC LIMIT 200)'
+      );
+    });
+  },
+
+  async clearLogs(): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('DELETE FROM diagnostic_logs');
+    });
+  },
+};

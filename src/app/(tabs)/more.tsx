@@ -1,0 +1,324 @@
+import React, { useEffect, useMemo } from 'react';
+import {
+  Linking,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { router } from 'expo-router';
+import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
+import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
+import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { getDeviceDiskInfo } from '../../engine/downloads/downloadManager';
+import { isAnyCloudBackupEnabled } from '../../engine/storage/cloudBackup';
+import {
+  formatUsdFromMicros,
+  usePineNotesStore,
+} from '../../engine/notes/notesService';
+import { formatFileSize } from '../../engine/utils/formatters';
+
+/**
+ * Exact Downcast `More` Tab (Screenshot 9):
+ *  - Group 1: "Siri Shortcuts"
+ *  - Group 2: "Settings", "Tools", "Pear P2P Sync", "Help & Feedback"
+ *  - Centered Storage Summary footer: Podcasts, Episodes, Media & Data, Tools ▸ Import, Available, Version
+ */
+export default function MoreTabScreen() {
+  const episodes = usePineStore((s) => s.episodes);
+  const podcasts = usePineStore((s) => s.podcasts);
+  const settings = usePineStore((s) => s.settings);
+  const pearRuntime = usePineStore((s) => s.pearRuntime);
+  const notesWallet = usePineNotesStore((s) => s.wallet);
+  const notesExcludedCount = usePineNotesStore(
+    (s) => s.preferences.excludedFeedUrls?.length ?? 0
+  );
+  const notesInitialized = usePineNotesStore((s) => s.initialized);
+  const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
+  const theme = usePineTheme(settings.theme);
+
+  useEffect(() => {
+    if (!notesInitialized) {
+      initializeNotes().catch(() => {});
+    }
+  }, [notesInitialized, initializeNotes]);
+
+  const summary = useMemo(() => {
+    let mediaBytes = 0;
+    let importedBytes = 0;
+    let downloadedCount = 0;
+
+    for (const ep of episodes) {
+      if (ep.downloadStatus === 'downloaded') {
+        downloadedCount++;
+        const sz = ep.fileSizeBytes || 0;
+        if (ep.podcastId === IMPORTED_MEDIA_PODCAST_ID) {
+          importedBytes += sz;
+        } else {
+          mediaBytes += sz;
+        }
+      }
+    }
+
+    const disk = getDeviceDiskInfo();
+    return {
+      podcastCount: podcasts.filter((p) => !p.isImportedMedia).length,
+      episodeCount: downloadedCount,
+      mediaBytes,
+      importedBytes,
+      availableBytes: disk.availableDiskBytes,
+    };
+  }, [episodes, podcasts]);
+
+  const syncValue = useMemo(() => {
+    if (!settings.pearSync.enabled) {
+      return settings.gpodder.enabled ? 'gPodder' : 'Off';
+    }
+    if (pearRuntime.status === 'connected') {
+      return `${pearRuntime.peerCount} peer${pearRuntime.peerCount === 1 ? '' : 's'}`;
+    }
+    if (pearRuntime.status === 'searching' || pearRuntime.status === 'connecting') {
+      return 'Searching…';
+    }
+    if (pearRuntime.status === 'unavailable') {
+      return 'Unavailable';
+    }
+    return 'Disconnected';
+  }, [settings.pearSync.enabled, settings.gpodder.enabled, pearRuntime]);
+
+  const cloudBackupValue = useMemo(() => {
+    const cb = settings.cloudBackup;
+    if (!isAnyCloudBackupEnabled(cb)) return 'Off';
+    const hasBackup =
+      cb.settings.lastBackedUpAt ||
+      cb.episodes.lastBackedUpAt ||
+      cb.podcasts.lastBackedUpAt ||
+      cb.playlists.lastBackedUpAt;
+    return hasBackup ? 'Up to date' : 'On';
+  }, [settings.cloudBackup]);
+
+  const notesSummaryValue = useMemo(() => {
+    const balance =
+      notesWallet.balanceMicros > 0
+        ? formatUsdFromMicros(notesWallet.balanceMicros)
+        : notesWallet.creditKey
+          ? '$0.00'
+          : 'Add Credits';
+    return notesExcludedCount > 0 ? `${balance} · ${notesExcludedCount} off` : balance;
+  }, [notesWallet.balanceMicros, notesWallet.creditKey, notesExcludedCount]);
+
+  return (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
+      contentContainerStyle={{ paddingBottom: 48 }}
+    >
+      <GroupedSection theme={theme}>
+        <SettingsRow
+          title="Siri Shortcuts"
+          onPress={() => router.push('/settings/shortcuts')}
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
+
+      <GroupedSection theme={theme}>
+        <SettingsRow
+          title="Appearance & Style"
+          onPress={() => router.push('/settings/appearance')}
+          rightElement={
+            <View style={styles.styleSwatchRow}>
+              <View
+                style={[
+                  styles.styleMiniSwatch,
+                  {
+                    backgroundColor: theme.colors.background,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.styleMiniAccent,
+                    { backgroundColor: theme.colors.accent },
+                  ]}
+                />
+              </View>
+              <Text
+                numberOfLines={1}
+                style={[styles.styleValueLabel, { color: theme.colors.textSecondary }]}
+              >
+                {getActiveStyleLabel(settings.theme, settings.accentTint)}
+              </Text>
+            </View>
+          }
+          theme={theme}
+        />
+        <SettingsRow
+          title="Settings"
+          onPress={() => router.push('/settings/global')}
+          theme={theme}
+        />
+        <SettingsRow
+          title="Tools"
+          onPress={() => router.push('/settings/tools')}
+          theme={theme}
+        />
+        <SettingsRow
+          title={Platform.OS === 'ios' ? 'iCloud Backup' : 'Google Backup'}
+          value={cloudBackupValue}
+          onPress={() => router.push('/settings/backup')}
+          theme={theme}
+        />
+        <SettingsRow
+          title="Pear P2P Sync"
+          value={syncValue}
+          onPress={() => router.push('/settings/sync')}
+          theme={theme}
+        />
+        <SettingsRow
+          title="Notes & Transcripts"
+          value={notesSummaryValue}
+          onPress={() => router.push('/settings/notes')}
+          theme={theme}
+        />
+        <SettingsRow
+          title="Help & Feedback"
+          onPress={() => router.push('/settings/about')}
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
+
+      {/* Subtle spruceapp.fm Web Site link */}
+      <TouchableOpacity
+        onPress={() => Linking.openURL('https://spruceapp.fm').catch(() => {})}
+        style={styles.websiteLinkBtn}
+        accessibilityLabel="Open spruceapp.fm website"
+      >
+        <Text style={[styles.websiteLinkText, { color: theme.colors.accent }]}>
+          spruceapp.fm
+        </Text>
+      </TouchableOpacity>
+
+      {/* Exact Downcast Storage Summary Footer (Screenshot 9) */}
+      <View style={styles.storageBlock}>
+        <Text style={[styles.storageHeading, { color: theme.colors.textSecondary }]}>
+          Storage Summary
+        </Text>
+        <Text style={[styles.storagePrimary, { color: theme.colors.text }]}>
+          Podcasts: {summary.podcastCount}, Downloaded: {summary.episodeCount}
+        </Text>
+
+        <View style={styles.storageGrid}>
+          <View style={styles.storageRow}>
+            <Text style={[styles.storageLabel, { color: theme.colors.textSecondary }]}>
+              Media &amp; Data:
+            </Text>
+            <Text style={[styles.storageVal, { color: theme.colors.text }]}>
+              {formatFileSize(summary.mediaBytes) || '0 bytes'}
+            </Text>
+          </View>
+          <View style={styles.storageRow}>
+            <Text style={[styles.storageLabel, { color: theme.colors.textSecondary }]}>
+              Tools ▸ Import:
+            </Text>
+            <Text style={[styles.storageVal, { color: theme.colors.text }]}>
+              {formatFileSize(summary.importedBytes) || '0 bytes'}
+            </Text>
+          </View>
+          {summary.availableBytes > 0 ? (
+            <View style={styles.storageRow}>
+              <Text style={[styles.storageLabel, { color: theme.colors.textSecondary }]}>
+                Available:
+              </Text>
+              <Text style={[styles.storageVal, { color: theme.colors.text }]}>
+                {formatFileSize(summary.availableBytes)}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+
+        <Text style={[styles.versionText, { color: theme.colors.textTertiary }]}>
+          Spruce v1.0.0 • Free &amp; Open-Source
+        </Text>
+      </View>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  styleSwatchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    maxWidth: 165,
+  },
+  styleMiniSwatch: {
+    width: 22,
+    height: 16,
+    borderRadius: 5,
+    borderWidth: 1,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    paddingRight: 2.5,
+  },
+  styleMiniAccent: {
+    width: 9,
+    height: 9,
+    borderRadius: 5,
+  },
+  styleValueLabel: {
+    fontSize: 14,
+    flexShrink: 1,
+  },
+  websiteLinkBtn: {
+    alignItems: 'center',
+    paddingTop: 22,
+    paddingBottom: 2,
+  },
+  websiteLinkText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  storageBlock: {
+    alignItems: 'center',
+    paddingTop: 18,
+    paddingHorizontal: 24,
+  },
+  storageHeading: {
+    fontSize: 15.5,
+    fontWeight: '400',
+  },
+  storagePrimary: {
+    fontSize: 15.5,
+    fontWeight: '500',
+    marginTop: 8,
+  },
+  storageGrid: {
+    marginTop: 18,
+    gap: 8,
+    width: '100%',
+    maxWidth: 270,
+  },
+  storageRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  storageLabel: {
+    fontSize: 15,
+    textAlign: 'right',
+    width: 130,
+  },
+  storageVal: {
+    fontSize: 15,
+    width: 110,
+    fontVariant: ['tabular-nums'],
+  },
+  versionText: {
+    fontSize: 13,
+    marginTop: 24,
+  },
+});

@@ -1,0 +1,236 @@
+/**
+ * Pure Downcast + AntennaPod Auto-Download & Episode Retention Rule Evaluator.
+ * - Resolves per-podcast overrides against GlobalSettings
+ * - Evaluates Smart Playlist `autoDownloadMatching` rules
+ * - Protects manually downloaded unplayed episodes, starred episodes, imported media,
+ *   and the currently playing episode from automatic retention deletion!
+ */
+
+import {
+  AUDIO_MAX_SPEED,
+  AUDIO_MIN_SPEED,
+  AutoDeletePlayedMode,
+  AutoDownloadMode,
+  Episode,
+  EpisodesToKeepMode,
+  GlobalSettings,
+  MediaType,
+  Playlist,
+  Podcast,
+  SmartSkipMode,
+  VIDEO_MAX_SPEED,
+} from '../../models/types';
+import { evaluatePlaylist } from '../playlists/smartPlaylistEngine';
+
+export interface EffectivePodcastPlaybackRules {
+  playbackSpeed: number;
+  voiceBoost: boolean;
+  smartSkipMode: SmartSkipMode;
+  smartSkip: boolean;
+  skipIntroSeconds: number;
+  skipOutroSeconds: number;
+  skipBackwardSeconds: number;
+  skipForwardSeconds: number;
+}
+
+export interface EffectivePodcastDownloadRules {
+  autoDownload: Exclude<AutoDownloadMode, 'global'>;
+  episodesToKeep: Exclude<EpisodesToKeepMode, 'global'>;
+  autoDeletePlayed: Exclude<AutoDeletePlayedMode, 'global'>;
+}
+
+export function clampSpeedForMediaType(rate: number, mediaType: MediaType = 'audio'): number {
+  const max = mediaType === 'video' ? VIDEO_MAX_SPEED : AUDIO_MAX_SPEED;
+  return Math.round(Math.min(max, Math.max(AUDIO_MIN_SPEED, rate)) * 20) / 20;
+}
+
+export function normalizeSmartSkipMode(
+  mode: SmartSkipMode | null | undefined,
+  legacyBool: boolean | null | undefined
+): SmartSkipMode | null {
+  if (mode === 'auto' || mode === 'manual' || mode === 'off') {
+    return mode;
+  }
+  if (typeof legacyBool === 'boolean') {
+    return legacyBool ? 'auto' : 'off';
+  }
+  return null;
+}
+
+export function resolveEffectivePlaybackRules(
+  podcast: Podcast | undefined,
+  globalSettings: GlobalSettings,
+  mediaType: MediaType = 'audio'
+): EffectivePodcastPlaybackRules {
+  const s = podcast?.settings;
+  const rawSpeed = s?.playbackSpeed ?? globalSettings.defaultPlaybackSpeed;
+  const podSmartSkip = normalizeSmartSkipMode(s?.smartSkipMode, s?.smartSkip);
+  const globalSmartSkip =
+    normalizeSmartSkipMode(globalSettings.smartSkipMode, globalSettings.smartSkip) ?? 'auto';
+  const smartSkipMode: SmartSkipMode = podSmartSkip ?? globalSmartSkip;
+  return {
+    playbackSpeed: clampSpeedForMediaType(rawSpeed, mediaType),
+    voiceBoost: s?.voiceBoost ?? globalSettings.voiceBoost,
+    smartSkipMode,
+    smartSkip: smartSkipMode !== 'off',
+    skipIntroSeconds: s?.skipIntroSeconds ?? globalSettings.defaultSkipIntroSeconds,
+    skipOutroSeconds: s?.skipOutroSeconds ?? globalSettings.defaultSkipOutroSeconds,
+    skipBackwardSeconds: s?.skipBackwardSeconds ?? globalSettings.skipBackwardSeconds,
+    skipForwardSeconds: s?.skipForwardSeconds ?? globalSettings.skipForwardSeconds,
+  };
+}
+
+export function resolveEffectiveDownloadRules(
+  podcast: Podcast,
+  globalSettings: GlobalSettings
+): EffectivePodcastDownloadRules {
+  const s = podcast.settings;
+  return {
+    autoDownload:
+      s.autoDownload === 'global' ? globalSettings.autoDownloadDefault : s.autoDownload,
+    episodesToKeep:
+      s.episodesToKeep === 'global'
+        ? globalSettings.episodesToKeepDefault
+        : s.episodesToKeep,
+    autoDeletePlayed:
+      s.autoDeletePlayed === 'global'
+        ? globalSettings.autoDeletePlayedDefault
+        : s.autoDeletePlayed,
+  };
+}
+
+export function selectEpisodesForAutoDownload(
+  podcast: Podcast,
+  podcastEpisodes: Episode[],
+  globalSettings: GlobalSettings,
+  newEpisodeIds?: Set<string>,
+  options?: { isInitialSubscribe?: boolean }
+): string[] {
+  if (podcast.isImportedMedia) return [];
+  const rules = resolveEffectiveDownloadRules(podcast, globalSettings);
+  if (rules.autoDownload === 'off') return [];
+
+  const eligible = [...podcastEpisodes]
+    .filter(
+      (ep) =>
+        !ep.isPlayed &&
+        ep.downloadStatus === 'not_downloaded' &&
+        !ep.isArchived &&
+        (!newEpisodeIds || newEpisodeIds.size === 0 || newEpisodeIds.has(ep.id))
+    )
+    .sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt));
+
+  switch (rules.autoDownload) {
+    case 'latest_1':
+      return eligible.slice(0, 1).map((e) => e.id);
+    case 'latest_3':
+      return eligible.slice(0, 3).map((e) => e.id);
+    case 'latest_5':
+      return eligible.slice(0, 5).map((e) => e.id);
+    case 'all_new':
+      // Never dump a 500-episode back catalog on initial subscribe — grab latest 1, then all future new releases!
+      return (options?.isInitialSubscribe ? eligible.slice(0, 1) : eligible).map(
+        (e) => e.id
+      );
+    default:
+      return [];
+  }
+}
+
+/**
+ * Evaluates Smart Playlists that have `autoDownloadMatching: true` enabled
+ * and returns un-downloaded episode IDs that should be queued.
+ */
+export function selectSmartPlaylistAutoDownloadIds(
+  playlists: Playlist[],
+  allEpisodes: Episode[],
+  podcastsById: Record<string, Podcast>,
+  nowMs = Date.now()
+): string[] {
+  const selected = new Set<string>();
+  for (const pl of playlists) {
+    if (!pl.isSmart || !pl.rules?.autoDownloadMatching) continue;
+    const matched = evaluatePlaylist(pl, allEpisodes, podcastsById, nowMs);
+    for (const ep of matched) {
+      const pod = podcastsById[ep.podcastId];
+      if (pod?.isImportedMedia) continue;
+      if (!ep.isPlayed && ep.downloadStatus === 'not_downloaded') {
+        selected.add(ep.id);
+      }
+    }
+  }
+  return Array.from(selected);
+}
+
+/**
+ * Computes downloaded episode IDs eligible for automatic local file deletion.
+ * Protections:
+ *  - Never deletes imported local media
+ *  - Never deletes starred episodes
+ *  - Never deletes the currently playing episode
+ *  - Never auto-deletes delayed-window played episodes whose `playedAt` is unknown
+ *  - `episodesToKeep` only auto-purges automatically-downloaded unplayed cache items
+ *    (so manually downloaded back-catalog episodes are not silently wiped!)
+ */
+export function selectEpisodesForRetentionCleanup(
+  podcast: Podcast,
+  podcastEpisodes: Episode[],
+  globalSettings: GlobalSettings,
+  currentlyPlayingEpisodeId: string | null,
+  nowMs = Date.now()
+): string[] {
+  if (podcast.isImportedMedia) return [];
+  const rules = resolveEffectiveDownloadRules(podcast, globalSettings);
+  const toDelete = new Set<string>();
+
+  const downloaded = podcastEpisodes.filter(
+    (ep) =>
+      ep.downloadStatus === 'downloaded' &&
+      !ep.isStarred &&
+      ep.id !== currentlyPlayingEpisodeId
+  );
+
+  // 1. Auto-delete played episodes after configured window
+  const hourMs = 3600000;
+  for (const ep of downloaded) {
+    if (!ep.isPlayed) continue;
+    if (rules.autoDeletePlayed === 'never') continue;
+
+    if (rules.autoDeletePlayed === 'immediately') {
+      toDelete.add(ep.id);
+      continue;
+    }
+
+    // Do not treat missing playedAt as epoch 0
+    if (!ep.playedAt || ep.playedAt <= 0) continue;
+    const elapsed = nowMs - ep.playedAt;
+    if (
+      (rules.autoDeletePlayed === 'after_24h' && elapsed >= 24 * hourMs) ||
+      (rules.autoDeletePlayed === 'after_7d' && elapsed >= 7 * 24 * hourMs) ||
+      (rules.autoDeletePlayed === 'after_30d' && elapsed >= 30 * 24 * hourMs)
+    ) {
+      toDelete.add(ep.id);
+    }
+  }
+
+  // 2. Max episodes to keep per podcast (applies to auto-downloaded cache items & played items)
+  if (rules.episodesToKeep !== 'all') {
+    const keepCount = parseInt(rules.episodesToKeep, 10);
+    if (Number.isFinite(keepCount) && keepCount > 0) {
+      const remaining = downloaded
+        .filter((ep) => !toDelete.has(ep.id))
+        .sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt));
+
+      for (let i = keepCount; i < remaining.length; i++) {
+        const candidate = remaining[i];
+        // Protect user-initiated manual downloads of unplayed back-catalog episodes
+        if (candidate.downloadedAutomatically === false && !candidate.isPlayed) {
+          continue;
+        }
+        toDelete.add(candidate.id);
+      }
+    }
+  }
+
+  return Array.from(toDelete);
+}

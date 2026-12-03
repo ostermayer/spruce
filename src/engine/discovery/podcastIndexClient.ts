@@ -1,0 +1,368 @@
+/**
+ * Official Podcast Index API v1.0 Client (https://api.podcastindex.org).
+ *
+ * Implements RFC 3174 SHA-1 request signing in pure TypeScript (zero Node-only
+ * crypto dependency — runs identically on iOS Hermes, Android Hermes, and Node):
+ *   - User-Agent: SprucePodcastPlayer/1.0 (https://github.com/ostermayer/spruce)
+ *   - X-Auth-Key: <API Key>
+ *   - X-Auth-Date: <Unix seconds>
+ *   - Authorization: sha1(apiKey + apiSecret + unixTime)
+ */
+
+import { DirectoryPodcast } from '../../models/types';
+import { parseValueBlockFromPodcastIndexJson } from '../v4v/value4value';
+
+export interface PodcastIndexCredentials {
+  apiKey: string;
+  apiSecret: string;
+}
+
+const API_BASE = 'https://api.podcastindex.org/api/1.0';
+const USER_AGENT = 'SprucePodcastPlayer/1.0 (https://spruceapp.fm)';
+const DISCOVERY_TIMEOUT_MS = 10_000;
+
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DISCOVERY_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted && !externalSignal?.aborted) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+// Pure-JS UTF-8 encoder + RFC 3174 SHA-1 (no Node `crypto` dependency)
+function utf8ToBytes(str: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < str.length; i++) {
+    let code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(
+        0xe0 | (code >> 12),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function rotl(n: number, bits: number): number {
+  return ((n << bits) | (n >>> (32 - bits))) >>> 0;
+}
+
+export function sha1Hex(input: string): string {
+  const msg = utf8ToBytes(input);
+  const bitLenHi = Math.floor((msg.length * 8) / 0x100000000);
+  const bitLenLo = (msg.length * 8) >>> 0;
+
+  // Pad with 0x80, zeros to 56 mod 64, then 64-bit big-endian bit length
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg);
+  padded[msg.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+
+  const w = new Uint32Array(80);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 80; i++) {
+      w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+
+    for (let i = 0; i < 80; i++) {
+      let f = 0;
+      let k = 0;
+      if (i < 20) {
+        f = ((b & c) | (~b & d)) >>> 0;
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = (b ^ c ^ d) >>> 0;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = ((b & c) | (b & d) | (c & d)) >>> 0;
+        k = 0x8f1bbcdc;
+      } else {
+        f = (b ^ c ^ d) >>> 0;
+        k = 0xca62c1d6;
+      }
+
+      const temp = (rotl(a, 5) + f + e + k + w[i]) >>> 0;
+      e = d;
+      d = c;
+      c = rotl(b, 30);
+      b = a;
+      a = temp;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4]
+    .map((h) => h.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export function buildPodcastIndexHeaders(
+  creds: PodcastIndexCredentials,
+  nowEpochSec = Math.floor(Date.now() / 1000)
+): Record<string, string> {
+  const apiDate = String(nowEpochSec);
+  const authHash = sha1Hex(`${creds.apiKey}${creds.apiSecret}${apiDate}`);
+  return {
+    'User-Agent': USER_AGENT,
+    Accept: 'application/json',
+    'X-Auth-Key': creds.apiKey,
+    'X-Auth-Date': apiDate,
+    Authorization: authHash,
+  };
+}
+
+export interface PodcastIndexFeedRaw {
+  id?: number;
+  podcastGuid?: string;
+  title?: string;
+  url?: string;
+  originalUrl?: string;
+  author?: string;
+  ownerName?: string;
+  description?: string;
+  artwork?: string;
+  image?: string;
+  categories?: Record<string, string> | null;
+  episodeCount?: number;
+  explicit?: boolean;
+  newestItemPublishTime?: number;
+  medium?: string;
+  dead?: number;
+  value?: unknown;
+}
+
+export function mapPodcastIndexFeed(raw: PodcastIndexFeedRaw): DirectoryPodcast | null {
+  const feedUrl = (raw.url || raw.originalUrl || '').trim();
+  if (!feedUrl || !/^https?:\/\//i.test(feedUrl)) return null;
+  if (raw.dead === 1) return null;
+
+  const genres = raw.categories
+    ? Object.values(raw.categories).filter((v): v is string => Boolean(v && v.trim()))
+    : [];
+
+  const artworkUrl = (raw.artwork || raw.image || '').trim();
+  const medium = (raw.medium || '').toLowerCase();
+  const hasVideo =
+    medium === 'video' ||
+    medium === 'film' ||
+    genres.some((g) => g.toLowerCase().includes('video'));
+  const valueBlock = parseValueBlockFromPodcastIndexJson(raw.value);
+
+  return {
+    id: `pi_${raw.id ?? feedUrl}`,
+    title: raw.title?.trim() || 'Untitled Podcast',
+    author: raw.author?.trim() || raw.ownerName?.trim() || '',
+    artworkUrl,
+    feedUrl,
+    genres,
+    episodeCount: typeof raw.episodeCount === 'number' ? raw.episodeCount : undefined,
+    description: raw.description?.trim() || undefined,
+    explicit: Boolean(raw.explicit),
+    hasVideo,
+    ...(valueBlock ? { valueBlock } : {}),
+    newestItemPublishTime:
+      typeof raw.newestItemPublishTime === 'number' && raw.newestItemPublishTime > 0
+        ? raw.newestItemPublishTime * 1000
+        : undefined,
+    source: 'podcastindex',
+  };
+}
+
+export async function searchPodcastIndex(
+  query: string,
+  creds: PodcastIndexCredentials,
+  options?: { limit?: number; signal?: AbortSignal; similar?: boolean }
+): Promise<DirectoryPodcast[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const max = Math.max(1, Math.min(60, options?.limit ?? 30));
+  const similar = options?.similar !== false ? '&similar=true' : '';
+  const url = `${API_BASE}/search/byterm?q=${encodeURIComponent(trimmed)}&max=${max}${similar}`;
+
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'GET',
+      headers: buildPodcastIndexHeaders(creds),
+    },
+    DISCOVERY_TIMEOUT_MS,
+    options?.signal
+  );
+
+  if (!res.ok) {
+    throw new Error(`Podcast Index search failed (HTTP ${res.status})`);
+  }
+
+  const data = (await res.json()) as { feeds?: PodcastIndexFeedRaw[] };
+  const mapped: DirectoryPodcast[] = [];
+  for (const raw of data.feeds ?? []) {
+    const item = mapPodcastIndexFeed(raw);
+    if (item) mapped.push(item);
+  }
+  return mapped;
+}
+
+export async function fetchPodcastIndexTrending(
+  creds: PodcastIndexCredentials,
+  options?: { max?: number; cat?: string; lang?: string; signal?: AbortSignal }
+): Promise<DirectoryPodcast[]> {
+  const max = Math.max(1, Math.min(60, options?.max ?? 30));
+  const params = new URLSearchParams({ max: String(max) });
+  if (options?.cat) params.set('cat', options.cat);
+  if (options?.lang) params.set('lang', options.lang);
+
+  const url = `${API_BASE}/podcasts/trending?${params.toString()}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'GET',
+      headers: buildPodcastIndexHeaders(creds),
+    },
+    DISCOVERY_TIMEOUT_MS,
+    options?.signal
+  );
+
+  if (!res.ok) {
+    throw new Error(`Podcast Index trending failed (HTTP ${res.status})`);
+  }
+
+  const data = (await res.json()) as { feeds?: PodcastIndexFeedRaw[] };
+  const mapped: DirectoryPodcast[] = [];
+  for (const raw of data.feeds ?? []) {
+    const item = mapPodcastIndexFeed(raw);
+    if (item) mapped.push(item);
+  }
+  return mapped;
+}
+
+export async function lookupPodcastIndexByFeedUrl(
+  feedUrl: string,
+  creds: PodcastIndexCredentials,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast | null> {
+  const url = `${API_BASE}/podcasts/byfeedurl?url=${encodeURIComponent(feedUrl)}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'GET',
+      headers: buildPodcastIndexHeaders(creds),
+    },
+    DISCOVERY_TIMEOUT_MS,
+    signal
+  );
+  if (!res.ok) return null;
+
+  const data = (await res.json()) as { feed?: PodcastIndexFeedRaw | PodcastIndexFeedRaw[] };
+  const raw = Array.isArray(data.feed) ? data.feed[0] : data.feed;
+  return raw ? mapPodcastIndexFeed(raw) : null;
+}
+
+export async function testPodcastIndexCredentials(
+  creds: PodcastIndexCredentials
+): Promise<{ ok: boolean; message: string }> {
+  if (!creds.apiKey.trim() || !creds.apiSecret.trim()) {
+    return { ok: false, message: 'Enter both your Podcast Index API Key and API Secret.' };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/podcasts/trending?max=1`,
+      {
+        method: 'GET',
+        headers: buildPodcastIndexHeaders({
+          apiKey: creds.apiKey.trim(),
+          apiSecret: creds.apiSecret.trim(),
+        }),
+      },
+      DISCOVERY_TIMEOUT_MS
+    );
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        message: 'Authentication failed (HTTP 401). Double-check your Podcast Index API Key & Secret.',
+      };
+    }
+    if (!res.ok) {
+      return { ok: false, message: `Podcast Index returned HTTP ${res.status}.` };
+    }
+    const data = (await res.json()) as { status?: string; count?: number };
+    if (data.status === 'true') {
+      return {
+        ok: true,
+        message: 'Connected to Podcast Index API v1.0! Live search, trending charts, and artwork lookup are active.',
+      };
+    }
+    return { ok: false, message: 'Unexpected response from Podcast Index.' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Network error connecting to Podcast Index.',
+    };
+  }
+}

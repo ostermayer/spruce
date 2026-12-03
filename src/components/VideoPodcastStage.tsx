@@ -1,0 +1,170 @@
+import React, { useRef, useState } from 'react';
+import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { isPictureInPictureSupported, VideoView } from 'expo-video';
+import { Ionicons } from '@expo/vector-icons';
+import { audioController } from '../engine/playback/audioController';
+import { usePineStore } from '../store/usePineStore';
+
+interface VideoPodcastStageProps {
+  canSwitchToAudio?: boolean;
+  onSwitchToAudio?: () => void;
+}
+
+/**
+ * Downcast-grade native VideoPodcastStage attached to the singleton `VideoPlayer`
+ * owned by `audioController`:
+ *  - Re-binds cleanly whenever `videoReadyGen` or `currentEpisodeId` updates
+ *  - Fullscreen button honoring `Force Landscape Video` setting
+ *  - Picture-in-Picture (PiP) button on supported iOS/Android devices
+ *  - Aspect Fit / Fill toggle (`contain` vs `cover`)
+ *  - Optional 1-tap Video -> Audio switch for dual-format RSS feeds
+ *  - Background audio playback continues seamlessly when switching to Notes or locking screen
+ */
+export function VideoPodcastStage({
+  canSwitchToAudio = false,
+  onSwitchToAudio,
+}: VideoPodcastStageProps) {
+  const videoViewRef = useRef<VideoView | null>(null);
+  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
+  const videoReadyGen = usePineStore((s) => s.playback.videoReadyGen);
+  const forceLandscapeVideo = usePineStore((s) => s.settings.forceLandscapeVideo);
+  const [contentFit, setContentFit] = useState<'contain' | 'cover'>('contain');
+
+  // Re-read active VideoPlayer whenever episode or videoReadyGen changes
+  const player = currentEpisodeId && videoReadyGen >= 0
+    ? audioController.getActiveVideoPlayer()
+    : null;
+  const pipSupported = isPictureInPictureSupported();
+
+  return (
+    <View style={styles.outer}>
+      <View style={styles.wrap}>
+        {player ? (
+          <VideoView
+            ref={videoViewRef}
+            key={`${currentEpisodeId}_${videoReadyGen}`}
+            player={player}
+            style={styles.video}
+            contentFit={contentFit}
+            nativeControls
+            allowsPictureInPicture
+            startsPictureInPictureAutomatically
+            fullscreenOptions={{
+              enable: true,
+              orientation: forceLandscapeVideo ? 'landscape' : 'default',
+            }}
+          />
+        ) : (
+          <View style={styles.placeholder}>
+            <Ionicons name="videocam-outline" size={32} color="#7B857E" />
+            <Text style={styles.placeholderText}>Loading video stream…</Text>
+          </View>
+        )}
+      </View>
+
+      {/* Downcast-Style Video Quick Controls Bar */}
+      <View style={styles.controlsBar}>
+        <TouchableOpacity
+          onPress={() => {
+            videoViewRef.current?.enterFullscreen().catch(() => {});
+          }}
+          style={styles.ctrlChip}
+          accessibilityLabel="Fullscreen Video"
+        >
+          <Ionicons name="expand-outline" size={15} color="#D8E2DC" />
+          <Text style={styles.ctrlLabel}>Fullscreen</Text>
+        </TouchableOpacity>
+
+        {pipSupported ? (
+          <TouchableOpacity
+            onPress={() => {
+              videoViewRef.current?.startPictureInPicture().catch(() => {});
+            }}
+            style={styles.ctrlChip}
+            accessibilityLabel="Picture in Picture"
+          >
+            <Ionicons name="albums-outline" size={15} color="#D8E2DC" />
+            <Text style={styles.ctrlLabel}>PiP</Text>
+          </TouchableOpacity>
+        ) : null}
+
+        <TouchableOpacity
+          onPress={() =>
+            setContentFit((prev) => (prev === 'contain' ? 'cover' : 'contain'))
+          }
+          style={styles.ctrlChip}
+          accessibilityLabel="Toggle Video Aspect Ratio"
+        >
+          <Ionicons name="crop-outline" size={15} color="#D8E2DC" />
+          <Text style={styles.ctrlLabel}>
+            {contentFit === 'contain' ? 'Fit' : 'Fill'}
+          </Text>
+        </TouchableOpacity>
+
+        {canSwitchToAudio && onSwitchToAudio ? (
+          <TouchableOpacity
+            onPress={onSwitchToAudio}
+            style={[styles.ctrlChip, styles.ctrlChipAccent]}
+            accessibilityLabel="Switch to Audio Stream"
+          >
+            <Ionicons name="headset-outline" size={15} color="#34C759" />
+            <Text style={[styles.ctrlLabel, { color: '#34C759' }]}>Audio Only</Text>
+          </TouchableOpacity>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  outer: {
+    width: '100%',
+  },
+  wrap: {
+    width: '100%',
+    aspectRatio: 16 / 9,
+    backgroundColor: '#000000',
+    borderRadius: 10,
+    overflow: 'hidden',
+  },
+  video: {
+    flex: 1,
+    width: '100%',
+    height: '100%',
+  },
+  placeholder: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  placeholderText: {
+    color: '#9BA8A0',
+    fontSize: 13,
+  },
+  controlsBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 10,
+  },
+  ctrlChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  ctrlChipAccent: {
+    backgroundColor: 'rgba(52, 199, 89, 0.16)',
+  },
+  ctrlLabel: {
+    color: '#D8E2DC',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+});
