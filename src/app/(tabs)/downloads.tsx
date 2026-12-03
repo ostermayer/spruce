@@ -48,6 +48,7 @@ export default function DownloadsTabScreen() {
   const playback = usePineStore((s) => s.playback);
   const downloadProgressById = usePineStore((s) => s.downloadProgressById);
   const downloadMetricsById = usePineStore((s) => s.downloadMetricsById);
+  const silentStreamCacheById = usePineStore((s) => s.silentStreamCacheById);
   const networkBlockKind = usePineStore((s) => s.networkBlockKind);
 
   const playEpisode = usePineStore((s) => s.playEpisode);
@@ -66,8 +67,11 @@ export default function DownloadsTabScreen() {
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
   const activeDownloads = useMemo(
-    () => episodes.filter((e) => e.downloadStatus === 'downloading'),
-    [episodes]
+    () =>
+      episodes.filter(
+        (e) => e.downloadStatus === 'downloading' && !silentStreamCacheById[e.id]
+      ),
+    [episodes, silentStreamCacheById]
   );
 
   const queuedDownloads = useMemo(

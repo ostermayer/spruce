@@ -214,7 +214,18 @@ export function selectEpisodesForRetentionCleanup(
   }
 
   // 2. Max episodes to keep per podcast (applies to auto-downloaded cache items & played items)
-  if (rules.episodesToKeep !== 'all') {
+  if (rules.episodesToKeep === 'all_unplayed') {
+    // Keep every unplayed downloaded episode without count trimming.
+    // Played episodes already follow autoDeletePlayed windows above; if autoDeletePlayed
+    // is 'never', trim played (unlocked, non-playing) episodes since only unplayed are kept.
+    if (rules.autoDeletePlayed === 'never') {
+      for (const ep of downloaded) {
+        if (ep.isPlayed) {
+          toDelete.add(ep.id);
+        }
+      }
+    }
+  } else if (rules.episodesToKeep !== 'all') {
     const keepCount = parseInt(rules.episodesToKeep, 10);
     if (Number.isFinite(keepCount) && keepCount > 0) {
       const remaining = downloaded

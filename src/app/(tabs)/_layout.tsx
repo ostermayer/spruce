@@ -56,10 +56,13 @@ export default function TabsLayout() {
   const insets = useSafeAreaInsets();
   const settings = usePineStore((s) => s.settings);
   const episodes = usePineStore((s) => s.episodes);
+  const silentStreamCacheById = usePineStore((s) => s.silentStreamCacheById);
   const theme = usePineTheme(settings.theme);
 
   const activeDownloadsCount = episodes.filter(
-    (e) => e.downloadStatus === 'downloading' || e.downloadStatus === 'queued'
+    (e) =>
+      (e.downloadStatus === 'downloading' || e.downloadStatus === 'queued') &&
+      !silentStreamCacheById[e.id]
   ).length;
 
   return (

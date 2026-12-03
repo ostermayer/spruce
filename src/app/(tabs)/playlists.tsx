@@ -345,9 +345,8 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   sectionHeader: {
-    fontSize: 12.5,
-    fontWeight: '500',
-    letterSpacing: 0.4,
+    fontSize: 13,
+    fontWeight: '400',
     paddingHorizontal: 16,
     marginBottom: 6,
   },
@@ -370,8 +369,8 @@ const styles = StyleSheet.create({
     marginRight: 12,
   },
   textCol: { flex: 1, marginRight: 8 },
-  name: { fontSize: 17.5, fontWeight: '500' },
-  subtitle: { fontSize: 13.5, marginTop: 3 },
+  name: { fontSize: 17, fontWeight: '400' },
+  subtitle: { fontSize: 13, marginTop: 3 },
   editActions: { flexDirection: 'row', alignItems: 'center' },
   smallBtn: { padding: 6 },
   footerSummary: {

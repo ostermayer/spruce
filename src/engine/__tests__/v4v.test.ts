@@ -709,11 +709,11 @@ describe('V4V: buildWalletDeepLink & buildKeysendFallbackInfo', () => {
     assert.equal(info.pubkey, VALID_PUBKEY_A);
     assert.equal(info.sats, 500);
     assert.equal(info.boostagramTlvKey, 7629169);
-    assert.match(info.deepLinkUrl, new RegExp(`^lightning:${VALID_PUBKEY_A}\\?`));
-    assert.match(info.deepLinkUrl, /amount=500/);
-    assert.match(info.deepLinkUrl, /customKey=696969/);
-    assert.match(info.deepLinkUrl, /customValue=9876/);
-    assert.match(info.zeusDeepLinkUrl, new RegExp(`^zeusln:lightning:${VALID_PUBKEY_A}\\?`));
+    // Bare 66-char hex pubkey with NO query params so Zeus `isValidLightningPubKey`
+    // opens directly to the pre-filled Keysend Send screen.
+    assert.equal(info.deepLinkUrl, `lightning:${VALID_PUBKEY_A}`);
+    assert.equal(info.zeusDeepLinkUrl, `zeusln:lightning:${VALID_PUBKEY_A}`);
+    assert.equal(info.zeusDeepLinkUrl.includes('?'), false);
     assert.match(info.copyText, /Host Node/);
     assert.match(info.copyText, /500 sats/);
     assert.match(info.copyText, /Custom Key: 696969/);

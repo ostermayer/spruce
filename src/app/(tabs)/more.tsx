@@ -270,7 +270,7 @@ const styles = StyleSheet.create({
     borderRadius: 5,
   },
   styleValueLabel: {
-    fontSize: 14,
+    fontSize: 16,
     flexShrink: 1,
   },
   websiteLinkBtn: {

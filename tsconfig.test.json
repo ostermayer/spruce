@@ -27,6 +27,7 @@
     "src/engine/playback/voiceBoost.ts",
     "src/engine/playback/smartSkip.ts",
     "src/engine/playback/chapterNavigation.ts",
+    "src/engine/playback/playerGestures.ts",
     "src/engine/refresh/adaptiveScheduler.ts",
     "src/engine/sync/gpodderSync.ts",
     "src/engine/sync/pearSyncModel.ts",

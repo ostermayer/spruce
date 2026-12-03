@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Dimensions,
   FlatList,
   Linking,
   Modal,
@@ -54,6 +55,7 @@ import {
   findActiveTimestampIndex,
   sortChaptersByStart,
 } from '../engine/playback/chapterNavigation';
+import { resolvePlayerTapZone } from '../engine/playback/playerGestures';
 import { formatAdDurationShort } from '../engine/playback/smartSkip';
 import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRules';
 import { resolveEffectiveValueBlock } from '../engine/v4v/value4value';
@@ -197,6 +199,10 @@ export default function PlayerScreen() {
   const [scrubValueMs, setScrubValueMs] = useState(0);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
   const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stageWidthRef = useRef<number>(Dimensions.get('window').width);
+  const lastInteractivePressAtRef = useRef<number>(0);
+  const lastCenterTapAtRef = useRef<number>(0);
+  const tapActionTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const chaptersListRef = useRef<FlatList<Chapter> | null>(null);
   const chaptersDraggingRef = useRef(false);
   const chaptersScrollPausedUntilRef = useRef(0);
@@ -459,6 +465,8 @@ export default function PlayerScreen() {
     return () => {
       if (chaptersRetryTimerRef.current) clearTimeout(chaptersRetryTimerRef.current);
       if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+      for (const t of tapActionTimersRef.current) clearTimeout(t);
+      tapActionTimersRef.current.clear();
     };
   }, []);
 
@@ -492,20 +500,70 @@ export default function PlayerScreen() {
     return matchIdx >= 0 ? showNoteTimestamps[matchIdx].segIdx : -1;
   }, [showNoteTimestamps, effectivePositionMs]);
 
-  // Downcast Touch Gestures: 1- or 2-finger double-tap Play/Pause, 2-finger (or 1-finger) swipe Skip
+  const markInteractivePress = () => {
+    lastInteractivePressAtRef.current = Date.now();
+  };
+
+  // Downcast Touch Gestures:
+  //  - Tap left / right side of player stage: Media-Skip Backward / Forward by settings interval
+  //  - Double-tap center (or 2-finger double-tap anywhere): Play / Pause
+  //  - 2-finger (or optional 1-finger) horizontal swipe: Media-Skip Backward / Forward
   const playerGesture = useMemo(() => {
-    const doubleTapOneFinger = Gesture.Tap()
-      .numberOfTaps(2)
-      .maxDuration(300)
+    const scheduleGuardedTapAction = (action: () => void) => {
+      const timer = setTimeout(() => {
+        tapActionTimersRef.current.delete(timer);
+        if (Date.now() - lastInteractivePressAtRef.current < 180) return;
+        action();
+      }, 45);
+      tapActionTimersRef.current.add(timer);
+    };
+
+    const stageTap = Gesture.Tap()
+      .numberOfTaps(1)
+      .maxDuration(260)
+      .maxDistance(14)
       .runOnJS(true)
       .enabled(settings.gesturesEnabled)
-      .onEnd(() => {
-        if (settings.hapticFeedback) {
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      .onEnd((evt, success) => {
+        if (!success || evt.numberOfPointers > 1) return;
+        const zone = resolvePlayerTapZone(evt.x, stageWidthRef.current);
+
+        if (zone === 'center') {
+          const now = Date.now();
+          if (now - lastCenterTapAtRef.current <= 320) {
+            lastCenterTapAtRef.current = 0;
+            scheduleGuardedTapAction(() => {
+              if (settings.hapticFeedback) {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+              }
+              const willPlay = !usePineStore.getState().playback.isPlaying;
+              togglePlayPause().catch(() => {});
+              showHud(willPlay ? 'Playing' : 'Paused');
+            });
+          } else {
+            lastCenterTapAtRef.current = now;
+          }
+          return;
         }
-        const willPlay = !usePineStore.getState().playback.isPlaying;
-        togglePlayPause().catch(() => {});
-        showHud(willPlay ? 'Playing' : 'Paused');
+
+        lastCenterTapAtRef.current = 0;
+        if (zone === 'left') {
+          scheduleGuardedTapAction(() => {
+            if (settings.hapticFeedback) {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+            }
+            skipBackward().catch(() => {});
+            showHud(`-${effectiveRules.skipBackwardSeconds}s`);
+          });
+        } else {
+          scheduleGuardedTapAction(() => {
+            if (settings.hapticFeedback) {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+            }
+            skipForward().catch(() => {});
+            showHud(`+${effectiveRules.skipForwardSeconds}s`);
+          });
+        }
       });
 
     const doubleTapTwoFingers = Gesture.Tap()
@@ -514,7 +572,8 @@ export default function PlayerScreen() {
       .maxDuration(320)
       .runOnJS(true)
       .enabled(settings.gesturesEnabled)
-      .onEnd(() => {
+      .onEnd((_evt, success) => {
+        if (!success) return;
         if (settings.hapticFeedback) {
           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
         }
@@ -546,7 +605,7 @@ export default function PlayerScreen() {
 
     return Gesture.Race(
       swipeSkip,
-      Gesture.Exclusive(doubleTapTwoFingers, doubleTapOneFinger)
+      Gesture.Simultaneous(doubleTapTwoFingers, stageTap)
     );
   }, [
     settings.gesturesEnabled,
@@ -820,7 +879,13 @@ export default function PlayerScreen() {
       </View>
 
       {/* 5. Main Stage: Scrollable Show Notes by default (+ universal center HUD overlay!) */}
-      <View style={[styles.stageArea, { backgroundColor: DC.notesBg }]}>
+      <View
+        style={[styles.stageArea, { backgroundColor: DC.notesBg }]}
+        onLayout={(e) => {
+          const w = e.nativeEvent.layout.width;
+          if (w > 0) stageWidthRef.current = w;
+        }}
+      >
         {viewTab === 'notes' ? (
           <GestureDetector gesture={playerGesture}>
             <ScrollView
@@ -830,7 +895,10 @@ export default function PlayerScreen() {
             >
               {hasOppositeVariant && !isVideo ? (
                 <TouchableOpacity
-                  onPress={handleSwitchMediaVariant}
+                  onPress={() => {
+                    markInteractivePress();
+                    handleSwitchMediaVariant();
+                  }}
                   disabled={switchingVariant}
                   style={[styles.switchVideoBanner, { backgroundColor: playerAccentDim }]}
                 >
@@ -843,7 +911,10 @@ export default function PlayerScreen() {
 
               {activeChapter ? (
                 <TouchableOpacity
-                  onPress={() => setViewTab('chapters')}
+                  onPress={() => {
+                    markInteractivePress();
+                    setViewTab('chapters');
+                  }}
                   style={[styles.activeChapterBanner, { backgroundColor: playerAccentDim }]}
                 >
                   <Ionicons
@@ -870,9 +941,10 @@ export default function PlayerScreen() {
                       return (
                         <Text
                           key={i}
-                          onPress={() =>
-                            Linking.openURL(seg.href || seg.value).catch(() => {})
-                          }
+                          onPress={() => {
+                            markInteractivePress();
+                            Linking.openURL(seg.href || seg.value).catch(() => {});
+                          }}
                           style={[styles.notesLink, { color: playerAccent }]}
                         >
                           {seg.value}
@@ -885,6 +957,7 @@ export default function PlayerScreen() {
                         <Text
                           key={i}
                           onPress={() => {
+                            markInteractivePress();
                             haptic();
                             seekToMs(seg.ms!).catch(() => {});
                             showHud(`Jumped to ${seg.value}`);
@@ -940,7 +1013,10 @@ export default function PlayerScreen() {
                 </View>
                 {hasOppositeVariant ? (
                   <TouchableOpacity
-                    onPress={handleSwitchMediaVariant}
+                    onPress={() => {
+                      markInteractivePress();
+                      handleSwitchMediaVariant();
+                    }}
                     disabled={switchingVariant}
                     style={[
                       styles.switchVideoPill,
@@ -960,7 +1036,10 @@ export default function PlayerScreen() {
                 ) : null}
                 {activeChapter ? (
                   <TouchableOpacity
-                    onPress={() => setViewTab('chapters')}
+                    onPress={() => {
+                      markInteractivePress();
+                      setViewTab('chapters');
+                    }}
                     style={[styles.artworkChapterPill, { backgroundColor: playerAccentDim }]}
                   >
                     <Ionicons name="list" size={13} color={playerAccent} />
@@ -974,8 +1053,7 @@ export default function PlayerScreen() {
                 ) : null}
                 {settings.gesturesEnabled ? (
                   <Text style={styles.gestureHint}>
-                    Double-tap: Play/Pause •{' '}
-                    {settings.singleFingerSwipeSkip ? 'Swipe' : '2-finger swipe'}: Skip
+                    Tap sides: -{shortBackSec}s / +{shortFwdSec}s • Double-tap center: Play/Pause
                   </Text>
                 ) : null}
               </View>
@@ -2035,9 +2113,8 @@ export default function PlayerScreen() {
                   <Text
                     style={{
                       color: theme.colors.text,
-                      fontSize: 14.5,
+                      fontSize: 15,
                       fontWeight: '600',
-                      letterSpacing: -0.15,
                     }}
                   >
                     Smart Skip (Ads)
@@ -2397,16 +2474,15 @@ const styles = StyleSheet.create({
   },
   metaPodcastTitle: {
     color: DC.textMuted,
-    fontSize: 14.5,
+    fontSize: 14,
     fontWeight: '400',
   },
   metaEpisodeTitle: {
     color: DC.text,
-    fontSize: 15.5,
-    fontWeight: '500',
-    letterSpacing: -0.2,
+    fontSize: 16,
+    fontWeight: '600',
     marginTop: 2,
-    lineHeight: 20,
+    lineHeight: 21,
   },
   contextStrip: {
     flexDirection: 'row',
@@ -2454,6 +2530,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   notesContent: {
+    flexGrow: 1,
     paddingHorizontal: 16,
     paddingTop: 14,
     paddingBottom: 24,
@@ -2529,7 +2606,8 @@ const styles = StyleSheet.create({
   notesBody: {
     color: DC.text,
     fontSize: 17,
-    lineHeight: 25,
+    lineHeight: 24,
+    fontWeight: '400',
   },
   notesLink: {
     color: DC.link,
@@ -2647,9 +2725,8 @@ const styles = StyleSheet.create({
     elevation: 6,
   },
   manualSkipAdText: {
-    fontSize: 14.5,
+    fontSize: 15,
     fontWeight: '600',
-    letterSpacing: -0.15,
     fontVariant: ['tabular-nums'],
   },
   smartSkipUndoPill: {
@@ -2839,7 +2916,7 @@ const styles = StyleSheet.create({
     padding: 20,
     paddingBottom: 32,
   },
-  sheetTitle: { fontSize: 17.5, fontWeight: '600', letterSpacing: -0.25 },
+  sheetTitle: { fontSize: 17, fontWeight: '600' },
   presetGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',

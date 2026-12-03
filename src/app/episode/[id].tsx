@@ -49,6 +49,9 @@ export default function EpisodeDetailScreen() {
   const episodeId = safeDecodeParam(id);
 
   const episode = usePineStore((s) => s.episodes.find((e) => e.id === episodeId));
+  const isSilentStreamCache = usePineStore((s) =>
+    Boolean(s.silentStreamCacheById[episodeId])
+  );
   const podcast = usePineStore((s) =>
     episode ? s.podcasts.find((p) => p.id === episode.podcastId) : undefined
   );
@@ -432,7 +435,7 @@ export default function EpisodeDetailScreen() {
                 return;
               }
               if (
-                episode.downloadStatus === 'downloading' ||
+                (episode.downloadStatus === 'downloading' && !isSilentStreamCache) ||
                 episode.downloadStatus === 'queued'
               ) {
                 cancelDownload(episode.id);
@@ -485,7 +488,7 @@ export default function EpisodeDetailScreen() {
               name={
                 episode.downloadStatus === 'downloaded'
                   ? 'trash-outline'
-                  : episode.downloadStatus === 'downloading' ||
+                  : (episode.downloadStatus === 'downloading' && !isSilentStreamCache) ||
                       episode.downloadStatus === 'queued'
                     ? 'close-circle-outline'
                     : 'cloud-download-outline'

@@ -679,9 +679,8 @@ const styles = StyleSheet.create({
     marginTop: 18,
   },
   sectionHeader: {
-    fontSize: 12,
-    fontWeight: '600',
-    letterSpacing: 0.4,
+    fontSize: 13,
+    fontWeight: '400',
     paddingHorizontal: 16,
     marginBottom: 6,
   },
@@ -690,8 +689,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   sectionFooter: {
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 13,
+    lineHeight: 18,
     paddingHorizontal: 16,
     marginTop: 6,
   },
@@ -720,13 +719,13 @@ const styles = StyleSheet.create({
     paddingRight: 8,
   },
   settingsTitle: {
-    fontSize: 15,
-    fontWeight: '500',
+    fontSize: 17,
+    fontWeight: '400',
   },
   settingsSubtitle: {
-    fontSize: 12,
+    fontSize: 13,
     marginTop: 2,
-    lineHeight: 16,
+    lineHeight: 17,
   },
   settingsRight: {
     flexDirection: 'row',
@@ -734,8 +733,9 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   settingsValue: {
-    fontSize: 14,
-    maxWidth: 130,
+    fontSize: 16,
+    fontWeight: '400',
+    maxWidth: 145,
   },
   sheetBackdrop: {
     flex: 1,
@@ -763,8 +763,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   sheetTitle: {
-    fontSize: 16,
-    fontWeight: '700',
+    fontSize: 17,
+    fontWeight: '600',
   },
   sheetSubtitle: {
     fontSize: 13,
@@ -777,10 +777,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
   },
   sheetRowLabel: {
-    fontSize: 15,
+    fontSize: 17,
   },
   sheetRowSub: {
-    fontSize: 12,
+    fontSize: 13,
     marginTop: 2,
   },
   sheetCancelBtn: {
@@ -790,7 +790,7 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   sheetCancelText: {
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: '600',
   },
 });

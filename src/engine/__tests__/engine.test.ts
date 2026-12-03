@@ -95,6 +95,7 @@ import {
   getNetworkDownloadBlockKind,
   isHlsStreamUrl,
 } from '../downloads/networkPolicy';
+import { resolvePlayerTapZone } from '../playback/playerGestures';
 import {
   buildPodcastIndexHeaders,
   mapPodcastIndexFeed,
@@ -650,6 +651,54 @@ describe('Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules
       now
     );
     assert.deepEqual(playedOnlyCleanup, ['ep_played_old']);
+
+    // With episodesToKeep='all_unplayed', ALL unplayed episodes (even auto-downloaded excess) stay kept,
+    // played episodes obey autoDeletePlayed grace window, and when autoDeletePlayed='never' played are purged!
+    const keepAllUnplayedPod: Podcast = {
+      ...basePod,
+      settings: { ...basePod.settings, episodesToKeep: 'all_unplayed' },
+    };
+    assert.deepEqual(
+      selectEpisodesForRetentionCleanup(
+        keepAllUnplayedPod,
+        eps,
+        DEFAULT_GLOBAL_SETTINGS,
+        null,
+        now
+      ),
+      ['ep_played_old']
+    );
+
+    const keepAllUnplayedNeverDelPod: Podcast = {
+      ...basePod,
+      settings: {
+        ...basePod.settings,
+        episodesToKeep: 'all_unplayed',
+        autoDeletePlayed: 'never',
+      },
+    };
+    assert.deepEqual(
+      selectEpisodesForRetentionCleanup(
+        keepAllUnplayedNeverDelPod,
+        eps,
+        DEFAULT_GLOBAL_SETTINGS,
+        null,
+        now
+      ).sort(),
+      ['ep_played_no_timestamp', 'ep_played_old']
+    );
+  });
+
+  it('resolves horizontal player stage tap zones for left/right media skip and center play/pause', () => {
+    assert.equal(resolvePlayerTapZone(0, 400), 'left');
+    assert.equal(resolvePlayerTapZone(139, 400), 'left');
+    assert.equal(resolvePlayerTapZone(140, 400), 'center');
+    assert.equal(resolvePlayerTapZone(200, 400), 'center');
+    assert.equal(resolvePlayerTapZone(260, 400), 'center');
+    assert.equal(resolvePlayerTapZone(261, 400), 'right');
+    assert.equal(resolvePlayerTapZone(399, 400), 'right');
+    assert.equal(resolvePlayerTapZone(50, 0), 'center');
+    assert.equal(resolvePlayerTapZone(Number.NaN, 400), 'center');
   });
 
   it('selects smart playlist auto-download candidates when autoDownloadMatching is true', () => {

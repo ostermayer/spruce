@@ -40,6 +40,7 @@ export type AutoDeletePlayedMode =
 
 export type EpisodesToKeepMode =
   | 'global'
+  | 'all_unplayed'
   | 'all'
   | '1'
   | '2'
@@ -467,7 +468,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   downloadQueuePaused: false,
   wifiOnlyDownloads: true,
   wifiOnlyStreaming: false,
-  episodesToKeepDefault: '5',
+  episodesToKeepDefault: 'all_unplayed',
   autoDeletePlayedDefault: 'after_24h',
 
   defaultPlaybackSpeed: 1.0,

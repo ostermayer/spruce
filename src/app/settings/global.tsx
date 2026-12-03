@@ -86,7 +86,8 @@ const KEEP_OPTIONS: Array<{
   val: Exclude<EpisodesToKeepMode, 'global'>;
   label: string;
 }> = [
-  { val: 'all', label: 'All Unplayed' },
+  { val: 'all_unplayed', label: 'All Unplayed' },
+  { val: 'all', label: 'All Episodes' },
   { val: '1', label: 'Keep 1 Episode' },
   { val: '2', label: 'Keep 2 Episodes' },
   { val: '3', label: 'Keep 3 Episodes' },
@@ -595,8 +596,8 @@ export default function GlobalSettingsScreen() {
         title="Automatic Downloading"
         footer={
           settings.wifiOnlyDownloads
-            ? 'New episodes wait for Wi-Fi (works with VPN/Private Relay on Wi-Fi) and pause on cellular.'
-            : 'New episodes download immediately on both Wi-Fi and cellular networks.'
+            ? 'New episodes auto-download on Wi-Fi (including VPN/Private Relay) and stay ready to stream on cellular. Tapping any episode plays immediately while caching quietly in the background.'
+            : 'New episodes download immediately on both Wi-Fi and cellular networks. Tapping any undownloaded episode streams immediately while caching in the background.'
         }
         theme={theme}
       >
@@ -819,6 +820,7 @@ export default function GlobalSettingsScreen() {
         />
         <SettingsRow
           title="Gestures"
+          subtitle="Tap left/right of player to skip, double-tap center to play/pause"
           switchValue={settings.gesturesEnabled}
           onSwitchChange={(v) => updateGlobalSettings({ gesturesEnabled: v })}
           theme={theme}

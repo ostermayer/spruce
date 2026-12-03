@@ -72,7 +72,11 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   reorderControls,
 }: EpisodeRowProps) {
   const liveProgress = usePineStore((s) => s.downloadProgressById[episode.id]);
+  const isSilentStreamCache = usePineStore((s) =>
+    Boolean(s.silentStreamCacheById[episode.id])
+  );
   const storeListSize = usePineStore((s) => s.settings.episodeListSize ?? 2);
+  const downloadEpisode = usePineStore((s) => s.downloadEpisode);
   const deleteDownload = usePineStore((s) => s.deleteDownload);
   const deleteImportedEpisode = usePineStore((s) => s.deleteImportedEpisode);
   const cancelDownload = usePineStore((s) => s.cancelDownload);
@@ -83,12 +87,14 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   const swipeConfig = useMemo(
     () =>
       getEpisodeSwipeActionConfig(
-        episode,
+        isSilentStreamCache
+          ? { ...episode, downloadStatus: 'not_downloaded' }
+          : episode,
         podcast,
         isCurrentEpisode,
         Boolean(reorderControls)
       ),
-    [episode, podcast, isCurrentEpisode, reorderControls]
+    [episode, isSilentStreamCache, podcast, isCurrentEpisode, reorderControls]
   );
 
   const handleSwipeAction = useCallback(() => {
@@ -217,7 +223,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
                   : isCurrentEpisode
                     ? theme.colors.accent
                     : theme.colors.text,
-                fontWeight: isCurrentEpisode ? '600' : '500',
+                fontWeight: episode.isPlayed && !isCurrentEpisode ? '400' : '600',
               },
             ]}
           >
@@ -317,6 +323,8 @@ export const EpisodeRow = React.memo(function EpisodeRow({
               e.stopPropagation();
               if (episode.downloadStatus === 'downloaded') {
                 onOpenMenu();
+              } else if (isSilentStreamCache) {
+                downloadEpisode(episode.id, { automatic: false }).catch(() => {});
               } else {
                 onPressDownloadAction();
               }
@@ -324,7 +332,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
             hitSlop={8}
             style={styles.dlGlyphBtn}
           >
-            {episode.downloadStatus === 'downloading' ? (
+            {episode.downloadStatus === 'downloading' && !isSilentStreamCache ? (
               <DownloadProgressRing progress={downloadProgress} size={18} theme={theme} />
             ) : episode.downloadStatus === 'downloaded' ? (
               <Ionicons
@@ -383,18 +391,17 @@ const styles = StyleSheet.create({
     paddingRight: 8,
   },
   title: {
-    fontSize: 16.5,
-    lineHeight: 21,
-    letterSpacing: -0.2,
+    fontSize: 17,
+    lineHeight: 22,
   },
   infoBtn: {
     paddingLeft: 4,
     paddingTop: 2,
   },
   desc: {
-    fontSize: 13.5,
-    lineHeight: 18.5,
-    marginTop: 7,
+    fontSize: 14,
+    lineHeight: 19,
+    marginTop: 6,
   },
   bottomRow: {
     flexDirection: 'row',

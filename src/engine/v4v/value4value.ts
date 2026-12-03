@@ -1020,13 +1020,12 @@ export function buildKeysendFallbackInfo(
     deepLinkUrl = `lightning:${address}`;
     zeusDeepLinkUrl = `zeusln:lightning:${address}`;
   } else {
-    const query = new URLSearchParams();
-    query.set('amount', String(cleanSats));
-    if (recipient.customKey) query.set('customKey', recipient.customKey);
-    if (recipient.customValue) query.set('customValue', recipient.customValue);
-    const suffix = `${encodeURIComponent(pubkey)}?${query.toString()}`;
-    deepLinkUrl = `lightning:${suffix}`;
-    zeusDeepLinkUrl = `zeusln:lightning:${suffix}`;
+    // Zeus (AddressUtils.processBIP21Uri -> isValidLightningPubKey) and other
+    // keysend wallets expect a bare 66-char hex pubkey after `lightning:` with
+    // NO query string; appending `?amount=...` causes Zeus to reject the URI
+    // and open to its blank home screen.
+    deepLinkUrl = `lightning:${pubkey}`;
+    zeusDeepLinkUrl = `zeusln:lightning:${pubkey}`;
   }
 
   const lines: string[] = [

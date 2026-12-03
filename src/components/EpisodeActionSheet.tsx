@@ -33,6 +33,9 @@ export function EpisodeActionSheet({
   const episode = usePineStore((s) =>
     episodeId ? s.episodes.find((e) => e.id === episodeId) ?? null : null
   );
+  const isSilentStreamCache = usePineStore((s) =>
+    episodeId ? Boolean(s.silentStreamCacheById[episodeId]) : false
+  );
   const podcast = usePineStore((s) =>
     episode ? s.podcasts.find((p) => p.id === episode.podcastId) : undefined
   );
@@ -100,7 +103,7 @@ export function EpisodeActionSheet({
                 );
               },
             }
-          : episode.downloadStatus === 'downloading' ||
+          : (episode.downloadStatus === 'downloading' && !isSilentStreamCache) ||
               episode.downloadStatus === 'queued'
             ? {
                 label:

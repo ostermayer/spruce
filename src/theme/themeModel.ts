@@ -609,10 +609,9 @@ export const LIGHT_THEME: PineTheme = resolveTheme('light', 'light', 'pine');
 export const DARK_THEME: PineTheme = resolveTheme('dark', 'dark', 'pine');
 
 /**
- * Overcast-inspired native system typography tokens (Apple San Francisco on iOS,
- * native system sans on Android — zero external web fonts).
- * Calm medium-weight headings with subtle tight display tracking and tabular numerals
- * for timers, durations, and playback speeds.
+ * Native iOS Human Interface Guidelines typography tokens (Apple San Francisco on iOS,
+ * native system sans on Android — zero external web fonts and zero manual negative
+ * letterSpacing so CoreText preserves San Francisco's optical tracking tables).
  */
 export const PINE_TYPOGRAPHY = {
   screenHeader: {
@@ -620,19 +619,16 @@ export const PINE_TYPOGRAPHY = {
     fontWeight: '600' as const,
   },
   sectionHeading: {
-    fontSize: 15,
-    fontWeight: '500' as const,
-    letterSpacing: -0.2,
+    fontSize: 13,
+    fontWeight: '400' as const,
   },
   rowTitle: {
-    fontSize: 16.5,
-    fontWeight: '500' as const,
-    letterSpacing: -0.2,
+    fontSize: 17,
+    fontWeight: '400' as const,
   },
   displayTitle: {
     fontSize: 22,
-    fontWeight: '600' as const,
-    letterSpacing: -0.3,
+    fontWeight: '700' as const,
   },
   tabular: {
     fontVariant: ['tabular-nums'] as ['tabular-nums'],

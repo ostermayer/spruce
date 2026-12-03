@@ -504,9 +504,24 @@ export function BoostZapModal({
       const primaryUrl = preferZeus ? info.zeusDeepLinkUrl : info.deepLinkUrl;
 
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      // Copy optional Boostagram message to clipboard so users can paste it
+      // directly into Zeus's Keysend message field after entering the sat amount.
+      const trimmedBoostMsg = message.trim();
+      if (trimmedBoostMsg) {
+        try {
+          Clipboard.setString(trimmedBoostMsg);
+        } catch {
+          // Non-fatal
+        }
+      }
       try {
         awaitingReturnKeyRef.current = entry.key;
         setOpenedKeys((prev) => ({ ...prev, [entry.key]: true }));
+        flashCopied(
+          trimmedBoostMsg
+            ? `Enter ${formatSats(entry.alloc.sats)} sats in wallet (message copied)`
+            : `Enter ${formatSats(entry.alloc.sats)} sats in wallet`
+        );
         await Linking.openURL(primaryUrl);
         return;
       } catch {
@@ -525,7 +540,7 @@ export function BoostZapModal({
         `No keysend wallet opened for ${entry.alloc.recipient.name}. Use "Copy Node Pubkey & Boostagram" to send via a keysend-capable wallet (Zeus, Alby, Fountain, or NWC).`
       );
     },
-    [boostagramJson, selectedWallet.id, zeusInstalled]
+    [boostagramJson, flashCopied, message, selectedWallet.id, zeusInstalled]
   );
 
   const handleCopyKeysendNode = useCallback(

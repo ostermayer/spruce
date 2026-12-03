@@ -41,7 +41,8 @@ const AUTO_DOWNLOAD_LABELS: Record<AutoDownloadMode, string> = {
 
 const KEEP_LABELS: Record<EpisodesToKeepMode, string> = {
   global: 'Use Global Default',
-  all: 'Keep All',
+  all_unplayed: 'All Unplayed',
+  all: 'All Episodes',
   '1': 'Keep 1 Episode',
   '2': 'Keep 2 Episodes',
   '3': 'Keep 3 Episodes',

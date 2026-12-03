@@ -696,8 +696,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   sectionHeaderText: {
-    fontSize: 14.5,
-    fontWeight: '500',
+    fontSize: 14,
+    fontWeight: '600',
   },
   listRow: {
     flexDirection: 'row',
@@ -718,13 +718,12 @@ const styles = StyleSheet.create({
   },
   podcastTitle: {
     fontSize: 17,
-    fontWeight: '500',
-    letterSpacing: -0.2,
+    fontWeight: '600',
     lineHeight: 22,
   },
   podcastSub: {
-    fontSize: 13.5,
-    marginTop: 6,
+    fontSize: 14,
+    marginTop: 5,
     fontVariant: ['tabular-nums'],
   },
   priorityControls: {
@@ -740,8 +739,7 @@ const styles = StyleSheet.create({
   },
   emptyTitle: {
     fontSize: 22,
-    fontWeight: '600',
-    letterSpacing: -0.3,
+    fontWeight: '700',
     marginTop: 18,
   },
   emptyBody: {

@@ -91,6 +91,7 @@ import {
 } from '../engine/downloads/downloadManager';
 import {
   getNetworkDownloadBlockKind,
+  isHlsStreamUrl,
   NetworkBlockKind,
   SimpleNetworkState,
 } from '../engine/downloads/networkPolicy';
@@ -200,6 +201,7 @@ export interface PineStoreState {
   // Dedicated high-frequency progress maps so downloads NEVER clone the episodes array
   downloadProgressById: Record<string, number>;
   downloadMetricsById: Record<string, DownloadTransferMetrics>;
+  silentStreamCacheById: Record<string, boolean>;
   networkBlockKind: NetworkBlockKind;
 
   pearRuntime: PearRuntimeState;
@@ -218,6 +220,7 @@ export interface PineStoreState {
       suppressSyncDelta?: boolean;
       fallbackArtworkUrl?: string;
       fallbackValueBlock?: ValueBlock;
+      skipAutoDownload?: boolean;
     }
   ) => Promise<Podcast>;
   unsubscribeFromPodcast: (
@@ -266,6 +269,8 @@ export interface PineStoreState {
       bypassWifiCheck?: boolean;
       automatic?: boolean;
       queueIfBlocked?: boolean;
+      bypassQueueLimit?: boolean;
+      silentStreamCache?: boolean;
     }
   ) => Promise<void>;
   drainQueuedDownloads: () => Promise<void>;
@@ -738,7 +743,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   const pauseActiveDownloadsBackToQueue = async () => {
-    const active = get().episodes.filter((e) => e.downloadStatus === 'downloading');
+    const silentMap = get().silentStreamCacheById;
+    const active = get().episodes.filter(
+      (e) => e.downloadStatus === 'downloading' && !silentMap[e.id]
+    );
     for (const ep of active) {
       activeDownloadTokens.delete(ep.id);
       pendingDownloadClaims.delete(ep.id);
@@ -1496,6 +1504,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     logs: [],
     downloadProgressById: {},
     downloadMetricsById: {},
+    silentStreamCacheById: {},
     networkBlockKind: 'none',
     pearRuntime: { status: 'disconnected', peerCount: 0, lastError: null },
 
@@ -1879,17 +1888,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           `Subscribed to "${podcast.title}" (${episodes.length} episodes).`
         );
 
-        const autoIds = selectEpisodesForAutoDownload(
-          podcast,
-          episodes,
-          get().settings,
-          undefined,
-          { isInitialSubscribe: true }
-        );
-        for (const epId of autoIds) {
-          get()
-            .downloadEpisode(epId, { automatic: true })
-            .catch(() => {});
+        if (!options?.skipAutoDownload) {
+          const autoIds = selectEpisodesForAutoDownload(
+            podcast,
+            episodes,
+            get().settings,
+            undefined,
+            { isInitialSubscribe: true }
+          );
+          for (const epId of autoIds) {
+            get()
+              .downloadEpisode(epId, { automatic: true })
+              .catch(() => {});
+          }
         }
 
         schedulePearSnapshotPush();
@@ -1931,11 +1942,25 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       inFlightRefreshByPodcast.delete(podcastId);
 
       const podcastEpisodes = state.episodes.filter((e) => e.podcastId === podcastId);
+      const removedEpIds = new Set(podcastEpisodes.map((e) => e.id));
       for (const ep of podcastEpisodes) {
         pendingDownloadClaims.delete(ep.id);
         activeDownloadTokens.delete(ep.id);
         cancelEpisodeDownload(ep.id);
         deleteLocalMediaFile(ep.localFileUri);
+      }
+      if (removedEpIds.size > 0) {
+        set((s) => {
+          const nextSilent = { ...s.silentStreamCacheById };
+          let changed = false;
+          for (const id of removedEpIds) {
+            if (nextSilent[id]) {
+              delete nextSilent[id];
+              changed = true;
+            }
+          }
+          return changed ? { silentStreamCacheById: nextSilent } : s;
+        });
       }
 
       if (
@@ -1960,7 +1985,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await SecureSecrets.deletePodcastPassword(podcastId);
       await PineDatabase.deletePodcast(podcastId);
 
-      const removedEpIds = new Set(podcastEpisodes.map((e) => e.id));
       const updatedPlaylists = state.playlists.map((pl) => {
         if (!pl.isSmart && pl.manualEpisodeIds.some((id) => removedEpIds.has(id))) {
           const next = {
@@ -3035,7 +3059,30 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     downloadEpisode: async (episodeId, options = {}) => {
-      const { bypassWifiCheck = false, automatic = false, queueIfBlocked = false } = options;
+      const {
+        bypassWifiCheck = false,
+        automatic = false,
+        queueIfBlocked = false,
+        bypassQueueLimit = false,
+        silentStreamCache = false,
+      } = options;
+
+      // If user explicitly requests a visible download for an episode already caching silently
+      // while streaming, promote it cleanly into the visible Downloads queue without restarting!
+      if (!silentStreamCache && get().silentStreamCacheById[episodeId]) {
+        set((s) => {
+          const nextSilent = { ...s.silentStreamCacheById };
+          delete nextSilent[episodeId];
+          return {
+            silentStreamCacheById: nextSilent,
+            episodes: s.episodes.map((e) =>
+              e.id === episodeId ? { ...e, downloadedAutomatically: false } : e
+            ),
+          };
+        });
+        return;
+      }
+
       if (pendingDownloadClaims.has(episodeId) || activeDownloadTokens.has(episodeId)) {
         return;
       }
@@ -3087,8 +3134,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       let transferStarted = false;
       try {
-        // Respect paused queue for automatic / batch-queued downloads
-        if ((automatic || queueIfBlocked) && get().settings.downloadQueuePaused) {
+        // Respect paused queue for automatic / batch-queued downloads (unless explicitly bypassed for active stream)
+        if (!bypassQueueLimit && (automatic || queueIfBlocked) && get().settings.downloadQueuePaused) {
           await queueEpisode(`Queued "${epAtStart.title}" while download queue is paused.`);
           return;
         }
@@ -3130,14 +3177,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           return;
         }
 
-        // Always enforce concurrentDownloads limit cleanly (even when bypassWifiCheck=true!)
-        const limit = Math.max(1, Math.min(3, get().settings.concurrentDownloads || 2));
-        const activeCount = get().episodes.filter(
-          (e) => e.downloadStatus === 'downloading'
-        ).length;
-        if (activeCount >= limit) {
-          await queueEpisode();
-          return;
+        // Always enforce concurrentDownloads limit cleanly unless explicitly bypassed for active stream caching
+        if (!bypassQueueLimit) {
+          const limit = Math.max(1, Math.min(3, get().settings.concurrentDownloads || 2));
+          const silentMap = get().silentStreamCacheById;
+          const activeCount = get().episodes.filter(
+            (e) => e.downloadStatus === 'downloading' && !silentMap[e.id]
+          ).length;
+          if (activeCount >= limit) {
+            await queueEpisode();
+            return;
+          }
         }
 
         // Mark 'downloading' synchronously BEFORE awaiting keychain
@@ -3166,15 +3216,25 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               startedAtMs,
             },
           },
+          ...(silentStreamCache
+            ? {
+                silentStreamCacheById: {
+                  ...s.silentStreamCacheById,
+                  [episodeId]: true,
+                },
+              }
+            : {}),
         }));
 
-        // Persist 'queued' in SQLite so an abrupt OS kill mid-transfer resumes cleanly on next launch
-        await PineDatabase.updateEpisodeDownloadState({
-          episodeId,
-          downloadStatus: 'queued',
-          downloadProgress: 0,
-          downloadedAutomatically: automatic,
-        }).catch(() => {});
+        // Persist 'queued' in SQLite for non-silent downloads so an abrupt OS kill mid-transfer resumes cleanly
+        if (!silentStreamCache) {
+          await PineDatabase.updateEpisodeDownloadState({
+            episodeId,
+            downloadStatus: 'queued',
+            downloadProgress: 0,
+            downloadedAutomatically: automatic,
+          }).catch(() => {});
+        }
 
         const podcast = get().podcasts.find((p) => p.id === ep.podcastId);
         const password = podcast?.settings.hasPassword
@@ -3213,35 +3273,42 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           });
         } catch (err) {
           if (activeDownloadTokens.get(episodeId) !== token) return;
+          const isStillSilent = Boolean(get().silentStreamCacheById[episodeId]);
           const message = err instanceof Error ? err.message : 'Download failed';
           set((s) => {
             const nextProg = { ...s.downloadProgressById };
             delete nextProg[episodeId];
             const nextMetrics = { ...s.downloadMetricsById };
             delete nextMetrics[episodeId];
+            const nextSilent = { ...s.silentStreamCacheById };
+            delete nextSilent[episodeId];
             return {
               downloadProgressById: nextProg,
               downloadMetricsById: nextMetrics,
+              silentStreamCacheById: nextSilent,
               episodes: s.episodes.map((e) =>
                 e.id === episodeId
                   ? {
                       ...e,
-                      downloadStatus: 'failed',
+                      downloadStatus: isStillSilent ? 'not_downloaded' : 'failed',
                       downloadProgress: 0,
-                      downloadError: message,
+                      downloadError: isStillSilent ? undefined : message,
                     }
                   : e
               ),
             };
           });
-          await PineDatabase.updateEpisodeDownloadState({
-            episodeId,
-            downloadStatus: 'failed',
-            downloadProgress: 0,
-            downloadError: message,
-          }).catch(() => {});
-          recordLog('warn', 'Downloads', `Download failed for "${ep.title}": ${message}`);
-          throw err;
+          if (!isStillSilent) {
+            await PineDatabase.updateEpisodeDownloadState({
+              episodeId,
+              downloadStatus: 'failed',
+              downloadProgress: 0,
+              downloadError: message,
+            }).catch(() => {});
+            recordLog('warn', 'Downloads', `Download failed for "${ep.title}": ${message}`);
+            throw err;
+          }
+          return;
         }
 
         // Token check prevents late promise resolution from overwriting cancel/delete/unsubscribe!
@@ -3250,50 +3317,66 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           return;
         }
 
-        // Unexpected OS-level cancellation while token is still current: re-queue cleanly instead of leaving stuck!
+        // Unexpected OS-level cancellation while token is still current: re-queue cleanly (or revert if silent cache)
         if (outcome.cancelled) {
           if (outcome.localFileUri) deleteLocalMediaFile(outcome.localFileUri);
+          const isStillSilent = Boolean(get().silentStreamCacheById[episodeId]);
           set((s) => {
             const nextProg = { ...s.downloadProgressById };
             delete nextProg[episodeId];
             const nextMetrics = { ...s.downloadMetricsById };
             delete nextMetrics[episodeId];
+            const nextSilent = { ...s.silentStreamCacheById };
+            delete nextSilent[episodeId];
             return {
               downloadProgressById: nextProg,
               downloadMetricsById: nextMetrics,
+              silentStreamCacheById: nextSilent,
               episodes: s.episodes.map((e) =>
                 e.id === episodeId
-                  ? { ...e, downloadStatus: 'queued', downloadProgress: 0 }
+                  ? {
+                      ...e,
+                      downloadStatus: isStillSilent ? 'not_downloaded' : 'queued',
+                      downloadProgress: 0,
+                    }
                   : e
               ),
             };
           });
-          await PineDatabase.updateEpisodeDownloadState({
-            episodeId,
-            downloadStatus: 'queued',
-            downloadProgress: 0,
-            downloadedAutomatically: automatic,
-          }).catch(() => {});
+          if (!isStillSilent) {
+            await PineDatabase.updateEpisodeDownloadState({
+              episodeId,
+              downloadStatus: 'queued',
+              downloadProgress: 0,
+              downloadedAutomatically: automatic,
+            }).catch(() => {});
+          }
           return;
         }
 
         // Transfer succeeded — commit cleanly without letting post-download DB/retention errors mark it 'failed'!
         const downloadedAt = Date.now();
+        const promotedToManual =
+          silentStreamCache && !get().silentStreamCacheById[episodeId];
+        const finalAutomatic = promotedToManual ? false : automatic;
         set((s) => {
           const nextProg = { ...s.downloadProgressById };
           delete nextProg[episodeId];
           const nextMetrics = { ...s.downloadMetricsById };
           delete nextMetrics[episodeId];
+          const nextSilent = { ...s.silentStreamCacheById };
+          delete nextSilent[episodeId];
           return {
             downloadProgressById: nextProg,
             downloadMetricsById: nextMetrics,
+            silentStreamCacheById: nextSilent,
             episodes: s.episodes.map((e) =>
               e.id === episodeId
                 ? {
                     ...e,
                     downloadStatus: 'downloaded',
                     downloadProgress: 1,
-                    downloadedAutomatically: automatic,
+                    downloadedAutomatically: finalAutomatic,
                     localFileUri: outcome.localFileUri,
                     fileSizeBytes: outcome.fileSizeBytes || e.fileSizeBytes,
                     downloadedAt,
@@ -3312,7 +3395,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             localFileUri: outcome.localFileUri,
             fileSizeBytes: outcome.fileSizeBytes,
             downloadedAt,
-            downloadedAutomatically: automatic,
+            downloadedAutomatically: finalAutomatic,
           });
         } catch (dbErr) {
           recordLog(
@@ -3347,8 +3430,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (activeDownloadTokens.get(episodeId) === token) {
           pendingDownloadClaims.delete(episodeId);
           activeDownloadTokens.delete(episodeId);
+          if (get().silentStreamCacheById[episodeId]) {
+            set((s) => {
+              const nextSilent = { ...s.silentStreamCacheById };
+              delete nextSilent[episodeId];
+              return { silentStreamCacheById: nextSilent };
+            });
+          }
           // Automatically pump the next queued episode as soon as a real transfer slot frees up
-          if (transferStarted) {
+          if (transferStarted && !silentStreamCache) {
             setTimeout(() => {
               get().drainQueuedDownloads().catch(() => {});
             }, 50);
@@ -3385,7 +3475,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
           const limit = Math.max(1, Math.min(3, latest.settings.concurrentDownloads || 2));
           const activeCount = latest.episodes.filter(
-            (e) => e.downloadStatus === 'downloading'
+            (e) =>
+              e.downloadStatus === 'downloading' && !latest.silentStreamCacheById[e.id]
           ).length;
           const availableSlots = Math.max(0, limit - activeCount);
           if (availableSlots === 0) return;
@@ -3432,9 +3523,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         delete nextProg[episodeId];
         const nextMetrics = { ...s.downloadMetricsById };
         delete nextMetrics[episodeId];
+        const nextSilent = { ...s.silentStreamCacheById };
+        delete nextSilent[episodeId];
         return {
           downloadProgressById: nextProg,
           downloadMetricsById: nextMetrics,
+          silentStreamCacheById: nextSilent,
           episodes: s.episodes.map((e) =>
             e.id === episodeId
               ? {
@@ -3969,9 +4063,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Flush outgoing episode progress, listening stats & Smart Speed time saved before switching!
       flushSmartSpeedSaved(true);
       if (state.playback.currentEpisodeId && state.playback.currentEpisodeId !== episodeId) {
-        const outgoing = state.episodes.find(
-          (e) => e.id === state.playback.currentEpisodeId
-        );
+        const outgoingId = state.playback.currentEpisodeId;
+        // Cancel unfinished silent stream-cache download if user switches away early
+        if (state.silentStreamCacheById[outgoingId]) {
+          get().cancelDownload(outgoingId);
+        }
+        const outgoing = state.episodes.find((e) => e.id === outgoingId);
         if (outgoing) {
           flushListeningStats(outgoing.podcastId, true);
           commitCurrentPositionToEpisodesList(
@@ -4160,6 +4257,31 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (episode.chaptersUrl && episode.chapters.length === 0) {
         get().loadExternalChaptersForEpisode(episodeId).catch(() => {});
+      }
+
+      // Seamlessly cache remote non-HLS episodes quietly in the background while streaming
+      // so the user hears instant playback AND gets offline continuity without download chrome.
+      if (
+        !isLocal &&
+        episode.podcastId !== IMPORTED_MEDIA_PODCAST_ID &&
+        !isHlsStreamUrl(episode.mediaUrl, episode.mimeType)
+      ) {
+        const freshEp = get().episodes.find((e) => e.id === episodeId);
+        if (
+          freshEp &&
+          freshEp.downloadStatus !== 'downloaded' &&
+          freshEp.downloadStatus !== 'downloading'
+        ) {
+          const alreadyQueued = freshEp.downloadStatus === 'queued';
+          get()
+            .downloadEpisode(episodeId, {
+              automatic: true,
+              bypassWifiCheck: true,
+              bypassQueueLimit: true,
+              silentStreamCache: !alreadyQueued,
+            })
+            .catch(() => {});
+        }
       }
 
       // Non-blocking lookup/pre-warm of hashed ad timestamps only when Smart Skip is active (Auto or Manual)
@@ -5535,7 +5657,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
         try {
           // Pass raw entry.xmlUrl so private-feed credentials embedded in OPML are extracted cleanly!
-          await get().subscribeToFeed(entry.xmlUrl);
+          // Skip auto-downloading on bulk OPML import so importing dozens of shows never floods storage.
+          await get().subscribeToFeed(entry.xmlUrl, undefined, {
+            skipAutoDownload: true,
+          });
           existingUrls.add(norm);
           imported++;
         } catch {
@@ -5637,6 +5762,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           try {
             const subscribed = await get().subscribeToFeed(cleanUrl, undefined, {
               fallbackArtworkUrl: pod.artworkUrl,
+              skipAutoDownload: true,
             });
             await get().updatePodcastSettings(subscribed.id, mergedSettings);
             podcastsRestored++;
