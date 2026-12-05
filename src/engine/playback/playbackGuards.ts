@@ -1,0 +1,121 @@
+/**
+ * Pure guards for the playback controller's native audio work: which player events belong to
+ * the loaded item, when expo-audio's sample tap should run, when Android Voice Boost follows a
+ * video, and the volume the fallback voice leveler may set.
+ * Zero React Native / Expo imports so every rule stays unit-testable in Node.
+ */
+
+import { MediaType } from '../../models/types';
+import { MIN_AUDIBLE_VOLUME } from './playbackTransitions';
+
+/**
+ * After replace(), expo-audio can still deliver statuses built for the outgoing item. Call this
+ * only until the new item's first loaded status is accepted. Until then a finish cannot belong to
+ * the new item, and a "loaded" status while the player itself is not loaded is the old item's.
+ * The live value must use the status payload's own meaning of "loaded" (Android reports an ended
+ * item as loaded). It is read lazily: on Android it is a synchronous hop to the main thread.
+ */
+export function isStaleAudioStatus(
+  status: { isLoaded: boolean; didJustFinish: boolean },
+  readLiveLoaded: () => boolean
+): boolean {
+  return status.didJustFinish || (status.isLoaded && !readLiveLoaded());
+}
+
+export interface VideoEventGate {
+  generation: number;
+  /** Generation whose replaceAsync resolved. */
+  sourceGeneration: number;
+  /** Generation current when the player reported its new item (sourceChange). */
+  swapGeneration: number;
+  /** iOS resolves replaceAsync before AVPlayer swaps the item in, so it also waits for the swap. */
+  waitsForItemSwap: boolean;
+}
+
+function decodeUriSafely(uri: string): string {
+  try {
+    return decodeURI(uri);
+  } catch {
+    return uri;
+  }
+}
+
+/**
+ * expo-video's sourceChange names the item it swapped in. Its uri can differ from the one passed
+ * in by percent-encoding only, so both sides are compared decoded.
+ */
+export function isSameVideoSource(expectedUri: string | null, reported: unknown): boolean {
+  if (!expectedUri) return false;
+  const uri =
+    typeof reported === 'string'
+      ? reported
+      : typeof reported === 'object' && reported !== null
+        ? (reported as { uri?: unknown }).uri
+        : undefined;
+  return typeof uri === 'string' && decodeUriSafely(uri) === decodeUriSafely(expectedUri);
+}
+
+/** Video events count only once the current load's item is really in the player. */
+export function acceptVideoEvent(gate: VideoEventGate): boolean {
+  return (
+    gate.sourceGeneration === gate.generation &&
+    (!gate.waitsForItemSwap || gate.swapGeneration === gate.generation)
+  );
+}
+
+export interface NativeSamplingInput {
+  platform: string;
+  backend: MediaType;
+  hasActiveEpisode: boolean;
+  isLoaded: boolean;
+  isPlaying: boolean;
+  smartSpeed: boolean;
+  voiceBoost: boolean;
+  nativeVoiceBoostSupported: boolean;
+}
+
+/** Smart Speed always needs samples; Voice Boost needs them on iOS (it runs in the tap) or when JS levels. */
+export function needsNativeAudioTap(input: NativeSamplingInput): boolean {
+  return (
+    input.smartSpeed ||
+    (input.voiceBoost && (input.platform === 'ios' || !input.nativeVoiceBoostSupported))
+  );
+}
+
+/**
+ * iOS: the tap carries native Voice Boost, and rebuilding it resets the AGC, so it stays on for the
+ * whole audio item, paused or loading (expo-audio installs it once the item is ready).
+ * Android: the Visualizer only feeds Smart Speed and the fallback leveler, so it runs only while
+ * a loaded item plays.
+ */
+export function computeSamplingWanted(input: NativeSamplingInput): boolean {
+  if (input.backend !== 'audio' || !input.hasActiveEpisode || !needsNativeAudioTap(input)) {
+    return false;
+  }
+  return input.platform === 'ios' || (input.isLoaded && input.isPlaying);
+}
+
+/** Android Voice Boost effects follow the video: off when it pauses remotely, ends, or fails. */
+export function videoVoiceBoostActive(input: {
+  voiceBoostEnabled: boolean;
+  isPlaying: boolean;
+  finished: boolean;
+  failed: boolean;
+}): boolean {
+  return input.voiceBoostEnabled && input.isPlaying && !input.finished && !input.failed;
+}
+
+/**
+ * Volume for the fallback leveler and the sleep-timer fade: a muted player stays muted, the
+ * result never exceeds 1, and it never drops below the audible floor or the user's own lower volume.
+ */
+export function fallbackLevelerVolume(
+  baseVolume: number,
+  levelerGain: number,
+  fadeFactor: number
+): number {
+  if (!(baseVolume > 0)) return 0;
+  const fade = Math.min(1, Math.max(0, fadeFactor));
+  const floor = Math.min(MIN_AUDIBLE_VOLUME, baseVolume);
+  return Math.min(1, Math.max(floor, baseVolume * levelerGain * fade));
+}

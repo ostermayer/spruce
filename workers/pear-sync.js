@@ -16,6 +16,12 @@ const crypto = require('hypercore-crypto');
 const b4a = require('b4a');
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+// Before auth a peer may only send `hello` and `auth`, both tiny, and must finish quickly,
+// so strangers who learn the swarm topic cannot pin memory or CPU on the phone.
+const PRE_AUTH_MAX_FRAME_BYTES = 4 * 1024;
+const AUTH_TIMEOUT_MS = 10_000;
+// Hyperswarm's default is unlimited incoming connections.
+const MAX_SERVER_CONNECTIONS = 16;
 const NEWLINE_BYTE = 0x0a;
 const FLUSH_TIMEOUT_MS = 20_000;
 const MAX_STORED_SNAPSHOTS = 25;
@@ -69,33 +75,53 @@ function computeDirectionalAuthProof(params) {
   return hmacBlake2bHex(macKey, b4a.from(transcript, 'utf8'));
 }
 
+function emitJsonLine(frame, onLine) {
+  const line = b4a.toString(frame, 'utf8').trim();
+  if (line.length === 0) return;
+  try {
+    onLine(JSON.parse(line));
+  } catch {
+    // Ignore malformed frame
+  }
+}
+
 /**
  * Byte-buffered newline-delimited JSON reader so multibyte UTF-8 characters split
- * across TCP/IPC chunks are NEVER corrupted.
+ * across TCP/IPC chunks are NEVER corrupted. Each frame is checked against
+ * `maxFrameBytes()` when it is read, so a cap raised by one frame (auth) applies to the
+ * next frame in the same chunk. A partial frame is concatenated once, when it completes.
  */
-function makeByteLineReader(onLine, onOverflow) {
-  let buf = b4a.alloc(0);
+function makeByteLineReader(onLine, onOverflow, maxFrameBytes = () => MAX_FRAME_BYTES) {
+  let parts = [];
+  let partBytes = 0;
+  const overflow = () => {
+    parts = [];
+    partBytes = 0;
+    if (onOverflow) onOverflow();
+  };
   return (chunk) => {
     if (!chunk || chunk.byteLength === 0) return;
-    if (buf.byteLength + chunk.byteLength > MAX_FRAME_BYTES) {
-      buf = b4a.alloc(0);
-      if (onOverflow) onOverflow();
+    let start = 0;
+    for (let nl = chunk.indexOf(NEWLINE_BYTE); nl !== -1; nl = chunk.indexOf(NEWLINE_BYTE, start)) {
+      if (partBytes + nl - start > maxFrameBytes()) {
+        overflow();
+        return;
+      }
+      const tail = chunk.subarray(start, nl);
+      const frame = parts.length === 0 ? tail : b4a.concat([...parts, tail]);
+      parts = [];
+      partBytes = 0;
+      start = nl + 1;
+      emitJsonLine(frame, onLine);
+    }
+    const rest = chunk.subarray(start);
+    if (partBytes + rest.byteLength > maxFrameBytes()) {
+      overflow();
       return;
     }
-    buf = buf.byteLength === 0 ? chunk : b4a.concat([buf, chunk]);
-    let nl = buf.indexOf(NEWLINE_BYTE);
-    while (nl !== -1) {
-      const frame = buf.subarray(0, nl);
-      buf = buf.subarray(nl + 1);
-      const line = b4a.toString(frame, 'utf8').trim();
-      if (line.length > 0) {
-        try {
-          onLine(JSON.parse(line));
-        } catch {
-          // Ignore malformed frame
-        }
-      }
-      nl = buf.indexOf(NEWLINE_BYTE);
+    if (rest.byteLength > 0) {
+      parts.push(rest);
+      partBytes += rest.byteLength;
     }
   };
 }
@@ -196,7 +222,13 @@ module.exports = function start({ ipc }) {
     sendToUI({ type: 'status', status: 'connecting', peerCount: 0 });
 
     const nextStore = new Corestore(storagePath);
-    await nextStore.ready();
+    try {
+      await nextStore.ready();
+    } catch (err) {
+      // Release whatever opened so a retry can reopen the same storage path.
+      await nextStore.close().catch(() => {});
+      throw err;
+    }
     if (gen !== sessionGen) {
       await nextStore.close().catch(() => {});
       return;
@@ -219,7 +251,7 @@ module.exports = function start({ ipc }) {
       }
     }
 
-    const nextSwarm = new Hyperswarm();
+    const nextSwarm = new Hyperswarm({ maxServerConnections: MAX_SERVER_CONNECTIONS });
     swarm = nextSwarm;
 
     nextSwarm.on('connection', (conn) => {
@@ -239,6 +271,9 @@ module.exports = function start({ ipc }) {
       let peerDeviceId = null;
       let authSent = false;
       let peerAuthenticated = false;
+      const authTimer = setTimeout(() => {
+        if (!peerAuthenticated) conn.destroy();
+      }, AUTH_TIMEOUT_MS);
 
       sendToPeer(conn, {
         type: 'hello',
@@ -314,6 +349,7 @@ module.exports = function start({ ipc }) {
           }
           if (!peerAuthenticated) {
             peerAuthenticated = true;
+            clearTimeout(authTimer);
             authedPeers.add(conn);
             sendToUI({
               type: 'status',
@@ -336,9 +372,17 @@ module.exports = function start({ ipc }) {
         }
       };
 
-      conn.on('data', makeByteLineReader(handleMessage));
+      const onFrameOverflow = () => {
+        if (peerAuthenticated) {
+          sendToUI({ type: 'error', message: 'Dropped a sync snapshot over 16 MB from a peer device.' });
+        }
+        conn.destroy();
+      };
+      const maxFrameBytes = () => (peerAuthenticated ? MAX_FRAME_BYTES : PRE_AUTH_MAX_FRAME_BYTES);
+      conn.on('data', makeByteLineReader(handleMessage, onFrameOverflow, maxFrameBytes));
 
       const cleanup = () => {
+        clearTimeout(authTimer);
         if (authedPeers.delete(conn) && gen === sessionGen) {
           sendToUI({
             type: 'status',
@@ -370,6 +414,19 @@ module.exports = function start({ ipc }) {
     });
   }
 
+  /**
+   * A failed start must end as 'disconnected', or the UI stays 'connecting' and
+   * "Sync now" never starts the session again.
+   */
+  async function startSwarmOrDisconnect(gen, cmd) {
+    try {
+      await startSwarmInternal(gen, cmd);
+    } catch (err) {
+      await stopSwarmInternal();
+      throw err;
+    }
+  }
+
   ipc.on(
     'data',
     makeByteLineReader(
@@ -377,7 +434,7 @@ module.exports = function start({ ipc }) {
         if (!cmd || typeof cmd !== 'object') return;
         if (cmd.type === 'start') {
           const gen = ++sessionGen;
-          enqueueCmd(() => startSwarmInternal(gen, cmd));
+          enqueueCmd(() => startSwarmOrDisconnect(gen, cmd));
         } else if (cmd.type === 'push_snapshot' && cmd.snapshot) {
           const gen = sessionGen;
           enqueueCmd(async () => {

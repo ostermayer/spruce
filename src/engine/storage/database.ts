@@ -26,10 +26,15 @@ import {
   SyncEpisodeAction,
 } from '../../models/types';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
+import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
 import { generateUid } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
+// Older builds stamped the revision while inserting, seconds after the parse set added_at.
+// The window is kept short: an edit then undo this soon after insert looks untouched.
+const INSERT_REVISION_WINDOW_MS = 2 * 60 * 1000;
+const GPODDER_PENDING_ADDS_KEY = 'gpodder_pending_adds';
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -240,9 +245,42 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 4;
   }
 
+  if (version < 5) {
+    await migrateToSyncRevisions(db);
+    version = 5;
+  }
+
   if (version < SCHEMA_VERSION) {
     await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
+}
+
+/**
+ * v5: revision 0 means "never edited by the user". Older builds stamped the insert time
+ * as the sync revision, so a fresh device's untouched rows beat real edits from peers.
+ * Also adds the table for episode states that wait for their episode to appear.
+ */
+async function migrateToSyncRevisions(db: SQLite.SQLiteDatabase): Promise<void> {
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS pending_episode_states (
+      key TEXT PRIMARY KEY NOT NULL,
+      source TEXT NOT NULL,
+      feed_url TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+  `);
+  await db.runAsync(
+    `UPDATE episodes SET updated_at = 0
+     WHERE ABS(updated_at - added_at) <= ?
+       AND is_played = 0 AND position_ms = 0 AND is_starred = 0 AND bookmarks_json = '[]'`,
+    [INSERT_REVISION_WINDOW_MS]
+  );
+  await db.runAsync('UPDATE podcasts SET updated_at = 0 WHERE updated_at = subscribed_at');
+  await db.runAsync(
+    'UPDATE playlists SET updated_at = 0 WHERE is_built_in = 1 AND updated_at = created_at'
+  );
+  await db.execAsync('PRAGMA user_version = 5;');
 }
 
 async function getDb(): Promise<SQLite.SQLiteDatabase> {
@@ -298,6 +336,19 @@ interface PodcastRow {
   funding_label: string | null;
   value_json: string | null;
   settings_json: string;
+}
+
+/** The download columns a feed refresh must keep for a rotated or protected enclosure. */
+const DOWNLOAD_STATE_COLUMNS =
+  'download_status, download_progress, downloaded_automatically, local_file_uri, downloaded_at, download_error';
+
+interface DownloadStateRow {
+  download_status: string;
+  download_progress: number;
+  downloaded_automatically: number;
+  local_file_uri: string | null;
+  downloaded_at: number | null;
+  download_error: string | null;
 }
 
 interface EpisodeRow {
@@ -380,7 +431,7 @@ function mapPodcastRow(row: PodcastRow): Podcast {
     consecutiveErrors: row.consecutive_errors ?? 0,
     estimatedCadenceMs: row.estimated_cadence_ms ?? undefined,
     subscribedAt: row.subscribed_at,
-    updatedAt: row.updated_at || row.subscribed_at,
+    updatedAt: row.updated_at,
     etag: row.etag ?? undefined,
     lastModified: row.last_modified ?? undefined,
     fundingUrl: row.funding_url ?? undefined,
@@ -446,7 +497,7 @@ function mapEpisodeRow(row: EpisodeRow): Episode {
       : undefined,
     bookmarks: safeJsonParse(row.bookmarks_json, []),
     isArchived: Boolean(row.is_archived),
-    updatedAt: row.updated_at || row.added_at,
+    updatedAt: row.updated_at,
     addedAt: row.added_at,
   };
 }
@@ -486,6 +537,8 @@ export const PineDatabase = {
     lastEpisodeId: string | null;
     lastQueueIds: string[];
     lastPlaylistId: string | null;
+    /** Raw saved queue edits; the store validates them against the library. */
+    lastQueueEdits: unknown;
   }> {
     const db = await getDb();
 
@@ -509,12 +562,13 @@ export const PineDatabase = {
         0
       );
       for (const pl of missingBuiltIns) {
-        // If backfilling `pl_unplayed` on an upgraded install, guarantee it lands first
+        // If backfilling `pl_unplayed` on an upgraded install, guarantee it lands first.
+        // Revision 0: a default built-in must never beat another device's edits.
         const toInsert =
           pl.id === 'pl_unplayed' && playlistRows.length > 0
             ? { ...pl, displayOrder: minOrder - 1 }
             : pl;
-        await this.upsertPlaylist(toInsert);
+        await this.upsertPlaylist({ ...toInsert, updatedAt: 0 });
       }
       playlistRows = await db.getAllAsync<PlaylistRow>(
         'SELECT * FROM playlists ORDER BY display_order ASC'
@@ -598,6 +652,7 @@ export const PineDatabase = {
       lastEpisodeId?: string | null;
       lastQueueIds?: string[];
       lastPlaylistId?: string | null;
+      queueEdits?: unknown;
     }>(playbackRow?.value, {});
 
     const tombstones = safeJsonParse<{
@@ -693,6 +748,7 @@ export const PineDatabase = {
       lastEpisodeId: playbackSession.lastEpisodeId ?? null,
       lastQueueIds: playbackSession.lastQueueIds ?? [],
       lastPlaylistId: playbackSession.lastPlaylistId ?? null,
+      lastQueueEdits: playbackSession.queueEdits ?? null,
     };
   },
 
@@ -752,7 +808,7 @@ export const PineDatabase = {
           podcast.consecutiveErrors ?? 0,
           podcast.estimatedCadenceMs ?? null,
           podcast.subscribedAt,
-          podcast.updatedAt ?? Date.now(),
+          podcast.updatedAt ?? 0,
           podcast.etag ?? null,
           podcast.lastModified ?? null,
           podcast.fundingUrl ?? null,
@@ -868,7 +924,7 @@ export const PineDatabase = {
           ep.valueBlock ? JSON.stringify(ep.valueBlock) : null,
           JSON.stringify(ep.bookmarks),
           ep.isArchived ? 1 : 0,
-          ep.updatedAt ?? Date.now(),
+          ep.updatedAt ?? 0,
           ep.addedAt,
         ]
       );
@@ -879,13 +935,27 @@ export const PineDatabase = {
    * Serialized exclusive transaction for feed refresh batches — strictly updates ONLY
    * feed-owned metadata columns on conflict, preserving user-owned playback position,
    * played/starred/archived flags, bookmarks, and intact local downloads inside SQLite!
+   *
+   * A changed enclosure URL resets the download columns, except for `keepDownloadStateIds`
+   * (a rotated token, or a protected file): their stored download state is restored in the
+   * same transaction, so a crash can never orphan the file.
    */
-  async upsertRefreshedEpisodesBatch(episodes: Episode[]): Promise<void> {
+  async upsertRefreshedEpisodesBatch(
+    episodes: Episode[],
+    options: { keepDownloadStateIds?: ReadonlySet<string> } = {}
+  ): Promise<void> {
     if (episodes.length === 0) return;
+    const keepIds = options.keepDownloadStateIds;
     await runSerialized(async () => {
       const db = await getDb();
       await db.withExclusiveTransactionAsync(async (txn) => {
         for (const ep of episodes) {
+          const keptDownload = keepIds?.has(ep.id)
+            ? await txn.getFirstAsync<DownloadStateRow>(
+                `SELECT ${DOWNLOAD_STATE_COLUMNS} FROM episodes WHERE id = ?`,
+                [ep.id]
+              )
+            : null;
           await txn.runAsync(
             `INSERT INTO episodes (
               id, podcast_id, guid, title, description, description_html, pub_date,
@@ -970,10 +1040,26 @@ export const PineDatabase = {
               ep.valueBlock ? JSON.stringify(ep.valueBlock) : null,
               JSON.stringify(ep.bookmarks),
               ep.isArchived ? 1 : 0,
-              ep.updatedAt ?? Date.now(),
+              ep.updatedAt ?? 0,
               ep.addedAt,
             ]
           );
+          if (keptDownload) {
+            await txn.runAsync(
+              `UPDATE episodes SET download_status = ?, download_progress = ?,
+                downloaded_automatically = ?, local_file_uri = ?, downloaded_at = ?,
+                download_error = ? WHERE id = ?`,
+              [
+                keptDownload.download_status,
+                keptDownload.download_progress,
+                keptDownload.downloaded_automatically,
+                keptDownload.local_file_uri,
+                keptDownload.downloaded_at,
+                keptDownload.download_error,
+                ep.id,
+              ]
+            );
+          }
         }
       });
     });
@@ -1075,7 +1161,7 @@ export const PineDatabase = {
               ep.valueBlock ? JSON.stringify(ep.valueBlock) : null,
               JSON.stringify(ep.bookmarks),
               ep.isArchived ? 1 : 0,
-              ep.updatedAt ?? Date.now(),
+              ep.updatedAt ?? 0,
               ep.addedAt,
             ]
           );
@@ -1258,6 +1344,7 @@ export const PineDatabase = {
     lastEpisodeId: string | null;
     lastQueueIds: string[];
     lastPlaylistId: string | null;
+    queueEdits?: { pinnedIds: string[]; removedIds: string[] };
   }): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
@@ -1351,15 +1438,162 @@ export const PineDatabase = {
     });
   },
 
-  async markSyncActionsSynced(ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
+  /**
+   * Deletes only the exact rows the server accepted. Play actions reuse one id per episode,
+   * so a newer row queued during the upload must survive the acknowledgement.
+   */
+  async markSyncActionsSynced(actions: SyncEpisodeAction[]): Promise<void> {
+    if (actions.length === 0) return;
     await runSerialized(async () => {
       const db = await getDb();
       await db.withExclusiveTransactionAsync(async (txn) => {
-        for (const id of ids) {
-          await txn.runAsync('DELETE FROM sync_actions WHERE id = ?', [id]);
+        for (const a of actions) {
+          await txn.runAsync(
+            `DELETE FROM sync_actions
+             WHERE id = ? AND timestamp = ? AND action = ? AND position IS ?`,
+            [a.id, a.timestamp, a.action, a.position ?? null]
+          );
         }
       });
+    });
+  },
+
+  /** Update-only artwork patch: never re-inserts a podcast that was just unsubscribed. */
+  async patchPodcastArtwork(
+    podcastId: string,
+    artworkUrl: string,
+    artworkUpdatedAt: number
+  ): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'UPDATE podcasts SET artwork_url = ?, artwork_updated_at = ? WHERE id = ?',
+        [artworkUrl, artworkUpdatedAt, podcastId]
+      );
+    });
+  },
+
+  /** Update-only Value-for-Value patch: never re-inserts an unsubscribed podcast. */
+  async patchPodcastValueBlock(podcastId: string, valueBlock: Podcast['valueBlock']): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('UPDATE podcasts SET value_json = ? WHERE id = ?', [
+        valueBlock ? JSON.stringify(valueBlock) : null,
+        podcastId,
+      ]);
+    });
+  },
+
+  /** Update-only: the publisher moved the feed; the old address's HTTP cache no longer applies. */
+  async patchPodcastFeedUrl(podcastId: string, feedUrl: string): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'UPDATE podcasts SET feed_url = ?, etag = NULL, last_modified = NULL WHERE id = ?',
+        [feedUrl, podcastId]
+      );
+    });
+  },
+
+  /** Update-only: a peer re-subscribed later, so the membership revision moves forward. */
+  async patchPodcastSubscribedAt(podcastId: string, subscribedAt: number): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('UPDATE podcasts SET subscribed_at = ? WHERE id = ?', [
+        subscribedAt,
+        podcastId,
+      ]);
+    });
+  },
+
+  /**
+   * Narrow write of the user-owned episode fields that sync and restore change, so a
+   * concurrent download or refresh write to the same row is never overwritten.
+   */
+  async updateEpisodeUserStatesBatch(episodes: Episode[]): Promise<void> {
+    if (episodes.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const ep of episodes) {
+          await txn.runAsync(
+            `UPDATE episodes
+             SET position_ms = ?, is_played = ?, played_at = ?, is_starred = ?,
+                 bookmarks_json = ?, updated_at = ?
+             WHERE id = ?`,
+            [
+              Math.max(0, Math.round(ep.positionMs)),
+              ep.isPlayed ? 1 : 0,
+              ep.playedAt ?? null,
+              ep.isStarred ? 1 : 0,
+              JSON.stringify(ep.bookmarks),
+              ep.updatedAt ?? 0,
+              ep.id,
+            ]
+          );
+        }
+      });
+    });
+  },
+
+  async loadPendingEpisodeStates(): Promise<PendingEpisodeState[]> {
+    const db = await getDb();
+    const rows = await db.getAllAsync<{ payload_json: string }>(
+      'SELECT payload_json FROM pending_episode_states'
+    );
+    return rows
+      .map((r) => safeJsonParse<PendingEpisodeState | null>(r.payload_json, null))
+      .filter((p): p is PendingEpisodeState => Boolean(p?.key));
+  },
+
+  async upsertPendingEpisodeStates(states: PendingEpisodeState[]): Promise<void> {
+    if (states.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const st of states) {
+          await txn.runAsync(
+            `INSERT OR REPLACE INTO pending_episode_states
+               (key, source, feed_url, created_at, payload_json)
+             VALUES (?, ?, ?, ?, ?)`,
+            [st.key, st.source, st.podcastFeedUrl, st.createdAt, JSON.stringify(st)]
+          );
+        }
+      });
+    });
+  },
+
+  async deletePendingEpisodeStates(keys: string[]): Promise<void> {
+    if (keys.length === 0) return;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        for (const key of keys) {
+          await txn.runAsync('DELETE FROM pending_episode_states WHERE key = ?', [key]);
+        }
+      });
+    });
+  },
+
+  /** Failed remote gPodder subscription adds, bound to the account they came from. */
+  async loadGPodderPendingAdds(identityKey: string): Promise<string[]> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      [GPODDER_PENDING_ADDS_KEY]
+    );
+    const parsed = safeJsonParse<{ identity?: string; urls?: unknown }>(row?.value, {});
+    if (parsed.identity !== identityKey || !Array.isArray(parsed.urls)) return [];
+    return parsed.urls.filter((u): u is string => typeof u === 'string');
+  },
+
+  async saveGPodderPendingAdds(identityKey: string, urls: string[]): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        GPODDER_PENDING_ADDS_KEY,
+        JSON.stringify({ identity: identityKey, urls }),
+      ]);
     });
   },
 

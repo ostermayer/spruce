@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityActionEvent,
+  AccessibilityActionInfo,
   ActivityIndicator,
   Alert,
   FlatList,
@@ -22,8 +24,12 @@ import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
+import { confirmNotesCaptureCost } from '../../components/confirmNotesCapture';
 import { VoiceSearchButton } from '../../components/VoiceSearchButton';
+import { useSuperSearchTerms } from '../../components/useSuperSearch';
+import { Episode } from '../../models/types';
 import { formatDurationCompact, formatRelativeDate } from '../../engine/utils/formatters';
+import { noteRowLabel } from '../../engine/utils/uiLabels';
 import {
   BackfillEstimateResult,
   buildCaptureInputFromStoreEpisode,
@@ -36,17 +42,51 @@ import {
   formatUsdFromMicros,
   hasUsableCredits,
   HybridSearchResult,
-  isPrivateEpisodeForNotes,
   NoteAudioClip,
   NotesApiError,
   NoteSearchHit,
+  NotesWalletState,
   playClipFromNote,
   playOrRedownloadFromNote,
   searchNotesLocally,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { HybridSearchScheduler } from '../../engine/notes/hybridSearchScheduler';
+import { appendRelated, createSearcher } from '../../engine/search/localSearch';
+import { superSearchNoteHits } from '../../engine/search/superSearchNotes';
+import { ARCHIVED_COPY_CAPTURE_NOTICE, getNotesCaptureBlock } from '../../engine/notes/noteCapture';
+import {
+  countNotesByStatus,
+  describeAiSearchPill,
+  filterNotesByStatus,
+  NotesFilter,
+} from '../../engine/notes/notesListModel';
+import { horizontalSafePadding, READABLE_COLUMN } from '../../components/layoutMath';
 
-type NotesFilter = 'all' | 'ready' | 'processing';
+const BACKFILL_DIALOG_PADDING = 18;
+const ESTIMATE_FALLBACK_NOTICE = "Couldn't get the exact price. This is an estimate.";
+
+const NOTE_RETRY_ACTION: AccessibilityActionInfo = { name: 'retry', label: 'Retry notes' };
+const NOTE_EXPORT_ACTION: AccessibilityActionInfo = {
+  name: 'export',
+  label: 'Export as Markdown',
+};
+
+function noteFailureText(note: EpisodeNote): string {
+  return note.errorMessage || 'Transcription failed.';
+}
+
+/** VoiceOver actions for the buttons a note card shows in each status. */
+function noteCardActions(status: EpisodeNote['status']): AccessibilityActionInfo[] | undefined {
+  if (status === 'failed') return [NOTE_RETRY_ACTION];
+  if (status === 'ready') return [NOTE_EXPORT_ACTION];
+  return undefined;
+}
+
+function canRunPaidSearch(): boolean {
+  const live = usePineNotesStore.getState();
+  return live.preferences.aiSearchEnabled && hasUsableCredits(live.wallet);
+}
 
 /**
  * Pine Notes Bottom Tab (`Notes`):
@@ -104,12 +144,16 @@ export default function NotesTabScreen() {
     null
   );
   const [estimatingBackfill, setEstimatingBackfill] = useState(false);
+  const [backfillEstimateError, setBackfillEstimateError] = useState<string | null>(null);
   const [runningBackfill, setRunningBackfill] = useState(false);
   const [exportingClipKey, setExportingClipKey] = useState<string | null>(null);
 
   const searchSeqRef = useRef(0);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const skipNextDebounceQueryRef = useRef<string | null>(null);
+  // One paid AI search per user intent: debounced typing, Search, and voice share it.
+  const [searchScheduler] = useState(
+    () => new HybridSearchScheduler({ canRunPaid: canRunPaidSearch })
+  );
+  useEffect(() => () => searchScheduler.dispose(), [searchScheduler]);
 
   useEffect(() => {
     initializeNotes().catch(() => {});
@@ -118,17 +162,7 @@ export default function NotesTabScreen() {
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
   const bookmarksMap = useMemo(() => collectEpisodeBookmarksMap(), [episodes, podcasts]);
 
-  const counts = useMemo(() => {
-    let ready = 0;
-    let processing = 0;
-    let pendingBackfill = 0;
-    for (const n of notes) {
-      if (n.status === 'ready') ready++;
-      else if (n.status === 'queued' || n.status === 'processing') processing++;
-      else if (n.status === 'pending_backfill') pendingBackfill++;
-    }
-    return { all: notes.length, ready, processing, pendingBackfill };
-  }, [notes]);
+  const counts = useMemo(() => countNotesByStatus(notes), [notes]);
 
   const hasCredits = hasUsableCredits(wallet);
 
@@ -146,118 +180,120 @@ export default function NotesTabScreen() {
     });
   }, [readyNotes, query, bookmarksMap]);
 
-  // Read live wallet & preferences inside `executeHybridSearch` so balance updates NEVER
-  // recreate this callback or re-trigger the debounce effect in a paid search loop!
-  const executeHybridSearch = useCallback(
-    async (rawQuery: string) => {
-      const trimmed = rawQuery.trim();
-      if (!trimmed) {
-        searchSeqRef.current += 1;
-        setHybridResult(null);
-        setIsAiSearching(false);
-        return;
-      }
-
-      const seq = ++searchSeqRef.current;
-      const liveState = usePineNotesStore.getState();
-      const shouldRunAi =
-        liveState.preferences.aiSearchEnabled && hasUsableCredits(liveState.wallet);
-      if (shouldRunAi) {
-        setIsAiSearching(true);
-      }
-
-      try {
-        const res = await searchNotes(trimmed, {
-          forceLocalOnly: !shouldRunAi,
-        });
-        if (searchSeqRef.current === seq) {
-          setHybridResult(res);
-        }
-      } catch {
-        // Fallback already represented by instantLocalHits
-      } finally {
-        if (searchSeqRef.current === seq) {
-          setIsAiSearching(false);
-        }
-      }
-    },
-    [searchNotes]
+  // The paid AI search expands the query itself, so Super Search waits while it can run.
+  const superSearchTerms = useSuperSearchTerms(query, !(preferences.aiSearchEnabled && hasCredits));
+  const superSearchHits = useMemo(
+    () => superSearchNoteHits(readyNotes, query.trim(), superSearchTerms, instantLocalHits, bookmarksMap),
+    [readyNotes, query, superSearchTerms, instantLocalHits, bookmarksMap]
   );
 
-  const executeHybridSearchRef = useRef(executeHybridSearch);
-  executeHybridSearchRef.current = executeHybridSearch;
-
-  const handleVoiceTranscript = useCallback((text: string, isFinal: boolean) => {
-    const trimmed = text.trim();
-    if (isFinal && trimmed) {
-      // Prevent debounce effect from firing a duplicate paid search 550ms later!
-      skipNextDebounceQueryRef.current = trimmed;
-      if (debounceRef.current) {
-        clearTimeout(debounceRef.current);
-        debounceRef.current = null;
+  // The scheduler decides `paid`; this only runs the search and reports how it went.
+  const runHybridSearch = useCallback(
+    async (trimmed: string, paid: boolean, requestId: number) => {
+      const seq = ++searchSeqRef.current;
+      if (paid) setIsAiSearching(true);
+      try {
+        const res = await searchNotes(trimmed, { forceLocalOnly: !paid });
+        searchScheduler.settled(requestId, res.mode !== 'local');
+        if (searchSeqRef.current === seq) setHybridResult(res);
+      } catch {
+        // Fallback already represented by instantLocalHits
+        searchScheduler.settled(requestId, false);
+      } finally {
+        if (searchSeqRef.current === seq) setIsAiSearching(false);
       }
+    },
+    [searchNotes, searchScheduler]
+  );
+  const startHybridSearch = useCallback(
+    (trimmed: string, paid: boolean, requestId: number) => {
+      runHybridSearch(trimmed, paid, requestId).catch(() => {});
+    },
+    [runHybridSearch]
+  );
+
+  const handleVoiceTranscript = useCallback(
+    (text: string, isFinal: boolean) => {
+      if (isFinal) searchScheduler.voiceFinal(text, startHybridSearch);
+      else searchScheduler.voicePartial(text);
       setQuery(text);
-      executeHybridSearchRef.current(trimmed).catch(() => {});
-      return;
-    }
-    setQuery(text);
-  }, []);
+    },
+    [searchScheduler, startHybridSearch]
+  );
 
-  // Debounced Stage-2 AI search for natural-language queries (ONLY depends on query, AI toggle & hasCredits!)
+  const handleQueryEdit = useCallback(
+    (text: string) => {
+      searchScheduler.keyboardEdit(text);
+      setQuery(text);
+    },
+    [searchScheduler]
+  );
+
+  // Re-plan the search whenever the text or AI eligibility changes.
   useEffect(() => {
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
-
     const trimmed = query.trim();
-
-    // If voice final commit already launched this exact query immediately, skip duplicate debounce!
-    if (trimmed && skipNextDebounceQueryRef.current === trimmed) {
-      skipNextDebounceQueryRef.current = null;
-      return;
-    }
+    // A search for this exact text is running or done, or this render is stale: keep it.
+    if (searchScheduler.queryChanged(trimmed, startHybridSearch) === 'keep') return;
 
     // Invalidate any in-flight search from a prior query on EVERY change (including short queries!)
     searchSeqRef.current += 1;
-
-    if (!trimmed) {
-      setHybridResult(null);
-      setIsAiSearching(false);
-      return;
-    }
-
-    // Clear stale AI answer from a previous query immediately
-    setHybridResult((prev) => (prev?.query === trimmed ? prev : null));
     setIsAiSearching(false);
-
-    if (preferences.aiSearchEnabled && hasCredits && trimmed.length >= 4) {
-      debounceRef.current = setTimeout(() => {
-        executeHybridSearchRef.current(trimmed).catch(() => {});
-      }, 550);
-    }
-
-    return () => {
-      if (debounceRef.current) {
-        clearTimeout(debounceRef.current);
-        debounceRef.current = null;
-      }
-    };
-  }, [query, preferences.aiSearchEnabled, hasCredits]);
+    // Clear a stale AI answer from a previous query immediately
+    setHybridResult((prev) => (trimmed && prev?.query === trimmed ? prev : null));
+  }, [query, preferences.aiSearchEnabled, hasCredits, searchScheduler, startHybridSearch]);
 
   const openBackfillPrompt = useCallback(async () => {
     setBackfillModalVisible(true);
     setEstimatingBackfill(true);
     setBackfillEstimate(null);
+    setBackfillEstimateError(null);
     try {
-      const est = await estimateBackfillForPending();
-      setBackfillEstimate(est);
-    } catch {
-      // ignore
+      setBackfillEstimate(await estimateBackfillForPending());
+    } catch (err) {
+      setBackfillEstimateError(
+        err instanceof Error ? err.message : "Couldn't calculate the cost. Check your connection."
+      );
     } finally {
       setEstimatingBackfill(false);
     }
   }, [estimateBackfillForPending]);
+
+  // A top-up queues the backfill prompt for when the credits sheet is off screen: the sheet's
+  // receipt shows the amount and the recovery key, and iOS drops a dialog shown over a sheet.
+  const backfillAfterCreditsCloseRef = useRef(false);
+  const creditsSheetOpenRef = useRef(false);
+  // Open, or still closing: a payment that confirms after this can prompt at once.
+  const creditsSheetOnScreenRef = useRef(false);
+  useEffect(() => {
+    creditsSheetOpenRef.current = creditsModalVisible;
+    if (creditsModalVisible) creditsSheetOnScreenRef.current = true;
+  }, [creditsModalVisible]);
+
+  const handleTopupCompleted = useCallback(
+    (updatedWallet: NotesWalletState) => {
+      const hasQueued = usePineNotesStore
+        .getState()
+        .notes.some((n) => n.status === 'pending_backfill');
+      const wantsPrompt = updatedWallet.balanceMicros > 0 && hasQueued;
+      if (wantsPrompt && !creditsSheetOnScreenRef.current) openBackfillPrompt().catch(() => {});
+      else backfillAfterCreditsCloseRef.current = wantsPrompt;
+    },
+    [openBackfillPrompt]
+  );
+
+  const closeCreditsModal = useCallback(() => {
+    creditsSheetOpenRef.current = false;
+    setCreditsModalVisible(false);
+  }, []);
+
+  const handleCreditsDismissed = useCallback(() => {
+    // The sheet reopened before the old one finished closing: prompt when the new one closes.
+    if (creditsSheetOpenRef.current) return;
+    creditsSheetOnScreenRef.current = false;
+    if (!backfillAfterCreditsCloseRef.current) return;
+    backfillAfterCreditsCloseRef.current = false;
+    openBackfillPrompt().catch(() => {});
+  }, [openBackfillPrompt]);
 
   const handleConfirmBackfill = useCallback(async () => {
     setRunningBackfill(true);
@@ -270,6 +306,9 @@ export default function NotesTabScreen() {
       if (res.queuedCount > 0) parts.push(`${res.queuedCount} transcribing now`);
       if (res.stoppedForCredits) {
         parts.push('paused early because credit balance reached $0.00');
+      }
+      if (res.stoppedForOutage) {
+        parts.push('paused because Notes is briefly unavailable. Try again in a minute');
       }
       if (res.failedCount > 0) parts.push(`${res.failedCount} failed`);
       Alert.alert(
@@ -337,6 +376,10 @@ export default function NotesTabScreen() {
         if (res.action === 'downloaded') {
           hapticNotification();
           Alert.alert('Download Started', `Redownloading "${note.episodeTitle}"…`);
+          return;
+        }
+        if (res.action === 'already_downloaded') {
+          Alert.alert('Already Downloaded', `"${note.episodeTitle}" is already on this device.`);
           return;
         }
         if (res.action === 'needs_resubscribe') {
@@ -466,15 +509,29 @@ export default function NotesTabScreen() {
       if (!ep) return;
       const pod = podcastsById[ep.podcastId];
       const input = buildCaptureInputFromStoreEpisode(ep, pod);
-
-      if (isPrivateEpisodeForNotes(input)) {
+      const block = getNotesCaptureBlock(input, {
+        skipPrivateFeeds: usePineNotesStore.getState().preferences.skipPrivateFeeds,
+      });
+      if (block === 'archived_copy') {
+        Alert.alert(ARCHIVED_COPY_CAPTURE_NOTICE.title, ARCHIVED_COPY_CAPTURE_NOTICE.message);
+        return;
+      }
+      if (block === 'local_media') {
         Alert.alert(
-          'Private / Local Episode',
-          'Notes & Transcripts skips private, password-protected, and imported local episodes by default to protect your feed credentials.'
+          'Local Episode',
+          'Notes can only be made for episodes with a web link. Imported and local files stay on this device.'
+        );
+        return;
+      }
+      if (block === 'private_feed') {
+        Alert.alert(
+          'Private Episode',
+          'Notes skip private and password-protected feeds to protect your feed login. To allow them, turn off Skip Private / Authenticated Feeds in Notes settings.'
         );
         return;
       }
 
+      if (!(await confirmNotesCaptureCost(input))) return;
       setCapturingEpisodeId(ep.id);
       try {
         const note = await captureEpisodeNow(input);
@@ -503,7 +560,8 @@ export default function NotesTabScreen() {
 
   useLayoutEffect(() => {
     navigation.setOptions({
-      title: 'Notes & Transcripts',
+      // Short title so it is never clipped; credits live in the strip under the search bar.
+      title: 'Notes',
       headerLeft: () => (
         <TouchableOpacity
           onPress={() => setCapturePickerVisible(true)}
@@ -517,37 +575,6 @@ export default function NotesTabScreen() {
       headerRight: () => (
         <View style={styles.headerRightRow}>
           <TouchableOpacity
-            onPress={() => {
-              setCreditsSuggestedUsd(undefined);
-              setCreditsModalVisible(true);
-            }}
-            style={[
-              styles.headerBalancePill,
-              {
-                backgroundColor: hasCredits
-                  ? theme.colors.accentSubtle
-                  : theme.colors.surfaceElevated,
-                borderColor: hasCredits ? theme.colors.accent : theme.colors.border,
-              },
-            ]}
-            accessibilityRole="button"
-            accessibilityLabel="Manage Notes & Transcripts credits"
-          >
-            <Ionicons
-              name="flash"
-              size={13}
-              color={hasCredits ? theme.colors.accent : theme.colors.textSecondary}
-            />
-            <Text
-              style={[
-                styles.headerBalanceText,
-                { color: hasCredits ? theme.colors.accent : theme.colors.text },
-              ]}
-            >
-              {hasCredits ? formatUsdFromMicros(wallet.balanceMicros) : 'Credits'}
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
             onPress={() => router.push('/settings/notes')}
             style={styles.headerSettingsBtn}
             accessibilityRole="button"
@@ -558,35 +585,27 @@ export default function NotesTabScreen() {
         </View>
       ),
     });
-  }, [navigation, theme, hasCredits, wallet.balanceMicros]);
+  }, [navigation, theme]);
 
-  const filteredNotes = useMemo(() => {
-    if (filter === 'ready') return notes.filter((n) => n.status === 'ready');
-    if (filter === 'processing') {
-      return notes.filter(
-        (n) =>
-          n.status === 'queued' ||
-          n.status === 'processing' ||
-          n.status === 'pending_backfill' ||
-          n.status === 'failed'
-      );
-    }
-    return notes;
-  }, [notes, filter]);
+  const filteredNotes = useMemo(() => filterNotesByStatus(notes, filter), [notes, filter]);
+
+  const searchPickableEpisodes = useMemo(
+    () =>
+      createSearcher((ep: Episode) => ({
+        title: ep.title,
+        author: podcastsById[ep.podcastId]?.title,
+      })),
+    [podcastsById]
+  );
 
   const pickableEpisodes = useMemo(() => {
-    const q = captureSearch.trim().toLowerCase();
-    return episodes
-      .filter((ep) => {
-        if (ep.isArchived) return false;
-        const pod = podcastsById[ep.podcastId];
-        if (pod?.isImportedMedia) return false;
-        if (!q) return true;
-        return (
-          ep.title.toLowerCase().includes(q) ||
-          (pod?.title.toLowerCase().includes(q) ?? false)
-        );
-      })
+    const eligible = episodes.filter(
+      (ep) => !ep.isArchived && !podcastsById[ep.podcastId]?.isImportedMedia
+    );
+    const matching = captureSearch.trim()
+      ? searchPickableEpisodes(eligible, captureSearch, { order: 'original' }).map((hit) => hit.item)
+      : eligible;
+    return matching
       .sort((a, b) => {
         // Prioritize recently played/in-progress episodes first
         const aRecent = a.playedAt || (a.positionMs > 0 ? a.updatedAt || a.addedAt : 0);
@@ -595,7 +614,7 @@ export default function NotesTabScreen() {
         return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
       })
       .slice(0, 60);
-  }, [episodes, podcastsById, captureSearch]);
+  }, [episodes, podcastsById, captureSearch, searchPickableEpisodes]);
 
   const isSearching = query.trim().length > 0;
   const activeHybridResult = useMemo<HybridSearchResult | null>(() => {
@@ -606,11 +625,12 @@ export default function NotesTabScreen() {
 
   const activeSearchHits = useMemo<NoteSearchHit[]>(() => {
     if (!isSearching) return [];
-    if (activeHybridResult) {
+    if (activeHybridResult && activeHybridResult.mode !== 'local') {
       return activeHybridResult.hits;
     }
-    return instantLocalHits;
-  }, [isSearching, activeHybridResult, instantLocalHits]);
+    const direct = activeHybridResult?.hits ?? instantLocalHits;
+    return appendRelated(direct, superSearchHits, (hit) => hit.note.id).map((tier) => tier.item);
+  }, [isSearching, activeHybridResult, instantLocalHits, superSearchHits]);
 
   const activeAllTopics = useMemo<string[]>(() => {
     if (!isSearching) return [];
@@ -651,6 +671,8 @@ export default function NotesTabScreen() {
         <TouchableOpacity
           activeOpacity={0.75}
           onPress={() => router.push(`/note/${encodeURIComponent(note.id)}`)}
+          accessibilityRole="button"
+          accessibilityLabel={`${noteRowLabel(note.podcastTitle, note.status, note.episodeTitle)}, ${item.matchReason}`}
           style={styles.cardTopRow}
         >
           <PodcastArtwork
@@ -942,6 +964,33 @@ export default function NotesTabScreen() {
     );
   };
 
+  const retryFailedNote = (item: EpisodeNote) => {
+    const retryAfterCostCheck = async () => {
+      if (!(await confirmNotesCaptureCost(item))) return;
+      await retryNote(item.episodeKey);
+    };
+    retryAfterCostCheck().catch((err) => {
+      if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+        setCreditsSuggestedUsd(undefined);
+        setCreditsModalVisible(true);
+      } else {
+        Alert.alert('Retry Failed', err instanceof Error ? err.message : String(err));
+      }
+    });
+  };
+
+  const exportNoteMarkdown = (item: EpisodeNote) => {
+    exportNoteToObsidian(item).catch((err) =>
+      Alert.alert('Export Error', err instanceof Error ? err.message : String(err))
+    );
+  };
+
+  // The card is one VoiceOver element, so its inner Retry / Export buttons are also actions.
+  const handleNoteCardAction = (item: EpisodeNote, event: AccessibilityActionEvent) => {
+    if (event.nativeEvent.actionName === NOTE_RETRY_ACTION.name) retryFailedNote(item);
+    if (event.nativeEvent.actionName === NOTE_EXPORT_ACTION.name) exportNoteMarkdown(item);
+  };
+
   const renderNoteCard = ({ item }: { item: EpisodeNote }) => {
     const dateLabel = formatRelativeDate(item.listenedAt || item.publishedAt || item.createdAt);
     const bmCount = bookmarksMap[item.episodeKey]?.length ?? 0;
@@ -950,6 +999,15 @@ export default function NotesTabScreen() {
       <TouchableOpacity
         activeOpacity={0.75}
         onPress={() => router.push(`/note/${encodeURIComponent(item.id)}`)}
+        accessibilityRole="button"
+        accessibilityLabel={noteRowLabel(
+          item.podcastTitle,
+          item.status,
+          item.episodeTitle,
+          item.status === 'failed' ? noteFailureText(item) : undefined
+        )}
+        accessibilityActions={noteCardActions(item.status)}
+        onAccessibilityAction={(event) => handleNoteCardAction(item, event)}
         style={[
           styles.noteCard,
           {
@@ -1014,19 +1072,15 @@ export default function NotesTabScreen() {
               numberOfLines={2}
               style={[styles.failedText, { color: theme.colors.destructive, flex: 1 }]}
             >
-              {item.errorMessage || 'Transcription failed.'}
+              {noteFailureText(item)}
             </Text>
             <TouchableOpacity
               onPress={(e) => {
                 e.stopPropagation();
-                retryNote(item.episodeKey).catch((err) => {
-                  if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-                    setCreditsModalVisible(true);
-                  } else {
-                    Alert.alert('Retry Failed', err instanceof Error ? err.message : String(err));
-                  }
-                });
+                retryFailedNote(item);
               }}
+              accessibilityRole="button"
+              accessibilityLabel={`Retry notes for ${item.episodeTitle}`}
               style={[styles.retryPill, { backgroundColor: theme.colors.accent }]}
             >
               <Text style={{ color: theme.colors.accentText, fontSize: 12, fontWeight: '700' }}>
@@ -1052,10 +1106,10 @@ export default function NotesTabScreen() {
             <TouchableOpacity
               onPress={(e) => {
                 e.stopPropagation();
-                exportNoteToObsidian(item).catch((err) =>
-                  Alert.alert('Export Error', err instanceof Error ? err.message : String(err))
-                );
+                exportNoteMarkdown(item);
               }}
+              accessibilityRole="button"
+              accessibilityLabel={`Export ${item.episodeTitle} as Markdown`}
               hitSlop={8}
               style={styles.quickExportLink}
             >
@@ -1069,6 +1123,33 @@ export default function NotesTabScreen() {
       </TouchableOpacity>
     );
   };
+
+  const aiPill = describeAiSearchPill(preferences.aiSearchEnabled, hasCredits);
+  const filterChips: Array<{ id: NotesFilter; name: string; count: number }> = [
+    { id: 'all', name: 'All', count: counts.all },
+    { id: 'ready', name: 'Ready', count: counts.ready },
+    { id: 'processing', name: 'Processing', count: counts.processing },
+    // Shown while failed notes exist, and while selected so the filter is never stranded.
+    ...(counts.failed > 0 || filter === 'failed'
+      ? [{ id: 'failed' as const, name: 'Failed', count: counts.failed }]
+      : []),
+  ];
+
+  const renderEstimateRetry = (message: string, color: string) => (
+    <View style={styles.dialogLoading}>
+      <Text style={[styles.estimateErrorText, { color }]}>{message}</Text>
+      <TouchableOpacity
+        onPress={() => {
+          openBackfillPrompt().catch(() => {});
+        }}
+        style={[styles.estimateRetryBtn, { borderColor: theme.colors.border }]}
+        accessibilityRole="button"
+        accessibilityLabel="Retry cost estimate"
+      >
+        <Text style={{ color: theme.colors.accent, fontWeight: '700' }}>Retry</Text>
+      </TouchableOpacity>
+    </View>
+  );
 
   const listHeader = (
     <View style={styles.headerStack}>
@@ -1089,17 +1170,23 @@ export default function NotesTabScreen() {
         />
         <TextInput
           value={query}
-          onChangeText={setQuery}
-          onSubmitEditing={() => executeHybridSearch(query).catch(() => {})}
+          onChangeText={handleQueryEdit}
+          onSubmitEditing={() => searchScheduler.submit(query, startHybridSearch)}
           returnKeyType="search"
-          placeholder='Ask: "Calle episodes, topics & AI clips"…'
+          placeholder="Search"
+          accessibilityLabel="Search notes and transcripts"
           placeholderTextColor={theme.colors.textTertiary}
           style={[styles.searchInput, { color: theme.colors.text }]}
         />
         {isAiSearching ? (
           <ActivityIndicator size="small" color={theme.colors.accent} />
         ) : query.length > 0 ? (
-          <TouchableOpacity onPress={() => setQuery('')} hitSlop={8}>
+          <TouchableOpacity
+            onPress={() => handleQueryEdit('')}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Clear search"
+          >
             <Ionicons name="close-circle" size={18} color={theme.colors.textTertiary} />
           </TouchableOpacity>
         ) : null}
@@ -1116,44 +1203,50 @@ export default function NotesTabScreen() {
             styles.aiTogglePill,
             {
               backgroundColor:
-                preferences.aiSearchEnabled && hasCredits
-                  ? theme.colors.accentSubtle
-                  : theme.colors.surfaceElevated,
+                aiPill.state === 'on' ? theme.colors.accentSubtle : theme.colors.surfaceElevated,
               borderColor:
-                preferences.aiSearchEnabled && hasCredits
+                aiPill.state === 'on'
                   ? theme.colors.accent
-                  : theme.colors.border,
+                  : aiPill.state === 'needs_credits'
+                    ? theme.colors.warning
+                    : theme.colors.border,
             },
           ]}
-          accessibilityLabel="Toggle AI-enhanced search"
+          accessibilityRole="switch"
+          accessibilityState={{ checked: preferences.aiSearchEnabled }}
+          accessibilityLabel={aiPill.accessibilityLabel}
         >
           <Text
             style={[
               styles.aiToggleText,
               {
                 color:
-                  preferences.aiSearchEnabled && hasCredits
+                  aiPill.state === 'on'
                     ? theme.colors.accent
-                    : theme.colors.textSecondary,
+                    : aiPill.state === 'needs_credits'
+                      ? theme.colors.warning
+                      : theme.colors.textSecondary,
               },
             ]}
           >
-            {preferences.aiSearchEnabled
-              ? hasCredits
-                ? 'AI'
-                : 'Local'
-              : 'Local'}
+            {aiPill.label}
           </Text>
         </TouchableOpacity>
       </View>
 
-      {/* Quiet Credit Notice / Balance Strip */}
+      {/* The one credits entry point: balance and Add Credits */}
       <TouchableOpacity
         activeOpacity={0.8}
         onPress={() => {
           setCreditsSuggestedUsd(undefined);
           setCreditsModalVisible(true);
         }}
+        accessibilityRole="button"
+        accessibilityLabel={
+          hasCredits
+            ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining. Add credits`
+            : 'Add credits'
+        }
         style={[
           styles.creditStrip,
           {
@@ -1197,6 +1290,31 @@ export default function NotesTabScreen() {
           </Text>
         </View>
       </TouchableOpacity>
+
+      {/* Queued episodes stay reachable after "Not Now" or a restart */}
+      {!isSearching && counts.pendingBackfill > 0 ? (
+        <TouchableOpacity
+          activeOpacity={0.8}
+          onPress={() => {
+            openBackfillPrompt().catch(() => {});
+          }}
+          style={[
+            styles.queuedBanner,
+            { backgroundColor: theme.colors.surface, borderColor: theme.colors.warning },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel={`Review ${counts.pendingBackfill} queued episode${
+            counts.pendingBackfill === 1 ? '' : 's'
+          }`}
+        >
+          <Ionicons name="time-outline" size={16} color={theme.colors.warning} />
+          <Text style={[styles.queuedBannerText, { color: theme.colors.text }]}>
+            {counts.pendingBackfill} episode{counts.pendingBackfill === 1 ? '' : 's'} waiting
+            for notes
+          </Text>
+          <Text style={[styles.queuedBannerAction, { color: theme.colors.accent }]}>Review</Text>
+        </TouchableOpacity>
+      ) : null}
 
       {/* AI Search Answer Card & Cross-Episode Topics Covered (strictly gated on active query) */}
       {isSearching && (activeHybridResult?.aiAnswer || activeAllTopics.length > 0) ? (
@@ -1270,21 +1388,15 @@ export default function NotesTabScreen() {
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.chipsRow}
         >
-          {(
-            [
-              { id: 'all', label: `All (${counts.all})` },
-              { id: 'ready', label: `Ready (${counts.ready})` },
-              {
-                id: 'processing',
-                label: `Processing (${counts.processing + counts.pendingBackfill})`,
-              },
-            ] as Array<{ id: NotesFilter; label: string }>
-          ).map((chip) => {
+          {filterChips.map((chip) => {
             const active = filter === chip.id;
             return (
               <TouchableOpacity
                 key={chip.id}
                 onPress={() => setFilter(chip.id)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={`Show ${chip.name.toLowerCase()} notes, ${chip.count}`}
                 style={[
                   styles.filterChip,
                   {
@@ -1304,7 +1416,7 @@ export default function NotesTabScreen() {
                     },
                   ]}
                 >
-                  {chip.label}
+                  {`${chip.name} (${chip.count})`}
                 </Text>
               </TouchableOpacity>
             );
@@ -1313,6 +1425,12 @@ export default function NotesTabScreen() {
           <TouchableOpacity
             onPress={handleExportAll}
             disabled={exportingAll || counts.ready === 0}
+            accessibilityRole="button"
+            accessibilityLabel="Export all notes as Markdown"
+            accessibilityState={{
+              disabled: exportingAll || counts.ready === 0,
+              busy: exportingAll,
+            }}
             style={[
               styles.filterChip,
               {
@@ -1349,14 +1467,20 @@ export default function NotesTabScreen() {
   );
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.colors.groupedBackground }]}>
+    <View
+      style={[
+        styles.root,
+        { backgroundColor: theme.colors.groupedBackground },
+        horizontalSafePadding(insets),
+      ]}
+    >
       {isSearching ? (
         <FlatList
           data={activeSearchHits}
           keyExtractor={(item) => item.note.episodeKey}
           renderItem={renderSearchHitCard}
           ListHeaderComponent={listHeader}
-          contentContainerStyle={styles.listContent}
+          contentContainerStyle={[styles.listContent, READABLE_COLUMN]}
           keyboardShouldPersistTaps="handled"
           ListEmptyComponent={
             <View style={styles.emptyWrap}>
@@ -1376,7 +1500,7 @@ export default function NotesTabScreen() {
           keyExtractor={(item) => item.episodeKey}
           renderItem={renderNoteCard}
           ListHeaderComponent={listHeader}
-          contentContainerStyle={styles.listContent}
+          contentContainerStyle={[styles.listContent, READABLE_COLUMN]}
           keyboardShouldPersistTaps="handled"
           refreshControl={
             <RefreshControl
@@ -1402,12 +1526,12 @@ export default function NotesTabScreen() {
                 </View>
                 <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>
                   {filter === 'all'
-                    ? 'Automatic Podcast Notes & Transcripts'
+                    ? 'Podcast Notes & Transcripts'
                     : `No ${filter} notes yet`}
                 </Text>
                 <Text style={[styles.emptySub, { color: theme.colors.textSecondary }]}>
                   {filter === 'all'
-                    ? 'Listen to any public podcast and Spruce captures searchable transcripts, timestamped highlights, books & links, and Obsidian-ready .md files stored permanently on your device.'
+                    ? 'Capture any public episode for searchable transcripts, timestamped highlights, books & links, and Obsidian-ready .md files kept on your device. To get notes as you listen, turn on Automatic Notes in Notes settings.'
                     : 'Switch to All or capture an episode to get started.'}
                 </Text>
                 <View style={styles.emptyActionsRow}>
@@ -1441,20 +1565,9 @@ export default function NotesTabScreen() {
         visible={creditsModalVisible}
         theme={theme}
         suggestedUsd={creditsSuggestedUsd}
-        onClose={() => setCreditsModalVisible(false)}
-        onTopupCompleted={(updatedWallet) => {
-          // Automatically prompt missed-episode backfill right after topping up!
-          if (
-            updatedWallet.balanceMicros > 0 &&
-            usePineNotesStore
-              .getState()
-              .notes.some((n) => n.status === 'pending_backfill')
-          ) {
-            setTimeout(() => {
-              openBackfillPrompt().catch(() => {});
-            }, 350);
-          }
-        }}
+        onClose={closeCreditsModal}
+        onTopupCompleted={handleTopupCompleted}
+        onDismissed={handleCreditsDismissed}
       />
 
       {/* Automatic Post-Top-Up Queued Episodes Prompt Modal */}
@@ -1462,7 +1575,9 @@ export default function NotesTabScreen() {
         visible={backfillModalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setBackfillModalVisible(false)}
+        onRequestClose={() => {
+          if (!runningBackfill) setBackfillModalVisible(false);
+        }}
       >
         <Pressable
           style={styles.modalBackdrop}
@@ -1474,6 +1589,7 @@ export default function NotesTabScreen() {
               {
                 backgroundColor: theme.colors.surfaceElevated,
                 borderColor: theme.colors.border,
+                ...horizontalSafePadding(insets, BACKFILL_DIALOG_PADDING),
                 paddingBottom: Math.max(18, insets.bottom + 8),
               },
             ]}
@@ -1487,15 +1603,18 @@ export default function NotesTabScreen() {
               <TouchableOpacity
                 disabled={runningBackfill}
                 onPress={() => setBackfillModalVisible(false)}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Not now, keep episodes queued"
+                accessibilityState={{ disabled: runningBackfill }}
               >
                 <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
               </TouchableOpacity>
             </View>
 
             <Text style={[styles.dialogSub, { color: theme.colors.textSecondary }]}>
-              You have {counts.pendingBackfill} queued episode
-              {counts.pendingBackfill === 1 ? '' : 's'} from listening while your balance was
-              $0.00.
+              {counts.pendingBackfill} episode{counts.pendingBackfill === 1 ? ' is' : 's are'}{' '}
+              waiting for notes from when your balance was $0.00.
             </Text>
 
             {estimatingBackfill ? (
@@ -1559,7 +1678,12 @@ export default function NotesTabScreen() {
                   </Text>
                 </View>
               </View>
+            ) : backfillEstimateError ? (
+              renderEstimateRetry(backfillEstimateError, theme.colors.destructive)
             ) : null}
+            {!estimatingBackfill && backfillEstimate?.fallbackError
+              ? renderEstimateRetry(ESTIMATE_FALLBACK_NOTICE, theme.colors.warning)
+              : null}
 
             {backfillEstimate &&
             wallet.balanceMicros < backfillEstimate.totalEstimatedMicros ? (
@@ -1599,13 +1723,12 @@ export default function NotesTabScreen() {
                       fontSize: 15,
                     }}
                   >
-                    Process Queued (~
                     {backfillEstimate
-                      ? formatUsdFromMicros(backfillEstimate.totalEstimatedMicros, {
-                          showSubCent: true,
-                        })
-                      : '$0.00'}
-                    )
+                      ? `Process Queued (~${formatUsdFromMicros(
+                          backfillEstimate.totalEstimatedMicros,
+                          { showSubCent: true }
+                        )})`
+                      : 'Process Queued'}
                   </Text>
                 )}
               </TouchableOpacity>
@@ -1666,6 +1789,7 @@ export default function NotesTabScreen() {
             {
               backgroundColor: theme.colors.background,
               paddingTop: Math.max(insets.top + 12, 20),
+              ...horizontalSafePadding(insets),
             },
           ]}
         >
@@ -1678,7 +1802,11 @@ export default function NotesTabScreen() {
             <Text style={[styles.pickerTitle, { color: theme.colors.text }]}>
               Capture Episode Notes
             </Text>
-            <TouchableOpacity onPress={() => setCapturePickerVisible(false)}>
+            <TouchableOpacity
+              onPress={() => setCapturePickerVisible(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Close episode picker"
+            >
               <Text style={{ color: theme.colors.accent, fontSize: 16, fontWeight: '600' }}>
                 Close
               </Text>
@@ -1690,6 +1818,7 @@ export default function NotesTabScreen() {
               value={captureSearch}
               onChangeText={setCaptureSearch}
               placeholder="Filter episodes by title or podcast…"
+              accessibilityLabel="Filter episodes to capture"
               placeholderTextColor={theme.colors.textTertiary}
               style={[
                 styles.pickerSearchInput,
@@ -1820,20 +1949,6 @@ const styles = StyleSheet.create({
   headerSettingsBtn: {
     padding: 4,
   },
-  headerBalancePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  headerBalanceText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
   listContent: {
     paddingHorizontal: 14,
     paddingTop: 10,
@@ -1906,6 +2021,25 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   dateChipText: { fontSize: 11, fontWeight: '700' },
+  estimateErrorText: { fontSize: 13.5, textAlign: 'center' },
+  estimateRetryBtn: {
+    marginTop: 10,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  queuedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  queuedBannerText: { flex: 1, fontSize: 13, fontWeight: '500' },
+  queuedBannerAction: { fontSize: 13, fontWeight: '700' },
   chipsRow: {
     flexDirection: 'row',
     gap: 8,
@@ -2110,7 +2244,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 18,
     borderTopRightRadius: 18,
     borderTopWidth: StyleSheet.hairlineWidth,
-    padding: 18,
+    padding: BACKFILL_DIALOG_PADDING,
     gap: 12,
   },
   dialogHeaderRow: {

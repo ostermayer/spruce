@@ -1,0 +1,223 @@
+/**
+ * Pure library edits used by the store: bulk played/unplayed marks, the undo snapshot for a
+ * swipe Delete, removing a deleted episode from manual playlists, adding the Imported
+ * Media container exactly once, show settings, refreshed episodes and playlist edits applied
+ * to the live record, and the anchors a show restored from a backup keeps.
+ * Zero React Native / Expo imports so the edits stay unit-testable in Node.
+ */
+
+import {
+  Episode,
+  GlobalSettings,
+  Playlist,
+  Podcast,
+  PodcastOverrideSettings,
+} from '../../models/types';
+
+/** How long the swipe-Delete Undo stays on screen before the file is deleted. */
+export const DISMISS_UNDO_WINDOW_MS = 5_000;
+
+/**
+ * Marking unplayed must also reset an unplayed episode that has a saved position, and
+ * brings a backlog episode (older than the subscription) into Unplayed.
+ */
+export function needsPlayedStateChange(
+  episode: Pick<Episode, 'isPlayed' | 'positionMs'>,
+  played: boolean,
+  isBacklog = false
+): boolean {
+  if (played) return !episode.isPlayed;
+  return episode.isPlayed || episode.positionMs > 0 || isBacklog;
+}
+
+export function withPlayedState(episode: Episode, played: boolean, nowMs: number): Episode {
+  return {
+    ...episode,
+    isPlayed: played,
+    playedAt: played ? nowMs : undefined,
+    positionMs: played ? episode.durationMs || episode.positionMs : 0,
+    updatedAt: nowMs,
+  };
+}
+
+export function applyBulkPlayedState(
+  episodes: Episode[],
+  isTarget: (episode: Episode) => boolean,
+  played: boolean,
+  nowMs: number,
+  isBacklog: (episode: Episode) => boolean = () => false
+): { episodes: Episode[]; changed: Episode[] } {
+  const changed: Episode[] = [];
+  const next = episodes.map((ep) => {
+    if (!isTarget(ep) || !needsPlayedStateChange(ep, played, isBacklog(ep))) return ep;
+    const updated = withPlayedState(ep, played, nowMs);
+    changed.push(updated);
+    return updated;
+  });
+  return { episodes: changed.length > 0 ? next : episodes, changed };
+}
+
+export interface DismissSnapshot {
+  episodeId: string;
+  isPlayed: boolean;
+  playedAt?: number;
+  positionMs: number;
+  /** The revision before the swipe: an untouched back-catalogue episode has none. */
+  updatedAt?: number;
+  /** Position in the play queue before the swipe, or -1. */
+  queueIndex: number;
+  /** Pear or gPodder was on, so the swipe's played state may have left the device. */
+  syncOnAtSwipe: boolean;
+}
+
+/**
+ * `livePositionMs` is the player's position when the episode is the one playing: the row's
+ * own position is only written at intervals, so it lags behind.
+ */
+export function captureDismissSnapshot(
+  episode: Episode,
+  context: { livePositionMs?: number; queueIds?: readonly string[]; syncOn?: boolean } = {}
+): DismissSnapshot {
+  const live = context.livePositionMs;
+  return {
+    episodeId: episode.id,
+    isPlayed: episode.isPlayed,
+    playedAt: episode.playedAt,
+    positionMs: live !== undefined && live > 0 ? live : episode.positionMs,
+    updatedAt: episode.updatedAt,
+    queueIndex: context.queueIds ? context.queueIds.indexOf(episode.id) : -1,
+    syncOnAtSwipe: context.syncOn ?? false,
+  };
+}
+
+/** True when Pear or gPodder sends episode states off this device. */
+export function syncCarriesEpisodeStates(
+  settings: Pick<GlobalSettings, 'pearSync' | 'gpodder'>
+): boolean {
+  const pearPaired = settings.pearSync.enabled && settings.pearSync.hasSyncKey;
+  return pearPaired || settings.gpodder.enabled;
+}
+
+/**
+ * Undo restores the exact played state, resume position and revision the swipe replaced:
+ * any revision counts as a listener touch, which would move an untouched back-catalogue
+ * episode into Unplayed. When sync may already carry the swipe's played state, the revision
+ * moves forward instead, because an older one would lose to it and the next sync would
+ * mark the episode played again.
+ */
+export function restoreDismissSnapshot(
+  episode: Episode,
+  snapshot: DismissSnapshot,
+  revision: { nowMs: number; syncOn: boolean }
+): Episode {
+  const mayHaveSynced = snapshot.syncOnAtSwipe || revision.syncOn;
+  return {
+    ...episode,
+    isPlayed: snapshot.isPlayed,
+    playedAt: snapshot.playedAt,
+    positionMs: snapshot.positionMs,
+    updatedAt: mayHaveSynced ? revision.nowMs : snapshot.updatedAt,
+  };
+}
+
+/**
+ * A show's settings edit, applied to the live record so fields another writer changed
+ * meanwhile (a refresh's cache headers, a followed feed move) are kept. Only a password
+ * edit changes `hasPassword`: the secret itself lives in the Keychain.
+ */
+export function withPodcastSettingsPatch(
+  podcast: Podcast,
+  patch: Partial<PodcastOverrideSettings>,
+  edit: { hasPassword?: boolean; revision: number }
+): Podcast {
+  return {
+    ...podcast,
+    updatedAt: edit.revision,
+    settings: {
+      ...podcast.settings,
+      ...patch,
+      hasPassword: edit.hasPassword ?? podcast.settings.hasPassword,
+    },
+  };
+}
+
+/**
+ * A refresh owns the feed's fields; the settings, their revision and the subscribe time stay
+ * as they are live, so a settings edit made during the refresh's writes survives. Returns
+ * the refreshed record itself when nothing changed meanwhile.
+ */
+export function withLiveShowSettings(refreshed: Podcast, live: Podcast): Podcast {
+  const unchanged =
+    refreshed.settings === live.settings &&
+    refreshed.updatedAt === live.updatedAt &&
+    refreshed.subscribedAt === live.subscribedAt;
+  if (unchanged) return refreshed;
+  return {
+    ...refreshed,
+    settings: live.settings,
+    updatedAt: live.updatedAt,
+    subscribedAt: live.subscribedAt,
+  };
+}
+
+/**
+ * A refresh rebuilds its show from the episodes it started with. One added to the show while
+ * it ran (downloaded back from the Archive) is not in the feed, so it is kept as it is live.
+ * One the refresh started with stays the refresh's to keep or leave out.
+ */
+export function withEpisodesAddedDuringRefresh(
+  refreshed: Episode[],
+  liveShowEpisodes: readonly Episode[],
+  idsAtStart: ReadonlySet<string>
+): Episode[] {
+  const refreshedIds = new Set(refreshed.map((episode) => episode.id));
+  const added = liveShowEpisodes.filter(
+    (episode) => !idsAtStart.has(episode.id) && !refreshedIds.has(episode.id)
+  );
+  return added.length > 0 ? [...refreshed, ...added] : refreshed;
+}
+
+/** A playlist edit, applied to the live record so overlapping edits build on each other. */
+export function withPlaylistPatch(
+  playlist: Playlist,
+  patch: Partial<Playlist>,
+  nowMs: number
+): Playlist {
+  return { ...playlist, ...patch, updatedAt: nowMs };
+}
+
+/**
+ * A show restored from a backup keeps its original subscribe time, so "Newest only" stays
+ * anchored to it, and its settings revision, so untouched defaults (revision 0) never beat
+ * another device's real edits.
+ */
+export function restoredShowAnchors(show: Pick<Podcast, 'subscribedAt' | 'updatedAt'>): {
+  remoteSubscribedAt: number | undefined;
+  remoteUpdatedAt: number | undefined;
+} {
+  return { remoteSubscribedAt: show.subscribedAt || undefined, remoteUpdatedAt: show.updatedAt };
+}
+
+export function removeEpisodeFromPlaylists(
+  playlists: Playlist[],
+  episodeId: string,
+  nowMs: number
+): { playlists: Playlist[]; changed: Playlist[] } {
+  const changed: Playlist[] = [];
+  const next = playlists.map((pl) => {
+    if (!pl.manualEpisodeIds.includes(episodeId)) return pl;
+    const updated: Playlist = {
+      ...pl,
+      manualEpisodeIds: pl.manualEpisodeIds.filter((id) => id !== episodeId),
+      updatedAt: nowMs,
+    };
+    changed.push(updated);
+    return updated;
+  });
+  return { playlists: changed.length > 0 ? next : playlists, changed };
+}
+
+/** Two overlapping imports both create the container; only the first may be kept. */
+export function appendPodcastOnce(podcasts: Podcast[], podcast: Podcast): Podcast[] {
+  return podcasts.some((p) => p.id === podcast.id) ? podcasts : [...podcasts, podcast];
+}

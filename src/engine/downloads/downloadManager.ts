@@ -5,12 +5,22 @@
  *  - Coalesced, cached network state (never stampedes iOS NWPathMonitor)
  *  - Configurable bounded download concurrency (`1..3`) with episode-keyed cancellable waiters
  *  - Slot-leak-proof try/finally around every post-acquire operation
- *  - Unique per-transfer `.part` temp files promoted atomically on completion (zero file corruption!)
+ *  - One stable `<id>.part` file per episode, promoted atomically on completion
+ *  - Pause keeps the partial file and its resume state; only Cancel/Delete discard them
+ *  - Empty or HTML (captive portal) bodies are rejected before they become "downloaded"
  *  - No-progress stall watchdog (prevents frozen servers from wedging slots forever)
  *  - Origin-scoped HTTPS Basic Auth and Android `content://` safe reading
  */
 
-import { Directory, DownloadTask, File, Paths } from 'expo-file-system';
+import {
+  Directory,
+  DownloadPauseState,
+  DownloadProgress,
+  DownloadTask,
+  DownloadTaskOptions,
+  File,
+  Paths,
+} from 'expo-file-system';
 import * as Network from 'expo-network';
 import * as Sharing from 'expo-sharing';
 import { Episode, MediaType, Podcast } from '../../models/types';
@@ -30,6 +40,15 @@ import {
   NetworkBlockKind,
   SimpleNetworkState,
 } from './networkPolicy';
+import { DownloadSlotGate } from './downloadSlots';
+import {
+  mediaFileBaseName,
+  partFileName,
+  resumeStateFileName,
+  selectStalePartFiles,
+  shouldSniffDownloadForHtml,
+  validateDownloadedPayload,
+} from './transferPolicy';
 
 export { isHlsStreamUrl };
 
@@ -39,68 +58,44 @@ const PEAR_DIR_NAME = 'pine_pear_store';
 const NETWORK_CACHE_TTL_MS = 2500;
 const STALL_WATCHDOG_MS = 180_000; // 3 minutes without progress -> cancel & fail cleanly
 
-interface ActiveTransfer {
-  task: DownloadTask;
+interface TransferEntry {
   token: number;
-  partFile: File;
+  task: DownloadTask | null;
+  /** Resolves once the transfer settled; a new attempt waits for a stopping one. */
+  settled: Promise<void>;
 }
 
-interface QueuedSlotWaiter {
-  episodeId: string;
-  token: number;
-  resolve: (acquired: boolean) => void;
-}
-
-const activeTransfers = new Map<string, ActiveTransfer>();
+/** Every transfer from its first slot request until it settles, keyed by episode id. */
+const transfers = new Map<string, TransferEntry>();
 const cancelledTokens = new Set<number>();
-const pendingWaiters: QueuedSlotWaiter[] = [];
+const pausedTokens = new Set<number>();
+// Matches GlobalSettings.concurrentDownloads (1..3)
+const slotGate = new DownloadSlotGate();
+/** Partial files of URL imports in flight; the startup sweep must not touch them. */
+const activeImportPartNames = new Set<string>();
 let nextTransferToken = 1;
 
-// Configurable bounded concurrency queue (matches GlobalSettings.concurrentDownloads: 1..3)
-let maxConcurrentDownloads = 2;
-let runningSlots = 0;
-
-function pumpWaitQueue(): void {
-  while (runningSlots < maxConcurrentDownloads && pendingWaiters.length > 0) {
-    const next = pendingWaiters.shift();
-    if (!next) break;
-    if (cancelledTokens.has(next.token)) {
-      cancelledTokens.delete(next.token);
-      next.resolve(false);
-      continue;
-    }
-    runningSlots++;
-    next.resolve(true);
-  }
-}
-
 export function setMaxConcurrentDownloads(limit: number): void {
-  const clamped = Math.max(1, Math.min(3, Math.round(limit) || 2));
-  maxConcurrentDownloads = clamped;
-  pumpWaitQueue();
+  slotGate.setLimit(limit);
 }
 
 export function getActiveDownloadCount(): number {
-  return activeTransfers.size;
+  let count = 0;
+  for (const entry of transfers.values()) if (entry.task) count++;
+  return count;
 }
 
-async function acquireDownloadSlot(episodeId: string, token: number): Promise<boolean> {
-  if (cancelledTokens.has(token)) {
-    cancelledTokens.delete(token);
-    return false;
-  }
-  if (runningSlots < maxConcurrentDownloads) {
-    runningSlots++;
-    return true;
-  }
-  return new Promise<boolean>((resolve) => {
-    pendingWaiters.push({ episodeId, token, resolve });
-  });
+function isStopping(entry: TransferEntry): boolean {
+  return cancelledTokens.has(entry.token) || pausedTokens.has(entry.token);
 }
 
-function releaseDownloadSlot(): void {
-  runningSlots = Math.max(0, runningSlots - 1);
-  pumpWaitQueue();
+/** An attempt stopped before its native transfer began; a Cancel also drops earlier bytes. */
+function stoppedBeforeTransfer(episodeId: string, entry: TransferEntry): DownloadOutcome {
+  if (cancelledTokens.has(entry.token)) {
+    discardPartialTransfer(episodeId);
+    return { cancelled: true };
+  }
+  return { cancelled: true, paused: true };
 }
 
 function getMediaDirectory(): Directory {
@@ -109,6 +104,11 @@ function getMediaDirectory(): Directory {
     dir.create({ intermediates: true, idempotent: true });
   }
   return dir;
+}
+
+/** Current absolute URI of the media folder; iOS can move it when the app updates. */
+export function getMediaDirectoryUri(): string {
+  return getMediaDirectory().uri;
 }
 
 function getExportDirectory(): Directory {
@@ -211,9 +211,18 @@ export interface DownloadCallbacks {
 
 export interface DownloadOutcome {
   cancelled: boolean;
+  /** True when a pause stopped the transfer; its partial file is kept for the next attempt. */
+  paused?: boolean;
   localFileUri?: string;
   fileSizeBytes?: number;
 }
+
+export interface DownloadMediaOptions {
+  /** False for transfers the store lets skip its concurrency limit (stream caches). */
+  useSlot?: boolean;
+}
+
+const STALL_ERROR_MESSAGE = 'Download timed out (no data received for 3 minutes).';
 
 function safeDeleteFile(file: File): void {
   try {
@@ -223,172 +232,302 @@ function safeDeleteFile(file: File): void {
   }
 }
 
+function releaseTask(task: DownloadTask | null): void {
+  try {
+    task?.release();
+  } catch {
+    // ignore
+  }
+}
+
+function discardPartialTransfer(episodeId: string): void {
+  try {
+    const dir = getMediaDirectory();
+    safeDeleteFile(new File(dir, partFileName(episodeId)));
+    safeDeleteFile(new File(dir, resumeStateFileName(episodeId)));
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+interface SavedResumeState {
+  url: string;
+  fileUri: string;
+  resumeData: string;
+}
+
+function readResumeState(episodeId: string, url: string, partFile: File): DownloadPauseState | null {
+  try {
+    const file = new File(getMediaDirectory(), resumeStateFileName(episodeId));
+    if (!file.exists) return null;
+    const saved = JSON.parse(file.textSync()) as Partial<SavedResumeState>;
+    if (saved.url !== url || saved.fileUri !== partFile.uri || !saved.resumeData) return null;
+    return { url, fileUri: partFile.uri, isDirectory: false, resumeData: saved.resumeData };
+  } catch {
+    return null;
+  }
+}
+
+/** Saves resume data without request headers, so no credential is written to disk. */
+async function persistResumeState(episodeId: string, task: DownloadTask | null): Promise<void> {
+  try {
+    if (!task || task.state !== 'paused') return;
+    const { url, fileUri, resumeData } = task.savable();
+    if (!resumeData) return;
+    const saved: SavedResumeState = { url, fileUri, resumeData };
+    const file = new File(getMediaDirectory(), resumeStateFileName(episodeId));
+    file.create({ overwrite: true });
+    await file.write(JSON.stringify(saved));
+  } catch {
+    // Without saved state the next attempt starts from byte 0.
+  }
+}
+
+function buildDownloadHeaders(
+  episode: Episode,
+  podcast: Podcast | undefined,
+  feedPassword: string | undefined
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent': 'PinePodcastPlayer/1.0 (AntennaPod-Engine)',
+  };
+  const authHeader = buildScopedBasicAuthHeader(
+    episode.mediaUrl,
+    podcast?.feedUrl,
+    podcast?.settings.username,
+    feedPassword
+  );
+  if (authHeader) headers.Authorization = authHeader;
+  return headers;
+}
+
+function createStallWatchdog(onStall: () => void) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stalled = false;
+  const stop = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+  const kick = () => {
+    stop();
+    timer = setTimeout(() => {
+      stalled = true;
+      try {
+        onStall();
+      } catch {
+        // ignore
+      }
+    }, STALL_WATCHDOG_MS);
+  };
+  return { kick, stop, isStalled: () => stalled };
+}
+
+/** Captive portals and login pages answer 200 with an HTML body; never keep one as media. */
+async function assertMediaPayload(file: File): Promise<void> {
+  const sizeBytes = file.size || 0;
+  let leadingText: string | undefined;
+  if (shouldSniffDownloadForHtml(sizeBytes)) {
+    try {
+      leadingText = await file.text();
+    } catch {
+      // Binary media does not decode as UTF-8 text, so it is not HTML.
+    }
+  }
+  const verdict = validateDownloadedPayload({ sizeBytes, leadingText });
+  if (!verdict.ok) throw new Error(verdict.error);
+}
+
+/** Resumes from saved state when it matches this URL; otherwise starts at byte 0. */
+async function startOrResumeTask(
+  episodeId: string,
+  url: string,
+  partFile: File,
+  taskOptions: DownloadTaskOptions,
+  entry: TransferEntry,
+  mustStop: () => boolean
+): Promise<File | null> {
+  const saved = readResumeState(episodeId, url, partFile);
+  if (saved) {
+    try {
+      entry.task = DownloadTask.fromSavable(saved, taskOptions);
+      return await entry.task.resumeAsync();
+    } catch (err) {
+      if (mustStop()) throw err;
+      releaseTask(entry.task);
+      entry.task = null;
+    }
+  }
+  discardPartialTransfer(episodeId);
+  entry.task = new DownloadTask(url, partFile, taskOptions);
+  return entry.task.downloadAsync();
+}
+
+async function promoteToFinalFile(
+  resultFile: File,
+  episode: Episode,
+  mediaDir: Directory
+): Promise<DownloadOutcome> {
+  await assertMediaPayload(resultFile);
+  const ext = inferExtension(episode.mediaUrl, episode.mimeType, episode.mediaType);
+  const finalFile = new File(mediaDir, `${mediaFileBaseName(episode.id)}${ext}`);
+  safeDeleteFile(finalFile);
+  await resultFile.move(finalFile);
+  discardPartialTransfer(episode.id);
+  return {
+    cancelled: false,
+    localFileUri: finalFile.uri,
+    fileSizeBytes: finalFile.size || episode.fileSizeBytes || 0,
+  };
+}
+
+async function runTransfer(
+  episode: Episode,
+  podcast: Podcast | undefined,
+  feedPassword: string | undefined,
+  callbacks: DownloadCallbacks,
+  entry: TransferEntry
+): Promise<DownloadOutcome> {
+  const { token } = entry;
+  if (isStopping(entry)) return { cancelled: true, paused: !cancelledTokens.has(token) };
+  const mediaDir = getMediaDirectory();
+  const partFile = new File(mediaDir, partFileName(episode.id));
+  const watchdog = createStallWatchdog(() => entry.task?.cancel());
+  const onProgress = (data: DownloadProgress) => {
+    if (isStopping(entry)) return;
+    watchdog.kick();
+    const ratio =
+      data.totalBytes > 0 ? Math.min(1, Math.max(0, data.bytesWritten / data.totalBytes)) : 0;
+    callbacks.onProgress(ratio, data.bytesWritten, data.totalBytes);
+  };
+  const taskOptions = { headers: buildDownloadHeaders(episode, podcast, feedPassword), onProgress };
+  const mustStop = () => isStopping(entry) || watchdog.isStalled();
+  try {
+    watchdog.kick();
+    const result = await startOrResumeTask(episode.id, episode.mediaUrl, partFile, taskOptions, entry, mustStop);
+    watchdog.stop();
+    if (watchdog.isStalled()) throw new Error(STALL_ERROR_MESSAGE);
+    if (cancelledTokens.has(token)) {
+      discardPartialTransfer(episode.id);
+      return { cancelled: true };
+    }
+    if (!result) {
+      await persistResumeState(episode.id, entry.task);
+      return { cancelled: true, paused: pausedTokens.has(token) };
+    }
+    return await promoteToFinalFile(result, episode, mediaDir);
+  } catch (err) {
+    watchdog.stop();
+    if (pausedTokens.has(token) && !cancelledTokens.has(token)) {
+      return { cancelled: true, paused: true };
+    }
+    discardPartialTransfer(episode.id);
+    if (watchdog.isStalled()) throw new Error(STALL_ERROR_MESSAGE);
+    if (cancelledTokens.has(token) || entry.task?.state === 'cancelled') return { cancelled: true };
+    throw err;
+  } finally {
+    watchdog.stop();
+    releaseTask(entry.task);
+  }
+}
+
 export async function downloadEpisodeMedia(
   episode: Episode,
   podcast: Podcast | undefined,
   feedPassword: string | undefined,
-  callbacks: DownloadCallbacks
+  callbacks: DownloadCallbacks,
+  options: DownloadMediaOptions = {}
 ): Promise<DownloadOutcome> {
   if (isHlsStreamUrl(episode.mediaUrl, episode.mimeType)) {
     throw new Error(
       'Adaptive HLS video streams (.m3u8) play directly online and cannot be downloaded as a single file.'
     );
   }
+  const prior = transfers.get(episode.id);
   // Never start a duplicate native transfer for the same episode
-  if (
-    activeTransfers.has(episode.id) ||
-    pendingWaiters.some((w) => w.episodeId === episode.id)
-  ) {
-    return { cancelled: true };
-  }
+  if (prior && !isStopping(prior)) return { cancelled: true };
 
-  const token = nextTransferToken++;
-  const acquired = await acquireDownloadSlot(episode.id, token);
-  if (!acquired) {
-    return { cancelled: true };
-  }
-
-  // EVERYTHING after acquiring a slot lives inside try/finally so a slot can NEVER leak!
-  let task: DownloadTask | null = null;
-  let partFile: File | null = null;
-  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-  let stalledByWatchdog = false;
-
-  const resetWatchdog = () => {
-    if (watchdogTimer) clearTimeout(watchdogTimer);
-    watchdogTimer = setTimeout(() => {
-      stalledByWatchdog = true;
-      try {
-        task?.cancel();
-      } catch {
-        // ignore
-      }
-    }, STALL_WATCHDOG_MS);
-  };
-
+  let markSettled: () => void = () => {};
+  const settled = new Promise<void>((resolve) => {
+    markSettled = resolve;
+  });
+  // Registered before any wait, so a Cancel or Pause during the wait stops this attempt.
+  const entry: TransferEntry = { token: nextTransferToken++, task: null, settled };
+  transfers.set(episode.id, entry);
   try {
-    if (cancelledTokens.has(token) || activeTransfers.has(episode.id)) {
-      return { cancelled: true };
-    }
-
-    const mediaDir = getMediaDirectory();
-    const ext = inferExtension(episode.mediaUrl, episode.mimeType, episode.mediaType);
-    const safeBase = episode.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const finalFile = new File(mediaDir, `${safeBase}${ext}`);
-    // Write to an isolated per-transfer temp file so concurrent retries/cancels can never corrupt finalFile!
-    partFile = new File(mediaDir, `${safeBase}.${token}.part`);
-    safeDeleteFile(partFile);
-
-    const headers: Record<string, string> = {
-      'User-Agent': 'PinePodcastPlayer/1.0 (AntennaPod-Engine)',
-    };
-    const authHeader = buildScopedBasicAuthHeader(
-      episode.mediaUrl,
-      podcast?.feedUrl,
-      podcast?.settings.username,
-      feedPassword
-    );
-    if (authHeader) {
-      headers.Authorization = authHeader;
-    }
-
-    task = new DownloadTask(episode.mediaUrl, partFile, {
-      headers,
-      onProgress: (data) => {
-        if (cancelledTokens.has(token)) return;
-        resetWatchdog();
-        const ratio =
-          data.totalBytes > 0
-            ? Math.min(1, Math.max(0, data.bytesWritten / data.totalBytes))
-            : 0;
-        callbacks.onProgress(ratio, data.bytesWritten, data.totalBytes);
-      },
-    });
-
-    activeTransfers.set(episode.id, { task, token, partFile });
-    resetWatchdog();
-
-    const resultFile = await task.downloadAsync();
-    if (watchdogTimer) {
-      clearTimeout(watchdogTimer);
-      watchdogTimer = null;
-    }
-
-    if (stalledByWatchdog) {
-      safeDeleteFile(partFile);
-      throw new Error('Download timed out (no data received for 3 minutes).');
-    }
-
-    if (cancelledTokens.has(token) || task.state === 'cancelled' || !resultFile) {
-      safeDeleteFile(partFile);
-      return { cancelled: true };
-    }
-
-    // Atomically promote completed `.part` file into the final media path
-    safeDeleteFile(finalFile);
-    await resultFile.move(finalFile);
-
-    const size = finalFile.size || episode.fileSizeBytes || 0;
-    return {
-      cancelled: false,
-      localFileUri: finalFile.uri,
-      fileSizeBytes: size,
-    };
-  } catch (err) {
-    if (partFile) safeDeleteFile(partFile);
-    if (stalledByWatchdog) {
-      throw new Error('Download timed out (no data received for 3 minutes).');
-    }
-    if (cancelledTokens.has(token) || task?.state === 'cancelled') {
-      return { cancelled: true };
-    }
-    throw err;
-  } finally {
-    if (watchdogTimer) {
-      clearTimeout(watchdogTimer);
-      watchdogTimer = null;
-    }
-    const current = activeTransfers.get(episode.id);
-    if (current?.token === token) {
-      activeTransfers.delete(episode.id);
-    }
-    cancelledTokens.delete(token);
+    // A pausing or cancelling transfer still owns the partial file; wait until it settles.
+    if (prior) await prior.settled;
+    if (isStopping(entry)) return stoppedBeforeTransfer(episode.id, entry);
+    const lease = await slotGate.acquire(episode.id, { useSlot: options.useSlot !== false });
+    if (!lease.acquired) return stoppedBeforeTransfer(episode.id, entry);
     try {
-      task?.release();
-    } catch {
-      // ignore
+      return await runTransfer(episode, podcast, feedPassword, callbacks, entry);
+    } finally {
+      lease.release();
     }
-    releaseDownloadSlot();
+  } finally {
+    if (transfers.get(episode.id) === entry) transfers.delete(episode.id);
+    cancelledTokens.delete(entry.token);
+    pausedTokens.delete(entry.token);
+    markSettled();
   }
 }
 
+/** The user's Cancel or Delete: stop the transfer and discard its partial data. */
 export function cancelEpisodeDownload(episodeId: string): void {
-  // Cancel any pending slot waiter immediately
-  for (let i = pendingWaiters.length - 1; i >= 0; i--) {
-    if (pendingWaiters[i].episodeId === episodeId) {
-      const [waiter] = pendingWaiters.splice(i, 1);
-      cancelledTokens.add(waiter.token);
-      waiter.resolve(false);
-    }
+  const entry = transfers.get(episodeId);
+  if (!entry) {
+    discardPartialTransfer(episodeId);
+    return;
   }
-
-  const active = activeTransfers.get(episodeId);
-  if (!active) return;
-  cancelledTokens.add(active.token);
+  cancelledTokens.add(entry.token);
+  slotGate.cancelWaiters(episodeId);
   try {
-    active.task.cancel();
+    entry.task?.cancel();
   } catch {
     // ignore
   }
-  activeTransfers.delete(episodeId);
-  // Temp `.part` cleanup runs safely once downloadAsync settles in finally/catch
+  // The partial file is deleted once the transfer settles.
+}
+
+/**
+ * Network blocks and the queue pause: stop the transfer but keep its partial file and
+ * resume state, so the next attempt continues where this one stopped.
+ */
+export function pauseEpisodeDownload(episodeId: string): void {
+  const entry = transfers.get(episodeId);
+  if (!entry || cancelledTokens.has(entry.token)) return;
+  pausedTokens.add(entry.token);
+  slotGate.cancelWaiters(episodeId);
+  try {
+    entry.task?.pause();
+  } catch {
+    // The transfer already finished or failed; it settles on its own.
+  }
 }
 
 export function isDownloadActive(episodeId: string): boolean {
-  return (
-    activeTransfers.has(episodeId) ||
-    pendingWaiters.some((w) => w.episodeId === episodeId)
-  );
+  return transfers.has(episodeId);
+}
+
+/**
+ * Deletes partial files left by killed or abandoned transfers. Partial files of episodes
+ * that are still queued are kept so those downloads resume.
+ */
+export function sweepStalePartFiles(resumableEpisodeIds: Iterable<string>): number {
+  try {
+    const keep = new Set(resumableEpisodeIds);
+    for (const id of transfers.keys()) keep.add(id);
+    const files = getMediaDirectory()
+      .list()
+      .filter((entry): entry is File => entry instanceof File)
+      .filter((file) => !activeImportPartNames.has(file.name));
+    const stale = new Set(selectStalePartFiles(files.map((f) => f.name), keep));
+    const doomed = files.filter((file) => stale.has(file.name));
+    doomed.forEach(safeDeleteFile);
+    return doomed.length;
+  } catch {
+    return 0;
+  }
 }
 
 export function deleteLocalMediaFile(localFileUri?: string): void {
@@ -523,6 +662,7 @@ export async function downloadDirectMediaToLibrary(params: {
   const partFile = new File(mediaDir, `imported_${safeBase}.part`);
   const finalFile = new File(mediaDir, `imported_${safeBase}${meta.extension}`);
   safeDeleteFile(partFile);
+  activeImportPartNames.add(partFile.name);
 
   let task: DownloadTask | null = null;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -602,6 +742,7 @@ export async function downloadDirectMediaToLibrary(params: {
     safeDeleteFile(partFile);
     throw err;
   } finally {
+    activeImportPartNames.delete(partFile.name);
     if (watchdogTimer) clearTimeout(watchdogTimer);
     try {
       task?.release();

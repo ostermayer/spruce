@@ -20,6 +20,7 @@ import {
 } from '../../theme/theme';
 import { GroupedSection } from '../../components/DowncastUI';
 import { AccentTintId, ThemePreference } from '../../models/types';
+import { useReadableContentStyle } from '../../components/safeLayout';
 
 /**
  * Appearance & Style Changer:
@@ -32,6 +33,7 @@ export default function AppearanceSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const theme = usePineTheme();
+  const readableContent = useReadableContentStyle();
 
   const currentAccent: AccentTintId = settings.accentTint ?? 'pine';
   const currentBase: ThemePreference = settings.theme ?? 'system';
@@ -60,7 +62,7 @@ export default function AppearanceSettingsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, readableContent]}
     >
       {/* Live Mini Preview Card */}
       <View

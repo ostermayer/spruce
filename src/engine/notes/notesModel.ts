@@ -16,6 +16,10 @@
  *    the top matching candidate excerpts (<=12, <=1200 chars each) to `/search-rerank`.
  */
 
+import { classifyFeedPrivacy } from '../discovery/feedPrivacy';
+import { formatTopupLimitUsd } from './topupAmount';
+import { foldCharacters } from '../search/localSearch';
+
 export const DEFAULT_NOTES_API_URL = 'https://spruceapp.fm/api/notes';
 export const NOTES_CREDIT_KEY_STORAGE_KEY = 'pine_notes_credit_key_v1';
 export const NOTES_WALLET_META_KEY = 'pine_notes_wallet_meta_v1';
@@ -30,6 +34,14 @@ export const MAX_TOPUP_USD = 100;
 export const NOTES_TOPUP_POLL_INTERVAL_MS = 3_000;
 export const NOTES_JOB_POLL_INTERVAL_MS = 2_500;
 export const NOTES_FETCH_TIMEOUT_MS = 20_000;
+// Per-endpoint deadlines sit above the server's worst case. The server keeps the fee for
+// work it finishes, so a client that gives up first pays for an answer it never sees.
+/** Search: two language-model providers at 20 s each on failover, plus network margin. */
+export const NOTES_SEARCH_TIMEOUT_MS = 45_000;
+/** Clip: 120 s audio download plus 120 s ffmpeg trim, plus network margin. */
+export const NOTES_CLIP_TIMEOUT_MS = 255_000;
+/** Archive store: up to 300 s audio download plus the bucket upload, inside one request. */
+export const NOTES_ARCHIVE_STORE_TIMEOUT_MS = 360_000;
 export const OBSIDIAN_URL_MAX_CHARS = 12_000;
 export const MAX_RERANK_CANDIDATES = 12;
 export const MAX_RERANK_EXCERPT_CHARS = 1_200;
@@ -147,6 +159,11 @@ export interface EpisodeNote {
   audioHash?: string;
   notesMarkdown: string;
   localMdFilename?: string;
+  /**
+   * The show is subscribed with a username or password, so its URLs look public but
+   * are not. Not stored: the notes service sets it from the library before exporting.
+   */
+  authenticatedFeed?: boolean;
 
   costMicros?: number;
   cachedHit?: boolean;
@@ -211,19 +228,55 @@ export const EMPTY_NOTES_WALLET: NotesWalletState = {
 };
 
 export interface NotesPreferences {
+  /** Paid notes for every episode listened to. Opt-in: off for new installs. */
   autoCaptureListened: boolean;
   aiSearchEnabled: boolean;
   skipPrivateFeeds: boolean;
   /** Canonicalized feed URLs of podcasts the user never wants transcribed. */
   excludedFeedUrls: string[];
+  /** The listener has seen and accepted the cost of a manual "Capture notes" once. */
+  manualCaptureCostConfirmed: boolean;
 }
 
 export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
-  autoCaptureListened: true,
+  autoCaptureListened: false,
   aiSearchEnabled: true,
   skipPrivateFeeds: true,
   excludedFeedUrls: [],
+  manualCaptureCostConfirmed: false,
 };
+
+/**
+ * Preferences as stored, with defaults for missing keys. Automatic notes became opt-in;
+ * an install that never stored the setting but already holds a credit key has been getting
+ * automatic notes (the old default), so it keeps them. A stored value always wins.
+ */
+export function resolveStoredNotesPreferences(
+  stored: Partial<NotesPreferences> | null,
+  hasCreditKey: boolean
+): NotesPreferences {
+  const autoCaptureListened =
+    typeof stored?.autoCaptureListened === 'boolean' ? stored.autoCaptureListened : hasCreditKey;
+  return {
+    ...DEFAULT_NOTES_PREFERENCES,
+    ...stored,
+    autoCaptureListened,
+    excludedFeedUrls: normalizeExcludedFeedUrls(stored?.excludedFeedUrls),
+  };
+}
+
+export type ManualCaptureStep = 'capture' | 'confirm_cost';
+
+/**
+ * A manual "Capture notes" shows its cost once. Without credits it goes straight to the
+ * capture, which ends at Add credits, so there is no cost to confirm yet.
+ */
+export function manualCaptureStep(params: {
+  hasCredits: boolean;
+  costConfirmed: boolean;
+}): ManualCaptureStep {
+  return params.hasCredits && !params.costConfirmed ? 'confirm_cost' : 'capture';
+}
 
 export interface NotesHealthInfo {
   ok: boolean;
@@ -286,6 +339,8 @@ export interface BackfillEstimateResult {
   freshCount: number;
   source: 'server' | 'local_estimate';
   perEpisode: BackfillPerEpisodeEstimate[];
+  /** Set when the server quote failed and this is the on-device fallback estimate. */
+  fallbackError?: string;
 }
 
 export interface QueueNoteRequestPayload {
@@ -531,6 +586,26 @@ export class NotesApiError extends Error {
     this.balanceMicros = opts?.balanceMicros;
     this.requiredMicros = opts?.requiredMicros;
   }
+}
+
+/**
+ * The server did not run the request: storage or the app was briefly unavailable (503)
+ * or the proxy could not reach it (502). A 504 is left out because the work may have run.
+ */
+const RETRYABLE_HTTP_STATUSES: ReadonlySet<number> = new Set([502, 503]);
+
+/**
+ * True when the same request may succeed later without user action: offline, rate
+ * limited, or the server was briefly unavailable.
+ */
+export function isRetryableNotesError(err: unknown): boolean {
+  if (!(err instanceof NotesApiError)) return false;
+  if (err.code === 'NETWORK' || err.code === 'RATE_LIMITED') return true;
+  return (
+    err.code === 'SERVER_ERROR' &&
+    err.statusCode !== undefined &&
+    RETRYABLE_HTTP_STATUSES.has(err.statusCode)
+  );
 }
 
 export type NotesFetchLike = (
@@ -828,6 +903,10 @@ export function isPrivateEpisodeForNotes(input: {
   } catch {
     return true;
   }
+  // The shared rules also catch membership hosts, `/private/` paths and tokens in the path.
+  if (classifyFeedPrivacy(feed, { username: input.username, hasPassword: input.hasPassword })) {
+    return true;
+  }
 
   const media = (input.mediaUrl ?? '').trim();
   if (media) {
@@ -855,6 +934,19 @@ export function isPrivateEpisodeForNotes(input: {
   }
 
   return false;
+}
+
+/**
+ * True when a note's feed or audio URL may carry subscriber credentials (query tokens,
+ * user info), points at a local file, or belongs to a password-protected show, so
+ * neither URL may leave the device in an export or share. Covers every case
+ * `isPrivateFeedUrl` (discovery) flags, through the shared `classifyFeedPrivacy` rules.
+ */
+export function isPrivateNoteSource(
+  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed'>
+): boolean {
+  if (note.authenticatedFeed) return true;
+  return isPrivateEpisodeForNotes({ feedUrl: note.feedUrl, mediaUrl: note.mediaUrl });
 }
 
 // ---------------------------------------------------------------------------
@@ -997,7 +1089,7 @@ export function shouldAutoQueueEpisodeForNotes(params: {
   isImportedMedia?: boolean;
   existingNoteStatus?: NoteStatus;
 }): {
-  action: 'queue_now' | 'record_backfill_only' | 'skip';
+  action: 'queue_now' | 'skip';
   reason: string;
 } {
   if (params.existingNoteStatus === 'ready' || params.existingNoteStatus === 'queued' || params.existingNoteStatus === 'processing') {
@@ -1032,8 +1124,9 @@ export function shouldAutoQueueEpisodeForNotes(params: {
     return { action: 'skip', reason: 'auto_capture_disabled' };
   }
 
+  // Nothing is queued silently without credits; the Notes screens offer Add credits.
   if (!hasUsableCredits(params.wallet)) {
-    return { action: 'record_backfill_only', reason: 'insufficient_credits' };
+    return { action: 'skip', reason: 'insufficient_credits' };
   }
 
   return { action: 'queue_now', reason: 'credits_available' };
@@ -1334,6 +1427,12 @@ export function generateObsidianMarkdown(
   const baseTags = ['podcast', 'spruce-notes'];
   const extraTags = (note.tags ?? []).map(sanitizeTag).filter(Boolean);
   const allTags = Array.from(new Set([...baseTags, ...extraTags]));
+  const sourceUrlLines = isPrivateNoteSource(note)
+    ? []
+    : [
+        `audio_url: ${yamlEscapeScalar(note.mediaUrl || '')}`,
+        `feed_url: ${yamlEscapeScalar(note.feedUrl || '')}`,
+      ];
 
   const frontmatterLines = [
     '---',
@@ -1342,8 +1441,7 @@ export function generateObsidianMarkdown(
     `published: ${yamlEscapeScalar(formatIsoDateOnly(note.publishedAt))}`,
     `listened_at: ${yamlEscapeScalar(formatIsoTimestamp(note.listenedAt || note.createdAt))}`,
     `episode_key: ${yamlEscapeScalar(note.episodeKey)}`,
-    `audio_url: ${yamlEscapeScalar(note.mediaUrl || '')}`,
-    `feed_url: ${yamlEscapeScalar(note.feedUrl || '')}`,
+    ...sourceUrlLines,
     'generator: "Spruce"',
     `tags: [${allTags.join(', ')}]`,
     '---',
@@ -2176,7 +2274,8 @@ export function tokenizeSearchText(
   options?: { keepStopWords?: boolean }
 ): string[] {
   if (!text) return [];
-  const rawMatches = text.toLowerCase().match(/[a-z0-9][a-z0-9'_-]*/g);
+  // Folding first lets "café" match "cafe" and a curly apostrophe match a straight one.
+  const rawMatches = foldCharacters(text).match(/[a-z0-9][a-z0-9'_-]*/g);
   if (!rawMatches) return [];
   const out: string[] = [];
   for (const raw of rawMatches) {
@@ -2231,6 +2330,42 @@ function parseIsoDateRange(raw?: SearchDateRange): SearchDateRange | undefined {
     endIso: validEnd !== undefined ? new Date(validEnd).toISOString() : undefined,
     label: raw.label,
   };
+}
+
+type NoteSearchField = ReturnType<typeof buildSearchFieldsForNote>[number] & {
+  lowerText: string;
+  /** Distinct tokens with their counts: scoring walks these, not every word. */
+  tokenCounts: Map<string, number>;
+};
+
+interface PreparedNoteSearch {
+  bookmarks: BookmarkLike[] | undefined;
+  fields: NoteSearchField[];
+  counts: Map<string, number>;
+  len: number;
+}
+
+// Notes are replaced, never mutated, so a note object's tokens never change. Caching them
+// keeps each keystroke (and Super Search's related pass) from re-tokenizing every transcript.
+const preparedNoteSearchCache = new WeakMap<EpisodeNote, PreparedNoteSearch>();
+
+function prepareNoteForSearch(note: EpisodeNote, bookmarks?: BookmarkLike[]): PreparedNoteSearch {
+  const cached = preparedNoteSearchCache.get(note);
+  if (cached && cached.bookmarks === bookmarks) return cached;
+  const counts = new Map<string, number>();
+  let len = 0;
+  const fields = buildSearchFieldsForNote(note, bookmarks).map((f) => {
+    const tokenCounts = new Map<string, number>();
+    for (const tok of f.tokens) {
+      tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1);
+      counts.set(tok, (counts.get(tok) ?? 0) + 1);
+    }
+    len += f.tokens.length;
+    return { ...f, lowerText: f.text.toLowerCase(), tokenCounts };
+  });
+  const prepared = { bookmarks, fields, counts, len };
+  preparedNoteSearchCache.set(note, prepared);
+  return prepared;
 }
 
 function buildSearchFieldsForNote(
@@ -2421,6 +2556,8 @@ export function searchNotesLocally(
     expanded?: SearchExpandResult;
     limit?: number;
     bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>;
+    /** Only notes that match no typed word, just the expansion terms (Super Search). */
+    relatedOnly?: boolean;
   }
 ): NoteSearchHit[] {
   const trimmed = query.trim();
@@ -2496,28 +2633,16 @@ export function searchNotesLocally(
   if (allQueryTokens.length === 0) return [];
 
   // Build corpus document frequency for BM25 IDF weighting
-  const fieldDocs = candidateNotes.map((note) => ({
-    note,
-    bookmarks: options?.bookmarksByEpisodeKey?.[note.episodeKey],
-    fields: buildSearchFieldsForNote(
-      note,
-      options?.bookmarksByEpisodeKey?.[note.episodeKey]
-    ),
-  }));
+  const fieldDocs = candidateNotes.map((note) => {
+    const bookmarks = options?.bookmarksByEpisodeKey?.[note.episodeKey];
+    return { note, ...prepareNoteForSearch(note, bookmarks) };
+  });
 
   const docCount = fieldDocs.length;
   const df = new Map<string, number>();
   let totalDocLen = 0;
 
-  const docTokenCounts = fieldDocs.map(({ fields }) => {
-    const counts = new Map<string, number>();
-    let len = 0;
-    for (const f of fields) {
-      len += f.tokens.length;
-      for (const tok of f.tokens) {
-        counts.set(tok, (counts.get(tok) ?? 0) + 1);
-      }
-    }
+  const docTokenCounts = fieldDocs.map(({ counts, len }) => {
     totalDocLen += len;
     for (const tok of counts.keys()) {
       df.set(tok, (df.get(tok) ?? 0) + 1);
@@ -2558,12 +2683,10 @@ export function searchNotesLocally(
       let tokenMatchedThisDoc = false;
 
       for (const field of fields) {
-        let tf = 0;
-        for (const ft of field.tokens) {
-          if (ft === token) {
-            tf += 1;
-          } else if (token.length >= 4 && ft.startsWith(token)) {
-            tf += 0.65;
+        let tf = field.tokenCounts.get(token) ?? 0;
+        if (token.length >= 4) {
+          for (const [ft, count] of field.tokenCounts) {
+            if (ft !== token && ft.startsWith(token)) tf += 0.65 * count;
           }
         }
         if (tf > 0) {
@@ -2578,6 +2701,8 @@ export function searchNotesLocally(
         primaryHitsCount += 1;
       }
     }
+
+    if (options?.relatedOnly && primaryHitsCount > 0) continue;
 
     // Explicit guest match bonus (especially when guest is listed in `peopleAndOrgs` or title)
     if (guestFilters.length > 0) {
@@ -2594,7 +2719,7 @@ export function searchNotesLocally(
     // Exact phrase match bonus
     if (phraseLower.length >= 4) {
       for (const field of fields) {
-        if (field.text.toLowerCase().includes(phraseLower)) {
+        if (field.lowerText.includes(phraseLower)) {
           score += 3.5 * field.weight;
           matchedFields.add(field.name);
         }
@@ -3237,6 +3362,7 @@ async function fetchNotesJson(
     body?: string;
     headers?: Record<string, string>;
     creditKey?: string | null;
+    timeoutMs?: number;
   },
   fetchImpl?: NotesFetchLike
 ): Promise<{
@@ -3251,7 +3377,7 @@ async function fetchNotesJson(
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), NOTES_FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? NOTES_FETCH_TIMEOUT_MS);
 
   try {
     const headers: Record<string, string> = {
@@ -3307,8 +3433,9 @@ async function fetchNotesJson(
   }
 }
 
+// Host and model names change with server config, so their generic words are hidden too.
 const TECHNICAL_MESSAGE_RE =
-  /margin|whisper|deepseek|deepinfra|fireworks|btcpay|bolt11|pine_|linode|\bs3\b|bucket|\bcache|stack|undefined|exception|ECONN|ETIMEDOUT|^[A-Z0-9_]{4,}$|[{}<>]/i;
+  /margin|whisper|deepseek|deepinfra|fireworks|\bllm\b|\bstt\b|language model|speech-to-text|provider|\bmodel\b|https?:|btcpay|bolt11|pine_|linode|\bs3\b|bucket|\bcache|stack|undefined|exception|ECONN|ETIMEDOUT|^[A-Z0-9_]{4,}$|[{}<>]/i;
 
 function isPlainFriendlyMessage(msg: string): boolean {
   if (!msg || msg.length > 160) return false;
@@ -3389,6 +3516,17 @@ function throwForNotesError(
   });
 }
 
+/**
+ * Whether top-ups can be paid. `ready` only reports transcription readiness, so it is
+ * the last fallback for older servers that send neither `configured` nor `btcpayConfigured`.
+ */
+function isTopupConfigured(health: Record<string, unknown>): boolean {
+  if (health.configured !== undefined) return Boolean(health.configured);
+  if (health.btcpayConfigured !== undefined) return Boolean(health.btcpayConfigured);
+  if (health.ready !== undefined) return Boolean(health.ready);
+  return Boolean(health.ok);
+}
+
 export async function checkNotesHealthApi(
   apiBaseUrl?: string,
   fetchImpl?: NotesFetchLike
@@ -3405,12 +3543,7 @@ export async function checkNotesHealthApi(
   }
   return {
     ok: Boolean(res.json.ok),
-    configured:
-      res.json.configured !== undefined
-        ? Boolean(res.json.configured)
-        : res.json.ready !== undefined
-          ? Boolean(res.json.ready)
-          : Boolean(res.json.btcpayConfigured ?? res.json.ok),
+    configured: isTopupConfigured(res.json),
     btcpayConfigured: Boolean(res.json.btcpayConfigured ?? res.json.configured),
     btcpayUrl: typeof res.json.btcpayUrl === 'string' ? res.json.btcpayUrl : null,
     sttProviders: toStringArray(res.json.sttProviders),
@@ -3505,17 +3638,35 @@ export async function getNotesWalletBalanceApi(
   };
 }
 
+function positiveOr(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/** Top-up limits from server pricing; the built-in limits apply when missing or invalid. */
+export function resolveTopupBounds(
+  pricing?: { minTopupUsd?: number; maxTopupUsd?: number } | null
+): { minUsd: number; maxUsd: number } {
+  const minUsd = positiveOr(pricing?.minTopupUsd, MIN_TOPUP_USD);
+  const maxUsd = positiveOr(pricing?.maxTopupUsd, MAX_TOPUP_USD);
+  return maxUsd >= minUsd
+    ? { minUsd, maxUsd }
+    : { minUsd: MIN_TOPUP_USD, maxUsd: MAX_TOPUP_USD };
+}
+
 export async function createTopupInvoiceApi(params: {
   creditKey?: string | null;
   amountUsd: number;
+  /** Server pricing limits (`wallet.pricing`); omitted fields use the built-in limits. */
+  pricing?: { minTopupUsd?: number; maxTopupUsd?: number } | null;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
 }): Promise<TopupInvoice> {
   const amountUsd = Math.round(params.amountUsd * 100) / 100;
-  if (!Number.isFinite(amountUsd) || amountUsd < MIN_TOPUP_USD || amountUsd > MAX_TOPUP_USD) {
+  const { minUsd, maxUsd } = resolveTopupBounds(params.pricing);
+  if (!Number.isFinite(amountUsd) || amountUsd < minUsd || amountUsd > maxUsd) {
     throw new NotesApiError(
       'INVALID_INPUT',
-      `Top-up amount must be between $${MIN_TOPUP_USD} and $${MAX_TOPUP_USD}.`
+      `Top-up amount must be between ${formatTopupLimitUsd(minUsd)} and ${formatTopupLimitUsd(maxUsd)}.`
     );
   }
   const validKey = params.creditKey ? normalizeCreditKey(params.creditKey) : null;
@@ -3720,7 +3871,7 @@ export async function exchangeIapTopupApi(params: {
 /**
  * Stateless backfill cost calculator (`POST /api/notes/estimate-backfill`):
  * Checks which missed episodes are already instant global cache hits vs require fresh
- * Whisper STT + DeepSeek 4.1 notes, returning the exact 50%-margin charge before billing.
+ * speech-to-text + language-model notes, returning the exact 50%-margin charge before billing.
  */
 export async function estimateBackfillApi(params: {
   episodes: BackfillEpisodeInput[];
@@ -4007,8 +4158,12 @@ export async function pollNoteJobApi(params: {
       ? st
       : 'processing';
 
+  // `/jobs` nests the note. A ready job with `note: null` means the server could not load
+  // it this time; the envelope alone would become an empty "ready" note, so leave it unset.
+  const hasNoteObject =
+    typeof j.note === 'object' && j.note !== null && !Array.isArray(j.note);
   const note =
-    status === 'ready'
+    status === 'ready' && hasNoteObject
       ? normalizeServerNotePayload(
           j,
           typeof j.episodeKey === 'string' ? j.episodeKey : undefined
@@ -4049,6 +4204,7 @@ export async function searchExpandApi(params: {
         query: params.query.trim(),
         nowIso: params.nowIso,
       }),
+      timeoutMs: NOTES_SEARCH_TIMEOUT_MS,
     },
     params.fetchImpl
   );
@@ -4137,6 +4293,7 @@ export async function searchRerankApi(params: {
         query: params.query.trim(),
         candidates: capped,
       }),
+      timeoutMs: NOTES_SEARCH_TIMEOUT_MS,
     },
     params.fetchImpl
   );
@@ -4555,8 +4712,16 @@ export interface ArchivedEpisodeItem {
   episodeKey: string;
   podcastTitle?: string;
   episodeTitle?: string;
+  /**
+   * Feed, guid and artwork: listed by the server for a public feed, or recorded when this
+   * device archived the episode. They let any device match and restore the copy.
+   */
   feedUrl?: string;
+  guid?: string;
   artworkUrl?: string;
+  /** Original publish date: listed by the server, or recorded when this device archived it. */
+  publishedAtMs?: number;
+  durationSec?: number;
   /** Stored audio size in bytes. */
   bytes: number;
   archivedAtMs: number;
@@ -4588,7 +4753,9 @@ export interface ArchiveStoreInput {
   guid?: string;
   podcastTitle?: string;
   episodeTitle?: string;
-  durationSec?: number;
+  /** Details the server keeps with this listener's copy (see doc/modules/backend.md). */
+  publishedAtMs?: number;
+  durationMs?: number;
   artworkUrl?: string;
 }
 
@@ -4654,6 +4821,65 @@ function toEpochMs(v: unknown): number | undefined {
   return undefined;
 }
 
+/** A field already in milliseconds; toEpochMs would read a date before 2001 as seconds. */
+function millisField(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : undefined;
+}
+
+// Bounds the server also applies to the details it keeps with an archived copy.
+const ARCHIVE_DETAIL_URL_MAX_CHARS = 2048;
+const ARCHIVE_DETAIL_GUID_MAX_CHARS = 512;
+const ARCHIVE_EARLIEST_PUBLISH_MS = Date.UTC(1990, 0, 1);
+// Feeds may date an episode a little ahead (time zones, scheduled posts); further is a bad clock.
+const ARCHIVE_PUBLISH_LEAD_MS = 2 * 86_400_000;
+const ARCHIVE_MAX_DURATION_SEC = 48 * 60 * 60;
+const MS_PER_SECOND = 1000;
+const WEB_URL = /^https?:\/\/\S+$/i;
+
+type ArchivedItemDetails = Pick<
+  ArchivedEpisodeItem,
+  'feedUrl' | 'guid' | 'artworkUrl' | 'publishedAtMs' | 'durationSec'
+>;
+
+function detailWebUrl(v: unknown): string | undefined {
+  const url = typeof v === 'string' ? v.trim() : '';
+  return url.length <= ARCHIVE_DETAIL_URL_MAX_CHARS && WEB_URL.test(url) ? url : undefined;
+}
+
+function detailPublishedAtMs(o: Record<string, unknown>, nowMs: number): number | undefined {
+  const ms = millisField(o.publishedAtMs) ?? toEpochMs(o.publishedAt);
+  return ms !== undefined && ms >= ARCHIVE_EARLIEST_PUBLISH_MS && ms <= nowMs + ARCHIVE_PUBLISH_LEAD_MS
+    ? ms
+    : undefined;
+}
+
+/** The server sends milliseconds; items this device saved earlier hold seconds. */
+function detailDurationSec(o: Record<string, unknown>): number | undefined {
+  const raw = typeof o.durationMs === 'number' ? o.durationMs / MS_PER_SECOND : o.durationSec;
+  const sec = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : 0;
+  return sec > 0 && sec <= ARCHIVE_MAX_DURATION_SEC ? sec : undefined;
+}
+
+/**
+ * An archived copy's optional details, each kept only when valid. The same parser reads this
+ * device's own saved list, so http and userinfo addresses pass: the server lists only https
+ * artwork and public feeds, so such an address can only be this device's own record.
+ */
+function archivedItemDetails(o: Record<string, unknown>, nowMs: number): ArchivedItemDetails {
+  const guid = typeof o.guid === 'string' ? o.guid.trim() : '';
+  const details: ArchivedItemDetails = {
+    feedUrl: detailWebUrl(o.feedUrl),
+    guid: guid && guid.length <= ARCHIVE_DETAIL_GUID_MAX_CHARS ? guid : undefined,
+    artworkUrl: detailWebUrl(o.artworkUrl),
+    publishedAtMs: detailPublishedAtMs(o, nowMs),
+    durationSec: detailDurationSec(o),
+  };
+  for (const field of Object.keys(details) as (keyof ArchivedItemDetails)[]) {
+    if (details[field] === undefined) delete details[field];
+  }
+  return details;
+}
+
 export function normalizeArchivedEpisodeItem(
   raw: unknown,
   microsPerGbMonth: number = DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH
@@ -4677,8 +4903,7 @@ export function normalizeArchivedEpisodeItem(
     episodeKey,
     podcastTitle: str(o.podcastTitle),
     episodeTitle: str(o.episodeTitle),
-    feedUrl: str(o.feedUrl),
-    artworkUrl: str(o.artworkUrl),
+    ...archivedItemDetails(o, Date.now()),
     bytes,
     archivedAtMs: toEpochMs(o.archivedAtMs ?? o.archivedAt ?? o.createdAt) ?? Date.now(),
     monthlyCostMicros:
@@ -4750,7 +4975,12 @@ export async function archiveEpisodeApi(params: {
   const base = getNotesApiUrl(params.apiBaseUrl);
   const res = await fetchNotesJson(
     `${base}/archive/store`,
-    { method: 'POST', creditKey: key, body: JSON.stringify(params.input) },
+    {
+      method: 'POST',
+      creditKey: key,
+      body: JSON.stringify(params.input),
+      timeoutMs: NOTES_ARCHIVE_STORE_TIMEOUT_MS,
+    },
     params.fetchImpl
   );
   if (!res.ok || !res.json) {

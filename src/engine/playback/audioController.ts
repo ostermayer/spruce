@@ -5,15 +5,16 @@
  * Features & Audit Hardening:
  *  - Single playback abstraction for BOTH audio and video episodes
  *  - Monotonic `sessionGeneration` token rejects stale events and superseded async loads
- *  - Real-time Overcast-style Smart Speed (Dead-Air / Silence Trimming) via native
- *    `expo-audio` `MTAudioProcessingTap` (`setAudioSamplingEnabled` + `audioSampleUpdate`)
+ *  - Real-time Overcast-style Smart Speed (Dead-Air / Silence Trimming): iOS reads levels from
+ *    the patched `MTAudioProcessingTap` via PineSystemVolume `onSmartSpeedRms`; Android (and an
+ *    unpatched iOS build) uses `setAudioSamplingEnabled` + `audioSampleUpdate`
  *  - Pending `seekTo` applied cleanly when `isLoaded === true`, and `pause()` cancels `pendingAutoPlay`
  *  - Origin-scoped Basic Auth (`buildScopedBasicAuthHeader`)
  *  - Lock-screen artwork & remote skip options across BOTH audio and video backends
  *  - Inline Player volume slider + Settings Volume Adjustment (`volumeFromAdjustment`)
  */
 
-import { PermissionsAndroid, Platform } from 'react-native';
+import { AppState, PermissionsAndroid, Platform } from 'react-native';
 import {
   AudioPlayer,
   AudioSample,
@@ -23,16 +24,18 @@ import {
 } from 'expo-audio';
 import { createVideoPlayer, VideoPlayer } from 'expo-video';
 import {
+  addSmartSpeedRmsListener,
   configureSpokenAudioSession,
   isNativeVoiceBoostSupported,
+  notePlaybackSessionClaim,
   setNativeSmartSpeedSamplingEnabled,
   setNativeVoiceBoostActive,
   setNativeVoiceBoostEnabled,
+  setNativeVoiceBoostTarget,
 } from '../../../modules/pine-system-volume';
 import {
   AUDIO_MAX_SPEED,
   AUDIO_MIN_SPEED,
-  Chapter,
   Episode,
   MediaType,
   Podcast,
@@ -46,7 +49,22 @@ import {
 import { localFileExists } from '../downloads/downloadManager';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import { computePcmRms, SilenceTrimmer } from './silenceTrimmer';
+import {
+  acceptVideoEvent,
+  computeSamplingWanted,
+  fallbackLevelerVolume,
+  isSameVideoSource,
+  isStaleAudioStatus,
+  videoVoiceBoostActive,
+} from './playbackGuards';
+import {
+  isLocalPlaybackSource,
+  shouldPromptForSmartSpeedPermission,
+} from './playbackTransitions';
 import { VoiceBoostLeveler } from './voiceBoost';
+
+/** iOS: stop waiting for expo-video's sourceChange after this long (an unexpected uri form). */
+const VIDEO_SWAP_FALLBACK_MS = 1500;
 
 export interface PlaybackStatusCallbackPayload {
   generation: number;
@@ -62,13 +80,33 @@ export interface PlaybackStatusCallbackPayload {
   error: string | null;
 }
 
+export interface LoadResult {
+  generation: number;
+  effectiveRate: number;
+  superseded: boolean;
+  /** True when this load plays the downloaded file rather than a remote stream. */
+  playingLocal: boolean;
+}
+
 class PinePlaybackController {
   private audioPlayer: AudioPlayer | null = null;
   private audioStatusSub: { remove: () => void } | null = null;
   private audioSampleSub: { remove: () => void } | null = null;
 
   private videoPlayer: VideoPlayer | null = null;
-  private videoSubs: Array<{ remove: () => void }> = [];
+  private videoSubs: { remove: () => void }[] = [];
+  /** Generation whose replaceAsync resolved; older video events are dropped. */
+  private videoSourceGen = 0;
+  /** Generation current when expo-video reported the expected new item (iOS swaps after resolving). */
+  private videoSwapGen = 0;
+  private expectedVideoUri: string | null = null;
+  private emitVideoStatusNow: (() => void) | null = null;
+  /** The fallback leveler changed the volume and must undo it when it stops. */
+  private fallbackLevelerEngaged = false;
+  /** iOS patched tap: Smart Speed levels arrive here instead of through audioSampleUpdate. */
+  private smartSpeedMeterSub: { remove: () => void } | null = null;
+  /** The player whose audio session Android Voice Boost is attached to. */
+  private voiceBoostTarget: AudioPlayer | VideoPlayer | null = null;
 
   private activeBackend: MediaType = 'audio';
   private activeEpisodeId: string | null = null;
@@ -78,6 +116,8 @@ class PinePlaybackController {
   private pendingAutoPlay = false;
   private pendingVideoPlaybackRate: number | null = null;
   private seekCancelled = false;
+  /** The listener wants playback running; a seek during rebuffering must not pause it. */
+  private intendsToPlay = false;
   private appliedAudioRateForGen = 0;
 
   private audioModeConfigured = false;
@@ -88,6 +128,8 @@ class PinePlaybackController {
 
   private baseVolume = volumeFromAdjustment(0);
   private lastVolume = volumeFromAdjustment(0);
+  /** Sleep-timer fade (1 = no fade); the fallback leveler must respect it. */
+  private fadeFactor = 1;
   private silenceTrimmer = new SilenceTrimmer();
   private voiceBoostLeveler = new VoiceBoostLeveler();
   private voiceBoostEnabled = true;
@@ -95,11 +137,19 @@ class PinePlaybackController {
   private samplingActive = false;
   private androidRecordAudioGranted: boolean | null = null;
   private androidRecordAudioRequestInFlight = false;
+  private androidRecordAudioPrompted = false;
 
   private syncNativeVoiceBoostActive(active: boolean): void {
     if (this.lastNativeVoiceBoostActive === active) return;
     this.lastNativeVoiceBoostActive = active;
     setNativeVoiceBoostActive(active);
+  }
+
+  /** Android attaches Voice Boost to this player's own audio session, never the output mix. */
+  private targetVoiceBoost(player: AudioPlayer | VideoPlayer): void {
+    if (this.voiceBoostTarget === player) return;
+    this.voiceBoostTarget = player;
+    setNativeVoiceBoostTarget(player);
   }
 
   private async ensureAndroidSmartSpeedPermission(
@@ -180,40 +230,39 @@ class PinePlaybackController {
     return this.generation;
   }
 
-  private syncNativeSampling(shouldSample: boolean): void {
-    if (!this.audioPlayer) return;
-    // On iOS, native Voice Boost runs inside expo-audio's MTAudioProcessingTap (installed when sampling is enabled).
-    // On Android, Voice Boost runs via native hardware DynamicsProcessing without needing RECORD_AUDIO Visualizer sampling.
-    const needsNativeTap =
-      this.silenceTrimmer.isEnabled() ||
-      (Platform.OS === 'ios' && this.voiceBoostEnabled) ||
-      (!isNativeVoiceBoostSupported() && this.voiceBoostEnabled);
+  /**
+   * Turns expo-audio's sample tap on or off from the live player state. The overrides carry a
+   * state the native getters may not show yet (a play or pause that was just requested).
+   */
+  private syncNativeSampling(overrides: { isLoaded?: boolean; isPlaying?: boolean } = {}): void {
+    const player = this.audioPlayer;
+    if (!player) return;
     const canSample =
-      shouldSample &&
-      this.activeBackend === 'audio' &&
-      needsNativeTap &&
-      Boolean(this.audioPlayer.isAudioSamplingSupported);
+      Boolean(player.isAudioSamplingSupported) &&
+      computeSamplingWanted({
+        platform: Platform.OS,
+        backend: this.activeBackend,
+        hasActiveEpisode: this.activeEpisodeId !== null,
+        isLoaded: overrides.isLoaded ?? Boolean(player.isLoaded),
+        isPlaying: overrides.isPlaying ?? Boolean(player.playing),
+        smartSpeed: this.silenceTrimmer.isEnabled(),
+        voiceBoost: this.voiceBoostEnabled,
+        nativeVoiceBoostSupported: isNativeVoiceBoostSupported(),
+      });
     if (canSample && Platform.OS === 'android' && this.androidRecordAudioGranted !== true) {
       // Android expo-audio Visualizer silently no-ops without RECORD_AUDIO; check asynchronously
       // and NEVER cache samplingActive = true until permission is confirmed!
       if (this.samplingActive) {
         this.samplingActive = false;
         try {
-          this.audioPlayer.setAudioSamplingEnabled(false);
+          player.setAudioSamplingEnabled(false);
         } catch {
           // ignore
         }
       }
       this.ensureAndroidSmartSpeedPermission(false)
         .then((granted) => {
-          if (
-            granted &&
-            this.activeBackend === 'audio' &&
-            this.audioPlayer?.playing &&
-            this.audioPlayer?.isLoaded
-          ) {
-            this.syncNativeSampling(true);
-          }
+          if (granted) this.syncNativeSampling();
         })
         .catch(() => {});
       return;
@@ -221,7 +270,7 @@ class PinePlaybackController {
     if (canSample === this.samplingActive) return;
     this.samplingActive = canSample;
     try {
-      this.audioPlayer.setAudioSamplingEnabled(canSample);
+      player.setAudioSamplingEnabled(canSample);
     } catch {
       this.samplingActive = false;
     }
@@ -236,14 +285,13 @@ class PinePlaybackController {
         ? Boolean(this.videoPlayer?.playing)
         : Boolean(this.audioPlayer?.playing);
     this.syncNativeVoiceBoostActive(enabled && isCurrentlyPlaying);
-    if (!enabled && !isNativeVoiceBoostSupported()) {
-      this.restoreBaseVolume();
+    if (!enabled) {
+      // The fallback leveler may have lowered the volume. Native support can change with the
+      // call above, so undo it unconditionally, and keep any sleep-timer fade.
+      this.fallbackLevelerEngaged = false;
+      this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
     }
-    if (this.activeBackend === 'audio' && this.audioPlayer) {
-      this.syncNativeSampling(
-        Boolean(this.audioPlayer.playing && this.audioPlayer.isLoaded)
-      );
-    }
+    this.syncNativeSampling();
   }
 
   setSmartSpeedLevel(level: SmartSpeedLevel): void {
@@ -255,9 +303,7 @@ class PinePlaybackController {
     this.silenceTrimmer.setEnabled(enabled);
     setNativeSmartSpeedSamplingEnabled(enabled);
     if (!enabled) {
-      this.syncNativeSampling(
-        Boolean(this.audioPlayer?.playing && this.audioPlayer?.isLoaded)
-      );
+      this.syncNativeSampling();
       if (prevTrimming && this.activeBackend === 'audio' && this.audioPlayer) {
         try {
           this.audioPlayer.setPlaybackRate(this.silenceTrimmer.getBaseRate(), 'medium');
@@ -269,24 +315,44 @@ class PinePlaybackController {
       return;
     }
     if (Platform.OS === 'android') {
-      this.ensureAndroidSmartSpeedPermission(true)
-        .then((granted) => {
-          if (
-            granted &&
-            this.silenceTrimmer.isEnabled() &&
-            this.activeBackend === 'audio' &&
-            this.audioPlayer?.playing &&
-            this.audioPlayer?.isLoaded
-          ) {
-            this.syncNativeSampling(true);
-          }
-        })
+      // Only check here: initialize() and the headless task call this, and must never prompt.
+      this.ensureAndroidSmartSpeedPermission(false)
+        .then((granted) => this.resumeSamplingIfGranted(granted))
         .catch(() => {});
       return;
     }
-    if (this.activeBackend === 'audio' && this.audioPlayer?.playing) {
-      this.syncNativeSampling(true);
+    this.syncNativeSampling();
+  }
+
+  private resumeSamplingIfGranted(granted: boolean): void {
+    if (
+      granted &&
+      this.silenceTrimmer.isEnabled() &&
+      this.activeBackend === 'audio' &&
+      this.audioPlayer?.playing &&
+      this.audioPlayer?.isLoaded
+    ) {
+      this.syncNativeSampling();
     }
+  }
+
+  /**
+   * Asks for the Android permission Smart Speed needs, at most once per app run and only
+   * while the app is on screen (Smart Speed toggle or a foreground Play).
+   */
+  async requestSmartSpeedPermission(): Promise<boolean> {
+    if (Platform.OS !== 'android' || !this.silenceTrimmer.isEnabled()) return true;
+    const granted = await this.ensureAndroidSmartSpeedPermission(false);
+    const prompt = shouldPromptForSmartSpeedPermission({
+      granted,
+      alreadyPrompted: this.androidRecordAudioPrompted,
+      appIsActive: AppState.currentState === 'active',
+    });
+    if (!prompt) return granted;
+    this.androidRecordAudioPrompted = true;
+    const result = await this.ensureAndroidSmartSpeedPermission(true);
+    this.resumeSamplingIfGranted(result);
+    return result;
   }
 
   private ensureAudioPlayer(): AudioPlayer {
@@ -302,9 +368,17 @@ class PinePlaybackController {
         'playbackStatusUpdate',
         (status: AudioStatus) => {
           if (this.activeBackend !== 'audio' || !this.activeEpisodeId) return;
+          // Until this generation's item is ready, a "loaded" status was built for the outgoing item.
+          if (
+            this.appliedAudioRateForGen !== this.generation &&
+            isStaleAudioStatus(status, () => Boolean(this.audioPlayer?.currentStatus?.isLoaded))
+          ) {
+            return;
+          }
+          this.releaseFallbackLeveler();
 
-          // Keep native PCM tap & Android DSP active while audio is playing (bridge only on transitions)
-          this.syncNativeSampling(status.playing && status.isLoaded && !status.isBuffering);
+          // Bridge calls happen only on transitions; iOS keeps its tap through pauses.
+          this.syncNativeSampling({ isLoaded: status.isLoaded, isPlaying: status.playing });
           this.syncNativeVoiceBoostActive(this.voiceBoostEnabled && status.playing);
           if (!status.playing) {
             const { restoreRate } = this.silenceTrimmer.reset();
@@ -342,7 +416,7 @@ class PinePlaybackController {
             this.pendingSeekGen === this.generation
           ) {
             const seekTarget = this.pendingSeekMs;
-            const shouldPlay = this.pendingAutoPlay;
+            const shouldPlay = this.pendingAutoPlay && !this.seekCancelled;
             const expectedGen = this.generation;
             this.pendingSeekMs = null;
             this.pendingAutoPlay = false;
@@ -379,47 +453,64 @@ class PinePlaybackController {
 
       this.audioSampleSub = this.audioPlayer.addListener(
         'audioSampleUpdate',
-        (sample: AudioSample) => {
-          if (
-            this.activeBackend !== 'audio' ||
-            !this.audioPlayer ||
-            !this.audioPlayer.playing
-          ) {
-            return;
-          }
-          const runSmartSpeed = this.silenceTrimmer.isEnabled();
-          const runFallbackLeveler =
-            this.voiceBoostEnabled && !isNativeVoiceBoostSupported();
-          if (!runSmartSpeed && !runFallbackLeveler) return;
-
-          const rms = computePcmRms(sample.channels);
-          if (rms === null) return;
-
-          if (runFallbackLeveler) {
-            const { targetLinearGain } = this.voiceBoostLeveler.processRms(rms);
-            const targetVol = Math.min(1, Math.max(0.05, this.baseVolume * targetLinearGain));
-            if (Math.abs(targetVol - this.lastVolume) >= 0.02) {
-              this.audioPlayer.volume = targetVol;
-              this.lastVolume = targetVol;
-            }
-          }
-          if (!runSmartSpeed) return;
-
-          const decision = this.silenceTrimmer.processRms(rms);
-          if (decision.nextRate !== null) {
-            try {
-              this.audioPlayer.setPlaybackRate(decision.nextRate, 'medium');
-            } catch {
-              // ignore
-            }
-          }
-          if (decision.savedDeltaMs > 0 || decision.nextRate !== null) {
-            this.onSmartSpeedCallback?.(decision.savedDeltaMs, decision.isTrimming);
-          }
-        }
+        (sample: AudioSample) => this.handleAudioSample(sample)
       );
+      this.smartSpeedMeterSub = addSmartSpeedRmsListener((rms) => this.applySmartSpeedRms(rms));
     }
     return this.audioPlayer;
+  }
+
+  private isAudioPlaying(): boolean {
+    return this.activeBackend === 'audio' && Boolean(this.audioPlayer?.playing);
+  }
+
+  private handleAudioSample(sample: AudioSample): void {
+    if (!this.audioPlayer || !this.isAudioPlaying()) return;
+    const runSmartSpeed = this.silenceTrimmer.isEnabled() && this.smartSpeedMeterSub === null;
+    const runFallbackLeveler = this.voiceBoostEnabled && !isNativeVoiceBoostSupported();
+    if (!runSmartSpeed && !runFallbackLeveler) return;
+
+    const rms = computePcmRms(sample.channels);
+    if (rms === null) return;
+
+    if (runFallbackLeveler) {
+      const { targetLinearGain } = this.voiceBoostLeveler.processRms(rms);
+      const targetVol = fallbackLevelerVolume(this.baseVolume, targetLinearGain, this.fadeFactor);
+      if (Math.abs(targetVol - this.lastVolume) >= 0.02) {
+        this.audioPlayer.volume = targetVol;
+        this.lastVolume = targetVol;
+        this.fallbackLevelerEngaged = true;
+      }
+    }
+    if (runSmartSpeed) this.applySmartSpeedRms(rms);
+  }
+
+  /**
+   * Undoes the fallback leveler's volume once it stops: Voice Boost turned off, or Android
+   * attached the native effects late (its session id arrives after the player is created).
+   */
+  private releaseFallbackLeveler(): void {
+    if (!this.fallbackLevelerEngaged) return;
+    if (this.voiceBoostEnabled && !isNativeVoiceBoostSupported()) return;
+    this.fallbackLevelerEngaged = false;
+    this.voiceBoostLeveler.reset();
+    this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
+  }
+
+  /** Feeds one loudest-channel RMS level to Smart Speed, from either sample source. */
+  private applySmartSpeedRms(rms: number): void {
+    if (!this.audioPlayer || !this.silenceTrimmer.isEnabled() || !this.isAudioPlaying()) return;
+    const decision = this.silenceTrimmer.processRms(rms);
+    if (decision.nextRate !== null) {
+      try {
+        this.audioPlayer.setPlaybackRate(decision.nextRate, 'medium');
+      } catch {
+        // ignore
+      }
+    }
+    if (decision.savedDeltaMs > 0 || decision.nextRate !== null) {
+      this.onSmartSpeedCallback?.(decision.savedDeltaMs, decision.isTrimming);
+    }
   }
 
   private ensureVideoPlayer(): VideoPlayer {
@@ -436,6 +527,23 @@ class PinePlaybackController {
         if (this.activeBackend !== 'video' || !this.activeEpisodeId || !this.videoPlayer) {
           return;
         }
+        // Events before the new item is in the player describe the outgoing video.
+        const gate = {
+          generation: this.generation,
+          sourceGeneration: this.videoSourceGen,
+          swapGeneration: this.videoSwapGen,
+          waitsForItemSwap: Platform.OS === 'ios',
+        };
+        if (!acceptVideoEvent(gate)) return;
+        // expo-video handles notification, lock-screen and Bluetooth pauses natively.
+        this.syncNativeVoiceBoostActive(
+          videoVoiceBoostActive({
+            voiceBoostEnabled: this.voiceBoostEnabled,
+            isPlaying: this.videoPlayer.playing,
+            finished: didJustFinish,
+            failed: errorMsg !== null,
+          })
+        );
         const isLoaded = this.videoPlayer.status === 'readyToPlay';
 
         if (
@@ -489,8 +597,13 @@ class PinePlaybackController {
             status === 'error' ? error?.message ?? 'Video playback error' : null
           );
         }),
-        vp.addListener('playToEnd', () => emitVideoStatus(true))
+        vp.addListener('playToEnd', () => emitVideoStatus(true)),
+        vp.addListener('sourceChange', ({ source }) => {
+          // A late swap of an earlier video must not open the gate for the current one.
+          if (isSameVideoSource(this.expectedVideoUri, source)) this.videoSwapGen = this.generation;
+        })
       );
+      this.emitVideoStatusNow = () => emitVideoStatus(false);
     }
     return this.videoPlayer;
   }
@@ -512,7 +625,7 @@ class PinePlaybackController {
     voiceBoost?: boolean;
     overrideMediaUrl?: string;
     overrideMediaType?: MediaType;
-  }): Promise<{ generation: number; effectiveRate: number; superseded: boolean }> {
+  }): Promise<LoadResult> {
     const gen = ++this.generation;
     this.seekCancelled = false;
     await this.ensureAudioMode();
@@ -521,9 +634,11 @@ class PinePlaybackController {
         generation: gen,
         effectiveRate: params.playbackRate,
         superseded: true,
+        playingLocal: false,
       };
     }
     const effectiveAutoPlay = params.autoPlay && !this.seekCancelled;
+    this.intendsToPlay = effectiveAutoPlay;
     this.activeEpisodeId = params.episode.id;
     if (params.volumeAdjustment !== undefined) {
       this.baseVolume = volumeFromAdjustment(params.volumeAdjustment);
@@ -547,10 +662,11 @@ class PinePlaybackController {
 
     const effectiveMediaType: MediaType =
       params.overrideMediaType ?? params.episode.mediaType;
-    const useLocal =
-      !params.overrideMediaUrl &&
-      params.episode.downloadStatus === 'downloaded' &&
-      localFileExists(params.episode.localFileUri);
+    const useLocal = isLocalPlaybackSource({
+      downloadStatus: params.episode.downloadStatus,
+      localFileExists: localFileExists(params.episode.localFileUri),
+      overrideMediaUrl: params.overrideMediaUrl,
+    });
 
     const uri =
       params.overrideMediaUrl ??
@@ -573,7 +689,6 @@ class PinePlaybackController {
     const remoteSkip = params.remoteMediaSkip !== false;
 
     if (effectiveMediaType === 'video') {
-      this.syncNativeSampling(false);
       if (this.audioPlayer) {
         this.audioPlayer.pause();
         try {
@@ -583,7 +698,9 @@ class PinePlaybackController {
         }
       }
       this.activeBackend = 'video';
+      this.syncNativeSampling();
       const vp = this.ensureVideoPlayer();
+      this.targetVoiceBoost(vp);
       vp.pause();
       vp.volume = this.baseVolume;
       vp.showNowPlayingNotification = true;
@@ -611,16 +728,22 @@ class PinePlaybackController {
             ? ('dash' as const)
             : ('auto' as const);
 
-      await vp.replaceAsync({
-        uri,
-        contentType,
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
-        metadata: {
-          title: params.episode.title,
-          artist: params.podcast?.title || 'Spruce',
-          artwork: artworkUrl,
-        },
-      });
+      this.expectedVideoUri = uri;
+      try {
+        await vp.replaceAsync({
+          uri,
+          contentType,
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
+          metadata: {
+            title: params.episode.title,
+            artist: params.podcast?.title || 'Spruce',
+            artwork: artworkUrl,
+          },
+        });
+      } catch (err) {
+        this.abandonFailedLoad(gen);
+        throw err;
+      }
 
       if (this.generation !== gen) {
         if (this.activeEpisodeId === null || this.activeBackend !== 'video') {
@@ -630,8 +753,10 @@ class PinePlaybackController {
             // ignore
           }
         }
-        return { generation: gen, effectiveRate: clampedRate, superseded: true };
+        return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
       }
+      this.videoSourceGen = gen;
+      this.armVideoSwapFallback(gen);
 
       // Defer setting vp.playbackRate until play() — on iOS AVPlayer, setting playbackRate > 0 triggers playback!
       vp.preservesPitch = true;
@@ -642,6 +767,7 @@ class PinePlaybackController {
         this.pendingSeekMs = null;
       }
       if (this.pendingAutoPlay && this.pendingSeekMs === null && !this.seekCancelled) {
+        notePlaybackSessionClaim();
         vp.play();
         vp.playbackRate = clampedRate;
         this.pendingVideoPlaybackRate = null;
@@ -652,7 +778,7 @@ class PinePlaybackController {
         this.syncNativeVoiceBoostActive(false);
       }
 
-      return { generation: gen, effectiveRate: clampedRate, superseded: false };
+      return { generation: gen, effectiveRate: clampedRate, superseded: false, playingLocal: useLocal };
     }
 
     // Audio backend path — ensure iOS AVAudioSession stays in .spokenAudio mode for speech clarity
@@ -667,6 +793,7 @@ class PinePlaybackController {
     }
     this.activeBackend = 'audio';
     const player = this.ensureAudioPlayer();
+    this.targetVoiceBoost(player);
     player.volume = this.baseVolume;
 
     const clampedRate = Math.min(
@@ -690,7 +817,12 @@ class PinePlaybackController {
     } catch {
       // ignore
     }
-    player.replace(source);
+    try {
+      player.replace(source);
+    } catch (err) {
+      this.abandonFailedLoad(gen);
+      throw err;
+    }
     this.applyPlaybackRate(clampedRate);
 
     try {
@@ -725,30 +857,70 @@ class PinePlaybackController {
           // ignore
         }
         if (this.generation !== gen) {
-          return { generation: gen, effectiveRate: clampedRate, superseded: true };
+          return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
         }
       }
       if (this.pendingAutoPlay) {
         this.pendingAutoPlay = false;
         player.play();
-        this.syncNativeSampling(true);
+        this.syncNativeSampling({ isPlaying: true });
       }
     } else if (this.pendingAutoPlay && this.pendingSeekMs === null) {
       this.pendingAutoPlay = false;
       player.play();
-      this.syncNativeSampling(true);
+      this.syncNativeSampling({ isPlaying: true });
+    } else {
+      this.syncNativeSampling({ isPlaying: false });
     }
 
-    return { generation: gen, effectiveRate: clampedRate, superseded: false };
+    return { generation: gen, effectiveRate: clampedRate, superseded: false, playingLocal: useLocal };
+  }
+
+  /** If expo-video never reports the expected swap, stop dropping the new video's events. */
+  private armVideoSwapFallback(gen: number): void {
+    if (Platform.OS !== 'ios' || this.videoSwapGen === gen) return;
+    setTimeout(() => {
+      if (this.generation !== gen || this.videoSwapGen === gen) return;
+      this.videoSwapGen = gen;
+      this.emitVideoStatusNow?.();
+    }, VIDEO_SWAP_FALLBACK_MS);
+  }
+
+  /** A failed replace must not leave the controller owning an episode the store never loaded. */
+  private abandonFailedLoad(gen: number): void {
+    if (this.generation !== gen) return;
+    this.generation++;
+    this.activeEpisodeId = null;
+    this.pendingSeekMs = null;
+    this.pendingAutoPlay = false;
+    this.intendsToPlay = false;
+    try {
+      if (this.activeBackend === 'video') this.videoPlayer?.pause();
+      else this.audioPlayer?.pause();
+    } catch {
+      // ignore
+    }
+    // Later player events are ignored (no active episode), so release native processing now.
+    this.syncNativeSampling();
+    this.syncNativeVoiceBoostActive(false);
+  }
+
+  private fadedBaseVolume(): number {
+    return this.baseVolume * this.fadeFactor;
   }
 
   play(): void {
+    this.intendsToPlay = true;
+    // A new Play supersedes an earlier Pause, so a deferred seek may resume playback again.
+    this.seekCancelled = false;
+    const targetVolume = this.fadedBaseVolume();
     if (this.activeBackend === 'video') {
       if (!this.videoPlayer) return;
-      if (this.lastVolume < this.baseVolume) {
-        this.videoPlayer.volume = this.baseVolume;
-        this.lastVolume = this.baseVolume;
+      if (this.lastVolume < targetVolume) {
+        this.videoPlayer.volume = targetVolume;
+        this.lastVolume = targetVolume;
       }
+      notePlaybackSessionClaim();
       this.videoPlayer.play();
       if (this.pendingVideoPlaybackRate !== null) {
         this.videoPlayer.preservesPitch = true;
@@ -760,20 +932,22 @@ class PinePlaybackController {
     }
     if (!this.audioPlayer) return;
     configureSpokenAudioSession();
-    if (this.lastVolume < this.baseVolume) {
-      this.audioPlayer.volume = this.baseVolume;
-      this.lastVolume = this.baseVolume;
+    if (this.lastVolume < targetVolume) {
+      this.audioPlayer.volume = targetVolume;
+      this.lastVolume = targetVolume;
     }
     this.audioPlayer.play();
     this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
-    this.syncNativeSampling(true);
+    this.syncNativeSampling({ isPlaying: true });
   }
 
   pause(): void {
     // Always cancel pending autoplay & in-flight seek autoplay so a loading track never starts after Pause!
     this.pendingAutoPlay = false;
+    this.intendsToPlay = false;
     this.seekCancelled = true;
-    this.syncNativeSampling(false);
+    // iOS keeps the tap (and its Voice Boost AGC) through a pause; Android stops its Visualizer.
+    this.syncNativeSampling({ isPlaying: false });
     this.syncNativeVoiceBoostActive(false);
     const { restoreRate } = this.silenceTrimmer.reset();
     this.onSmartSpeedCallback?.(0, false);
@@ -796,8 +970,9 @@ class PinePlaybackController {
     this.activeEpisodeId = null;
     this.pendingSeekMs = null;
     this.pendingAutoPlay = false;
+    this.intendsToPlay = false;
     this.pendingVideoPlaybackRate = null;
-    this.syncNativeSampling(false);
+    this.syncNativeSampling();
     this.syncNativeVoiceBoostActive(false);
     this.silenceTrimmer.reset();
     this.onSmartSpeedCallback?.(0, false);
@@ -832,8 +1007,10 @@ class PinePlaybackController {
     if (this.activeBackend === 'video') {
       if (!this.videoPlayer) return;
       if (this.videoPlayer.status !== 'readyToPlay') {
+        // expo-video reports 'loading' while rebuffering: keep playing after the deferred seek.
         this.pendingSeekMs = Math.max(0, positionMs);
         this.pendingSeekGen = this.generation;
+        this.pendingAutoPlay ||= this.intendsToPlay && !this.seekCancelled;
         return;
       }
       this.pendingSeekMs = null;
@@ -848,6 +1025,7 @@ class PinePlaybackController {
     if (!this.audioPlayer.isLoaded) {
       this.pendingSeekMs = Math.max(0, positionMs);
       this.pendingSeekGen = this.generation;
+      this.pendingAutoPlay ||= this.intendsToPlay && !this.seekCancelled;
       return;
     }
     this.pendingSeekMs = null;
@@ -903,7 +1081,14 @@ class PinePlaybackController {
   }
 
   restoreBaseVolume(): void {
+    this.fadeFactor = 1;
     this.setVolume(this.baseVolume);
+  }
+
+  /** Sleep-timer fade: 1 = full volume. Also scales the fallback voice leveler. */
+  setFadeFactor(factor: number): void {
+    this.fadeFactor = Math.min(1, Math.max(0, factor));
+    this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
   }
 
   setVolume(volume: number): void {
@@ -970,6 +1155,9 @@ class PinePlaybackController {
     this.audioStatusSub = null;
     this.audioSampleSub?.remove();
     this.audioSampleSub = null;
+    this.smartSpeedMeterSub?.remove();
+    this.smartSpeedMeterSub = null;
+    this.voiceBoostTarget = null;
     if (this.audioPlayer) {
       try {
         this.audioPlayer.remove();
@@ -980,6 +1168,7 @@ class PinePlaybackController {
     }
     for (const s of this.videoSubs) s.remove();
     this.videoSubs = [];
+    this.emitVideoStatusNow = null;
     if (this.videoPlayer) {
       try {
         this.videoPlayer.release();

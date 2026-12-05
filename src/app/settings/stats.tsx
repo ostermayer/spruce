@@ -6,6 +6,7 @@ import { GroupedSection } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { formatDurationCompact } from '../../engine/utils/formatters';
+import { useReadableContentStyle } from '../../components/safeLayout';
 
 /**
  * AntennaPod-inspired Listening Statistics view.
@@ -16,6 +17,7 @@ export default function ListeningStatsScreen() {
   const episodes = usePineStore((s) => s.episodes);
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   const subscribedCount = useMemo(
     () => podcasts.filter((p) => !p.isImportedMedia).length,
@@ -51,7 +53,7 @@ export default function ListeningStatsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 40 }}
+      contentContainerStyle={[{ paddingBottom: 40 }, readableContent]}
     >
       {/* Top KPI Cards */}
       <View style={styles.kpiRow}>

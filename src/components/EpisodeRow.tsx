@@ -1,5 +1,13 @@
 import React, { useCallback, useMemo } from 'react';
-import { Alert, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import {
+  AccessibilityActionEvent,
+  AccessibilityActionInfo,
+  Alert,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import {
   Episode,
@@ -20,6 +28,25 @@ import {
   formatTimeMs,
 } from '../engine/utils/formatters';
 import { resolveEpisodeArtwork, resolvePodcastArtwork } from '../engine/utils/artwork';
+import { getBacklogIndex, isBacklogEpisode } from '../engine/library/backlog';
+import { useIsArchivedCopy } from './useArchivePlayback';
+
+const STATUS_DOT_SIZE = 12;
+
+/** VoiceOver reads the row as one button, so the row label carries the Archived badge. */
+function describeRow(title: string, isPlayingNow: boolean, isArchivedCopy: boolean): string {
+  const parts = [title];
+  if (isPlayingNow) parts.push('playing');
+  if (isArchivedCopy) parts.push('archived');
+  return parts.join(', ');
+}
+
+function describeDownloadAction(episode: Episode, isSilentStreamCache: boolean): string {
+  if (episode.downloadStatus === 'downloaded') return 'More actions';
+  if (episode.downloadStatus === 'failed') return 'Retry download';
+  if (isSilentStreamCache || episode.downloadStatus === 'not_downloaded') return 'Download';
+  return 'Download options';
+}
 
 interface EpisodeRowProps {
   episode: Episode;
@@ -87,6 +114,11 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   const deleteImportedEpisode = usePineStore((s) => s.deleteImportedEpisode);
   const cancelDownload = usePineStore((s) => s.cancelDownload);
   const toggleEpisodeStarred = usePineStore((s) => s.toggleEpisodeStarred);
+  // Older than the subscription and untouched: shown without the unplayed dot.
+  const isBacklog = usePineStore((s) =>
+    isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes))
+  );
+  const isArchivedCopy = useIsArchivedCopy(episode, podcast);
   const activeListSize = listSize !== undefined ? listSize : storeListSize;
   const downloadProgress =
     liveProgress !== undefined ? liveProgress : episode.downloadProgress;
@@ -162,6 +194,67 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     deleteDownload,
   ]);
 
+  const handleDownloadGlyphPress = useCallback(() => {
+    if (episode.downloadStatus === 'downloaded') {
+      onOpenMenu();
+    } else if (isSilentStreamCache) {
+      downloadEpisode(episode.id, { automatic: false }).catch(() => {});
+    } else {
+      onPressDownloadAction();
+    }
+  }, [
+    episode.downloadStatus,
+    episode.id,
+    isSilentStreamCache,
+    onOpenMenu,
+    downloadEpisode,
+    onPressDownloadAction,
+  ]);
+
+  const downloadActionLabel = describeDownloadAction(episode, isSilentStreamCache);
+  // VoiceOver and TalkBack treat the row as one button, so its inner buttons are row actions.
+  const accessibilityActions = useMemo<AccessibilityActionInfo[]>(
+    () =>
+      reorderControls
+        ? [
+            ...(reorderControls.canMoveUp ? [{ name: 'moveUp', label: 'Move up' }] : []),
+            ...(reorderControls.canMoveDown ? [{ name: 'moveDown', label: 'Move down' }] : []),
+            { name: 'remove', label: 'Remove' },
+          ]
+        : [
+            { name: 'info', label: 'Episode information' },
+            { name: 'download', label: downloadActionLabel },
+            { name: 'longpress', label: 'More actions' },
+          ],
+    [reorderControls, downloadActionLabel]
+  );
+
+  const handleAccessibilityAction = useCallback(
+    (event: AccessibilityActionEvent) => {
+      switch (event.nativeEvent.actionName) {
+        case 'moveUp':
+          reorderControls?.onMoveUp();
+          break;
+        case 'moveDown':
+          reorderControls?.onMoveDown();
+          break;
+        case 'remove':
+          reorderControls?.onRemove();
+          break;
+        case 'info':
+          onPressDetails();
+          break;
+        case 'download':
+          handleDownloadGlyphPress();
+          break;
+        case 'longpress':
+          onOpenMenu();
+          break;
+      }
+    },
+    [reorderControls, onPressDetails, handleDownloadGlyphPress, onOpenMenu]
+  );
+
   const playStatus = getEpisodePlayStatus(episode);
   const titleLines = activeListSize === 3 ? 3 : 2;
   const descLines =
@@ -214,6 +307,15 @@ export const EpisodeRow = React.memo(function EpisodeRow({
         activeOpacity={0.7}
         onPress={onPressPlay}
         onLongPress={onOpenMenu}
+        accessibilityRole="button"
+        accessibilityLabel={describeRow(
+          episode.title,
+          isCurrentEpisode && isPlaying,
+          isArchivedCopy
+        )}
+        accessibilityHint={isCurrentEpisode && isPlaying ? 'Pauses the episode' : 'Plays the episode'}
+        accessibilityActions={accessibilityActions}
+        onAccessibilityAction={handleAccessibilityAction}
         style={[
           styles.row,
           {
@@ -268,6 +370,9 @@ export const EpisodeRow = React.memo(function EpisodeRow({
               onPress={reorderControls.onMoveUp}
               disabled={!reorderControls.canMoveUp}
               style={styles.iconBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Move up"
+              accessibilityState={{ disabled: !reorderControls.canMoveUp }}
             >
               <Ionicons
                 name="chevron-up"
@@ -283,6 +388,9 @@ export const EpisodeRow = React.memo(function EpisodeRow({
               onPress={reorderControls.onMoveDown}
               disabled={!reorderControls.canMoveDown}
               style={styles.iconBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Move down"
+              accessibilityState={{ disabled: !reorderControls.canMoveDown }}
             >
               <Ionicons
                 name="chevron-down"
@@ -294,7 +402,12 @@ export const EpisodeRow = React.memo(function EpisodeRow({
                 }
               />
             </TouchableOpacity>
-            <TouchableOpacity onPress={reorderControls.onRemove} style={styles.iconBtn}>
+            <TouchableOpacity
+              onPress={reorderControls.onRemove}
+              style={styles.iconBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Remove"
+            >
               <Ionicons name="trash-outline" size={17} color={theme.colors.destructive} />
             </TouchableOpacity>
           </View>
@@ -306,6 +419,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
             }}
             hitSlop={8}
             style={styles.infoBtn}
+            accessibilityRole="button"
             accessibilityLabel="Episode Information"
           >
             <Ionicons
@@ -339,8 +453,10 @@ export const EpisodeRow = React.memo(function EpisodeRow({
         <View style={styles.leftGlyphs}>
           {isCurrentEpisode && isPlaying ? (
             <Ionicons name="volume-high" size={15} color={theme.colors.accent} />
+          ) : isBacklog ? (
+            <View style={styles.statusDotPlaceholder} />
           ) : (
-            <PlayStatusDot status={playStatus} theme={theme} size={12} />
+            <PlayStatusDot status={playStatus} theme={theme} size={STATUS_DOT_SIZE} />
           )}
 
           <Ionicons
@@ -352,16 +468,12 @@ export const EpisodeRow = React.memo(function EpisodeRow({
           <TouchableOpacity
             onPress={(e) => {
               e.stopPropagation();
-              if (episode.downloadStatus === 'downloaded') {
-                onOpenMenu();
-              } else if (isSilentStreamCache) {
-                downloadEpisode(episode.id, { automatic: false }).catch(() => {});
-              } else {
-                onPressDownloadAction();
-              }
+              handleDownloadGlyphPress();
             }}
             hitSlop={8}
             style={styles.dlGlyphBtn}
+            accessibilityRole="button"
+            accessibilityLabel={downloadActionLabel}
           >
             {episode.downloadStatus === 'downloading' && !isSilentStreamCache ? (
               <DownloadProgressRing progress={downloadProgress} size={18} theme={theme} />
@@ -390,6 +502,10 @@ export const EpisodeRow = React.memo(function EpisodeRow({
 
           {episode.isStarred ? (
             <Ionicons name="lock-closed" size={13} color={theme.colors.starred} />
+          ) : null}
+
+          {isArchivedCopy ? (
+            <Ionicons name="archive-outline" size={14} color={theme.colors.textSecondary} />
           ) : null}
         </View>
 
@@ -448,6 +564,11 @@ const styles = StyleSheet.create({
   dlGlyphBtn: {
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  // Same box as PlayStatusDot, so the glyphs after it do not shift.
+  statusDotPlaceholder: {
+    width: STATUS_DOT_SIZE + 4,
+    height: STATUS_DOT_SIZE + 4,
   },
   rightMeta: {
     fontSize: 13,

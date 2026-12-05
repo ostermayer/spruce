@@ -11,40 +11,55 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
+import {
+  confirmNotesCaptureCost,
+  resumeCaptureAfterTopup,
+} from '../../components/confirmNotesCapture';
+import {
+  getBacklogIndex,
+  isBacklogEpisode,
+  nextPlayedForToggle,
+} from '../../engine/library/backlog';
 import { usePineTheme } from '../../theme/theme';
-import { TranscriptCue } from '../../models/types';
+import { EpisodeBookmark, TranscriptCue } from '../../models/types';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { BoostZapModal } from '../../components/BoostZapModal';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
-import { SegmentedBar } from '../../components/DowncastUI';
+import { confirmAction, SegmentedBar } from '../../components/DowncastUI';
+import { ShowNotesView } from '../../components/ShowNotesView';
+import { useShowNotes } from '../../components/useShowNotes';
 import { fetchTranscriptCues } from '../../engine/parser/feedParser';
 import {
   findActiveChapterIndex,
-  findActiveTimestampIndex,
   sortChaptersByStart,
 } from '../../engine/playback/chapterNavigation';
 import { resolveEffectiveValueBlock } from '../../engine/v4v/value4value';
 import {
   buildCaptureInputFromStoreEpisode,
-  computeEpisodeKey,
+  EpisodeCaptureInput,
   NotesApiError,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { noteKeyForEpisode } from '../../engine/notes/archivePlayback';
+import { ARCHIVED_COPY_CAPTURE_NOTICE, isArchiveCopyCapture } from '../../engine/notes/noteCapture';
 import {
   formatDurationCompact,
   formatFileSize,
   formatRelativeDate,
   formatTimeMs,
   safeDecodeParam,
-  tokenizeShowNotesHtml,
 } from '../../engine/utils/formatters';
 import {
   resolveEpisodeArtwork,
   resolvePodcastArtwork,
 } from '../../engine/utils/artwork';
+import { deleteBookmarkConfirmation } from '../../engine/utils/confirmationCopy';
+import { isUntimedTranscript } from '../../engine/utils/playbackDisplay';
+import { appendShareUrl, shareableEpisodeUrl } from '../../engine/utils/shareUrls';
+import { useReadableContentStyle } from '../../components/safeLayout';
 
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
 
@@ -61,6 +76,15 @@ export default function EpisodeDetailScreen() {
   );
   const settings = usePineStore((s) => s.settings);
   const playback = usePineStore((s) => s.playback);
+  // A backlog episode (older than the subscription) is added to Unplayed by the toggle.
+  const marksPlayed = usePineStore((s) =>
+    episode
+      ? nextPlayedForToggle(
+          episode,
+          isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes))
+        )
+      : false
+  );
 
   const playEpisode = usePineStore((s) => s.playEpisode);
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
@@ -78,6 +102,7 @@ export default function EpisodeDetailScreen() {
   );
 
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   const [section, setSection] = useState<DetailSection>('notes');
   const [transcriptCues, setTranscriptCues] = useState<TranscriptCue[] | null>(null);
@@ -87,6 +112,8 @@ export default function EpisodeDetailScreen() {
   const [zapModalVisible, setZapModalVisible] = useState(false);
   const [notesCreditsVisible, setNotesCreditsVisible] = useState(false);
   const [capturingNote, setCapturingNote] = useState(false);
+  // The capture that opened the credits sheet; the top-up finishes exactly that one.
+  const pendingCaptureRef = useRef<EpisodeCaptureInput | null>(null);
   const detailScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const chaptersContainerYRef = useRef(0);
   const chapterRowOffsetsRef = useRef<Record<number, number>>({});
@@ -96,21 +123,26 @@ export default function EpisodeDetailScreen() {
   const notesList = usePineNotesStore((s) => s.notes);
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
+  // Note capture awaits the server; pushing after the user left would stack a stray screen.
+  const isScreenFocusedRef = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      isScreenFocusedRef.current = true;
+      return () => {
+        isScreenFocusedRef.current = false;
+      };
+    }, [])
+  );
+
   const effectiveValueBlock = useMemo(
     () => resolveEffectiveValueBlock(episode?.valueBlock, podcast?.valueBlock),
     [episode?.valueBlock, podcast?.valueBlock]
   );
 
+  // The key Notes use; an Archive copy keeps its original note's key.
   const episodeNoteKey = useMemo(
-    () =>
-      episode
-        ? computeEpisodeKey({
-            feedUrl: podcast?.feedUrl,
-            guid: episode.guid,
-            mediaUrl: episode.mediaUrl,
-          })
-        : null,
-    [episode, podcast?.feedUrl]
+    () => (episode ? noteKeyForEpisode(episode, podcast) : null),
+    [episode, podcast]
   );
 
   const existingEpisodeNote = useMemo(
@@ -131,14 +163,26 @@ export default function EpisodeDetailScreen() {
       router.push(`/note/${encodeURIComponent(existingEpisodeNote.episodeKey)}`);
       return;
     }
+    const captureInput = buildCaptureInputFromStoreEpisode(episode, podcast);
+    // Said before the cost question: Notes need audio its feed still lists.
+    if (isArchiveCopyCapture(captureInput)) {
+      Alert.alert(ARCHIVED_COPY_CAPTURE_NOTICE.title, ARCHIVED_COPY_CAPTURE_NOTICE.message);
+      return;
+    }
+    if (!(await confirmNotesCaptureCost(captureInput))) return;
+    await runNoteCapture(captureInput);
+  };
+
+  const runNoteCapture = async (captureInput: EpisodeCaptureInput) => {
     setCapturingNote(true);
     try {
-      const note = await captureEpisodeNow(
-        buildCaptureInputFromStoreEpisode(episode, podcast)
-      );
-      router.push(`/note/${encodeURIComponent(note.episodeKey)}`);
+      const note = await captureEpisodeNow(captureInput);
+      if (isScreenFocusedRef.current) {
+        router.push(`/note/${encodeURIComponent(note.episodeKey)}`);
+      }
     } catch (err) {
       if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+        pendingCaptureRef.current = captureInput;
         setNotesCreditsVisible(true);
       } else {
         Alert.alert(
@@ -149,6 +193,17 @@ export default function EpisodeDetailScreen() {
     } finally {
       setCapturingNote(false);
     }
+  };
+
+  const closeNotesCredits = () => {
+    pendingCaptureRef.current = null;
+    setNotesCreditsVisible(false);
+  };
+
+  const handleNotesTopupCompleted = () => {
+    const pending = pendingCaptureRef.current;
+    closeNotesCredits();
+    if (pending) resumeCaptureAfterTopup(pending, runNoteCapture);
   };
 
   // Track which episode transcript key was already attempted so errors NEVER cause an infinite retry loop
@@ -205,16 +260,6 @@ export default function EpisodeDetailScreen() {
     };
   }, []);
 
-  const showNoteSegments = useMemo(
-    () =>
-      tokenizeShowNotesHtml(
-        episode?.descriptionHtml,
-        episode?.description ?? '',
-        episode?.durationMs
-      ),
-    [episode?.descriptionHtml, episode?.description, episode?.durationMs]
-  );
-
   const isCurrent = Boolean(episode && playback.currentEpisodeId === episode.id);
   const effectivePositionMs = isCurrent
     ? playback.positionMs
@@ -268,25 +313,11 @@ export default function EpisodeDetailScreen() {
     };
   }, [section, activeChapterIdx]);
 
-  const showNoteTimestamps = useMemo(() => {
-    const entries: Array<{ segIdx: number; ms: number }> = [];
-    for (let i = 0; i < showNoteSegments.length; i++) {
-      const seg = showNoteSegments[i];
-      if (seg.type === 'timestamp' && typeof seg.ms === 'number') {
-        entries.push({ segIdx: i, ms: seg.ms });
-      }
-    }
-    return entries;
-  }, [showNoteSegments]);
-
-  const activeNoteTimestampSegIdx = useMemo(() => {
-    if (!isCurrent || showNoteTimestamps.length === 0) return -1;
-    const matchIdx = findActiveTimestampIndex(
-      showNoteTimestamps.map((e) => e.ms),
-      effectivePositionMs
-    );
-    return matchIdx >= 0 ? showNoteTimestamps[matchIdx].segIdx : -1;
-  }, [isCurrent, showNoteTimestamps, effectivePositionMs]);
+  const showNotes = useShowNotes(
+    episode,
+    episode?.durationMs,
+    isCurrent ? effectivePositionMs : null
+  );
 
   if (!episode) {
     return (
@@ -334,11 +365,94 @@ export default function EpisodeDetailScreen() {
     setBookmarkNote('');
   };
 
+  const isDownloadInFlight =
+    (episode.downloadStatus === 'downloading' && !isSilentStreamCache) ||
+    episode.downloadStatus === 'queued';
+  const downloadButtonLabel = podcast?.isImportedMedia
+    ? 'Delete imported file'
+    : isDownloadInFlight
+      ? 'Cancel download'
+      : episode.downloadStatus === 'downloaded'
+        ? 'Delete download'
+        : 'Download episode';
+
+  const confirmDeleteImportedFile = () => {
+    Alert.alert(
+      'Delete Imported File',
+      'Permanently delete this imported local file from Spruce?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () =>
+            deleteImportedEpisode(episode.id)
+              .then(() => router.back())
+              .catch(() => {}),
+        },
+      ]
+    );
+  };
+
+  const confirmDeleteDownload = () => {
+    Alert.alert('Delete Download', `Remove local media for "${episode.title}"?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () =>
+          deleteDownload(episode.id).catch((e) =>
+            Alert.alert('Delete Error', e instanceof Error ? e.message : String(e))
+          ),
+      },
+    ]);
+  };
+
+  const startDownload = () => {
+    downloadEpisode(episode.id, { automatic: false }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.toLowerCase().includes('wi-fi')) {
+        Alert.alert('Download Error', msg);
+        return;
+      }
+      Alert.alert('Wi-Fi Only Downloads', msg, [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Download Anyway',
+          onPress: () =>
+            downloadEpisode(episode.id, { bypassWifiCheck: true, automatic: false }).catch(
+              () => {}
+            ),
+        },
+      ]);
+    });
+  };
+
+  const handleDownloadButton = () => {
+    if (podcast?.isImportedMedia) confirmDeleteImportedFile();
+    else if (isDownloadInFlight) cancelDownload(episode.id);
+    else if (episode.downloadStatus === 'downloaded') confirmDeleteDownload();
+    else startDownload();
+  };
+
+  const handleShare = () => {
+    Share.share({
+      title: episode.title,
+      message: appendShareUrl(episode.title, shareableEpisodeUrl(episode, podcast)),
+    }).catch(() => {});
+  };
+
+  const confirmDeleteBookmark = (bookmark: EpisodeBookmark) => {
+    confirmAction(deleteBookmarkConfirmation(bookmark), () => {
+      deleteBookmark(episode.id, bookmark.id).catch(() => {});
+    });
+  };
+
   return (
     <ScrollView
       ref={detailScrollRef}
       style={{ flex: 1, backgroundColor: theme.colors.background }}
-      contentContainerStyle={{ paddingBottom: 40 }}
+      contentContainerStyle={[{ paddingBottom: 40 }, readableContent]}
       onScrollBeginDrag={() => {
         userDraggingScrollRef.current = true;
       }}
@@ -397,18 +511,22 @@ export default function EpisodeDetailScreen() {
           </View>
         </View>
 
-        {/* Action Toolbar */}
+        {/* Action Toolbar: Play/Resume gets its own row so long labels never clip */}
         <View style={styles.actionBar}>
           <TouchableOpacity
             onPress={handlePlay}
             style={[styles.playPrimaryBtn, { backgroundColor: theme.colors.accent }]}
+            accessibilityRole="button"
           >
             <Ionicons
               name={isCurrent && playback.isPlaying ? 'pause' : 'play'}
               size={18}
               color={theme.colors.accentText}
             />
-            <Text style={[styles.playPrimaryText, { color: theme.colors.accentText }]}>
+            <Text
+              numberOfLines={1}
+              style={[styles.playPrimaryText, { color: theme.colors.accentText }]}
+            >
               {isCurrent && playback.isPlaying
                 ? 'Pause'
                 : episode.positionMs > 2000 && !episode.isPlayed
@@ -417,184 +535,118 @@ export default function EpisodeDetailScreen() {
             </Text>
           </TouchableOpacity>
 
-          <TouchableOpacity
-            onPress={() => {
-              if (podcast?.isImportedMedia) {
-                Alert.alert(
-                  'Delete Imported File',
-                  'Permanently delete this imported local file from Spruce?',
-                  [
-                    { text: 'Cancel', style: 'cancel' },
-                    {
-                      text: 'Delete',
-                      style: 'destructive',
-                      onPress: () =>
-                        deleteImportedEpisode(episode.id)
-                          .then(() => router.back())
-                          .catch(() => {}),
-                    },
-                  ]
-                );
-                return;
-              }
-              if (
-                (episode.downloadStatus === 'downloading' && !isSilentStreamCache) ||
-                episode.downloadStatus === 'queued'
-              ) {
-                cancelDownload(episode.id);
-              } else if (episode.downloadStatus === 'downloaded') {
-                Alert.alert(
-                  'Delete Download',
-                  `Remove local media for "${episode.title}"?`,
-                  [
-                    { text: 'Cancel', style: 'cancel' },
-                    {
-                      text: 'Delete',
-                      style: 'destructive',
-                      onPress: () =>
-                        deleteDownload(episode.id).catch((e) =>
-                          Alert.alert(
-                            'Delete Error',
-                            e instanceof Error ? e.message : String(e)
-                          )
-                        ),
-                    },
-                  ]
-                );
-              } else {
-                downloadEpisode(episode.id, { automatic: false }).catch((err) => {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  if (msg.toLowerCase().includes('wi-fi')) {
-                    Alert.alert('Wi-Fi Only Downloads', msg, [
-                      { text: 'Cancel', style: 'cancel' },
-                      {
-                        text: 'Download Anyway',
-                        onPress: () =>
-                          downloadEpisode(episode.id, {
-                            bypassWifiCheck: true,
-                            automatic: false,
-                          }).catch(() => {}),
-                      },
-                    ]);
-                  } else {
-                    Alert.alert('Download Error', msg);
-                  }
-                });
-              }
-            }}
-            style={[
-              styles.toolbarIconBtn,
-              { backgroundColor: theme.colors.accentSubtle },
-            ]}
-          >
-            <Ionicons
-              name={
-                episode.downloadStatus === 'downloaded'
-                  ? 'trash-outline'
-                  : (episode.downloadStatus === 'downloading' && !isSilentStreamCache) ||
-                      episode.downloadStatus === 'queued'
-                    ? 'close-circle-outline'
-                    : 'cloud-download-outline'
-              }
-              size={20}
-              color={theme.colors.accent}
-            />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() => toggleEpisodeStarred(episode.id).catch(() => {})}
-            style={[
-              styles.toolbarIconBtn,
-              { backgroundColor: theme.colors.accentSubtle },
-            ]}
-          >
-            <Ionicons
-              name={episode.isStarred ? 'star' : 'star-outline'}
-              size={20}
-              color={episode.isStarred ? theme.colors.starred : theme.colors.accent}
-            />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() => toggleEpisodePlayed(episode.id).catch(() => {})}
-            style={[
-              styles.toolbarIconBtn,
-              { backgroundColor: theme.colors.accentSubtle },
-            ]}
-          >
-            <Ionicons
-              name={episode.isPlayed ? 'checkmark-circle' : 'checkmark-circle-outline'}
-              size={20}
-              color={theme.colors.accent}
-            />
-          </TouchableOpacity>
-
-          {effectiveValueBlock ? (
+          <View style={styles.actionIconRow}>
             <TouchableOpacity
-              onPress={() => setZapModalVisible(true)}
-              style={[
-                styles.zapPillBtn,
-                {
-                  backgroundColor: 'rgba(245, 158, 11, 0.18)',
-                  borderColor: 'rgba(245, 158, 11, 0.45)',
-                },
-              ]}
-              accessibilityLabel="Episode Zap via Lightning"
+              onPress={handleDownloadButton}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              accessibilityRole="button"
+              accessibilityLabel={downloadButtonLabel}
             >
-              <Ionicons name="flash" size={16} color="#F59E0B" />
-              <Text style={styles.zapPillText}>Zap</Text>
-            </TouchableOpacity>
-          ) : null}
-
-          <TouchableOpacity
-            onPress={() => {
-              handleOpenOrCaptureNote().catch(() => {});
-            }}
-            disabled={capturingNote}
-            style={[
-              styles.toolbarIconBtn,
-              {
-                backgroundColor:
-                  existingEpisodeNote?.status === 'ready'
-                    ? theme.colors.accent
-                    : theme.colors.accentSubtle,
-              },
-            ]}
-            accessibilityLabel="Notes and Transcripts"
-          >
-            {capturingNote ? (
-              <ActivityIndicator size="small" color={theme.colors.accent} />
-            ) : (
               <Ionicons
                 name={
-                  existingEpisodeNote?.status === 'ready'
-                    ? 'document-text'
-                    : 'document-text-outline'
+                  episode.downloadStatus === 'downloaded'
+                    ? 'trash-outline'
+                    : isDownloadInFlight
+                      ? 'close-circle-outline'
+                      : 'cloud-download-outline'
                 }
                 size={20}
-                color={
-                  existingEpisodeNote?.status === 'ready'
-                    ? theme.colors.accentText
-                    : theme.colors.accent
-                }
+                color={theme.colors.accent}
               />
-            )}
-          </TouchableOpacity>
+            </TouchableOpacity>
 
-          <TouchableOpacity
-            onPress={() =>
-              Share.share({
-                title: episode.title,
-                message: `${episode.title}\n${episode.link || episode.mediaUrl}`,
-              }).catch(() => {})
-            }
-            style={[
-              styles.toolbarIconBtn,
-              { backgroundColor: theme.colors.accentSubtle },
-            ]}
-          >
-            <Ionicons name="share-outline" size={20} color={theme.colors.accent} />
-          </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => toggleEpisodeStarred(episode.id).catch(() => {})}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              accessibilityRole="button"
+              accessibilityLabel={episode.isStarred ? 'Remove star' : 'Star episode'}
+            >
+              <Ionicons
+                name={episode.isStarred ? 'star' : 'star-outline'}
+                size={20}
+                color={episode.isStarred ? theme.colors.starred : theme.colors.accent}
+              />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={() => toggleEpisodePlayed(episode.id).catch(() => {})}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              accessibilityRole="button"
+              accessibilityLabel={marksPlayed ? 'Mark as played' : 'Mark as unplayed'}
+            >
+              <Ionicons
+                name={episode.isPlayed ? 'checkmark-circle' : 'checkmark-circle-outline'}
+                size={20}
+                color={theme.colors.accent}
+              />
+            </TouchableOpacity>
+
+            {effectiveValueBlock ? (
+              <TouchableOpacity
+                onPress={() => setZapModalVisible(true)}
+                style={[
+                  styles.zapPillBtn,
+                  {
+                    backgroundColor: 'rgba(245, 158, 11, 0.18)',
+                    borderColor: 'rgba(245, 158, 11, 0.45)',
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Episode Zap via Lightning"
+              >
+                <Ionicons name="flash" size={16} color="#F59E0B" />
+                <Text numberOfLines={1} style={styles.zapPillText}>
+                  Zap
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+
+            <TouchableOpacity
+              onPress={() => {
+                handleOpenOrCaptureNote().catch(() => {});
+              }}
+              disabled={capturingNote}
+              style={[
+                styles.toolbarIconBtn,
+                {
+                  backgroundColor:
+                    existingEpisodeNote?.status === 'ready'
+                      ? theme.colors.accent
+                      : theme.colors.accentSubtle,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Notes and Transcripts"
+              accessibilityState={{ busy: capturingNote, disabled: capturingNote }}
+            >
+              {capturingNote ? (
+                <ActivityIndicator size="small" color={theme.colors.accent} />
+              ) : (
+                <Ionicons
+                  name={
+                    existingEpisodeNote?.status === 'ready'
+                      ? 'document-text'
+                      : 'document-text-outline'
+                  }
+                  size={20}
+                  color={
+                    existingEpisodeNote?.status === 'ready'
+                      ? theme.colors.accentText
+                      : theme.colors.accent
+                  }
+                />
+              )}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={handleShare}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              accessibilityRole="button"
+              accessibilityLabel="Share episode"
+            >
+              <Ionicons name="share-outline" size={20} color={theme.colors.accent} />
+            </TouchableOpacity>
+          </View>
         </View>
       </View>
 
@@ -615,46 +667,25 @@ export default function EpisodeDetailScreen() {
 
       {section === 'notes' ? (
         <View style={styles.bodyPad}>
-          {showNoteSegments.length === 0 ? (
+          {showNotes.notes.blocks.length === 0 ? (
             <Text style={{ color: theme.colors.textSecondary }}>
               No show notes available for this episode.
             </Text>
           ) : (
-            <Text style={[styles.notesText, { color: theme.colors.text }]}>
-              {showNoteSegments.map((seg, i) => {
-                if (seg.type === 'url') {
-                  const targetUrl = seg.href || seg.value;
-                  return (
-                    <Text
-                      key={i}
-                      onPress={() => Linking.openURL(targetUrl).catch(() => {})}
-                      style={{ color: theme.colors.accent, textDecorationLine: 'underline' }}
-                    >
-                      {seg.value}
-                    </Text>
-                  );
-                }
-                if (seg.type === 'timestamp' && seg.ms !== undefined) {
-                  const isActiveTs = i === activeNoteTimestampSegIdx;
-                  return (
-                    <Text
-                      key={i}
-                      onPress={() => jumpToTimestamp(seg.ms!)}
-                      style={{
-                        color: theme.colors.accent,
-                        fontWeight: '700',
-                        ...(isActiveTs
-                          ? { backgroundColor: theme.colors.accentSubtle }
-                          : {}),
-                      }}
-                    >
-                      {isActiveTs ? `▸ ${seg.value}` : seg.value}
-                    </Text>
-                  );
-                }
-                return <Text key={i}>{seg.value}</Text>;
-              })}
-            </Text>
+            <ShowNotesView
+              notes={showNotes.notes}
+              activeTimestampIndex={showNotes.activeTimestampIndex}
+              textStyle={[styles.notesText, { color: theme.colors.text }]}
+              linkStyle={{ color: theme.colors.accent, textDecorationLine: 'underline' }}
+              timestampStyle={{ color: theme.colors.accent, fontWeight: '700' }}
+              activeTimestampStyle={{ backgroundColor: theme.colors.accentSubtle }}
+              onOpenUrl={(url) => {
+                Linking.openURL(url).catch(() => {});
+              }}
+              onTimestampPress={(ms) => {
+                jumpToTimestamp(ms);
+              }}
+            />
           )}
         </View>
       ) : null}
@@ -842,6 +873,10 @@ export default function EpisodeDetailScreen() {
                 </Text>
               </TouchableOpacity>
             </View>
+          ) : transcriptCues && isUntimedTranscript(transcriptCues) ? (
+            <Text selectable style={[styles.untimedTranscript, { color: theme.colors.text }]}>
+              {transcriptCues.map((cue) => cue.text).join('\n\n')}
+            </Text>
           ) : (
             (transcriptCues ?? []).map((cue, idx) => (
               <TouchableOpacity
@@ -961,8 +996,10 @@ export default function EpisodeDetailScreen() {
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
-                  onPress={() => deleteBookmark(episode.id, bm.id).catch(() => {})}
+                  onPress={() => confirmDeleteBookmark(bm)}
                   hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Delete bookmark at ${formatTimeMs(bm.positionMs)}`}
                 >
                   <Ionicons name="trash-outline" size={18} color={theme.colors.destructive} />
                 </TouchableOpacity>
@@ -989,11 +1026,8 @@ export default function EpisodeDetailScreen() {
       <NotesCreditsModal
         visible={notesCreditsVisible}
         theme={theme}
-        onClose={() => setNotesCreditsVisible(false)}
-        onTopupCompleted={() => {
-          setNotesCreditsVisible(false);
-          handleOpenOrCaptureNote().catch(() => {});
-        }}
+        onClose={closeNotesCredits}
+        onTopupCompleted={handleNotesTopupCompleted}
       />
     </ScrollView>
   );
@@ -1011,21 +1045,26 @@ const styles = StyleSheet.create({
   epTitle: { fontSize: 16.5, fontWeight: '700', lineHeight: 21 },
   epMeta: { fontSize: 12, marginTop: 5 },
   actionBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
     gap: 8,
     marginTop: 14,
   },
+  actionIconRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+  },
   playPrimaryBtn: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    height: 38,
+    minHeight: 40,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
     borderRadius: 9,
   },
-  playPrimaryText: { fontSize: 14, fontWeight: '700' },
+  playPrimaryText: { fontSize: 14, fontWeight: '700', flexShrink: 1 },
   toolbarIconBtn: {
     width: 38,
     height: 38,
@@ -1038,7 +1077,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
-    height: 38,
+    minHeight: 38,
     paddingHorizontal: 11,
     borderRadius: 9,
     borderWidth: StyleSheet.hairlineWidth,
@@ -1072,13 +1111,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   cueHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 3 },
+  untimedTranscript: { fontSize: 14, lineHeight: 20 },
   bookmarkComposer: { flexDirection: 'row', gap: 8, marginBottom: 12 },
   bookmarkInput: {
     flex: 1,
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 8,
     paddingHorizontal: 10,
-    height: 38,
+    minHeight: 38,
     fontSize: 14,
   },
   bookmarkAddBtn: {

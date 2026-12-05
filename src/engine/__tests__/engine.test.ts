@@ -54,9 +54,9 @@ import {
   safeDecodeParam,
   stripHtmlToText,
   tokenizeShowNotes,
-  tokenizeShowNotesHtml,
   volumeFromAdjustment,
 } from '../utils/formatters';
+import { parseShowNotes } from '../utils/showNotesDocument';
 import {
   computePcmRms,
   computeTrimBoostRate,
@@ -81,6 +81,7 @@ import {
   ACCENT_TINT_OPTIONS,
   BASE_THEME_OPTIONS,
   getActiveStyleLabel,
+  PINE_TYPOGRAPHY,
   resolveTheme,
   STYLE_COMBO_PRESETS,
 } from '../../theme/themeModel';
@@ -109,11 +110,13 @@ import {
   sha1Hex,
 } from '../discovery/podcastIndexClient';
 import {
+  fetchTopPodcastsChart,
   isPrivateFeedUrl,
   lookupFreshPodcastArtwork,
   mergeDirectoryResults,
   upgradeArtworkResolution,
 } from '../discovery/directoryService';
+import { AppleChartEntry, buildRankedChart } from '../discovery/topChart';
 import {
   buildCloudBackupSnapshot,
   parseCloudBackupSnapshot,
@@ -144,6 +147,7 @@ import {
 import {
   DEFAULT_GLOBAL_SETTINGS,
   DEFAULT_PODCAST_SETTINGS,
+  DirectoryPodcast,
   Episode,
   getEpisodePlayStatus,
   Playlist,
@@ -1032,11 +1036,11 @@ describe('Formatters, Security Scopes, HTML Links & Strictly Validated Backup', 
   });
 
   it('preserves HTML <a href> hyperlinks, strips trailing punctuation, and bounds timestamps by duration', () => {
-    const htmlTokens = tokenizeShowNotesHtml(
+    const htmlTokens = parseShowNotes(
       '<p>Read <a href="https://docs.pears.com/">Pear Docs</a> at 05:00 (not 99:00)!</p>',
       '',
       600_000 // 10 min episode
-    );
+    ).blocks.flatMap((block) => block.segments);
     const link = htmlTokens.find((t) => t.type === 'url');
     assert.equal(link?.value, 'Pear Docs');
     assert.equal(link?.href, 'https://docs.pears.com/');
@@ -1211,6 +1215,101 @@ describe('Formatters, Security Scopes, HTML Links & Strictly Validated Backup', 
     assert.equal(out.isTrimming, false);
   });
 });
+
+// ── Top Podcasts chart fixtures ─────────────────────────────────────────────
+
+function chartJson(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function appleV2ChartBody(ids: string[]) {
+  const results = ids.map((id) => ({
+    id,
+    name: `Apple ${id}`,
+    artistName: `Apple Artist ${id}`,
+    artworkUrl100: `https://is1-ssl.mzstatic.com/image/thumb/${id}/100x100bb.png`,
+    genres: [{ name: 'Comedy' }],
+  }));
+  return { feed: { results } };
+}
+
+function itunesRssChartBody(ids: string[]) {
+  const entry = ids.map((id) => ({
+    id: { attributes: { 'im:id': id } },
+    'im:name': { label: `RSS ${id}` },
+    'im:artist': { label: `RSS Artist ${id}` },
+    'im:image': [
+      { label: `https://is1-ssl.mzstatic.com/image/thumb/${id}/55x55bb.png` },
+      { label: `https://is1-ssl.mzstatic.com/image/thumb/${id}/170x170bb.png` },
+    ],
+    summary: { label: `Summary ${id}` },
+    category: { attributes: { label: 'Comedy' } },
+  }));
+  return { feed: { entry } };
+}
+
+function itunesLookupBody(ids: string[]) {
+  const results = ids.map((id) => ({
+    collectionId: Number(id),
+    collectionName: `iTunes ${id}`,
+    artistName: `iTunes Artist ${id}`,
+    feedUrl: `https://feeds.example.com/${id}.xml`,
+    artworkUrl600: `https://is1-ssl.mzstatic.com/image/thumb/${id}/600x600bb.jpg`,
+    genres: ['Podcasts', 'Comedy'],
+  }));
+  return { results };
+}
+
+// Show 200 has no artwork in Podcast Index, so Apple's artwork must fill it.
+function proxyItunesFeedsBody(ids: string[]) {
+  const feeds = ids.map((id) => ({
+    id: Number(id) + 9000,
+    itunesId: Number(id),
+    title: `PI ${id}`,
+    url: `https://feeds.example.com/${id}.xml`,
+    author: `PI Author ${id}`,
+    artwork: id === '200' ? '' : `https://cdn.example.com/${id}.jpg`,
+    categories: { 1: 'Comedy' },
+    episodeCount: 42,
+    medium: 'podcast',
+  }));
+  return { available: true, feeds, count: feeds.length };
+}
+
+const ENV_PODCAST_INDEX_KEYS = ['EXPO_PUBLIC_PODCAST_INDEX_KEY', 'EXPO_PUBLIC_PODCAST_INDEX_SECRET'];
+
+/** Routes every fetch through `route` with no build-time Podcast Index key (proxy path). */
+async function withStubbedChartFetch(
+  route: (url: string) => Response,
+  run: (calls: string[]) => Promise<void>
+): Promise<void> {
+  const origFetch = globalThis.fetch;
+  const savedEnv = ENV_PODCAST_INDEX_KEYS.map((key) => process.env[key]);
+  ENV_PODCAST_INDEX_KEYS.forEach((key) => delete process.env[key]);
+  const calls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push(url);
+    return route(url);
+  }) as typeof globalThis.fetch;
+  try {
+    await run(calls);
+  } finally {
+    globalThis.fetch = origFetch;
+    ENV_PODCAST_INDEX_KEYS.forEach((key, i) => {
+      if (savedEnv[i] !== undefined) process.env[key] = savedEnv[i];
+    });
+  }
+}
+
+const APPLE_V2_HOST = 'https://rss.marketingtools.apple.com/';
+const ITUNES_LOOKUP = 'https://itunes.apple.com/lookup';
+const ITUNES_RSS = 'https://itunes.apple.com/us/rss/toppodcasts/';
+const PROXY_BY_ITUNES_ID = '/directory/byitunesid?ids=';
+const PROXY_TRENDING = '/directory/trending?';
 
 describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS & Cloud Backup', () => {
   it('computes RFC 3174 / FIPS 180-4 SHA-1 vectors and signs Podcast Index API v1.0 headers accurately', () => {
@@ -1500,6 +1599,141 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     }
   });
 
+  it('builds the Top Podcasts chart in Apple rank order with Podcast Index data first', () => {
+    const entry = (itunesId: string, extra: Partial<AppleChartEntry> = {}): AppleChartEntry => ({
+      itunesId,
+      ...extra,
+    });
+    const row = (id: string, feedUrl: string, extra: Partial<DirectoryPodcast> = {}): DirectoryPodcast => ({
+      id,
+      title: id,
+      author: 'Author',
+      artworkUrl: 'https://cdn.example.com/a.jpg',
+      feedUrl,
+      genres: ['Comedy'],
+      ...extra,
+    });
+    const ranking = [
+      entry('1', { artworkUrl: 'https://apple.example.com/1.jpg', author: 'Apple One', summary: 'Apple summary' }),
+      entry('2'),
+      entry('3'),
+      entry('4'),
+      entry('5'),
+      entry('6'),
+    ];
+    const piById = new Map([
+      ['1', row('pi_1', 'https://feeds.example.com/one.xml', { artworkUrl: '', author: '' })],
+      ['3', row('pi_3', 'https://feeds.example.com/three.xml')],
+      // Same feed as show 1 once normalized: the higher rank keeps it.
+      ['5', row('pi_5', 'HTTPS://FEEDS.EXAMPLE.COM/one.xml')],
+    ]);
+    const itunesById = new Map([
+      ['1', row('it_1', 'https://feeds.example.com/itunes-one.xml')],
+      ['2', row('it_2', 'https://feeds.example.com/two.xml')],
+      ['6', row('it_6', 'https://feeds.example.com/six.xml')],
+    ]);
+
+    const chart = buildRankedChart(ranking, piById, itunesById, 10);
+    // Apple order kept; PI wins for show 1; iTunes covers 2 and 6; 4 has no feed; 5 duplicates 1
+    assert.deepEqual(chart.map((p) => p.id), ['pi_1', 'it_2', 'pi_3', 'it_6']);
+    // Empty PI fields fill from show 1's iTunes Lookup row first, then from the chart entry.
+    assert.equal(chart[0].artworkUrl, 'https://cdn.example.com/a.jpg');
+    assert.equal(chart[0].author, 'Author');
+    assert.equal(chart[0].description, 'Apple summary');
+    assert.equal(chart[2].artworkUrl, 'https://cdn.example.com/a.jpg', 'PI artwork is kept when present');
+    assert.deepEqual(
+      buildRankedChart(ranking, piById, itunesById, 2).map((p) => p.id),
+      ['pi_1', 'it_2']
+    );
+    assert.deepEqual(buildRankedChart([], piById, itunesById, 10), []);
+  });
+
+  it('fetches Top Podcasts in Apple order with Podcast Index data through the zero-key proxy', async () => {
+    const appleOrder = ['300', '100', '200'];
+    await withStubbedChartFetch((url) => {
+      if (url.startsWith(APPLE_V2_HOST)) return chartJson(appleV2ChartBody(appleOrder));
+      if (url.startsWith(ITUNES_LOOKUP)) return chartJson(itunesLookupBody(appleOrder));
+      if (url.includes(PROXY_BY_ITUNES_ID)) return chartJson(proxyItunesFeedsBody(['100', '200', '300']));
+      return chartJson({}, 404);
+    }, async (calls) => {
+      const chart = await fetchTopPodcastsChart(undefined, 30, 'us');
+      assert.deepEqual(chart.map((p) => p.title), ['PI 300', 'PI 100', 'PI 200']);
+      assert.ok(chart.every((p) => p.source === 'podcastindex'));
+      assert.equal(chart[0].episodeCount, 42);
+      assert.equal(
+        chart[2].artworkUrl,
+        'https://is1-ssl.mzstatic.com/image/thumb/200/600x600bb.jpg',
+        'iTunes Lookup artwork fills the empty PI artwork'
+      );
+      assert.ok(calls.some((u) => u.startsWith(`${APPLE_V2_HOST}api/v2/us/podcasts/top/30/podcasts.json`)));
+      assert.deepEqual(
+        calls.filter((u) => u.includes(PROXY_BY_ITUNES_ID)).map((u) => u.split(PROXY_BY_ITUNES_ID)[1]),
+        ['300,100,200']
+      );
+      // Apple answered before the hedge delay, so trending never started.
+      assert.equal(calls.some((u) => u.includes(PROXY_TRENDING)), false);
+    });
+  });
+
+  it('keeps Apple order with iTunes data when the Podcast Index proxy is missing', async () => {
+    const appleOrder = ['300', '100', '200'];
+    await withStubbedChartFetch((url) => {
+      if (url.startsWith(APPLE_V2_HOST)) return chartJson(appleV2ChartBody(appleOrder));
+      if (url.startsWith(ITUNES_LOOKUP)) return chartJson(itunesLookupBody(['100', '200', '300']));
+      return chartJson({ error: 'NOT_FOUND' }, 404);
+    }, async () => {
+      const chart = await fetchTopPodcastsChart(undefined, 30, 'us');
+      assert.deepEqual(chart.map((p) => p.title), ['iTunes 300', 'iTunes 100', 'iTunes 200']);
+      assert.ok(chart.every((p) => p.source === 'itunes'));
+      assert.deepEqual(chart[0].genres, ['Comedy']);
+    });
+  });
+
+  it('falls back to Podcast Index trending, then an empty chart, when Apple charts fail', async () => {
+    await withStubbedChartFetch((url) => {
+      if (url.includes(PROXY_TRENDING)) {
+        return chartJson({
+          available: true,
+          feeds: [{ id: 1, title: 'Trending One', url: 'https://feeds.example.com/t1.xml' }],
+        });
+      }
+      return chartJson({}, 500);
+    }, async (calls) => {
+      const chart = await fetchTopPodcastsChart(undefined, 30, 'us', undefined, {
+        podcastIndexCategory: 'Comedy',
+      });
+      assert.deepEqual(chart.map((p) => p.title), ['Trending One']);
+      assert.ok(calls.some((u) => u.startsWith(APPLE_V2_HOST)));
+      assert.ok(calls.some((u) => u.startsWith(ITUNES_RSS)), 'v2 failure falls back to the RSS chart');
+      assert.ok(calls.some((u) => u.includes(`${PROXY_TRENDING}max=30&cat=Comedy`)));
+      assert.equal(calls.some((u) => u.includes(PROXY_BY_ITUNES_ID)), false);
+    });
+
+    // Starter shows must never pose as the live chart; the Add tab shows an error instead.
+    await withStubbedChartFetch(() => chartJson({}, 500), async () => {
+      assert.deepEqual(await fetchTopPodcastsChart(undefined, 30, 'us'), []);
+    });
+  });
+
+  it('reads genre charts from the iTunes RSS genre URL for the chosen region', async () => {
+    await withStubbedChartFetch((url) => {
+      if (url.includes('/rss/toppodcasts/')) return chartJson(itunesRssChartBody(['200', '100', '200']));
+      if (url.startsWith(ITUNES_LOOKUP)) return chartJson(itunesLookupBody(['100', '200']));
+      if (url.includes(PROXY_BY_ITUNES_ID)) return chartJson(proxyItunesFeedsBody(['100']));
+      return chartJson({}, 404);
+    }, async (calls) => {
+      const chart = await fetchTopPodcastsChart(1303, 30, 'GB', undefined, {
+        genreKey: 'comedy',
+        podcastIndexCategory: 'Comedy',
+      });
+      assert.ok(calls.includes('https://itunes.apple.com/gb/rss/toppodcasts/limit=30/genre=1303/json'));
+      assert.equal(calls.some((u) => u.startsWith(APPLE_V2_HOST)), false);
+      assert.ok(calls.some((u) => u.startsWith(ITUNES_LOOKUP) && u.includes('country=gb')));
+      assert.deepEqual(chart.map((p) => p.title), ['iTunes 200', 'PI 100']);
+      assert.equal(chart[0].description, 'Summary 200', 'Apple summary fills the missing description');
+    });
+  });
+
   it('parses Podcasting 2.0 <podcast:value> channel and episode blocks end-to-end', () => {
     const v4vXml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
@@ -1558,12 +1792,6 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       podcasts: [pod],
       episodes: [ep],
       playlists: createBuiltInPlaylists(),
-      unlockReceipt: {
-        invoiceId: 'inv_test_12345',
-        paidAt: 1_900_000_000_000,
-        amountSats: 3150,
-        signature: 'a'.repeat(64),
-      },
       nowMs: 1_900_000_000_000,
     });
 
@@ -1576,8 +1804,7 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(parsed.podcasts?.length, 1);
     assert.equal(parsed.podcasts?.[0].settings.hasPassword, false);
     assert.equal(parsed.settings?.pearSync.hasSyncKey, false);
-    assert.equal(parsed.unlockReceipt?.invoiceId, 'inv_test_12345');
-    assert.equal(parsed.unlockReceipt?.amountSats, 3150);
+    assert.ok(!json.includes('unlockReceipt'));
 
     // Same device must NOT auto-restore
     assert.equal(
@@ -1609,37 +1836,56 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       }),
       false
     );
-    // Receipt-only cloud snapshot still triggers auto-restore on a fresh replacement phone
-    const receiptOnlySnap = buildCloudBackupSnapshot({
+  });
+
+  it('restores an old cloud snapshot that still carries the retired unlock receipt, ignoring the receipt', () => {
+    const legacyReceipt = {
+      invoiceId: 'inv_test_12345',
+      paidAt: 1_900_000_000_000,
+      amountSats: 3150,
+      signature: 'a'.repeat(64),
+    };
+    const freshPhone = { localDeviceId: 'dev_new_phone', localPodcastCount: 0, localCustomPlaylistCount: 0 };
+    const current = buildCloudBackupSnapshot({
       deviceId: 'dev_old',
-      settings: {
-        ...DEFAULT_GLOBAL_SETTINGS,
-        cloudBackup: {
-          settings: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
-          episodes: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
-          podcasts: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
-          playlists: { enabled: false, lastBackedUpAt: null, lastRestoredAt: null },
-        },
-      },
-      podcasts: [],
-      episodes: [],
-      playlists: [],
-      unlockReceipt: {
-        invoiceId: 'inv_receipt_only',
-        paidAt: 1_900_000_000_000,
-        amountSats: 3150,
-        signature: 'b'.repeat(64),
-      },
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      podcasts: [makePodcast({ id: 'p1', feedUrl: 'https://example.com/feed.xml' })],
+      episodes: [makeEpisode({ id: 'e1', podcastId: 'p1', positionMs: 45_000 })],
+      playlists: createBuiltInPlaylists(),
+      notesCreditKey: 'pine_abcdefghijklmnop1234',
+      nowMs: 1_900_000_000_000,
     });
-    assert.equal(
-      shouldAutoRestoreCloudBackup({
-        snapshot: receiptOnlySnap,
-        localDeviceId: 'dev_new_phone',
-        localPodcastCount: 0,
-        localCustomPlaylistCount: 0,
-      }),
-      true
+
+    const expected = parseCloudBackupSnapshot(serializeCloudBackupSnapshot(current));
+    assert.equal(expected.episodeStates?.length, 1);
+
+    for (const unlockReceipt of [legacyReceipt, 'not-a-receipt']) {
+      const legacy = parseCloudBackupSnapshot(JSON.stringify({ ...expected, unlockReceipt }));
+      assert.deepEqual(legacy.podcasts, expected.podcasts);
+      assert.deepEqual(legacy.episodeStates, expected.episodeStates);
+      assert.deepEqual(legacy.playlists, expected.playlists);
+      assert.deepEqual(legacy.settings, expected.settings);
+      assert.equal(legacy.notesCreditKey, 'pine_abcdefghijklmnop1234');
+      assert.equal(shouldAutoRestoreCloudBackup({ snapshot: legacy, ...freshPhone }), true);
+    }
+
+    // A receipt was the only content: nothing is left to restore.
+    const receiptOnly = parseCloudBackupSnapshot(
+      JSON.stringify({
+        schemaVersion: 1,
+        app: 'Pine Podcast Player',
+        updatedAt: 1_900_000_000_000,
+        deviceId: 'dev_old',
+        categories: {
+          settings: { included: false, backedUpAt: null },
+          episodes: { included: false, backedUpAt: null },
+          podcasts: { included: false, backedUpAt: null },
+          playlists: { included: false, backedUpAt: null },
+        },
+        unlockReceipt: legacyReceipt,
+      })
     );
+    assert.equal(shouldAutoRestoreCloudBackup({ snapshot: receiptOnly, ...freshPhone }), false);
   });
 
   it('computes 2-stage bidirectional Voice Boost & Leveling (loud down, quiet up, silence frozen), brickwall limiting, and per-podcast override', () => {
@@ -1835,6 +2081,21 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(forestPine.isDark, true);
     assert.equal(forestPine.colors.background, '#081B12');
     assert.equal(getActiveStyleLabel('forest', 'pine'), 'Spruce Forest');
+
+    // Enforce native San Francisco (SF Pro) typography tokens:
+    // unset fontFamily (CoreText native SF Pro on iOS) and zero manual negative letterSpacing
+    for (const token of Object.values(PINE_TYPOGRAPHY)) {
+      const styleObj = token as Record<string, unknown>;
+      assert.equal('fontFamily' in styleObj, false);
+      if (typeof styleObj.letterSpacing === 'number') {
+        assert.ok(styleObj.letterSpacing >= 0);
+      }
+    }
+    assert.equal(PINE_TYPOGRAPHY.screenHeader.fontSize, 17);
+    assert.equal(PINE_TYPOGRAPHY.screenHeader.fontWeight, '600');
+    assert.equal(PINE_TYPOGRAPHY.sectionHeading.fontSize, 13);
+    assert.equal(PINE_TYPOGRAPHY.sectionHeading.fontWeight, '400');
+    assert.deepEqual(PINE_TYPOGRAPHY.tabular.fontVariant, ['tabular-nums']);
   });
 
   it('computes swipe-left-to-delete thresholds, rubber-banding, and episode action eligibility cleanly', () => {

@@ -1,16 +1,21 @@
 import React from 'react';
 import { Alert, Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
+import Constants from 'expo-constants';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { PineLogo } from '../../components/PineLogo';
 import { shareTextAsFile } from '../../engine/downloads/downloadManager';
+import { useReadableContentStyle } from '../../components/safeLayout';
+
+const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
 
 export default function AboutDiagnosticsScreen() {
   const logs = usePineStore((s) => s.logs);
   const settings = usePineStore((s) => s.settings);
   const clearLogs = usePineStore((s) => s.clearLogs);
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   const handleExportLogs = async () => {
     try {
@@ -34,7 +39,7 @@ export default function AboutDiagnosticsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 40 }}
+      contentContainerStyle={[{ paddingBottom: 40 }, readableContent]}
     >
       <View
         style={[
@@ -48,7 +53,7 @@ export default function AboutDiagnosticsScreen() {
         <PineLogo size={76} rounded />
         <Text style={[styles.appName, { color: theme.colors.text }]}>Spruce</Text>
         <Text style={[styles.version, { color: theme.colors.textSecondary }]}>
-          Version 1.0.0 • iOS & Android • GPL-3.0-or-later
+          Version {APP_VERSION} • iOS & Android • GPL-3.0-or-later
         </Text>
         <Text style={[styles.tagline, { color: theme.colors.textTertiary }]}>
           Open-source AntennaPod-inspired podcast engine wrapped in Downcast's

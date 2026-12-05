@@ -19,32 +19,34 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { DARK_THEME, PineTheme } from '../theme/theme';
+import { DARK_THEME, PINE_MONO_FONT, PineTheme } from '../theme/theme';
 import { PineLogo } from './PineLogo';
+import { horizontalSafePadding } from './layoutMath';
+import { nextSheetPresentation, SHEET_AT_REST, sheetArrived } from './sheetPresentation';
 import { hapticImpact, hapticNotification, hapticSelection } from '../engine/utils/haptics';
 import {
   buildLightningPaymentUri,
   formatCountdown,
   formatSatsAmount,
-} from '../engine/unlock/zapstoreUnlock';
+} from '../engine/v4v/lightningPayment';
 import {
   checkNotesHealthApi,
   createTopupInvoiceApi,
   formatUsd,
   formatUsdFromMicros,
-  MAX_TOPUP_USD,
-  MIN_TOPUP_USD,
   normalizeCreditKey,
   NOTES_TOPUP_POLL_INTERVAL_MS,
   NotesApiError,
   NotesStorage,
   NotesWalletState,
   pollTopupInvoiceStatusApi,
+  resolveTopupBounds,
   TOPUP_PACK_AMOUNTS_USD,
   TopupInvoice,
   TopupInvoiceStatus,
   usePineNotesStore,
 } from '../engine/notes/notesService';
+import { formatTopupLimitUsd, parseCustomTopupUsd } from '../engine/notes/topupAmount';
 
 const PINE_DARK_BG = '#0D2B1D';
 const PINE_LIGHTNING_GREEN = '#1DB954';
@@ -60,6 +62,11 @@ export interface NotesCreditsModalProps {
   onClose: () => void;
   /** Fires immediately when credits are added or a credit key with balance is restored. */
   onTopupCompleted?: (wallet: NotesWalletState) => void;
+  /**
+   * Fires once the sheet is off screen, so a follow-up alert or sheet can present. iOS waits
+   * for the dismiss animation; Android has no dismiss event and fires right after the close.
+   */
+  onDismissed?: () => void;
 }
 
 export type NotesPaywallModalProps = NotesCreditsModalProps;
@@ -74,6 +81,44 @@ type TopupPhase =
   | 'settled'
   | 'error';
 
+/** Only a live invoice survives closing the sheet; every other phase reopens on the pack picker. */
+const PHASES_KEPT_ON_CLOSE: ReadonlySet<TopupPhase> = new Set(['select_pack', 'invoice_ready']);
+
+interface SheetPresentation {
+  /** The value for the native Modal: on iOS it follows `visible` one transition at a time. */
+  presented: boolean;
+  onShow: () => void;
+  onDismiss: () => void;
+}
+
+/**
+ * Reports when the sheet is off screen (`onDismissed`). React Native fires Modal `onDismiss`
+ * on iOS only, so elsewhere a visible -> hidden change counts as dismissed. On iOS the sheet
+ * moves one transition at a time (see sheetPresentation.ts), so every close reports.
+ */
+function useSheetPresentation(visible: boolean, onDismissed?: () => void): SheetPresentation {
+  // Read through a ref: parents pass inline callbacks, and a dismissal must call the latest one.
+  const onDismissedRef = useRef(onDismissed);
+  useEffect(() => {
+    onDismissedRef.current = onDismissed;
+  }, [onDismissed]);
+  const [native, setNative] = useState(SHEET_AT_REST);
+  const next = nextSheetPresentation(native, visible);
+  if (Platform.OS === 'ios' && next !== native) setNative(next);
+  const wasVisibleRef = useRef(visible);
+  useEffect(() => {
+    const justClosed = wasVisibleRef.current && !visible;
+    wasVisibleRef.current = visible;
+    if (justClosed && Platform.OS !== 'ios') onDismissedRef.current?.();
+  }, [visible]);
+  const onShow = useCallback(() => setNative((state) => sheetArrived(state, true)), []);
+  const onDismiss = useCallback(() => {
+    setNative((state) => sheetArrived(state, false));
+    onDismissedRef.current?.();
+  }, []);
+  return { presented: Platform.OS === 'ios' ? next.sent : visible, onShow, onDismiss };
+}
+
 /**
  * Pay-as-you-go credits modal (exported as both `NotesCreditsModal` and `NotesPaywallModal`).
  * Shows the live balance, 1-tap Lightning top-up packs, and a plain-language
@@ -85,8 +130,10 @@ export function NotesCreditsModal({
   suggestedUsd,
   onClose,
   onTopupCompleted,
+  onDismissed,
 }: NotesCreditsModalProps) {
   const insets = useSafeAreaInsets();
+  const sheet = useSheetPresentation(visible, onDismissed);
 
   const wallet = usePineNotesStore((s) => s.wallet);
   const isRefreshingBalance = usePineNotesStore((s) => s.isRefreshingBalance);
@@ -125,6 +172,26 @@ export function NotesCreditsModal({
   const mountedRef = useRef(true);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  // Parents often pass an inline callback; reading it through a ref keeps polling and the
+  // countdown from restarting on every parent render (the player re-renders 4× a second).
+  const onTopupCompletedRef = useRef(onTopupCompleted);
+  useEffect(() => {
+    onTopupCompletedRef.current = onTopupCompleted;
+  }, [onTopupCompleted]);
+
+  // On close, only a live invoice survives: a spinner, error, or receipt from last time
+  // must not greet the next open. Adjusted during render, as React advises for prop changes.
+  const [lastVisible, setLastVisible] = useState(visible);
+  if (lastVisible !== visible) {
+    setLastVisible(visible);
+    if (!visible && !PHASES_KEPT_ON_CLOSE.has(phase)) {
+      setInvoice(null);
+      setErrorMessage(null);
+      setWalletHint(null);
+      setCheckingNow(false);
+      setPhase('select_pack');
+    }
+  }
   const wasVisibleRef = useRef(false);
   const invoiceRef = useRef<TopupInvoice | null>(null);
   const pollInFlightRef = useRef(false);
@@ -148,6 +215,7 @@ export function NotesCreditsModal({
   useEffect(() => {
     if (!visible) {
       wasVisibleRef.current = false;
+      // Discards any quote still loading, so it can never land after the sheet reopens.
       loadSeqRef.current += 1;
       pollInFlightRef.current = false;
       return;
@@ -163,7 +231,7 @@ export function NotesCreditsModal({
       .then(async (rec) => {
         if (!mountedRef.current || !visibleRef.current) return;
         if (rec.settledCount > 0) {
-          onTopupCompleted?.(usePineNotesStore.getState().wallet);
+          onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet);
           return;
         }
         // Restore any still-active pending Lightning invoice across app restarts!
@@ -193,7 +261,7 @@ export function NotesCreditsModal({
       .catch(() => {});
 
     store.refreshWalletBalance().catch(() => {});
-  }, [visible, onTopupCompleted]);
+  }, [visible]);
 
   // Independent effect for `suggestedUsd` pack preselection (never calls `refreshWalletBalance`)
   useEffect(() => {
@@ -238,20 +306,31 @@ export function NotesCreditsModal({
     [flashCopied]
   );
 
-  const effectiveAmountUsd = useMemo(() => {
-    const custom = Number(customUsdText.trim());
-    if (customUsdText.trim() && Number.isFinite(custom) && custom > 0) {
-      return Math.round(custom * 100) / 100;
-    }
-    return selectedUsd;
-  }, [customUsdText, selectedUsd]);
+  const topupBounds = useMemo(
+    () => resolveTopupBounds(wallet.pricing),
+    [wallet.pricing]
+  );
+  const topupRangeLabel = `${formatTopupLimitUsd(topupBounds.minUsd)}–${formatTopupLimitUsd(
+    topupBounds.maxUsd
+  )}`;
+  const customAmount = useMemo(
+    () => parseCustomTopupUsd(customUsdText, topupBounds),
+    [customUsdText, topupBounds]
+  );
+  const customAmountError =
+    customAmount.status === 'unparseable'
+      ? 'Enter an amount like 15 or 15.50.'
+      : customAmount.status === 'out_of_range'
+        ? `Enter an amount from ${topupRangeLabel}.`
+        : null;
+  const effectiveAmountUsd = customAmount.status === 'ok' ? customAmount.amountUsd : selectedUsd;
 
   const startLightningTopup = useCallback(async () => {
+    if (customAmountError) return;
     const amount = effectiveAmountUsd;
-    const minUsd = wallet.pricing.minTopupUsd || MIN_TOPUP_USD;
-    const maxUsd = wallet.pricing.maxTopupUsd || MAX_TOPUP_USD;
+    const { minUsd, maxUsd } = topupBounds;
     if (!Number.isFinite(amount) || amount < minUsd || amount > maxUsd) {
-      setErrorMessage(`Choose a top-up amount between $${minUsd} and $${maxUsd}.`);
+      setErrorMessage(`Choose a top-up amount from ${topupRangeLabel}.`);
       setPhase('error');
       return;
     }
@@ -281,6 +360,7 @@ export function NotesCreditsModal({
       const createdRaw = await createTopupInvoiceApi({
         creditKey: walletKey,
         amountUsd: amount,
+        pricing: usePineNotesStore.getState().wallet.pricing,
       });
       if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
       const created: TopupInvoice = { ...createdRaw, creditKey: walletKey };
@@ -324,7 +404,7 @@ export function NotesCreditsModal({
       );
       setPhase('error');
     }
-  }, [effectiveAmountUsd, wallet.pricing.minTopupUsd, wallet.pricing.maxTopupUsd]);
+  }, [customAmountError, effectiveAmountUsd, topupBounds, topupRangeLabel]);
 
   const checkInvoiceStatus = useCallback(
     async (manual = false, expireIfUnsettled = false) => {
@@ -377,7 +457,7 @@ export function NotesCreditsModal({
           setPhase('settled');
           setWalletHint(null);
           hapticNotification(Haptics.NotificationFeedbackType.Success);
-          onTopupCompleted?.(updatedWallet);
+          onTopupCompletedRef.current?.(updatedWallet);
           return;
         }
 
@@ -419,7 +499,7 @@ export function NotesCreditsModal({
         }
       }
     },
-    [applyTopupResult, onTopupCompleted]
+    [applyTopupResult]
   );
 
   useEffect(() => {
@@ -490,7 +570,7 @@ export function NotesCreditsModal({
           `Your balance is ${formatUsdFromMicros(restored.balanceMicros)}.`
         );
         if (restored.balanceMicros > 0) {
-          onTopupCompleted?.(restored);
+          onTopupCompletedRef.current?.(restored);
         }
       } catch (err) {
         if (!mountedRef.current) return;
@@ -501,7 +581,7 @@ export function NotesCreditsModal({
         if (mountedRef.current) setRestoreBusy(false);
       }
     },
-    [restoreCreditKey, onTopupCompleted]
+    [restoreCreditKey]
   );
 
   const handleRestoreKey = useCallback(async () => {
@@ -597,16 +677,19 @@ export function NotesCreditsModal({
 
   return (
     <Modal
-      visible={visible}
+      visible={sheet.presented}
       animationType="slide"
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
       onRequestClose={onClose}
+      onShow={sheet.onShow}
+      onDismiss={sheet.onDismiss}
     >
       <KeyboardAvoidingView
         style={[
           styles.container,
           {
             backgroundColor: theme.isDark ? '#07140E' : theme.colors.groupedBackground,
+            ...horizontalSafePadding(insets),
           },
         ]}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -839,7 +922,7 @@ export function NotesCreditsModal({
 
               <View style={styles.customRow}>
                 <Text style={[styles.customLabel, { color: theme.colors.textSecondary }]}>
-                  Custom ($1–$100):
+                  Custom ({topupRangeLabel}):
                 </Text>
                 <TextInput
                   value={customUsdText}
@@ -847,18 +930,29 @@ export function NotesCreditsModal({
                   keyboardType="decimal-pad"
                   placeholder="e.g. 15"
                   placeholderTextColor={theme.colors.textTertiary}
+                  accessibilityLabel={`Custom amount in dollars, ${topupRangeLabel}`}
                   style={[
                     styles.customInput,
                     {
                       color: theme.colors.text,
                       backgroundColor: theme.colors.surfaceElevated,
-                      borderColor: customUsdText.trim()
-                        ? theme.colors.accent
-                        : theme.colors.border,
+                      borderColor: customAmountError
+                        ? theme.colors.destructive
+                        : customUsdText.trim()
+                          ? theme.colors.accent
+                          : theme.colors.border,
                     },
                   ]}
                 />
               </View>
+              {customAmountError ? (
+                <Text
+                  style={[styles.customErrorText, { color: theme.colors.destructive }]}
+                  accessibilityLiveRegion="polite"
+                >
+                  {customAmountError}
+                </Text>
+              ) : null}
 
               <Text style={[styles.estLine, { color: theme.colors.textSecondary }]}>
                 {formatUsd(effectiveAmountUsd)} lasts a long time — covers roughly{' '}
@@ -869,10 +963,12 @@ export function NotesCreditsModal({
               </Text>
 
               <TouchableOpacity
-                style={styles.primaryBtn}
+                style={[styles.primaryBtn, customAmountError ? styles.primaryBtnDisabled : null]}
                 onPress={startLightningTopup}
+                disabled={Boolean(customAmountError)}
                 activeOpacity={0.85}
                 accessibilityRole="button"
+                accessibilityState={{ disabled: Boolean(customAmountError) }}
                 accessibilityLabel={`Add ${formatUsd(effectiveAmountUsd)} in credits with Lightning`}
               >
                 <Ionicons name="flash" size={19} color="#061A0E" />
@@ -1209,8 +1305,9 @@ export function NotesCreditsModal({
                 <Text
                   style={[styles.panelSubtext, { color: theme.colors.textSecondary, marginTop: 0 }]}
                 >
-                  Your credits are backed up automatically with your device backup (iCloud or
-                  Google). To use the same credits on another phone or tablet, copy your private
+                  Your credits are backed up automatically with your{' '}
+                  {Platform.OS === 'ios' ? 'iCloud Backup' : 'Android device backup'}. To use the
+                  same credits on another phone or tablet, copy your private
                   Recovery Key here and paste it there. Keep it private — anyone with the key can
                   spend your credits.
                 </Text>
@@ -1525,6 +1622,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontVariant: ['tabular-nums'],
   },
+  customErrorText: { fontSize: 12.5, marginTop: 6 },
   estLine: {
     fontSize: 12.5,
     lineHeight: 17,
@@ -1541,6 +1639,7 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingHorizontal: 16,
   },
+  primaryBtnDisabled: { opacity: 0.45 },
   primaryBtnText: {
     color: '#061A0E',
     fontSize: 15,
@@ -1605,7 +1704,7 @@ const styles = StyleSheet.create({
   textLink: { fontSize: 13, fontWeight: '600' },
   monoBox: {
     fontSize: 11,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: PINE_MONO_FONT,
     padding: 10,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
@@ -1663,7 +1762,7 @@ const styles = StyleSheet.create({
   },
   monoPreview: {
     fontSize: 13,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: PINE_MONO_FONT,
     marginTop: 4,
   },
   restoreRow: {
@@ -1678,7 +1777,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,
     fontSize: 13.5,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    fontFamily: PINE_MONO_FONT,
   },
   restoreSubmitBtn: {
     paddingHorizontal: 16,

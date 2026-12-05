@@ -24,11 +24,12 @@ import {
   buildCarPlayLibrarySnapshot,
   buildCarPlayNowPlayingPayload,
   getNextCarPlaySpeed,
+  shouldApplyChapterCommand,
 } from './carplayModel';
+import { createRefCountedLifecycle } from './carplayLifecycle';
 import { formatTimeMs } from '../utils/formatters';
 
-let bridgeStarted = false;
-let cleanupFns: Array<() => void> = [];
+let cleanupFns: (() => void)[] = [];
 let librarySyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastLibraryJson = '';
 let lastNowPlayingJson = '';
@@ -48,9 +49,11 @@ function pushFullLibrarySnapshot(force = false): void {
     });
     const json = JSON.stringify(snap);
     if (!force && json === lastLibraryJson) return;
-    lastLibraryJson = json;
-    lastNowPlayingJson = JSON.stringify(snap.nowPlaying);
-    updateCarPlayLibrarySnapshot(json);
+    // Remember only what native accepted, so a rejected snapshot is sent again next time.
+    if (updateCarPlayLibrarySnapshot(json)) {
+      lastLibraryJson = json;
+      lastNowPlayingJson = JSON.stringify(snap.nowPlaying);
+    }
   } catch {
     // CarPlay sync must never break playback or UI
   }
@@ -70,8 +73,9 @@ function pushNowPlayingOnly(force = false): void {
     });
     const json = JSON.stringify(payload);
     if (!force && json === lastNowPlayingJson) return;
-    lastNowPlayingJson = json;
-    updateCarPlayNowPlayingState(json);
+    if (updateCarPlayNowPlayingState(json)) {
+      lastNowPlayingJson = json;
+    }
   } catch {
     // Non-fatal
   }
@@ -174,7 +178,7 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
       }
 
       case 'select_chapter': {
-        if (typeof cmd.chapterStartMs === 'number' && Number.isFinite(cmd.chapterStartMs)) {
+        if (shouldApplyChapterCommand(cmd, live.playback.currentEpisodeId)) {
           await live.seekToMs(Math.max(0, cmd.chapterStartMs));
         }
         break;
@@ -185,19 +189,7 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
   }
 }
 
-/**
- * Starts the CarPlay bridge once per app lifecycle (safe no-op on non-iOS or when
- * the native `SpruceCarPlay` module isn't linked).
- */
-export function startCarPlayBridge(): () => void {
-  if (Platform.OS !== 'ios' || !hasNativeCarPlayModule()) {
-    return () => {};
-  }
-  if (bridgeStarted) {
-    return stopCarPlayBridge;
-  }
-  bridgeStarted = true;
-
+function attachBridge(): void {
   const connSub = subscribeCarPlayConnection((evt) => {
     if (evt.connected) {
       pushFullLibrarySnapshot(true);
@@ -239,11 +231,9 @@ export function startCarPlayBridge(): () => void {
   if (usePineStore.getState().initialized) {
     pushFullLibrarySnapshot(true);
   }
-
-  return stopCarPlayBridge;
 }
 
-export function stopCarPlayBridge(): void {
+function detachBridge(): void {
   if (librarySyncTimer) {
     clearTimeout(librarySyncTimer);
     librarySyncTimer = null;
@@ -256,5 +246,18 @@ export function stopCarPlayBridge(): void {
     }
   }
   cleanupFns = [];
-  bridgeStarted = false;
+}
+
+const acquireBridge = createRefCountedLifecycle(attachBridge, detachBridge);
+
+/**
+ * Starts the CarPlay bridge for one app mount and returns its release function (safe no-op
+ * on non-iOS or when the native `SpruceCarPlay` module isn't linked). The bridge stays up
+ * while any mount holds it, because a CarPlay headless mount and the phone mount overlap.
+ */
+export function startCarPlayBridge(): () => void {
+  if (Platform.OS !== 'ios' || !hasNativeCarPlayModule()) {
+    return () => {};
+  }
+  return acquireBridge();
 }

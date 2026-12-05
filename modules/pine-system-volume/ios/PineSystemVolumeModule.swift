@@ -9,6 +9,7 @@ private let VOLUME_CHANGE_EVENT = "onVolumeChange"
 private let VOICE_RESULT_EVENT = "onVoiceResult"
 private let VOICE_STATE_EVENT = "onVoiceState"
 private let VOICE_ERROR_EVENT = "onVoiceError"
+private let SMART_SPEED_RMS_EVENT = "onSmartSpeedRms"
 private let VOICE_BOOST_DEFAULTS_KEY = "PineVoiceBoostEnabled"
 private let VOICE_BOOST_NOTIFICATION = Notification.Name("PineVoiceBoostChangedNotification")
 private let SMART_SPEED_SAMPLING_DEFAULTS_KEY = "PineSmartSpeedSamplingEnabled"
@@ -16,6 +17,7 @@ private let SMART_SPEED_SAMPLING_NOTIFICATION = Notification.Name("PineSmartSpee
 
 public final class PineSystemVolumeModule: Module {
   private var volumeObservation: NSKeyValueObservation?
+  private let smartSpeedMeter = PineSmartSpeedMeter()
 
   // Native iOS Speech-to-Text state (strictly mutated on main queue)
   private var speechRecognizer: SFSpeechRecognizer?
@@ -26,6 +28,13 @@ public final class PineSystemVolumeModule: Module {
   private var latestTranscript: String = ""
   private var isListening: Bool = false
   private var voiceSessionId: UInt64 = 0
+  // Counts playback claims of the audio session (configureSpokenAudioSession, JS thread). Voice
+  // search tears down on main, possibly after JS already resumed playback. A teardown that sees
+  // a claim made since capture began keeps the session active instead of deactivating it under
+  // the playing episode. The lock is held across each claim and each teardown decision.
+  private let playbackClaimLock = NSLock()
+  private var playbackSessionClaims: UInt64 = 0
+  private var claimsAtCaptureStart: UInt64 = 0
 
   public func definition() -> ModuleDefinition {
     Name("PineSystemVolume")
@@ -34,7 +43,8 @@ public final class PineSystemVolumeModule: Module {
       VOLUME_CHANGE_EVENT,
       VOICE_RESULT_EVENT,
       VOICE_STATE_EVENT,
-      VOICE_ERROR_EVENT
+      VOICE_ERROR_EVENT,
+      SMART_SPEED_RMS_EVENT
     )
 
     Function("isHardwareVolumeViewSupported") { () -> Bool in
@@ -45,8 +55,13 @@ public final class PineSystemVolumeModule: Module {
       #endif
     }
 
+    // Voice Boost runs inside the patched expo-audio tap; without the patch JS uses its leveler.
     Function("isNativeVoiceBoostSupported") { () -> Bool in
-      return true
+      return PineSmartSpeedMeter.isTapPatchAvailable
+    }
+
+    Function("isNativeSmartSpeedMeterSupported") { () -> Bool in
+      return PineSmartSpeedMeter.isTapPatchAvailable
     }
 
     Function("isVoiceRecognitionSupported") { () -> Bool in
@@ -57,7 +72,13 @@ public final class PineSystemVolumeModule: Module {
     }
 
     Function("configureSpokenAudioSession") { () -> Bool in
-      return self.applySpokenPlaybackSession()
+      return self.claimSessionForPlayback()
+    }
+
+    // expo-video manages its own session; it only records that playback is about to start.
+    Function("notePlaybackSessionClaim") { () -> Bool in
+      self.notePlaybackClaim()
+      return true
     }
 
     Function("excludePodcastDatabaseFromICloudBackup") { () -> Bool in
@@ -95,6 +116,7 @@ public final class PineSystemVolumeModule: Module {
     }
 
     Function("setSmartSpeedSamplingEnabled") { (enabled: Bool) -> Bool in
+      self.smartSpeedMeter.setSamplingEnabled(enabled)
       UserDefaults.standard.set(enabled, forKey: SMART_SPEED_SAMPLING_DEFAULTS_KEY)
       NotificationCenter.default.post(
         name: SMART_SPEED_SAMPLING_NOTIFICATION,
@@ -143,8 +165,19 @@ public final class PineSystemVolumeModule: Module {
       stopVolumeObservation()
     }
 
+    OnStartObserving(SMART_SPEED_RMS_EVENT) {
+      self.smartSpeedMeter.setLevelHandler { [weak self] rms in
+        self?.sendEvent(SMART_SPEED_RMS_EVENT, ["rms": rms])
+      }
+    }
+
+    OnStopObserving(SMART_SPEED_RMS_EVENT) {
+      self.smartSpeedMeter.setLevelHandler(nil)
+    }
+
     OnDestroy {
       stopVolumeObservation()
+      smartSpeedMeter.stop()
       DispatchQueue.main.async {
         self.voiceSessionId &+= 1
         self.stopVoiceRecognitionInternal(emitFinal: false)
@@ -192,6 +225,40 @@ public final class PineSystemVolumeModule: Module {
     } catch {
       return false
     }
+  }
+
+  private func claimSessionForPlayback() -> Bool {
+    playbackClaimLock.lock()
+    defer { playbackClaimLock.unlock() }
+    playbackSessionClaims &+= 1
+    return applySpokenPlaybackSession()
+  }
+
+  private func notePlaybackClaim() {
+    playbackClaimLock.lock()
+    playbackSessionClaims &+= 1
+    playbackClaimLock.unlock()
+  }
+
+  private func markCaptureStart() {
+    playbackClaimLock.lock()
+    claimsAtCaptureStart = playbackSessionClaims
+    playbackClaimLock.unlock()
+  }
+
+  /// Restores the spoken-audio category without activating it, then hands audio focus back so
+  /// another app that voice search ducked or interrupted can resume. If playback claimed the
+  /// session since capture began (JS resumed the episode), the session stays active instead.
+  private func releaseVoiceCaptureSession() {
+    playbackClaimLock.lock()
+    defer { playbackClaimLock.unlock() }
+    if playbackSessionClaims != claimsAtCaptureStart {
+      _ = applySpokenPlaybackSession()
+      return
+    }
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+    try? session.setActive(false, options: .notifyOthersOnDeactivation)
   }
 
   private func requestPermissionsAndStartVoice(sessionId: UInt64, promise: Promise) {
@@ -257,6 +324,7 @@ public final class PineSystemVolumeModule: Module {
       return "On-device voice search is unavailable on this device/locale."
     }
 
+    markCaptureStart()
     let session = AVAudioSession.sharedInstance()
     do {
       try session.setCategory(
@@ -266,7 +334,7 @@ public final class PineSystemVolumeModule: Module {
       )
       try session.setActive(true, options: .notifyOthersOnDeactivation)
     } catch {
-      applySpokenPlaybackSession()
+      releaseVoiceCaptureSession()
       return "Unable to activate microphone: \(error.localizedDescription)"
     }
 
@@ -278,7 +346,7 @@ public final class PineSystemVolumeModule: Module {
     let inputNode = engine.inputNode
     let format = inputNode.outputFormat(forBus: 0)
     guard format.sampleRate > 0, format.channelCount > 0 else {
-      applySpokenPlaybackSession()
+      releaseVoiceCaptureSession()
       return "No active microphone input found."
     }
 
@@ -292,7 +360,7 @@ public final class PineSystemVolumeModule: Module {
       try engine.start()
     } catch {
       inputNode.removeTap(onBus: 0)
-      applySpokenPlaybackSession()
+      releaseVoiceCaptureSession()
       return "Could not start audio capture: \(error.localizedDescription)"
     }
 
@@ -368,8 +436,7 @@ public final class PineSystemVolumeModule: Module {
     speechRecognizer = nil
 
     if wasListening {
-      // Restore spoken-audio playback session immediately so podcasts & Voice Boost stay healthy
-      applySpokenPlaybackSession()
+      releaseVoiceCaptureSession()
       if emitFinal && !finalText.isEmpty {
         sendEvent(VOICE_RESULT_EVENT, ["text": finalText, "isFinal": true])
       }

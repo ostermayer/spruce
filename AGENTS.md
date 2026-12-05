@@ -34,6 +34,14 @@ Run lint and typecheck before declaring any task done.
 Use EAS to build, sign, and submit the app in the cloud (`eas build`, `eas submit`) and to ship over-the-air updates (`eas update`) — no local Xcode or Android Studio required. Run EAS CLI as `bunx eas-cli <command>` in Bun projects, or `npx eas-cli@latest <command>` otherwise; substitute that for bare `eas` in docs examples.
 Docs: https://docs.expo.dev/eas/index.md
 
+## Typography & Brand Font
+
+Spruce's brand typeface is **Apple San Francisco (`SF Pro`)**. Never introduce or substitute other fonts (no Inter, Helvetica, Arial, Roboto, Google Fonts, or third-party display fonts) anywhere in the app, website, or marketing/App Store graphics.
+
+- **Mobile app (`src/`)**: Use native system typography with zero bundled custom fonts — leave `fontFamily` unset so iOS renders native **San Francisco (`SF Pro`)** via CoreText and Android uses its native system sans. Follow `PINE_TYPOGRAPHY` in `src/theme/themeModel.ts` (iOS HIG sizes/weights, `fontVariant: ['tabular-nums']` for timers/durations/counts, and **no** manual negative `letterSpacing` so CoreText preserves San Francisco's optical tracking tables). Only invoices, pairing keys, and code use system monospace (`Menlo` on iOS / `monospace` on Android).
+- **Website (`website/styles.css`)**: Keep the native Apple-first stack (`-apple-system, system-ui, "SF Pro Text", "Segoe UI", Verdana, sans-serif`) with zero external webfont imports.
+- **App Store Connect & Marketing Assets (`assets/app-store/`, promo graphics)**: Always render text in authentic Apple **San Francisco** (`SF Pro Display` / `SF Pro Text` via macOS `/System/Library/Fonts/SFNS.ttf` or `-apple-system` via WebKit/Safari/CoreText) — never fall back to Inter, Helvetica, Arial, or generic sans-serif.
+
 ## Rules
 
 - If `ios/` and `android/` directories do not exist, they are generated (Continuous Native Generation). Never create or edit them by hand — configure native behavior in `app.json` and config plugins.

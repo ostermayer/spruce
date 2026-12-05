@@ -10,38 +10,45 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router } from 'expo-router';
-import * as DocumentPicker from 'expo-document-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
+import { PINE_MONO_FONT, usePineTheme } from '../../theme/theme';
 import {
   GroupedSection,
   SegmentedBar,
   SettingsRow,
 } from '../../components/DowncastUI';
 import { GPodderServerType } from '../../models/types';
+import { testGPodderConnection } from '../../engine/sync/gpodderSync';
 import {
-  canonicalizeGPodderServerUrl,
-  testGPodderConnection,
-} from '../../engine/sync/gpodderSync';
+  bindGPodderSecret,
+  GPodderIdentity,
+  isSameGPodderIdentity,
+  resolveGPodderCredential,
+  unlockGPodderSecret,
+} from '../../engine/sync/gpodderCredentials';
 import { SecureSecrets } from '../../engine/storage/secureSecrets';
 import { formatPearPairingLink } from '../../engine/sync/pearSyncModel';
 import {
-  getCloudBackupProviderLabel,
-  getCloudDriveLabel,
-} from '../../engine/storage/cloudBackup';
-import {
-  readTextFileFromUri,
-  shareTextAsFile,
-} from '../../engine/downloads/downloadManager';
+  deviceSyncStatusLabel,
+  plainDeviceSyncError,
+} from '../../engine/sync/deviceSyncCopy';
+import { useReadableContentStyle } from '../../components/safeLayout';
+
+const PAIRING_LINK_SHARE_TITLE = 'Spruce pairing link';
+const NO_PAIRING_LINK_TITLE = 'No Pairing Link';
+const NO_PAIRING_LINK_MESSAGE =
+  'This device has no pairing link saved. Stop syncing this device, then set it up again.';
+// Saving or reading the account fails only in this device's storage, whose errors are technical.
+const GPODDER_STORAGE_ERROR = "Couldn't read or save your sync account on this device. Try again.";
+// Leaving fails only when this device can't save the change; the error text is technical.
+const STOP_SYNC_FAILED_MESSAGE = "This device couldn't save the change. Try again.";
 
 /**
- * Pine Sync & Backup Center:
- *  1. Primary: Pear / Holepunch Zero-Server P2P Sync (Hyperswarm + Hypercore Bare worklet)
- *  2. Universal OPML 2.0 Export / Import
- *  3. Full Pine JSON Backup / Restore
- *  4. Optional Secondary: gPodder / Nextcloud Podcast Sync (AntennaPod-compatible)
+ * Device Sync (More → Device Sync): keeps this phone in step with the user's other devices.
+ *  1. Primary: direct, end-to-end encrypted sync (Pear / Holepunch, no server)
+ *  2. Optional: gPodder / Nextcloud server sync (AntennaPod-compatible)
+ * Backups and OPML live in More → iCloud Backup and More → Tools.
  */
 export default function SyncBackupSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
@@ -56,12 +63,9 @@ export default function SyncBackupSettingsScreen() {
 
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const syncWithGPodder = usePineStore((s) => s.syncWithGPodder);
-  const exportOpmlXml = usePineStore((s) => s.exportOpmlXml);
-  const importOpmlXml = usePineStore((s) => s.importOpmlXml);
-  const exportFullBackupJson = usePineStore((s) => s.exportFullBackupJson);
-  const importFullBackupJson = usePineStore((s) => s.importFullBackupJson);
 
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   // Pear P2P state
   const [joinKeyInput, setJoinKeyInput] = useState('');
@@ -78,7 +82,6 @@ export default function SyncBackupSettingsScreen() {
   const [password, setPassword] = useState('');
   const [deviceId, setDeviceId] = useState(settings.gpodder.deviceId);
   const [testingGPodder, setTestingGPodder] = useState(false);
-  const [ioBusy, setIoBusy] = useState(false);
 
   // Sync local form state when backup restore changes settings
   useEffect(() => {
@@ -105,14 +108,14 @@ export default function SyncBackupSettingsScreen() {
       const { pairingLink } = await createPearSyncGroup();
       setRevealedLink(pairingLink);
       Alert.alert(
-        'Pear P2P Sync Created',
-        'Your private 256-bit Holepunch sync group is live! Share or copy the pairing link onto your other iPhone or Android device to sync directly peer-to-peer with zero servers.',
+        'Device Sync Is On',
+        'Send the pairing link to your other device. In Spruce there, open More → Device Sync, paste the link, and tap Join Another Device.',
         [
           {
             text: 'Share Pairing Link',
             onPress: () =>
               Share.share({
-                title: 'Spruce P2P Sync Pairing Link',
+                title: PAIRING_LINK_SHARE_TITLE,
                 message: pairingLink,
               }).catch(() => {}),
           },
@@ -120,7 +123,7 @@ export default function SyncBackupSettingsScreen() {
         ]
       );
     } catch (err) {
-      Alert.alert('Pear Sync Error', err instanceof Error ? err.message : String(err));
+      Alert.alert("Couldn't Set Up Device Sync", plainDeviceSyncError(err));
     } finally {
       setPearBusy(false);
     }
@@ -130,10 +133,7 @@ export default function SyncBackupSettingsScreen() {
     if (pearBusy) return;
     const trimmed = joinKeyInput.trim();
     if (!trimmed) {
-      Alert.alert(
-        'Enter Pairing Link or Key',
-        'Paste the spruce://pair?key=… link or 64-character sync key from your other device.'
-      );
+      Alert.alert('Paste a Pairing Link', 'Paste the pairing link from your other device.');
       return;
     }
     setPearBusy(true);
@@ -142,11 +142,11 @@ export default function SyncBackupSettingsScreen() {
       setJoinKeyInput('');
       setRevealedLink(null);
       Alert.alert(
-        'Joined Pear P2P Group',
-        'Connecting over Hyperswarm to sync subscriptions, playlists, bookmarks, and playback positions.'
+        'Device Sync Is On',
+        'Your shows, playlists, bookmarks and positions sync when your other device is online.'
       );
     } catch (err) {
-      Alert.alert('Invalid Sync Key', err instanceof Error ? err.message : String(err));
+      Alert.alert("Couldn't Join", plainDeviceSyncError(err));
     } finally {
       setPearBusy(false);
     }
@@ -159,7 +159,7 @@ export default function SyncBackupSettingsScreen() {
     }
     const key = await getPearSyncKeyForDisplay();
     if (!key) {
-      Alert.alert('Key Not Found', 'No Pear sync key is stored on this device.');
+      Alert.alert(NO_PAIRING_LINK_TITLE, NO_PAIRING_LINK_MESSAGE);
       return;
     }
     setRevealedLink(formatPearPairingLink(key));
@@ -168,12 +168,12 @@ export default function SyncBackupSettingsScreen() {
   const handleSharePairingLink = async () => {
     const key = await getPearSyncKeyForDisplay();
     if (!key) {
-      Alert.alert('Key Not Found', 'No Pear sync key is stored on this device.');
+      Alert.alert(NO_PAIRING_LINK_TITLE, NO_PAIRING_LINK_MESSAGE);
       return;
     }
     const link = formatPearPairingLink(key);
     Share.share({
-      title: 'Spruce P2P Sync Pairing Link',
+      title: PAIRING_LINK_SHARE_TITLE,
       message: link,
     }).catch(() => {});
   };
@@ -185,13 +185,13 @@ export default function SyncBackupSettingsScreen() {
       await triggerPearSyncNow();
       const peers = usePineStore.getState().pearRuntime.peerCount;
       Alert.alert(
-        peers > 0 ? 'P2P Sync Sent' : 'Sync Queued',
+        peers > 0 ? 'Synced' : 'Waiting for Your Other Devices',
         peers > 0
-          ? `Shared latest library snapshot with ${peers} connected peer${peers === 1 ? '' : 's'}.`
-          : 'No peers are currently connected. Your latest changes will sync automatically when another device comes online.'
+          ? `Sent your latest changes to ${peers} other device${peers === 1 ? '' : 's'}.`
+          : 'No other device is online right now. Your changes sync when one comes online.'
       );
     } catch (err) {
-      Alert.alert('Pear Sync Error', err instanceof Error ? err.message : String(err));
+      Alert.alert('Sync Failed', plainDeviceSyncError(err));
     } finally {
       setPearBusy(false);
     }
@@ -199,18 +199,20 @@ export default function SyncBackupSettingsScreen() {
 
   const handleLeavePearGroup = () => {
     Alert.alert(
-      'Leave Pear P2P Sync Group',
-      'Disconnect this device from the P2P swarm and delete the local sync key? Your podcasts and episodes stay intact on this phone.',
+      'Stop Syncing This Device?',
+      'This device stops syncing and forgets its pairing link. Your shows and episodes stay on this device.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Leave Group',
+          text: 'Stop Syncing',
           style: 'destructive',
           onPress: async () => {
             setPearBusy(true);
             try {
               await leavePearSyncGroup();
               setRevealedLink(null);
+            } catch {
+              Alert.alert("Couldn't Stop Syncing", STOP_SYNC_FAILED_MESSAGE);
             } finally {
               setPearBusy(false);
             }
@@ -221,14 +223,18 @@ export default function SyncBackupSettingsScreen() {
   };
 
   // ── Optional gPodder / Nextcloud Actions ────────────────────────────────────
-  const isSameSavedGPodderIdentity = (nextUrl: string, nextUser: string): boolean => {
-    const live = usePineStore.getState().settings.gpodder;
-    return (
-      canonicalizeGPodderServerUrl(nextUrl) ===
-        canonicalizeGPodderServerUrl(live.serverUrl) &&
-      nextUser.trim() === (live.username || '').trim()
-    );
-  };
+  const formIdentity = (type: GPodderServerType, rawUrl: string): GPodderIdentity => ({
+    serverUrl: rawUrl.trim() || (type === 'gpodder' ? 'https://gpodder.net' : ''),
+    username: username.trim(),
+  });
+
+  /** Which password this form may use; a saved one never goes to another server or user. */
+  const credentialFor = (identity: GPodderIdentity) =>
+    resolveGPodderCredential({
+      saved: usePineStore.getState().settings.gpodder,
+      next: identity,
+      typedPassword: password,
+    });
 
   const persistGPodderFields = async (opts?: {
     enabledOverride?: boolean;
@@ -237,26 +243,28 @@ export default function SyncBackupSettingsScreen() {
   }) => {
     const live = usePineStore.getState().settings.gpodder;
     const effectiveType = opts?.serverType ?? serverType;
-    const rawUrl = opts?.serverUrl !== undefined ? opts.serverUrl : serverUrl;
-    const nextUrl =
-      rawUrl.trim() || (effectiveType === 'gpodder' ? 'https://gpodder.net' : '');
-    const nextUser = username.trim();
-    const sameIdentity = isSameSavedGPodderIdentity(nextUrl, nextUser);
+    const identity = formIdentity(
+      effectiveType,
+      opts?.serverUrl !== undefined ? opts.serverUrl : serverUrl
+    );
+    const sameIdentity = isSameGPodderIdentity(live, identity);
+    const credential = credentialFor(identity);
 
-    let hasPassword = sameIdentity ? live.hasPassword : false;
-    if (password.length > 0) {
-      await SecureSecrets.setGPodderPassword(password);
+    if (credential.source === 'typed') {
+      await SecureSecrets.setGPodderPassword(bindGPodderSecret(identity, password));
       setPassword('');
-      hasPassword = true;
+    } else if (credential.clearStored) {
+      await SecureSecrets.setGPodderPassword(undefined);
     }
+    const hasPassword = credential.hasPassword;
 
     await updateGlobalSettings({
       gpodder: {
         ...live,
         enabled: hasPassword ? (opts?.enabledOverride ?? live.enabled) : false,
         serverType: effectiveType,
-        serverUrl: nextUrl,
-        username: nextUser,
+        serverUrl: identity.serverUrl,
+        username: identity.username,
         hasPassword,
         deviceId: deviceId.trim() || live.deviceId,
         ...(!sameIdentity
@@ -270,34 +278,32 @@ export default function SyncBackupSettingsScreen() {
     });
   };
 
+  /** Saves the form; a storage failure rejects with plain words, ready for an alert. */
+  const saveGPodderFields = (opts?: Parameters<typeof persistGPodderFields>[0]) =>
+    persistGPodderFields(opts).catch(() => {
+      throw new Error(GPODDER_STORAGE_ERROR);
+    });
+
   const handleTestGPodder = async () => {
     setTestingGPodder(true);
     try {
-      const nextUrl =
-        serverUrl.trim() || (serverType === 'gpodder' ? 'https://gpodder.net' : '');
-      const nextUser = username.trim();
-      const sameIdentity = isSameSavedGPodderIdentity(nextUrl, nextUser);
-
-      if (password.length === 0 && !sameIdentity) {
-        Alert.alert(
-          'Password Required',
-          'Server URL or username changed. Enter the password for this account before testing.'
-        );
+      const identity = formIdentity(serverType, serverUrl);
+      const credential = credentialFor(identity);
+      if (credential.source === 'none') {
+        Alert.alert('Password needed', 'Enter the password for this account, then test again.');
         return;
       }
 
-      const effectivePassword =
-        password.length > 0
-          ? password
-          : sameIdentity
-            ? (await SecureSecrets.getGPodderPassword()) ?? ''
-            : '';
       const live = usePineStore.getState().settings.gpodder;
+      const effectivePassword =
+        credential.source === 'typed'
+          ? password
+          : unlockGPodderSecret(await SecureSecrets.getGPodderPassword(), live) ?? '';
       const cfg = {
         ...live,
         serverType,
-        serverUrl: nextUrl,
-        username: nextUser,
+        serverUrl: identity.serverUrl,
+        username: identity.username,
         deviceId: deviceId.trim() || live.deviceId,
       };
       // Test BEFORE enabling sync
@@ -306,31 +312,28 @@ export default function SyncBackupSettingsScreen() {
         await persistGPodderFields();
       }
       Alert.alert(res.ok ? 'Connection Successful' : 'Connection Failed', res.message);
+    } catch {
+      Alert.alert('Connection Test Failed', GPODDER_STORAGE_ERROR);
     } finally {
       setTestingGPodder(false);
     }
   };
 
   const handleGPodderSyncNow = async () => {
-    const nextUrl =
-      serverUrl.trim() || (serverType === 'gpodder' ? 'https://gpodder.net' : '');
-    const nextUser = username.trim();
-    if (!nextUrl) {
+    const identity = formIdentity(serverType, serverUrl);
+    if (!identity.serverUrl) {
       Alert.alert('Server URL Required', 'Enter your server URL before syncing.');
       return;
     }
-    if (password.length === 0 && !isSameSavedGPodderIdentity(nextUrl, nextUser)) {
-      Alert.alert(
-        'Password Required',
-        'Server URL or username changed. Enter the password for this account before syncing.'
-      );
+    if (credentialFor(identity).source === 'none') {
+      Alert.alert('Password needed', 'Enter the password for this account, then sync again.');
       return;
     }
-    await persistGPodderFields();
     try {
+      await saveGPodderFields();
       const res = await syncWithGPodder({ allowManual: true });
       if (!usePineStore.getState().settings.gpodder.enabled) {
-        await persistGPodderFields({ enabledOverride: true });
+        await saveGPodderFields({ enabledOverride: true });
       }
       Alert.alert(
         'Sync Complete',
@@ -358,103 +361,12 @@ export default function SyncBackupSettingsScreen() {
     );
   };
 
-  // ── OPML & Backup Actions ───────────────────────────────────────────────────
-  const handleExportOpml = async () => {
-    if (ioBusy) return;
-    setIoBusy(true);
-    try {
-      const xml = exportOpmlXml();
-      await shareTextAsFile(
-        'spruce-subscriptions.opml',
-        xml,
-        'text/x-opml',
-        'Export Spruce Subscriptions (OPML)'
-      );
-    } catch (err) {
-      Alert.alert('Export Error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setIoBusy(false);
-    }
-  };
+  const pearStatusLabel = deviceSyncStatusLabel({
+    enabled: settings.pearSync.enabled,
+    ...pearRuntime,
+  });
 
-  const handleImportOpmlFile = async () => {
-    if (ioBusy) return;
-    setIoBusy(true);
-    try {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ['text/xml', 'application/xml', '*/*'],
-        copyToCacheDirectory: true,
-      });
-      if (picked.canceled || !picked.assets?.[0]) return;
-      const xml = await readTextFileFromUri(picked.assets[0].uri);
-      const res = await importOpmlXml(xml);
-      Alert.alert(
-        'OPML Imported',
-        `Added ${res.imported} show(s), skipped ${res.skipped}, failed ${res.failed}.`
-      );
-    } catch (err) {
-      Alert.alert('Import Error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setIoBusy(false);
-    }
-  };
-
-  const handleExportBackup = async () => {
-    if (ioBusy) return;
-    setIoBusy(true);
-    try {
-      const json = exportFullBackupJson();
-      await shareTextAsFile(
-        `spruce-backup-${new Date().toISOString().slice(0, 10)}.json`,
-        json,
-        'application/json',
-        'Export Full Spruce Backup'
-      );
-    } catch (err) {
-      Alert.alert('Backup Error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setIoBusy(false);
-    }
-  };
-
-  const handleImportBackup = async () => {
-    if (ioBusy) return;
-    setIoBusy(true);
-    try {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ['application/json', '*/*'],
-        copyToCacheDirectory: true,
-      });
-      if (picked.canceled || !picked.assets?.[0]) return;
-      const text = await readTextFileFromUri(picked.assets[0].uri);
-      const res = await importFullBackupJson(text);
-      Alert.alert(
-        'Backup Restored',
-        `Restored ${res.podcastsRestored} podcast(s), ${res.playlistsRestored} playlist(s), settings, and episode playback positions.`
-      );
-    } catch (err) {
-      Alert.alert('Restore Error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setIoBusy(false);
-    }
-  };
-
-  const pearStatusLabel = (() => {
-    if (!settings.pearSync.enabled) return 'Not paired';
-    if (pearRuntime.lastError) return pearRuntime.lastError;
-    switch (pearRuntime.status) {
-      case 'connected':
-        return `Connected (${pearRuntime.peerCount} peer${pearRuntime.peerCount === 1 ? '' : 's'})`;
-      case 'searching':
-        return 'Searching Hyperswarm DHT for your other devices…';
-      case 'connecting':
-        return 'Starting Holepunch Bare worklet…';
-      case 'unavailable':
-        return 'Native dev build required for Bare P2P worklet';
-      default:
-        return 'Idle';
-    }
-  })();
+  const joinDisabled = pearBusy || !joinKeyInput.trim();
 
   const pearDotColor =
     pearRuntime.status === 'connected'
@@ -468,12 +380,15 @@ export default function SyncBackupSettingsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, readableContent]}
+      automaticallyAdjustKeyboardInsets
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="interactive"
     >
-      {/* ── PRIMARY: PEAR / HOLEPUNCH ZERO-SERVER P2P SYNC ─────────────────── */}
+      {/* ── PRIMARY: DIRECT DEVICE SYNC (PEAR / HOLEPUNCH, NO SERVER) ───────── */}
       <GroupedSection
-        title="Pear / Holepunch P2P Sync (Zero Server)"
-        footer="Direct end-to-end encrypted phone-to-phone sync powered by Holepunch Hyperswarm & Hypercore (docs.pears.com). No cloud account, subscription, or Nextcloud server required — syncs podcasts, Smart Playlists, bookmarks, and playback positions across iOS & Android."
+        title="Sync Between Your Devices"
+        footer="Keeps your shows, playlists, bookmarks and positions in step between your phones, directly and end-to-end encrypted. No account or server."
         theme={theme}
       >
         <View
@@ -485,14 +400,14 @@ export default function SyncBackupSettingsScreen() {
           <View style={[styles.statusDot, { backgroundColor: pearDotColor }]} />
           <View style={{ flex: 1 }}>
             <Text style={[styles.pearStatusTitle, { color: theme.colors.text }]}>
-              {settings.pearSync.enabled ? 'Pear P2P Swarm Active' : 'Zero-Server P2P Sync'}
+              Device Sync
             </Text>
             <Text style={[styles.pearStatusSub, { color: theme.colors.textSecondary }]}>
               {pearStatusLabel}
             </Text>
             {settings.pearSync.lastSyncedAt ? (
               <Text style={[styles.pearMeta, { color: theme.colors.textTertiary }]}>
-                Last peer sync: {new Date(settings.pearSync.lastSyncedAt).toLocaleString()}
+                Last synced: {new Date(settings.pearSync.lastSyncedAt).toLocaleString()}
               </Text>
             ) : null}
           </View>
@@ -508,6 +423,9 @@ export default function SyncBackupSettingsScreen() {
             <TouchableOpacity
               onPress={handleCreatePearGroup}
               disabled={pearBusy}
+              accessibilityRole="button"
+              accessibilityLabel="Set Up on This Device"
+              accessibilityState={{ disabled: pearBusy, busy: pearBusy }}
               style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
             >
               {pearBusy ? (
@@ -516,7 +434,7 @@ export default function SyncBackupSettingsScreen() {
                 <Ionicons name="add-circle-outline" size={19} color={theme.colors.accentText} />
               )}
               <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
-                Create New P2P Sync Group
+                Set Up on This Device
               </Text>
             </TouchableOpacity>
 
@@ -527,12 +445,13 @@ export default function SyncBackupSettingsScreen() {
               ]}
             >
               <Text style={[styles.fieldLabel, { color: theme.colors.textSecondary }]}>
-                OR JOIN AN EXISTING DEVICE
+                Already set up on another device?
               </Text>
               <TextInput
                 value={joinKeyInput}
                 onChangeText={setJoinKeyInput}
-                placeholder="Paste spruce://pair?key=… or 64-char hex sync key"
+                placeholder="Paste the pairing link from your other device"
+                accessibilityLabel="Pairing link from your other device"
                 placeholderTextColor={theme.colors.textTertiary}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -547,7 +466,10 @@ export default function SyncBackupSettingsScreen() {
               />
               <TouchableOpacity
                 onPress={handleJoinPearGroup}
-                disabled={pearBusy || !joinKeyInput.trim()}
+                disabled={joinDisabled}
+                accessibilityRole="button"
+                accessibilityLabel="Join Another Device"
+                accessibilityState={{ disabled: joinDisabled, busy: pearBusy }}
                 style={[
                   styles.secondaryBtn,
                   {
@@ -559,7 +481,7 @@ export default function SyncBackupSettingsScreen() {
               >
                 <Ionicons name="link-outline" size={18} color={theme.colors.accent} />
                 <Text style={{ color: theme.colors.accent, fontWeight: '700', fontSize: 14 }}>
-                  Join P2P Sync Group
+                  Join Another Device
                 </Text>
               </TouchableOpacity>
             </View>
@@ -577,14 +499,14 @@ export default function SyncBackupSettingsScreen() {
                 ]}
               >
                 <Text style={[styles.fieldLabel, { color: theme.colors.accent }]}>
-                  PRIVATE PAIRING LINK (KEEP SECRET)
+                  Pairing link. Keep it private: anyone with it can sync your library.
                 </Text>
                 <Text
                   selectable
                   style={{
                     color: theme.colors.text,
                     fontSize: 12,
-                    fontFamily: 'Courier',
+                    fontFamily: PINE_MONO_FONT,
                     marginTop: 4,
                   }}
                 >
@@ -595,15 +517,15 @@ export default function SyncBackupSettingsScreen() {
 
             <SettingsRow
               icon="sync-outline"
-              title={pearBusy ? 'Syncing with Peers…' : 'Sync with Connected Peers Now'}
+              title={pearBusy ? 'Syncing…' : 'Sync Now'}
               subtitle={`Device ID: ${settings.pearSync.deviceId}`}
               onPress={handleTriggerPearSync}
               theme={theme}
             />
             <SettingsRow
               icon="eye-outline"
-              title={revealedLink ? 'Hide Pairing Link' : 'Reveal Pairing Link'}
-              subtitle="Display your private sync key on screen to copy"
+              title={revealedLink ? 'Hide Pairing Link' : 'Show Pairing Link'}
+              subtitle="Shows the link on screen so you can copy it"
               onPress={handleToggleRevealKey}
               showChevron={false}
               theme={theme}
@@ -611,13 +533,13 @@ export default function SyncBackupSettingsScreen() {
             <SettingsRow
               icon="share-outline"
               title="Share Pairing Link"
-              subtitle="Send pairing link to another iPhone or Android running Spruce"
+              subtitle="Send it to your other phone or tablet with Spruce"
               onPress={handleSharePairingLink}
               theme={theme}
             />
             <SettingsRow
               icon="exit-outline"
-              title="Leave P2P Sync Group"
+              title="Stop Syncing This Device"
               destructive
               showChevron={false}
               onPress={handleLeavePearGroup}
@@ -628,101 +550,10 @@ export default function SyncBackupSettingsScreen() {
         )}
       </GroupedSection>
 
-      {/* ── CLOUD BACKUP (iCLOUD / GOOGLE PLAY AUTO BACKUP — LOST-PHONE RECOVERY) ── */}
-      <GroupedSection
-        title={`Cloud Backup (${getCloudBackupProviderLabel()})`}
-        footer="Automatic lost-phone backup & new-phone recovery (Settings, Episodes, Podcasts & Playlists). Large downloaded media files stay excluded. For live multi-device sync, use Pear P2P Sync above."
-        theme={theme}
-      >
-        <SettingsRow
-          icon="cloud-done-outline"
-          title={getCloudBackupProviderLabel()}
-          subtitle="Configure Settings, Episodes, Podcasts & Playlists backup"
-          value={
-            [
-              settings.cloudBackup.settings.enabled,
-              settings.cloudBackup.episodes.enabled,
-              settings.cloudBackup.podcasts.enabled,
-              settings.cloudBackup.playlists.enabled,
-            ].filter(Boolean).length > 0
-              ? `${
-                  [
-                    settings.cloudBackup.settings.enabled,
-                    settings.cloudBackup.episodes.enabled,
-                    settings.cloudBackup.podcasts.enabled,
-                    settings.cloudBackup.playlists.enabled,
-                  ].filter(Boolean).length
-                }/4 On`
-              : 'Off'
-          }
-          onPress={() => router.push('/settings/backup')}
-          theme={theme}
-        />
-        <SettingsRow
-          icon="cloud-upload-outline"
-          title={`Back Up to ${getCloudDriveLabel()}`}
-          subtitle="Export portable .json snapshot via Files / Drive"
-          onPress={handleExportBackup}
-          theme={theme}
-        />
-        <SettingsRow
-          icon="cloud-download-outline"
-          title={`Restore from ${getCloudDriveLabel()}`}
-          subtitle="Import a Spruce .json backup from Files / Drive"
-          onPress={handleImportBackup}
-          isLast
-          theme={theme}
-        />
-      </GroupedSection>
-
-      {/* ── OPML SUBSCRIPTIONS ─────────────────────────────────────────────── */}
-      <GroupedSection
-        title="OPML Subscriptions"
-        footer="Universal OPML 2.0 format supported by Downcast, AntennaPod, Overcast, Pocket Casts, and Apple Podcasts."
-        theme={theme}
-      >
-        <SettingsRow
-          icon="share-outline"
-          title="Export Subscriptions (OPML)"
-          subtitle="Share or save your podcast feed list as .opml"
-          onPress={handleExportOpml}
-          theme={theme}
-        />
-        <SettingsRow
-          icon="download-outline"
-          title="Import Subscriptions (OPML)"
-          subtitle="Load feeds from an .opml or .xml file"
-          onPress={handleImportOpmlFile}
-          isLast
-          theme={theme}
-        />
-      </GroupedSection>
-
-      {/* ── FULL PINE JSON BACKUP ──────────────────────────────────────────── */}
-      <GroupedSection
-        title="Full Spruce Backup & Restore"
-        footer="Exports your subscriptions, custom Smart Playlists, per-podcast overrides, bookmarks, playback positions, and preferences as JSON (passwords & P2P keys stay stored securely on this device)."
-        theme={theme}
-      >
-        <SettingsRow
-          icon="archive-outline"
-          title="Export Full Backup (.json)"
-          onPress={handleExportBackup}
-          theme={theme}
-        />
-        <SettingsRow
-          icon="refresh-circle-outline"
-          title="Restore From Backup (.json)"
-          onPress={handleImportBackup}
-          isLast
-          theme={theme}
-        />
-      </GroupedSection>
-
       {/* ── OPTIONAL SECONDARY: GPODDER / NEXTCLOUD SERVER SYNC ────────────── */}
       <GroupedSection
         title="Optional Server Sync (gPodder / Nextcloud)"
-        footer="Only needed if you want to sync Spruce with AntennaPod or an existing gpodder.net / self-hosted Nextcloud GPodderSync server. Most users should use Pear P2P Sync above."
+        footer="Only needed if you want to sync Spruce with AntennaPod or an existing gpodder.net / self-hosted Nextcloud GPodderSync server. Most people should use Device Sync above."
         theme={theme}
       >
         <SettingsRow

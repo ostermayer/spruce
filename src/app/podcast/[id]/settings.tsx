@@ -15,6 +15,7 @@ import {
   AutoDeletePlayedMode,
   AutoDownloadMode,
   EpisodesToKeepMode,
+  PodcastOverrideSettings,
   SmartSkipMode,
 } from '../../../models/types';
 import {
@@ -29,6 +30,7 @@ import {
   isPodcastExcludedFromNotes,
   usePineNotesStore,
 } from '../../../engine/notes/notesService';
+import { useReadableContentStyle } from '../../../components/safeLayout';
 
 const AUTO_DOWNLOAD_LABELS: Record<AutoDownloadMode, string> = {
   global: 'Use Global Default',
@@ -118,6 +120,7 @@ export default function PodcastSettingsScreen() {
   );
   const settings = usePineStore((s) => s.settings);
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
+  const previewRetentionCleanup = usePineStore((s) => s.previewRetentionCleanup);
   const refreshPodcast = usePineStore((s) => s.refreshPodcast);
   const runRetentionCleanupForPodcast = usePineStore(
     (s) => s.runRetentionCleanupForPodcast
@@ -127,7 +130,11 @@ export default function PodcastSettingsScreen() {
   const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
   const excludedFeedUrls = usePineNotesStore((s) => s.preferences.excludedFeedUrls);
   const setPodcastExcluded = usePineNotesStore((s) => s.setPodcastExcluded);
+  const archiveEnabled = usePineNotesStore((s) => s.archivePreferences.enabled);
+  const archiveExcludedFeedUrls = usePineNotesStore((s) => s.archivePreferences.excludedFeedUrls);
+  const setArchivePodcastExcluded = usePineNotesStore((s) => s.setArchivePodcastExcluded);
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   const [picker, setPicker] = useState<PickerKind>(null);
   const [customArtInput, setCustomArtInput] = useState(
@@ -160,6 +167,28 @@ export default function PodcastSettingsScreen() {
 
   const ps = podcast.settings;
 
+  /** A retention value deletes downloads as soon as it is saved, so say how many first. */
+  const saveRetentionSetting = (
+    patch: Pick<Partial<PodcastOverrideSettings>, 'episodesToKeep' | 'autoDeletePlayed'>
+  ) => {
+    const save = () => {
+      updatePodcastSettings(podcastId, patch).catch(() => {});
+    };
+    const count = previewRetentionCleanup({ podcastId, podcastPatch: patch }).length;
+    if (count === 0) {
+      save();
+      return;
+    }
+    Alert.alert(
+      `Delete ${count} download${count === 1 ? '' : 's'} now?`,
+      `This setting removes these downloaded episodes of "${podcast.title}" from this device right away. Played state is kept.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: save },
+      ]
+    );
+  };
+
   const getPickerConfig = (): { title: string; items: ActionSheetItem[] } => {
     switch (picker) {
       case 'autoDownload':
@@ -179,7 +208,7 @@ export default function PodcastSettingsScreen() {
           items: (Object.keys(KEEP_LABELS) as EpisodesToKeepMode[]).map((mode) => ({
             label: KEEP_LABELS[mode],
             selected: ps.episodesToKeep === mode,
-            onPress: () => updatePodcastSettings(podcastId, { episodesToKeep: mode }),
+            onPress: () => saveRetentionSetting({ episodesToKeep: mode }),
           })),
         };
       case 'autoDeletePlayed':
@@ -189,7 +218,7 @@ export default function PodcastSettingsScreen() {
             (mode) => ({
               label: DELETE_PLAYED_LABELS[mode],
               selected: ps.autoDeletePlayed === mode,
-              onPress: () => updatePodcastSettings(podcastId, { autoDeletePlayed: mode }),
+              onPress: () => saveRetentionSetting({ autoDeletePlayed: mode }),
             })
           ),
         };
@@ -396,7 +425,10 @@ export default function PodcastSettingsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 40 }}
+      contentContainerStyle={[{ paddingBottom: 40 }, readableContent]}
+      automaticallyAdjustKeyboardInsets
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="interactive"
     >
       {!podcast.isImportedMedia ? (
         <GroupedSection
@@ -543,6 +575,18 @@ export default function PodcastSettingsScreen() {
               }}
               theme={theme}
             />
+            {archiveEnabled ? (
+              <SettingsRow
+                icon="archive-outline"
+                title="Include in Archive"
+                subtitle="Archive episodes you download from this podcast"
+                switchValue={!isPodcastExcludedFromNotes(podcast.feedUrl, archiveExcludedFeedUrls)}
+                onSwitchChange={(enabled) => {
+                  setArchivePodcastExcluded(podcast.feedUrl, !enabled).catch(() => {});
+                }}
+                theme={theme}
+              />
+            ) : null}
             <SettingsRow
               icon="notifications-outline"
               title="New Episode Alerts"

@@ -1,4 +1,4 @@
-import React, { useCallback, useLayoutEffect, useMemo, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -30,20 +30,22 @@ import {
 } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { safeDecodeParam } from '../../engine/utils/formatters';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
 
-const ICON_CHOICES: Array<keyof typeof Ionicons.glyphMap> = [
-  'list',
-  'ellipse',
-  'arrow-down-circle',
-  'time',
-  'star',
-  'calendar',
-  'car',
-  'headset',
-  'flash',
-  'newspaper',
-  'videocam',
-  'fitness',
+// Each icon carries a spoken name, so VoiceOver can tell the choices apart.
+const ICON_CHOICES: Array<{ name: keyof typeof Ionicons.glyphMap; label: string }> = [
+  { name: 'list', label: 'List' },
+  { name: 'ellipse', label: 'Dot' },
+  { name: 'arrow-down-circle', label: 'Download' },
+  { name: 'time', label: 'Clock' },
+  { name: 'star', label: 'Star' },
+  { name: 'calendar', label: 'Calendar' },
+  { name: 'car', label: 'Car' },
+  { name: 'headset', label: 'Headphones' },
+  { name: 'flash', label: 'Lightning' },
+  { name: 'newspaper', label: 'Newspaper' },
+  { name: 'videocam', label: 'Video camera' },
+  { name: 'fitness', label: 'Fitness' },
 ];
 
 type PickerKind =
@@ -131,6 +133,7 @@ export default function PlaylistEditorScreen() {
   const updatePlaylist = usePineStore((s) => s.updatePlaylist);
   const deletePlaylist = usePineStore((s) => s.deletePlaylist);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
 
   const [name, setName] = useState(existing?.name ?? '');
   const [isSmart, setIsSmart] = useState<boolean>(existing ? existing.isSmart : true);
@@ -147,6 +150,8 @@ export default function PlaylistEditorScreen() {
       : { ...DEFAULT_SMART_RULES }
   );
   const [picker, setPicker] = useState<PickerKind>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
@@ -169,33 +174,32 @@ export default function PlaylistEditorScreen() {
   }, [existing, name, icon, isSmart, sortOrder, continuousPlay, rules, episodes, podcastsById]);
 
   const handleSave = useCallback(async () => {
+    if (savingRef.current) return;
     const cleanName = name.trim();
     if (!cleanName) {
       Alert.alert('Name Required', 'Please enter a name for this playlist.');
       return;
     }
-
-    if (existing) {
-      await updatePlaylist(existing.id, {
-        name: cleanName,
-        icon,
-        isSmart,
-        sortOrder: !isSmart ? sortOrder : sortOrder === 'manual' ? 'newest_first' : sortOrder,
-        continuousPlay,
-        rules: isSmart ? rules : undefined,
-      });
-    } else {
-      await createPlaylist({
-        name: cleanName,
-        icon,
-        isSmart,
-        sortOrder: !isSmart ? sortOrder : sortOrder === 'manual' ? 'newest_first' : sortOrder,
-        continuousPlay,
-        rules: isSmart ? rules : undefined,
-        manualEpisodeIds: [],
-      });
+    savingRef.current = true;
+    setSaving(true);
+    const fields: Omit<Playlist, 'id' | 'manualEpisodeIds' | 'displayOrder' | 'createdAt' | 'updatedAt'> = {
+      name: cleanName,
+      icon,
+      isSmart,
+      sortOrder: !isSmart ? sortOrder : sortOrder === 'manual' ? 'newest_first' : sortOrder,
+      continuousPlay,
+      rules: isSmart ? rules : undefined,
+    };
+    try {
+      if (existing) await updatePlaylist(existing.id, fields);
+      else await createPlaylist({ ...fields, manualEpisodeIds: [] });
+      // The guard stays set: this screen is closing, and a second back would pop the screen below.
+      router.back();
+    } catch (err) {
+      savingRef.current = false;
+      setSaving(false);
+      Alert.alert("Couldn't save playlist", err instanceof Error ? err.message : String(err));
     }
-    router.back();
   }, [
     name,
     existing,
@@ -217,14 +221,21 @@ export default function PlaylistEditorScreen() {
         </TouchableOpacity>
       ),
       headerRight: () => (
-        <TouchableOpacity onPress={() => handleSave().catch(() => {})} style={{ paddingHorizontal: 10 }}>
+        <TouchableOpacity
+          onPress={() => handleSave().catch(() => {})}
+          disabled={saving}
+          style={{ paddingHorizontal: 10, opacity: saving ? 0.4 : 1 }}
+          accessibilityRole="button"
+          accessibilityLabel="Save playlist"
+          accessibilityState={{ disabled: saving }}
+        >
           <Text style={{ color: theme.colors.accent, fontSize: 16, fontWeight: '700' }}>
             Save
           </Text>
         </TouchableOpacity>
       ),
     });
-  }, [navigation, existing, handleSave, theme.colors.textSecondary, theme.colors.accent]);
+  }, [navigation, existing, handleSave, saving, theme.colors.textSecondary, theme.colors.accent]);
 
   const togglePodcastId = (podId: string) => {
     setRules((prev) => {
@@ -347,7 +358,7 @@ export default function PlaylistEditorScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, sidePadding]}
     >
       {/* Live Preview Banner */}
       <View
@@ -412,11 +423,14 @@ export default function PlaylistEditorScreen() {
           </Text>
           <View style={styles.iconGrid}>
             {ICON_CHOICES.map((ic) => {
-              const selected = icon === ic;
+              const selected = icon === ic.name;
               return (
                 <TouchableOpacity
-                  key={ic}
-                  onPress={() => setIcon(ic)}
+                  key={ic.name}
+                  onPress={() => setIcon(ic.name)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${ic.label} icon`}
+                  accessibilityState={{ selected }}
                   style={[
                     styles.iconChoice,
                     {
@@ -427,7 +441,7 @@ export default function PlaylistEditorScreen() {
                   ]}
                 >
                   <Ionicons
-                    name={ic}
+                    name={ic.name}
                     size={18}
                     color={selected ? theme.colors.accentText : theme.colors.accent}
                   />
@@ -622,7 +636,8 @@ export default function PlaylistEditorScreen() {
                   style: 'destructive',
                   onPress: async () => {
                     await deletePlaylist(existing.id);
-                    router.replace('/(tabs)/playlists');
+                    // Pop back to the tabs: replace would leave the deleted playlist's screen below.
+                    router.dismissTo('/(tabs)/playlists');
                   },
                 },
               ]);

@@ -5,6 +5,13 @@ import { PineTheme } from '../theme/theme';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../store/usePineStore';
 import { ActionSheetItem, ActionSheetModal } from './DowncastUI';
 import { formatDurationCompact, formatRelativeDate } from '../engine/utils/formatters';
+import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
+import { isArchivePlaybackEpisode } from '../engine/notes/archivePlayback';
+import {
+  getBacklogIndex,
+  isBacklogEpisode,
+  nextPlayedForToggle,
+} from '../engine/library/backlog';
 
 interface EpisodeActionSheetProps {
   episodeId: string | null;
@@ -40,6 +47,9 @@ export function EpisodeActionSheet({
     episode ? s.podcasts.find((p) => p.id === episode.podcastId) : undefined
   );
   const playlists = usePineStore((s) => s.playlists);
+  const isBacklog = usePineStore((s) =>
+    episode ? isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes)) : false
+  );
 
   const playEpisode = usePineStore((s) => s.playEpisode);
   const playNextInQueue = usePineStore((s) => s.playNextInQueue);
@@ -57,6 +67,10 @@ export function EpisodeActionSheet({
 
   const manualPlaylists = playlists.filter((p) => !p.isSmart);
   const isImported = episode?.podcastId === IMPORTED_MEDIA_PODCAST_ID;
+  // An archived episode streamed for this session only never joins a saved playlist.
+  const isSessionOnly = episode ? isArchivePlaybackEpisode(episode) : false;
+  // A backlog episode (older than the subscription) is added to Unplayed by the toggle.
+  const marksPlayed = episode ? nextPlayedForToggle(episode, isBacklog) : false;
 
   const items: ActionSheetItem[] = episode
     ? [
@@ -166,10 +180,8 @@ export function EpisodeActionSheet({
                   },
                 },
         {
-          label: episode.isPlayed ? 'Mark as Unplayed' : 'Mark as Played',
-          icon: episode.isPlayed
-            ? 'radio-button-off-outline'
-            : 'checkmark-circle-outline',
+          label: marksPlayed ? 'Mark as Played' : 'Mark as Unplayed',
+          icon: marksPlayed ? 'checkmark-circle-outline' : 'radio-button-off-outline',
           onPress: () => {
             toggleEpisodePlayed(episode.id).catch(() => {});
           },
@@ -184,22 +196,26 @@ export function EpisodeActionSheet({
             toggleEpisodeStarred(episode.id).catch(() => {});
           },
         },
-        {
-          label: 'Add to Manual Playlist',
-          icon: 'add-circle-outline',
-          onPress: () => {
-            if (manualPlaylists.length === 0) {
-              Alert.alert(
-                'No Manual Playlists',
-                'Create a Manual Playlist in the Playlists tab first, or use Smart Playlists for automatic rules.'
-              );
-              return;
-            }
-            const targetId = episode.id;
-            // Open after the action sheet finishes closing cleanly
-            setTimeout(() => setPlaylistPickerEpisodeId(targetId), 50);
-          },
-        },
+        ...(isSessionOnly
+          ? []
+          : [
+              {
+                label: 'Add to Manual Playlist',
+                icon: 'add-circle-outline' as const,
+                onPress: () => {
+                  if (manualPlaylists.length === 0) {
+                    Alert.alert(
+                      'No Manual Playlists',
+                      'Create a Manual Playlist in the Playlists tab first, or use Smart Playlists for automatic rules.'
+                    );
+                    return;
+                  }
+                  const targetId = episode.id;
+                  // Open after the action sheet finishes closing cleanly
+                  setTimeout(() => setPlaylistPickerEpisodeId(targetId), 50);
+                },
+              },
+            ]),
         {
           label: 'Episode Details & Show Notes',
           icon: 'document-text-outline',
@@ -211,7 +227,10 @@ export function EpisodeActionSheet({
           onPress: () => {
             Share.share({
               title: episode.title,
-              message: `${podcast?.title ? `${podcast.title}: ` : ''}${episode.title}\n${episode.link || episode.mediaUrl}`,
+              message: appendShareUrl(
+                `${podcast?.title ? `${podcast.title}: ` : ''}${episode.title}`,
+                shareableEpisodeUrl(episode, podcast)
+              ),
             }).catch(() => {});
           },
         },

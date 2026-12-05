@@ -11,15 +11,7 @@ import {
   Playlist,
   Podcast,
 } from '../../models/types';
-
-export interface CarPlayPlaybackInput {
-  currentEpisodeId: string | null;
-  queueEpisodeIds: string[];
-  isPlaying: boolean;
-  positionMs: number;
-  durationMs: number;
-  playbackSpeed: number;
-}
+import { countsAsUnplayed, getBacklogIndex } from '../library/backlog';
 import { evaluatePlaylist } from '../playlists/smartPlaylistEngine';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 import {
@@ -29,6 +21,15 @@ import {
   formatTimeMs,
 } from '../utils/formatters';
 import { resolveEpisodeArtwork, resolvePodcastArtwork } from '../utils/artwork';
+
+export interface CarPlayPlaybackInput {
+  currentEpisodeId: string | null;
+  queueEpisodeIds: string[];
+  isPlaying: boolean;
+  positionMs: number;
+  durationMs: number;
+  playbackSpeed: number;
+}
 
 export const CARPLAY_SPEED_STEPS = [1.0, 1.25, 1.5, 1.75, 2.0] as const;
 export const MAX_CARPLAY_LIST_ITEMS = 60;
@@ -99,6 +100,32 @@ export interface CarPlayLibrarySnapshot {
  * Cycles CarPlay playback speed cleanly through standard spoken-word steps:
  *   1.0x -> 1.25x -> 1.5x -> 1.75x -> 2.0x -> 1.0x
  */
+export interface ChapterCommandFields {
+  episodeId?: string;
+  chapterStartMs?: number;
+}
+
+/**
+ * A chapter row carries the episode it was built for. After an auto-advance the list can
+ * still show the old episode's chapters, so a tap applies only to that same episode.
+ */
+export function shouldApplyChapterCommand<T extends ChapterCommandFields>(
+  cmd: T,
+  currentEpisodeId: string | null
+): cmd is T & { episodeId: string; chapterStartMs: number } {
+  return (
+    typeof cmd.episodeId === 'string' &&
+    cmd.episodeId === currentEpisodeId &&
+    typeof cmd.chapterStartMs === 'number' &&
+    Number.isFinite(cmd.chapterStartMs)
+  );
+}
+
+/** JSON writes NaN and Infinity as null, which native decodes as a missing field. */
+function finiteOrZero(value: number): number {
+  return Number.isFinite(value) ? value : 0;
+}
+
 export function getNextCarPlaySpeed(currentSpeed: number): number {
   const safe = Number.isFinite(currentSpeed) ? currentSpeed : 1.0;
   for (const step of CARPLAY_SPEED_STEPS) {
@@ -176,11 +203,14 @@ export function buildCarPlayNowPlayingPayload(params: {
     ? [...currentEp.chapters]
         .sort((a, b) => a.startMs - b.startMs)
         .slice(0, MAX_CARPLAY_CHAPTERS)
-        .map((ch) => ({
-          title: ch.title || 'Chapter',
-          startMs: Math.max(0, Math.round(ch.startMs)),
-          subtitle: formatTimeMs(Math.max(0, ch.startMs)),
-        }))
+        .map((ch) => {
+          const startMs = Math.max(0, Math.round(finiteOrZero(ch.startMs)));
+          return {
+            title: ch.title || 'Chapter',
+            startMs,
+            subtitle: formatTimeMs(startMs),
+          };
+        })
     : [];
 
   const upNextEpisodeIds: string[] = [];
@@ -235,6 +265,9 @@ export function buildCarPlayLibrarySnapshot(params: {
   for (const ep of episodes) {
     episodesById.set(ep.id, ep);
   }
+  // "Newest only": a new subscription's older episodes are not unplayed, as on the phone.
+  const backlog = getBacklogIndex(podcastsById, episodes);
+  const isUnplayed = (ep: Episode) => countsAsUnplayed(ep, backlog);
 
   const referencedIds = new Set<string>();
   const trackIds = (ids: string[]) => {
@@ -268,7 +301,7 @@ export function buildCarPlayLibrarySnapshot(params: {
       name: pl.name,
       subtitle: `${ids.length} episode${ids.length === 1 ? '' : 's'}`,
       icon: pl.icon ?? null,
-      isSmart: pl.isSmart,
+      isSmart: Boolean(pl.isSmart),
       episodeIds: ids,
     });
   }
@@ -276,7 +309,7 @@ export function buildCarPlayLibrarySnapshot(params: {
   // Fallback if custom playlists removed pl_unplayed
   if (unplayedEpisodeIds.length === 0 && !orderedPlaylists.some((p) => p.id === 'pl_unplayed')) {
     const fallbackUnplayed = episodes
-      .filter((e) => !e.isPlayed && !e.isArchived)
+      .filter((e) => isUnplayed(e) && !e.isArchived)
       .sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt))
       .slice(0, MAX_CARPLAY_LIST_ITEMS)
       .map((e) => e.id);
@@ -310,10 +343,11 @@ export function buildCarPlayLibrarySnapshot(params: {
 
   const carPlayPodcasts: CarPlayPodcastPayload[] = orderedPodcasts.map((pod) => {
     const showEps = episodesByPodcast.get(pod.id) ?? [];
-    const unplayedCount = showEps.filter((e) => !e.isPlayed).length;
+    const unplayedCount = showEps.filter(isUnplayed).length;
     const sortedShowEps = [...showEps]
       .sort((a, b) => {
-        if (a.isPlayed !== b.isPlayed) return a.isPlayed ? 1 : -1;
+        const aUnplayed = isUnplayed(a);
+        if (aUnplayed !== isUnplayed(b)) return aUnplayed ? -1 : 1;
         return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
       })
       .slice(0, MAX_CARPLAY_PODCAST_EPISODES);
@@ -375,9 +409,9 @@ export function buildCarPlayLibrarySnapshot(params: {
       ),
       artworkUrl: cleanArtworkUrl(resolveEpisodeArtwork(ep, pod)),
       progress: clampProgress(livePositionMs, liveDurationMs, ep.isPlayed),
-      isPlayed: ep.isPlayed,
+      isPlayed: Boolean(ep.isPlayed),
       isDownloaded: ep.downloadStatus === 'downloaded',
-      isStarred: ep.isStarred,
+      isStarred: Boolean(ep.isStarred),
       isExplicit: Boolean(ep.explicit ?? pod?.explicit),
     };
   }

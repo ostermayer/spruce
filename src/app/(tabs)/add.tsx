@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Alert,
   BackHandler,
   FlatList,
+  Platform,
   ScrollView,
+  ScrollViewProps,
   StyleSheet,
   Text,
   TextInput,
@@ -15,20 +18,41 @@ import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 import { usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
-import { DirectoryPodcast } from '../../models/types';
+import { PineTheme, usePineTheme } from '../../theme/theme';
 import {
   fetchTopPodcastsChart,
   PODCAST_GENRES,
   PodcastGenre,
   searchPodcastsDirectory,
-  STARTER_PODCASTS,
 } from '../../engine/discovery/directoryService';
+import {
+  buildSubscribedShowIndex,
+  directoryIdentityOf,
+  DirectoryShowIdentity,
+  findSubscribedPodcastId,
+  IdentifiedDirectoryPodcast,
+} from '../../engine/discovery/showIdentity';
 import { readTextFileFromUri } from '../../engine/downloads/downloadManager';
 import { normalizeFeedUrl } from '../../engine/utils/formatters';
+import { directoryRowLabel, subscribeButtonLabel } from '../../engine/utils/uiLabels';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { ShowPreviewSheet } from '../../components/ShowPreviewSheet';
 import { VoiceSearchButton } from '../../components/VoiceSearchButton';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { SuperSearchDivider } from '../../components/SuperSearchDivider';
+import {
+  loadSuperSearchTerms,
+  useDeviceOffline,
+  useSuperSearchAvailable,
+} from '../../components/useSuperSearch';
+import {
+  mergeSuperSearchRows,
+  offlineDirectoryResults,
+  showIdsWithVideo,
+  recentDirectoryRows,
+  SUPER_SEARCH_DIRECTORY_LIMIT,
+} from '../../engine/search/directorySearch';
 
 type AddView =
   | { kind: 'home' }
@@ -40,10 +64,55 @@ type AddView =
 
 type MediaFilter = 'all' | 'audio' | 'video';
 
+// The first home row already opens the overall chart, so the category list skips `all`.
+const BROWSE_GENRES = PODCAST_GENRES.filter((genre) => genre.id !== 'all');
+
+const CHART_ERROR_MESSAGE = "Couldn't load charts. Check your connection.";
+const OFFLINE_SEARCH_NOTICE = "You're offline. Showing shows you already have and recent results.";
+const UNREACHABLE_SEARCH_NOTICE =
+  "Can't reach the podcast directory. Showing shows you already have and recent results.";
+const DIRECTORY_SEARCH_LIMIT = 30;
+// Keeps the import alert short; the failed count still covers every file.
+const MAX_LISTED_IMPORT_FAILURES = 3;
+
+// Keeps a focused field and its button above the iOS keyboard on the form screens.
+const KEYBOARD_AWARE_SCROLL_PROPS = {
+  automaticallyAdjustKeyboardInsets: true,
+  keyboardShouldPersistTaps: 'handled',
+  keyboardDismissMode: 'interactive',
+} as const satisfies ScrollViewProps;
+
+type MediaImportOutcome = { imported: number; failures: string[] };
+
+function isChartView(view: AddView): boolean {
+  return view.kind === 'trending' || view.kind === 'genre';
+}
+
+function reportMediaImport({ imported, failures }: MediaImportOutcome) {
+  const viewButtons = [
+    { text: 'View in Podcasts', onPress: () => router.push('/(tabs)/podcasts') },
+    { text: 'OK' },
+  ];
+  if (failures.length === 0) {
+    Alert.alert(
+      'Media Imported',
+      `Imported ${imported} file(s) into "Imported Media" in your Podcasts tab.`,
+      viewButtons
+    );
+    return;
+  }
+  const listed = failures.slice(0, MAX_LISTED_IMPORT_FAILURES).join('\n');
+  Alert.alert(
+    imported > 0 ? 'Some Files Failed' : 'Import Failed',
+    `Imported ${imported}, failed ${failures.length}.\n\n${listed}`,
+    imported > 0 ? viewButtons : undefined
+  );
+}
+
 /**
  * Exact Downcast `Add Podcasts` Screen (Screenshot 4):
- *  - Top rows: "Add Podcast Manually", "Search for Podcasts", "Import OPML / Media Files"
- *  - Section "TOP PODCASTS": full alphabetical genre list (All, Arts, Business, Comedy, ...)
+ *  - Top rows: "Top Podcasts", "Add Podcast Manually", "Search for Podcasts", "Import OPML / Media Files"
+ *  - Section "BROWSE BY CATEGORY": genre charts (Video Podcasts, Arts, Business, Comedy, ...)
  *  - Tapping any item navigates smoothly into that view with "< Add Podcasts" back button
  */
 export default function AddTabScreen() {
@@ -56,16 +125,35 @@ export default function AddTabScreen() {
   const importMediaFromUrl = usePineStore((s) => s.importMediaFromUrl);
   const playEpisode = usePineStore((s) => s.playEpisode);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
 
   const [view, setView] = useState<AddView>({ kind: 'home' });
 
   // Search & Charts state
   const [query, setQuery] = useState('');
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
-  const [results, setResults] = useState<DirectoryPodcast[]>(STARTER_PODCASTS);
+  const [results, setResults] = useState<IdentifiedDirectoryPodcast[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [loadingDirectory, setLoadingDirectory] = useState(false);
+  const [chartFailed, setChartFailed] = useState(false);
+  const [chartReloadKey, setChartReloadKey] = useState(0);
   const [subscribingUrls, setSubscribingUrls] = useState<Record<string, boolean>>({});
+  const [previewShow, setPreviewShow] = useState<IdentifiedDirectoryPodcast | null>(null);
+  // Search only: why results are local, and where Super Search rows start.
+  const [searchNotice, setSearchNotice] = useState<string | null>(null);
+  const [superSearchFrom, setSuperSearchFrom] = useState<number | null>(null);
+  const deviceOffline = useDeviceOffline();
+  const superSearchAvailable = useSuperSearchAvailable();
+  // Read after each await: the switch or the network can change while a search runs.
+  const superSearchAvailableRef = useRef(superSearchAvailable);
+  useEffect(() => {
+    superSearchAvailableRef.current = superSearchAvailable;
+  }, [superSearchAvailable]);
+  // The library keeps only feed URLs; shows added here also remember their iTunes id and
+  // GUID, so a chart row under another feed URL still reads "Added".
+  const [directoryIdentities, setDirectoryIdentities] = useState<
+    Record<string, DirectoryShowIdentity>
+  >({});
 
   // Manual RSS feed state
   const [manualUrl, setManualUrl] = useState('');
@@ -92,7 +180,11 @@ export default function AddTabScreen() {
     searchAbortRef.current?.abort();
     searchAbortRef.current = null;
     searchSeqRef.current += 1;
-    setLoadingDirectory(false);
+    // A chart shows its spinner from the first frame, never the previous list.
+    setLoadingDirectory(isChartView(nextView));
+    setPreviewShow(null);
+    setSearchNotice(null);
+    setSuperSearchFrom(null);
     setView(nextView);
   }, []);
 
@@ -114,9 +206,9 @@ export default function AddTabScreen() {
     return () => sub.remove();
   }, [navigation, view.kind, navigateToView]);
 
-  const subscribedFeedUrls = useMemo(
-    () => new Set(podcasts.map((p) => normalizeFeedUrl(p.feedUrl))),
-    [podcasts]
+  const subscribedShowIndex = useMemo(
+    () => buildSubscribedShowIndex(podcasts, directoryIdentities),
+    [podcasts, directoryIdentities]
   );
 
   useLayoutEffect(() => {
@@ -130,7 +222,7 @@ export default function AddTabScreen() {
             : view.kind === 'import'
               ? 'Import OPML & Media'
               : view.kind === 'trending'
-                ? 'Trending Podcasts'
+                ? 'Top Podcasts'
                 : view.genre.name;
 
     navigation.setOptions({
@@ -142,6 +234,8 @@ export default function AddTabScreen() {
               <TouchableOpacity
                 onPress={() => navigateToView({ kind: 'home' })}
                 style={styles.backBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Back to Add Podcasts"
               >
                 <Ionicons name="chevron-back" size={22} color={theme.colors.textSecondary} />
                 <Text style={[styles.backText, { color: theme.colors.textSecondary }]}>
@@ -152,44 +246,75 @@ export default function AddTabScreen() {
     });
   }, [navigation, view, theme, navigateToView]);
 
-  // Fetch Trending or Genre chart whenever opened
+  // Fetch the Top Podcasts or genre chart whenever opened or retried
   useEffect(() => {
-    if (view.kind !== 'genre' && view.kind !== 'trending') return;
+    if (!isChartView(view)) return;
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
+    const isCurrent = () => !controller.signal.aborted && searchSeqRef.current === seq;
+    const genre = view.kind === 'genre' ? view.genre : undefined;
 
     setLoadingDirectory(true);
+    setChartFailed(false);
     fetchTopPodcastsChart(
-      view.kind === 'genre' ? view.genre.itunesGenreId : undefined,
+      genre?.itunesGenreId,
       30,
       settings.discoveryRegion || 'us',
       controller.signal,
-      {
-        genreKey: view.kind === 'genre' ? view.genre.id : undefined,
-        podcastIndexCategory:
-          view.kind === 'genre' ? view.genre.podcastIndexCategory : undefined,
-      }
+      { genreKey: genre?.id, podcastIndexCategory: genre?.podcastIndexCategory }
     )
+      .catch((): IdentifiedDirectoryPodcast[] => [])
       .then((list) => {
-        if (!controller.signal.aborted && searchSeqRef.current === seq) {
-          setResults(list);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted && searchSeqRef.current === seq) {
-          setResults(STARTER_PODCASTS);
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted && searchSeqRef.current === seq) {
-          setLoadingDirectory(false);
-        }
+        if (!isCurrent()) return;
+        setResults(list);
+        recentDirectoryRows.remember(list);
+        // An empty chart means every source failed; say so rather than show other shows.
+        setChartFailed(list.length === 0);
+        setLoadingDirectory(false);
       });
 
     return () => controller.abort();
-  }, [view, settings.discoveryRegion]);
+  }, [view, settings.discoveryRegion, chartReloadKey]);
+
+  // Offline, or every directory unreachable: matching shows already on this phone.
+  const localResults = (searchText: string, filter: MediaFilter) => {
+    // Read episodes once here rather than re-render the Add tab on every episode change.
+    const videoShowIds = showIdsWithVideo(usePineStore.getState().episodes);
+    return offlineDirectoryResults(searchText, podcasts, recentDirectoryRows.list(), filter, videoShowIds);
+  };
+
+  const showOfflineResults = (searchText: string, filter: MediaFilter, notice: string) => {
+    setResults(localResults(searchText, filter));
+    setSearchNotice(notice);
+    // An aborted search never clears its spinner, so the offline answer must.
+    setLoadingDirectory(false);
+  };
+
+  // Super Search: one more directory search for the top related term, listed below.
+  const addSuperSearchRows = async (
+    searchText: string,
+    filter: MediaFilter,
+    direct: IdentifiedDirectoryPodcast[],
+    signal: AbortSignal,
+    isCurrent: () => boolean
+  ) => {
+    const topTerm = (await loadSuperSearchTerms(searchText, signal))?.[0];
+    if (!topTerm || !isCurrent() || !superSearchAvailableRef.current) return;
+    const related = await searchPodcastsDirectory(
+      topTerm,
+      SUPER_SEARCH_DIRECTORY_LIMIT,
+      signal,
+      settings.discoveryRegion || 'us',
+      { mediaFilter: filter }
+    ).catch((): IdentifiedDirectoryPodcast[] => []);
+    if (!isCurrent()) return;
+    recentDirectoryRows.remember(related);
+    const merged = mergeSuperSearchRows(direct, related);
+    setResults(merged.rows);
+    setSuperSearchFrom(merged.relatedFrom);
+  };
 
   const executeSearch = async (searchText: string, filter: MediaFilter) => {
     const trimmed = searchText.trim();
@@ -198,32 +323,33 @@ export default function AddTabScreen() {
     const controller = new AbortController();
     searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
+    const isCurrent = () => !controller.signal.aborted && searchSeqRef.current === seq;
 
     setHasSearched(true);
+    setSearchNotice(null);
+    setSuperSearchFrom(null);
+    if (deviceOffline) return showOfflineResults(trimmed, filter, OFFLINE_SEARCH_NOTICE);
     setLoadingDirectory(true);
     try {
       const found = await searchPodcastsDirectory(
         trimmed,
-        30,
+        DIRECTORY_SEARCH_LIMIT,
         controller.signal,
         settings.discoveryRegion || 'us',
-        {
-          mediaFilter: filter,
-        }
+        { mediaFilter: filter }
       );
-      if (!controller.signal.aborted && searchSeqRef.current === seq) {
-        setResults(found);
+      if (!isCurrent()) return;
+      recentDirectoryRows.remember(found);
+      // The directories can miss a show the listener already has (a private or new feed).
+      const shown = found.length > 0 ? found : localResults(trimmed, filter);
+      setResults(shown);
+      if (superSearchAvailableRef.current) {
+        addSuperSearchRows(trimmed, filter, shown, controller.signal, isCurrent).catch(() => {});
       }
-    } catch (err) {
-      if (controller.signal.aborted || searchSeqRef.current !== seq) return;
-      Alert.alert(
-        'Search Failed',
-        err instanceof Error ? err.message : 'Unable to query podcast directory.'
-      );
+    } catch {
+      if (isCurrent()) showOfflineResults(trimmed, filter, UNREACHABLE_SEARCH_NOTICE);
     } finally {
-      if (!controller.signal.aborted && searchSeqRef.current === seq) {
-        setLoadingDirectory(false);
-      }
+      if (isCurrent()) setLoadingDirectory(false);
     }
   };
 
@@ -238,21 +364,24 @@ export default function AddTabScreen() {
     }
   };
 
-  const handleSubscribeDirectory = async (item: DirectoryPodcast) => {
-    const key = normalizeFeedUrl(item.feedUrl);
-    if (subscribedFeedUrls.has(key)) {
-      const existing = podcasts.find((p) => normalizeFeedUrl(p.feedUrl) === key);
-      if (existing) router.push(`/podcast/${encodeURIComponent(existing.id)}`);
+  const handleSubscribeDirectory = async (item: IdentifiedDirectoryPodcast) => {
+    const existingId = findSubscribedPodcastId(item, subscribedShowIndex);
+    if (existingId) {
+      router.push(`/podcast/${encodeURIComponent(existingId)}`);
       return;
     }
 
+    const key = normalizeFeedUrl(item.feedUrl);
     setSubscribingUrls((s) => ({ ...s, [key]: true }));
     try {
       const pod = await subscribeToFeed(item.feedUrl, undefined, {
         fallbackArtworkUrl: item.artworkUrl,
         fallbackValueBlock: item.valueBlock,
       });
-      Alert.alert('Subscribed', `Added "${pod.title}" to your Podcasts.`);
+      setDirectoryIdentities((ids) => ({ ...ids, [pod.id]: directoryIdentityOf(item) }));
+      // The row's "Added ✓" confirms it on screen; VoiceOver keeps focus on the button,
+      // so say it aloud too instead of a blocking alert.
+      AccessibilityInfo.announceForAccessibility(subscribeButtonLabel(item.title, true));
     } catch (err) {
       Alert.alert(
         'Subscription Failed',
@@ -265,6 +394,13 @@ export default function AddTabScreen() {
         return next;
       });
     }
+  };
+
+  const handlePreviewAdd = () => {
+    if (!previewShow) return;
+    // An added show opens its page; close the preview first so it does not cover the page.
+    if (findSubscribedPodcastId(previewShow, subscribedShowIndex)) setPreviewShow(null);
+    handleSubscribeDirectory(previewShow).catch(() => {});
   };
 
   const handleSubscribeManual = async () => {
@@ -343,6 +479,27 @@ export default function AddTabScreen() {
     }
   };
 
+  const importMediaAssets = async (
+    assets: DocumentPicker.DocumentPickerAsset[]
+  ): Promise<MediaImportOutcome> => {
+    const outcome: MediaImportOutcome = { imported: 0, failures: [] };
+    for (const asset of assets) {
+      try {
+        await importLocalMediaFile({
+          uri: asset.uri,
+          name: asset.name,
+          mimeType: asset.mimeType,
+          size: asset.size,
+        });
+        outcome.imported++;
+      } catch (err) {
+        // One bad file must not stop the rest of the batch.
+        outcome.failures.push(`${asset.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return outcome;
+  };
+
   const handleImportMediaFiles = async () => {
     if (importingMedia) return;
     try {
@@ -354,27 +511,7 @@ export default function AddTabScreen() {
       if (picked.canceled || !picked.assets || picked.assets.length === 0) return;
 
       setImportingMedia(true);
-      let count = 0;
-      for (const asset of picked.assets) {
-        await importLocalMediaFile({
-          uri: asset.uri,
-          name: asset.name,
-          mimeType: asset.mimeType,
-          size: asset.size,
-        });
-        count++;
-      }
-      Alert.alert(
-        'Media Imported',
-        `Imported ${count} file(s) into "Imported Media" in your Podcasts tab.`,
-        [
-          {
-            text: 'View in Podcasts',
-            onPress: () => router.push('/(tabs)/podcasts'),
-          },
-          { text: 'OK' },
-        ]
-      );
+      reportMediaImport(await importMediaAssets(picked.assets));
     } catch (err) {
       Alert.alert('Import Failed', err instanceof Error ? err.message : String(err));
     } finally {
@@ -434,6 +571,11 @@ export default function AddTabScreen() {
         <FlatList
           data={results}
           keyExtractor={(item) => `${item.id}_${item.feedUrl}`}
+          ListHeaderComponent={
+            view.kind === 'search' && searchNotice ? (
+              <SearchNotice notice={searchNotice} theme={theme} />
+            ) : undefined
+          }
           ListEmptyComponent={
             <View style={styles.loaderBox}>
               <Text style={{ color: theme.colors.textSecondary }}>
@@ -443,109 +585,34 @@ export default function AddTabScreen() {
               </Text>
             </View>
           }
-          renderItem={({ item }) => {
-            const key = normalizeFeedUrl(item.feedUrl);
-            const isSubbed = subscribedFeedUrls.has(key);
-            const isBusy = Boolean(subscribingUrls[key]);
-            return (
-              <View
-                style={[
-                  styles.dirRow,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderBottomColor: theme.colors.separator,
-                  },
-                ]}
-              >
-                <PodcastArtwork
-                  uri={item.artworkUrl}
-                  title={item.title}
-                  size={56}
-                  radius={8}
-                  theme={theme}
-                  isVideo={item.hasVideo}
-                />
-                <View style={styles.dirText}>
-                  <View style={styles.dirTitleRow}>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.dirTitle, { color: theme.colors.text }]}
-                    >
-                      {item.title}
-                    </Text>
-                    {item.hasVideo ? (
-                      <View
-                        style={[
-                          styles.videoBadge,
-                          { backgroundColor: theme.colors.accentSubtle },
-                        ]}
-                      >
-                        <Text
-                          style={[styles.videoBadgeText, { color: theme.colors.accent }]}
-                        >
-                          VIDEO
-                        </Text>
-                      </View>
-                    ) : null}
-                    {item.valueBlock ? (
-                      <View
-                        style={[
-                          styles.videoBadge,
-                          { backgroundColor: 'rgba(245, 158, 11, 0.18)' },
-                        ]}
-                      >
-                        <Text style={[styles.videoBadgeText, { color: '#F59E0B' }]}>
-                          ⚡ V4V
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dirAuthor, { color: theme.colors.textSecondary }]}
-                  >
-                    {item.author}
-                  </Text>
-                  {item.genres.length > 0 ? (
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.dirGenre, { color: theme.colors.textTertiary }]}
-                    >
-                      {item.genres.slice(0, 2).join(' • ')}
-                    </Text>
-                  ) : null}
-                </View>
-                <TouchableOpacity
-                  onPress={() => handleSubscribeDirectory(item)}
-                  disabled={isBusy}
-                  style={[
-                    styles.subBtn,
-                    {
-                      backgroundColor: isSubbed
-                        ? theme.colors.accentSubtle
-                        : theme.colors.accent,
-                    },
-                  ]}
-                >
-                  {isBusy ? (
-                    <ActivityIndicator size="small" color={theme.colors.accentText} />
-                  ) : (
-                    <Text
-                      style={{
-                        color: isSubbed ? theme.colors.accent : theme.colors.accentText,
-                        fontSize: 12.5,
-                        fontWeight: '700',
-                      }}
-                    >
-                      {isSubbed ? 'Added ✓' : '+ Add'}
-                    </Text>
-                  )}
-                </TouchableOpacity>
-              </View>
-            );
-          }}
+          renderItem={({ item, index }) => (
+            <>
+              {view.kind === 'search' && index === superSearchFrom ? (
+                <SuperSearchDivider theme={theme} />
+              ) : null}
+              <DirectoryRow
+                item={item}
+                subscribed={findSubscribedPodcastId(item, subscribedShowIndex) !== undefined}
+                busy={Boolean(subscribingUrls[normalizeFeedUrl(item.feedUrl)])}
+                onPreview={() => setPreviewShow(item)}
+                onSubscribe={() => handleSubscribeDirectory(item)}
+                theme={theme}
+              />
+            </>
+          )}
         />
       )}
+      <ShowPreviewSheet
+        show={previewShow}
+        subscribed={
+          previewShow !== null &&
+          findSubscribedPodcastId(previewShow, subscribedShowIndex) !== undefined
+        }
+        busy={previewShow !== null && Boolean(subscribingUrls[normalizeFeedUrl(previewShow.feedUrl)])}
+        onAdd={handlePreviewAdd}
+        onClose={() => setPreviewShow(null)}
+        theme={theme}
+      />
     </>
   );
 
@@ -554,12 +621,12 @@ export default function AddTabScreen() {
     return (
       <ScrollView
         style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-        contentContainerStyle={{ paddingBottom: 40 }}
+        contentContainerStyle={[{ paddingBottom: 40 }, sidePadding]}
       >
         <GroupedSection theme={theme}>
           <SettingsRow
-            title="Trending Podcasts"
-            subtitle="Live regional podcast charts"
+            title="Top Podcasts"
+            subtitle="The most popular shows in your region"
             onPress={() => navigateToView({ kind: 'trending' })}
             theme={theme}
           />
@@ -587,13 +654,13 @@ export default function AddTabScreen() {
           />
         </GroupedSection>
 
-        <GroupedSection title="Top Podcasts" theme={theme}>
-          {PODCAST_GENRES.map((genre, idx) => (
+        <GroupedSection title="Browse by Category" theme={theme}>
+          {BROWSE_GENRES.map((genre, idx) => (
             <SettingsRow
               key={genre.id}
               title={genre.name}
               onPress={() => navigateToView({ kind: 'genre', genre })}
-              isLast={idx === PODCAST_GENRES.length - 1}
+              isLast={idx === BROWSE_GENRES.length - 1}
               theme={theme}
             />
           ))}
@@ -605,7 +672,7 @@ export default function AddTabScreen() {
   // ── SEARCH SUBVIEW ─────────────────────────────────────────────────────────
   if (view.kind === 'search') {
     return (
-      <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+      <View style={[styles.container, { backgroundColor: theme.colors.background }, sidePadding]}>
         <View
           style={[
             styles.searchRow,
@@ -628,6 +695,7 @@ export default function AddTabScreen() {
               onSubmitEditing={handleSearchSubmit}
               autoFocus
               placeholder="Search podcasts…"
+              accessibilityLabel="Search podcasts"
               placeholderTextColor={theme.colors.textTertiary}
               returnKeyType="search"
               clearButtonMode="while-editing"
@@ -645,6 +713,7 @@ export default function AddTabScreen() {
           />
           <TouchableOpacity
             onPress={handleSearchSubmit}
+            accessibilityRole="button"
             style={[styles.goBtn, { backgroundColor: theme.colors.accent }]}
           >
             <Text style={{ color: theme.colors.accentText, fontWeight: '700', fontSize: 13 }}>
@@ -662,7 +731,7 @@ export default function AddTabScreen() {
             },
           ]}
         >
-          <View style={styles.filterChipsRow}>
+          <View style={styles.filterChipsRow} accessibilityRole="tablist">
             {(
               [
                 { key: 'all', label: 'All' },
@@ -675,6 +744,8 @@ export default function AddTabScreen() {
                 <TouchableOpacity
                   key={chip.key}
                   onPress={() => handleSelectMediaFilter(chip.key)}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
                   style={[
                     styles.filterChip,
                     {
@@ -706,11 +777,15 @@ export default function AddTabScreen() {
     );
   }
 
-  // ── TRENDING & GENRE CHART SUBVIEW ─────────────────────────────────────────
+  // ── TOP PODCASTS & GENRE CHART SUBVIEW ─────────────────────────────────────
   if (view.kind === 'genre' || view.kind === 'trending') {
     return (
-      <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
-        {renderDirectoryList()}
+      <View style={[styles.container, { backgroundColor: theme.colors.background }, sidePadding]}>
+        {chartFailed && !loadingDirectory ? (
+          <ChartErrorState theme={theme} onRetry={() => setChartReloadKey((key) => key + 1)} />
+        ) : (
+          renderDirectoryList()
+        )}
       </View>
     );
   }
@@ -719,8 +794,9 @@ export default function AddTabScreen() {
   if (view.kind === 'manual') {
     return (
       <ScrollView
+        {...KEYBOARD_AWARE_SCROLL_PROPS}
         style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-        contentContainerStyle={{ paddingBottom: 40 }}
+        contentContainerStyle={[{ paddingBottom: 40 }, sidePadding]}
       >
         <GroupedSection
           title="Podcast Feed URL"
@@ -740,6 +816,7 @@ export default function AddTabScreen() {
               value={manualUrl}
               onChangeText={setManualUrl}
               placeholder="https://example.com/feed.xml"
+              accessibilityLabel="Feed URL"
               placeholderTextColor={theme.colors.textTertiary}
               autoCapitalize="none"
               autoCorrect={false}
@@ -760,6 +837,7 @@ export default function AddTabScreen() {
               value={manualUsername}
               onChangeText={setManualUsername}
               placeholder="Username"
+              accessibilityLabel="Username, optional"
               placeholderTextColor={theme.colors.textTertiary}
               autoCapitalize="none"
               autoCorrect={false}
@@ -774,6 +852,7 @@ export default function AddTabScreen() {
               value={manualPassword}
               onChangeText={setManualPassword}
               placeholder="Password"
+              accessibilityLabel="Password, optional"
               placeholderTextColor={theme.colors.textTertiary}
               secureTextEntry
               autoCapitalize="none"
@@ -786,6 +865,8 @@ export default function AddTabScreen() {
           <TouchableOpacity
             onPress={handleSubscribeManual}
             disabled={addingManual}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: addingManual, busy: addingManual }}
             style={[styles.bigActionBtn, { backgroundColor: theme.colors.accent }]}
           >
             {addingManual ? (
@@ -805,8 +886,9 @@ export default function AddTabScreen() {
   // ── IMPORT OPML & MEDIA SUBVIEW ────────────────────────────────────────────
   return (
     <ScrollView
+      {...KEYBOARD_AWARE_SCROLL_PROPS}
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 40 }}
+      contentContainerStyle={[{ paddingBottom: 40 }, sidePadding]}
     >
       <GroupedSection
         title="Import OPML Subscriptions"
@@ -834,6 +916,7 @@ export default function AddTabScreen() {
           <TextInput
             value={opmlPasteText}
             onChangeText={setOpmlPasteText}
+            accessibilityLabel="OPML XML"
             placeholder='<opml version="2.0"><body><outline xmlUrl="..." /></body></opml>'
             placeholderTextColor={theme.colors.textTertiary}
             multiline
@@ -853,6 +936,7 @@ export default function AddTabScreen() {
           <TouchableOpacity
             onPress={handleImportOpmlText}
             disabled={importingOpml || !opmlPasteText.trim()}
+            accessibilityRole="button"
             style={[
               styles.bigActionBtn,
               {
@@ -907,6 +991,7 @@ export default function AddTabScreen() {
             value={directMediaUrl}
             onChangeText={setDirectMediaUrl}
             placeholder="https://example.com/audio.mp3"
+            accessibilityLabel="Media URL"
             placeholderTextColor={theme.colors.textTertiary}
             autoCapitalize="none"
             autoCorrect={false}
@@ -925,6 +1010,7 @@ export default function AddTabScreen() {
             value={directMediaTitle}
             onChangeText={setDirectMediaTitle}
             placeholder="Custom title (optional)"
+            accessibilityLabel="Custom title, optional"
             placeholderTextColor={theme.colors.textTertiary}
             editable={!importingMediaUrl}
             style={[
@@ -958,6 +1044,7 @@ export default function AddTabScreen() {
           <TouchableOpacity
             onPress={handleImportMediaFromUrl}
             disabled={importingMediaUrl || !directMediaUrl.trim()}
+            accessibilityRole="button"
             style={[
               styles.bigActionBtn,
               {
@@ -1004,6 +1091,155 @@ export default function AddTabScreen() {
   );
 }
 
+/** Shown in place of the chart when no source answered, so nothing else poses as the chart. */
+/** Says why search results come from this phone; read once when it appears. */
+function SearchNotice({ notice, theme }: { notice: string; theme: PineTheme }) {
+  // accessibilityLiveRegion works on Android only; VoiceOver needs an explicit announcement.
+  useEffect(() => {
+    if (Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(notice);
+  }, [notice]);
+
+  return (
+    <View
+      accessible
+      accessibilityRole="text"
+      accessibilityLiveRegion="polite"
+      style={[styles.searchNotice, { borderBottomColor: theme.colors.separator }]}
+    >
+      <Ionicons name="cloud-offline-outline" size={16} color={theme.colors.textSecondary} />
+      <Text style={[styles.searchNoticeText, { color: theme.colors.textSecondary }]}>{notice}</Text>
+    </View>
+  );
+}
+
+function ChartErrorState({ theme, onRetry }: { theme: PineTheme; onRetry: () => void }) {
+  return (
+    <View style={styles.loaderBox}>
+      <Ionicons name="cloud-offline-outline" size={28} color={theme.colors.textTertiary} />
+      <Text style={[styles.chartErrorText, { color: theme.colors.textSecondary }]}>
+        {CHART_ERROR_MESSAGE}
+      </Text>
+      <TouchableOpacity
+        onPress={onRetry}
+        accessibilityRole="button"
+        accessibilityLabel="Retry loading charts"
+        style={[styles.subBtn, styles.retryBtn, { backgroundColor: theme.colors.accent }]}
+      >
+        <Text style={[styles.retryText, { color: theme.colors.accentText }]}>Retry</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+/**
+ * One directory result: tapping the show opens its preview; the Add button beside it is a
+ * separate control, so VoiceOver reaches both.
+ */
+function DirectoryRow({
+  item,
+  subscribed,
+  busy,
+  onPreview,
+  onSubscribe,
+  theme,
+}: {
+  item: IdentifiedDirectoryPodcast;
+  subscribed: boolean;
+  busy: boolean;
+  onPreview: () => void;
+  onSubscribe: () => void;
+  theme: PineTheme;
+}) {
+  return (
+    <View
+      style={[
+        styles.dirRow,
+        { backgroundColor: theme.colors.surface, borderBottomColor: theme.colors.separator },
+      ]}
+    >
+      <TouchableOpacity
+        activeOpacity={0.7}
+        onPress={onPreview}
+        accessibilityRole="button"
+        accessibilityLabel={directoryRowLabel(item.title, item.author, item.hasVideo)}
+        accessibilityHint="Opens a preview"
+        style={styles.dirPreviewArea}
+      >
+        <PodcastArtwork
+          uri={item.artworkUrl}
+          title={item.title}
+          size={56}
+          radius={8}
+          theme={theme}
+          isVideo={item.hasVideo}
+        />
+        <DirectoryRowText item={item} theme={theme} />
+      </TouchableOpacity>
+      <TouchableOpacity
+        onPress={onSubscribe}
+        disabled={busy}
+        accessibilityRole="button"
+        accessibilityLabel={subscribeButtonLabel(item.title, subscribed)}
+        accessibilityHint={subscribed ? 'Opens the show' : undefined}
+        accessibilityState={{ disabled: busy, busy }}
+        style={[
+          styles.subBtn,
+          { backgroundColor: subscribed ? theme.colors.accentSubtle : theme.colors.accent },
+        ]}
+      >
+        {busy ? (
+          <ActivityIndicator size="small" color={theme.colors.accentText} />
+        ) : (
+          <Text
+            style={[
+              styles.subBtnText,
+              { color: subscribed ? theme.colors.accent : theme.colors.accentText },
+            ]}
+          >
+            {subscribed ? 'Added ✓' : '+ Add'}
+          </Text>
+        )}
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+function DirectoryRowText({
+  item,
+  theme,
+}: {
+  item: IdentifiedDirectoryPodcast;
+  theme: PineTheme;
+}) {
+  return (
+    <View style={styles.dirText}>
+      <View style={styles.dirTitleRow}>
+        <Text numberOfLines={1} style={[styles.dirTitle, { color: theme.colors.text }]}>
+          {item.title}
+        </Text>
+        {item.hasVideo ? (
+          <View style={[styles.videoBadge, { backgroundColor: theme.colors.accentSubtle }]}>
+            <Text style={[styles.videoBadgeText, { color: theme.colors.accent }]}>VIDEO</Text>
+          </View>
+        ) : null}
+        {item.valueBlock ? (
+          <View style={[styles.videoBadge, { backgroundColor: 'rgba(245, 158, 11, 0.18)' }]}>
+            <Text style={[styles.videoBadgeText, { color: '#F59E0B' }]}>⚡ V4V</Text>
+          </View>
+        ) : null}
+      </View>
+      <Text numberOfLines={1} style={[styles.dirAuthor, { color: theme.colors.textSecondary }]}>
+        {item.author}
+      </Text>
+      {item.genres.length > 0 ? (
+        <Text numberOfLines={1} style={[styles.dirGenre, { color: theme.colors.textTertiary }]}>
+          {item.genres.slice(0, 2).join(' • ')}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   container: { flex: 1 },
   backBtn: {
@@ -1043,12 +1279,30 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingVertical: 48,
   },
+  chartErrorText: { fontSize: 15, textAlign: 'center', marginTop: 10, paddingHorizontal: 24 },
+  searchNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  searchNoticeText: { flex: 1, fontSize: 13 },
+  retryBtn: { marginTop: 16 },
+  retryText: { fontSize: 12.5, fontWeight: '700' },
   dirRow: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 12,
-    paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  // Carries the row's vertical padding so the whole show area, edges included, opens the preview.
+  dirPreviewArea: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
   },
   dirText: { flex: 1, marginHorizontal: 11 },
   dirTitleRow: {
@@ -1097,6 +1351,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  subBtnText: { fontSize: 12.5, fontWeight: '700' },
   manualInputRow: {
     paddingHorizontal: 16,
     paddingVertical: 10,

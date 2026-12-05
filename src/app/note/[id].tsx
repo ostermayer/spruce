@@ -18,6 +18,7 @@ import { usePineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { SegmentedBar } from '../../components/DowncastUI';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
+import { confirmNotesCaptureCost } from '../../components/confirmNotesCapture';
 import {
   formatDurationCompact,
   formatRelativeDate,
@@ -35,13 +36,32 @@ import {
   formatUsdFromMicros,
   NotesApiError,
   NotesStorage,
+  NoteTranscriptSegment,
   playOrRedownloadFromNote,
   shareNoteMarkdownFile,
   stripAdSegmentsFromTranscript,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { READABLE_COLUMN } from '../../components/layoutMath';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { createSearcher } from '../../engine/search/localSearch';
+
+const searchTranscriptSegments = createSearcher((seg: NoteTranscriptSegment) => ({
+  title: seg.text,
+  author: seg.speaker,
+}));
 
 type ViewerTab = 'notes' | 'transcript';
+
+function describeNoteDeletion(note: EpisodeNote): string {
+  if (note.status === 'ready') {
+    return `Permanently remove the saved note, transcript, and .md file for "${note.episodeTitle}"?`;
+  }
+  if (note.status === 'queued' || note.status === 'processing') {
+    return `Remove "${note.episodeTitle}" from your notes? Notes already being made are still charged.`;
+  }
+  return `Remove "${note.episodeTitle}" from your notes?`;
+}
 
 /**
  * Episode Note & Searchable Transcript Detail Screen (`/note/[id]`):
@@ -67,6 +87,7 @@ export default function NoteDetailScreen() {
   const pausePlayback = usePineStore((s) => s.pausePlayback);
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
 
   const initialized = usePineNotesStore((s) => s.initialized);
   const storeNote = usePineNotesStore((s) =>
@@ -188,16 +209,12 @@ export default function NoteDetailScreen() {
 
   const filteredTranscript = useMemo(() => {
     if (!note) return [];
-    const q = transcriptQuery.trim().toLowerCase();
-    return cleanTranscript
-      .map((seg, index) => ({ seg, index }))
-      .filter(({ seg }) => {
-        if (!q) return true;
-        return (
-          seg.text.toLowerCase().includes(q) ||
-          (seg.speaker?.toLowerCase().includes(q) ?? false)
-        );
-      });
+    const indexed = cleanTranscript.map((seg, index) => ({ seg, index }));
+    if (!transcriptQuery.trim()) return indexed;
+    const matching = new Set(
+      searchTranscriptSegments(cleanTranscript, transcriptQuery).map((hit) => hit.item)
+    );
+    return indexed.filter(({ seg }) => matching.has(seg));
   }, [note, cleanTranscript, transcriptQuery]);
 
   const scrollToSegmentForSec = useCallback(
@@ -251,6 +268,10 @@ export default function NoteDetailScreen() {
         if (res.action === 'downloaded') {
           hapticNotification();
           Alert.alert('Download Started', `Downloading "${note.episodeTitle}"…`);
+          return;
+        }
+        if (res.action === 'already_downloaded') {
+          Alert.alert('Already Downloaded', `"${note.episodeTitle}" is already on this device.`);
           return;
         }
         if (res.action === 'needs_resubscribe') {
@@ -376,6 +397,8 @@ export default function NoteDetailScreen() {
 
   const handleRetryOrGenerate = useCallback(async () => {
     if (!note) return;
+    // A note queued at $0 is charged now, so the first paid capture still states its cost.
+    if (!(await confirmNotesCaptureCost(note))) return;
     setRetrying(true);
     try {
       await retryNote(note.episodeKey);
@@ -397,8 +420,8 @@ export default function NoteDetailScreen() {
   const handleDeleteNote = useCallback(() => {
     if (!note) return;
     Alert.alert(
-      'Delete Saved Note?',
-      `Permanently remove the local note, transcript, and .md file for "${note.episodeTitle}"?`,
+      'Delete Note?',
+      describeNoteDeletion(note),
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -435,12 +458,25 @@ export default function NoteDetailScreen() {
     libraryEpisode?.downloadStatus === 'downloading' ||
     libraryEpisode?.downloadStatus === 'queued';
   const mdFilename = note.localMdFilename || buildObsidianFilename(note);
+  const renderDeleteButton = (alignSelf: 'flex-start' | 'center') => (
+    <TouchableOpacity
+      onPress={handleDeleteNote}
+      style={[styles.deleteLinkBtn, { alignSelf }]}
+      accessibilityRole="button"
+      accessibilityLabel={`Delete note for ${note.episodeTitle}`}
+    >
+      <Ionicons name="trash-outline" size={15} color={theme.colors.destructive} />
+      <Text style={[styles.deleteLinkText, { color: theme.colors.destructive }]}>
+        Delete Note
+      </Text>
+    </TouchableOpacity>
+  );
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
+    <View style={[{ flex: 1, backgroundColor: theme.colors.background }, sidePadding]}>
       <ScrollView
         ref={scrollRef}
-        contentContainerStyle={{ paddingBottom: 48 }}
+        contentContainerStyle={[{ paddingBottom: 48 }, READABLE_COLUMN]}
         keyboardShouldPersistTaps="handled"
       >
         {/* Top Episode Header Card */}
@@ -515,7 +551,8 @@ export default function NoteDetailScreen() {
                   borderColor: theme.colors.border,
                 },
               ]}
-              accessibilityLabel="Redownload MP3"
+              accessibilityRole="button"
+              accessibilityLabel={isDownloaded ? 'Episode already downloaded' : 'Redownload episode'}
             >
               {isDownloading ? (
                 <ActivityIndicator size="small" color={theme.colors.accent} />
@@ -527,7 +564,7 @@ export default function NoteDetailScreen() {
                 />
               )}
               <Text style={[styles.iconActionLabel, { color: theme.colors.text }]}>
-                {isDownloaded ? 'MP3' : 'Redownload'}
+                {isDownloaded ? 'Downloaded' : 'Redownload'}
               </Text>
             </TouchableOpacity>
           </View>
@@ -642,6 +679,7 @@ export default function NoteDetailScreen() {
                 {checkingJob ? 'Checking…' : 'Check Status Now'}
               </Text>
             </TouchableOpacity>
+            {renderDeleteButton('center')}
           </View>
         ) : note.status === 'pending_backfill' || note.status === 'failed' ? (
           <View
@@ -689,6 +727,7 @@ export default function NoteDetailScreen() {
                 </Text>
               )}
             </TouchableOpacity>
+            {renderDeleteButton('center')}
           </View>
         ) : null}
 
@@ -1142,25 +1181,7 @@ export default function NoteDetailScreen() {
                 </Text>
               </View>
 
-              <TouchableOpacity
-                onPress={handleDeleteNote}
-                style={styles.deleteLinkBtn}
-              >
-                <Ionicons
-                  name="trash-outline"
-                  size={15}
-                  color={theme.colors.destructive}
-                />
-                <Text
-                  style={{
-                    color: theme.colors.destructive,
-                    fontSize: 12.5,
-                    fontWeight: '600',
-                  }}
-                >
-                  Delete Local Note
-                </Text>
-              </TouchableOpacity>
+              {renderDeleteButton('flex-start')}
             </View>
           </View>
         ) : null}
@@ -1188,10 +1209,16 @@ export default function NoteDetailScreen() {
                 onChangeText={setTranscriptQuery}
                 placeholder="Search inside transcript…"
                 placeholderTextColor={theme.colors.textTertiary}
+                accessibilityLabel="Search transcript"
                 style={[styles.transcriptSearchInput, { color: theme.colors.text }]}
               />
               {transcriptQuery.length > 0 ? (
-                <TouchableOpacity onPress={() => setTranscriptQuery('')} hitSlop={8}>
+                <TouchableOpacity
+                  onPress={() => setTranscriptQuery('')}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear transcript search"
+                >
                   <Ionicons
                     name="close-circle"
                     size={17}
@@ -1590,8 +1617,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     marginTop: 12,
-    alignSelf: 'flex-start',
   },
+  deleteLinkText: { fontSize: 12.5, fontWeight: '600' },
   transcriptWrap: {
     paddingHorizontal: 14,
     paddingTop: 6,

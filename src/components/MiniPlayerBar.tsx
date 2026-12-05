@@ -5,6 +5,7 @@ import { router } from 'expo-router';
 import { usePineStore } from '../store/usePineStore';
 import { usePineTheme } from '../theme/theme';
 import { PodcastArtwork } from './PodcastArtwork';
+import { useArchivePlaybackShowTitle } from './useArchivePlayback';
 import { resolveEpisodeArtwork, resolvePodcastArtwork } from '../engine/utils/artwork';
 import { hapticSelection } from '../engine/utils/haptics';
 import {
@@ -13,6 +14,8 @@ import {
   formatTimeMs,
 } from '../engine/utils/formatters';
 import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRules';
+import { nowPlayingLabel } from '../engine/utils/uiLabels';
+import { useHorizontalSafeArea } from './safeLayout';
 
 /**
  * Downcast's persistent Mini-Player docked directly above the bottom tab bar.
@@ -25,14 +28,17 @@ export function MiniPlayerBar() {
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
   const skipForward = usePineStore((s) => s.skipForward);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
 
   const episode = playback.currentEpisodeId
     ? episodes.find((e) => e.id === playback.currentEpisodeId)
     : undefined;
+  const archiveShowTitle = useArchivePlaybackShowTitle(episode);
 
   if (!episode) return null;
 
   const podcast = podcasts.find((p) => p.id === episode.podcastId);
+  const showTitle = podcast?.title ?? archiveShowTitle;
   const podcastArtworkUri = resolvePodcastArtwork(podcast);
   const artworkUri = resolveEpisodeArtwork(episode, podcast);
   const rules = resolveEffectivePlaybackRules(
@@ -97,50 +103,56 @@ export function MiniPlayerBar() {
         />
       </View>
 
-      <TouchableOpacity
-        activeOpacity={0.85}
-        onPress={() => router.push('/player')}
-        style={styles.content}
-      >
-        <PodcastArtwork
-          uri={artworkUri}
-          fallbackUri={podcastArtworkUri}
-          title={podcast?.title ?? episode.title}
-          size={42}
-          radius={6}
-          theme={theme}
-          isImportedMedia={podcast?.isImportedMedia}
-          isVideo={playback.activeMediaType === 'video'}
-        />
+      {/* The open-player button and the transport buttons are siblings, so VoiceOver reaches each. */}
+      <View style={[styles.content, sidePadding]}>
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => router.push('/player')}
+          accessibilityRole="button"
+          accessibilityLabel={nowPlayingLabel(episode.title, showTitle)}
+          accessibilityHint="Opens the player"
+          style={styles.openPlayerArea}
+        >
+          <PodcastArtwork
+            uri={artworkUri}
+            fallbackUri={podcastArtworkUri}
+            title={podcast?.title ?? episode.title}
+            size={42}
+            radius={6}
+            theme={theme}
+            isImportedMedia={podcast?.isImportedMedia}
+            isVideo={playback.activeMediaType === 'video'}
+          />
 
-        <View style={styles.textCol}>
-          <Text
-            numberOfLines={1}
-            style={[styles.epTitle, { color: theme.colors.text }]}
-          >
-            {episode.title}
-          </Text>
-          <Text
-            numberOfLines={1}
-            style={[styles.epSub, { color: theme.colors.textSecondary }]}
-          >
-            {podcast?.title ?? 'Spruce'}
-            {timeMeta ? ` • ${timeMeta}` : ''}
-            {playback.playbackSpeed !== 1 ? ` • ${formatSpeed(playback.playbackSpeed)}` : ''}
-            {settings.smartSpeed && playback.smartSpeedTrimming ? ' • ⚡' : ''}
-            {sleepLabel}
-          </Text>
-        </View>
+          <View style={styles.textCol}>
+            <Text
+              numberOfLines={1}
+              style={[styles.epTitle, { color: theme.colors.text }]}
+            >
+              {episode.title}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={[styles.epSub, { color: theme.colors.textSecondary }]}
+            >
+              {showTitle ?? 'Spruce'}
+              {timeMeta ? ` • ${timeMeta}` : ''}
+              {playback.playbackSpeed !== 1 ? ` • ${formatSpeed(playback.playbackSpeed)}` : ''}
+              {settings.smartSpeed && playback.smartSpeedTrimming ? ' • ⚡' : ''}
+              {sleepLabel}
+            </Text>
+          </View>
+        </TouchableOpacity>
 
         <View style={styles.controls}>
           <TouchableOpacity
-            onPress={(e) => {
-              e.stopPropagation();
+            onPress={() => {
               triggerHaptic();
               togglePlayPause().catch(() => {});
             }}
             hitSlop={8}
             style={styles.ctrlBtn}
+            accessibilityRole="button"
             accessibilityLabel={playback.isPlaying ? 'Pause' : 'Play'}
           >
             <Ionicons
@@ -151,13 +163,13 @@ export function MiniPlayerBar() {
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={(e) => {
-              e.stopPropagation();
+            onPress={() => {
               triggerHaptic();
               skipForward().catch(() => {});
             }}
             hitSlop={8}
             style={styles.ctrlBtn}
+            accessibilityRole="button"
             accessibilityLabel={`Skip forward ${rules.skipForwardSeconds} seconds`}
           >
             <View style={styles.skipBox}>
@@ -172,7 +184,7 @@ export function MiniPlayerBar() {
             </View>
           </TouchableOpacity>
         </View>
-      </TouchableOpacity>
+      </View>
     </View>
   );
 }
@@ -189,10 +201,17 @@ const styles = StyleSheet.create({
   progressFill: {
     height: '100%',
   },
+  // Side padding comes from the safe area, so the background and progress line span the window.
   content: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
+  },
+  // Carries the row's padding so the whole left side, edges included, opens the player.
+  openPlayerArea: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 12,
     paddingVertical: 8,
   },
   textCol: {
@@ -212,6 +231,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    marginRight: 12,
   },
   ctrlBtn: {
     width: 36,

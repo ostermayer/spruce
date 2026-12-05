@@ -7,10 +7,6 @@
 
 type UrlListener = (url: string) => void;
 
-const recentHandled = new Map<string, number>();
-const pendingUrls: string[] = [];
-let activeListener: UrlListener | null = null;
-
 const FILE_DEDUPE_WINDOW_MS = 30_000;
 const ACTION_DEDUPE_WINDOW_MS = 1_200;
 
@@ -20,42 +16,68 @@ function getDedupeWindowMs(url: string): number {
     : FILE_DEDUPE_WINDOW_MS;
 }
 
-export function enqueueIncomingUrl(url: string): void {
-  if (!url) return;
-  const now = Date.now();
-  const windowMs = getDedupeWindowMs(url);
-
-  // Prune old entries
-  for (const [k, ts] of recentHandled.entries()) {
-    if (now - ts > getDedupeWindowMs(k)) {
-      recentHandled.delete(k);
-    }
-  }
-
-  const lastTs = recentHandled.get(url);
-  if (lastTs !== undefined && now - lastTs < windowMs) {
-    return;
-  }
-  recentHandled.set(url, now);
-
-  if (activeListener) {
-    activeListener(url);
-  } else {
-    pendingUrls.push(url);
-  }
+export interface IncomingUrlBus {
+  enqueue: (url: string) => void;
+  /**
+   * Delivers the cold-start URL from `Linking.getInitialURL()`. Native intent usually delivered
+   * the same URL at launch, and store init can outlast the action dedupe window, so the launch
+   * URL is accepted at most once and only when no other path delivered it first.
+   */
+  enqueueInitial: (url: string | null) => void;
+  register: (listener: UrlListener) => () => void;
 }
 
-export function registerIncomingUrlListener(listener: UrlListener): () => void {
-  activeListener = listener;
-  while (pendingUrls.length > 0) {
-    const next = pendingUrls.shift();
-    if (next) {
-      listener(next);
-    }
-  }
-  return () => {
-    if (activeListener === listener) {
-      activeListener = null;
+export function createIncomingUrlBus(now: () => number = Date.now): IncomingUrlBus {
+  const recentHandled = new Map<string, number>();
+  const pendingUrls: string[] = [];
+  const urlsSeenBeforeInitial = new Set<string>();
+  let initialUrlConsumed = false;
+  let activeListener: UrlListener | null = null;
+
+  const pruneExpired = (nowMs: number) => {
+    for (const [url, ts] of recentHandled.entries()) {
+      if (nowMs - ts > getDedupeWindowMs(url)) recentHandled.delete(url);
     }
   };
+
+  const enqueue = (url: string) => {
+    if (!url) return;
+    if (!initialUrlConsumed) urlsSeenBeforeInitial.add(url);
+    const nowMs = now();
+    pruneExpired(nowMs);
+
+    const lastTs = recentHandled.get(url);
+    if (lastTs !== undefined && nowMs - lastTs < getDedupeWindowMs(url)) return;
+    recentHandled.set(url, nowMs);
+
+    if (activeListener) activeListener(url);
+    else pendingUrls.push(url);
+  };
+
+  const enqueueInitial = (url: string | null) => {
+    if (initialUrlConsumed) return;
+    initialUrlConsumed = true;
+    const alreadyDelivered = url !== null && urlsSeenBeforeInitial.has(url);
+    urlsSeenBeforeInitial.clear();
+    if (url && !alreadyDelivered) enqueue(url);
+  };
+
+  const register = (listener: UrlListener) => {
+    activeListener = listener;
+    while (pendingUrls.length > 0) {
+      const next = pendingUrls.shift();
+      if (next) listener(next);
+    }
+    return () => {
+      if (activeListener === listener) activeListener = null;
+    };
+  };
+
+  return { enqueue, enqueueInitial, register };
 }
+
+const appUrlBus = createIncomingUrlBus();
+
+export const enqueueIncomingUrl = appUrlBus.enqueue;
+export const enqueueInitialIncomingUrl = appUrlBus.enqueueInitial;
+export const registerIncomingUrlListener = appUrlBus.register;

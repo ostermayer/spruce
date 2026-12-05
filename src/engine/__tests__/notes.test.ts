@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+// The Archive suite runs with this file; package.json lists the suites npm test runs.
+import './archive.test';
 
 import {
   applyServerNoteToLocal,
@@ -60,6 +62,8 @@ import {
   searchNotesHybridPure,
   searchNotesLocally,
   sha256Hex,
+  manualCaptureStep,
+  resolveStoredNotesPreferences,
   shouldAutoQueueEpisodeForNotes,
   stripAdSegmentsFromTranscript,
   toggleExcludedFeedUrl,
@@ -78,7 +82,35 @@ import {
   normalizeArchivePreferences,
   normalizeCreditKey,
   removeArchivedEpisodeApi,
+  isPrivateNoteSource,
+  isRetryableNotesError,
+  NOTES_ARCHIVE_STORE_TIMEOUT_MS,
+  NOTES_CLIP_TIMEOUT_MS,
+  NOTES_FETCH_TIMEOUT_MS,
+  NOTES_SEARCH_TIMEOUT_MS,
+  resolveTopupBounds,
+  searchExpandApi,
 } from '../notes/notesModel';
+import { HybridSearchScheduler, SchedulerClock } from '../notes/hybridSearchScheduler';
+import { formatTopupLimitUsd, parseCustomTopupUsd } from '../notes/topupAmount';
+import {
+  mergePendingTopup,
+  PENDING_TOPUP_EXPIRY_GRACE_MS,
+  PENDING_TOPUP_SOFT_CAP,
+} from '../notes/pendingTopups';
+import {
+  countNotesByStatus,
+  describeAiSearchPill,
+  filterNotesByStatus,
+} from '../notes/notesListModel';
+import { buildQueueNotePayload, getNotesCaptureBlock } from '../notes/noteCapture';
+import { buildClipQuoteShareMessage, resolveExportMarkdown } from '../notes/noteSharing';
+import {
+  nextSheetPresentation,
+  SHEET_AT_REST,
+  sheetArrived,
+  SheetPresentationState,
+} from '../../components/sheetPresentation';
 
 const SAMPLE_CREDIT_KEY =
   'pine_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -590,7 +622,7 @@ describe('Temporal Query Parser & Local BM25 + Hybrid LLM Search', () => {
 });
 
 describe('Permanent Ownership at $0 Balance, Private-Feed Protection & Credits API', () => {
-  it('blocks new server queueing at $0.00 while recording locally for backfill and keeping existing notes usable', () => {
+  it('blocks new server queueing at $0.00 without queueing silently, and keeps existing notes usable', () => {
     const emptyWallet: NotesWalletState = {
       ...EMPTY_NOTES_WALLET,
       creditKey: SAMPLE_CREDIT_KEY,
@@ -608,17 +640,18 @@ describe('Permanent Ownership at $0 Balance, Private-Feed Protection & Credits A
     assert.equal(hasUsableCredits(fundedWallet), true);
     assert.equal(canQueueNewNoteJob(fundedWallet), true);
 
+    const autoOn = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true };
     const atZero = shouldAutoQueueEpisodeForNotes({
       wallet: emptyWallet,
-      preferences: DEFAULT_NOTES_PREFERENCES,
+      preferences: autoOn,
       feedUrl: 'https://feeds.example.com/public.xml',
       mediaUrl: 'https://cdn.example.com/ep.mp3',
     });
-    assert.equal(atZero.action, 'record_backfill_only');
+    assert.deepEqual(atZero, { action: 'skip', reason: 'insufficient_credits' });
 
     const funded = shouldAutoQueueEpisodeForNotes({
       wallet: fundedWallet,
-      preferences: DEFAULT_NOTES_PREFERENCES,
+      preferences: autoOn,
       feedUrl: 'https://feeds.example.com/public.xml',
       mediaUrl: 'https://cdn.example.com/ep.mp3',
     });
@@ -1452,6 +1485,7 @@ describe('Podcast Transcription Exclusions (#133)', () => {
     };
     const prefsWithExclusion = {
       ...DEFAULT_NOTES_PREFERENCES,
+      autoCaptureListened: true,
       excludedFeedUrls: ['https://feeds.example.com/no-transcribe.xml'],
     };
 
@@ -1748,6 +1782,7 @@ describe('Smart Skip Ad Segments, DAI Audio Fingerprint & Ad-Free Transcripts (#
     };
     const allowPrivatePrefs = {
       ...DEFAULT_NOTES_PREFERENCES,
+      autoCaptureListened: true,
       skipPrivateFeeds: false,
     };
 
@@ -1854,6 +1889,15 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
     await assert.rejects(
       getNotesWalletBalanceApi(SAMPLE_CREDIT_KEY, undefined, leaky),
       (err: unknown) => err instanceof NotesApiError && !/deepinfra|whisper/i.test(err.message)
+    );
+    // Hosts change with server config, so a message naming any language model is hidden too.
+    const leakyModel = makeMockFetch(() => ({
+      status: 502,
+      body: { message: 'Language model provider fallback returned HTTP 503' },
+    }));
+    await assert.rejects(
+      getNotesWalletBalanceApi(SAMPLE_CREDIT_KEY, undefined, leakyModel),
+      (err: unknown) => err instanceof NotesApiError && !/model|provider|fallback/i.test(err.message)
     );
   });
 
@@ -2011,5 +2055,608 @@ describe('Archive Mode client models & API', () => {
         err.code === 'INSUFFICIENT_CREDITS' &&
         err.message === 'Add credits to continue.'
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review 2026-12-04 — Notes client fixes
+// ---------------------------------------------------------------------------
+
+/** Deterministic clock for the search scheduler: timers fire only on `advance`. */
+function makeFakeClock(): SchedulerClock & { advance(ms: number): void } {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  return {
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { due: now + ms, fn });
+      return id;
+    },
+    clearTimeout(handle) {
+      timers.delete(handle as number);
+    },
+    advance(ms) {
+      now += ms;
+      for (const [id, t] of [...timers.entries()].sort((a, b) => a[1].due - b[1].due)) {
+        if (t.due <= now && timers.delete(id)) t.fn();
+      }
+    },
+  };
+}
+
+function makeSchedulerHarness(opts?: { canRunPaid?: () => boolean }) {
+  const clock = makeFakeClock();
+  const runs: { query: string; paid: boolean }[] = [];
+  const requestIds: number[] = [];
+  const run = (query: string, paid: boolean, requestId: number) => {
+    runs.push({ query, paid });
+    requestIds.push(requestId);
+  };
+  const scheduler = new HybridSearchScheduler({
+    clock,
+    canRunPaid: opts?.canRunPaid ?? (() => true),
+  });
+  /** A keystroke: the input handler records it, then the render effect re-plans. */
+  const type = (text: string) => {
+    scheduler.keyboardEdit(text);
+    return scheduler.queryChanged(text, run);
+  };
+  /** A partial transcript: same order as the screen's voice handler and effect. */
+  const hearPartial = (text: string) => {
+    scheduler.voicePartial(text);
+    return scheduler.queryChanged(text, run);
+  };
+  return {
+    clock,
+    runs,
+    run,
+    scheduler,
+    type,
+    hearPartial,
+    paidRuns: () => runs.filter((r) => r.paid),
+    lastRequestId: () => requestIds[requestIds.length - 1],
+  };
+}
+
+describe('One paid AI search per intent (UI-04, UI-05)', () => {
+  it('Search pressed within the 550 ms debounce runs exactly one paid search', () => {
+    const h = makeSchedulerHarness();
+    assert.equal(h.type('best episodes'), 'scheduled');
+    h.clock.advance(200);
+    h.scheduler.submit('best episodes', h.run);
+    h.clock.advance(2_000);
+    assert.deepEqual(h.paidRuns(), [{ query: 'best episodes', paid: true }]);
+  });
+
+  it('Search pressed after the debounced result adds no call', () => {
+    const h = makeSchedulerHarness();
+    h.type('best episodes');
+    h.clock.advance(600);
+    h.scheduler.settled(h.lastRequestId(), true);
+    h.scheduler.submit('best episodes ', h.run);
+    // The input re-render with the same text must keep the result, not re-plan it.
+    assert.equal(h.scheduler.queryChanged('best episodes', h.run), 'keep');
+    h.clock.advance(2_000);
+    assert.equal(h.paidRuns().length, 1);
+  });
+
+  it('voice partials then a final transcript run one paid search, for the final text', () => {
+    const h = makeSchedulerHarness();
+    assert.equal(h.hearPartial('best epis'), 'local_only');
+    h.clock.advance(700);
+    h.hearPartial('best episodes');
+    h.clock.advance(1_850);
+    h.scheduler.voiceFinal('best episodes', h.run);
+    assert.equal(h.scheduler.queryChanged('best episodes', h.run), 'keep');
+    h.clock.advance(2_000);
+    assert.deepEqual(h.runs, [{ query: 'best episodes', paid: true }]);
+  });
+
+  it('a final transcript that differs from the last partial is not searched twice', () => {
+    const h = makeSchedulerHarness();
+    h.hearPartial('best episodes');
+    h.scheduler.voiceFinal('best episodes ever', h.run);
+    // A render still showing the partial must not clear the final search's record.
+    assert.equal(h.scheduler.queryChanged('best episodes', h.run), 'keep');
+    assert.equal(h.scheduler.queryChanged('best episodes ever', h.run), 'keep');
+    h.clock.advance(2_000);
+    assert.deepEqual(h.runs, [{ query: 'best episodes ever', paid: true }]);
+  });
+
+  it('typing after dictation ended without a final result searches again', () => {
+    const h = makeSchedulerHarness();
+    h.hearPartial('best episodes');
+    assert.equal(h.type(''), 'local_only');
+    assert.equal(h.type('best episodes'), 'scheduled');
+    h.clock.advance(600);
+    assert.deepEqual(h.paidRuns(), [{ query: 'best episodes', paid: true }]);
+  });
+
+  it('a failed paid search can be retried; new text is searched again', () => {
+    const h = makeSchedulerHarness();
+    h.scheduler.submit('knives', h.run);
+    h.scheduler.settled(h.lastRequestId(), false);
+    h.scheduler.submit('knives', h.run);
+    assert.equal(h.paidRuns().length, 2);
+    assert.equal(h.type('knives and stones'), 'scheduled');
+    h.clock.advance(600);
+    assert.equal(h.paidRuns().length, 3);
+  });
+
+  it('a keystroke just before the debounce fires cancels the old text', () => {
+    const h = makeSchedulerHarness();
+    h.type('best episodes');
+    h.clock.advance(549);
+    h.scheduler.keyboardEdit('best episodes ever');
+    // The render for the new text lags; the old timer must not search old text.
+    h.clock.advance(10);
+    assert.equal(h.runs.length, 0);
+    h.scheduler.queryChanged('best episodes ever', h.run);
+    h.clock.advance(600);
+    assert.deepEqual(h.paidRuns(), [{ query: 'best episodes ever', paid: true }]);
+  });
+
+  it('a late failure of a replaced search does not allow a second charge', () => {
+    const h = makeSchedulerHarness();
+    h.scheduler.submit('knives', h.run);
+    const firstRequest = h.lastRequestId();
+    h.type('knives and');
+    h.type('knives');
+    h.scheduler.submit('knives', h.run);
+    h.scheduler.settled(firstRequest, false);
+    h.scheduler.submit('knives', h.run);
+    assert.equal(h.paidRuns().length, 2);
+  });
+
+  it('without credits, typing stays local and Search runs a free local search', () => {
+    const h = makeSchedulerHarness({ canRunPaid: () => false });
+    assert.equal(h.type('best episodes'), 'local_only');
+    h.clock.advance(2_000);
+    h.scheduler.submit('best episodes', h.run);
+    assert.deepEqual(h.runs, [{ query: 'best episodes', paid: false }]);
+  });
+});
+
+describe('Custom top-up amounts and server limits (UI-44, B40)', () => {
+  const bounds = { minUsd: 1, maxUsd: 100 };
+
+  it('accepts a comma or a dot as the decimal mark', () => {
+    assert.deepEqual(parseCustomTopupUsd('15,50', bounds), { status: 'ok', amountUsd: 15.5 });
+    assert.deepEqual(parseCustomTopupUsd('15.50', bounds), { status: 'ok', amountUsd: 15.5 });
+    assert.deepEqual(parseCustomTopupUsd(' $20 ', bounds), { status: 'ok', amountUsd: 20 });
+  });
+
+  it('reports text that does not parse instead of silently using the pack', () => {
+    assert.deepEqual(parseCustomTopupUsd('', bounds), { status: 'empty' });
+    assert.deepEqual(parseCustomTopupUsd('  ', bounds), { status: 'empty' });
+    assert.equal(parseCustomTopupUsd('$', bounds).status, 'unparseable');
+    assert.equal(parseCustomTopupUsd('abc', bounds).status, 'unparseable');
+    assert.equal(parseCustomTopupUsd('1,000', bounds).status, 'unparseable');
+    assert.equal(parseCustomTopupUsd('15.505', bounds).status, 'unparseable');
+    assert.deepEqual(parseCustomTopupUsd('0,50', bounds), {
+      status: 'out_of_range',
+      amountUsd: 0.5,
+    });
+  });
+
+  it('uses server pricing limits and falls back to the built-in ones', async () => {
+    assert.deepEqual(resolveTopupBounds({ minTopupUsd: 0.5, maxTopupUsd: 500 }), {
+      minUsd: 0.5,
+      maxUsd: 500,
+    });
+    assert.deepEqual(resolveTopupBounds({ minTopupUsd: 0, maxTopupUsd: Number.NaN }), {
+      minUsd: 1,
+      maxUsd: 100,
+    });
+    assert.equal(formatTopupLimitUsd(0.5), '$0.50');
+    assert.equal(formatTopupLimitUsd(100), '$100');
+
+    let reachedServer = false;
+    const fetchImpl = makeMockFetch(() => {
+      reachedServer = true;
+      return {
+        status: 200,
+        body: {
+          invoiceId: 'inv_half_dollar',
+          bolt11: SAMPLE_BOLT11,
+          amountSats: 500,
+          amountUsd: 0.5,
+          expiresAtMs: FIXED_NOW_MS + 900_000,
+        },
+      };
+    });
+    await assert.rejects(
+      createTopupInvoiceApi({ creditKey: SAMPLE_CREDIT_KEY, amountUsd: 0.5, fetchImpl }),
+      (err: unknown) => err instanceof NotesApiError && err.code === 'INVALID_INPUT'
+    );
+    assert.equal(reachedServer, false);
+    const inv = await createTopupInvoiceApi({
+      creditKey: SAMPLE_CREDIT_KEY,
+      amountUsd: 0.5,
+      pricing: { minTopupUsd: 0.5, maxTopupUsd: 500 },
+      fetchImpl,
+    });
+    assert.equal(reachedServer, true);
+    assert.equal(inv.amountUsd, 0.5);
+  });
+});
+
+describe('Health, job polling and per-endpoint deadlines (B39, B05, B15)', () => {
+  it('top-up readiness ignores inference readiness when BTCPay is off', async () => {
+    const health = await checkNotesHealthApi(
+      undefined,
+      makeMockFetch(() => ({ status: 200, body: { ok: true, ready: true, btcpayConfigured: false } }))
+    );
+    assert.equal(health.configured, false);
+    const preferred = await checkNotesHealthApi(
+      undefined,
+      makeMockFetch(() => ({
+        status: 200,
+        body: { ok: true, ready: false, configured: true, btcpayConfigured: true },
+      }))
+    );
+    assert.equal(preferred.configured, true);
+  });
+
+  it('a ready job without a note object returns no note, so polling continues', async () => {
+    const res = await pollNoteJobApi({
+      jobId: 'job_storage_blip',
+      creditKey: SAMPLE_CREDIT_KEY,
+      fetchImpl: makeMockFetch(() => ({
+        status: 200,
+        body: { jobId: 'job_storage_blip', episodeKey: 'a'.repeat(64), status: 'ready', note: null },
+      })),
+    });
+    assert.equal(res.status, 'ready');
+    assert.equal(res.note, undefined);
+  });
+
+  it('503 storage errors are retryable; client errors are not', async () => {
+    await assert.rejects(
+      pollNoteJobApi({
+        jobId: 'job_503',
+        creditKey: SAMPLE_CREDIT_KEY,
+        fetchImpl: makeMockFetch(() => ({
+          status: 503,
+          headers: { 'retry-after': '5' },
+          body: { error: 'STORAGE_UNAVAILABLE' },
+        })),
+      }),
+      (err: unknown) => isRetryableNotesError(err)
+    );
+    assert.equal(isRetryableNotesError(new NotesApiError('NETWORK', 'offline')), true);
+    assert.equal(
+      isRetryableNotesError(new NotesApiError('INVALID_INPUT', 'bad', { statusCode: 400 })),
+      false
+    );
+    assert.equal(
+      isRetryableNotesError(new NotesApiError('SERVER_ERROR', 'boom', { statusCode: 500 })),
+      false
+    );
+  });
+
+  it('deadlines sit above the server worst case for search, clip and archive', () => {
+    assert.ok(NOTES_SEARCH_TIMEOUT_MS > 2 * 20_000, 'two 20 s LLM attempts on failover');
+    assert.ok(NOTES_CLIP_TIMEOUT_MS > 120_000 + 120_000, 'download plus ffmpeg budget');
+    assert.ok(NOTES_ARCHIVE_STORE_TIMEOUT_MS > 300_000, 'archive download budget');
+  });
+
+  it('search keeps waiting past the default 20 s and aborts at its own deadline', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let aborted = false;
+    const hangingFetch: NotesFetchLike = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        });
+      });
+    const search = searchExpandApi({
+      query: 'knives',
+      nowIso: new Date(FIXED_NOW_MS).toISOString(),
+      creditKey: SAMPLE_CREDIT_KEY,
+      fetchImpl: hangingFetch,
+    });
+    t.mock.timers.tick(NOTES_FETCH_TIMEOUT_MS + 1);
+    assert.equal(aborted, false);
+    t.mock.timers.tick(NOTES_SEARCH_TIMEOUT_MS - NOTES_FETCH_TIMEOUT_MS);
+    assert.equal(aborted, true);
+    await assert.rejects(search, (err: unknown) => err instanceof NotesApiError && err.code === 'NETWORK');
+  });
+
+  it('archive store waits through the server download budget', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let aborted = false;
+    let respond: ((v: Awaited<ReturnType<NotesFetchLike>>) => void) | null = null;
+    const slowFetch: NotesFetchLike = (_url, init) =>
+      new Promise((resolve) => {
+        respond = resolve;
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true;
+        });
+      });
+    const stored = archiveEpisodeApi({
+      creditKey: SAMPLE_CREDIT_KEY,
+      input: { episodeKey: 'c'.repeat(64), mediaUrl: 'https://cdn.example.com/long.mp3' },
+      fetchImpl: slowFetch,
+    });
+    t.mock.timers.tick(300_000);
+    assert.equal(aborted, false);
+    respond!({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ item: { episodeKey: 'c'.repeat(64), sizeBytes: 10 } }),
+    });
+    const res = await stored;
+    assert.equal(res.item?.episodeKey, 'c'.repeat(64));
+  });
+});
+
+describe('Pending top-up retention (B25)', () => {
+  const NOW = FIXED_NOW_MS;
+  const makeRecord = (i: number, expiresAtMs: number) => ({
+    invoiceId: `inv_${i}`,
+    expiresAtMs,
+    createdAt: NOW - 1_000_000 + i,
+  });
+
+  it('keeps every unresolved record inside the grace window, even past the cap', () => {
+    let list: ReturnType<typeof makeRecord>[] = [];
+    for (let i = 0; i < PENDING_TOPUP_SOFT_CAP + 1; i++) {
+      list = mergePendingTopup(list, makeRecord(i, NOW + 900_000), NOW);
+    }
+    assert.equal(list.length, PENDING_TOPUP_SOFT_CAP + 1);
+    assert.equal(list[0].invoiceId, `inv_${PENDING_TOPUP_SOFT_CAP}`);
+  });
+
+  it('over the cap, evicts only records past expiry plus grace, oldest first', () => {
+    const longExpired = NOW - PENDING_TOPUP_EXPIRY_GRACE_MS - 1;
+    const recentlyExpired = NOW - 60_000;
+    const existing = [
+      ...Array.from({ length: PENDING_TOPUP_SOFT_CAP - 2 }, (_, i) => makeRecord(i, NOW + 900_000)),
+      makeRecord(50, recentlyExpired),
+      makeRecord(60, longExpired),
+      makeRecord(61, longExpired),
+    ];
+    const next = mergePendingTopup(existing, makeRecord(99, NOW + 900_000), NOW);
+    const ids = next.map((r) => r.invoiceId);
+    assert.equal(next.length, PENDING_TOPUP_SOFT_CAP);
+    assert.ok(ids.includes('inv_99'));
+    assert.ok(ids.includes('inv_50'), 'recently expired may still settle');
+    assert.ok(!ids.includes('inv_60'));
+    assert.ok(!ids.includes('inv_61'));
+  });
+
+  it('replacing an existing invoice does not duplicate it', () => {
+    const first = mergePendingTopup([], makeRecord(1, NOW + 900_000), NOW);
+    const again = mergePendingTopup(first, { ...makeRecord(1, NOW + 900_000), createdAt: NOW }, NOW);
+    assert.equal(again.length, 1);
+    assert.equal(again[0].createdAt, NOW);
+  });
+});
+
+describe('Capture rules and queue payload (UI-22, B30)', () => {
+  const privateEp = {
+    feedUrl: 'https://www.patreon.com/rss/creator?auth=secret_token_xyz',
+    mediaUrl: 'https://cdn.example.com/private.mp3',
+  };
+
+  it('allows private episodes when Skip Private Feeds is off, never local media', () => {
+    assert.equal(getNotesCaptureBlock(privateEp, { skipPrivateFeeds: true }), 'private_feed');
+    assert.equal(getNotesCaptureBlock(privateEp, { skipPrivateFeeds: false }), null);
+    assert.equal(
+      getNotesCaptureBlock({ ...privateEp, isImportedMedia: true }, { skipPrivateFeeds: false }),
+      'local_media'
+    );
+    assert.equal(
+      getNotesCaptureBlock(
+        { feedUrl: 'https://feeds.example.com/a.xml', mediaUrl: 'file:///x.mp3' },
+        { skipPrivateFeeds: false }
+      ),
+      'local_media'
+    );
+    assert.equal(
+      getNotesCaptureBlock(
+        { feedUrl: 'https://feeds.example.com/a.xml', mediaUrl: 'https://cdn.example.com/a.mp3' },
+        { skipPrivateFeeds: true }
+      ),
+      null
+    );
+  });
+
+  it('omits the transcript link when the request has no public feed (media-only key)', () => {
+    const note = makeSampleNote({ transcriptUrl: 'https://transcripts.example.org/t.vtt' });
+    const mediaOnly = buildQueueNotePayload(note, { serverEpisodeKey: 'd'.repeat(64) });
+    assert.equal(mediaOnly.feedUrl, undefined);
+    assert.equal(mediaOnly.guid, undefined);
+    assert.equal('transcriptUrl' in mediaOnly, false);
+
+    const withFeed = buildQueueNotePayload(note, {
+      serverEpisodeKey: note.episodeKey,
+      publicFeedUrl: note.feedUrl,
+    });
+    assert.equal(withFeed.feedUrl, note.feedUrl);
+    assert.equal(withFeed.guid, note.episodeGuid);
+    assert.equal(withFeed.transcriptUrl, 'https://transcripts.example.org/t.vtt');
+  });
+});
+
+describe('Private URLs never leave the device in exports or shares (E81, E82)', () => {
+  const privateNote = makeSampleNote({
+    feedUrl: 'https://www.patreon.com/rss/creator?auth=secret_token_xyz',
+    mediaUrl: 'https://cdn.example.com/private.mp3?token=abc123',
+  });
+
+  it('Obsidian Markdown omits private feed and audio URLs', () => {
+    assert.equal(isPrivateNoteSource(privateNote), true);
+    const md = generateObsidianMarkdown(privateNote);
+    assert.equal(md.includes('secret_token_xyz'), false);
+    assert.equal(md.includes('token=abc123'), false);
+    assert.equal(/audio_url:|feed_url:/.test(md), false);
+    assert.match(md, /episode_key: /);
+
+    const publicMd = generateObsidianMarkdown(makeSampleNote());
+    assert.match(publicMd, /feed_url: "https:\/\/feeds\.example\.com\/culinary-craft\.xml"/);
+  });
+
+  it('stale stored Markdown with private URLs is regenerated before export', () => {
+    const stale = { ...privateNote, notesMarkdown: 'feed_url: "https://x/?auth=secret_token_xyz"' };
+    assert.equal(resolveExportMarkdown(stale).includes('secret_token_xyz'), false);
+    const publicNote = makeSampleNote({ notesMarkdown: '# Stored copy\n' });
+    assert.equal(resolveExportMarkdown(publicNote), '# Stored copy\n');
+  });
+
+  it('a password-protected show is private even when its URLs look public', () => {
+    const authNote = makeSampleNote({ authenticatedFeed: true, notesMarkdown: '# Stored\n' });
+    assert.equal(isPrivateNoteSource(authNote), true);
+    const md = generateObsidianMarkdown(authNote);
+    assert.equal(/audio_url:|feed_url:/.test(md), false);
+    assert.equal(md.includes('feeds.example.com'), false);
+    assert.notEqual(resolveExportMarkdown(authNote), '# Stored\n');
+  });
+
+  it('a private clip quote share has no media URL', () => {
+    const clip = { startSec: 125, endSec: 160, title: 'Edge retention', quote: 'Steel matters.' };
+    const privateMsg = buildClipQuoteShareMessage(privateNote, clip, { includeAudioUrl: false });
+    assert.equal(privateMsg.includes('cdn.example.com'), false);
+    assert.match(privateMsg, /Steel matters\./);
+    const publicMsg = buildClipQuoteShareMessage(makeSampleNote(), clip, { includeAudioUrl: true });
+    assert.match(publicMsg, /Audio: https:\/\/cdn\.example\.com\/audio\/ep-2025-knives\.mp3/);
+  });
+});
+
+describe('Notes list chips and AI pill (UI-31)', () => {
+  const notes = [
+    makeSampleNote({ status: 'ready' }),
+    makeSampleNote({ status: 'queued' }),
+    makeSampleNote({ status: 'processing' }),
+    makeSampleNote({ status: 'pending_backfill' }),
+    makeSampleNote({ status: 'failed' }),
+    makeSampleNote({ status: 'failed' }),
+  ];
+
+  it('every note is counted in exactly one chip, and failed notes have their own', () => {
+    const counts = countNotesByStatus(notes);
+    assert.deepEqual(counts, { all: 6, ready: 1, processing: 3, failed: 2, pendingBackfill: 1 });
+    assert.equal(counts.ready + counts.processing + counts.failed, counts.all);
+    assert.equal(filterNotesByStatus(notes, 'failed').length, counts.failed);
+    assert.equal(filterNotesByStatus(notes, 'processing').length, counts.processing);
+    assert.equal(filterNotesByStatus(notes, 'all').length, counts.all);
+  });
+
+  it('the AI pill says when AI search needs credits', () => {
+    assert.equal(describeAiSearchPill(true, true).label, 'AI');
+    assert.equal(describeAiSearchPill(true, false).state, 'needs_credits');
+    assert.match(describeAiSearchPill(true, false).label, /needs credits/);
+    assert.equal(describeAiSearchPill(false, true).label, 'Local');
+  });
+});
+
+describe('UI-51 / X20 automatic notes are opt-in and never queue silently', () => {
+  const publicEpisode = {
+    feedUrl: 'https://feeds.example.com/public.xml',
+    mediaUrl: 'https://cdn.example.com/ep.mp3',
+  };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 5 * MICROS_PER_USD,
+    balanceUsd: 5,
+  };
+  const emptyWallet: NotesWalletState = { ...fundedWallet, balanceMicros: 0, balanceUsd: 0 };
+
+  it('is off for a new install, so listening queues nothing even with credits', () => {
+    const prefs = resolveStoredNotesPreferences(null, false);
+    assert.equal(prefs.autoCaptureListened, false);
+    assert.deepEqual(
+      shouldAutoQueueEpisodeForNotes({ wallet: fundedWallet, preferences: prefs, ...publicEpisode }),
+      { action: 'skip', reason: 'auto_capture_disabled' }
+    );
+  });
+
+  it('keeps a stored setting, and keeps auto on for an install that already had credits', () => {
+    assert.equal(resolveStoredNotesPreferences({ autoCaptureListened: true }, false).autoCaptureListened, true);
+    assert.equal(resolveStoredNotesPreferences({ autoCaptureListened: false }, true).autoCaptureListened, false);
+    assert.equal(resolveStoredNotesPreferences({ aiSearchEnabled: false }, true).autoCaptureListened, true);
+    assert.equal(resolveStoredNotesPreferences({ aiSearchEnabled: false }, false).autoCaptureListened, false);
+    assert.equal(resolveStoredNotesPreferences({ aiSearchEnabled: false }, true).aiSearchEnabled, false);
+  });
+
+  it('with auto on and zero credits, skips instead of recording a queued episode', () => {
+    const autoOn = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true };
+    assert.deepEqual(
+      shouldAutoQueueEpisodeForNotes({ wallet: emptyWallet, preferences: autoOn, ...publicEpisode }),
+      { action: 'skip', reason: 'insufficient_credits' }
+    );
+    assert.equal(
+      shouldAutoQueueEpisodeForNotes({ wallet: fundedWallet, preferences: autoOn, ...publicEpisode })
+        .action,
+      'queue_now'
+    );
+  });
+
+  it('confirms the cost of the first manual capture only, and never without credits', () => {
+    assert.equal(manualCaptureStep({ hasCredits: true, costConfirmed: false }), 'confirm_cost');
+    assert.equal(manualCaptureStep({ hasCredits: true, costConfirmed: true }), 'capture');
+    assert.equal(manualCaptureStep({ hasCredits: false, costConfirmed: false }), 'capture');
+    assert.equal(resolveStoredNotesPreferences(null, true).manualCaptureCostConfirmed, false);
+  });
+});
+
+describe('Skip Private Feeds uses the shared feed privacy rules', () => {
+  const publicAudio = 'https://cdn.example.com/audio.mp3';
+
+  it('treats a token in the feed path as private, for capture and for export', () => {
+    const feedUrl = 'https://feeds.example.com/episodes/aB3dE5fG7hJ9kL1mN3pQ5rS7tU9.rss';
+    assert.equal(isPrivateEpisodeForNotes({ feedUrl, mediaUrl: publicAudio }), true);
+    assert.equal(isPrivateNoteSource({ feedUrl, mediaUrl: publicAudio }), true);
+  });
+
+  it('treats a /private/<uuid> feed and a membership host as private', () => {
+    const privatePath = 'https://feeds.example.com/private/3f2c9a1e-8b7d-4c6e-9f0a-1b2c3d4e5f60.rss';
+    assert.equal(isPrivateEpisodeForNotes({ feedUrl: privatePath, mediaUrl: publicAudio }), true);
+    assert.equal(
+      isPrivateEpisodeForNotes({ feedUrl: 'https://show.supercast.com/feeds/listener', mediaUrl: publicAudio }),
+      true
+    );
+  });
+
+  it('still lets a plain public feed through', () => {
+    assert.equal(
+      isPrivateEpisodeForNotes({ feedUrl: 'https://feeds.megaphone.fm/GLT1412515089', mediaUrl: publicAudio }),
+      false
+    );
+  });
+});
+
+describe('credits sheet presentation (one native transition at a time)', () => {
+  const settle = (state: SheetPresentationState, shown: boolean) => sheetArrived(state, shown);
+
+  it('sends a change at once when the sheet is at rest', () => {
+    assert.deepEqual(nextSheetPresentation(SHEET_AT_REST, true), { sent: true, settling: true });
+    assert.equal(nextSheetPresentation(SHEET_AT_REST, false), SHEET_AT_REST);
+  });
+
+  it('holds a close made before the sheet finished presenting, then dismisses', () => {
+    const presenting = nextSheetPresentation(SHEET_AT_REST, true);
+    assert.equal(nextSheetPresentation(presenting, false), presenting);
+    const shown = settle(presenting, true);
+    assert.deepEqual(nextSheetPresentation(shown, false), { sent: false, settling: true });
+  });
+
+  it('holds a reopen made during a dismissal, then presents again', () => {
+    const shown = settle(nextSheetPresentation(SHEET_AT_REST, true), true);
+    const dismissing = nextSheetPresentation(shown, false);
+    assert.equal(nextSheetPresentation(dismissing, true), dismissing);
+    const hidden = settle(dismissing, false);
+    assert.deepEqual(hidden, SHEET_AT_REST);
+    assert.deepEqual(nextSheetPresentation(hidden, true), { sent: true, settling: true });
+  });
+
+  it('ignores a report that does not match the running transition', () => {
+    const presenting = nextSheetPresentation(SHEET_AT_REST, true);
+    assert.equal(settle(presenting, false), presenting);
+    assert.equal(settle(SHEET_AT_REST, false), SHEET_AT_REST);
   });
 });

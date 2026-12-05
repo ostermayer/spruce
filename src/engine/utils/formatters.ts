@@ -2,6 +2,7 @@
  * Formatting, URL normalization, safe HTML entity decoding, show-notes link/timestamp
  * tokenization, and origin-scoped Basic Auth utilities.
  */
+import { HtmlToken, tokenizeHtml } from './htmlTokenizer';
 
 export function volumeFromAdjustment(adjustment: number): number {
   const clamped = Math.max(-3, Math.min(3, Math.round(adjustment)));
@@ -245,20 +246,65 @@ export function decodeHtmlEntities(input: string): string {
     );
 }
 
+// Placeholders while tags are removed. Feed XML text cannot contain U+0000 to U+0002.
+const BLOCK_BREAK = '\u0000';
+const LINE_BREAK = '\u0001';
+const LIST_BULLET = '\u0002';
+const PLACEHOLDER_CHARS = /[\u0000-\u0002]/g;
+const TEXT_BLOCK_TAGS = new Set([
+  'p', 'div', 'li', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr', 'blockquote',
+]);
+/** WebVTT inline timing tags (`<00:00:05.000>`); not HTML, so the tokenizer keeps them as text. */
+const CUE_TIMESTAMP_TAG = /<\d[\d:.]*>/g;
+const HTML_WHITESPACE_RUN = /[ \t\r\n\f]+/g;
+
+function isPlaceholder(ch: string | undefined): boolean {
+  return ch === BLOCK_BREAK || ch === LINE_BREAK || ch === LIST_BULLET;
+}
+
+/** Whitespace beside a block or line break is source formatting; a browser never shows it. */
+function dropWhitespaceAtBreak(run: string, offset: number, text: string): string {
+  return isPlaceholder(text[offset - 1]) || isPlaceholder(text[offset + run.length]) ? '' : run;
+}
+
+function placeholderFor(token: HtmlToken): string {
+  if (token.kind === 'text') return token.text.replace(PLACEHOLDER_CHARS, '');
+  if (token.name === 'br') return LINE_BREAK;
+  if (token.name === 'li' && token.kind === 'open') return BLOCK_BREAK + LIST_BULLET;
+  return TEXT_BLOCK_TAGS.has(token.name) ? BLOCK_BREAK : '';
+}
+
+function trimLines(block: string): string {
+  return block
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Plain text for previews and chapter detection. Each paragraph or list item gets one line,
+ * `<br>` keeps its line break, and whitespace beside those breaks is dropped as in a browser.
+ * Other newlines are kept (even beside inline tags), so chapter lists still parse.
+ * Built on the linear tokenizer, so hostile markup in a large feed cannot stall parsing.
+ */
 export function stripHtmlToText(html: string): string {
   if (!html) return '';
-  const stripped = html
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
-    .replace(/<li[^>]*>/gi, '• ')
-    .replace(/<[^>]+>/g, '');
+  const marked = tokenizeHtml(html.replace(CUE_TIMESTAMP_TAG, ''))
+    .map(placeholderFor)
+    .join('')
+    .replace(HTML_WHITESPACE_RUN, dropWhitespaceAtBreak)
+    .split(LINE_BREAK)
+    .join('\n')
+    .split(LIST_BULLET)
+    .join('• ');
 
-  return decodeHtmlEntities(stripped)
-    .replace(/\r\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return decodeHtmlEntities(marked)
+    .split(BLOCK_BREAK)
+    .map(trimLines)
+    .filter(Boolean)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n');
 }
 
 export function escapeXml(str: string): string {
@@ -429,29 +475,28 @@ export interface TextSegment {
   ms?: number;
 }
 
+const TRAILING_URL_PUNCTUATION = /[.,;:!?]/;
+
+function countChar(text: string, ch: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === ch) count++;
+  }
+  return count;
+}
+
+/** Trailing punctuation and unmatched closing brackets belong to the prose around a URL. */
 function stripTrailingUrlPunctuation(raw: string): { url: string; trailing: string } {
+  // Counted once, then updated while trimming, so a long run of brackets stays linear.
+  let unmatchedParens = countChar(raw, ')') - countChar(raw, '(');
+  let unmatchedBrackets = countChar(raw, ']') - countChar(raw, '[');
   let end = raw.length;
   while (end > 0) {
     const ch = raw[end - 1];
-    if (ch === ')' || ch === ']') {
-      const open = ch === ')' ? '(' : '[';
-      let openCount = 0;
-      let closeCount = 0;
-      for (let i = 0; i < end; i++) {
-        if (raw[i] === open) openCount++;
-        else if (raw[i] === ch) closeCount++;
-      }
-      if (closeCount > openCount) {
-        end--;
-        continue;
-      }
-      break;
-    }
-    if (/[.,;:!?]/.test(ch)) {
-      end--;
-      continue;
-    }
-    break;
+    if (ch === ')' && unmatchedParens > 0) unmatchedParens--;
+    else if (ch === ']' && unmatchedBrackets > 0) unmatchedBrackets--;
+    else if (!TRAILING_URL_PUNCTUATION.test(ch)) break;
+    end--;
   }
   return { url: raw.slice(0, end), trailing: raw.slice(end) };
 }
@@ -495,64 +540,5 @@ export function tokenizeShowNotes(
   if (lastIndex < text.length) {
     segments.push({ type: 'text', value: text.slice(lastIndex) });
   }
-  return segments;
-}
-
-/**
- * Preserves HTML `<a href="https://...">Link Label</a>` hyperlinks from RSS show notes
- * alongside plain URLs and clickable timestamps.
- */
-export function tokenizeShowNotesHtml(
-  descriptionHtml: string | undefined,
-  plainFallback: string,
-  maxDurationMs?: number
-): TextSegment[] {
-  if (!descriptionHtml || !/<a\s/i.test(descriptionHtml)) {
-    return tokenizeShowNotes(plainFallback, maxDurationMs);
-  }
-
-  const sanitized = descriptionHtml
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
-    .replace(/<li[^>]*>/gi, '• ');
-
-  const anchorRegex =
-    /<a\b[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
-  const segments: TextSegment[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = anchorRegex.exec(sanitized)) !== null) {
-    if (match.index > lastIndex) {
-      const beforeText = decodeHtmlEntities(
-        sanitized.slice(lastIndex, match.index).replace(/<[^>]+>/g, '')
-      );
-      segments.push(...tokenizeShowNotes(beforeText, maxDurationMs));
-    }
-
-    const rawHref = decodeHtmlEntities((match[1] || match[2] || match[3] || '').trim());
-    const labelText = decodeHtmlEntities(match[4].replace(/<[^>]+>/g, '')).trim();
-    if (/^https?:\/\//i.test(rawHref)) {
-      segments.push({
-        type: 'url',
-        value: labelText || rawHref,
-        href: rawHref,
-      });
-    } else if (labelText) {
-      segments.push(...tokenizeShowNotes(labelText, maxDurationMs));
-    }
-
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < sanitized.length) {
-    const afterText = decodeHtmlEntities(
-      sanitized.slice(lastIndex).replace(/<[^>]+>/g, '')
-    );
-    segments.push(...tokenizeShowNotes(afterText, maxDurationMs));
-  }
-
   return segments;
 }

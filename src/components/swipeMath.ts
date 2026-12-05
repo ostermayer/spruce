@@ -28,6 +28,52 @@ export interface EpisodeSwipeActionConfig {
   actionWidth: number;
 }
 
+/** Drag past the action button moves the row this fraction of the finger's travel. */
+export const SWIPE_RUBBER_BAND_SLOPE = 0.72;
+const MIN_ACTION_WIDTH = 40;
+const FULL_SWIPE_MIN_DISTANCE = 176;
+const FULL_SWIPE_ACTION_MULTIPLE = 2.05;
+const FULL_SWIPE_OVERSHOOT = 44;
+const MAX_DRAG_ACTION_MULTIPLE = 2.5;
+const OPEN_ONLY_OVERSHOOT = 28;
+
+export interface SwipeDragLimits {
+  actionWidth: number;
+  fullSwipeThreshold: number;
+  /** Furthest the row moves left; a full swipe slides it this far, off the row's edge. */
+  maxLeftDrag: number;
+  /** Finger travel that maps to `maxLeftDrag` through the rubber band. */
+  maxRawDrag: number;
+}
+
+/**
+ * Swipe distances for a row of the given width. The width is the row's own measured width,
+ * which changes when the window resizes, so callers recompute on every layout. Only the drag
+ * range follows the width: the full-swipe threshold is a fixed distance, as it always was, so
+ * phones and iPads behave as before.
+ */
+export function swipeDragLimits(
+  rowWidth: number,
+  actionWidth: number,
+  allowFullSwipe: boolean
+): SwipeDragLimits {
+  const safeAction = Math.max(MIN_ACTION_WIDTH, actionWidth);
+  const width = Number.isFinite(rowWidth) && rowWidth > 0 ? rowWidth : 0;
+  const fullSwipeThreshold = Math.max(
+    FULL_SWIPE_MIN_DISTANCE,
+    safeAction * FULL_SWIPE_ACTION_MULTIPLE
+  );
+  const maxLeftDrag = allowFullSwipe
+    ? Math.max(
+        width,
+        fullSwipeThreshold + FULL_SWIPE_OVERSHOOT,
+        safeAction * MAX_DRAG_ACTION_MULTIPLE
+      )
+    : safeAction + OPEN_ONLY_OVERSHOOT;
+  const maxRawDrag = safeAction + (maxLeftDrag - safeAction) / SWIPE_RUBBER_BAND_SLOPE;
+  return { actionWidth: safeAction, fullSwipeThreshold, maxLeftDrag, maxRawDrag };
+}
+
 /**
  * Clamps horizontal swipe translation strictly to the left (`<= 0`), applying smooth
  * rubber-band resistance past `actionWidth` up to `maxLeft`.
@@ -38,14 +84,14 @@ export function clampSwipeTranslation(
   maxLeft: number
 ): number {
   if (!Number.isFinite(rawDx) || rawDx >= 0) return 0;
-  const safeAction = Math.max(40, actionWidth);
+  const safeAction = Math.max(MIN_ACTION_WIDTH, actionWidth);
   const safeMax = Math.max(safeAction, maxLeft);
   const abs = -rawDx;
   if (abs <= safeAction) {
     return -abs;
   }
   const extra = abs - safeAction;
-  const resisted = safeAction + extra * 0.72;
+  const resisted = safeAction + extra * SWIPE_RUBBER_BAND_SLOPE;
   return -Math.min(safeMax, resisted);
 }
 
@@ -96,13 +142,14 @@ export function resolveSwipeOutcome(params: {
  *  - `episode` (default: Unplayed / Smart playlists & Podcast detail) ->
  *      - imported local media -> red "Delete" (confirms permanent deletion)
  *      - unplayed / in-progress (streamed OR downloaded!) -> red "Delete" (deletes any local
- *        download AND marks played so it disappears immediately from Unplayed, matching Downcast)
+ *        download AND marks played so it disappears immediately from Unplayed, matching Downcast).
+ *        Starred and started episodes need the tap on Delete: a full swipe cannot remove them.
  *      - played & downloaded -> red "Delete" (frees local download file)
  *      - played & not downloaded -> disabled
  */
 export function getEpisodeSwipeActionConfig(
   episode: Pick<Episode, 'downloadStatus' | 'localFileUri'> &
-    Partial<Pick<Episode, 'isPlayed' | 'isStarred'>>,
+    Partial<Pick<Episode, 'isPlayed' | 'isStarred' | 'positionMs'>>,
   podcast: Pick<Podcast, 'isImportedMedia'> | undefined,
   isCurrentEpisode: boolean,
   disabled = false,
@@ -208,12 +255,14 @@ export function getEpisodeSwipeActionConfig(
   // Any unplayed/in-progress episode (streamed OR downloaded) can be swiped left to Delete
   // (removes any local file + marks played so it clears cleanly from Unplayed!).
   if (episode.isPlayed === false) {
+    // A stray full swipe must never throw away a starred or half-heard episode.
+    const isProtected = Boolean(episode.isStarred) || (episode.positionMs ?? 0) > 0;
     return {
       enabled: true,
       kind: 'delete_episode',
       label: 'Delete',
       icon: 'trash-outline',
-      allowFullSwipe: !isCurrentEpisode,
+      allowFullSwipe: !isCurrentEpisode && !isProtected,
       actionWidth: 88,
     };
   }

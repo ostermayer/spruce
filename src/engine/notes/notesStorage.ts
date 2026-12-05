@@ -29,7 +29,7 @@ import {
   DEFAULT_NOTES_PRICING,
   EMPTY_NOTES_WALLET,
   EpisodeNote,
-  generateObsidianMarkdown,
+  isPrivateNoteSource,
   isValidAudioHash,
   isValidEpisodeKey,
   microsToUsd,
@@ -52,6 +52,8 @@ import {
   NoteTranscriptSegment,
   resolveUniqueObsidianFilename,
 } from './notesModel';
+import { resolveExportMarkdown } from './noteSharing';
+import { mergePendingTopup } from './pendingTopups';
 
 const NOTES_DB_NAME = 'pine_notes.db';
 const NOTES_SCHEMA_VERSION = 3;
@@ -307,12 +309,7 @@ export async function writeNoteMarkdownFile(
 ): Promise<{ uri: string; filename: string; markdown: string }> {
   const dir = getPineNotesDirectory();
   const baseFilename = note.localMdFilename || buildObsidianFilename(note);
-  const markdown =
-    bookmarks && bookmarks.length > 0
-      ? generateObsidianMarkdown(note, bookmarks)
-      : note.notesMarkdown?.trim()
-        ? note.notesMarkdown
-        : generateObsidianMarkdown(note);
+  const markdown = resolveExportMarkdown(note, bookmarks);
 
   let filename = baseFilename;
   let targetFile = new File(dir, filename);
@@ -362,7 +359,8 @@ export async function ensureNoteMarkdownFile(
     return writeNoteMarkdownFile(note, bookmarks);
   }
   const dir = getPineNotesDirectory();
-  if (note.localMdFilename) {
+  // Private notes are rewritten so files saved by older versions lose their private URLs.
+  if (note.localMdFilename && !isPrivateNoteSource(note)) {
     const existing = new File(dir, note.localMdFilename);
     if (existing.exists) {
       const markdown = note.notesMarkdown?.trim()
@@ -795,18 +793,14 @@ export const NotesStorage = {
     });
   },
 
-  async loadPreferences(): Promise<NotesPreferences> {
+  /** The preferences as stored, or null on an install that never saved any. */
+  async loadStoredPreferences(): Promise<Partial<NotesPreferences> | null> {
     const db = await getNotesDb();
     const row = await db.getFirstAsync<{ value: string }>(
       'SELECT value FROM notes_kv WHERE key = ?',
       [NOTES_PREFS_KEY]
     );
-    const parsed = safeJsonParse<Partial<NotesPreferences>>(row?.value, {});
-    return {
-      ...DEFAULT_NOTES_PREFERENCES,
-      ...parsed,
-      excludedFeedUrls: normalizeExcludedFeedUrls(parsed.excludedFeedUrls),
-    };
+    return row ? safeJsonParse<Partial<NotesPreferences>>(row.value, {}) : null;
   },
 
   async savePreferences(prefs: NotesPreferences): Promise<void> {
@@ -901,10 +895,7 @@ export const NotesStorage = {
         [NOTES_PENDING_TOPUPS_KEY]
       );
       const existing = safeJsonParse<PendingTopupRecord[]>(row?.value, []);
-      const filtered = Array.isArray(existing)
-        ? existing.filter((r) => r && r.invoiceId !== record.invoiceId)
-        : [];
-      const next = [record, ...filtered].slice(0, 10);
+      const next = mergePendingTopup(Array.isArray(existing) ? existing : [], record, Date.now());
       await db.runAsync(
         'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         [NOTES_PENDING_TOPUPS_KEY, JSON.stringify(next)]

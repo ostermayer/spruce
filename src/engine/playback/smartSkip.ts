@@ -58,6 +58,12 @@ const MAX_AD_SEC = 360;
 const MIN_TRANSCRIPT_AD_SEC = 15;
 const MAX_TRANSCRIPT_AD_SEC = 240;
 const MIN_AI_CONFIDENCE = 0.75;
+/** Auto mode skips only segments at least this confident; weaker ones only offer a button. */
+export const MIN_AUTO_SKIP_CONFIDENCE = MIN_AI_CONFIDENCE;
+const STRONG_CHAPTER_CONFIDENCE = 0.92;
+const WEAK_CHAPTER_CONFIDENCE = 0.6;
+/** Ads closer than this are one break; a wider gap is content the listener should hear. */
+const AD_MERGE_GAP_SEC = 0.5;
 const MAX_SEGMENTS = 12;
 
 const SOURCE_PRIORITY: Record<SmartSkipSource, number> = {
@@ -66,10 +72,23 @@ const SOURCE_PRIORITY: Record<SmartSkipSource, number> = {
   transcript: 1,
 };
 
-const SPONSOR_CHAPTER_RE =
-  /\b(sponsor(?:ed|s|ship)?|advertisement|ad\s*break|ad\s*read|commercial(?:\s*break|s)?|mid-?roll|pre-?roll|post-?roll|paid\s*promotion|promo(?:tion)?\s*break|brought\s+to\s+you\s+by)\b/i;
+// A chapter title that is only an ad label, optionally followed by a sponsor name
+// ("Ad Break", "Mid-roll Ad Break", "Sponsor: Squarespace", "A word from our sponsors").
+const AD_ONLY_CHAPTER_RE =
+  /^\s*(?:(?:a\s+)?(?:quick\s+)?(?:word|message)s?\s+from\s+(?:our\s+)?sponsors?|(?:pre|mid|post)-?roll(?:\s+ads?)?(?:\s+break)?|ads?(?:\s+(?:break|read|spot))?|advertisements?|commercial\s+break|sponsor(?:s|ed)?(?:\s+(?:break|read|segment|message|spot))?|paid\s+promotion)\s*(?:$|[:\-–—|(]\s*\S)/i;
 const SPONSOR_CHAPTER_PREFIX_RE =
-  /^\s*(?:\[ad\]|\(ad\)|ad\s*[:\-–—]|sponsor\s*[:\-–—]|promo\s*[:\-–—])/i;
+  /^\s*(?:\[ad\]|\(ad\)|ad\s*[:\-–—]|sponsor\s*[:\-–—]|promo\s*[:\-–—]|sponsored\s+by\b|brought\s+to\s+you\s+by\b)/i;
+// Ad words inside a longer title: worth a Skip button, never an automatic skip.
+// Bare "commercial" and "sponsorship" are ordinary topic words and do not match.
+const WEAK_SPONSOR_CHAPTER_RE =
+  /\b(sponsor(?:ed|s)?|advertisement|ad\s*break|ad\s*read|commercial\s*breaks?|mid-?roll|pre-?roll|post-?roll|paid\s*promotion|promo(?:tion)?\s*break|brought\s+to\s+you\s+by)\b/i;
+
+function classifySponsorChapterTitle(title: string): number | null {
+  if (AD_ONLY_CHAPTER_RE.test(title) || SPONSOR_CHAPTER_PREFIX_RE.test(title)) {
+    return STRONG_CHAPTER_CONFIDENCE;
+  }
+  return WEAK_SPONSOR_CHAPTER_RE.test(title) ? WEAK_CHAPTER_CONFIDENCE : null;
+}
 
 const TRANSCRIPT_STRONG_START_RE =
   /\b(this\s+(?:episode|podcast|show)\s+is\s+(?:brought\s+to\s+you|sponsored)\s+by|today'?s\s+(?:episode|show)\s+is\s+(?:brought\s+to\s+you|sponsored)\s+by|brought\s+to\s+you\s+by|sponsored\s+by|(?:a\s+)?quick\s+(?:word|message)\s+from\s+our\s+sponsor|word\s+from\s+our\s+sponsor|support\s+for\s+(?:this\s+)?(?:show|podcast|episode)\s+comes\s+from|let'?s\s+take\s+a\s+quick\s+(?:ad\s+)?break\s+for\s+our\s+sponsor)\b/i;
@@ -137,9 +156,8 @@ export function detectSponsorChapters(
     const ch = sorted[i];
     const title = (ch.title || '').trim();
     if (!title) continue;
-    if (!SPONSOR_CHAPTER_RE.test(title) && !SPONSOR_CHAPTER_PREFIX_RE.test(title)) {
-      continue;
-    }
+    const confidence = classifySponsorChapterTitle(title);
+    if (confidence === null) continue;
 
     const startSec = ch.startMs / 1000;
     const nextStartSec =
@@ -158,7 +176,7 @@ export function detectSponsorChapters(
       startSec: bounds.startSec,
       endSec: bounds.endSec,
       sponsor,
-      confidence: 0.92,
+      confidence,
       source: 'chapter',
     });
   }
@@ -285,8 +303,41 @@ export function detectSponsorTranscriptSegments(
 }
 
 /**
+ * A weak range joined to a strong one would inherit its auto-skip confidence, so a sure ad
+ * chapter next to an unsure one would auto-skip both. Same-source ranges on different sides
+ * of the auto-skip threshold stay separate.
+ */
+function splitsAutoSkipRange(prev: SmartSkipSegment, seg: SmartSkipSegment): boolean {
+  if (prev.source !== seg.source) return false;
+  const prevAutoSkips = prev.confidence >= MIN_AUTO_SKIP_CONFIDENCE;
+  const segAutoSkips = seg.confidence >= MIN_AUTO_SKIP_CONFIDENCE;
+  return prevAutoSkips !== segAutoSkips;
+}
+
+function mergeOverlappingSegment(prev: SmartSkipSegment, seg: SmartSkipSegment): void {
+  const prevPriority = SOURCE_PRIORITY[prev.source];
+  const segPriority = SOURCE_PRIORITY[seg.source];
+  if (prevPriority !== segPriority) {
+    // A precise AI boundary must never widen to a loose chapter range (and vice versa).
+    const winner = prevPriority > segPriority ? prev : seg;
+    const loser = winner === prev ? seg : prev;
+    Object.assign(prev, { ...winner, sponsor: winner.sponsor || loser.sponsor });
+    return;
+  }
+  const prevWins = prev.confidence >= seg.confidence;
+  const nextStart = Math.min(prev.startSec, seg.startSec);
+  const nextEnd = Math.min(nextStart + MAX_AD_SEC, Math.max(prev.endSec, seg.endSec));
+  prev.startSec = nextStart;
+  prev.endSec = nextEnd;
+  prev.key = makeSmartSkipSegmentKey(nextStart, nextEnd);
+  prev.confidence = Math.max(prev.confidence, seg.confidence);
+  prev.sponsor = prevWins ? prev.sponsor || seg.sponsor : seg.sponsor || prev.sponsor;
+}
+
+/**
  * Merges and deduplicates AI, chapter, and transcript ad segments cleanly.
- * Prefers higher-priority sources (`ai > chapter > transcript`) when ranges overlap.
+ * Overlapping segments from different sources keep the bounds of the higher-priority source
+ * (`ai > chapter > transcript`); only segments from the same source are joined.
  */
 export function resolveEpisodeAdSegments(params: {
   aiSegments?: SmartSkipRawSegment[];
@@ -336,28 +387,15 @@ export function resolveEpisodeAdSegments(params: {
   const merged: SmartSkipSegment[] = [];
   for (const seg of candidates) {
     const prev = merged[merged.length - 1];
-    if (!prev || seg.startSec > prev.endSec + 3) {
+    if (
+      !prev ||
+      seg.startSec > prev.endSec + AD_MERGE_GAP_SEC ||
+      splitsAutoSkipRange(prev, seg)
+    ) {
       merged.push({ ...seg });
       continue;
     }
-
-    const prevWins =
-      SOURCE_PRIORITY[prev.source] > SOURCE_PRIORITY[seg.source] ||
-      (SOURCE_PRIORITY[prev.source] === SOURCE_PRIORITY[seg.source] &&
-        prev.confidence >= seg.confidence);
-
-    const nextStart = Math.min(prev.startSec, seg.startSec);
-    const nextEnd = Math.min(
-      nextStart + MAX_AD_SEC,
-      Math.max(prev.endSec, seg.endSec)
-    );
-
-    prev.startSec = nextStart;
-    prev.endSec = nextEnd;
-    prev.key = makeSmartSkipSegmentKey(nextStart, nextEnd);
-    prev.source = prevWins ? prev.source : seg.source;
-    prev.confidence = Math.max(prev.confidence, seg.confidence);
-    prev.sponsor = prevWins ? prev.sponsor || seg.sponsor : seg.sponsor || prev.sponsor;
+    mergeOverlappingSegment(prev, seg);
   }
 
   return merged.slice(0, MAX_SEGMENTS);
@@ -397,6 +435,7 @@ export function findSmartSkipTarget(
 ): SmartSkipSegment | null {
   if (!Number.isFinite(positionSec) || segments.length === 0) return null;
   for (const seg of segments) {
+    if (seg.confidence < MIN_AUTO_SKIP_CONFIDENCE) continue;
     if (isSmartSkipSegmentDismissed(seg, dismissedKeys, dismissedRanges)) continue;
     if (positionSec >= seg.startSec && positionSec < seg.endSec - 2) {
       return seg;
@@ -448,4 +487,17 @@ export function formatAdDurationShort(seconds: number): string {
   const mins = Math.floor(s / 60);
   const rem = s % 60;
   return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
+
+/**
+ * Exact (audio-hash) ad segments describe one specific file. They apply only while that local
+ * file plays; a stream can carry different dynamically inserted ads.
+ */
+export function resolveExactAudioHash(params: {
+  hashByEpisodeId?: string;
+  hashByEpisodeKey?: string;
+  playingLocalFile: boolean;
+}): string | undefined {
+  if (!params.playingLocalFile) return undefined;
+  return params.hashByEpisodeId || params.hashByEpisodeKey;
 }

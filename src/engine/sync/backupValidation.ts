@@ -1,0 +1,175 @@
+/**
+ * Shape checks for restored backups. Every record is normalized against the app defaults
+ * before any restore step runs, so a partial or hand-edited backup can never stop a
+ * restore half way (for example on a NOT NULL column) or store a wrong-typed setting.
+ */
+
+import {
+  DEFAULT_GLOBAL_SETTINGS,
+  DEFAULT_PODCAST_SETTINGS,
+  EpisodeBookmark,
+  GlobalSettings,
+  Playlist,
+  Podcast,
+} from '../../models/types';
+import { DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
+import { normalizeFeedUrl, stableId } from '../utils/formatters';
+
+type JsonRecord = Record<string, unknown>;
+
+const DEFAULT_PLAYLIST_ICON = 'list';
+const DEFAULT_PLAYLIST_SORT: Playlist['sortOrder'] = 'newest_first';
+
+function isRecord(value: unknown): value is JsonRecord {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPrimitive(value: unknown): boolean {
+  return ['string', 'number', 'boolean'].includes(typeof value);
+}
+
+function matchesDefaultShape(def: unknown, value: unknown): boolean {
+  if (def === null) return value === null || isPrimitive(value);
+  if (Array.isArray(def)) {
+    return (
+      Array.isArray(value) &&
+      (def.length === 0 || value.every((item) => typeof item === typeof def[0]))
+    );
+  }
+  if (typeof def === 'number') return typeof value === 'number' && Number.isFinite(value);
+  return typeof value === typeof def;
+}
+
+/**
+ * Copies each incoming field whose type matches the default; anything else falls back to
+ * the default. Unknown keys survive only as plain primitives (legacy optional flags).
+ */
+export function normalizeAgainstDefaults<T extends object>(defaults: T, incoming: unknown): T {
+  const out: JsonRecord = { ...(defaults as JsonRecord) };
+  if (!isRecord(incoming)) return out as T;
+  for (const [key, value] of Object.entries(incoming)) {
+    const def = (defaults as JsonRecord)[key];
+    if (def === undefined) {
+      if (isPrimitive(value)) out[key] = value;
+    } else if (isRecord(def)) {
+      out[key] = normalizeAgainstDefaults(def, value);
+    } else if (matchesDefaultShape(def, value)) {
+      out[key] = value;
+    }
+  }
+  return out as T;
+}
+
+export function normalizeBackupSettings(incoming: unknown): GlobalSettings {
+  return normalizeAgainstDefaults(DEFAULT_GLOBAL_SETTINGS, incoming);
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function stringOr(value: unknown, fallback: string): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+}
+
+/** Fills every NOT NULL podcast column; returns null when the feed URL or title is missing. */
+export function normalizeBackupPodcast(raw: unknown): Podcast | null {
+  if (!isRecord(raw) || typeof raw.feedUrl !== 'string' || typeof raw.title !== 'string') {
+    return null;
+  }
+  const feedUrl = raw.feedUrl;
+  return {
+    ...(raw as unknown as Podcast),
+    id: stringOr(raw.id, stableId('pod', normalizeFeedUrl(feedUrl))),
+    feedUrl,
+    title: raw.title,
+    author: stringOr(raw.author, ''),
+    description: stringOr(raw.description, ''),
+    artworkUrl: stringOr(raw.artworkUrl, ''),
+    categories: stringList(raw.categories),
+    explicit: raw.explicit === true,
+    isImportedMedia: raw.isImportedMedia === true,
+    lastRefreshedAt: numberOr(raw.lastRefreshedAt, 0),
+    subscribedAt: numberOr(raw.subscribedAt, 0),
+    updatedAt: numberOr(raw.updatedAt, 0),
+    settings: normalizeAgainstDefaults(DEFAULT_PODCAST_SETTINGS, raw.settings),
+  };
+}
+
+/** Fills every NOT NULL playlist column; returns null when the id or name is missing. */
+export function normalizeBackupPlaylist(raw: unknown, index: number): Playlist | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.name !== 'string') {
+    return null;
+  }
+  const isSmart = typeof raw.isSmart === 'boolean' ? raw.isSmart : isRecord(raw.rules);
+  return {
+    id: raw.id,
+    name: raw.name,
+    icon: stringOr(raw.icon, DEFAULT_PLAYLIST_ICON),
+    isSmart,
+    isBuiltIn: raw.isBuiltIn === true,
+    sortOrder: stringOr(raw.sortOrder, DEFAULT_PLAYLIST_SORT) as Playlist['sortOrder'],
+    continuousPlay: typeof raw.continuousPlay === 'boolean' ? raw.continuousPlay : true,
+    rules: isSmart ? normalizeAgainstDefaults(DEFAULT_SMART_RULES, raw.rules) : undefined,
+    manualEpisodeIds: stringList(raw.manualEpisodeIds),
+    displayOrder: numberOr(raw.displayOrder, index),
+    createdAt: numberOr(raw.createdAt, 0),
+    updatedAt: numberOr(raw.updatedAt, 0),
+  };
+}
+
+function normalizeBookmark(raw: unknown): EpisodeBookmark | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.positionMs !== 'number') {
+    return null;
+  }
+  return {
+    id: raw.id,
+    episodeId: stringOr(raw.episodeId, ''),
+    positionMs: raw.positionMs,
+    note: stringOr(raw.note, ''),
+    createdAt: numberOr(raw.createdAt, 0),
+  };
+}
+
+export interface BackupEpisodeState {
+  podcastFeedUrl: string;
+  guid: string;
+  title?: string;
+  positionMs: number;
+  durationMs?: number;
+  isPlayed: boolean;
+  playedAt?: number;
+  isStarred: boolean;
+  bookmarks: EpisodeBookmark[];
+}
+
+/** Returns null when the episode cannot be identified or has no position. */
+export function normalizeBackupEpisodeState(raw: unknown): BackupEpisodeState | null {
+  if (
+    !isRecord(raw) ||
+    typeof raw.podcastFeedUrl !== 'string' ||
+    typeof raw.guid !== 'string' ||
+    typeof raw.positionMs !== 'number' ||
+    !Number.isFinite(raw.positionMs)
+  ) {
+    return null;
+  }
+  const bookmarks = Array.isArray(raw.bookmarks)
+    ? raw.bookmarks.map(normalizeBookmark).filter((b): b is EpisodeBookmark => b !== null)
+    : [];
+  return {
+    podcastFeedUrl: raw.podcastFeedUrl,
+    guid: raw.guid,
+    title: typeof raw.title === 'string' ? raw.title : undefined,
+    positionMs: Math.max(0, raw.positionMs),
+    durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : undefined,
+    isPlayed: raw.isPlayed === true,
+    playedAt: typeof raw.playedAt === 'number' ? raw.playedAt : undefined,
+    isStarred: raw.isStarred === true,
+    bookmarks,
+  };
+}

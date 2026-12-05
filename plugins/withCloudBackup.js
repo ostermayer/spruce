@@ -1,21 +1,24 @@
 /**
  * Expo Config Plugin: Native iOS iCloud Device Backup & Android Google Auto Backup.
  *
- * Strictly configures OS-level lost-phone backup & restore (NEVER hand-edit ios/ or android/):
+ * Configures OS-level lost-phone backup & restore (never hand-edit ios/ or android/).
+ * Podcast data reaches the OS backup only through `pine_cloud_backup.json`, which the four
+ * in-app Cloud Backup toggles filter; the podcasts database itself is excluded on both platforms.
  *  - Android:
  *      - Sets `android:allowBackup="true"`, `android:fullBackupContent="@xml/pine_backup_rules"`,
- *        and `android:dataExtractionRules="@xml/pine_data_extraction_rules"` (Android 12+ / API 31+)
- *      - Includes Expo SQLite database (`files/SQLite/pine_podcasts.db*`), compact recovery snapshot
- *        (`files/pine_cloud_backup.json`), standard `databases/`, and non-sensitive shared prefs
- *      - Excludes large offline episode media (`files/pine_media`), Pear RocksDB store
- *        (`files/pine_pear_store`), and hardware-bound Android Keystore prefs (`SecureStore.xml`)
- *        so backups stay tiny and reliably fit inside Android's 25 MB Auto Backup quota.
+ *        and `android:dataExtractionRules="@xml/pine_data_extraction_rules"` (Android 12+ / API 31+).
+ *      - Backs up the notes database (`files/SQLite/pine_notes.db*`), Obsidian notes
+ *        (`files/pine_notes/`), `files/pine_cloud_backup.json`, the notes credit key, `databases/`,
+ *        and shared prefs.
+ *      - Excludes `pine_podcasts.db*` (files and databases domains) and the Keystore-bound
+ *        `SecureStore` prefs. Downloaded media and the Pear store are not in the allowlist.
  *  - iOS:
- *      - Documents/SQLite/pine_podcasts.db* and Documents/pine_cloud_backup.json are included in
- *        standard iOS iCloud Device Backup automatically.
- *      - Injects an idempotent AppDelegate startup helper setting `isExcludedFromBackup = true`
- *        (`NSURLIsExcludedFromBackupKey`) on `Documents/pine_media` and `Documents/pine_pear_store`
- *        in compliance with Apple iOS Data Storage Guidelines (App Store Guideline 2.23).
+ *      - Documents is in iCloud Device Backup by default, so the notes database, notes,
+ *        `pine_cloud_backup.json` and the credit key are backed up.
+ *      - An idempotent AppDelegate helper sets `isExcludedFromBackup` on `Documents/pine_media`,
+ *        `Documents/pine_pear_store` and `Documents/SQLite/pine_podcasts.db*` at each launch,
+ *        first creating zero-length podcasts-database placeholders so the database is excluded
+ *        before SQLite writes it. `database.ts` flags the files again after every open.
  */
 
 const fs = require('fs');
@@ -38,7 +41,6 @@ const FULL_BACKUP_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
     <include domain="file" path="pine_notes" />
     <include domain="file" path="pine_cloud_backup.json" />
     <include domain="file" path="pine_notes_credit_key_v1.json" />
-    <include domain="file" path="pine_zapstore_unlock_receipt_v1.json" />
     <include domain="database" path="." />
     <include domain="sharedpref" path="." />
 
@@ -66,7 +68,6 @@ const DATA_EXTRACTION_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
         <include domain="file" path="pine_notes" />
         <include domain="file" path="pine_cloud_backup.json" />
         <include domain="file" path="pine_notes_credit_key_v1.json" />
-        <include domain="file" path="pine_zapstore_unlock_receipt_v1.json" />
         <include domain="database" path="." />
         <include domain="sharedpref" path="." />
 
@@ -90,7 +91,6 @@ const DATA_EXTRACTION_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
         <include domain="file" path="pine_notes" />
         <include domain="file" path="pine_cloud_backup.json" />
         <include domain="file" path="pine_notes_credit_key_v1.json" />
-        <include domain="file" path="pine_zapstore_unlock_receipt_v1.json" />
         <include domain="database" path="." />
         <include domain="sharedpref" path="." />
         <exclude domain="file" path="SQLite/pine_podcasts.db" />
@@ -108,6 +108,61 @@ const DATA_EXTRACTION_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
 `;
 
 const IOS_BACKUP_MARKER = '// [withCloudBackup]';
+const LAUNCH_RETURN =
+  '    return super.application(application, didFinishLaunchingWithOptions: launchOptions)';
+const APPDELEGATE_CLASS_BOUNDARY = '\n}\n\nclass ReactNativeDelegate';
+
+const LAUNCH_CALL = [
+  `    ${IOS_BACKUP_MARKER} Keep downloaded media, the Pear store and the podcasts database out of iCloud Device Backup`,
+  '    configureICloudBackupExclusions()',
+  LAUNCH_RETURN,
+].join('\n');
+
+// SQLite treats a zero-length file as absent and opens an existing file in place, so a flag set
+// on a placeholder stays on the database SQLite later writes into it (checked against the SQLite
+// that expo-sqlite bundles: first launch, checkpoint, crash recovery, reopen). SQLite recreates
+// -wal/-shm only when it reopens the database after its last connection closed, and database.ts
+// flags them again after every open (`excludePodcastDatabaseFromICloudBackup`).
+// Only the podcasts database is excluded: SQLite/pine_notes.db* and pine_cloud_backup.json stay
+// in the backup.
+const HELPER_METHODS = [
+  '',
+  '  private func configureICloudBackupExclusions() {',
+  '    guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }',
+  '    for folder in ["pine_media", "pine_pear_store"] {',
+  '      let dirUrl = docs.appendingPathComponent(folder, isDirectory: true)',
+  '      try? FileManager.default.createDirectory(at: dirUrl, withIntermediateDirectories: true)',
+  '      excludeFromICloudBackup(dirUrl)',
+  '    }',
+  '    let sqliteDir = docs.appendingPathComponent("SQLite", isDirectory: true)',
+  '    createPodcastsDatabasePlaceholders(in: sqliteDir)',
+  '    excludePodcastsDatabaseFromICloudBackup(in: sqliteDir)',
+  '  }',
+  '',
+  '  // O_EXCL creates only a missing file: an existing database is never truncated.',
+  '  private func createPodcastsDatabasePlaceholders(in sqliteDir: URL) {',
+  '    try? FileManager.default.createDirectory(at: sqliteDir, withIntermediateDirectories: true)',
+  '    for suffix in ["", "-wal", "-shm"] {',
+  '      let path = sqliteDir.appendingPathComponent("pine_podcasts.db\\(suffix)").path',
+  '      let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL, 0o644)',
+  '      if fd >= 0 { Darwin.close(fd) }',
+  '    }',
+  '  }',
+  '',
+  '  private func excludePodcastsDatabaseFromICloudBackup(in sqliteDir: URL) {',
+  '    for suffix in ["", "-wal", "-shm", "-journal"] {',
+  '      excludeFromICloudBackup(sqliteDir.appendingPathComponent("pine_podcasts.db\\(suffix)"))',
+  '    }',
+  '  }',
+  '',
+  '  // Fails, harmlessly, for a file SQLite has not created.',
+  '  private func excludeFromICloudBackup(_ url: URL) {',
+  '    var target = url',
+  '    var values = URLResourceValues()',
+  '    values.isExcludedFromBackup = true',
+  '    try? target.setResourceValues(values)',
+  '  }',
+].join('\n');
 
 // Android 11+ (API 30+) package visibility queries for Lightning wallets & Obsidian export
 const APP_QUERY_SCHEMES = [
@@ -221,71 +276,35 @@ function withIosCloudBackup(config) {
   });
 
   return withAppDelegate(config, (modConfig) => {
-    const src = modConfig.modResults.contents;
-    if (src.includes(IOS_BACKUP_MARKER)) {
-      return modConfig;
-    }
-
     if (modConfig.modResults.language === 'swift') {
-      const launchReturn =
-        '    return super.application(application, didFinishLaunchingWithOptions: launchOptions)';
-      const callSnippet = [
-        `    ${IOS_BACKUP_MARKER} Exclude downloaded media & Pear RocksDB store from iCloud Device Backup`,
-        '    excludeLargeDirectoriesFromICloudBackup()',
-        launchReturn,
-      ].join('\n');
-
-      const helperMethod = [
-        '',
-        '  private func excludeLargeDirectoriesFromICloudBackup() {',
-        '    let fm = FileManager.default',
-        '    guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }',
-        '    for folder in ["pine_media", "pine_pear_store"] {',
-        '      var dirUrl = docs.appendingPathComponent(folder, isDirectory: true)',
-        '      if !fm.fileExists(atPath: dirUrl.path) {',
-        '        try? fm.createDirectory(at: dirUrl, withIntermediateDirectories: true)',
-        '      }',
-        '      var values = URLResourceValues()',
-        '      values.isExcludedFromBackup = true',
-        '      try? dirUrl.setResourceValues(values)',
-        '    }',
-        '    // Exclude raw podcasts SQLite files so the 4 in-app Cloud Backup toggles strictly control backup scope',
-        '    // (SQLite/pine_notes.db*, pine_notes/, and toggle-filtered pine_cloud_backup.json remain backed up).',
-        '    let sqliteDir = docs.appendingPathComponent("SQLite", isDirectory: true)',
-        '    for name in ["pine_podcasts.db", "pine_podcasts.db-wal", "pine_podcasts.db-shm", "pine_podcasts.db-journal"] {',
-        '      var fileUrl = sqliteDir.appendingPathComponent(name, isDirectory: false)',
-        '      if fm.fileExists(atPath: fileUrl.path) {',
-        '        var values = URLResourceValues()',
-        '        values.isExcludedFromBackup = true',
-        '        try? fileUrl.setResourceValues(values)',
-        '      }',
-        '    }',
-        '  }',
-      ].join('\n');
-
-      if (!src.includes(launchReturn)) {
-        throw new Error(
-          '[withCloudBackup] Could not locate didFinishLaunchingWithOptions return statement in AppDelegate.swift.'
-        );
-      }
-
-      let updated = src.replace(launchReturn, callSnippet);
-      if (!/^import Foundation\b/m.test(updated)) {
-        updated = `import Foundation\n${updated}`;
-      }
-      // Insert private helper method strictly inside AppDelegate class (before ReactNativeDelegate)
-      const classBoundary = '\n}\n\nclass ReactNativeDelegate';
-      if (!updated.includes(classBoundary)) {
-        throw new Error(
-          '[withCloudBackup] Could not locate AppDelegate class boundary before ReactNativeDelegate in AppDelegate.swift.'
-        );
-      }
-      updated = updated.replace(classBoundary, `${helperMethod}${classBoundary}`);
-      modConfig.modResults.contents = updated;
+      modConfig.modResults.contents = injectCloudBackupAppDelegate(modConfig.modResults.contents);
     }
-
     return modConfig;
   });
+}
+
+/**
+ * Adds the iCloud Device Backup exclusions to the SDK 58 Swift AppDelegate. Pure and idempotent:
+ * a source that already carries the marker is returned unchanged.
+ */
+function injectCloudBackupAppDelegate(src) {
+  if (src.includes(IOS_BACKUP_MARKER)) {
+    return src;
+  }
+  if (!src.includes(LAUNCH_RETURN)) {
+    throw new Error(
+      '[withCloudBackup] Could not locate didFinishLaunchingWithOptions return statement in AppDelegate.swift.'
+    );
+  }
+  if (!src.includes(APPDELEGATE_CLASS_BOUNDARY)) {
+    throw new Error(
+      '[withCloudBackup] Could not locate AppDelegate class boundary before ReactNativeDelegate in AppDelegate.swift.'
+    );
+  }
+  const updated = src
+    .replace(LAUNCH_RETURN, LAUNCH_CALL)
+    .replace(APPDELEGATE_CLASS_BOUNDARY, `${HELPER_METHODS}${APPDELEGATE_CLASS_BOUNDARY}`);
+  return /^import Foundation\b/m.test(updated) ? updated : `import Foundation\n${updated}`;
 }
 
 function withCloudBackup(config) {
@@ -295,3 +314,4 @@ function withCloudBackup(config) {
 }
 
 module.exports = withCloudBackup;
+module.exports.injectCloudBackupAppDelegate = injectCloudBackupAppDelegate;

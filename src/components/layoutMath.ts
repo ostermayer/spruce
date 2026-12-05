@@ -1,0 +1,69 @@
+/**
+ * Layout rules that follow the window, never the device. Spruce's window changes size while it
+ * runs (iPhone Duo folding and unfolding, iPad windows, iPhone Mirroring), so nothing here reads
+ * the screen: callers pass the insets and sizes they measured.
+ * Zero React Native imports so it can be unit-tested in Node.
+ */
+
+/** Text-heavy screens stop growing at this width; wider windows center the column. */
+export const READABLE_CONTENT_MAX_WIDTH = 700;
+
+/**
+ * Centers a column of at most READABLE_CONTENT_MAX_WIDTH in its container and fills narrower
+ * containers. It sizes against the container, not the window, so it is also right inside a page
+ * sheet. Every iPhone held upright is narrower than the cap, so phones look the same.
+ */
+export const READABLE_COLUMN = {
+  width: '100%',
+  maxWidth: READABLE_CONTENT_MAX_WIDTH,
+  alignSelf: 'center',
+} as const;
+
+export interface HorizontalInsets {
+  left: number;
+  right: number;
+}
+
+export interface HorizontalPadding {
+  paddingLeft: number;
+  paddingRight: number;
+}
+
+/**
+ * Side padding that keeps content clear of the side safe-area insets (iPhone Duo's camera and
+ * vertical status bar on the outer display), on top of the container's own padding. Both insets
+ * are 0 on current iPhones and iPads held upright, so there it is just the base padding.
+ */
+export function horizontalSafePadding(
+  insets: HorizontalInsets,
+  basePadding = 0
+): HorizontalPadding {
+  return {
+    paddingLeft: basePadding + Math.max(0, insets.left),
+    paddingRight: basePadding + Math.max(0, insets.right),
+  };
+}
+
+// Space between the status bar and a full-screen modal's own top bar.
+const BELOW_STATUS_BAR_GAP = 4;
+// With the status bar in a vertical bar (iPhone Duo) the top inset is 0, while UIKit still keeps
+// navigation bars this far below the top edge. Expo Router's headers use the same value.
+const VERTICAL_BAR_TOP_GAP = 24;
+// Older fallbacks for a missing top inset, kept so no current device changes.
+const IOS_MISSING_INSET_TOP = 54;
+const ANDROID_MISSING_INSET_TOP = 10;
+
+/**
+ * Top padding for a full-screen modal that draws its own top bar (the player). Follows the
+ * reported inset; when the status bar has moved into a vertical bar there is nothing above the
+ * content, so it lines up with where UIKit puts navigation bars instead of guessing a notch.
+ */
+export function fullScreenTopPadding(
+  insetTop: number,
+  hasVerticalBar: boolean,
+  isIOS: boolean
+): number {
+  if (insetTop > 0) return insetTop + BELOW_STATUS_BAR_GAP;
+  if (hasVerticalBar) return VERTICAL_BAR_TOP_GAP;
+  return isIOS ? IOS_MISSING_INSET_TOP : ANDROID_MISSING_INSET_TOP;
+}

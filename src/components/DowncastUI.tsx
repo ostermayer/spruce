@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -12,8 +13,50 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
-import { PineTheme } from '../theme/theme';
-import { EpisodeListSize, PlayStatus } from '../models/types';
+import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
+import { Episode, EpisodeListSize, PlayStatus } from '../models/types';
+import {
+  alreadyMarkedNotice,
+  ConfirmationCopy,
+  countEpisodesToMark,
+  markEpisodesConfirmation,
+} from '../engine/utils/confirmationCopy';
+import { horizontalSafePadding } from './layoutMath';
+
+/**
+ * Native Cancel / confirm alert for actions that change or remove user data.
+ */
+export function confirmAction(copy: ConfirmationCopy, onConfirm: () => void): void {
+  Alert.alert(copy.title, copy.message, [
+    { text: 'Cancel', style: 'cancel' },
+    {
+      text: copy.confirmLabel,
+      style: copy.destructive ? 'destructive' : 'default',
+      onPress: onConfirm,
+    },
+  ]);
+}
+
+/**
+ * Confirms a bulk Mark Played / Unplayed with the number of episodes that change, or says
+ * that none would. Marking played loses resume positions and can trigger auto-delete.
+ */
+export function confirmMarkEpisodes<T extends Pick<Episode, 'isPlayed' | 'positionMs'>>(
+  episodes: readonly T[],
+  played: boolean,
+  apply: () => Promise<void>,
+  isBacklog?: (episode: T) => boolean
+): void {
+  const count = countEpisodesToMark(episodes, played, isBacklog);
+  if (count === 0) {
+    const notice = alreadyMarkedNotice(played);
+    Alert.alert(notice.title, notice.message);
+    return;
+  }
+  confirmAction(markEpisodesConfirmation(count, played), () => {
+    apply().catch(() => {});
+  });
+}
 
 /**
  * Downcast's signature right-aligned numerical pill badge.
@@ -126,14 +169,19 @@ export function EpisodeActionsCircleIcon({
   );
 }
 
+// More bars = more description lines, so the icon reads as text density.
+const LIST_SIZE_ICONS: Record<EpisodeListSize, keyof typeof Ionicons.glyphMap> = {
+  0: 'remove-outline',
+  1: 'reorder-two-outline',
+  2: 'reorder-three-outline',
+  3: 'reorder-four-outline',
+};
+
 /**
- * Exact Downcast bottom-toolbar 4-dot diamond List Size cycler icon:
- *  - level 0 (minimal / 0 desc lines): left dot filled
- *  - level 1 (compact / 1 desc line):  top dot filled (Screenshot 3)
- *  - level 2 (medium / 3 desc lines):  right dot filled (Screenshot 2)
- *  - level 3 (large / 5 desc lines):   bottom dot filled (Screenshot 0)
+ * Bottom-toolbar list size cycler icon: one bar for titles only, up to four bars for
+ * five description lines. Pair it with `episodeListSizeLabel` on the button.
  */
-export function ListSizeDiamondIcon({
+export function ListSizeIcon({
   sizeLevel,
   size = 26,
   color,
@@ -142,46 +190,7 @@ export function ListSizeDiamondIcon({
   size?: number;
   color: string;
 }) {
-  return (
-    <Svg width={size} height={size} viewBox="0 0 28 28">
-      {/* Top dot (level 1 - compact 1-line) */}
-      <Circle
-        cx="14"
-        cy="6.5"
-        r="3.2"
-        fill={sizeLevel === 1 ? color : 'none'}
-        stroke={color}
-        strokeWidth="1.6"
-      />
-      {/* Right dot (level 2 - medium 3-line) */}
-      <Circle
-        cx="21.5"
-        cy="14"
-        r="3.2"
-        fill={sizeLevel === 2 ? color : 'none'}
-        stroke={color}
-        strokeWidth="1.6"
-      />
-      {/* Bottom dot (level 3 - large 5-line) */}
-      <Circle
-        cx="14"
-        cy="21.5"
-        r="3.2"
-        fill={sizeLevel === 3 ? color : 'none'}
-        stroke={color}
-        strokeWidth="1.6"
-      />
-      {/* Left dot (level 0 - minimal title-only) */}
-      <Circle
-        cx="6.5"
-        cy="14"
-        r="3.2"
-        fill={sizeLevel === 0 ? color : 'none'}
-        stroke={color}
-        strokeWidth="1.6"
-      />
-    </Svg>
-  );
+  return <Ionicons name={LIST_SIZE_ICONS[sizeLevel]} size={size} color={color} />;
 }
 
 /**
@@ -255,6 +264,7 @@ export function SegmentedBar<T extends string>({
 }) {
   return (
     <View
+      accessibilityRole="tablist"
       style={[
         styles.segmentedContainer,
         {
@@ -268,6 +278,8 @@ export function SegmentedBar<T extends string>({
         return (
           <TouchableOpacity
             key={opt.value}
+            accessibilityRole="tab"
+            accessibilityState={{ selected }}
             activeOpacity={0.75}
             onPress={() => onChange(opt.value)}
             style={[
@@ -342,8 +354,12 @@ export function GroupedSection({
   );
 }
 
+/** iOS dims an unavailable control to about half strength. */
+const DISABLED_ROW_OPACITY = 0.5;
+
 /**
  * Individual grouped table row (supports value text, chevron, badge, switch, destructive styling).
+ * `disabled` dims the row and ignores taps; VoiceOver still finds it as a dimmed button.
  */
 export function SettingsRow({
   icon,
@@ -361,6 +377,7 @@ export function SettingsRow({
   isLast,
   theme,
   rightElement,
+  disabled = false,
 }: {
   icon?: keyof typeof Ionicons.glyphMap;
   iconColor?: string;
@@ -377,8 +394,11 @@ export function SettingsRow({
   isLast?: boolean;
   theme: PineTheme;
   rightElement?: React.ReactNode;
+  disabled?: boolean;
 }) {
   const isInteractive = Boolean(onPress);
+  // Only the row's contents dim: the row background stays solid, like a native table cell.
+  const dimmed = disabled ? styles.settingsRowDisabled : null;
   const content = (
     <View
       style={[
@@ -391,12 +411,13 @@ export function SettingsRow({
       ]}
     >
       {leftElement ? (
-        <View style={styles.settingsLeftElement}>{leftElement}</View>
+        <View style={[styles.settingsLeftElement, dimmed]}>{leftElement}</View>
       ) : icon ? (
         <View
           style={[
             styles.settingsIconBox,
             { backgroundColor: theme.colors.accentSubtle },
+            dimmed,
           ]}
         >
           <Ionicons
@@ -411,7 +432,7 @@ export function SettingsRow({
         </View>
       ) : null}
 
-      <View style={styles.settingsTextCol}>
+      <View style={[styles.settingsTextCol, dimmed]}>
         <Text
           numberOfLines={1}
           style={[
@@ -431,7 +452,7 @@ export function SettingsRow({
         ) : null}
       </View>
 
-      <View style={styles.settingsRight}>
+      <View style={[styles.settingsRight, dimmed]}>
         {value ? (
           <Text
             numberOfLines={1}
@@ -446,6 +467,8 @@ export function SettingsRow({
         {rightElement}
         {onSwitchChange !== undefined ? (
           <Switch
+            accessibilityLabel={title}
+            disabled={disabled}
             value={Boolean(switchValue)}
             onValueChange={(val) => {
               Promise.resolve(onSwitchChange(val)).catch(() => {});
@@ -470,6 +493,9 @@ export function SettingsRow({
   if (isInteractive) {
     return (
       <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityState={{ disabled }}
+        disabled={disabled}
         activeOpacity={0.65}
         onPress={() => {
           Promise.resolve(onPress?.()).catch(() => {});
@@ -491,8 +517,73 @@ export interface ActionSheetItem {
   onPress: () => void;
 }
 
+/** One sheet option: its own VoiceOver button, so each option can be chosen. */
+function ActionSheetRow({
+  item,
+  isLast,
+  onSelect,
+  theme,
+}: {
+  item: ActionSheetItem;
+  isLast: boolean;
+  onSelect: () => void;
+  theme: PineTheme;
+}) {
+  const tint = item.destructive
+    ? theme.colors.destructive
+    : item.selected
+      ? theme.colors.accent
+      : undefined;
+  return (
+    <TouchableOpacity
+      accessibilityRole="button"
+      accessibilityLabel={item.label}
+      accessibilityHint={item.subtitle}
+      accessibilityState={{ selected: Boolean(item.selected) }}
+      activeOpacity={0.65}
+      onPress={onSelect}
+      style={[
+        styles.sheetRow,
+        !isLast && {
+          borderBottomWidth: StyleSheet.hairlineWidth,
+          borderBottomColor: theme.colors.separator,
+        },
+      ]}
+    >
+      {item.icon ? (
+        <Ionicons
+          name={item.icon}
+          size={20}
+          color={tint ?? theme.colors.textSecondary}
+          style={{ marginRight: 12, width: 22 }}
+        />
+      ) : null}
+      <View style={{ flex: 1 }}>
+        <Text
+          style={[
+            styles.sheetRowLabel,
+            { color: tint ?? theme.colors.text, fontWeight: item.selected ? '600' : '400' },
+          ]}
+        >
+          {item.label}
+        </Text>
+        {item.subtitle ? (
+          <Text style={[styles.sheetRowSub, { color: theme.colors.textSecondary }]}>
+            {item.subtitle}
+          </Text>
+        ) : null}
+      </View>
+      {item.selected ? (
+        <Ionicons name="checkmark" size={20} color={theme.colors.accent} />
+      ) : null}
+    </TouchableOpacity>
+  );
+}
+
 /**
  * Clean native-styled bottom sheet modal for Downcast context menus & pickers.
+ * The backdrop and sheet are not accessibility elements (an accessible Pressable would merge
+ * every row into one label); the sheet is modal for VoiceOver and the escape gesture closes it.
  */
 export function ActionSheetModal({
   visible,
@@ -517,14 +608,24 @@ export function ActionSheetModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <Pressable style={styles.sheetBackdrop} onPress={onClose}>
+      <Pressable
+        accessible={false}
+        importantForAccessibility="no"
+        style={styles.sheetBackdrop}
+        onPress={onClose}
+      >
         <Pressable
+          accessible={false}
+          importantForAccessibility="no"
+          accessibilityViewIsModal
+          onAccessibilityEscape={onClose}
           style={[
             styles.sheetContainer,
             {
               backgroundColor: theme.colors.surfaceElevated,
               borderColor: theme.colors.border,
               paddingBottom: Math.max(18, insets.bottom + 6),
+              ...horizontalSafePadding(insets),
             },
           ]}
           onPress={(e) => e.stopPropagation()}
@@ -541,6 +642,7 @@ export function ActionSheetModal({
               ]}
             >
               <Text
+                accessibilityRole="header"
                 numberOfLines={2}
                 style={[styles.sheetTitle, { color: theme.colors.text }]}
               >
@@ -559,70 +661,21 @@ export function ActionSheetModal({
 
           <ScrollView style={{ maxHeight: 420 }} bounces={false}>
             {items.map((item, idx) => (
-              <TouchableOpacity
+              <ActionSheetRow
                 key={`${item.label}_${idx}`}
-                activeOpacity={0.65}
-                onPress={() => {
+                item={item}
+                isLast={idx === items.length - 1}
+                onSelect={() => {
                   onClose();
                   Promise.resolve(item.onPress()).catch(() => {});
                 }}
-                style={[
-                  styles.sheetRow,
-                  idx < items.length - 1 && {
-                    borderBottomWidth: StyleSheet.hairlineWidth,
-                    borderBottomColor: theme.colors.separator,
-                  },
-                ]}
-              >
-                {item.icon ? (
-                  <Ionicons
-                    name={item.icon}
-                    size={20}
-                    color={
-                      item.destructive
-                        ? theme.colors.destructive
-                        : item.selected
-                          ? theme.colors.accent
-                          : theme.colors.textSecondary
-                    }
-                    style={{ marginRight: 12, width: 22 }}
-                  />
-                ) : null}
-                <View style={{ flex: 1 }}>
-                  <Text
-                    style={[
-                      styles.sheetRowLabel,
-                      {
-                        color: item.destructive
-                          ? theme.colors.destructive
-                          : item.selected
-                            ? theme.colors.accent
-                            : theme.colors.text,
-                        fontWeight: item.selected ? '600' : '400',
-                      },
-                    ]}
-                  >
-                    {item.label}
-                  </Text>
-                  {item.subtitle ? (
-                    <Text
-                      style={[
-                        styles.sheetRowSub,
-                        { color: theme.colors.textSecondary },
-                      ]}
-                    >
-                      {item.subtitle}
-                    </Text>
-                  ) : null}
-                </View>
-                {item.selected ? (
-                  <Ionicons name="checkmark" size={20} color={theme.colors.accent} />
-                ) : null}
-              </TouchableOpacity>
+                theme={theme}
+              />
             ))}
           </ScrollView>
 
           <TouchableOpacity
+            accessibilityRole="button"
             activeOpacity={0.7}
             onPress={onClose}
             style={[
@@ -679,8 +732,7 @@ const styles = StyleSheet.create({
     marginTop: 18,
   },
   sectionHeader: {
-    fontSize: 13,
-    fontWeight: '400',
+    ...PINE_TYPOGRAPHY.sectionHeading,
     paddingHorizontal: 16,
     marginBottom: 6,
   },
@@ -719,8 +771,7 @@ const styles = StyleSheet.create({
     paddingRight: 8,
   },
   settingsTitle: {
-    fontSize: 17,
-    fontWeight: '400',
+    ...PINE_TYPOGRAPHY.rowTitle,
   },
   settingsSubtitle: {
     fontSize: 13,
@@ -731,6 +782,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+  },
+  settingsRowDisabled: {
+    opacity: DISABLED_ROW_OPACITY,
   },
   settingsValue: {
     fontSize: 16,

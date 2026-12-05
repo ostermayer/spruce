@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
@@ -29,7 +29,7 @@ const RED_MIC_ACTIVE_COLOR = '#C62828';
 /**
  * Reusable red circular Voice-to-Text microphone button for Pine's Search bars.
  * - Uses native on-device iOS Speech.framework & Android SpeechRecognizer
- * - Automatically pauses podcast playback while listening so audio never bleeds into the mic
+ * - Pauses podcast playback while listening so audio never bleeds into the mic, then resumes it
  * - Streams live partial transcripts into `onTranscript(text, false)` and commits `onTranscript(text, true)` on stop/silence
  */
 export function VoiceSearchButton({
@@ -43,8 +43,19 @@ export function VoiceSearchButton({
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
   const ownsSessionRef = useRef(false);
+  // Set only when dictation paused the audio, so playback the user paused stays paused.
+  const pausedPlaybackRef = useRef(false);
   const onTranscriptRef = useRef(onTranscript);
   onTranscriptRef.current = onTranscript;
+
+  const resumePlaybackAfterDictation = useCallback(() => {
+    if (!pausedPlaybackRef.current) return;
+    pausedPlaybackRef.current = false;
+    const { playback, togglePlayPause } = usePineStore.getState();
+    if (playback.currentEpisodeId && !playback.isPlaying) {
+      togglePlayPause().catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     if (!listening) {
@@ -78,6 +89,7 @@ export function VoiceSearchButton({
         ownsSessionRef.current = false;
         listeningRef.current = false;
         setListening(false);
+        resumePlaybackAfterDictation();
       }
     });
 
@@ -87,6 +99,8 @@ export function VoiceSearchButton({
       setListening(nextListening);
       if (!nextListening) {
         ownsSessionRef.current = false;
+        // A stale "stopped" event can arrive while a new session starts; the mic must stay quiet.
+        if (!startingRef.current) resumePlaybackAfterDictation();
       }
     });
 
@@ -95,6 +109,7 @@ export function VoiceSearchButton({
       ownsSessionRef.current = false;
       listeningRef.current = false;
       setListening(false);
+      resumePlaybackAfterDictation();
       if (denied) {
         Alert.alert('Microphone Permission Needed', message, [
           { text: 'Cancel', style: 'cancel' },
@@ -118,8 +133,9 @@ export function VoiceSearchButton({
         ownsSessionRef.current = false;
         stopVoiceRecognition();
       }
+      resumePlaybackAfterDictation();
     };
-  }, []);
+  }, [resumePlaybackAfterDictation]);
 
   const handlePress = async () => {
     if (disabled || startingRef.current) return;
@@ -130,12 +146,14 @@ export function VoiceSearchButton({
 
     if (listeningRef.current) {
       stopVoiceRecognition();
+      resumePlaybackAfterDictation();
       return;
     }
 
     // Pause active podcast audio so playback doesn't bleed into dictation
     if (store.playback.isPlaying) {
       store.pausePlayback();
+      pausedPlaybackRef.current = true;
     }
 
     startingRef.current = true;
@@ -145,12 +163,14 @@ export function VoiceSearchButton({
       if (!mountedRef.current) {
         ownsSessionRef.current = false;
         if (res.started) stopVoiceRecognition();
+        resumePlaybackAfterDictation();
         return;
       }
       if (!res.started) {
         ownsSessionRef.current = false;
         listeningRef.current = false;
         setListening(false);
+        resumePlaybackAfterDictation();
         if (res.denied) {
           Alert.alert(
             'Microphone Permission Needed',

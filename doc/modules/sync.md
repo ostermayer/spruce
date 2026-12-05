@@ -1,0 +1,115 @@
+# Module: sync
+
+Files: `src/engine/sync/pearSyncModel.ts`, `pearApply.ts`, `libraryState.ts`, `pendingEpisodeStates.ts`, `pearSyncClient.ts`, `gpodderSync.ts`, `gpodderCredentials.ts`, `backupValidation.ts`, `workers/pear-sync.js`.
+UI: `src/app/settings/sync.tsx` (More > Device Sync). Deep link: `spruce://pair?key=…`.
+
+## Purpose
+
+Keep several devices of one user in step without a Spruce server (Pear / Holepunch), and optionally sync with a gPodder v2 or Nextcloud GPodderSync server. Also serialize the full JSON backup that Tools exports and restores.
+
+## Revisions
+
+Every synced record carries a revision (`updatedAt`, wall-clock ms). Untouched records keep revision 0, so they never beat another device's real edits: schema v5 stores `updatedAt = 0` for episodes the listener never touched, and untouched podcast settings also stay at 0 (see [storage.md](storage.md)). A subscription's membership revision is `max(settings revision, subscribedAt)`; its settings follow their own revision (`settingsUpdatedAt`).
+
+## Pear P2P sync
+
+### Model (`pearSyncModel.ts`, pure)
+
+| Export | Behavior |
+|---|---|
+| `generatePearSyncKey()` | 32 random bytes as 64 hex chars from `crypto.getRandomValues`. Throws if no CSPRNG exists. |
+| `parsePearPairingInput(input)` | Accepts a raw key (spaces and dashes ignored) or a `spruce://`, `spruce-sync://`, `pine://` or `pine-sync://` link. Throws on anything else. |
+| `formatPearPairingLink(key)` | `spruce://pair?key=<key>` |
+| `formatPearKeyDisplay(key)` | Shortened display form |
+| `buildLocalPearSnapshot({ deviceId, podcasts, episodes, playlists, tombstones })` | `PearSyncSnapshot` (`version: 1`) with subscriptions keyed by normalized feed URL, episode states (touched episodes only), playlists and tombstones. Caps episode records at 2500, newest revision first (`MAX_SYNCED_EPISODE_RECORDS`). |
+| `mergePearSnapshots(local, remote)` | Deterministic last-write-wins merge. Equal revisions are broken by comparing canonical JSON, so both peers pick the same winner. Returns `PearMergeResult`: `feedsToSubscribe` (with `subscribedAt`), `feedsToUnsubscribe`, `podcastSettingsToUpdate`, `subscribedAtToRaise`, `episodeStatesToApply`, `playlistsToUpsert`, `playlistIdsToDelete`, `mergedTombstones`, `changed`. |
+| `mergeBookmarks(a, b, deletedBookmarks)` | Union by id minus deleted bookmarks. |
+| Types | `PearSubscriptionRecord`, `PearEpisodeStateRecord`, `PearPlaylistRecord`, `PearSyncTombstones`, `PearSyncSnapshot`, `PearMergeResult` |
+
+Synced: subscriptions and per-podcast overrides, episode position, played state, stars, bookmarks, smart and manual playlists, deletions (tombstones). Not synced: passwords, keys, downloads, notes, global settings, imported media.
+
+### Applying a merge (`pearApply.ts`, `libraryState.ts`, pure)
+
+The merge runs before slow awaits (feed subscribes), so each write re-checks the live record:
+
+| Export | Rule |
+|---|---|
+| `isMergeWinnerApplicable(live, atMerge, incoming)` | An unchanged record takes the merge decision; a record edited during the merge is replaced only by a strictly newer revision. |
+| `applyPearEpisodeStates(episodes, ctx)` | Writes merged states into the live list. The episode playing now keeps its live position and played flag. Bookmarks are unioned with the live list. |
+| `shouldReseekLoadedPlayer(prev, next, playback)` | A synced position moves a loaded but paused player, so the next Play does not overwrite the synced position everywhere. |
+| `withLivePlaybackPosition(episodes, playback, nowMs)` | Position ticks write only to SQLite, so snapshot builders overlay the playing episode's live position and a fresh revision. |
+| `planUnsubscribe(slice, podcast, { deletedAt, recordDelta })` | Removes a show and everything that points at it (episodes, manual playlist entries, queue entries, download maps), adds a tombstone and a gPodder delta. Imported media gets neither. |
+| `withUnsubscribeTombstone`, `mergeSyncTombstones`, `pruneDownloadMaps`, `reorderPlaylistsByIds`, `reprioritizePodcasts` | Functional updates the store runs inside `set`, so it never writes arrays captured before an await. |
+
+### Client (`pearSyncClient.ts`)
+
+`export const pearSyncClient = new PearSyncClient()`. Methods: `setListeners({ onStatus, onRemoteSnapshot })`, `getState()`, `start({ syncKey, deviceId, snapshot })`, `pushSnapshot(snapshot)`, `requestSync()`, `stop()`. Status values (`PearSwarmStatus`): `disconnected`, `connecting`, `searching`, `connected`, `unavailable`.
+
+The client starts the worklet with `require('expo-bare-kit/workers/workers/pear-sync')`, so Expo Go and tests do not crash when the native module is absent. IPC is newline-delimited JSON, buffered as bytes so a split UTF-8 sequence is never corrupted. Frames over 16 MB are dropped.
+
+### Worklet (`workers/pear-sync.js`)
+
+Bundled by the `expo-bare-kit` config plugin (`app.json`): JavaScriptCore on iOS, QuickJS on Android. `metro.config.js` wraps the config with `expo-bare-kit/metro`.
+
+1. `deriveTopic(syncKey)` hashes `pine-p2p-sync-topic-v1:<key>` into a Hyperswarm topic. Devices with the same key find each other through the Hyperswarm DHT.
+2. Each connection runs a `hello` / `auth` exchange. `computeDirectionalAuthProof` is a keyed BLAKE2b MAC over both device ids, both nonces and both Noise public keys. Peers without the key fail auth and are dropped.
+3. Before auth a peer may send only frames up to 4 KB (`PRE_AUTH_MAX_FRAME_BYTES`) and must finish within 10 s (`AUTH_TIMEOUT_MS`). At most 16 incoming connections (`MAX_SERVER_CONNECTIONS`).
+4. Authenticated peers exchange `snapshot` messages. The worklet forwards them to the app as `remote_snapshot`.
+5. The latest local snapshots are appended to a Corestore core named `pine-sync-snapshots` in `Documents/pine_pear_store/`, capped at 25 (`MAX_STORED_SNAPSHOTS`).
+
+UI-to-worklet commands: `start`, `push_snapshot`, `request_sync`, `stop`. Worklet-to-UI messages: `ready`, `status`, `remote_snapshot`, `error`.
+
+### Store flow
+
+- `createPearSyncGroup` generates a key, stores it with `SecureSecrets.setPearSyncKey`, sets `settings.pearSync.enabled` and `hasSyncKey`, and starts the client.
+- `joinPearSyncGroup(keyOrLink)` parses the input and does the same with the given key.
+- Mutations call `schedulePearSnapshotPush()` (900 ms debounce).
+- `applyRemotePearSnapshot` runs `mergePearSnapshots`, subscribes or unsubscribes feeds, raises `subscribedAt` where a peer re-subscribed later, applies settings, episode states and playlists with the rules above, and saves merged tombstones. Merges are serialized on `pearMergeChain`.
+- `leavePearSyncGroup` stops the client, deletes the local Pear store and deletes the key.
+
+## gPodder / Nextcloud (`gpodderSync.ts`, `gpodderCredentials.ts`)
+
+| Export | Behavior |
+|---|---|
+| `canonicalizeGPodderServerUrl(raw)` | Normalizes the server URL and adds `https://` when no scheme is given. Sync and connection tests refuse non-HTTPS URLs, so credentials never travel over HTTP. |
+| `testGPodderConnection(config, password)` | Auth check. |
+| `performGPodderSync(config, password, added, removed, pendingActions, options)` | Uploads subscription changes and episode actions, then downloads remote ones. Separate cursors and per-step success flags, so a failed upload is never marked synced. |
+| `toGPodderPayload`, `buildGPodderStateAction`, `buildPlayedStateActions` | Outgoing actions. Play actions coalesce per episode; position fields go only with `play`, because gpodder.net drops other actions that carry them. Bulk marks send one action per changed episode. |
+| `parseGPodderTimestamp`, `formatGPodderTimestamp` | gPodder sends UTC times without a zone; they are read as UTC. |
+| `selectLatestStateActions`, `applyRemoteActions` | The newest remote `play` / `new` action per episode wins. Actions for episodes not fetched yet come back as `unmatched` and wait as pending states. |
+| `pruneAcknowledgedActions` | Removes only the rows the server accepted; a newer row with the same id stays queued. |
+| `planRemoteAdds` | Remote subscriptions to add, minus local unsubscribes still waiting to upload. |
+| `createSingleFlight` | `syncWithGPodder` joins a run already in flight instead of starting a second one. |
+| `bindGPodderSecret`, `unlockGPodderSecret`, `resolveGPodderCredential`, `isSameGPodderIdentity` | A stored password is bound to the server and user it was saved for. Changing either never sends the old password to another server; the stale secret is deleted. |
+| Types | `GPodderSubscriptionDelta`, `GPodderRemoteEpisodeAction`, `GPodderSyncResult` |
+
+Endpoints: gPodder `/api/2/auth/<user>/login.json`, `/api/2/subscriptions/<user>/<device>.json`, `/api/2/episodes/<user>.json`. Nextcloud uses `<root>/index.php/apps/gpoddersync` with `/subscription_change/create` and `/episode_action/create`. `serverType` is `'gpodder' | 'nextcloud'`.
+
+The store keeps an outbox in SQLite (`sync_actions`, `subscription_deltas`) and calls `syncWithGPodder` from Settings and on app foreground when `settings.gpodder.enabled` and `hasPassword` are set.
+
+## Pending episode states (`pendingEpisodeStates.ts`, pure)
+
+States that arrive before their episode exists locally: restored backup states for feeds that failed or no longer list the episode, and gPodder actions for episodes not fetched yet. They are stored in the `pending_episode_states` table (schema v5) and applied when a refresh or subscribe inserts the episode. Cloud backup snapshots keep them, so a rewrite never drops them.
+
+`episodeStateKey`, `partitionEpisodeStates`, `normalizeRestoredStates`, `applyRestoredState`, `pendingFromRestoreStates`, `pendingFromGPodderActions`, `movePendingStatesToFeed` (a feed URL change keeps them), `prunePendingStates`, `pendingRestoreStates`, `resolvePendingStates`. Limits: restore states 180 days (`PENDING_RESTORE_MAX_AGE_MS`), gPodder states 30 days and 2000 rows (`PENDING_GPODDER_MAX_AGE_MS`, `MAX_PENDING_GPODDER_ROWS`).
+
+## Full JSON backup
+
+`serializePineBackup(settings, podcasts, episodes, playlists)` and `parsePineBackup(json)` produce and validate `PineBackupPayload` (`schemaVersion: 1`); `summarizePineBackup` feeds the restore confirmation. `parsePineBackup` validates the whole payload before the store changes anything. `backupValidation.ts` (`normalizeBackupSettings`, `normalizeBackupPodcast`, `normalizeBackupPlaylist`, `normalizeBackupEpisodeState`) normalizes every record against the app defaults, so a partial or hand-edited backup cannot stop a restore half way or store a wrong-typed setting. Store actions: `exportFullBackupJson`, `importFullBackupJson`. Secrets are never included.
+
+## Edge cases
+
+- Pear needs both devices online at the same time. There is no relay or mailbox.
+- Pear uses wall-clock revisions. A device with a wrong clock can win or lose merges it should not.
+- Episodes are matched across devices by normalized feed URL plus GUID, not by local ids.
+- More than 2500 touched episode records: only the newest revisions sync.
+- A Pear peer can raise `subscribedAt`, which moves the "Newest only" backlog line forward (see [library.md](library.md)).
+- Subscriptions added by gPodder and by a full JSON backup restore start their backlog at "now".
+- Restore is an authoritative replace and stamps restored states as newest, so they spread to Pear peers (E17, open decision).
+- `leavePearSyncGroup` deletes the local Corestore data; peers keep theirs.
+
+## Tests
+
+- `src/engine/__tests__/sync.test.ts`: sync revisions (E01, E14), Pear apply (E03 to E05, E11, E13), live playback position (E06), gPodder apply and payload (E07 to E10, E12, E15, E21, E23), gPodder credentials (UI-01), backup and restore (E02, E16, E19, E25, UI-06), unsubscribe (E43, E88), feed parsing, bounded fetch.
+- `src/engine/__tests__/engine.test.ts`: "Pear / Holepunch Zero-Server P2P Sync CRDT Model" and the backup and gPodder URL cases.
+- `pearSyncClient.ts` and `workers/pear-sync.js` have no automated tests.

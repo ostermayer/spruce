@@ -11,6 +11,7 @@
 
 import { DirectoryPodcast } from '../../models/types';
 import { parseValueBlockFromPodcastIndexJson } from '../v4v/value4value';
+import { UNTITLED_PODCAST_TITLE } from './appleDirectory';
 
 export interface PodcastIndexCredentials {
   apiKey: string;
@@ -19,39 +20,105 @@ export interface PodcastIndexCredentials {
 
 const API_BASE = 'https://api.podcastindex.org/api/1.0';
 const USER_AGENT = 'SprucePodcastPlayer/1.0 (https://spruceapp.fm)';
-const DISCOVERY_TIMEOUT_MS = 10_000;
+export const DISCOVERY_TIMEOUT_MS = 10_000;
 
-export async function fetchWithTimeout(
+/** An abort signal with its deadline timer and parent link. */
+export interface DeadlineSignal {
+  signal: AbortSignal;
+  /** Aborts now, before the deadline. */
+  abort: () => void;
+  /** Stops the timer and the parent link; work still using the signal carries on. */
+  dispose: () => void;
+}
+
+/**
+ * A signal that aborts when `parent` aborts or after `timeoutMs`, whichever comes first.
+ * Call `dispose` once the guarded work settles.
+ */
+export function createDeadlineSignal(timeoutMs: number, parent?: AbortSignal): DeadlineSignal {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (parent?.aborted) abort();
+  else parent?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
+  return {
+    signal: controller.signal,
+    abort,
+    dispose: () => {
+      clearTimeout(timer);
+      parent?.removeEventListener('abort', abort);
+    },
+  };
+}
+
+/** A parsed JSON answer; only a 2xx status carries `data`. */
+export type JsonResponse<T> = { ok: true; status: number; data: T } | { ok: false; status: number };
+
+function abortError(): Error {
+  const error = new Error('Request aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+/** Settles like `work`, but rejects as soon as `signal` aborts. */
+function rejectOnAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+/**
+ * Runs `work` under one deadline that aborts with `externalSignal` or after `timeoutMs`.
+ * Racing the abort also bounds steps it cannot reach, such as a body that stalls after its
+ * headers. A timeout rejects as "Request timed out"; a caller's abort rejects as an abort.
+ */
+async function withDeadline<T>(
+  timeoutMs: number,
+  externalSignal: AbortSignal | undefined,
+  work: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const deadline = createDeadlineSignal(timeoutMs, externalSignal);
+  try {
+    return await rejectOnAbort(work(deadline.signal), deadline.signal);
+  } catch (err) {
+    if (deadline.signal.aborted && !externalSignal?.aborted) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    deadline.dispose();
+  }
+}
+
+/** Fetches `url`; the deadline ends with the headers. To read JSON use `fetchJsonWithTimeout`. */
+export function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
   timeoutMs = DISCOVERY_TIMEOUT_MS,
   externalSignal?: AbortSignal
 ): Promise<Response> {
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort();
-    } else {
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-  }
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } catch (err) {
-    if (controller.signal.aborted && !externalSignal?.aborted) {
-      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
-  }
+  return withDeadline(timeoutMs, externalSignal, (signal) => fetch(url, { ...init, signal }));
+}
+
+/** Fetches and parses JSON under one deadline that lasts until the whole body is read. */
+export function fetchJsonWithTimeout<T>(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DISCOVERY_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<JsonResponse<T>> {
+  return withDeadline(timeoutMs, externalSignal, async (signal): Promise<JsonResponse<T>> => {
+    const res = await fetch(url, { ...init, signal });
+    if (!res.ok) return { ok: false, status: res.status };
+    return { ok: true, status: res.status, data: (await res.json()) as T };
+  });
 }
 
 // Pure-JS UTF-8 encoder + RFC 3174 SHA-1 (no Node `crypto` dependency)
-function utf8ToBytes(str: string): Uint8Array {
+export function utf8ToBytes(str: string): Uint8Array {
   const bytes: number[] = [];
   for (let i = 0; i < str.length; i++) {
     let code = str.charCodeAt(i);
@@ -89,7 +156,11 @@ function rotl(n: number, bits: number): number {
 }
 
 export function sha1Hex(input: string): string {
-  const msg = utf8ToBytes(input);
+  return sha1HexOfBytes(utf8ToBytes(input));
+}
+
+/** SHA-1 of raw bytes; name-based UUIDs hash a binary namespace before the name. */
+export function sha1HexOfBytes(msg: Uint8Array): string {
   const bitLenHi = Math.floor((msg.length * 8) / 0x100000000);
   const bitLenLo = (msg.length * 8) >>> 0;
 
@@ -194,6 +265,7 @@ export interface PodcastIndexFeedRaw {
   newestItemPublishTime?: number;
   medium?: string;
   dead?: number;
+  itunesId?: number | null;
   value?: unknown;
 }
 
@@ -216,7 +288,7 @@ export function mapPodcastIndexFeed(raw: PodcastIndexFeedRaw): DirectoryPodcast 
 
   return {
     id: `pi_${raw.id ?? feedUrl}`,
-    title: raw.title?.trim() || 'Untitled Podcast',
+    title: raw.title?.trim() || UNTITLED_PODCAST_TITLE,
     author: raw.author?.trim() || raw.ownerName?.trim() || '',
     artworkUrl,
     feedUrl,
@@ -234,6 +306,15 @@ export function mapPodcastIndexFeed(raw: PodcastIndexFeedRaw): DirectoryPodcast 
   };
 }
 
+/** Maps a Podcast Index `feeds` array, dropping rows with no usable feed URL. */
+export function mapPodcastIndexFeeds(feeds: PodcastIndexFeedRaw[] | undefined): DirectoryPodcast[] {
+  return (feeds ?? [])
+    .map(mapPodcastIndexFeed)
+    .filter((item): item is DirectoryPodcast => item !== null);
+}
+
+type PodcastIndexFeedsBody = { feeds?: PodcastIndexFeedRaw[] };
+
 export async function searchPodcastIndex(
   query: string,
   creds: PodcastIndexCredentials,
@@ -246,7 +327,7 @@ export async function searchPodcastIndex(
   const similar = options?.similar !== false ? '&similar=true' : '';
   const url = `${API_BASE}/search/byterm?q=${encodeURIComponent(trimmed)}&max=${max}${similar}`;
 
-  const res = await fetchWithTimeout(
+  const res = await fetchJsonWithTimeout<PodcastIndexFeedsBody>(
     url,
     {
       method: 'GET',
@@ -259,14 +340,7 @@ export async function searchPodcastIndex(
   if (!res.ok) {
     throw new Error(`Podcast Index search failed (HTTP ${res.status})`);
   }
-
-  const data = (await res.json()) as { feeds?: PodcastIndexFeedRaw[] };
-  const mapped: DirectoryPodcast[] = [];
-  for (const raw of data.feeds ?? []) {
-    const item = mapPodcastIndexFeed(raw);
-    if (item) mapped.push(item);
-  }
-  return mapped;
+  return mapPodcastIndexFeeds(res.data.feeds);
 }
 
 export async function fetchPodcastIndexTrending(
@@ -279,7 +353,7 @@ export async function fetchPodcastIndexTrending(
   if (options?.lang) params.set('lang', options.lang);
 
   const url = `${API_BASE}/podcasts/trending?${params.toString()}`;
-  const res = await fetchWithTimeout(
+  const res = await fetchJsonWithTimeout<PodcastIndexFeedsBody>(
     url,
     {
       method: 'GET',
@@ -292,23 +366,19 @@ export async function fetchPodcastIndexTrending(
   if (!res.ok) {
     throw new Error(`Podcast Index trending failed (HTTP ${res.status})`);
   }
-
-  const data = (await res.json()) as { feeds?: PodcastIndexFeedRaw[] };
-  const mapped: DirectoryPodcast[] = [];
-  for (const raw of data.feeds ?? []) {
-    const item = mapPodcastIndexFeed(raw);
-    if (item) mapped.push(item);
-  }
-  return mapped;
+  return mapPodcastIndexFeeds(res.data.feeds);
 }
 
-export async function lookupPodcastIndexByFeedUrl(
-  feedUrl: string,
+/**
+ * Fetches one Podcast Index `{ feed }` lookup. A miss is null: Podcast Index answers a
+ * known-but-empty lookup with `feed: []`, and an unknown one with a non-2xx status.
+ */
+async function fetchSinglePodcastIndexFeed(
+  url: string,
   creds: PodcastIndexCredentials,
   signal?: AbortSignal
 ): Promise<DirectoryPodcast | null> {
-  const url = `${API_BASE}/podcasts/byfeedurl?url=${encodeURIComponent(feedUrl)}`;
-  const res = await fetchWithTimeout(
+  const res = await fetchJsonWithTimeout<{ feed?: PodcastIndexFeedRaw | PodcastIndexFeedRaw[] }>(
     url,
     {
       method: 'GET',
@@ -319,9 +389,27 @@ export async function lookupPodcastIndexByFeedUrl(
   );
   if (!res.ok) return null;
 
-  const data = (await res.json()) as { feed?: PodcastIndexFeedRaw | PodcastIndexFeedRaw[] };
-  const raw = Array.isArray(data.feed) ? data.feed[0] : data.feed;
+  const { feed } = res.data;
+  const raw = Array.isArray(feed) ? feed[0] : feed;
   return raw ? mapPodcastIndexFeed(raw) : null;
+}
+
+export async function lookupPodcastIndexByFeedUrl(
+  feedUrl: string,
+  creds: PodcastIndexCredentials,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast | null> {
+  const url = `${API_BASE}/podcasts/byfeedurl?url=${encodeURIComponent(feedUrl)}`;
+  return fetchSinglePodcastIndexFeed(url, creds, signal);
+}
+
+export async function lookupPodcastIndexByItunesId(
+  itunesId: string,
+  creds: PodcastIndexCredentials,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast | null> {
+  const url = `${API_BASE}/podcasts/byitunesid?id=${encodeURIComponent(itunesId)}`;
+  return fetchSinglePodcastIndexFeed(url, creds, signal);
 }
 
 export async function testPodcastIndexCredentials(
@@ -331,7 +419,7 @@ export async function testPodcastIndexCredentials(
     return { ok: false, message: 'Enter both your Podcast Index API Key and API Secret.' };
   }
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetchJsonWithTimeout<{ status?: string; count?: number }>(
       `${API_BASE}/podcasts/trending?max=1`,
       {
         method: 'GET',
@@ -351,8 +439,7 @@ export async function testPodcastIndexCredentials(
     if (!res.ok) {
       return { ok: false, message: `Podcast Index returned HTTP ${res.status}.` };
     }
-    const data = (await res.json()) as { status?: string; count?: number };
-    if (data.status === 'true') {
+    if (res.data.status === 'true') {
       return {
         ok: true,
         message: 'Connected to Podcast Index API v1.0! Live search, trending charts, and artwork lookup are active.',

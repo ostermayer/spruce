@@ -1,0 +1,97 @@
+# Module: feeds (parser and refresh)
+
+Files: `src/engine/parser/feedParser.ts`, `src/engine/parser/opml.ts`, `src/engine/refresh/adaptiveScheduler.ts`, `src/engine/refresh/backgroundTask.ts`.
+Orchestration lives in the store: `subscribeToFeed`, `refreshPodcast`, `refreshDuePodcasts`, `refreshAllPodcasts`, `importOpmlXml`, `exportOpmlXml` (`src/store/usePineStore.ts`).
+
+## Purpose
+
+Fetch and parse podcast feeds into `Podcast` and `Episode` rows, decide when each feed is due, and run refreshes in the background through the OS scheduler.
+
+## Public API
+
+### `feedParser.ts`
+
+| Export | Behavior |
+|---|---|
+| `fetchAndParseFeed(feedUrl, options)` | HTTP GET with `If-None-Match` / `If-Modified-Since`. Returns `{ notModified: true }` on 304, else `{ parsed, etag, lastModified }`. Default timeout 20 s (`DEFAULT_TIMEOUT_MS`), for headers and body together. Relative URLs resolve against the URL that served the feed after redirects. |
+| `parsePodcastFeedXml(xml, feedUrl, existingPodcastId?, options?)` | Pure parse of RSS 2.0 or Atom into `ParsedFeedResult` (`{ podcast, episodes, newFeedUrl? }`). `ParseFeedOptions`: `baseUrl` for relative URLs, `guidByMediaUrl` (stored GUIDs). Titles, author and categories are entity-decoded. |
+| `deriveFallbackGuid(params)` | GUID for an item without one. A GUID already stored for the same media URL wins. Then a link that is unique in the feed. The media URL comes last and without its query (tokens rotate), unless other items share that path. |
+| `fetchTextWithDeadline(url, init, { timeoutMs, maxBytes, signal })`, `readBodyTextWithLimit(response, maxBytes)` | One deadline for headers and body, and a byte cap checked on the declared length and while the body streams. Used for feeds, chapters and transcripts. |
+| `extractChaptersFromShowNotes(plainText, maxDurationMs?)` | Builds chapters from timestamps in show-notes text. |
+| `parsePodcasting20JsonChapters(json)` | Parses Podcasting 2.0 JSON chapters. |
+| `parseTranscript(content, mimeType)` | Parses SRT, WebVTT, or Podcasting 2.0 JSON transcripts into `TranscriptCue[]`. |
+| `fetchExternalChapters(url, signal)` | Fetches a `podcast:chapters` JSON file (12 s timeout, 2 MB cap). |
+| `fetchTranscriptCues(url, mimeType, signal)` | Fetches and parses a transcript (15 s timeout, 5 MB cap). |
+| Types | `ParsedFeedResult`, `ParseFeedOptions`, `FetchFeedOptions`, `FetchFeedResult` |
+
+Supported tags: RSS 2.0, Atom 1.0, `itunes:*`, Podcasting 2.0 (`podcast:chapters`, `podcast:transcript`, `podcast:funding`, `podcast:alternateEnclosure`, `podcast:value` through `parseValueBlockFromNode`), Podlove `psc:chapters`, and `media:content` / `media:group` / `media:thumbnail` for video feeds.
+
+### `opml.ts`
+
+`parseOpml(xml)` returns `OpmlFeedEntry[]`. It walks the tree iteratively, with `MAX_OPML_DEPTH = 32` and `MAX_OPML_ENTRIES = 2000`. `exportOpml(podcasts)` writes OPML and strips embedded credentials from URLs.
+
+### `adaptiveScheduler.ts`
+
+| Export | Behavior |
+|---|---|
+| `MIN_REFRESH_INTERVAL_MS` | 15 minutes. |
+| `DORMANT_AGE_MS`, `DORMANT_INTERVAL_MS` | 90 days without a release means dormant; dormant shows refresh every 24 h. |
+| `estimatePodcastCadenceMs(episodes)` | Median gap between the 6 newest dated episodes. |
+| `computeNextRefreshAtSuccess({ podcastEpisodes, baseIntervalMinutes, adaptiveEnabled, nowMs })` | Next refresh time. With adaptive mode: dormant shows wait 24 h, daily shows (cadence up to 36 h) use the base interval (at most 30 min when the base is 2 h or less), weekly shows use the base interval near the expected release and up to 2x (max 4 h) otherwise. |
+| `computeNextRefreshAtError(previousErrors, nowMs)` | Backoff steps 5 min, 15 min, 1 h, 4 h, 12 h (`ERROR_BACKOFF_STEPS_MS`). |
+| `selectDuePodcasts(podcasts, baseIntervalMinutes, nowMs)` | Due podcasts, sorted by `settings.priority` then oldest `lastRefreshedAt`. Returns `[]` when the interval is 0 (manual). |
+
+### `backgroundTask.ts`
+
+| Export | Behavior |
+|---|---|
+| `PINE_BACKGROUND_REFRESH_TASK` | Task name `'PINE_BACKGROUND_FEED_REFRESH'`. |
+| `setBackgroundRefreshExecutor(fn)` | The store registers `initialize -> refreshDuePodcasts -> drainQueuedDownloads`. |
+| `syncBackgroundRefreshRegistration(intervalMinutes)` | Registers the task with `expo-background-task` (minimum 15 min) or unregisters it when the interval is 0. |
+| `requestNotificationPermissionIfNeeded()`, `notifyNewEpisodes(title, episodeTitles)`, `setAppBadgeCount(count)` | Local notifications and the app badge. No remote push. |
+
+The task is defined at module scope, as `expo-task-manager` requires. On a cold headless wake with no registered executor, it `require`s the store and runs the same three steps.
+
+## Internals: refresh in the store
+
+`refreshPodcast(podcastId, force)`:
+
+1. Reuses an in-flight job for the same podcast.
+2. Reads the feed password from `SecureSecrets` when `settings.hasPassword` is set.
+3. Skips the ETag/Last-Modified cache when `force` is true, or once per session for a show with no `valueBlock` (so old 304 caches do not hide new `podcast:value` tags).
+4. On 304: updates `lastRefreshedAt` and the next schedule, then backfills missing artwork and value blocks.
+5. On 200: merges each incoming episode with the latest in-memory episode. It keeps `positionMs`, play state, stars, bookmarks and download state. A changed enclosure URL follows `planRefreshedDownload` (see [downloads.md](downloads.md)): a rotated token or tracking prefix keeps the file; a real change re-queues or resets it. Pending episode states for new episodes are applied (see [sync.md](sync.md)).
+6. When the feed has `<itunes:new-feed-url>`, `adoptMovedFeedUrl` moves the show to the new URL, moves its pending states and records gPodder deltas. It does not follow a move when Pear sync is on (peers key shows by feed URL), when another show already has that URL, or when the feed has credentials and the new URL is on another host.
+7. Writes `PineDatabase.upsertPodcast` and `upsertRefreshedEpisodesBatch`, then `set()`.
+8. Sends `notifyNewEpisodes`, queues auto-downloads (`selectEpisodesForAutoDownload`, `selectSmartPlaylistAutoDownloadIds`; backlog episodes are skipped), and runs `runRetentionCleanupForPodcast`.
+9. On error: `computeNextRefreshAtError` and a log entry.
+
+A per-podcast generation counter (`refreshGenByPodcast`) and `isStaleOrRemoved()` checks stop a refresh from writing a podcast that was unsubscribed while the request was in flight.
+
+`importOpmlXml` subscribes one feed at a time with `skipAutoDownload: true` and reports `{ imported, skipped, failed }`. It skips feeds that match an existing `normalizeFeedUrl`.
+
+## Edge cases
+
+- Feed size cap: 12 MB (`MAX_FEED_BYTES`), checked on `Content-Length` and while the body streams.
+- Episode `description` is `stripHtmlToText(descriptionHtml)` (`formatters.ts`): one line per paragraph or list item, whitespace beside a block tag or `<br>` dropped, other newlines kept (also beside inline tags like `<b>`) so newline-separated chapter lines still reach `extractChaptersFromShowNotes`. The raw HTML is kept as `descriptionHtml` for the Notes views (see [playback.md](playback.md#show-notes), ADR-023).
+- Dates with named zones or two-digit years: Node parses them; whether Hermes does is not verified on a device (E73).
+- Feeds with a password require HTTPS. `buildBasicAuthHeader` sends credentials only to the feed's origin.
+- Episode ids are `stableId('ep', podcastId + '::' + guid)`, so ids survive feed URL changes when `existingPodcastId` is passed.
+- `selectDuePodcasts` never returns imported media (`isImportedMedia`).
+- The OS decides when background tasks run. iOS BGTaskScheduler can delay or skip runs; refresh on foreground covers this.
+- `wifiOnlyRefresh` blocks automatic refresh on cellular. Manual refresh is not blocked.
+
+## Tests
+
+`src/engine/__tests__/engine.test.ts`:
+
+- "AntennaPod-inspired Feed Parser": `parsePodcastFeedXml`, `extractChaptersFromShowNotes`, `parsePodcasting20JsonChapters`, `parseTranscript`.
+- "OPML Importer & Exporter": `parseOpml`, `exportOpml`.
+- "Adaptive Battery-Friendly Background Refresh Scheduler": `estimatePodcastCadenceMs`, `computeNextRefreshAtSuccess`, `computeNextRefreshAtError`, `selectDuePodcasts`, `DORMANT_INTERVAL_MS`.
+
+`src/engine/__tests__/sync.test.ts`:
+
+- "Feed parsing": entity decoding (E72), relative chapters and enclosures against the served URL (E68, E69), fallback GUIDs (E74), `itunes:new-feed-url` (E75).
+- "Bounded fetch": a stalled body rejects at the deadline (E77), the byte cap while streaming and on the declared length (E79).
+
+`fetchAndParseFeed`, `backgroundTask.ts` and the store refresh flow have no automated tests.

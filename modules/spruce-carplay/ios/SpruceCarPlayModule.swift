@@ -33,26 +33,32 @@ public final class SpruceCarPlayModule: Module {
       return SpruceCarPlayManager.shared.showNowPlaying()
     }
 
+    // Expo runs these hooks off the main thread; the manager reads its handlers on main only.
     OnStartObserving {
-      SpruceCarPlayManager.shared.onConnectionChange = { [weak self] connected in
-        self?.sendEvent(CARPLAY_CONNECTION_EVENT, [
-          "connected": connected,
-        ])
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        let manager = SpruceCarPlayManager.shared
+        manager.onConnectionChange = { [weak self] connected in
+          self?.sendEvent(CARPLAY_CONNECTION_EVENT, [
+            "connected": connected,
+          ])
+        }
+        manager.onCommand = { [weak self] payload in
+          self?.sendEvent(CARPLAY_COMMAND_EVENT, payload)
+        }
+        // Emit current connection state & flush any commands queued during cold launch
+        if manager.isConnected {
+          self.sendEvent(CARPLAY_CONNECTION_EVENT, ["connected": true])
+        }
+        manager.flushPendingCommandsIfReady()
       }
-      SpruceCarPlayManager.shared.onCommand = { [weak self] payload in
-        self?.sendEvent(CARPLAY_COMMAND_EVENT, payload)
-      }
-      // Emit current connection state & flush any commands queued during cold launch
-      let connected = SpruceCarPlayManager.shared.isConnected
-      if connected {
-        self.sendEvent(CARPLAY_CONNECTION_EVENT, ["connected": true])
-      }
-      SpruceCarPlayManager.shared.flushPendingCommandsIfReady()
     }
 
     OnStopObserving {
-      SpruceCarPlayManager.shared.onConnectionChange = nil
-      SpruceCarPlayManager.shared.onCommand = nil
+      DispatchQueue.main.async {
+        SpruceCarPlayManager.shared.onConnectionChange = nil
+        SpruceCarPlayManager.shared.onCommand = nil
+      }
     }
   }
 }

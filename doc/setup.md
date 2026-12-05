@@ -1,0 +1,112 @@
+# Setup: install, build, test, release
+
+## Requirements
+
+- Node.js 22.13 or later (the `engines` field of `expo`, `react-native` and `metro`); notes-server targets Node 20/22.
+- Xcode 26.2 or later for iOS (`scripts/patch-expo-jsi-swift62.js` exists for its Swift 6.2 compiler). Android Studio and an Android SDK for Android.
+- A physical device or simulator. Expo Go does not work: the app uses local native modules, `expo-bare-kit` and patched `expo-audio`.
+
+Read `AGENTS.md` in the repo root before changing Expo or React Native APIs. It points to the versioned docs for SDK 58.
+
+## Install
+
+```bash
+npm install --legacy-peer-deps
+```
+
+`postinstall` runs `scripts/patch-expo-jsi-swift62.js` and `scripts/patch-expo-audio-voice-boost.js`. Both are idempotent. They fail the install, and write nothing, when an upstream file no longer matches their anchors; see [modules/native-modules.md](modules/native-modules.md). Add packages with `npx expo install <package>` so versions match SDK 58.
+
+## Check
+
+```bash
+npm run typecheck   # tsc --noEmit (tsconfig.json; excludes src/engine/__tests__)
+npm test            # compile tsconfig.test.json to .test-dist/, then node --test on ten files
+npx expo lint       # eslint.config.js; has a pre-existing baseline of errors (see below)
+npx expo-doctor     # dependency and config check
+```
+
+`npm test` runs eight compiled TypeScript suites (`engine`, `v4v`, `notes`, `sync`, `playback`, `fixes-ui`, `discovery`, `native` in `src/engine/__tests__/`) and two plain JavaScript suites (`scripts/__tests__/patch-scripts.test.js`, `plugins/__tests__/withCarPlay.test.js`). On 2026-12-04: 443 tests in 105 suites, all passing. Two patch tests compile C with `xcrun`/`clang` and are skipped on machines without Xcode.
+
+To add a TypeScript suite, add the source file to `tsconfig.test.json` `include` and the compiled path to the `test` script in `package.json`. Only pure modules (no Expo or React Native imports) can be tested this way.
+
+notes-server tests (the folder is git-ignored and may be absent), from the repo root:
+
+```bash
+node --test notes-server/server.test.mjs notes-server/providers.test.mjs notes-server/searchExpand.test.mjs
+```
+
+On 2026-12-04: 109 tests in 26 suites, all passing, in about 30 s.
+
+Lint baseline: `npx expo lint` reports 42 errors and 57 warnings on 2026-12-04 (mostly `react/no-unescaped-entities`, the React Compiler rules `react-hooks/set-state-in-effect` and `react-hooks/refs`, and `@typescript-eslint/array-type` warnings). They predate the audit. Lint exits non-zero until they are fixed; check that a change adds no new ones.
+
+## Build and run locally
+
+```bash
+npx expo prebuild            # generate ios/ and android/ (add --clean after plugin or app.json changes)
+npx expo run:ios             # same as npm run ios
+npx expo run:android         # same as npm run android
+npx expo start               # Metro dev server for an installed dev build
+```
+
+Never edit `ios/` or `android/` by hand. Change `app.json`, `plugins/`, `modules/` or `scripts/patch-*` instead, then prebuild again. See ADR-001 in [decisions.md](decisions.md).
+
+CarPlay: the build omits the CarPlay entitlement by default. Set `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1` (or `enableEntitlement: true` for `./plugins/withCarPlay` in `app.json`) only after Apple has granted it to the team.
+
+## Environment variables
+
+App variables are read at build time; Metro inlines `EXPO_PUBLIC_*` values. The app root has no `.env.example`. `.gitignore` ignores `.env` and `.env.*` but keeps `.env.example` files.
+
+| Variable | Read in | Default | Effect |
+|---|---|---|---|
+| `EXPO_PUBLIC_NOTES_API_URL` | `notesModel.ts` `getNotesApiUrl` | `https://spruceapp.fm/api/notes` | Notes API and directory proxy base. HTTPS only; loopback HTTP is allowed for local testing. |
+| `EXPO_PUBLIC_PODCAST_INDEX_KEY`, `EXPO_PUBLIC_PODCAST_INDEX_SECRET` | `directoryService.ts` `getEnvPodcastIndexCredentials` | unset | Direct Podcast Index calls instead of the proxy. Anything set here is public in the app bundle. |
+| `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT` | `plugins/withCarPlay.js` (prebuild) | unset | `1` adds the CarPlay Audio entitlement. |
+
+Server variables: `notes-server/.env.example` (installed as `/etc/pine-notes.env`). Notable notes-server keys: `HOST`, `PORT` (3848), `NOTES_PRIMARY_API_KEY` and `NOTES_FALLBACK_API_KEY` (the hosted speech-to-text and language model; every `NOTES_<SLOT>_*` name, the legacy names still accepted, and the current defaults are in [modules/backend.md](modules/backend.md)), `BTCPAY_URL`, `BTCPAY_STORE_ID`, `BTCPAY_API_KEY`, `NOTES_MARGIN_MULTIPLIER`, `NOTES_S3_*`, `NOTES_LOCAL_EPISODE_CACHE_MAX`, `NOTES_LOCAL_AD_TIMESTAMPS_CACHE_MAX`, `ARCHIVE_S3_*`, `PODCAST_INDEX_KEY`, `PODCAST_INDEX_SECRET`, and the optional Super Search model `NOTES_SEARCH_LLM_URL`, `NOTES_SEARCH_LLM_MODEL`, `NOTES_SEARCH_LLM_API_KEY`, `NOTES_SEARCH_LLM_EXTRA_PARAMS`. Never commit real values.
+
+## Release
+
+Before a release:
+
+1. Bump `expo.version`, `expo.ios.buildNumber` and `expo.android.versionCode` in `app.json`.
+2. Add a `CHANGELOG.md` entry (Keep a Changelog format).
+3. Run `npm run typecheck`, `npm test`, `npx expo lint` (no new problems over the baseline), and the notes-server tests if server code changed.
+4. Update the docs in `doc/` (see `/Users/Dan/AGENTS.md`, "Documentation (/doc)").
+
+### EAS (App Store and Google Play)
+
+```bash
+npx eas-cli@latest build:configure                 # first time only: creates eas.json and links the project
+npx eas-cli@latest build --platform ios
+npx eas-cli@latest build --platform android
+npx eas-cli@latest submit --platform ios
+npx eas-cli@latest submit --platform android
+```
+
+The repo has no `eas.json` and no EAS project id yet. A production profile must set `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1` once Apple grants the entitlement (open decision NAT-26, see [roadmap.md](roadmap.md)).
+
+### Zapstore (Android)
+
+`zapstore.yaml` describes the listing. Zapstore reads releases from `https://github.com/ostermayer/spruce`: tags must match `^v[0-9]+\.[0-9]+\.[0-9]+$`, and the release must carry an APK whose name matches `arm64.*\.apk$`. Release notes come from `./CHANGELOG.md`, the icon from `./assets/icon.png`. Steps: build a signed arm64 APK, tag `vX.Y.Z`, attach the APK to the GitHub release, then publish with the Zapstore CLI. The repo does not script the publish step; the previous docs named `zsp publish -q`.
+
+### App Store screenshots and graphics
+
+`assets/app-store/screenshots/` holds the store screenshots, five per device: `iphone-6.3/` (1206×2622, the required "iPhone with Dynamic Island (medium display)" slot), `iphone-6.9/` (1320×2868, optional large-display slot) and `ipad-13/` (2064×2752), each with `01-library`, `02-player`, `03-top`, `04-playlists` and `05-show`. They are real simulator captures (status bar 9:41, real feed data) framed and captioned by `source/screenshot.html`; `source/search.html` builds the search-results art from two of them. No image has an alpha channel. `assets/app-store/` also holds `header-21x9-3840x1646.png`, `header-universal-5244x2950.png` and `search-results-3840x2560.png`. Render all text in these images with SF Pro (ADR-002).
+
+### Server and website
+
+`website/deploy.sh` deploys the static site and, with flags, the Caddyfile and notes-server:
+
+```bash
+SPRUCE_HOST=user@spruceapp.fm website/deploy.sh                       # static site only
+website/deploy.sh --caddy --notes-server user@spruceapp.fm             # plus Caddyfile and notes-server
+```
+
+It refuses `root@` hosts and validates the Caddyfile before installing it. A notes-server deploy keeps the running version and restores it when the install, restart or health check fails. A new server is prepared with `website/bootstrap-server.sh --phase1` (as root), then, after a non-root SSH login works, `sudo /usr/local/sbin/spruce-lockdown-ssh.sh --lockdown-ssh`. See [modules/backend.md](modules/backend.md).
+
+## Contributing
+
+- Follow `/Users/Dan/AGENTS.md` (code standards, docs) and the repo `AGENTS.md` (Expo rules).
+- Put pure logic in `src/engine/` without Expo imports, and add tests to the matching suite.
+- Keep routes in `src/app/` only; components, hooks and utilities live outside it.
+- Update the module doc in `doc/modules/` when an exported API changes, and add an ADR to `doc/decisions.md` for a tradeoff.

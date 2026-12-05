@@ -1,0 +1,181 @@
+/**
+ * Counts and wording for confirmations shown before an action changes or removes user data.
+ * Screens pass the result to `confirmAction` (DowncastUI) so every confirm reads the same way.
+ */
+
+import { Episode } from '../../models/types';
+import { needsPlayedStateChange } from '../library/libraryEdits';
+import { formatTimeMs } from './formatters';
+
+export interface ConfirmationCopy {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  destructive: boolean;
+}
+
+export interface NoticeCopy {
+  title: string;
+  message: string;
+}
+
+interface DownloadCandidate {
+  id: string;
+  podcastId: string;
+  isStarred: boolean;
+  downloadStatus: string;
+  localFileUri?: string;
+}
+
+export interface ShowDownloadDeletionPlan {
+  deletableCount: number;
+  starredKeptCount: number;
+  keepsCurrentEpisode: boolean;
+}
+
+const BOOKMARK_PREVIEW_MAX_CHARS = 80;
+
+function countLabel(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+/**
+ * Episodes the store would change: the same rule as the bulk edit, so a started episode
+ * counts for Mark Unplayed (its position resets) and so does an older backlog one.
+ */
+export function countEpisodesToMark<T extends Pick<Episode, 'isPlayed' | 'positionMs'>>(
+  episodes: readonly T[],
+  played: boolean,
+  isBacklog: (episode: T) => boolean = () => false
+): number {
+  return episodes.filter((ep) => needsPlayedStateChange(ep, played, isBacklog(ep))).length;
+}
+
+export function markEpisodesConfirmation(count: number, played: boolean): ConfirmationCopy {
+  const episodes = countLabel(count, 'episode');
+  return played
+    ? {
+        title: `Mark ${episodes} played?`,
+        message:
+          'Resume positions reset, and downloads may be removed by your auto-delete settings.',
+        confirmLabel: 'Mark Played',
+        destructive: true,
+      }
+    : {
+        title: `Mark ${episodes} unplayed?`,
+        message: 'Resume positions reset, so these episodes start from the beginning.',
+        confirmLabel: 'Mark Unplayed',
+        destructive: false,
+      };
+}
+
+export function alreadyMarkedNotice(played: boolean): NoticeCopy {
+  return {
+    title: 'Nothing to change',
+    message: played
+      ? 'These episodes are already played.'
+      : 'These episodes are already unplayed.',
+  };
+}
+
+export function deleteBookmarkConfirmation(bookmark: {
+  note: string;
+  positionMs: number;
+}): ConfirmationCopy {
+  const note = bookmark.note.trim();
+  const preview =
+    note.length > BOOKMARK_PREVIEW_MAX_CHARS
+      ? `${note.slice(0, BOOKMARK_PREVIEW_MAX_CHARS - 1)}…`
+      : note;
+  const where = `at ${formatTimeMs(bookmark.positionMs)}`;
+  return {
+    title: 'Delete bookmark?',
+    message: `${preview ? `“${preview}” ${where}` : `The bookmark ${where}`} is deleted on all your synced devices.`,
+    confirmLabel: 'Delete',
+    destructive: true,
+  };
+}
+
+export function deleteImportedMediaConfirmation(fileCount: number): ConfirmationCopy {
+  return {
+    title: 'Delete All Imported Media',
+    message: `This deletes ${countLabel(fileCount, 'imported file')} from this device. You can't recover them or download them again.`,
+    confirmLabel: 'Delete All',
+    destructive: true,
+  };
+}
+
+/**
+ * Mirrors `deleteDownloadsForPodcast`: starred episodes and the episode playing now keep their
+ * files, so the confirm must count only the files that will really be deleted.
+ */
+export function planShowDownloadDeletion(
+  episodes: readonly DownloadCandidate[],
+  podcastId: string,
+  currentEpisodeId: string | null
+): ShowDownloadDeletionPlan {
+  const plan: ShowDownloadDeletionPlan = {
+    deletableCount: 0,
+    starredKeptCount: 0,
+    keepsCurrentEpisode: false,
+  };
+  for (const ep of episodes) {
+    const hasFile = ep.downloadStatus === 'downloaded' || Boolean(ep.localFileUri);
+    if (ep.podcastId !== podcastId || !hasFile) continue;
+    if (ep.id === currentEpisodeId) plan.keepsCurrentEpisode = true;
+    else if (ep.isStarred) plan.starredKeptCount += 1;
+    else plan.deletableCount += 1;
+  }
+  return plan;
+}
+
+function describeKeptDownloads(plan: ShowDownloadDeletionPlan): string {
+  const kept: string[] = [];
+  if (plan.starredKeptCount > 0) {
+    kept.push(`${countLabel(plan.starredKeptCount, 'starred episode')} kept.`);
+  }
+  if (plan.keepsCurrentEpisode) kept.push('The episode playing now is kept.');
+  return kept.join(' ');
+}
+
+export function nothingToDeleteNotice(plan: ShowDownloadDeletionPlan): NoticeCopy {
+  return {
+    title: 'Nothing to delete',
+    message: describeKeptDownloads(plan) || 'This show has no downloaded episodes.',
+  };
+}
+
+export function deleteShowDownloadsConfirmation(
+  plan: ShowDownloadDeletionPlan,
+  podcastTitle: string
+): ConfirmationCopy {
+  const kept = describeKeptDownloads(plan);
+  return {
+    title: 'Delete Downloads',
+    message: `Delete ${countLabel(plan.deletableCount, 'downloaded episode')} for “${podcastTitle}”? ${
+      kept ? `${kept} ` : ''
+    }Your subscription and play progress stay.`,
+    confirmLabel: 'Delete Downloads',
+    destructive: true,
+  };
+}
+
+export function enableAllArchiveConfirmation(showCount: number): ConfirmationCopy {
+  return {
+    title: `Turn on archiving for ${countLabel(showCount, 'podcast')}?`,
+    message:
+      'Episodes you download from these podcasts are archived. Archive storage is billed monthly from your credits.',
+    confirmLabel: 'Turn On All',
+    destructive: false,
+  };
+}
+
+/** First manual "Capture notes": says what it costs; later captures start without asking. */
+export function notesCaptureCostConfirmation(estimatedCost: string): ConfirmationCopy {
+  return {
+    title: 'Get notes for this episode?',
+    message: `About ${estimatedCost}, paid from your credits. Later captures start without asking.`,
+    confirmLabel: 'Get Notes',
+    destructive: false,
+  };
+}

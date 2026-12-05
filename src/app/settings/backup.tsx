@@ -11,7 +11,6 @@ import {
   View,
 } from 'react-native';
 import { router } from 'expo-router';
-import * as DocumentPicker from 'expo-document-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
@@ -23,10 +22,9 @@ import {
   getCloudDriveLabel,
   isAnyCloudBackupEnabled,
 } from '../../engine/storage/cloudBackup';
-import {
-  readTextFileFromUri,
-  shareTextAsFile,
-} from '../../engine/downloads/downloadManager';
+import { shareTextAsFile } from '../../engine/downloads/downloadManager';
+import { runBackupRestoreFlow } from '../../components/backupRestoreFlow';
+import { useReadableContentStyle } from '../../components/safeLayout';
 
 const CATEGORY_META: Array<{
   key: CloudBackupCategory;
@@ -86,11 +84,12 @@ export default function CloudBackupScreen() {
   const runCloudBackupNow = usePineStore((s) => s.runCloudBackupNow);
   const restoreFromOsCloudBackup = usePineStore((s) => s.restoreFromOsCloudBackup);
   const exportFullBackupJson = usePineStore((s) => s.exportFullBackupJson);
-  const importFullBackupJson = usePineStore((s) => s.importFullBackupJson);
 
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
   const [backingUp, setBackingUp] = useState(false);
   const [driveBusy, setDriveBusy] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
 
   const providerLabel = getCloudBackupProviderLabel();
   const driveLabel = getCloudDriveLabel();
@@ -131,7 +130,11 @@ export default function CloudBackupScreen() {
     }
   };
 
+  // Export, restore, and snapshot backup each read or rewrite the whole library: one at a time.
+  const libraryBusy = driveBusy || backingUp || restoringBackup;
+
   const handleExportToCloudDrive = async () => {
+    if (libraryBusy) return;
     setDriveBusy(true);
     try {
       const json = exportFullBackupJson();
@@ -149,24 +152,11 @@ export default function CloudBackupScreen() {
   };
 
   const handleRestoreFromCloudDrive = async () => {
-    setDriveBusy(true);
-    try {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ['application/json', '*/*'],
-        copyToCacheDirectory: true,
-      });
-      if (picked.canceled || !picked.assets?.[0]) return;
-      const text = await readTextFileFromUri(picked.assets[0].uri);
-      const res = await importFullBackupJson(text);
-      Alert.alert(
-        'Backup Restored',
-        `Restored ${res.podcastsRestored} podcast(s), ${res.playlistsRestored} playlist(s), settings, and episode progress.`
-      );
-    } catch (err) {
-      Alert.alert('Restore Error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setDriveBusy(false);
-    }
+    if (libraryBusy) return;
+    await runBackupRestoreFlow((busy) => {
+      setDriveBusy(busy);
+      setRestoringBackup(busy);
+    });
   };
 
   const backupFooter =
@@ -177,7 +167,7 @@ export default function CloudBackupScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, readableContent]}
     >
       {/* Four Downcast-style Cloud Backup Toggle Rows */}
       <GroupedSection
@@ -335,7 +325,7 @@ export default function CloudBackupScreen() {
       {/* 1-Tap Manual File Export / Restore to iCloud Drive or Google Drive */}
       <GroupedSection
         title={`Manual ${driveLabel} Copy`}
-        footer={`Save a portable .json copy directly to ${driveLabel} or Files, or restore a previous backup file anytime. Private feed passwords and P2P keys remain stored securely on this device.`}
+        footer={`Save a portable .json copy directly to ${driveLabel} or Files, or restore a previous backup file anytime. Private feed passwords and device sync keys stay securely on this device.`}
         theme={theme}
       >
         <SettingsRow
@@ -343,12 +333,22 @@ export default function CloudBackupScreen() {
           title={`Back Up to ${driveLabel}`}
           subtitle="Export portable .json snapshot via system Files / Drive"
           onPress={handleExportToCloudDrive}
+          disabled={libraryBusy}
           theme={theme}
         />
         <SettingsRow
           icon="cloud-download-outline"
           title={`Restore from ${driveLabel}`}
-          subtitle="Pick a saved Spruce .json backup file to restore"
+          subtitle={
+            restoringBackup
+              ? 'Restoring shows and progress. This can take a minute.'
+              : 'Pick a saved Spruce .json backup file to restore'
+          }
+          rightElement={
+            restoringBackup ? (
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+            ) : undefined
+          }
           onPress={handleRestoreFromCloudDrive}
           isLast
           theme={theme}
@@ -357,13 +357,13 @@ export default function CloudBackupScreen() {
 
       {/* Live Multi-Device Sync Pointer */}
       <GroupedSection
-        title="Need Live Multi-Device Sync?"
-        footer="Use Pear / Holepunch P2P Sync to keep multiple phones or tablets in sync live with zero servers."
+        title="Sync Between Your Devices"
+        footer="Use Device Sync to keep your phones and tablets in sync directly, with no server."
         theme={theme}
       >
         <SettingsRow
           icon="git-network-outline"
-          title="Open Pear P2P Sync"
+          title="Open Device Sync"
           value={settings.pearSync.enabled ? 'Active' : 'Configure'}
           onPress={() => router.push('/settings/sync')}
           isLast

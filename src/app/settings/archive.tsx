@@ -1,577 +1,285 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
-import {
-  ActivityIndicator,
-  Alert,
-  Platform,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  View,
-} from 'react-native';
-import { useNavigation } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { RefreshControl, SectionList, StyleSheet, View } from 'react-native';
+import { router, useNavigation } from 'expo-router';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
-import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
-import { PodcastArtwork } from '../../components/PodcastArtwork';
+import { ActionSheetModal, ActionSheetItem } from '../../components/DowncastUI';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
-import { hapticNotification, hapticSelection } from '../../engine/utils/haptics';
-import { resolvePodcastArtwork } from '../../engine/utils/artwork';
+import { READABLE_COLUMN } from '../../components/layoutMath';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { ArchivedEpisodeItem, usePineNotesStore } from '../../engine/notes/notesService';
+import { ArchiveShow } from '../../engine/notes/archiveShows';
+import { ArchivedEpisodeRow } from '../../components/archive/ArchivedEpisodeRow';
+import { ArchiveShowHeader, describeArchiveShow } from '../../components/archive/ArchiveShowHeader';
+import { ArchiveBrowseHeader } from '../../components/archive/ArchiveBrowseHeader';
+import { ArchiveJumpSheet } from '../../components/archive/ArchiveJumpSheet';
+import { ArchiveSettingsSections } from '../../components/archive/ArchiveSettingsSections';
+import { SuperSearchDivider } from '../../components/SuperSearchDivider';
+import { ArchiveSection, useArchiveBrowser } from '../../components/archive/useArchiveBrowser';
 import {
-  buildCaptureInputFromStoreEpisode,
-  computeEpisodeKey,
-  daysUntil,
-  formatArchiveMonthlyCost,
-  formatArchiveSize,
-  formatUsd,
-  formatUsdFromMicros,
-  hasUsableCredits,
-  isPodcastExcludedFromNotes,
-  NotesApiError,
-  usePineNotesStore,
-} from '../../engine/notes/notesService';
+  deleteArchivedEpisode,
+  deleteArchivedEpisodes,
+  useArchivedEpisodePlayer,
+  usePlayingArchiveKey,
+} from '../../components/archive/archiveRowActions';
 
-const MAX_BULK_ARCHIVE_EPISODES = 25;
-const EXAMPLE_ARCHIVE_GB = 4.5; // ~100 hours of audio
+type ArchiveListRef = SectionList<ArchivedEpisodeItem, ArchiveSection>;
+const JUMP_RETRY_MS = 120;
+
+/** Loads the notes wallet, then the archive list whenever there is a recovery key. */
+function useArchiveLoader() {
+  const initialized = usePineNotesStore((s) => s.initialized);
+  const creditKey = usePineNotesStore((s) => s.wallet.creditKey);
+  const refreshArchiveList = usePineNotesStore((s) => s.refreshArchiveList);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  useEffect(() => {
+    if (!initialized) usePineNotesStore.getState().initializeNotes().catch(() => {});
+  }, [initialized]);
+  useEffect(() => {
+    if (initialized && creditKey) refreshArchiveList().catch(() => {});
+  }, [initialized, creditKey, refreshArchiveList]);
+  const pullToRefresh = useCallback(() => {
+    setPullRefreshing(true);
+    refreshArchiveList()
+      .catch(() => {})
+      .finally(() => setPullRefreshing(false));
+  }, [refreshArchiveList]);
+  return { canRefresh: Boolean(creditKey), pullRefreshing, pullToRefresh };
+}
 
 /**
- * Archive Podcasts: keeps a private copy of your episodes so they stay available even if
- * the original publisher removes them. Plain-language pricing, live storage totals, and
- * per-podcast switches (every subscribed podcast is ON unless you turn it off).
+ * Opens a show and scrolls its header to the top. Opening a show does not move its own
+ * header, so the scroll can start at once; far sections are measured first if needed.
+ * The show is found by key at each try: a refresh or delete can move or remove it meanwhile.
  */
-export default function ArchiveSettingsScreen() {
+function useJumpToShow(
+  listRef: React.RefObject<ArchiveListRef | null>,
+  sections: readonly ArchiveSection[],
+  expandShow: (key: string) => void
+) {
+  const sectionsRef = useRef(sections);
+  const target = useRef<{ key: string; retried: boolean } | null>(null);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    sectionsRef.current = sections;
+  }, [sections]);
+  const clearRetry = useCallback(() => {
+    if (retryTimer.current) clearTimeout(retryTimer.current);
+    retryTimer.current = null;
+  }, []);
+  useEffect(() => clearRetry, [clearRetry]);
+  const scrollTo = useCallback(
+    (key: string) => {
+      const sectionIndex = sectionsRef.current.findIndex((s) => s.key === key);
+      if (sectionIndex < 0) return;
+      listRef.current?.scrollToLocation({ sectionIndex, itemIndex: 0, viewPosition: 0, animated: true });
+    },
+    [listRef]
+  );
+  const onScrollToIndexFailed = useCallback(
+    (info: { index: number; averageItemLength: number }) => {
+      const current = target.current;
+      if (!current || current.retried) return;
+      current.retried = true;
+      listRef.current?.getScrollResponder()?.scrollTo({ y: info.averageItemLength * info.index, animated: false });
+      clearRetry();
+      retryTimer.current = setTimeout(() => scrollTo(current.key), JUMP_RETRY_MS);
+    },
+    [listRef, scrollTo, clearRetry]
+  );
+  const jump = useCallback(
+    (key: string) => {
+      expandShow(key);
+      clearRetry();
+      target.current = { key, retried: false };
+      // One frame for the Jump sheet to start closing.
+      requestAnimationFrame(() => scrollTo(key));
+    },
+    [expandShow, scrollTo, clearRetry]
+  );
+  return { jump, onScrollToIndexFailed };
+}
+
+function useShowMenuItems(show: ArchiveShow | null): ActionSheetItem[] {
+  return useMemo(() => {
+    if (!show) return [];
+    const items: ActionSheetItem[] = [];
+    const podcastId = show.podcastId;
+    if (podcastId) {
+      items.push({
+        label: 'Open Show',
+        icon: 'albums-outline',
+        onPress: () => router.push(`/podcast/${encodeURIComponent(podcastId)}`),
+      });
+    }
+    items.push({
+      label: 'Delete from Archive',
+      subtitle: `${show.episodes.length} archived episode${show.episodes.length === 1 ? '' : 's'}`,
+      icon: 'trash-outline',
+      destructive: true,
+      onPress: () =>
+        deleteArchivedEpisodes(show.episodes, {
+          kind: 'show',
+          showTitle: show.title,
+          episodeCount: show.episodes.length,
+        }),
+    });
+    return items;
+  }, [show]);
+}
+
+/**
+ * Archive: every archived show, open or closed, with offline search and Jump to Show;
+ * Recently Archived on top; the credits and settings that keep the Archive running below.
+ */
+export default function ArchiveScreen() {
   const navigation = useNavigation();
-  const settings = usePineStore((s) => s.settings);
+  const theme = usePineTheme(usePineStore((s) => s.settings.theme));
   const podcasts = usePineStore((s) => s.podcasts);
   const episodes = usePineStore((s) => s.episodes);
-  const theme = usePineTheme(settings.theme);
-
-  const initialized = usePineNotesStore((s) => s.initialized);
-  const wallet = usePineNotesStore((s) => s.wallet);
-  const walletInvalid = usePineNotesStore((s) => s.walletInvalid);
-  const archivePreferences = usePineNotesStore((s) => s.archivePreferences);
   const archivedEpisodes = usePineNotesStore((s) => s.archivedEpisodes);
-  const archiveTotalBytes = usePineNotesStore((s) => s.archiveTotalBytes);
-  const archiveMonthlyCostMicros = usePineNotesStore((s) => s.archiveMonthlyCostMicros);
-  const archiveInGraceCount = usePineNotesStore((s) => s.archiveInGraceCount);
-  const archiveEarliestGraceUntilMs = usePineNotesStore((s) => s.archiveEarliestGraceUntilMs);
-  const archiveConfigured = usePineNotesStore((s) => s.archiveConfigured);
   const isRefreshingArchive = usePineNotesStore((s) => s.isRefreshingArchive);
-  const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
-  const setArchiveEnabled = usePineNotesStore((s) => s.setArchiveEnabled);
-  const setArchivePodcastExcluded = usePineNotesStore((s) => s.setArchivePodcastExcluded);
-  const setAllArchivePodcastsEnabled = usePineNotesStore((s) => s.setAllArchivePodcastsEnabled);
-  const refreshArchiveList = usePineNotesStore((s) => s.refreshArchiveList);
-  const archiveEpisodeNow = usePineNotesStore((s) => s.archiveEpisodeNow);
-  const removeArchivedEpisode = usePineNotesStore((s) => s.removeArchivedEpisode);
-
-  const [creditsModalVisible, setCreditsModalVisible] = useState(false);
-  const [podcastFilter, setPodcastFilter] = useState('');
-  const [bulkBusy, setBulkBusy] = useState(false);
-  const [bulkProgress, setBulkProgress] = useState<string | null>(null);
+  const sidePadding = useHorizontalSafeArea();
+  const loader = useArchiveLoader();
+  const browser = useArchiveBrowser(archivedEpisodes, podcasts, episodes);
+  const { loadingKey, play } = useArchivedEpisodePlayer();
+  const playingKey = usePlayingArchiveKey();
+  const listRef = useRef<ArchiveListRef>(null);
+  const { jump, onScrollToIndexFailed } = useJumpToShow(listRef, browser.sections, browser.expandShow);
+  const [creditsVisible, setCreditsVisible] = useState(false);
+  const [jumpVisible, setJumpVisible] = useState(false);
+  const [menuShow, setMenuShow] = useState<ArchiveShow | null>(null);
+  const menuItems = useShowMenuItems(menuShow);
 
   useLayoutEffect(() => {
-    navigation.setOptions({ title: 'Archive Podcasts' });
+    navigation.setOptions({ title: 'Archive' });
   }, [navigation]);
-
-  useEffect(() => {
-    if (!initialized) {
-      initializeNotes().catch(() => {});
-    }
-  }, [initialized, initializeNotes]);
-
-  useEffect(() => {
-    if (initialized && wallet.creditKey) {
-      refreshArchiveList().catch(() => {});
-    }
-  }, [initialized, wallet.creditKey, refreshArchiveList]);
-
-  const hasCredits = hasUsableCredits(wallet);
-  const pricing = wallet.pricing;
-  const graceDays = pricing.archiveGraceDays;
-  const standardUsd = pricing.archiveUsdPerGbMonth;
-  const sharedUsd = standardUsd / 2;
 
   const subscribedPodcasts = useMemo(
     () =>
       podcasts
         .filter((p) => !p.isImportedMedia && Boolean(p.feedUrl?.trim()))
-        .slice()
         .sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' })),
     [podcasts]
   );
+  const openCredits = useCallback(() => setCreditsVisible(true), []);
+  const onPlay = useCallback((item: ArchivedEpisodeItem) => void play(item), [play]);
 
-  const excludedCount = useMemo(
-    () =>
-      subscribedPodcasts.reduce(
-        (count, pod) =>
-          count +
-          (isPodcastExcludedFromNotes(pod.feedUrl, archivePreferences.excludedFeedUrls) ? 1 : 0),
-        0
-      ),
-    [subscribedPodcasts, archivePreferences.excludedFeedUrls]
+  const renderRow = (item: ArchivedEpisodeItem, show: ArchiveShow, isLast: boolean, withShowTitle: boolean) => (
+    <ArchivedEpisodeRow
+      key={item.episodeKey}
+      item={item}
+      show={show}
+      libraryEpisode={browser.libraryIndex.get(item.episodeKey)}
+      withShowTitle={withShowTitle}
+      isLoading={loadingKey === item.episodeKey}
+      isPlayingNow={playingKey === item.episodeKey}
+      isLast={isLast}
+      theme={theme}
+      onPlay={onPlay}
+      onDelete={deleteArchivedEpisode}
+    />
   );
-
-  const visiblePodcasts = useMemo(() => {
-    const q = podcastFilter.trim().toLowerCase();
-    if (!q) return subscribedPodcasts;
-    return subscribedPodcasts.filter(
-      (p) =>
-        p.title.toLowerCase().includes(q) || (p.author?.toLowerCase().includes(q) ?? false)
-    );
-  }, [subscribedPodcasts, podcastFilter]);
-
-  const graceDaysLeft =
-    archiveEarliestGraceUntilMs !== null ? daysUntil(archiveEarliestGraceUntilMs) : graceDays;
-
-  const exampleLow = (EXAMPLE_ARCHIVE_GB * sharedUsd).toFixed(2);
-  const exampleHigh = (EXAMPLE_ARCHIVE_GB * standardUsd).toFixed(2);
-
-  const sortedArchived = useMemo(
-    () => archivedEpisodes.slice().sort((a, b) => b.archivedAtMs - a.archivedAtMs),
-    [archivedEpisodes]
-  );
-
-  const handleToggleArchive = useCallback(
-    (enabled: boolean) => {
-      hapticSelection();
-      setArchiveEnabled(enabled).catch(() => {});
-      if (enabled && !hasCredits) {
-        setCreditsModalVisible(true);
-      }
-    },
-    [setArchiveEnabled, hasCredits]
-  );
-
-  const handleArchiveLatestUnplayed = useCallback(() => {
-    if (bulkBusy) return;
-    if (!hasCredits) {
-      setCreditsModalVisible(true);
-      return;
-    }
-    const archivedKeys = new Set(archivedEpisodes.map((e) => e.episodeKey));
-    const candidates: ReturnType<typeof buildCaptureInputFromStoreEpisode>[] = [];
-    for (const pod of subscribedPodcasts) {
-      if (isPodcastExcludedFromNotes(pod.feedUrl, archivePreferences.excludedFeedUrls)) continue;
-      const latest = episodes
-        .filter((e) => e.podcastId === pod.id && !e.isPlayed && /^https?:\/\//i.test(e.mediaUrl))
-        .sort((a, b) => b.pubDate - a.pubDate)[0];
-      if (!latest) continue;
-      const input = buildCaptureInputFromStoreEpisode(latest, pod);
-      const key = computeEpisodeKey({
-        feedUrl: input.feedUrl,
-        guid: input.episodeGuid,
-        mediaUrl: input.mediaUrl,
-      });
-      if (archivedKeys.has(key)) continue;
-      candidates.push(input);
-      if (candidates.length >= MAX_BULK_ARCHIVE_EPISODES) break;
-    }
-
-    if (candidates.length === 0) {
-      Alert.alert(
-        'Nothing New to Archive',
-        'Your latest unplayed episodes are already archived, or no podcasts are turned on.'
-      );
-      return;
-    }
-
-    Alert.alert(
-      'Archive Latest Unplayed Episodes?',
-      `This archives the newest unplayed episode from ${candidates.length} podcast${
-        candidates.length === 1 ? '' : 's'
-      }. Storage is billed monthly from your credits.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Archive',
-          onPress: async () => {
-            setBulkBusy(true);
-            let done = 0;
-            let outOfCredits = false;
-            for (const input of candidates) {
-              setBulkProgress(`Archiving ${done + 1} of ${candidates.length}…`);
-              try {
-                const item = await archiveEpisodeNow(input);
-                if (item) done += 1;
-              } catch (err) {
-                if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-                  outOfCredits = true;
-                  break;
-                }
-              }
-            }
-            setBulkBusy(false);
-            setBulkProgress(null);
-            hapticNotification(Haptics.NotificationFeedbackType.Success);
-            if (outOfCredits) {
-              Alert.alert(
-                'Add Credits to Continue',
-                done > 0
-                  ? `Archived ${done} episode${done === 1 ? '' : 's'} before credits ran out.`
-                  : 'Add credits to archive episodes.'
-              );
-              setCreditsModalVisible(true);
-            } else {
-              Alert.alert(
-                'Archive Updated',
-                done > 0
-                  ? `Archived ${done} episode${done === 1 ? '' : 's'}.`
-                  : "We couldn't archive those episodes right now. Please try again later."
-              );
-            }
-          },
-        },
-      ]
-    );
-  }, [
-    bulkBusy,
-    hasCredits,
-    archivedEpisodes,
-    subscribedPodcasts,
-    archivePreferences.excludedFeedUrls,
-    episodes,
-    archiveEpisodeNow,
-  ]);
-
-  const handleRemoveArchived = useCallback(
-    (episodeKey: string, title: string) => {
-      Alert.alert(
-        'Remove from Archive?',
-        `“${title}” will be removed from your archive. The episode stays in your library.`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Remove',
-            style: 'destructive',
-            onPress: () => {
-              removeArchivedEpisode(episodeKey).catch(() => {
-                Alert.alert("Couldn't Remove", 'Please try again in a moment.');
-              });
-            },
-          },
-        ]
-      );
-    },
-    [removeArchivedEpisode]
-  );
+  const recentRows = browser.recent.flatMap((item, idx) => {
+    const show = browser.showByEpisodeKey.get(item.episodeKey);
+    return show ? [renderRow(item, show, idx === browser.recent.length - 1, true)] : [];
+  });
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.colors.groupedBackground }]}>
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={styles.content}
+    <View style={[styles.root, { backgroundColor: theme.colors.groupedBackground }, sidePadding]}>
+      <SectionList
+        ref={listRef}
+        sections={browser.sections}
+        keyExtractor={(item) => item.episodeKey}
+        extraData={{ loadingKey, playingKey, libraryIndex: browser.libraryIndex, theme }}
+        renderSectionHeader={({ section }) => (
+          <ArchiveShowHeader
+            show={section.show}
+            matchCount={section.matchCount}
+            expanded={section.expanded}
+            theme={theme}
+            onToggle={browser.toggleShow}
+            onMore={setMenuShow}
+          />
+        )}
+        renderItem={({ item, index, section }) => (
+          <>
+            {item.episodeKey === section.firstRelatedKey ? (
+              <View style={{ backgroundColor: theme.colors.surface }}>
+                <SuperSearchDivider theme={theme} />
+              </View>
+            ) : null}
+            {renderRow(item, section.show, index === section.data.length - 1, false)}
+          </>
+        )}
+        ListHeaderComponent={
+          <ArchiveBrowseHeader
+            theme={theme}
+            totalEpisodes={archivedEpisodes.length}
+            showCount={browser.shows.length}
+            resultCount={browser.sections.length}
+            query={browser.query}
+            isSearching={browser.isSearching}
+            onQueryChange={browser.setQuery}
+            isRefreshing={isRefreshingArchive}
+            anyExpanded={browser.anyExpanded}
+            onSetAllExpanded={browser.setAllExpanded}
+            onOpenJump={() => setJumpVisible(true)}
+            recent={recentRows}
+            recentItems={browser.recent}
+          />
+        }
+        ListFooterComponent={
+          <ArchiveSettingsSections
+            theme={theme}
+            subscribedPodcasts={subscribedPodcasts}
+            showCount={browser.shows.length}
+            onOpenCredits={openCredits}
+          />
+        }
+        stickySectionHeadersEnabled
+        initialNumToRender={12}
+        onScrollToIndexFailed={onScrollToIndexFailed}
+        style={styles.list}
+        contentContainerStyle={[styles.content, READABLE_COLUMN]}
         contentInsetAdjustmentBehavior="never"
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         refreshControl={
-          wallet.creditKey ? (
+          loader.canRefresh ? (
             <RefreshControl
-              refreshing={false}
-              onRefresh={() => {
-                refreshArchiveList().catch(() => {});
-              }}
+              refreshing={loader.pullRefreshing}
+              onRefresh={loader.pullToRefresh}
               tintColor={theme.colors.textSecondary}
             />
           ) : undefined
         }
-      >
-        {walletInvalid ? (
-          <View
-            style={[
-              styles.banner,
-              { backgroundColor: theme.colors.warning + '22', borderColor: theme.colors.warning },
-            ]}
-            accessibilityRole="alert"
-          >
-            <Ionicons name="warning-outline" size={18} color={theme.colors.warning} />
-            <Text style={[styles.bannerText, { color: theme.colors.text }]}>
-              Your recovery key wasn't recognized. Restore a valid key or remove it.
-            </Text>
-          </View>
-        ) : null}
+      />
 
-        {archiveInGraceCount > 0 ? (
-          <View
-            style={[
-              styles.banner,
-              { backgroundColor: theme.colors.warning + '22', borderColor: theme.colors.warning },
-            ]}
-            accessibilityRole="alert"
-          >
-            <Ionicons name="time-outline" size={18} color={theme.colors.warning} />
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.bannerTitle, { color: theme.colors.text }]}>
-                Add credits within {graceDaysLeft} day{graceDaysLeft === 1 ? '' : 's'} to keep your
-                archived episodes
-              </Text>
-              <Text style={[styles.bannerText, { color: theme.colors.textSecondary }]}>
-                {archiveInGraceCount} episode{archiveInGraceCount === 1 ? ' is' : 's are'} waiting
-                for credits. After the {graceDays}-day grace period they are removed.
-              </Text>
-            </View>
-          </View>
-        ) : null}
-
-        {/* CREDITS */}
-        <GroupedSection title="Credits" theme={theme}>
-          <SettingsRow
-            icon="flash-outline"
-            title={formatUsdFromMicros(wallet.balanceMicros)}
-            subtitle={
-              hasCredits ? 'Pay only for what you use • Credits never expire' : 'Add credits to archive'
-            }
-            onPress={() => setCreditsModalVisible(true)}
-            rightElement={
-              <View style={[styles.addCreditsBtn, { backgroundColor: theme.colors.accent }]}>
-                <Text style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>
-                  Add Credits
-                </Text>
-              </View>
-            }
-            isLast
-            theme={theme}
-          />
-        </GroupedSection>
-
-        {/* MASTER SWITCH */}
-        <GroupedSection
-          title="Archive"
-          footer={
-            archiveConfigured
-              ? `We store every podcast episode you’ve ever downloaded from all your shows on your Archive List—unlike ${
-                  Platform.OS === 'ios' ? 'iCloud' : 'Google Backup'
-                }, which only keeps the podcasts currently in your player. Even after you delete downloads or a show goes offline, your archived episodes stay playable.\n\n$${standardUsd.toFixed(
-                  2
-                )} per GB per month — half off ($${sharedUsd.toFixed(
-                  3
-                )}/GB/month) when other listeners also archive the same episode.`
-              : `We store every podcast episode you’ve ever downloaded from all your shows on your Archive List—unlike ${
-                  Platform.OS === 'ios' ? 'iCloud' : 'Google Backup'
-                }, which only keeps the podcasts currently in your player. Archiving is almost ready.`
-          }
-          theme={theme}
-        >
-          <SettingsRow
-            icon="archive-outline"
-            title="Archive Podcasts"
-            subtitle="Keep every episode you download from your shows"
-            switchValue={archivePreferences.enabled}
-            onSwitchChange={handleToggleArchive}
-            isLast
-            theme={theme}
-          />
-        </GroupedSection>
-
-        {/* STATUS */}
-        <GroupedSection
-          title="Your Archive"
-          footer={`100 hours (~4.5 GB) is roughly $${exampleLow}–$${exampleHigh}/month • ${graceDays}-day grace period if credits reach ${formatUsd(
-            0
-          )}`}
-          theme={theme}
-        >
-          <SettingsRow
-            title="Episodes Archived"
-            value={String(archivedEpisodes.length)}
-            theme={theme}
-          />
-          <SettingsRow
-            title="Storage Used"
-            value={formatArchiveSize(archiveTotalBytes)}
-            theme={theme}
-          />
-          <SettingsRow
-            title="Estimated Cost"
-            value={formatArchiveMonthlyCost(archiveMonthlyCostMicros)}
-            isLast
-            theme={theme}
-          />
-        </GroupedSection>
-
-        {/* PODCASTS TO ARCHIVE */}
-        <GroupedSection
-          title="Archive List"
-          footer={
-            subscribedPodcasts.length > 0
-              ? 'Every show you subscribe to is on your Archive List by default unless you uncheck it.'
-              : undefined
-          }
-          theme={theme}
-        >
-          <View
-            style={[
-              styles.introRow,
-              {
-                borderBottomWidth: StyleSheet.hairlineWidth,
-                borderBottomColor: theme.colors.separator,
-              },
-            ]}
-          >
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.introText, { color: theme.colors.textSecondary }]}>
-                {subscribedPodcasts.length === 0
-                  ? 'No subscribed podcasts yet'
-                  : excludedCount > 0
-                    ? `${excludedCount} of ${subscribedPodcasts.length} turned off`
-                    : `All ${subscribedPodcasts.length} podcast${
-                        subscribedPodcasts.length === 1 ? '' : 's'
-                      } included`}
-              </Text>
-            </View>
-            {excludedCount > 0 ? (
-              <TouchableOpacity
-                onPress={() => {
-                  hapticSelection();
-                  setAllArchivePodcastsEnabled().catch(() => {});
-                }}
-                style={[
-                  styles.enableAllBtn,
-                  { backgroundColor: theme.colors.accentSubtle, borderColor: theme.colors.border },
-                ]}
-                accessibilityRole="button"
-                accessibilityLabel="Enable archiving for all podcasts"
-              >
-                <Text style={[styles.enableAllText, { color: theme.colors.accent }]}>
-                  Enable All
-                </Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
-
-          {subscribedPodcasts.length > 0 ? (
-            <View
-              style={[
-                styles.filterWrap,
-                {
-                  borderBottomWidth: StyleSheet.hairlineWidth,
-                  borderBottomColor: theme.colors.separator,
-                },
-              ]}
-            >
-              <Ionicons name="search" size={16} color={theme.colors.textTertiary} />
-              <TextInput
-                value={podcastFilter}
-                onChangeText={setPodcastFilter}
-                placeholder="Search podcasts"
-                placeholderTextColor={theme.colors.textTertiary}
-                style={[styles.filterInput, { color: theme.colors.text }]}
-                autoCorrect={false}
-                autoCapitalize="none"
-                clearButtonMode="while-editing"
-              />
-            </View>
-          ) : null}
-
-          {subscribedPodcasts.length > 0 && visiblePodcasts.length === 0 ? (
-            <View style={styles.emptyRow}>
-              <Text style={[styles.emptyText, { color: theme.colors.textSecondary }]}>
-                No podcasts match “{podcastFilter.trim()}”.
-              </Text>
-            </View>
-          ) : (
-            visiblePodcasts.map((pod, idx) => {
-              const isExcluded = isPodcastExcludedFromNotes(
-                pod.feedUrl,
-                archivePreferences.excludedFeedUrls
-              );
-              return (
-                <SettingsRow
-                  key={pod.id}
-                  leftElement={
-                    <PodcastArtwork
-                      uri={resolvePodcastArtwork(pod)}
-                      title={pod.title}
-                      size={34}
-                      radius={7}
-                      theme={theme}
-                    />
-                  }
-                  title={pod.title}
-                  subtitle={isExcluded ? 'Off' : undefined}
-                  switchValue={!isExcluded}
-                  onSwitchChange={(enabled) => {
-                    hapticSelection();
-                    setArchivePodcastExcluded(pod.feedUrl, !enabled).catch(() => {});
-                  }}
-                  isLast={idx === visiblePodcasts.length - 1}
-                  theme={theme}
-                />
-              );
-            })
-          )}
-        </GroupedSection>
-
-        {/* ACTIONS */}
-        <GroupedSection
-          title="Actions"
-          footer={bulkProgress ?? 'Archives the newest unplayed episode from each podcast that is turned on.'}
-          theme={theme}
-        >
-          <SettingsRow
-            icon="cloud-upload-outline"
-            title="Archive Latest Unplayed Episodes"
-            onPress={handleArchiveLatestUnplayed}
-            rightElement={bulkBusy ? <ActivityIndicator size="small" /> : undefined}
-            isLast
-            theme={theme}
-          />
-        </GroupedSection>
-
-        {/* ARCHIVED EPISODES */}
-        {sortedArchived.length > 0 ? (
-          <GroupedSection
-            title={isRefreshingArchive ? 'Archived Episodes • Updating…' : 'Archived Episodes'}
-            footer="Tap an episode to remove it from your archive."
-            theme={theme}
-          >
-            {sortedArchived.slice(0, 50).map((item, idx, arr) => {
-              const title = item.episodeTitle || 'Episode';
-              const inGrace = item.status === 'grace';
-              const subtitleParts = [
-                item.podcastTitle,
-                formatArchiveSize(item.bytes),
-                inGrace && item.graceUntilMs
-                  ? `Removed in ${daysUntil(item.graceUntilMs)} day${
-                      daysUntil(item.graceUntilMs) === 1 ? '' : 's'
-                    } without credits`
-                  : item.isShared
-                    ? 'Half price'
-                    : undefined,
-              ].filter(Boolean);
-              return (
-                <SettingsRow
-                  key={item.episodeKey}
-                  leftElement={
-                    <PodcastArtwork
-                      uri={item.artworkUrl}
-                      title={item.podcastTitle ?? title}
-                      size={34}
-                      radius={7}
-                      theme={theme}
-                    />
-                  }
-                  title={title}
-                  subtitle={subtitleParts.join(' • ')}
-                  onPress={() => handleRemoveArchived(item.episodeKey, title)}
-                  isLast={idx === arr.length - 1}
-                  theme={theme}
-                />
-              );
-            })}
-          </GroupedSection>
-        ) : null}
-      </ScrollView>
-
-      <NotesCreditsModal
-        visible={creditsModalVisible}
+      <ArchiveJumpSheet
+        visible={jumpVisible}
+        shows={browser.sections.map((s) => s.show)}
         theme={theme}
-        onClose={() => setCreditsModalVisible(false)}
+        onClose={() => setJumpVisible(false)}
+        onJump={(key) => {
+          setJumpVisible(false);
+          jump(key);
+        }}
+      />
+      <ActionSheetModal
+        visible={menuShow !== null}
+        title={menuShow?.title}
+        subtitle={menuShow ? describeArchiveShow(menuShow, menuShow.episodes.length) : undefined}
+        items={menuItems}
+        onClose={() => setMenuShow(null)}
+        theme={theme}
+      />
+      <NotesCreditsModal
+        visible={creditsVisible}
+        theme={theme}
+        onClose={() => setCreditsVisible(false)}
         onTopupCompleted={() => {
-          refreshArchiveList().catch(() => {});
+          usePineNotesStore.getState().refreshArchiveList().catch(() => {});
         }}
       />
     </View>
@@ -580,45 +288,6 @@ export default function ArchiveSettingsScreen() {
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  scroll: { flex: 1 },
+  list: { flex: 1 },
   content: { paddingBottom: 48 },
-  banner: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-    marginHorizontal: 16,
-    marginTop: 16,
-    padding: 12,
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  bannerTitle: { fontSize: 15, fontWeight: '600', lineHeight: 20 },
-  bannerText: { flex: 1, fontSize: 13, lineHeight: 18, marginTop: 2 },
-  addCreditsBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8 },
-  addCreditsBtnText: { fontSize: 13, fontWeight: '600' },
-  introRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 11,
-  },
-  introText: { fontSize: 15, lineHeight: 20 },
-  enableAllBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  enableAllText: { fontSize: 15, fontWeight: '600' },
-  filterWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 9,
-  },
-  filterInput: { flex: 1, fontSize: 17, paddingVertical: 2 },
-  emptyRow: { paddingHorizontal: 16, paddingVertical: 14 },
-  emptyText: { fontSize: 15, lineHeight: 20 },
 });

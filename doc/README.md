@@ -1,23 +1,49 @@
 # Spruce Podcast Player — Architecture & Reference
 
-100% free, open-source (`GPL-3.0-or-later`) mobile podcast player for iOS and Android ([spruceapp.fm](https://spruceapp.fm), bundle ID `com.spruceapp.player`, URL scheme `spruce://`) built with **Expo SDK 58 / React Native 0.88 / React 19 / TypeScript**.
+100% free, open-source (`GPL-3.0-or-later`) mobile podcast player for iOS and Android ([spruceapp.fm](https://spruceapp.fm), bundle ID `com.spruceapp.player`, URL scheme `spruce://`) built with **Expo SDK 58 / React Native 0.88 / React 19 / TypeScript**. The app is free on every store; only Notes & Transcripts and Archive Mode charge, from prepaid Lightning credits (ADR-021 in [decisions.md](decisions.md)).
 
 Spruce pairs a modular open-source podcast engine with a utilitarian power-user mobile layout, **Smart Speed** dead-air trimming, **Smart Skip** automatic ad skipping, **2-stage bidirectional Voice Boost & Leveling**, optional **Notes & Transcripts** (ad-free searchable transcripts, Obsidian `.md` notes, and natural-language search), **full MP4/HLS video & dual Audio/Video switching**, **Podcast Index + Apple + fyyd discovery with on-device voice search**, **Podcasting 2.0 Value-for-Value (V4V) Lightning Zaps**, **Pear / Holepunch zero-server P2P sync**, **automatic iCloud & Google Cloud Backups**, and an **adaptive, battery-friendly background refresh scheduler**.
+
+---
+
+## Documentation map
+
+| File | Contents |
+|---|---|
+| [architecture.md](architecture.md) | System design, module map, startup, data flows, on-device data, key abstractions |
+| [modules/discovery.md](modules/discovery.md) | Podcast Index, Apple, fyyd search; Top Podcasts chart; directory proxy client |
+| [modules/feeds.md](modules/feeds.md) | RSS/Atom parser, chapters, refresh scheduler and background task |
+| [modules/playback.md](modules/playback.md) | `audioController`, Smart Speed, Smart Skip, Voice Boost, chapters |
+| [modules/downloads.md](modules/downloads.md) | `downloadManager`, retention rules |
+| [modules/storage.md](modules/storage.md) | SQLite `database`, `cloudBackup`, `secureSecrets` |
+| [modules/store.md](modules/store.md) | `usePineStore` (zustand) state and actions |
+| [modules/library.md](modules/library.md) | "Newest only" backlog rule, swipe Delete and Undo, bulk edits |
+| [modules/sync.md](modules/sync.md) | Pear P2P sync and gPodder/Nextcloud sync |
+| [modules/notes.md](modules/notes.md) | Notes & Transcripts client, credits, Archive Mode |
+| [modules/search.md](modules/search.md) | Offline matcher for every search box; Super Search (related words when online) |
+| [modules/v4v.md](modules/v4v.md) | Value-for-Value Lightning zaps |
+| [modules/carplay.md](modules/carplay.md) | Apple CarPlay Audio module, bridge and plugin |
+| [modules/layout.md](modules/layout.md) | Resizable windows and iPhone Duo: side safe-area insets, readable width, reactive sizes |
+| [modules/native-modules.md](modules/native-modules.md) | `modules/`, config plugins, postinstall patches |
+| [modules/backend.md](modules/backend.md) | notes-server, website and deployment |
+| [roadmap.md](roadmap.md) | Current state, known limitations, unused code, tech debt |
+| [decisions.md](decisions.md) | Architecture Decision Records |
+| [setup.md](setup.md) | Install, build, test, environment variables, release |
 
 ---
 
 ## Key Capabilities
 
 ### Navigation, Power-User UI, Swipe-to-Delete & Appearance Studio
-- **6-Tab Bar (`src/app/(tabs)/_layout.tsx`)**:
+- **6-Tab Bar (`src/app/(tabs)/_layout.tsx`)**, in this order: Podcasts, Playlists, Add, Downloads, Notes, More.
   - **Podcasts**: Sectioned into `Unplayed` and `Played/Empty`, live search filter, pull-to-refresh, relative refreshed subtitle, `Edit` mode with unsubscribe & Smart Playlist priority reordering, `Sort`, clean tab icon with no unplayed-count badge, and swipe-left `Delete Downloads` (with confirmation) on shows with local files.
   - **Playlists**: Ships with default **Unplayed** playlist first, plus **Downloaded**, **In Progress**, **Recent (7 Days)**, **Starred**, and **Video Podcasts**. Shows `PLAYABLE` and collapsible `EMPTY` sections, Edit/reorder mode, and `Create New Playlist`.
+  - **Add**: `Top Podcasts` (the overall chart for `discoveryRegion`: Apple's rank order resolved to Podcast Index data, see [decisions.md](decisions.md) ADR-007), `Add Podcast Manually`, `Search for Podcasts` (with `All | Audio | Video` filter chips and on-device `<VoiceSearchButton />`), `Import OPML or Media Files` (OPML file or pasted XML, local media, or a direct audio/video URL), and a `Browse by Category` list (`Video Podcasts` plus 19 Apple genres) that opens per-genre charts with `VIDEO` badges.
+  - **Downloads**: Tab badge shows the active download count. Active transfer cards with 66px artwork, live progress bar, percentage, bytes written/total, ETA, Pause/Resume toggle, swipe-left `Cancel` on active/queued/failed items, inline Downloaded Episodes with swipe-left `Delete`, and link to **Offline Storage** (`/storage`).
   - **Notes (`src/app/(tabs)/notes.tsx`)**: Dedicated **Notes & Transcripts** screen with "Ask Your Notes" natural-language AI search bar + private on-device `<VoiceSearchButton />`, calm credit balance + `Add Credits` strip (quiet `Add credits to start transcribing` notice at `$0.00`), `All | Ready | Processing | Export All (.md)` filters (queued episodes appear inside `Processing`), gear shortcut to `/settings/notes`, and tappable cards opening `/note/[id]`.
-  - **Add**: `Add Podcast Manually`, `Search for Podcasts` (with `All | Audio | Video` filter chips, active directory badge & on-device `<VoiceSearchButton />`), `Import OPML, Media Files, or Direct URL`, **Trending Podcasts** shelf, and full `TOP PODCASTS` genre charts honoring `discoveryRegion` + `VIDEO` badges.
-  - **Downloads**: Active transfer cards with 66px artwork, live progress bar, percentage, bytes written/total, ETA, Pause/Resume toggle, swipe-left `Cancel` on active/queued/failed items, inline Downloaded Episodes with swipe-left `Delete`, and link to **Offline Storage** (`/storage`).
-  - **More**: `Siri Shortcuts`, `Settings` (incl. `Appearance & Style` & `Notes & Transcripts`), `Tools` (incl. Direct URL Import & Refresh All Podcast Artwork), `iCloud Backup` (iOS) / `Google Backup` (Android), `Pear P2P Sync`, `Notes & Transcripts` (`/settings/notes`), `Help & Feedback`, `spruceapp.fm` website link, plus centered `Storage Summary` footer (`Spruce v1.0.0`).
+  - **More**: `Siri Shortcuts`, `Appearance & Style`, `Settings` (`/settings/global`), `Tools` (OPML export, media and direct URL import, full JSON backup and restore, Refresh All Podcast Artwork, storage and listening statistics), `iCloud Backup` (iOS) / `Google Backup` (Android), `Device Sync` (`/settings/sync`), `Notes & Transcripts` (`/settings/notes`), `Archive` (`/settings/archive`: archived shows to open, search or jump to; play, download back or delete each episode; settings below), `Help & Feedback`, `spruceapp.fm` website link, plus centered `Storage Summary` footer (`Spruce v1.0.0 • Free & Open-Source`).
 - **Swipe-Left to Delete Downloads (`src/components/SwipeToDeleteRow.tsx`, `swipeMath.ts`)**: Horizontal-only RNGH 3 pan gesture (`activeOffsetX([-14, 14])`, `failOffsetY([-10, 10])`) preserving smooth vertical scroll, single-open-row coordination, haptics, and full-swipe deletion across `EpisodeRow`, `Downloads`, `Offline Storage`, and `Podcasts`.
-- **Typography & Appearance Studio (`src/app/settings/appearance.tsx`, `src/theme/themeModel.ts`)**: Clean native system typography with medium headings and `tabular-nums` timers, plus 7 one-tap Style Combos, 6 Base Themes (`Spruce Forest`, etc.), and 8 Accent Tints (`Spruce Green`, etc.) applied live across `usePineTheme()`, `player.tsx`, and native `MPVolumeView`.
+- **Typography & Appearance Studio (`src/app/settings/appearance.tsx`, `src/theme/themeModel.ts`)**: Native Apple **San Francisco (`SF Pro`)** typography on iOS (native system sans on Android, zero custom fonts, iOS HIG scale/weights via `PINE_TYPOGRAPHY`, zero manual negative `letterSpacing`, `tabular-nums` timers), plus 7 one-tap Style Combos, 6 Base Themes (`Spruce Forest`, etc.), and 8 Accent Tints (`Spruce Green`, etc.) applied live across `usePineTheme()`, `player.tsx`, and native `MPVolumeView`.
 - **Persistent MiniPlayerBar**: Visible on tab screens and pushed detail screens (`/podcast/[id]`, `/playlist/[id]`, `/episode/[id]`, `/note/[id]`, `/storage`, `/settings/*`), honoring `showRemainingTime`, `end_of_chapter` sleep label, active Smart Speed `⚡` indicator, and episode-to-podcast artwork fallback.
 
 ### Full-Screen Player (`src/app/player.tsx`), Video Podcasts, Smart Speed, Smart Skip & Voice Boost
@@ -29,8 +55,8 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
   - Three modes: **`Auto`** (default — automatically seeks past detected ad segments and shows a 6-second `Skipped Ad · Undo` pill with manual-rewind dismiss guard), **`Manual`** (shows a floating `Skip Ad ⏭` button whenever playback enters an ad segment), and **`Off`**.
   - Resolves ad segments from O(1) audio-fingerprint timestamp lookup (`audioHash` + `episodeKey`), episode chapters, and local transcript cues, configurable globally and per-podcast.
 - **2-Stage Bidirectional Voice Boost & Leveling (`scripts/patch-expo-audio-voice-boost.js`, `src/engine/playback/voiceBoost.ts`)**:
-  - iOS (`PINE_VOICE_BOOST_DSP_V4` in `AudioTapProcessor.m`): real-time speech-gated AGC (`-16 dBFS` target, `-12 dB`..`+14 dB` range with `-50 dBFS` noise freeze) + Vocal EQ + `-1.0 dBFS` limiter on audio tracks (`AVMediaTypeAudio`, atomic teardown).
-  - Android (`PineSystemVolumeModule.kt`): native `DynamicsProcessing` + `LoudnessEnhancer` with `MODIFY_AUDIO_SETTINGS`.
+  - iOS (`PINE_VOICE_BOOST_DSP_V6` in `AudioTapProcessor.m`, real-time-safe C tap): real-time speech-gated AGC (`-16 dBFS` target, `-12 dB`..`+14 dB` range with `-50 dBFS` noise freeze) + Vocal EQ + `-1.0 dBFS` limiter on audio tracks (`AVMediaTypeAudio`, atomic teardown).
+  - Android (`PineSystemVolumeModule.kt`): native `DynamicsProcessing` (API 28+), falling back to `LoudnessEnhancer`, attached only to the active player's own audio session (never the global session 0; falls back to the JS leveler).
 - **Native Hardware Volume & AirPlay (`modules/pine-system-volume/`)**: Real system volume slider (iOS `MPVolumeView` / Android `AudioManager.STREAM_MUSIC`) + native `AVRoutePickerView` AirPlay route picker.
 
 ### Notes & Transcripts (`src/engine/notes/`, `src/app/(tabs)/notes.tsx`, `src/app/note/[id].tsx`, `src/app/settings/notes.tsx`)
@@ -46,7 +72,7 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
 - **Pear / Holepunch P2P Sync** (`workers/pear-sync.js`, `src/app/settings/sync.tsx`): Live multi-device sync across iOS & Android (`spruce://pair?key=...` + legacy `pine://pair`) with zero servers.
 
 ### Complete Settings Reference (`src/app/settings/global.tsx`)
-- **Notes & Transcripts**: Top-level navigation to `/settings/notes` (credits balance + `Add Credits`, auto-transcribe, AI search, skip private feeds, and per-podcast `Podcasts to Transcribe` toggles).
+- **Notes & Transcripts**: `Notes & Transcripts` and `Archive Podcasts` rows. `/settings/notes` has the credits balance + `Add Credits`, auto-transcribe, AI search, skip private feeds, and per-podcast `Podcasts to Transcribe` toggles.
 - **Automatic Feed Refreshing**: `Wi-Fi Only`, `Scheduled` (`Manual`, `15m`–`Daily`), `Adaptive Smart Cadence`.
 - **New Episodes Action**: `Download All New` (capped to latest 1 on initial subscribe), `Download Latest 1/3/5`, `Do Nothing (Manual)`, `Playable Downloads`.
 - **Episodes to Keep**: `All Unplayed`, `Keep 1–20 Episodes`, `Auto-Delete Played` (`Never`..`30 Days`).
@@ -54,17 +80,29 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
 - **Player**: `Stream On Wi-Fi Only`, `Continuous Play`, `Loop Lists`, `Priority Play`, `Playback Speed`, `Trim Silence (Smart Speed)` + strength (`Gentle | Balanced | Strong`), `Smart Skip` (`Auto | Manual | Off`), `Voice Boost`, `Resume-Back on Unpause`, `Mark Played Threshold`, `Start at` (Skip Intro), `Finish early` (Skip Outro), `Force Landscape Video`, `Lock Screen Artwork`, `Show Actions Button`, `Gestures`, `Single-Finger Swipe Skip`, `Media-Skip Intervals`, `Remote Media Skip`.
 - **Volume Adjustment**: `-3` to `+3` slider with live readout (`0` = unity `1.0`).
 - **Local Episodes Sort**: `Sort by Date Ascending` / `Descending`.
-- **Miscellaneous**: `Appearance & Style`, `List Density`, `Show Episode Descriptions`, `Show Remaining Time`, `Local Notifications`, `Icon Badge`, `Podcast Discovery Region`, `Podcast Directory (Podcast Index)`, `Haptic Feedback`.
+- **Miscellaneous**: `Appearance & Style`, `List Density`, `Show Episode Descriptions`, `Show Remaining Time`, `Local Notifications`, `Icon Badge`, `Podcast Discovery Region`, `Haptic Feedback`. There is no Podcast Index key setting; the app uses the notes-server directory proxy or a build-time key.
+- **Search**: `Super Search` (default on): when online, only the typed words go to spruceapp.fm for related words, and related shows, episodes and notes appear below the direct matches. All search works offline ([modules/search.md](modules/search.md)).
+
+---
+
+## Brand Typography
+
+Spruce uses **Apple San Francisco (`SF Pro`)** as its sole brand typeface across the app, website, and marketing assets. Do not substitute Inter, Helvetica, Arial, Roboto, Google Fonts, or custom third-party display fonts.
+
+- **Mobile App (`src/theme/themeModel.ts`)**: Zero bundled custom fonts — standard UI text leaves `fontFamily` unset so iOS renders native **San Francisco (`SF Pro`)** through CoreText and Android falls back cleanly to its native system sans. `PINE_TYPOGRAPHY` defines iOS HIG sizes/weights (`screenHeader`, `sectionHeading`, `rowTitle`, `displayTitle`) with `tabular-nums` for timers/durations/counts and zero manual negative `letterSpacing` so CoreText preserves San Francisco's optical tracking tables. Monospace (`Menlo` on iOS / `monospace` on Android) is reserved for invoices, keys, and code.
+- **Website (`website/styles.css`)**: `--font: -apple-system, system-ui, "SF Pro Text", "Segoe UI", Verdana, sans-serif` (Apple San Francisco on Apple devices with native system fallbacks elsewhere; zero external webfont loads).
+- **App Store Connect & Marketing Graphics (`assets/app-store/`)**: Render all creative text with authentic Apple **San Francisco** (`SF Pro Display` / `SF Pro Text` via macOS `/System/Library/Fonts/SFNS.ttf` or `-apple-system` in WebKit/Safari/CoreText).
 
 ---
 
 ## Native Build Notes (Xcode 26.2 / Swift 6.2, CNG & Zapstore)
 
-- `postinstall` automatically runs `scripts/patch-expo-jsi-swift62.js` (Xcode 26.2 / Swift 6.2 fix) AND `scripts/patch-expo-audio-voice-boost.js` (`PINE_VOICE_BOOST_DSP_V4` CoreAudio Voice Boost + Smart Speed stereo tap).
+- `postinstall` automatically runs `scripts/patch-expo-jsi-swift62.js` (Xcode 26.2 / Swift 6.2 fix) AND `scripts/patch-expo-audio-voice-boost.js` (`PINE_VOICE_BOOST_DSP_V6` CoreAudio Voice Boost + Smart Speed stereo tap; anchored, idempotent, and exits non-zero when an anchor no longer matches).
 - `modules/pine-system-volume/` is autolinked via `expo-modules-autolinking` on both iOS and Android (hardware volume, AirPlay, Android DynamicsProcessing/LoudnessEnhancer, and on-device voice search).
 - `plugins/withCloudBackup.js` configures Android Auto Backup (`allowBackup`, `pine_backup_rules.xml`, `pine_data_extraction_rules.xml` backing up `pine_cloud_backup.json`, `pine_notes.db*`, `pine_notes/`, and the anonymous credit key while excluding `pine_podcasts.db*`, downloaded media, Pear storage, and `SecureStore`), Android 11+ `<queries>` (10 Lightning wallet schemes + `obsidian` + `RecognitionService`), and iOS `AppDelegate.swift` `isExcludedFromBackup = true` for `pine_podcasts.db*`, downloaded media, and Pear storage.
 - `app.json` configures `name: "Spruce"`, `slug: "spruce"`, `scheme: ["spruce", "pine"]`, bundle/package `com.spruceapp.player`, `expo-notifications` (`enableRemoteNotifications: false`), iOS `NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription`, `LSApplicationQueriesSchemes` (Lightning wallets + `obsidian`), and `CFBundleDocumentTypes` / `UTImportedTypeDeclarations` for `.opml` / `.xml` / `.json` / audio & video handoff.
-- `zapstore.yaml` & `CHANGELOG.md` drive Zapstore Android release publishing (`zsp publish -q`).
+- `modules/spruce-carplay/` (iOS only) and `plugins/withCarPlay.js` add Apple CarPlay Audio. The `com.apple.developer.carplay-audio` entitlement is added only with `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1` or `enableEntitlement: true` (see [modules/carplay.md](modules/carplay.md)).
+- `zapstore.yaml` & `CHANGELOG.md` drive Zapstore Android release publishing (`zsp publish -q`; the repo does not script this step, see [setup.md](setup.md)).
 
 ```bash
 npm install --legacy-peer-deps

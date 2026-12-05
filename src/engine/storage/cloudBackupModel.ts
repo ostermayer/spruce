@@ -17,12 +17,17 @@ import {
   Podcast,
 } from '../../models/types';
 import { normalizeFeedUrl } from '../utils/formatters';
-import {
-  isValidUnlockReceipt,
-  UnlockReceipt,
-} from '../unlock/zapstoreUnlockModel';
 
 export const CLOUD_BACKUP_FILENAME = 'pine_cloud_backup.json';
+/**
+ * Read order after an interrupted write: the main file, then the previous snapshot kept
+ * while the new one is moved in, then a fully written temp file that was never moved.
+ */
+export const CLOUD_BACKUP_READ_ORDER = [
+  CLOUD_BACKUP_FILENAME,
+  `${CLOUD_BACKUP_FILENAME}.bak`,
+  `${CLOUD_BACKUP_FILENAME}.tmp`,
+] as const;
 
 export interface CloudBackupEpisodeState {
   podcastFeedUrl: string;
@@ -50,7 +55,6 @@ export interface CloudBackupSnapshot {
   podcasts?: Podcast[];
   playlists?: Playlist[];
   episodeStates?: CloudBackupEpisodeState[];
-  unlockReceipt?: UnlockReceipt;
   notesCreditKey?: string;
 }
 
@@ -81,7 +85,8 @@ export function buildCloudBackupSnapshot(params: {
   podcasts: Podcast[];
   episodes: Episode[];
   playlists: Playlist[];
-  unlockReceipt?: UnlockReceipt | null;
+  /** Restored states whose episode is not in the library yet; kept so a rewrite never drops them. */
+  pendingEpisodeStates?: CloudBackupEpisodeState[];
   notesCreditKey?: string | null;
   nowMs?: number;
 }): CloudBackupSnapshot {
@@ -141,7 +146,7 @@ export function buildCloudBackupSnapshot(params: {
         }))
     : undefined;
 
-  const episodeStates: CloudBackupEpisodeState[] | undefined = cfg.episodes.enabled
+  const liveEpisodeStates: CloudBackupEpisodeState[] | undefined = cfg.episodes.enabled
     ? params.episodes
         .filter(
           (ep) =>
@@ -149,7 +154,9 @@ export function buildCloudBackupSnapshot(params: {
             (ep.positionMs > 0 ||
               ep.isPlayed ||
               ep.isStarred ||
-              ep.bookmarks.length > 0)
+              ep.bookmarks.length > 0 ||
+              // A Mark Unplayed on an older episode leaves only its revision behind.
+              (ep.updatedAt ?? 0) > 0)
         )
         .map((ep) => ({
           podcastFeedUrl: feedUrlByPodcastId.get(ep.podcastId)!,
@@ -163,6 +170,9 @@ export function buildCloudBackupSnapshot(params: {
           bookmarks: ep.bookmarks,
           updatedAt: ep.updatedAt,
         }))
+    : undefined;
+  const episodeStates = liveEpisodeStates
+    ? withPendingStates(liveEpisodeStates, params.pendingEpisodeStates ?? [])
     : undefined;
 
   const playlists: Playlist[] | undefined = cfg.playlists.enabled
@@ -196,11 +206,52 @@ export function buildCloudBackupSnapshot(params: {
     podcasts: sanitizedPodcasts,
     playlists,
     episodeStates,
-    unlockReceipt: isValidUnlockReceipt(params.unlockReceipt)
-      ? params.unlockReceipt
-      : undefined,
     notesCreditKey: sanitizeNotesCreditKey(params.notesCreditKey),
   };
+}
+
+/**
+ * Waiting states stay in the snapshot even for shows not subscribed yet (an episodes-only
+ * restore, a show that failed to subscribe). Unsubscribing removes them explicitly.
+ */
+function withPendingStates(
+  live: CloudBackupEpisodeState[],
+  pending: CloudBackupEpisodeState[]
+): CloudBackupEpisodeState[] {
+  const liveKeys = new Set(live.map((st) => `${st.podcastFeedUrl}::${st.guid}`));
+  const extra = pending
+    .map((st) => ({ ...st, podcastFeedUrl: normalizeFeedUrl(st.podcastFeedUrl) }))
+    .filter((st) => !liveKeys.has(`${st.podcastFeedUrl}::${st.guid}`));
+  return [...live, ...extra];
+}
+
+/** First candidate text that parses as a snapshot, in `CLOUD_BACKUP_READ_ORDER`. */
+export function pickFirstValidSnapshot(
+  candidates: (string | null | undefined)[]
+): CloudBackupSnapshot | null {
+  for (const text of candidates) {
+    if (!text?.trim()) continue;
+    try {
+      return parseCloudBackupSnapshot(text);
+    } catch {
+      // A truncated or foreign file: try the next candidate.
+    }
+  }
+  return null;
+}
+
+/**
+ * A restored credit key replaces the local one only when the local key is missing or its
+ * live balance was checked and is zero. An unverified cached zero never counts as empty.
+ */
+export function shouldAdoptRestoredCreditKey(params: {
+  restoredKey: string;
+  localKey: string | null | undefined;
+  localLiveBalanceMicros: number | null;
+}): boolean {
+  if (!params.localKey) return true;
+  if (params.localKey === params.restoredKey) return false;
+  return params.localLiveBalanceMicros === 0;
 }
 
 export function serializeCloudBackupSnapshot(snapshot: CloudBackupSnapshot): string {
@@ -239,9 +290,6 @@ export function parseCloudBackupSnapshot(jsonText: string): CloudBackupSnapshot 
   }
 
   const parsed = obj as unknown as CloudBackupSnapshot;
-  if (parsed.unlockReceipt !== undefined && !isValidUnlockReceipt(parsed.unlockReceipt)) {
-    parsed.unlockReceipt = undefined;
-  }
   parsed.notesCreditKey = sanitizeNotesCreditKey(parsed.notesCreditKey);
   return parsed;
 }
@@ -280,15 +328,7 @@ export function shouldAutoRestoreCloudBackup(params: {
       Array.isArray(snapshot.episodeStates) &&
       snapshot.episodeStates.length > 0
   );
-  const hasUnlockReceipt = isValidUnlockReceipt(snapshot.unlockReceipt);
   const hasNotesCreditKey = Boolean(sanitizeNotesCreditKey(snapshot.notesCreditKey));
 
-  return (
-    hasPodcasts ||
-    hasCustomPlaylists ||
-    hasSettings ||
-    hasEpisodes ||
-    hasUnlockReceipt ||
-    hasNotesCreditKey
-  );
+  return hasPodcasts || hasCustomPlaylists || hasSettings || hasEpisodes || hasNotesCreditKey;
 }

@@ -15,6 +15,7 @@ import {
   AutoDeletePlayedMode,
   AutoDownloadMode,
   EpisodesToKeepMode,
+  GlobalSettings,
   RowDensity,
   SmartSkipMode,
   SmartSpeedLevel,
@@ -26,12 +27,20 @@ import {
   SettingsRow,
 } from '../../components/DowncastUI';
 import { formatSpeed } from '../../engine/utils/formatters';
+import { skipTrimValueLabel, stepperButtonLabels } from '../../engine/utils/uiLabels';
+import {
+  clampVolumeAdjustment,
+  formatVolumeAdjustment,
+  VOLUME_ADJUSTMENT_MAX,
+  VOLUME_ADJUSTMENT_MIN,
+} from '../../engine/playback/volumeAdjustment';
 import { requestNotificationPermissionIfNeeded } from '../../engine/refresh/backgroundTask';
 import {
   formatUsdFromMicros,
   isPodcastExcludedFromNotes,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { useReadableContentStyle } from '../../components/safeLayout';
 
 type SettingsPicker =
   | null
@@ -118,15 +127,23 @@ const REGION_OPTIONS = [
   { code: 'jp', label: 'Japan' },
 ];
 
+const SKIP_TRIM_STEP_SECONDS = 15;
+const SKIP_TRIM_MAX_SECONDS = 600;
+
 function StepperControl({
+  settingName,
+  valueLabel,
   onDecrement,
   onIncrement,
   theme,
 }: {
+  settingName: string;
+  valueLabel: string;
   onDecrement: () => void;
   onIncrement: () => void;
   theme: ReturnType<typeof usePineTheme>;
 }) {
+  const labels = stepperButtonLabels(settingName);
   return (
     <View
       style={[
@@ -136,11 +153,25 @@ function StepperControl({
         },
       ]}
     >
-      <TouchableOpacity onPress={onDecrement} style={styles.stepperBtn} hitSlop={6}>
+      <TouchableOpacity
+        onPress={onDecrement}
+        style={styles.stepperBtn}
+        hitSlop={6}
+        accessibilityRole="button"
+        accessibilityLabel={labels.decrease}
+        accessibilityValue={{ text: valueLabel }}
+      >
         <Text style={[styles.stepperSymbol, { color: theme.colors.text }]}>−</Text>
       </TouchableOpacity>
       <View style={[styles.stepperSep, { backgroundColor: theme.colors.separator }]} />
-      <TouchableOpacity onPress={onIncrement} style={styles.stepperBtn} hitSlop={6}>
+      <TouchableOpacity
+        onPress={onIncrement}
+        style={styles.stepperBtn}
+        hitSlop={6}
+        accessibilityRole="button"
+        accessibilityLabel={labels.increase}
+        accessibilityValue={{ text: valueLabel }}
+      >
         <Text style={[styles.stepperSymbol, { color: theme.colors.text }]}>+</Text>
       </TouchableOpacity>
     </View>
@@ -162,6 +193,7 @@ export default function GlobalSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
   const podcasts = usePineStore((s) => s.podcasts);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
+  const previewRetentionCleanup = usePineStore((s) => s.previewRetentionCleanup);
   const notesWallet = usePineNotesStore((s) => s.wallet);
   const notesExcludedFeedUrls = usePineNotesStore(
     (s) => s.preferences.excludedFeedUrls
@@ -170,6 +202,7 @@ export default function GlobalSettingsScreen() {
     (s) => s.archivePreferences?.enabled ?? false
   );
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   const notesExcludedCount = useMemo(
     () =>
@@ -186,7 +219,30 @@ export default function GlobalSettingsScreen() {
 
   const [picker, setPicker] = useState<SettingsPicker>(null);
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
-  const displayedVolume = volumeDraft ?? settings.volumeAdjustment;
+  // Older saves may hold +1..+3, which play exactly like 0.
+  const displayedVolume = clampVolumeAdjustment(volumeDraft ?? settings.volumeAdjustment);
+
+  /** A retention value deletes downloads as soon as it is saved, so say how many first. */
+  const saveRetentionSetting = (
+    patch: Pick<Partial<GlobalSettings>, 'episodesToKeepDefault' | 'autoDeletePlayedDefault'>
+  ) => {
+    const save = () => {
+      updateGlobalSettings(patch).catch(() => {});
+    };
+    const count = previewRetentionCleanup({ globalPatch: patch }).length;
+    if (count === 0) {
+      save();
+      return;
+    }
+    Alert.alert(
+      `Delete ${count} download${count === 1 ? '' : 's'} now?`,
+      'This setting removes these downloaded episodes from this device right away. Played state and subscriptions are kept.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: save },
+      ]
+    );
+  };
 
   const formatSavedShort = (sec: number) => {
     const s = Math.max(0, Math.round(sec));
@@ -228,15 +284,21 @@ export default function GlobalSettingsScreen() {
         ? 'Balanced trims moderate pauses while keeping natural rhythm'
         : 'Gentle preserves natural pacing with zero voice clipping';
 
+  const clampSkipTrim = (seconds: number) =>
+    Math.max(0, Math.min(SKIP_TRIM_MAX_SECONDS, seconds));
+
   const adjustIntro = (delta: number) => {
-    const next = Math.max(0, Math.min(600, settings.defaultSkipIntroSeconds + delta));
+    const next = clampSkipTrim(settings.defaultSkipIntroSeconds + delta);
     updateGlobalSettings({ defaultSkipIntroSeconds: next }).catch(() => {});
   };
 
   const adjustOutro = (delta: number) => {
-    const next = Math.max(0, Math.min(600, settings.defaultSkipOutroSeconds + delta));
+    const next = clampSkipTrim(settings.defaultSkipOutroSeconds + delta);
     updateGlobalSettings({ defaultSkipOutroSeconds: next }).catch(() => {});
   };
+
+  const skipIntroValue = skipTrimValueLabel(settings.defaultSkipIntroSeconds);
+  const skipOutroValue = skipTrimValueLabel(settings.defaultSkipOutroSeconds);
 
   const getPicker = (): { title: string; items: ActionSheetItem[] } => {
     switch (picker) {
@@ -264,7 +326,7 @@ export default function GlobalSettingsScreen() {
           items: KEEP_OPTIONS.map((o) => ({
             label: o.label,
             selected: settings.episodesToKeepDefault === o.val,
-            onPress: () => updateGlobalSettings({ episodesToKeepDefault: o.val }),
+            onPress: () => saveRetentionSetting({ episodesToKeepDefault: o.val }),
           })),
         };
       case 'autoDelete':
@@ -273,7 +335,7 @@ export default function GlobalSettingsScreen() {
           items: AUTO_DEL_OPTIONS.map((o) => ({
             label: o.label,
             selected: settings.autoDeletePlayedDefault === o.val,
-            onPress: () => updateGlobalSettings({ autoDeletePlayedDefault: o.val }),
+            onPress: () => saveRetentionSetting({ autoDeletePlayedDefault: o.val }),
           })),
         };
       case 'concurrent':
@@ -420,7 +482,7 @@ export default function GlobalSettingsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, readableContent]}
     >
       {/* NOTES & TRANSCRIPTS */}
       <GroupedSection title="Notes & Transcripts" theme={theme}>
@@ -434,8 +496,8 @@ export default function GlobalSettingsScreen() {
         />
         <SettingsRow
           icon="archive-outline"
-          title="Archive Podcasts"
-          subtitle="Back up episodes privately across feeds"
+          title="Archive"
+          subtitle="A private copy of episodes you download"
           value={archiveEnabled ? 'On' : 'Off'}
           onPress={() => router.push('/settings/archive')}
           isLast
@@ -446,7 +508,7 @@ export default function GlobalSettingsScreen() {
       {/* AUTOMATIC FEED REFRESHING (Screenshot 11) */}
       <GroupedSection
         title="Automatic Feed Refreshing"
-        footer="Uses native iOS BGTaskScheduler / Android WorkManager, HTTP ETag/304 conditional checks, and adaptive per-show cadence so new episodes arrive fast without draining battery."
+        footer="New episodes arrive on their own in the background, with little battery or data use."
         theme={theme}
       >
         <SettingsRow
@@ -461,8 +523,8 @@ export default function GlobalSettingsScreen() {
           theme={theme}
         />
         <SettingsRow
-          title="Adaptive Smart Cadence"
-          subtitle="Faster for active shows, daily for dormant shows"
+          title="Smart Refresh Timing"
+          subtitle="Checks inactive shows once a day to save battery"
           switchValue={settings.adaptiveRefreshEnabled}
           onSwitchChange={(v) => updateGlobalSettings({ adaptiveRefreshEnabled: v })}
           isLast
@@ -684,32 +746,30 @@ export default function GlobalSettingsScreen() {
           theme={theme}
         />
         <SettingsRow
-          title={
-            settings.defaultSkipIntroSeconds > 0
-              ? `Start at +${settings.defaultSkipIntroSeconds}s`
-              : 'Start at beginning'
-          }
+          title="Skip Intro"
+          value={skipIntroValue}
           showChevron={false}
           rightElement={
             <StepperControl
-              onDecrement={() => adjustIntro(-15)}
-              onIncrement={() => adjustIntro(15)}
+              settingName="Skip Intro"
+              valueLabel={skipIntroValue}
+              onDecrement={() => adjustIntro(-SKIP_TRIM_STEP_SECONDS)}
+              onIncrement={() => adjustIntro(SKIP_TRIM_STEP_SECONDS)}
               theme={theme}
             />
           }
           theme={theme}
         />
         <SettingsRow
-          title={
-            settings.defaultSkipOutroSeconds > 0
-              ? `Finish ${settings.defaultSkipOutroSeconds}s early`
-              : 'Finish at end'
-          }
+          title="Skip Outro"
+          value={skipOutroValue}
           showChevron={false}
           rightElement={
             <StepperControl
-              onDecrement={() => adjustOutro(-15)}
-              onIncrement={() => adjustOutro(15)}
+              settingName="Skip Outro"
+              valueLabel={skipOutroValue}
+              onDecrement={() => adjustOutro(-SKIP_TRIM_STEP_SECONDS)}
+              onIncrement={() => adjustOutro(SKIP_TRIM_STEP_SECONDS)}
               theme={theme}
             />
           }
@@ -729,6 +789,7 @@ export default function GlobalSettingsScreen() {
         />
         <SettingsRow
           title="Show Actions Button"
+          subtitle="Adds an episode menu button to the top of the player"
           switchValue={settings.showActionsButton}
           onSwitchChange={(v) => updateGlobalSettings({ showActionsButton: v })}
           theme={theme}
@@ -777,32 +838,31 @@ export default function GlobalSettingsScreen() {
         <View style={styles.volumeWrap}>
           <View style={styles.volumeRow}>
             <Text style={[styles.volumeBound, { color: theme.colors.textSecondary }]}>
-              -3
+              {VOLUME_ADJUSTMENT_MIN}
             </Text>
             <Slider
               style={{ flex: 1, marginHorizontal: 8 }}
-              minimumValue={-3}
-              maximumValue={3}
+              minimumValue={VOLUME_ADJUSTMENT_MIN}
+              maximumValue={VOLUME_ADJUSTMENT_MAX}
               step={1}
               value={displayedVolume}
               minimumTrackTintColor={theme.colors.accent}
               maximumTrackTintColor={theme.colors.scrubberTrack}
-              onValueChange={(val) => setVolumeDraft(Math.round(val))}
+              accessibilityLabel="Volume Adjustment"
+              onValueChange={(val) => setVolumeDraft(clampVolumeAdjustment(val))}
               onSlidingComplete={(val) => {
-                const rounded = Math.round(val);
                 setVolumeDraft(null);
-                updateGlobalSettings({ volumeAdjustment: rounded }).catch(() => {});
+                updateGlobalSettings({ volumeAdjustment: clampVolumeAdjustment(val) }).catch(
+                  () => {}
+                );
               }}
             />
             <Text style={[styles.volumeBound, { color: theme.colors.textSecondary }]}>
-              +3
+              {VOLUME_ADJUSTMENT_MAX}
             </Text>
           </View>
           <Text style={[styles.volumeValue, { color: theme.colors.text }]}>
-            Current Value:{' '}
-            {displayedVolume > 0
-              ? `+${displayedVolume}`
-              : String(displayedVolume)}
+            Current Value: {formatVolumeAdjustment(displayedVolume)}
           </Text>
         </View>
       </GroupedSection>
@@ -876,6 +936,20 @@ export default function GlobalSettingsScreen() {
           title="Haptic Feedback"
           switchValue={settings.hapticFeedback}
           onSwitchChange={(v) => updateGlobalSettings({ hapticFeedback: v })}
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
+
+      <GroupedSection
+        title="Search"
+        footer="Super Search finds related shows and episodes when you're online. Only the words you type are sent to spruceapp.fm. Your library never leaves your phone."
+        theme={theme}
+      >
+        <SettingsRow
+          title="Super Search"
+          switchValue={settings.superSearch}
+          onSwitchChange={(v) => updateGlobalSettings({ superSearch: v })}
           isLast
           theme={theme}
         />

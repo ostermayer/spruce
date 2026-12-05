@@ -18,6 +18,11 @@ import {
   readTextFileFromUri,
   shareTextAsFile,
 } from '../../engine/downloads/downloadManager';
+import { runBackupRestoreFlow } from '../../components/backupRestoreFlow';
+import { useReadableContentStyle } from '../../components/safeLayout';
+
+const CLEANUP_FAILED_TITLE = 'Cleanup Failed';
+const CLEANUP_FAILED_MESSAGE = 'Some downloads may not have been deleted. Try again.';
 
 /**
  * Exact Downcast `More → Tools` Screen:
@@ -35,15 +40,16 @@ export default function ToolsScreen() {
   const importMediaFromUrl = usePineStore((s) => s.importMediaFromUrl);
   const playEpisode = usePineStore((s) => s.playEpisode);
   const exportFullBackupJson = usePineStore((s) => s.exportFullBackupJson);
-  const importFullBackupJson = usePineStore((s) => s.importFullBackupJson);
   const refreshAllArtwork = usePineStore((s) => s.refreshAllArtwork);
   const deleteAllPlayedDownloads = usePineStore((s) => s.deleteAllPlayedDownloads);
   const deleteAllDownloads = usePineStore((s) => s.deleteAllDownloads);
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   const [busyOpml, setBusyOpml] = useState(false);
   const [busyMedia, setBusyMedia] = useState(false);
   const [busyBackup, setBusyBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
   const [opmlProgress, setOpmlProgress] = useState<{ done: number; total: number } | null>(
     null
   );
@@ -106,17 +112,27 @@ export default function ToolsScreen() {
         copyToCacheDirectory: true,
       });
       if (picked.canceled || !picked.assets || picked.assets.length === 0) return;
+      // One bad file must not stop the rest of the batch.
+      let imported = 0;
+      const failedNames: string[] = [];
       for (const asset of picked.assets) {
-        await importLocalMediaFile({
-          uri: asset.uri,
-          name: asset.name,
-          mimeType: asset.mimeType,
-          size: asset.size,
-        });
+        try {
+          await importLocalMediaFile({
+            uri: asset.uri,
+            name: asset.name,
+            mimeType: asset.mimeType,
+            size: asset.size,
+          });
+          imported++;
+        } catch {
+          failedNames.push(asset.name);
+        }
       }
       Alert.alert(
-        'Media Imported',
-        `Imported ${picked.assets.length} file(s) into Imported Media.`
+        failedNames.length > 0 ? 'Some files were not imported' : 'Media Imported',
+        failedNames.length > 0
+          ? `Imported ${imported}, failed ${failedNames.length}: ${failedNames.join(', ')}. Check that these are audio or video files.`
+          : `Imported ${imported} file(s) into Imported Media.`
       );
     } catch (err) {
       Alert.alert('Import Failed', err instanceof Error ? err.message : String(err));
@@ -167,6 +183,8 @@ export default function ToolsScreen() {
     }
   };
 
+  const urlDownloadDisabled = importingUrl || !directMediaUrl.trim();
+
   const handleExportBackup = async () => {
     if (busyBackup) return;
     setBusyBackup(true);
@@ -187,30 +205,19 @@ export default function ToolsScreen() {
 
   const handleImportBackup = async () => {
     if (busyBackup) return;
-    setBusyBackup(true);
-    try {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ['application/json', '*/*'],
-        copyToCacheDirectory: true,
-      });
-      if (picked.canceled || !picked.assets?.[0]) return;
-      const text = await readTextFileFromUri(picked.assets[0].uri);
-      const res = await importFullBackupJson(text);
-      Alert.alert(
-        'Backup Restored',
-        `Restored ${res.podcastsRestored} podcast(s) and ${res.playlistsRestored} playlist(s).`
-      );
-    } catch (err) {
-      Alert.alert('Restore Error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyBackup(false);
-    }
+    await runBackupRestoreFlow((busy) => {
+      setBusyBackup(busy);
+      setRestoringBackup(busy);
+    });
   };
 
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, readableContent]}
+      automaticallyAdjustKeyboardInsets
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="interactive"
     >
       <GroupedSection
         title="OPML Subscriptions"
@@ -258,6 +265,7 @@ export default function ToolsScreen() {
             value={directMediaUrl}
             onChangeText={setDirectMediaUrl}
             placeholder="https://example.com/talk.mp3"
+            accessibilityLabel="Media URL"
             placeholderTextColor={theme.colors.textTertiary}
             autoCapitalize="none"
             autoCorrect={false}
@@ -276,6 +284,7 @@ export default function ToolsScreen() {
             value={directMediaTitle}
             onChangeText={setDirectMediaTitle}
             placeholder="Custom title (optional)"
+            accessibilityLabel="Custom title, optional"
             placeholderTextColor={theme.colors.textTertiary}
             editable={!importingUrl}
             style={[
@@ -308,14 +317,15 @@ export default function ToolsScreen() {
           ) : null}
           <TouchableOpacity
             onPress={handleImportMediaFromUrl}
-            disabled={importingUrl || !directMediaUrl.trim()}
+            disabled={urlDownloadDisabled}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: urlDownloadDisabled, busy: importingUrl }}
             style={[
               styles.downloadUrlBtn,
               {
-                backgroundColor:
-                  !importingUrl && directMediaUrl.trim()
-                    ? theme.colors.accent
-                    : theme.colors.border,
+                backgroundColor: urlDownloadDisabled
+                  ? theme.colors.border
+                  : theme.colors.accent,
               },
             ]}
           >
@@ -326,10 +336,9 @@ export default function ToolsScreen() {
               style={[
                 styles.downloadUrlBtnText,
                 {
-                  color:
-                    !importingUrl && directMediaUrl.trim()
-                      ? theme.colors.accentText
-                      : theme.colors.textTertiary,
+                  color: urlDownloadDisabled
+                    ? theme.colors.textTertiary
+                    : theme.colors.accentText,
                 },
               ]}
             >
@@ -349,6 +358,14 @@ export default function ToolsScreen() {
         />
         <SettingsRow
           title="Restore From Backup (.json)"
+          subtitle={
+            restoringBackup ? 'Restoring shows and progress. This can take a minute.' : undefined
+          }
+          rightElement={
+            restoringBackup ? (
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+            ) : undefined
+          }
           onPress={handleImportBackup}
           isLast
           theme={theme}
@@ -404,11 +421,15 @@ export default function ToolsScreen() {
                   text: 'Delete Played',
                   style: 'destructive',
                   onPress: async () => {
-                    const count = await deleteAllPlayedDownloads();
-                    Alert.alert(
-                      'Cleanup Complete',
-                      `Removed ${count} played download(s).`
-                    );
+                    try {
+                      const count = await deleteAllPlayedDownloads();
+                      Alert.alert(
+                        'Cleanup Complete',
+                        `Removed ${count} played download(s).`
+                      );
+                    } catch {
+                      Alert.alert(CLEANUP_FAILED_TITLE, CLEANUP_FAILED_MESSAGE);
+                    }
                   },
                 },
               ]
@@ -431,8 +452,12 @@ export default function ToolsScreen() {
                   text: 'Delete All',
                   style: 'destructive',
                   onPress: async () => {
-                    const count = await deleteAllDownloads();
-                    Alert.alert('Done', `Deleted ${count} file(s).`);
+                    try {
+                      const count = await deleteAllDownloads();
+                      Alert.alert('Done', `Deleted ${count} file(s).`);
+                    } catch {
+                      Alert.alert(CLEANUP_FAILED_TITLE, CLEANUP_FAILED_MESSAGE);
+                    }
                   },
                 },
               ]

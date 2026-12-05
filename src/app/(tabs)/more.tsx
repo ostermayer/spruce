@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { router } from 'expo-router';
+import Constants from 'expo-constants';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
@@ -20,12 +21,16 @@ import {
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { formatFileSize } from '../../engine/utils/formatters';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+
+const SHORTCUTS_TITLE = Platform.OS === 'ios' ? 'Siri Shortcuts' : 'Shortcuts';
+const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
 
 /**
  * Exact Downcast `More` Tab (Screenshot 9):
  *  - Group 1: "Siri Shortcuts"
- *  - Group 2: "Settings", "Tools", "Pear P2P Sync", "Help & Feedback"
- *  - Centered Storage Summary footer: Podcasts, Episodes, Media & Data, Tools ▸ Import, Available, Version
+ *  - Group 2: "Settings", "Tools", "Device Sync", "Help & Feedback"
+ *  - Centered Storage Summary footer: Podcasts, Episodes, Media & Data, Imported files, Available, Version
  */
 export default function MoreTabScreen() {
   const episodes = usePineStore((s) => s.episodes);
@@ -42,6 +47,7 @@ export default function MoreTabScreen() {
   const notesInitialized = usePineNotesStore((s) => s.initialized);
   const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
 
   const notesExcludedCount = useMemo(
     () =>
@@ -127,11 +133,11 @@ export default function MoreTabScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, sidePadding]}
     >
       <GroupedSection theme={theme}>
         <SettingsRow
-          title="Siri Shortcuts"
+          title={SHORTCUTS_TITLE}
           onPress={() => router.push('/settings/shortcuts')}
           isLast
           theme={theme}
@@ -188,7 +194,7 @@ export default function MoreTabScreen() {
           theme={theme}
         />
         <SettingsRow
-          title="Pear P2P Sync"
+          title="Device Sync"
           value={syncValue}
           onPress={() => router.push('/settings/sync')}
           theme={theme}
@@ -200,7 +206,7 @@ export default function MoreTabScreen() {
           theme={theme}
         />
         <SettingsRow
-          title="Archive Podcasts"
+          title="Archive"
           value={notesArchiveEnabled ? 'On' : 'Off'}
           onPress={() => router.push('/settings/archive')}
           theme={theme}
@@ -217,6 +223,7 @@ export default function MoreTabScreen() {
       <TouchableOpacity
         onPress={() => Linking.openURL('https://spruceapp.fm').catch(() => {})}
         style={styles.websiteLinkBtn}
+        accessibilityRole="link"
         accessibilityLabel="Open spruceapp.fm website"
       >
         <Text style={[styles.websiteLinkText, { color: theme.colors.accent }]}>
@@ -244,7 +251,7 @@ export default function MoreTabScreen() {
           </View>
           <View style={styles.storageRow}>
             <Text style={[styles.storageLabel, { color: theme.colors.textSecondary }]}>
-              Tools ▸ Import:
+              Imported files:
             </Text>
             <Text style={[styles.storageVal, { color: theme.colors.text }]}>
               {formatFileSize(summary.importedBytes) || '0 bytes'}
@@ -263,7 +270,7 @@ export default function MoreTabScreen() {
         </View>
 
         <Text style={[styles.versionText, { color: theme.colors.textTertiary }]}>
-          Spruce v1.0.0 • Free &amp; Open-Source
+          Spruce v{APP_VERSION} • Free &amp; Open-Source
         </Text>
       </View>
     </ScrollView>

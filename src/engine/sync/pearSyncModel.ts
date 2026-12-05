@@ -20,7 +20,12 @@ export interface PearSubscriptionRecord {
   feedUrl: string;
   subscribed: boolean;
   title?: string;
+  /** Membership revision: when the show was last subscribed, edited, or (as a tombstone) removed. */
   updatedAt: number;
+  /** Revision of the per-show settings; 0 until the user edits them. Missing on older peers. */
+  settingsUpdatedAt?: number;
+  /** When the user last subscribed on any device. Missing on older peers. */
+  subscribedAt?: number;
   settings?: Omit<PodcastOverrideSettings, 'hasPassword'>;
 }
 
@@ -64,14 +69,19 @@ export interface PearMergeResult {
   feedsToSubscribe: Array<{
     feedUrl: string;
     settings?: PodcastOverrideSettings;
+    /** Settings revision to store with the subscription. */
     updatedAt: number;
+    /** When the remote device subscribed (membership revision). */
+    subscribedAt: number;
   }>;
-  feedsToUnsubscribe: string[];
+  feedsToUnsubscribe: { feedUrl: string; deletedAt: number }[];
   podcastSettingsToUpdate: Array<{
     feedUrl: string;
-    settings: PodcastOverrideSettings;
+    settings: Partial<PodcastOverrideSettings>;
     updatedAt: number;
   }>;
+  /** A peer re-subscribed later; storing that time keeps an older tombstone from winning. */
+  subscribedAtToRaise: { feedUrl: string; subscribedAt: number }[];
   episodeStatesToApply: PearEpisodeStateRecord[];
   playlistsToUpsert: Playlist[];
   playlistIdsToDelete: string[];
@@ -140,6 +150,16 @@ export function formatPearKeyDisplay(syncKey: string): string {
   return `${syncKey.slice(0, 8)}-${syncKey.slice(8, 16)}…${syncKey.slice(-8)}`;
 }
 
+function hasUserEpisodeState(ep: Episode): boolean {
+  return (
+    ep.positionMs > 0 ||
+    ep.isPlayed ||
+    ep.isStarred ||
+    ep.bookmarks.length > 0 ||
+    (ep.updatedAt ?? 0) > 0
+  );
+}
+
 export function buildLocalPearSnapshot(params: {
   deviceId: string;
   podcasts: Podcast[];
@@ -167,7 +187,9 @@ export function buildLocalPearSnapshot(params: {
     const clean = normalizeFeedUrl(pod.feedUrl);
     feedUrlByPodcastId.set(pod.id, clean);
     const { hasPassword: _omit, ...safeSettings } = pod.settings;
-    const updatedAt = pod.updatedAt || pod.subscribedAt || now;
+    // Untouched defaults keep revision 0 so they never beat another device's real edits.
+    const settingsUpdatedAt = pod.updatedAt ?? 0;
+    const updatedAt = Math.max(settingsUpdatedAt, pod.subscribedAt || 0);
     const existing = subscriptions[clean];
     if (!existing || updatedAt >= existing.updatedAt) {
       subscriptions[clean] = {
@@ -175,24 +197,20 @@ export function buildLocalPearSnapshot(params: {
         subscribed: true,
         title: pod.title,
         updatedAt,
+        settingsUpdatedAt,
+        subscribedAt: pod.subscribedAt || 0,
         settings: safeSettings,
       };
     }
   }
 
   // Include both stateful episodes AND explicitly modified episodes (updatedAt > 0),
-  // so marking unplayed / unstarring propagates cleanly via LWW instead of resurrecting!
+  // so marking unplayed / unstarring propagates cleanly via LWW instead of resurrecting.
+  // An untouched episode has revision 0 and is left out, so it can never win over a peer.
   const candidateEpisodes: Array<{ key: string; rec: PearEpisodeStateRecord }> = [];
   for (const ep of params.episodes) {
     const feedUrl = feedUrlByPodcastId.get(ep.podcastId);
-    if (!feedUrl) continue;
-    const hasMeaningfulOrModifiedState =
-      ep.positionMs > 0 ||
-      ep.isPlayed ||
-      ep.isStarred ||
-      ep.bookmarks.length > 0 ||
-      Boolean(ep.updatedAt && ep.updatedAt > 0);
-    if (!hasMeaningfulOrModifiedState) continue;
+    if (!feedUrl || !hasUserEpisodeState(ep)) continue;
 
     const key = `${feedUrl}::${ep.guid}`;
     candidateEpisodes.push({
@@ -206,7 +224,7 @@ export function buildLocalPearSnapshot(params: {
         playedAt: ep.playedAt,
         isStarred: ep.isStarred,
         bookmarks: ep.bookmarks,
-        updatedAt: ep.updatedAt || ep.playedAt || ep.addedAt || now,
+        updatedAt: ep.updatedAt || ep.playedAt || 0,
       },
     });
   }
@@ -227,7 +245,7 @@ export function buildLocalPearSnapshot(params: {
   }
   for (const pl of params.playlists) {
     const existing = playlists[pl.id];
-    const updatedAt = pl.updatedAt || pl.createdAt || now;
+    const updatedAt = pl.updatedAt ?? 0;
     if (!existing || updatedAt >= existing.updatedAt) {
       playlists[pl.id] = {
         id: pl.id,
@@ -275,7 +293,7 @@ function remoteWinsLww<T extends { updatedAt: number }>(
   return canonicalJson(canonProjector(rem)) > canonicalJson(canonProjector(loc));
 }
 
-function mergeBookmarks(
+export function mergeBookmarks(
   a: EpisodeBookmark[],
   b: EpisodeBookmark[],
   deletedBookmarks: Record<string, number>
@@ -306,6 +324,55 @@ function bookmarksEqual(a: EpisodeBookmark[], b: EpisodeBookmark[]): boolean {
   return true;
 }
 
+const subscriptionCanon = (r: PearSubscriptionRecord) => ({
+  feedUrl: normalizeFeedUrl(r.feedUrl),
+  subscribed: Boolean(r.subscribed),
+  settings: r.settings ?? null,
+});
+
+function settingsRevision(rec: PearSubscriptionRecord): number {
+  return rec.settingsUpdatedAt ?? rec.updatedAt;
+}
+
+/**
+ * Both peers are subscribed: settings follow their own revision (so untouched defaults
+ * never win), while membership keeps the newest subscribe time of either side.
+ */
+function mergeSubscribedPair(
+  loc: PearSubscriptionRecord,
+  rem: PearSubscriptionRecord,
+  norm: string
+): {
+  merged: PearSubscriptionRecord;
+  settingsUpdate: PearMergeResult['podcastSettingsToUpdate'][number] | null;
+  subscribedAt: number | null;
+} {
+  const remoteSettingsWin = remoteWinsLww(
+    { ...loc, updatedAt: settingsRevision(loc) },
+    { ...rem, updatedAt: settingsRevision(rem) },
+    subscriptionCanon
+  );
+  const winner = remoteSettingsWin ? rem : loc;
+  const localSubscribedAt = loc.subscribedAt ?? 0;
+  const remoteSubscribedAt = rem.subscribedAt ?? 0;
+  const merged: PearSubscriptionRecord = {
+    ...winner,
+    feedUrl: norm,
+    updatedAt: Math.max(loc.updatedAt, rem.updatedAt),
+    subscribedAt: Math.max(localSubscribedAt, remoteSubscribedAt),
+  };
+  // A newer remote settings revision is stored even when the values are equal, so a
+  // tombstone older than that revision can never unsubscribe the show later.
+  const settingsUpdate = remoteSettingsWin
+    ? { feedUrl: norm, settings: rem.settings ?? {}, updatedAt: settingsRevision(rem) }
+    : null;
+  return {
+    merged,
+    settingsUpdate,
+    subscribedAt: remoteSubscribedAt > localSubscribedAt ? remoteSubscribedAt : null,
+  };
+}
+
 /**
  * Deterministic LWW merge between local and remote Pear snapshots.
  */
@@ -327,17 +394,10 @@ export function mergePearSnapshots(
   const mergedSubscriptions: Record<string, PearSubscriptionRecord> = {
     ...local.subscriptions,
   };
-  const feedsToSubscribe: Array<{
-    feedUrl: string;
-    settings?: PodcastOverrideSettings;
-    updatedAt: number;
-  }> = [];
-  const feedsToUnsubscribe: string[] = [];
-  const podcastSettingsToUpdate: Array<{
-    feedUrl: string;
-    settings: PodcastOverrideSettings;
-    updatedAt: number;
-  }> = [];
+  const feedsToSubscribe: PearMergeResult['feedsToSubscribe'] = [];
+  const feedsToUnsubscribe: PearMergeResult['feedsToUnsubscribe'] = [];
+  const podcastSettingsToUpdate: PearMergeResult['podcastSettingsToUpdate'] = [];
+  const subscribedAtToRaise: PearMergeResult['subscribedAtToRaise'] = [];
   const mergedUnsubTombstones: Record<string, number> = {};
   for (const [k, rec] of Object.entries(local.subscriptions ?? {})) {
     if (!rec.subscribed) mergedUnsubTombstones[normalizeFeedUrl(rec.feedUrl || k)] = rec.updatedAt;
@@ -350,45 +410,31 @@ export function mergePearSnapshots(
     const norm = normalizeFeedUrl(rem.feedUrl);
     const loc = mergedSubscriptions[norm] ?? mergedSubscriptions[key];
 
-    const subCanon = (r: PearSubscriptionRecord) => ({
-      feedUrl: normalizeFeedUrl(r.feedUrl),
-      subscribed: Boolean(r.subscribed),
-      settings: r.settings ?? null,
-    });
-    if (remoteWinsLww(loc, rem, subCanon)) {
-      mergedSubscriptions[norm] = { ...rem, feedUrl: norm };
-      if (rem.subscribed) {
-        delete mergedUnsubTombstones[norm];
-        if (!loc || !loc.subscribed) {
-          feedsToSubscribe.push({
-            feedUrl: norm,
-            settings: rem.settings as PodcastOverrideSettings | undefined,
-            updatedAt: rem.updatedAt,
-          });
-          changed = true;
-        } else if (
-          rem.settings &&
-          JSON.stringify(rem.settings) !== JSON.stringify(loc.settings)
-        ) {
-          podcastSettingsToUpdate.push({
-            feedUrl: norm,
-            settings: rem.settings as PodcastOverrideSettings,
-            updatedAt: rem.updatedAt,
-          });
-          changed = true;
-        }
-      } else {
-        // Persist deletion tombstone even when already absent locally so a 3rd peer can't resurrect it!
-        if ((mergedUnsubTombstones[norm] ?? 0) < rem.updatedAt) {
-          mergedUnsubTombstones[norm] = rem.updatedAt;
-          changed = true;
-        }
-        if (loc?.subscribed) {
-          feedsToUnsubscribe.push(norm);
-          changed = true;
-        }
-      }
+    if (rem.subscribed && loc?.subscribed) {
+      const pair = mergeSubscribedPair(loc, rem, norm);
+      mergedSubscriptions[norm] = pair.merged;
+      if (pair.settingsUpdate) podcastSettingsToUpdate.push(pair.settingsUpdate);
+      if (pair.subscribedAt) subscribedAtToRaise.push({ feedUrl: norm, subscribedAt: pair.subscribedAt });
+      changed = changed || Boolean(pair.settingsUpdate || pair.subscribedAt);
+      continue;
     }
+    if (!remoteWinsLww(loc, rem, subscriptionCanon)) continue;
+
+    mergedSubscriptions[norm] = { ...rem, feedUrl: norm };
+    changed = true;
+    if (rem.subscribed) {
+      delete mergedUnsubTombstones[norm];
+      feedsToSubscribe.push({
+        feedUrl: norm,
+        settings: rem.settings as PodcastOverrideSettings | undefined,
+        updatedAt: settingsRevision(rem),
+        subscribedAt: rem.subscribedAt || rem.updatedAt,
+      });
+      continue;
+    }
+    // Persist deletion tombstone even when already absent locally so a 3rd peer can't resurrect it!
+    mergedUnsubTombstones[norm] = Math.max(mergedUnsubTombstones[norm] ?? 0, rem.updatedAt);
+    if (loc?.subscribed) feedsToUnsubscribe.push({ feedUrl: norm, deletedAt: rem.updatedAt });
   }
 
   const mergedEpisodes: Record<string, PearEpisodeStateRecord> = {
@@ -508,6 +554,7 @@ export function mergePearSnapshots(
     feedsToSubscribe,
     feedsToUnsubscribe,
     podcastSettingsToUpdate,
+    subscribedAtToRaise,
     episodeStatesToApply,
     playlistsToUpsert,
     playlistIdsToDelete,

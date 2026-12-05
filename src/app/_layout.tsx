@@ -1,3 +1,4 @@
+import '../components/installSecureRandom';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -10,6 +11,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import '../components/decorativeIcons';
 import { Stack, router, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
@@ -17,9 +19,10 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../store/usePineStore';
 import { usePineNotesStore } from '../engine/notes/notesService';
-import { usePineTheme } from '../theme/theme';
+import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
 import { MiniPlayerBar } from '../components/MiniPlayerBar';
 import { safeDecodeParam } from '../engine/utils/formatters';
+import { countsAsUnplayed, getBacklogIndex } from '../engine/library/backlog';
 import {
   deleteLocalMediaFile,
   readTextFileFromUri,
@@ -27,9 +30,12 @@ import {
 import { parseOpml } from '../engine/parser/opml';
 import {
   enqueueIncomingUrl,
+  enqueueInitialIncomingUrl,
   registerIncomingUrlListener,
 } from '../engine/utils/incomingFileBus';
 import { startCarPlayBridge } from '../engine/carplay/carplayBridge';
+import { removeLegacyUnlockReceipt } from '../engine/storage/legacyUnlockCleanup';
+import { DismissUndoHud } from '../components/DismissUndoHud';
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
@@ -65,6 +71,13 @@ interface ImportBannerState {
   detail: string;
 }
 
+const SHORTCUTS_SCREEN_TITLE = Platform.OS === 'ios' ? 'Siri Shortcuts' : 'Shortcuts';
+
+// Shortcuts run without any screen to show progress, so a failure must surface here.
+function alertShortcutFailure(err: unknown): void {
+  Alert.alert('Shortcut failed', err instanceof Error ? err.message : String(err));
+}
+
 function handleCustomSchemeLink(url: string) {
   try {
     const parsed = new URL(url);
@@ -79,14 +92,15 @@ function handleCustomSchemeLink(url: string) {
 
     if (host === 'play') {
       if (!store.playback.currentEpisodeId) {
+        const backlog = getBacklogIndex(store.podcasts, store.episodes);
         const firstUnplayed = store.episodes
-          .filter((e) => !e.isPlayed && !e.isArchived)
+          .filter((e) => !e.isArchived && countsAsUnplayed(e, backlog))
           .sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt))[0];
         if (firstUnplayed) {
-          store.playEpisode(firstUnplayed.id).catch(() => {});
+          store.playEpisode(firstUnplayed.id).catch(alertShortcutFailure);
         }
       } else if (!store.playback.isPlaying) {
-        store.togglePlayPause().catch(() => {});
+        store.togglePlayPause().catch(alertShortcutFailure);
       }
       return;
     }
@@ -97,12 +111,12 @@ function handleCustomSchemeLink(url: string) {
     }
 
     if (host === 'next') {
-      store.playNextEpisode().catch(() => {});
+      store.playNextEpisode().catch(alertShortcutFailure);
       return;
     }
 
     if (host === 'previous') {
-      store.playPreviousEpisode().catch(() => {});
+      store.playPreviousEpisode().catch(alertShortcutFailure);
       return;
     }
 
@@ -113,9 +127,9 @@ function handleCustomSchemeLink(url: string) {
           store.playback.durationMs || Number.MAX_SAFE_INTEGER,
           store.playback.positionMs + customSec * 1000
         );
-        store.seekToMs(target).catch(() => {});
+        store.seekToMs(target).catch(alertShortcutFailure);
       } else {
-        store.skipForward().catch(() => {});
+        store.skipForward().catch(alertShortcutFailure);
       }
       return;
     }
@@ -124,9 +138,9 @@ function handleCustomSchemeLink(url: string) {
       const customSec = Number(parsed.searchParams.get('seconds'));
       if (Number.isFinite(customSec) && customSec > 0) {
         const target = Math.max(0, store.playback.positionMs - customSec * 1000);
-        store.seekToMs(target).catch(() => {});
+        store.seekToMs(target).catch(alertShortcutFailure);
       } else {
-        store.skipBackward().catch(() => {});
+        store.skipBackward().catch(alertShortcutFailure);
       }
       return;
     }
@@ -146,7 +160,7 @@ function handleCustomSchemeLink(url: string) {
     if (host === 'set-speed') {
       const rate = Number(parsed.searchParams.get('rate'));
       if (Number.isFinite(rate) && rate >= 0.5 && rate <= 3.0) {
-        store.setPlaybackSpeed(rate, preservePerShowSpeed).catch(() => {});
+        store.setPlaybackSpeed(rate, preservePerShowSpeed).catch(alertShortcutFailure);
       }
       return;
     }
@@ -157,7 +171,7 @@ function handleCustomSchemeLink(url: string) {
           Math.min(3.0, Math.round((store.playback.playbackSpeed + 0.25) * 100) / 100),
           preservePerShowSpeed
         )
-        .catch(() => {});
+        .catch(alertShortcutFailure);
       return;
     }
 
@@ -167,7 +181,7 @@ function handleCustomSchemeLink(url: string) {
           Math.max(0.5, Math.round((store.playback.playbackSpeed - 0.25) * 100) / 100),
           preservePerShowSpeed
         )
-        .catch(() => {});
+        .catch(alertShortcutFailure);
       return;
     }
 
@@ -176,14 +190,16 @@ function handleCustomSchemeLink(url: string) {
         .playPlaylist(pathId)
         .then((ok) => {
           if (ok) router.push('/player');
+          else Alert.alert('Nothing to play', 'This playlist is missing or has no episodes.');
         })
-        .catch(() => {});
+        .catch(alertShortcutFailure);
       return;
     }
 
     if (host === 'play-podcast' && pathId) {
+      const backlog = getBacklogIndex(store.podcasts, store.episodes);
       const eps = store.episodes
-        .filter((e) => e.podcastId === pathId && !e.isPlayed && !e.isArchived)
+        .filter((e) => e.podcastId === pathId && !e.isArchived && countsAsUnplayed(e, backlog))
         .sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt));
       const target =
         eps[0] ??
@@ -194,7 +210,7 @@ function handleCustomSchemeLink(url: string) {
         store
           .playEpisode(target.id)
           .then(() => router.push('/player'))
-          .catch(() => {});
+          .catch(alertShortcutFailure);
       }
       return;
     }
@@ -304,6 +320,7 @@ export default function RootLayout() {
     initialize().finally(() => {
       SplashScreen.hideAsync().catch(() => {});
       usePineNotesStore.getState().initializeNotes().catch(() => {});
+      removeLegacyUnlockReceipt();
     });
     return () => {
       stopCarPlay();
@@ -502,11 +519,7 @@ export default function RootLayout() {
     const unregisterBus = registerIncomingUrlListener(handleIncomingUrl);
 
     Linking.getInitialURL()
-      .then((initialUrl) => {
-        if (initialUrl) {
-          enqueueIncomingUrl(initialUrl);
-        }
-      })
+      .then((initialUrl) => enqueueInitialIncomingUrl(initialUrl ?? null))
       .catch(() => {});
 
     const sub = Linking.addEventListener('url', ({ url }) => {
@@ -525,6 +538,10 @@ export default function RootLayout() {
     if (!initialized) return;
 
     const appSub = AppState.addEventListener('change', (next) => {
+      // The icon badge is seen from the Home Screen, so recount it on the way out.
+      if (next === 'background') {
+        usePineStore.getState().refreshAppIconBadge();
+      }
       if (next === 'active') {
         const state = usePineStore.getState();
         if (state.settings.autoRefreshIntervalMinutes > 0) {
@@ -544,7 +561,10 @@ export default function RootLayout() {
   const headerOpts = {
     headerStyle: { backgroundColor: theme.colors.headerBackground },
     headerTintColor: theme.colors.accent,
-    headerTitleStyle: { color: theme.colors.text, fontWeight: '600' as const },
+    headerTitleStyle: {
+      color: theme.colors.text,
+      ...PINE_TYPOGRAPHY.screenHeader,
+    },
     headerShadowVisible: true,
     contentStyle: { backgroundColor: theme.colors.background },
   };
@@ -566,6 +586,10 @@ export default function RootLayout() {
                   headerShown: false,
                   presentation: 'fullScreenModal',
                   animation: 'slide_from_bottom',
+                  // On iOS a full-screen modal's own view controller sets the status bar, so
+                  // expo-status-bar (root controller) cannot lighten it over the dark player.
+                  // Dismissing the modal hands control back, restoring the previous style.
+                  statusBarStyle: 'light',
                 }}
               />
               <Stack.Screen
@@ -613,7 +637,7 @@ export default function RootLayout() {
               />
               <Stack.Screen
                 name="settings/archive"
-                options={{ title: 'Archive Podcasts', headerBackTitle: 'Back' }}
+                options={{ title: 'Archive', headerBackTitle: 'Back' }}
               />
               <Stack.Screen
                 name="settings/tools"
@@ -628,11 +652,11 @@ export default function RootLayout() {
               />
               <Stack.Screen
                 name="settings/sync"
-                options={{ title: 'Pear P2P Sync', headerBackTitle: 'More' }}
+                options={{ title: 'Device Sync', headerBackTitle: 'More' }}
               />
               <Stack.Screen
                 name="settings/shortcuts"
-                options={{ title: 'Siri Shortcuts', headerBackTitle: 'More' }}
+                options={{ title: SHORTCUTS_SCREEN_TITLE, headerBackTitle: 'More' }}
               />
               <Stack.Screen
                 name="settings/stats"
@@ -645,6 +669,7 @@ export default function RootLayout() {
             </Stack>
           </View>
           <DetailStackMiniPlayer />
+          <DismissUndoHud />
         </View>
 
         {/* Live OPML / Backup / Media Import Progress Overlay */}

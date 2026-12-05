@@ -16,6 +16,7 @@ import {
 } from '../../models/types';
 import {
   buildBasicAuthHeader,
+  decodeHtmlEntities,
   extractCredentialsFromUrl,
   normalizeFeedUrl,
   parseDurationToMs,
@@ -27,6 +28,19 @@ import { parseValueBlockFromNode } from '../v4v/value4value';
 export interface ParsedFeedResult {
   podcast: Podcast;
   episodes: Episode[];
+  /** `<itunes:new-feed-url>`: the publisher moved the feed permanently. */
+  newFeedUrl?: string;
+}
+
+export interface ParseFeedOptions {
+  /** Base for relative URLs when the feed was served from another URL (redirect). */
+  baseUrl?: string;
+  /**
+   * Stored GUID by media URL for this show. An item without a GUID whose media URL is
+   * stored keeps that GUID, so its episode id never changes when the fallback rules or the
+   * feed's other items change.
+   */
+  guidByMediaUrl?: ReadonlyMap<string, string>;
 }
 
 export interface FetchFeedOptions {
@@ -35,6 +49,7 @@ export interface FetchFeedOptions {
   etag?: string;
   lastModified?: string;
   existingPodcastId?: string;
+  guidByMediaUrl?: ReadonlyMap<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -77,6 +92,11 @@ function getText(node: unknown): string {
     if (typeof obj['#text'] === 'number') return String(obj['#text']);
   }
   return '';
+}
+
+/** Display text: feeds often escape typographic characters as numeric references. */
+function getPlainText(node: unknown): string {
+  return decodeHtmlEntities(getText(node));
 }
 
 function getAttr(node: unknown, attr: string): string {
@@ -531,32 +551,34 @@ export function parseTranscript(content: string, mimeType?: string): TranscriptC
 function parseRssFeed(
   channel: Record<string, unknown>,
   feedUrl: string,
-  podcastId: string
+  podcastId: string,
+  options: ParseFeedOptions = {}
 ): ParsedFeedResult {
   const now = Date.now();
-  const title = getText(channel.title) || 'Untitled Podcast';
+  const baseUrl = options.baseUrl ?? feedUrl;
+  const title = getPlainText(channel.title) || 'Untitled Podcast';
   const author =
-    getText(channel['itunes:author']) ||
-    getText(channel['dc:creator']) ||
-    getText(channel.managingEditor) ||
+    getPlainText(channel['itunes:author']) ||
+    getPlainText(channel['dc:creator']) ||
+    getPlainText(channel.managingEditor) ||
     '';
   const rawDesc =
     getText(channel['content:encoded']) ||
     getText(channel.description) ||
     getText(channel['itunes:summary']);
   const description = stripHtmlToText(rawDesc);
-  const artworkUrl = extractImageUrl(channel, feedUrl);
+  const artworkUrl = extractImageUrl(channel, baseUrl);
   const link = getText(channel.link);
   const language = getText(channel.language) || undefined;
   const explicit = parseExplicit(channel['itunes:explicit']);
 
   const categories: string[] = [];
   for (const cat of asArray(channel['itunes:category'])) {
-    const catName = getAttr(cat, 'text') || getText(cat);
+    const catName = decodeHtmlEntities(getAttr(cat, 'text')) || getPlainText(cat);
     if (catName && !categories.includes(catName)) categories.push(catName);
   }
   for (const cat of asArray(channel.category)) {
-    const catName = getText(cat);
+    const catName = getPlainText(cat);
     if (catName && !categories.includes(catName)) categories.push(catName);
   }
 
@@ -578,7 +600,8 @@ function parseRssFeed(
     explicit,
     lastRefreshedAt: now,
     subscribedAt: now,
-    updatedAt: now,
+    // Settings revision: 0 until the user edits them, so defaults never win a sync.
+    updatedAt: 0,
     fundingUrl,
     fundingLabel,
     valueBlock,
@@ -588,12 +611,20 @@ function parseRssFeed(
   const rawItems = asArray(channel.item);
   const episodes: Episode[] = [];
   const seenGuids = new Set<string>();
+  const linkCounts = countItemLinks(rawItems);
+  const mediaPathCounts = countMediaPaths(
+    rawItems.map((it) =>
+      it && typeof it === 'object'
+        ? (collectMediaCandidates(it as Record<string, unknown>, baseUrl)[0]?.url ?? '')
+        : ''
+    )
+  );
 
   for (const rawItem of rawItems) {
     if (!rawItem || typeof rawItem !== 'object') continue;
     const item = rawItem as Record<string, unknown>;
 
-    const candidates = collectMediaCandidates(item, feedUrl);
+    const candidates = collectMediaCandidates(item, baseUrl);
     if (candidates.length === 0) continue;
 
     // Primary enclosure is first candidate (standard RSS <enclosure> wins, or highest-quality media:content)
@@ -611,9 +642,18 @@ function parseRssFeed(
     const fileSizeBytes = primary.fileSizeBytes;
 
     const epTitle =
-      getText(item['itunes:title']) || getText(item.title) || 'Untitled Episode';
+      getPlainText(item['itunes:title']) || getPlainText(item.title) || 'Untitled Episode';
+    const itemLink = getText(item.link);
     const guid =
-      getText(item.guid) || mediaUrl || getText(item.link) || `${podcastId}:${epTitle}`;
+      getText(item.guid) ||
+      deriveFallbackGuid({
+        link: (linkCounts.get(itemLink) ?? 0) === 1 ? itemLink : '',
+        title: epTitle,
+        pubDate: parsePubDate(item.pubDate || item['dc:date']),
+        mediaUrl,
+        mediaPathIsShared: (mediaPathCounts.get(stripQueryAndFragment(mediaUrl)) ?? 0) > 1,
+        guidByMediaUrl: options.guidByMediaUrl,
+      });
     if (seenGuids.has(guid)) continue;
     seenGuids.add(guid);
 
@@ -632,7 +672,7 @@ function parseRssFeed(
           : 0;
     // Keep 0 for missing/unparsable pubDate so undated items never jump to top on every refresh
     const pubDate = parsePubDate(item.pubDate || item['dc:date']);
-    const epArtwork = extractImageUrl(item, feedUrl) || undefined;
+    const epArtwork = extractImageUrl(item, baseUrl) || undefined;
     const epLink = getText(item.link) || undefined;
 
     const seasonNum = parseInt(getText(item['itunes:season']), 10);
@@ -649,11 +689,11 @@ function parseRssFeed(
     }
 
     const chaptersNode = asArray(item['podcast:chapters'])[0];
-    const chaptersUrl = getAttr(chaptersNode, 'url') || undefined;
+    const chaptersUrl = resolveFeedRelativeUrl(getAttr(chaptersNode, 'url'), baseUrl) || undefined;
 
     const { url: transcriptUrl, type: transcriptType } = selectPreferredTranscript(
       asArray(item['podcast:transcript']),
-      feedUrl
+      baseUrl
     );
     const epValueBlock = parseValueBlockFromNode(item);
 
@@ -694,21 +734,80 @@ function parseRssFeed(
     });
   }
 
-  return { podcast, episodes };
+  return { podcast, episodes, newFeedUrl: readNewFeedUrl(channel, feedUrl) };
+}
+
+function countItemLinks(items: unknown[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const link = getText((item as Record<string, unknown>).link);
+    if (link) counts.set(link, (counts.get(link) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function stripFragment(url: string): string {
+  return url.split('#')[0];
+}
+
+function stripQueryAndFragment(url: string): string {
+  return stripFragment(url).split('?')[0];
+}
+
+function countMediaPaths(mediaUrls: string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const url of mediaUrls) {
+    const mediaPath = stripQueryAndFragment(url);
+    if (mediaPath) counts.set(mediaPath, (counts.get(mediaPath) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * GUID for an item that has none. A GUID already stored for the same media URL always
+ * wins. Media URLs often carry rotating tokens, so they come last and without the query,
+ * unless other items share that path (`download.php?id=1`): then the query tells the
+ * episodes apart. A link counts only when it is unique.
+ */
+export function deriveFallbackGuid(params: {
+  link: string;
+  title: string;
+  pubDate: number;
+  mediaUrl: string;
+  mediaPathIsShared?: boolean;
+  guidByMediaUrl?: ReadonlyMap<string, string>;
+}): string {
+  const stored = params.guidByMediaUrl?.get(params.mediaUrl);
+  if (stored) return stored;
+  if (params.link) return params.link;
+  if (params.pubDate > 0) return stableId('guid', `${params.title}|${params.pubDate}`);
+  return params.mediaPathIsShared
+    ? stripFragment(params.mediaUrl)
+    : stripQueryAndFragment(params.mediaUrl);
+}
+
+function readNewFeedUrl(channel: Record<string, unknown>, feedUrl: string): string | undefined {
+  const raw = getText(channel['itunes:new-feed-url']);
+  if (!/^https?:\/\//i.test(raw)) return undefined;
+  const next = normalizeFeedUrl(raw);
+  return next !== normalizeFeedUrl(feedUrl) ? next : undefined;
 }
 
 function parseAtomFeed(
   feed: Record<string, unknown>,
   feedUrl: string,
-  podcastId: string
+  podcastId: string,
+  options: ParseFeedOptions = {}
 ): ParsedFeedResult {
   const now = Date.now();
-  const title = getText(feed.title) || 'Untitled Podcast';
+  const baseUrl = options.baseUrl ?? feedUrl;
+  const title = getPlainText(feed.title) || 'Untitled Podcast';
   const authorObj = asArray(feed.author)[0] as Record<string, unknown> | undefined;
   const author =
-    getText(authorObj?.name) || getText(feed['itunes:author']) || '';
+    getPlainText(authorObj?.name) || getPlainText(feed['itunes:author']) || '';
   const description = stripHtmlToText(getText(feed.subtitle) || '');
-  const artworkUrl = extractImageUrl(feed, feedUrl);
+  const artworkUrl = extractImageUrl(feed, baseUrl);
 
   let link: string | undefined;
   for (const l of asArray(feed.link)) {
@@ -732,38 +831,36 @@ function parseAtomFeed(
     explicit: parseExplicit(feed['itunes:explicit']),
     lastRefreshedAt: now,
     subscribedAt: now,
-    updatedAt: now,
+    updatedAt: 0,
     valueBlock: parseValueBlockFromNode(feed),
     settings: { ...DEFAULT_PODCAST_SETTINGS },
   };
 
   const episodes: Episode[] = [];
   const seenGuids = new Set<string>();
+  const entries = asArray(feed.entry).filter(
+    (e): e is Record<string, unknown> => Boolean(e) && typeof e === 'object'
+  );
+  const mediaPathCounts = countMediaPaths(
+    entries.map((e) => readAtomEnclosure(e, baseUrl)?.mediaUrl ?? '')
+  );
 
-  for (const rawEntry of asArray(feed.entry)) {
-    if (!rawEntry || typeof rawEntry !== 'object') continue;
-    const entry = rawEntry as Record<string, unknown>;
+  for (const entry of entries) {
+    const enclosure = readAtomEnclosure(entry, baseUrl);
+    if (!enclosure) continue;
+    const { mediaUrl, mimeType, fileSizeBytes } = enclosure;
 
-    let mediaUrl = '';
-    let mimeType = 'audio/mpeg';
-    let fileSizeBytes = 0;
-
-    for (const l of asArray(entry.link)) {
-      if (getAttr(l, 'rel') === 'enclosure') {
-        const resolved = resolveFeedRelativeUrl(getAttr(l, 'href'), feedUrl);
-        if (!resolved || !/^https?:\/\//i.test(resolved)) continue;
-        mediaUrl = resolved;
-        mimeType = getAttr(l, 'type') || mimeType;
-        const len = parseInt(getAttr(l, 'length'), 10);
-        if (Number.isFinite(len) && len > 0) fileSizeBytes = len;
-        break;
-      }
-    }
-
-    if (!mediaUrl) continue;
-
-    const epTitle = getText(entry.title) || 'Untitled Episode';
-    const guid = getText(entry.id) || mediaUrl;
+    const epTitle = getPlainText(entry.title) || 'Untitled Episode';
+    const guid =
+      getText(entry.id) ||
+      deriveFallbackGuid({
+        link: '',
+        title: epTitle,
+        pubDate: parsePubDate(entry.published || entry.updated),
+        mediaUrl,
+        mediaPathIsShared: (mediaPathCounts.get(stripQueryAndFragment(mediaUrl)) ?? 0) > 1,
+        guidByMediaUrl: options.guidByMediaUrl,
+      });
     if (seenGuids.has(guid)) continue;
     seenGuids.add(guid);
 
@@ -773,7 +870,7 @@ function parseAtomFeed(
     const durationMs = parseDurationToMs(getText(entry['itunes:duration']));
     const chapters = extractChaptersFromShowNotes(plainDescription, durationMs);
     const { url: atomTranscriptUrl, type: atomTranscriptType } =
-      selectPreferredTranscript(asArray(entry['podcast:transcript']), feedUrl);
+      selectPreferredTranscript(asArray(entry['podcast:transcript']), baseUrl);
 
     episodes.push({
       id: stableId('ep', `${podcastId}::${guid}`),
@@ -789,7 +886,7 @@ function parseAtomFeed(
       mediaType: detectMediaType(mimeType, mediaUrl),
       mimeType,
       fileSizeBytes,
-      artworkUrl: extractImageUrl(entry, feedUrl) || undefined,
+      artworkUrl: extractImageUrl(entry, baseUrl) || undefined,
       isPlayed: false,
       isStarred: false,
       downloadStatus: 'not_downloaded',
@@ -804,6 +901,30 @@ function parseAtomFeed(
   }
 
   return { podcast, episodes };
+}
+
+interface AtomEnclosure {
+  mediaUrl: string;
+  mimeType: string;
+  fileSizeBytes: number;
+}
+
+function readAtomEnclosure(
+  entry: Record<string, unknown>,
+  baseUrl: string
+): AtomEnclosure | null {
+  for (const l of asArray(entry.link)) {
+    if (getAttr(l, 'rel') !== 'enclosure') continue;
+    const resolved = resolveFeedRelativeUrl(getAttr(l, 'href'), baseUrl);
+    if (!resolved || !/^https?:\/\//i.test(resolved)) continue;
+    const len = parseInt(getAttr(l, 'length'), 10);
+    return {
+      mediaUrl: resolved,
+      mimeType: getAttr(l, 'type') || 'audio/mpeg',
+      fileSizeBytes: Number.isFinite(len) && len > 0 ? len : 0,
+    };
+  }
+  return null;
 }
 
 function selectPreferredTranscript(
@@ -838,7 +959,8 @@ function selectPreferredTranscript(
 export function parsePodcastFeedXml(
   xml: string,
   feedUrl: string,
-  existingPodcastId?: string
+  existingPodcastId?: string,
+  options: ParseFeedOptions = {}
 ): ParsedFeedResult {
   const cleanFeedUrl = normalizeFeedUrl(feedUrl);
   // Preserves case-sensitive path & query auth tokens in podcast identity
@@ -849,18 +971,23 @@ export function parsePodcastFeedXml(
     const rss = parsed.rss as Record<string, unknown>;
     const channel = asArray(rss.channel)[0] as Record<string, unknown> | undefined;
     if (channel) {
-      return parseRssFeed(channel, cleanFeedUrl, podcastId);
+      return parseRssFeed(channel, cleanFeedUrl, podcastId, options);
     }
   }
 
   if (parsed['rdf:RDF'] && typeof parsed['rdf:RDF'] === 'object') {
     const rdf = parsed['rdf:RDF'] as Record<string, unknown>;
     const channel = (rdf.channel as Record<string, unknown>) ?? {};
-    return parseRssFeed({ ...channel, item: rdf.item }, cleanFeedUrl, podcastId);
+    return parseRssFeed({ ...channel, item: rdf.item }, cleanFeedUrl, podcastId, options);
   }
 
   if (parsed.feed && typeof parsed.feed === 'object') {
-    return parseAtomFeed(parsed.feed as Record<string, unknown>, cleanFeedUrl, podcastId);
+    return parseAtomFeed(
+      parsed.feed as Record<string, unknown>,
+      cleanFeedUrl,
+      podcastId,
+      options
+    );
   }
 
   throw new Error(
@@ -868,27 +995,92 @@ export function parsePodcastFeedXml(
   );
 }
 
-async function fetchWithTimeout(
+const BYTES_PER_MB = 1024 * 1024;
+const CHAPTERS_TIMEOUT_MS = 12_000;
+const TRANSCRIPT_TIMEOUT_MS = 15_000;
+const MAX_CHAPTERS_BYTES = 2 * BYTES_PER_MB;
+
+function abortRejection(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    const fail = () => reject(new Error('Request aborted'));
+    if (signal.aborted) fail();
+    else signal.addEventListener('abort', fail, { once: true });
+  });
+}
+
+/**
+ * Reads a body with a byte cap while it streams, so a huge feed without Content-Length
+ * is stopped before it is fully buffered.
+ */
+export async function readBodyTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  const tooLarge = () =>
+    new Error(`Response exceeds safe size limit (${Math.round(maxBytes / BYTES_PER_MB)} MB).`);
+  const declared = parseInt(response.headers.get('content-length') ?? '0', 10);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    response.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const text = await response.text();
+    if (text.length > maxBytes) throw tooLarge();
+    return text;
+  }
+  const decoder = new TextDecoder();
+  let received = 0;
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    if (received > maxBytes) {
+      reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
+/**
+ * One deadline for headers AND body: fetch resolves on headers, so a timeout that ends
+ * there lets a trickling body hang a refresh forever. Only 2xx bodies are read.
+ */
+export async function fetchTextWithDeadline(
   url: string,
   init: RequestInit,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
-  externalSignal?: AbortSignal
-): Promise<Response> {
+  options: { timeoutMs: number; maxBytes: number; signal?: AbortSignal }
+): Promise<{ response: Response; text: string }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
   const onExternalAbort = () => controller.abort();
-  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-
+  if (options.signal?.aborted) controller.abort();
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const run = async () => {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.ok) {
+      // Error and 304 bodies are never read; release the connection.
+      response.body?.cancel().catch(() => {});
+      return { response, text: '' };
+    }
+    return { response, text: await readBodyTextWithLimit(response, options.maxBytes) };
+  };
+  const work = run();
+  // The race may settle on the abort first; the late rejection of `work` is expected.
+  work.catch(() => {});
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await Promise.race([work, abortRejection(controller.signal)]);
   } catch (err) {
-    if (controller.signal.aborted && !externalSignal?.aborted) {
-      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    if (controller.signal.aborted && !options.signal?.aborted) {
+      throw new Error(`Request timed out after ${Math.round(options.timeoutMs / 1000)}s`);
     }
     throw err;
   } finally {
     clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
+    options.signal?.removeEventListener('abort', onExternalAbort);
+    // A body read that failed (size cap, bad stream) must not keep the connection open
+    // with no deadline left; after a full read this is a no-op.
+    controller.abort();
   }
 }
 
@@ -926,11 +1118,14 @@ export async function fetchAndParseFeed(
     headers['If-Modified-Since'] = options.lastModified;
   }
 
-  const response = await fetchWithTimeout(
+  const { response, text: xml } = await fetchTextWithDeadline(
     normalizedUrl,
     { method: 'GET', headers },
-    options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-    options.signal
+    {
+      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      maxBytes: MAX_FEED_BYTES,
+      signal: options.signal,
+    }
   );
 
   if (response.status === 304) {
@@ -951,17 +1146,12 @@ export async function fetchAndParseFeed(
     throw new Error(`Failed to fetch feed (HTTP ${response.status})`);
   }
 
-  const contentLength = parseInt(response.headers.get('content-length') ?? '0', 10);
-  if (Number.isFinite(contentLength) && contentLength > MAX_FEED_BYTES) {
-    throw new Error('Feed XML exceeds safe size limit (12 MB).');
-  }
-
-  const xml = await response.text();
-  if (xml.length > MAX_FEED_BYTES) {
-    throw new Error('Feed XML exceeds safe size limit (12 MB).');
-  }
-
-  const parsed = parsePodcastFeedXml(xml, normalizedUrl, options.existingPodcastId);
+  // Relative links resolve against the URL that served the feed after redirects.
+  const servedUrl = response.url && /^https?:\/\//i.test(response.url) ? response.url : undefined;
+  const parsed = parsePodcastFeedXml(xml, normalizedUrl, options.existingPodcastId, {
+    baseUrl: servedUrl,
+    guidByMediaUrl: options.guidByMediaUrl,
+  });
 
   const etag = response.headers.get('etag') ?? undefined;
   const lastModified = response.headers.get('last-modified') ?? undefined;
@@ -985,15 +1175,12 @@ export async function fetchExternalChapters(
   signal?: AbortSignal
 ): Promise<Chapter[]> {
   try {
-    const res = await fetchWithTimeout(
+    const { response, text } = await fetchTextWithDeadline(
       url,
       { headers: { Accept: 'application/json+chapters, application/json' } },
-      12_000,
-      signal
+      { timeoutMs: CHAPTERS_TIMEOUT_MS, maxBytes: MAX_CHAPTERS_BYTES, signal }
     );
-    if (!res.ok) return [];
-    const text = await res.text();
-    if (text.length > 2 * 1024 * 1024) return [];
+    if (!response.ok) return [];
     return parsePodcasting20JsonChapters(JSON.parse(text));
   } catch {
     return [];
@@ -1005,13 +1192,13 @@ export async function fetchTranscriptCues(
   mimeType?: string,
   signal?: AbortSignal
 ): Promise<TranscriptCue[]> {
-  const res = await fetchWithTimeout(url, { method: 'GET' }, 15_000, signal);
-  if (!res.ok) {
-    throw new Error(`Could not load transcript (HTTP ${res.status})`);
+  const { response, text } = await fetchTextWithDeadline(
+    url,
+    { method: 'GET' },
+    { timeoutMs: TRANSCRIPT_TIMEOUT_MS, maxBytes: MAX_TRANSCRIPT_BYTES, signal }
+  );
+  if (!response.ok) {
+    throw new Error(`Could not load transcript (HTTP ${response.status})`);
   }
-  const text = await res.text();
-  if (text.length > MAX_TRANSCRIPT_BYTES) {
-    throw new Error('Transcript file exceeds maximum supported size (5 MB).');
-  }
-  return parseTranscript(text, mimeType ?? res.headers.get('content-type') ?? undefined);
+  return parseTranscript(text, mimeType ?? response.headers.get('content-type') ?? undefined);
 }

@@ -15,16 +15,25 @@ import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
 import {
+  formatUsd,
   formatUsdFromMicros,
   hasUsableCredits,
   isPodcastExcludedFromNotes,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { READABLE_COLUMN } from '../../components/layoutMath';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+
+/** What automatic notes cost, and why nothing happens while there are no credits. */
+function describeAutoNotes(enabled: boolean, hasCredits: boolean, perHourUsd: number): string {
+  if (enabled && !hasCredits) return 'Paused: no credits. Add credits to get notes as you listen.';
+  return `Notes for episodes you listen to, about ${formatUsd(perHourUsd)} per hour of audio`;
+}
 
 /**
  * Top-level Settings screen for Notes & Transcripts:
  *  - Credits balance & Add Credits modal
- *  - Auto-Transcribe, AI-Enhanced Search, and Private Feed preferences
+ *  - Automatic Notes (opt-in, with its cost per hour), AI-Enhanced Search, Private Feeds
  *  - Per-podcast transcription switches to exclude shows you never want transcribed
  */
 export default function NotesSettingsScreen() {
@@ -32,6 +41,7 @@ export default function NotesSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
   const podcasts = usePineStore((s) => s.podcasts);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
 
   const initialized = usePineNotesStore((s) => s.initialized);
   const wallet = usePineNotesStore((s) => s.wallet);
@@ -89,10 +99,10 @@ export default function NotesSettingsScreen() {
   };
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.colors.groupedBackground }]}>
+    <View style={[styles.root, { backgroundColor: theme.colors.groupedBackground }, sidePadding]}>
       <ScrollView
         style={styles.scroll}
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[styles.content, READABLE_COLUMN]}
         keyboardShouldPersistTaps="handled"
       >
         {walletInvalid ? (
@@ -157,11 +167,17 @@ export default function NotesSettingsScreen() {
           theme={theme}
         >
           <SettingsRow
-            title="Auto-Transcribe Listened Episodes"
-            subtitle="Automatically generate notes and transcripts as you listen"
+            title="Automatic Notes"
+            subtitle={describeAutoNotes(
+              preferences.autoCaptureListened,
+              hasCredits,
+              wallet.pricing.estPerHourAudioUsd
+            )}
             switchValue={preferences.autoCaptureListened}
             onSwitchChange={(val) => {
               updatePreferences({ autoCaptureListened: val }).catch(() => {});
+              // Turning it on without credits would do nothing; offer Add credits right away.
+              if (val && !hasCredits) setCreditsModalVisible(true);
             }}
             theme={theme}
           />
@@ -190,8 +206,8 @@ export default function NotesSettingsScreen() {
         <GroupedSection title="Archive" theme={theme}>
           <SettingsRow
             icon="archive-outline"
-            title="Archive Podcasts"
-            subtitle="Keep copies of your favorite shows"
+            title="Archive"
+            subtitle="Play and manage your archived episodes"
             value={archiveEnabled ? 'On' : 'Off'}
             onPress={() => router.push('/settings/archive')}
             showChevron
@@ -259,7 +275,8 @@ export default function NotesSettingsScreen() {
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel="Enable transcription for all podcasts"
+                accessibilityLabel="Enable All"
+                accessibilityHint="Turns on transcription for every podcast"
               >
                 <Text
                   style={[

@@ -21,6 +21,7 @@ import {
   VIDEO_MAX_SPEED,
 } from '../../models/types';
 import { evaluatePlaylist } from '../playlists/smartPlaylistEngine';
+import { buildBacklogIndex, isBacklogEpisode } from '../library/backlog';
 
 export interface EffectivePodcastPlaybackRules {
   playbackSpeed: number;
@@ -110,12 +111,15 @@ export function selectEpisodesForAutoDownload(
   const rules = resolveEffectiveDownloadRules(podcast, globalSettings);
   if (rules.autoDownload === 'off') return [];
 
+  // Episodes older than the subscription do not count as unplayed ("Newest only").
+  const backlog = buildBacklogIndex([podcast], podcastEpisodes);
   const eligible = [...podcastEpisodes]
     .filter(
       (ep) =>
         !ep.isPlayed &&
         ep.downloadStatus === 'not_downloaded' &&
         !ep.isArchived &&
+        !isBacklogEpisode(ep, backlog) &&
         (!newEpisodeIds || newEpisodeIds.size === 0 || newEpisodeIds.has(ep.id))
     )
     .sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt));
@@ -183,6 +187,7 @@ export function selectSmartPlaylistAutoDownloadIds(
  *  - Never auto-deletes delayed-window played episodes whose `playedAt` is unknown
  *  - `episodesToKeep` only auto-purges automatically-downloaded unplayed cache items
  *    (so manually downloaded back-catalog episodes are not silently wiped!)
+ *  - `episodesToKeep` never deletes an unplayed episode the listener has started
  */
 export function selectEpisodesForRetentionCleanup(
   podcast: Podcast,
@@ -242,10 +247,48 @@ export function selectEpisodesForRetentionCleanup(
         if (candidate.downloadedAutomatically === false && !candidate.isPlayed) {
           continue;
         }
+        // Protect a started episode: deleting it would strand the listener mid-episode
+        if (!candidate.isPlayed && candidate.positionMs > 0) {
+          continue;
+        }
         toDelete.add(candidate.id);
       }
     }
   }
 
   return Array.from(toDelete);
+}
+
+/**
+ * Dry run of retention cleanup across the library: the exact episode IDs that cleanup would
+ * delete for these settings. The store's cleanup uses the same per-podcast rule with the
+ * current episode shielded, so a settings screen can say "Delete N downloads now?" first.
+ */
+export function planLibraryRetentionCleanup(params: {
+  podcasts: Podcast[];
+  episodes: Episode[];
+  settings: GlobalSettings;
+  currentlyPlayingEpisodeId: string | null;
+  nowMs?: number;
+}): string[] {
+  const byPodcast = new Map<string, Episode[]>();
+  for (const ep of params.episodes) {
+    const list = byPodcast.get(ep.podcastId);
+    if (list) list.push(ep);
+    else byPodcast.set(ep.podcastId, [ep]);
+  }
+  const ids: string[] = [];
+  for (const podcast of params.podcasts) {
+    if (podcast.isImportedMedia) continue;
+    ids.push(
+      ...selectEpisodesForRetentionCleanup(
+        podcast,
+        byPodcast.get(podcast.id) ?? [],
+        params.settings,
+        params.currentlyPlayingEpisodeId,
+        params.nowMs
+      )
+    );
+  }
+  return ids;
 }

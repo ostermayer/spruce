@@ -50,6 +50,8 @@ yarn-error.*
 # separate private site & server infrastructure (not part of public app repo)
 website/
 notes-server/
-unlock-server/
 
 .test-dist/
+
+# Gradle output of local native modules
+modules/*/android/build/

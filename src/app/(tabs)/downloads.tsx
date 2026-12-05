@@ -1,7 +1,8 @@
-import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
   Alert,
-  ScrollView,
+  FlatList,
+  ListRenderItemInfo,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -10,7 +11,7 @@ import {
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
+import { PineTheme, PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { EpisodeRow } from '../../components/EpisodeRow';
@@ -25,6 +26,12 @@ import {
   resolvePodcastArtwork,
 } from '../../engine/utils/artwork';
 import { formatFileSize } from '../../engine/utils/formatters';
+import { requestDownloadNow } from '../../components/downloadNow';
+import { Episode, GlobalSettings, Podcast } from '../../models/types';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+
+const ETA_CLOCK_INTERVAL_MS = 1000;
+const MIN_ETA_SAMPLE_SEC = 1;
 
 function formatEtaShort(remainingSeconds: number): string {
   if (!Number.isFinite(remainingSeconds) || remainingSeconds <= 0) return '';
@@ -35,6 +42,68 @@ function formatEtaShort(remainingSeconds: number): string {
   const hrs = Math.floor(mins / 60);
   return `${hrs}h ${mins % 60}m Left`;
 }
+
+interface DownloadedEpisodeRowProps {
+  episode: Episode;
+  podcast: Podcast | undefined;
+  settings: GlobalSettings;
+  isCurrentEpisode: boolean;
+  isPlaying: boolean;
+  theme: PineTheme;
+  onPlay: (episodeId: string) => void;
+  onDetails: (episodeId: string) => void;
+  onDelete: (episodeId: string, isImportedMedia: boolean) => void;
+  onOpenMenu: (episodeId: string) => void;
+}
+
+/** One downloaded episode; id-based callbacks keep `EpisodeRow` memoized across ticks. */
+const DownloadedEpisodeRow = React.memo(function DownloadedEpisodeRow({
+  episode,
+  podcast,
+  settings,
+  isCurrentEpisode,
+  isPlaying,
+  theme,
+  onPlay,
+  onDetails,
+  onDelete,
+  onOpenMenu,
+}: DownloadedEpisodeRowProps) {
+  const episodeId = episode.id;
+  const isImportedMedia = Boolean(podcast?.isImportedMedia);
+  const effectiveSpeed = useMemo(
+    () => resolveEffectivePlaybackRules(podcast, settings, episode.mediaType).playbackSpeed,
+    [podcast, settings, episode.mediaType]
+  );
+  const handlePlay = useCallback(() => onPlay(episodeId), [onPlay, episodeId]);
+  const handleDetails = useCallback(() => onDetails(episodeId), [onDetails, episodeId]);
+  const handleDelete = useCallback(
+    () => onDelete(episodeId, isImportedMedia),
+    [onDelete, episodeId, isImportedMedia]
+  );
+  const handleMenu = useCallback(() => onOpenMenu(episodeId), [onOpenMenu, episodeId]);
+  return (
+    <EpisodeRow
+      episode={episode}
+      podcast={podcast}
+      isCurrentEpisode={isCurrentEpisode}
+      isPlaying={isPlaying}
+      showPodcastInfo
+      showDescription={false}
+      showRemainingTime={settings.showRemainingTime}
+      effectiveSpeed={effectiveSpeed}
+      density={settings.rowDensity}
+      theme={theme}
+      swipeMode="download_only"
+      onPressPlay={handlePlay}
+      onPressDetails={handleDetails}
+      onPressDownloadAction={handleDelete}
+      onOpenMenu={handleMenu}
+    />
+  );
+});
+
+const keyForEpisode = (ep: Episode) => ep.id;
 
 /**
  * Exact Downcast `Downloads` Tab (Screenshot 1 & Screenshot 6):
@@ -49,7 +118,9 @@ export default function DownloadsTabScreen() {
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
   const settings = usePineStore((s) => s.settings);
-  const playback = usePineStore((s) => s.playback);
+  // Only what the rows need: the status tick replaces the whole playback slice 4x per second.
+  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
+  const isPlaying = usePineStore((s) => s.playback.isPlaying);
   const downloadProgressById = usePineStore((s) => s.downloadProgressById);
   const downloadMetricsById = usePineStore((s) => s.downloadMetricsById);
   const silentStreamCacheById = usePineStore((s) => s.silentStreamCacheById);
@@ -57,15 +128,16 @@ export default function DownloadsTabScreen() {
 
   const playEpisode = usePineStore((s) => s.playEpisode);
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
-  const downloadEpisode = usePineStore((s) => s.downloadEpisode);
   const drainQueuedDownloads = usePineStore((s) => s.drainQueuedDownloads);
   const cancelDownload = usePineStore((s) => s.cancelDownload);
   const deleteDownload = usePineStore((s) => s.deleteDownload);
   const deleteImportedEpisode = usePineStore((s) => s.deleteImportedEpisode);
   const toggleDownloadQueuePaused = usePineStore((s) => s.toggleDownloadQueuePaused);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
 
-  const [editMode, setEditMode] = useState(false);
+  const [editModeRequested, setEditModeRequested] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
@@ -142,11 +214,16 @@ export default function DownloadsTabScreen() {
     queuedDownloads.length > 0 ||
     failedDownloads.length > 0;
 
+  // Edit mode ends by itself once the queue is empty.
+  const editMode = editModeRequested && hasQueueItems;
+
+  // Clock for the ETA labels; ticks only while a transfer runs.
+  const hasActiveDownloads = activeDownloads.length > 0;
   useEffect(() => {
-    if (!hasQueueItems && editMode) {
-      setEditMode(false);
-    }
-  }, [hasQueueItems, editMode]);
+    if (!hasActiveDownloads) return;
+    const timer = setInterval(() => setNowMs(Date.now()), ETA_CLOCK_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [hasActiveDownloads]);
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -154,7 +231,8 @@ export default function DownloadsTabScreen() {
       headerLeft: () => (
         <TouchableOpacity
           disabled={!hasQueueItems}
-          onPress={() => setEditMode((v) => !v)}
+          onPress={() => setEditModeRequested(!editMode)}
+          accessibilityRole="button"
           style={styles.headerBtnLeft}
         >
           <Text
@@ -178,55 +256,89 @@ export default function DownloadsTabScreen() {
     });
   }, [navigation, editMode, hasQueueItems, theme]);
 
-  return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}>
-    <ScrollView
-      style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
-      onScrollBeginDrag={closeAllOpenSwipeRows}
-    >
-      {/* Top centered Downcast Pause / Resume Download Queue button */}
-      <TouchableOpacity
-        activeOpacity={0.65}
-        onPress={() => toggleDownloadQueuePaused().catch(() => {})}
-        style={styles.pauseTopBtn}
-      >
-        <Text style={[styles.pauseTopText, { color: theme.colors.accent }]}>
-          {settings.downloadQueuePaused
-            ? 'Resume Download Queue'
-            : 'Pause Download Queue'}
-        </Text>
-      </TouchableOpacity>
+  const handlePlay = useCallback(
+    (episodeId: string) => {
+      if (usePineStore.getState().playback.currentEpisodeId === episodeId) {
+        togglePlayPause().catch(() => {});
+        return;
+      }
+      playEpisode(episodeId).catch((err) =>
+        Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
+      );
+    },
+    [togglePlayPause, playEpisode]
+  );
+  const handleDetails = useCallback((episodeId: string) => {
+    router.push(`/episode/${encodeURIComponent(episodeId)}`);
+  }, []);
+  const handleDeleteDownload = useCallback(
+    (episodeId: string, isImportedMedia: boolean) => {
+      if (isImportedMedia) {
+        deleteImportedEpisode(episodeId).catch(() => {});
+        return;
+      }
+      deleteDownload(episodeId).catch((err) =>
+        Alert.alert('Cannot Delete Download', err instanceof Error ? err.message : String(err))
+      );
+    },
+    [deleteDownload, deleteImportedEpisode]
+  );
+  const handleOpenMenu = useCallback((episodeId: string) => setSelectedEpisodeId(episodeId), []);
+
+  const renderDownloadedItem = useCallback(
+    ({ item }: ListRenderItemInfo<Episode>) => {
+      const isCurrent = currentEpisodeId === item.id;
+      return (
+        <DownloadedEpisodeRow
+          episode={item}
+          podcast={podcastsById[item.podcastId]}
+          settings={settings}
+          isCurrentEpisode={isCurrent}
+          isPlaying={isCurrent && isPlaying}
+          theme={theme}
+          onPlay={handlePlay}
+          onDetails={handleDetails}
+          onDelete={handleDeleteDownload}
+          onOpenMenu={handleOpenMenu}
+        />
+      );
+    },
+    [
+      currentEpisodeId,
+      isPlaying,
+      podcastsById,
+      settings,
+      theme,
+      handlePlay,
+      handleDetails,
+      handleDeleteDownload,
+      handleOpenMenu,
+    ]
+  );
+
+  const listHeader = (
+    <>
+      {/* Pause / Resume shows only while there are transfers to pause or resume */}
+      {totalQueueCount > 0 ? (
+        <TouchableOpacity
+          activeOpacity={0.65}
+          onPress={() => toggleDownloadQueuePaused().catch(() => {})}
+          style={styles.pauseTopBtn}
+          accessibilityRole="button"
+        >
+          <Text style={[styles.pauseTopText, { color: theme.colors.accent }]}>
+            {settings.downloadQueuePaused
+              ? 'Resume Download Queue'
+              : 'Pause Download Queue'}
+          </Text>
+        </TouchableOpacity>
+      ) : null}
 
       {!hasQueueItems ? (
         <View style={styles.emptyWrap}>
           <Text style={[styles.emptyText, { color: theme.colors.textSecondary }]}>
             The download queue is empty
           </Text>
-
-          {offlineStats.count > 0 ? (
-            <TouchableOpacity
-              onPress={() => router.push('/storage')}
-              style={[
-                styles.offlinePill,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.separator,
-                },
-              ]}
-            >
-              <Ionicons
-                name="folder-open-outline"
-                size={16}
-                color={theme.colors.accent}
-              />
-              <Text style={{ color: theme.colors.accent, fontSize: 14, fontWeight: '500' }}>
-                Manage {offlineStats.count} Offline Episode
-                {offlineStats.count === 1 ? '' : 's'} (
-                {formatFileSize(offlineStats.bytes) || '0 MB'})
-              </Text>
-            </TouchableOpacity>
-          ) : null}
         </View>
       ) : (
         <>
@@ -251,10 +363,10 @@ export default function DownloadsTabScreen() {
                 const totalBytes = metrics?.totalBytes || ep.fileSizeBytes || 0;
                 const bytesWritten =
                   metrics?.bytesWritten ?? Math.round(totalBytes * pct);
-                const elapsedSec = metrics
-                  ? Math.max(0.5, (Date.now() - metrics.startedAtMs) / 1000)
-                  : 0;
-                const bytesPerSec = elapsedSec > 0 ? bytesWritten / elapsedSec : 0;
+                const elapsedSec = metrics ? (nowMs - metrics.startedAtMs) / 1000 : 0;
+                // No speed (and no ETA) until the clock has a full second of this transfer.
+                const bytesPerSec =
+                  elapsedSec >= MIN_ETA_SAMPLE_SEC ? bytesWritten / elapsedSec : 0;
                 const etaSec =
                   bytesPerSec > 0 && totalBytes > bytesWritten
                     ? (totalBytes - bytesWritten) / bytesPerSec
@@ -295,6 +407,9 @@ export default function DownloadsTabScreen() {
                       <TouchableOpacity
                         onPress={() => cancelDownload(ep.id)}
                         style={{ marginRight: 10 }}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Cancel download of ${ep.title}`}
                       >
                         <Ionicons
                           name="remove-circle"
@@ -400,6 +515,9 @@ export default function DownloadsTabScreen() {
                       <TouchableOpacity
                         onPress={() => cancelDownload(ep.id)}
                         style={{ marginRight: 10 }}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Cancel download of ${ep.title}`}
                       >
                         <Ionicons
                           name="remove-circle"
@@ -440,17 +558,9 @@ export default function DownloadsTabScreen() {
                         </Text>
                         {!editMode ? (
                           <TouchableOpacity
-                            onPress={() =>
-                              downloadEpisode(ep.id, {
-                                bypassWifiCheck: true,
-                                automatic: false,
-                              }).catch((err) =>
-                                Alert.alert(
-                                  'Download Error',
-                                  err instanceof Error ? err.message : String(err)
-                                )
-                              )
-                            }
+                            onPress={() => requestDownloadNow(ep.id)}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Download ${ep.title} now`}
                             style={[
                               styles.nowBtn,
                               { backgroundColor: theme.colors.accentSubtle },
@@ -511,6 +621,8 @@ export default function DownloadsTabScreen() {
                             onPress={() => cancelDownload(ep.id)}
                             hitSlop={6}
                             style={{ marginRight: 10 }}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remove failed download ${ep.title}`}
                           >
                             <Ionicons
                               name="remove-circle"
@@ -545,16 +657,7 @@ export default function DownloadsTabScreen() {
                     onPress={
                       editMode
                         ? () => cancelDownload(ep.id)
-                        : () =>
-                            downloadEpisode(ep.id, {
-                              bypassWifiCheck: true,
-                              automatic: false,
-                            }).catch((err) =>
-                              Alert.alert(
-                                'Download Failed',
-                                err instanceof Error ? err.message : String(err)
-                              )
-                            )
+                        : () => requestDownloadNow(ep.id, 'Download Failed')
                     }
                     isLast={idx === failedDownloads.length - 1}
                     theme={theme}
@@ -571,81 +674,46 @@ export default function DownloadsTabScreen() {
       {downloadedEpisodes.length > 0 ? (
         <View style={{ marginTop: 22 }}>
           <View style={styles.downloadedHeaderRow}>
-            <Text style={[styles.downloadedHeaderTitle, { color: theme.colors.textSecondary }]}>
+            <Text
+              accessibilityRole="header"
+              style={[styles.downloadedHeaderTitle, { color: theme.colors.textSecondary }]}
+            >
               DOWNLOADED ({offlineStats.count} · {formatFileSize(offlineStats.bytes) || '0 MB'})
             </Text>
-            <TouchableOpacity onPress={() => router.push('/storage')} hitSlop={8}>
+            <TouchableOpacity
+              onPress={() => router.push('/storage')}
+              hitSlop={8}
+              accessibilityRole="button"
+            >
               <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: '600' }}>
                 Manage Storage
               </Text>
             </TouchableOpacity>
           </View>
-          <View
-            style={[
-              styles.queueCard,
-              {
-                backgroundColor: theme.colors.surface,
-                borderTopColor: theme.colors.separator,
-                borderBottomColor: theme.colors.separator,
-              },
-            ]}
-          >
-            {downloadedEpisodes.map((ep) => {
-              const pod = podcastsById[ep.podcastId];
-              const effectiveSpeed = resolveEffectivePlaybackRules(
-                pod,
-                settings,
-                ep.mediaType
-              ).playbackSpeed;
-              return (
-                <EpisodeRow
-                  key={ep.id}
-                  episode={ep}
-                  podcast={pod}
-                  isCurrentEpisode={playback.currentEpisodeId === ep.id}
-                  isPlaying={playback.isPlaying}
-                  showPodcastInfo
-                  showDescription={false}
-                  showRemainingTime={settings.showRemainingTime}
-                  effectiveSpeed={effectiveSpeed}
-                  density={settings.rowDensity}
-                  theme={theme}
-                  swipeMode="download_only"
-                  onPressPlay={() => {
-                    if (playback.currentEpisodeId === ep.id) {
-                      togglePlayPause().catch(() => {});
-                    } else {
-                      playEpisode(ep.id).catch((err) =>
-                        Alert.alert(
-                          'Playback Error',
-                          err instanceof Error ? err.message : String(err)
-                        )
-                      );
-                    }
-                  }}
-                  onPressDetails={() =>
-                    router.push(`/episode/${encodeURIComponent(ep.id)}`)
-                  }
-                  onPressDownloadAction={() => {
-                    if (pod?.isImportedMedia) {
-                      deleteImportedEpisode(ep.id).catch(() => {});
-                    } else {
-                      deleteDownload(ep.id).catch((err) =>
-                        Alert.alert(
-                          'Cannot Delete Download',
-                          err instanceof Error ? err.message : String(err)
-                        )
-                      );
-                    }
-                  }}
-                  onOpenMenu={() => setSelectedEpisodeId(ep.id)}
-                />
-              );
-            })}
-          </View>
+          <View style={[styles.listTopEdge, { borderTopColor: theme.colors.separator }]} />
         </View>
       ) : null}
-    </ScrollView>
+    </>
+  );
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}>
+    <FlatList
+      data={downloadedEpisodes}
+      keyExtractor={keyForEpisode}
+      renderItem={renderDownloadedItem}
+      ListHeaderComponent={listHeader}
+      ListFooterComponent={
+        downloadedEpisodes.length > 0 ? (
+          <View style={[styles.listTopEdge, { borderTopColor: theme.colors.separator }]} />
+        ) : undefined
+      }
+      style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
+      contentContainerStyle={[{ paddingBottom: 48 }, sidePadding]}
+      onScrollBeginDrag={closeAllOpenSwipeRows}
+      initialNumToRender={12}
+      windowSize={7}
+    />
 
     <EpisodeActionSheet
       episodeId={selectedEpisodeId}
@@ -676,19 +744,12 @@ const styles = StyleSheet.create({
   emptyText: {
     fontSize: 16,
   },
-  offlinePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 28,
-    paddingHorizontal: 16,
-    paddingVertical: 11,
-    borderRadius: 10,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
   queueCard: {
     borderTopWidth: StyleSheet.hairlineWidth,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  listTopEdge: {
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   activeRow: {
     flexDirection: 'row',
@@ -760,8 +821,7 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   downloadedHeaderTitle: {
-    fontSize: 12,
-    fontWeight: '600',
-    letterSpacing: 0.4,
+    ...PINE_TYPOGRAPHY.sectionHeading,
+    fontVariant: ['tabular-nums'],
   },
 });

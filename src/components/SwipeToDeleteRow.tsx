@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
-  Dimensions,
   Easing,
+  type LayoutChangeEvent,
   Pressable,
   StyleSheet,
   Text,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import {
@@ -17,10 +18,9 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../store/usePineStore';
-import { clampSwipeTranslation, resolveSwipeOutcome } from './swipeMath';
+import { clampSwipeTranslation, resolveSwipeOutcome, swipeDragLimits } from './swipeMath';
 
 const IOS_DESTRUCTIVE_RED = '#FF3B30';
-const RUBBER_BAND_SLOPE = 0.72;
 
 // Single-open-row coordinator so only one swipe row is open at a time and scrolling closes it.
 let activeCloseRowFn: (() => void) | null = null;
@@ -70,15 +70,18 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
   const onActionRef = useRef(onAction);
   onActionRef.current = onAction;
 
-  const safeAction = Math.max(40, actionWidth);
-  const fullSwipeThreshold = Math.max(176, safeAction * 2.05);
-  const screenWidth = Dimensions.get('window').width || 390;
-  const maxLeftDrag = allowFullSwipe
-    ? Math.max(screenWidth, fullSwipeThreshold + 44, safeAction * 2.5)
-    : safeAction + 28;
-  // Raw drag distance that maps cleanly to `-maxLeftDrag` through the 0.72 rubber-band slope.
-  const maxRawDrag =
-    safeAction + (maxLeftDrag - safeAction) / RUBBER_BAND_SLOPE;
+  // The window resizes (iPhone Duo, iPad), so the limits follow the row's measured width.
+  // Until the first layout the window width stands in: list rows span it, so on a phone the
+  // measurement changes nothing and the native interpolations are not rebuilt.
+  const { width: windowWidth } = useWindowDimensions();
+  const [rowWidth, setRowWidth] = useState(0);
+  const handleRowLayout = useCallback((e: LayoutChangeEvent) => {
+    setRowWidth(e.nativeEvent.layout.width);
+  }, []);
+  const { actionWidth: safeAction, fullSwipeThreshold, maxLeftDrag, maxRawDrag } = useMemo(
+    () => swipeDragLimits(rowWidth || windowWidth, actionWidth, allowFullSwipe),
+    [rowWidth, windowWidth, actionWidth, allowFullSwipe]
+  );
 
   const fireHaptic = useCallback((style: Haptics.ImpactFeedbackStyle) => {
     if (usePineStore.getState().settings.hapticFeedback) {
@@ -294,7 +297,7 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
   );
 
   return (
-    <View style={styles.container}>
+    <View style={styles.container} onLayout={handleRowLayout}>
       {/* Underlay red destructive action strip (hidden cleanly at rest to prevent subpixel bleed) */}
       <Animated.View
         style={[styles.underlay, { opacity: underlayOpacity }]}

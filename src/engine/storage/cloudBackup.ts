@@ -14,17 +14,16 @@ import { Platform } from 'react-native';
 import {
   buildCloudBackupSnapshot,
   CLOUD_BACKUP_FILENAME,
+  CLOUD_BACKUP_READ_ORDER,
+  CloudBackupEpisodeState,
   CloudBackupSnapshot,
   isAnyCloudBackupEnabled,
   parseCloudBackupSnapshot,
+  pickFirstValidSnapshot,
   serializeCloudBackupSnapshot,
   shouldAutoRestoreCloudBackup,
 } from './cloudBackupModel';
 import { Episode, GlobalSettings, Playlist, Podcast } from '../../models/types';
-import {
-  getPersistedUnlockReceipt,
-  UnlockReceipt,
-} from '../unlock/zapstoreUnlock';
 import { loadPersistedCreditKey } from '../notes/notesStorage';
 
 export {
@@ -49,32 +48,64 @@ function getCloudBackupFile(): File {
   return new File(Paths.document, CLOUD_BACKUP_FILENAME);
 }
 
+const [, PREVIOUS_SNAPSHOT_NAME, TEMP_SNAPSHOT_NAME] = CLOUD_BACKUP_READ_ORDER;
+
+function deleteQuietly(file: File): void {
+  try {
+    if (file.exists) file.delete();
+  } catch {
+    // A leftover file is harmless; the next write replaces it.
+  }
+}
+
+/**
+ * The temp name is about to be reused. With no main file and no readable previous one, a
+ * leftover temp file (a write cut short) may be the only readable copy, so it is kept.
+ */
+async function keepOrphanedTempSnapshot(): Promise<void> {
+  const temp = new File(Paths.document, TEMP_SNAPSHOT_NAME);
+  if (getCloudBackupFile().exists || !temp.exists) return;
+  const previousText = await readTextIfPresent(PREVIOUS_SNAPSHOT_NAME);
+  if (pickFirstValidSnapshot([previousText])) return;
+  await temp.move(new File(Paths.document, PREVIOUS_SNAPSHOT_NAME), { overwrite: true });
+}
+
+/**
+ * Replaces the snapshot so that a kill at any step leaves a readable copy: the old file is
+ * kept as `.bak` until the new one is in place (see `CLOUD_BACKUP_READ_ORDER`).
+ */
+async function replaceSnapshotFile(payload: string): Promise<void> {
+  await keepOrphanedTempSnapshot();
+  const tmpFile = new File(Paths.document, TEMP_SNAPSHOT_NAME);
+  deleteQuietly(tmpFile);
+  tmpFile.create({ overwrite: true });
+  await tmpFile.write(payload);
+  const current = getCloudBackupFile();
+  if (current.exists) {
+    await current.move(new File(Paths.document, PREVIOUS_SNAPSHOT_NAME), { overwrite: true });
+  }
+  await tmpFile.move(getCloudBackupFile());
+  deleteQuietly(new File(Paths.document, PREVIOUS_SNAPSHOT_NAME));
+}
+
 export async function writeCloudBackupSnapshot(params: {
   deviceId: string;
   settings: GlobalSettings;
   podcasts: Podcast[];
   episodes: Episode[];
   playlists: Playlist[];
-  unlockReceipt?: UnlockReceipt | null;
+  pendingEpisodeStates?: CloudBackupEpisodeState[];
   notesCreditKey?: string | null;
   nowMs?: number;
 }): Promise<{ backedUpAt: number; sizeBytes: number; written: boolean }> {
   const now = params.nowMs ?? Date.now();
-  const file = getCloudBackupFile();
 
   if (!isAnyCloudBackupEnabled(params.settings.cloudBackup)) {
-    try {
-      if (file.exists) file.delete();
-    } catch {
-      // ignore cleanup error
-    }
+    // Fallback copies go too, so a later restore cannot read a snapshot the user turned off.
+    for (const name of CLOUD_BACKUP_READ_ORDER) deleteQuietly(new File(Paths.document, name));
     return { backedUpAt: now, sizeBytes: 0, written: false };
   }
 
-  const resolvedReceipt =
-    params.unlockReceipt !== undefined
-      ? params.unlockReceipt
-      : await getPersistedUnlockReceipt().catch(() => null);
   const resolvedCreditKey =
     params.notesCreditKey !== undefined
       ? params.notesCreditKey
@@ -82,42 +113,32 @@ export async function writeCloudBackupSnapshot(params: {
 
   const snapshot = buildCloudBackupSnapshot({
     ...params,
-    unlockReceipt: resolvedReceipt,
     notesCreditKey: resolvedCreditKey,
     nowMs: now,
   });
   const payload = serializeCloudBackupSnapshot(snapshot);
 
-  // Atomic write via temp file to avoid truncated snapshots during OS backup sweeps
-  const tmpFile = new File(Paths.document, `${CLOUD_BACKUP_FILENAME}.tmp`);
-  try {
-    if (tmpFile.exists) tmpFile.delete();
-  } catch {
-    // ignore
-  }
-  tmpFile.create({ overwrite: true });
-  await tmpFile.write(payload);
-  try {
-    if (file.exists) file.delete();
-  } catch {
-    // ignore
-  }
-  await tmpFile.move(file);
+  await replaceSnapshotFile(payload);
 
-  const sizeBytes = file.size || payload.length;
+  const sizeBytes = getCloudBackupFile().size || payload.length;
   return { backedUpAt: now, sizeBytes, written: true };
 }
 
-export async function readCloudBackupSnapshot(): Promise<CloudBackupSnapshot | null> {
+async function readTextIfPresent(name: string): Promise<string | null> {
   try {
-    const file = getCloudBackupFile();
-    if (!file.exists) return null;
-    const text = await file.text();
-    if (!text.trim()) return null;
-    return parseCloudBackupSnapshot(text);
+    const file = new File(Paths.document, name);
+    return file.exists ? await file.text() : null;
   } catch {
     return null;
   }
+}
+
+export async function readCloudBackupSnapshot(): Promise<CloudBackupSnapshot | null> {
+  const candidates: (string | null)[] = [];
+  for (const name of CLOUD_BACKUP_READ_ORDER) {
+    candidates.push(await readTextIfPresent(name));
+  }
+  return pickFirstValidSnapshot(candidates);
 }
 
 export function getCloudBackupSnapshotInfo(): {

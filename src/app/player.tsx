@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityActionEvent,
+  AccessibilityActionInfo,
   ActivityIndicator,
   Alert,
-  Dimensions,
   FlatList,
   Linking,
   Modal,
@@ -16,9 +17,9 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { StatusBar } from 'expo-status-bar';
-import { router } from 'expo-router';
+import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar, useVerticalBarEdgeIOS } from 'expo-status-bar';
+import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import Slider from '@react-native-community/slider';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -40,23 +41,33 @@ import {
 import { hapticImpact } from '../engine/utils/haptics';
 import {
   AUDIO_MAX_SPEED,
+  AUDIO_MIN_SPEED,
   Chapter,
+  EpisodeBookmark,
   SmartSkipMode,
   SmartSpeedLevel,
   VIDEO_MAX_SPEED,
 } from '../models/types';
 import { PodcastArtwork } from '../components/PodcastArtwork';
+import { AdjustableControl } from '../components/AdjustableControl';
+import { useArchivePlaybackShowTitle } from '../components/useArchivePlayback';
+import {
+  confirmNotesCaptureCost,
+  resumeCaptureAfterSheetClosed,
+} from '../components/confirmNotesCapture';
 import { VideoPodcastStage } from '../components/VideoPodcastStage';
 import { BoostZapModal } from '../components/BoostZapModal';
 import { NotesCreditsModal } from '../components/NotesPaywallModal';
 import {
   ActionSheetModal,
+  confirmAction,
   EpisodeActionsCircleIcon,
 } from '../components/DowncastUI';
 import { EpisodeActionSheet } from '../components/EpisodeActionSheet';
+import { ShowNotesView } from '../components/ShowNotesView';
+import { useShowNotes } from '../components/useShowNotes';
 import {
   findActiveChapterIndex,
-  findActiveTimestampIndex,
   sortChaptersByStart,
 } from '../engine/playback/chapterNavigation';
 import { resolvePlayerTapZone } from '../engine/playback/playerGestures';
@@ -65,23 +76,57 @@ import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRule
 import { resolveEffectiveValueBlock } from '../engine/v4v/value4value';
 import {
   buildCaptureInputFromStoreEpisode,
-  computeEpisodeKey,
+  EpisodeCaptureInput,
   NotesApiError,
   usePineNotesStore,
 } from '../engine/notes/notesService';
+import { noteKeyForEpisode } from '../engine/notes/archivePlayback';
+import { ARCHIVED_COPY_CAPTURE_NOTICE, isArchiveCopyCapture } from '../engine/notes/noteCapture';
 import {
   formatDateTimeShort,
   formatDurationCompact,
   formatSpeed,
   formatSpeedFraction,
   formatTimeMs,
-  tokenizeShowNotesHtml,
 } from '../engine/utils/formatters';
+import { deleteBookmarkConfirmation } from '../engine/utils/confirmationCopy';
+import { playerArtworkSize, resolveScrubberDurationMs } from '../engine/utils/playbackDisplay';
+import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
+import {
+  percentValueText,
+  playbackPositionValueText,
+  speedValueText,
+  stepWithinRange,
+} from '../engine/utils/uiLabels';
+import { fullScreenTopPadding, horizontalSafePadding } from '../components/layoutMath';
 
 type PlayerViewTab = 'notes' | 'artwork' | 'chapters' | 'queue' | 'marks';
 
 const AUDIO_SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+// The speed slider moves in 0.05x steps (20 per 1x); rounding keeps rates free of float noise.
+const SPEED_SLIDER_STEP = 0.05;
+const SPEED_STEPS_PER_UNIT = 20;
+// One VoiceOver swipe up or down on the seek and volume sliders.
+const SEEK_A11Y_STEP_MS = 30_000;
+const VOLUME_A11Y_STEP = 0.1;
 const VIDEO_SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+// The player draws its own top bar, so only these edges come from the safe area. The sides
+// keep controls clear of iPhone Duo's side camera and vertical status bar.
+const PLAYER_SAFE_AREA_EDGES: Edge[] = ['bottom', 'left', 'right'];
+const SPEED_SHEET_PADDING = 20;
+
+// Pills sit 6 pt apart, so the horizontal slop stays under half the gap.
+const PILL_HIT_SLOP = { top: 6, bottom: 6, left: 3, right: 3 };
+const QUEUE_ROW_A11Y_ACTIONS: AccessibilityActionInfo[] = [
+  { name: 'remove', label: 'Remove from queue' },
+];
+const BOOKMARK_ROW_A11Y_ACTIONS: AccessibilityActionInfo[] = [
+  { name: 'delete', label: 'Delete bookmark' },
+];
+
+function isA11yAction(event: AccessibilityActionEvent, name: string): boolean {
+  return event.nativeEvent.actionName === name;
+}
 
 // Dedicated Downcast-faithful dark charcoal player palette with Pine green accents
 const DC = {
@@ -101,6 +146,10 @@ const DC = {
   hudBg: 'rgba(148, 152, 148, 0.92)',
   hudText: '#0F1210',
 };
+
+function snapSpeed(rate: number): number {
+  return Math.round(rate * SPEED_STEPS_PER_UNIT) / SPEED_STEPS_PER_UNIT;
+}
 
 function formatSavedDuration(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
@@ -167,8 +216,12 @@ export default function PlayerScreen() {
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
   const insets = useSafeAreaInsets();
-  const topSafePad =
-    insets.top > 0 ? insets.top + 4 : Platform.OS === 'ios' ? 54 : 10;
+  const verticalBarEdge = useVerticalBarEdgeIOS();
+  const topSafePad = fullScreenTopPadding(
+    insets.top,
+    verticalBarEdge !== null,
+    Platform.OS === 'ios'
+  );
   const theme = usePineTheme(settings.theme);
   const darkPlayerAccent = getAccentTintOption(settings.accentTint).dark;
   const playerAccent = darkPlayerAccent.accent;
@@ -185,6 +238,8 @@ export default function PlayerScreen() {
     ? episodesById.get(playback.currentEpisodeId)
     : undefined;
   const podcast = episode ? podcastsById[episode.podcastId] : undefined;
+  const archiveShowTitle = useArchivePlaybackShowTitle(episode);
+  const showTitle = podcast?.title ?? archiveShowTitle ?? 'Spruce';
   const activePlaylist = playback.activePlaylistId
     ? playlists.find((p) => p.id === playback.activePlaylistId)
     : undefined;
@@ -203,9 +258,11 @@ export default function PlayerScreen() {
   const scrubEpisodeIdRef = useRef<string | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubValueMs, setScrubValueMs] = useState(0);
+  const [artworkStageLayout, setArtworkStageLayout] = useState({ width: 0, height: 0 });
   const [hudMessage, setHudMessage] = useState<string | null>(null);
   const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const stageWidthRef = useRef<number>(Dimensions.get('window').width);
+  // Set by the stage's onLayout on every resize; taps before the first layout count as center.
+  const stageWidthRef = useRef(0);
   const lastInteractivePressAtRef = useRef<number>(0);
   const lastCenterTapAtRef = useRef<number>(0);
   const tapActionTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -230,6 +287,10 @@ export default function PlayerScreen() {
 
   const [speedSheetVisible, setSpeedSheetVisible] = useState(false);
   const [speedDraft, setSpeedDraft] = useState<number | null>(null);
+  const closeSpeedSheet = () => {
+    setSpeedDraft(null);
+    setSpeedSheetVisible(false);
+  };
   const [saveSpeedPerPodcast, setSaveSpeedPerPodcast] = useState(false);
   const [sleepSheetVisible, setSleepSheetVisible] = useState(false);
   const [moreSheetVisible, setMoreSheetVisible] = useState(false);
@@ -237,6 +298,23 @@ export default function PlayerScreen() {
   const [zapModalVisible, setZapModalVisible] = useState(false);
   const [notesCreditsVisible, setNotesCreditsVisible] = useState(false);
   const [capturingNote, setCapturingNote] = useState(false);
+  // The capture that opened the credits sheet. A slow payment can outlast the episode, so
+  // the top-up finishes this one, never whatever is playing by then.
+  const pendingCaptureRef = useRef<EpisodeCaptureInput | null>(null);
+  // A paid-for capture waits for the credits sheet to be off screen: iOS drops an alert
+  // shown while the sheet is still closing.
+  const resumeAfterCreditsCloseRef = useRef<EpisodeCaptureInput | null>(null);
+
+  // Note capture awaits the server; navigating after the user left would pop the wrong screen.
+  const isScreenFocusedRef = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      isScreenFocusedRef.current = true;
+      return () => {
+        isScreenFocusedRef.current = false;
+      };
+    }, [])
+  );
 
   // Native hardware system volume sync (iOS MPVolumeView + Android AudioManager STREAM_MUSIC)
   const NativeSystemVolumeView = useMemo(() => getNativeSystemVolumeView(), []);
@@ -267,16 +345,10 @@ export default function PlayerScreen() {
     [episode?.valueBlock, podcast?.valueBlock]
   );
 
+  // The key Notes use; an Archive copy keeps its original note's key.
   const episodeNoteKey = useMemo(
-    () =>
-      episode
-        ? computeEpisodeKey({
-            feedUrl: podcast?.feedUrl,
-            guid: episode.guid,
-            mediaUrl: episode.mediaUrl,
-          })
-        : null,
-    [episode, podcast?.feedUrl]
+    () => (episode ? noteKeyForEpisode(episode, podcast) : null),
+    [episode, podcast]
   );
 
   const existingEpisodeNote = useMemo(
@@ -299,20 +371,31 @@ export default function PlayerScreen() {
       router.push(`/note/${encodeURIComponent(existingEpisodeNote.episodeKey)}`);
       return;
     }
+    const captureInput = buildCaptureInputFromStoreEpisode(episode, podcast);
+    // Said before the cost question: Notes need audio its feed still lists.
+    if (isArchiveCopyCapture(captureInput)) {
+      Alert.alert(ARCHIVED_COPY_CAPTURE_NOTICE.title, ARCHIVED_COPY_CAPTURE_NOTICE.message);
+      return;
+    }
+    if (!(await confirmNotesCaptureCost(captureInput))) return;
+    await runNoteCapture(captureInput);
+  };
+
+  const runNoteCapture = async (captureInput: EpisodeCaptureInput) => {
     setCapturingNote(true);
     try {
-      const note = await captureEpisodeNow(
-        buildCaptureInputFromStoreEpisode(episode, podcast)
-      );
+      const note = await captureEpisodeNow(captureInput);
       showHud(
         note.status === 'ready'
           ? 'Notes & Transcripts ready'
           : 'Generating Notes & Transcripts…'
       );
+      if (!isScreenFocusedRef.current) return;
       dismissPlayer();
       router.push(`/note/${encodeURIComponent(note.episodeKey)}`);
     } catch (err) {
       if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+        pendingCaptureRef.current = captureInput;
         setNotesCreditsVisible(true);
       } else {
         Alert.alert(
@@ -323,6 +406,25 @@ export default function PlayerScreen() {
     } finally {
       setCapturingNote(false);
     }
+  };
+
+  const closeNotesCredits = () => {
+    pendingCaptureRef.current = null;
+    setNotesCreditsVisible(false);
+  };
+
+  const handleNotesTopupCompleted = () => {
+    const pending = pendingCaptureRef.current;
+    closeNotesCredits();
+    if (pending) resumeAfterCreditsCloseRef.current = pending;
+  };
+
+  const handleNotesCreditsDismissed = () => {
+    const pending = resumeAfterCreditsCloseRef.current;
+    // The sheet reopened before the old one finished closing: resume when the new one closes.
+    if (!pending || notesCreditsVisible) return;
+    resumeAfterCreditsCloseRef.current = null;
+    resumeCaptureAfterSheetClosed(pending, runNoteCapture);
   };
 
   const effectiveRules = resolveEffectivePlaybackRules(
@@ -381,6 +483,9 @@ export default function PlayerScreen() {
     if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
     hudTimerRef.current = setTimeout(() => setHudMessage(null), 1300);
   };
+
+  /** A control whose change didn't save says so, instead of looking like the tap did nothing. */
+  const alertControlNotChanged = (title: string) => () => Alert.alert(title, 'Try again.');
 
   const haptic = () => {
     hapticImpact();
@@ -474,35 +579,11 @@ export default function PlayerScreen() {
     };
   }, []);
 
-  const showNoteSegments = useMemo(
-    () =>
-      tokenizeShowNotesHtml(
-        episode?.descriptionHtml,
-        episode?.description ?? '',
-        episode?.durationMs || playback.durationMs || undefined
-      ),
-    [episode?.descriptionHtml, episode?.description, episode?.durationMs, playback.durationMs]
+  const showNotes = useShowNotes(
+    episode,
+    episode?.durationMs || playback.durationMs || undefined,
+    effectivePositionMs
   );
-
-  const showNoteTimestamps = useMemo(() => {
-    const entries: Array<{ segIdx: number; ms: number }> = [];
-    for (let i = 0; i < showNoteSegments.length; i++) {
-      const seg = showNoteSegments[i];
-      if (seg.type === 'timestamp' && typeof seg.ms === 'number') {
-        entries.push({ segIdx: i, ms: seg.ms });
-      }
-    }
-    return entries;
-  }, [showNoteSegments]);
-
-  const activeNoteTimestampSegIdx = useMemo(() => {
-    if (showNoteTimestamps.length === 0) return -1;
-    const matchIdx = findActiveTimestampIndex(
-      showNoteTimestamps.map((e) => e.ms),
-      effectivePositionMs
-    );
-    return matchIdx >= 0 ? showNoteTimestamps[matchIdx].segIdx : -1;
-  }, [showNoteTimestamps, effectivePositionMs]);
 
   const markInteractivePress = () => {
     lastInteractivePressAtRef.current = Date.now();
@@ -611,9 +692,25 @@ export default function PlayerScreen() {
     skipBackward,
   ]);
 
+  // Both layouts share the root SafeAreaView, so the key keeps one sheet instance across them:
+  // the episode can end while the sheet closes, and a new instance never reports that dismissal.
+  const notesCreditsSheet = (
+    <NotesCreditsModal
+      key="notes-credits-sheet"
+      visible={notesCreditsVisible}
+      theme={theme}
+      onClose={closeNotesCredits}
+      onTopupCompleted={handleNotesTopupCompleted}
+      onDismissed={handleNotesCreditsDismissed}
+    />
+  );
+
   if (!episode) {
     return (
-      <SafeAreaView style={[styles.safe, { backgroundColor: DC.bg }]} edges={['bottom']}>
+      <SafeAreaView
+        style={[styles.safe, { backgroundColor: DC.bg }]}
+        edges={PLAYER_SAFE_AREA_EDGES}
+      >
         <StatusBar style="light" />
         <View
           style={[
@@ -625,7 +722,12 @@ export default function PlayerScreen() {
             },
           ]}
         >
-          <TouchableOpacity onPress={dismissPlayer} style={styles.backChevronBtn}>
+          <TouchableOpacity
+            accessibilityRole="button"
+            onPress={dismissPlayer}
+            style={styles.backChevronBtn}
+            accessibilityLabel="Close Player"
+          >
             <Ionicons name="chevron-back" size={26} color={DC.text} />
           </TouchableOpacity>
           <Text style={[styles.emptyTitle, { color: DC.text }]}>Now Playing</Text>
@@ -637,15 +739,7 @@ export default function PlayerScreen() {
             No episode currently loaded.
           </Text>
         </View>
-        <NotesCreditsModal
-        visible={notesCreditsVisible}
-        theme={theme}
-        onClose={() => setNotesCreditsVisible(false)}
-        onTopupCompleted={() => {
-          setNotesCreditsVisible(false);
-          handleOpenOrCaptureNote().catch(() => {});
-        }}
-      />
+        {notesCreditsSheet}
     </SafeAreaView>
     );
   }
@@ -654,12 +748,35 @@ export default function PlayerScreen() {
   const speedPresets = isVideo ? VIDEO_SPEED_PRESETS : AUDIO_SPEED_PRESETS;
   const displayedModalSpeed = speedDraft ?? playback.playbackSpeed;
 
-  const knownDurationMs = Math.max(playback.durationMs, episode.durationMs);
+  const knownDurationMs = resolveScrubberDurationMs(playback.durationMs, episode.durationMs);
   const hasDuration = knownDurationMs > 0;
   const displayPosMs = effectivePositionMs;
   const rawRemainingMs = hasDuration ? Math.max(0, knownDurationMs - displayPosMs) : 0;
   const effectiveSpeed = Math.max(0.5, playback.playbackSpeed || 1);
   const remainingMs = Math.round(rawRemainingMs / effectiveSpeed);
+
+  // VoiceOver / TalkBack swipe up or down on a slider; dragging keeps its own handlers.
+  const seekByA11yStep = (deltaMs: number) => {
+    const currentMs = usePineStore.getState().playback.positionMs;
+    seekToMs(stepWithinRange(currentMs, deltaMs, 0, knownDurationMs)).catch(() => {});
+  };
+  const volumeLevel = useAndroidHardwareVolume ? hardwareVolume : playback.volume;
+  const stepVolumeByA11y = (delta: number) => {
+    const next = stepWithinRange(volumeLevel, delta, 0, 1);
+    if (useAndroidHardwareVolume) {
+      setHardwareVolume(next);
+      setSystemVolume(next);
+    } else {
+      setPlayerVolume(next);
+    }
+  };
+  const commitSpeed = (rate: number) => {
+    setSpeedDraft(null);
+    setPlaybackSpeed(snapSpeed(rate), saveSpeedPerPodcast).catch(() => {});
+  };
+  const stepSpeedByA11y = (delta: number) => {
+    commitSpeed(stepWithinRange(displayedModalSpeed, delta, AUDIO_MIN_SPEED, maxAllowedSpeed));
+  };
 
   const podcastArtworkUri = resolvePodcastArtwork(podcast);
   const artworkUri =
@@ -669,7 +786,7 @@ export default function PlayerScreen() {
   const queueLen = playback.queueEpisodeIds.length;
   const contextLabel = activePlaylist
     ? `${activePlaylist.name.toLowerCase()}${queueIdx >= 0 ? ` (${queueIdx + 1} of ${queueLen})` : ''}`
-    : `${podcast?.title ?? 'Spruce'}${queueIdx >= 0 && queueLen > 1 ? ` (${queueIdx + 1} of ${queueLen})` : ''}`;
+    : `${showTitle}${queueIdx >= 0 && queueLen > 1 ? ` (${queueIdx + 1} of ${queueLen})` : ''}`;
 
   const dateLabel = formatDateTimeShort(episode.pubDate || episode.addedAt);
 
@@ -691,8 +808,17 @@ export default function PlayerScreen() {
   const shortFwdSec = effectiveRules.skipForwardSeconds;
   const longFwdSec = 120;
 
+  const confirmDeleteBookmark = (bookmark: EpisodeBookmark) => {
+    confirmAction(deleteBookmarkConfirmation(bookmark), () => {
+      deleteBookmark(episode.id, bookmark.id).catch(() => {});
+    });
+  };
+
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: DC.chromeBg }]} edges={['bottom']}>
+    <SafeAreaView
+      style={[styles.safe, { backgroundColor: DC.chromeBg }]}
+      edges={PLAYER_SAFE_AREA_EDGES}
+    >
       <StatusBar style="light" />
 
       {/* 1. Downcast Top Quick-Skip Bar: < | ◀ 30s | ◀ 15s | 30s ▶ | 2m ▶ */}
@@ -707,6 +833,7 @@ export default function PlayerScreen() {
         ]}
       >
         <TouchableOpacity
+          accessibilityRole="button"
           onPress={dismissPlayer}
           hitSlop={10}
           style={styles.backChevronBtn}
@@ -717,6 +844,7 @@ export default function PlayerScreen() {
 
         <View style={styles.quickSkipsRow}>
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => quickSkipBySeconds(-longBackSec, `-${longBackSec}s`)}
             hitSlop={8}
             style={styles.quickSkipBtn}
@@ -727,6 +855,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => quickSkipBySeconds(-shortBackSec, `-${shortBackSec}s`)}
             hitSlop={8}
             style={styles.quickSkipBtn}
@@ -737,6 +866,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => quickSkipBySeconds(shortFwdSec, `+${shortFwdSec}s`)}
             hitSlop={8}
             style={styles.quickSkipBtn}
@@ -747,6 +877,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => quickSkipBySeconds(longFwdSec, '+2m')}
             hitSlop={8}
             style={styles.quickSkipBtn}
@@ -759,6 +890,7 @@ export default function PlayerScreen() {
 
         {settings.showActionsButton ? (
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => {
               haptic();
               setEpisodeActionsVisible(true);
@@ -775,6 +907,7 @@ export default function PlayerScreen() {
       {/* 2. Downcast Compact Metadata Header with Artwork Thumbnail on Right */}
       <View style={[styles.metaHeader, { backgroundColor: DC.headerBg }]}>
         <TouchableOpacity
+          accessibilityRole="button"
           activeOpacity={0.75}
           onPress={() => {
             if (podcast) {
@@ -785,7 +918,7 @@ export default function PlayerScreen() {
           style={styles.metaTextCol}
         >
           <Text numberOfLines={1} style={styles.metaPodcastTitle}>
-            {podcast?.title ?? 'Spruce'}
+            {showTitle}
           </Text>
           <Text numberOfLines={2} style={styles.metaEpisodeTitle}>
             {episode.title}
@@ -793,6 +926,7 @@ export default function PlayerScreen() {
         </TouchableOpacity>
 
         <TouchableOpacity
+          accessibilityRole="button"
           activeOpacity={0.8}
           onPress={() => {
             haptic();
@@ -825,49 +959,58 @@ export default function PlayerScreen() {
 
       {/* 4. Subtle Compact View Pills (Notes | Artwork/Video | Chapters | Queue | Marks) */}
       <View style={[styles.pillBar, { backgroundColor: DC.stripBg, borderBottomColor: DC.divider }]}>
-        {(
-          [
-            { key: 'notes', label: 'Notes' },
-            { key: 'artwork', label: isVideo ? 'Video' : 'Artwork' },
-            {
-              key: 'chapters',
-              label:
-                sortedChapters.length > 0
-                  ? `Chapters (${sortedChapters.length})`
-                  : 'Chapters',
-            },
-            { key: 'queue', label: `Queue (${queueLen})` },
-            {
-              key: 'marks',
-              label:
-                episode.bookmarks.length > 0
-                  ? `Marks (${episode.bookmarks.length})`
-                  : 'Marks',
-            },
-          ] as Array<{ key: PlayerViewTab; label: string }>
-        ).map((tab) => {
-          const active = viewTab === tab.key;
-          return (
-            <TouchableOpacity
-              key={tab.key}
-              onPress={() => setViewTab(tab.key)}
-              style={[
-                styles.pillBtn,
-                active && { backgroundColor: playerAccentDim, borderColor: playerAccent },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.pillRow}
+        >
+          {(
+            [
+              { key: 'notes', label: 'Notes' },
+              { key: 'artwork', label: isVideo ? 'Video' : 'Artwork' },
+              {
+                key: 'chapters',
+                label:
+                  sortedChapters.length > 0
+                    ? `Chapters (${sortedChapters.length})`
+                    : 'Chapters',
+              },
+              { key: 'queue', label: `Queue (${queueLen})` },
+              {
+                key: 'marks',
+                label:
+                  episode.bookmarks.length > 0
+                    ? `Marks (${episode.bookmarks.length})`
+                    : 'Marks',
+              },
+            ] as Array<{ key: PlayerViewTab; label: string }>
+          ).map((tab) => {
+            const active = viewTab === tab.key;
+            return (
+              <TouchableOpacity
+                key={tab.key}
+                onPress={() => setViewTab(tab.key)}
+                hitSlop={PILL_HIT_SLOP}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
                 style={[
-                  styles.pillText,
-                  { color: active ? playerAccent : DC.textMuted },
+                  styles.pillBtn,
+                  active && { backgroundColor: playerAccentDim, borderColor: playerAccent },
                 ]}
               >
-                {tab.label}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.pillText,
+                    { color: active ? playerAccent : DC.textMuted },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
       </View>
 
       {/* 5. Main Stage: Scrollable Show Notes by default (+ universal center HUD overlay!) */}
@@ -887,6 +1030,7 @@ export default function PlayerScreen() {
             >
               {hasOppositeVariant && !isVideo ? (
                 <TouchableOpacity
+                  accessibilityRole="button"
                   onPress={() => {
                     markInteractivePress();
                     handleSwitchMediaVariant();
@@ -903,6 +1047,7 @@ export default function PlayerScreen() {
 
               {activeChapter ? (
                 <TouchableOpacity
+                  accessibilityRole="button"
                   onPress={() => {
                     markInteractivePress();
                     setViewTab('chapters');
@@ -920,57 +1065,36 @@ export default function PlayerScreen() {
                 </TouchableOpacity>
               ) : null}
 
-              {showNoteSegments.length === 0 ? (
+              {showNotes.notes.blocks.length === 0 ? (
                 <View style={styles.emptyNotesWrap}>
                   <Text style={styles.emptyNotesText}>
                     No show notes available for this episode.
                   </Text>
                 </View>
               ) : (
-                <Text style={styles.notesBody} selectable>
-                  {showNoteSegments.map((seg, i) => {
-                    if (seg.type === 'url') {
-                      return (
-                        <Text
-                          key={i}
-                          onPress={() => {
-                            markInteractivePress();
-                            Linking.openURL(seg.href || seg.value).catch(() => {});
-                          }}
-                          style={[styles.notesLink, { color: playerAccent }]}
-                        >
-                          {seg.value}
-                        </Text>
-                      );
-                    }
-                    if (seg.type === 'timestamp' && seg.ms !== undefined) {
-                      const isActiveTs = i === activeNoteTimestampSegIdx;
-                      return (
-                        <Text
-                          key={i}
-                          onPress={() => {
-                            markInteractivePress();
-                            haptic();
-                            seekToMs(seg.ms!).catch(() => {});
-                            showHud(`Jumped to ${seg.value}`);
-                          }}
-                          style={[
-                            styles.notesTimestamp,
-                            { color: playerAccent },
-                            isActiveTs && {
-                              backgroundColor: playerAccentDim,
-                              color: playerAccent,
-                              fontWeight: '700',
-                            },
-                          ]}
-                        >
-                          {isActiveTs ? `▸ ${seg.value}` : seg.value}
-                        </Text>
-                      );
-                    }
-                    return <Text key={i}>{seg.value}</Text>;
-                  })}
-                </Text>
+                <ShowNotesView
+                  notes={showNotes.notes}
+                  activeTimestampIndex={showNotes.activeTimestampIndex}
+                  selectable
+                  textStyle={styles.notesBody}
+                  linkStyle={[styles.notesLink, { color: playerAccent }]}
+                  timestampStyle={[styles.notesTimestamp, { color: playerAccent }]}
+                  activeTimestampStyle={{
+                    backgroundColor: playerAccentDim,
+                    color: playerAccent,
+                    fontWeight: '700',
+                  }}
+                  onOpenUrl={(url) => {
+                    markInteractivePress();
+                    Linking.openURL(url).catch(() => {});
+                  }}
+                  onTimestampPress={(ms, label) => {
+                    markInteractivePress();
+                    haptic();
+                    seekToMs(ms).catch(() => {});
+                    showHud(`Jumped to ${label}`);
+                  }}
+                />
               )}
             </ScrollView>
           </GestureDetector>
@@ -991,13 +1115,19 @@ export default function PlayerScreen() {
             </View>
           ) : (
             <GestureDetector gesture={playerGesture}>
-              <View style={styles.artworkStage}>
+              <View
+                style={styles.artworkStage}
+                onLayout={(e) => {
+                  const { width, height } = e.nativeEvent.layout;
+                  setArtworkStageLayout({ width, height });
+                }}
+              >
                 <View style={styles.artworkShadow}>
                   <PodcastArtwork
                     uri={artworkUri}
                     fallbackUri={podcastArtworkUri}
                     title={podcast?.title ?? episode.title}
-                    size={262}
+                    size={playerArtworkSize(artworkStageLayout.width, artworkStageLayout.height)}
                     radius={12}
                     theme={theme}
                     isImportedMedia={podcast?.isImportedMedia}
@@ -1005,6 +1135,7 @@ export default function PlayerScreen() {
                 </View>
                 {hasOppositeVariant ? (
                   <TouchableOpacity
+                    accessibilityRole="button"
                     onPress={() => {
                       markInteractivePress();
                       handleSwitchMediaVariant();
@@ -1028,6 +1159,7 @@ export default function PlayerScreen() {
                 ) : null}
                 {activeChapter ? (
                   <TouchableOpacity
+                    accessibilityRole="button"
                     onPress={() => {
                       markInteractivePress();
                       setViewTab('chapters');
@@ -1165,6 +1297,7 @@ export default function PlayerScreen() {
                     </Text>
                     {ch.href ? (
                       <TouchableOpacity
+                        accessibilityRole="button"
                         onPress={(e) => {
                           e.stopPropagation();
                           Linking.openURL(ch.href!).catch(() => {});
@@ -1233,6 +1366,12 @@ export default function PlayerScreen() {
                       borderBottomColor: DC.divider,
                     },
                   ]}
+                  accessibilityRole="button"
+                  // iOS reads the row as one element, so its nested remove button needs an action.
+                  accessibilityActions={isCur ? undefined : QUEUE_ROW_A11Y_ACTIONS}
+                  onAccessibilityAction={(event) => {
+                    if (isA11yAction(event, 'remove')) removeFromQueue(qId);
+                  }}
                 >
                   <PodcastArtwork
                     uri={resolveEpisodeArtwork(qEp, qPod)}
@@ -1266,7 +1405,12 @@ export default function PlayerScreen() {
                     </Text>
                   </View>
                   {!isCur ? (
-                    <TouchableOpacity onPress={() => removeFromQueue(qId)} hitSlop={8}>
+                    <TouchableOpacity
+                      onPress={() => removeFromQueue(qId)}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Remove ${qEp.title} from queue`}
+                    >
                       <Ionicons
                         name="close-circle-outline"
                         size={20}
@@ -1290,6 +1434,7 @@ export default function PlayerScreen() {
             ListHeaderComponent={
               <View>
                 <TouchableOpacity
+                  accessibilityRole="button"
                   onPress={async () => {
                     haptic();
                     const pos = playback.positionMs;
@@ -1305,6 +1450,7 @@ export default function PlayerScreen() {
                 </TouchableOpacity>
                 {episode.bookmarks.length > 0 ? (
                   <TouchableOpacity
+                    accessibilityRole="button"
                     onPress={() => {
                       handleOpenOrCaptureNote().catch(() => {});
                     }}
@@ -1355,6 +1501,12 @@ export default function PlayerScreen() {
                   showHud(`Jumped to ${formatTimeMs(bm.positionMs)}`);
                 }}
                 style={[styles.listItemRow, { borderBottomColor: DC.divider }]}
+                accessibilityRole="button"
+                accessibilityHint="Jumps to this bookmark"
+                accessibilityActions={BOOKMARK_ROW_A11Y_ACTIONS}
+                onAccessibilityAction={(event) => {
+                  if (isA11yAction(event, 'delete')) confirmDeleteBookmark(bm);
+                }}
               >
                 <Text
                   style={{
@@ -1371,8 +1523,10 @@ export default function PlayerScreen() {
                   {bm.note}
                 </Text>
                 <TouchableOpacity
-                  onPress={() => deleteBookmark(episode.id, bm.id).catch(() => {})}
+                  onPress={() => confirmDeleteBookmark(bm)}
                   hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Delete bookmark at ${formatTimeMs(bm.positionMs)}`}
                 >
                   <Ionicons name="trash-outline" size={18} color={DC.textSubtle} />
                 </TouchableOpacity>
@@ -1465,34 +1619,42 @@ export default function PlayerScreen() {
       <View style={[styles.bottomDock, { backgroundColor: DC.chromeBg }]}>
         {/* Full-width Slim Scrubber */}
         <View style={styles.scrubberWrap}>
-          <Slider
-            style={styles.edgeSlider}
+          <AdjustableControl
+            label="Playback position"
+            valueText={playbackPositionValueText(displayPosMs, knownDurationMs)}
             disabled={!hasDuration}
-            minimumValue={0}
-            maximumValue={hasDuration ? knownDurationMs : 1}
-            value={hasDuration ? Math.min(displayPosMs, knownDurationMs) : 0}
-            minimumTrackTintColor={playerAccent}
-            maximumTrackTintColor={DC.scrubberTrack}
-            thumbTintColor={playerAccent}
-            onSlidingStart={(val) => {
-              if (!hasDuration) return;
-              scrubEpisodeIdRef.current = episode.id;
-              setIsScrubbing(true);
-              setScrubValueMs(val);
-            }}
-            onValueChange={(val) => {
-              if (hasDuration && scrubEpisodeIdRef.current === episode.id) {
+            onIncrement={() => seekByA11yStep(SEEK_A11Y_STEP_MS)}
+            onDecrement={() => seekByA11yStep(-SEEK_A11Y_STEP_MS)}
+          >
+            <Slider
+              style={styles.edgeSlider}
+              disabled={!hasDuration}
+              minimumValue={0}
+              maximumValue={hasDuration ? knownDurationMs : 1}
+              value={hasDuration ? Math.min(displayPosMs, knownDurationMs) : 0}
+              minimumTrackTintColor={playerAccent}
+              maximumTrackTintColor={DC.scrubberTrack}
+              thumbTintColor={playerAccent}
+              onSlidingStart={(val) => {
+                if (!hasDuration) return;
+                scrubEpisodeIdRef.current = episode.id;
+                setIsScrubbing(true);
                 setScrubValueMs(val);
-              }
-            }}
-            onSlidingComplete={(val) => {
-              const startedForId = scrubEpisodeIdRef.current;
-              scrubEpisodeIdRef.current = null;
-              setIsScrubbing(false);
-              if (!hasDuration || startedForId !== episode.id) return;
-              seekToMs(Math.round(val)).catch(() => {});
-            }}
-          />
+              }}
+              onValueChange={(val) => {
+                if (hasDuration && scrubEpisodeIdRef.current === episode.id) {
+                  setScrubValueMs(val);
+                }
+              }}
+              onSlidingComplete={(val) => {
+                const startedForId = scrubEpisodeIdRef.current;
+                scrubEpisodeIdRef.current = null;
+                setIsScrubbing(false);
+                if (!hasDuration || startedForId !== episode.id) return;
+                seekToMs(Math.round(val)).catch(() => {});
+              }}
+            />
+          </AdjustableControl>
           <View style={styles.timeRow}>
             <Text style={styles.timeText}>{formatTimeMs(displayPosMs)}</Text>
             {playback.isBuffering ? (
@@ -1521,12 +1683,14 @@ export default function PlayerScreen() {
         <View style={styles.transportRow}>
           {/* Continuous Play Toggle (Circled in user screenshot!) */}
           <TouchableOpacity
-            onPress={async () => {
+            accessibilityRole="button"
+            onPress={() => {
               haptic();
-              const nextEnabled = await toggleContinuousPlayForActiveContext();
-              showHud(
-                nextEnabled ? 'Continuous play enabled' : 'Continuous play disabled'
-              );
+              toggleContinuousPlayForActiveContext()
+                .then((nextEnabled) =>
+                  showHud(nextEnabled ? 'Continuous play enabled' : 'Continuous play disabled')
+                )
+                .catch(alertControlNotChanged("Couldn't Change Continuous Play"));
             }}
             hitSlop={10}
             style={styles.sideControlBtn}
@@ -1544,6 +1708,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => {
               haptic();
               skipToPreviousChapter().catch(() => {});
@@ -1556,6 +1721,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => {
               haptic();
               togglePlayPause().catch((err) =>
@@ -1582,6 +1748,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => {
               haptic();
               skipToNextChapter().catch(() => {});
@@ -1596,6 +1763,7 @@ export default function PlayerScreen() {
           {/* Speed (1¼X) + Overcast Smart Speed (⚡) Right Next To Each Other */}
           <View style={styles.speedSmartCluster}>
             <TouchableOpacity
+              accessibilityRole="button"
               onPress={() => {
                 haptic();
                 setSpeedDraft(null);
@@ -1608,10 +1776,11 @@ export default function PlayerScreen() {
                 );
                 setSpeedSheetVisible(true);
               }}
-              onLongPress={async () => {
+              onLongPress={() => {
                 haptic();
-                const next = await cyclePlaybackSpeed();
-                showHud(`Speed ${formatSpeedFraction(next)}`);
+                cyclePlaybackSpeed()
+                  .then((next) => showHud(`Speed ${formatSpeedFraction(next)}`))
+                  .catch(alertControlNotChanged("Couldn't Change Speed"));
               }}
               delayLongPress={280}
               hitSlop={6}
@@ -1625,11 +1794,13 @@ export default function PlayerScreen() {
 
             {!isVideo ? (
               <TouchableOpacity
-                onPress={async () => {
+                accessibilityRole="button"
+                onPress={() => {
                   haptic();
                   const next = !settings.smartSpeed;
-                  await setSmartSpeedEnabled(next);
-                  showHud(next ? 'Smart Speed enabled' : 'Smart Speed disabled');
+                  setSmartSpeedEnabled(next)
+                    .then(() => showHud(next ? 'Smart Speed enabled' : 'Smart Speed disabled'))
+                    .catch(alertControlNotChanged("Couldn't Change Smart Speed"));
                 }}
                 hitSlop={6}
                 style={[
@@ -1665,39 +1836,49 @@ export default function PlayerScreen() {
               maximumTrackTintColor={DC.scrubberTrack}
               thumbTintColor="#FFFFFF"
             />
-          ) : useAndroidHardwareVolume ? (
-            <Slider
-              style={styles.volumeSlider}
-              minimumValue={0}
-              maximumValue={1}
-              value={hardwareVolume}
-              minimumTrackTintColor={playerAccent}
-              maximumTrackTintColor={DC.scrubberTrack}
-              thumbTintColor="#FFFFFF"
-              onSlidingStart={() => {
-                isDraggingVolumeRef.current = true;
-              }}
-              onValueChange={(val) => {
-                setHardwareVolume(val);
-                setSystemVolume(val);
-              }}
-              onSlidingComplete={(val) => {
-                isDraggingVolumeRef.current = false;
-                setHardwareVolume(val);
-                setSystemVolume(val);
-              }}
-            />
           ) : (
-            <Slider
-              style={styles.volumeSlider}
-              minimumValue={0}
-              maximumValue={1}
-              value={playback.volume}
-              minimumTrackTintColor={playerAccent}
-              maximumTrackTintColor={DC.scrubberTrack}
-              thumbTintColor="#FFFFFF"
-              onValueChange={(val) => setPlayerVolume(val)}
-            />
+            <AdjustableControl
+              label="Volume"
+              valueText={percentValueText(volumeLevel)}
+              onIncrement={() => stepVolumeByA11y(VOLUME_A11Y_STEP)}
+              onDecrement={() => stepVolumeByA11y(-VOLUME_A11Y_STEP)}
+              style={styles.volumeControl}
+            >
+              {useAndroidHardwareVolume ? (
+                <Slider
+                  style={styles.volumeTrack}
+                  minimumValue={0}
+                  maximumValue={1}
+                  value={hardwareVolume}
+                  minimumTrackTintColor={playerAccent}
+                  maximumTrackTintColor={DC.scrubberTrack}
+                  thumbTintColor="#FFFFFF"
+                  onSlidingStart={() => {
+                    isDraggingVolumeRef.current = true;
+                  }}
+                  onValueChange={(val) => {
+                    setHardwareVolume(val);
+                    setSystemVolume(val);
+                  }}
+                  onSlidingComplete={(val) => {
+                    isDraggingVolumeRef.current = false;
+                    setHardwareVolume(val);
+                    setSystemVolume(val);
+                  }}
+                />
+              ) : (
+                <Slider
+                  style={styles.volumeTrack}
+                  minimumValue={0}
+                  maximumValue={1}
+                  value={playback.volume}
+                  minimumTrackTintColor={playerAccent}
+                  maximumTrackTintColor={DC.scrubberTrack}
+                  thumbTintColor="#FFFFFF"
+                  onValueChange={(val) => setPlayerVolume(val)}
+                />
+              )}
+            </AdjustableControl>
           )}
           <Ionicons name="volume-high" size={18} color={DC.textSubtle} />
         </View>
@@ -1705,6 +1886,7 @@ export default function PlayerScreen() {
         {/* Downcast Bottom Utility Icons: Sleep Timer | Bookmark | Pine Notes | Share/More | AirPlay */}
         <View style={styles.bottomUtilityRow}>
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => setSleepSheetVisible(true)}
             hitSlop={8}
             style={styles.bottomUtilBtn}
@@ -1725,6 +1907,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={async () => {
               haptic();
               const pos = playback.positionMs;
@@ -1739,6 +1922,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => {
               handleOpenOrCaptureNote().catch(() => {});
             }}
@@ -1767,6 +1951,7 @@ export default function PlayerScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="button"
             onPress={() => setMoreSheetVisible(true)}
             hitSlop={8}
             style={styles.bottomUtilBtn}
@@ -1777,6 +1962,7 @@ export default function PlayerScreen() {
 
           {effectiveValueBlock ? (
             <TouchableOpacity
+              accessibilityRole="button"
               onPress={() => {
                 haptic();
                 setZapModalVisible(true);
@@ -1810,6 +1996,7 @@ export default function PlayerScreen() {
               )
             ) : (
               <TouchableOpacity
+                accessibilityRole="button"
                 onPress={() =>
                   Alert.alert(
                     'Audio Output',
@@ -1817,6 +2004,7 @@ export default function PlayerScreen() {
                   )
                 }
                 hitSlop={8}
+                accessibilityLabel="Audio output"
               >
                 <Ionicons name="radio-outline" size={23} color={DC.textMuted} />
               </TouchableOpacity>
@@ -1830,25 +2018,27 @@ export default function PlayerScreen() {
         visible={speedSheetVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => {
-          setSpeedDraft(null);
-          setSpeedSheetVisible(false);
-        }}
+        onRequestClose={closeSpeedSheet}
       >
+        {/* Not accessibility elements: an accessible Pressable merges the sheet into one label. */}
         <Pressable
+          accessible={false}
+          importantForAccessibility="no"
           style={styles.modalBackdrop}
-          onPress={() => {
-            setSpeedDraft(null);
-            setSpeedSheetVisible(false);
-          }}
+          onPress={closeSpeedSheet}
         >
           <Pressable
+            accessible={false}
+            importantForAccessibility="no"
+            accessibilityViewIsModal
+            onAccessibilityEscape={closeSpeedSheet}
             style={[
               styles.speedSheet,
               {
                 backgroundColor: theme.colors.surfaceElevated,
                 borderColor: theme.colors.border,
                 maxHeight: '88%',
+                ...horizontalSafePadding(insets, SPEED_SHEET_PADDING),
                 paddingBottom: Math.max(20, insets.bottom + 12),
               },
             ]}
@@ -1868,28 +2058,32 @@ export default function PlayerScreen() {
               0.5x – {formatSpeed(maxAllowedSpeed)} with automatic voice pitch correction
             </Text>
 
-            <Slider
-              style={{ width: '100%', height: 42, marginTop: 10 }}
-              minimumValue={0.5}
-              maximumValue={maxAllowedSpeed}
-              step={0.05}
-              value={Math.min(maxAllowedSpeed, displayedModalSpeed)}
-              minimumTrackTintColor={theme.colors.accent}
-              maximumTrackTintColor={theme.colors.scrubberTrack}
-              thumbTintColor={theme.colors.accent}
-              onValueChange={(val) => setSpeedDraft(Math.round(val * 20) / 20)}
-              onSlidingComplete={(val) => {
-                const rounded = Math.round(val * 20) / 20;
-                setSpeedDraft(null);
-                setPlaybackSpeed(rounded, saveSpeedPerPodcast).catch(() => {});
-              }}
-            />
+            <AdjustableControl
+              label="Playback speed"
+              valueText={speedValueText(displayedModalSpeed)}
+              onIncrement={() => stepSpeedByA11y(SPEED_SLIDER_STEP)}
+              onDecrement={() => stepSpeedByA11y(-SPEED_SLIDER_STEP)}
+            >
+              <Slider
+                style={{ width: '100%', height: 42, marginTop: 10 }}
+                minimumValue={AUDIO_MIN_SPEED}
+                maximumValue={maxAllowedSpeed}
+                step={SPEED_SLIDER_STEP}
+                value={Math.min(maxAllowedSpeed, displayedModalSpeed)}
+                minimumTrackTintColor={theme.colors.accent}
+                maximumTrackTintColor={theme.colors.scrubberTrack}
+                thumbTintColor={theme.colors.accent}
+                onValueChange={(val) => setSpeedDraft(snapSpeed(val))}
+                onSlidingComplete={commitSpeed}
+              />
+            </AdjustableControl>
 
             <View style={styles.presetGrid}>
               {speedPresets.map((rate) => {
                 const active = Math.abs(displayedModalSpeed - rate) < 0.02;
                 return (
                   <TouchableOpacity
+                    accessibilityRole="button"
                     key={rate}
                     onPress={() => {
                       haptic();
@@ -2041,6 +2235,7 @@ export default function PlayerScreen() {
                       const active = (settings.smartSpeedLevel ?? 'gentle') === lvl.id;
                       return (
                         <TouchableOpacity
+                          accessibilityRole="button"
                           key={lvl.id}
                           onPress={() => {
                             haptic();
@@ -2146,6 +2341,7 @@ export default function PlayerScreen() {
                     podcast?.settings.smartSkipMode !== undefined;
                   return (
                     <TouchableOpacity
+                      accessibilityRole="button"
                       key={opt.id}
                       onPress={() => {
                         haptic();
@@ -2210,10 +2406,8 @@ export default function PlayerScreen() {
             </ScrollView>
 
             <TouchableOpacity
-              onPress={() => {
-                setSpeedDraft(null);
-                setSpeedSheetVisible(false);
-              }}
+              accessibilityRole="button"
+              onPress={closeSpeedSheet}
               style={[styles.doneBtn, { backgroundColor: theme.colors.accent }]}
             >
               <Text
@@ -2326,7 +2520,10 @@ export default function PlayerScreen() {
             onPress: () => {
               Share.share({
                 title: episode.title,
-                message: `Listening to "${episode.title}" (${podcast?.title ?? ''}) at ${formatTimeMs(playback.positionMs)}\n${episode.link || episode.mediaUrl}`,
+                message: appendShareUrl(
+                  `Listening to "${episode.title}" (${podcast?.title ?? ''}) at ${formatTimeMs(playback.positionMs)}`,
+                  shareableEpisodeUrl(episode, podcast)
+                ),
               }).catch(() => {});
             },
           },
@@ -2362,8 +2559,15 @@ export default function PlayerScreen() {
             label: 'Mark Played & Play Next',
             icon: 'checkmark-done-outline',
             onPress: async () => {
-              await setEpisodePlayed(episode.id, true);
-              await playNextEpisode();
+              try {
+                await setEpisodePlayed(episode.id, true);
+                await playNextEpisode();
+              } catch (err) {
+                Alert.alert(
+                  'Playback Error',
+                  err instanceof Error ? err.message : String(err)
+                );
+              }
             },
           },
           {
@@ -2388,7 +2592,7 @@ export default function PlayerScreen() {
           visible={zapModalVisible}
           onClose={() => setZapModalVisible(false)}
           valueBlock={effectiveValueBlock}
-          podcastTitle={podcast?.title ?? 'Spruce'}
+          podcastTitle={showTitle}
           feedUrl={podcast?.feedUrl ?? ''}
           episodeTitle={episode.title}
           episodeGuid={episode.guid}
@@ -2397,15 +2601,7 @@ export default function PlayerScreen() {
           theme={theme}
         />
       ) : null}
-      <NotesCreditsModal
-        visible={notesCreditsVisible}
-        theme={theme}
-        onClose={() => setNotesCreditsVisible(false)}
-        onTopupCompleted={() => {
-          setNotesCreditsVisible(false);
-          handleOpenOrCaptureNote().catch(() => {});
-        }}
-      />
+      {notesCreditsSheet}
     </SafeAreaView>
   );
 }
@@ -2505,12 +2701,13 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   pillBar: {
-    flexDirection: 'row',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  pillRow: {
     alignItems: 'center',
     paddingHorizontal: 10,
     paddingVertical: 6,
     gap: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   pillBtn: {
     paddingHorizontal: 9,
@@ -2885,6 +3082,13 @@ const styles = StyleSheet.create({
     flex: 1,
     height: 30,
   },
+  volumeControl: {
+    flex: 1,
+  },
+  volumeTrack: {
+    width: '100%',
+    height: 30,
+  },
   bottomUtilityRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2914,7 +3118,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 18,
     borderTopRightRadius: 18,
     borderTopWidth: StyleSheet.hairlineWidth,
-    padding: 20,
+    padding: SPEED_SHEET_PADDING,
     paddingBottom: 32,
   },
   sheetTitle: { fontSize: 17, fontWeight: '600' },

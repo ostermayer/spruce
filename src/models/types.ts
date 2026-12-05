@@ -381,6 +381,8 @@ export interface GlobalSettings {
   gesturesEnabled: boolean;
   singleFingerSwipeSkip: boolean;
   hapticFeedback: boolean;
+  /** Super Search: send only the typed words to Spruce for related terms when online. */
+  superSearch: boolean;
 
   // Automatic OS Cloud Backup (iOS iCloud Backup & Android Google Auto Backup — lost-phone recovery)
   cloudBackup: CloudBackupConfig;
@@ -497,6 +499,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   gesturesEnabled: true,
   singleFingerSwipeSkip: false,
   hapticFeedback: true,
+  superSearch: true,
 
   cloudBackup: {
     settings: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },

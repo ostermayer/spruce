@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useState } from 'react';
 import {
   ActionSheetIOS,
   Alert,
@@ -18,17 +18,22 @@ import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { Episode, PlaylistSortOrder } from '../../models/types';
 import { evaluatePlaylist } from '../../engine/playlists/smartPlaylistEngine';
+import { getBacklogIndex, isBacklogEpisode } from '../../engine/library/backlog';
 import { EpisodeRow } from '../../components/EpisodeRow';
 import { EpisodeActionSheet } from '../../components/EpisodeActionSheet';
 import { closeAllOpenSwipeRows } from '../../components/SwipeToDeleteRow';
 import {
   ActionSheetModal,
+  confirmMarkEpisodes,
   EpisodeActionsCircleIcon,
-  ListSizeDiamondIcon,
+  ListSizeIcon,
 } from '../../components/DowncastUI';
 import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionRules';
 import { safeDecodeParam } from '../../engine/utils/formatters';
 import { hapticSelection } from '../../engine/utils/haptics';
+import { shareableEpisodeUrl } from '../../engine/utils/shareUrls';
+import { episodeListSizeLabel } from '../../engine/utils/uiLabels';
+import { horizontalSafePadding } from '../../components/layoutMath';
 
 const SORT_OPTIONS: Array<{ value: PlaylistSortOrder; label: string }> = [
   { value: 'newest_first', label: 'Newest First' },
@@ -87,13 +92,6 @@ export default function PlaylistDetailScreen() {
   const [actionsModalVisible, setActionsModalVisible] = useState(false);
   const [reorderMode, setReorderMode] = useState(false);
   const [pullRefreshing, setPullRefreshing] = useState(false);
-  const pullRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
-    };
-  }, []);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
@@ -109,6 +107,8 @@ export default function PlaylistDetailScreen() {
       headerRight: () => (
         <TouchableOpacity
           onPress={() => setSortSheetVisible(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Sort episodes"
           style={{ paddingHorizontal: 10, paddingVertical: 6 }}
         >
           <Text style={{ color: theme.colors.textSecondary, fontSize: 16 }}>Sort</Text>
@@ -193,26 +193,24 @@ export default function PlaylistDetailScreen() {
     );
   };
 
-  const runMarkAllPlayed = () => {
+  const runMarkAll = (played: boolean) => {
     if (matchedIds.length === 0) return;
-    Alert.alert(
-      'Mark All as Played',
-      `Mark all ${matchedIds.length} episode${matchedIds.length === 1 ? '' : 's'} in "${playlist.name}" as played?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Mark All as Played',
-          onPress: () => {
-            batchMarkEpisodesPlayed(matchedIds, true).catch(() => {});
-          },
-        },
-      ]
+    const backlog = getBacklogIndex(podcasts, episodes);
+    confirmMarkEpisodes(
+      matchedEpisodes,
+      played,
+      () => batchMarkEpisodesPlayed(matchedIds, played),
+      (ep) => isBacklogEpisode(ep, backlog)
     );
   };
 
-  const runMarkAllUnplayed = () => {
-    if (matchedIds.length === 0) return;
-    batchMarkEpisodesPlayed(matchedIds, false).catch(() => {});
+  const handlePullRefresh = async () => {
+    setPullRefreshing(true);
+    try {
+      await refreshAllPodcasts();
+    } finally {
+      setPullRefreshing(false);
+    }
   };
 
   const runLockAll = (locked: boolean) => {
@@ -231,7 +229,10 @@ export default function PlaylistDetailScreen() {
     if (matchedEpisodes.length === 0) return;
     const summary = matchedEpisodes
       .slice(0, 20)
-      .map((e) => `• ${e.title}${e.link || e.mediaUrl ? `\n  ${e.link || e.mediaUrl}` : ''}`)
+      .map((e) => {
+        const url = shareableEpisodeUrl(e, podcastsById[e.podcastId]);
+        return `• ${e.title}${url ? `\n  ${url}` : ''}`;
+      })
       .join('\n\n');
     Share.share({
       title: playlist.name,
@@ -273,10 +274,10 @@ export default function PlaylistDetailScreen() {
               runDeleteAll();
               break;
             case 1:
-              runMarkAllPlayed();
+              runMarkAll(true);
               break;
             case 2:
-              runMarkAllUnplayed();
+              runMarkAll(false);
               break;
             case 3:
               runLockAll(true);
@@ -312,17 +313,21 @@ export default function PlaylistDetailScreen() {
       router.push(`/playlist/editor?id=${encodeURIComponent(playlist.id)}`);
       return;
     }
-    setReorderMode((v) => {
-      const next = !v;
-      if (next && playlist.sortOrder !== 'manual') {
-        updatePlaylist(playlist.id, { sortOrder: 'manual' }).catch(() => {});
-      }
-      return next;
-    });
+    const next = !reorderMode;
+    setReorderMode(next);
+    if (next && playlist.sortOrder !== 'manual') {
+      updatePlaylist(playlist.id, { sortOrder: 'manual' }).catch(() => {});
+    }
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+    <View
+      style={[
+        styles.container,
+        { backgroundColor: theme.colors.background },
+        horizontalSafePadding(insets),
+      ]}
+    >
       <FlatList
         data={matchedEpisodes}
         keyExtractor={(ep) => ep.id}
@@ -332,12 +337,7 @@ export default function PlaylistDetailScreen() {
           <RefreshControl
             refreshing={pullRefreshing}
             onRefresh={() => {
-              setPullRefreshing(true);
-              refreshAllPodcasts().catch(() => {});
-              if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
-              pullRefreshTimerRef.current = setTimeout(() => {
-                setPullRefreshing(false);
-              }, 450);
+              handlePullRefresh().catch(() => {});
             }}
             tintColor={theme.colors.accent}
           />
@@ -447,7 +447,11 @@ export default function PlaylistDetailScreen() {
           },
         ]}
       >
-        <TouchableOpacity onPress={handleToggleEdit} style={styles.toolbarBtn}>
+        <TouchableOpacity
+          onPress={handleToggleEdit}
+          style={styles.toolbarBtn}
+          accessibilityRole="button"
+        >
           <Text style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
             {reorderMode ? 'Done' : 'Edit'}
           </Text>
@@ -456,6 +460,7 @@ export default function PlaylistDetailScreen() {
         <TouchableOpacity
           onPress={openEpisodeActionsSheet}
           style={styles.toolbarBtn}
+          accessibilityRole="button"
           accessibilityLabel="Episode Actions"
         >
           <EpisodeActionsCircleIcon size={27} color={theme.colors.textSecondary} />
@@ -464,9 +469,11 @@ export default function PlaylistDetailScreen() {
         <TouchableOpacity
           onPress={handleCycleListSize}
           style={styles.toolbarBtn}
-          accessibilityLabel="Cycle Episode List Size"
+          accessibilityRole="button"
+          accessibilityLabel={episodeListSizeLabel(settings.episodeListSize ?? 2)}
+          accessibilityHint="Changes how much of each description shows"
         >
-          <ListSizeDiamondIcon
+          <ListSizeIcon
             sizeLevel={settings.episodeListSize ?? 2}
             size={28}
             color={theme.colors.textSecondary}
@@ -478,6 +485,7 @@ export default function PlaylistDetailScreen() {
             router.push(`/playlist/editor?id=${encodeURIComponent(playlist.id)}`)
           }
           style={styles.toolbarBtn}
+          accessibilityRole="button"
           accessibilityLabel="Playlist Settings"
         >
           <Ionicons
@@ -500,8 +508,8 @@ export default function PlaylistDetailScreen() {
         title="Episode Actions"
         items={[
           { label: 'Delete All', destructive: true, onPress: runDeleteAll },
-          { label: 'Mark All as Played', onPress: runMarkAllPlayed },
-          { label: 'Mark All as Unplayed', onPress: runMarkAllUnplayed },
+          { label: 'Mark All as Played', onPress: () => runMarkAll(true) },
+          { label: 'Mark All as Unplayed', onPress: () => runMarkAll(false) },
           { label: 'Lock', onPress: () => runLockAll(true) },
           { label: 'Unlock', onPress: () => runLockAll(false) },
           ...(matchedEpisodes.some(

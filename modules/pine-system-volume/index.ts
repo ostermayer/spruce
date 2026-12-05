@@ -24,6 +24,10 @@ export interface VoiceErrorEvent {
   denied?: boolean;
 }
 
+export interface SmartSpeedRmsEvent {
+  rms: number;
+}
+
 export interface StartVoiceRecognitionResult {
   started: boolean;
   denied?: boolean;
@@ -33,11 +37,17 @@ export interface StartVoiceRecognitionResult {
 interface PineSystemVolumeNativeModule {
   isHardwareVolumeViewSupported(): boolean;
   isNativeVoiceBoostSupported(): boolean;
+  /** iOS: the patched expo-audio tap publishes Smart Speed levels as `onSmartSpeedRms`. */
+  isNativeSmartSpeedMeterSupported?(): boolean;
   isVoiceRecognitionSupported(): boolean;
   configureSpokenAudioSession(): boolean;
   setVoiceBoostEnabled(enabled: boolean): boolean;
   setVoiceBoostActive(active: boolean): boolean;
   setSmartSpeedSamplingEnabled?(enabled: boolean): boolean;
+  /** iOS: video playback is about to start; voice search must not deactivate the session. */
+  notePlaybackSessionClaim?(): boolean;
+  /** Android: attach Voice Boost to this player's own audio session. */
+  setVoiceBoostTarget?(player: object): Promise<boolean>;
   excludePodcastDatabaseFromICloudBackup?(): boolean;
   getSystemVolume(): number;
   setSystemVolume(level: number): void;
@@ -58,6 +68,10 @@ interface PineSystemVolumeNativeModule {
   addListener(
     eventName: 'onVoiceError',
     listener: (event: VoiceErrorEvent) => void
+  ): EventSubscription;
+  addListener(
+    eventName: 'onSmartSpeedRms',
+    listener: (event: SmartSpeedRmsEvent) => void
   ): EventSubscription;
 }
 
@@ -106,6 +120,30 @@ export function isNativeVoiceBoostSupported(): boolean {
   }
 }
 
+/**
+ * iOS: records that video playback is about to start (expo-video configures its own session), so
+ * a voice-search teardown that runs afterwards keeps the session active. No-op elsewhere.
+ */
+export function notePlaybackSessionClaim(): void {
+  if (!nativeModule || typeof nativeModule.notePlaybackSessionClaim !== 'function') return;
+  try {
+    nativeModule.notePlaybackSessionClaim();
+  } catch {
+    // Nothing to record without the native module.
+  }
+}
+
+export function isNativeSmartSpeedMeterSupported(): boolean {
+  if (!nativeModule || typeof nativeModule.isNativeSmartSpeedMeterSupported !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(nativeModule.isNativeSmartSpeedMeterSupported());
+  } catch {
+    return false;
+  }
+}
+
 export function configureSpokenAudioSession(): boolean {
   if (!nativeModule) return false;
   try {
@@ -130,6 +168,20 @@ export function setNativeVoiceBoostActive(active: boolean): boolean {
     return Boolean(nativeModule.setVoiceBoostActive(active));
   } catch {
     return false;
+  }
+}
+
+/**
+ * Android: points Voice Boost at the audio session of `player` (the expo-audio AudioPlayer or
+ * expo-video VideoPlayer that is playing). Without a known session, native reports Voice Boost
+ * as unsupported and the JS leveler takes over. No-op on iOS.
+ */
+export function setNativeVoiceBoostTarget(player: object): void {
+  if (!nativeModule || typeof nativeModule.setVoiceBoostTarget !== 'function') return;
+  try {
+    nativeModule.setVoiceBoostTarget(player).catch(() => {});
+  } catch {
+    // A missing or released player leaves Voice Boost detached.
   }
 }
 
@@ -218,6 +270,21 @@ export function addSystemVolumeListener(
     return nativeModule.addListener('onVolumeChange', (evt) => {
       if (evt && typeof evt.volume === 'number' && Number.isFinite(evt.volume)) {
         listener({ volume: Math.max(0, Math.min(1, evt.volume)) });
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function addSmartSpeedRmsListener(
+  listener: (rms: number) => void
+): EventSubscription | null {
+  if (!nativeModule || !isNativeSmartSpeedMeterSupported()) return null;
+  try {
+    return nativeModule.addListener('onSmartSpeedRms', (evt) => {
+      if (evt && typeof evt.rms === 'number' && Number.isFinite(evt.rms) && evt.rms >= 0) {
+        listener(evt.rms);
       }
     });
   } catch {

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -16,8 +16,11 @@ import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { Podcast, PodcastSortOrder } from '../../models/types';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
-import { ActionSheetModal } from '../../components/DowncastUI';
+import { ActionSheetModal, confirmAction } from '../../components/DowncastUI';
 import { PineLogo } from '../../components/PineLogo';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { SuperSearchDivider } from '../../components/SuperSearchDivider';
+import { useSuperSearchTerms } from '../../components/useSuperSearch';
 import {
   closeAllOpenSwipeRows,
   SwipeToDeleteRow,
@@ -25,6 +28,26 @@ import {
 import { STARTER_PODCASTS } from '../../engine/discovery/directoryService';
 import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { formatRelativeDate } from '../../engine/utils/formatters';
+import { countsAsUnplayed, getBacklogIndex } from '../../engine/library/backlog';
+import { createSearcher, splitHits } from '../../engine/search/localSearch';
+import {
+  deleteImportedMediaConfirmation,
+  deleteShowDownloadsConfirmation,
+  nothingToDeleteNotice,
+  planShowDownloadDeletion,
+} from '../../engine/utils/confirmationCopy';
+
+const searchLibraryShows = createSearcher((p: Podcast) => ({ title: p.title, author: p.author }));
+
+/** Shows for the search box: direct matches, then shows found through Super Search terms. */
+function matchLibraryShows(
+  podcasts: Podcast[],
+  query: string,
+  extraTerms: readonly string[]
+): { direct: Podcast[]; related: Podcast[] } {
+  if (!query.trim()) return { direct: podcasts, related: [] };
+  return splitHits(searchLibraryShows(podcasts, query, { extraTerms, order: 'original' }));
+}
 
 interface PodcastListItem {
   podcast: Podcast;
@@ -34,6 +57,8 @@ interface PodcastListItem {
   downloadedCount: number;
   latestEpisodeDate: number;
 }
+
+const EMPTY_STATE_SIDE_PADDING = 28;
 
 const SORT_LABELS: Record<PodcastSortOrder, string> = {
   recent_desc: 'Most Recent Episode',
@@ -77,6 +102,8 @@ export default function PodcastsTabScreen() {
   const reorderPodcastPriorities = usePineStore((s) => s.reorderPodcastPriorities);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
+  const emptyStatePadding = useHorizontalSafeArea(EMPTY_STATE_SIDE_PADDING);
 
   const [editMode, setEditMode] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
@@ -84,13 +111,7 @@ export default function PodcastsTabScreen() {
   const [addingStarters, setAddingStarters] = useState(false);
   const [nowTick, setNowTick] = useState(0);
   const [pullRefreshing, setPullRefreshing] = useState(false);
-  const pullRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
-    };
-  }, []);
+  const superSearchTerms = useSuperSearchTerms(filterQuery, !editMode);
 
   useEffect(() => {
     if (podcasts.length === 0 && editMode) {
@@ -124,6 +145,7 @@ export default function PodcastsTabScreen() {
       }
     >();
 
+    const backlog = getBacklogIndex(podcasts, episodes);
     for (const ep of episodes) {
       if (ep.isArchived) continue;
       let agg = map.get(ep.podcastId);
@@ -132,7 +154,7 @@ export default function PodcastsTabScreen() {
         map.set(ep.podcastId, agg);
       }
       agg.total++;
-      if (!ep.isPlayed) {
+      if (countsAsUnplayed(ep, backlog)) {
         if (ep.positionMs > 0) {
           agg.partial++;
         } else {
@@ -146,25 +168,19 @@ export default function PodcastsTabScreen() {
       }
     }
 
-    const q = filterQuery.trim().toLowerCase();
-    const list: PodcastListItem[] = podcasts
-      .filter(
-        (p) =>
-          !q ||
-          p.title.toLowerCase().includes(q) ||
-          p.author.toLowerCase().includes(q)
-      )
-      .map((p) => {
-        const agg = map.get(p.id);
-        return {
-          podcast: p,
-          totalCount: agg?.total ?? 0,
-          unplayedCount: agg?.unplayed ?? 0,
-          partiallyPlayedCount: agg?.partial ?? 0,
-          downloadedCount: agg?.downloaded ?? 0,
-          latestEpisodeDate: agg?.latestDate ?? p.subscribedAt,
-        };
-      });
+    const toListItem = (p: Podcast): PodcastListItem => {
+      const agg = map.get(p.id);
+      return {
+        podcast: p,
+        totalCount: agg?.total ?? 0,
+        unplayedCount: agg?.unplayed ?? 0,
+        partiallyPlayedCount: agg?.partial ?? 0,
+        downloadedCount: agg?.downloaded ?? 0,
+        latestEpisodeDate: agg?.latestDate ?? p.subscribedAt,
+      };
+    };
+    const matches = matchLibraryShows(podcasts, filterQuery, superSearchTerms);
+    const list = matches.direct.map(toListItem);
 
     const sortList = (items: PodcastListItem[]) => {
       if (editMode && settings.podcastsSortOrder === 'priority_asc') {
@@ -202,8 +218,12 @@ export default function PodcastsTabScreen() {
       list.filter((i) => i.unplayedCount === 0 && i.partiallyPlayedCount === 0)
     );
 
-    const out: Array<{ title: string; isPlayedSection: boolean; data: PodcastListItem[] }> =
-      [];
+    const out: {
+      title: string;
+      isPlayedSection: boolean;
+      isSuperSearch?: boolean;
+      data: PodcastListItem[];
+    }[] = [];
     if (unplayedShows.length > 0) {
       out.push({ title: 'Unplayed', isPlayedSection: false, data: unplayedShows });
     }
@@ -214,8 +234,16 @@ export default function PodcastsTabScreen() {
         data: playedOrEmptyShows,
       });
     }
+    if (matches.related.length > 0) {
+      out.push({
+        title: 'Super Search',
+        isPlayedSection: false,
+        isSuperSearch: true,
+        data: sortList(matches.related.map(toListItem)),
+      });
+    }
     return out;
-  }, [podcasts, episodes, filterQuery, settings.podcastsSortOrder, editMode]);
+  }, [podcasts, episodes, filterQuery, superSearchTerms, settings.podcastsSortOrder, editMode]);
 
   const refreshedText = useMemo(
     () => formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll),
@@ -242,6 +270,7 @@ export default function PodcastsTabScreen() {
           <TouchableOpacity
             onPress={() => setEditMode((v) => !v)}
             style={styles.headerBtnLeft}
+            accessibilityRole="button"
           >
             <Text
               style={[
@@ -262,6 +291,8 @@ export default function PodcastsTabScreen() {
             <TouchableOpacity
               onPress={() => setSortSheetVisible(true)}
               style={styles.headerBtnRight}
+              accessibilityRole="button"
+              accessibilityLabel="Sort podcasts"
             >
               <Text style={[styles.headerActionText, { color: theme.colors.textSecondary }]}>
                 Sort
@@ -273,7 +304,9 @@ export default function PodcastsTabScreen() {
               disabled={isRefreshingAll}
               hitSlop={8}
               style={styles.headerBtnRight}
+              accessibilityRole="button"
               accessibilityLabel="Refresh All Feeds"
+              accessibilityState={{ disabled: isRefreshingAll, busy: isRefreshingAll }}
             >
               {isRefreshingAll ? (
                 <ActivityIndicator size="small" color={theme.colors.accent} />
@@ -294,7 +327,18 @@ export default function PodcastsTabScreen() {
     refreshAllPodcasts,
   ]);
 
+  const handleConfirmDeleteImportedMedia = (podcast: Podcast) => {
+    const fileCount = episodes.filter((e) => e.podcastId === podcast.id).length;
+    confirmAction(deleteImportedMediaConfirmation(fileCount), () => {
+      unsubscribeFromPodcast(podcast.id).catch(() => {});
+    });
+  };
+
   const handleConfirmUnsubscribe = (podcast: Podcast) => {
+    if (podcast.isImportedMedia) {
+      handleConfirmDeleteImportedMedia(podcast);
+      return;
+    }
     Alert.alert(
       'Unsubscribe',
       `Remove "${podcast.title}" and delete its downloaded episodes?`,
@@ -309,35 +353,41 @@ export default function PodcastsTabScreen() {
     );
   };
 
-  const handleConfirmDeleteShowDownloads = (item: PodcastListItem) => {
-    const { podcast, downloadedCount } = item;
-    Alert.alert(
-      'Delete Downloads',
-      `Delete ${downloadedCount} downloaded episode${downloadedCount === 1 ? '' : 's'} for "${podcast.title}"? Your subscription and play progress are preserved.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete Downloads',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const res = await deleteDownloadsForPodcast(podcast.id);
-              if (res.deletedCount === 0 && res.skippedCurrent) {
-                Alert.alert(
-                  'Currently Playing',
-                  'Cannot delete the currently playing episode. Switch to another episode first.'
-                );
-              }
-            } catch (err) {
-              Alert.alert(
-                'Delete Error',
-                err instanceof Error ? err.message : String(err)
-              );
-            }
-          },
-        },
-      ]
-    );
+  const deleteShowDownloads = async (podcast: Podcast) => {
+    try {
+      const res = await deleteDownloadsForPodcast(podcast.id);
+      if (res.deletedCount === 0 && res.skippedCurrent) {
+        Alert.alert(
+          'Currently Playing',
+          'Cannot delete the currently playing episode. Switch to another episode first.'
+        );
+      }
+    } catch (err) {
+      Alert.alert('Delete Error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleConfirmDeleteShowDownloads = ({ podcast }: PodcastListItem) => {
+    // Read at tap time: subscribing to playback would re-render this list on every tick.
+    const { currentEpisodeId } = usePineStore.getState().playback;
+    const plan = planShowDownloadDeletion(episodes, podcast.id, currentEpisodeId);
+    if (plan.deletableCount === 0) {
+      const notice = nothingToDeleteNotice(plan);
+      Alert.alert(notice.title, notice.message);
+      return;
+    }
+    confirmAction(deleteShowDownloadsConfirmation(plan, podcast.title), () => {
+      deleteShowDownloads(podcast).catch(() => {});
+    });
+  };
+
+  const handlePullRefresh = async () => {
+    setPullRefreshing(true);
+    try {
+      await refreshAllPodcasts();
+    } finally {
+      setPullRefreshing(false);
+    }
   };
 
   const handleMovePriority = (
@@ -408,6 +458,7 @@ export default function PodcastsTabScreen() {
         style={[
           styles.emptyContainer,
           { backgroundColor: theme.colors.groupedBackground },
+          emptyStatePadding,
         ]}
       >
         <PineLogo size={92} rounded />
@@ -422,6 +473,7 @@ export default function PodcastsTabScreen() {
         <TouchableOpacity
           activeOpacity={0.8}
           onPress={() => router.push('/(tabs)/add')}
+          accessibilityRole="button"
           style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
         >
           <Ionicons name="search" size={18} color={theme.colors.accentText} />
@@ -434,6 +486,8 @@ export default function PodcastsTabScreen() {
           activeOpacity={0.8}
           disabled={addingStarters}
           onPress={handleAddStarterPodcasts}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: addingStarters, busy: addingStarters }}
           style={[
             styles.secondaryBtn,
             {
@@ -458,7 +512,9 @@ export default function PodcastsTabScreen() {
   }
 
   return (
-    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+    <View
+      style={[styles.container, { backgroundColor: theme.colors.background }, sidePadding]}
+    >
       {/* Downcast Native-Style Rounded Search Bar */}
       <View
         style={[
@@ -482,6 +538,7 @@ export default function PodcastsTabScreen() {
             value={filterQuery}
             onChangeText={setFilterQuery}
             placeholder="Search"
+            accessibilityLabel="Search podcasts"
             placeholderTextColor={theme.colors.textTertiary}
             style={[styles.searchInput, { color: theme.colors.text }]}
             clearButtonMode="while-editing"
@@ -517,31 +574,30 @@ export default function PodcastsTabScreen() {
           <RefreshControl
             refreshing={pullRefreshing}
             onRefresh={() => {
-              setPullRefreshing(true);
-              refreshAllPodcasts().catch(() => {});
-              if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
-              pullRefreshTimerRef.current = setTimeout(() => {
-                setPullRefreshing(false);
-              }, 450);
+              handlePullRefresh().catch(() => {});
             }}
             tintColor={theme.colors.accent}
           />
         }
-        renderSectionHeader={({ section }) => (
-          <View
-            style={[
-              styles.sectionHeader,
-              {
-                backgroundColor: theme.colors.surface,
-                borderBottomColor: theme.colors.separator,
-              },
-            ]}
-          >
-            <Text style={[styles.sectionHeaderText, { color: theme.colors.accent }]}>
-              {section.title}
-            </Text>
-          </View>
-        )}
+        renderSectionHeader={({ section }) =>
+          section.isSuperSearch ? (
+            <SuperSearchDivider theme={theme} />
+          ) : (
+            <View
+              style={[
+                styles.sectionHeader,
+                {
+                  backgroundColor: theme.colors.surface,
+                  borderBottomColor: theme.colors.separator,
+                },
+              ]}
+            >
+              <Text style={[styles.sectionHeaderText, { color: theme.colors.accent }]}>
+                {section.title}
+              </Text>
+            </View>
+          )
+        }
         renderItem={({ item, index, section }) => {
           const { podcast } = item;
           const artUri = resolvePodcastArtwork(podcast);
@@ -556,11 +612,14 @@ export default function PodcastsTabScreen() {
               actionIcon="trash-outline"
               actionWidth={112}
               allowFullSwipe={false}
-              accessibilityLabel={`Delete ${item.downloadedCount} downloaded episodes for ${podcast.title}`}
+              accessibilityLabel={`Delete downloads for ${podcast.title}`}
               onAction={() => handleConfirmDeleteShowDownloads(item)}
             >
               <TouchableOpacity
                 activeOpacity={editMode ? 1 : 0.65}
+                // In edit mode the row has no action, so VoiceOver must reach its nested buttons.
+                accessible={!editMode}
+                accessibilityRole="button"
                 onPress={() => {
                   if (!editMode) {
                     closeAllOpenSwipeRows();
@@ -580,6 +639,12 @@ export default function PodcastsTabScreen() {
                   onPress={() => handleConfirmUnsubscribe(podcast)}
                   hitSlop={6}
                   style={styles.deleteCircleBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    podcast.isImportedMedia
+                      ? 'Delete all imported media'
+                      : `Unsubscribe from ${podcast.title}`
+                  }
                 >
                   <Ionicons
                     name="remove-circle"
@@ -631,6 +696,9 @@ export default function PodcastsTabScreen() {
                     onPress={() => handleMovePriority(section.data, index, -1)}
                     disabled={index === 0}
                     style={styles.priorityBtn}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Move ${podcast.title} up in priority`}
+                    accessibilityState={{ disabled: index === 0 }}
                   >
                     <Ionicons
                       name="chevron-up"
@@ -644,6 +712,9 @@ export default function PodcastsTabScreen() {
                     onPress={() => handleMovePriority(section.data, index, 1)}
                     disabled={index === section.data.length - 1}
                     style={styles.priorityBtn}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Move ${podcast.title} down in priority`}
+                    accessibilityState={{ disabled: index === section.data.length - 1 }}
                   >
                     <Ionicons
                       name="chevron-down"
@@ -750,7 +821,6 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 28,
   },
   emptyTitle: {
     fontSize: 22,

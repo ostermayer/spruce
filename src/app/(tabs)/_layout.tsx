@@ -4,8 +4,9 @@ import { Tabs } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
+import { PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
 import { MiniPlayerBar } from '../../components/MiniPlayerBar';
+import { horizontalSafePadding } from '../../components/layoutMath';
 
 const TAB_META: Record<
   string,
@@ -81,6 +82,8 @@ export default function TabsLayout() {
                 backgroundColor: theme.colors.tabBarBackground,
                 borderTopColor: theme.colors.separator,
                 paddingBottom: Math.max(tabInsets.bottom || insets.bottom, 6),
+                // The background spans the window; the tabs stay clear of a side camera.
+                ...horizontalSafePadding(insets),
               },
             ]}
           >
@@ -153,8 +156,7 @@ export default function TabsLayout() {
         },
         headerTitleStyle: {
           color: theme.colors.text,
-          fontWeight: '600',
-          fontSize: 17,
+          ...PINE_TYPOGRAPHY.screenHeader,
         },
         headerTintColor: theme.colors.accent,
         headerShadowVisible: true,

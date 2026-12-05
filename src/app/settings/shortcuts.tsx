@@ -10,9 +10,10 @@ import {
   View,
 } from 'react-native';
 import { usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
+import { PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
+import { useReadableContentStyle } from '../../components/safeLayout';
 
 const AVAILABLE_SHORTCUTS: Array<{ label: string; url: string }> = [
   { label: 'Next', url: 'spruce://next' },
@@ -40,6 +41,7 @@ export default function ShortcutsSettingsScreen() {
   const podcasts = usePineStore((s) => s.podcasts);
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
+  const readableContent = useReadableContentStyle();
 
   const shareShortcutUrl = (label: string, url: string) => {
     const howTo =
@@ -68,7 +70,7 @@ export default function ShortcutsSettingsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, readableContent]}
     >
       <View style={styles.introBlock}>
         <Text style={[styles.introHeading, { color: theme.colors.textSecondary }]}>
@@ -149,9 +151,7 @@ const styles = StyleSheet.create({
     paddingBottom: 6,
   },
   introHeading: {
-    fontSize: 12.5,
-    fontWeight: '500',
-    letterSpacing: 0.4,
+    ...PINE_TYPOGRAPHY.sectionHeading,
     marginBottom: 8,
   },
   introBody: {

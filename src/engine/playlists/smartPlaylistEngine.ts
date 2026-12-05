@@ -13,6 +13,7 @@ import {
   Podcast,
   SmartPlaylistRules,
 } from '../../models/types';
+import { BacklogIndex, getBacklogIndex, isBacklogEpisode } from '../library/backlog';
 
 export const DEFAULT_SMART_RULES: SmartPlaylistRules = {
   matchMode: 'all',
@@ -191,10 +192,15 @@ function matchesDuration(
   return true;
 }
 
+/**
+ * `backlog` leaves episodes older than their subscription out of every unplayed filter
+ * ("Newest only"); they still match rules that ignore play status.
+ */
 export function episodeMatchesSmartRules(
   episode: Episode,
   rules: SmartPlaylistRules,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  backlog?: BacklogIndex
 ): boolean {
   // Podcast scope ALWAYS applies as a hard filter (matching Downcast's Include/Exclude list)
   if (rules.podcastScope === 'include') {
@@ -206,7 +212,8 @@ export function episodeMatchesSmartRules(
   const activeChecks: boolean[] = [];
 
   if (rules.playStatus !== 'any') {
-    activeChecks.push(matchesPlayStatus(episode, rules.playStatus));
+    const isBacklog = backlog !== undefined && isBacklogEpisode(episode, backlog);
+    activeChecks.push(!isBacklog && matchesPlayStatus(episode, rules.playStatus));
   }
   if (rules.downloadStatus !== 'any') {
     activeChecks.push(matchesDownloadStatus(episode, rules.downloadStatus));
@@ -307,8 +314,10 @@ export function evaluatePlaylist(
   }
 
   const rules = playlist.rules ?? DEFAULT_SMART_RULES;
+  const backlog =
+    rules.playStatus === 'any' ? undefined : getBacklogIndex(podcastsById, allEpisodes);
   const matched = allEpisodes.filter(
-    (ep) => !ep.isArchived && episodeMatchesSmartRules(ep, rules, nowMs)
+    (ep) => !ep.isArchived && episodeMatchesSmartRules(ep, rules, nowMs, backlog)
   );
   const sorted = sortEpisodesForPlaylist(matched, playlist.sortOrder, podcastsById);
 

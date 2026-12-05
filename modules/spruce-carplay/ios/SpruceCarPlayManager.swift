@@ -6,175 +6,12 @@ public let spruceCarPlayEnsureRuntimeNotification = Notification.Name(
   "SpruceCarPlayEnsureRuntimeNotification"
 )
 
-private let carPlayCacheDefaultsKey = "SpruceCarPlayCachedLibraryV1"
-private let maxCachedSnapshotBytes = 256 * 1024
-
-// MARK: - Codable Models (matched 1:1 with src/engine/carplay/carplayModel.ts)
-
-struct CarPlayChapterPayload: Codable {
-  let title: String
-  let startMs: Double
-  let subtitle: String?
-}
-
-struct CarPlayEpisodePayload: Codable {
-  let id: String
-  let podcastId: String
-  let title: String
-  let subtitle: String
-  let artworkUrl: String?
-  let progress: Double
-  let isPlayed: Bool
-  let isDownloaded: Bool
-  let isStarred: Bool
-  let isExplicit: Bool
-}
-
-struct CarPlayPlaylistPayload: Codable {
-  let id: String
-  let name: String
-  let subtitle: String
-  let icon: String?
-  let isSmart: Bool
-  let episodeIds: [String]
-}
-
-struct CarPlayPodcastPayload: Codable {
-  let id: String
-  let title: String
-  let subtitle: String
-  let artworkUrl: String?
-  let episodeIds: [String]
-}
-
-struct CarPlayNowPlayingPayload: Codable {
-  let episodeId: String?
-  let title: String?
-  let podcastTitle: String?
-  let isPlaying: Bool
-  let playbackSpeed: Double
-  let isStarred: Bool
-  let chapters: [CarPlayChapterPayload]
-  let upNextEpisodeIds: [String]
-}
-
-struct CarPlayLibrarySnapshot: Codable {
-  let unplayedPlaylistId: String
-  let unplayedEpisodeIds: [String]
-  let downloadedEpisodeIds: [String]
-  let playlists: [CarPlayPlaylistPayload]
-  let podcasts: [CarPlayPodcastPayload]
-  let episodes: [String: CarPlayEpisodePayload]
-  let nowPlaying: CarPlayNowPlayingPayload
-}
-
-// MARK: - Artwork Loader (Bounded NSCache + Main-Thread Safe)
-
-private final class CarPlayArtworkCache {
-  static let shared = CarPlayArtworkCache()
-
-  private let cache = NSCache<NSString, UIImage>()
-  private let session: URLSession
-  private var inflight: [String: [(UIImage?) -> Void]] = [:]
-  private let lock = NSLock()
-
-  private init() {
-    cache.countLimit = 120
-    cache.totalCostLimit = 24 * 1024 * 1024
-    let cfg = URLSessionConfiguration.default
-    cfg.timeoutIntervalForRequest = 8
-    cfg.timeoutIntervalForResource = 12
-    cfg.urlCache = URLCache.shared
-    self.session = URLSession(configuration: cfg)
-  }
-
-  func cachedImage(for uri: String?) -> UIImage? {
-    guard let uri = uri, !uri.isEmpty else { return nil }
-    return cache.object(forKey: uri as NSString)
-  }
-
-  func loadImage(for uri: String?, targetSize: CGSize = CGSize(width: 80, height: 80), completion: @escaping (UIImage?) -> Void) {
-    guard let uri = uri, !uri.isEmpty else {
-      completion(nil)
-      return
-    }
-    if let hit = cache.object(forKey: uri as NSString) {
-      completion(hit)
-      return
-    }
-
-    lock.lock()
-    if inflight[uri] != nil {
-      inflight[uri]?.append(completion)
-      lock.unlock()
-      return
-    }
-    inflight[uri] = [completion]
-    lock.unlock()
-
-    let finish: (UIImage?) -> Void = { [weak self] image in
-      guard let self = self else { return }
-      if let image = image {
-        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
-        self.cache.setObject(image, forKey: uri as NSString, cost: cost)
-      }
-      self.lock.lock()
-      let callbacks = self.inflight.removeValue(forKey: uri) ?? []
-      self.lock.unlock()
-      DispatchQueue.main.async {
-        for cb in callbacks {
-          cb(image)
-        }
-      }
-    }
-
-    guard let url = URL(string: uri) else {
-      finish(nil)
-      return
-    }
-
-    if url.isFileURL {
-      DispatchQueue.global(qos: .utility).async {
-        guard let data = try? Data(contentsOf: url),
-              let raw = UIImage(data: data) else {
-          finish(nil)
-          return
-        }
-        finish(Self.renderRoundedSquare(raw, size: targetSize))
-      }
-      return
-    }
-
-    guard url.scheme?.lowercased() == "https" else {
-      finish(nil)
-      return
-    }
-
-    session.dataTask(with: url) { data, response, _ in
-      guard let http = response as? HTTPURLResponse,
-            (200..<300).contains(http.statusCode),
-            let data = data,
-            data.count <= 4 * 1024 * 1024,
-            let raw = UIImage(data: data) else {
-        finish(nil)
-        return
-      }
-      finish(Self.renderRoundedSquare(raw, size: targetSize))
-    }.resume()
-  }
-
-  private static func renderRoundedSquare(_ image: UIImage, size: CGSize) -> UIImage {
-    let format = UIGraphicsImageRendererFormat()
-    format.scale = min(UIScreen.main.scale, 2.0)
-    format.opaque = false
-    let renderer = UIGraphicsImageRenderer(size: size, format: format)
-    return renderer.image { _ in
-      let rect = CGRect(origin: .zero, size: size)
-      UIBezierPath(roundedRect: rect, cornerRadius: size.width * 0.14).addClip()
-      image.draw(in: rect)
-    }
-  }
-}
+/// Highest row count Spruce asks for in one CarPlay list.
+private let maxListItemsCeiling = 120
+/// Commands queued during a cold launch while JS is not listening yet.
+private let maxQueuedCommands = 8
+/// A tap older than this is stale by the time JS starts; running it would surprise the user.
+private let maxQueuedCommandAgeSeconds: TimeInterval = 30
 
 // MARK: - Active Pushed Detail Tracking
 
@@ -184,10 +21,20 @@ private enum ActiveDetailKind {
   case upNextAndChapters
 }
 
+private struct QueuedCommand {
+  let payload: [String: Any]
+  let queuedAt: TimeInterval
+}
+
 // MARK: - SpruceCarPlayManager
 
+/// Templates, `interfaceController`, the snapshot and the JS handlers are main-thread only.
+/// Only `isConnected` is read from other threads, through `connectionLock`.
 public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver {
   public static let shared = SpruceCarPlayManager()
+
+  private let connectionLock = NSLock()
+  private var connected = false
 
   private var interfaceController: CPInterfaceController?
   private var tabBarTemplate: CPTabBarTemplate?
@@ -200,18 +47,28 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
   private var activeDetailKind: ActiveDetailKind?
 
   private var snapshot: CarPlayLibrarySnapshot?
-  private var pendingCommands: [[String: Any]] = []
+  private var pendingCommands: [QueuedCommand] = []
 
   public var onConnectionChange: ((Bool) -> Void)?
   public var onCommand: (([String: Any]) -> Void)?
 
+  /// Safe from any thread (Expo calls the synchronous module functions on the JS thread).
   public var isConnected: Bool {
-    return interfaceController != nil
+    connectionLock.lock()
+    defer { connectionLock.unlock() }
+    return connected
   }
 
   private override init() {
     super.init()
-    self.snapshot = Self.loadCachedSnapshot()
+    CarPlaySnapshotCache.shared.removeLegacyDefaultsCache()
+    self.snapshot = CarPlaySnapshotCache.shared.load()
+  }
+
+  private func setConnected(_ value: Bool) {
+    connectionLock.lock()
+    connected = value
+    connectionLock.unlock()
   }
 
   // MARK: - Scene Connection Lifecycle
@@ -219,6 +76,10 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
   public func connect(interfaceController: CPInterfaceController) {
     DispatchQueue.main.async {
       self.interfaceController = interfaceController
+      self.setConnected(true)
+      CarPlayArtworkCache.shared.updateDisplayScale(
+        interfaceController.carTraitCollection.displayScale
+      )
       CPNowPlayingTemplate.shared.add(self)
 
       // Ensure React Native runtime boots if CarPlay cold-launched while phone was locked
@@ -272,6 +133,9 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     DispatchQueue.main.async {
       CPNowPlayingTemplate.shared.remove(self)
       self.interfaceController = nil
+      self.setConnected(false)
+      // A tap queued before JS started must not start playback on the phone after the car is gone.
+      self.pendingCommands.removeAll()
       self.tabBarTemplate = nil
       self.unplayedTemplate = nil
       self.playlistsTemplate = nil
@@ -286,10 +150,11 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
   public func flushPendingCommandsIfReady() {
     DispatchQueue.main.async {
       guard let handler = self.onCommand, !self.pendingCommands.isEmpty else { return }
-      let queued = self.pendingCommands
+      let now = ProcessInfo.processInfo.systemUptime
+      let fresh = self.pendingCommands.filter { now - $0.queuedAt <= maxQueuedCommandAgeSeconds }
       self.pendingCommands.removeAll()
-      for cmd in queued {
-        handler(cmd)
+      for cmd in fresh {
+        handler(cmd.payload)
       }
     }
   }
@@ -298,13 +163,11 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
 
   public func updateLibrarySnapshot(json: String) -> Bool {
     guard let data = json.data(using: .utf8),
-          let decoded = try? JSONDecoder().decode(CarPlayLibrarySnapshot.self, from: data) else {
+          let decoded = Self.decode(CarPlayLibrarySnapshot.self, from: data) else {
       return false
     }
 
-    if data.count <= maxCachedSnapshotBytes {
-      UserDefaults.standard.set(json, forKey: carPlayCacheDefaultsKey)
-    }
+    CarPlaySnapshotCache.shared.store(json: data, snapshot: decoded)
 
     DispatchQueue.main.async {
       self.snapshot = decoded
@@ -318,22 +181,12 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
 
   public func updateNowPlayingState(json: String) -> Bool {
     guard let data = json.data(using: .utf8),
-          let decoded = try? JSONDecoder().decode(CarPlayNowPlayingPayload.self, from: data) else {
+          let decoded = Self.decode(CarPlayNowPlayingPayload.self, from: data) else {
       return false
     }
 
     DispatchQueue.main.async {
-      if let existing = self.snapshot {
-        self.snapshot = CarPlayLibrarySnapshot(
-          unplayedPlaylistId: existing.unplayedPlaylistId,
-          unplayedEpisodeIds: existing.unplayedEpisodeIds,
-          downloadedEpisodeIds: existing.downloadedEpisodeIds,
-          playlists: existing.playlists,
-          podcasts: existing.podcasts,
-          episodes: existing.episodes,
-          nowPlaying: decoded
-        )
-      }
+      self.snapshot?.nowPlaying = decoded
       if self.interfaceController != nil {
         self.applyNowPlayingButtons()
         self.applySnapshotToTemplates()
@@ -346,7 +199,17 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     DispatchQueue.main.async {
       self.pushNowPlayingTemplateIfNeeded()
     }
-    return interfaceController != nil
+    return isConnected
+  }
+
+  /// Returns nil (and logs why) so JS keeps the payload and sends it again on the next change.
+  private static func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+    do {
+      return try JSONDecoder().decode(type, from: data)
+    } catch {
+      carPlayLogger.error("Rejected CarPlay payload \(String(describing: type), privacy: .public): \(String(describing: error), privacy: .public)")
+      return nil
+    }
   }
 
   // MARK: - CPNowPlayingTemplateObserver
@@ -373,8 +236,9 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     return tpl
   }
 
+  /// The head unit's own limit wins, even when it is small.
   private func maxItemsAllowed() -> Int {
-    return max(12, min(CPListTemplate.maximumItemCount, 120))
+    return max(1, min(CPListTemplate.maximumItemCount, maxListItemsCeiling))
   }
 
   private func applySnapshotToTemplates() {
@@ -574,33 +438,22 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
 
   private func buildUpNextAndChaptersSections(snapshot snap: CarPlayLibrarySnapshot) -> [CPListSection] {
     var sections: [CPListSection] = []
-    let limit = maxItemsAllowed()
-    let chapterCap = min(snap.nowPlaying.chapters.count, max(12, limit / 2))
+    let caps = CarPlayChapterUpNextCaps(
+      limit: maxItemsAllowed(),
+      chapterCount: snap.nowPlaying.chapters.count,
+      upNextCount: snap.nowPlaying.upNextEpisodeIds.count
+    )
 
-    if chapterCap > 0 {
-      let chapterItems: [CPListItem] = snap.nowPlaying.chapters.prefix(chapterCap).map { ch in
-        let item = CPListItem(
-          text: ch.title,
-          detailText: ch.subtitle,
-          image: UIImage(systemName: "bookmark.circle")
-        )
-        item.handler = { [weak self] _, completion in
-          self?.emitCommand([
-            "type": "select_chapter",
-            "chapterStartMs": ch.startMs,
-          ])
-          self?.popToNowPlayingTemplateIfPresent()
-          completion()
-        }
-        return item
+    if caps.chapters > 0 {
+      let chapterItems = snap.nowPlaying.chapters.prefix(caps.chapters).map { ch in
+        makeChapterItem(ch, episodeId: snap.nowPlaying.episodeId)
       }
       sections.append(CPListSection(items: chapterItems, header: "Chapters", sectionIndexTitle: nil))
     }
 
-    let remainingCap = max(0, limit - chapterCap)
-    if remainingCap > 0 && !snap.nowPlaying.upNextEpisodeIds.isEmpty {
+    if caps.upNext > 0 {
       let upNextItems = buildEpisodeListItems(
-        episodeIds: Array(snap.nowPlaying.upNextEpisodeIds.prefix(remainingCap)),
+        episodeIds: Array(snap.nowPlaying.upNextEpisodeIds.prefix(caps.upNext)),
         snapshot: snap,
         playlistId: nil
       )
@@ -610,6 +463,29 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     }
 
     return sections
+  }
+
+  /// The row carries the episode it was built for, so JS can ignore a tap that lands after the
+  /// player has moved on to the next episode.
+  private func makeChapterItem(_ ch: CarPlayChapterPayload, episodeId: String?) -> CPListItem {
+    let item = CPListItem(
+      text: ch.title,
+      detailText: ch.subtitle,
+      image: UIImage(systemName: "bookmark.circle")
+    )
+    var payload: [String: Any] = [
+      "type": "select_chapter",
+      "chapterStartMs": ch.startMs,
+    ]
+    if let episodeId = episodeId {
+      payload["episodeId"] = episodeId
+    }
+    item.handler = { [weak self] _, completion in
+      self?.emitCommand(payload)
+      self?.popToNowPlayingTemplateIfPresent()
+      completion()
+    }
+    return item
   }
 
   private func refreshActiveDetailTemplateIfVisible() {
@@ -709,21 +585,13 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
         handler(payload)
       } else {
         // Queue command until JS hydrates on cold launch from CarPlay
-        if self.pendingCommands.count >= 8 {
+        if self.pendingCommands.count >= maxQueuedCommands {
           self.pendingCommands.removeFirst()
         }
-        self.pendingCommands.append(payload)
+        let queuedAt = ProcessInfo.processInfo.systemUptime
+        self.pendingCommands.append(QueuedCommand(payload: payload, queuedAt: queuedAt))
       }
     }
-  }
-
-  private static func loadCachedSnapshot() -> CarPlayLibrarySnapshot? {
-    guard let json = UserDefaults.standard.string(forKey: carPlayCacheDefaultsKey),
-          let data = json.data(using: .utf8),
-          let decoded = try? JSONDecoder().decode(CarPlayLibrarySnapshot.self, from: data) else {
-      return nil
-    }
-    return decoded
   }
 
   private static func sfSymbolForPlaylistIcon(_ icon: String?) -> String {

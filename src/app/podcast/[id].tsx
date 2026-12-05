@@ -26,8 +26,9 @@ import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { BoostZapModal } from '../../components/BoostZapModal';
 import {
   ActionSheetModal,
+  confirmMarkEpisodes,
   EpisodeActionsCircleIcon,
-  ListSizeDiamondIcon,
+  ListSizeIcon,
   SegmentedBar,
 } from '../../components/DowncastUI';
 import { EpisodeRow } from '../../components/EpisodeRow';
@@ -38,8 +39,25 @@ import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionR
 import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { safeDecodeParam } from '../../engine/utils/formatters';
 import { hapticSelection } from '../../engine/utils/haptics';
+import { appendShareUrl, shareableFeedUrl } from '../../engine/utils/shareUrls';
+import { episodeListSizeLabel } from '../../engine/utils/uiLabels';
+import {
+  BacklogIndex,
+  countsAsUnplayed,
+  getBacklogIndex,
+  isBacklogEpisode,
+} from '../../engine/library/backlog';
+import { horizontalSafePadding, READABLE_COLUMN } from '../../components/layoutMath';
+import { SuperSearchDivider } from '../../components/SuperSearchDivider';
+import { useSuperSearchTerms } from '../../components/useSuperSearch';
+import { createSearcher, splitHits } from '../../engine/search/localSearch';
 
 type EpisodeFilterTab = 'unplayed' | 'all' | 'downloaded';
+
+const searchShowEpisodes = createSearcher((ep: Episode) => ({
+  title: ep.title,
+  body: ep.description,
+}));
 
 export default function PodcastDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -49,6 +67,7 @@ export default function PodcastDetailScreen() {
 
   const podcast = usePineStore((s) => s.podcasts.find((p) => p.id === podcastId));
   const episodes = usePineStore((s) => s.episodes);
+  const backlog: BacklogIndex = usePineStore((s) => getBacklogIndex(s.podcasts, s.episodes));
   const settings = usePineStore((s) => s.settings);
   const playback = usePineStore((s) => s.playback);
   const isRefreshing = usePineStore((s) => Boolean(s.refreshingPodcastIds[podcastId]));
@@ -76,18 +95,13 @@ export default function PodcastDetailScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [actionsModalVisible, setActionsModalVisible] = useState(false);
+  const [sortSheetVisible, setSortSheetVisible] = useState(false);
   const [batchActionsSheetVisible, setBatchActionsSheetVisible] = useState(false);
   const [infoModalVisible, setInfoModalVisible] = useState(false);
   const [zapModalVisible, setZapModalVisible] = useState(false);
   const [pullRefreshing, setPullRefreshing] = useState(false);
-  const pullRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const v4vCheckedPodcastIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
-    };
-  }, []);
+  const superSearchTerms = useSuperSearchTerms(searchQuery);
 
   const podcastEpisodes = useMemo(
     () => episodes.filter((e) => e.podcastId === podcastId && !e.isArchived),
@@ -98,11 +112,11 @@ export default function PodcastDetailScreen() {
     let unplayed = 0;
     let downloaded = 0;
     for (const ep of podcastEpisodes) {
-      if (!ep.isPlayed) unplayed++;
+      if (countsAsUnplayed(ep, backlog)) unplayed++;
       if (ep.downloadStatus === 'downloaded') downloaded++;
     }
     return { unplayed, all: podcastEpisodes.length, downloaded };
-  }, [podcastEpisodes]);
+  }, [podcastEpisodes, backlog]);
 
   const sortedPodcastEpisodes = useMemo(() => {
     const sortOrder: EpisodeSortOrder = podcast?.isImportedMedia
@@ -133,21 +147,24 @@ export default function PodcastDetailScreen() {
     settings.localEpisodesSort,
   ]);
 
-  const filteredEpisodes = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return sortedPodcastEpisodes.filter((ep) => {
-      if (filterTab === 'unplayed' && ep.isPlayed) return false;
+  // Direct matches drive counts and batch actions; Super Search matches are only listed.
+  const episodeMatches = useMemo(() => {
+    const inTab = sortedPodcastEpisodes.filter((ep) => {
+      if (filterTab === 'unplayed' && !countsAsUnplayed(ep, backlog)) return false;
       if (filterTab === 'downloaded' && ep.downloadStatus !== 'downloaded') return false;
-      if (
-        q &&
-        !ep.title.toLowerCase().includes(q) &&
-        !ep.description.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
       return true;
     });
-  }, [sortedPodcastEpisodes, filterTab, searchQuery]);
+    if (!searchQuery.trim()) return { direct: inTab, related: [] as Episode[] };
+    return splitHits(
+      searchShowEpisodes(inTab, searchQuery, { extraTerms: superSearchTerms, order: 'original' })
+    );
+  }, [sortedPodcastEpisodes, filterTab, searchQuery, superSearchTerms, backlog]);
+  const filteredEpisodes: Episode[] = episodeMatches.direct;
+  const listedEpisodes = useMemo(
+    () => [...episodeMatches.direct, ...episodeMatches.related],
+    [episodeMatches]
+  );
+  const firstSuperSearchId = episodeMatches.related[0]?.id;
 
   // Fall back to episode-level <podcast:value> if a V4V show sets value tags per-episode instead of on <channel>
   const effectiveShowValueBlock = useMemo(
@@ -192,6 +209,8 @@ export default function PodcastDetailScreen() {
             onPress={() => setActionsModalVisible(true)}
             hitSlop={6}
             style={styles.headerBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Podcast actions"
           >
             <Ionicons name="ellipsis-horizontal-circle-outline" size={22} color={theme.colors.accent} />
           </TouchableOpacity>
@@ -199,6 +218,7 @@ export default function PodcastDetailScreen() {
             onPress={() => router.push(`/podcast/${encodeURIComponent(podcastId)}/settings`)}
             hitSlop={6}
             style={styles.headerBtn}
+            accessibilityRole="button"
             accessibilityLabel="Podcast Settings"
           >
             <Ionicons name="settings-outline" size={21} color={theme.colors.accent} />
@@ -256,9 +276,47 @@ export default function PodcastDetailScreen() {
     });
   };
 
+  const handlePullRefresh = async () => {
+    setPullRefreshing(true);
+    try {
+      await refreshPodcast(podcastId, true);
+    } finally {
+      setPullRefreshing(false);
+    }
+  };
+
+  const isBacklog = (ep: Episode) => isBacklogEpisode(ep, backlog);
+
+  const confirmMarkVisible = (played: boolean) => {
+    confirmMarkEpisodes(
+      filteredEpisodes,
+      played,
+      () => batchMarkEpisodesPlayed(filteredEpisodes.map((e) => e.id), played),
+      isBacklog
+    );
+  };
+
+  const confirmMarkWholeShow = (played: boolean) => {
+    // Match the store, which marks archived episodes of the show too.
+    const showEpisodes = episodes.filter((e) => e.podcastId === podcastId);
+    confirmMarkEpisodes(
+      showEpisodes,
+      played,
+      () => markAllEpisodesPlayed(podcastId, played),
+      isBacklog
+    );
+  };
+
+  const handleShareShow = () => {
+    Share.share({
+      title: podcast.title,
+      message: appendShareUrl(podcast.title, shareableFeedUrl(podcast)),
+    }).catch(() => {});
+  };
+
   const handleDownloadLatestUnplayed = () => {
     const latest = podcastEpisodes
-      .filter((e) => !e.isPlayed && e.downloadStatus === 'not_downloaded')
+      .filter((e) => countsAsUnplayed(e, backlog) && e.downloadStatus === 'not_downloaded')
       .sort((a, b) => b.pubDate - a.pubDate)[0];
     if (!latest) {
       Alert.alert('Nothing to Download', 'All unplayed episodes are already downloaded.');
@@ -268,9 +326,15 @@ export default function PodcastDetailScreen() {
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+    <View
+      style={[
+        styles.container,
+        { backgroundColor: theme.colors.background },
+        horizontalSafePadding(insets),
+      ]}
+    >
       <FlatList
-        data={filteredEpisodes}
+        data={listedEpisodes}
         keyExtractor={(ep) => ep.id}
         contentInsetAdjustmentBehavior="never"
         onScrollBeginDrag={closeAllOpenSwipeRows}
@@ -278,12 +342,7 @@ export default function PodcastDetailScreen() {
           <RefreshControl
             refreshing={pullRefreshing}
             onRefresh={() => {
-              setPullRefreshing(true);
-              refreshPodcast(podcastId, true).catch(() => {});
-              if (pullRefreshTimerRef.current) clearTimeout(pullRefreshTimerRef.current);
-              pullRefreshTimerRef.current = setTimeout(() => {
-                setPullRefreshing(false);
-              }, 450);
+              handlePullRefresh().catch(() => {});
             }}
             tintColor={theme.colors.accent}
           />
@@ -329,6 +388,7 @@ export default function PodcastDetailScreen() {
                         styles.chipBtn,
                         styles.zapChipBtn,
                       ]}
+                      accessibilityRole="button"
                       accessibilityLabel="Zap Podcast via Lightning"
                     >
                       <Ionicons name="flash" size={14} color="#F59E0B" />
@@ -340,6 +400,7 @@ export default function PodcastDetailScreen() {
 
                   <TouchableOpacity
                     onPress={() => setInfoModalVisible(true)}
+                    accessibilityRole="button"
                     style={[
                       styles.chipBtn,
                       { backgroundColor: theme.colors.accentSubtle },
@@ -359,6 +420,9 @@ export default function PodcastDetailScreen() {
                     <TouchableOpacity
                       onPress={() => refreshPodcast(podcastId, true).catch(() => {})}
                       disabled={isRefreshing}
+                      accessibilityRole="button"
+                      accessibilityLabel="Refresh feed"
+                      accessibilityState={{ disabled: isRefreshing, busy: isRefreshing }}
                       style={[
                         styles.chipBtn,
                         { backgroundColor: theme.colors.accentSubtle },
@@ -374,21 +438,6 @@ export default function PodcastDetailScreen() {
                       </Text>
                     </TouchableOpacity>
                   ) : null}
-
-                  <TouchableOpacity
-                    onPress={() =>
-                      router.push(`/podcast/${encodeURIComponent(podcastId)}/settings`)
-                    }
-                    style={[
-                      styles.chipBtn,
-                      { backgroundColor: theme.colors.accentSubtle },
-                    ]}
-                  >
-                    <Ionicons name="options-outline" size={13} color={theme.colors.accent} />
-                    <Text style={[styles.chipBtnText, { color: theme.colors.accent }]}>
-                      Settings
-                    </Text>
-                  </TouchableOpacity>
                 </View>
               </View>
             </View>
@@ -425,6 +474,7 @@ export default function PodcastDetailScreen() {
                   value={searchQuery}
                   onChangeText={setSearchQuery}
                   placeholder="Search episodes in this show"
+                  accessibilityLabel="Search episodes in this show"
                   placeholderTextColor={theme.colors.textTertiary}
                   style={[styles.searchInput, { color: theme.colors.text }]}
                   clearButtonMode="while-editing"
@@ -445,6 +495,7 @@ export default function PodcastDetailScreen() {
             {filterTab !== 'all' && counts.all > 0 ? (
               <TouchableOpacity
                 onPress={() => setFilterTab('all')}
+                accessibilityRole="button"
                 style={[styles.showAllBtn, { borderColor: theme.colors.accent }]}
               >
                 <Text style={{ color: theme.colors.accent, fontWeight: '600', fontSize: 13 }}>
@@ -455,28 +506,31 @@ export default function PodcastDetailScreen() {
           </View>
         }
         renderItem={({ item }) => (
-          <EpisodeRow
-            episode={item}
-            podcast={podcast}
-            isCurrentEpisode={playback.currentEpisodeId === item.id}
-            isPlaying={playback.isPlaying}
-            showPodcastInfo
-            showDescription={settings.showEpisodeDescriptions}
-            showRemainingTime={settings.showRemainingTime}
-            effectiveSpeed={
-              resolveEffectivePlaybackRules(podcast, settings, item.mediaType)
-                .playbackSpeed
-            }
-            density={settings.rowDensity}
-            listSize={settings.episodeListSize}
-            theme={theme}
-            onPressPlay={() => handlePlayEpisode(item)}
-            onPressDetails={() =>
-              router.push(`/episode/${encodeURIComponent(item.id)}`)
-            }
-            onPressDownloadAction={() => handleDownloadAction(item)}
-            onOpenMenu={() => setSelectedEpisodeId(item.id)}
-          />
+          <>
+            {item.id === firstSuperSearchId ? <SuperSearchDivider theme={theme} /> : null}
+            <EpisodeRow
+              episode={item}
+              podcast={podcast}
+              isCurrentEpisode={playback.currentEpisodeId === item.id}
+              isPlaying={playback.isPlaying}
+              showPodcastInfo
+              showDescription={settings.showEpisodeDescriptions}
+              showRemainingTime={settings.showRemainingTime}
+              effectiveSpeed={
+                resolveEffectivePlaybackRules(podcast, settings, item.mediaType)
+                  .playbackSpeed
+              }
+              density={settings.rowDensity}
+              listSize={settings.episodeListSize}
+              theme={theme}
+              onPressPlay={() => handlePlayEpisode(item)}
+              onPressDetails={() =>
+                router.push(`/episode/${encodeURIComponent(item.id)}`)
+              }
+              onPressDownloadAction={() => handleDownloadAction(item)}
+              onOpenMenu={() => setSelectedEpisodeId(item.id)}
+            />
+          </>
         )}
       />
 
@@ -492,8 +546,10 @@ export default function PodcastDetailScreen() {
         ]}
       >
         <TouchableOpacity
-          onPress={() => setActionsModalVisible(true)}
+          onPress={() => setSortSheetVisible(true)}
           style={styles.toolbarBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Sort episodes"
         >
           <Text style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
             Sort
@@ -563,17 +619,12 @@ export default function PodcastDetailScreen() {
                 },
                 (idx) => {
                   if (idx === 0) runDeleteAll();
-                  else if (idx === 1) batchMarkEpisodesPlayed(visibleIds, true).catch(() => {});
-                  else if (idx === 2) batchMarkEpisodesPlayed(visibleIds, false).catch(() => {});
+                  else if (idx === 1) confirmMarkVisible(true);
+                  else if (idx === 2) confirmMarkVisible(false);
                   else if (idx === 3) batchSetEpisodesLocked(visibleIds, true).catch(() => {});
                   else if (idx === 4) batchSetEpisodesLocked(visibleIds, false).catch(() => {});
                   else if (idx === 5) batchDownloadEpisodes(visibleIds, false).catch(() => {});
-                  else if (idx === 6) {
-                    Share.share({
-                      title: podcast.title,
-                      message: `${podcast.title}\n${podcast.feedUrl}`,
-                    }).catch(() => {});
-                  }
+                  else if (idx === 6) handleShareShow();
                 }
               );
             } else {
@@ -585,6 +636,7 @@ export default function PodcastDetailScreen() {
             }
           }}
           style={styles.toolbarBtn}
+          accessibilityRole="button"
           accessibilityLabel="Episode Actions"
         >
           <EpisodeActionsCircleIcon size={27} color={theme.colors.textSecondary} />
@@ -596,25 +648,13 @@ export default function PodcastDetailScreen() {
             cycleEpisodeListSize().catch(() => {});
           }}
           style={styles.toolbarBtn}
-          accessibilityLabel="Cycle Episode List Size"
+          accessibilityRole="button"
+          accessibilityLabel={episodeListSizeLabel(settings.episodeListSize ?? 2)}
+          accessibilityHint="Changes how much of each description shows"
         >
-          <ListSizeDiamondIcon
+          <ListSizeIcon
             sizeLevel={settings.episodeListSize ?? 2}
             size={28}
-            color={theme.colors.textSecondary}
-          />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          onPress={() =>
-            router.push(`/podcast/${encodeURIComponent(podcastId)}/settings`)
-          }
-          style={styles.toolbarBtn}
-          accessibilityLabel="Podcast Settings"
-        >
-          <Ionicons
-            name="settings-outline"
-            size={25}
             color={theme.colors.textSecondary}
           />
         </TouchableOpacity>
@@ -639,55 +679,69 @@ export default function PodcastDetailScreen() {
         />
       ) : null}
 
-      {/* Podcast Batch & Sort Actions Sheet */}
+      {/* Sort sheet: the toolbar "Sort" button holds only sort orders */}
       <ActionSheetModal
-        visible={actionsModalVisible}
-        title={podcast.title}
-        items={[
-          ...(podcast.isImportedMedia
+        visible={sortSheetVisible}
+        title="Sort Episodes"
+        items={
+          podcast.isImportedMedia
             ? [
                 {
-                  label: 'Sort: Date Descending (Newest)',
-                  icon: 'arrow-down-outline' as const,
+                  label: 'Newest First',
+                  icon: 'arrow-down-outline',
                   selected: settings.localEpisodesSort === 'date_desc',
                   onPress: () => updateGlobalSettings({ localEpisodesSort: 'date_desc' }),
                 },
                 {
-                  label: 'Sort: Date Ascending (Oldest)',
-                  icon: 'arrow-up-outline' as const,
+                  label: 'Oldest First',
+                  icon: 'arrow-up-outline',
                   selected: settings.localEpisodesSort === 'date_asc',
                   onPress: () => updateGlobalSettings({ localEpisodesSort: 'date_asc' }),
                 },
               ]
             : [
                 {
-                  label: 'Sort: Newest First',
-                  icon: 'arrow-down-outline' as const,
+                  label: 'Newest First',
+                  icon: 'arrow-down-outline',
                   selected: podcast.settings.episodeSortOrder === 'newest_first',
                   onPress: () =>
                     updatePodcastSettings(podcastId, { episodeSortOrder: 'newest_first' }),
                 },
                 {
-                  label: 'Sort: Oldest First',
-                  icon: 'arrow-up-outline' as const,
+                  label: 'Oldest First',
+                  icon: 'arrow-up-outline',
                   selected: podcast.settings.episodeSortOrder === 'oldest_first',
                   onPress: () =>
                     updatePodcastSettings(podcastId, { episodeSortOrder: 'oldest_first' }),
                 },
                 {
-                  label: 'Sort: Shortest First',
-                  icon: 'hourglass-outline' as const,
+                  label: 'Shortest First',
+                  icon: 'hourglass-outline',
                   selected: podcast.settings.episodeSortOrder === 'shortest_first',
                   onPress: () =>
                     updatePodcastSettings(podcastId, { episodeSortOrder: 'shortest_first' }),
                 },
                 {
-                  label: 'Sort: Longest First',
-                  icon: 'time-outline' as const,
+                  label: 'Longest First',
+                  icon: 'time-outline',
                   selected: podcast.settings.episodeSortOrder === 'longest_first',
                   onPress: () =>
                     updatePodcastSettings(podcastId, { episodeSortOrder: 'longest_first' }),
                 },
+              ]
+        }
+        onClose={() => setSortSheetVisible(false)}
+        theme={theme}
+      />
+
+      {/* Podcast actions sheet (header "…" button); settings stay on the header gear */}
+      <ActionSheetModal
+        visible={actionsModalVisible}
+        title={podcast.title}
+        items={[
+          ...(podcast.isImportedMedia
+            ? []
+            : [
                 {
                   label: 'Download Latest Unplayed Episode',
                   icon: 'cloud-download-outline' as const,
@@ -727,18 +781,12 @@ export default function PodcastDetailScreen() {
           {
             label: 'Mark All Episodes Played',
             icon: 'checkmark-done-outline',
-            onPress: () => markAllEpisodesPlayed(podcastId, true).catch(() => {}),
+            onPress: () => confirmMarkWholeShow(true),
           },
           {
             label: 'Mark All Episodes Unplayed',
             icon: 'radio-button-off-outline',
-            onPress: () => markAllEpisodesPlayed(podcastId, false).catch(() => {}),
-          },
-          {
-            label: 'Per-Podcast Settings',
-            icon: 'settings-outline',
-            onPress: () =>
-              router.push(`/podcast/${encodeURIComponent(podcastId)}/settings`),
+            onPress: () => confirmMarkWholeShow(false),
           },
         ]}
         onClose={() => setActionsModalVisible(false)}
@@ -787,22 +835,8 @@ export default function PodcastDetailScreen() {
                 },
               ]
             : []),
-          {
-            label: 'Mark All as Played',
-            onPress: () =>
-              batchMarkEpisodesPlayed(
-                filteredEpisodes.map((e) => e.id),
-                true
-              ).catch(() => {}),
-          },
-          {
-            label: 'Mark All as Unplayed',
-            onPress: () =>
-              batchMarkEpisodesPlayed(
-                filteredEpisodes.map((e) => e.id),
-                false
-              ).catch(() => {}),
-          },
+          { label: 'Mark All as Played', onPress: () => confirmMarkVisible(true) },
+          { label: 'Mark All as Unplayed', onPress: () => confirmMarkVisible(false) },
           {
             label: 'Lock',
             onPress: () =>
@@ -834,14 +868,7 @@ export default function PodcastDetailScreen() {
                 },
               ]
             : []),
-          {
-            label: 'Share Media',
-            onPress: () =>
-              Share.share({
-                title: podcast.title,
-                message: `${podcast.title}\n${podcast.feedUrl}`,
-              }).catch(() => {}),
-          },
+          { label: 'Share Media', onPress: handleShareShow },
         ]}
         onClose={() => setBatchActionsSheetVisible(false)}
         theme={theme}
@@ -854,7 +881,13 @@ export default function PodcastDetailScreen() {
         presentationStyle="pageSheet"
         onRequestClose={() => setInfoModalVisible(false)}
       >
-        <View style={[styles.modalContainer, { backgroundColor: theme.colors.background }]}>
+        <View
+          style={[
+            styles.modalContainer,
+            { backgroundColor: theme.colors.background },
+            horizontalSafePadding(insets),
+          ]}
+        >
           <View
             style={[
               styles.modalHeader,
@@ -867,13 +900,16 @@ export default function PodcastDetailScreen() {
             <Text style={[styles.modalTitle, { color: theme.colors.text }]}>
               Podcast Information
             </Text>
-            <TouchableOpacity onPress={() => setInfoModalVisible(false)}>
+            <TouchableOpacity
+              onPress={() => setInfoModalVisible(false)}
+              accessibilityRole="button"
+            >
               <Text style={{ color: theme.colors.accent, fontSize: 16, fontWeight: '600' }}>
                 Done
               </Text>
             </TouchableOpacity>
           </View>
-          <ScrollView contentContainerStyle={{ padding: 18 }}>
+          <ScrollView contentContainerStyle={[{ padding: 18 }, READABLE_COLUMN]}>
             <View style={{ alignItems: 'center', marginBottom: 16 }}>
               <PodcastArtwork
                 uri={artUri}
@@ -917,6 +953,7 @@ export default function PodcastDetailScreen() {
             {podcast.link ? (
               <TouchableOpacity
                 onPress={() => Linking.openURL(podcast.link!).catch(() => {})}
+                accessibilityRole="link"
                 style={[styles.linkBtn, { borderColor: theme.colors.accent }]}
               >
                 <Ionicons name="globe-outline" size={16} color={theme.colors.accent} />
@@ -928,6 +965,7 @@ export default function PodcastDetailScreen() {
             {podcast.fundingUrl ? (
               <TouchableOpacity
                 onPress={() => Linking.openURL(podcast.fundingUrl!).catch(() => {})}
+                accessibilityRole="link"
                 style={[
                   styles.linkBtn,
                   { borderColor: theme.colors.accent, marginTop: 10 },

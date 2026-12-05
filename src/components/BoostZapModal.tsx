@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ActivityIndicator,
   AppState,
@@ -20,6 +27,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { NotificationFeedbackType, ImpactFeedbackStyle } from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PineTheme } from '../theme/theme';
+import { horizontalSafePadding } from './layoutMath';
 import {
   hapticImpact,
   hapticNotification,
@@ -30,6 +38,8 @@ import {
   buildKeysendFallbackInfo,
   buildWalletDeepLink,
   calculateValueSplits,
+  canOneTapKeysend,
+  checkLnurlPaymentSettled,
   DEFAULT_ZAP_PRESET_SATS,
   formatBoostagramComment,
   formatSats,
@@ -37,9 +47,29 @@ import {
   LnurlPayInvoiceResult,
   requestLnurlPayInvoice,
   ValueBlock,
+  ValueRecipient,
   ValueSplitAllocation,
   WalletAppDescriptor,
 } from '../engine/v4v/value4value';
+import {
+  buildZapRecipientKeys,
+  buildZapTargetKey,
+  countPaidRecipients,
+  createZapSessionStore,
+  isZapRecipientPaid,
+  listZapVerifyJobs,
+  MAX_ZAP_SATS,
+  MAX_ZAP_SATS_DIGITS,
+  needsZapConfirmation,
+  nextZapHandoffId,
+  parseZapAmountInput,
+  pollUntilSettled,
+  reusableZapInvoice,
+  selectTargetProgress,
+  ZapInvoiceRef,
+  ZapSessionState,
+  ZapVerifyJob,
+} from '../engine/v4v/zapProgress';
 
 export interface BoostZapModalProps {
   visible: boolean;
@@ -54,15 +84,153 @@ export interface BoostZapModalProps {
   zapTarget?: 'episode' | 'podcast';
 }
 
-const MAX_ZAP_SATS = 10_000_000;
+const DEFAULT_ZAP_SATS = 1000;
+const COPIED_TOAST_MS = 2400;
 
-function allocationKey(alloc: ValueSplitAllocation, index: number): string {
-  return `${alloc.recipient.type}:${alloc.recipient.address}:${index}`;
+// One store for the app session: zap progress outlives closing the sheet,
+// leaving the screen, and the player moving on to another episode.
+const zapSessionStore = createZapSessionStore();
+
+interface ZapEntry {
+  alloc: ValueSplitAllocation;
+  index: number;
+  key: string;
+}
+
+interface ZapTargetSnapshot {
+  valueBlock: ValueBlock;
+  podcastTitle: string;
+  feedUrl: string;
+  episodeTitle?: string;
+  episodeGuid?: string;
+  positionMs?: number;
+  zapTarget: 'episode' | 'podcast';
 }
 
 function truncateAddress(address: string): string {
   if (address.length <= 28) return address;
   return `${address.slice(0, 14)}…${address.slice(-10)}`;
+}
+
+function recipientRefKey(targetKey: string, recipientKey: string): string {
+  return JSON.stringify([targetKey, recipientKey]);
+}
+
+function formatCustomRecord(recipient: ValueRecipient): string {
+  return [recipient.customKey, recipient.customValue].filter(Boolean).join('=');
+}
+
+function keysendInfoText(hasLnAddresses: boolean, hasCopyOnlyNodes: boolean): string {
+  const intro = hasLnAddresses
+    ? 'Keysend node recipients do not issue BOLT11 invoices.'
+    : 'This feed pays creators through Lightning keysend nodes, not Lightning Addresses.';
+  const howTo = hasCopyOnlyNodes
+    ? 'Copy the recipient details, send them from a keysend wallet (Zeus, Alby, Fountain or NWC) with the custom record shown, then tap Mark Paid.'
+    : 'Open a keysend wallet (like Zeus), or copy the node pubkey and Boostagram (TLV 7629169) into any keysend or NWC wallet.';
+  return `${intro} ${howTo}`;
+}
+
+function secondaryCopyLabel(recipient: ValueRecipient, totalRecipients: number): string {
+  const single = totalRecipients === 1;
+  if (recipient.type === 'lnaddress') {
+    return single ? 'Copy BOLT11 Invoice' : `Copy ${recipient.name} BOLT11 Invoice`;
+  }
+  return single
+    ? 'Copy Node Pubkey & Boostagram'
+    : `Copy ${recipient.name} Node & Boostagram`;
+}
+
+/** Tries each wallet link in order. Returns false when no wallet opened. */
+async function openFirstUrl(urls: readonly string[]): Promise<boolean> {
+  for (const url of urls) {
+    try {
+      await Linking.openURL(url);
+      return true;
+    } catch {
+      // Try the next wallet link
+    }
+  }
+  return false;
+}
+
+/**
+ * Freezes the zap target when the sheet opens. If the player moves to the
+ * next episode while the user is in their wallet, the rest of the split must
+ * still go to the episode the user chose.
+ */
+function useTargetSnapshot(visible: boolean, live: ZapTargetSnapshot): ZapTargetSnapshot {
+  const [snapshot, setSnapshot] = useState({ visible, target: live });
+  if (snapshot.visible !== visible) {
+    setSnapshot({ visible, target: live });
+    return live;
+  }
+  return visible ? snapshot.target : live;
+}
+
+function useZapSession(): ZapSessionState {
+  return useSyncExternalStore(zapSessionStore.subscribe, zapSessionStore.getState);
+}
+
+/** Tells the session store when the app comes back from a wallet. */
+function useWalletReturn(active: boolean): void {
+  useEffect(() => {
+    if (!active) return;
+    // Opening the sheet means the user is back in Spruce, so a handoff made
+    // before it was closed is checked now instead of waiting forever.
+    zapSessionStore.dispatch({ type: 'walletReturned' });
+    let previousState = AppState.currentState;
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const cameBack =
+        (previousState === 'background' || previousState === 'inactive') &&
+        nextState === 'active';
+      previousState = nextState;
+      if (cameBack) zapSessionStore.dispatch({ type: 'walletReturned' });
+    });
+    return () => subscription.remove();
+  }, [active]);
+}
+
+function startSettlementPoll(polls: Map<string, AbortController>, job: ZapVerifyJob): void {
+  const pollKey = recipientRefKey(job.targetKey, job.recipientKey);
+  if (polls.has(pollKey)) return;
+  const controller = new AbortController();
+  polls.set(pollKey, controller);
+  pollUntilSettled((signal) => checkLnurlPaymentSettled(job.verifyUrl, signal), {
+    signal: controller.signal,
+  })
+    .then((result) => {
+      // A cancelled poll leaves the recipient in "verifying"; it restarts on reopen.
+      if (result === 'cancelled') return;
+      const settled = result === 'settled';
+      zapSessionStore.dispatch({ type: 'verifyFinished', ...job, settled });
+      hapticNotification(
+        settled ? NotificationFeedbackType.Success : NotificationFeedbackType.Warning
+      );
+    })
+    .finally(() => {
+      if (polls.get(pollKey) === controller) polls.delete(pollKey);
+    });
+}
+
+/** Polls LNURL verify URLs (bounded) for recipients the user just paid. */
+function useSettlementPolling(active: boolean, session: ZapSessionState): void {
+  const pollsRef = useRef(new Map<string, AbortController>());
+
+  useEffect(() => {
+    if (!active) return;
+    for (const job of listZapVerifyJobs(session)) {
+      startSettlementPoll(pollsRef.current, job);
+    }
+  }, [active, session]);
+
+  useEffect(() => {
+    if (!active) return;
+    const polls = pollsRef.current;
+    return () => {
+      polls.forEach((controller) => controller.abort());
+      polls.clear();
+    };
+  }, [active]);
 }
 
 /**
@@ -73,26 +241,27 @@ function truncateAddress(address: string): string {
  *   and hands off to any Lightning wallet installed on iOS or Android.
  * - Transparent creator split breakdown with multi-recipient step-through,
  *   Copy BOLT11 fallback, and Keysend Node Pubkey + Boostagram TLV fallback.
+ * - A recipient counts as paid only when its LNURL verify URL says so or the
+ *   user confirms it; coming back from the wallet proves nothing.
  */
-export function BoostZapModal({
-  visible,
-  onClose,
-  valueBlock,
-  podcastTitle,
-  feedUrl,
-  episodeTitle,
-  episodeGuid,
-  positionMs,
-  theme,
-  zapTarget,
-}: BoostZapModalProps) {
+export function BoostZapModal(props: BoostZapModalProps) {
+  const { visible, onClose, theme } = props;
   const insets = useSafeAreaInsets();
-  const resolvedTarget: 'episode' | 'podcast' =
-    zapTarget ?? (episodeTitle ? 'episode' : 'podcast');
+  const target = useTargetSnapshot(visible, {
+    valueBlock: props.valueBlock,
+    podcastTitle: props.podcastTitle,
+    feedUrl: props.feedUrl,
+    episodeTitle: props.episodeTitle,
+    episodeGuid: props.episodeGuid,
+    positionMs: props.positionMs,
+    zapTarget: props.zapTarget ?? (props.episodeTitle ? 'episode' : 'podcast'),
+  });
+  const { valueBlock, podcastTitle, feedUrl, episodeTitle, episodeGuid, positionMs } = target;
+  const resolvedTarget = target.zapTarget;
   const targetTitle = resolvedTarget === 'episode' ? 'Episode Zap' : 'Podcast Zap';
 
-  const [selectedSats, setSelectedSats] = useState<number>(1000);
-  const [customSatsInput, setCustomSatsInput] = useState<string>('1000');
+  const [amountText, setAmountText] = useState<string>(String(DEFAULT_ZAP_SATS));
+  const [amountCapped, setAmountCapped] = useState<boolean>(false);
   const [senderName, setSenderName] = useState<string>('');
   const [message, setMessage] = useState<string>('');
 
@@ -101,11 +270,6 @@ export function BoostZapModal({
   ]);
   const [selectedWalletId, setSelectedWalletId] = useState<string>('default');
 
-  const [invoicesByKey, setInvoicesByKey] = useState<
-    Record<string, LnurlPayInvoiceResult>
-  >({});
-  const [openedKeys, setOpenedKeys] = useState<Record<string, boolean>>({});
-  const [paidKeys, setPaidKeys] = useState<Record<string, boolean>>({});
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [resolvingKey, setResolvingKey] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -113,10 +277,10 @@ export function BoostZapModal({
 
   const abortRef = useRef<AbortController | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const awaitingReturnKeyRef = useRef<string | null>(null);
-  const appStateRef = useRef<string>(AppState.currentState ?? 'active');
-  const paidKeysRef = useRef<Record<string, boolean>>({});
-  paidKeysRef.current = paidKeys;
+
+  const session = useZapSession();
+  useWalletReturn(visible);
+  useSettlementPolling(visible, session);
 
   const suggestedSats = useMemo(() => {
     if (!valueBlock.suggestedBtc || !Number.isFinite(valueBlock.suggestedBtc)) {
@@ -126,28 +290,31 @@ export function BoostZapModal({
     return sats >= 1 && sats <= MAX_ZAP_SATS ? sats : undefined;
   }, [valueBlock.suggestedBtc]);
 
-  const effectiveSats = useMemo(() => {
-    const parsed = Number.parseInt(customSatsInput.replace(/[^0-9]/g, ''), 10);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return Math.min(parsed, MAX_ZAP_SATS);
-    }
-    return selectedSats > 0 ? selectedSats : 0;
-  }, [customSatsInput, selectedSats]);
+  const effectiveSats = useMemo(() => parseZapAmountInput(amountText).sats, [amountText]);
+
+  const targetKey = useMemo(
+    () =>
+      buildZapTargetKey({
+        zapTarget: resolvedTarget,
+        feedUrl,
+        podcastTitle,
+        episodeGuid,
+        episodeTitle,
+        totalSats: effectiveSats,
+      }),
+    [resolvedTarget, feedUrl, podcastTitle, episodeGuid, episodeTitle, effectiveSats]
+  );
+  const progress = selectTargetProgress(session, targetKey);
 
   const allocations = useMemo(
     () => calculateValueSplits(valueBlock, effectiveSats),
     [valueBlock, effectiveSats]
   );
 
-  const allEntries = useMemo(
-    () =>
-      allocations.map((alloc, index) => ({
-        alloc,
-        index,
-        key: allocationKey(alloc, index),
-      })),
-    [allocations]
-  );
+  const allEntries = useMemo<ZapEntry[]>(() => {
+    const keys = buildZapRecipientKeys(allocations);
+    return allocations.map((alloc, index) => ({ alloc, index, key: keys[index] }));
+  }, [allocations]);
 
   const lnAddressAllocations = useMemo(
     () => allEntries.filter((entry) => entry.alloc.recipient.type === 'lnaddress'),
@@ -157,6 +324,10 @@ export function BoostZapModal({
   const nodeAllocations = useMemo(
     () => allEntries.filter((entry) => entry.alloc.recipient.type === 'node'),
     [allEntries]
+  );
+
+  const hasCopyOnlyNodes = nodeAllocations.some(
+    (entry) => !canOneTapKeysend(entry.alloc.recipient)
   );
 
   const positionSec =
@@ -217,60 +388,36 @@ export function BoostZapModal({
     () => availableWallets.some((w) => w.id === 'zeusln'),
     [availableWallets]
   );
+  const keysendOpensZeus = zeusInstalled || selectedWallet.id === 'zeusln';
 
-  const valueBlockSignature = useMemo(() => JSON.stringify(valueBlock), [valueBlock]);
-
-  const resetTransientPaymentState = useCallback(() => {
+  const abortInvoiceRequest = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
-    awaitingReturnKeyRef.current = null;
-    setInvoicesByKey({});
-    setOpenedKeys({});
-    setPaidKeys({});
-    setActiveKey(null);
     setResolvingKey(null);
-    setErrorMessage(null);
   }, []);
 
-  // Reset full payment state whenever modal opens or target/valueBlock/sat amount changes
-  useEffect(() => {
-    if (!visible) {
-      abortRef.current?.abort();
-      abortRef.current = null;
-      awaitingReturnKeyRef.current = null;
-      return;
-    }
-    resetTransientPaymentState();
-  }, [
-    visible,
-    valueBlockSignature,
-    podcastTitle,
-    feedUrl,
-    episodeTitle,
-    episodeGuid,
-    resolvedTarget,
-    effectiveSats,
-    resetTransientPaymentState,
-  ]);
+  const handleClose = useCallback(() => {
+    abortInvoiceRequest();
+    setErrorMessage(null);
+    onClose();
+  }, [abortInvoiceRequest, onClose]);
 
-  // Editing Boostagram senderName/message only invalidates unpaid cached invoices (preserves paidKeys)
-  useEffect(() => {
-    if (!visible) return;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setResolvingKey(null);
-    setInvoicesByKey((prev) => {
-      const entries = Object.entries(prev);
-      if (entries.length === 0) return prev;
-      const next: Record<string, LnurlPayInvoiceResult> = {};
-      for (const [key, inv] of entries) {
-        if (paidKeysRef.current[key]) {
-          next[key] = inv;
-        }
-      }
-      return next;
-    });
-  }, [visible, senderName, message]);
+  // The LNURL comment is part of the invoice: an edit cancels a request in flight.
+  const handleSenderNameChange = useCallback(
+    (text: string) => {
+      setSenderName(text);
+      abortInvoiceRequest();
+    },
+    [abortInvoiceRequest]
+  );
+
+  const handleMessageChange = useCallback(
+    (text: string) => {
+      setMessage(text);
+      abortInvoiceRequest();
+    },
+    [abortInvoiceRequest]
+  );
 
   // Auto-detect installed Lightning wallets when modal opens
   useEffect(() => {
@@ -305,29 +452,6 @@ export function BoostZapModal({
     };
   }, [visible]);
 
-  // Mark pending recipient as Paid when user returns from their Lightning wallet
-  useEffect(() => {
-    if (!visible) return;
-    const subscription = AppState.addEventListener('change', (nextState) => {
-      const prevState = appStateRef.current;
-      appStateRef.current = nextState;
-      if (
-        (prevState === 'background' || prevState === 'inactive') &&
-        nextState === 'active' &&
-        awaitingReturnKeyRef.current
-      ) {
-        const key = awaitingReturnKeyRef.current;
-        awaitingReturnKeyRef.current = null;
-        setPaidKeys((prev) => ({ ...prev, [key]: true }));
-        hapticNotification(NotificationFeedbackType.Success);
-      }
-    });
-
-    return () => {
-      subscription.remove();
-    };
-  }, [visible]);
-
   // Cleanup timers and aborts on unmount
   useEffect(() => {
     return () => {
@@ -343,7 +467,7 @@ export function BoostZapModal({
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = setTimeout(() => {
       setCopiedLabel(null);
-    }, 2400);
+    }, COPIED_TOAST_MS);
   }, []);
 
   const copyTextSafe = useCallback(
@@ -364,49 +488,72 @@ export function BoostZapModal({
     [flashCopied]
   );
 
-  const handleSelectPreset = useCallback((sats: number) => {
-    setSelectedSats(sats);
-    setCustomSatsInput(String(sats));
-    hapticSelection();
-  }, []);
+  // An invoice in flight is for the old amount: never let it open a wallet.
+  const handleSelectPreset = useCallback(
+    (sats: number) => {
+      abortInvoiceRequest();
+      setAmountText(String(sats));
+      setAmountCapped(false);
+      hapticSelection();
+    },
+    [abortInvoiceRequest]
+  );
 
-  const handleCustomSatsChange = useCallback((text: string) => {
-    const digitsOnly = text.replace(/[^0-9]/g, '');
-    setCustomSatsInput(digitsOnly);
-    const parsed = Number.parseInt(digitsOnly, 10);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      setSelectedSats(Math.min(parsed, MAX_ZAP_SATS));
-    } else {
-      setSelectedSats(0);
-    }
-  }, []);
+  const handleAmountChange = useCallback(
+    (text: string) => {
+      abortInvoiceRequest();
+      const parsed = parseZapAmountInput(text);
+      setAmountText(parsed.text);
+      setAmountCapped(parsed.capped);
+    },
+    [abortInvoiceRequest]
+  );
 
-  const ensureInvoiceForRecipient = useCallback(
-    async (
-      entry: { alloc: ValueSplitAllocation; key: string },
-      forceFresh = false
-    ): Promise<LnurlPayInvoiceResult | null> => {
-      const existing = forceFresh ? undefined : invoicesByKey[entry.key];
-      if (existing) return existing;
+  /** Records that this recipient was handed to a wallet, so the return is checked. */
+  const recordHandoff = useCallback(
+    (entry: ZapEntry, invoice?: ZapInvoiceRef): number => {
+      const handoffId = nextZapHandoffId();
+      zapSessionStore.dispatch({
+        type: 'handedOff',
+        targetKey,
+        recipientKey: entry.key,
+        handoffId,
+        ...(invoice ? { invoice } : {}),
+      });
+      return handoffId;
+    },
+    [targetKey]
+  );
 
+  const recordHandoffFailed = useCallback(
+    (entry: ZapEntry, handoffId: number) => {
+      zapSessionStore.dispatch({
+        type: 'handoffFailed',
+        targetKey,
+        recipientKey: entry.key,
+        handoffId,
+      });
+    },
+    [targetKey]
+  );
+
+  const fetchInvoice = useCallback(
+    async (entry: ZapEntry): Promise<LnurlPayInvoiceResult | null> => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
-
       setErrorMessage(null);
       setActiveKey(entry.key);
       setResolvingKey(entry.key);
-
       try {
-        const result = await requestLnurlPayInvoice(
+        const invoice = await requestLnurlPayInvoice(
           entry.alloc.recipient.address,
           entry.alloc.sats,
           lnurlComment,
           controller.signal
         );
-        if (controller.signal.aborted) return null;
-        setInvoicesByKey((prev) => ({ ...prev, [entry.key]: result }));
-        return result;
+        // The sheet was closed or the request replaced: never open a wallet now.
+        return controller.signal.aborted ? null : invoice;
       } catch (err) {
         if (controller.signal.aborted) return null;
         const msg =
@@ -417,81 +564,71 @@ export function BoostZapModal({
         hapticNotification(NotificationFeedbackType.Error);
         return null;
       } finally {
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
+        if (abortRef.current === controller) abortRef.current = null;
         setResolvingKey((prev) => (prev === entry.key ? null : prev));
       }
     },
-    [invoicesByKey, lnurlComment]
+    [lnurlComment]
+  );
+
+  /**
+   * A retry reuses the invoice already handed to a wallet (from any screen),
+   * so the wallet refuses to pay twice; `forceFresh` is for a deliberate extra tip.
+   */
+  const ensureInvoiceForRecipient = useCallback(
+    async (entry: ZapEntry, forceFresh = false): Promise<ZapInvoiceRef | null> => {
+      const handedOff = selectTargetProgress(zapSessionStore.getState(), targetKey)[entry.key];
+      const reusable = forceFresh ? undefined : reusableZapInvoice(handedOff, Date.now());
+      return reusable ?? fetchInvoice(entry);
+    },
+    [fetchInvoice, targetKey]
   );
 
   const launchBolt11InWallet = useCallback(
-    async (entryKey: string, recipientName: string, bolt11: string) => {
+    async (entry: ZapEntry, invoice: ZapInvoiceRef) => {
       setErrorMessage(null);
-      const primaryUrl = buildWalletDeepLink(selectedWallet.scheme, bolt11);
-
-      try {
-        awaitingReturnKeyRef.current = entryKey;
-        setOpenedKeys((prev) => ({ ...prev, [entryKey]: true }));
-        await Linking.openURL(primaryUrl);
-        return;
-      } catch {
-        // If user selected a specific wallet scheme that failed, try universal lightning:
-        if (selectedWallet.scheme !== 'lightning') {
-          try {
-            const fallbackUrl = buildWalletDeepLink('lightning', bolt11);
-            await Linking.openURL(fallbackUrl);
-            return;
-          } catch {
-            // Fall through to helpful copy guidance
-          }
-        }
+      const walletUrls = [buildWalletDeepLink(selectedWallet.scheme, invoice.bolt11)];
+      if (selectedWallet.scheme !== 'lightning') {
+        // If the chosen wallet's scheme fails, try the universal lightning: link
+        walletUrls.push(buildWalletDeepLink('lightning', invoice.bolt11));
       }
+      const handoffId = recordHandoff(entry, invoice);
+      if (await openFirstUrl(walletUrls)) return;
 
-      awaitingReturnKeyRef.current = null;
+      recordHandoffFailed(entry, handoffId);
       setErrorMessage(
-        `No Lightning wallet opened for ${recipientName}. Tap "Copy BOLT11 Invoice" below and paste it into any Lightning wallet.`
+        `No Lightning wallet opened for ${entry.alloc.recipient.name}. Tap "Copy BOLT11 Invoice" below and paste it into any Lightning wallet.`
       );
     },
-    [selectedWallet.scheme]
+    [recordHandoff, recordHandoffFailed, selectedWallet.scheme]
   );
 
   const handleZapLnAddressEntry = useCallback(
-    async (
-      entry: { alloc: ValueSplitAllocation; key: string },
-      forceFresh = false
-    ) => {
+    async (entry: ZapEntry, forceFresh = false) => {
       hapticImpact(ImpactFeedbackStyle.Medium);
       const invoice = await ensureInvoiceForRecipient(entry, forceFresh);
       if (!invoice) return;
-      await launchBolt11InWallet(
-        entry.key,
-        entry.alloc.recipient.name,
-        invoice.bolt11
-      );
+      await launchBolt11InWallet(entry, invoice);
     },
     [ensureInvoiceForRecipient, launchBolt11InWallet]
   );
 
   const handleCopyBolt11Entry = useCallback(
-    async (
-      entry: { alloc: ValueSplitAllocation; key: string },
-      forceFresh = false
-    ) => {
+    async (entry: ZapEntry, forceFresh = false) => {
       const invoice = await ensureInvoiceForRecipient(entry, forceFresh);
       if (!invoice) return;
+      recordHandoff(entry, invoice);
       await copyTextSafe(
         invoice.bolt11,
         `Copied BOLT11 (${entry.alloc.recipient.name})`,
         `${targetTitle} BOLT11 Invoice`
       );
     },
-    [copyTextSafe, ensureInvoiceForRecipient, targetTitle]
+    [copyTextSafe, ensureInvoiceForRecipient, recordHandoff, targetTitle]
   );
 
-  const handleLaunchKeysendNode = useCallback(
-    async (entry: { alloc: ValueSplitAllocation; key: string }) => {
+  const handleCopyKeysendNode = useCallback(
+    async (entry: ZapEntry) => {
       setErrorMessage(null);
       setActiveKey(entry.key);
       const info = buildKeysendFallbackInfo(
@@ -499,124 +636,153 @@ export function BoostZapModal({
         entry.alloc.sats,
         boostagramJson
       );
-      const preferZeus = selectedWallet.id === 'zeusln' || zeusInstalled;
-      const primaryUrl = preferZeus ? info.zeusDeepLinkUrl : info.deepLinkUrl;
-
-      hapticImpact(ImpactFeedbackStyle.Medium);
-      // Copy optional Boostagram message to clipboard so users can paste it
-      // directly into Zeus's Keysend message field after entering the sat amount.
-      const trimmedBoostMsg = message.trim();
-      if (trimmedBoostMsg) {
-        try {
-          Clipboard.setString(trimmedBoostMsg);
-        } catch {
-          // Non-fatal
-        }
-      }
-      try {
-        awaitingReturnKeyRef.current = entry.key;
-        setOpenedKeys((prev) => ({ ...prev, [entry.key]: true }));
-        flashCopied(
-          trimmedBoostMsg
-            ? `Enter ${formatSats(entry.alloc.sats)} sats in wallet (message copied)`
-            : `Enter ${formatSats(entry.alloc.sats)} sats in wallet`
-        );
-        await Linking.openURL(primaryUrl);
-        return;
-      } catch {
-        if (preferZeus) {
-          try {
-            await Linking.openURL(info.deepLinkUrl);
-            return;
-          } catch {
-            // Fall through to manual copy message
-          }
-        }
-      }
-
-      awaitingReturnKeyRef.current = null;
-      setErrorMessage(
-        `No keysend wallet opened for ${entry.alloc.recipient.name}. Use "Copy Node Pubkey & Boostagram" to send via a keysend-capable wallet (Zeus, Alby, Fountain, or NWC).`
-      );
-    },
-    [boostagramJson, flashCopied, message, selectedWallet.id, zeusInstalled]
-  );
-
-  const handleCopyKeysendNode = useCallback(
-    async (entry: { alloc: ValueSplitAllocation; key: string }) => {
-      const info = buildKeysendFallbackInfo(
-        entry.alloc.recipient,
-        entry.alloc.sats,
-        boostagramJson
-      );
+      recordHandoff(entry);
       await copyTextSafe(
         info.copyText,
         `Copied Node & Boostagram (${entry.alloc.recipient.name})`,
         `${targetTitle} Keysend Details`
       );
     },
-    [boostagramJson, copyTextSafe, targetTitle]
+    [boostagramJson, copyTextSafe, recordHandoff, targetTitle]
   );
 
-  const togglePaidManually = useCallback((key: string) => {
-    setPaidKeys((prev) => ({ ...prev, [key]: !prev[key] }));
-    hapticSelection();
-  }, []);
+  const copyBoostMessageForKeysend = useCallback((): boolean => {
+    // Zeus has a Keysend message field; users paste the Boostagram message there.
+    const trimmedBoostMsg = message.trim();
+    if (!trimmedBoostMsg) return false;
+    try {
+      Clipboard.setString(trimmedBoostMsg);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [message]);
+
+  const handleLaunchKeysendNode = useCallback(
+    async (entry: ZapEntry) => {
+      // A deep link cannot carry the custom record, so these recipients use the copy flow.
+      if (!canOneTapKeysend(entry.alloc.recipient)) {
+        await handleCopyKeysendNode(entry);
+        return;
+      }
+      setErrorMessage(null);
+      setActiveKey(entry.key);
+      const info = buildKeysendFallbackInfo(entry.alloc.recipient, entry.alloc.sats, boostagramJson);
+      hapticImpact(ImpactFeedbackStyle.Medium);
+      const enterAmount = `Enter ${formatSats(entry.alloc.sats)} sats in wallet`;
+      flashCopied(copyBoostMessageForKeysend() ? `${enterAmount} (message copied)` : enterAmount);
+
+      const handoffId = recordHandoff(entry);
+      const walletUrls = keysendOpensZeus
+        ? [info.zeusDeepLinkUrl, info.deepLinkUrl]
+        : [info.deepLinkUrl];
+      if (await openFirstUrl(walletUrls)) return;
+
+      recordHandoffFailed(entry, handoffId);
+      setErrorMessage(
+        `No keysend wallet opened for ${entry.alloc.recipient.name}. Use "Copy Node Pubkey & Boostagram" to send via a keysend-capable wallet (Zeus, Alby, Fountain, or NWC).`
+      );
+    },
+    [
+      boostagramJson,
+      copyBoostMessageForKeysend,
+      flashCopied,
+      handleCopyKeysendNode,
+      keysendOpensZeus,
+      recordHandoff,
+      recordHandoffFailed,
+    ]
+  );
+
+  /** Pays one recipient the only safe way its type allows. */
+  const runRecipientAction = useCallback(
+    async (entry: ZapEntry) => {
+      if (entry.alloc.recipient.type === 'lnaddress') {
+        await handleZapLnAddressEntry(entry);
+      } else {
+        await handleLaunchKeysendNode(entry);
+      }
+    },
+    [handleLaunchKeysendNode, handleZapLnAddressEntry]
+  );
+
+  const handleConfirmPaid = useCallback(
+    (entry: ZapEntry) => {
+      zapSessionStore.dispatch({ type: 'confirmedPaid', targetKey, recipientKey: entry.key });
+      hapticNotification(NotificationFeedbackType.Success);
+    },
+    [targetKey]
+  );
+
+  const handleMarkUnpaid = useCallback(
+    (entry: ZapEntry) => {
+      zapSessionStore.dispatch({ type: 'reset', targetKey, recipientKey: entry.key });
+      hapticSelection();
+    },
+    [targetKey]
+  );
+
+  // No reset first: the retry reuses the handed-off invoice, and a failed
+  // relaunch falls back to asking about the earlier attempt.
+  const handleTryAgain = useCallback(
+    async (entry: ZapEntry) => {
+      hapticSelection();
+      await runRecipientAction(entry);
+    },
+    [runRecipientAction]
+  );
 
   const nextUnpaidEntry = useMemo(
-    () => allEntries.find((e) => !paidKeys[e.key]) ?? null,
-    [allEntries, paidKeys]
+    () => allEntries.find((e) => !isZapRecipientPaid(progress[e.key])) ?? null,
+    [allEntries, progress]
   );
+  const nextEntryProgress = nextUnpaidEntry ? progress[nextUnpaidEntry.key] : undefined;
+  const nextIsVerifying = nextEntryProgress?.phase === 'verifying';
+  const nextNeedsConfirmation = needsZapConfirmation(nextEntryProgress);
+  const nextIsCopyOnlyNode =
+    nextUnpaidEntry?.alloc.recipient.type === 'node' &&
+    !canOneTapKeysend(nextUnpaidEntry.alloc.recipient);
 
   const totalRecipientsCount = allocations.length;
-  const paidRecipientsCount = allEntries.reduce(
-    (count, entry) => count + (paidKeys[entry.key] ? 1 : 0),
-    0
+  const paidRecipientsCount = countPaidRecipients(
+    progress,
+    allEntries.map((entry) => entry.key)
   );
   const allRecipientsPaid =
     totalRecipientsCount > 0 && paidRecipientsCount === totalRecipientsCount;
-
-  const primaryActionEntry = nextUnpaidEntry ?? allEntries[0] ?? null;
-  const primaryActiveInvoice =
-    primaryActionEntry && primaryActionEntry.alloc.recipient.type === 'lnaddress'
-      ? invoicesByKey[primaryActionEntry.key]
-      : undefined;
 
   const handlePrimaryAction = useCallback(async () => {
     if (effectiveSats <= 0 || allocations.length === 0) return;
 
     if (allRecipientsPaid) {
-      onClose();
+      handleClose();
       return;
     }
 
     if (!nextUnpaidEntry) return;
-    if (nextUnpaidEntry.alloc.recipient.type === 'lnaddress') {
-      await handleZapLnAddressEntry(nextUnpaidEntry);
-      return;
-    }
-    await handleLaunchKeysendNode(nextUnpaidEntry);
+    await runRecipientAction(nextUnpaidEntry);
   }, [
     allRecipientsPaid,
     allocations.length,
     effectiveSats,
-    handleLaunchKeysendNode,
-    handleZapLnAddressEntry,
+    handleClose,
     nextUnpaidEntry,
-    onClose,
+    runRecipientAction,
   ]);
 
   const primaryButtonLabel = useMemo(() => {
     if (resolvingKey) return 'Requesting Lightning Invoice…';
     if (allRecipientsPaid) return 'Done';
     if (effectiveSats <= 0 || allocations.length === 0) return 'Enter Sat Amount';
+    if (nextIsVerifying) return 'Checking Payment…';
 
     if (lnAddressAllocations.length === 1 && nodeAllocations.length === 0) {
       return `Zap ${formatSats(effectiveSats)} sats`;
     }
 
     if (nodeAllocations.length === 1 && lnAddressAllocations.length === 0) {
-      return zeusInstalled || selectedWallet.id === 'zeusln'
+      if (nextIsCopyOnlyNode) return `Copy Keysend Details (${formatSats(effectiveSats)} sats)`;
+      return keysendOpensZeus
         ? `Open in Zeus (${formatSats(effectiveSats)} sats)`
         : `Open Keysend Wallet (${formatSats(effectiveSats)} sats)`;
     }
@@ -633,10 +799,8 @@ export function BoostZapModal({
         return `Zap ${recipient.name} (${formatSats(sats)} sats)`;
       }
 
-      const keysendVerb =
-        zeusInstalled || selectedWallet.id === 'zeusln'
-          ? 'Open in Zeus'
-          : 'Keysend';
+      if (nextIsCopyOnlyNode) return `Copy Details: ${recipient.name} (${formatSats(sats)} sats)`;
+      const keysendVerb = keysendOpensZeus ? 'Open in Zeus' : 'Keysend';
       return `${keysendVerb}: ${recipient.name} (${formatSats(sats)} sats)`;
     }
 
@@ -645,14 +809,15 @@ export function BoostZapModal({
     allRecipientsPaid,
     allocations.length,
     effectiveSats,
+    keysendOpensZeus,
     lnAddressAllocations.length,
+    nextIsCopyOnlyNode,
+    nextIsVerifying,
     nextUnpaidEntry,
     nodeAllocations.length,
     paidRecipientsCount,
     resolvingKey,
-    selectedWallet.id,
     totalRecipientsCount,
-    zeusInstalled,
   ]);
 
   const headerSubtitle =
@@ -661,19 +826,21 @@ export function BoostZapModal({
       : podcastTitle;
 
   const isBusy = resolvingKey !== null;
+  const primaryDisabled =
+    isBusy || nextIsVerifying || effectiveSats <= 0 || allocations.length === 0;
 
   return (
     <Modal
       visible={visible}
       transparent
       animationType="slide"
-      onRequestClose={onClose}
+      onRequestClose={handleClose}
     >
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <Pressable style={styles.backdrop} onPress={onClose}>
+        <Pressable style={styles.backdrop} onPress={handleClose}>
           <Pressable
             style={[
               styles.sheet,
@@ -681,6 +848,7 @@ export function BoostZapModal({
                 backgroundColor: theme.colors.surfaceElevated,
                 borderColor: theme.colors.border,
                 paddingBottom: Math.max(18, insets.bottom + 8),
+                ...horizontalSafePadding(insets),
               },
             ]}
             onPress={(e) => e.stopPropagation()}
@@ -729,8 +897,9 @@ export function BoostZapModal({
                 </Text>
               </View>
               <TouchableOpacity
-                onPress={onClose}
+                onPress={handleClose}
                 hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                accessibilityRole="button"
                 accessibilityLabel="Close zap modal"
                 style={styles.closeBtn}
               >
@@ -858,12 +1027,13 @@ export function BoostZapModal({
                     color={theme.colors.starred}
                   />
                   <TextInput
-                    value={customSatsInput}
-                    onChangeText={handleCustomSatsChange}
+                    value={amountText}
+                    onChangeText={handleAmountChange}
                     keyboardType="number-pad"
                     placeholder="Custom sats"
                     placeholderTextColor={theme.colors.textTertiary}
-                    maxLength={8}
+                    maxLength={MAX_ZAP_SATS_DIGITS}
+                    accessibilityLabel="Zap amount in sats"
                     style={[styles.customAmountInput, { color: theme.colors.text }]}
                   />
                   <Text
@@ -876,6 +1046,14 @@ export function BoostZapModal({
                   </Text>
                 </View>
               </View>
+              {amountCapped ? (
+                <Text
+                  accessibilityLiveRegion="polite"
+                  style={[styles.helperText, { color: theme.colors.textSecondary }]}
+                >
+                  Max {formatSats(MAX_ZAP_SATS)} sats per zap.
+                </Text>
+              ) : null}
 
               {/* Optional Boostagram inputs */}
               <Text
@@ -898,7 +1076,7 @@ export function BoostZapModal({
               >
                 <TextInput
                   value={senderName}
-                  onChangeText={setSenderName}
+                  onChangeText={handleSenderNameChange}
                   placeholder="Your name or @handle"
                   placeholderTextColor={theme.colors.textTertiary}
                   maxLength={80}
@@ -914,7 +1092,7 @@ export function BoostZapModal({
                 />
                 <TextInput
                   value={message}
-                  onChangeText={setMessage}
+                  onChangeText={handleMessageChange}
                   placeholder="Add a message for the creator…"
                   placeholderTextColor={theme.colors.textTertiary}
                   multiline
@@ -1039,14 +1217,17 @@ export function BoostZapModal({
                     Enter at least 1 sat to preview creator splits.
                   </Text>
                 ) : (
-                  allocations.map((alloc, idx) => {
-                    const key = allocationKey(alloc, idx);
-                    const isPaid = Boolean(paidKeys[key]);
-                    const isOpened = Boolean(openedKeys[key]);
+                  allEntries.map((entry) => {
+                    const { alloc, key } = entry;
+                    const recipientName = alloc.recipient.name;
+                    const recipientProgress = progress[key];
+                    const isPaid = isZapRecipientPaid(recipientProgress);
+                    const isVerifying = recipientProgress?.phase === 'verifying';
+                    const awaitingConfirmation = needsZapConfirmation(recipientProgress);
                     const isResolving = resolvingKey === key;
-                    const resolvedInv = invoicesByKey[key];
                     const isNode = alloc.recipient.type === 'node';
-                    const isLast = idx === allocations.length - 1;
+                    const needsCustomRecord = isNode && !canOneTapKeysend(alloc.recipient);
+                    const isLast = entry.index === allEntries.length - 1;
 
                     return (
                       <View
@@ -1072,7 +1253,7 @@ export function BoostZapModal({
                                 { color: theme.colors.text },
                               ]}
                             >
-                              {alloc.recipient.name}
+                              {recipientName}
                             </Text>
                             {alloc.recipient.fee ? (
                               <View
@@ -1165,7 +1346,9 @@ export function BoostZapModal({
                           {isPaid ? (
                             <TouchableOpacity
                               activeOpacity={0.7}
-                              onPress={() => togglePaidManually(key)}
+                              onPress={() => handleMarkUnpaid(entry)}
+                              accessibilityRole="button"
+                              accessibilityLabel={`${recipientName} paid. Mark as not paid`}
                               style={[
                                 styles.paidPill,
                                 { backgroundColor: theme.colors.accentSubtle },
@@ -1185,7 +1368,7 @@ export function BoostZapModal({
                                 Paid
                               </Text>
                             </TouchableOpacity>
-                          ) : isResolving ? (
+                          ) : isResolving || isVerifying ? (
                             <ActivityIndicator
                               size="small"
                               color={theme.colors.accent}
@@ -1193,17 +1376,66 @@ export function BoostZapModal({
                           ) : null}
                         </View>
 
+                        {needsCustomRecord && !isPaid ? (
+                          <Text
+                            style={[
+                              styles.customRecordNote,
+                              { color: theme.colors.text },
+                            ]}
+                          >
+                            In your wallet, add custom record{' '}
+                            {formatCustomRecord(alloc.recipient)}. Without it, the
+                            node owner gets the sats, not {recipientName}.
+                          </Text>
+                        ) : null}
+
                         {/* Per-recipient action chips for multi-recipient or node recipients */}
-                        {(totalRecipientsCount > 1 || isNode || resolvedInv || isOpened) ? (
+                        {(totalRecipientsCount > 1 || isNode || recipientProgress) ? (
                           <View style={styles.recipientActionsRow}>
-                            {isNode ? (
+                            {awaitingConfirmation ? (
                               <>
+                                <Text
+                                  accessibilityLiveRegion="polite"
+                                  style={[
+                                    styles.rowStatusText,
+                                    { color: theme.colors.text },
+                                  ]}
+                                >
+                                  Did the payment go through?
+                                </Text>
                                 <TouchableOpacity
                                   activeOpacity={0.75}
                                   disabled={isBusy}
-                                  onPress={() =>
-                                    handleLaunchKeysendNode({ alloc, key })
-                                  }
+                                  onPress={() => handleTryAgain(entry)}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Try paying ${recipientName} again`}
+                                  style={[
+                                    styles.smallActionBtn,
+                                    {
+                                      backgroundColor: theme.colors.surfaceElevated,
+                                      borderColor: theme.colors.border,
+                                    },
+                                  ]}
+                                >
+                                  <Ionicons
+                                    name="refresh"
+                                    size={13}
+                                    color={theme.colors.textSecondary}
+                                  />
+                                  <Text
+                                    style={[
+                                      styles.smallActionText,
+                                      { color: theme.colors.text },
+                                    ]}
+                                  >
+                                    Try Again
+                                  </Text>
+                                </TouchableOpacity>
+                                <TouchableOpacity
+                                  activeOpacity={0.75}
+                                  onPress={() => handleConfirmPaid(entry)}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Mark ${recipientName} paid`}
                                   style={[
                                     styles.smallActionBtn,
                                     {
@@ -1213,7 +1445,7 @@ export function BoostZapModal({
                                   ]}
                                 >
                                   <Ionicons
-                                    name="flash-outline"
+                                    name="checkmark-outline"
                                     size={13}
                                     color={theme.colors.accent}
                                   />
@@ -1223,17 +1455,58 @@ export function BoostZapModal({
                                       { color: theme.colors.accent },
                                     ]}
                                   >
-                                    {zeusInstalled || selectedWallet.id === 'zeusln'
-                                      ? 'Open in Zeus'
-                                      : 'Open Wallet'}
+                                    Mark Paid
                                   </Text>
                                 </TouchableOpacity>
+                              </>
+                            ) : isVerifying ? (
+                              <Text
+                                accessibilityLiveRegion="polite"
+                                style={[
+                                  styles.rowStatusText,
+                                  { color: theme.colors.textSecondary },
+                                ]}
+                              >
+                                Checking payment…
+                              </Text>
+                            ) : isNode ? (
+                              <>
+                                {needsCustomRecord ? null : (
+                                  <TouchableOpacity
+                                    activeOpacity={0.75}
+                                    disabled={isBusy}
+                                    onPress={() => handleLaunchKeysendNode(entry)}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Open wallet to pay ${recipientName}`}
+                                    style={[
+                                      styles.smallActionBtn,
+                                      {
+                                        backgroundColor: theme.colors.accentSubtle,
+                                        borderColor: theme.colors.accent,
+                                      },
+                                    ]}
+                                  >
+                                    <Ionicons
+                                      name="flash-outline"
+                                      size={13}
+                                      color={theme.colors.accent}
+                                    />
+                                    <Text
+                                      style={[
+                                        styles.smallActionText,
+                                        { color: theme.colors.accent },
+                                      ]}
+                                    >
+                                      {keysendOpensZeus ? 'Open in Zeus' : 'Open Wallet'}
+                                    </Text>
+                                  </TouchableOpacity>
+                                )}
 
                                 <TouchableOpacity
                                   activeOpacity={0.75}
-                                  onPress={() =>
-                                    handleCopyKeysendNode({ alloc, key })
-                                  }
+                                  onPress={() => handleCopyKeysendNode(entry)}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Copy node and Boostagram for ${recipientName}`}
                                   style={[
                                     styles.smallActionBtn,
                                     {
@@ -1263,11 +1536,12 @@ export function BoostZapModal({
                                   <TouchableOpacity
                                     activeOpacity={0.75}
                                     disabled={isBusy}
-                                    onPress={() =>
-                                      handleZapLnAddressEntry(
-                                        { alloc, key },
-                                        Boolean(paidKeys[key])
-                                      )
+                                    onPress={() => handleZapLnAddressEntry(entry, isPaid)}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={
+                                      isPaid
+                                        ? `Pay ${recipientName} again`
+                                        : `Pay ${recipientName} now`
                                     }
                                     style={[
                                       styles.smallActionBtn,
@@ -1308,12 +1582,9 @@ export function BoostZapModal({
                                 <TouchableOpacity
                                   activeOpacity={0.75}
                                   disabled={isBusy}
-                                  onPress={() =>
-                                    handleCopyBolt11Entry(
-                                      { alloc, key },
-                                      Boolean(paidKeys[key])
-                                    )
-                                  }
+                                  onPress={() => handleCopyBolt11Entry(entry, isPaid)}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Copy BOLT11 invoice for ${recipientName}`}
                                   style={[
                                     styles.smallActionBtn,
                                     {
@@ -1338,34 +1609,6 @@ export function BoostZapModal({
                                 </TouchableOpacity>
                               </>
                             )}
-
-                            {isOpened && !isPaid ? (
-                              <TouchableOpacity
-                                activeOpacity={0.75}
-                                onPress={() => togglePaidManually(key)}
-                                style={[
-                                  styles.smallActionBtn,
-                                  {
-                                    backgroundColor: theme.colors.surfaceElevated,
-                                    borderColor: theme.colors.border,
-                                  },
-                                ]}
-                              >
-                                <Ionicons
-                                  name="checkmark-outline"
-                                  size={13}
-                                  color={theme.colors.accent}
-                                />
-                                <Text
-                                  style={[
-                                    styles.smallActionText,
-                                    { color: theme.colors.accent },
-                                  ]}
-                                >
-                                  Mark Paid
-                                </Text>
-                              </TouchableOpacity>
-                            ) : null}
                           </View>
                         ) : null}
                       </View>
@@ -1399,9 +1642,7 @@ export function BoostZapModal({
                       { color: theme.colors.textSecondary },
                     ]}
                   >
-                    {lnAddressAllocations.length === 0
-                      ? 'This feed uses Lightning Keysend node addresses instead of Lightning Addresses. Launch a keysend-capable wallet (like Zeus) or copy the Node Pubkey & Boostagram TLV (7629169) to pay from any keysend/NWC wallet.'
-                      : 'Keysend node recipients do not issue BOLT11 invoices. Open them in a keysend-capable wallet (like Zeus) or copy their Node Pubkey & Boostagram TLV.'}
+                    {keysendInfoText(lnAddressAllocations.length > 0, hasCopyOnlyNodes)}
                   </Text>
                 </View>
               ) : null}
@@ -1414,8 +1655,8 @@ export function BoostZapModal({
                     { color: theme.colors.textTertiary },
                   ]}
                 >
-                  Non-custodial splits open your wallet once per recipient and mark
-                  each ✓ Paid when you return to Spruce.
+                  Your wallet opens once per recipient. When you come back, Spruce
+                  checks the payment or asks you to confirm it.
                 </Text>
               ) : null}
 
@@ -1483,127 +1724,172 @@ export function BoostZapModal({
                 { borderTopColor: theme.colors.separator },
               ]}
             >
-              <TouchableOpacity
-                activeOpacity={0.8}
-                disabled={isBusy || effectiveSats <= 0 || allocations.length === 0}
-                onPress={handlePrimaryAction}
-                style={[
-                  styles.primaryBtn,
-                  {
-                    backgroundColor:
-                      effectiveSats <= 0 || allocations.length === 0
-                        ? theme.colors.border
-                        : theme.colors.accent,
-                    opacity: isBusy ? 0.78 : 1,
-                  },
-                ]}
-              >
-                {isBusy ? (
-                  <ActivityIndicator
-                    size="small"
-                    color={theme.colors.accentText}
-                    style={{ marginRight: 8 }}
-                  />
-                ) : (
-                  <Ionicons
-                    name={allRecipientsPaid ? 'checkmark-circle' : 'flash'}
-                    size={18}
-                    color={theme.colors.accentText}
-                    style={{ marginRight: 6 }}
-                  />
-                )}
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.primaryBtnText,
-                    { color: theme.colors.accentText },
-                  ]}
-                >
-                  {primaryButtonLabel}
-                </Text>
-              </TouchableOpacity>
+              {nextNeedsConfirmation && nextUnpaidEntry ? (
+                <PaymentCheckPrompt
+                  recipientName={nextUnpaidEntry.alloc.recipient.name}
+                  busy={isBusy}
+                  onTryAgain={() => handleTryAgain(nextUnpaidEntry)}
+                  onMarkPaid={() => handleConfirmPaid(nextUnpaidEntry)}
+                  theme={theme}
+                />
+              ) : (
+                <>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    disabled={primaryDisabled}
+                    onPress={handlePrimaryAction}
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: primaryDisabled, busy: isBusy }}
+                    style={[
+                      styles.primaryBtn,
+                      {
+                        backgroundColor:
+                          effectiveSats <= 0 || allocations.length === 0
+                            ? theme.colors.border
+                            : theme.colors.accent,
+                        opacity: isBusy || nextIsVerifying ? 0.78 : 1,
+                      },
+                    ]}
+                  >
+                    {isBusy || nextIsVerifying ? (
+                      <ActivityIndicator
+                        size="small"
+                        color={theme.colors.accentText}
+                        style={{ marginRight: 8 }}
+                      />
+                    ) : (
+                      <Ionicons
+                        name={allRecipientsPaid ? 'checkmark-circle' : 'flash'}
+                        size={18}
+                        color={theme.colors.accentText}
+                        style={{ marginRight: 6 }}
+                      />
+                    )}
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.primaryBtnText,
+                        { color: theme.colors.accentText },
+                      ]}
+                    >
+                      {primaryButtonLabel}
+                    </Text>
+                  </TouchableOpacity>
 
-              {/* Secondary Copy fallback for the next recipient (BOLT11 or Keysend Node) */}
-              {!allRecipientsPaid && nextUnpaidEntry && effectiveSats > 0 ? (
-                nextUnpaidEntry.alloc.recipient.type === 'lnaddress' ? (
-                  <TouchableOpacity
-                    activeOpacity={0.75}
-                    disabled={isBusy}
-                    onPress={() => {
-                      const alreadyPaid = Boolean(paidKeys[nextUnpaidEntry.key]);
-                      if (primaryActiveInvoice && !alreadyPaid) {
-                        copyTextSafe(
-                          primaryActiveInvoice.bolt11,
-                          totalRecipientsCount === 1
-                            ? 'Copied BOLT11 Invoice'
-                            : `Copied BOLT11 (${nextUnpaidEntry.alloc.recipient.name})`,
-                          `${targetTitle} BOLT11 Invoice`
-                        );
-                      } else {
-                        handleCopyBolt11Entry(nextUnpaidEntry, alreadyPaid);
+                  {/* Secondary Copy fallback for the next recipient (BOLT11 or Keysend Node) */}
+                  {!allRecipientsPaid &&
+                  nextUnpaidEntry &&
+                  effectiveSats > 0 &&
+                  !nextIsVerifying &&
+                  !nextIsCopyOnlyNode ? (
+                    <TouchableOpacity
+                      activeOpacity={0.75}
+                      disabled={isBusy}
+                      onPress={() =>
+                        nextUnpaidEntry.alloc.recipient.type === 'lnaddress'
+                          ? handleCopyBolt11Entry(nextUnpaidEntry)
+                          : handleCopyKeysendNode(nextUnpaidEntry)
                       }
-                    }}
-                    style={[
-                      styles.secondaryBtn,
-                      {
-                        backgroundColor: theme.colors.surface,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Ionicons
-                      name="copy-outline"
-                      size={15}
-                      color={theme.colors.accent}
-                    />
-                    <Text
-                      numberOfLines={1}
+                      accessibilityRole="button"
                       style={[
-                        styles.secondaryBtnText,
-                        { color: theme.colors.accent },
+                        styles.secondaryBtn,
+                        {
+                          backgroundColor: theme.colors.surface,
+                          borderColor: theme.colors.border,
+                        },
                       ]}
                     >
-                      {totalRecipientsCount === 1
-                        ? 'Copy BOLT11 Invoice'
-                        : `Copy ${nextUnpaidEntry.alloc.recipient.name} BOLT11 Invoice`}
-                    </Text>
-                  </TouchableOpacity>
-                ) : (
-                  <TouchableOpacity
-                    activeOpacity={0.75}
-                    onPress={() => handleCopyKeysendNode(nextUnpaidEntry)}
-                    style={[
-                      styles.secondaryBtn,
-                      {
-                        backgroundColor: theme.colors.surface,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Ionicons
-                      name="copy-outline"
-                      size={15}
-                      color={theme.colors.accent}
-                    />
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.secondaryBtnText,
-                        { color: theme.colors.accent },
-                      ]}
-                    >
-                      {totalRecipientsCount === 1
-                        ? 'Copy Node Pubkey & Boostagram'
-                        : `Copy ${nextUnpaidEntry.alloc.recipient.name} Node & Boostagram`}
-                    </Text>
-                  </TouchableOpacity>
-                )
-              ) : null}
+                      <Ionicons
+                        name="copy-outline"
+                        size={15}
+                        color={theme.colors.accent}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.secondaryBtnText,
+                          { color: theme.colors.accent },
+                        ]}
+                      >
+                        {secondaryCopyLabel(nextUnpaidEntry.alloc.recipient, totalRecipientsCount)}
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </>
+              )}
             </View>
           </Pressable>
         </Pressable>
       </KeyboardAvoidingView>
     </Modal>
+  );
+}
+
+interface PaymentCheckPromptProps {
+  recipientName: string;
+  busy: boolean;
+  onTryAgain: () => void;
+  onMarkPaid: () => void;
+  theme: PineTheme;
+}
+
+/** Asks whether a wallet payment went through: coming back proves nothing. */
+function PaymentCheckPrompt({
+  recipientName,
+  busy,
+  onTryAgain,
+  onMarkPaid,
+  theme,
+}: PaymentCheckPromptProps) {
+  return (
+    <View style={styles.checkPrompt}>
+      <Text
+        accessibilityLiveRegion="polite"
+        style={[styles.checkPromptText, { color: theme.colors.text }]}
+      >
+        Did the payment to {recipientName} go through?
+      </Text>
+      <View style={styles.checkPromptButtons}>
+        <TouchableOpacity
+          activeOpacity={0.75}
+          disabled={busy}
+          onPress={onTryAgain}
+          accessibilityRole="button"
+          accessibilityLabel={`Try paying ${recipientName} again`}
+          style={[
+            styles.secondaryBtn,
+            styles.checkPromptButton,
+            { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+          ]}
+        >
+          <Ionicons name="refresh" size={15} color={theme.colors.accent} />
+          <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+            Try Again
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          activeOpacity={0.8}
+          onPress={onMarkPaid}
+          accessibilityRole="button"
+          accessibilityLabel={`Mark ${recipientName} paid`}
+          style={[
+            styles.primaryBtn,
+            styles.checkPromptButton,
+            { backgroundColor: theme.colors.accent },
+          ]}
+        >
+          <Ionicons
+            name="checkmark-circle"
+            size={18}
+            color={theme.colors.accentText}
+            style={{ marginRight: 6 }}
+          />
+          <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+            Mark Paid
+          </Text>
+        </TouchableOpacity>
+      </View>
+    </View>
   );
 }
 
@@ -1934,5 +2220,31 @@ const styles = StyleSheet.create({
   secondaryBtnText: {
     fontSize: 13,
     fontWeight: '600',
+  },
+  customRecordNote: {
+    fontSize: 12,
+    fontWeight: '500',
+    lineHeight: 16,
+    marginTop: 6,
+  },
+  rowStatusText: {
+    flexBasis: '100%',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  checkPrompt: {
+    gap: 8,
+  },
+  checkPromptText: {
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  checkPromptButtons: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  checkPromptButton: {
+    flex: 1,
   },
 });

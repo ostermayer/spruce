@@ -21,6 +21,12 @@ import {
   SyncEpisodeAction,
 } from '../../models/types';
 import { buildBasicAuthHeader, normalizeFeedUrl } from '../utils/formatters';
+import {
+  normalizeBackupEpisodeState,
+  normalizeBackupPlaylist,
+  normalizeBackupPodcast,
+  normalizeBackupSettings,
+} from './backupValidation';
 
 export interface GPodderSubscriptionDelta {
   add: string[];
@@ -45,6 +51,8 @@ export interface GPodderSyncResult {
   remoteActions: GPodderRemoteEpisodeAction[];
   subscriptionsPushed: boolean;
   actionsUploadedIds: string[];
+  /** The exact queued rows the server accepted; a same-id row queued later is not acknowledged. */
+  actionsUploaded: SyncEpisodeAction[];
   subscriptionsTimestamp: number;
   actionsTimestamp: number;
 }
@@ -164,6 +172,64 @@ export async function testGPodderConnection(
   }
 }
 
+// gpodder.net drops malformed rows with 400/422; any other failure is transient and retried.
+const PERMANENT_ACTION_REJECTIONS = new Set([400, 422]);
+
+/** Play-only fields make gpodder.net silently discard `new`, `download` and `delete` actions. */
+export function toGPodderPayload(action: SyncEpisodeAction, deviceId: string) {
+  const base = {
+    podcast: action.podcastUrl,
+    episode: action.episodeUrl,
+    guid: action.guid,
+    device: deviceId,
+    action: action.action,
+    timestamp: action.timestamp,
+  };
+  if (action.action !== 'play') return base;
+  return { ...base, started: action.started, position: action.position, total: action.total };
+}
+
+async function postEpisodeActions(
+  url: string,
+  headers: Record<string, string>,
+  actions: SyncEpisodeAction[],
+  deviceId: string
+): Promise<Response> {
+  const res = await fetchSyncWithTimeout(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(actions.map((a) => toGPodderPayload(a, deviceId))),
+  });
+  // Do NOT advance the pull cursor from a POST response — only GET pulls move it.
+  await res.text().catch(() => {});
+  return res;
+}
+
+/**
+ * Uploads queued actions and returns the rows the server accepted or permanently rejected.
+ * A permanently rejected batch is retried row by row so one bad row cannot block the queue.
+ */
+async function uploadEpisodeActions(
+  url: string,
+  headers: Record<string, string>,
+  actions: SyncEpisodeAction[],
+  deviceId: string
+): Promise<SyncEpisodeAction[]> {
+  const res = await postEpisodeActions(url, headers, actions, deviceId);
+  if (res.ok) return actions;
+  if (!PERMANENT_ACTION_REJECTIONS.has(res.status)) {
+    throw new Error(`Episode action upload failed (HTTP ${res.status})`);
+  }
+  if (actions.length === 1) return actions;
+  const settled: SyncEpisodeAction[] = [];
+  for (const action of actions) {
+    const single = await postEpisodeActions(url, headers, [action], deviceId);
+    if (!single.ok && !PERMANENT_ACTION_REJECTIONS.has(single.status)) break;
+    settled.push(action);
+  }
+  return settled;
+}
+
 export async function performGPodderSync(
   config: GPodderSyncConfig,
   password: string,
@@ -235,33 +301,12 @@ export async function performGPodderSync(
     subscriptionsPushed = true;
   }
 
-  // 3. Upload local episode playback actions — only acknowledge IDs when server returns 2xx
-  const actionsUploadedIds: string[] = [];
-  if (pendingActions.length > 0) {
-    const payload = pendingActions.map((a) => ({
-      podcast: a.podcastUrl,
-      episode: a.episodeUrl,
-      guid: a.guid,
-      device: config.deviceId,
-      action: a.action,
-      timestamp: a.timestamp,
-      started: a.started,
-      position: a.position,
-      total: a.total,
-    }));
-
-    const uploadRes = await fetchSyncWithTimeout(endpoints.actionsPostUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    if (!uploadRes.ok) {
-      throw new Error(`Episode action upload failed (HTTP ${uploadRes.status})`);
-    }
-    for (const a of pendingActions) actionsUploadedIds.push(a.id);
-    // Do NOT advance pull cursor from POST upload response — only GET pulls advance `actionsTimestamp`
-    await uploadRes.text().catch(() => {});
-  }
+  // 3. Upload local episode playback actions — only acknowledge rows the server accepted
+  const actionsUploaded =
+    pendingActions.length > 0
+      ? await uploadEpisodeActions(endpoints.actionsPostUrl, headers, pendingActions, config.deviceId)
+      : [];
+  const actionsUploadedIds = actionsUploaded.map((a) => a.id);
 
   // 4. Download remote episode actions
   const pullActRes = await fetchSyncWithTimeout(
@@ -286,8 +331,241 @@ export async function performGPodderSync(
     remoteActions,
     subscriptionsPushed,
     actionsUploadedIds,
+    actionsUploaded,
     subscriptionsTimestamp,
     actionsTimestamp,
+  };
+}
+
+// ── Pure gPodder action model (apply, acks, credentials) ───────────────────
+
+const EXPLICIT_ZONE_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+const STATE_ACTIONS: ReadonlySet<GPodderRemoteEpisodeAction['action']> = new Set(['play', 'new']);
+const MS_PER_SECOND = 1000;
+
+/** gPodder servers send UTC date-times without a zone; `Date.parse` would read them as local time. */
+export function parseGPodderTimestamp(raw: string | undefined): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return 0;
+  const needsUtcSuffix = trimmed.includes('T') && !EXPLICIT_ZONE_RE.test(trimmed);
+  const parsed = Date.parse(needsUtcSuffix ? `${trimmed}Z` : trimmed);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** The zone-less UTC form the gPodder API documents. */
+export function formatGPodderTimestamp(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, '');
+}
+
+export function gpodderGuidKey(podcastUrl: string, guid: string): string {
+  return `${normalizeFeedUrl(podcastUrl)}::${guid}`;
+}
+
+export function gpodderEpisodeUrlKey(podcastUrl: string, episodeUrl: string): string {
+  return `${normalizeFeedUrl(podcastUrl)}::${normalizeFeedUrl(episodeUrl)}`;
+}
+
+export interface LatestStateActions {
+  byGuid: Map<string, GPodderRemoteEpisodeAction>;
+  byEpisodeUrl: Map<string, GPodderRemoteEpisodeAction>;
+}
+
+function keepNewer(
+  index: Map<string, GPodderRemoteEpisodeAction>,
+  key: string,
+  action: GPodderRemoteEpisodeAction
+): void {
+  const prev = index.get(key);
+  if (!prev || parseGPodderTimestamp(action.timestamp) >= parseGPodderTimestamp(prev.timestamp)) {
+    index.set(key, action);
+  }
+}
+
+/**
+ * Indexes the newest play/new action per episode. Download and delete actions carry no
+ * playback state, so a later one must not hide an earlier position.
+ */
+export function selectLatestStateActions(
+  actions: GPodderRemoteEpisodeAction[]
+): LatestStateActions {
+  const byGuid = new Map<string, GPodderRemoteEpisodeAction>();
+  const byEpisodeUrl = new Map<string, GPodderRemoteEpisodeAction>();
+  for (const action of actions) {
+    if (!action?.podcast || !STATE_ACTIONS.has(action.action)) continue;
+    if (action.guid) keepNewer(byGuid, gpodderGuidKey(action.podcast, action.guid), action);
+    if (action.episode) {
+      keepNewer(byEpisodeUrl, gpodderEpisodeUrlKey(action.podcast, action.episode), action);
+    }
+  }
+  return { byGuid, byEpisodeUrl };
+}
+
+export interface RemoteActionContext {
+  feedUrlByPodcastId: Map<string, string>;
+  markPlayedThresholdPercent: number;
+  /** The episode playing right now keeps its live position. */
+  playingEpisodeId: string | null;
+  nowMs: number;
+}
+
+function stateFromRemoteAction(
+  ep: Episode,
+  action: GPodderRemoteEpisodeAction,
+  ctx: RemoteActionContext
+): Episode | null {
+  const remoteTs = parseGPodderTimestamp(action.timestamp);
+  const localTs = ep.updatedAt || ep.playedAt || 0;
+  if (remoteTs > 0 && localTs > remoteTs) return null;
+  const revision = remoteTs || ctx.nowMs;
+  if (action.action === 'new') {
+    return { ...ep, isPlayed: false, playedAt: undefined, positionMs: 0, updatedAt: revision };
+  }
+  if (typeof action.position !== 'number') return null;
+  const positionMs = action.position * MS_PER_SECOND;
+  const totalMs = action.total ? action.total * MS_PER_SECOND : ep.durationMs;
+  const isPlayed = totalMs > 0 && positionMs / totalMs >= ctx.markPlayedThresholdPercent / 100;
+  return {
+    ...ep,
+    positionMs,
+    isPlayed,
+    playedAt: isPlayed ? revision : ep.playedAt,
+    updatedAt: revision,
+  };
+}
+
+/**
+ * Applies the newest remote play/new action to each matching episode (last write wins).
+ * Actions with no local episode yet come back as `unmatched` so they can wait for a refresh.
+ */
+export function applyRemoteActions(
+  episodes: Episode[],
+  actions: GPodderRemoteEpisodeAction[],
+  ctx: RemoteActionContext
+): { changed: Episode[]; unmatched: GPodderRemoteEpisodeAction[] } {
+  const latest = selectLatestStateActions(actions);
+  const matched = new Set<GPodderRemoteEpisodeAction>();
+  const changed: Episode[] = [];
+  for (const ep of episodes) {
+    const feedUrl = ctx.feedUrlByPodcastId.get(ep.podcastId);
+    if (!feedUrl) continue;
+    const action =
+      latest.byGuid.get(gpodderGuidKey(feedUrl, ep.guid)) ??
+      latest.byEpisodeUrl.get(gpodderEpisodeUrlKey(feedUrl, ep.mediaUrl));
+    if (!action) continue;
+    matched.add(action);
+    if (ep.id === ctx.playingEpisodeId) continue;
+    const updated = stateFromRemoteAction(ep, action, ctx);
+    if (updated) changed.push(updated);
+  }
+  const candidates = new Set([...latest.byGuid.values(), ...latest.byEpisodeUrl.values()]);
+  const unmatched = [...candidates].filter((a) => !matched.has(a));
+  return { changed, unmatched };
+}
+
+/**
+ * Builds one queued state action. Play actions coalesce per episode; position fields are
+ * sent only for `play` (gpodder.net discards other actions that carry them).
+ */
+export function buildGPodderStateAction(params: {
+  podcast: Podcast;
+  episode: Episode;
+  action: SyncEpisodeAction['action'];
+  id: string;
+  nowMs: number;
+  startedSec?: number;
+  positionSec?: number;
+  totalSec?: number;
+}): SyncEpisodeAction {
+  const isPlay = params.action === 'play';
+  return {
+    id: params.id,
+    podcastUrl: params.podcast.feedUrl,
+    episodeUrl: params.episode.mediaUrl,
+    guid: params.episode.guid,
+    action: params.action,
+    timestamp: formatGPodderTimestamp(params.nowMs),
+    started: isPlay ? params.startedSec : undefined,
+    position: isPlay ? params.positionSec : undefined,
+    total: isPlay ? params.totalSec : undefined,
+    synced: false,
+  };
+}
+
+/** One state action per changed episode for bulk mark played / unplayed. */
+export function buildPlayedStateActions(
+  changed: Episode[],
+  podcastById: Map<string, Podcast>,
+  played: boolean,
+  nowMs: number
+): SyncEpisodeAction[] {
+  const actions: SyncEpisodeAction[] = [];
+  for (const episode of changed) {
+    const podcast = podcastById.get(episode.podcastId);
+    if (!podcast || podcast.isImportedMedia) continue;
+    const totalSec = Math.round((episode.durationMs || 0) / MS_PER_SECOND);
+    actions.push(
+      buildGPodderStateAction({
+        podcast,
+        episode,
+        action: played ? 'play' : 'new',
+        id: `sync_${played ? 'play' : 'new'}_${episode.id}`,
+        nowMs,
+        startedSec: 0,
+        positionSec: totalSec,
+        totalSec,
+      })
+    );
+  }
+  return actions;
+}
+
+function ackKey(action: SyncEpisodeAction): string {
+  return `${action.id}|${action.timestamp}|${action.action}|${action.position ?? ''}`;
+}
+
+/** Removes only the exact rows the server accepted; a newer row with the same id stays queued. */
+export function pruneAcknowledgedActions(
+  queue: SyncEpisodeAction[],
+  acknowledged: SyncEpisodeAction[]
+): SyncEpisodeAction[] {
+  const acked = new Set(acknowledged.map(ackKey));
+  return queue.filter((a) => !acked.has(ackKey(a)));
+}
+
+/**
+ * Feeds to subscribe this sync: earlier failed adds plus the new remote adds, minus
+ * anything removed remotely since. A failed add is older than a local unsubscribe still
+ * waiting to upload, so that unsubscribe cancels the retry. Failed ones stay pending.
+ */
+export function planRemoteAdds(
+  pendingAdds: string[],
+  pulledAdds: string[],
+  removedFeedUrls: string[],
+  localRemovedFeedUrls: string[] = []
+): string[] {
+  const removed = new Set(removedFeedUrls.map(normalizeFeedUrl));
+  const locallyRemoved = new Set(localRemovedFeedUrls.map(normalizeFeedUrl));
+  const retries = pendingAdds.filter((url) => !locallyRemoved.has(normalizeFeedUrl(url)));
+  const planned = new Set<string>();
+  for (const url of [...retries, ...pulledAdds]) {
+    const norm = normalizeFeedUrl(url);
+    if (!removed.has(norm)) planned.add(norm);
+  }
+  return [...planned];
+}
+
+/** Single-flight wrapper: a call while a run is in flight joins that run. */
+export function createSingleFlight<T>(): (task: () => Promise<T>) => Promise<T> {
+  let inFlight: Promise<T> | null = null;
+  return (task) => {
+    if (inFlight) return inFlight;
+    const run = Promise.resolve()
+      .then(task)
+      .finally(() => {
+        inFlight = null;
+      });
+    inFlight = run;
+    return run;
   };
 }
 
@@ -314,11 +592,14 @@ export interface PineBackupPayload {
   }>;
 }
 
+export type PineBackupEpisodeState = PineBackupPayload['episodeStates'][number];
+
 export function serializePineBackup(
   settings: GlobalSettings,
   podcasts: Podcast[],
   episodes: Episode[],
-  playlists: Playlist[]
+  playlists: Playlist[],
+  pendingStates: PineBackupEpisodeState[] = []
 ): string {
   const feedUrlByPodcastId = new Map<string, string>();
   for (const p of podcasts) {
@@ -349,7 +630,7 @@ export function serializePineBackup(
       },
     }));
 
-  const episodeStates = episodes
+  const episodeStates: PineBackupEpisodeState[] = episodes
     .filter(
       (ep) =>
         ep.positionMs > 0 ||
@@ -369,6 +650,13 @@ export function serializePineBackup(
       bookmarks: ep.bookmarks,
     }))
     .filter((s) => Boolean(s.podcastFeedUrl));
+  const liveKeys = new Set(episodeStates.map((st) => `${st.podcastFeedUrl}::${st.guid}`));
+  // States still waiting for their episode (or show) to appear must survive a re-export.
+  for (const pending of pendingStates) {
+    const feedUrl = normalizeFeedUrl(pending.podcastFeedUrl);
+    if (liveKeys.has(`${feedUrl}::${pending.guid}`)) continue;
+    episodeStates.push({ ...pending, podcastFeedUrl: feedUrl });
+  }
 
   const payload: PineBackupPayload = {
     schemaVersion: 1,
@@ -413,27 +701,47 @@ export function parsePineBackup(jsonText: string): PineBackupPayload {
     throw new Error('Backup is missing episodeStates list.');
   }
 
-  for (const p of obj.podcasts) {
-    if (!p || typeof p !== 'object' || typeof p.feedUrl !== 'string' || typeof p.title !== 'string') {
-      throw new Error('Backup contains an invalid podcast entry.');
-    }
-  }
-  for (const pl of obj.playlists) {
-    if (!pl || typeof pl !== 'object' || typeof pl.id !== 'string' || typeof pl.name !== 'string') {
-      throw new Error('Backup contains an invalid playlist entry.');
-    }
-  }
-  for (const st of obj.episodeStates) {
-    if (
-      !st ||
-      typeof st !== 'object' ||
-      typeof st.podcastFeedUrl !== 'string' ||
-      typeof st.guid !== 'string' ||
-      typeof st.positionMs !== 'number'
-    ) {
-      throw new Error('Backup contains an invalid episode state entry.');
-    }
-  }
+  const podcasts = obj.podcasts.map((p) => {
+    const normalized = normalizeBackupPodcast(p);
+    if (!normalized) throw new Error('Backup contains an invalid podcast entry.');
+    return normalized;
+  });
+  const playlists = obj.playlists.map((pl, index) => {
+    const normalized = normalizeBackupPlaylist(pl, index);
+    if (!normalized) throw new Error('Backup contains an invalid playlist entry.');
+    return normalized;
+  });
+  const episodeStates = obj.episodeStates.map((st) => {
+    const normalized = normalizeBackupEpisodeState(st);
+    if (!normalized) throw new Error('Backup contains an invalid episode state entry.');
+    return normalized;
+  });
 
-  return obj as PineBackupPayload;
+  return {
+    schemaVersion: 1,
+    exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : '',
+    app: obj.app === 'Pine Podcast Player' ? 'Pine Podcast Player' : 'Spruce',
+    settings: normalizeBackupSettings(obj.settings),
+    podcasts,
+    playlists,
+    episodeStates,
+  };
+}
+
+export interface PineBackupSummary {
+  exportedAtMs: number | null;
+  podcastCount: number;
+  playlistCount: number;
+  episodeStateCount: number;
+}
+
+/** What a restore would replace, for the confirmation prompt. Reads only. */
+export function summarizePineBackup(backup: PineBackupPayload): PineBackupSummary {
+  const exportedAtMs = Date.parse(backup.exportedAt);
+  return {
+    exportedAtMs: Number.isFinite(exportedAtMs) ? exportedAtMs : null,
+    podcastCount: backup.podcasts.filter((p) => !p.isImportedMedia).length,
+    playlistCount: backup.playlists.length,
+    episodeStateCount: backup.episodeStates.length,
+  };
 }

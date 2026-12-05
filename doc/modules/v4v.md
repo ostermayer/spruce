@@ -1,0 +1,74 @@
+# Module: v4v (Value for Value)
+
+Files: `src/engine/v4v/value4value.ts`, `src/engine/v4v/zapProgress.ts` and `src/engine/v4v/lightningPayment.ts` (all pure, no Expo imports).
+UI: `src/components/BoostZapModal.tsx`, opened from `src/app/player.tsx`, `src/app/episode/[id].tsx` and `src/app/podcast/[id].tsx`.
+Data: `ValueBlock` is parsed from the feed by `feedParser.ts` and stored on `Podcast.valueBlock` and `Episode` (`value_json` columns). When the feed has none, the store backfills it with `lookupPodcastIndexValueBlock` (see [discovery.md](discovery.md)).
+
+## Purpose
+
+Send one-time Lightning payments ("zaps") to Podcasting 2.0 creators, split across the recipients the feed lists. Spruce holds no funds and has no wallet. It builds an invoice or payment link and hands it to a wallet app on the phone. There is no streaming payment.
+
+Product rule (ADR-019): a hand-off to a wallet is never taken as payment. A recipient counts as paid only when its LNURL verify URL (LUD-21) reports `settled: true`, or when the user confirms it.
+
+## Public API: `value4value.ts`
+
+| Export | Behavior |
+|---|---|
+| Types | `ValueRecipientType` (`'node' \| 'lnaddress'`), `ValueRecipient`, `ValueBlock`, `ValueSplitAllocation`, `BoostagramParams`, `BoostagramPayload`, `LnurlPayInvoiceResult` (with optional `verifyUrl`), `WalletAppDescriptor`, `KeysendFallbackInfo` |
+| `BOOSTAGRAM_TLV_KEY` | `7629169`, the Podcasting 2.0 boostagram TLV record |
+| `DEFAULT_ZAP_PRESET_SATS` | `[100, 500, 1000, 2500, 5000, 10000]` |
+| `LIGHTNING_WALLETS` | Default (`lightning:`), Phoenix, Zeus, Alby Go, Primal, Breez, Wallet of Satoshi, Strike, BlueWallet |
+| `isValidLnAddress`, `isValidNodeAddress`, `isValidBolt11` | Input checks |
+| `decodeBolt11AmountMsat(bolt11)`, `decodeBolt11ExpiresAtMs(bolt11)` | Read the invoice amount (with `BigInt`) and expiry, so the app can check the invoice and know when it can no longer be paid |
+| `parseValueBlockFromNode(node)` | Parses `<podcast:value type="lightning">` and `<podcast:valueRecipient>` from parsed XML |
+| `parseValueBlockFromPodcastIndexJson(value)` | Parses the Podcast Index `value` object |
+| `resolveEffectiveValueBlock(episodeValue, podcastValue)` | The episode block wins when it has recipients |
+| `calculateValueSplits(valueBlock, totalSats)` | Fee recipients first, then the rest by split, rounded with the largest-remainder method so the parts add up to `totalSats` |
+| `buildBoostagramPayload(params)`, `formatBoostagramComment(params)` | Boostagram JSON with `app_name: 'Spruce'` and a comment for LNURL-pay |
+| `resolveLnAddressToLnurlpUrl(lnAddress)` | `name@host` to `https://host/.well-known/lnurlp/name` |
+| `requestLnurlPayInvoice(lnAddress, sats, comment, signal)` | HTTPS-only LNURL-pay (LUD-06, LUD-12, LUD-16, LUD-21). Checks `minSendable` / `maxSendable` and the returned invoice amount. Keeps the `verify` URL only when it is a safe public HTTPS URL. |
+| `isLnurlVerifySettled(body)`, `checkLnurlPaymentSettled(verifyUrl, signal)` | LUD-21 check, 8 s timeout. Only a literal `settled: true` without an error status counts. |
+| `buildWalletDeepLink(scheme, bolt11)` | Wallet URL for the chosen app |
+| `canOneTapKeysend(recipient)` | True only for a `node` recipient without `customKey` / `customValue`. A deep link cannot carry TLV records, so on a shared node the node owner would get the sats. |
+| `buildKeysendFallbackInfo(...)` | Node pubkey, amount and boostagram TLV for manual keysend |
+| `formatSats(sats)` | Display helper |
+
+## Public API: `zapProgress.ts`
+
+| Export | Behavior |
+|---|---|
+| `MAX_ZAP_SATS` (10 000 000), `MAX_ZAP_SATS_DIGITS`, `parseZapAmountInput(text)` | Digits only, capped at the maximum, with a `capped` flag for the UI |
+| `VERIFY_POLL_INTERVAL_MS` (2.5 s), `VERIFY_POLL_TIMEOUT_MS` (30 s), `pollUntilSettled(check, options)` | Polls a settlement check. A failed check counts as not settled, never as paid. Returns `settled`, `unsettled` or `cancelled`. |
+| `ZapRecipientProgress` | `opened` (handed to a wallet), `verifying` (polling LUD-21), `unconfirmed` (no proof; the user must confirm), `paid` (`via: 'verified' \| 'confirmed'`) |
+| `zapSessionReducer`, `createZapSessionStore`, `EMPTY_ZAP_SESSION` | Progress per zap target (feed + episode + amount, `buildZapTargetKey`) and per recipient (`buildZapRecipientKeys`). Closing the sheet or moving to another episode never loses or redirects a part-paid split. |
+| `reusableZapInvoice(progress, nowMs)` | A retry reuses the handed-off invoice while it can still be paid (with `ZAP_INVOICE_CLOCK_SKEW_MS`, 60 s), so a wallet refuses a second payment. An unknown expiry keeps the invoice. |
+| `isZapRecipientPaid`, `needsZapConfirmation`, `countPaidRecipients`, `selectTargetProgress`, `listZapVerifyJobs`, `nextZapHandoffId` | Helpers |
+
+## Public API: `lightningPayment.ts`
+
+Display helpers for a Lightning invoice the user pays from a wallet. The Notes credit top-up sheet (`NotesPaywallModal.tsx`) uses them.
+
+| Export | Behavior |
+|---|---|
+| `buildLightningPaymentUri(bolt11)` | `lightning:<bolt11>` through `buildWalletDeepLink`; throws on an invalid invoice |
+| `formatSatsAmount(sats)` | `"3,150 sats"`, rounded to whole sats |
+| `formatCountdown(remainingMs)` | `m:ss`, rounded up, never below `0:00` |
+
+## Flow (`BoostZapModal`)
+
+1. Resolve the value block for the episode or podcast and compute splits with `calculateValueSplits`.
+2. Probe installed wallets with `Linking.canOpenURL(wallet.probeUrl)`.
+3. The user pays one recipient at a time. For an `lnaddress` recipient the modal gets an invoice with `requestLnurlPayInvoice` and opens it with `buildWalletDeepLink`. If the chosen wallet cannot open it, it falls back to `lightning:`. The recipient moves to `opened`.
+4. When the app returns from the wallet, a recipient with a verify URL moves to `verifying` and is polled with `pollUntilSettled`. Without a verify URL, or when polling ends unsettled, it moves to `unconfirmed`, and the user confirms or retries.
+5. For `node` recipients, offer a one-tap keysend link only when `canOneTapKeysend` is true; otherwise show `buildKeysendFallbackInfo` and copy buttons.
+
+## Edge cases
+
+- LNURL endpoints and verify URLs must be HTTPS on a public host. Unsafe redirects are refused.
+- An invoice with no amount, or an amount that differs from the request, is rejected (`decodeBolt11AmountMsat`).
+- The send button is disabled when the amount is 0 or the split has no allocations.
+- iOS needs the wallet schemes in `LSApplicationQueriesSchemes` (`app.json`) and Android 11+ needs `<queries>` (added by `plugins/withCloudBackup.js`) for `canOpenURL` to work.
+
+## Tests
+
+`src/engine/__tests__/v4v.test.ts`: value block parsing, splits, LNURL address resolution, boostagram payloads, wallet deep links and keysend info, `requestLnurlPayInvoice` (with a fake fetch), and zap progress: return from the wallet (UI-02), retry reuse of the handed-off invoice, settlement polling, `canOneTapKeysend` (UI-03), per-target memory (UI-25), `parseZapAmountInput` (UI-45), and the `lightningPayment.ts` helpers. `BoostZapModal.tsx` has no automated tests.

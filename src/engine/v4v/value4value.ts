@@ -157,6 +157,8 @@ export const LIGHTNING_WALLETS: readonly WalletAppDescriptor[] = [
 ] as const;
 
 const LNURL_TIMEOUT_MS = 15_000;
+// Verify checks repeat every few seconds, so one slow check must not stall the rest.
+const LNURL_VERIFY_TIMEOUT_MS = 8_000;
 const MAX_LNURL_RESPONSE_BYTES = 512 * 1024; // 512 KB guard
 
 const LN_ADDRESS_BASIC_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -404,6 +406,52 @@ export function decodeBolt11AmountMsat(bolt11: string): bigint | null {
     default:
       return null;
   }
+}
+
+const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const BECH32_CHECKSUM_WORDS = 6;
+const BECH32_WORD_BASE = 32;
+const BOLT11_SIGNATURE_WORDS = 104;
+const BOLT11_TIMESTAMP_WORDS = 7;
+const BOLT11_FIELD_HEADER_WORDS = 3; // 1 type word + 2 data-length words
+const BOLT11_EXPIRY_FIELD_TYPE = 6; // `x`
+const BOLT11_DEFAULT_EXPIRY_SEC = 3600;
+
+function bech32WordsToNumber(words: readonly number[]): number {
+  return words.reduce((value, word) => value * BECH32_WORD_BASE + word, 0);
+}
+
+function readBolt11TaggedField(fields: readonly number[], fieldType: number): number | undefined {
+  let offset = BOLT11_TIMESTAMP_WORDS;
+  while (offset + BOLT11_FIELD_HEADER_WORDS <= fields.length) {
+    const length = bech32WordsToNumber(fields.slice(offset + 1, offset + BOLT11_FIELD_HEADER_WORDS));
+    const start = offset + BOLT11_FIELD_HEADER_WORDS;
+    if (start + length > fields.length) return undefined;
+    if (fields[offset] === fieldType) {
+      return bech32WordsToNumber(fields.slice(start, start + length));
+    }
+    offset = start + length;
+  }
+  return undefined;
+}
+
+/**
+ * Decodes when a BOLT #11 invoice expires, in epoch milliseconds: its
+ * timestamp plus its `x` expiry field (3600 s when absent, per the spec).
+ * Returns `null` for invoices too malformed to read.
+ */
+export function decodeBolt11ExpiresAtMs(bolt11: string): number | null {
+  const cleaned = bolt11.trim().replace(/^lightning:/i, '').toLowerCase();
+  if (!isValidBolt11(cleaned)) return null;
+  const dataPart = cleaned.slice(cleaned.lastIndexOf('1') + 1);
+  const words = Array.from(dataPart, (char) => BECH32_CHARSET.indexOf(char));
+  const fieldCount = words.length - BECH32_CHECKSUM_WORDS - BOLT11_SIGNATURE_WORDS;
+  if (fieldCount < BOLT11_TIMESTAMP_WORDS) return null;
+  const fields = words.slice(0, fieldCount);
+  const timestampSec = bech32WordsToNumber(fields.slice(0, BOLT11_TIMESTAMP_WORDS));
+  const expirySec =
+    readBolt11TaggedField(fields, BOLT11_EXPIRY_FIELD_TYPE) ?? BOLT11_DEFAULT_EXPIRY_SEC;
+  return (timestampSec + expirySec) * 1000;
 }
 
 /**
@@ -963,6 +1011,24 @@ export async function requestLnurlPayInvoice(
 }
 
 /**
+ * Reads an LNURL verify (LUD-21) response. Only a literal `settled: true`
+ * proves payment; an error, a pending invoice or any other shape does not.
+ */
+export function isLnurlVerifySettled(body: Record<string, unknown>): boolean {
+  const isError = typeof body.status === 'string' && body.status.toUpperCase() === 'ERROR';
+  return !isError && body.settled === true;
+}
+
+/** Asks an LNURL verify URL (LUD-21) whether its invoice has been paid. */
+export async function checkLnurlPaymentSettled(
+  verifyUrl: string,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const body = await fetchJsonWithGuard(verifyUrl, signal, LNURL_VERIFY_TIMEOUT_MS);
+  return isLnurlVerifySettled(body);
+}
+
+/**
  * Builds a safe mobile deep link to launch a Lightning wallet with a BOLT11 invoice.
  *
  * Supported wallet formats:
@@ -1000,8 +1066,20 @@ export function buildWalletDeepLink(scheme: string, bolt11: string): string {
 }
 
 /**
+ * True when a `type="node"` recipient can be paid through a one-tap wallet
+ * deep link. A deep link carries only the pubkey, never TLV custom records.
+ * A recipient with `customKey`/`customValue` is a podcaster on a shared node
+ * (for example Alby or Fountain): without the record, the node owner gets
+ * the sats instead of the podcaster.
+ */
+export function canOneTapKeysend(recipient: ValueRecipient): boolean {
+  return recipient.type === 'node' && !recipient.customKey && !recipient.customValue;
+}
+
+/**
  * Builds a safe keysend deep link + human-readable copy payload (pubkey, sats,
  * customKey/customValue, Boostagram TLV `7629169`) for `type="node"` recipients.
+ * Check `canOneTapKeysend` before offering the deep link.
  */
 export function buildKeysendFallbackInfo(
   recipient: ValueRecipient,

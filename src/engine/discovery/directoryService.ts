@@ -7,6 +7,10 @@
  *  2. Apple Podcasts Marketing Tools v2 Charts + iTunes Search API (always available, zero-auth)
  *  3. fyyd.de Open Public Podcast Directory (AntennaPod's open directory fallback, zero-auth)
  *
+ * Top Podcasts charts follow Apple's rank order for the region and genre, with each show's
+ * row taken from Podcast Index (see `topChart.ts`). Podcast Index trending, filtered to the
+ * region's language, is only the fallback when Apple's chart yields no shows or stays silent.
+ *
  * Also provides `lookupFreshPodcastArtwork()` to backfill missing or refresh stale show art.
  */
 
@@ -14,14 +18,48 @@ import { DirectoryPodcast, ValueBlock } from '../../models/types';
 import { getNotesApiUrl } from '../notes/notesModel';
 import { normalizeFeedUrl } from '../utils/formatters';
 import {
+  ITunesSearchItem,
+  mapITunesSearchItem,
+  normalizeCountryCode,
+  upgradeArtworkResolution,
+} from './appleDirectory';
+import { classifyFeedPrivacy } from './feedPrivacy';
+import { directoryDedupKey, IdentifiedDirectoryPodcast } from './showIdentity';
+import { storefrontLanguageFilter } from './storefrontLanguages';
+import {
+  createDeadlineSignal,
+  fetchJsonWithTimeout,
   fetchPodcastIndexTrending,
-  fetchWithTimeout,
   lookupPodcastIndexByFeedUrl,
   mapPodcastIndexFeed,
   PodcastIndexCredentials,
   PodcastIndexFeedRaw,
   searchPodcastIndex,
 } from './podcastIndexClient';
+import {
+  AppleChartEntry,
+  buildRankedChart,
+  fetchAppleChartRanking,
+  lookupITunesFeedsById,
+  PODCAST_INDEX_DEADLINE_MS,
+  resolvePodcastIndexByItunesIds,
+} from './topChart';
+
+export { upgradeArtworkResolution };
+
+// One budget for the whole Top Podcasts chain, so a hanging Apple host cannot hold the
+// chart. It covers Apple's ranking plus the enrichment deadline.
+export const TOP_CHART_DEADLINE_MS = 12_000;
+// Apple's chart rows normally land well within this; when they have not, trending is
+// prefetched so a fallback is ready, but the prefetched rows are not shown yet.
+export const TRENDING_PREFETCH_DELAY_MS = 2_500;
+// One budget for enriching Apple's ranking, Podcast Index and iTunes Lookup alike, so a
+// hanging lookup cannot use up the chart deadline before the trending fallback answers.
+export const CHART_ENRICHMENT_DEADLINE_MS = PODCAST_INDEX_DEADLINE_MS;
+// A correct chart a little later beats a fast wrong one, so trending answers for a silent
+// Apple only after this long. A ranking that lands within it still gets the full
+// enrichment budget before the chart deadline.
+export const APPLE_CHART_PATIENCE_MS = TOP_CHART_DEADLINE_MS - CHART_ENRICHMENT_DEADLINE_MS;
 
 export interface PodcastGenre {
   id: string;
@@ -170,21 +208,6 @@ export const STARTER_VIDEO_PODCASTS: DirectoryPodcast[] = [
   },
 ];
 
-interface ITunesSearchItem {
-  collectionId?: number;
-  trackId?: number;
-  collectionName?: string;
-  trackName?: string;
-  artistName?: string;
-  artworkUrl600?: string;
-  artworkUrl100?: string;
-  feedUrl?: string;
-  genres?: string[];
-  trackCount?: number;
-  collectionExplicitness?: string;
-  kind?: string;
-}
-
 interface FyydPodcastItem {
   id?: number;
   title?: string;
@@ -198,31 +221,6 @@ interface FyydPodcastItem {
 }
 
 /**
- * Upgrades Apple CDN 100x100/600x600 artwork thumbnails to crisp high-res artwork when safe.
- */
-export function upgradeArtworkResolution(url: string | undefined): string {
-  if (!url) return '';
-  const trimmed = url.trim();
-  if (!trimmed) return '';
-  const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
-  // Apple mzstatic CDN reliably serves 600x600bb; only upgrade thumbnails smaller than 600px (never downgrade >600px!)
-  if (/mzstatic\.com/i.test(normalized)) {
-    return normalized.replace(
-      /\/(\d+)x(\d+)(?:bb)?\.(jpg|jpeg|png|webp)$/i,
-      (full, wStr, hStr, ext) => {
-        const w = parseInt(wStr, 10);
-        const h = parseInt(hStr, 10);
-        if (Math.max(w, h) < 600) {
-          return `/600x600bb.${ext}`;
-        }
-        return full;
-      }
-    );
-  }
-  return normalized;
-}
-
-/**
  * Returns optional build-time Podcast Index credentials if supplied via Expo public env vars.
  */
 export function getEnvPodcastIndexCredentials(): PodcastIndexCredentials | undefined {
@@ -233,47 +231,116 @@ export function getEnvPodcastIndexCredentials(): PodcastIndexCredentials | undef
 }
 
 /**
- * Merges and deduplicates directory results by normalized RSS feed URL,
- * keeping higher-priority source metadata and non-empty high-res artwork.
+ * Every key that names this row's show: its feed URL, then its GUID and iTunes id if known.
+ * Feed URLs alone miss one show listed under two feeds: Podcast Index lists Hard Fork at one
+ * simplecast feed and Apple at another, and both carry iTunes id 1528594034.
+ */
+function directoryIdentityKeys(item: IdentifiedDirectoryPodcast): string[] {
+  const keys = [`feed:${directoryDedupKey(item.feedUrl)}`];
+  if (item.podcastGuid) keys.push(`guid:${item.podcastGuid.toLowerCase()}`);
+  if (item.itunesId) keys.push(`itunes:${item.itunesId}`);
+  return keys;
+}
+
+/** Maps an Apple search row and keeps its iTunes id for cross-directory dedupe. */
+export function mapITunesSearchItemWithIdentity(
+  item: ITunesSearchItem
+): IdentifiedDirectoryPodcast | null {
+  const mapped = mapITunesSearchItem(item);
+  const itunesId = item.collectionId ?? item.trackId;
+  return mapped && itunesId ? { ...mapped, itunesId: String(itunesId) } : mapped;
+}
+
+/** Maps a Podcast Index feed and keeps its GUID and iTunes id for cross-directory dedupe. */
+export function mapPodcastIndexFeedWithIdentity(
+  raw: PodcastIndexFeedRaw
+): IdentifiedDirectoryPodcast | null {
+  const mapped = mapPodcastIndexFeed(raw);
+  if (!mapped) return null;
+  const podcastGuid = raw.podcastGuid?.trim();
+  return {
+    ...mapped,
+    ...(raw.itunesId ? { itunesId: String(raw.itunesId) } : {}),
+    ...(podcastGuid ? { podcastGuid } : {}),
+  };
+}
+
+/** Every feed URL listed for the show except the kept row's own, each once. */
+function mergedAlternateFeedUrls(
+  existing: IdentifiedDirectoryPodcast,
+  item: IdentifiedDirectoryPodcast
+): string[] {
+  const keptKey = directoryDedupKey(existing.feedUrl);
+  const byKey = new Map<string, string>();
+  const candidates = [
+    ...(existing.alternateFeedUrls ?? []),
+    item.feedUrl,
+    ...(item.alternateFeedUrls ?? []),
+  ];
+  for (const url of candidates) {
+    const key = directoryDedupKey(url);
+    if (key !== keptKey && !byKey.has(key)) byKey.set(key, url);
+  }
+  return Array.from(byKey.values());
+}
+
+/** Fills gaps in the kept row from a duplicate; the kept row's own values win. */
+function combineDirectoryRows(
+  existing: IdentifiedDirectoryPodcast,
+  item: IdentifiedDirectoryPodcast
+): IdentifiedDirectoryPodcast {
+  const itunesId = existing.itunesId ?? item.itunesId;
+  const podcastGuid = existing.podcastGuid ?? item.podcastGuid;
+  const alternateFeedUrls = mergedAlternateFeedUrls(existing, item);
+  return {
+    ...existing,
+    artworkUrl: existing.artworkUrl || upgradeArtworkResolution(item.artworkUrl),
+    author: existing.author || item.author,
+    description: existing.description || item.description,
+    episodeCount: existing.episodeCount ?? item.episodeCount,
+    genres: existing.genres.length > 0 ? existing.genres : item.genres,
+    hasVideo: Boolean(existing.hasVideo || item.hasVideo),
+    valueBlock: existing.valueBlock ?? item.valueBlock,
+    newestItemPublishTime: Math.max(
+      existing.newestItemPublishTime ?? 0,
+      item.newestItemPublishTime ?? 0
+    ) || undefined,
+    ...(itunesId ? { itunesId } : {}),
+    ...(podcastGuid ? { podcastGuid } : {}),
+    ...(alternateFeedUrls.length > 0 ? { alternateFeedUrls } : {}),
+  };
+}
+
+/**
+ * Merges directory results into one row per show. Rows match on the feed URL display key,
+ * the podcast GUID or the iTunes id; the first row (higher-priority source) is kept and
+ * fills its gaps, such as missing high-res artwork, from later duplicates.
  */
 export function mergeDirectoryResults(
-  primary: DirectoryPodcast[],
-  secondary: DirectoryPodcast[],
+  primary: IdentifiedDirectoryPodcast[],
+  secondary: IdentifiedDirectoryPodcast[],
   limit = 35
-): DirectoryPodcast[] {
-  const byUrl = new Map<string, DirectoryPodcast>();
+): IdentifiedDirectoryPodcast[] {
+  const merged: IdentifiedDirectoryPodcast[] = [];
+  const rowByKey = new Map<string, number>();
 
-  const upsert = (item: DirectoryPodcast) => {
+  const upsert = (item: IdentifiedDirectoryPodcast) => {
     if (!item.feedUrl || !/^https?:\/\//i.test(item.feedUrl)) return;
-    const key = normalizeFeedUrl(item.feedUrl);
-    const existing = byUrl.get(key);
-    if (!existing) {
-      byUrl.set(key, {
-        ...item,
-        artworkUrl: upgradeArtworkResolution(item.artworkUrl),
-      });
-      return;
-    }
-    byUrl.set(key, {
-      ...existing,
-      artworkUrl: existing.artworkUrl || upgradeArtworkResolution(item.artworkUrl),
-      author: existing.author || item.author,
-      description: existing.description || item.description,
-      episodeCount: existing.episodeCount ?? item.episodeCount,
-      genres: existing.genres.length > 0 ? existing.genres : item.genres,
-      hasVideo: Boolean(existing.hasVideo || item.hasVideo),
-      valueBlock: existing.valueBlock ?? item.valueBlock,
-      newestItemPublishTime: Math.max(
-        existing.newestItemPublishTime ?? 0,
-        item.newestItemPublishTime ?? 0
-      ) || undefined,
-    });
+    const keys = directoryIdentityKeys(item);
+    const matchedRow = keys.map((key) => rowByKey.get(key)).find((row) => row !== undefined);
+    const row = matchedRow ?? merged.length;
+    merged[row] =
+      matchedRow === undefined
+        ? { ...item, artworkUrl: upgradeArtworkResolution(item.artworkUrl) }
+        : combineDirectoryRows(merged[row], item);
+    // A third copy may share only the duplicate's feed URL, so register both rows' keys.
+    for (const key of [...keys, ...directoryIdentityKeys(merged[row])]) rowByKey.set(key, row);
   };
 
   for (const item of primary) upsert(item);
   for (const item of secondary) upsert(item);
 
-  return Array.from(byUrl.values()).slice(0, limit);
+  return merged.slice(0, limit);
 }
 
 async function searchITunesDirectory(
@@ -281,41 +348,21 @@ async function searchITunesDirectory(
   limit = 25,
   signal?: AbortSignal,
   country = 'us'
-): Promise<DirectoryPodcast[]> {
-  const safeCountry = /^[a-z]{2}$/i.test(country) ? country.toLowerCase() : 'us';
+): Promise<IdentifiedDirectoryPodcast[]> {
+  const safeCountry = normalizeCountryCode(country);
   const url =
     `https://itunes.apple.com/search?media=podcast&entity=podcast` +
     `&country=${encodeURIComponent(safeCountry)}` +
     `&term=${encodeURIComponent(query)}&limit=${limit}`;
 
-  const res = await fetchWithTimeout(url, {}, 10_000, signal);
+  const res = await fetchJsonWithTimeout<{ results?: ITunesSearchItem[] }>(url, {}, 10_000, signal);
   if (!res.ok) {
     throw new Error(`Apple directory search failed (HTTP ${res.status})`);
   }
 
-  const data = (await res.json()) as { results?: ITunesSearchItem[] };
-  return (data.results ?? [])
-    .filter((item) => Boolean(item.feedUrl))
-    .map((item) => {
-      const title = item.collectionName ?? item.trackName ?? 'Untitled Podcast';
-      const genres = (item.genres ?? []).filter((g) => g !== 'Podcasts');
-      const hasVideo =
-        /\bvideo\b/i.test(title) ||
-        /\bvideo\b/i.test(item.feedUrl ?? '') ||
-        genres.some((g) => /video/i.test(g));
-      return {
-        id: `it_${item.collectionId ?? item.trackId ?? item.feedUrl}`,
-        title,
-        author: item.artistName ?? '',
-        artworkUrl: upgradeArtworkResolution(item.artworkUrl600 ?? item.artworkUrl100),
-        feedUrl: item.feedUrl!,
-        genres,
-        episodeCount: item.trackCount,
-        explicit: item.collectionExplicitness === 'explicit',
-        hasVideo,
-        source: 'itunes' as const,
-      };
-    });
+  return (res.data.results ?? [])
+    .map(mapITunesSearchItemWithIdentity)
+    .filter((item): item is IdentifiedDirectoryPodcast => item !== null);
 }
 
 async function searchFyydDirectory(
@@ -324,7 +371,7 @@ async function searchFyydDirectory(
   signal?: AbortSignal
 ): Promise<DirectoryPodcast[]> {
   const url = `https://api.fyyd.de/0.2/search/podcast?title=${encodeURIComponent(query)}&count=${limit}`;
-  const res = await fetchWithTimeout(
+  const res = await fetchJsonWithTimeout<{ data?: FyydPodcastItem[] }>(
     url,
     {
       headers: { Accept: 'application/json', 'User-Agent': 'SprucePodcastPlayer/1.0' },
@@ -336,8 +383,7 @@ async function searchFyydDirectory(
     throw new Error(`fyyd directory search failed (HTTP ${res.status})`);
   }
 
-  const data = (await res.json()) as { data?: FyydPodcastItem[] };
-  return (data.data ?? [])
+  return (res.data.data ?? [])
     .filter((item) => Boolean(item.xmlURL && /^https?:\/\//i.test(item.xmlURL)))
     .map((item) => {
       const title = item.title?.trim() || 'Untitled Podcast';
@@ -358,6 +404,20 @@ async function searchFyydDirectory(
     });
 }
 
+/** The notes-server directory proxy's answer: a list, a single lookup, or "unavailable". */
+type ProxyFeedsBody = {
+  available?: boolean;
+  feed?: PodcastIndexFeedRaw | PodcastIndexFeedRaw[];
+  feeds?: PodcastIndexFeedRaw[];
+};
+
+function proxyFeeds(body: ProxyFeedsBody): IdentifiedDirectoryPodcast[] {
+  if (body.available === false || !Array.isArray(body.feeds)) return [];
+  return body.feeds
+    .map(mapPodcastIndexFeedWithIdentity)
+    .filter((item): item is IdentifiedDirectoryPodcast => item !== null);
+}
+
 async function searchProxyDirectory(
   query: string,
   limit = 30,
@@ -369,19 +429,13 @@ async function searchProxyDirectory(
     const base = getNotesApiUrl();
     const max = Math.max(1, Math.min(60, limit));
     const url = `${base}/directory/search?q=${encodeURIComponent(trimmed)}&max=${max}`;
-    const res = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, 6_000, signal);
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      available?: boolean;
-      feeds?: PodcastIndexFeedRaw[];
-    };
-    if (data.available === false || !Array.isArray(data.feeds)) return [];
-    const mapped: DirectoryPodcast[] = [];
-    for (const raw of data.feeds) {
-      const item = mapPodcastIndexFeed(raw);
-      if (item) mapped.push(item);
-    }
-    return mapped;
+    const res = await fetchJsonWithTimeout<ProxyFeedsBody>(
+      url,
+      { headers: { Accept: 'application/json' } },
+      6_000,
+      signal
+    );
+    return res.ok ? proxyFeeds(res.data) : [];
   } catch {
     return [];
   }
@@ -400,24 +454,13 @@ async function fetchProxyTrending(options?: {
     if (options?.cat) params.set('cat', options.cat);
     if (options?.lang) params.set('lang', options.lang);
     const url = `${base}/directory/trending?${params.toString()}`;
-    const res = await fetchWithTimeout(
+    const res = await fetchJsonWithTimeout<ProxyFeedsBody>(
       url,
       { headers: { Accept: 'application/json' } },
       6_000,
       options?.signal
     );
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      available?: boolean;
-      feeds?: PodcastIndexFeedRaw[];
-    };
-    if (data.available === false || !Array.isArray(data.feeds)) return [];
-    const mapped: DirectoryPodcast[] = [];
-    for (const raw of data.feeds) {
-      const item = mapPodcastIndexFeed(raw);
-      if (item) mapped.push(item);
-    }
-    return mapped;
+    return res.ok ? proxyFeeds(res.data) : [];
   } catch {
     return [];
   }
@@ -430,18 +473,14 @@ async function lookupProxyByFeedUrl(
   try {
     const base = getNotesApiUrl();
     const url = `${base}/directory/byfeedurl?url=${encodeURIComponent(feedUrl)}`;
-    const res = await fetchWithTimeout(
+    const res = await fetchJsonWithTimeout<ProxyFeedsBody>(
       url,
       { headers: { Accept: 'application/json' } },
       6_000,
       signal
     );
     if (!res.ok) return null;
-    const data = (await res.json()) as {
-      available?: boolean;
-      feed?: PodcastIndexFeedRaw | PodcastIndexFeedRaw[];
-      feeds?: PodcastIndexFeedRaw[];
-    };
+    const data = res.data;
     if (data.available === false) return null;
     const raw = Array.isArray(data.feed)
       ? data.feed[0]
@@ -528,9 +567,177 @@ export async function searchPodcastsDirectory(
 }
 
 /**
- * Fetches live Trending / Top Podcasts:
- *  - Podcast Index `/podcasts/trending` (or optional zero-key server proxy) when available
- *  - Apple Podcasts Marketing Tools v2 JSON + iTunes Top Charts fallback
+ * Dedicated Video Podcasts chart: active video podcasts plus directory video shows.
+ * Empty when no source returns a video show.
+ */
+async function fetchVideoPodcastsChart(
+  limit: number,
+  safeCountry: string,
+  creds: PodcastIndexCredentials | undefined,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast[]> {
+  const discovered: DirectoryPodcast[] = [];
+  if (creds) {
+    try {
+      const piVideo = await searchPodcastIndex('video podcast', creds, {
+        limit: 20,
+        signal,
+      });
+      discovered.push(...piVideo.filter((p) => p.hasVideo));
+    } catch {
+      // fall through
+    }
+  } else {
+    const proxyVideo = await searchProxyDirectory('video podcast', 20, signal);
+    discovered.push(...proxyVideo.filter((p) => p.hasVideo));
+  }
+  try {
+    const itVideo = await searchITunesDirectory('video podcast', 20, signal, safeCountry);
+    discovered.push(...itVideo.filter((p) => p.hasVideo));
+  } catch {
+    // fall through
+  }
+  // Starters alone would pass off a static list as the live chart; empty lets the caller say so.
+  if (discovered.length === 0) return [];
+  return mergeDirectoryResults(STARTER_VIDEO_PODCASTS, discovered, limit);
+}
+
+/** One Top Podcasts request, with the region already normalized. */
+interface ChartRequest {
+  genreId?: number;
+  limit: number;
+  country: string;
+  category?: string;
+  creds?: PodcastIndexCredentials;
+}
+
+/**
+ * Apple's chart order with Podcast Index rows (iTunes rows for Podcast Index misses).
+ * Empty when Apple's chart is empty or none of its shows resolve to a feed by
+ * `CHART_ENRICHMENT_DEADLINE_MS`.
+ */
+async function enrichAppleRanking(
+  ranking: AppleChartEntry[],
+  request: ChartRequest,
+  signal: AbortSignal
+): Promise<DirectoryPodcast[]> {
+  if (ranking.length === 0) return [];
+  const ids = ranking.map((entry) => entry.itunesId);
+  const deadline = createDeadlineSignal(CHART_ENRICHMENT_DEADLINE_MS, signal);
+  try {
+    const [piById, itunesById] = await Promise.all([
+      resolvePodcastIndexByItunesIds(ids, { creds: request.creds, signal: deadline.signal }),
+      lookupITunesFeedsById(ids, request.country, deadline.signal),
+    ]);
+    return buildRankedChart(ranking, piById, itunesById, request.limit);
+  } finally {
+    deadline.dispose();
+  }
+}
+
+/** Work a timer starts unless it is cancelled or started by hand first. */
+interface DelayedTask<T> {
+  /** Settles once the task has started and finished; pending until it starts. */
+  settled: Promise<T>;
+  /** The task's result, starting it now if the timer has not. */
+  run: () => Promise<T>;
+  /** Keeps the timer from starting the task. */
+  cancel: () => void;
+}
+
+function startAfterDelay<T>(delayMs: number, task: () => Promise<T>): DelayedTask<T> {
+  let running: Promise<T> | null = null;
+  let onSettled!: (value: T) => void;
+  const settled = new Promise<T>((resolve) => (onSettled = resolve));
+  const start = () => {
+    if (!running) {
+      running = task();
+      running.then(onSettled, () => {});
+    }
+    return running;
+  };
+  const timer = setTimeout(start, delayMs);
+  const run = () => {
+    clearTimeout(timer);
+    return start();
+  };
+  return { settled, run, cancel: () => clearTimeout(timer) };
+}
+
+/**
+ * Settles with the rows only when there are some, so empty trending never wins a race
+ * against Apple's ranking. Per call, not one shared pending promise, so a lost race's
+ * results are not kept alive by it.
+ */
+function whenNonEmpty(rows: Promise<DirectoryPodcast[]>): Promise<{ rows: DirectoryPodcast[] }> {
+  return new Promise((resolve) => {
+    rows.then((list) => {
+      if (list.length > 0) resolve({ rows: list });
+    });
+  });
+}
+
+/**
+ * Apple's ranked chart, else Podcast Index trending in the region's language. Trending is
+ * prefetched when Apple has no chart rows after `TRENDING_PREFETCH_DELAY_MS`, but it
+ * answers only when Apple's ranking is empty or yields no rows by the enrichment deadline,
+ * or when Apple is still silent after `APPLE_CHART_PATIENCE_MS` and trending has rows
+ * before Apple's ranking lands.
+ */
+async function fetchRankedChartOrTrending(
+  request: ChartRequest,
+  signal: AbortSignal
+): Promise<DirectoryPodcast[]> {
+  const { genreId, limit, country } = request;
+  const trending = startAfterDelay(TRENDING_PREFETCH_DELAY_MS, () =>
+    fetchTrendingChart(request, signal)
+  );
+  // Settles with trending's rows, starting it if needed, once Apple's patience runs out.
+  const trendingAfterPatience = startAfterDelay(APPLE_CHART_PATIENCE_MS, trending.run);
+  const first = await Promise.race([
+    fetchAppleChartRanking(genreId, limit, country, signal).then((ranking) => ({ ranking })),
+    whenNonEmpty(trendingAfterPatience.settled),
+  ]);
+  if ('rows' in first) return mergeDirectoryResults(first.rows, [], limit);
+  trendingAfterPatience.cancel();
+  // The prefetch keeps running during enrichment, ready in case no Apple row resolves.
+  const ranked = await enrichAppleRanking(first.ranking, request, signal);
+  if (ranked.length === 0) return mergeDirectoryResults(await trending.run(), [], limit);
+  trending.cancel();
+  return ranked;
+}
+
+/**
+ * Podcast Index live trending for the chart's genre, limited to the region's language when
+ * it has one (direct with credentials, else the zero-key server proxy). Never throws.
+ */
+async function fetchTrendingChart(
+  request: ChartRequest,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast[]> {
+  const options = {
+    max: request.limit,
+    cat: request.category,
+    lang: storefrontLanguageFilter(request.country),
+    signal,
+  };
+  if (!request.creds) return fetchProxyTrending(options);
+  try {
+    return await fetchPodcastIndexTrending(request.creds, options);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches the Top Podcasts chart for a region and optional genre:
+ *  - Apple's chart decides the order; each row uses Podcast Index data when Podcast Index
+ *    knows the show, else Apple's iTunes data
+ *  - Podcast Index trending in the region's language when Apple's chart yields nothing, or
+ *    when Apple is silent past `APPLE_CHART_PATIENCE_MS` (see `fetchRankedChartOrTrending`)
+ *  - One `TOP_CHART_DEADLINE_MS` deadline for the whole chain
+ *  - Empty when every source fails, so the caller can say so instead of passing off
+ *    `STARTER_PODCASTS` as the live chart
  *  - Special `video` genre returns active video podcasts + directory video shows
  */
 export async function fetchTopPodcastsChart(
@@ -544,189 +751,40 @@ export async function fetchTopPodcastsChart(
     podcastIndexCreds?: PodcastIndexCredentials;
   }
 ): Promise<DirectoryPodcast[]> {
-  const safeCountry = /^[a-z]{2}$/i.test(country) ? country.toLowerCase() : 'us';
+  const safeCountry = normalizeCountryCode(country);
   const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
-
-  // Dedicated Video Podcasts chart!
   if (options?.genreKey === 'video') {
-    const discovered: DirectoryPodcast[] = [];
-    if (creds) {
-      try {
-        const piVideo = await searchPodcastIndex('video podcast', creds, {
-          limit: 20,
-          signal,
-        });
-        discovered.push(...piVideo.filter((p) => p.hasVideo));
-      } catch {
-        // fall through
-      }
-    } else {
-      const proxyVideo = await searchProxyDirectory('video podcast', 20, signal);
-      discovered.push(...proxyVideo.filter((p) => p.hasVideo));
-    }
-    try {
-      const itVideo = await searchITunesDirectory('video podcast', 20, signal, safeCountry);
-      discovered.push(...itVideo.filter((p) => p.hasVideo));
-    } catch {
-      // fall through
-    }
-    return mergeDirectoryResults(STARTER_VIDEO_PODCASTS, discovered, limit);
+    return fetchVideoPodcastsChart(limit, safeCountry, creds, signal);
   }
 
-  // 1. Primary: Podcast Index live Trending when credentials or server proxy are available
-  let piResults: DirectoryPodcast[] = [];
-  if (creds) {
-    try {
-      piResults = await fetchPodcastIndexTrending(creds, {
-        max: limit,
-        cat: options?.podcastIndexCategory,
-        signal,
-      });
-    } catch {
-      piResults = [];
-    }
-  } else {
-    piResults = await fetchProxyTrending({
-      max: limit,
-      cat: options?.podcastIndexCategory,
-      signal,
-    });
-  }
-
-  // 2. Apple Podcasts live charts (modern Marketing Tools v2 for 'All', iTunes RSS for genres)
-  let appleResults: DirectoryPodcast[] = [];
+  const request: ChartRequest = {
+    genreId,
+    limit,
+    country: safeCountry,
+    category: options?.podcastIndexCategory,
+    creds,
+  };
+  const scope = createDeadlineSignal(TOP_CHART_DEADLINE_MS, signal);
   try {
-    let ids: string[] = [];
-    const fallbackMetaById = new Map<
-      string,
-      { title?: string; author?: string; art?: string; summary?: string; genre?: string }
-    >();
-
-    if (!genreId) {
-      // Apple's modern v2 Top Podcasts JSON API (continuously refreshed)
-      const v2Url = `https://rss.marketingtools.apple.com/api/v2/${safeCountry}/podcasts/top/${Math.min(50, limit)}/podcasts.json`;
-      const v2Res = await fetchWithTimeout(v2Url, {}, 10_000, signal);
-      if (v2Res.ok) {
-        const v2Data = (await v2Res.json()) as {
-          feed?: {
-            results?: Array<{
-              id?: string;
-              name?: string;
-              artistName?: string;
-              artworkUrl100?: string;
-              genres?: Array<{ name?: string }>;
-            }>;
-          };
-        };
-        for (const item of v2Data.feed?.results ?? []) {
-          if (item.id) {
-            ids.push(item.id);
-            fallbackMetaById.set(item.id, {
-              title: item.name,
-              author: item.artistName,
-              art: upgradeArtworkResolution(item.artworkUrl100),
-              genre: item.genres?.[0]?.name,
-            });
-          }
-        }
-      }
-    }
-
-    // Genre charts OR fallback if v2 returned nothing
-    if (ids.length === 0) {
-      const genreSegment = genreId ? `/genre=${genreId}` : '';
-      const chartUrl = `https://itunes.apple.com/${safeCountry}/rss/toppodcasts/limit=${limit}${genreSegment}/json`;
-      const res = await fetchWithTimeout(chartUrl, {}, 10_000, signal);
-      if (res.ok) {
-        const data = (await res.json()) as {
-          feed?: {
-            entry?: Array<{
-              id?: { attributes?: { 'im:id'?: string } };
-              'im:name'?: { label?: string };
-              'im:artist'?: { label?: string };
-              'im:image'?: Array<{ label?: string }>;
-              summary?: { label?: string };
-              category?: { attributes?: { label?: string } };
-            }>;
-          };
-        };
-        for (const entry of data.feed?.entry ?? []) {
-          const id = entry.id?.attributes?.['im:id'];
-          if (!id) continue;
-          ids.push(id);
-          const imgs = entry['im:image'] ?? [];
-          fallbackMetaById.set(id, {
-            title: entry['im:name']?.label,
-            author: entry['im:artist']?.label,
-            art: upgradeArtworkResolution(imgs[imgs.length - 1]?.label),
-            summary: entry.summary?.label,
-            genre: entry.category?.attributes?.label,
-          });
-        }
-      }
-    }
-
-    if (ids.length > 0) {
-      const lookupUrl = `https://itunes.apple.com/lookup?id=${ids.slice(0, 50).join(',')}&entity=podcast&country=${encodeURIComponent(safeCountry)}`;
-      const lookupRes = await fetchWithTimeout(lookupUrl, {}, 10_000, signal);
-      const feedById = new Map<string, ITunesSearchItem>();
-      if (lookupRes.ok) {
-        const lookupData = (await lookupRes.json()) as { results?: ITunesSearchItem[] };
-        for (const item of lookupData.results ?? []) {
-          const id = String(item.collectionId ?? item.trackId ?? '');
-          if (id && item.feedUrl) feedById.set(id, item);
-        }
-      }
-      for (const id of ids) {
-        const resolved = feedById.get(id);
-        if (!resolved?.feedUrl) continue;
-        const fb = fallbackMetaById.get(id);
-        appleResults.push({
-          id: `it_${id}`,
-          title: resolved.collectionName ?? fb?.title ?? 'Untitled',
-          author: resolved.artistName ?? fb?.author ?? '',
-          artworkUrl: upgradeArtworkResolution(resolved.artworkUrl600 ?? fb?.art),
-          feedUrl: resolved.feedUrl,
-          genres:
-            resolved.genres?.filter((g) => g !== 'Podcasts') ??
-            (fb?.genre ? [fb.genre] : []),
-          episodeCount: resolved.trackCount,
-          description: fb?.summary,
-          explicit: resolved.collectionExplicitness === 'explicit',
-          source: 'itunes',
-        });
-      }
-    }
-  } catch {
-    // Graceful fallback below
+    return await fetchRankedChartOrTrending(request, scope.signal);
+  } finally {
+    // Stops whichever source lost: a silent Apple chart or a trending prefetch not needed.
+    scope.abort();
+    scope.dispose();
   }
-
-  const combined = mergeDirectoryResults(piResults, appleResults, limit);
-  return combined.length > 0 ? combined : STARTER_PODCASTS;
 }
 
 /**
  * Returns true if a podcast feed URL or its per-show auth settings indicate a private
- * subscriber feed (HTTP Basic Auth or bearer query token like Patreon/Memberful/Supercast).
+ * subscriber feed; `classifyFeedPrivacy` holds the rules (credentials, membership hosts,
+ * `/private/` paths, token-like path segments, non-allowlisted query keys).
  * Private feed URLs must NEVER be sent to external third-party directories.
  */
 export function isPrivateFeedUrl(
   feedUrl: string,
   settings?: { username?: string; hasPassword?: boolean }
 ): boolean {
-  if (settings?.username?.trim() || settings?.hasPassword) {
-    return true;
-  }
-  const trimmed = feedUrl.trim();
-  if (!trimmed) return true;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.username || parsed.password) return true;
-    if (parsed.search.length > 0) return true;
-    return false;
-  } catch {
-    return trimmed.includes('?') || trimmed.includes('@');
-  }
+  return classifyFeedPrivacy(feedUrl, settings) !== null;
 }
 
 /**

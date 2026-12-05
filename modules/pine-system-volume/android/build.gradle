@@ -11,5 +11,12 @@ android {
   defaultConfig {
     versionCode 1
     versionName '1.0.0'
+    consumerProguardFiles 'proguard-rules.pro'
   }
+}
+
+dependencies {
+  // Voice Boost reads the audio session id of expo-audio's and expo-video's ExoPlayer. Both
+  // packages ship media3 at runtime, so it is only needed to compile; keep it at their version.
+  compileOnly "androidx.media3:media3-exoplayer:1.9.1"
 }

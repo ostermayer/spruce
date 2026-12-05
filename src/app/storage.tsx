@@ -10,7 +10,7 @@ import {
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../store/usePineStore';
-import { usePineTheme } from '../theme/theme';
+import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
 import { Episode } from '../models/types';
 import { getDeviceDiskInfo } from '../engine/downloads/downloadManager';
 import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRules';
@@ -27,22 +27,32 @@ import {
 import { PodcastArtwork } from '../components/PodcastArtwork';
 import { EpisodeRow } from '../components/EpisodeRow';
 import { EpisodeActionSheet } from '../components/EpisodeActionSheet';
+import { requestDownloadNow } from '../components/downloadNow';
 import {
   closeAllOpenSwipeRows,
   SwipeToDeleteRow,
 } from '../components/SwipeToDeleteRow';
+import { useHorizontalSafeArea } from '../components/safeLayout';
+
+const CLEANUP_FAILED_TITLE = 'Cleanup Failed';
+const CLEANUP_FAILED_MESSAGE = 'Some downloads may not have been deleted. Try again.';
 
 export default function OfflineStorageScreen() {
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
   const settings = usePineStore((s) => s.settings);
-  const playback = usePineStore((s) => s.playback);
+  // Only what this screen needs: the status tick replaces the playback slice 4x per second.
+  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
+  const isPlaying = usePineStore((s) => s.playback.isPlaying);
+  const playback = useMemo(
+    () => ({ currentEpisodeId, isPlaying }),
+    [currentEpisodeId, isPlaying]
+  );
   const downloadProgressById = usePineStore((s) => s.downloadProgressById);
   const networkBlockKind = usePineStore((s) => s.networkBlockKind);
 
   const playEpisode = usePineStore((s) => s.playEpisode);
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
-  const downloadEpisode = usePineStore((s) => s.downloadEpisode);
   const cancelDownload = usePineStore((s) => s.cancelDownload);
   const deleteDownload = usePineStore((s) => s.deleteDownload);
   const deleteImportedEpisode = usePineStore((s) => s.deleteImportedEpisode);
@@ -51,6 +61,7 @@ export default function OfflineStorageScreen() {
   const deleteDownloadsForPodcast = usePineStore((s) => s.deleteDownloadsForPodcast);
 
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
@@ -79,14 +90,20 @@ export default function OfflineStorageScreen() {
   );
 
   const storageByPodcast = useMemo(() => {
-    const map = new Map<string, { count: number; bytes: number }>();
+    // `deletable` matches what Delete Downloads removes: starred and playing episodes stay.
+    const map = new Map<
+      string,
+      { count: number; bytes: number; deletable: number; starredKept: number }
+    >();
     let totalBytes = 0;
     for (const ep of downloadedEpisodes) {
       const sz = ep.fileSizeBytes || 0;
       totalBytes += sz;
-      const cur = map.get(ep.podcastId) ?? { count: 0, bytes: 0 };
+      const cur = map.get(ep.podcastId) ?? { count: 0, bytes: 0, deletable: 0, starredKept: 0 };
       cur.count++;
       cur.bytes += sz;
+      if (ep.isStarred) cur.starredKept++;
+      else if (ep.id !== playback.currentEpisodeId) cur.deletable++;
       map.set(ep.podcastId, cur);
     }
     const breakdown = Array.from(map.entries())
@@ -97,7 +114,7 @@ export default function OfflineStorageScreen() {
       }))
       .sort((a, b) => b.bytes - a.bytes);
     return { totalBytes, breakdown };
-  }, [downloadedEpisodes, podcastsById]);
+  }, [downloadedEpisodes, podcastsById, playback.currentEpisodeId]);
 
   const diskInfo = useMemo(
     () => getDeviceDiskInfo(),
@@ -168,10 +185,23 @@ export default function OfflineStorageScreen() {
     podcastId: string;
     title: string;
     count: number;
+    deletable: number;
+    starredKept: number;
   }) => {
+    const starredNote =
+      item.starredKept > 0
+        ? ` ${item.starredKept} starred episode${item.starredKept === 1 ? ' is' : 's are'} kept.`
+        : '';
+    if (item.deletable === 0) {
+      Alert.alert(
+        'Nothing to Delete',
+        `The downloads of "${item.title}" are starred or playing now, so they are kept.`
+      );
+      return;
+    }
     Alert.alert(
       'Delete Downloads',
-      `Delete ${item.count} downloaded episode${item.count === 1 ? '' : 's'} for "${item.title}"? Your subscription and play progress are preserved.`,
+      `Delete ${item.deletable} downloaded episode${item.deletable === 1 ? '' : 's'} for "${item.title}"?${starredNote} Your subscription and play progress are preserved.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -234,8 +264,12 @@ export default function OfflineStorageScreen() {
                   text: 'Delete Played',
                   style: 'destructive',
                   onPress: async () => {
-                    const removed = await deleteAllPlayedDownloads();
-                    Alert.alert('Cleaned Up', `Deleted ${removed} played download(s).`);
+                    try {
+                      const removed = await deleteAllPlayedDownloads();
+                      Alert.alert('Cleaned Up', `Deleted ${removed} played download(s).`);
+                    } catch {
+                      Alert.alert(CLEANUP_FAILED_TITLE, CLEANUP_FAILED_MESSAGE);
+                    }
                   },
                 },
               ]
@@ -262,8 +296,12 @@ export default function OfflineStorageScreen() {
                   text: 'Delete All',
                   style: 'destructive',
                   onPress: async () => {
-                    const count = await deleteAllDownloads();
-                    Alert.alert('Done', `Deleted ${count} file(s).`);
+                    try {
+                      const count = await deleteAllDownloads();
+                      Alert.alert('Done', `Deleted ${count} file(s).`);
+                    } catch {
+                      Alert.alert(CLEANUP_FAILED_TITLE, CLEANUP_FAILED_MESSAGE);
+                    }
                   },
                 },
               ]
@@ -333,6 +371,8 @@ export default function OfflineStorageScreen() {
                   onPress={() => cancelDownload(ep.id)}
                   hitSlop={8}
                   style={{ marginLeft: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Cancel download of ${ep.title}`}
                 >
                   <Ionicons name="close-circle" size={22} color={theme.colors.destructive} />
                 </TouchableOpacity>
@@ -409,17 +449,9 @@ export default function OfflineStorageScreen() {
                   </Text>
                 </View>
                 <TouchableOpacity
-                  onPress={() =>
-                    downloadEpisode(ep.id, {
-                      bypassWifiCheck: true,
-                      automatic: false,
-                    }).catch((err) =>
-                      Alert.alert(
-                        'Download Error',
-                        err instanceof Error ? err.message : String(err)
-                      )
-                    )
-                  }
+                  onPress={() => requestDownloadNow(ep.id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Download ${ep.title} now`}
                   hitSlop={6}
                   style={[styles.nowBtn, { backgroundColor: theme.colors.accentSubtle }]}
                 >
@@ -431,6 +463,8 @@ export default function OfflineStorageScreen() {
                   onPress={() => cancelDownload(ep.id)}
                   hitSlop={8}
                   style={{ marginLeft: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Cancel queued download of ${ep.title}`}
                 >
                   <Ionicons name="close-circle-outline" size={21} color={theme.colors.textTertiary} />
                 </TouchableOpacity>
@@ -479,14 +513,7 @@ export default function OfflineStorageScreen() {
                     color={theme.colors.destructive}
                   />
                 }
-                onPress={() =>
-                  downloadEpisode(ep.id, {
-                    bypassWifiCheck: true,
-                    automatic: false,
-                  }).catch((err) =>
-                    Alert.alert('Retry Failed', err instanceof Error ? err.message : String(err))
-                  )
-                }
+                onPress={() => requestDownloadNow(ep.id, 'Retry Failed')}
                 isLast={idx === failedDownloads.length - 1}
                 theme={theme}
               />
@@ -510,7 +537,7 @@ export default function OfflineStorageScreen() {
                 actionIcon="trash-outline"
                 actionWidth={112}
                 allowFullSwipe={false}
-                accessibilityLabel={`Delete ${item.count} downloaded episodes for ${item.title}`}
+                accessibilityLabel={`Delete ${item.deletable} downloaded episodes for ${item.title}`}
                 onAction={() => handleConfirmDeleteShowDownloads(item)}
               >
                 <SettingsRow
@@ -546,7 +573,7 @@ export default function OfflineStorageScreen() {
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}>
+    <View style={[{ flex: 1, backgroundColor: theme.colors.groupedBackground }, sidePadding]}>
       <FlatList
         data={downloadedEpisodes}
         keyExtractor={(ep) => ep.id}
@@ -629,9 +656,8 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   sectionHeader: {
-    fontSize: 12,
-    fontWeight: '600',
-    letterSpacing: 0.4,
+    ...PINE_TYPOGRAPHY.sectionHeading,
+    fontVariant: ['tabular-nums'],
     paddingHorizontal: 16,
     marginBottom: 6,
   },

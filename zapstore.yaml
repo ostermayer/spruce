@@ -13,7 +13,8 @@ description: |
   - **Power-User UX, Swipe-to-Delete & Appearance Studio**: Smart & Manual Playlists, swipe-left to delete downloads, 4-level episode list density, bulk episode actions, touch gestures, per-podcast overrides, 7 Style Combos / 6 Base Themes / 8 Accent Tints, and a dark player with scrollable show notes, chapters, and bookmarks.
   - **Audio & Video Podcasts**: MP4 and HLS video playback with Picture-in-Picture, Fullscreen landscape, background playback, direct URL media import, and seamless dual Audio/Video variant switching.
   - **Open Discovery, Voice Search & V4V Lightning Zaps**: Search Podcast Index, Apple Podcasts, and fyyd.de with private on-device voice dictation, keep artwork fresh automatically, and send one-time Episode & Podcast Lightning Zaps directly to Podcasting 2.0 creators using any Lightning wallet on your phone.
-  - **Your Data, Everywhere**: End-to-end encrypted Pear / Holepunch zero-server P2P sync for live multi-device sync, automatic Google Backup / iCloud Backup for lost-phone recovery, optional gPodder / Nextcloud sync, and full JSON/OPML backup & restore.
+  - **Archive & Offline Search**: Optional Archive keeps a copy of every episode you download (browse by show, download back as unplayed with the original date, double-confirmed delete). Every search works offline, and Super Search adds related shows and episodes when you are online, sending only the words you type.
+  - **Your Data, Everywhere**: End-to-end encrypted Pear / Holepunch zero-server P2P sync for live multi-device sync, automatic Android device backup for lost-phone recovery, optional gPodder / Nextcloud sync, and full JSON/OPML backup & restore.
 license: GPL-3.0-or-later
 website: https://spruceapp.fm
 tags: [podcasts, audio, media]

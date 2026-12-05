@@ -10,17 +10,19 @@ import {
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
+import { PINE_TYPOGRAPHY, PineTheme, usePineTheme } from '../../theme/theme';
 import { Playlist } from '../../models/types';
 import { evaluatePlaylist } from '../../engine/playlists/smartPlaylistEngine';
 import { formatDurationCompact } from '../../engine/utils/formatters';
+import { emptyPlaylistsToggleLabel } from '../../engine/utils/uiLabels';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
 
 /**
  * Exact Downcast `Playlists` Tab:
  *  - Header: Left "Edit" / "Done", Center "Playlists"
  *  - Top centered accent link: "Create New Playlist"
  *  - Grouped section "PLAYABLE" with rows: Title + "26 episodes: 43h 26m Left" + chevron
- *  - Centered footer: "N Playlists" + "Tap to show empty" / "Tap to hide empty"
+ *  - Centered footer: "Show N empty playlists" / "Hide empty playlists", else "N Playlists"
  */
 export default function PlaylistsTabScreen() {
   const navigation = useNavigation();
@@ -32,6 +34,7 @@ export default function PlaylistsTabScreen() {
   const reorderPlaylists = usePineStore((s) => s.reorderPlaylists);
 
   const theme = usePineTheme(settings.theme);
+  const sidePadding = useHorizontalSafeArea();
   const [editMode, setEditMode] = useState(false);
   const [showEmpty, setShowEmpty] = useState(false);
 
@@ -70,6 +73,7 @@ export default function PlaylistsTabScreen() {
         <TouchableOpacity
           onPress={() => setEditMode((v) => !v)}
           style={styles.headerBtnLeft}
+          accessibilityRole="button"
         >
           <Text
             style={[
@@ -133,6 +137,9 @@ export default function PlaylistsTabScreen() {
       <TouchableOpacity
         key={item.id}
         activeOpacity={editMode ? 1 : 0.65}
+        // In edit mode the row has no action, so VoiceOver must reach its nested buttons.
+        accessible={!editMode}
+        accessibilityRole="button"
         onPress={() => {
           if (!editMode) {
             router.push(`/playlist/${encodeURIComponent(item.id)}`);
@@ -153,6 +160,7 @@ export default function PlaylistsTabScreen() {
               onPress={() => handleDelete(item)}
               hitSlop={6}
               style={{ marginRight: 12 }}
+              accessibilityRole="button"
               accessibilityLabel={`Delete ${item.name}`}
             >
               <Ionicons
@@ -162,7 +170,11 @@ export default function PlaylistsTabScreen() {
               />
             </TouchableOpacity>
           ) : (
-            <View style={{ width: 23, marginRight: 12, alignItems: 'center' }}>
+            <View
+              accessible
+              accessibilityLabel="Built-in playlist, cannot be deleted"
+              style={{ width: 23, marginRight: 12, alignItems: 'center' }}
+            >
               <Ionicons
                 name="lock-closed-outline"
                 size={16}
@@ -204,6 +216,8 @@ export default function PlaylistsTabScreen() {
                 router.push(`/playlist/editor?id=${encodeURIComponent(item.id)}`)
               }
               style={styles.smallBtn}
+              accessibilityRole="button"
+              accessibilityLabel={`Edit ${item.name}`}
             >
               <Ionicons name="settings-outline" size={18} color={theme.colors.accent} />
             </TouchableOpacity>
@@ -211,6 +225,8 @@ export default function PlaylistsTabScreen() {
               onPress={() => handleMove(sectionList, sectionIdx, -1)}
               disabled={sectionIdx <= 0}
               style={styles.smallBtn}
+              accessibilityRole="button"
+              accessibilityLabel={`Move ${item.name} up`}
             >
               <Ionicons
                 name="chevron-up"
@@ -222,6 +238,8 @@ export default function PlaylistsTabScreen() {
               onPress={() => handleMove(sectionList, sectionIdx, 1)}
               disabled={sectionIdx >= sectionList.length - 1}
               style={styles.smallBtn}
+              accessibilityRole="button"
+              accessibilityLabel={`Move ${item.name} down`}
             >
               <Ionicons
                 name="chevron-down"
@@ -246,17 +264,18 @@ export default function PlaylistsTabScreen() {
   };
 
   const showingEmptySection = showEmpty || editMode || playable.length === 0;
-  const visibleCount = showingEmptySection ? orderedPlaylists.length : playable.length;
+  const canToggleEmpty = empty.length > 0 && playable.length > 0 && !editMode;
 
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={{ paddingBottom: 48 }}
+      contentContainerStyle={[{ paddingBottom: 48 }, sidePadding]}
     >
       {/* Top centered Downcast "Create New Playlist" button */}
       <TouchableOpacity
         activeOpacity={0.65}
         onPress={() => router.push('/playlist/editor')}
+        accessibilityRole="button"
         style={styles.createTopBtn}
       >
         <Text style={[styles.createTopText, { color: theme.colors.accent }]}>
@@ -287,8 +306,8 @@ export default function PlaylistsTabScreen() {
         </View>
       ) : null}
 
-      {/* EMPTY section (revealed when "Tap to show empty" or Edit mode is active) */}
-      {(showEmpty || editMode || playable.length === 0) && empty.length > 0 ? (
+      {/* EMPTY section (revealed by the footer toggle or Edit mode) */}
+      {showingEmptySection && empty.length > 0 ? (
         <View style={styles.sectionBlock}>
           <Text style={[styles.sectionHeader, { color: theme.colors.textSecondary }]}>
             EMPTY
@@ -310,23 +329,54 @@ export default function PlaylistsTabScreen() {
         </View>
       ) : null}
 
-      {/* Centered Downcast playlist count + Tap to show/hide empty */}
-      <TouchableOpacity
-        activeOpacity={0.65}
-        onPress={() => setShowEmpty((v) => !v)}
-        disabled={empty.length === 0 || playable.length === 0}
-        style={styles.footerSummary}
-      >
-        <Text style={[styles.footerCount, { color: theme.colors.accent }]}>
-          {visibleCount} Playlist{visibleCount === 1 ? '' : 's'}
-        </Text>
-        {empty.length > 0 && playable.length > 0 && !editMode ? (
-          <Text style={[styles.footerToggle, { color: theme.colors.accent }]}>
-            {showEmpty ? 'Tap to hide empty' : 'Tap to show empty'}
-          </Text>
-        ) : null}
-      </TouchableOpacity>
+      <PlaylistsFooter
+        totalCount={orderedPlaylists.length}
+        emptyCount={empty.length}
+        canToggleEmpty={canToggleEmpty}
+        showingEmpty={showEmpty}
+        onToggleEmpty={() => setShowEmpty((v) => !v)}
+        theme={theme}
+      />
     </ScrollView>
+  );
+}
+
+/** Says what a tap does while empty playlists can be hidden; otherwise shows the count. */
+function PlaylistsFooter({
+  totalCount,
+  emptyCount,
+  canToggleEmpty,
+  showingEmpty,
+  onToggleEmpty,
+  theme,
+}: {
+  totalCount: number;
+  emptyCount: number;
+  canToggleEmpty: boolean;
+  showingEmpty: boolean;
+  onToggleEmpty: () => void;
+  theme: PineTheme;
+}) {
+  if (!canToggleEmpty) {
+    return (
+      <View style={styles.footerSummary}>
+        <Text style={[styles.footerCount, { color: theme.colors.textSecondary }]}>
+          {totalCount} Playlist{totalCount === 1 ? '' : 's'}
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <TouchableOpacity
+      activeOpacity={0.65}
+      onPress={onToggleEmpty}
+      accessibilityRole="button"
+      style={styles.footerSummary}
+    >
+      <Text style={[styles.footerCount, { color: theme.colors.accent }]}>
+        {emptyPlaylistsToggleLabel(emptyCount, showingEmpty)}
+      </Text>
+    </TouchableOpacity>
   );
 }
 
@@ -345,8 +395,7 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   sectionHeader: {
-    fontSize: 13,
-    fontWeight: '400',
+    ...PINE_TYPOGRAPHY.sectionHeading,
     paddingHorizontal: 16,
     marginBottom: 6,
   },
@@ -380,9 +429,5 @@ const styles = StyleSheet.create({
   footerCount: {
     fontSize: 17,
     fontWeight: '400',
-  },
-  footerToggle: {
-    fontSize: 12.5,
-    marginTop: 4,
   },
 });

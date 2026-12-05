@@ -7,7 +7,7 @@ Spruce combines a clean, utilitarian power-user mobile interface with **Smart Sp
 - **Website**: [https://spruceapp.fm](https://spruceapp.fm)
 - **Source**: [https://github.com/ostermayer/spruce](https://github.com/ostermayer/spruce)
 - **Android FOSS Release (Zapstore)**: [Zapstore](https://zapstore.dev) (`zapstore.yaml`)
-- **Pricing**: **100% Free & Open-Source** on iOS App Store, Google Play, and Zapstore (no upfront fee, no subscriptions, no ads, no tracking). Optional **Notes & Transcripts** uses anonymous pay-as-you-go Bitcoin Lightning top-up credits (keep 100% of your notes forever even at `$0.00` balance).
+- **Pricing**: **100% Free & Open-Source** on iOS App Store, Google Play, and Zapstore (no upfront fee, no unlock, no subscriptions, no ads, no tracking). The only charges are the optional **Notes & Transcripts** and **Archive Mode**, paid from anonymous pay-as-you-go Bitcoin Lightning top-up credits (keep 100% of your notes forever even at `$0.00` balance).
 - **Changelog**: [`CHANGELOG.md`](./CHANGELOG.md)
 
 ---
@@ -77,7 +77,7 @@ src/
 │   ├── sync/                    # pearSyncModel (CRDT), pearSyncClient, gpodderSync
 │   ├── v4v/                     # value4value (Podcasting 2.0 V4V splits, LNURL-pay BOLT11 verification, Boostagram TLV)
 │   ├── utils/                   # formatters & incomingFileBus
-│   └── __tests__/               # Unit test suites (engine, v4v, unlock, notes)
+│   └── __tests__/               # Unit test suites (engine, v4v, notes, sync, playback, ...)
 ├── models/types.ts              # Core TypeScript domain models & defaults
 ├── store/usePineStore.ts        # Central Zustand coordinator
 └── theme/                       # theme.ts & themeModel.ts (Overcast-clean typography, 7 Combos, 6 Themes, 8 Accents)
