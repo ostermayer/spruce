@@ -1,0 +1,9 @@
+{
+  "name": "spruce-storekit",
+  "version": "1.0.0",
+  "description": "StoreKit 2 consumable purchases for Spruce Notes credits",
+  "main": "index.ts",
+  "license": "GPL-3.0-or-later",
+  "author": "Spruce",
+  "homepage": "https://spruceapp.fm"
+}

@@ -4,13 +4,16 @@ import assert from 'node:assert/strict';
 import { DEFAULT_PODCAST_SETTINGS, Episode, Podcast } from '../../models/types';
 import {
   ArchivedEpisodeItem,
+  computeEpisodeIdHash,
   computeEpisodeKey,
+  computePrivateEpisodeKey,
   DEFAULT_ARCHIVE_PREFERENCES,
   isPodcastExcludedFromNotes,
   normalizeArchivedEpisodeItem,
   normalizeArchivePreferences,
   normalizeExcludedFeedUrls,
   NotesApiError,
+  privateSourceUrl,
 } from '../notes/notesModel';
 import {
   foldForSearch,
@@ -58,11 +61,21 @@ import {
   findArchivedCopy,
   findLibraryEpisodeForArchive,
   libraryEpisodeKey,
+  ownsAudioKeyCopy,
+  ownsAudioOnlyCopy,
   restoredCopyArchiveKey,
   restoredEpisodeGuid,
 } from '../notes/archiveIdentity';
-import { getNotesCaptureBlock, isArchiveCopyCapture } from '../notes/noteCapture';
+import {
+  archiveStoreIdentity,
+  buildArchiveStoreInput,
+  findArchivedCopyForCapture,
+  findCopyBeforeArchiving,
+  getNotesCaptureBlock,
+  isArchiveCopyCapture,
+} from '../notes/noteCapture';
 import { archiveLibrary, libraryShowsForCopies } from '../notes/archiveLibrary';
+import { sameEpisodeIdentity } from '../notes/archiveCopyIndex';
 import { buildBacklogIndex, countsAsUnplayed, isBacklogEpisode } from '../library/backlog';
 import { createBuiltInPlaylists, evaluatePlaylist } from '../playlists/smartPlaylistEngine';
 
@@ -807,5 +820,463 @@ describe('Archive: a restored copy after its download is deleted (final review F
     assert.equal(isArchiveCopyCapture(capture), true);
     assert.equal(getNotesCaptureBlock(capture, { skipPrivateFeeds: false }), 'archived_copy');
     assert.equal(isArchiveCopyCapture({ podcastId: 'hf', episodeGuid: fromFeed.guid }), false);
+  });
+});
+
+describe('Archive: a private feed never sends its address (archiveStoreIdentity)', () => {
+  const libraryEp = episode('private-ep', 'hf', NOW - DAY_MS);
+  const capture = {
+    feedUrl: hardFork.feedUrl,
+    episodeGuid: libraryEp.guid,
+    mediaUrl: libraryEp.mediaUrl,
+    artworkUrl: 'https://img.example.com/hf.jpg',
+  };
+  const episodeIdHash = computeEpisodeIdHash(libraryEp.guid);
+  // Its source is the show's feed address, as the listener subscribed to it.
+  const privateOf = (sourceUrl: string) =>
+    computePrivateEpisodeKey({ mediaUrl: libraryEp.mediaUrl, guid: libraryEp.guid, sourceUrl });
+  const { episodeKey: privateKey } = privateOf(hardFork.feedUrl);
+  const audioKey = computeEpisodeKey({ mediaUrl: libraryEp.mediaUrl });
+
+  it('keeps a public show unchanged: feed, guid and artwork, keyed by feed and guid', () => {
+    assert.deepEqual(archiveStoreIdentity(capture), {
+      episodeKey: captureEpisodeKey(capture),
+      feedUrl: hardFork.feedUrl,
+      guid: libraryEp.guid,
+      artworkUrl: 'https://img.example.com/hf.jpg',
+    });
+  });
+
+  it('sends no feed, guid or artwork for a show saved with a login, only their hashes', () => {
+    const logins: { username?: string; hasPassword?: boolean }[] = [{ username: 'listener' }, { hasPassword: true }];
+    for (const login of logins) {
+      // A saved username joins the source; a password, never read, does not.
+      const own = privateOf(privateSourceUrl(hardFork.feedUrl, libraryEp.mediaUrl, login.username));
+      assert.deepEqual(archiveStoreIdentity({ ...capture, ...login }), { ...own });
+      assert.equal(own.episodeKey === privateKey, login.username === undefined);
+      const body = buildArchiveStoreInput({ ...capture, ...login, podcastTitle: 'Hard Fork' });
+      assert.equal(body.episodeIdHash, episodeIdHash);
+      assert.equal(body.sourceHash, own.sourceHash);
+      assert.ok(!JSON.stringify(body).includes(libraryEp.guid));
+      assert.ok(!JSON.stringify(body).includes('feeds.example.com'));
+    }
+  });
+
+  it('gives a feed with a token in its URL the same private shape, keyed by that token', () => {
+    const tokenFeed = { ...capture, feedUrl: 'https://feeds.example.com/hf.xml?auth=secret_token_xyz' };
+    const own = privateOf(tokenFeed.feedUrl);
+    assert.deepEqual(archiveStoreIdentity(tokenFeed), { ...own });
+    assert.notEqual(own.episodeKey, privateKey);
+    assert.ok(!JSON.stringify(buildArchiveStoreInput(tokenFeed)).includes('secret_token_xyz'));
+  });
+
+  it('files a private copy under its library episode, by guid hash, or by audio alone with its guid', () => {
+    // The server lists no feed or guid for a private feed's copy; the device that archived
+    // it lists the guid. An audio-only copy without one is any query's (next describe).
+    const other = episode('other-ep', 'hf', NOW - 2 * DAY_MS);
+    const copies = [
+      item({ episodeKey: privateKey, podcastTitle: 'Hard Fork' }),
+      item({ episodeKey: audioKey, guid: libraryEp.guid, podcastTitle: 'Hard Fork' }),
+    ];
+    for (const copy of copies) {
+      assert.equal(findArchivedCopy(libraryEp, hardFork, [copy], archiveLibrary([hardFork])), copy);
+      assert.equal(findArchivedCopy(other, hardFork, [copy], archiveLibrary([hardFork])), undefined);
+      assert.equal(findLibraryEpisodeForArchive(copy, [hardFork, cafe], [other, libraryEp], [copy]), libraryEp);
+      const index = indexLibraryEpisodesByArchiveKey([hardFork], [libraryEp, other], new Set(['hf']), [copy]);
+      assert.equal(index.get(copy.episodeKey), libraryEp);
+      assert.equal(index.size, 1);
+    }
+  });
+
+  it('keeps apart private episodes whose audio links differ only in the query', () => {
+    const one = episode('q1', 'hf', NOW - DAY_MS, { mediaUrl: 'https://private.example.com/dl.php?episode=1&token=t' });
+    const two = episode('q2', 'hf', NOW - 2 * DAY_MS, { mediaUrl: 'https://private.example.com/dl.php?episode=2&token=t' });
+    const sourceUrl = hardFork.feedUrl;
+    const copy = item({ episodeKey: computePrivateEpisodeKey({ mediaUrl: one.mediaUrl, guid: one.guid, sourceUrl }).episodeKey });
+    const library = archiveLibrary([hardFork]);
+    assert.equal(findArchivedCopy(one, hardFork, [copy], library), copy);
+    assert.equal(findArchivedCopy(two, hardFork, [copy], library), undefined);
+  });
+
+  it("files only a copy keyed with the show's own feed address, which a rotated token changes", () => {
+    const library = archiveLibrary([hardFork]);
+    const copy = item({ episodeKey: privateKey, podcastTitle: 'Hard Fork' });
+    const rotated = { ...hardFork, feedUrl: `${hardFork.feedUrl}?token=new` };
+    const otherSubscriber = item({ episodeKey: privateOf(rotated.feedUrl).episodeKey });
+    // Asked in turn, so a key cached for one address is never given for the other.
+    for (let round = 0; round < 2; round += 1) {
+      assert.equal(findArchivedCopy(libraryEp, hardFork, [copy], library), copy);
+      assert.equal(findArchivedCopy(libraryEp, rotated, [copy], library), undefined);
+      assert.equal(findArchivedCopy(libraryEp, rotated, [otherSubscriber], library), otherSubscriber);
+      assert.equal(findArchivedCopy(libraryEp, hardFork, [otherSubscriber], library), undefined);
+    }
+    assert.equal(findArchivedCopyForCapture(capture, [otherSubscriber]), undefined);
+    assert.equal(findArchivedCopyForCapture({ ...capture, feedUrl: rotated.feedUrl }, [otherSubscriber]), otherSubscriber);
+  });
+
+  it('keys an episode without a show by its full audio link, in the library and at capture alike', () => {
+    const loose = episode('loose', 'gone', NOW, { mediaUrl: 'https://private.example.com/dl.php?ep=9&tok=t' });
+    const looseCapture = { feedUrl: '', episodeGuid: loose.guid, mediaUrl: loose.mediaUrl };
+    const { episodeKey } = archiveStoreIdentity(looseCapture);
+    const sourceUrl = loose.mediaUrl;
+    assert.equal(episodeKey, computePrivateEpisodeKey({ mediaUrl: loose.mediaUrl, guid: loose.guid, sourceUrl }).episodeKey);
+    const copy = item({ episodeKey });
+    assert.equal(findArchivedCopy(loose, undefined, [copy], archiveLibrary([])), copy);
+    assert.equal(findArchivedCopyForCapture(looseCapture, [copy]), copy);
+  });
+
+  it('never files another show\'s copy by its audio address', () => {
+    // Cafe lists the same audio file; its copy names its feed, so only a feed match may claim it.
+    const cafeCopy = item({ episodeKey: audioKey, feedUrl: cafe.feedUrl, podcastTitle: 'Café Society' });
+    const feedless = item({ podcastTitle: 'Somewhere else' });
+    const library = archiveLibrary([hardFork, cafe]);
+    assert.equal(findArchivedCopy(libraryEp, hardFork, [cafeCopy, feedless], library), undefined);
+    const privateCopy = item({ episodeKey: privateKey, feedUrl: cafe.feedUrl });
+    assert.equal(findArchivedCopy(libraryEp, hardFork, [privateCopy, feedless], library), undefined);
+  });
+});
+
+describe('Archive: an episode already archived under any key is not sent again', () => {
+  const libraryEp = episode('dup-ep', 'hf', NOW - DAY_MS);
+  const capture = { feedUrl: hardFork.feedUrl, episodeGuid: libraryEp.guid, mediaUrl: libraryEp.mediaUrl };
+  const feedKey = captureEpisodeKey(capture);
+  const privateKey = computePrivateEpisodeKey({
+    mediaUrl: libraryEp.mediaUrl,
+    guid: libraryEp.guid,
+    sourceUrl: hardFork.feedUrl,
+  }).episodeKey;
+  const audioKey = computeEpisodeKey({ mediaUrl: libraryEp.mediaUrl });
+
+  it('finds the copy by feed key, private key or audio key', () => {
+    const copies = [
+      item({ episodeKey: feedKey }),
+      item({ episodeKey: privateKey }),
+      item({ episodeKey: audioKey, guid: libraryEp.guid }),
+    ];
+    for (const copy of copies) {
+      assert.equal(findArchivedCopyForCapture(capture, [item(), copy]), copy, copy.episodeKey);
+    }
+    // This device lists the feed and guid of a private copy it archived itself.
+    const own = item({ episodeKey: privateKey, feedUrl: hardFork.feedUrl, guid: libraryEp.guid });
+    assert.equal(findArchivedCopyForCapture(capture, [own]), own);
+    assert.equal(findArchivedCopyForCapture(capture, []), undefined);
+  });
+
+  it('ignores an audio-key copy that names another feed or another guid', () => {
+    const otherShow = item({ episodeKey: audioKey, feedUrl: cafe.feedUrl });
+    const otherEpisode = item({ episodeKey: audioKey, feedUrl: hardFork.feedUrl, guid: 'guid-someone-else' });
+    for (const copy of [otherShow, otherEpisode]) {
+      assert.equal(findArchivedCopyForCapture(capture, [copy]), undefined);
+    }
+  });
+
+  it('finds a copy archived under the http feed once the feed is https', () => {
+    const httpFeed = hardFork.feedUrl.replace('https://', 'http://');
+    const httpKey = captureEpisodeKey({ ...capture, feedUrl: httpFeed });
+    const httpCopy = item({ episodeKey: httpKey, feedUrl: httpFeed, guid: libraryEp.guid });
+    assert.notEqual(httpKey, feedKey);
+    assert.equal(findArchivedCopyForCapture(capture, [httpCopy]), httpCopy);
+    assert.equal(findArchivedCopy(libraryEp, hardFork, [httpCopy], archiveLibrary([hardFork])), httpCopy);
+    assert.equal(findArchivedCopyForCapture({ ...capture, episodeGuid: 'guid-other' }, [httpCopy]), undefined);
+    assert.equal(findArchivedCopyForCapture({ ...capture, episodeGuid: ` ${libraryEp.guid}\t` }, [httpCopy]), httpCopy);
+  });
+
+  it('finds a copy listed under the http feed without a guid once the feed is https, as the library does', () => {
+    const httpFeed = hardFork.feedUrl.replace('https://', 'http://');
+    const legacy = item({ episodeKey: captureEpisodeKey({ ...capture, feedUrl: httpFeed }), feedUrl: httpFeed });
+    assert.equal(findArchivedCopy(libraryEp, hardFork, [legacy], archiveLibrary([hardFork])), legacy);
+    assert.equal(findArchivedCopyForCapture(capture, [legacy]), legacy);
+    assert.equal(findArchivedCopyForCapture({ ...capture, episodeGuid: `  ${libraryEp.guid} ` }, [legacy]), legacy);
+    assert.equal(findArchivedCopyForCapture({ ...capture, episodeGuid: 'guid-other' }, [legacy]), undefined);
+    const otherShow = { ...capture, feedUrl: cafe.feedUrl };
+    assert.equal(findArchivedCopyForCapture(otherShow, [legacy]), undefined);
+  });
+});
+
+describe('Archive: an audio-only key matches only its own episode', () => {
+  // A private feed whose episodes differ only in the audio link's query share the v1 audio key.
+  const show = podcast('pv', 'Members Only', { feedUrl: 'https://private.example.com/feed.xml?token=t' });
+  const one = episode('pv1', 'pv', NOW - DAY_MS, { mediaUrl: 'https://private.example.com/audio.mp3?ep=1&tok=t' });
+  const two = episode('pv2', 'pv', NOW - 2 * DAY_MS, { mediaUrl: 'https://private.example.com/audio.mp3?ep=2&tok=t' });
+  const audioKey = computeEpisodeKey({ mediaUrl: one.mediaUrl });
+  const library = archiveLibrary([show]);
+  const captureOf = (ep: Episode) => ({ feedUrl: show.feedUrl, episodeGuid: ep.guid, mediaUrl: ep.mediaUrl });
+
+  it('a legacy copy that lists no guid matches neither episode', () => {
+    assert.equal(computeEpisodeKey({ mediaUrl: two.mediaUrl }), audioKey, 'both links share the key');
+    const legacy = item({ episodeKey: audioKey, podcastTitle: 'Members Only' });
+    for (const ep of [one, two]) {
+      assert.equal(findArchivedCopyForCapture(captureOf(ep), [legacy]), undefined, ep.id);
+      assert.equal(findArchivedCopy(ep, show, [legacy], library), undefined, ep.id);
+    }
+    assert.equal(findLibraryEpisodeForArchive(legacy, [show], [one, two], [legacy]), undefined);
+  });
+
+  it("a copy that lists the episode's guid matches that episode only", () => {
+    const own = item({ episodeKey: audioKey, guid: one.guid, podcastTitle: 'Members Only' });
+    assert.equal(findArchivedCopyForCapture(captureOf(one), [own]), own);
+    assert.equal(findArchivedCopyForCapture(captureOf(two), [own]), undefined);
+    assert.equal(findArchivedCopy(one, show, [own], library), own);
+    assert.equal(findArchivedCopy(two, show, [own], library), undefined);
+    assert.equal(findLibraryEpisodeForArchive(own, [show], [two, one], [own]), one);
+    // A listed guid with spaces around it is still the episode's, at capture as in the library.
+    const padded = item({ episodeKey: audioKey, guid: ` ${one.guid}\n`, podcastTitle: 'Members Only' });
+    assert.equal(findArchivedCopyForCapture(captureOf(one), [padded]), padded);
+    assert.equal(findArchivedCopy(one, show, [padded], library), padded);
+    assert.equal(findArchivedCopyForCapture(captureOf(two), [padded]), undefined);
+  });
+
+  it('a legacy copy that lists no guid matches an episode whose link has no query', () => {
+    const plain = episode('pv3', 'pv', NOW - 3 * DAY_MS, { mediaUrl: 'https://private.example.com/audio-3.mp3' });
+    const legacy = item({ episodeKey: computeEpisodeKey({ mediaUrl: plain.mediaUrl }), podcastTitle: 'Members Only' });
+    assert.equal(findArchivedCopyForCapture(captureOf(plain), [legacy]), legacy);
+    assert.equal(findArchivedCopy(plain, show, [legacy], library), legacy);
+    assert.equal(findLibraryEpisodeForArchive(legacy, [show], [one, plain], [legacy]), plain);
+    // Listed under another show's feed, it is that show's: never claimed by its audio key.
+    const elsewhere = { ...legacy, feedUrl: cafe.feedUrl };
+    assert.equal(findArchivedCopyForCapture(captureOf(plain), [elsewhere]), undefined);
+    assert.equal(findArchivedCopy(plain, show, [elsewhere], library), undefined);
+  });
+
+  it('owns an audio-only copy by its listed guid (spaces ignored), else only for a link with no query', () => {
+    const plainUrl = 'https://private.example.com/audio.mp3';
+    const queryUrl = 'https://private.example.com/audio.mp3?ep=1';
+    const claim = (guid: string | undefined, mediaUrl: string) => ({ guid, mediaUrl });
+    assert.equal(ownsAudioOnlyCopy({ guid: ' g1 ' }, claim('g1', queryUrl)), true);
+    assert.equal(ownsAudioOnlyCopy({ guid: 'g1' }, claim(' g1\n', queryUrl)), true);
+    assert.equal(ownsAudioOnlyCopy({ guid: 'g1' }, claim('g2', plainUrl)), false, 'a listed guid decides');
+    assert.equal(ownsAudioOnlyCopy({ guid: 'g1' }, claim(undefined, plainUrl)), false);
+    assert.equal(ownsAudioOnlyCopy({}, claim('g1', plainUrl)), true);
+    assert.equal(ownsAudioOnlyCopy({ guid: '  ' }, claim('g1', plainUrl)), true, 'a blank guid lists none');
+    assert.equal(ownsAudioOnlyCopy({}, claim('g1', queryUrl)), false);
+    assert.equal(ownsAudioOnlyCopy({}, claim('g1', `${plainUrl}?`)), false, 'an empty query still shares the key');
+    assert.equal(ownsAudioOnlyCopy({}, claim('g1', `${plainUrl}#t=10`)), true, 'a fragment is no query');
+  });
+
+  it('never ties a legacy copy without a guid by its title: member feeds repeat titles', () => {
+    // "Bonus Episode" twice in one feed: a title would play one episode's audio for the other.
+    const bonusOne = { ...one, title: 'Bonus Episode' };
+    const bonusTwo = { ...two, title: 'Bonus Episode' };
+    const legacy = item({ episodeKey: audioKey, podcastTitle: 'Members Only', episodeTitle: 'Bonus Episode' });
+    for (const ep of [bonusOne, bonusTwo]) {
+      assert.equal(findArchivedCopy(ep, show, [legacy], library), undefined, ep.id);
+      assert.equal(findArchivedCopyForCapture(captureOf(ep), [legacy]), undefined, ep.id);
+    }
+    assert.equal(findLibraryEpisodeForArchive(legacy, [show], [bonusTwo, bonusOne], [legacy]), undefined);
+  });
+
+  it('a capture without a guid matches an audio-only copy only by the same rule', () => {
+    const copy = item({ episodeKey: audioKey, episodeTitle: one.title });
+    // The link has a query: this may be any episode of the feed, whatever its title.
+    assert.equal(findArchivedCopyForCapture({ mediaUrl: one.mediaUrl }, [copy]), undefined);
+    assert.equal(findArchivedCopyForCapture({ feedUrl: show.feedUrl, mediaUrl: one.mediaUrl }, [copy]), undefined);
+    const plain = 'https://private.example.com/audio-3.mp3';
+    const plainCopy = item({ episodeKey: computeEpisodeKey({ mediaUrl: plain }) });
+    assert.equal(findArchivedCopyForCapture({ mediaUrl: plain }, [plainCopy]), plainCopy);
+  });
+
+  it('holds a private key without a guid to the same rule: it drops the query too', () => {
+    // A guidless capture's private key has no `|gid:`, so ?ep=1 and ?ep=2 share it.
+    const guidless = (ep: Episode) => ({ feedUrl: show.feedUrl, mediaUrl: ep.mediaUrl });
+    const sharedKey = archiveStoreIdentity(guidless(one)).episodeKey;
+    assert.equal(archiveStoreIdentity(guidless(two)).episodeKey, sharedKey);
+    const copy = item({ episodeKey: sharedKey });
+    for (const ep of [one, two]) assert.equal(findArchivedCopyForCapture(guidless(ep), [copy]), undefined, ep.id);
+    const plain = { feedUrl: show.feedUrl, mediaUrl: 'https://private.example.com/audio-3.mp3' };
+    const plainCopy = item({ episodeKey: archiveStoreIdentity(plain).episodeKey });
+    assert.equal(findArchivedCopyForCapture(plain, [plainCopy]), plainCopy, 'its key names the file');
+    // With a guid the private key names the episode, so a copy listing none is its own.
+    const withGuid = { ...guidless(one), episodeGuid: one.guid };
+    const ownCopy = item({ episodeKey: archiveStoreIdentity(withGuid).episodeKey });
+    assert.equal(findArchivedCopyForCapture(withGuid, [ownCopy]), ownCopy);
+  });
+
+  it('owns a copy under a private key by the guid hashed into it, else by the audio rule', () => {
+    const queryUrl = 'https://private.example.com/audio.mp3?ep=1';
+    const plainUrl = 'https://private.example.com/audio.mp3';
+    const copy = item({ episodeKey: audioKey });
+    assert.equal(ownsAudioKeyCopy(copy, { guid: 'g1', mediaUrl: queryUrl }, 'private'), true);
+    assert.equal(ownsAudioKeyCopy(copy, { guid: ' ', mediaUrl: queryUrl }, 'private'), false, 'a blank guid is none');
+    assert.equal(ownsAudioKeyCopy(copy, { guid: undefined, mediaUrl: queryUrl }, 'private'), false);
+    assert.equal(ownsAudioKeyCopy(copy, { guid: undefined, mediaUrl: plainUrl }, 'private'), true);
+    const listed = item({ episodeKey: audioKey, guid: 'g2' });
+    assert.equal(ownsAudioKeyCopy(listed, { guid: 'g1', mediaUrl: plainUrl }, 'private'), false, 'a listed guid decides');
+    assert.equal(ownsAudioKeyCopy(listed, { guid: ' g2 ', mediaUrl: queryUrl }, 'private'), true);
+    assert.equal(ownsAudioKeyCopy(copy, { guid: 'g1', mediaUrl: queryUrl }, 'audio'), false, 'the v1 key hashes no guid');
+  });
+});
+
+describe('Archive: an exact key that is the audio key passes the ownership rule', () => {
+  // Without a feed or a guid an episode's own key is the v1 audio key, which drops the query.
+  const linkOne = 'https://private.example.com/audio.mp3?ep=1&tok=t';
+  const audioKey = computeEpisodeKey({ mediaUrl: linkOne });
+  // Another episode's copy, as 1.0.0 archived it: under the shared key, with no guid.
+  const otherEpisode = item({ episodeKey: audioKey, episodeTitle: 'Episode one' });
+
+  it("at capture, another episode's copy under the same audio key is not this one", () => {
+    const capture = { mediaUrl: linkOne };
+    assert.equal(captureEpisodeKey(capture), audioKey, "the capture's own key");
+    assert.equal(findArchivedCopyForCapture(capture, [otherEpisode]), undefined);
+    const blankFeed = { ...capture, feedUrl: '  ', episodeGuid: 'g1' };
+    const blankGuid = { ...capture, feedUrl: hardFork.feedUrl, episodeGuid: '  ' };
+    for (const input of [blankFeed, blankGuid]) {
+      assert.equal(captureEpisodeKey(input), audioKey);
+      assert.equal(findArchivedCopyForCapture(input, [otherEpisode]), undefined);
+    }
+    const ownCopy = item({ episodeKey: audioKey, guid: 'g1' });
+    assert.equal(findArchivedCopyForCapture(blankFeed, [ownCopy]), ownCopy, 'it lists the guid');
+    const plainLink = 'https://private.example.com/audio-1.mp3';
+    const plainCopy = item({ episodeKey: computeEpisodeKey({ mediaUrl: plainLink }) });
+    assert.equal(findArchivedCopyForCapture({ mediaUrl: plainLink }, [plainCopy]), plainCopy, 'its key names the file');
+  });
+
+  it('in the library, an episode without a show or feed is matched by the same rule', () => {
+    const loose = episode('loose-a', 'gone', NOW, { mediaUrl: linkOne, title: 'Episode one' });
+    const ownCopy = item({ episodeKey: audioKey, guid: loose.guid });
+    const noFeed = podcast('nf', 'No Feed', { feedUrl: '' });
+    const library = archiveLibrary([noFeed]);
+    for (const show of [undefined, noFeed]) {
+      assert.equal(libraryEpisodeKey(loose, show), audioKey);
+      assert.equal(findArchivedCopy(loose, show, [otherEpisode], library), undefined);
+      assert.equal(findArchivedCopy(loose, show, [ownCopy], library), ownCopy);
+    }
+  });
+
+  it("an episode downloaded back keeps its copy's own key", () => {
+    const restored = episode('restored-a', 'nf', NOW, { guid: restoredEpisodeGuid(audioKey), mediaUrl: 'file:///a.mp3' });
+    assert.equal(findArchivedCopy(restored, undefined, [otherEpisode], archiveLibrary([])), otherEpisode);
+    const capture = { episodeGuid: restored.guid, mediaUrl: restored.mediaUrl };
+    assert.equal(findArchivedCopyForCapture(capture, [otherEpisode]), otherEpisode);
+  });
+});
+
+describe('Archive: library and capture share one rule for audio-key copies', () => {
+  const show = podcast('pb', 'Members Only', { feedUrl: 'https://private.example.com/feed.xml?token=t' });
+  const ep = episode('pb1', 'pb', NOW, { mediaUrl: 'https://private.example.com/audio-1.mp3' });
+  const capture = { feedUrl: show.feedUrl, episodeGuid: ep.guid, mediaUrl: ep.mediaUrl, episodeTitle: ep.title };
+  const audioKey = computeEpisodeKey({ mediaUrl: ep.mediaUrl });
+  const privateKey = archiveStoreIdentity(capture).episodeKey;
+  const library = archiveLibrary([show, cafe]);
+
+  it('gives the same answer for each copy through findArchivedCopy and findArchivedCopyForCapture', () => {
+    const cases: [string, ArchivedEpisodeItem, boolean][] = [
+      ['audio key, nothing listed', item({ episodeKey: audioKey }), true],
+      ['audio key, its guid', item({ episodeKey: audioKey, guid: ep.guid }), true],
+      ['audio key, another guid', item({ episodeKey: audioKey, guid: 'guid-other' }), false],
+      // A copy that lists a feed is matched by feed and guid alone, even its own show's.
+      ['audio key, its feed without a guid', item({ episodeKey: audioKey, feedUrl: show.feedUrl }), false],
+      ['audio key, another feed', item({ episodeKey: audioKey, feedUrl: cafe.feedUrl, guid: ep.guid }), false],
+      ['audio key, its feed and guid', item({ episodeKey: audioKey, feedUrl: show.feedUrl, guid: ep.guid }), true],
+      ['private key, nothing listed', item({ episodeKey: privateKey }), true],
+      ['private key, its guid', item({ episodeKey: privateKey, guid: ` ${ep.guid} ` }), true],
+      ['private key, another guid', item({ episodeKey: privateKey, guid: 'guid-other' }), false],
+      ['private key, another feed', item({ episodeKey: privateKey, feedUrl: cafe.feedUrl }), false],
+      ['private key, its feed and guid', item({ episodeKey: privateKey, feedUrl: show.feedUrl, guid: ep.guid }), true],
+    ];
+    for (const [label, copy, owned] of cases) {
+      const expected = owned ? copy : undefined;
+      assert.equal(findArchivedCopy(ep, show, [copy], library), expected, `library: ${label}`);
+      assert.equal(findArchivedCopyForCapture(capture, [copy]), expected, `capture: ${label}`);
+    }
+  });
+});
+
+describe('Archive: capture defers to the library for its episodes', () => {
+  const moved = podcast('mv', 'Moved Show', { feedUrl: 'https://new.example.com/feed.xml' });
+  const ep = episode('mv1', 'mv', NOW);
+  const oldFeed = 'https://old.example.com/feed.xml';
+  // Archived under the old address; only the show title ties it to the moved show.
+  const copy = item({
+    episodeKey: computeEpisodeKey({ feedUrl: oldFeed, guid: ep.guid }),
+    feedUrl: oldFeed,
+    guid: ep.guid,
+    podcastTitle: 'Moved Show',
+  });
+  const capture = { feedUrl: moved.feedUrl, episodeGuid: ep.guid, mediaUrl: ep.mediaUrl, episodeTitle: ep.title };
+
+  it('never archives again an episode the library shows as archived', () => {
+    const library = archiveLibrary([moved]);
+    assert.equal(findArchivedCopy(ep, moved, [copy], library), copy, 'its row shows it archived');
+    assert.equal(findArchivedCopyForCapture(capture, [copy]), undefined, 'the capture keys alone miss it');
+    assert.equal(findCopyBeforeArchiving(capture, [copy], { episode: ep, podcast: moved, library }), copy);
+  });
+
+  it('archives what the library shows as not archived, and matches other captures by their keys', () => {
+    // Another library show has the title, so the title ties nothing.
+    const twin = podcast('tw', 'Moved Show');
+    const library = archiveLibrary([moved, twin]);
+    assert.equal(findArchivedCopy(ep, moved, [copy], library), undefined);
+    assert.equal(findCopyBeforeArchiving(capture, [copy], { episode: ep, podcast: moved, library }), undefined);
+    const sameFeed = { ...capture, feedUrl: oldFeed };
+    assert.equal(findCopyBeforeArchiving(sameFeed, [copy], undefined), copy);
+  });
+});
+
+describe('Archive: a show saved with a login keys its private copies with its username', () => {
+  const settings = { ...DEFAULT_PODCAST_SETTINGS, username: 'listener', hasPassword: true };
+  const login = podcast('lg', 'Login Show', { settings });
+  const ep = episode('lg1', 'lg', NOW);
+  const capture = {
+    feedUrl: login.feedUrl,
+    episodeGuid: ep.guid,
+    mediaUrl: ep.mediaUrl,
+    episodeTitle: ep.title,
+    username: 'listener',
+    hasPassword: true,
+  };
+  const copy = item({ episodeKey: archiveStoreIdentity(capture).episodeKey });
+
+  it('finds the copy in the library and at capture alike', () => {
+    assert.equal(findArchivedCopy(ep, login, [copy], archiveLibrary([login])), copy);
+    assert.equal(findArchivedCopyForCapture(capture, [copy]), copy);
+  });
+
+  it('is another source without the username, or with another', () => {
+    const noName = { ...login, settings: { ...settings, username: '' } };
+    const otherName = { ...login, settings: { ...settings, username: 'someone' } };
+    for (const show of [noName, otherName]) {
+      assert.equal(findArchivedCopy(ep, show, [copy], archiveLibrary([show])), undefined, show.settings.username);
+      const input = { ...capture, username: show.settings.username };
+      assert.equal(findArchivedCopyForCapture(input, [copy]), undefined, show.settings.username);
+      assert.notEqual(archiveStoreIdentity(input).episodeKey, copy.episodeKey);
+    }
+  });
+});
+
+describe('Archive: a guid of spaces is no guid', () => {
+  const feedUrl = 'https://feeds.example.com/plain.xml';
+  const mediaUrl = 'https://cdn.example.com/plain.mp3';
+
+  it('sends neither feed nor guid, keyed by the audio as the server reads it', () => {
+    assert.deepEqual(archiveStoreIdentity({ feedUrl, episodeGuid: '   ', mediaUrl }), {
+      episodeKey: computeEpisodeKey({ mediaUrl }),
+    });
+    assert.deepEqual(archiveStoreIdentity({ feedUrl, episodeGuid: ' g1 ', mediaUrl }), {
+      episodeKey: computeEpisodeKey({ feedUrl, guid: 'g1' }),
+      feedUrl,
+      guid: 'g1',
+    });
+  });
+});
+
+describe('Archive: a listed guid is read trimmed, as every lookup reads it', () => {
+  const libraryEp = episode('pad-ep', 'hf', NOW);
+  const httpFeed = hardFork.feedUrl.replace('https://', 'http://');
+  // Archived under the http feed, its guid listed with spaces around it.
+  const padded = item({
+    episodeKey: computeEpisodeKey({ feedUrl: httpFeed, guid: libraryEp.guid }),
+    feedUrl: httpFeed,
+    guid: ` ${libraryEp.guid}\n`,
+  });
+
+  it('finds the copy by feed and guid, in the library and at capture', () => {
+    assert.equal(findArchivedCopy(libraryEp, hardFork, [padded], archiveLibrary([hardFork])), padded);
+    const capture = { feedUrl: hardFork.feedUrl, episodeGuid: libraryEp.guid, mediaUrl: libraryEp.mediaUrl };
+    assert.equal(findArchivedCopyForCapture(capture, [padded]), padded);
+    assert.equal(sameEpisodeIdentity(padded), sameEpisodeIdentity({ feedUrl: hardFork.feedUrl, guid: libraryEp.guid }));
+  });
+
+  it('lists a guid of spaces as none', () => {
+    assert.equal(sameEpisodeIdentity({ feedUrl: hardFork.feedUrl, guid: '   ' }), '');
   });
 });

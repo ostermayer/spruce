@@ -1,0 +1,73 @@
+<!doctype html>
+<!--
+  Captioned App Store screenshot: caption on the misty sky, the app screen standing in the
+  Spruce lake scene (scene.js). Render with headless Chrome at the exact canvas size:
+    chrome --headless=new --hide-scrollbars --force-device-scale-factor=1 \
+      --window-size=1320,2868 --virtual-time-budget=3000 --screenshot=01.png \
+      "file://.../screenshot.html?device=iphone&shot=file:///.../capture.png&title=...&sub=..."
+  device=iphone → 1320×2868 (6.9-inch); device=iphone63 → 1206×2622 (6.3-inch, required slot);
+  device=ipad → 2064×2752 (13-inch); device=duoOuter → 1398×2034 (iPhone Duo outer display);
+  device=duoInner → 2007×2853 (iPhone Duo inner display, portrait).
+-->
+<html><head><meta charset="utf-8"><style>
+:root { --spruce: #0D2B1D; --moss: #2E5E43; }
+html, body { margin: 0; overflow: hidden; background: #EEF3EE; }
+body { position: relative; font-family: -apple-system, "SF Pro Display", system-ui; }
+canvas { position: absolute; inset: 0; }
+.caption { position: absolute; left: 0; right: 0; text-align: center; color: var(--spruce);
+           text-wrap: balance; }
+.caption h1 { margin: 0 auto; font-weight: 700; line-height: 1.06; }
+.caption p { margin: 0 auto; font-weight: 500; color: var(--moss); line-height: 1.28; }
+.device { position: absolute; left: 50%; transform: translateX(-50%); background: var(--spruce);
+          box-shadow: 0 48px 110px rgba(13, 43, 29, 0.34), 0 8px 24px rgba(13, 43, 29, 0.22); }
+.device img { display: block; width: 100%; }
+</style></head><body>
+<canvas id="c"></canvas>
+<div class="caption"><h1 id="title"></h1><p id="sub"></p></div>
+<div class="device"><img id="shot" alt=""></div>
+<script src="scene.js"></script>
+<script>
+const q = new URLSearchParams(location.search);
+// Layout per device. Sizes are canvas px; the screen keeps its own aspect ratio.
+const LAYOUTS = {
+  iphone: { W: 1320, H: 2868, screenW: 1003, bezel: 20, screenRadius: 126, top: 600,
+            captionTop: 150, titleSize: 108, titleWidth: 1120, subSize: 46, subWidth: 1000,
+            gap: 28, shore: 1250, unit: 430 },
+  // 6.3-inch (iPhone with Dynamic Island, medium display): the 6.9-inch layout scaled by 1206/1320.
+  iphone63: { W: 1206, H: 2622, screenW: 916, bezel: 18, screenRadius: 115, top: 548,
+            captionTop: 137, titleSize: 99, titleWidth: 1023, subSize: 42, subWidth: 914,
+            gap: 26, shore: 1142, unit: 393 },
+  ipad:   { W: 2064, H: 2752, screenW: 1651, bezel: 26, screenRadius: 40, top: 470,
+            captionTop: 120, titleSize: 112, titleWidth: 1800, subSize: 50, subWidth: 1500,
+            gap: 24, shore: 1150, unit: 520 },
+  // iPhone Duo: the screen fills the height under the caption; the shore sits 30% down the
+  // device, as on iPhone and iPad.
+  duoOuter: { W: 1398, H: 2034, screenW: 999, bezel: 20, screenRadius: 110, top: 520,
+            captionTop: 110, titleSize: 96, titleWidth: 1200, subSize: 42, subWidth: 1060,
+            gap: 22, shore: 970, unit: 400 },
+  duoInner: { W: 2007, H: 2853, screenW: 1612, bezel: 26, screenRadius: 60, top: 480,
+            captionTop: 120, titleSize: 112, titleWidth: 1800, subSize: 50, subWidth: 1500,
+            gap: 24, shore: 1180, unit: 505 },
+};
+const L = LAYOUTS[q.get('device') || 'iphone'];
+document.body.style.width = L.W + 'px'; document.body.style.height = L.H + 'px';
+
+drawScene(document.getElementById('c'), {
+  W: L.W, H: L.H, cx: L.W / 2, unit: L.unit, shore: L.shore,
+  gap: L.screenW / 2 + L.bezel,   // trees start where the device ends
+});
+
+const title = document.getElementById('title'), sub = document.getElementById('sub');
+title.textContent = q.get('title') || '';
+sub.textContent = q.get('sub') || '';
+Object.assign(title.style, { fontSize: L.titleSize + 'px', maxWidth: L.titleWidth + 'px' });
+Object.assign(sub.style, { fontSize: L.subSize + 'px', maxWidth: L.subWidth + 'px',
+                           marginTop: L.gap + 'px' });
+document.querySelector('.caption').style.top = L.captionTop + 'px';
+
+const device = document.querySelector('.device'), img = document.getElementById('shot');
+Object.assign(device.style, { top: L.top + 'px', width: L.screenW + 'px', padding: L.bezel + 'px',
+                              borderRadius: (L.screenRadius + L.bezel) + 'px' });
+img.style.borderRadius = L.screenRadius + 'px';
+img.src = q.get('shot');
+</script></body></html>

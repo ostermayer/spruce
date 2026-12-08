@@ -19,7 +19,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { DARK_THEME, PINE_MONO_FONT, PineTheme } from '../theme/theme';
+import { DARK_THEME, PINE_MONO_FONT, PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
 import { PineLogo } from './PineLogo';
 import { horizontalSafePadding } from './layoutMath';
 import { nextSheetPresentation, SHEET_AT_REST, sheetArrived } from './sheetPresentation';
@@ -44,9 +44,20 @@ import {
   TOPUP_PACK_AMOUNTS_USD,
   TopupInvoice,
   TopupInvoiceStatus,
+  appStoreCredits,
+  useAppStoreCredits,
   usePineNotesStore,
 } from '../engine/notes/notesService';
 import { formatTopupLimitUsd, parseCustomTopupUsd } from '../engine/notes/topupAmount';
+import {
+  APP_STORE_AWAITING_KEY_TEXT,
+  APP_STORE_KEY_CHANGE_WAIT_TEXT,
+  APP_STORE_NEW_KEY_ACTION,
+  APP_STORE_PRIVACY_TEXT,
+  APP_STORE_UNAVAILABLE_TEXT,
+  appStorePackEstimate,
+  AppStoreNoticeTone,
+} from '../engine/notes/appStorePurchases';
 
 const PINE_DARK_BG = '#0D2B1D';
 const PINE_LIGHTNING_GREEN = '#1DB954';
@@ -171,7 +182,10 @@ export function NotesCreditsModal({
 
   const mountedRef = useRef(true);
   const visibleRef = useRef(visible);
-  visibleRef.current = visible;
+  // Declared before every other effect, so each one reads the current value.
+  useEffect(() => {
+    visibleRef.current = visible;
+  }, [visible]);
   // Parents often pass an inline callback; reading it through a ref keeps polling and the
   // countdown from restarting on every parent render (the player re-renders 4× a second).
   const onTopupCompletedRef = useRef(onTopupCompleted);
@@ -206,6 +220,14 @@ export function NotesCreditsModal({
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     };
   }, []);
+
+  // Owns this sheet's hold on the App Store messages, so the hold follows every effect re-run
+  // (Expo Router's Activity hides and shows screens; StrictMode in dev). Closing only this
+  // sheet's hold leaves another screen's open sheet its messages.
+  useEffect(() => {
+    if (!visible) return;
+    return appStoreCredits.open();
+  }, [visible]);
 
   useEffect(() => {
     invoiceRef.current = invoice;
@@ -263,19 +285,29 @@ export function NotesCreditsModal({
     store.refreshWalletBalance().catch(() => {});
   }, [visible]);
 
-  // Independent effect for `suggestedUsd` pack preselection (never calls `refreshWalletBalance`)
+  // Each App Store purchase credited to this key counts once, wherever it came from (the
+  // purchase, the replay on open, an Ask to Buy approval). Only the sheet on screen reports it.
+  const appStoreCreditedCount = useAppStoreCredits((s) => s.creditedCount);
+  const seenAppStoreCreditsRef = useRef(appStoreCreditedCount);
   useEffect(() => {
-    if (!visible || !suggestedUsd || suggestedUsd <= 0) return;
-    const currentPacks = usePineNotesStore.getState().wallet.pricing.topupPacksUsd;
-    const available =
-      currentPacks.length > 0 ? currentPacks : [...TOPUP_PACK_AMOUNTS_USD];
-    const pick =
-      available.find((p) => p >= suggestedUsd) ??
-      available[available.length - 1] ??
-      5;
-    setSelectedUsd(pick);
-    setCustomUsdText('');
-  }, [visible, suggestedUsd]);
+    if (appStoreCreditedCount === seenAppStoreCreditsRef.current) return;
+    seenAppStoreCreditsRef.current = appStoreCreditedCount;
+    if (!visible) return;
+    hapticNotification(Haptics.NotificationFeedbackType.Success);
+    onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet);
+  }, [appStoreCreditedCount, visible]);
+
+  // Preselects the pack for `suggestedUsd` each time the sheet opens or the suggestion changes.
+  // Adjusted during render, as React advises for prop changes (never refreshes the balance).
+  const suggestion = visible && suggestedUsd && suggestedUsd > 0 ? suggestedUsd : null;
+  const [appliedSuggestion, setAppliedSuggestion] = useState<number | null>(null);
+  if (appliedSuggestion !== suggestion) {
+    setAppliedSuggestion(suggestion);
+    if (suggestion !== null) {
+      setSelectedUsd(packs.find((p) => p >= suggestion) ?? packs[packs.length - 1] ?? 5);
+      setCustomUsdText('');
+    }
+  }
 
   const flashCopied = useCallback((key: string) => {
     setCopiedKey(key);
@@ -558,6 +590,11 @@ export function NotesCreditsModal({
 
   const performRestore = useCallback(
     async (key: string) => {
+      // The purchase is credited to the current key; switching now could strand it.
+      if (appStoreCredits.isPurchaseInFlight()) {
+        setRestoreError(APP_STORE_KEY_CHANGE_WAIT_TEXT);
+        return;
+      }
       setRestoreBusy(true);
       setRestoreError(null);
       try {
@@ -592,6 +629,10 @@ export function NotesCreditsModal({
     const normalized = normalizeCreditKey(restoreKeyInput);
     if (!normalized) {
       setRestoreError("That doesn't look like a valid recovery key. Please paste the full key.");
+      return;
+    }
+    if (appStoreCredits.isPurchaseInFlight()) {
+      setRestoreError(APP_STORE_KEY_CHANGE_WAIT_TEXT);
       return;
     }
     setRestoreError(null);
@@ -631,6 +672,10 @@ export function NotesCreditsModal({
   }, [restoreKeyInput, performRestore, copyTextSafe]);
 
   const handleDisconnectKey = useCallback(() => {
+    if (appStoreCredits.isPurchaseInFlight()) {
+      Alert.alert('App Store Purchase in Progress', APP_STORE_KEY_CHANGE_WAIT_TEXT);
+      return;
+    }
     const keyToCopy = usePineNotesStore.getState().wallet.creditKey;
     Alert.alert(
       'Remove Recovery Key from This Device?',
@@ -651,6 +696,10 @@ export function NotesCreditsModal({
           text: 'Remove Key',
           style: 'destructive' as const,
           onPress: () => {
+            if (appStoreCredits.isPurchaseInFlight()) {
+              Alert.alert('App Store Purchase in Progress', APP_STORE_KEY_CHANGE_WAIT_TEXT);
+              return;
+            }
             disconnectCreditKey().catch(() => {});
           },
         },
@@ -773,9 +822,27 @@ export function NotesCreditsModal({
             >
               <Ionicons name="warning-outline" size={18} color={theme.colors.warning} />
               <Text style={[styles.warningBannerText, { color: theme.colors.text }]}>
-                Your recovery key wasn't recognized. Restore a valid key or remove it.
+                {"Your recovery key wasn't recognized. Restore a valid key or remove it."}
               </Text>
             </View>
+          ) : null}
+
+          {/* APP STORE PACKS (iOS) — Lightning follows under its own heading */}
+          {appStoreCredits.enabled ? (
+            <>
+              <AppStoreCreditsSection
+                theme={theme}
+                perHourUsd={wallet.pricing.estPerHourAudioUsd}
+                hasRecoveryKey={Boolean(wallet.creditKey)}
+                restoreBusy={restoreBusy}
+              />
+              <Text
+                style={[styles.paymentHeading, { color: theme.colors.text }]}
+                accessibilityRole="header"
+              >
+                Pay with Lightning
+              </Text>
+            </>
           ) : null}
 
           {/* SETTLED CONFIRMATION */}
@@ -1454,6 +1521,211 @@ export function NotesCreditsModal({
   );
 }
 
+function noticeColor(tone: AppStoreNoticeTone, theme: PineTheme): string {
+  if (tone === 'success') return theme.colors.accent;
+  if (tone === 'warning') return theme.colors.warning;
+  return theme.colors.text;
+}
+
+/**
+ * iOS App Store packs (guideline 3.1.1). Each card shows the App Store's own name and localized
+ * price; no pack is named after an amount (guideline 1.1.6).
+ */
+function AppStoreCreditsSection({
+  theme,
+  perHourUsd,
+  hasRecoveryKey,
+  restoreBusy,
+}: {
+  theme: PineTheme;
+  /** The wallet's estimated cost of one hour of notes, as the Lightning packs use it. */
+  perHourUsd: number;
+  hasRecoveryKey: boolean;
+  /** A Recovery Key restore is running: no key may be made, and no purchase start, meanwhile. */
+  restoreBusy: boolean;
+}) {
+  const catalog = useAppStoreCredits((s) => s.catalog);
+  const products = useAppStoreCredits((s) => s.products);
+  const busy = useAppStoreCredits((s) => s.busy);
+  const notice = useAppStoreCredits((s) => s.notice);
+  const awaitingKey = useAppStoreCredits((s) => s.awaitingKeyIds.length > 0);
+  // Paid purchases come first: a key made for a new one would take their credits.
+  const waitingForKey = awaitingKey && !hasRecoveryKey;
+
+  const buy = useCallback((productId: string) => {
+    hapticImpact(Haptics.ImpactFeedbackStyle.Medium);
+    appStoreCredits.purchase(productId).catch(() => {});
+  }, []);
+
+  return (
+    <>
+      <Text
+        style={[styles.paymentHeading, { color: theme.colors.text }]}
+        accessibilityRole="header"
+      >
+        Pay with the App Store
+      </Text>
+      <View
+        style={[
+          styles.panel,
+          styles.storePanel,
+          { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+        ]}
+      >
+        {catalog === 'loading' && products.length === 0 ? (
+          <ActivityIndicator
+            color={theme.colors.accent}
+            accessibilityLabel="Loading App Store prices"
+          />
+        ) : null}
+        {catalog === 'unavailable' ? (
+          <Text style={[styles.storeBody, { color: theme.colors.textSecondary }]}>
+            {APP_STORE_UNAVAILABLE_TEXT}
+          </Text>
+        ) : null}
+        {waitingForKey ? (
+          <AppStoreAwaitingKeyNotice
+            theme={theme}
+            creatingKey={busy?.action === 'new_key'}
+            disabled={busy !== null || restoreBusy}
+          />
+        ) : null}
+        {products.map((product) => (
+          <AppStorePackCard
+            key={product.id}
+            theme={theme}
+            displayName={product.displayName}
+            displayPrice={product.displayPrice}
+            estimate={appStorePackEstimate(product.id, perHourUsd)}
+            busy={busy?.action === 'purchase' && busy.productId === product.id}
+            disabled={busy !== null || restoreBusy || waitingForKey}
+            onBuy={() => buy(product.id)}
+          />
+        ))}
+        {notice ? (
+          <Text style={[styles.storeBody, { color: noticeColor(notice.tone, theme) }]}>
+            {notice.text}
+          </Text>
+        ) : null}
+        {products.length > 0 ? (
+          <Text style={[styles.storeFootnote, { color: theme.colors.textSecondary }]}>
+            {APP_STORE_PRIVACY_TEXT}
+          </Text>
+        ) : null}
+      </View>
+    </>
+  );
+}
+
+/** A paid purchase found no Recovery Key on this device: restore one, or make a new one. */
+function AppStoreAwaitingKeyNotice({
+  theme,
+  creatingKey,
+  disabled,
+}: {
+  theme: PineTheme;
+  creatingKey: boolean;
+  disabled: boolean;
+}) {
+  return (
+    <View
+      style={[
+        styles.storeCard,
+        styles.storeAwaitingCard,
+        { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.warning },
+      ]}
+    >
+      <Text style={[styles.storeBody, { color: theme.colors.text }]}>
+        {APP_STORE_AWAITING_KEY_TEXT}
+      </Text>
+      <TouchableOpacity
+        style={[
+          styles.storeBuyBtn,
+          { backgroundColor: theme.colors.accent },
+          disabled && !creatingKey ? styles.primaryBtnDisabled : null,
+        ]}
+        onPress={() => appStoreCredits.addWaitingPurchasesToNewKey().catch(() => {})}
+        disabled={disabled}
+        activeOpacity={0.85}
+        accessibilityRole="button"
+        accessibilityLabel={APP_STORE_NEW_KEY_ACTION}
+        accessibilityHint="Creates a new Recovery Key on this device and adds the waiting credits to it."
+        accessibilityState={{ disabled, busy: creatingKey }}
+      >
+        {creatingKey ? (
+          <ActivityIndicator size="small" color={theme.colors.accentText} />
+        ) : (
+          <Text style={[styles.storeBuyText, { color: theme.colors.accentText }]}>
+            {APP_STORE_NEW_KEY_ACTION}
+          </Text>
+        )}
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+function AppStorePackCard({
+  theme,
+  displayName,
+  displayPrice,
+  estimate,
+  busy,
+  disabled,
+  onBuy,
+}: {
+  theme: PineTheme;
+  displayName: string;
+  displayPrice: string;
+  /** Hours of notes the pack buys; never an amount of money (guideline 1.1.6). */
+  estimate: string | null;
+  busy: boolean;
+  disabled: boolean;
+  onBuy: () => void;
+}) {
+  return (
+    <View
+      style={[
+        styles.storeCard,
+        { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border },
+      ]}
+    >
+      <View style={styles.storeCardText}>
+        <Text style={[styles.storeCardTitle, { color: theme.colors.text }]}>{displayName}</Text>
+        <Text style={[styles.storeCardPrice, { color: theme.colors.textSecondary }]}>
+          {displayPrice}
+        </Text>
+        {estimate ? (
+          <Text style={[styles.storeCardEstimate, { color: theme.colors.textSecondary }]}>
+            {estimate}
+          </Text>
+        ) : null}
+      </View>
+      <TouchableOpacity
+        style={[
+          styles.storeBuyBtn,
+          { backgroundColor: theme.colors.accent },
+          disabled && !busy ? styles.primaryBtnDisabled : null,
+        ]}
+        onPress={onBuy}
+        disabled={disabled}
+        activeOpacity={0.85}
+        accessibilityRole="button"
+        accessibilityLabel={[`Add Credit, ${displayName}`, displayPrice, estimate]
+          .filter(Boolean)
+          .join(', ')}
+        accessibilityHint="Opens the App Store purchase sheet."
+        accessibilityState={{ disabled, busy }}
+      >
+        {busy ? (
+          <ActivityIndicator size="small" color={theme.colors.accentText} />
+        ) : (
+          <Text style={[styles.storeBuyText, { color: theme.colors.accentText }]}>Add Credit</Text>
+        )}
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 /** Backwards-compatible alias per #74. */
 export const NotesPaywallModal = NotesCreditsModal;
 
@@ -1785,4 +2057,37 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  // A payment heading sits closer to its own section than to the one above it.
+  paymentHeading: {
+    ...PINE_TYPOGRAPHY.screenHeader,
+    marginTop: 6,
+    marginBottom: -6,
+    paddingHorizontal: 4,
+  },
+  storePanel: { gap: 10 },
+  storeCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+  },
+  storeCardText: { flex: 1 },
+  storeAwaitingCard: { flexDirection: 'column', alignItems: 'stretch' },
+  storeCardTitle: { ...PINE_TYPOGRAPHY.rowTitle },
+  storeCardPrice: { fontSize: 15, marginTop: 2, ...PINE_TYPOGRAPHY.tabular },
+  storeCardEstimate: { fontSize: 13, marginTop: 2, ...PINE_TYPOGRAPHY.tabular },
+  storeBuyBtn: {
+    minHeight: 44,
+    minWidth: 112,
+    borderRadius: 22,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  storeBuyText: { fontSize: 15, fontWeight: '600' },
+  storeBody: { fontSize: 15, lineHeight: 20 },
+  storeFootnote: { fontSize: 12, lineHeight: 16 },
 });

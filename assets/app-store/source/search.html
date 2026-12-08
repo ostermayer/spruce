@@ -1,0 +1,68 @@
+<!doctype html>
+<!--
+  App Store search-results art (3:2, 3840×2560): one short phrase and two app screens, all inside
+  Apple's safe area (2168×1030 at 836,765), over the Spruce lake scene (scene.js).
+    chrome --headless=new --hide-scrollbars --force-device-scale-factor=1 \
+      --window-size=3840,2560 --virtual-time-budget=3000 --screenshot=search.png \
+      "file://.../search.html?a=file:///.../shotA.png&b=file:///.../shotB.png&title=Line|break&sub=...&guide=1"
+-->
+<html><head><meta charset="utf-8"><style>
+:root { --spruce: #0D2B1D; }
+html, body { margin: 0; width: 3840px; height: 2560px; overflow: hidden; background: #EEF3EE; }
+body { position: relative; font-family: -apple-system, "SF Pro Display", system-ui; }
+canvas, .guide { position: absolute; }
+canvas { inset: 0; }
+.copy { position: absolute; color: var(--spruce); }
+h1 { margin: 0; font-weight: 700; font-size: 176px; line-height: 1.02; }
+.copy p { margin: 44px 0 0; font-weight: 500; font-size: 68px; line-height: 1.25; color: #2E5E43; }
+.device { position: absolute; background: var(--spruce); padding: 12px; border-radius: 70px;
+          box-shadow: 0 40px 90px rgba(13, 43, 29, 0.34), 0 6px 18px rgba(13, 43, 29, 0.22); }
+.device img { display: block; width: 100%; border-radius: 58px; }
+.guide { border: 6px solid #f00; box-sizing: border-box; }
+</style></head><body>
+<canvas id="c"></canvas>
+<div class="copy"><h1 id="title"></h1><p id="sub"></p></div>
+<div class="device" id="devA"><img id="a" alt=""></div>
+<div class="device" id="devB"><img id="b" alt=""></div>
+<script src="scene.js"></script>
+<script>
+const q = new URLSearchParams(location.search);
+const SAFE = { x: 836, y: 765, w: 2168, h: 1030 };
+const SCREEN_ASPECT = 2868 / 1320;           // 6.9-inch iPhone capture
+const DEVICE_H = SAFE.h;                       // both devices fill the safe height
+const DEVICE_W = Math.round((DEVICE_H - 24) / SCREEN_ASPECT) + 24;
+const DEVICE_GAP = 56;
+
+drawScene(document.getElementById('c'), {
+  W: 3840, H: 2560, cx: SAFE.x + SAFE.w / 2, unit: 620, shore: SAFE.y + SAFE.h + 110, gap: 0,
+});
+
+const place = (el, x, y) => Object.assign(el.style, { left: x + 'px', top: y + 'px',
+                                                       width: (DEVICE_W - 24) + 'px' });
+const right = SAFE.x + SAFE.w;
+place(document.getElementById('devB'), right - DEVICE_W, SAFE.y);
+place(document.getElementById('devA'), right - 2 * DEVICE_W - DEVICE_GAP, SAFE.y);
+document.getElementById('a').src = q.get('a');
+document.getElementById('b').src = q.get('b');
+
+// "|" in the title marks a line break; nothing else is interpreted.
+const lines = (q.get('title') || '').split('|');
+const title = document.getElementById('title');
+lines.forEach((line, i) => {
+  if (i) title.appendChild(document.createElement('br'));
+  title.appendChild(document.createTextNode(line));
+});
+document.getElementById('sub').textContent = q.get('sub') || '';
+const copy = document.querySelector('.copy');
+const textRight = right - 2 * DEVICE_W - DEVICE_GAP - 90;
+copy.style.left = SAFE.x + 'px';
+copy.style.width = (textRight - SAFE.x) + 'px';
+copy.style.top = (SAFE.y + SAFE.h / 2 - copy.offsetHeight / 2) + 'px';
+
+if (q.get('guide') === '1') {
+  const g = document.createElement('div'); g.className = 'guide';
+  Object.assign(g.style, { left: SAFE.x + 'px', top: SAFE.y + 'px',
+                           width: SAFE.w + 'px', height: SAFE.h + 'px' });
+  document.body.appendChild(g);
+}
+</script></body></html>

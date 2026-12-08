@@ -25,19 +25,19 @@ npx expo lint       # eslint.config.js; has a pre-existing baseline of errors (s
 npx expo-doctor     # dependency and config check
 ```
 
-`npm test` runs eight compiled TypeScript suites (`engine`, `v4v`, `notes`, `sync`, `playback`, `fixes-ui`, `discovery`, `native` in `src/engine/__tests__/`) and two plain JavaScript suites (`scripts/__tests__/patch-scripts.test.js`, `plugins/__tests__/withCarPlay.test.js`). On 2026-12-04: 443 tests in 105 suites, all passing. Two patch tests compile C with `xcrun`/`clang` and are skipped on machines without Xcode.
+`npm test` runs eight compiled TypeScript suites (`engine`, `v4v`, `notes`, `sync`, `playback`, `fixes-ui`, `discovery`, `native` in `src/engine/__tests__/`) and two plain JavaScript suites (`scripts/__tests__/patch-scripts.test.js`, `plugins/__tests__/withCarPlay.test.js`). On 2026-12-07: 709 tests, all passing. Two patch tests compile C with `xcrun`/`clang` and are skipped on machines without Xcode.
 
 To add a TypeScript suite, add the source file to `tsconfig.test.json` `include` and the compiled path to the `test` script in `package.json`. Only pure modules (no Expo or React Native imports) can be tested this way.
 
 notes-server tests (the folder is git-ignored and may be absent), from the repo root:
 
 ```bash
-node --test notes-server/server.test.mjs notes-server/providers.test.mjs notes-server/searchExpand.test.mjs
+node --test notes-server/*.test.mjs
 ```
 
-On 2026-12-04: 109 tests in 26 suites, all passing, in about 30 s.
+On 2026-12-07: 188 tests, all passing, in about 17 s. The StoreKit tests need the `openssl` CLI.
 
-Lint baseline: `npx expo lint` reports 42 errors and 57 warnings on 2026-12-04 (mostly `react/no-unescaped-entities`, the React Compiler rules `react-hooks/set-state-in-effect` and `react-hooks/refs`, and `@typescript-eslint/array-type` warnings). They predate the audit. Lint exits non-zero until they are fixed; check that a change adds no new ones.
+Lint baseline: `npx expo lint` reports 0 errors and 56 warnings on 2026-12-07 (mostly `@typescript-eslint/array-type` and `react-hooks/exhaustive-deps`). Check that a change adds no new ones.
 
 ## Build and run locally
 
@@ -91,7 +91,29 @@ The repo has no `eas.json` and no EAS project id yet. A production profile must 
 
 ### App Store screenshots and graphics
 
-`assets/app-store/screenshots/` holds the store screenshots, five per device: `iphone-6.3/` (1206×2622, the required "iPhone with Dynamic Island (medium display)" slot), `iphone-6.9/` (1320×2868, optional large-display slot) and `ipad-13/` (2064×2752), each with `01-library`, `02-player`, `03-top`, `04-playlists` and `05-show`. They are real simulator captures (status bar 9:41, real feed data) framed and captioned by `source/screenshot.html`; `source/search.html` builds the search-results art from two of them. No image has an alpha channel. `assets/app-store/` also holds `header-21x9-3840x1646.png`, `header-universal-5244x2950.png` and `search-results-3840x2560.png`. Render all text in these images with SF Pro (ADR-002).
+`assets/app-store/screenshots/` holds the store screenshots, five per device: `iphone-6.3/` (1206×2622, the required "iPhone with Dynamic Island (medium display)" slot), `iphone-6.9/` (1320×2868, optional large-display slot), `ipad-13/` (2064×2752), `duo-outer/` (1398×2034, iPhone Duo outer display) and `duo-inner/` (2007×2853, iPhone Duo inner display, portrait), each with `01-library`, `02-player`, `03-top`, `04-playlists` and `05-show`. They are real simulator captures (status bar 9:41, real feed data) framed and captioned by `source/screenshot.html` (`device=iphone|iphone63|ipad|duoOuter|duoInner`); `source/search.html` builds the search-results art from two of them. No image has an alpha channel. `assets/app-store/` also holds `header-21x9-3840x1646.png`, `header-universal-5244x2950.png` and `search-results-3840x2560.png`. Render all text in these images with SF Pro (ADR-002). The captions (title / subtitle) are:
+
+| Shot | Title | Subtitle |
+|---|---|---|
+| 01-library | Just your shows. | No account. No ads. No tracking. |
+| 02-player | Made for listening. | Smart Speed, Voice Boost and chapters. |
+| 03-top | Find your next favorite. | The top shows in your region, with full details. |
+| 04-playlists | Playlists that fill themselves. | Unplayed, downloaded and in progress, always current. |
+| 05-show | Every show, your way. | Sort, filter and download, show by show. |
+
+iPhone Duo captures need the Duo-only simulator runtime; the regular iOS 27.2 runtime refuses the device ("Incompatible device"). With Xcode 27.2:
+
+```bash
+xcodebuild -downloadPlatform iOS -buildVersion 24B91016s   # runtime iOS-27-2-iPhone19-4
+xcrun simctl create "Spruce Duo" com.apple.CoreSimulator.SimDeviceType.iPhone-Duo \
+  com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4
+axe hinge set open --udid <UDID>     # unfold; `closed` folds back to the outer display
+axe rotate left --udid <UDID>        # the open Duo starts in landscape; the store wants portrait
+xcrun simctl io <UDID> screenshot --display=primary <file>     # outer display, 1398×2034
+xcrun simctl io <UDID> screenshot --display=primary-1 <file>   # inner display, 2007×2853
+```
+
+Unfold and fold with `axe hinge`, not `simctl io … screenConfig … power`: switching display power by hand leaves the inner display black and confuses the simulator's screen layout until a reboot.
 
 ### Server and website
 

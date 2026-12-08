@@ -90,7 +90,11 @@ import {
   formatTimeMs,
 } from '../engine/utils/formatters';
 import { deleteBookmarkConfirmation } from '../engine/utils/confirmationCopy';
-import { playerArtworkSize, resolveScrubberDurationMs } from '../engine/utils/playbackDisplay';
+import {
+  ARTWORK_STAGE_PADDING_X,
+  playerArtworkSize,
+  resolveScrubberDurationMs,
+} from '../engine/utils/playbackDisplay';
 import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
 import {
   percentValueText,
@@ -114,6 +118,14 @@ const VIDEO_SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 // keep controls clear of iPhone Duo's side camera and vertical status bar.
 const PLAYER_SAFE_AREA_EDGES: Edge[] = ['bottom', 'left', 'right'];
 const SPEED_SHEET_PADDING = 20;
+const SPEED_PRESET_COLUMNS = 3;
+const SPEED_PRESET_GAP = 8;
+const SLEEP_TIMER_MINUTES = [5, 10, 15, 30, 45, 60];
+
+// Native hardware system volume and AirPlay views (iOS MPVolumeView, AVRoutePickerView).
+// Resolved once, so the views keep their identity across renders.
+const NativeSystemVolumeView = getNativeSystemVolumeView();
+const NativeAirPlayView = getNativeAirPlayRoutePickerView();
 
 // Pills sit 6 pt apart, so the horizontal slop stays under half the gap.
 const PILL_HIT_SLOP = { top: 6, bottom: 6, left: 3, right: 3 };
@@ -254,11 +266,14 @@ export default function PlayerScreen() {
   const [switchingVariant, setSwitchingVariant] = useState(false);
 
   // Auto-switch to video stage whenever a video episode loads, and notes for audio
-  const lastEpisodeIdRef = useRef<string | null>(episode?.id ?? null);
+  const episodeId = episode?.id ?? null;
+  const [lastEpisodeId, setLastEpisodeId] = useState(episodeId);
   const scrubEpisodeIdRef = useRef<string | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubValueMs, setScrubValueMs] = useState(0);
   const [artworkStageLayout, setArtworkStageLayout] = useState({ width: 0, height: 0 });
+  // The pills and hint under the artwork, measured: a short stage shrinks the artwork to fit them.
+  const [artworkCaptionHeight, setArtworkCaptionHeight] = useState(0);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
   const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Set by the stage's onLayout on every resize; taps before the first layout count as center.
@@ -272,18 +287,19 @@ export default function PlayerScreen() {
   const chaptersRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chaptersRetriedIndicesRef = useRef<Set<number>>(new Set());
 
-  useEffect(() => {
-    if (episode?.id !== lastEpisodeIdRef.current) {
-      lastEpisodeIdRef.current = episode?.id ?? null;
-      scrubEpisodeIdRef.current = null;
-      setIsScrubbing(false);
-      setScrubValueMs(0);
-      chaptersRetriedIndicesRef.current.clear();
-      if (episode?.id) {
-        setViewTab(playback.activeMediaType === 'video' ? 'artwork' : 'notes');
-      }
+  if (episodeId !== lastEpisodeId) {
+    setLastEpisodeId(episodeId);
+    setIsScrubbing(false);
+    setScrubValueMs(0);
+    if (episodeId) {
+      setViewTab(playback.activeMediaType === 'video' ? 'artwork' : 'notes');
     }
-  }, [episode?.id, playback.activeMediaType]);
+  }
+  // A scrub or chapter retry belongs to the episode it started on.
+  useEffect(() => {
+    scrubEpisodeIdRef.current = null;
+    chaptersRetriedIndicesRef.current.clear();
+  }, [episodeId]);
 
   const [speedSheetVisible, setSpeedSheetVisible] = useState(false);
   const [speedDraft, setSpeedDraft] = useState<number | null>(null);
@@ -317,8 +333,6 @@ export default function PlayerScreen() {
   );
 
   // Native hardware system volume sync (iOS MPVolumeView + Android AudioManager STREAM_MUSIC)
-  const NativeSystemVolumeView = useMemo(() => getNativeSystemVolumeView(), []);
-  const NativeAirPlayView = useMemo(() => getNativeAirPlayRoutePickerView(), []);
   const useAndroidHardwareVolume =
     Platform.OS === 'android' && hasNativeSystemVolumeModule();
   const [hardwareVolume, setHardwareVolume] = useState<number>(
@@ -328,13 +342,16 @@ export default function PlayerScreen() {
 
   useEffect(() => {
     if (!useAndroidHardwareVolume) return;
-    const current = getSystemVolume();
-    if (current !== null) setHardwareVolume(current);
     const sub = addSystemVolumeListener(({ volume }) => {
       if (!isDraggingVolumeRef.current) {
         setHardwareVolume(volume);
       }
     });
+    // The listener sends no first value: read once after subscribing, so a press since the
+    // first render is not lost.
+    const current = getSystemVolume();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- one sync with the native volume after subscribing (an external system), as useSyncExternalStore does
+    if (current !== null) setHardwareVolume(current);
     return () => {
       sub?.remove();
     };
@@ -609,11 +626,13 @@ export default function PlayerScreen() {
       .maxDistance(14)
       .runOnJS(true)
       .enabled(settings.gesturesEnabled)
+      // eslint-disable-next-line react-hooks/refs -- RNGH stores this gesture callback and calls it on touch events, never during render
       .onEnd((evt, success) => {
         if (!success || evt.numberOfPointers > 1) return;
         const zone = resolvePlayerTapZone(evt.x, stageWidthRef.current);
 
         if (zone === 'center') {
+          // eslint-disable-next-line react-hooks/purity -- RNGH stores this gesture callback and calls it on touch events, never during render
           const now = Date.now();
           if (now - lastCenterTapAtRef.current <= 320) {
             lastCenterTapAtRef.current = 0;
@@ -651,6 +670,7 @@ export default function PlayerScreen() {
       .maxDuration(320)
       .runOnJS(true)
       .enabled(settings.gesturesEnabled)
+      // eslint-disable-next-line react-hooks/refs -- RNGH stores this gesture callback and calls it on touch events, never during render
       .onEnd((_evt, success) => {
         if (!success) return;
         hapticImpact();
@@ -665,6 +685,7 @@ export default function PlayerScreen() {
       .failOffsetY([-18, 18])
       .runOnJS(true)
       .enabled(settings.gesturesEnabled)
+      // eslint-disable-next-line react-hooks/refs -- RNGH stores this gesture callback and calls it on touch events, never during render
       .onEnd((evt) => {
         if (evt.translationX > 45) {
           hapticImpact();
@@ -1127,59 +1148,68 @@ export default function PlayerScreen() {
                     uri={artworkUri}
                     fallbackUri={podcastArtworkUri}
                     title={podcast?.title ?? episode.title}
-                    size={playerArtworkSize(artworkStageLayout.width, artworkStageLayout.height)}
+                    size={playerArtworkSize(
+                      artworkStageLayout.width,
+                      artworkStageLayout.height,
+                      artworkCaptionHeight
+                    )}
                     radius={12}
                     theme={theme}
                     isImportedMedia={podcast?.isImportedMedia}
                   />
                 </View>
-                {hasOppositeVariant ? (
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    onPress={() => {
-                      markInteractivePress();
-                      handleSwitchMediaVariant();
-                    }}
-                    disabled={switchingVariant}
-                    style={[
-                      styles.switchVideoPill,
-                      { backgroundColor: playerAccentDim, borderColor: playerAccent },
-                    ]}
-                    accessibilityLabel="Switch to Video Stream"
-                  >
-                    {switchingVariant ? (
-                      <ActivityIndicator size="small" color={playerAccent} />
-                    ) : (
-                      <Ionicons name="videocam-outline" size={15} color={playerAccent} />
-                    )}
-                    <Text style={[styles.switchVideoPillText, { color: playerAccent }]}>
-                      {switchingVariant ? 'Switching…' : 'Switch to Video'}
-                    </Text>
-                  </TouchableOpacity>
-                ) : null}
-                {activeChapter ? (
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    onPress={() => {
-                      markInteractivePress();
-                      setViewTab('chapters');
-                    }}
-                    style={[styles.artworkChapterPill, { backgroundColor: playerAccentDim }]}
-                  >
-                    <Ionicons name="list" size={13} color={playerAccent} />
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.artworkChapterText, { color: playerAccent }]}
+                <View
+                  style={styles.artworkCaption}
+                  onLayout={(e) => setArtworkCaptionHeight(e.nativeEvent.layout.height)}
+                >
+                  {hasOppositeVariant ? (
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      onPress={() => {
+                        markInteractivePress();
+                        handleSwitchMediaVariant();
+                      }}
+                      disabled={switchingVariant}
+                      style={[
+                        styles.switchVideoPill,
+                        { backgroundColor: playerAccentDim, borderColor: playerAccent },
+                      ]}
+                      accessibilityLabel="Switch to Video Stream"
                     >
-                      {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
+                      {switchingVariant ? (
+                        <ActivityIndicator size="small" color={playerAccent} />
+                      ) : (
+                        <Ionicons name="videocam-outline" size={15} color={playerAccent} />
+                      )}
+                      <Text style={[styles.switchVideoPillText, { color: playerAccent }]}>
+                        {switchingVariant ? 'Switching…' : 'Switch to Video'}
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
+                  {activeChapter ? (
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      onPress={() => {
+                        markInteractivePress();
+                        setViewTab('chapters');
+                      }}
+                      style={[styles.artworkChapterPill, { backgroundColor: playerAccentDim }]}
+                    >
+                      <Ionicons name="list" size={13} color={playerAccent} />
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.artworkChapterText, { color: playerAccent }]}
+                      >
+                        {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
+                  {settings.gesturesEnabled ? (
+                    <Text style={styles.gestureHint}>
+                      Tap sides: -{shortBackSec}s / +{shortFwdSec}s • Double-tap center: Play/Pause
                     </Text>
-                  </TouchableOpacity>
-                ) : null}
-                {settings.gesturesEnabled ? (
-                  <Text style={styles.gestureHint}>
-                    Tap sides: -{shortBackSec}s / +{shortFwdSec}s • Double-tap center: Play/Pause
-                  </Text>
-                ) : null}
+                  ) : null}
+                </View>
               </View>
             </GestureDetector>
           )
@@ -2082,34 +2112,35 @@ export default function PlayerScreen() {
               {speedPresets.map((rate) => {
                 const active = Math.abs(displayedModalSpeed - rate) < 0.02;
                 return (
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    key={rate}
-                    onPress={() => {
-                      haptic();
-                      setSpeedDraft(null);
-                      setPlaybackSpeed(rate, saveSpeedPerPodcast).catch(() => {});
-                    }}
-                    style={[
-                      styles.presetChip,
-                      {
-                        backgroundColor: active
-                          ? theme.colors.accent
-                          : theme.colors.surface,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: active ? theme.colors.accentText : theme.colors.text,
-                        fontWeight: '700',
-                        fontSize: 13,
+                  <View key={rate} style={styles.presetCell}>
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      onPress={() => {
+                        haptic();
+                        setSpeedDraft(null);
+                        setPlaybackSpeed(rate, saveSpeedPerPodcast).catch(() => {});
                       }}
+                      style={[
+                        styles.presetChip,
+                        {
+                          backgroundColor: active
+                            ? theme.colors.accent
+                            : theme.colors.surface,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
                     >
-                      {formatSpeedFraction(rate)}
-                    </Text>
-                  </TouchableOpacity>
+                      <Text
+                        style={{
+                          color: active ? theme.colors.accentText : theme.colors.text,
+                          fontWeight: '700',
+                          fontSize: 13,
+                        }}
+                      >
+                        {formatSpeedFraction(rate)}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
                 );
               })}
             </View>
@@ -2387,7 +2418,7 @@ export default function PlayerScreen() {
               style={[styles.perShowRow, { borderTopColor: theme.colors.separator }]}
             >
               <Text style={{ color: theme.colors.text, fontSize: 14, flex: 1 }}>
-                Override speed for "{podcast?.title ?? 'this podcast'}" only
+                Override speed for “{podcast?.title ?? 'this podcast'}” only
               </Text>
               <Switch
                 value={saveSpeedPerPodcast}
@@ -2449,7 +2480,7 @@ export default function PlayerScreen() {
                 },
               ]
             : []),
-          ...[5, 10, 15, 30, 45, 60].map((mins) => ({
+          ...SLEEP_TIMER_MINUTES.map((mins) => ({
             label: `${mins} Minutes`,
             icon: 'timer-outline' as const,
             onPress: () => {
@@ -2819,8 +2850,13 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 22,
+    // `playerArtworkSize` keeps the artwork inside this padding.
+    paddingHorizontal: ARTWORK_STAGE_PADDING_X,
+    // Below the smallest artwork a stage cannot fit everything; it then clips rather than
+    // spreading over the tab strip above it or the scrubber below it.
+    overflow: 'hidden',
   },
+  artworkCaption: { alignItems: 'center' },
   artworkShadow: {
     shadowColor: '#000',
     shadowOpacity: 0.35,
@@ -3122,14 +3158,21 @@ const styles = StyleSheet.create({
     paddingBottom: 32,
   },
   sheetTitle: { fontSize: 17, fontWeight: '600' },
+  // Cells split the row exactly. Each pads half a gap on both sides, and the grid's negative
+  // margin takes that back at the edges, so the outer chips line up with the slider and the
+  // cards at any sheet width. (Three 31% chips left 7% of the row, less the gaps, empty.)
   presetGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
+    rowGap: SPEED_PRESET_GAP,
+    marginHorizontal: -SPEED_PRESET_GAP / 2,
     marginTop: 10,
   },
+  presetCell: {
+    width: `${100 / SPEED_PRESET_COLUMNS}%`,
+    paddingHorizontal: SPEED_PRESET_GAP / 2,
+  },
   presetChip: {
-    width: '31%',
     paddingVertical: 10,
     borderRadius: 9,
     borderWidth: 1,

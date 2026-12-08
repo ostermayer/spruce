@@ -237,6 +237,7 @@ export default function NotesTabScreen() {
 
     // Invalidate any in-flight search from a prior query on EVERY change (including short queries!)
     searchSeqRef.current += 1;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the reset depends on the scheduler's answer, and queryChanged() starts timers, so render cannot ask it
     setIsAiSearching(false);
     // Clear a stale AI answer from a previous query immediately
     setHybridResult((prev) => (trimmed && prev?.query === trimmed ? prev : null));

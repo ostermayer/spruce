@@ -77,8 +77,10 @@ function describeNoteDeletion(note: EpisodeNote): string {
  */
 export default function NoteDetailScreen() {
   const navigation = useNavigation();
-  const params = useLocalSearchParams<{ id?: string; tab?: string; t?: string }>();
+  // A deep link can repeat `tab`; Expo Router then passes a new array on every render.
+  const params = useLocalSearchParams<{ id?: string; tab?: string | string[]; t?: string }>();
   const rawId = safeDecodeParam(params.id);
+  const tabParam = Array.isArray(params.tab) ? params.tab[0] : params.tab;
 
   const settings = usePineStore((s) => s.settings);
   const episodes = usePineStore((s) => s.episodes);
@@ -99,9 +101,10 @@ export default function NoteDetailScreen() {
   const deleteNote = usePineNotesStore((s) => s.deleteNote);
 
   const [fallbackNote, setFallbackNote] = useState<EpisodeNote | null>(null);
-  const [loadingFallback, setLoadingFallback] = useState(false);
+  // Starts true when the note must come from disk, so no "not found" frame shows first.
+  const [loadingFallback, setLoadingFallback] = useState(() => !storeNote && !!rawId);
 
-  const initialTab: ViewerTab = params.tab === 'transcript' ? 'transcript' : 'notes';
+  const initialTab: ViewerTab = tabParam === 'transcript' ? 'transcript' : 'notes';
   const initialTargetSec = useMemo(() => {
     const parsed = Number(params.t);
     return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null;
@@ -131,22 +134,39 @@ export default function NoteDetailScreen() {
   }, [initializeNotes]);
 
   // Keep `activeTab` and `highlightedSec` synchronized when route params change
-  useEffect(() => {
-    if (params.tab === 'transcript') {
+  // Tracked values are all strings or numbers, so an unchanged route compares equal.
+  const [lastRouteParams, setLastRouteParams] = useState({
+    tab: tabParam,
+    targetSec: initialTargetSec,
+    rawId,
+  });
+  if (
+    lastRouteParams.tab !== tabParam ||
+    lastRouteParams.targetSec !== initialTargetSec ||
+    lastRouteParams.rawId !== rawId
+  ) {
+    setLastRouteParams({ tab: tabParam, targetSec: initialTargetSec, rawId });
+    if (tabParam === 'transcript') {
       setActiveTab('transcript');
-    } else if (params.tab === 'notes') {
+    } else if (tabParam === 'notes') {
       setActiveTab('notes');
     }
-    if (initialTargetSec !== null) {
-      setHighlightedSec(initialTargetSec);
-      pendingScrollSecRef.current = initialTargetSec;
-    }
-  }, [params.tab, initialTargetSec, rawId]);
+    if (initialTargetSec !== null) setHighlightedSec(initialTargetSec);
+  }
+  // A layout effect, so the target is set before the new transcript rows report layout.
+  useLayoutEffect(() => {
+    if (initialTargetSec !== null) pendingScrollSecRef.current = initialTargetSec;
+  }, [tabParam, initialTargetSec, rawId]);
 
+  // A note missing from the store is read from disk; show the spinner in the same render.
+  const [lastFallbackLookup, setLastFallbackLookup] = useState({ storeNote, rawId });
+  if (lastFallbackLookup.storeNote !== storeNote || lastFallbackLookup.rawId !== rawId) {
+    setLastFallbackLookup({ storeNote, rawId });
+    setLoadingFallback(!storeNote && !!rawId);
+  }
   useEffect(() => {
     if (storeNote || !rawId) return;
     let active = true;
-    setLoadingFallback(true);
     NotesStorage.getNoteById(rawId)
       .then((found) => {
         if (active) setFallbackNote(found);

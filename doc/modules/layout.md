@@ -21,7 +21,8 @@ iPhone Duo has two displays:
 2. **Side insets.** Text and controls never sit under the side camera or vertical status bar. Backgrounds still reach the window edge. Put the padding on the outermost container that has the background and no side padding of its own: a root `View`, or a root `ScrollView` / `FlatList` `contentContainerStyle`. Native-stack headers (UIKit) and Expo Router's JS headers handle their own side insets.
 3. **Width-based layout.** Decide from the space the view has (its container), never from `Platform` idiom, orientation or size class.
 4. **Readable width.** Text-heavy screens use `READABLE_COLUMN`: a centered column of at most 700 pt. Lists stay full width.
-5. **Native code** never uses `UIScreen.main`. Use the trait collection of the view or scene (CarPlay: `CPInterfaceController.carTraitCollection.displayScale`).
+5. **JS tab headers get no `layout`.** Expo Router's bottom tabs pass every header `SafeAreaProviderCompat.initialMetrics.frame`, the launch window, which never updates. `Header` picks its height (32 pt on a landscape phone, 44 pt otherwise) and its title width from that layout, so after a fold, unfold or rotation the header keeps its launch shape and clips the header buttons. `src/app/(tabs)/_layout.tsx` sets `screenOptions.header` to render `Header` without `layout`; it then measures its own frame and follows the window. A custom tab `header` must do the same.
+6. **Native code** never uses `UIScreen.main`. Use the trait collection of the view or scene (CarPlay: `CPInterfaceController.carTraitCollection.displayScale`).
 
 On current iPhones and iPads held upright the side insets are 0 and every iPhone is narrower than 700 pt, so phones look exactly as before. iPads show the 700 pt column on text-heavy screens.
 
@@ -46,9 +47,13 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | Podcast info sheet | Side padding on the sheet, `READABLE_COLUMN` on its scroll content |
 | Show preview sheet | The sheet spans the window and is padded like the other bottom sheets; `READABLE_COLUMN` on the scrolling header and description only |
 | Tab bar, `MiniPlayerBar` | Background spans the window; the tab row and the mini player's content row are padded |
+| Tab headers | `renderTabHeader` in `(tabs)/_layout.tsx`: Expo Router's `Header` without the launch-time `layout` (rule 5) |
 | `DismissUndoHud` | `left` / `right` include the insets |
 | Bottom sheets | The sheet's background spans the window; its content is padded |
 | Player (`fullScreenModal`) | `SafeAreaView edges={['bottom', 'left', 'right']}`; top bar from `fullScreenTopPadding` with `useVerticalBarEdgeIOS()` from `expo-status-bar` |
+| Player Artwork tab | `playerArtworkSize(stageWidth, stageHeight, captionHeight)` (`playbackDisplay.ts`): the preferred size (262 pt on a phone, 80% of the shorter side on a tablet), shrunk to the room above the measured pills and hint on a short stage (iPhone Duo's outer display, iPhone SE) and to the width inside the stage's side padding on a narrow one (`ARTWORK_STAGE_PADDING_X`, 22 pt, shared with `styles.artworkStage`), never below 120 pt. The stage clips (`overflow: 'hidden'`), so it never paints over the tab strip. Wherever the stage has room the size is exactly as before. |
+| Player speed sheet | Preset cells are a third of the row each, with half a gap of padding and a negative grid margin, so the chips line up with the slider and cards at any width |
+| Podcasts tab welcome (no shows) | `READABLE_COLUMN` on the logo, text and buttons |
 | `SwipeToDeleteRow` | Measures the row with `onLayout`; the window width stands in until the first layout |
 | CarPlay artwork | Rendered at the car display's scale, capped at 2x; cached per scale and URI |
 
@@ -62,6 +67,5 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 
 - **Not verified on iPhone Duo.** The local toolchain is Xcode 26.2, which has no Duo simulator. Check in Xcode 27.1's iPhone Duo simulator: side insets on the outer display, whether native-stack navigation bars stay horizontal (Expo Router's code assumes they do), the player in both displays, and folding mid-session on every screen.
 - **The fold is not handled.** Spruce does not read reserved regions, so on a half-open inner display content can sit across the fold.
-- **JS tab headers** take their title width from Expo Router's initial frame (`SafeAreaProviderCompat.initialMetrics`). After a resize a long title can be cut early or reach the header buttons. The tab titles are short.
 - **Modals** use the window's insets. On a centered sheet (iPad, inner display) that can add padding the sheet does not need, never too little.
 - **Video** keeps a 16:9 box at full stage width with `contentFit="contain"` by default. A very short, wide window (iPhone Mirroring at an extreme size) can push the box past the stage.

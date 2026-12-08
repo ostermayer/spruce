@@ -145,11 +145,14 @@ export default function PodcastSettingsScreen() {
   );
   const [passwordInput, setPasswordInput] = useState('');
 
-  useEffect(() => {
+  // Another show's settings start from that show's saved values.
+  const [formPodcastId, setFormPodcastId] = useState(podcast?.id);
+  if (formPodcastId !== podcast?.id) {
+    setFormPodcastId(podcast?.id);
     setCustomArtInput(podcast?.settings.customArtworkUrl ?? '');
     setUsernameInput(podcast?.settings.username ?? '');
     setPasswordInput('');
-  }, [podcast?.id]);
+  }
 
   useEffect(() => {
     if (!notesInitialized) {

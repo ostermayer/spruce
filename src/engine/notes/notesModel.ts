@@ -164,6 +164,19 @@ export interface EpisodeNote {
    * are not. Not stored: the notes service sets it from the library before exporting.
    */
   authenticatedFeed?: boolean;
+  /**
+   * The feed was private when the note was made: a saved login, imported media, or a private
+   * address. Kept so a Retry never sends the feed after its show leaves the library. Stored on
+   * this device only and never exported. Unset on notes made before it was recorded.
+   */
+  isPrivateFeed?: boolean;
+  /**
+   * The private source hash (`computePrivateSourceHash`) recorded at the note's first private
+   * capture, and sent with it from then on: a Retry after its show's login was edited or the
+   * show left the library still reaches the same server job. Stored on this device only and
+   * never exported. Unset on public notes and on notes made before it was recorded.
+   */
+  privateSourceHash?: string;
 
   costMicros?: number;
   cachedHit?: boolean;
@@ -241,22 +254,36 @@ export interface NotesPreferences {
 export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
   autoCaptureListened: false,
   aiSearchEnabled: true,
-  skipPrivateFeeds: true,
+  skipPrivateFeeds: false,
   excludedFeedUrls: [],
   manualCaptureCostConfirmed: false,
 };
 
 /**
+ * True when this app container is an older install that used credits: it holds a credit
+ * key and notes made with it. A key alone does not count: on iOS it lives in the keychain,
+ * which outlives an uninstall, so a fresh reinstall can find one with no other data.
+ */
+export function isOlderPaidInstall(params: {
+  hasCreditKey: boolean;
+  storedNoteCount: number;
+}): boolean {
+  return params.hasCreditKey && params.storedNoteCount > 0;
+}
+
+/**
  * Preferences as stored, with defaults for missing keys. Automatic notes became opt-in;
- * an install that never stored the setting but already holds a credit key has been getting
- * automatic notes (the old default), so it keeps them. A stored value always wins.
+ * an older paid install (`isOlderPaidInstall`) that never stored the setting has been
+ * getting automatic notes (the old default), so it keeps them. A stored value always wins.
  */
 export function resolveStoredNotesPreferences(
   stored: Partial<NotesPreferences> | null,
-  hasCreditKey: boolean
+  olderPaidInstall: boolean
 ): NotesPreferences {
   const autoCaptureListened =
-    typeof stored?.autoCaptureListened === 'boolean' ? stored.autoCaptureListened : hasCreditKey;
+    typeof stored?.autoCaptureListened === 'boolean'
+      ? stored.autoCaptureListened
+      : olderPaidInstall;
   return {
     ...DEFAULT_NOTES_PREFERENCES,
     ...stored,
@@ -321,6 +348,7 @@ export interface TopupStatusResult {
 }
 
 export interface BackfillEpisodeInput {
+  /** The key the episode's capture sends (`queueNoteKeys`): a private feed's is its private key. */
   episodeKey: string;
   durationSec: number;
   hasTranscriptUrl?: boolean;
@@ -350,6 +378,10 @@ export interface QueueNoteRequestPayload {
   mediaUrl: string;
   feedUrl?: string;
   guid?: string;
+  /** A private feed's source hash (`computePrivateSourceHash`), sent in place of its feed. */
+  sourceHash?: string;
+  /** A private feed's guid hash (`computeEpisodeIdHash`), sent in place of its guid. */
+  episodeIdHash?: string;
   podcastTitle: string;
   episodeTitle: string;
   publishedAt?: string | number;
@@ -796,16 +828,22 @@ export function canonicalizeUrlWithoutQuery(
 }
 
 /**
+ * What a private feed's episode sends in place of its guid, which never leaves the device:
+ * `sha256("pine-guid-v1|<guid>")`. Same contract as the server's `computeEpisodeIdHash`.
+ */
+export function computeEpisodeIdHash(guid: string): string {
+  return sha256Hex(`pine-guid-v1|${guid.trim()}`);
+}
+
+/**
  * Computes the canonical 64-char hex SHA-256 `episodeKey` shared across all Pine
  * users for instant global deduplication without exposing any private tokens:
  *  1. Preferred: `feedUrl` + `guid` -> `sha256("pine-ep-v1|feed:<canonFeed>|guid:<guid>")`
  *  2. Fallback: `mediaUrl` -> `sha256("pine-ep-v1|media:<canonMedia>")`
+ * A private feed's episode has its own key, which no other listener can work out
+ * (`computePrivateEpisodeKey`, `pine-ep-v2`).
  */
-export function computeEpisodeKey(input: {
-  feedUrl?: string;
-  guid?: string;
-  mediaUrl?: string;
-}): string {
+export function computeEpisodeKey(input: { feedUrl?: string; guid?: string; mediaUrl?: string }): string {
   const feed = (input.feedUrl ?? '').trim();
   const guid = (input.guid ?? '').trim();
   const media = (input.mediaUrl ?? '').trim();
@@ -815,10 +853,146 @@ export function computeEpisodeKey(input: {
     return sha256Hex(`pine-ep-v1|feed:${canonFeed}|guid:${guid}`);
   }
   if (media) {
-    const canonMedia = canonicalizeUrlWithoutQuery(media, true);
-    return sha256Hex(`pine-ep-v1|media:${canonMedia}`);
+    return sha256Hex(`pine-ep-v1|media:${canonicalizeUrlWithoutQuery(media, true)}`);
   }
   return sha256Hex(`pine-ep-v1|fallback:${feed}|${guid}`);
+}
+
+const WEB_SCHEME_PREFIX = /^https?:\/\//i;
+// Where an address's authority (userinfo, host, port) ends: at its path or its query.
+const AUTHORITY_END = /[/?]/;
+
+/**
+ * A private source address as its hash reads it. A feed token lives in the userinfo, the
+ * path or the query, so those stay exactly as given; only what changes while the
+ * subscription does not is dropped: surrounding spaces, the fragment, the scheme (a feed
+ * moving between http and https) and the host's case.
+ */
+function privateSourceIdentity(sourceUrl: string): string {
+  const address = sourceUrl.trim().split('#')[0].replace(WEB_SCHEME_PREFIX, '');
+  const authorityEnd = address.search(AUTHORITY_END);
+  const authority = authorityEnd === -1 ? address : address.slice(0, authorityEnd);
+  const rest = authorityEnd === -1 ? '' : address.slice(authorityEnd);
+  const hostStart = authority.lastIndexOf('@') + 1;
+  return authority.slice(0, hostStart) + authority.slice(hostStart).toLowerCase() + rest;
+}
+
+/**
+ * What a private episode sends for where it comes from, which never leaves the device:
+ * `sha256("pine-src-v1|<source address>")`. Only someone holding the address can work it out.
+ */
+export function computePrivateSourceHash(sourceUrl: string): string {
+  return sha256Hex(`pine-src-v1|${privateSourceIdentity(sourceUrl)}`);
+}
+
+const DEFAULT_PORT_BY_SCHEME: Readonly<Record<string, string>> = { 'http://': ':80', 'https://': ':443' };
+const TRAILING_SLASHES = /\/+$/;
+
+/**
+ * A feed address as one subscription, or '' for none. Dropped is only what spells the same
+ * address another way, as every other matcher reads it: the scheme (http and https are one),
+ * the host's case, a default port, trailing slashes on the path (a slash-only feed move), the
+ * fragment. The login, the path's case and the whole query stay as given: a token or a login
+ * there makes another subscription. For comparing only: a recorded source hash keeps reading
+ * the address as `privateSourceIdentity` does.
+ */
+export function feedSubscriptionIdentity(feedUrl: string | undefined): string {
+  const address = feedUrl?.trim().split('#')[0] ?? '';
+  if (!address) return '';
+  const scheme = WEB_SCHEME_PREFIX.exec(address)?.[0].toLowerCase() ?? '';
+  const rest = address.slice(scheme.length);
+  const authorityEnd = rest.search(AUTHORITY_END);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+  const pathAndQuery = authorityEnd === -1 ? '' : rest.slice(authorityEnd);
+  return subscriptionAuthority(authority, DEFAULT_PORT_BY_SCHEME[scheme]) + subscriptionPath(pathAndQuery);
+}
+
+/** The login as given, and the host lowercased without its scheme's default port. */
+function subscriptionAuthority(authority: string, defaultPort: string | undefined): string {
+  const hostStart = authority.lastIndexOf('@') + 1;
+  const host = authority.slice(hostStart).toLowerCase();
+  const bareHost = defaultPort && host.endsWith(defaultPort) ? host.slice(0, -defaultPort.length) : host;
+  return authority.slice(0, hostStart) + bareHost;
+}
+
+/** The path without trailing slashes, and the query as given. */
+function subscriptionPath(pathAndQuery: string): string {
+  const queryStart = pathAndQuery.indexOf('?');
+  const path = queryStart === -1 ? pathAndQuery : pathAndQuery.slice(0, queryStart);
+  const query = queryStart === -1 ? '' : pathAndQuery.slice(queryStart);
+  return path.replace(TRAILING_SLASHES, '') + query;
+}
+
+/**
+ * Whether two feed addresses are one subscription (`feedSubscriptionIdentity`): the same login,
+ * path and query, however the address is spelled. A private feed at a public feed's address,
+ * with a token added to its query or login, is another one.
+ */
+export function isSameFeedSubscription(feedUrl: string | undefined, otherFeedUrl: string | undefined): boolean {
+  const identity = feedSubscriptionIdentity(feedUrl);
+  return identity !== '' && identity === feedSubscriptionIdentity(otherFeedUrl);
+}
+
+const URL_SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:\/\//i;
+// Where an address's authority ends while its fragment is still on it.
+const AUTHORITY_OR_FRAGMENT_END = /[/?#]/;
+
+/**
+ * A feed address with the show's saved login name as its userinfo (`name@host`). A login
+ * feed's address may be public, so without the name anyone could work out its source. The
+ * name is lowercased, as the host is, so devices that saved "Dan" and "dan" share one source.
+ * An address with its own userinfo already names its login and is kept as given.
+ */
+function withLoginName(feedUrl: string, username: string | undefined): string {
+  const name = username?.trim().toLowerCase();
+  if (!name) return feedUrl;
+  const scheme = URL_SCHEME_PREFIX.exec(feedUrl)?.[0] ?? '';
+  const address = feedUrl.slice(scheme.length);
+  const authorityEnd = address.search(AUTHORITY_OR_FRAGMENT_END);
+  const authority = authorityEnd === -1 ? address : address.slice(0, authorityEnd);
+  return authority.includes('@') ? feedUrl : `${scheme}${encodeURIComponent(name)}@${address}`;
+}
+
+/**
+ * The address a private episode's source hash is made from: its feed as the listener
+ * subscribed to it, with the show's saved username (`withLoginName`), else (no feed) its full
+ * audio link. The password is never part of it: it loads later, from secure storage, and a
+ * key that changed once it loaded would archive the episode twice. Capture, Retry, backfill
+ * and the Archive's matching all take it from here, so they agree on the key.
+ */
+export function privateSourceUrl(feedUrl: string | undefined, mediaUrl: string, username?: string): string {
+  const feed = feedUrl?.trim();
+  return feed ? withLoginName(feed, username) : mediaUrl;
+}
+
+/** A private feed's episode as the server may know it: two hashes, never its feed or guid. */
+export interface PrivateEpisodeKey {
+  episodeKey: string;
+  /** The subscription's source (`computePrivateSourceHash`); always sent. */
+  sourceHash: string;
+  /** Sent in place of the guid; absent when the episode has no guid. */
+  episodeIdHash?: string;
+}
+
+/** Where a private episode comes from: its source address, or the hash a note recorded of it. */
+export type PrivateKeySource = { sourceUrl: string } | { sourceHash: string };
+
+/**
+ * The key of a private feed's episode (`pine-ep-v2`): its source hash, its audio address
+ * and, when it has a guid, its guid hash (`src:<sourceHash>|media:<canonMedia>|gid:<hash>`).
+ * The source is the subscriber's secret, so knowing the audio path and guid is not enough to
+ * work out the key, and listeners with different feed addresses never share one.
+ */
+export function computePrivateEpisodeKey(
+  input: { mediaUrl: string; guid?: string } & PrivateKeySource
+): PrivateEpisodeKey {
+  const sourceHash = 'sourceHash' in input ? input.sourceHash : computePrivateSourceHash(input.sourceUrl);
+  const guid = (input.guid ?? '').trim();
+  const episodeIdHash = guid ? computeEpisodeIdHash(guid) : undefined;
+  const canonMedia = canonicalizeUrlWithoutQuery(input.mediaUrl, true);
+  const guidPart = episodeIdHash ? `|gid:${episodeIdHash}` : '';
+  const episodeKey = sha256Hex(`pine-ep-v2|src:${sourceHash}|media:${canonMedia}${guidPart}`);
+  return episodeIdHash ? { episodeKey, sourceHash, episodeIdHash } : { episodeKey, sourceHash };
 }
 
 const EPISODE_KEY_RE = /^[a-f0-9]{64}$/;
@@ -938,14 +1112,15 @@ export function isPrivateEpisodeForNotes(input: {
 
 /**
  * True when a note's feed or audio URL may carry subscriber credentials (query tokens,
- * user info), points at a local file, or belongs to a password-protected show, so
- * neither URL may leave the device in an export or share. Covers every case
- * `isPrivateFeedUrl` (discovery) flags, through the shared `classifyFeedPrivacy` rules.
+ * user info), points at a local file, or belongs to a password-protected show (now, or
+ * when the note was made), so neither URL may leave the device in an export or share.
+ * Covers every case `isPrivateFeedUrl` (discovery) flags, through the shared
+ * `classifyFeedPrivacy` rules.
  */
 export function isPrivateNoteSource(
-  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed'>
+  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed' | 'isPrivateFeed'>
 ): boolean {
-  if (note.authenticatedFeed) return true;
+  if (note.authenticatedFeed || note.isPrivateFeed) return true;
   return isPrivateEpisodeForNotes({ feedUrl: note.feedUrl, mediaUrl: note.mediaUrl });
 }
 
@@ -3869,35 +4044,79 @@ export async function exchangeIapTopupApi(params: {
 }
 
 /**
- * Stateless backfill cost calculator (`POST /api/notes/estimate-backfill`):
- * Checks which missed episodes are already instant global cache hits vs require fresh
- * speech-to-text + language-model notes, returning the exact 50%-margin charge before billing.
+ * Episodes per `/estimate-backfill` request with a credit key: the server's
+ * `MAX_BACKFILL_EPISODES` (notes-server/server.mjs). The server allows 60 quote requests a
+ * minute, so smaller batches would leave a long pending list without a quote.
  */
-export async function estimateBackfillApi(params: {
+export const BACKFILL_ESTIMATE_KEYED_BATCH_SIZE = 100;
+
+/**
+ * Episodes per request without a credit key: the server's `MAX_ANONYMOUS_BACKFILL_EPISODES`.
+ * The server also quotes a key whose idle, never-funded wallet it dropped at this size only.
+ */
+export const BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE = 10;
+
+interface BackfillEstimateParams {
   episodes: BackfillEpisodeInput[];
   creditKey?: string | null;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
-}): Promise<BackfillEstimateResult> {
-  if (params.episodes.length === 0) {
-    return {
-      totalEstimatedMicros: 0,
-      totalEstimatedUsd: 0,
-      cachedCount: 0,
-      freshCount: 0,
-      source: 'server',
-      perEpisode: [],
-    };
+}
+
+/**
+ * Stateless backfill cost calculator (`POST /api/notes/estimate-backfill`):
+ * Checks which missed episodes are already instant global cache hits vs require fresh
+ * speech-to-text + language-model notes, returning the exact 50%-margin charge before billing.
+ * Asked in the largest batches the server quotes for the request, one after another, and summed.
+ * A batch larger than the server quotes without a key that it refuses (`400`) is asked again in
+ * batches it takes, and so is the rest of the list: the key's wallet may have been dropped, and
+ * asking 100 again for every slice would only spend the 60 requests a minute. Any other error stands.
+ */
+export async function estimateBackfillApi(params: BackfillEstimateParams): Promise<BackfillEstimateResult> {
+  let size = params.creditKey ? BACKFILL_ESTIMATE_KEYED_BATCH_SIZE : BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE;
+  const batches: BackfillEstimateResult[] = [];
+  let start = 0;
+  while (start < params.episodes.length) {
+    const episodes = params.episodes.slice(start, start + size);
+    try {
+      batches.push(await estimateBackfillBatchApi({ ...params, episodes }));
+      start += episodes.length;
+    } catch (err) {
+      if (!isRefusedAsTooLarge(err, episodes.length)) throw err;
+      size = BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE;
+    }
   }
+  return sumBackfillEstimates(batches);
+}
+
+/** The server refused a batch it may quote only at the size it quotes without a key. */
+function isRefusedAsTooLarge(err: unknown, batchSize: number): boolean {
+  const mayBeTooLarge = batchSize > BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE;
+  return mayBeTooLarge && err instanceof NotesApiError && err.code === 'INVALID_INPUT';
+}
+
+function sumBackfillEstimates(batches: readonly BackfillEstimateResult[]): BackfillEstimateResult {
+  const totalEstimatedMicros = batches.reduce((sum, batch) => sum + batch.totalEstimatedMicros, 0);
+  return {
+    totalEstimatedMicros,
+    totalEstimatedUsd: microsToUsd(totalEstimatedMicros),
+    cachedCount: batches.reduce((sum, batch) => sum + batch.cachedCount, 0),
+    freshCount: batches.reduce((sum, batch) => sum + batch.freshCount, 0),
+    source: 'server',
+    perEpisode: batches.flatMap((batch) => batch.perEpisode),
+  };
+}
+
+/** One `/estimate-backfill` request, for at most as many episodes as the server quotes for it. */
+async function estimateBackfillBatchApi(params: BackfillEstimateParams): Promise<BackfillEstimateResult> {
   const base = getNotesApiUrl(params.apiBaseUrl);
-  const batch = params.episodes.slice(0, 100);
   const res = await fetchNotesJson(
     `${base}/estimate-backfill`,
     {
       method: 'POST',
       creditKey: params.creditKey ?? undefined,
       body: JSON.stringify({
-        episodes: batch.map((ep) => ({
+        episodes: params.episodes.map((ep) => ({
           episodeKey: ep.episodeKey,
           durationSec: Math.max(0, Math.round(ep.durationSec || 0)),
           ...(ep.hasTranscriptUrl ? { hasTranscriptUrl: true } : {}),
@@ -4751,6 +4970,10 @@ export interface ArchiveStoreInput {
   mediaUrl: string;
   feedUrl?: string;
   guid?: string;
+  /** A private feed's source hash (`computePrivateSourceHash`), sent in place of its feed. */
+  sourceHash?: string;
+  /** A private feed's guid hash (`computeEpisodeIdHash`), sent in place of its guid. */
+  episodeIdHash?: string;
   podcastTitle?: string;
   episodeTitle?: string;
   /** Details the server keeps with this listener's copy (see doc/modules/backend.md). */

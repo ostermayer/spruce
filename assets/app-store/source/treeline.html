@@ -1,0 +1,33 @@
+<!doctype html>
+<!--
+  Spruce App Store key art: a spruce treeline and its reflection in a still lake form an
+  audio waveform; the shoreline is the zero line. The Spruce emblem stands at the centre.
+  Render with headless Chrome at the exact canvas size:
+    chrome --headless=new --hide-scrollbars --force-device-scale-factor=1 \
+      --window-size=3840,1646 --virtual-time-budget=3000 --screenshot=header.png \
+      "file://.../treeline.html?w=3840&h=1646&sx=1097&sy=493&sw=1646&sh=661"
+  sx/sy/sw/sh is Apple's safe area; the emblem and the loudest part of the waveform sit inside it.
+  The scene itself lives in scene.js. Optional: &bare=1 draws only the scene (no emblem).
+-->
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;overflow:hidden;background:#EEF3EE}
+canvas{display:block}
+</style></head><body><canvas id="c"></canvas>
+<script src="scene.js"></script>
+<script>
+const EMBLEM = {"tree": "M 512 184 C 520 264, 536 334, 568 386 C 554 384, 540 378, 530 370 C 550 406, 578 434, 610 452 C 590 452, 572 446, 558 438 C 568 456, 582 470, 594 480 C 572 478, 552 468, 536 452 C 560 494, 598 524, 646 544 C 624 544, 604 540, 588 532 C 602 552, 620 568, 636 578 C 610 574, 584 562, 564 544 C 592 590, 638 624, 692 644 C 666 646, 642 642, 622 634 C 638 654, 658 670, 678 682 C 648 678, 616 664, 590 642 C 624 692, 676 728, 738 748 C 708 752, 680 748, 656 738 C 674 758, 696 774, 718 784 C 684 780, 646 764, 614 740 C 650 788, 706 822, 768 838 C 732 844, 694 838, 662 824 C 678 842, 696 856, 716 864 C 672 862, 622 844, 578 814 C 562 824, 548 826, 536 822 L 544 912 L 480 912 L 488 822 C 476 826, 462 824, 446 814 C 402 844, 352 862, 308 864 C 328 856, 346 842, 362 824 C 330 838, 292 844, 256 838 C 318 822, 374 788, 410 740 C 378 764, 340 780, 306 784 C 328 774, 350 758, 368 738 C 344 748, 316 752, 286 748 C 348 728, 400 692, 434 642 C 408 664, 376 678, 346 682 C 366 670, 386 654, 402 634 C 382 642, 358 646, 332 644 C 386 624, 432 590, 460 544 C 440 562, 414 574, 388 578 C 404 568, 422 552, 436 532 C 420 540, 400 544, 378 544 C 426 524, 464 494, 488 452 C 472 468, 452 478, 430 480 C 442 470, 456 456, 466 438 C 452 446, 434 452, 414 452 C 446 434, 474 406, 494 370 C 484 378, 470 384, 456 386 C 488 334, 504 264, 512 184 Z", "waves": ["M 434 218 A 120 120 0 0 0 434 322", "M 590 218 A 120 120 0 0 1 590 322", "M 382 174 A 186 186 0 0 0 382 366", "M 642 174 A 186 186 0 0 1 642 366", "M 326 128 A 256 256 0 0 0 326 412", "M 698 128 A 256 256 0 0 1 698 412"]};
+const q = new URLSearchParams(location.search);
+const W = +q.get('w') || 3840, H = +q.get('h') || 1646;
+const safe = { x: +q.get('sx') || W * 0.29, y: +q.get('sy') || H * 0.3,
+               w: +q.get('sw') || W * 0.42, h: +q.get('sh') || H * 0.4 };
+const canvas = document.getElementById('c');
+drawScene(canvas, {
+  W, H, cx: safe.x + safe.w / 2, unit: safe.h, span: W * 0.52,
+  shore: +q.get('shore') || safe.y + safe.h * 0.8,
+  emblem: q.get('bare') === '1' ? null : EMBLEM, emblemTop: safe.y,
+});
+if (q.get('guide') === '1') {
+  const g = canvas.getContext('2d');
+  g.strokeStyle = '#ff0000'; g.lineWidth = 6; g.strokeRect(safe.x, safe.y, safe.w, safe.h);
+}
+</script></body></html>

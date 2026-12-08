@@ -118,7 +118,7 @@ export default function NotesSettingsScreen() {
           >
             <Ionicons name="warning-outline" size={18} color={theme.colors.warning} />
             <Text style={[styles.warningText, { color: theme.colors.text }]}>
-              Your recovery key wasn't recognized. Restore a valid key or remove it.
+              Your recovery key wasn’t recognized. Restore a valid key or remove it.
             </Text>
           </View>
         ) : null}
@@ -192,7 +192,7 @@ export default function NotesSettingsScreen() {
           />
           <SettingsRow
             title="Skip Private / Authenticated Feeds"
-            subtitle="Never send password-protected or private subscriber feeds for transcription"
+            subtitle="Never send private or password-protected feeds for notes or archiving"
             switchValue={preferences.skipPrivateFeeds}
             onSwitchChange={(val) => {
               updatePreferences({ skipPrivateFeeds: val }).catch(() => {});

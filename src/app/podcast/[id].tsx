@@ -118,12 +118,12 @@ export default function PodcastDetailScreen() {
     return { unplayed, all: podcastEpisodes.length, downloaded };
   }, [podcastEpisodes, backlog]);
 
+  const sortOrder: EpisodeSortOrder = podcast?.isImportedMedia
+    ? settings.localEpisodesSort === 'date_asc'
+      ? 'oldest_first'
+      : 'newest_first'
+    : podcast?.settings.episodeSortOrder ?? 'newest_first';
   const sortedPodcastEpisodes = useMemo(() => {
-    const sortOrder: EpisodeSortOrder = podcast?.isImportedMedia
-      ? settings.localEpisodesSort === 'date_asc'
-        ? 'oldest_first'
-        : 'newest_first'
-      : podcast?.settings.episodeSortOrder ?? 'newest_first';
     return [...podcastEpisodes].sort((a, b) => {
       switch (sortOrder) {
         case 'oldest_first':
@@ -140,12 +140,7 @@ export default function PodcastDetailScreen() {
           return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
       }
     });
-  }, [
-    podcastEpisodes,
-    podcast?.isImportedMedia,
-    podcast?.settings.episodeSortOrder,
-    settings.localEpisodesSort,
-  ]);
+  }, [podcastEpisodes, sortOrder]);
 
   // Direct matches drive counts and batch actions; Super Search matches are only listed.
   const episodeMatches = useMemo(() => {

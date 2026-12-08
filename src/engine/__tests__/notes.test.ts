@@ -7,6 +7,8 @@ import './archive.test';
 import {
   applyServerNoteToLocal,
   AUDIO_FP_FULL_THRESHOLD,
+  BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE,
+  BACKFILL_ESTIMATE_KEYED_BATCH_SIZE,
   AUDIO_FP_SLICE_BYTES,
   BookmarkLike,
   buildObsidianFilename,
@@ -15,7 +17,10 @@ import {
   canQueueNewNoteJob,
   checkNotesHealthApi,
   computeAudioFingerprintHash,
+  computeEpisodeIdHash,
   computeEpisodeKey,
+  computePrivateEpisodeKey,
+  computePrivateSourceHash,
   correlateBookmarksWithNote,
   createLocalEpisodeNoteStub,
   createNotesWalletApi,
@@ -38,6 +43,7 @@ import {
   hasUsableCredits,
   isPodcastExcludedFromNotes,
   isPrivateEpisodeForNotes,
+  isSameFeedSubscription,
   isValidAudioHash,
   isValidCreditKey,
   isValidEpisodeKey,
@@ -55,6 +61,7 @@ import {
   parseTemporalQuery,
   pollNoteJobApi,
   pollTopupInvoiceStatusApi,
+  privateSourceUrl,
   queueEpisodeNoteApi,
   renderEpisodeNoteMarkdown,
   resolveUniqueObsidianFilename,
@@ -63,6 +70,7 @@ import {
   searchNotesLocally,
   sha256Hex,
   manualCaptureStep,
+  isOlderPaidInstall,
   resolveStoredNotesPreferences,
   shouldAutoQueueEpisodeForNotes,
   stripAdSegmentsFromTranscript,
@@ -103,7 +111,22 @@ import {
   describeAiSearchPill,
   filterNotesByStatus,
 } from '../notes/notesListModel';
-import { buildQueueNotePayload, getNotesCaptureBlock } from '../notes/noteCapture';
+import {
+  backfillEstimateInput,
+  buildArchiveStoreInput,
+  buildQueueNotePayload,
+  captureInputForStoredNote,
+  getNotesCaptureBlock,
+  hasJobInFlight,
+  LibraryEpisodeLink,
+  opensNoteAsIs,
+  queueNoteKeys,
+  recapturedNote,
+  refreshedNoteMediaUrl,
+  withPrivateSource,
+} from '../notes/noteCapture';
+import { captureEpisodeKey, restoredEpisodeGuid } from '../notes/archiveIdentity';
+import { libraryNoteResolver, libraryResolverCache } from '../notes/noteLibraryMatch';
 import { buildClipQuoteShareMessage, resolveExportMarkdown } from '../notes/noteSharing';
 import {
   nextSheetPresentation,
@@ -117,9 +140,11 @@ const SAMPLE_CREDIT_KEY =
 const SAMPLE_BOLT11 =
   'lnbc50000n1pj9qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce6mua7l';
 const FIXED_NOW_MS = Date.UTC(2026, 6, 15, 12, 0, 0); // July 15, 2026
+/** The sample note's feed, and its library show's. */
+const SAMPLE_FEED_URL = 'https://feeds.example.com/culinary-craft.xml';
 
 function makeSampleNote(overrides?: Partial<EpisodeNote>): EpisodeNote {
-  const feedUrl = overrides?.feedUrl ?? 'https://feeds.example.com/culinary-craft.xml';
+  const feedUrl = overrides?.feedUrl ?? SAMPLE_FEED_URL;
   const guid = overrides?.episodeGuid ?? 'ep-2025-knives';
   const mediaUrl =
     overrides?.mediaUrl ?? 'https://cdn.example.com/audio/ep-2025-knives.mp3';
@@ -713,9 +738,11 @@ describe('Permanent Ownership at $0 Balance, Private-Feed Protection & Credits A
       true
     );
 
+    // Private feeds are sent by default (ADR-031); the switch still blocks them when on.
+    assert.equal(DEFAULT_NOTES_PREFERENCES.skipPrivateFeeds, false);
     const decision = shouldAutoQueueEpisodeForNotes({
       wallet: fundedWallet,
-      preferences: DEFAULT_NOTES_PREFERENCES,
+      preferences: { ...DEFAULT_NOTES_PREFERENCES, skipPrivateFeeds: true },
       feedUrl: 'https://www.patreon.com/rss/creator?auth=secret_token_xyz',
       mediaUrl: 'https://cdn.example.com/ep.mp3',
     });
@@ -2480,6 +2507,304 @@ describe('Capture rules and queue payload (UI-22, B30)', () => {
     assert.equal(withFeed.guid, note.episodeGuid);
     assert.equal(withFeed.transcriptUrl, 'https://transcripts.example.org/t.vtt');
   });
+
+  it('never sends the address of a show saved with a login, even with a plain feed URL', () => {
+    const note = makeSampleNote({ transcriptUrl: 'https://transcripts.example.org/t.vtt' });
+    const episodeIdHash = computeEpisodeIdHash(note.episodeGuid);
+    const tokenFeedKeys = queueNoteKeys({ ...note, feedUrl: privateEp.feedUrl }, {});
+    assert.deepEqual(tokenFeedKeys, privateQueueKeys({ ...note, feedUrl: privateEp.feedUrl }));
+    assert.equal(tokenFeedKeys.sourceHash, computePrivateSourceHash(privateEp.feedUrl));
+
+    const accesses: { username?: string; hasPassword?: boolean; isImportedMedia?: boolean }[] = [
+      { username: 'listener' },
+      { hasPassword: true },
+      { isImportedMedia: true },
+    ];
+    for (const access of accesses) {
+      const keys = queueNoteKeys(note, access);
+      // The same form as any other private feed, its source being the feed URL and saved username.
+      const expected = privateQueueKeys(note, access.username);
+      assert.deepEqual(keys, expected);
+      const payload = buildQueueNotePayload(note, keys);
+      assert.equal(payload.episodeKey, expected.serverEpisodeKey);
+      assert.equal(payload.sourceHash, computePrivateSourceHash(privateSourceUrl(note.feedUrl, note.mediaUrl, access.username)));
+      assert.equal(payload.episodeIdHash, episodeIdHash);
+      assert.equal(payload.feedUrl, undefined);
+      assert.equal(payload.guid, undefined);
+      assert.equal('transcriptUrl' in payload, false);
+      assert.equal('guid' in payload, false);
+      assert.ok(!JSON.stringify(payload).includes('feeds.example.com'));
+    }
+  });
+
+  it('sends a public feed without a saved login, keyed by feed and guid', () => {
+    const note = makeSampleNote();
+    const keys = queueNoteKeys(note, { username: '  ' });
+    assert.equal(keys.publicFeedUrl, note.feedUrl);
+    assert.equal(keys.serverEpisodeKey, note.episodeKey);
+    assert.equal(buildQueueNotePayload(note, keys).feedUrl, note.feedUrl);
+  });
+
+  // Retry and backfill both capture a stored note through `captureInputForStoredNote`.
+  describe('Retry and backfill of a stored note', () => {
+    const savedLoginShow = { id: 'local_pod_1', feedUrl: SAMPLE_FEED_URL, isImportedMedia: false, settings: { username: 'listener', hasPassword: true } };
+
+    it('take the saved login from the library show, so the feed URL is never sent', () => {
+      const note = makeSampleNote({ status: 'failed' });
+      const input = captureInputForStoredNote(note, savedLoginShow);
+      assert.equal(input.username, 'listener');
+      assert.equal(input.hasPassword, true);
+      assert.equal(getNotesCaptureBlock(input, { skipPrivateFeeds: false }), null);
+      const keys = queueNoteKeys(note, input);
+      assert.equal(keys.publicFeedUrl, undefined);
+      assert.deepEqual(keys, privateQueueKeys(note, 'listener'));
+      const payload = buildQueueNotePayload(note, keys);
+      assert.equal(payload.feedUrl, undefined);
+      assert.equal(payload.guid, undefined);
+    });
+
+    it('keep a feed the note recorded as private, after its show left the library', () => {
+      const note = makeSampleNote({ status: 'failed', isPrivateFeed: true });
+      const input = captureInputForStoredNote(note, undefined);
+      assert.equal(input.isPrivateFeed, true);
+      assert.equal(getNotesCaptureBlock(input, { skipPrivateFeeds: true }), 'private_feed');
+      const keys = queueNoteKeys(note, input);
+      assert.equal(keys.publicFeedUrl, undefined);
+      assert.deepEqual(keys, privateQueueKeys(note));
+      const payload = buildQueueNotePayload(note, keys);
+      assert.equal(payload.feedUrl, undefined);
+      assert.equal(payload.guid, undefined);
+      // The note's own record decides even when the access given says nothing.
+      assert.equal(queueNoteKeys(note, {}).publicFeedUrl, undefined);
+    });
+
+    it('treat a note made before the record as today: library login first, then the URLs', () => {
+      const older = makeSampleNote({ status: 'failed' });
+      assert.equal(older.isPrivateFeed, undefined);
+      const gone = captureInputForStoredNote(older, undefined);
+      assert.equal(queueNoteKeys(older, gone).publicFeedUrl, older.feedUrl);
+      // A note recorded as public still follows a login its show gained later.
+      const recordedPublic = makeSampleNote({ status: 'failed', isPrivateFeed: false });
+      const withLogin = captureInputForStoredNote(recordedPublic, savedLoginShow);
+      assert.equal(queueNoteKeys(recordedPublic, withLogin).publicFeedUrl, undefined);
+    });
+
+    it('are blocked for a saved-login show when Skip Private Feeds is on', () => {
+      const failed = captureInputForStoredNote(makeSampleNote({ status: 'failed' }), savedLoginShow);
+      const pending = captureInputForStoredNote(
+        makeSampleNote({ status: 'pending_backfill' }),
+        { id: 'local_pod_1', feedUrl: SAMPLE_FEED_URL, isImportedMedia: false, settings: { hasPassword: true } }
+      );
+      assert.equal(getNotesCaptureBlock(failed, { skipPrivateFeeds: true }), 'private_feed');
+      assert.equal(getNotesCaptureBlock(pending, { skipPrivateFeeds: true }), 'private_feed');
+    });
+
+    it('keep the URL-only rule for a show no longer in the library', () => {
+      const publicNote = makeSampleNote({ status: 'failed' });
+      const publicInput = captureInputForStoredNote(publicNote, undefined);
+      assert.equal(getNotesCaptureBlock(publicInput, { skipPrivateFeeds: true }), null);
+      assert.equal(queueNoteKeys(publicNote, publicInput).publicFeedUrl, publicNote.feedUrl);
+
+      const tokenInput = captureInputForStoredNote(makeSampleNote({ feedUrl: privateEp.feedUrl }), undefined);
+      assert.equal(getNotesCaptureBlock(tokenInput, { skipPrivateFeeds: true }), 'private_feed');
+    });
+
+    it('compute the private key the first capture sent', () => {
+      // A live capture's input, as `buildCaptureInputFromStoreEpisode` makes it (guid or episode ID).
+      const live = {
+        episodeId: 'ep-77',
+        podcastTitle: 'Members Only',
+        episodeTitle: 'Bonus',
+        feedUrl: privateEp.feedUrl,
+        episodeGuid: 'ep-77',
+        mediaUrl: 'https://private.example.com/dl.php?ep=77&tok=t',
+        username: '',
+        hasPassword: false,
+        isImportedMedia: false,
+      };
+      const stub = createLocalEpisodeNoteStub(live);
+      const first = queueNoteKeys(stub, live);
+      const stored = { ...stub, status: 'failed' as const, isPrivateFeed: true };
+      const retry = queueNoteKeys(stored, captureInputForStoredNote(stored, undefined));
+      assert.deepEqual(retry, first);
+      assert.equal(retry.sourceHash, computePrivateSourceHash(privateEp.feedUrl));
+    });
+
+    it('copy every field the old inline inputs sent', () => {
+      const note = makeSampleNote({ transcriptUrl: 'https://transcripts.example.org/t.vtt', artworkUrl: 'https://img.example.com/a.jpg' });
+      const input = captureInputForStoredNote(note, undefined);
+      for (const field of [
+        'episodeId', 'podcastId', 'podcastTitle', 'episodeTitle', 'artworkUrl', 'feedUrl', 'episodeGuid',
+        'mediaUrl', 'transcriptUrl', 'publishedAt', 'listenedAt', 'durationSec',
+      ] as const) {
+        assert.equal(input[field], note[field], field);
+      }
+    });
+  });
+});
+
+/**
+ * The `/queue` keys of a private note: its source is its feed with the show's saved username,
+ * else its audio link.
+ */
+function privateQueueKeys(note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'episodeGuid'>, username?: string) {
+  const key = computePrivateEpisodeKey({
+    mediaUrl: note.mediaUrl,
+    guid: note.episodeGuid,
+    sourceUrl: privateSourceUrl(note.feedUrl, note.mediaUrl, username),
+  });
+  return {
+    serverEpisodeKey: key.episodeKey,
+    sourceHash: key.sourceHash,
+    ...(key.episodeIdHash ? { episodeIdHash: key.episodeIdHash } : {}),
+  };
+}
+
+describe('Private feed episode key v2 (sourceHash, episodeIdHash)', () => {
+  // Two episodes of one private feed whose audio links differ only in the query.
+  const EPISODE_ONE = 'https://private.example.com/download.php?episode=1&token=abc';
+  const EPISODE_TWO = 'https://private.example.com/download.php?episode=2&token=abc';
+  const CANONICAL_MEDIA = 'https://private.example.com/download.php';
+  const FEED_A = 'https://members.example.com/feed.xml?token=listener-a';
+  const FEED_B = 'https://members.example.com/feed.xml?token=listener-b';
+
+  it('follows the server contract exactly', () => {
+    const gid = computeEpisodeIdHash('  private-guid-1  ');
+    assert.equal(gid, sha256Hex('pine-guid-v1|private-guid-1'));
+    const src = computePrivateSourceHash(FEED_A);
+    assert.equal(src, sha256Hex('pine-src-v1|members.example.com/feed.xml?token=listener-a'));
+    assert.deepEqual(computePrivateEpisodeKey({ mediaUrl: EPISODE_ONE, guid: ' private-guid-1 ', sourceUrl: FEED_A }), {
+      episodeKey: sha256Hex(`pine-ep-v2|src:${src}|media:${CANONICAL_MEDIA}|gid:${gid}`),
+      sourceHash: src,
+      episodeIdHash: gid,
+    });
+    assert.deepEqual(computePrivateEpisodeKey({ mediaUrl: EPISODE_ONE, guid: '  ', sourceUrl: FEED_A }), {
+      episodeKey: sha256Hex(`pine-ep-v2|src:${src}|media:${CANONICAL_MEDIA}`),
+      sourceHash: src,
+    });
+    // Feed and guid still win; the v1 media-only form is unchanged for older copies.
+    const feed = { feedUrl: 'https://feeds.example.com/show', guid: 'ep-1' };
+    assert.equal(computeEpisodeKey({ ...feed, mediaUrl: EPISODE_ONE }), computeEpisodeKey(feed));
+    assert.equal(computeEpisodeKey({ mediaUrl: EPISODE_ONE }), sha256Hex(`pine-ep-v1|media:${CANONICAL_MEDIA}`));
+  });
+
+  it('reads the source as the listener subscribed: token, path and query exactly, scheme and host case not', () => {
+    const exact = 'HTTPS://Members.Example.COM:8443/Feed.xml?Token=AbC&b=2#latest';
+    assert.equal(computePrivateSourceHash(exact), sha256Hex('pine-src-v1|members.example.com:8443/Feed.xml?Token=AbC&b=2'));
+    const same = ['http://members.example.com:8443/Feed.xml?Token=AbC&b=2', '  https://MEMBERS.example.com:8443/Feed.xml?Token=AbC&b=2  '];
+    for (const url of same) assert.equal(computePrivateSourceHash(url), computePrivateSourceHash(exact), url);
+    const different = [
+      'https://members.example.com:8443/Feed.xml?Token=abc&b=2',
+      'https://members.example.com:8443/feed.xml?Token=AbC&b=2',
+      'https://members.example.com/Feed.xml?Token=AbC&b=2',
+      'https://members.example.com:8443/Feed.xml?b=2&Token=AbC',
+      'https://members.example.com:8443/Feed.xml',
+    ];
+    for (const url of different) assert.notEqual(computePrivateSourceHash(url), computePrivateSourceHash(exact), url);
+    // Userinfo is a login: kept exactly, while the host after it still ignores case.
+    assert.equal(computePrivateSourceHash('https://Ann:Pw@HOST.example.com/f'), sha256Hex('pine-src-v1|Ann:Pw@host.example.com/f'));
+    assert.notEqual(computePrivateSourceHash('https://ann:pw@host.example.com/f'), computePrivateSourceHash('https://Ann:Pw@host.example.com/f'));
+    assert.equal(computePrivateSourceHash('https://HOST.example.com?token=Z'), sha256Hex('pine-src-v1|host.example.com?token=Z'));
+  });
+
+  it('takes the feed as the source, else the full audio link', () => {
+    assert.equal(privateSourceUrl(FEED_A, EPISODE_ONE), FEED_A);
+    assert.equal(privateSourceUrl(`  ${FEED_A} `, EPISODE_ONE), FEED_A);
+    for (const none of [undefined, '', '   ']) assert.equal(privateSourceUrl(none, EPISODE_ONE), EPISODE_ONE);
+    // Without a feed the token in the audio link keeps the key secret.
+    const byAudio = (mediaUrl: string) => computePrivateEpisodeKey({ mediaUrl, guid: 'g', sourceUrl: privateSourceUrl('', mediaUrl) });
+    assert.notEqual(byAudio(EPISODE_ONE).episodeKey, byAudio(EPISODE_ONE.replace('token=abc', 'token=xyz')).episodeKey);
+  });
+
+  it('keeps apart query-only episodes, two subscribers, and a feed whose token rotated', () => {
+    const key = (mediaUrl: string, guid: string, sourceUrl: string) =>
+      computePrivateEpisodeKey({ mediaUrl, guid, sourceUrl }).episodeKey;
+    assert.notEqual(key(EPISODE_ONE, 'private-guid-1', FEED_A), key(EPISODE_TWO, 'private-guid-2', FEED_A));
+    assert.notEqual(key(EPISODE_ONE, 'private-guid-1', FEED_A), key(EPISODE_ONE, 'private-guid-1', FEED_B));
+    assert.equal(computeEpisodeKey({ mediaUrl: EPISODE_ONE }), computeEpisodeKey({ mediaUrl: EPISODE_TWO }));
+  });
+
+  it('cannot be worked out from the audio path and guid without the feed address', () => {
+    const victim = computePrivateEpisodeKey({ mediaUrl: EPISODE_ONE, guid: 'private-guid-1', sourceUrl: FEED_A });
+    const gid = computeEpisodeIdHash('private-guid-1');
+    const guesses = [
+      computeEpisodeKey({ mediaUrl: EPISODE_ONE }),
+      sha256Hex(`pine-ep-v2|media:${CANONICAL_MEDIA}|gid:${gid}`),
+      computePrivateEpisodeKey({ mediaUrl: EPISODE_ONE, guid: 'private-guid-1', sourceUrl: 'https://members.example.com/feed.xml' }).episodeKey,
+      computePrivateEpisodeKey({ mediaUrl: EPISODE_ONE, guid: 'private-guid-1', sourceUrl: CANONICAL_MEDIA }).episodeKey,
+    ];
+    for (const guess of guesses) assert.notEqual(guess, victim.episodeKey);
+  });
+
+  it('sends the source hash and leaves episodeIdHash out of the /queue and /archive/store bodies without a guid', () => {
+    const access = { hasPassword: true };
+    const note = makeSampleNote({ episodeGuid: '', mediaUrl: EPISODE_ONE, episodeKey: 'a'.repeat(64) });
+    const keys = queueNoteKeys(note, access);
+    const expected = computePrivateEpisodeKey({ mediaUrl: EPISODE_ONE, sourceUrl: note.feedUrl });
+    assert.deepEqual(keys, { serverEpisodeKey: expected.episodeKey, sourceHash: expected.sourceHash });
+    const queueBody = buildQueueNotePayload(note, keys);
+    const archiveBody = buildArchiveStoreInput({ ...access, feedUrl: note.feedUrl, episodeGuid: '  ', mediaUrl: EPISODE_ONE });
+    for (const body of [queueBody, archiveBody]) {
+      assert.equal('episodeIdHash' in body, false);
+      assert.equal(JSON.stringify(body).includes('episodeIdHash'), false);
+      assert.equal(body.sourceHash, expected.sourceHash);
+      assert.equal(body.episodeKey, expected.episodeKey);
+      assert.ok(!JSON.stringify(body).includes('feeds.example.com'));
+    }
+  });
+
+  it('sends no private hash for a public feed', () => {
+    const note = makeSampleNote();
+    const queueBody = buildQueueNotePayload(note, queueNoteKeys(note, {}));
+    const archiveBody = buildArchiveStoreInput({ feedUrl: note.feedUrl, episodeGuid: note.episodeGuid, mediaUrl: note.mediaUrl });
+    for (const body of [queueBody, archiveBody]) {
+      assert.equal('episodeIdHash' in body, false);
+      assert.equal('sourceHash' in body, false);
+      assert.equal(body.guid, note.episodeGuid);
+      assert.equal(body.episodeKey, note.episodeKey);
+    }
+  });
+});
+
+describe('Backfill quotes use the key and transcript rule of the capture', () => {
+  const TRANSCRIPT = 'https://transcripts.example.org/t.vtt';
+  const tokenFeed = 'https://www.patreon.com/rss/creator?auth=secret_token_xyz';
+  const savedLoginShow = { id: 'local_pod_1', feedUrl: SAMPLE_FEED_URL, isImportedMedia: false, settings: { username: 'listener', hasPassword: true } };
+  /** The key and transcript link a backfill capture of the stored note sends to `/queue`. */
+  const queuedBody = (note: EpisodeNote, show: typeof savedLoginShow | undefined) =>
+    buildQueueNotePayload(note, queueNoteKeys(note, captureInputForStoredNote(note, show)));
+
+  it('quotes a private note under its private key, without its transcript link', () => {
+    const cases: [EpisodeNote, typeof savedLoginShow | undefined][] = [
+      [makeSampleNote({ status: 'pending_backfill', transcriptUrl: TRANSCRIPT }), savedLoginShow],
+      [makeSampleNote({ status: 'pending_backfill', transcriptUrl: TRANSCRIPT, isPrivateFeed: true }), undefined],
+      [makeSampleNote({ status: 'pending_backfill', transcriptUrl: TRANSCRIPT, feedUrl: tokenFeed }), undefined],
+    ];
+    for (const [note, show] of cases) {
+      const quoted = backfillEstimateInput(note, show);
+      const body = queuedBody(note, show);
+      assert.deepEqual(quoted, { episodeKey: body.episodeKey, durationSec: note.durationSec, hasTranscriptUrl: false });
+      assert.equal(quoted.episodeKey, privateQueueKeys(note, show?.settings.username).serverEpisodeKey);
+      assert.notEqual(quoted.episodeKey, note.episodeKey, 'not the on-device key');
+      assert.equal('transcriptUrl' in body, false);
+    }
+  });
+
+  it('quotes a public note under its feed key, with the transcript link /queue sends', () => {
+    const note = makeSampleNote({ status: 'pending_backfill', transcriptUrl: TRANSCRIPT });
+    assert.deepEqual(backfillEstimateInput(note, undefined), { episodeKey: note.episodeKey, durationSec: 3600, hasTranscriptUrl: true });
+    assert.equal(queuedBody(note, undefined).transcriptUrl, TRANSCRIPT);
+    const noTranscript = makeSampleNote({ status: 'pending_backfill' });
+    assert.equal(backfillEstimateInput(noTranscript, undefined).hasTranscriptUrl, false);
+  });
+
+  it('quotes a public note without a guid under its audio key and without a transcript link, as it is sent', () => {
+    const note = makeSampleNote({ status: 'pending_backfill', episodeGuid: '', transcriptUrl: TRANSCRIPT });
+    const quoted = backfillEstimateInput(note, undefined);
+    assert.equal(quoted.episodeKey, computeEpisodeKey({ mediaUrl: note.mediaUrl }));
+    assert.equal(quoted.episodeKey, queuedBody(note, undefined).episodeKey);
+    assert.equal(quoted.hasTranscriptUrl, false);
+  });
 });
 
 describe('Private URLs never leave the device in exports or shares (E81, E82)', () => {
@@ -2505,6 +2830,18 @@ describe('Private URLs never leave the device in exports or shares (E81, E82)', 
     assert.equal(resolveExportMarkdown(stale).includes('secret_token_xyz'), false);
     const publicNote = makeSampleNote({ notesMarkdown: '# Stored copy\n' });
     assert.equal(resolveExportMarkdown(publicNote), '# Stored copy\n');
+  });
+
+  it('a note recorded as private keeps its URLs out, and the record itself is never exported', () => {
+    const note = makeSampleNote({ isPrivateFeed: true, notesMarkdown: '# Stored\n' });
+    assert.equal(isPrivateNoteSource(note), true);
+    const md = generateObsidianMarkdown(note);
+    assert.equal(/audio_url:|feed_url:/.test(md), false);
+    assert.equal(md.includes('feeds.example.com'), false);
+    assert.equal(/private_feed|privatefeed/i.test(md), false);
+    assert.equal(/private_feed|privatefeed/i.test(resolveExportMarkdown(note)), false);
+    const publicMd = generateObsidianMarkdown(makeSampleNote({ isPrivateFeed: false }));
+    assert.equal(/private_feed|privatefeed/i.test(publicMd), false);
   });
 
   it('a password-protected show is private even when its URLs look public', () => {
@@ -2583,6 +2920,19 @@ describe('UI-51 / X20 automatic notes are opt-in and never queue silently', () =
     assert.equal(resolveStoredNotesPreferences({ aiSearchEnabled: false }, true).aiSearchEnabled, false);
   });
 
+  it('stays off after an iOS reinstall: a keychain key without notes on disk is not an older install', () => {
+    const reinstall = isOlderPaidInstall({ hasCreditKey: true, storedNoteCount: 0 });
+    assert.equal(reinstall, false);
+    assert.equal(resolveStoredNotesPreferences(null, reinstall).autoCaptureListened, false);
+  });
+
+  it('keeps auto on for an older install with a key and notes, and never without a key', () => {
+    const legacy = isOlderPaidInstall({ hasCreditKey: true, storedNoteCount: 3 });
+    assert.equal(legacy, true);
+    assert.equal(resolveStoredNotesPreferences(null, legacy).autoCaptureListened, true);
+    assert.equal(isOlderPaidInstall({ hasCreditKey: false, storedNoteCount: 3 }), false);
+  });
+
   it('with auto on and zero credits, skips instead of recording a queued episode', () => {
     const autoOn = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true };
     assert.deepEqual(
@@ -2658,5 +3008,716 @@ describe('credits sheet presentation (one native transition at a time)', () => {
     const presenting = nextSheetPresentation(SHEET_AT_REST, true);
     assert.equal(settle(presenting, false), presenting);
     assert.equal(settle(SHEET_AT_REST, false), SHEET_AT_REST);
+  });
+});
+
+describe('Private source of a show saved with a login', () => {
+  const FEED = 'https://feeds.example.com/members.xml';
+  const MEDIA = 'https://cdn.example.com/a.mp3';
+
+  it("adds the saved username to the feed address's userinfo", () => {
+    assert.equal(privateSourceUrl(FEED, MEDIA, 'listener'), 'https://listener@feeds.example.com/members.xml');
+    // Lowercased, as the host is: two devices that saved "Dan" and "dan" share one source.
+    assert.equal(privateSourceUrl(FEED, MEDIA, ' Listener '), 'https://listener@feeds.example.com/members.xml');
+    assert.equal(privateSourceUrl(` ${FEED} `, MEDIA, '  listener '), 'https://listener@feeds.example.com/members.xml');
+    assert.equal(
+      privateSourceUrl(FEED, MEDIA, 'me@home.example:x/y'),
+      'https://me%40home.example%3Ax%2Fy@feeds.example.com/members.xml',
+      'percent-encoded'
+    );
+    for (const none of [undefined, '', '   ']) assert.equal(privateSourceUrl(FEED, MEDIA, none), FEED);
+    // An address with its own userinfo already names its login.
+    const ownLogin = 'https://ann:pw@feeds.example.com/members.xml';
+    assert.equal(privateSourceUrl(ownLogin, MEDIA, 'listener'), ownLogin);
+    // An @ in the path or query is not userinfo.
+    const atInQuery = 'https://feeds.example.com/m.xml?u=a@b';
+    assert.equal(privateSourceUrl(atInQuery, MEDIA, 'listener'), 'https://listener@feeds.example.com/m.xml?u=a@b');
+    assert.equal(privateSourceUrl('', MEDIA, 'listener'), MEDIA, 'no feed: the full audio link');
+  });
+
+  it('keys a login show apart from the same feed without one, and apart per username', () => {
+    const note = makeSampleNote();
+    const withoutLogin = queueNoteKeys({ ...note, isPrivateFeed: true }, {});
+    const listener = queueNoteKeys(note, { username: 'listener' });
+    const someone = queueNoteKeys(note, { username: 'someone' });
+    assert.notEqual(listener.serverEpisodeKey, withoutLogin.serverEpisodeKey);
+    assert.notEqual(listener.sourceHash, withoutLogin.sourceHash);
+    assert.notEqual(listener.serverEpisodeKey, someone.serverEpisodeKey);
+    assert.equal(listener.episodeIdHash, withoutLogin.episodeIdHash);
+    // The password is never read, so a password-only login keeps the feed as its source.
+    assert.deepEqual(queueNoteKeys(note, { hasPassword: true }), withoutLogin);
+  });
+});
+
+describe('A guid of spaces is no guid in /queue', () => {
+  const TRANSCRIPT = 'https://transcripts.example.org/t.vtt';
+
+  it('sends neither feed, guid nor transcript link, under the audio key the server computes', () => {
+    const note = makeSampleNote({ episodeGuid: '   ', transcriptUrl: TRANSCRIPT });
+    const audioKey = computeEpisodeKey({ mediaUrl: note.mediaUrl });
+    assert.equal(note.episodeKey, audioKey, 'the local key trims the guid too');
+    const keys = queueNoteKeys(note, {});
+    assert.equal(keys.serverEpisodeKey, audioKey);
+    const payload = buildQueueNotePayload(note, keys);
+    assert.equal(payload.feedUrl, undefined);
+    assert.equal(payload.guid, undefined);
+    assert.equal('transcriptUrl' in payload, false);
+  });
+
+  it('sends a padded guid trimmed, with the feed key it belongs to', () => {
+    const note = makeSampleNote({ episodeGuid: ' ep-1 ', transcriptUrl: TRANSCRIPT });
+    const payload = buildQueueNotePayload(note, queueNoteKeys(note, {}));
+    assert.equal(payload.guid, 'ep-1');
+    assert.equal(payload.episodeKey, computeEpisodeKey({ feedUrl: note.feedUrl, guid: 'ep-1' }));
+    assert.equal(payload.transcriptUrl, TRANSCRIPT);
+  });
+});
+
+describe('Backfill quotes ask in the largest batches the server quotes', () => {
+  const keyOf = (n: number) => n.toString(16).padStart(64, '0');
+  const CACHED_MICROS = 500;
+  const FRESH_MICROS = 1_000;
+  const episodesOf = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ episodeKey: keyOf(i + 1), durationSec: 600 }));
+  /** The server's caps (notes-server/server.mjs): 100 for a wallet it holds, else 10; the first of each batch cached. */
+  const quoteServer = (sizes: number[], walletKnown: boolean) =>
+    makeMockFetch((_url, init) => {
+      const { episodes } = JSON.parse(init?.body ?? '{}') as { episodes: { episodeKey: string }[] };
+      sizes.push(episodes.length);
+      const keyed = Boolean(init?.headers?.Authorization) && walletKnown;
+      if (episodes.length > (keyed ? 100 : 10)) return { status: 400, body: { error: 'TOO_MANY_EPISODES' } };
+      const perEpisode = episodes.map((ep, i) => ({
+        episodeKey: ep.episodeKey,
+        cached: i === 0,
+        estimatedMicros: i === 0 ? CACHED_MICROS : FRESH_MICROS,
+      }));
+      const total = perEpisode.reduce((sum, ep) => sum + ep.estimatedMicros, 0);
+      return { status: 200, body: { totalEstimatedMicros: total, cachedCount: 1, freshCount: episodes.length - 1, perEpisode } };
+    });
+
+  it('asks with a credit key in batches of the keyed cap, 100', async () => {
+    const sizes: number[] = [];
+    const episodes = episodesOf(250);
+    const result = await estimateBackfillApi({ episodes, creditKey: SAMPLE_CREDIT_KEY, fetchImpl: quoteServer(sizes, true) });
+    assert.equal(BACKFILL_ESTIMATE_KEYED_BATCH_SIZE, 100);
+    assert.deepEqual(sizes, [100, 100, 50]);
+    assert.deepEqual(result.perEpisode.map((ep) => ep.episodeKey), episodes.map((ep) => ep.episodeKey));
+    assert.equal(result.cachedCount, 3);
+    assert.equal(result.totalEstimatedMicros, 3 * CACHED_MICROS + 247 * FRESH_MICROS);
+  });
+
+  it('splits 25 episodes without a key into batches of 10, 10 and 5 and sums them', async () => {
+    const sizes: number[] = [];
+    const episodes = episodesOf(25);
+    const result = await estimateBackfillApi({ episodes, creditKey: null, fetchImpl: quoteServer(sizes, false) });
+    assert.equal(BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE, 10);
+    assert.deepEqual(sizes, [10, 10, 5]);
+    assert.deepEqual(result.perEpisode.map((ep) => ep.episodeKey), episodes.map((ep) => ep.episodeKey));
+    assert.equal(result.cachedCount, 3);
+    assert.equal(result.freshCount, 22);
+    const total = 3 * CACHED_MICROS + 22 * FRESH_MICROS;
+    assert.equal(result.totalEstimatedMicros, total);
+    assert.equal(result.totalEstimatedUsd, total / MICROS_PER_USD);
+    assert.equal(result.source, 'server');
+  });
+
+  it('asks this and every later batch in 10s once the server refuses 100 for a dropped wallet', async () => {
+    const sizes: number[] = [];
+    const episodes = episodesOf(255);
+    const result = await estimateBackfillApi({ episodes, creditKey: SAMPLE_CREDIT_KEY, fetchImpl: quoteServer(sizes, false) });
+    // One refused 100, then 10s: 27 requests, under the 60 a minute, never another refused 100.
+    assert.deepEqual(sizes, [100, ...Array(25).fill(10), 5]);
+    assert.deepEqual(result.perEpisode.map((ep) => ep.episodeKey), episodes.map((ep) => ep.episodeKey));
+    assert.equal(result.cachedCount, 26);
+    assert.equal(result.totalEstimatedMicros, 26 * CACHED_MICROS + 229 * FRESH_MICROS);
+  });
+
+  it('sends nothing for no episodes', async () => {
+    const sizes: number[] = [];
+    const result = await estimateBackfillApi({ episodes: [], fetchImpl: quoteServer(sizes, false) });
+    assert.deepEqual(sizes, []);
+    assert.equal(result.totalEstimatedMicros, 0);
+    assert.deepEqual(result.perEpisode, []);
+  });
+
+  it('fails the quote when a batch fails, so the app shows its own estimate', async () => {
+    let calls = 0;
+    const fetchImpl = makeMockFetch(() => {
+      calls += 1;
+      return calls === 2
+        ? { status: 503, body: { error: 'UNAVAILABLE' } }
+        : { status: 200, body: { totalEstimatedMicros: 0, perEpisode: [] } };
+    });
+    await assert.rejects(estimateBackfillApi({ episodes: episodesOf(15), fetchImpl }), NotesApiError);
+    // A refused batch no larger than the anonymous cap is not asked again.
+    let refused = 0;
+    const refusing = makeMockFetch(() => {
+      refused += 1;
+      return { status: 400, body: { error: 'INVALID_EPISODE_KEY' } };
+    });
+    await assert.rejects(estimateBackfillApi({ episodes: episodesOf(5), creditKey: SAMPLE_CREDIT_KEY, fetchImpl: refusing }), NotesApiError);
+    assert.equal(refused, 1);
+  });
+});
+
+describe('Retry and backfill send the current audio link', () => {
+  const EXPIRED = 'https://private.example.com/audio.mp3?ep=1&sig=old';
+  const FRESH = 'https://private.example.com/audio.mp3?ep=1&sig=new';
+  const MOVED = 'https://cdn2.example.com/audio.mp3?ep=1&sig=new';
+  const TOKEN_FEED = 'https://members.example.com/feed.xml?token=t';
+  const failedNote = (overrides: Partial<EpisodeNote> = {}) =>
+    makeSampleNote({ status: 'failed', feedUrl: TOKEN_FEED, episodeId: 'ep-1', episodeGuid: 'guid-1', mediaUrl: EXPIRED, ...overrides });
+  const libraryEp = (overrides: Partial<LibraryEpisodeLink> = {}): LibraryEpisodeLink => ({
+    id: 'ep-1',
+    podcastId: 'local_pod_1',
+    guid: 'guid-1',
+    mediaUrl: FRESH,
+    ...overrides,
+  });
+  /** The note's own subscription in the library: the show at its feed address. */
+  const ownShow = { id: 'local_pod_1', feedUrl: TOKEN_FEED, isImportedMedia: false, settings: {} };
+  /** The note as its capture sends it: with the private source it records. */
+  const sourced = (note: EpisodeNote) => withPrivateSource(note, {});
+  /** The keys a note is reached by: its own and the one `/queue` sends. */
+  const keysOf = (note: EpisodeNote) => [captureEpisodeKey(note), queueNoteKeys(note, {}).serverEpisodeKey];
+
+  it("takes only a web link, else keeps the note's own", () => {
+    const note = sourced(failedNote());
+    assert.equal(refreshedNoteMediaUrl(note, ` ${FRESH} `, {}), FRESH);
+    for (const notWeb of [undefined, '', '  ', 'file:///local.mp3']) {
+      assert.equal(refreshedNoteMediaUrl(note, notWeb, {}), EXPIRED, String(notWeb));
+    }
+  });
+
+  it('takes a new token in the query, which keeps both keys, for public and private notes', () => {
+    const cases = [
+      makeSampleNote({ status: 'failed', mediaUrl: 'https://cdn.example.com/a.mp3?sig=old' }),
+      sourced(failedNote()),
+      // Without a feed the source is the audio link: the one recorded stays its source.
+      sourced(failedNote({ feedUrl: '' })),
+    ];
+    for (const note of cases) {
+      const fresh = note.mediaUrl.replace('sig=old', 'sig=new');
+      assert.equal(refreshedNoteMediaUrl(note, fresh, {}), fresh, note.feedUrl);
+      assert.deepEqual(keysOf({ ...note, mediaUrl: fresh }), keysOf(note), note.feedUrl);
+    }
+  });
+
+  it("keeps the note's own link when the new one would change either key", () => {
+    // A private note: its private key hashes the audio path.
+    assert.equal(refreshedNoteMediaUrl(sourced(failedNote()), MOVED, {}), EXPIRED);
+    // A note keyed by its audio (a public feed without a guid): its own key is the audio path.
+    const audioKeyed = makeSampleNote({ status: 'failed', episodeGuid: '', mediaUrl: EXPIRED });
+    assert.equal(audioKeyed.episodeKey, computeEpisodeKey({ mediaUrl: EXPIRED }));
+    assert.equal(refreshedNoteMediaUrl(audioKeyed, MOVED, {}), EXPIRED);
+    // A feedless private note that recorded no source: its full link is its source.
+    assert.equal(refreshedNoteMediaUrl(failedNote({ feedUrl: '' }), FRESH, {}), EXPIRED);
+  });
+
+  it('takes a new path for a public note keyed by its feed and guid, never under a saved login', () => {
+    const note = makeSampleNote({ status: 'failed' });
+    const moved = 'https://cdn2.example.com/audio/ep-2025-knives.mp3';
+    assert.equal(refreshedNoteMediaUrl(note, moved, {}), moved);
+    assert.equal(queueNoteKeys({ ...note, mediaUrl: moved }, {}).serverEpisodeKey, note.episodeKey);
+    assert.equal(refreshedNoteMediaUrl(note, moved, { username: 'listener' }), note.mediaUrl);
+  });
+
+  it('keeps the link of a private note on a new path from Retry and a capture, queued or never queued', () => {
+    // A note without a job may still have one on the server (a lost `/queue` response), so a
+    // new server key could charge twice: the note keeps its old link until it is captured anew.
+    for (const note of [sourced(failedNote()), sourced(failedNote({ status: 'pending_backfill' }))]) {
+      assert.equal(captureInputForStoredNote(note, ownShow, libraryEp({ mediaUrl: MOVED })).mediaUrl, EXPIRED, note.status);
+      assert.equal(recapturedNote(note, { feedUrl: TOKEN_FEED, mediaUrl: MOVED }).mediaUrl, EXPIRED, note.status);
+      assert.equal(recapturedNote(note, { feedUrl: TOKEN_FEED, mediaUrl: FRESH }).mediaUrl, FRESH, 'a new token keeps both keys');
+    }
+  });
+
+  it("takes the library episode's current link and ID only when the episode is surely the note's", () => {
+    const note = failedNote();
+    const sameId = libraryEp({ guid: 'guid-changed' });
+    const sameGuid = libraryEp({ id: 'ep-9' });
+    const guidless = libraryEp({ id: 'guid-1', guid: '' });
+    for (const episode of [sameId, sameGuid, guidless]) {
+      const input = captureInputForStoredNote(note, ownShow, episode);
+      assert.equal(input.mediaUrl, FRESH, episode.id);
+      assert.equal(input.episodeId, episode.id, episode.id);
+      // Without its show there is no subscription to compare: the ID alone ties nothing.
+      assert.equal(captureInputForStoredNote(note, undefined, episode).mediaUrl, EXPIRED, episode.id);
+    }
+    // Another episode of the feed shares the address without its query.
+    const another = libraryEp({ id: 'ep-2', guid: 'guid-2', mediaUrl: FRESH.replace('ep=1', 'ep=2') });
+    assert.equal(captureInputForStoredNote(note, ownShow, another).mediaUrl, EXPIRED);
+    assert.equal(captureInputForStoredNote(note, ownShow, another).episodeId, 'ep-1');
+    assert.equal(captureInputForStoredNote(note, ownShow, undefined).mediaUrl, EXPIRED);
+    const downloaded = { ...sameId, mediaUrl: 'file:///downloads/ep-1.mp3' };
+    assert.equal(captureInputForStoredNote(note, ownShow, downloaded).mediaUrl, EXPIRED);
+  });
+
+  it('carries the library episode ID to a note that lacks one or holds a stale one', () => {
+    for (const episodeId of [undefined, 'stale-id']) {
+      const input = captureInputForStoredNote(failedNote({ episodeId }), ownShow, libraryEp({ id: 'ep-new' }));
+      assert.equal(input.episodeId, 'ep-new', String(episodeId));
+    }
+  });
+
+  it("takes an episode of another library show only at the note's own feed address", () => {
+    const note = failedNote();
+    const elsewhere = libraryEp({ podcastId: 'pod-2' });
+    assert.equal(captureInputForStoredNote(note, undefined, elsewhere).mediaUrl, EXPIRED, 'no show ties it');
+    // The note's feed subscribed again as a new show (http or https alike): the same subscription.
+    const again = { id: 'pod-2', feedUrl: TOKEN_FEED.replace('https:', 'http:'), isImportedMedia: false, settings: {} };
+    assert.equal(captureInputForStoredNote(note, again, elsewhere).mediaUrl, FRESH);
+    assert.equal(captureInputForStoredNote(note, { ...again, id: 'pod-3' }, elsewhere).mediaUrl, EXPIRED, "not the episode's show");
+    const otherToken = { ...again, feedUrl: TOKEN_FEED.replace('token=t', 'token=u') };
+    assert.equal(captureInputForStoredNote(note, otherToken, elsewhere).mediaUrl, EXPIRED, 'another subscription');
+  });
+
+  it("never sends a private feed's link under the public key of the same show's note", () => {
+    // The listener replaced the public subscription with the show's token feed: the same guids.
+    const publicNote = makeSampleNote({ status: 'failed', episodeGuid: 'guid-1', mediaUrl: 'https://cdn.example.com/public/ep1.mp3' });
+    const tokenShow = { id: 'pod-private', feedUrl: `${SAMPLE_FEED_URL}?token=secret`, isImportedMedia: false, settings: {} };
+    const tokenEp = libraryEp({ id: 'ep-private', podcastId: 'pod-private', mediaUrl: 'https://cdn.example.com/public/ep1.mp3?sig=s' });
+    const input = captureInputForStoredNote(publicNote, tokenShow, tokenEp);
+    assert.equal(input.mediaUrl, publicNote.mediaUrl);
+    assert.equal(input.episodeId, publicNote.episodeId);
+    const keys = queueNoteKeys(input, input);
+    assert.equal(keys.publicFeedUrl, SAMPLE_FEED_URL, 'still sent as the public feed');
+    assert.equal(buildQueueNotePayload(input, keys).mediaUrl, publicNote.mediaUrl);
+  });
+
+  it('quotes the backfill under the key its capture sends with the current link', () => {
+    const note = failedNote({ status: 'pending_backfill' });
+    const input = captureInputForStoredNote(note, ownShow, libraryEp());
+    assert.equal(input.mediaUrl, FRESH);
+    const sent = queueNoteKeys(input, input);
+    assert.equal(backfillEstimateInput(note, ownShow, libraryEp()).episodeKey, sent.serverEpisodeKey);
+    assert.equal(buildQueueNotePayload(input, sent).mediaUrl, FRESH);
+    // The private key drops the query and the source is the feed: one key with either link.
+    assert.equal(sent.serverEpisodeKey, backfillEstimateInput(note, undefined).episodeKey);
+  });
+});
+
+describe("Only a note's own subscription lends it a login and episodes", () => {
+  const PUBLIC_LINK = 'https://cdn.example.com/public/ep1.mp3';
+  const publicNote = () => makeSampleNote({ status: 'failed', episodeId: 'ep-1', episodeGuid: 'guid-1', mediaUrl: PUBLIC_LINK });
+  const showAt = (id: string, feedUrl: string, overrides: { username?: string; isImportedMedia?: boolean } = {}) => ({
+    id,
+    feedUrl,
+    isImportedMedia: overrides.isImportedMedia ?? false,
+    settings: { username: overrides.username, hasPassword: Boolean(overrides.username) },
+  });
+
+  it("never re-keys or blocks a public note by another show's login or imported-media flag", () => {
+    const note = publicNote();
+    const strangers = [
+      // Matched by the note's audio link: an imported copy, or a show re-hosting the file.
+      showAt('pod-audio', 'https://other.example.com/feed.xml', { username: 'someone', isImportedMedia: true }),
+      // Matched by the note's feed address without the query: a member feed of the same show.
+      showAt('pod-token', `${SAMPLE_FEED_URL}?token=x`, { username: 'member' }),
+    ];
+    for (const show of strangers) {
+      const input = captureInputForStoredNote(note, show);
+      assert.equal(input.username, undefined, show.id);
+      assert.equal(input.hasPassword, undefined, show.id);
+      assert.equal(input.isImportedMedia, undefined, show.id);
+      assert.equal(input.privateSourceHash, undefined, show.id);
+      assert.equal(getNotesCaptureBlock(input, { skipPrivateFeeds: true }), null, show.id);
+      assert.equal(queueNoteKeys(input, input).serverEpisodeKey, note.episodeKey, show.id);
+      assert.equal(backfillEstimateInput(note, show).episodeKey, note.episodeKey, show.id);
+    }
+    // Its own show (http or https alike) still lends its saved login.
+    const own = showAt('local_pod_1', SAMPLE_FEED_URL.replace('https:', 'http:'), { username: 'listener' });
+    assert.equal(captureInputForStoredNote(note, own).username, 'listener');
+  });
+
+  it('takes no link from a show that moved in place, though it keeps its show and episode IDs', () => {
+    const note = publicNote();
+    const signed = 'https://cdn.example.com/members/ep1.mp3?sig=s';
+    for (const feedUrl of [`${SAMPLE_FEED_URL}?token=SECRET`, 'https://newhost.example.com/feed.xml']) {
+      const moved = showAt('local_pod_1', feedUrl);
+      const episode = { id: 'ep-1', podcastId: 'local_pod_1', guid: 'guid-1', mediaUrl: signed };
+      const input = captureInputForStoredNote(note, moved, episode);
+      assert.equal(input.mediaUrl, PUBLIC_LINK, feedUrl);
+      const keys = queueNoteKeys(input, input);
+      assert.equal(keys.publicFeedUrl, SAMPLE_FEED_URL, feedUrl);
+      assert.equal(buildQueueNotePayload(input, keys).mediaUrl, PUBLIC_LINK, feedUrl);
+    }
+  });
+});
+
+describe('A capture of a stored note keeps it by one rule (recapturedNote)', () => {
+  const PUBLIC_LINK = 'https://cdn.example.com/public/ep1.mp3';
+  const MEMBER_FEED = `${SAMPLE_FEED_URL}?token=member`;
+  const MEMBER_LINK = 'https://cdn.example.com/members/ep1.mp3?sig=m';
+  const noteAt = (overrides: Partial<EpisodeNote> = {}) =>
+    makeSampleNote({ status: 'failed', episodeGuid: 'guid-1', mediaUrl: PUBLIC_LINK, ...overrides });
+  /** The listener's member feed at the public feed's address: the same key on this device. */
+  const memberCapture = { feedUrl: MEMBER_FEED, episodeGuid: 'guid-1', mediaUrl: MEMBER_LINK };
+  const publicCapture = { feedUrl: SAMPLE_FEED_URL, episodeGuid: 'guid-1', mediaUrl: PUBLIC_LINK };
+
+  it("turns a public note private with the capture's feed, audio link and source together", () => {
+    const note = noteAt();
+    assert.equal(captureEpisodeKey(memberCapture), note.episodeKey, 'the capture finds the note');
+    const turned = recapturedNote(note, memberCapture);
+    assert.equal(turned.isPrivateFeed, true);
+    assert.equal(turned.feedUrl, MEMBER_FEED);
+    assert.equal(turned.mediaUrl, MEMBER_LINK);
+    assert.equal(turned.privateSourceHash, computePrivateSourceHash(MEMBER_FEED));
+    assert.equal(captureEpisodeKey(turned), note.episodeKey, 'its own key stays');
+    const keys = queueNoteKeys(turned, {});
+    assert.equal(keys.publicFeedUrl, undefined);
+    assert.equal(buildQueueNotePayload(turned, keys).mediaUrl, MEMBER_LINK);
+    // A login its own show gained turns it private too, at its own address.
+    const login = { ...publicCapture, mediaUrl: MEMBER_LINK, username: 'Listener', hasPassword: true };
+    const loggedIn = recapturedNote(note, login);
+    assert.equal(loggedIn.mediaUrl, MEMBER_LINK);
+    assert.equal(loggedIn.privateSourceHash, computePrivateSourceHash(privateSourceUrl(SAMPLE_FEED_URL, MEMBER_LINK, 'listener')));
+  });
+
+  it('is refreshed on Retry from the member feed subscribed again, once it took that feed', () => {
+    const turned = recapturedNote(noteAt(), memberCapture);
+    const member = { id: 'pod-member', feedUrl: MEMBER_FEED, isImportedMedia: false, settings: {} };
+    const fresh = MEMBER_LINK.replace('sig=m', 'sig=n');
+    const episode = { id: 'ep-member', podcastId: 'pod-member', guid: 'guid-1', mediaUrl: fresh };
+    assert.equal(captureInputForStoredNote(turned, member, episode).mediaUrl, fresh);
+  });
+
+  it('takes the current link on Retry of a public note whose own show gained a login', () => {
+    const note = noteAt({ episodeId: 'ep-1' });
+    const loginShow = { id: 'local_pod_1', feedUrl: SAMPLE_FEED_URL, isImportedMedia: false, settings: { username: 'listener', hasPassword: true } };
+    const episode = { id: 'ep-1', podcastId: 'local_pod_1', guid: 'guid-1', mediaUrl: MEMBER_LINK };
+    const input = captureInputForStoredNote(note, loginShow, episode);
+    assert.equal(input.mediaUrl, MEMBER_LINK);
+    assert.equal(recapturedNote(note, input).mediaUrl, MEMBER_LINK, 'and the capture keeps it');
+    assert.equal(queueNoteKeys(input, input).publicFeedUrl, undefined);
+  });
+
+  it('keeps a note once private on its own feed and source when a public capture reaches it', () => {
+    // A token-feed note made before the record: private by its own address alone.
+    const older = noteAt({ feedUrl: MEMBER_FEED, mediaUrl: MEMBER_LINK });
+    assert.equal(older.isPrivateFeed, undefined);
+    const kept = recapturedNote(older, publicCapture);
+    assert.equal(kept.isPrivateFeed, true, 'never marked public again');
+    assert.equal(kept.feedUrl, MEMBER_FEED);
+    assert.equal(kept.privateSourceHash, computePrivateSourceHash(MEMBER_FEED), 'never the public address');
+    assert.equal(kept.mediaUrl, MEMBER_LINK, 'a new path would change its private key');
+  });
+
+  it("records a private capture's feed as the first source of a private note, and never another", () => {
+    const recorded = noteAt({ isPrivateFeed: true });
+    const sourced = recapturedNote(recorded, memberCapture);
+    assert.equal(sourced.privateSourceHash, computePrivateSourceHash(MEMBER_FEED));
+    assert.equal(sourced.feedUrl, SAMPLE_FEED_URL, 'its own feed stays');
+    assert.equal(sourced.mediaUrl, PUBLIC_LINK, 'a new path would change its private key');
+    const again = recapturedNote(sourced, { ...memberCapture, feedUrl: `${SAMPLE_FEED_URL}?token=other` });
+    assert.equal(again.privateSourceHash, sourced.privateSourceHash);
+    // The source of a public capture is the note's own feed.
+    const fromPublic = recapturedNote(noteAt({ feedUrl: MEMBER_FEED, isPrivateFeed: true }), publicCapture);
+    assert.equal(fromPublic.privateSourceHash, computePrivateSourceHash(MEMBER_FEED));
+  });
+
+  it("takes the capture's IDs, artwork and transcript link only on the note's own subscription", () => {
+    const own = {
+      episodeId: 'ep-member',
+      podcastId: 'pod-member',
+      artworkUrl: 'https://img.example.com/member.jpg',
+      transcriptUrl: 'https://cdn.example.com/member.vtt',
+    };
+    const memberNote = noteAt({ feedUrl: MEMBER_FEED, mediaUrl: MEMBER_LINK, isPrivateFeed: true, ...own });
+    // The same show's public subscription, at the note's address without the query.
+    const fromPublicShow = {
+      ...publicCapture,
+      episodeId: 'ep-public',
+      podcastId: 'pod-public',
+      artworkUrl: 'https://img.example.com/public.jpg',
+      transcriptUrl: 'https://cdn.example.com/public.vtt',
+    };
+    const kept = recapturedNote(memberNote, fromPublicShow);
+    for (const field of ['episodeId', 'podcastId', 'artworkUrl', 'transcriptUrl'] as const) {
+      assert.equal(kept[field], own[field], field);
+    }
+    // Its own subscription, spelled another way, gives its current details.
+    const respelled = { ...memberCapture, feedUrl: MEMBER_FEED.replace('https:', 'http:'), episodeId: 'ep-member-2', podcastId: 'pod-member-2' };
+    assert.equal(recapturedNote(memberNote, respelled).episodeId, 'ep-member-2');
+    assert.equal(recapturedNote(memberNote, respelled).podcastId, 'pod-member-2');
+    assert.equal(recapturedNote(memberNote, memberCapture).episodeId, 'ep-member', 'a capture without an ID keeps the own');
+    // A public note a member capture turns private moves to that subscription, details and all.
+    const turned = recapturedNote(noteAt({ episodeId: 'ep-public', podcastId: 'pod-public' }), {
+      ...memberCapture,
+      episodeId: 'ep-member',
+      podcastId: 'pod-member',
+    });
+    assert.equal(turned.episodeId, 'ep-member');
+    assert.equal(turned.podcastId, 'pod-member');
+  });
+
+  it('keeps a public note public under a public capture, and takes a link that keeps both keys', () => {
+    const note = noteAt();
+    const moved = 'https://cdn2.example.com/public/ep1.mp3';
+    const kept = recapturedNote(note, { ...publicCapture, mediaUrl: moved });
+    assert.equal(kept.isPrivateFeed, false);
+    assert.equal(kept.privateSourceHash, undefined);
+    assert.equal(kept.feedUrl, SAMPLE_FEED_URL);
+    assert.equal(kept.mediaUrl, moved);
+  });
+});
+
+describe("Retry finds a note's own subscription, which the same show's other one may shadow", () => {
+  const MEMBER_FEED = `${SAMPLE_FEED_URL}?token=member`;
+  const publicShow = { id: 'pod-public', feedUrl: SAMPLE_FEED_URL, isImportedMedia: false, settings: {} };
+  const memberShow = {
+    id: 'pod-member',
+    feedUrl: MEMBER_FEED,
+    isImportedMedia: false,
+    settings: { username: 'listener', hasPassword: true },
+  };
+  const publicEp = { id: 'ep-public', podcastId: 'pod-public', guid: 'guid-1', mediaUrl: 'https://cdn.example.com/public/ep1.mp3' };
+  const memberEp = { id: 'ep-member', podcastId: 'pod-member', guid: 'guid-1', mediaUrl: 'https://cdn.example.com/members/ep1.mp3?sig=new' };
+  const memberNote = (episodeId: string) =>
+    makeSampleNote({
+      status: 'failed',
+      feedUrl: MEMBER_FEED,
+      episodeId,
+      episodeGuid: 'guid-1',
+      mediaUrl: 'https://cdn.example.com/members/ep1.mp3?sig=old',
+      isPrivateFeed: true,
+    });
+  // The public show comes first in the library, as `match` ranks shows and episodes.
+  const resolve = libraryNoteResolver([publicEp, memberEp], [publicShow, memberShow]);
+
+  it('finds the member show and its episode, by ID else guid, where the generic match finds the public one', () => {
+    for (const episodeId of ['ep-public', 'gone', 'ep-member']) {
+      assert.deepEqual(resolve.ownSubscription(memberNote(episodeId)), { episode: memberEp, podcast: memberShow }, episodeId);
+    }
+    assert.equal(resolve.match(memberNote('ep-public')).podcast, publicShow, "an ID stamped from the public show's episode");
+    assert.equal(resolve.match(memberNote('gone')).podcast, publicShow, 'the first show at the address');
+    const note = memberNote('ep-public');
+    const { episode, podcast } = resolve.ownSubscription(note);
+    const input = captureInputForStoredNote(note, podcast, episode);
+    assert.equal(input.username, 'listener');
+    assert.equal(input.mediaUrl, memberEp.mediaUrl);
+    assert.equal(input.episodeId, 'ep-member');
+  });
+
+  it("finds a public note's own show, and nothing once its own subscription is gone", () => {
+    const publicNote = makeSampleNote({ status: 'failed', episodeId: 'ep-member', episodeGuid: 'guid-1' });
+    assert.deepEqual(resolve.ownSubscription(publicNote), { episode: publicEp, podcast: publicShow });
+    assert.deepEqual(libraryNoteResolver([publicEp], [publicShow]).ownSubscription(memberNote('ep-member')), {});
+    const respelled = { ...memberShow, feedUrl: 'http://feeds.example.com:80/culinary-craft.xml/?token=member' };
+    assert.equal(libraryNoteResolver([memberEp], [respelled]).ownSubscription(memberNote('gone')).episode, memberEp);
+  });
+});
+
+describe('One feed subscription however its address is spelled', () => {
+  const FEED = 'https://m.example.com/feed?token=t';
+
+  it('is the same with a trailing slash, a default port, http or https, the host case or a fragment', () => {
+    const spellings = [
+      'https://m.example.com/feed/?token=t',
+      'https://m.example.com:443/feed?token=t',
+      'http://m.example.com:80/feed?token=t',
+      'http://M.Example.com/feed?token=t#latest',
+      ' https://m.example.com/feed//?token=t ',
+    ];
+    for (const same of spellings) assert.ok(isSameFeedSubscription(FEED, same), same);
+    assert.ok(isSameFeedSubscription('https://m.example.com/', 'https://m.example.com'));
+  });
+
+  it('is another with another token, login, path case or port', () => {
+    const others = [
+      'https://m.example.com/feed?token=u',
+      'https://m.example.com/feed',
+      'https://dan@m.example.com/feed?token=t',
+      'https://m.example.com/Feed?token=t',
+      'https://m.example.com:8443/feed?token=t',
+      'http://m.example.com:443/feed?token=t',
+    ];
+    for (const other of others) assert.equal(isSameFeedSubscription(FEED, other), false, other);
+    assert.equal(isSameFeedSubscription('', ''), false, 'no feed is no subscription');
+    assert.equal(isSameFeedSubscription(undefined, FEED), false);
+  });
+
+  it('lets Retry keep the login and refresh the link after a slash-only feed move', () => {
+    const note = makeSampleNote({
+      status: 'failed',
+      feedUrl: 'https://m.example.com/feed',
+      episodeId: 'ep-1',
+      episodeGuid: 'g1',
+      mediaUrl: 'https://cdn.example.com/a.mp3?sig=old',
+      isPrivateFeed: true,
+    });
+    const moved = { id: 'pod-1', feedUrl: 'https://m.example.com/feed/', isImportedMedia: false, settings: { username: 'listener', hasPassword: true } };
+    const fresh = 'https://cdn.example.com/a.mp3?sig=new';
+    const input = captureInputForStoredNote(note, moved, { id: 'ep-1', podcastId: 'pod-1', guid: 'g1', mediaUrl: fresh });
+    assert.equal(input.username, 'listener');
+    assert.equal(input.mediaUrl, fresh);
+  });
+
+  it('never changes a recorded source hash, which reads the address as given', () => {
+    assert.notEqual(computePrivateSourceHash('https://m.example.com/feed/'), computePrivateSourceHash('https://m.example.com/feed'));
+  });
+});
+
+describe('A capture opens a note whose job still runs as it is', () => {
+  it('opens a ready note, or a queued or processing one with a job, as it is', () => {
+    assert.equal(opensNoteAsIs({ status: 'ready' }), true);
+    for (const status of ['queued', 'processing'] as const) {
+      assert.equal(hasJobInFlight({ status, jobId: 'job-1' }), true, status);
+      assert.equal(opensNoteAsIs({ status, jobId: 'job-1' }), true, status);
+      // Without a job no poll settles it, so a capture sends it again.
+      assert.equal(opensNoteAsIs({ status }), false, `${status} without a job`);
+    }
+    for (const status of ['failed', 'pending_backfill'] as const) {
+      assert.equal(opensNoteAsIs({ status, jobId: 'job-1' }), false, status);
+    }
+  });
+
+  it('so a public note whose job runs is never turned private and sent again', () => {
+    const running = makeSampleNote({ status: 'processing', jobId: 'job-1', episodeGuid: 'guid-1' });
+    const memberCapture = { feedUrl: `${SAMPLE_FEED_URL}?token=member`, episodeGuid: 'guid-1', mediaUrl: 'https://cdn.example.com/m.mp3' };
+    assert.equal(captureEpisodeKey(memberCapture), running.episodeKey, 'the capture finds it');
+    assert.equal(opensNoteAsIs(running), true);
+    assert.equal(recapturedNote(running, memberCapture).isPrivateFeed, true, 'which a capture would do');
+  });
+});
+
+describe('A note keeps the private source it was first sent with', () => {
+  const LOGIN_FEED = 'https://feeds.example.com/members.xml';
+  const firstLogin = { username: 'Listener', hasPassword: true };
+  const loginShow = (username: string) => ({
+    id: 'local_pod_1',
+    feedUrl: LOGIN_FEED,
+    isImportedMedia: false,
+    settings: { username, hasPassword: true },
+  });
+  const firstCapture = () =>
+    withPrivateSource(makeSampleNote({ status: 'pending_backfill', feedUrl: LOGIN_FEED, isPrivateFeed: true }), firstLogin);
+
+  it('records the source of its first private capture, and never another', () => {
+    const recorded = firstCapture();
+    const source = privateSourceUrl(LOGIN_FEED, recorded.mediaUrl, 'listener');
+    assert.equal(recorded.privateSourceHash, computePrivateSourceHash(source));
+    assert.equal(withPrivateSource(recorded, { username: 'someone' }).privateSourceHash, recorded.privateSourceHash);
+    const publicNote = makeSampleNote();
+    assert.equal(withPrivateSource(publicNote, {}), publicNote, 'a public note records none');
+  });
+
+  it('is sent under its first key after the show is removed or its login is edited', () => {
+    const recorded = firstCapture();
+    const first = queueNoteKeys({ ...recorded, privateSourceHash: undefined }, firstLogin);
+    assert.deepEqual(queueNoteKeys(recorded, firstLogin), first, 'recording changes nothing');
+    for (const show of [undefined, loginShow(''), loginShow('someone')]) {
+      const label = show ? `login "${show.settings.username}"` : 'show removed';
+      const input = captureInputForStoredNote(recorded, show);
+      assert.deepEqual(queueNoteKeys(input, input), first, label);
+      assert.equal(backfillEstimateInput(recorded, show).episodeKey, first.serverEpisodeKey, label);
+    }
+    // Without the record the source follows today's login: a new key, a new full-price job.
+    const unrecorded = captureInputForStoredNote({ ...recorded, privateSourceHash: undefined }, loginShow('someone'));
+    assert.notEqual(queueNoteKeys(unrecorded, unrecorded).serverEpisodeKey, first.serverEpisodeKey);
+  });
+
+  it('is carried by a Retry input, so a note made before the record gets the source it is sent with', () => {
+    const older = makeSampleNote({ status: 'failed', feedUrl: LOGIN_FEED });
+    const input = captureInputForStoredNote(older, loginShow('Listener'));
+    assert.equal(input.privateSourceHash, firstCapture().privateSourceHash);
+    assert.equal(captureInputForStoredNote(makeSampleNote({ status: 'failed' }), undefined).privateSourceHash, undefined);
+  });
+});
+
+describe('Stored notes are matched to the library by one index per run', () => {
+  const FEED = 'https://feeds.example.com/show.xml';
+  const show = { id: 'pod-1', feedUrl: FEED };
+  const otherShow = { id: 'pod-2', feedUrl: 'https://feeds.example.com/other.xml' };
+  const ep = (id: string, overrides: Partial<LibraryEpisodeLink> = {}): LibraryEpisodeLink => ({
+    id,
+    podcastId: 'pod-1',
+    guid: `guid-${id}`,
+    mediaUrl: `https://cdn.example.com/${id}.mp3`,
+    ...overrides,
+  });
+  const noteFor = (overrides: Partial<EpisodeNote>) =>
+    makeSampleNote({ feedUrl: FEED, episodeId: 'gone', episodeGuid: 'guid-none', mediaUrl: 'https://cdn.example.com/none.mp3', ...overrides });
+
+  it('finds the episode by its ID first, with its show', () => {
+    const a = ep('a', { podcastId: 'pod-2' });
+    assert.deepEqual(libraryNoteResolver([ep('b'), a], [show, otherShow]).match(noteFor({ episodeId: 'a' })), { episode: a, podcast: otherShow });
+  });
+
+  it('else takes the first library episode that is its restored copy, has its feed and guid, or its audio', () => {
+    const note = noteFor({ episodeGuid: 'guid-target', mediaUrl: 'https://cdn.example.com/target.mp3?sig=1' });
+    const byAudio = ep('m', { podcastId: 'pod-2', mediaUrl: 'https://CDN.example.com/target.mp3?sig=2' });
+    const byFeedGuid = ep('f', { guid: 'guid-target' });
+    const restored = ep('r', { podcastId: 'pod-gone', guid: restoredEpisodeGuid(note.episodeKey) });
+    for (const library of [[byAudio, byFeedGuid, restored], [byFeedGuid, restored, byAudio], [restored, byAudio, byFeedGuid]]) {
+      const found = libraryNoteResolver(library, [show, otherShow]).match(note);
+      assert.equal(found.episode, library[0], library[0].id);
+      assert.equal(found.podcast, [show, otherShow].find((it) => it.id === library[0].podcastId), library[0].id);
+    }
+  });
+
+  it("matches a guid exactly, and only under a show at the note's feed, else gives that show alone", () => {
+    const note = noteFor({ episodeGuid: 'g1' });
+    const otherFeed = ep('o', { podcastId: 'pod-2', guid: 'g1' });
+    const orphan = ep('p', { podcastId: 'pod-gone', guid: 'g1' });
+    const padded = ep('q', { guid: ' g1 ' });
+    assert.deepEqual(libraryNoteResolver([otherFeed, orphan, padded], [show, otherShow]).match(note), { episode: undefined, podcast: show });
+    const httpShow = { id: 'pod-1', feedUrl: FEED.replace('https:', 'http:') };
+    assert.deepEqual(libraryNoteResolver([ep('h', { guid: 'g1' })], [httpShow]).match(note), { episode: undefined, podcast: undefined });
+    const queried = { id: 'pod-1', feedUrl: `${FEED}?format=rss` };
+    const h = ep('h', { guid: 'g1' });
+    assert.equal(libraryNoteResolver([h], [queried]).match(note).episode, h, "the feed's query is not part of it");
+  });
+
+  it('builds a resolver again only when the library episodes or shows change', () => {
+    let library = { episodes: [ep('a')], podcasts: [show] };
+    const current = libraryResolverCache(() => library);
+    const first = current();
+    assert.equal(current(), first, 'an unchanged library is indexed once');
+    // A login or address edit replaces the shows; a feed refresh replaces the episodes.
+    library = { ...library, podcasts: [{ ...show, feedUrl: `${FEED}?token=t` }] };
+    const edited = current();
+    assert.notEqual(edited, first);
+    assert.equal(edited.match(noteFor({ episodeId: 'a' })).podcast?.feedUrl, `${FEED}?token=t`);
+    library = { ...library, episodes: [ep('b')] };
+    assert.equal(current().match(noteFor({ episodeId: 'b' })).episode?.id, 'b');
+  });
+
+  it('reads the library addresses once per resolver, and not at all while IDs resolve', () => {
+    let reads = 0;
+    const counted = (id: string): LibraryEpisodeLink => {
+      const base = ep(id);
+      return {
+        ...base,
+        get mediaUrl() {
+          reads += 1;
+          return base.mediaUrl;
+        },
+      };
+    };
+    const resolve = libraryNoteResolver([counted('a'), counted('b'), counted('c')], [show]);
+    assert.equal(resolve.match(noteFor({ episodeId: 'b' })).episode?.id, 'b');
+    assert.equal(reads, 0, 'an episode ID needs no address');
+    resolve.match(noteFor({}));
+    const indexed = reads;
+    assert.ok(indexed > 0);
+    for (let i = 0; i < 5; i += 1) resolve.match(noteFor({ episodeId: `gone-${i}` }));
+    assert.equal(reads, indexed, 'later notes reuse the index');
+  });
+});
+
+describe('/archive/store sends feed and guid by the rule /queue uses', () => {
+  it('sends the same feed address and guid, keyed by exactly what it sends', () => {
+    const capture = { feedUrl: ' HTTPS://Feeds.Example.com/show.xml/ ', episodeGuid: ' g1 ', mediaUrl: 'https://cdn.example.com/a.mp3' };
+    const archiveBody = buildArchiveStoreInput(capture);
+    const note = makeSampleNote(capture);
+    const queueBody = buildQueueNotePayload(note, queueNoteKeys(note, {}));
+    assert.equal(archiveBody.feedUrl, 'https://feeds.example.com/show.xml');
+    assert.equal(archiveBody.guid, 'g1');
+    assert.equal(queueBody.feedUrl, archiveBody.feedUrl);
+    assert.equal(queueBody.guid, archiveBody.guid);
+    const sentKey = computeEpisodeKey({ feedUrl: archiveBody.feedUrl, guid: archiveBody.guid });
+    assert.equal(archiveBody.episodeKey, sentKey);
+    assert.equal(queueBody.episodeKey, sentKey);
   });
 });

@@ -1,6 +1,8 @@
 import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Tabs } from 'expo-router';
+import type { BottomTabHeaderProps } from 'expo-router/js-tabs';
+import { Header, getHeaderTitle } from 'expo-router/react-navigation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -47,6 +49,13 @@ const TAB_META: Record<
     iconFocused: 'ellipsis-horizontal',
   },
 };
+
+// Bottom tabs hand every header the launch window (SafeAreaProviderCompat.initialMetrics),
+// which never updates; without `layout` the header measures its own frame, so its height and
+// title width follow folds, unfolds and rotation.
+function renderTabHeader({ options, route }: BottomTabHeaderProps) {
+  return <Header {...options} title={getHeaderTitle(options, route.name)} />;
+}
 
 /**
  * Exact Downcast 6-Tab Mobile Navigation Layout:
@@ -151,6 +160,10 @@ export default function TabsLayout() {
         </View>
       )}
       screenOptions={{
+        header: renderTabHeader,
+        // A tab root has no back button. The default mode still reserves 80 pt a side for a
+        // labeled one, which with iPhone Duo's side bar leaves the title about 100 pt.
+        headerBackButtonDisplayMode: 'minimal',
         headerStyle: {
           backgroundColor: theme.colors.headerBackground,
         },

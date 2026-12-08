@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
@@ -38,15 +38,15 @@ export function VoiceSearchButton({
   size = 32,
 }: VoiceSearchButtonProps) {
   const [listening, setListening] = useState(false);
-  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const [pulseAnim] = useState(() => new Animated.Value(1));
   const listeningRef = useRef(false);
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
   const ownsSessionRef = useRef(false);
   // Set only when dictation paused the audio, so playback the user paused stays paused.
   const pausedPlaybackRef = useRef(false);
-  const onTranscriptRef = useRef(onTranscript);
-  onTranscriptRef.current = onTranscript;
+  // Native results always reach the latest `onTranscript` without re-subscribing.
+  const emitTranscript = useEffectEvent(onTranscript);
 
   const resumePlaybackAfterDictation = useCallback(() => {
     if (!pausedPlaybackRef.current) return;
@@ -84,7 +84,7 @@ export function VoiceSearchButton({
   useEffect(() => {
     const resultSub = addVoiceResultListener(({ text, isFinal }) => {
       if (!ownsSessionRef.current) return;
-      onTranscriptRef.current(text, isFinal);
+      emitTranscript(text, isFinal);
       if (isFinal) {
         ownsSessionRef.current = false;
         listeningRef.current = false;

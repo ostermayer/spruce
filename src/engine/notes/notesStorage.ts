@@ -56,7 +56,7 @@ import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 
 const NOTES_DB_NAME = 'pine_notes.db';
-const NOTES_SCHEMA_VERSION = 3;
+const NOTES_SCHEMA_VERSION = 5;
 export const PINE_NOTES_DIR_NAME = 'pine_notes';
 const CREDIT_KEY_FALLBACK_FILENAME = `${NOTES_CREDIT_KEY_STORAGE_KEY}.json`;
 const NOTES_PENDING_TOPUPS_KEY = 'pine_notes_pending_topups_v1';
@@ -140,6 +140,8 @@ async function getNotesDb(): Promise<SQLite.SQLiteDatabase> {
             local_md_filename TEXT,
             cost_micros INTEGER,
             cached_hit INTEGER NOT NULL DEFAULT 0,
+            is_private_feed INTEGER,
+            private_source_hash TEXT,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
           );
@@ -183,6 +185,20 @@ async function getNotesDb(): Promise<SQLite.SQLiteDatabase> {
               updated_at INTEGER NOT NULL
             );
           `);
+        }
+        if (version < 4) {
+          // NULL: a note made before its feed's privacy was recorded.
+          const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(episode_notes)');
+          if (!cols.some((c) => c.name === 'is_private_feed')) {
+            await db.execAsync('ALTER TABLE episode_notes ADD COLUMN is_private_feed INTEGER;');
+          }
+        }
+        if (version < 5) {
+          // NULL: a public note, or one made before its private source was recorded.
+          const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(episode_notes)');
+          if (!cols.some((c) => c.name === 'private_source_hash')) {
+            await db.execAsync('ALTER TABLE episode_notes ADD COLUMN private_source_hash TEXT;');
+          }
         }
         if (version < NOTES_SCHEMA_VERSION) {
           await db.execAsync(`PRAGMA user_version = ${NOTES_SCHEMA_VERSION};`);
@@ -232,6 +248,8 @@ interface EpisodeNoteRow {
   local_md_filename: string | null;
   cost_micros: number | null;
   cached_hit: number;
+  is_private_feed?: number | null;
+  private_source_hash?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -282,6 +300,8 @@ function mapNoteRow(row: EpisodeNoteRow): EpisodeNote {
     localMdFilename: row.local_md_filename ?? undefined,
     costMicros: row.cost_micros ?? undefined,
     cachedHit: Boolean(row.cached_hit),
+    isPrivateFeed: row.is_private_feed == null ? undefined : row.is_private_feed === 1,
+    privateSourceHash: row.private_source_hash ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -602,8 +622,8 @@ export const NotesStorage = {
           eta_seconds, error_message, summary, highlights_json, books_and_tools_json,
           people_and_orgs_json, links_json, figures_and_quotes_json, tags_json,
           transcript_json, ad_segments_json, notes_markdown, local_md_filename, cost_micros,
-          cached_hit, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          cached_hit, is_private_feed, private_source_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           episode_id = COALESCE(excluded.episode_id, episode_notes.episode_id),
           podcast_id = COALESCE(excluded.podcast_id, episode_notes.podcast_id),
@@ -635,6 +655,8 @@ export const NotesStorage = {
           local_md_filename = COALESCE(excluded.local_md_filename, episode_notes.local_md_filename),
           cost_micros = COALESCE(excluded.cost_micros, episode_notes.cost_micros),
           cached_hit = excluded.cached_hit,
+          is_private_feed = COALESCE(excluded.is_private_feed, episode_notes.is_private_feed),
+          private_source_hash = COALESCE(episode_notes.private_source_hash, excluded.private_source_hash),
           updated_at = excluded.updated_at`,
         [
           noteToPersist.id,
@@ -669,6 +691,8 @@ export const NotesStorage = {
           noteToPersist.localMdFilename ?? null,
           noteToPersist.costMicros ?? null,
           noteToPersist.cachedHit ? 1 : 0,
+          noteToPersist.isPrivateFeed === undefined ? null : Number(noteToPersist.isPrivateFeed),
+          noteToPersist.privateSourceHash ?? null,
           noteToPersist.createdAt,
           noteToPersist.updatedAt,
         ]

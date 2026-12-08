@@ -19,6 +19,7 @@ import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { ActionSheetModal, confirmAction } from '../../components/DowncastUI';
 import { PineLogo } from '../../components/PineLogo';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { READABLE_COLUMN } from '../../components/layoutMath';
 import { SuperSearchDivider } from '../../components/SuperSearchDivider';
 import { useSuperSearchTerms } from '../../components/useSuperSearch';
 import {
@@ -113,11 +114,10 @@ export default function PodcastsTabScreen() {
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const superSearchTerms = useSuperSearchTerms(filterQuery, !editMode);
 
-  useEffect(() => {
-    if (podcasts.length === 0 && editMode) {
-      setEditMode(false);
-    }
-  }, [podcasts.length, editMode]);
+  // Nothing left to edit: leave Edit mode in this render rather than after it paints.
+  if (podcasts.length === 0 && editMode) {
+    setEditMode(false);
+  }
 
   useEffect(() => {
     const id = setInterval(() => setNowTick((t) => t + 1), 60_000);
@@ -133,6 +133,7 @@ export default function PodcastsTabScreen() {
     [podcasts]
   );
 
+  const sortOrder = settings.podcastsSortOrder;
   const sections = useMemo(() => {
     const map = new Map<
       string,
@@ -183,12 +184,12 @@ export default function PodcastsTabScreen() {
     const list = matches.direct.map(toListItem);
 
     const sortList = (items: PodcastListItem[]) => {
-      if (editMode && settings.podcastsSortOrder === 'priority_asc') {
+      if (editMode && sortOrder === 'priority_asc') {
         return [...items].sort(
           (a, b) => a.podcast.settings.priority - b.podcast.settings.priority
         );
       }
-      switch (settings.podcastsSortOrder) {
+      switch (sortOrder) {
         case 'title_asc':
           return [...items].sort((a, b) =>
             a.podcast.title.localeCompare(b.podcast.title)
@@ -243,7 +244,7 @@ export default function PodcastsTabScreen() {
       });
     }
     return out;
-  }, [podcasts, episodes, filterQuery, superSearchTerms, settings.podcastsSortOrder, editMode]);
+  }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder, editMode]);
 
   const refreshedText = useMemo(
     () => formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll),
@@ -259,7 +260,7 @@ export default function PodcastsTabScreen() {
             Podcasts
           </Text>
           {podcasts.length > 0 ? (
-            <Text style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
+            <Text numberOfLines={1} style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
               {refreshedText}
             </Text>
           ) : null}
@@ -461,52 +462,55 @@ export default function PodcastsTabScreen() {
           emptyStatePadding,
         ]}
       >
-        <PineLogo size={92} rounded />
-        <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>
-          Welcome to Spruce
-        </Text>
-        <Text style={[styles.emptyBody, { color: theme.colors.textSecondary }]}>
-          Send your OPML directly from Downcast ("Send to Application → Spruce"),
-          search podcasts in the Add tab, or start with 4 popular shows below.
-        </Text>
-
-        <TouchableOpacity
-          activeOpacity={0.8}
-          onPress={() => router.push('/(tabs)/add')}
-          accessibilityRole="button"
-          style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
-        >
-          <Ionicons name="search" size={18} color={theme.colors.accentText} />
-          <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
-            Add Podcasts or Import OPML
+        {/* A readable column: on a wide window the text and buttons stop spanning it. */}
+        <View style={[READABLE_COLUMN, styles.emptyContent]}>
+          <PineLogo size={92} rounded />
+          <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>
+            Welcome to Spruce
           </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          activeOpacity={0.8}
-          disabled={addingStarters}
-          onPress={handleAddStarterPodcasts}
-          accessibilityRole="button"
-          accessibilityState={{ disabled: addingStarters, busy: addingStarters }}
-          style={[
-            styles.secondaryBtn,
-            {
-              backgroundColor: theme.colors.surface,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          {addingStarters ? (
-            <ActivityIndicator size="small" color={theme.colors.accent} />
-          ) : (
-            <Ionicons name="sparkles-outline" size={18} color={theme.colors.accent} />
-          )}
-          <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
-            {addingStarters
-              ? 'Subscribing to Starter Shows…'
-              : 'Quick Start: Add 4 Popular Podcasts'}
+          <Text style={[styles.emptyBody, { color: theme.colors.textSecondary }]}>
+            Send your OPML directly from Downcast (“Send to Application → Spruce”),
+            search podcasts in the Add tab, or start with 4 popular shows below.
           </Text>
-        </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => router.push('/(tabs)/add')}
+            accessibilityRole="button"
+            style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
+          >
+            <Ionicons name="search" size={18} color={theme.colors.accentText} />
+            <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+              Add Podcasts or Import OPML
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.8}
+            disabled={addingStarters}
+            onPress={handleAddStarterPodcasts}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: addingStarters, busy: addingStarters }}
+            style={[
+              styles.secondaryBtn,
+              {
+                backgroundColor: theme.colors.surface,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            {addingStarters ? (
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+            ) : (
+              <Ionicons name="sparkles-outline" size={18} color={theme.colors.accent} />
+            )}
+            <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+              {addingStarters
+                ? 'Subscribing to Starter Shows…'
+                : 'Quick Start: Add 4 Popular Podcasts'}
+            </Text>
+          </TouchableOpacity>
+        </View>
       </View>
     );
   }
@@ -565,7 +569,7 @@ export default function PodcastsTabScreen() {
                   textAlign: 'center',
                 }}
               >
-                No podcasts matching "{filterQuery.trim()}".
+                No podcasts matching “{filterQuery.trim()}”.
               </Text>
             </View>
           ) : undefined
@@ -822,6 +826,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  emptyContent: { alignItems: 'center' },
   emptyTitle: {
     fontSize: 22,
     fontWeight: '700',

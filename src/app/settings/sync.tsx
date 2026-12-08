@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -84,21 +84,24 @@ export default function SyncBackupSettingsScreen() {
   const [testingGPodder, setTestingGPodder] = useState(false);
 
   // Sync local form state when backup restore changes settings
-  useEffect(() => {
-    setServerType(settings.gpodder.serverType);
-    setServerUrl(settings.gpodder.serverUrl);
-    setUsername(settings.gpodder.username);
-    setDeviceId(settings.gpodder.deviceId);
-    if (settings.gpodder.enabled) {
+  const saved = settings.gpodder;
+  const [formSource, setFormSource] = useState(saved);
+  if (
+    formSource.serverType !== saved.serverType ||
+    formSource.serverUrl !== saved.serverUrl ||
+    formSource.username !== saved.username ||
+    formSource.deviceId !== saved.deviceId ||
+    formSource.enabled !== saved.enabled
+  ) {
+    setFormSource(saved);
+    setServerType(saved.serverType);
+    setServerUrl(saved.serverUrl);
+    setUsername(saved.username);
+    setDeviceId(saved.deviceId);
+    if (saved.enabled) {
       setShowServerSync(true);
     }
-  }, [
-    settings.gpodder.serverType,
-    settings.gpodder.serverUrl,
-    settings.gpodder.username,
-    settings.gpodder.deviceId,
-    settings.gpodder.enabled,
-  ]);
+  }
 
   // ── Pear / Holepunch P2P Actions ────────────────────────────────────────────
   const handleCreatePearGroup = async () => {
