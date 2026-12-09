@@ -599,6 +599,8 @@ export class NotesApiError extends Error {
   readonly retryAfterSec?: number;
   readonly balanceMicros?: number;
   readonly requiredMicros?: number;
+  /** The server's own `error` code (`TOPUP_REFUNDED`): for rules only, never shown to people. */
+  readonly serverCode?: string;
 
   constructor(
     code: NotesApiErrorCode,
@@ -608,6 +610,7 @@ export class NotesApiError extends Error {
       retryAfterSec?: number;
       balanceMicros?: number;
       requiredMicros?: number;
+      serverCode?: string;
     }
   ) {
     super(message);
@@ -617,7 +620,21 @@ export class NotesApiError extends Error {
     this.retryAfterSec = opts?.retryAfterSec;
     this.balanceMicros = opts?.balanceMicros;
     this.requiredMicros = opts?.requiredMicros;
+    this.serverCode = opts?.serverCode;
   }
+}
+
+/** The `409` a top-up answers once Apple refunded it (`/topup/iap`, the Lightning status route). */
+const TOPUP_REFUNDED_CODE = 'TOPUP_REFUNDED';
+const CONFLICT_STATUS = 409;
+
+/** The top-up was refunded: it never credits any wallet, so it is not asked about again. */
+export function isRefundedTopupError(err: unknown): boolean {
+  return (
+    err instanceof NotesApiError &&
+    err.statusCode === CONFLICT_STATUS &&
+    err.serverCode === TOPUP_REFUNDED_CODE
+  );
 }
 
 /**
@@ -3679,15 +3696,17 @@ function throwForNotesError(
       retryAfterSec,
     });
   }
+  const serverCode = errCodeUpper || undefined;
   if (status === 404) {
-    throw new NotesApiError('NOT_FOUND', serverMsg, { statusCode: status });
+    throw new NotesApiError('NOT_FOUND', serverMsg, { statusCode: status, serverCode });
   }
   if (status === 400) {
-    throw new NotesApiError('INVALID_INPUT', serverMsg, { statusCode: status });
+    throw new NotesApiError('INVALID_INPUT', serverMsg, { statusCode: status, serverCode });
   }
   throw new NotesApiError('SERVER_ERROR', serverMsg, {
     statusCode: status,
     retryAfterSec,
+    serverCode,
   });
 }
 

@@ -20,6 +20,7 @@ import {
   noticeForPurchaseStatus,
   orderAppStoreProducts,
 } from './appStorePurchases';
+import { createReportedFinishes, ReportedFinishesStore } from './reportedFinishes';
 
 /** The StoreKit module (`modules/spruce-storekit`). */
 export interface AppStoreKit {
@@ -48,6 +49,8 @@ export interface AppStoreServiceDeps {
   exchange(creditKey: string, transaction: AppStoreTransaction): Promise<CreditedBalance>;
   /** Speaks a message with VoiceOver. */
   announce(text: string): void;
+  /** Transaction ids already reported finished, kept across launches (`reportedFinishes.ts`). */
+  finishedIds: ReportedFinishesStore;
 }
 
 export type AppStoreCatalog = 'loading' | 'ready' | 'unavailable';
@@ -113,7 +116,7 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     finish: (transactionId) => deps.storeKit.finishTransaction(transactionId),
     report: (transaction, outcome) => record(transaction.transactionId, outcome),
   });
-  const reportedFinishes = new Set<string>();
+  const reportedFinishes = createReportedFinishes(deps.finishedIds);
   let openSheets = 0;
   let noticeSeq = 0;
   let loadSeq = 0;
@@ -132,8 +135,8 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   const record = (transactionId: string, outcome: AppStoreCreditOutcome) => {
     const waiting = state.getState().awaitingKeyIds.filter((id) => id !== transactionId);
     // A purchase reported finished already has its credits. If its StoreKit finish failed it
-    // stays unfinished, and a later delivery (a retried finish, offline, the key removed)
-    // reports it again: it waits for nothing, and is never counted or announced twice.
+    // stays unfinished, and a later delivery (a retried finish, offline, the key removed, a
+    // restart) reports it again: it waits for nothing, and is never counted or announced twice.
     const reported = reportedFinishes.has(transactionId);
     if (outcome.result === 'needs_key' && !reported) waiting.push(transactionId);
     state.setState({ awaitingKeyIds: waiting });
@@ -151,6 +154,8 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   const credit = async (transaction: AppStoreTransaction) => {
     // Only Spruce's credit packs; anything else is left to whoever sells it.
     if (!isAppStoreCreditProduct(transaction.productId)) return;
+    // The purchases reported before a restart are known before any is reported again.
+    await reportedFinishes.ready();
     await creditor.credit(transaction);
   };
 

@@ -20,12 +20,12 @@ npm install --legacy-peer-deps
 
 ```bash
 npm run typecheck   # tsc --noEmit (tsconfig.json; excludes src/engine/__tests__)
-npm test            # compile tsconfig.test.json to .test-dist/, then node --test on ten files
+npm test            # compile tsconfig.test.json to .test-dist/, then node --test on sixteen files
 npx expo lint       # eslint.config.js; has a pre-existing baseline of errors (see below)
 npx expo-doctor     # dependency and config check
 ```
 
-`npm test` runs eight compiled TypeScript suites (`engine`, `v4v`, `notes`, `sync`, `playback`, `fixes-ui`, `discovery`, `native` in `src/engine/__tests__/`) and two plain JavaScript suites (`scripts/__tests__/patch-scripts.test.js`, `plugins/__tests__/withCarPlay.test.js`). On 2026-12-07: 709 tests, all passing. Two patch tests compile C with `xcrun`/`clang` and are skipped on machines without Xcode.
+`npm test` runs thirteen compiled TypeScript suites (`engine`, `v4v`, `notes` (which also runs `archive`), `appStorePurchases`, `sync`, `playback`, `fixes-ui`, `discovery`, `native`, `search`, `showNotes`, `captureServerStep`, `notesSchema` in `src/engine/__tests__/`) and three plain JavaScript suites (`scripts/__tests__/patch-scripts.test.js`, `plugins/__tests__/withCarPlay.test.js`, `plugins/__tests__/withCloudBackup.test.js`). On 2026-12-09: 812 tests, all passing. `notesSchema` runs on Node's built-in `node:sqlite` (Node 22.13 or later), which prints an experimental warning. Two patch tests compile C with `xcrun`/`clang` and are skipped on machines without Xcode.
 
 To add a TypeScript suite, add the source file to `tsconfig.test.json` `include` and the compiled path to the `test` script in `package.json`. Only pure modules (no Expo or React Native imports) can be tested this way.
 
@@ -35,7 +35,7 @@ notes-server tests (the folder is git-ignored and may be absent), from the repo 
 node --test notes-server/*.test.mjs
 ```
 
-On 2026-12-07: 188 tests, all passing, in about 17 s. The StoreKit tests need the `openssl` CLI.
+On 2026-12-09: 229 tests, all passing, in about 20 s. The StoreKit tests need the `openssl` CLI.
 
 Lint baseline: `npx expo lint` reports 0 errors and 56 warnings on 2026-12-07 (mostly `@typescript-eslint/array-type` and `react-hooks/exhaustive-deps`). Check that a change adds no new ones.
 

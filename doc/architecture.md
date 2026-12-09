@@ -145,7 +145,7 @@ A private feed URL (a subscriber feed with a token, a membership host, credentia
 | Caller | What it protects |
 |---|---|
 | `isPrivateFeedUrl` (`directoryService.ts`) | Podcast Index, iTunes and fyyd lookups for artwork and value blocks; the store's backfills |
-| `isPrivateEpisodeForNotes` (`notesModel.ts`) | Notes capture and the `/queue` payload (`noteCapture.ts`); stricter: any feed query string is private |
+| `isPrivateEpisodeForNotes` (`notesModel.ts`) | Notes capture (`noteCapture.ts`) and the `/queue` payload (`captureKeys.ts`); stricter: any feed query string is private |
 | `noteSharing.ts` | Obsidian export, Markdown share and clip quotes never include private feed or media URLs |
 | `shareUrls.ts` | Share sheets in the player, episode, podcast and playlist screens and the episode action sheet |
 
@@ -228,7 +228,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
 | Downloads | `transferPolicy.ts`, `downloadSlots.ts` | `downloadManager`, `downloadEpisode`, network listener in `initialize`, `refreshPodcast` |
 | Playback | `queueSelection.ts`, `startPosition.ts`, `playbackTransitions.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
-| Notes | `noteCapture.ts`, `archivePlayback.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts` | `notesService`, Notes tab search, Archive view, stream error recovery, credits modal |
+| Notes | `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts`, `storedNoteCapture.ts`, `captureServerStep.ts`, `notesSchema.ts`, `noteRows.ts`, `reportedFinishes.ts`, `archivePlayback.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts` | `notesService`, Notes tab search, Archive view, stream error recovery, credits modal |
 | Sync | `pearApply.ts`, `libraryState.ts`, `pendingEpisodeStates.ts`, `gpodderCredentials.ts`, `backupValidation.ts` | `applyRemotePearSnapshot`, `unsubscribeFromPodcast`, refresh and subscribe, `syncWithGPodder`, backup restore |
 | Utils | `shareUrls.ts`, `confirmationCopy.ts`, `playbackDisplay.ts`, `uiLabels.ts`, `showNotesDocument.ts`, `showNotesBuilder.ts`, `htmlTokenizer.ts` | Share sheets, confirm dialogs, player scrubber, transcript view, settings steppers, `ShowNotesView` (player and episode Notes) |
 | V4V | `zapProgress.ts` | `BoostZapModal` |

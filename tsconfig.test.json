@@ -91,6 +91,8 @@
     "src/engine/__tests__/native.test.ts",
     "src/engine/__tests__/sync.test.ts",
     "src/engine/__tests__/playback.test.ts",
-    "src/engine/__tests__/search.test.ts"
+    "src/engine/__tests__/search.test.ts",
+    "src/engine/__tests__/captureServerStep.test.ts",
+    "src/engine/__tests__/notesSchema.test.ts"
   ]
 }

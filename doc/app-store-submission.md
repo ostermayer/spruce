@@ -30,6 +30,7 @@ In **Business**, the Paid Apps Agreement must be **Active**, with the tax forms 
 - **Review screenshot:** each purchase needs one. Use a screenshot of the in-app credits sheet that shows the three packs (More → Notes & Transcripts → Add Credits). One screenshot can serve all three.
 - Availability: the same countries as the app (France stays off, see section 6).
 - When all three show **Ready to Submit**, open the 1.0.0 version page and select them under **In-App Purchases and Subscriptions**. The first purchases must go out with an app version.
+- **Refund notifications:** in **App Information → App Store Server Notifications**, set both the **Production Server URL** and the **Sandbox Server URL** to `https://spruceapp.fm/api/notes/iap/apple/notifications`, and choose **Version 2 Notifications**. Deploy the notes server first. No In-App Purchase key is needed: Apple signs each notification like a purchase. Until the URLs are set, a refunded pack keeps its credit (ADR-033). Sandbox notifications are acted on only while the sandbox switch in section 4 is on; otherwise the server answers `200` and ignores them.
 
 ## 4. Server during App Review
 
@@ -127,7 +128,7 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 
 ## 10. Open items
 
-- **Purchase code landed while this list was written** (2026-12-05). Checked then: the app sends `platform`, `productId`, the signed transaction (`receipt`) and a nominal `amountUsd` (`src/engine/notes/appStoreService.ts`); it sets no `appAccountToken` (`modules/spruce-storekit`). The server takes the credit from its own product table (`APPLE_IAP_PRODUCTS`), stores only `sha256("iap:ios:<transactionId>")` and a marker (`creditWalletOnce`), and logs only a fixed failure reason. If this changes, update the privacy policy and section 5.
+- **Purchase code landed while this list was written** (2026-12-05). Checked then: the app sends `platform`, `productId`, the signed transaction (`receipt`) and a nominal `amountUsd` (`src/engine/notes/appStoreService.ts`); it sets no `appAccountToken` (`modules/spruce-storekit`). The server takes the credit from its own product table (`APPLE_IAP_PRODUCTS`), stores only `sha256("iap:ios:<transactionId>")` and a marker (`creditWalletOnce`), and logs only a fixed failure reason. Since 2026-12-09 it also takes Apple's refund notifications: it keeps only the refund state on that marker and the ref hash and amount taken on the wallet, and logs only a fixed reason. If this changes, update the privacy policy and section 5.
 - **Service provider terms.** The policy says providers may use data only to do the work for us and protect it at least as well as the policy. Confirm this against each speech-to-text, AI, hosting and storage provider's API terms (retention, no training). In the code, only the backup speech-to-text slot has a zero-data-retention gate (`NOTES_BACKUP_ZDR_CONFIRMED`).
 - **BTCPay host.** The README says BTCPay is self-hosted. The policy says only "BTCPay Server, the payment software we use". Confirm who hosts it.
 - **Who we are.** The policy names "the developer who makes Spruce". Add a legal name (the App Store seller) if you want it for GDPR.

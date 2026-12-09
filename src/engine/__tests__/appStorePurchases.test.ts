@@ -18,12 +18,23 @@ import {
   orderAppStoreProducts,
   outcomeForCreditError,
 } from '../notes/appStorePurchases';
-import { exchangeIapTopupApi, NotesApiError, NotesFetchLike } from '../notes/notesModel';
+import {
+  exchangeIapTopupApi,
+  isRefundedTopupError,
+  NotesApiError,
+  NotesFetchLike,
+  pollTopupInvoiceStatusApi,
+} from '../notes/notesModel';
 import {
   AppStoreKit,
   AppStoreService,
   createAppStoreService,
 } from '../notes/appStoreService';
+import {
+  createReportedFinishes,
+  REPORTED_FINISHES_KEPT,
+  ReportedFinishesStore,
+} from '../notes/reportedFinishes';
 
 const KEY_A = `pine_${'a'.repeat(64)}`;
 const KEY_B = `pine_${'b'.repeat(64)}`;
@@ -612,8 +623,31 @@ interface ServiceHarness {
   onPass?: () => void;
 }
 
+/** Reported finishes kept in memory, as the notes database keeps them across launches. */
+interface MemoryFinishes {
+  store: ReportedFinishesStore;
+  /** What is saved now. */
+  ids: string[];
+  saves: number;
+}
+
+function memoryFinishes(initial: string[] = []): MemoryFinishes {
+  const memory: MemoryFinishes = { ids: [...initial], saves: 0, store: undefined as never };
+  memory.store = {
+    load: async () => [...memory.ids],
+    save: async (ids) => {
+      memory.saves += 1;
+      memory.ids = [...ids];
+    },
+  };
+  return memory;
+}
+
 /** The service with a fake StoreKit and wallet; key creation reports itself like notesService. */
-function serviceHarness(walletKey?: string): ServiceHarness {
+function serviceHarness(
+  walletKey?: string,
+  finishedIds: ReportedFinishesStore = memoryFinishes().store
+): ServiceHarness {
   const h = {
     walletKey,
     keysCreated: 0,
@@ -680,6 +714,7 @@ function serviceHarness(walletKey?: string): ServiceHarness {
       return { balanceMicros: 5_000_000 };
     },
     announce: (text) => h.announced.push(text),
+    finishedIds,
   });
   return h;
 }
@@ -1140,5 +1175,139 @@ describe('App Store packs: reports and replays after round 3', () => {
     assert.equal(h.service.state.getState().notice?.text, APP_STORE_COPY.retryLater.text);
     closeB();
     assert.equal(h.service.state.getState().notice, null);
+  });
+});
+
+describe('App Store packs: a refunded purchase', () => {
+  const refundedText = 'This purchase was refunded, so no credits were added.';
+
+  it('409 TOPUP_REFUNDED finishes with its own outcome and message', async () => {
+    const rec = recorder({ exchange: serverExchange(fetchAnswering(409, { error: 'TOPUP_REFUNDED' })) });
+    const outcome = await createAppStoreCreditor(rec.deps).credit(transaction('190'));
+    assert.deepEqual(outcome, { action: 'finish', result: 'refunded' });
+    assert.deepEqual(rec.applied, []);
+    assert.deepEqual(rec.finished, ['190']);
+    assert.deepEqual(noticeForCreditOutcome(outcome), { tone: 'warning', text: refundedText });
+    assert.doesNotMatch(refundedText, /Recovery Key/);
+  });
+
+  it('only a 409 with the refunded code reads as refunded', () => {
+    const refunded = new NotesApiError('SERVER_ERROR', 'x', { statusCode: 409, serverCode: 'TOPUP_REFUNDED' });
+    const claimed = new NotesApiError('SERVER_ERROR', 'x', { statusCode: 409, serverCode: 'TOPUP_ALREADY_CLAIMED' });
+    const otherStatus = new NotesApiError('SERVER_ERROR', 'x', { statusCode: 500, serverCode: 'TOPUP_REFUNDED' });
+    assert.equal(isRefundedTopupError(refunded), true);
+    assert.equal(isRefundedTopupError(claimed), false);
+    assert.equal(isRefundedTopupError(otherStatus), false);
+    assert.deepEqual(outcomeForCreditError(claimed), { action: 'finish', result: 'claimed_elsewhere' });
+    assert.deepEqual(outcomeForCreditError(otherStatus), { action: 'keep', result: 'retry_later' });
+  });
+
+  it('the Lightning status route answers a refunded top-up the same way', async () => {
+    const answer = pollTopupInvoiceStatusApi({
+      invoiceId: 'Abc123Invoice',
+      apiBaseUrl: 'https://notes.example.test/api/notes',
+      fetchImpl: fetchAnswering(409, { error: 'TOPUP_REFUNDED' }),
+    });
+    await assert.rejects(answer, (err) => isRefundedTopupError(err));
+  });
+
+  it('the service finishes it, counts no credit and says it was refunded', async () => {
+    const h = serviceHarness(KEY_A);
+    h.service.open();
+    h.unfinished = [transaction('191')];
+    const refunded = new NotesApiError('SERVER_ERROR', 'x', { statusCode: 409, serverCode: 'TOPUP_REFUNDED' });
+    h.exchangeGate = Promise.reject(refunded);
+    h.exchangeGate.catch(() => {});
+    await h.service.replay();
+    assert.deepEqual(h.finished, ['191']);
+    assert.equal(h.service.state.getState().creditedCount, 0);
+    assert.deepEqual(h.announced, [refundedText]);
+  });
+});
+
+describe('App Store packs: reported finishes survive a restart', () => {
+  it('a purchase reported before the restart is credited again but never counted or announced', async () => {
+    const saved = memoryFinishes();
+    const before = serviceHarness(KEY_A, saved.store);
+    before.finishAnswer = () => false;
+    before.unfinished = [transaction('200')];
+    before.service.open();
+    await before.service.replay();
+    await drain();
+    assert.deepEqual(before.announced, [creditedText]);
+    assert.deepEqual(saved.ids, ['200']);
+
+    // The app restarts: StoreKit still lists the purchase whose finish failed.
+    const after = serviceHarness(KEY_A, saved.store);
+    after.unfinished = [transaction('200')];
+    after.service.open();
+    await after.service.replay();
+    assert.deepEqual(after.finished, ['200']);
+    assert.equal(after.service.state.getState().creditedCount, 0);
+    assert.deepEqual(after.announced, []);
+  });
+
+  it('loads the reported ids before the first replay reports anything', async () => {
+    const gate = deferred<string[]>();
+    const store: ReportedFinishesStore = { load: () => gate.promise, save: async () => {} };
+    const h = serviceHarness(KEY_A, store);
+    h.unfinished = [transaction('201')];
+    h.service.open();
+    const replayed = h.service.replay();
+    await drain();
+    assert.deepEqual(h.exchanges, [], 'nothing is sent before the ids are known');
+    gate.resolve(['201']);
+    await replayed;
+    assert.deepEqual(h.finished, ['201']);
+    assert.deepEqual(h.announced, []);
+  });
+
+  it('a store that cannot load or save never blocks a credit', async () => {
+    const broken: ReportedFinishesStore = {
+      load: async () => {
+        throw new Error('database is locked');
+      },
+      save: async () => {
+        throw new Error('disk full');
+      },
+    };
+    const h = serviceHarness(KEY_A, broken);
+    h.unfinished = [transaction('202')];
+    h.service.open();
+    await h.service.replay();
+    await drain();
+    assert.deepEqual(h.finished, ['202']);
+    assert.equal(h.service.state.getState().creditedCount, 1);
+    assert.deepEqual(h.announced, [creditedText]);
+  });
+
+  it('keeps only the newest ids, oldest first, and reads back only strings', async () => {
+    const tooMany = Array.from({ length: REPORTED_FINISHES_KEPT + 3 }, (_, i) => `old-${i}`);
+    const memory = memoryFinishes();
+    memory.store.load = async () => [...tooMany, 7, '', null] as unknown as string[];
+    const finishes = createReportedFinishes(memory.store);
+    await finishes.ready();
+    assert.equal(finishes.has('old-0'), false, 'trimmed on load');
+    assert.equal(finishes.has(`old-${REPORTED_FINISHES_KEPT + 2}`), true);
+
+    finishes.add('new-1');
+    finishes.add('new-2');
+    await drain();
+    assert.equal(memory.ids.length, REPORTED_FINISHES_KEPT);
+    assert.deepEqual(memory.ids.slice(-2), ['new-1', 'new-2']);
+    assert.equal(memory.ids[0], 'old-5');
+    assert.equal(finishes.has('old-4'), false);
+  });
+
+  it('an id added before the load ends is kept with the loaded ones', async () => {
+    const gate = deferred<string[]>();
+    const memory = memoryFinishes();
+    memory.store.load = () => gate.promise;
+    const finishes = createReportedFinishes(memory.store);
+    finishes.add('early');
+    gate.resolve(['saved-1']);
+    await finishes.ready();
+    await drain();
+    assert.deepEqual(memory.ids, ['saved-1', 'early']);
   });
 });

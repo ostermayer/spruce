@@ -42,26 +42,25 @@ import {
   NOTES_PREFS_KEY,
   NOTES_WALLET_META_KEY,
   NoteAdSegment,
-  NoteHighlight,
-  NoteLink,
-  NoteQuote,
   NotesPreferences,
   NotesPricingInfo,
-  NoteStatus,
   NotesWalletState,
-  NoteTranscriptSegment,
   resolveUniqueObsidianFilename,
 } from './notesModel';
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
+import { migrateNotesDatabase } from './notesSchema';
+import { safeJsonParse, selectAllNotes, selectNote, upsertNoteRow } from './noteRows';
 
 const NOTES_DB_NAME = 'pine_notes.db';
-const NOTES_SCHEMA_VERSION = 5;
 export const PINE_NOTES_DIR_NAME = 'pine_notes';
 const CREDIT_KEY_FALLBACK_FILENAME = `${NOTES_CREDIT_KEY_STORAGE_KEY}.json`;
 const NOTES_PENDING_TOPUPS_KEY = 'pine_notes_pending_topups_v1';
 const NOTES_ARCHIVE_PREFS_KEY = 'pine_notes_archive_prefs_v1';
 const NOTES_ARCHIVE_CACHE_KEY = 'pine_notes_archive_cache_v1';
+const NOTES_APP_STORE_FINISHED_KEY = 'pine_notes_app_store_finished_v1';
+const UPSERT_KV_SQL =
+  'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value';
 
 export interface PendingTopupRecord {
   invoiceId: string;
@@ -87,123 +86,13 @@ function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
 async function getNotesDb(): Promise<SQLite.SQLiteDatabase> {
   if (dbInstance) return dbInstance;
   if (!initPromise) {
     initPromise = (async () => {
       const db = await SQLite.openDatabaseAsync(NOTES_DB_NAME);
       await db.execAsync('PRAGMA journal_mode = WAL;');
-      const verRow = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-      const version = verRow?.user_version ?? 0;
-
-      if (version < 1) {
-        await db.execAsync(`
-          CREATE TABLE IF NOT EXISTS episode_notes (
-            id TEXT PRIMARY KEY NOT NULL,
-            episode_key TEXT NOT NULL UNIQUE,
-            episode_id TEXT,
-            podcast_id TEXT,
-            podcast_title TEXT NOT NULL,
-            episode_title TEXT NOT NULL,
-            artwork_url TEXT,
-            feed_url TEXT NOT NULL,
-            episode_guid TEXT NOT NULL,
-            media_url TEXT NOT NULL,
-            transcript_url TEXT,
-            published_at INTEGER NOT NULL DEFAULT 0,
-            listened_at INTEGER NOT NULL DEFAULT 0,
-            duration_sec INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'pending_backfill',
-            job_id TEXT,
-            provider TEXT,
-            eta_seconds INTEGER,
-            error_message TEXT,
-            summary TEXT NOT NULL DEFAULT '',
-            highlights_json TEXT NOT NULL DEFAULT '[]',
-            books_and_tools_json TEXT NOT NULL DEFAULT '[]',
-            people_and_orgs_json TEXT NOT NULL DEFAULT '[]',
-            links_json TEXT NOT NULL DEFAULT '[]',
-            figures_and_quotes_json TEXT NOT NULL DEFAULT '[]',
-            tags_json TEXT NOT NULL DEFAULT '[]',
-            transcript_json TEXT NOT NULL DEFAULT '[]',
-            ad_segments_json TEXT NOT NULL DEFAULT '[]',
-            notes_markdown TEXT NOT NULL DEFAULT '',
-            local_md_filename TEXT,
-            cost_micros INTEGER,
-            cached_hit INTEGER NOT NULL DEFAULT 0,
-            is_private_feed INTEGER,
-            private_source_hash TEXT,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-          );
-
-          CREATE INDEX IF NOT EXISTS idx_episode_notes_status
-            ON episode_notes(status, listened_at DESC);
-
-          CREATE INDEX IF NOT EXISTS idx_episode_notes_listened
-            ON episode_notes(listened_at DESC, published_at DESC);
-
-          CREATE TABLE IF NOT EXISTS notes_kv (
-            key TEXT PRIMARY KEY NOT NULL,
-            value TEXT NOT NULL
-          );
-
-          CREATE TABLE IF NOT EXISTS ad_timestamps_cache (
-            cache_key TEXT PRIMARY KEY NOT NULL,
-            key_type TEXT NOT NULL,
-            ad_segments_json TEXT NOT NULL DEFAULT '[]',
-            updated_at INTEGER NOT NULL
-          );
-
-          PRAGMA user_version = ${NOTES_SCHEMA_VERSION};
-        `);
-      } else {
-        if (version < 2) {
-          const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(episode_notes)');
-          const hasAdSegmentsCol = cols.some((c) => c.name === 'ad_segments_json');
-          if (!hasAdSegmentsCol) {
-            await db.execAsync(
-              "ALTER TABLE episode_notes ADD COLUMN ad_segments_json TEXT NOT NULL DEFAULT '[]';"
-            );
-          }
-        }
-        if (version < 3) {
-          await db.execAsync(`
-            CREATE TABLE IF NOT EXISTS ad_timestamps_cache (
-              cache_key TEXT PRIMARY KEY NOT NULL,
-              key_type TEXT NOT NULL,
-              ad_segments_json TEXT NOT NULL DEFAULT '[]',
-              updated_at INTEGER NOT NULL
-            );
-          `);
-        }
-        if (version < 4) {
-          // NULL: a note made before its feed's privacy was recorded.
-          const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(episode_notes)');
-          if (!cols.some((c) => c.name === 'is_private_feed')) {
-            await db.execAsync('ALTER TABLE episode_notes ADD COLUMN is_private_feed INTEGER;');
-          }
-        }
-        if (version < 5) {
-          // NULL: a public note, or one made before its private source was recorded.
-          const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(episode_notes)');
-          if (!cols.some((c) => c.name === 'private_source_hash')) {
-            await db.execAsync('ALTER TABLE episode_notes ADD COLUMN private_source_hash TEXT;');
-          }
-        }
-        if (version < NOTES_SCHEMA_VERSION) {
-          await db.execAsync(`PRAGMA user_version = ${NOTES_SCHEMA_VERSION};`);
-        }
-      }
+      await migrateNotesDatabase(db);
 
       dbInstance = db;
       return db;
@@ -213,98 +102,6 @@ async function getNotesDb(): Promise<SQLite.SQLiteDatabase> {
     });
   }
   return initPromise;
-}
-
-interface EpisodeNoteRow {
-  id: string;
-  episode_key: string;
-  episode_id: string | null;
-  podcast_id: string | null;
-  podcast_title: string;
-  episode_title: string;
-  artwork_url: string | null;
-  feed_url: string;
-  episode_guid: string;
-  media_url: string;
-  transcript_url: string | null;
-  published_at: number;
-  listened_at: number;
-  duration_sec: number;
-  status: string;
-  job_id: string | null;
-  provider: string | null;
-  eta_seconds: number | null;
-  error_message: string | null;
-  summary: string;
-  highlights_json: string;
-  books_and_tools_json: string;
-  people_and_orgs_json: string;
-  links_json: string;
-  figures_and_quotes_json: string;
-  tags_json: string;
-  transcript_json: string;
-  ad_segments_json?: string | null;
-  notes_markdown: string;
-  local_md_filename: string | null;
-  cost_micros: number | null;
-  cached_hit: number;
-  is_private_feed?: number | null;
-  private_source_hash?: string | null;
-  created_at: number;
-  updated_at: number;
-}
-
-function mapNoteRow(row: EpisodeNoteRow): EpisodeNote {
-  const validStatus: NoteStatus =
-    row.status === 'ready' ||
-    row.status === 'queued' ||
-    row.status === 'processing' ||
-    row.status === 'failed' ||
-    row.status === 'pending_backfill'
-      ? row.status
-      : 'pending_backfill';
-
-  return {
-    id: row.id,
-    episodeKey: row.episode_key,
-    episodeId: row.episode_id ?? undefined,
-    podcastId: row.podcast_id ?? undefined,
-    podcastTitle: row.podcast_title,
-    episodeTitle: row.episode_title,
-    artworkUrl: row.artwork_url ?? undefined,
-    feedUrl: row.feed_url,
-    episodeGuid: row.episode_guid,
-    mediaUrl: row.media_url,
-    transcriptUrl: row.transcript_url ?? undefined,
-    publishedAt: row.published_at || 0,
-    listenedAt: row.listened_at || 0,
-    durationSec: row.duration_sec || 0,
-    status: validStatus,
-    jobId: row.job_id ?? undefined,
-    provider: row.provider ?? undefined,
-    etaSeconds: row.eta_seconds ?? undefined,
-    errorMessage: row.error_message ?? undefined,
-    summary: row.summary || '',
-    highlights: safeJsonParse<NoteHighlight[]>(row.highlights_json, []),
-    booksAndTools: safeJsonParse<string[]>(row.books_and_tools_json, []),
-    peopleAndOrgs: safeJsonParse<string[]>(row.people_and_orgs_json, []),
-    links: safeJsonParse<NoteLink[]>(row.links_json, []),
-    figuresAndQuotes: safeJsonParse<NoteQuote[]>(row.figures_and_quotes_json, []),
-    tags: safeJsonParse<string[]>(row.tags_json, []),
-    transcript: safeJsonParse<NoteTranscriptSegment[]>(row.transcript_json, []),
-    adSegments: normalizeAdSegments(
-      safeJsonParse<NoteAdSegment[]>(row.ad_segments_json, []),
-      row.duration_sec || undefined
-    ),
-    notesMarkdown: row.notes_markdown || '',
-    localMdFilename: row.local_md_filename ?? undefined,
-    costMicros: row.cost_micros ?? undefined,
-    cachedHit: Boolean(row.cached_hit),
-    isPrivateFeed: row.is_private_feed == null ? undefined : row.is_private_feed === 1,
-    privateSourceHash: row.private_source_hash ?? undefined,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -579,20 +376,11 @@ export async function clearPersistedCreditKey(): Promise<void> {
 
 export const NotesStorage = {
   async loadAllNotes(): Promise<EpisodeNote[]> {
-    const db = await getNotesDb();
-    const rows = await db.getAllAsync<EpisodeNoteRow>(
-      'SELECT * FROM episode_notes ORDER BY listened_at DESC, published_at DESC, created_at DESC'
-    );
-    return rows.map(mapNoteRow);
+    return selectAllNotes(await getNotesDb());
   },
 
   async getNoteById(idOrKey: string): Promise<EpisodeNote | null> {
-    const db = await getNotesDb();
-    const row = await db.getFirstAsync<EpisodeNoteRow>(
-      'SELECT * FROM episode_notes WHERE id = ? OR episode_key = ? OR episode_id = ? LIMIT 1',
-      [idOrKey, idOrKey, idOrKey]
-    );
-    return row ? mapNoteRow(row) : null;
+    return selectNote(await getNotesDb(), idOrKey);
   },
 
   async upsertNote(note: EpisodeNote): Promise<EpisodeNote> {
@@ -613,90 +401,7 @@ export const NotesStorage = {
     }
 
     await runSerialized(async () => {
-      const db = await getNotesDb();
-      await db.runAsync(
-        `INSERT INTO episode_notes (
-          id, episode_key, episode_id, podcast_id, podcast_title, episode_title,
-          artwork_url, feed_url, episode_guid, media_url, transcript_url,
-          published_at, listened_at, duration_sec, status, job_id, provider,
-          eta_seconds, error_message, summary, highlights_json, books_and_tools_json,
-          people_and_orgs_json, links_json, figures_and_quotes_json, tags_json,
-          transcript_json, ad_segments_json, notes_markdown, local_md_filename, cost_micros,
-          cached_hit, is_private_feed, private_source_hash, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          episode_id = COALESCE(excluded.episode_id, episode_notes.episode_id),
-          podcast_id = COALESCE(excluded.podcast_id, episode_notes.podcast_id),
-          podcast_title = excluded.podcast_title,
-          episode_title = excluded.episode_title,
-          artwork_url = COALESCE(excluded.artwork_url, episode_notes.artwork_url),
-          feed_url = excluded.feed_url,
-          episode_guid = excluded.episode_guid,
-          media_url = excluded.media_url,
-          transcript_url = COALESCE(excluded.transcript_url, episode_notes.transcript_url),
-          published_at = CASE WHEN excluded.published_at > 0 THEN excluded.published_at ELSE episode_notes.published_at END,
-          listened_at = CASE WHEN excluded.listened_at > 0 THEN excluded.listened_at ELSE episode_notes.listened_at END,
-          duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE episode_notes.duration_sec END,
-          status = excluded.status,
-          job_id = excluded.job_id,
-          provider = excluded.provider,
-          eta_seconds = excluded.eta_seconds,
-          error_message = excluded.error_message,
-          summary = excluded.summary,
-          highlights_json = excluded.highlights_json,
-          books_and_tools_json = excluded.books_and_tools_json,
-          people_and_orgs_json = excluded.people_and_orgs_json,
-          links_json = excluded.links_json,
-          figures_and_quotes_json = excluded.figures_and_quotes_json,
-          tags_json = excluded.tags_json,
-          transcript_json = excluded.transcript_json,
-          ad_segments_json = excluded.ad_segments_json,
-          notes_markdown = excluded.notes_markdown,
-          local_md_filename = COALESCE(excluded.local_md_filename, episode_notes.local_md_filename),
-          cost_micros = COALESCE(excluded.cost_micros, episode_notes.cost_micros),
-          cached_hit = excluded.cached_hit,
-          is_private_feed = COALESCE(excluded.is_private_feed, episode_notes.is_private_feed),
-          private_source_hash = COALESCE(episode_notes.private_source_hash, excluded.private_source_hash),
-          updated_at = excluded.updated_at`,
-        [
-          noteToPersist.id,
-          noteToPersist.episodeKey,
-          noteToPersist.episodeId ?? null,
-          noteToPersist.podcastId ?? null,
-          noteToPersist.podcastTitle,
-          noteToPersist.episodeTitle,
-          noteToPersist.artworkUrl ?? null,
-          noteToPersist.feedUrl,
-          noteToPersist.episodeGuid,
-          noteToPersist.mediaUrl,
-          noteToPersist.transcriptUrl ?? null,
-          noteToPersist.publishedAt || 0,
-          noteToPersist.listenedAt || 0,
-          noteToPersist.durationSec || 0,
-          noteToPersist.status,
-          noteToPersist.jobId ?? null,
-          noteToPersist.provider ?? null,
-          noteToPersist.etaSeconds ?? null,
-          noteToPersist.errorMessage ?? null,
-          noteToPersist.summary || '',
-          JSON.stringify(noteToPersist.highlights ?? []),
-          JSON.stringify(noteToPersist.booksAndTools ?? []),
-          JSON.stringify(noteToPersist.peopleAndOrgs ?? []),
-          JSON.stringify(noteToPersist.links ?? []),
-          JSON.stringify(noteToPersist.figuresAndQuotes ?? []),
-          JSON.stringify(noteToPersist.tags ?? []),
-          JSON.stringify(noteToPersist.transcript ?? []),
-          JSON.stringify(noteToPersist.adSegments ?? []),
-          noteToPersist.notesMarkdown || '',
-          noteToPersist.localMdFilename ?? null,
-          noteToPersist.costMicros ?? null,
-          noteToPersist.cachedHit ? 1 : 0,
-          noteToPersist.isPrivateFeed === undefined ? null : Number(noteToPersist.isPrivateFeed),
-          noteToPersist.privateSourceHash ?? null,
-          noteToPersist.createdAt,
-          noteToPersist.updatedAt,
-        ]
-      );
+      await upsertNoteRow(await getNotesDb(), noteToPersist);
     });
 
     return noteToPersist;
@@ -941,6 +646,23 @@ export const NotesStorage = {
         'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         [NOTES_PENDING_TOPUPS_KEY, JSON.stringify(next)]
       );
+    });
+  },
+
+  /** App Store transactions already reported finished (`reportedFinishes.ts`), oldest first. */
+  async loadReportedAppStoreFinishes(): Promise<string[]> {
+    const db = await getNotesDb();
+    const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
+      NOTES_APP_STORE_FINISHED_KEY,
+    ]);
+    const parsed = safeJsonParse<unknown>(row?.value, []);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  },
+
+  async saveReportedAppStoreFinishes(ids: string[]): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      await db.runAsync(UPSERT_KV_SQL, [NOTES_APP_STORE_FINISHED_KEY, JSON.stringify(ids)]);
     });
   },
 

@@ -22,20 +22,19 @@ import { isPrivateFeedUrl } from '../discovery/directoryService';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import {
   ARCHIVED_COPY_CAPTURE_NOTICE,
-  backfillEstimateInput,
-  buildArchiveStoreInput,
-  buildQueueNotePayload,
-  captureInputForStoredNote,
-  findCopyBeforeArchiving,
   getNotesCaptureBlock,
   hasJobInFlight,
-  isPrivateFeedCapture,
-  LibraryCapture,
   opensNoteAsIs,
-  queueNoteKeys,
-  recapturedNote,
-  withPrivateSource,
 } from './noteCapture';
+import { buildArchiveStoreInput, isPrivateFeedCapture, queueNoteKeys, withPrivateSource } from './captureKeys';
+import { findCopyBeforeArchiving, LibraryCapture } from './captureArchiveMatch';
+import {
+  backfillEstimateInput,
+  captureInputForStoredNote,
+  fallbackNoteMediaUrl,
+  recapturedNote,
+} from './storedNoteCapture';
+import { runCaptureServerStep } from './captureServerStep';
 import { libraryResolverCache, NoteLibraryResolver } from './noteLibraryMatch';
 import { buildClipQuoteShareMessage, resolveExportMarkdown } from './noteSharing';
 import { keepLocalArchiveDetails } from './archiveShows';
@@ -75,6 +74,7 @@ import {
   isPodcastExcludedFromNotes,
   isPrivateEpisodeForNotes,
   isPrivateNoteSource,
+  isRefundedTopupError,
   isRetryableNotesError,
   isValidAudioHash,
   listArchivedEpisodesApi,
@@ -96,6 +96,7 @@ import {
   queueEpisodeNoteApi,
   removeArchivedEpisodeApi,
   searchNotesHybridPure,
+  ServerNoteContent,
   resolveStoredNotesPreferences,
   shouldAutoQueueEpisodeForNotes,
   toggleExcludedFeedUrl,
@@ -143,6 +144,11 @@ export interface EpisodeCaptureInput {
   isPrivateFeed?: boolean;
   /** A stored note's private source (`withPrivateSource`; Retry, backfill). */
   privateSourceHash?: string;
+  /**
+   * A stored note's current library link, refused only for the key `/queue` sends (Retry,
+   * backfill; `captureInputForStoredNote`): tried after a definite `/lookup` miss.
+   */
+  fallbackMediaUrl?: string;
   /** Optional local downloaded audio file path for O(1) DAI audio fingerprint hashing. */
   localFilePath?: string;
   /** Optional pre-computed 64-char hex audio fingerprint hash. */
@@ -507,8 +513,9 @@ function isPrivateSourceForSharing(note: EpisodeNote): boolean {
 
 /**
  * A stored note as a capture input (Retry, backfill): its own subscription's saved login, and
- * that show's episode's current audio link, as a private feed's signed links expire. Found as
- * the note's own subscription (`ownSubscription`), never the same show's other subscription.
+ * that show's episode's current audio link, as a private feed's signed links expire (a link
+ * that changes the key `/queue` sends comes as `fallbackMediaUrl`). Found as the note's own
+ * subscription (`ownSubscription`), never the same show's other subscription.
  */
 function captureInputFromNote(
   note: EpisodeNote,
@@ -1152,6 +1159,40 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     }
   };
 
+  /** Saves a note the server answered ready, with its episode-level ad timestamps. */
+  const saveServerReadyNote = async (note: EpisodeNote, server: ServerNoteContent): Promise<EpisodeNote> => {
+    const saved = await NotesStorage.upsertNote(applyServerNoteToLocal(note, server));
+    set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+    if (saved.adSegments && saved.adSegments.length > 0) {
+      // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!)
+      await persistCachedAdSegments({
+        episodeKey: saved.episodeKey,
+        matchType: 'episodeKey',
+        adSegments: saved.adSegments,
+      });
+    }
+    return saved;
+  };
+
+  /** Saves a note whose job runs on the server, and polls it until it settles. */
+  const saveInFlightNote = async (
+    note: EpisodeNote,
+    job: Pick<EpisodeNote, 'jobId' | 'provider' | 'etaSeconds'> & { status: 'queued' | 'processing' }
+  ): Promise<EpisodeNote> => {
+    const saved = await NotesStorage.upsertNote({
+      ...note,
+      status: job.status,
+      jobId: job.jobId,
+      provider: job.provider,
+      etaSeconds: job.etaSeconds,
+      errorMessage: undefined,
+      updatedAt: Date.now(),
+    });
+    set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+    syncJobPollingTimer();
+    return saved;
+  };
+
   const persistBalanceUpdate = async (
     expectedCreditKey: string | null | undefined,
     balanceMicros?: number,
@@ -1365,8 +1406,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             ) {
               await NotesStorage.removePendingTopup(rec.invoiceId);
             }
-          } catch {
-            // Keep persisted so next foreground/startup retries once online
+          } catch (err) {
+            // A refunded top-up never credits: stop asking. Any other failure keeps the record,
+            // so the next foreground or launch retries once online.
+            if (isRefundedTopupError(err)) {
+              await NotesStorage.removePendingTopup(rec.invoiceId).catch(() => {});
+            }
           }
         }
       } catch {
@@ -2125,107 +2170,45 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         );
       }
 
-      // A show saved with a login is private even when its feed URL looks public.
-      const queueKeys = queueNoteKeys(baseNote, input);
+      // A stored note's fresh link that changes the key `/queue` sends is tried only after a
+      // definite `/lookup` miss under its current key (`runCaptureServerStep`): the link Retry
+      // and backfill found (`captureInputForStoredNote`), else this capture's own.
+      const fallbackMediaUrl =
+        kept && fallbackNoteMediaUrl(kept, { ...input, mediaUrl: input.fallbackMediaUrl ?? input.mediaUrl });
+      // The note as sent, so a failure after a switch is saved with the new link.
+      let sentNote = baseNote;
 
       try {
-        // Step 1: Instant global deduplication cache lookup (sends ONLY `episodeKey`!)
-        const lookup = await lookupEpisodeNoteApi({
-          episodeKey: queueKeys.serverEpisodeKey,
-          creditKey: requestCreditKey,
-        });
-
-        if (lookup.status === 'ready') {
-          await persistBalanceUpdate(
-            requestCreditKey,
-            lookup.balanceMicros,
-            lookup.balanceUsd
-          );
-          if (isAutoCaptureAborted()) {
-            return existing ?? baseNote;
+        // `/lookup` sends only the episode key; `/queue` starts a paid job on a miss.
+        const result = await runCaptureServerStep(
+          { note: baseNote, fallbackMediaUrl },
+          {
+            lookup: (episodeKey) => lookupEpisodeNoteApi({ episodeKey, creditKey: requestCreditKey }),
+            queue: (payload) => queueEpisodeNoteApi({ creditKey: requestCreditKey, payload }),
+            // A show saved with a login is private even when its feed URL looks public.
+            keys: (note) => queueNoteKeys(note, input),
+            isAborted: isAutoCaptureAborted,
+            onSwitch: (note) => {
+              sentNote = note;
+            },
           }
-          const readyNote = applyServerNoteToLocal(baseNote, lookup.note);
-          const saved = await NotesStorage.upsertNote(readyNote);
-          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-          if (saved.adSegments && saved.adSegments.length > 0) {
-            // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!)
-            await persistCachedAdSegments({
-              episodeKey: saved.episodeKey,
-              matchType: 'episodeKey',
-              adSegments: saved.adSegments,
-            });
-          }
-          return saved;
+        );
+        if (result.via === 'aborted') return existing ?? baseNote;
+        const { answer, note } = result;
+        if (answer.status === 'ready') {
+          await persistBalanceUpdate(requestCreditKey, answer.balanceMicros, answer.balanceUsd);
         }
-
-        if (lookup.status === 'queued' || lookup.status === 'processing') {
-          if (isAutoCaptureAborted()) {
-            return existing ?? baseNote;
-          }
-          const pending: EpisodeNote = {
-            ...baseNote,
-            status: lookup.status,
-            jobId: lookup.jobId,
-            provider: lookup.provider,
-            etaSeconds: lookup.etaSeconds,
-            errorMessage: undefined,
-            updatedAt: Date.now(),
-          };
-          const saved = await NotesStorage.upsertNote(pending);
-          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-          syncJobPollingTimer();
-          return saved;
-        }
-
-        // Re-check mid-flight exclusion / auto-capture toggle BEFORE submitting a paid queue job!
-        if (isAutoCaptureAborted()) {
-          return existing ?? baseNote;
-        }
-
-        // Step 2: Cache miss -> queue a real-time speech-to-text + language-model job
-        const queued = await queueEpisodeNoteApi({
-          creditKey: requestCreditKey,
-          payload: buildQueueNotePayload(baseNote, queueKeys),
-        });
-
-        if (queued.status === 'ready') {
-          await persistBalanceUpdate(
-            requestCreditKey,
-            queued.balanceMicros,
-            queued.balanceUsd
-          );
-          const readyNote = applyServerNoteToLocal(baseNote, queued.note);
-          const saved = await NotesStorage.upsertNote(readyNote);
-          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-          if (saved.adSegments && saved.adSegments.length > 0) {
-            await persistCachedAdSegments({
-              episodeKey: saved.episodeKey,
-              matchType: 'episodeKey',
-              adSegments: saved.adSegments,
-            });
-          }
-          return saved;
-        }
-
-        const inFlight: EpisodeNote = {
-          ...baseNote,
-          status: queued.status,
-          jobId: queued.jobId,
-          provider: queued.provider,
-          etaSeconds: queued.etaSeconds,
-          errorMessage: undefined,
-          updatedAt: Date.now(),
-        };
-        const saved = await NotesStorage.upsertNote(inFlight);
-        set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-        syncJobPollingTimer();
-        return saved;
+        // Re-check mid-flight exclusion / auto-capture toggle; a `/queue` job is paid, so kept.
+        if (result.via === 'lookup' && isAutoCaptureAborted()) return existing ?? baseNote;
+        return answer.status === 'ready'
+          ? await saveServerReadyNote(note, answer.note)
+          : await saveInFlightNote(note, answer);
       } catch (err) {
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
           await persistBalanceUpdate(requestCreditKey, err.balanceMicros ?? 0, 0);
           if (!options?.isAutoCapture) {
             await persistNoteUnlessDeleted(
-              { ...baseNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
+              { ...sentNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
               startDeleteGen
             );
           }
@@ -2235,7 +2218,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
         const msg = err instanceof Error ? err.message : String(err);
         await persistNoteUnlessDeleted(
-          { ...baseNote, status: 'failed', errorMessage: msg, updatedAt: Date.now() },
+          { ...sentNote, status: 'failed', errorMessage: msg, updatedAt: Date.now() },
           startDeleteGen
         );
         set({ lastError: msg });
@@ -2420,6 +2403,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           !isPodcastExcludedFromNotes(n.feedUrl, excludedFeeds)
       );
       // Quoted as `runBackfillForPending` sends each one: a private note under its private key.
+      // A quote is an estimate, so it stays on each note's current key; a capture that switches
+      // to a fresh link after a miss there (`runCaptureServerStep`) is a fresh job either way.
       // Every input is built in one synchronous pass, so one library serves the whole quote.
       const resolve = currentLibraryResolver();
       const inputs: BackfillEpisodeInput[] = pending.map((n) => {
@@ -2551,6 +2536,10 @@ export const appStoreCredits = createAppStoreService({
       amountUsd: nominalCreditUsd(transaction.productId),
     }),
   announce: (text) => AccessibilityInfo.announceForAccessibility(text),
+  finishedIds: {
+    load: () => NotesStorage.loadReportedAppStoreFinishes(),
+    save: (ids) => NotesStorage.saveReportedAppStoreFinishes(ids),
+  },
 });
 
 export function useAppStoreCredits<T>(selector: (state: AppStoreCreditsState) => T): T {

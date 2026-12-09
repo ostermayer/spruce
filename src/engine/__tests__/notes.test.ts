@@ -111,20 +111,16 @@ import {
   describeAiSearchPill,
   filterNotesByStatus,
 } from '../notes/notesListModel';
+import { getNotesCaptureBlock, hasJobInFlight, opensNoteAsIs } from '../notes/noteCapture';
+import { buildArchiveStoreInput, buildQueueNotePayload, queueNoteKeys, withPrivateSource } from '../notes/captureKeys';
 import {
   backfillEstimateInput,
-  buildArchiveStoreInput,
-  buildQueueNotePayload,
   captureInputForStoredNote,
-  getNotesCaptureBlock,
-  hasJobInFlight,
+  fallbackNoteMediaUrl,
   LibraryEpisodeLink,
-  opensNoteAsIs,
-  queueNoteKeys,
   recapturedNote,
   refreshedNoteMediaUrl,
-  withPrivateSource,
-} from '../notes/noteCapture';
+} from '../notes/storedNoteCapture';
 import { captureEpisodeKey, restoredEpisodeGuid } from '../notes/archiveIdentity';
 import { libraryNoteResolver, libraryResolverCache } from '../notes/noteLibraryMatch';
 import { buildClipQuoteShareMessage, resolveExportMarkdown } from '../notes/noteSharing';
@@ -3459,6 +3455,35 @@ describe('A capture of a stored note keeps it by one rule (recapturedNote)', () 
     assert.equal(kept.privateSourceHash, undefined);
     assert.equal(kept.feedUrl, SAMPLE_FEED_URL);
     assert.equal(kept.mediaUrl, moved);
+  });
+
+  it("never takes another subscription's link that differs only in its query", () => {
+    // Both keys drop the audio link's query, so they cannot tell a member's signed link from
+    // the public (or teaser) one, nor two members' tokens: only the subscription can.
+    const signed = 'https://cdn.example.com/members/ep1.mp3?token=member';
+    const memberNote = noteAt({ feedUrl: MEMBER_FEED, mediaUrl: signed, isPrivateFeed: true });
+    const sourced = withPrivateSource(memberNote, {});
+    for (const link of ['https://cdn.example.com/members/ep1.mp3', 'https://cdn.example.com/members/ep1.mp3?teaser=1']) {
+      const fromPublic = { ...publicCapture, mediaUrl: link };
+      assert.equal(queueNoteKeys({ ...sourced, mediaUrl: link }, {}).serverEpisodeKey, queueNoteKeys(sourced, {}).serverEpisodeKey);
+      const kept = recapturedNote(memberNote, fromPublic);
+      assert.equal(kept.mediaUrl, signed, link);
+      assert.equal(fallbackNoteMediaUrl(kept, fromPublic), undefined, link);
+    }
+    // Two member subscriptions of the same show: tokens a and b.
+    const noteA = noteAt({ feedUrl: `${SAMPLE_FEED_URL}?token=a`, mediaUrl: `${PUBLIC_LINK}?token=a`, isPrivateFeed: true });
+    const fromB = { feedUrl: `${SAMPLE_FEED_URL}?token=b`, episodeGuid: 'guid-1', mediaUrl: `${PUBLIC_LINK}?token=b` };
+    const keptA = recapturedNote(noteA, fromB);
+    assert.equal(keptA.mediaUrl, noteA.mediaUrl);
+    assert.equal(fallbackNoteMediaUrl(keptA, fromB), undefined);
+  });
+
+  it('takes a new query token from its own subscription, however its address is spelled', () => {
+    const memberNote = noteAt({ feedUrl: MEMBER_FEED, mediaUrl: MEMBER_LINK, isPrivateFeed: true });
+    const fresh = MEMBER_LINK.replace('sig=m', 'sig=n');
+    assert.equal(recapturedNote(memberNote, { ...memberCapture, mediaUrl: fresh }).mediaUrl, fresh);
+    const respelled = { ...memberCapture, feedUrl: MEMBER_FEED.replace('https:', 'http:'), mediaUrl: fresh };
+    assert.equal(recapturedNote(memberNote, respelled).mediaUrl, fresh);
   });
 });
 

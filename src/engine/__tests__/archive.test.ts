@@ -66,14 +66,9 @@ import {
   restoredCopyArchiveKey,
   restoredEpisodeGuid,
 } from '../notes/archiveIdentity';
-import {
-  archiveStoreIdentity,
-  buildArchiveStoreInput,
-  findArchivedCopyForCapture,
-  findCopyBeforeArchiving,
-  getNotesCaptureBlock,
-  isArchiveCopyCapture,
-} from '../notes/noteCapture';
+import { archiveStoreIdentity, buildArchiveStoreInput } from '../notes/captureKeys';
+import { findArchivedCopyForCapture, findCopyBeforeArchiving } from '../notes/captureArchiveMatch';
+import { getNotesCaptureBlock, isArchiveCopyCapture } from '../notes/noteCapture';
 import { archiveLibrary, libraryShowsForCopies } from '../notes/archiveLibrary';
 import { sameEpisodeIdentity } from '../notes/archiveCopyIndex';
 import { buildBacklogIndex, countsAsUnplayed, isBacklogEpisode } from '../library/backlog';

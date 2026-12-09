@@ -3,10 +3,10 @@
  *
  * A pack is a StoreKit consumable. The notes server verifies Apple's signed transaction and
  * credits the same anonymous wallet Lightning top-ups use. A transaction is finished only once
- * the server has credited it (or another wallet already has), so a paid purchase that is not
- * credited yet stays unfinished and StoreKit hands it back later.
+ * the server has credited it (or another wallet already has, or Apple refunded it), so a paid
+ * purchase that is not credited yet stays unfinished and StoreKit hands it back later.
  */
-import { DEFAULT_NOTES_PRICING, NotesApiError } from './notesModel';
+import { DEFAULT_NOTES_PRICING, isRefundedTopupError, NotesApiError } from './notesModel';
 
 export const APP_STORE_CREDIT_PRODUCT_IDS = [
   'com.spruceapp.player.credits.small',
@@ -25,8 +25,11 @@ const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
   'com.spruceapp.player.credits.large': 25,
 };
 
-/** The one conflict `/topup/iap` returns: `TOPUP_ALREADY_CLAIMED`. */
-const ALREADY_CLAIMED_STATUS = 409;
+/**
+ * The conflicts `/topup/iap` returns: `TOPUP_REFUNDED` (Apple refunded the purchase) or
+ * `TOPUP_ALREADY_CLAIMED` (another wallet holds it). Neither will ever credit this wallet.
+ */
+const CONFLICT_STATUS = 409;
 
 export interface AppStoreProduct {
   id: string;
@@ -56,6 +59,8 @@ export type AppStoreCreditOutcome =
   | { action: 'finish'; result: 'credited_other_key' }
   /** Another Recovery Key already holds this purchase: finish, crediting nothing here. */
   | { action: 'finish'; result: 'claimed_elsewhere' }
+  /** Apple refunded this purchase: finish, crediting nothing. */
+  | { action: 'finish'; result: 'refunded' }
   /** Not credited yet (offline, server error, not configured): keep, StoreKit replays it. */
   | { action: 'keep'; result: 'retry_later' }
   /** The device has no Recovery Key: keep, until the user restores one or adds a new one. */
@@ -78,6 +83,7 @@ export const APP_STORE_COPY = {
     tone: 'warning',
     text: 'This purchase was already added to another Recovery Key. Restore that key to use these credits.',
   },
+  refunded: { tone: 'warning', text: 'This purchase was refunded, so no credits were added.' },
   retryLater: { tone: 'info', text: 'Your purchase went through. Your credits will appear soon.' },
   pending: {
     tone: 'info',
@@ -138,9 +144,13 @@ export function orderAppStoreProducts(products: readonly AppStoreProduct[]): App
   );
 }
 
-/** What a failed credit call means for the transaction. Only a 409 lets it finish. */
+/**
+ * What a failed credit call means for the transaction. Only a 409 lets it finish: refunded,
+ * else claimed by another key (the only other conflict the server sends).
+ */
 export function outcomeForCreditError(err: unknown): AppStoreCreditOutcome {
-  if (err instanceof NotesApiError && err.statusCode === ALREADY_CLAIMED_STATUS) {
+  if (isRefundedTopupError(err)) return { action: 'finish', result: 'refunded' };
+  if (err instanceof NotesApiError && err.statusCode === CONFLICT_STATUS) {
     return { action: 'finish', result: 'claimed_elsewhere' };
   }
   return { action: 'keep', result: 'retry_later' };
@@ -152,6 +162,7 @@ export function noticeForCreditOutcome(outcome: AppStoreCreditOutcome): AppStore
   if (outcome.result === 'credited') return APP_STORE_COPY.credited;
   if (outcome.result === 'credited_other_key') return APP_STORE_COPY.creditedOtherKey;
   if (outcome.result === 'claimed_elsewhere') return APP_STORE_COPY.claimedElsewhere;
+  if (outcome.result === 'refunded') return APP_STORE_COPY.refunded;
   return APP_STORE_COPY.retryLater;
 }
 
