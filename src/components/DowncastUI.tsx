@@ -257,7 +257,7 @@ export function SegmentedBar<T extends string>({
   onChange,
   theme,
 }: {
-  options: Array<{ value: T; label: string }>;
+  options: { value: T; label: string }[];
   value: T;
   onChange: (next: T) => void;
   theme: PineTheme;

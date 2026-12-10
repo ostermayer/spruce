@@ -29,13 +29,13 @@ npx expo-doctor     # dependency and config check
 
 To add a TypeScript suite, add the source file to `tsconfig.test.json` `include` and the compiled path to the `test` script in `package.json`. Only pure modules (no Expo or React Native imports) can be tested this way.
 
-notes-server tests (the folder is git-ignored and may be absent), from the repo root:
+notes-server tests live in the private `spruce-server` repo (a sibling folder, `spruce podcast server`). From that repo's root:
 
 ```bash
 node --test notes-server/*.test.mjs
 ```
 
-On 2026-12-09: 229 tests, all passing, in about 20 s. The StoreKit tests need the `openssl` CLI.
+On 2026-12-10: 270 tests, all passing, in about 20 s. The StoreKit tests need the `openssl` CLI.
 
 Lint baseline: `npx expo lint` reports 0 errors and 56 warnings on 2026-12-07 (mostly `@typescript-eslint/array-type` and `react-hooks/exhaustive-deps`). Check that a change adds no new ones.
 

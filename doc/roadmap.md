@@ -10,7 +10,35 @@
 
 ## Planned work
 
-The repo has no feature plan. These are open threads that the code shows:
+### 1.0.1 (agreed with the owner on 2026-12-09)
+
+Found while testing the 1.0.0 TestFlight build:
+
+- **Swipe to unsubscribe.** On the Podcasts tab, the swipe shows one red **Unsubscribe** button for every show (full swipe allowed), with the existing confirmation. It removes the show and its downloads. **Delete Downloads** leaves the swipe; the show screen keeps **Delete All Downloads**. Today the swipe only deletes downloads, and only for shows that have some.
+- **Custom playback speeds.** One speed picker (slider, − and + in 0.05x steps, one-tap presets) for Settings → Playback Speed, a show's Playback Speed Override (with **Use Global**), and the player. Audio stays 0.5x–2x (expo-audio's ceiling), video up to 3x. Today Settings and show settings offer only fixed presets.
+- **Speed sheet fits.** The player's speed sheet clips its last row on a 6.3-inch iPhone. Move the **this show only** switch under the speed presets, show and flash the scroll bar, and fit the sheet without scrolling on that size.
+- **Credits bar.** The Notes tab shows the balance bar only at $1.00 or less, or with no credits.
+- **Credits & Spending page.** Reached from the Notes tab gear and More. Balance and **Add Credits**; Notes spending by month from each note's stored cost (tap a month for each episode); Archive's monthly cost, size and next renewal; top-ups saved on the device from 1.0.1. Built on the device only: the server keeps no charge history (privacy). Check whether paid "Ask Your Notes" answers return their cost to the app.
+- **No "Obsidian" in the app.** Notes are plain Markdown: the note screen keeps one **Share** button (the iOS share sheet with the `.md` file, where Obsidian, Files and Notes appear) and **Copy**; the **Obsidian** button and its `obsidian://new` link go, and so does `obsidian` in `LSApplicationQueriesSchemes`. Also reword the Notes tab "Obsidian Export Ready" alert and "Obsidian-ready .md files" copy, the Charcoal Dark theme subtitle ("obsidian surfaces"), and the website's "export to Obsidian".
+- **Zap payment check.** "Did the payment go through?" offers **Done** and **Try Again** (today **Mark Paid** and **Try Again**).
+- **Wallet buttons** (research of 2026-12-09, wallets' own source where open). Fix Phoenix: it strips `phoenix:` and parses the rest, so today's `phoenix:pay?invoice=<inv>` fails; use `phoenix:lightning:<inv>` (checked in ACINQ/phoenix `SceneDelegate.handleExternalURL`). Add Muun `muun:<inv>`, Glow (Breez, Spark) `glow:<inv>` and Blink `blink://<inv>`, plus their schemes in `LSApplicationQueriesSchemes` (at most 25 entries for apps linked on iOS 27). Remove Primal (its iOS app has no URL route that takes an invoice; reach it through NWC) and Breez (the legacy app is gone from the App Store; Breez on iOS is now Glow). Wallet of Satoshi `walletofsatoshi:lightning:<inv>` and Strike are confirmed only by other apps' code: test both on a device. "Spark" is a protocol, not an app; Wallet of Satoshi, Glow, Primal and Blink run on it. Bare `lightning:` opens an undefined wallet when several are installed, so it stays the fallback.
+- **Keysend zaps and amounts.** None of Phoenix, Muun, Glow, Wallet of Satoshi, Blink, Alby Go, Primal or Strike can send keysend from a link. For a show that lists only keysend recipients, say plainly that it needs Zeus or a wallet connected through NWC that supports keysend. A keysend link cannot carry an amount, message or TLV record: ZEUS's `handleAnything` opens Send with only the pubkey, and rejects `lightning:<pubkey>?amount=`. Show the amount to enter before Spruce switches to the wallet, not only as a flash during the switch.
+
+**Release 1.0.1 on all three stores** (owner, 2026-12-09): App Store, Android APK on GitHub releases, and Zapstore.
+
+- The live Android build is `v1.0.0` (GitHub release of 2026-12-05, `spruce-1.0.0-arm64-v8a.apk`, `versionCode` 1). It predates the App Store work (82b5e24, 1dce483, f44f6c5), so 1.0.1 brings those cross-platform fixes to Android too (private notes, refunds handling, release hardening).
+- Bump `version` to 1.0.1, `android.versionCode` to 2, and reset `ios.buildNumber` to 1. Add a `CHANGELOG.md` 1.0.1 entry (Zapstore reads its release notes from it).
+- Each 1.0.1 feature must work on Android: the notes editor library, the notes folders and file layout, swipe actions, the speed picker, the Credits & Spending page (Lightning top-ups only; StoreKit stays iOS-only).
+- The wallet list lives in three places: `LIGHTNING_WALLETS` (`value4value.ts`), iOS `LSApplicationQueriesSchemes` (`app.json`) and Android package-visibility queries (`APP_QUERY_SCHEMES` in `plugins/withCloudBackup.js`). Change all three together, ideally from one list. Android's `lightning:` chooser lets the user pick the wallet, so only iOS needs the named buttons to pick one.
+- `zapstore.yaml` copy: drop "Obsidian-ready" and keep Lightning wording (fine on Zapstore; the App Store copy stays free of it).
+- Build the arm64 release APK, sign it with the Spruce release key (see setup notes; never print the password), publish GitHub release `v1.0.1`, then `zsp publish` with the Spruce Nostr key (never print the nsec).
+- Test on a real Android device: wallet hand-off, background playback, notes editor, file sharing.
+
+### Later
+
+- **Nostr Wallet Connect (NIP-47).** Owner request, 2026-12-09. Spruce would pay zaps itself through the user's connected wallet: invoices and keysend with the Boostagram TLV (7629169) and split custom records, amounts filled in, and the result known without asking the user. Keysend is the optional NWC-04 extension (`pay_keysend` with `tlv_records`) since NIP-47 was cut back on 2026-08-01: Alby Hub, Zeus and LNbits support it; Primal and Spark-based wallets do not, so they pay invoice splits only. Pair through the NWC-07 `nostrnwc[+app]://connect?appname&appicon&callback` link (Alby Go, Primal) or a pasted connection string. Open points: the connection secret lives in the Keychain/Keystore and never syncs; the privacy policy and App Privacy answers change; check App Review rules on in-app crypto payments before shipping it in the iOS build.
+
+### Open threads that the code shows
 
 - **CarPlay entitlement.** `plugins/withCarPlay.js` adds `com.apple.developer.carplay-audio` only when `enableEntitlement` is true or `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1`. `app.json` sets it to `false` until Apple approves the request. See NAT-26 below.
 - **iOS App Store submission (1.0.0 build 2).** Build 1 was refused for private JavaScriptCore symbols in Bare Kit; iOS now runs Bare Kit on V8 (ADR-028). iOS sells credits through StoreKit 2 consumables as well as Lightning (ADR-029). France waits for its encryption declaration (ADR-030). The App Store Connect steps are in [app-store-submission.md](app-store-submission.md).
@@ -37,7 +65,7 @@ The repo has no feature plan. These are open threads that the code shows:
 | UI-52 | Playlist "Left" counts played episodes at full length. Does "Left" mean unplayed time, or time to play the whole list? |
 | D02 | STT spend is charged when the LLM step fails, and Retry pays STT again. Refund fully, or keep the transcript so a retry pays only the LLM part? |
 | D03 | Does a wallet pay again for an episode it already received, and for how long is re-delivery free? |
-| D04 | Should a feed that cannot be verified (too large, item dropped, datacenter-blocked) fall back to a media-keyed job? Better coverage, weaker defense against feed-key poisoning. |
+| D04 | Should a feed that cannot be verified (entry past the 64 MB read cap or over 2 MB (ADR-035), item dropped, datacenter-blocked) fall back to a media-keyed job? Better coverage, weaker defense against feed-key poisoning. |
 | D05 | Should URL-caused failures (bad media, drip feeds, out-of-range clips) keep a small fee? |
 | EAS | There is no `eas.json` and no EAS project id in `app.json`. Run `npx eas-cli@latest build:configure` before the first EAS build. |
 | NAT-26 | Is CarPlay in the first App Store release? If yes, get Apple's approval and set the entitlement in a production build profile. If no, consider turning the bridge off until then. |
@@ -51,6 +79,8 @@ The repo has no feature plan. These are open threads that the code shows:
 | Backend | BTCPay invoice metadata matches the wallet by a 16-hex `walletHashPrefix`. A key ground to collide with a victim's prefix could claim that victim's invoice if its id leaked. Top-up markers now use a full owner tag; invoices do not. |
 | Backend | Media-only episode keys drop the query string. New private-feed captures use the source-hashed v2 key (ADR-032), and since 2026-12-09 `/queue` and `/archive/store` refuse a v1 feed key of a private feed (`400 PRIVATE_FEED_NEEDS_UPDATE`, ADR-033). Data app 1.0.0 already stored for private feeds still sits under v1 keys anyone can compute; `/lookup` and the `/queue` cache hit serve a cached note by key alone, and 1.0.0's media-only private keys and query-token-only or login-only feeds cannot be told apart. Fix: verify provenance before serving a v1-keyed entry to a new wallet. |
 | Backend | An archive catalog entry can lose its owner after a link failure (needs a catalog sweep). |
+| Backend | Feed verification reads markup without an XML parser (review of 2026-12-09; unchanged by ADR-035, the whole-document parser behaves the same): `<item>`, `<guid>` and enclosure tags inside CDATA or comments count as live markup; `</item >` (white space before `>`) is not an end tag; a `>` or `/>` inside a quoted attribute of a start tag cuts the tag there; Atom `<source>` children count as the entry's own `<id>`/`<link>`; CDATA guids have entities expanded. Each lets a feed's own content pair a guid with a media URL a real XML parser would not, so only the feed's publisher (who can list any media anyway) or text a host embeds in show notes can use it. Fix with CDATA/comment-aware scanning and depth-aware entry fields. |
+| Backend | `/archive/store` has no per-wallet concurrency limit: one funded wallet can hold both upload slots with slow media (300 s download timeout) or all 8 feed-check slots with slow feeds (15 s each), so other listeners get `ARCHIVE_BUSY`. Add a per-wallet cap (1–2) for uploads and feed checks together. |
 | Backend | Two concurrent archive uploads can both pass the affordability check (wasted upload, no money lost). |
 | Backend | `text/plain` transcripts are not checked for a plausible length. Follower charge tokens are trimmed at 1000. Ad detection is not chunked past about 110k characters. |
 | Client | Queuing a backlog episode does not count as a touch ("Newest only"). |

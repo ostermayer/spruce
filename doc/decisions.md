@@ -488,3 +488,52 @@ Date: 2026-12-09.
 - A private note whose links change path recovers on its next Retry, backfill or capture, at the price of one more free `/lookup`, and never charges twice: the switch needs proof that nothing is cached or running under the old key.
 - A note whose own key changes with the path still keeps its old link: a private note without a GUID or without a feed is keyed locally by its audio path, so a new path is another note. The listener deletes it and captures the episode again, which never charges twice.
 - An automatic capture turned off during the first lookup stops before the second, as a hit there is billed.
+
+## ADR-035: Feed verification streams the feed and stops at the episode
+
+Date: 2026-12-09.
+
+**Context.** Before the server transcribes or archives an episode under a feed key, it confirms the episode in the show's public RSS or Atom feed (`verifyRssFeedEntry`), so nobody can poison the shared `feed:|guid:` cache. It buffered the whole feed with a 5 MB cap, so every larger feed failed with `FEED_VERIFICATION_FAILED` ("Could not confirm this episode in the podcast's public feed."). 11 of the top 39 US shows have feeds over 5 MB; the largest seen is 29.7 MB, and TBPN's is 8.2 MB with the newest episodes at the top. A bigger buffer would hold tens of megabytes per request.
+
+**Decision.**
+- Stream the feed through `safeFetchPublic`, with a new `consumeChunks` option, so the SSRF checks, pinned sockets, redirect checks and timeout stay in one place. `scanFeedEntries` (`feedEntryScan.mjs`) cuts the bytes into entries with the token rules of the whole-document parser, hands each complete one to the parser's own per-entry helpers, and stops at the first that carries the guid. The response is then destroyed, or its reader cancelled.
+- The root element picks the one tag that is cut: `<entry>` under an Atom `<feed>` (any prefix), `<item>` under any other root. The first version cut both tags and took whichever matching one closed first; CDATA text that looked like `<entry>` in one RSS item and `</entry>` in the next then made an "entry" that gave item 2's guid item 1's audio link, and an `<entry>` nested in an RSS item over 2 MB was accepted on its own. A feed with no root element in its first 2 MB fails closed; it never falls back to the other tag. The root is found by reading the prolog as XML reads it (`feedRoot.mjs`): a processing instruction names its target and ends at its first `?>`, a comment ends at its first `-->`, a DOCTYPE is followed by white space and ends at its first `>` outside quoted literals. The root's name must be an ASCII QName (a name start `[A-Za-z_]`, then `[A-Za-z0-9._-]`, at most one `:` between a non-empty prefix and a local part that also starts with a name start), ended by white space, `>` or `/`. The first version ended any `<!` at its first `>`, so a `>` in a DOCTYPE literal or internal subset (`<!DOCTYPE rss [<!ENTITY e "> <feed>">]><rss>`) faked the other root, and a root name was read only to 256 characters, so a longer one was misread and the answer depended on where the network split it. Whatever could hide or fake the root is now refused at once, a definite answer distinct from "not known yet", and nothing more is read: a DOCTYPE with an internal subset or a `<` outside its literals, any other `<!` declaration, a `<!doctype` without white space after it, a `<?` without a target, and a root name that is not an ASCII QName or is over 256 characters. So is a UTF-16 BOM at byte 0, and a NUL anywhere before the root: NUL is illegal in XML 1.0, and every UTF-16 or UTF-32 feed has one among its first characters. Without that rule a UTF-16BE root of CJK characters whose high bytes are ASCII letters read as an ASCII name (`00 3c 66 65 65 64 3e 00` as `<feed>`). A UTF-8 BOM is allowed. Entries and the channel header are read from the root's start tag on, so an `<item>` in a DOCTYPE literal, a comment or a processing instruction is never an entry, and a `<title>` there is never the channel title; the old parser read both. Real feeds do not use internal subsets, and a subset can declare entities that a full XML parser would expand, so reading past it would be a guess.
+- Only an entry still open at the end of a 64 KB slice is copied; one that closes in its slice is cut from it. The first version copied the rest of the slice at every start tag, about 3 s of CPU for 64 MB of `<item></item>`; now 0.3 s.
+- Stream errors and the deadline reach the scan through its next read. The pinned body keeps an `'error'` listener and is destroyed without an error at the deadline, so an abort while the scan is not reading can never be an unhandled `'error'` that kills the process.
+- Three limits: 64 MB read in all (`FEED_VERIFY_MAX_BYTES`, counted after any decompression the transport does), 2 MB per entry and for the channel header (`FEED_VERIFY_MAX_ENTRY_BYTES`), and 15 s for the whole fetch, as before. An entry over 2 MB is skipped unread, so a target inside one fails closed. A streamed body's declared `Content-Length` is not checked, because reading stops at the entry.
+- The scan reads raw bytes as latin1. Tag tokens are ASCII, UTF-8 never hides an ASCII byte inside a character, and a decoder never swallows one, so byte offsets find the same tokens as the decoded text. Only complete entries and the header are decoded.
+- `/archive/store` checked the feed before its upload cap, behind only the per-IP rate limit and a balance check of a fraction of a cent, and streaming raised each check's read budget from 5 MB to 64 MB. So its feed checks now take a slot of a server-wide cap of their own (8, `ARCHIVE_MAX_CONCURRENT_FEED_CHECKS`), and past it the route answers `503 ARCHIVE_BUSY` with `Retry-After: 10` before any fetch; `/queue` already verifies inside its admission caps (3 per wallet, 100 in all).
+
+**Consequences.**
+- Large feeds verify, usually after reading a small part (about 64 KB of TBPN's 8.2 MB). Memory per request is the header, one entry and a few bytes, whatever the feed size.
+- A stranger still cannot make the server download feeds for free: `/queue` and `/archive/store` check the wallet balance before the feed is fetched.
+- Answers match the old parser, checked for every guid on one-byte and random chunkings and on eight real feeds (five RSS up to 19.9 MB, three Atom), except here:
+  - An entry over 2 MB is skipped, so a later copy of its guid answers instead, and a guid only in an `<entry>` or `<id>` nested in such an RSS item is not found.
+  - A header over 2 MB gives no channel title.
+  - Only the root's entry tag is read. The old parser also took an `<entry>` in an RSS feed when no `<item>` matched, and preferred an `<item>` in an Atom feed.
+  - A feed with no root element in its first 2 MB fails.
+  - A DOCTYPE with an internal subset fails closed, and so does any other `<!` declaration before the root; a root name over 256 characters fails closed. The old parser read both.
+  - Entries are read only inside the root element; a root name that is not an ASCII QName fails closed (this includes UTF-16 feeds); `<!doctype` needs white space after it, and `<?` needs a PI target.
+  - A NUL byte or a UTF-16 BOM before the root fails closed.
+  - The header ends at the first entry's start tag. An element of the other tag that starts before it and closes after it no longer cuts the channel title's search, as it did in the old parser.
+  - Entries are lowercased one by one, so a Kelvin sign (U+212A) in a `<link>` tag name reads as `k` even when the feed holds a U+0130 elsewhere, which made the old parser lowercase only ASCII.
+- An episode past 64 MB of feed, or in an entry over 2 MB, still fails verification (roadmap D04).
+- The prolog and root are owner-controlled bytes, so a divergence there gives no power beyond what the owner already has; refusals keep the contract exact.
+- Accepted limit: a BOM-less UTF-16 feed whose first characters' bytes spell ASCII markup (U+3C66 U+6565 U+643E reads as `<feed>`) is read as that markup; its first NUL comes after the faked root. Such a document is not well-formed XML (character data before the root), and only the feed's owner can write a feed's first bytes. A real UTF-16 feed starts with `<` or white space, so a NUL sits in its first two bytes and it is refused.
+- `website/deploy.sh` and `website/bootstrap-server.sh` list the new modules (`feedEntryScan.mjs`, `feedRoot.mjs`); a release without them would not start.
+
+## ADR-036: iOS, Android and Zapstore ship in sync
+
+Date: 2026-12-09.
+
+**Context.** Spruce 1.0.0 went to Android (GitHub release `v1.0.0`, Zapstore) on 2026-12-05 and to App Review later, after more fixes (82b5e24, 1dce483, f44f6c5). The two platforms drifted: Android users lacked fixes that iOS had.
+
+**Decision.** The owner's rule (2026-12-09): iOS and Android/Zapstore are always in sync.
+- Every release has one version number and one feature set on the App Store, the Android APK on GitHub releases, and Zapstore, and ships on all three the same day.
+- Every feature is planned, built and tested for both platforms. A feature for one platform only is an exception the owner decides.
+- Allowed differences: payment rails (StoreKit on iOS, Lightning on both), store copy rules (no Lightning or Bitcoin in App Store text), and platform UI conventions.
+
+**Consequences.**
+- A release waits for the slower platform's build and checks; an App Review delay holds the Android release unless the owner says otherwise.
+- Android device testing is part of every release checklist.
+- 1.0.1 closes the 1.0.0 gap: Android gets the cross-platform fixes made for the App Store build.

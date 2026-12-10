@@ -36,7 +36,7 @@ import {
 } from '../../engine/utils/uiLabels';
 import { horizontalSafePadding } from '../../components/layoutMath';
 
-const SORT_OPTIONS: Array<{ value: PlaylistSortOrder; label: string }> = [
+const SORT_OPTIONS: { value: PlaylistSortOrder; label: string }[] = [
   { value: 'newest_first', label: 'Newest First' },
   { value: 'oldest_first', label: 'Oldest First' },
   { value: 'priority_then_newest', label: 'Podcast Priority, then Newest' },

@@ -66,15 +66,15 @@ const DELETE_PLAYED_LABELS: Record<AutoDeletePlayedMode, string> = {
   after_30d: 'After 30 Days',
 };
 
-const AUDIO_SPEED_OPTIONS: Array<number | null> = [
+const AUDIO_SPEED_OPTIONS: (number | null)[] = [
   null, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0,
 ];
 
-const VIDEO_SPEED_OPTIONS: Array<number | null> = [
+const VIDEO_SPEED_OPTIONS: (number | null)[] = [
   null, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
 ];
 
-const PRIORITY_OPTIONS: Array<{ val: number; label: string }> = [
+const PRIORITY_OPTIONS: { val: number; label: string }[] = [
   { val: 1, label: '1 — Highest Priority' },
   { val: 10, label: '10 — High' },
   { val: 25, label: '25 — Above Normal' },
@@ -83,9 +83,9 @@ const PRIORITY_OPTIONS: Array<{ val: number; label: string }> = [
   { val: 200, label: '200 — Lowest Priority' },
 ];
 
-const SKIP_INTERVAL_OPTIONS: Array<number | null> = [null, 5, 10, 15, 30, 45, 60, 90];
+const SKIP_INTERVAL_OPTIONS: (number | null)[] = [null, 5, 10, 15, 30, 45, 60, 90];
 
-const INTRO_OUTRO_OPTIONS: Array<number | null> = [
+const INTRO_OUTRO_OPTIONS: (number | null)[] = [
   null, 0, 10, 15, 20, 30, 45, 60, 90, 120, 180,
 ];
 
