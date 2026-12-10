@@ -1,4 +1,3 @@
-import React from 'react';
 import {
   ActivityIndicator,
   StyleSheet,
@@ -17,6 +16,7 @@ import {
   hasUsableCredits,
   NotesWalletState,
 } from '../../engine/notes/notesModel';
+import { shouldShowCreditsBar } from '../../engine/notes/creditsDisplay';
 import { hapticSelection } from '../../engine/utils/haptics';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { VoiceSearchButton } from '../VoiceSearchButton';
@@ -71,6 +71,7 @@ export function NotesHeader({
   onExportAll,
 }: NotesHeaderProps) {
   const hasCredits = hasUsableCredits(wallet);
+  const showCreditsStrip = shouldShowCreditsBar(wallet.creditKey ? wallet.balanceMicros : null);
   const aiPill = describeAiSearchPill(aiSearchEnabled, hasCredits);
   const attentionCount = counts.processing + counts.failed;
   const processingSummary = buildProcessingSummary(counts);
@@ -183,47 +184,49 @@ export function NotesHeader({
         </TouchableOpacity>
       ) : null}
 
-      {/* Credits strip */}
-      <TouchableOpacity
-        activeOpacity={0.8}
-        onPress={onOpenCredits}
-        accessibilityRole="button"
-        accessibilityLabel={
-          hasCredits
-            ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining. Add credits`
-            : 'Add credits'
-        }
-        style={[
-          styles.creditStrip,
-          {
-            backgroundColor: hasCredits ? theme.colors.surfaceElevated : theme.colors.surface,
-            borderColor: theme.colors.border,
-          },
-        ]}
-      >
-        <Text
-          numberOfLines={1}
+      {/* Credits strip (shown only when balance is low or wallet is empty) */}
+      {showCreditsStrip ? (
+        <TouchableOpacity
+          activeOpacity={0.8}
+          onPress={onOpenCredits}
+          accessibilityRole="button"
+          accessibilityLabel={
+            hasCredits
+              ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining. Add credits`
+              : 'Add credits'
+          }
           style={[
-            styles.creditNotice,
-            PINE_TYPOGRAPHY.tabular,
+            styles.creditStrip,
             {
-              color: hasCredits ? theme.colors.text : theme.colors.textSecondary,
-              fontWeight: hasCredits ? '600' : '500',
+              backgroundColor: hasCredits ? theme.colors.surfaceElevated : theme.colors.surface,
+              borderColor: theme.colors.border,
             },
           ]}
         >
-          {hasCredits
-            ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining${
-                isPollingJobs ? ' · Syncing…' : ''
-              }`
-            : 'Add credits to start transcribing'}
-        </Text>
-        <View style={[styles.creditCta, { backgroundColor: theme.colors.accent }]}>
-          <Text style={[styles.creditCtaText, { color: theme.colors.accentText }]}>
-            Add Credits
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.creditNotice,
+              PINE_TYPOGRAPHY.tabular,
+              {
+                color: hasCredits ? theme.colors.text : theme.colors.textSecondary,
+                fontWeight: hasCredits ? '600' : '500',
+              },
+            ]}
+          >
+            {hasCredits
+              ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining${
+                  isPollingJobs ? ' · Syncing…' : ''
+                }`
+              : 'Add credits to start transcribing'}
           </Text>
-        </View>
-      </TouchableOpacity>
+          <View style={[styles.creditCta, { backgroundColor: theme.colors.accent }]}>
+            <Text style={[styles.creditCtaText, { color: theme.colors.accentText }]}>
+              Add Credits
+            </Text>
+          </View>
+        </TouchableOpacity>
+      ) : null}
 
       {/* Export all (.md) or search hit count */}
       {isSearching ? (
