@@ -65,6 +65,7 @@ import {
 import { EpisodeActionSheet } from '../components/EpisodeActionSheet';
 import { ShowNotesView } from '../components/ShowNotesView';
 import { useShowNotes } from '../components/useShowNotes';
+import { openMyNotesForEpisode } from '../components/notes/myNotesNavigation';
 import { useSmartSpeedPreview } from '../components/useSmartSpeedPreview';
 import {
   SMART_SPEED_DESCRIPTIONS,
@@ -227,6 +228,7 @@ export default function PlayerScreen() {
   );
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const notesList = usePineNotesStore((s) => s.notes);
+  const personalNotesMap = usePineNotesStore((s) => s.personalNotes);
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
   const insets = useSafeAreaInsets();
@@ -1975,6 +1977,28 @@ export default function PlayerScreen() {
             accessibilityLabel="Bookmark Timestamp"
           >
             <Ionicons name="bookmark-outline" size={21} color={DC.textMuted} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            accessibilityRole="button"
+            onPress={() => {
+              haptic();
+              openMyNotesForEpisode(episode, podcast);
+            }}
+            hitSlop={8}
+            style={styles.bottomUtilBtn}
+            accessibilityLabel="My Notes"
+          >
+            <Ionicons
+              name="create-outline"
+              size={22}
+              color={
+                (existingEpisodeNote && personalNotesMap[existingEpisodeNote.episodeKey]) ||
+                personalNotesMap[noteKeyForEpisode(episode, podcast)]
+                  ? playerAccent
+                  : DC.textMuted
+              }
+            />
           </TouchableOpacity>
 
           <TouchableOpacity

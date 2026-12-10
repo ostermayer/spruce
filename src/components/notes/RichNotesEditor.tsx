@@ -2,8 +2,8 @@
 
 import React, { useEffect, useRef } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
-import StarterKit from '@tiptap/starter-kit';
-import Link from '@tiptap/extension-link';
+import { StarterKit } from '@tiptap/starter-kit';
+import { Link } from '@tiptap/extension-link';
 import { Markdown } from '@tiptap/markdown';
 
 export interface RichNotesEditorProps {

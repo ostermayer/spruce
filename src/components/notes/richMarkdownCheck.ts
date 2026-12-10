@@ -1,5 +1,5 @@
-import StarterKit from '@tiptap/starter-kit';
-import Link from '@tiptap/extension-link';
+import { StarterKit } from '@tiptap/starter-kit';
+import { Link } from '@tiptap/extension-link';
 import { MarkdownManager } from '@tiptap/markdown';
 import {
   hasUnsupportedRichMarkdown,
