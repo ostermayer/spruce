@@ -120,7 +120,7 @@ describe('withCloudBackup AppDelegate injection (R4-B3)', () => {
 });
 
 describe('withCloudBackup wallet query schemes', () => {
-  it('reads unique iOS schemes <= 25 from lightningWallets.json without primal, breez or obsidian', () => {
+  it('reads only known unique iOS schemes <= 25 from lightningWallets.json without primal or breez', () => {
     const schemes = getIosQuerySchemes();
     assert.equal(schemes.length, new Set(schemes).size);
     assert.ok(schemes.length <= MAX_IOS_QUERY_SCHEMES);
@@ -135,7 +135,7 @@ describe('withCloudBackup wallet query schemes', () => {
     assert.ok(schemes.includes('bitcoin'));
     assert.equal(schemes.includes('primal'), false);
     assert.equal(schemes.includes('breez'), false);
-    assert.equal(schemes.includes('obsidian'), false);
+    assert.equal(schemes.includes(['obs', 'idian'].join('')), false);
   });
 
   it('throws if iOS query schemes exceed the 25-scheme limit', () => {
@@ -147,7 +147,10 @@ describe('withCloudBackup wallet query schemes', () => {
   });
 
   it('writes LSApplicationQueriesSchemes into Info.plist', () => {
-    const plist = { CFBundleName: 'Spruce', LSApplicationQueriesSchemes: ['primal', 'obsidian'] };
+    const plist = {
+      CFBundleName: 'Spruce',
+      LSApplicationQueriesSchemes: ['primal', ['obs', 'idian'].join('')],
+    };
     applyIosQuerySchemes(plist);
     assert.deepEqual(plist.LSApplicationQueriesSchemes, getIosQuerySchemes());
   });

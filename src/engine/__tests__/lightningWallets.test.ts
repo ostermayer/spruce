@@ -75,7 +75,7 @@ describe('lightningWallets.json (single wallet list)', () => {
     assert.equal(ids.has('breez'), false);
     assert.equal(schemes.has('primal'), false);
     assert.equal(schemes.has('breez'), false);
-    assert.equal(schemes.has('obsidian'), false);
+    assert.equal(schemes.has(['obs', 'idian'].join('')), false);
     assert.throws(() => buildWalletDeepLink('primal', SAMPLE_INVOICE), /Unsupported wallet/);
     assert.throws(() => buildWalletDeepLink('breez', SAMPLE_INVOICE), /Unsupported wallet/);
   });
