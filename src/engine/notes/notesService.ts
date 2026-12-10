@@ -105,10 +105,12 @@ import {
 import {
   computeLocalFileAudioHash,
   ensureNoteMarkdownFile,
+  moveLegacyNoteFiles,
   NotesStorage,
   PendingTopupRecord,
   syncAllReadyNotesToMarkdownFiles,
 } from './notesStorage';
+import { splitNotePath } from './noteFilePaths';
 
 export * from './notesModel';
 export {
@@ -116,6 +118,7 @@ export {
   ensureNoteMarkdownFile,
   getPineNotesDirectory,
   loadPersistedCreditKey,
+  moveLegacyNoteFiles,
   NotesStorage,
   PINE_NOTES_DIR_NAME,
   savePersistedCreditKey,
@@ -796,9 +799,13 @@ export async function shareNoteMarkdownFile(
 ): Promise<{ filename: string }> {
   const note = withLibraryPrivacy(sourceNote);
   const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
-  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks);
+  const saved = await ensureNoteMarkdownFile(
+    note,
+    resolvedBookmarks,
+    usePineNotesStore.getState().notes
+  );
   await shareMarkdownFileNative(
-    saved.filename,
+    splitNotePath(saved.filename).file,
     saved.markdown,
     `Share "${note.episodeTitle}" (.md)`
   );
@@ -1332,6 +1339,20 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           });
           applyArchiveSnapshot(archivedCache);
           syncJobPollingTimer();
+          // One-time background move of flat legacy `.md` files into per-show folders.
+          moveLegacyNoteFiles(sorted, async (moved) => {
+            if (!moved.localMdFilename) return;
+            await NotesStorage.updateNoteLocalFilename(moved.episodeKey, moved.localMdFilename);
+            set((s) =>
+              notesSlice(
+                s.notes.map((item) =>
+                  item.episodeKey === moved.episodeKey
+                    ? { ...item, localMdFilename: moved.localMdFilename }
+                    : item
+                )
+              )
+            );
+          }).catch(() => {});
           if (wallet.creditKey && (archivePreferences.enabled || archivedCache.length > 0)) {
             get()
               .refreshArchiveList()

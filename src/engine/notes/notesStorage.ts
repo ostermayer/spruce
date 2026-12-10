@@ -21,7 +21,6 @@ import {
   ArchivePreferences,
   AUDIO_FP_SLICE_BYTES,
   BookmarkLike,
-  buildObsidianFilename,
   canonicalizeUrlWithoutQuery,
   computeAudioFingerprintHash,
   DEFAULT_ARCHIVE_PREFERENCES,
@@ -51,6 +50,13 @@ import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
 import { safeJsonParse, selectAllNotes, selectNote, upsertNoteRow } from './noteRows';
+import {
+  folderForNewNote,
+  noteFileName,
+  planNoteFileMoves,
+  relativeNotePath,
+  splitNotePath,
+} from './noteFilePaths';
 
 const NOTES_DB_NAME = 'pine_notes.db';
 export const PINE_NOTES_DIR_NAME = 'pine_notes';
@@ -116,41 +122,65 @@ export function getPineNotesDirectory(): Directory {
   return dir;
 }
 
+function resolveNoteFile(
+  rootDir: Directory,
+  storedPath: string
+): { parentDir: Directory; file: File; folder?: string; fileName: string } {
+  const { folder, file } = splitNotePath(storedPath);
+  const parentDir = folder ? new Directory(rootDir, folder) : rootDir;
+  return {
+    parentDir,
+    file: new File(parentDir, file),
+    folder,
+    fileName: file,
+  };
+}
+
+function ensureDirExists(dir: Directory): void {
+  if (!dir.exists) {
+    dir.create({ intermediates: true, idempotent: true });
+  }
+}
+
 /**
- * Resolves a collision-free filename inside `Documents/pine_notes/` for a note and
- * atomically writes its complete Obsidian-ready Markdown (`.md`) file.
+ * Resolves a collision-free relative path inside `Documents/pine_notes/<Show>/` for a note
+ * and atomically writes its complete Markdown (`.md`) file.
  */
 export async function writeNoteMarkdownFile(
   note: EpisodeNote,
-  bookmarks?: BookmarkLike[]
+  bookmarks?: BookmarkLike[],
+  others?: readonly EpisodeNote[]
 ): Promise<{ uri: string; filename: string; markdown: string }> {
-  const dir = getPineNotesDirectory();
-  const baseFilename = note.localMdFilename || buildObsidianFilename(note);
+  const rootDir = getPineNotesDirectory();
+  const basePath =
+    note.localMdFilename ||
+    relativeNotePath(folderForNewNote(note, others ?? []), noteFileName(note));
   const markdown = resolveExportMarkdown(note, bookmarks);
 
-  let filename = baseFilename;
-  let targetFile = new File(dir, filename);
+  let target = resolveNoteFile(rootDir, basePath);
+  ensureDirExists(target.parentDir);
+  let filename = target.folder ? relativeNotePath(target.folder, target.fileName) : target.fileName;
 
-  // Always verify episode_key ownership on existing files so two episodes sharing a
-  // sanitized title/date can NEVER overwrite each other's Obsidian `.md` file!
-  if (targetFile.exists) {
+  // Verify episode_key ownership on existing files so two episodes sharing a sanitized
+  // title/date can never overwrite each other's `.md` file.
+  if (target.file.exists) {
     try {
-      const existingContent = await targetFile.text();
+      const existingContent = await target.file.text();
       const uniqueName = resolveUniqueObsidianFilename(
-        baseFilename,
+        target.fileName,
         note.episodeKey,
         existingContent
       );
-      if (uniqueName !== filename) {
-        filename = uniqueName;
-        targetFile = new File(dir, filename);
+      if (uniqueName !== target.fileName) {
+        filename = target.folder ? relativeNotePath(target.folder, uniqueName) : uniqueName;
+        target = resolveNoteFile(rootDir, filename);
       }
     } catch {
       // Proceed with overwrite if unreadable
     }
   }
 
-  const tmpFile = new File(dir, `.${note.episodeKey.slice(0, 12)}.tmp`);
+  const tmpFile = new File(target.parentDir, `.${note.episodeKey.slice(0, 12)}.tmp`);
   try {
     if (tmpFile.exists) tmpFile.delete();
   } catch {
@@ -159,26 +189,27 @@ export async function writeNoteMarkdownFile(
   tmpFile.create({ overwrite: true });
   await tmpFile.write(markdown);
   try {
-    if (targetFile.exists) targetFile.delete();
+    if (target.file.exists) target.file.delete();
   } catch {
     // ignore
   }
-  await tmpFile.move(targetFile);
+  await tmpFile.move(target.file);
 
-  return { uri: targetFile.uri, filename, markdown };
+  return { uri: target.file.uri, filename, markdown };
 }
 
 export async function ensureNoteMarkdownFile(
   note: EpisodeNote,
-  bookmarks?: BookmarkLike[]
+  bookmarks?: BookmarkLike[],
+  others?: readonly EpisodeNote[]
 ): Promise<{ uri: string; filename: string; markdown: string }> {
   if (bookmarks && bookmarks.length > 0) {
-    return writeNoteMarkdownFile(note, bookmarks);
+    return writeNoteMarkdownFile(note, bookmarks, others);
   }
-  const dir = getPineNotesDirectory();
+  const rootDir = getPineNotesDirectory();
   // Private notes are rewritten so files saved by older versions lose their private URLs.
   if (note.localMdFilename && !isPrivateNoteSource(note)) {
-    const existing = new File(dir, note.localMdFilename);
+    const existing = resolveNoteFile(rootDir, note.localMdFilename).file;
     if (existing.exists) {
       const markdown = note.notesMarkdown?.trim()
         ? note.notesMarkdown
@@ -186,20 +217,79 @@ export async function ensureNoteMarkdownFile(
       return { uri: existing.uri, filename: note.localMdFilename, markdown };
     }
   }
-  return writeNoteMarkdownFile(note);
+  return writeNoteMarkdownFile(note, undefined, others);
 }
 
 export function deleteNoteMarkdownFile(filename: string | undefined): void {
   if (!filename) return;
   try {
-    const dir = getPineNotesDirectory();
-    const file = new File(dir, filename);
+    const rootDir = getPineNotesDirectory();
+    const { parentDir, file, folder } = resolveNoteFile(rootDir, filename);
     if (file.exists) {
       file.delete();
+    }
+    if (folder && parentDir.exists && parentDir.list().length === 0) {
+      parentDir.delete();
     }
   } catch {
     // Non-fatal cleanup error
   }
+}
+
+/**
+ * One-time crash-safe migration moving flat legacy `.md` files into per-show folders.
+ * Saves each note's updated `localMdFilename` only after its file exists at the target.
+ */
+export async function moveLegacyNoteFiles(
+  notes: EpisodeNote[],
+  save: (note: EpisodeNote) => Promise<void>
+): Promise<number> {
+  const moves = planNoteFileMoves(notes);
+  if (moves.length === 0) return 0;
+
+  const rootDir = getPineNotesDirectory();
+  const byKey = new Map(notes.map((n) => [n.episodeKey, n]));
+  let movedCount = 0;
+
+  for (const move of moves) {
+    const note = byKey.get(move.episodeKey);
+    if (!note) continue;
+    try {
+      const src = resolveNoteFile(rootDir, move.from);
+      let finalTo = move.to;
+      let dst = resolveNoteFile(rootDir, finalTo);
+      ensureDirExists(dst.parentDir);
+
+      if (dst.file.exists) {
+        const existingContent = await dst.file.text().catch(() => '');
+        if (existingContent.includes(`episode_key: "${note.episodeKey}"`)) {
+          try {
+            if (src.file.exists) src.file.delete();
+          } catch {
+            // ignore stale source cleanup error
+          }
+          await save({ ...note, localMdFilename: finalTo });
+          movedCount++;
+          continue;
+        }
+        const uniqueFile = resolveUniqueObsidianFilename(
+          dst.fileName,
+          note.episodeKey,
+          existingContent
+        );
+        finalTo = dst.folder ? relativeNotePath(dst.folder, uniqueFile) : uniqueFile;
+        dst = resolveNoteFile(rootDir, finalTo);
+      }
+
+      if (!src.file.exists) continue;
+      await src.file.move(dst.file);
+      await save({ ...note, localMdFilename: finalTo });
+      movedCount++;
+    } catch {
+      // Skip failing file so remaining notes still migrate safely.
+    }
+  }
+  return movedCount;
 }
 
 export async function syncAllReadyNotesToMarkdownFiles(
@@ -211,7 +301,7 @@ export async function syncAllReadyNotesToMarkdownFiles(
   for (const note of notes) {
     if (note.status !== 'ready') continue;
     try {
-      await writeNoteMarkdownFile(note, bookmarksByEpisodeKey?.[note.episodeKey]);
+      await writeNoteMarkdownFile(note, bookmarksByEpisodeKey?.[note.episodeKey], notes);
       count++;
     } catch {
       // Continue syncing remaining notes
@@ -383,13 +473,15 @@ export const NotesStorage = {
     return selectNote(await getNotesDb(), idOrKey);
   },
 
-  async upsertNote(note: EpisodeNote): Promise<EpisodeNote> {
+  async upsertNote(note: EpisodeNote, others?: readonly EpisodeNote[]): Promise<EpisodeNote> {
     let noteToPersist = note;
 
-    // Permanently save Obsidian-ready `.md` file whenever a note is ready
+    // Permanently save Markdown `.md` file whenever a note is ready
     if (note.status === 'ready') {
       try {
-        const written = await writeNoteMarkdownFile(note);
+        const peerNotes =
+          others ?? (note.localMdFilename ? undefined : await this.loadAllNotes());
+        const written = await writeNoteMarkdownFile(note, undefined, peerNotes);
         noteToPersist = {
           ...note,
           localMdFilename: written.filename,
@@ -405,6 +497,16 @@ export const NotesStorage = {
     });
 
     return noteToPersist;
+  },
+
+  async updateNoteLocalFilename(episodeKey: string, localMdFilename: string): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      await db.runAsync(
+        'UPDATE episode_notes SET local_md_filename = ? WHERE episode_key = ?',
+        [localMdFilename, episodeKey]
+      );
+    });
   },
 
   async deleteNote(idOrKey: string): Promise<void> {
