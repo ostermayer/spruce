@@ -7,8 +7,8 @@
  * Zero React Native / Expo imports so the rules stay unit-testable in Node.
  */
 
-import { Episode, Podcast } from '../../models/types';
-import { ArchiveCopyIndex, archiveCopyIndex, copyGuid, pairKey } from './archiveCopyIndex';
+import { Episode, Podcast, PodcastOverrideSettings } from '../../models/types';
+import { ArchiveCopyIndex, archiveCopyIndex, copyGuid, guidlessFeedCopies, pairKey } from './archiveCopyIndex';
 import {
   ArchiveLibrary,
   ShowIdentity,
@@ -18,9 +18,13 @@ import {
   libraryShowsForCopies,
   showKeysOf,
 } from './archiveLibrary';
-import { ArchivedEpisodeItem, computeEpisodeKey } from './notesModel';
+import { ArchivedEpisodeItem, computeEpisodeKey, computePrivateEpisodeKey, privateSourceUrl } from './notesModel';
 
 type EpisodeIdentity = Pick<Episode, 'id' | 'guid' | 'mediaUrl'>;
+/** An episode as copy matching sees it: what its keys are made from. */
+export type MatchedEpisode = EpisodeIdentity;
+/** A show as copy matching sees it: its feed and title, and the saved username its private key holds. */
+export type MatchedShow = ShowIdentity & { settings: Pick<PodcastOverrideSettings, 'username'> };
 
 /**
  * An episode downloaded back from the Archive whose feed no longer lists it has no original
@@ -60,6 +64,81 @@ export function captureEpisodeKey(input: { feedUrl?: string; episodeGuid?: strin
   );
 }
 
+/** Whether an episode's key is its feed key, which names it alone: it has a feed and a guid. */
+function hasFeedKey(feedUrl: string | undefined, guid: string | undefined): boolean {
+  return Boolean(feedUrl?.trim() && guid?.trim());
+}
+
+/**
+ * The capture's key when it names this episode alone: a restored copy's own key, or its feed
+ * key. Without a feed and a guid `captureEpisodeKey` is the v1 audio key, which episodes of a
+ * private feed share, so a copy under it is the capture's only by `ownsAudioKeyCopy`.
+ */
+export function exactCaptureKey(input: { feedUrl?: string; episodeGuid?: string; mediaUrl?: string }): string | undefined {
+  const namesEpisode = restoredGuidKey(input.episodeGuid) !== null || hasFeedKey(input.feedUrl, input.episodeGuid);
+  return namesEpisode ? captureEpisodeKey(input) : undefined;
+}
+
+/** Whether an audio link has a query, however empty: the v1 audio key drops it. */
+function hasQuery(mediaUrl: string): boolean {
+  return mediaUrl.split('#')[0].includes('?');
+}
+
+/** What ties a copy found under one of an episode's audio keys to the episode. */
+export interface AudioKeyClaim {
+  guid: string | undefined;
+  mediaUrl: string;
+}
+
+/** The keys a private feed's copy may be listed under without its feed, best first. */
+export type AudioKeyKind = 'private' | 'audio';
+const AUDIO_KEY_KINDS: readonly AudioKeyKind[] = ['private', 'audio'];
+
+/**
+ * Whether a copy found by its v1 audio key (`pine-ep-v1|media`, older builds) is the episode's.
+ * That key drops the link's query, so a private feed's episodes (`audio.mp3?ep=1&tok=…`, `?ep=2`)
+ * can share it. A copy that lists a guid is the episode with that guid. One without a guid is
+ * the episode's only when the key names exactly this file: its link has no query. Titles do not
+ * tell episodes apart ("Bonus", "Trailer" repeat in member feeds), so they are never used.
+ */
+export function ownsAudioOnlyCopy(copy: Pick<ArchivedEpisodeItem, 'guid'>, claim: AudioKeyClaim): boolean {
+  const listedGuid = copy.guid?.trim();
+  if (listedGuid) return listedGuid === claim.guid?.trim();
+  return !hasQuery(claim.mediaUrl);
+}
+
+/**
+ * Whether a copy found under one of the episode's audio keys is the episode's: its private key
+ * (`computePrivateEpisodeKey`), or the v1 audio key of a copy archived before private keys.
+ * Neither key names a feed and another show may list the same audio, so a copy that lists a
+ * feed is that feed's: it is matched by feed and guid (`byFeedGuid`), never here. A copy that
+ * lists a guid must list this episode's. A private key hashes the episode's guid when it has
+ * one, so it names the episode alone; without one (no `|gid:`) it is the source and the audio
+ * address without its query, which the feed's episodes can share, so the v1 rule decides.
+ */
+export function ownsAudioKeyCopy(copy: ArchivedEpisodeItem, claim: AudioKeyClaim, kind: AudioKeyKind): boolean {
+  if (copy.feedUrl) return false;
+  const keyNamesEpisode = kind === 'private' && Boolean(claim.guid?.trim());
+  if (keyNamesEpisode && !copy.guid?.trim()) return true;
+  return ownsAudioOnlyCopy(copy, claim);
+}
+
+/**
+ * A private feed's copies under the episode's audio keys that are its own (`ownsAudioKeyCopy`),
+ * private key first; `keyOf` hashes a key only when asked. Library matching and capture both
+ * take such copies from here, so they agree on each one.
+ */
+export function* audioKeyCopies(
+  index: ArchiveCopyIndex,
+  claim: AudioKeyClaim,
+  keyOf: (kind: AudioKeyKind) => string
+): Generator<ArchivedEpisodeItem> {
+  for (const kind of AUDIO_KEY_KINDS) {
+    const copy = index.byKey.get(keyOf(kind));
+    if (copy && ownsAudioKeyCopy(copy, claim, kind)) yield copy;
+  }
+}
+
 /** The guid an episode's archive key hashes; the store uses the episode ID when a feed has none. */
 function episodeGuid(episode: EpisodeIdentity): string {
   return (episode.guid || episode.id).trim();
@@ -76,14 +155,34 @@ interface CachedEpisodeKey {
  * A cached key is used only while the episode's guid and media are unchanged.
  */
 const episodeKeyCache = new Map<string, CachedEpisodeKey>();
+/** A private feed's key for each episode (`computePrivateEpisodeKey`), by episode ID and source. */
+const privateKeyCache = new Map<string, CachedEpisodeKey>();
+
+function memoizedKey(
+  cache: Map<string, CachedEpisodeKey>,
+  cacheKey: string,
+  episode: EpisodeIdentity,
+  compute: () => string
+): string {
+  const cached = cache.get(cacheKey);
+  if (cached?.guid === episode.guid && cached.mediaUrl === episode.mediaUrl) return cached.key;
+  const key = compute();
+  cache.set(cacheKey, { guid: episode.guid, mediaUrl: episode.mediaUrl, key });
+  return key;
+}
 
 function cachedEpisodeKey(episode: EpisodeIdentity, feedUrl: string | undefined): string {
-  const cacheKey = pairKey(episode.id, feedUrl ?? '');
-  const cached = episodeKeyCache.get(cacheKey);
-  if (cached?.guid === episode.guid && cached.mediaUrl === episode.mediaUrl) return cached.key;
-  const key = computeEpisodeKey({ feedUrl, guid: episodeGuid(episode), mediaUrl: episode.mediaUrl });
-  episodeKeyCache.set(cacheKey, { guid: episode.guid, mediaUrl: episode.mediaUrl, key });
-  return key;
+  return memoizedKey(episodeKeyCache, pairKey(episode.id, feedUrl ?? ''), episode, () =>
+    computeEpisodeKey({ feedUrl, guid: episodeGuid(episode), mediaUrl: episode.mediaUrl })
+  );
+}
+
+/** Its source is the one a capture of the episode uses (`privateSourceUrl`): its show's feed and username. */
+function cachedPrivateKey(episode: EpisodeIdentity, podcast: MatchedShow | undefined): string {
+  const sourceUrl = privateSourceUrl(podcast?.feedUrl, episode.mediaUrl, podcast?.settings.username);
+  return memoizedKey(privateKeyCache, pairKey(episode.id, sourceUrl), episode, () =>
+    computePrivateEpisodeKey({ mediaUrl: episode.mediaUrl, guid: episodeGuid(episode), sourceUrl }).episodeKey
+  );
 }
 
 /** The key the Archive and Notes use for a library episode. */
@@ -98,30 +197,59 @@ interface CopyMatch {
 }
 
 /**
- * Copies tied to the episode by key or feed, best first: the exact key, then the same feed
- * identity and guid (http or https), then a re-hash with each other address of a copy listed
- * without a guid. Lazy, so a caller that needs one stops hashing at the first.
+ * The library episode's key when it names the episode alone: a restored copy's own key, or its
+ * feed key. Without a feed its key is the v1 audio key, which episodes of a private feed share,
+ * so a copy under it is the episode's only by `ownsAudioKeyCopy` (`feedlessCopies`).
  */
-function* keyOrFeedCopies(
-  episode: EpisodeIdentity,
-  podcast: ShowIdentity | undefined,
+function exactLibraryKey(episode: EpisodeIdentity, podcast: ShowIdentity | undefined): string | undefined {
+  if (!isRestoredCopy(episode) && !hasFeedKey(podcast?.feedUrl, episodeGuid(episode))) return undefined;
+  return libraryEpisodeKey(episode, podcast);
+}
+
+/**
+ * A private feed's copies, which the Archive lists without a feed or guid (`audioKeyCopies`):
+ * by its private key (`archiveStoreIdentity`, the source being the show's feed and username, or
+ * the audio link without a show), else by the v1 audio key of a copy archived before private keys.
+ */
+function feedlessCopies(
+  episode: MatchedEpisode,
+  podcast: MatchedShow | undefined,
   index: ArchiveCopyIndex
 ): Generator<ArchivedEpisodeItem> {
-  const exact = index.byKey.get(libraryEpisodeKey(episode, podcast));
+  const claim = { guid: episodeGuid(episode), mediaUrl: episode.mediaUrl };
+  return audioKeyCopies(index, claim, (kind) =>
+    kind === 'private' ? cachedPrivateKey(episode, podcast) : cachedEpisodeKey(episode, undefined)
+  );
+}
+
+/**
+ * Copies tied to the episode by key or feed, best first: the exact key (`exactLibraryKey`),
+ * then a private feed's copy (`feedlessCopies`), then the same feed identity and guid (http or
+ * https), then a re-hash with each other address of a copy listed without a guid. Lazy, so a
+ * caller that needs one stops hashing at the first.
+ */
+function* keyOrFeedCopies(
+  episode: MatchedEpisode,
+  podcast: MatchedShow | undefined,
+  index: ArchiveCopyIndex
+): Generator<ArchivedEpisodeItem> {
+  const exactKey = exactLibraryKey(episode, podcast);
+  const exact = exactKey === undefined ? undefined : index.byKey.get(exactKey);
   if (exact) yield exact;
   // An episode downloaded back carries its copy's key, not a guid: its twins share the copy's.
   const restored = isRestoredCopy(episode);
+  // Hashed only when some copy has no feed.
+  if (!restored && index.hasFeedlessCopies) yield* feedlessCopies(episode, podcast, index);
   const guid = restored ? exact && copyGuid(exact, index) : episodeGuid(episode);
   if (!podcast || !guid) return;
   const show = showKeysOf(podcast);
   const sameFeed = show.feed ? index.byFeedGuid.get(pairKey(show.feed, guid)) : undefined;
   if (sameFeed) yield sameFeed;
-  for (const archivedFeed of index.guidlessFeeds.get(show.feed) ?? []) {
-    // The exact key already covers the current address, except for an episode downloaded back.
-    if (archivedFeed === show.canonicalFeed && !restored) continue;
-    const copy = index.byKey.get(cachedEpisodeKey({ ...episode, guid }, archivedFeed));
-    if (copy) yield copy;
-  }
+  // The exact key already covers the current address, except for an episode downloaded back.
+  const covered = restored ? undefined : show.canonicalFeed;
+  yield* guidlessFeedCopies(index, show.feed, covered, (archivedFeed) =>
+    cachedEpisodeKey({ ...episode, guid }, archivedFeed)
+  );
 }
 
 /**
@@ -142,8 +270,8 @@ function titleCopy(
 
 /** The exact key, else a feed match, else (given the `library`) a title match. */
 function matchArchivedCopy(
-  episode: EpisodeIdentity,
-  podcast: ShowIdentity | undefined,
+  episode: MatchedEpisode,
+  podcast: MatchedShow | undefined,
   index: ArchiveCopyIndex,
   library: ArchiveLibrary | null
 ): CopyMatch | undefined {
@@ -158,8 +286,8 @@ function matchArchivedCopy(
  * is `archiveLibrary` of every library show, `podcast` among them.
  */
 export function findArchivedCopy(
-  episode: EpisodeIdentity,
-  podcast: ShowIdentity | undefined,
+  episode: MatchedEpisode,
+  podcast: MatchedShow | undefined,
   archived: readonly ArchivedEpisodeItem[],
   library: ArchiveLibrary
 ): ArchivedEpisodeItem | undefined {
@@ -172,8 +300,8 @@ export function findArchivedCopy(
  * matches), else its `findArchivedCopy` title match. The Archive screen marks each Downloaded.
  */
 export function findArchivedCopies(
-  episode: EpisodeIdentity,
-  podcast: ShowIdentity | undefined,
+  episode: MatchedEpisode,
+  podcast: MatchedShow | undefined,
   archived: readonly ArchivedEpisodeItem[],
   library: ArchiveLibrary
 ): ArchivedEpisodeItem[] {
@@ -208,7 +336,7 @@ function restoredEpisodeFor(
   });
 }
 
-/** Shows that may hold the item. Any show may hold a copy without a feed, by its exact key. */
+/** Shows that may hold the item. Any show may hold a copy without a feed, by its private or audio key. */
 function candidateShows(item: ArchivedEpisodeItem, podcasts: readonly Podcast[]): Map<string, Podcast> {
   const shows = feedIdentity(item.feedUrl) ? libraryShowsForCopies([item], podcasts) : podcasts;
   return new Map(shows.map((podcast) => [podcast.id, podcast]));

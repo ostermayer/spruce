@@ -2,25 +2,45 @@
 
 ## Current state
 
-- Version 1.0.0 (`app.json` `version`, `CHANGELOG.md` entry dated 2026-12-02). Bundle id and package `com.spruceapp.player`.
+- Version 1.0.1 (`app.json` `version`, iOS build `1`, Android `versionCode` `2`, `CHANGELOG.md` entry dated 2026-12-10). Bundle id and package `com.spruceapp.player`.
 - Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
-- Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip, chapters, smart and manual playlists, downloads with retention rules, discovery (search, Top Podcasts, Browse by Category), Notes & Transcripts with Lightning credits, Archive Mode with an Archive view, Value-for-Value zaps, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
+- Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip (with manual Skip Ad for possible ads), custom 0.05x playback speeds, chapters, smart and manual playlists, downloads with retention rules, swipe-to-unsubscribe, discovery (search, Top Podcasts, Browse by Category), Notes Library (Folders and Tree views), free My Notes editor, Notes & Transcripts with Credits & Spending history, Archive Mode with an Archive view, Value-for-Value zaps with unified Lightning wallet links and keysend amount confirmation, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
 - **Pricing.** The app is free on every store. Only Notes & Transcripts credits and Archive Mode charge. The one-time Zapstore unlock was removed (ADR-021).
-- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Tests: `npm test` 422 passing (100 suites), notes-server 109 passing (26 suites).
+- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Client tests on `release/1.0.1`: `npm test` 875 passing (196 suites); notes-server 109 passing (26 suites).
 
 ## Planned work
 
-The repo has no feature plan. These are open threads that the code shows:
+### Version 1.0.1 (prepared on `release/1.0.1`)
+- [x] **Notes library (Folders and Tree views):** Replaced the flat Notes tab card list with an Expo Router Stack (`src/app/(tabs)/notes/*`), shared library model (`notesLibrary.ts`), per-show artwork Folders grid (default) and expandable Tree view, per-show `.md` folders (`noteFilePaths.ts`, one-time crash-safe launch move), and Processing screen.
+- [x] **My Notes (free personal notes):** Added `personal_notes` table (schema v6), Rich Text (`'use dom'` TipTap + `@tiptap/markdown`) and plain Markdown editors sharing one Markdown string with round-trip safety, autosave on pause/blur/background/close, `## My Notes` prepended on Share/Copy, full-length local search, Notes library merging, Settings Editor preference, and entry points from the note screen, episode menu, and player.
+- [x] **Swipe to unsubscribe:** Podcasts tab swipe shows one red Unsubscribe action with confirmation (removing the show and its downloads); Delete All Downloads stays on the show screen.
+- [x] **One speed picker everywhere (0.05x steps):** Shared `SpeedPicker` and `speedSteps.ts` across global Settings, per-show overrides (with Use Global), and the player (audio 0.5x to 2.0x, video 0.5x to 3.0x), with the player speed sheet laid out to fit 6.3-inch phones without clipping.
+- [x] **Low-credits bar rule:** Notes tab shows the credits bar only when balance is $1.00 or less, or when there are no credits (`creditsDisplay.ts`).
+- [x] **Credits & Spending page:** Added `src/app/credits.tsx`, `spending.ts`, and `credit_topups` (schema v7) showing balance, Add Credits, monthly Notes and Ask Your Notes spending by episode, Archive cost and renewal, and local top-ups recorded from 1.0.1 onward.
+- [x] **Plain Markdown sharing:** Removed third-party note app tie-ins and custom URL queries from the app, config, and store copy; notes share and copy as standard `.md` files.
+- [x] **Zap payment check says Done:** Updated both post-zap confirmation actions in `BoostZapModal.tsx` from Mark Paid to Done.
+- [x] **Unified Lightning wallet list:** Single `src/engine/v4v/lightningWallets.json` source feeding `LIGHTNING_WALLETS`, iOS `LSApplicationQueriesSchemes`, and Android `<queries>`. Fixed Phoenix links, added Muun, Glow, and Blink, and removed Primal and Breez.
+- [x] **Keysend guidance and amount confirmation:** Added clear wallet guidance for keysend-only shows and a pre-switch confirmation step showing the exact satoshi amount with a Copy Amount button before opening Zeus.
+- [x] **Manual Skip Ad pill for possible ads:** Possible ad segments are never auto-skipped and instead surface a manual Skip Ad pill in the player.
+- [x] **Version 1.0.1 bump, changelog, and Zapstore copy:** Updated `app.json` (`1.0.1`, iOS build `1`, Android `versionCode` `2`), `package.json`, `CHANGELOG.md`, and `zapstore.yaml`.
+- [ ] **Three-store release (App Store, GitHub Android APK, Zapstore):** Pending Android device verification and owner approval gates (`doc/plans/2026-12-10-release-1.0.1.md`, Task 11).
+
+### Version 1.0.2 (Audio Engine, Smart Speed, and Playback)
+- **Fix Smart Speed choppiness and word clipping:** Smart Speed currently introduces noticeable choppiness and cuts off words too often. Overhaul the audio engine and Smart Speed DSP pipeline in 1.0.2 so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android.
+- **Continuous Play review:** When playing a single episode from inside a podcast, continuous play should advance to the next episode in that show, or if no more episodes remain in that show, advance to the next unplayed episode from the Unplayed playlist.
+
+### Open platform threads
 
 - **CarPlay entitlement.** `plugins/withCarPlay.js` adds `com.apple.developer.carplay-audio` only when `enableEntitlement` is true or `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1`. `app.json` sets it to `false` until Apple approves the request. See NAT-26 below.
-- **In-app purchase top-ups.** `POST /api/notes/topup/iap` fails closed with `501` until a verifier is configured. The client has `exchangeIapTopupApi` but no caller and no store purchase library.
+- **iOS App Store submission (1.0.0 build 2).** Build 1 was refused for private JavaScriptCore symbols in Bare Kit; iOS now runs Bare Kit on V8 (ADR-028). iOS sells credits through StoreKit 2 consumables as well as Lightning (ADR-029). France waits for its encryption declaration (ADR-030). The App Store Connect steps are in [app-store-submission.md](app-store-submission.md).
+- **Play Billing.** `POST /api/notes/topup/iap` answers `501` for Android. Add Google Play Billing only if Spruce ships on Google Play.
 - **Device checks** (no automated test can cover them):
   - iOS tap under AddressSanitizer and ThreadSanitizer while pausing and switching episodes quickly.
   - Voice Boost AGC level stays steady across pauses (the tap now stays installed).
   - Android: no audio effect on session 0 while Voice Boost runs, for audio and video.
   - Voice search while Music plays: Music resumes after the search.
   - Hermes parses feed dates with named zones and two-digit years (E73).
-  - iPhone Duo (needs a build with the iOS 27.1 SDK and Xcode 27.1's iPhone Duo simulator): side insets on the outer display, fold and unfold on every screen, the player on both displays, native-stack bars. Then add the Duo screenshots (outer 1398 × 2034, inner 2007 × 2853; required from April 2027). See [modules/layout.md](modules/layout.md).
+  - iPhone Duo on a real device: fold and unfold while playing, CarPlay, and the Duo layouts below. The Duo simulator (Xcode 27.2, Duo-only runtime 24B91016s, see [setup.md](setup.md)) was checked on 2026-12-06: side insets on the outer display, fold, unfold and rotate on the tab screens, the player on both displays, native-stack bars. Store screenshots are in `assets/app-store/screenshots/duo-outer/` and `duo-inner/`.
 
 ## Open user decisions
 
@@ -38,7 +58,6 @@ The repo has no feature plan. These are open threads that the code shows:
 | D03 | Does a wallet pay again for an episode it already received, and for how long is re-delivery free? |
 | D04 | Should a feed that cannot be verified (too large, item dropped, datacenter-blocked) fall back to a media-keyed job? Better coverage, weaker defense against feed-key poisoning. |
 | D05 | Should URL-caused failures (bad media, drip feeds, out-of-range clips) keep a small fee? |
-| Store rules | Is selling Notes credits over Lightning inside the iOS and Android apps allowed under App Store Review Guideline 3.1.1 and Google Play Billing? |
 | EAS | There is no `eas.json` and no EAS project id in `app.json`. Run `npx eas-cli@latest build:configure` before the first EAS build. |
 | NAT-26 | Is CarPlay in the first App Store release? If yes, get Apple's approval and set the entitlement in a production build profile. If no, consider turning the bridge off until then. |
 
@@ -47,7 +66,9 @@ The repo has no feature plan. These are open threads that the code shows:
 | Area | Item |
 |---|---|
 | Backend | Smart Skip sampled audio hashes can be poisoned through an attacker-owned feed (needs a full-file hash, v2). |
-| Backend | Media-only episode keys drop the query string (needs versioned keys). |
+| Backend | App Store refunds (handled since 2026-12-09, ADR-033, ordered by `signedDate`): the debit stops at the balance, so credit held by a running job can come back; a purchase refunded before any claim and later reversed is claimable, but the app already finished it. |
+| Backend | BTCPay invoice metadata matches the wallet by a 16-hex `walletHashPrefix`. A key ground to collide with a victim's prefix could claim that victim's invoice if its id leaked. Top-up markers now use a full owner tag; invoices do not. |
+| Backend | Media-only episode keys drop the query string. New private-feed captures use the source-hashed v2 key (ADR-032), and since 2026-12-09 `/queue` and `/archive/store` refuse a v1 feed key of a private feed (`400 PRIVATE_FEED_NEEDS_UPDATE`, ADR-033). Data app 1.0.0 already stored for private feeds still sits under v1 keys anyone can compute; `/lookup` and the `/queue` cache hit serve a cached note by key alone, and 1.0.0's media-only private keys and query-token-only or login-only feeds cannot be told apart. Fix: verify provenance before serving a v1-keyed entry to a new wallet. |
 | Backend | An archive catalog entry can lose its owner after a link failure (needs a catalog sweep). |
 | Backend | Two concurrent archive uploads can both pass the affordability check (wasted upload, no money lost). |
 | Backend | `text/plain` transcripts are not checked for a plausible length. Follower charge tokens are trimmed at 1000. Ad detection is not chunked past about 110k characters. |
@@ -56,6 +77,7 @@ The repo has no feature plan. These are open threads that the code shows:
 | Client | A Pear peer can move `subscribedAt` forward, which moves the backlog line. |
 | Client | Subscriptions added by gPodder and by a full JSON backup restore start their backlog at "now". |
 | Client | Session-only archive playback saves no progress across launches. |
+| Client | A private note keyed locally by its audio path (no GUID, or no feed) whose audio link changes path keeps its old link, as a new path is another note: Retry and backfill fail until the listener deletes the note and captures the episode again (never a double charge). A note with a feed and GUID now takes such a link after a definite `/lookup` miss (ADR-034). Say in the failed note that deleting and capturing again helps. |
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |
 | Native | NAT-23: the Smart Speed "adaptive room-noise floor" can never change the threshold (dead code). |
 | Native | NAT-24: every play, pause or speed change rebuilds all CarPlay lists. Needs a head unit to see whether scroll position resets. |
@@ -73,7 +95,7 @@ The repo has no feature plan. These are open threads that the code shows:
 | Volume | Volume Adjustment offers -3 to 0 only; native output cannot go above 1.0. |
 | Android Voice Boost | Attaches only to the playing player's audio session. Without a known session, or after an attach failure, the JS leveler runs instead. |
 | CarPlay | iOS only. Not visible in the car until the entitlement is enabled. |
-| iPhone Duo | Layouts follow the window and its side insets (ADR-022), but the fold (reserved regions) is not handled, and nothing has run on iPhone Duo yet. |
+| iPhone Duo | Layouts follow the window and its side insets (ADR-022) and were checked in the Duo simulator; the fold (reserved regions) is not handled, and nothing has run on a real iPhone Duo yet. |
 | Notes & Transcripts | Needs a reachable notes-server (`EXPO_PUBLIC_NOTES_API_URL`, default `https://spruceapp.fm/api/notes`). Without it there are no new notes, transcripts, ad timestamps or archive actions. Existing notes stay on the device. |
 | Discovery without a key | Podcast Index search and chart data go through the notes-server proxy. If the proxy is down, search uses Apple and fyyd, and Top Podcasts fills rows from iTunes Lookup and Apple's chart entries. When no source answers, the Add tab shows "Couldn't load charts" with Retry. |
 | Swipe Delete Undo | With Device Sync or gPodder on, Undo of a swipe Delete stamps a new revision (`restoreDismissSnapshot`) so the swipe's synced played state cannot win the next sync. Any revision counts as a listener touch, so an untouched back-catalogue episode then shows as unplayed. A fix needs a separate listener-touch marker in the episode model, SQLite and the Pear snapshot. |
@@ -87,10 +109,10 @@ The repo has no feature plan. These are open threads that the code shows:
 
 | Item | Detail |
 |---|---|
-| File size | `/Users/Dan/AGENTS.md` asks for files under 300 lines. `src/store/usePineStore.ts` has about 7,060 lines, `notesModel.ts` about 4,980, `player.tsx` about 3,120, `notesService.ts` about 2,560, `notes-server/server.mjs` about 4,390. The store mixes library, playback, downloads, sync and backup; the audit moved rule decisions out into pure modules, but the orchestration is still one file. |
+| File size | `/Users/Dan/AGENTS.md` asks for files under 300 lines. `src/store/usePineStore.ts` has about 7,120 lines, `notesModel.ts` about 5,300, `player.tsx` about 3,230, `notesService.ts` about 2,560, `notes-server/server.mjs` about 4,390, `notesStorage.ts` about 760 (its schema, migrations and rows moved to `notesSchema.ts` and `noteRows.ts`), `appStoreService.ts` about 320. `noteCapture.ts` was split into `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts` and `storedNoteCapture.ts`, each under 300. The store mixes library, playback, downloads, sync and backup; the audit moved rule decisions out into pure modules, but the orchestration is still one file. |
 | Magic numbers | Inline timing values in the store: Pear push debounce 900 ms, position write every 3500 ms, notes capture after 120 000 ms. CarPlay library debounce 180 ms. |
-| Untested runtime | No automated tests for `usePineStore`, `audioController`, `downloadManager`, `database`, `secureSecrets`, `cloudBackup`, `notesService`, `notesStorage`, `pearSyncClient`, `carplayBridge`, or the Swift and Kotlin modules. The patch scripts and `withCarPlay` have tests; `workers/pear-sync.js` is covered only by the server-side `providers.test.mjs`. |
-| Test script | `npm test` lists ten test files by hand. A new TypeScript test file needs an edit to `package.json` and `tsconfig.test.json`. |
+| Untested runtime | No automated tests for `usePineStore`, `audioController`, `downloadManager`, `database`, `secureSecrets`, `cloudBackup`, `notesService` (its server step, `captureServerStep.ts`, is tested), the `notesStorage` glue (expo-sqlite, SecureStore, files; its schema, migrations and rows are tested on `node:sqlite`), `pearSyncClient`, `carplayBridge`, or the Swift and Kotlin modules. The patch scripts and `withCarPlay` have tests; `workers/pear-sync.js` is covered only by the server-side `providers.test.mjs`. |
+| Test script | `npm test` lists sixteen test files by hand. A new TypeScript test file needs an edit to `package.json` and `tsconfig.test.json`. |
 | expo-audio patch | Anchored edits fail the install when an `expo-audio` update changes an anchor. An upgrade needs new anchors and, to upgrade older markers, a new vendored pristine `AudioTapProcessor.m`. |
 | Stale comments | `add.tsx` has a comment "Active Directory Badge" but renders only the filter chips. |
 | Podcast Index key path | The settings UI for a user Podcast Index key was removed, but `savePodcastIndexCredentials`, `clearPodcastIndexCredentials`, `SecureSecrets.setPodcastIndexCredentials` and `testPodcastIndexCredentials` remain, and the store still reads stored credentials before the build-time key. |

@@ -25,12 +25,12 @@ import {
   safeDecodeParam,
 } from '../../engine/utils/formatters';
 import {
-  buildObsidianFilename,
+  buildCaptureInputFromStoreEpisode,
   copyNoteMarkdown,
+  copyPersonalNoteMarkdown,
   correlateBookmarksWithNote,
   CorrelatedBookmark,
   EpisodeNote,
-  exportNoteToObsidian,
   findLibraryEpisodeForNote,
   formatTimestampSec,
   formatUsdFromMicros,
@@ -39,9 +39,11 @@ import {
   NoteTranscriptSegment,
   playOrRedownloadFromNote,
   shareNoteMarkdownFile,
+  sharePersonalNoteMarkdownFile,
   stripAdSegmentsFromTranscript,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { openMyNotesForNote } from '../../components/notes/myNotesNavigation';
 import { READABLE_COLUMN } from '../../components/layoutMath';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 import { createSearcher } from '../../engine/search/localSearch';
@@ -72,13 +74,15 @@ function describeNoteDeletion(note: EpisodeNote): string {
  *      - Bookmark badges highlighted directly on matching transcript segments!
  *  - Tappable `[MM:SS]` timestamps on highlights, quotes, bookmarks, & transcript segments
  *    jump straight into Pine's audio player (streaming or redownloading MP3 if deleted).
- *  - 1-tap Obsidian export (`obsidian://new` with Share Sheet `.md` fallback), Share `.md`,
+ *  - My Notes personal editor (Rich Text and Markdown), Share `.md`,
  *    Copy Markdown, and Redownload MP3.
  */
 export default function NoteDetailScreen() {
   const navigation = useNavigation();
-  const params = useLocalSearchParams<{ id?: string; tab?: string; t?: string }>();
+  // A deep link can repeat `tab`; Expo Router then passes a new array on every render.
+  const params = useLocalSearchParams<{ id?: string; tab?: string | string[]; t?: string }>();
   const rawId = safeDecodeParam(params.id);
+  const tabParam = Array.isArray(params.tab) ? params.tab[0] : params.tab;
 
   const settings = usePineStore((s) => s.settings);
   const episodes = usePineStore((s) => s.episodes);
@@ -93,15 +97,20 @@ export default function NoteDetailScreen() {
   const storeNote = usePineNotesStore((s) =>
     s.notes.find((n) => n.id === rawId || n.episodeKey === rawId || n.episodeId === rawId)
   );
+  const personalLookupKey = storeNote?.episodeKey ?? rawId;
+  const personalNote = usePineNotesStore((s) => s.personalNotes[personalLookupKey]);
   const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
   const pollPendingJobs = usePineNotesStore((s) => s.pollPendingJobs);
   const retryNote = usePineNotesStore((s) => s.retryNote);
   const deleteNote = usePineNotesStore((s) => s.deleteNote);
+  const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
+  const savePersonalNote = usePineNotesStore((s) => s.savePersonalNote);
 
   const [fallbackNote, setFallbackNote] = useState<EpisodeNote | null>(null);
-  const [loadingFallback, setLoadingFallback] = useState(false);
+  // Starts true when the note must come from disk, so no "not found" frame shows first.
+  const [loadingFallback, setLoadingFallback] = useState(() => !storeNote && !!rawId);
 
-  const initialTab: ViewerTab = params.tab === 'transcript' ? 'transcript' : 'notes';
+  const initialTab: ViewerTab = tabParam === 'transcript' ? 'transcript' : 'notes';
   const initialTargetSec = useMemo(() => {
     const parsed = Number(params.t);
     return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null;
@@ -112,6 +121,7 @@ export default function NoteDetailScreen() {
   const [highlightedSec, setHighlightedSec] = useState<number | null>(initialTargetSec);
   const [copiedMd, setCopiedMd] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [capturingSpruce, setCapturingSpruce] = useState(false);
   const [checkingJob, setCheckingJob] = useState(false);
   const [creditsModalVisible, setCreditsModalVisible] = useState(false);
 
@@ -131,22 +141,39 @@ export default function NoteDetailScreen() {
   }, [initializeNotes]);
 
   // Keep `activeTab` and `highlightedSec` synchronized when route params change
-  useEffect(() => {
-    if (params.tab === 'transcript') {
+  // Tracked values are all strings or numbers, so an unchanged route compares equal.
+  const [lastRouteParams, setLastRouteParams] = useState({
+    tab: tabParam,
+    targetSec: initialTargetSec,
+    rawId,
+  });
+  if (
+    lastRouteParams.tab !== tabParam ||
+    lastRouteParams.targetSec !== initialTargetSec ||
+    lastRouteParams.rawId !== rawId
+  ) {
+    setLastRouteParams({ tab: tabParam, targetSec: initialTargetSec, rawId });
+    if (tabParam === 'transcript') {
       setActiveTab('transcript');
-    } else if (params.tab === 'notes') {
+    } else if (tabParam === 'notes') {
       setActiveTab('notes');
     }
-    if (initialTargetSec !== null) {
-      setHighlightedSec(initialTargetSec);
-      pendingScrollSecRef.current = initialTargetSec;
-    }
-  }, [params.tab, initialTargetSec, rawId]);
+    if (initialTargetSec !== null) setHighlightedSec(initialTargetSec);
+  }
+  // A layout effect, so the target is set before the new transcript rows report layout.
+  useLayoutEffect(() => {
+    if (initialTargetSec !== null) pendingScrollSecRef.current = initialTargetSec;
+  }, [tabParam, initialTargetSec, rawId]);
 
+  // A note missing from the store is read from disk; show the spinner in the same render.
+  const [lastFallbackLookup, setLastFallbackLookup] = useState({ storeNote, rawId });
+  if (lastFallbackLookup.storeNote !== storeNote || lastFallbackLookup.rawId !== rawId) {
+    setLastFallbackLookup({ storeNote, rawId });
+    setLoadingFallback(!storeNote && !!rawId);
+  }
   useEffect(() => {
     if (storeNote || !rawId) return;
     let active = true;
-    setLoadingFallback(true);
     NotesStorage.getNoteById(rawId)
       .then((found) => {
         if (active) setFallbackNote(found);
@@ -164,10 +191,10 @@ export default function NoteDetailScreen() {
 
   useLayoutEffect(() => {
     navigation.setOptions({
-      title: note?.podcastTitle || 'Episode Note',
+      title: note?.podcastTitle || personalNote?.podcastTitle || 'Episode Note',
       headerBackTitle: 'Notes',
     });
-  }, [navigation, note?.podcastTitle]);
+  }, [navigation, note?.podcastTitle, personalNote?.podcastTitle]);
 
   // Match library episode reactively for bookmarks, download state, and playback state
   const libraryMatch = useMemo(() => {
@@ -349,38 +376,35 @@ export default function NoteDetailScreen() {
     handlePlayOrRedownload,
   ]);
 
-  const handleExportObsidian = useCallback(async () => {
-    if (!note) return;
-    try {
-      const res = await exportNoteToObsidian(note, episodeBookmarks);
-      hapticNotification();
-      if (res.method === 'obsidian_uri') {
-        Alert.alert('Opened in Obsidian', `Sent "${res.filename}" directly to Obsidian.`);
-      }
-    } catch (err) {
-      Alert.alert(
-        'Obsidian Export Error',
-        err instanceof Error ? err.message : 'Could not export note to Obsidian.'
-      );
+  const handleOpenMyNotes = useCallback(() => {
+    if (note) {
+      openMyNotesForNote(note);
+    } else if (personalNote) {
+      openMyNotesForNote(personalNote);
     }
-  }, [note, episodeBookmarks]);
+  }, [note, personalNote]);
 
   const handleShareMarkdown = useCallback(async () => {
-    if (!note) return;
     try {
-      await shareNoteMarkdownFile(note, episodeBookmarks);
+      if (note) {
+        await shareNoteMarkdownFile(note, episodeBookmarks);
+      } else if (personalNote) {
+        await sharePersonalNoteMarkdownFile(personalNote);
+      }
     } catch (err) {
       Alert.alert(
         'Share Error',
         err instanceof Error ? err.message : 'Could not share Markdown file.'
       );
     }
-  }, [note, episodeBookmarks]);
+  }, [note, personalNote, episodeBookmarks]);
 
   const handleCopyMarkdown = useCallback(async () => {
-    if (!note) return;
+    if (!note && !personalNote) return;
     try {
-      const copied = await copyNoteMarkdown(note, episodeBookmarks);
+      const copied = note
+        ? await copyNoteMarkdown(note, episodeBookmarks)
+        : await copyPersonalNoteMarkdown(personalNote!);
       if (copied) {
         hapticNotification();
         setCopiedMd(true);
@@ -393,7 +417,7 @@ export default function NoteDetailScreen() {
         err instanceof Error ? err.message : 'Could not copy Markdown.'
       );
     }
-  }, [note, episodeBookmarks]);
+  }, [note, personalNote, episodeBookmarks]);
 
   const handleRetryOrGenerate = useCallback(async () => {
     if (!note) return;
@@ -437,6 +461,228 @@ export default function NoteDetailScreen() {
     );
   }, [note, deleteNote]);
 
+  const handleGetSpruceNotes = useCallback(async () => {
+    if (!personalNote) return;
+    const libEp = personalNote.episodeId
+      ? episodes.find((e) => e.id === personalNote.episodeId)
+      : undefined;
+    const libPod =
+      (personalNote.podcastId ? podcasts.find((p) => p.id === personalNote.podcastId) : undefined) ??
+      (libEp ? podcasts.find((p) => p.id === libEp.podcastId) : undefined);
+    if (!libEp) {
+      Alert.alert(
+        'Episode Not in Library',
+        'Subscribe to this show and locate the episode to get Spruce notes.'
+      );
+      return;
+    }
+    const input = buildCaptureInputFromStoreEpisode(libEp, libPod);
+    if (!(await confirmNotesCaptureCost(input))) return;
+    setCapturingSpruce(true);
+    try {
+      await captureEpisodeNow(input);
+      hapticNotification();
+    } catch (err) {
+      if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+        setCreditsModalVisible(true);
+      } else {
+        Alert.alert('Could Not Capture Note', err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setCapturingSpruce(false);
+    }
+  }, [personalNote, episodes, podcasts, captureEpisodeNow]);
+
+  const handleDeletePersonalOnly = useCallback(() => {
+    if (!personalNote) return;
+    Alert.alert(
+      'Delete My Notes?',
+      `Remove your personal notes for "${personalNote.episodeTitle}"?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            savePersonalNote({
+              episodeKey: personalNote.episodeKey,
+              markdown: '',
+              podcastTitle: personalNote.podcastTitle,
+              episodeTitle: personalNote.episodeTitle,
+              feedUrl: personalNote.feedUrl,
+              artworkUrl: personalNote.artworkUrl,
+              publishedAt: personalNote.publishedAt,
+              episodeId: personalNote.episodeId,
+              podcastId: personalNote.podcastId,
+            })
+              .then(() => {
+                if (router.canGoBack()) router.back();
+                else router.replace('/(tabs)/notes');
+              })
+              .catch(() => {});
+          },
+        },
+      ]
+    );
+  }, [personalNote, savePersonalNote]);
+
+  if (!note && personalNote) {
+    return (
+      <View style={[{ flex: 1, backgroundColor: theme.colors.background }, sidePadding]}>
+        <ScrollView contentContainerStyle={[{ paddingBottom: 48 }, READABLE_COLUMN]}>
+          <View
+            style={[
+              styles.headerCard,
+              {
+                backgroundColor: theme.colors.surfaceElevated,
+                borderBottomColor: theme.colors.separator,
+              },
+            ]}
+          >
+            <View style={styles.headerTopRow}>
+              <PodcastArtwork
+                uri={personalNote.artworkUrl}
+                title={personalNote.podcastTitle}
+                size={74}
+                radius={10}
+                theme={theme}
+              />
+              <View style={styles.headerMetaCol}>
+                <Text numberOfLines={1} style={[styles.podcastTitle, { color: theme.colors.accent }]}>
+                  {personalNote.podcastTitle}
+                </Text>
+                <Text style={[styles.episodeTitle, { color: theme.colors.text }]}>
+                  {personalNote.episodeTitle}
+                </Text>
+                {personalNote.publishedAt > 0 ? (
+                  <Text style={[styles.metaLine, { color: theme.colors.textSecondary }]}>
+                    {formatRelativeDate(personalNote.publishedAt)}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+
+            <View style={styles.exportRow}>
+              <TouchableOpacity
+                onPress={handleOpenMyNotes}
+                accessibilityRole="button"
+                accessibilityLabel="Edit My Notes"
+                style={[
+                  styles.exportBtn,
+                  { backgroundColor: theme.colors.accentSubtle, borderColor: theme.colors.accent },
+                ]}
+              >
+                <Ionicons name="create-outline" size={15} color={theme.colors.accent} />
+                <Text style={[styles.exportBtnText, { color: theme.colors.accent }]}>My Notes</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleShareMarkdown}
+                accessibilityRole="button"
+                accessibilityLabel="Share Markdown"
+                style={[
+                  styles.exportBtn,
+                  { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+                ]}
+              >
+                <Ionicons name="share-outline" size={15} color={theme.colors.accent} />
+                <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>Share .md</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleCopyMarkdown}
+                accessibilityRole="button"
+                accessibilityLabel="Copy Markdown"
+                style={[
+                  styles.exportBtn,
+                  { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+                ]}
+              >
+                <Ionicons
+                  name={copiedMd ? 'checkmark' : 'copy-outline'}
+                  size={15}
+                  color={theme.colors.accent}
+                />
+                <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
+                  {copiedMd ? 'Copied' : 'Copy'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={styles.sectionsWrap}>
+            <View
+              style={[
+                styles.sectionCard,
+                { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.myNotesHeaderRow}>
+                <SectionHeading icon="create-outline" title="My Notes" theme={theme} />
+                <TouchableOpacity
+                  onPress={handleOpenMyNotes}
+                  accessibilityRole="button"
+                  accessibilityLabel="Edit My Notes"
+                  style={styles.myNotesEditBtn}
+                >
+                  <Text style={[styles.myNotesEditText, { color: theme.colors.accent }]}>Edit</Text>
+                </TouchableOpacity>
+              </View>
+              <Text style={[styles.bodyText, { color: theme.colors.text }]}>
+                {personalNote.markdown}
+              </Text>
+            </View>
+
+            <View
+              style={[
+                styles.stateCard,
+                { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={[styles.stateTitle, { color: theme.colors.text }]}>
+                Want summary &amp; transcript?
+              </Text>
+              <TouchableOpacity
+                disabled={capturingSpruce}
+                onPress={() => {
+                  handleGetSpruceNotes().catch(() => {});
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={capturingSpruce ? 'Getting Spruce notes' : 'Get Spruce notes'}
+                accessibilityHint="Uses Spruce credits"
+                accessibilityState={{ disabled: capturingSpruce, busy: capturingSpruce }}
+                style={[styles.stateActionBtn, { backgroundColor: theme.colors.accent }]}
+              >
+                {capturingSpruce ? (
+                  <ActivityIndicator size="small" color={theme.colors.accentText} />
+                ) : (
+                  <Text style={{ color: theme.colors.accentText, fontWeight: '700' }}>
+                    Get Spruce notes
+                  </Text>
+                )}
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleDeletePersonalOnly}
+                style={[styles.deleteLinkBtn, { alignSelf: 'center' }]}
+                accessibilityRole="button"
+                accessibilityLabel={`Delete My Notes for ${personalNote.episodeTitle}`}
+              >
+                <Ionicons name="trash-outline" size={15} color={theme.colors.destructive} />
+                <Text style={[styles.deleteLinkText, { color: theme.colors.destructive }]}>
+                  Delete My Notes
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </ScrollView>
+
+        <NotesCreditsModal
+          visible={creditsModalVisible}
+          theme={theme}
+          onClose={() => setCreditsModalVisible(false)}
+        />
+      </View>
+    );
+  }
+
   if (!note) {
     return (
       <View style={[styles.center, { backgroundColor: theme.colors.background }]}>
@@ -457,7 +703,6 @@ export default function NoteDetailScreen() {
   const isDownloading =
     libraryEpisode?.downloadStatus === 'downloading' ||
     libraryEpisode?.downloadStatus === 'queued';
-  const mdFilename = note.localMdFilename || buildObsidianFilename(note);
   const renderDeleteButton = (alignSelf: 'flex-start' | 'center') => (
     <TouchableOpacity
       onPress={handleDeleteNote}
@@ -526,7 +771,7 @@ export default function NoteDetailScreen() {
             </View>
           </View>
 
-          {/* Primary Action Toolbar: Play/Pause | Redownload MP3 | Obsidian | Share .md | Copy */}
+          {/* Primary Action Toolbar: Play/Pause | Redownload MP3 | My Notes | Share .md | Copy */}
           <View style={styles.actionRow}>
             <TouchableOpacity
               onPress={handlePrimaryPlayToggle}
@@ -569,61 +814,69 @@ export default function NoteDetailScreen() {
             </TouchableOpacity>
           </View>
 
-          {note.status === 'ready' ? (
-            <View style={styles.exportRow}>
-              <TouchableOpacity
-                onPress={handleExportObsidian}
-                style={[
-                  styles.exportBtn,
-                  {
-                    backgroundColor: theme.colors.accentSubtle,
-                    borderColor: theme.colors.accent,
-                  },
-                ]}
-              >
-                <Ionicons name="sparkles-outline" size={15} color={theme.colors.accent} />
-                <Text style={[styles.exportBtnText, { color: theme.colors.accent }]}>
-                  Obsidian
-                </Text>
-              </TouchableOpacity>
+          <View style={styles.exportRow}>
+            <TouchableOpacity
+              onPress={handleOpenMyNotes}
+              accessibilityRole="button"
+              accessibilityLabel="My Notes"
+              style={[
+                styles.exportBtn,
+                {
+                  backgroundColor: theme.colors.accentSubtle,
+                  borderColor: theme.colors.accent,
+                },
+              ]}
+            >
+              <Ionicons name="create-outline" size={15} color={theme.colors.accent} />
+              <Text style={[styles.exportBtnText, { color: theme.colors.accent }]}>
+                My Notes
+              </Text>
+            </TouchableOpacity>
 
-              <TouchableOpacity
-                onPress={handleShareMarkdown}
-                style={[
-                  styles.exportBtn,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Ionicons name="share-outline" size={15} color={theme.colors.accent} />
-                <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
-                  Share .md
-                </Text>
-              </TouchableOpacity>
+            {note.status === 'ready' ? (
+              <>
+                <TouchableOpacity
+                  onPress={handleShareMarkdown}
+                  accessibilityRole="button"
+                  accessibilityLabel="Share Markdown"
+                  style={[
+                    styles.exportBtn,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Ionicons name="share-outline" size={15} color={theme.colors.accent} />
+                  <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
+                    Share .md
+                  </Text>
+                </TouchableOpacity>
 
-              <TouchableOpacity
-                onPress={handleCopyMarkdown}
-                style={[
-                  styles.exportBtn,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name={copiedMd ? 'checkmark' : 'copy-outline'}
-                  size={15}
-                  color={theme.colors.accent}
-                />
-                <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
-                  {copiedMd ? 'Copied' : 'Copy'}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          ) : null}
+                <TouchableOpacity
+                  onPress={handleCopyMarkdown}
+                  accessibilityRole="button"
+                  accessibilityLabel="Copy Markdown"
+                  style={[
+                    styles.exportBtn,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name={copiedMd ? 'checkmark' : 'copy-outline'}
+                    size={15}
+                    color={theme.colors.accent}
+                  />
+                  <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
+                    {copiedMd ? 'Copied' : 'Copy'}
+                  </Text>
+                </TouchableOpacity>
+              </>
+            ) : null}
+          </View>
         </View>
 
         {/* Segmented Switch: Notes | Transcript */}
@@ -734,6 +987,47 @@ export default function NoteDetailScreen() {
         {/* READY -> NOTES TAB */}
         {note.status === 'ready' && activeTab === 'notes' ? (
           <View style={styles.sectionsWrap}>
+            {/* MY NOTES (always first above Spruce's sections) */}
+            <View
+              style={[
+                styles.sectionCard,
+                {
+                  backgroundColor: theme.colors.surface,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <View style={styles.myNotesHeaderRow}>
+                <SectionHeading icon="create-outline" title="My Notes" theme={theme} />
+                <TouchableOpacity
+                  onPress={handleOpenMyNotes}
+                  accessibilityRole="button"
+                  accessibilityLabel={personalNote?.markdown.trim() ? 'Edit My Notes' : 'Add your own notes'}
+                  style={styles.myNotesEditBtn}
+                >
+                  <Text style={[styles.myNotesEditText, { color: theme.colors.accent }]}>
+                    {personalNote?.markdown.trim() ? 'Edit' : 'Add'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+              {personalNote?.markdown.trim() ? (
+                <Text style={[styles.bodyText, { color: theme.colors.text }]}>
+                  {personalNote.markdown}
+                </Text>
+              ) : (
+                <TouchableOpacity
+                  onPress={handleOpenMyNotes}
+                  accessibilityRole="button"
+                  accessibilityLabel="Add your own notes"
+                  style={styles.myNotesPromptBtn}
+                >
+                  <Text style={{ color: theme.colors.textSecondary, fontSize: 14 }}>
+                    Add your own notes
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
             {/* TL;DR */}
             <View
               style={[
@@ -1681,5 +1975,25 @@ const styles = StyleSheet.create({
   cueBody: {
     fontSize: 14,
     lineHeight: 21,
+  },
+  myNotesHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  myNotesEditBtn: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  myNotesEditText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  myNotesPromptBtn: {
+    minHeight: 44,
+    justifyContent: 'center',
   },
 });

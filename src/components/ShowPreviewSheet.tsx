@@ -170,7 +170,10 @@ function AddShowButton({
       ]}
     >
       {busy ? (
-        <ActivityIndicator size="small" color={theme.colors.accentText} />
+        <ActivityIndicator
+          size="small"
+          color={subscribed ? theme.colors.accent : theme.colors.accentText}
+        />
       ) : (
         <Text
           style={[

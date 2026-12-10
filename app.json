@@ -6,7 +6,7 @@
       "spruce",
       "pine"
     ],
-    "version": "1.0.0",
+    "version": "1.0.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -26,19 +26,7 @@
         "LSSupportsOpeningDocumentsInPlace": false,
         "NSMicrophoneUsageDescription": "Spruce uses the microphone for private on-device voice search.",
         "NSSpeechRecognitionUsageDescription": "Spruce uses speech recognition so you can speak search queries for podcasts and notes.",
-        "LSApplicationQueriesSchemes": [
-          "lightning",
-          "bitcoin",
-          "zeusln",
-          "phoenix",
-          "breez",
-          "alby",
-          "walletofsatoshi",
-          "strike",
-          "primal",
-          "bluewallet",
-          "obsidian"
-        ],
+        "NSPhotoLibraryUsageDescription": "Spruce does not access your photo library.",
         "CFBundleDocumentTypes": [
           {
             "CFBundleTypeName": "OPML Podcast Subscriptions",
@@ -105,11 +93,49 @@
             }
           }
         ]
+      },
+      "appleTeamId": "4735345984",
+      "privacyManifests": {
+        "NSPrivacyTracking": false,
+        "NSPrivacyCollectedDataTypes": [
+          {
+            "NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypeUserID",
+            "NSPrivacyCollectedDataTypeLinked": true,
+            "NSPrivacyCollectedDataTypeTracking": false,
+            "NSPrivacyCollectedDataTypePurposes": [
+              "NSPrivacyCollectedDataTypePurposeAppFunctionality"
+            ]
+          },
+          {
+            "NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypePurchaseHistory",
+            "NSPrivacyCollectedDataTypeLinked": true,
+            "NSPrivacyCollectedDataTypeTracking": false,
+            "NSPrivacyCollectedDataTypePurposes": [
+              "NSPrivacyCollectedDataTypePurposeAppFunctionality"
+            ]
+          },
+          {
+            "NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypeProductInteraction",
+            "NSPrivacyCollectedDataTypeLinked": true,
+            "NSPrivacyCollectedDataTypeTracking": false,
+            "NSPrivacyCollectedDataTypePurposes": [
+              "NSPrivacyCollectedDataTypePurposeAppFunctionality"
+            ]
+          },
+          {
+            "NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypeSearchHistory",
+            "NSPrivacyCollectedDataTypeLinked": false,
+            "NSPrivacyCollectedDataTypeTracking": false,
+            "NSPrivacyCollectedDataTypePurposes": [
+              "NSPrivacyCollectedDataTypePurposeAppFunctionality"
+            ]
+          }
+        ]
       }
     },
     "android": {
       "package": "com.spruceapp.player",
-      "versionCode": 1,
+      "versionCode": 2,
       "adaptiveIcon": {
         "backgroundColor": "#0D2B1D",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -190,7 +216,7 @@
             "workers/pear-sync.js"
           ],
           "ios": {
-            "engine": "javascriptcore"
+            "engine": "v8"
           },
           "android": {
             "engine": "quickjs"
@@ -211,7 +237,9 @@
         {
           "enableEntitlement": false
         }
-      ]
+      ],
+      "expo-font",
+      "expo-asset"
     ],
     "experiments": {
       "typedRoutes": true

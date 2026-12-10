@@ -538,7 +538,7 @@ export default function EpisodeDetailScreen() {
           <View style={styles.actionIconRow}>
             <TouchableOpacity
               onPress={handleDownloadButton}
-              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.surfaceHighlight }]}
               accessibilityRole="button"
               accessibilityLabel={downloadButtonLabel}
             >
@@ -557,7 +557,7 @@ export default function EpisodeDetailScreen() {
 
             <TouchableOpacity
               onPress={() => toggleEpisodeStarred(episode.id).catch(() => {})}
-              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.surfaceHighlight }]}
               accessibilityRole="button"
               accessibilityLabel={episode.isStarred ? 'Remove star' : 'Star episode'}
             >
@@ -570,7 +570,7 @@ export default function EpisodeDetailScreen() {
 
             <TouchableOpacity
               onPress={() => toggleEpisodePlayed(episode.id).catch(() => {})}
-              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.surfaceHighlight }]}
               accessibilityRole="button"
               accessibilityLabel={marksPlayed ? 'Mark as played' : 'Mark as unplayed'}
             >
@@ -612,7 +612,7 @@ export default function EpisodeDetailScreen() {
                   backgroundColor:
                     existingEpisodeNote?.status === 'ready'
                       ? theme.colors.accent
-                      : theme.colors.accentSubtle,
+                      : theme.colors.surfaceHighlight,
                 },
               ]}
               accessibilityRole="button"
@@ -640,7 +640,7 @@ export default function EpisodeDetailScreen() {
 
             <TouchableOpacity
               onPress={handleShare}
-              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.accentSubtle }]}
+              style={[styles.toolbarIconBtn, { backgroundColor: theme.colors.surfaceHighlight }]}
               accessibilityRole="button"
               accessibilityLabel="Share episode"
             >
@@ -678,7 +678,11 @@ export default function EpisodeDetailScreen() {
               textStyle={[styles.notesText, { color: theme.colors.text }]}
               linkStyle={{ color: theme.colors.accent, textDecorationLine: 'underline' }}
               timestampStyle={{ color: theme.colors.accent, fontWeight: '700' }}
-              activeTimestampStyle={{ backgroundColor: theme.colors.accentSubtle }}
+              activeTimestampStyle={{
+                backgroundColor: theme.colors.surfaceHighlight,
+                color: theme.colors.text,
+                fontWeight: '700',
+              }}
               onOpenUrl={(url) => {
                 Linking.openURL(url).catch(() => {});
               }}
@@ -718,7 +722,7 @@ export default function EpisodeDetailScreen() {
                     {
                       borderBottomColor: theme.colors.separator,
                       backgroundColor: isActive
-                        ? theme.colors.accentSubtle
+                        ? theme.colors.surfaceHighlight
                         : 'transparent',
                       borderLeftWidth: 3,
                       borderLeftColor: isActive ? theme.colors.accent : 'transparent',
@@ -754,7 +758,7 @@ export default function EpisodeDetailScreen() {
                       style={[
                         styles.chapterTitle,
                         {
-                          color: isActive ? theme.colors.accent : theme.colors.text,
+                          color: theme.colors.text,
                           fontWeight: isActive ? '700' : '500',
                         },
                       ]}

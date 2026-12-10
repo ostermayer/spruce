@@ -77,8 +77,8 @@ export default function ShortcutsSettingsScreen() {
           HOW SHORTCUTS WORK
         </Text>
         <Text style={[styles.introBody, { color: theme.colors.textSecondary }]}>
-          The "play" and "pause" shortcuts can be performed at any time. That
-          includes the podcast &amp; playlist specific "play" shortcuts. All other
+          The “play” and “pause” shortcuts can be performed at any time. That
+          includes the podcast &amp; playlist specific “play” shortcuts. All other
           shortcuts require Spruce to be running.
         </Text>
       </View>

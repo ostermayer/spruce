@@ -11,21 +11,25 @@ import {
   NotesApiError,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
-import { captureEpisodeKey } from '../../engine/notes/archiveIdentity';
+import { findArchivedCopy } from '../../engine/notes/archiveIdentity';
+import { ArchiveLibrary, archiveLibrary } from '../../engine/notes/archiveLibrary';
 import { hapticNotification } from '../../engine/utils/haptics';
 
 const MAX_BULK_ARCHIVE_EPISODES = 25;
 
 type CaptureInput = ReturnType<typeof buildCaptureInputFromStoreEpisode>;
 
-/** The newest unplayed, not yet archived episode of each included show, up to the bulk limit. */
+/**
+ * The newest unplayed episode of each included show not yet archived, up to the bulk limit.
+ * "Archived" is the library rows' own answer (`findArchivedCopy` with `library`, every show).
+ */
 function pickLatestUnplayed(
   podcasts: readonly Podcast[],
   episodes: readonly Episode[],
   archived: readonly ArchivedEpisodeItem[],
+  library: ArchiveLibrary,
   excludedFeedUrls: readonly string[]
 ): CaptureInput[] {
-  const archivedKeys = new Set(archived.map((e) => e.episodeKey));
   const candidates: CaptureInput[] = [];
   for (const pod of podcasts) {
     if (isPodcastExcludedFromNotes(pod.feedUrl, excludedFeedUrls)) continue;
@@ -33,9 +37,8 @@ function pickLatestUnplayed(
       .filter((e) => e.podcastId === pod.id && !e.isPlayed && /^https?:\/\//i.test(e.mediaUrl))
       .sort((a, b) => b.pubDate - a.pubDate)[0];
     if (!latest) continue;
-    const input = buildCaptureInputFromStoreEpisode(latest, pod);
-    if (archivedKeys.has(captureEpisodeKey(input))) continue;
-    candidates.push(input);
+    if (findArchivedCopy(latest, pod, archived, library)) continue;
+    candidates.push(buildCaptureInputFromStoreEpisode(latest, pod));
     if (candidates.length >= MAX_BULK_ARCHIVE_EPISODES) break;
   }
   return candidates;
@@ -93,10 +96,12 @@ export function useArchiveLatestUnplayed(subscribedPodcasts: readonly Podcast[],
       openCredits();
       return;
     }
+    const { episodes, podcasts } = usePineStore.getState();
     const candidates = pickLatestUnplayed(
       subscribedPodcasts,
-      usePineStore.getState().episodes,
+      episodes,
       notes.archivedEpisodes,
+      archiveLibrary(podcasts),
       notes.archivePreferences.excludedFeedUrls
     );
     if (candidates.length === 0) {

@@ -1,0 +1,194 @@
+/**
+ * The notes database's schema (`pine_notes.db`) and its migrations, step by step. It takes the
+ * subset of the expo-sqlite async API it uses (`NotesDatabase`), so it runs in Node tests on
+ * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
+ */
+
+export const NOTES_SCHEMA_VERSION = 7;
+
+/** What the notes queries bind: no blobs or booleans. */
+export type NotesBindValue = string | number | null;
+
+/** The subset of expo-sqlite's `SQLiteDatabase` the notes schema and row queries use. */
+export interface NotesDatabase {
+  execAsync(source: string): Promise<void>;
+  runAsync(source: string, params: NotesBindValue[]): Promise<{ changes: number }>;
+  getFirstAsync<T>(source: string, params: NotesBindValue[]): Promise<T | null>;
+  getAllAsync<T>(source: string, params: NotesBindValue[]): Promise<T[]>;
+}
+
+const EPISODE_NOTES_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS episode_notes (
+    id TEXT PRIMARY KEY NOT NULL,
+    episode_key TEXT NOT NULL UNIQUE,
+    episode_id TEXT,
+    podcast_id TEXT,
+    podcast_title TEXT NOT NULL,
+    episode_title TEXT NOT NULL,
+    artwork_url TEXT,
+    feed_url TEXT NOT NULL,
+    episode_guid TEXT NOT NULL,
+    media_url TEXT NOT NULL,
+    transcript_url TEXT,
+    published_at INTEGER NOT NULL DEFAULT 0,
+    listened_at INTEGER NOT NULL DEFAULT 0,
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending_backfill',
+    job_id TEXT,
+    provider TEXT,
+    eta_seconds INTEGER,
+    error_message TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    highlights_json TEXT NOT NULL DEFAULT '[]',
+    books_and_tools_json TEXT NOT NULL DEFAULT '[]',
+    people_and_orgs_json TEXT NOT NULL DEFAULT '[]',
+    links_json TEXT NOT NULL DEFAULT '[]',
+    figures_and_quotes_json TEXT NOT NULL DEFAULT '[]',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    transcript_json TEXT NOT NULL DEFAULT '[]',
+    ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    notes_markdown TEXT NOT NULL DEFAULT '',
+    local_md_filename TEXT,
+    cost_micros INTEGER,
+    cached_hit INTEGER NOT NULL DEFAULT 0,
+    is_private_feed INTEGER,
+    private_source_hash TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_episode_notes_status
+    ON episode_notes(status, listened_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_episode_notes_listened
+    ON episode_notes(listened_at DESC, published_at DESC);
+`;
+
+const NOTES_KV_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS notes_kv (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+  );
+`;
+
+const AD_TIMESTAMPS_CACHE_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS ad_timestamps_cache (
+    cache_key TEXT PRIMARY KEY NOT NULL,
+    key_type TEXT NOT NULL,
+    ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  );
+`;
+
+const PERSONAL_NOTES_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS personal_notes (
+    episode_key TEXT PRIMARY KEY NOT NULL,
+    markdown TEXT NOT NULL,
+    podcast_title TEXT NOT NULL,
+    episode_title TEXT NOT NULL,
+    feed_url TEXT,
+    artwork_url TEXT,
+    published_at INTEGER NOT NULL DEFAULT 0,
+    episode_id TEXT,
+    podcast_id TEXT,
+    is_private_feed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`;
+
+const CREDIT_TOPUPS_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS credit_topups (
+    id TEXT PRIMARY KEY NOT NULL,
+    amount_micros INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+`;
+
+const setVersionSql = (version: number) => `PRAGMA user_version = ${version};`;
+
+/** A new database: every table at the current schema at once. */
+async function createNotesSchema(db: NotesDatabase): Promise<void> {
+  await db.execAsync(
+    EPISODE_NOTES_TABLE_SQL +
+      NOTES_KV_TABLE_SQL +
+      AD_TIMESTAMPS_CACHE_TABLE_SQL +
+      PERSONAL_NOTES_TABLE_SQL +
+      CREDIT_TOPUPS_TABLE_SQL +
+      setVersionSql(NOTES_SCHEMA_VERSION)
+  );
+}
+
+/**
+ * Adds a column to `episode_notes` unless it is there: a migration that ran before its
+ * `user_version` was written runs again on the next launch.
+ */
+async function addColumnIfMissing(
+  db: NotesDatabase,
+  table: 'episode_notes' | 'personal_notes' | 'ad_timestamps_cache',
+  column: string,
+  definition: string
+): Promise<void> {
+  const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`, []);
+  if (columns.some((c) => c.name === column)) return;
+  await db.execAsync(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+}
+
+function addNoteColumnIfMissing(db: NotesDatabase, column: string, definition: string): Promise<void> {
+  return addColumnIfMissing(db, 'episode_notes', column, definition);
+}
+
+interface MigrationStep {
+  /** The schema version this step brings a database to. */
+  version: number;
+  migrate(db: NotesDatabase): Promise<void>;
+}
+
+/** Each step a database below its version runs, in order. */
+const MIGRATION_STEPS: readonly MigrationStep[] = [
+  { version: 2, migrate: (db) => addNoteColumnIfMissing(db, 'ad_segments_json', "TEXT NOT NULL DEFAULT '[]'") },
+  { version: 3, migrate: (db) => db.execAsync(AD_TIMESTAMPS_CACHE_TABLE_SQL) },
+  // NULL: a note made before its feed's privacy was recorded.
+  { version: 4, migrate: (db) => addNoteColumnIfMissing(db, 'is_private_feed', 'INTEGER') },
+  // NULL: a public note, or one made before its private source was recorded.
+  { version: 5, migrate: (db) => addNoteColumnIfMissing(db, 'private_source_hash', 'TEXT') },
+  {
+    version: 6,
+    migrate: async (db) => {
+      await db.execAsync(PERSONAL_NOTES_TABLE_SQL);
+      await addColumnIfMissing(db, 'personal_notes', 'is_private_feed', 'INTEGER NOT NULL DEFAULT 0');
+    },
+  },
+  {
+    version: 7,
+    migrate: async (db) => {
+      await db.execAsync(CREDIT_TOPUPS_TABLE_SQL);
+      await addColumnIfMissing(db, 'personal_notes', 'is_private_feed', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'ad_timestamps_cache', 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
+    },
+  },
+];
+
+/** The database's schema version (`PRAGMA user_version`); 0 for a new database. */
+export async function notesSchemaVersion(db: NotesDatabase): Promise<number> {
+  const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version', []);
+  return row?.user_version ?? 0;
+}
+
+/**
+ * Brings the notes database to `NOTES_SCHEMA_VERSION`: a new one gets every table at once; an
+ * older one runs each step above its version, keeping every row, then records the version.
+ */
+export async function migrateNotesDatabase(db: NotesDatabase): Promise<void> {
+  const version = await notesSchemaVersion(db);
+  if (version < 1) {
+    await createNotesSchema(db);
+    return;
+  }
+  for (const step of MIGRATION_STEPS) {
+    if (version < step.version) await step.migrate(db);
+  }
+  if (version < NOTES_SCHEMA_VERSION) await db.execAsync(setVersionSql(NOTES_SCHEMA_VERSION));
+}

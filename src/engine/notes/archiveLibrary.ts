@@ -91,7 +91,7 @@ function copyTies(items: readonly ArchivedEpisodeItem[]): { feeds: Set<string>; 
   for (const item of items) {
     const feed = feedIdentity(item.feedUrl);
     if (feed) feeds.add(feed);
-    const title = item.guid ? showTitleIdentity(item.podcastTitle) : '';
+    const title = item.guid?.trim() ? showTitleIdentity(item.podcastTitle) : '';
     if (title) titles.add(title);
   }
   return { feeds, titles };

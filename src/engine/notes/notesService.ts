@@ -1,5 +1,5 @@
 /**
- * Pine Notes — Runtime Orchestrator, Reactive Store, Obsidian Exporter,
+ * Pine Notes — Runtime Orchestrator, Reactive Store, Markdown Exporter,
  * Missed-Episode Backfill Engine, and Player / MP3 Redownload Bridge.
  *
  * Strictly zero user-account / listening-history tracking:
@@ -11,22 +11,37 @@
  *  - Bookmark <-> Note/Transcript correlation runs 100% on-device.
  */
 
-import { Clipboard, Linking, Platform, Share } from 'react-native';
+import { AccessibilityInfo, Clipboard, Linking, Platform, Share } from 'react-native';
 import { Directory, File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
-import { create } from 'zustand';
+import { create, useStore } from 'zustand';
+import * as StoreKit from '../../../modules/spruce-storekit';
 import { Episode, EpisodeBookmark, Podcast } from '../../models/types';
 import { usePineStore } from '../../store/usePineStore';
 import { isPrivateFeedUrl } from '../discovery/directoryService';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import {
   ARCHIVED_COPY_CAPTURE_NOTICE,
-  buildQueueNotePayload,
   getNotesCaptureBlock,
+  hasJobInFlight,
+  opensNoteAsIs,
 } from './noteCapture';
+import { buildArchiveStoreInput, isPrivateFeedCapture, queueNoteKeys, withPrivateSource } from './captureKeys';
+import { findCopyBeforeArchiving, LibraryCapture } from './captureArchiveMatch';
+import {
+  backfillEstimateInput,
+  captureInputForStoredNote,
+  fallbackNoteMediaUrl,
+  recapturedNote,
+} from './storedNoteCapture';
+import { runCaptureServerStep } from './captureServerStep';
+import { libraryResolverCache, NoteLibraryResolver } from './noteLibraryMatch';
 import { buildClipQuoteShareMessage, resolveExportMarkdown } from './noteSharing';
 import { keepLocalArchiveDetails } from './archiveShows';
-import { captureEpisodeKey, libraryEpisodeKey, restoredCopyArchiveKey } from './archiveIdentity';
+import { archiveLibrary } from './archiveLibrary';
+import { captureEpisodeKey, libraryEpisodeKey } from './archiveIdentity';
+import { AppStoreCreditsState, createAppStoreService } from './appStoreService';
+import { nominalCreditUsd } from './appStorePurchases';
 import {
   applyServerNoteToLocal,
   archiveEpisodeApi,
@@ -36,10 +51,8 @@ import {
   BackfillEpisodeInput,
   BackfillEstimateResult,
   BookmarkLike,
-  buildObsidianNewUri,
   canonicalizeUrlWithoutQuery,
   checkNotesHealthApi,
-  computeEpisodeKey,
   createLocalEpisodeNoteStub,
   createNotesWalletApi,
   DEFAULT_ARCHIVE_PREFERENCES,
@@ -48,16 +61,20 @@ import {
   EpisodeNote,
   estimateBackfillApi,
   estimateBackfillLocally,
+  exchangeIapTopupApi,
   formatTimestampSec,
   generateBulkMarkdownDigest,
+  generateNoteMarkdown,
   getArchiveDownloadUrlApi,
   getNotesApiUrl,
   getNotesWalletBalanceApi,
   hasUsableCredits,
   HybridSearchResult,
+  isOlderPaidInstall,
   isPodcastExcludedFromNotes,
   isPrivateEpisodeForNotes,
   isPrivateNoteSource,
+  isRefundedTopupError,
   isRetryableNotesError,
   isValidAudioHash,
   listArchivedEpisodesApi,
@@ -74,11 +91,13 @@ import {
   NotesApiError,
   NotesPreferences,
   NotesWalletState,
+  PersonalNote,
   pollNoteJobApi,
   pollTopupInvoiceStatusApi,
   queueEpisodeNoteApi,
   removeArchivedEpisodeApi,
   searchNotesHybridPure,
+  ServerNoteContent,
   resolveStoredNotesPreferences,
   shouldAutoQueueEpisodeForNotes,
   toggleExcludedFeedUrl,
@@ -87,10 +106,14 @@ import {
 import {
   computeLocalFileAudioHash,
   ensureNoteMarkdownFile,
+  moveLegacyNoteFiles,
   NotesStorage,
   PendingTopupRecord,
   syncAllReadyNotesToMarkdownFiles,
+  writeNoteMarkdownFile,
 } from './notesStorage';
+import { noteFileName, splitNotePath } from './noteFilePaths';
+import { renderPersonalOnlyMarkdown, withPersonalSection } from './personalNotes';
 
 export * from './notesModel';
 export {
@@ -98,6 +121,7 @@ export {
   ensureNoteMarkdownFile,
   getPineNotesDirectory,
   loadPersistedCreditKey,
+  moveLegacyNoteFiles,
   NotesStorage,
   PINE_NOTES_DIR_NAME,
   savePersistedCreditKey,
@@ -122,6 +146,15 @@ export interface EpisodeCaptureInput {
   username?: string;
   hasPassword?: boolean;
   isImportedMedia?: boolean;
+  /** A stored note's record that its feed was private (Retry, backfill). */
+  isPrivateFeed?: boolean;
+  /** A stored note's private source (`withPrivateSource`; Retry, backfill). */
+  privateSourceHash?: string;
+  /**
+   * A stored note's current library link, refused only for the key `/queue` sends (Retry,
+   * backfill; `captureInputForStoredNote`): tried after a definite `/lookup` miss.
+   */
+  fallbackMediaUrl?: string;
   /** Optional local downloaded audio file path for O(1) DAI audio fingerprint hashing. */
   localFilePath?: string;
   /** Optional pre-computed 64-char hex audio fingerprint hash. */
@@ -194,58 +227,29 @@ function notesSlice(notes: EpisodeNote[]): {
 // On-Device Bookmark & Library Episode Correlation Helpers
 // ---------------------------------------------------------------------------
 
+type LibraryNoteResolver = NoteLibraryResolver<Episode, Podcast>;
+
+/**
+ * The library as it is now, matched to stored notes. One resolver serves every note until a
+ * feed refresh or a show edit replaces the store's episodes or shows, so a long run reads each
+ * library address once yet never matches a note to a library that has since changed.
+ */
+const currentLibraryResolver: () => LibraryNoteResolver = libraryResolverCache(() => usePineStore.getState());
+
 /**
  * Locates the matching Pine library `{ episode, podcast }` for an `EpisodeNote`
- * using local `episodeId`, canonical `(feedUrl + guid)`, or canonical `mediaUrl`.
+ * using local `episodeId`, an episode downloaded back from the Archive (its note's key),
+ * canonical `(feedUrl + guid)`, or canonical `mediaUrl` (`libraryNoteResolver`).
+ * The library is indexed once while it is unchanged (`currentLibraryResolver`).
  */
-export function findLibraryEpisodeForNote(note: EpisodeNote): {
+export function findLibraryEpisodeForNote(
+  note: EpisodeNote,
+  resolve: LibraryNoteResolver = currentLibraryResolver()
+): {
   episode?: Episode;
   podcast?: Podcast;
 } {
-  const state = usePineStore.getState();
-  const podcastsById = new Map(state.podcasts.map((p) => [p.id, p]));
-
-  if (note.episodeId) {
-    const direct = state.episodes.find((e) => e.id === note.episodeId);
-    if (direct) {
-      return { episode: direct, podcast: podcastsById.get(direct.podcastId) };
-    }
-  }
-
-  const canonNoteFeed = canonicalizeUrlWithoutQuery(note.feedUrl, true);
-  const canonNoteMedia = canonicalizeUrlWithoutQuery(note.mediaUrl, false);
-
-  for (const ep of state.episodes) {
-    const pod = podcastsById.get(ep.podcastId);
-    // An episode downloaded back from the Archive carries its note's key, not the note's guid.
-    if (restoredCopyArchiveKey(ep) === note.episodeKey) {
-      return { episode: ep, podcast: pod };
-    }
-    if (
-      pod &&
-      canonNoteFeed &&
-      canonicalizeUrlWithoutQuery(pod.feedUrl, true) === canonNoteFeed &&
-      note.episodeGuid &&
-      ep.guid === note.episodeGuid
-    ) {
-      return { episode: ep, podcast: pod };
-    }
-    if (
-      canonNoteMedia &&
-      ep.mediaUrl &&
-      canonicalizeUrlWithoutQuery(ep.mediaUrl, false) === canonNoteMedia
-    ) {
-      return { episode: ep, podcast: pod };
-    }
-  }
-
-  const matchingPodcast = canonNoteFeed
-    ? state.podcasts.find(
-        (p) => canonicalizeUrlWithoutQuery(p.feedUrl, true) === canonNoteFeed
-      )
-    : undefined;
-
-  return { episode: undefined, podcast: matchingPodcast };
+  return resolve.match(note);
 }
 
 /**
@@ -258,7 +262,7 @@ export function getBookmarksForNote(note: EpisodeNote): EpisodeBookmark[] {
 
 /**
  * Builds a map of `episodeKey -> BookmarkLike[]` purely on-device for local search
- * indexing and bulk Obsidian Markdown export.
+ * indexing and bulk Markdown export.
  */
 export function collectEpisodeBookmarksMap(): Record<string, BookmarkLike[]> {
   const state = usePineStore.getState();
@@ -514,6 +518,33 @@ function isPrivateSourceForSharing(note: EpisodeNote): boolean {
 }
 
 /**
+ * A stored note as a capture input (Retry, backfill): its own subscription's saved login, and
+ * that show's episode's current audio link, as a private feed's signed links expire (a link
+ * that changes the key `/queue` sends comes as `fallbackMediaUrl`). Found as the note's own
+ * subscription (`ownSubscription`), never the same show's other subscription.
+ */
+function captureInputFromNote(
+  note: EpisodeNote,
+  resolve: LibraryNoteResolver = currentLibraryResolver()
+): EpisodeCaptureInput {
+  const { episode, podcast } = resolve.ownSubscription(note);
+  return captureInputForStoredNote(note, podcast, episode);
+}
+
+/**
+ * A capture's library episode and show, matched to the Archive as the library's own rows are
+ * (`findCopyBeforeArchiving`); undefined for an episode the library does not hold.
+ */
+function libraryCaptureOf(input: EpisodeCaptureInput): LibraryCapture | undefined {
+  if (!input.episodeId) return undefined;
+  const { episodes, podcasts } = usePineStore.getState();
+  const episode = episodes.find((it) => it.id === input.episodeId);
+  if (!episode) return undefined;
+  const podcast = podcasts.find((it) => it.id === episode.podcastId);
+  return { episode, podcast, library: archiveLibrary(podcasts) };
+}
+
+/**
  * Exports a trimmed MP3 audio clip via stateless `POST /api/notes/clip` (zero server
  * persistence; temp audio deleted immediately in `finally`) and opens the native OS
  * Share Sheet (`expo-sharing`). Gracefully falls back to sharing the timestamped quote
@@ -672,7 +703,7 @@ export async function exportAudioClipMp3(
 }
 
 // ---------------------------------------------------------------------------
-// Obsidian & Native OS Markdown Exporters
+// Native OS Markdown Exporters
 // ---------------------------------------------------------------------------
 
 function getTempNotesExportDirectory(): Directory {
@@ -718,75 +749,84 @@ async function shareMarkdownFileNative(
 }
 
 /**
- * Exports a single note to Obsidian:
- *  1. Ensures the `.md` file is saved permanently in `Documents/pine_notes/`
- *  2. If Obsidian is installed AND the note fits safely inside OS URL limits, opens
- *     `obsidian://new?name=...&content=...` directly!
- *  3. Otherwise gracefully falls back to the native OS Share Sheet with the `.md` file!
+ * Shares a single note as a Markdown (`.md`) file via the native OS Share Sheet,
+ * ensuring the permanent copy in `Documents/pine_notes/` is saved first.
  */
-export async function exportNoteToObsidian(
-  sourceNote: EpisodeNote,
-  bookmarks?: BookmarkLike[]
-): Promise<{
-  method: 'obsidian_uri' | 'share_sheet';
-  filename: string;
-  reason?: string;
-}> {
-  const note = withLibraryPrivacy(sourceNote);
-  const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
-  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks);
-  const { uri, exceedsUrlLimit, filename, markdown } = buildObsidianNewUri(
-    note,
-    saved.markdown,
-    resolvedBookmarks
-  );
-
-  if (uri && !exceedsUrlLimit) {
-    try {
-      const canOpenObsidian = await Linking.canOpenURL('obsidian://');
-      if (canOpenObsidian) {
-        await Linking.openURL(uri);
-        return { method: 'obsidian_uri', filename };
-      }
-    } catch {
-      // Fall through cleanly to Share Sheet
-    }
-  }
-
-  await shareMarkdownFileNative(
-    filename,
-    markdown,
-    `Export "${note.episodeTitle}" to Obsidian`
-  );
-  return {
-    method: 'share_sheet',
-    filename,
-    reason: exceedsUrlLimit ? 'note_exceeds_uri_limit' : 'obsidian_not_detected',
-  };
-}
-
-export async function shareNoteMarkdownFile(
+export async function shareNoteFile(
   sourceNote: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): Promise<{ filename: string }> {
   const note = withLibraryPrivacy(sourceNote);
   const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
-  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks);
+  const state = usePineNotesStore.getState();
+  const personal = state.personalNotes[sourceNote.episodeKey] ?? null;
+  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks, state.notes, personal);
+  if (saved.filename && saved.filename !== sourceNote.localMdFilename) {
+    NotesStorage.updateNoteLocalFilename(sourceNote.episodeKey, saved.filename).catch(() => {});
+    usePineNotesStore.setState((s) => ({
+      notes: s.notes.map((item) =>
+        item.episodeKey === sourceNote.episodeKey
+          ? { ...item, localMdFilename: saved.filename }
+          : item
+      ),
+    }));
+  }
   await shareMarkdownFileNative(
-    saved.filename,
+    splitNotePath(saved.filename).file,
     saved.markdown,
     `Share "${note.episodeTitle}" (.md)`
   );
   return { filename: saved.filename };
 }
 
+export const shareNoteMarkdownFile = shareNoteFile;
+
+function isPersonalFeedAuthenticated(personal: PersonalNote): boolean {
+  const { podcasts } = usePineStore.getState();
+  const pod = podcasts.find(
+    (p) =>
+      (personal.podcastId && p.id === personal.podcastId) ||
+      (personal.feedUrl && p.feedUrl === personal.feedUrl)
+  );
+  return Boolean(pod?.settings.username || pod?.settings.hasPassword);
+}
+
+export async function sharePersonalNoteMarkdownFile(
+  personal: PersonalNote
+): Promise<{ filename: string }> {
+  const markdown = renderPersonalOnlyMarkdown(personal, {
+    isPrivate: isPersonalFeedAuthenticated(personal),
+  });
+  const filename = noteFileName(personal);
+  await shareMarkdownFileNative(filename, markdown, `Share "${personal.episodeTitle}" (.md)`);
+  return { filename };
+}
+
+export async function copyPersonalNoteMarkdown(personal: PersonalNote): Promise<boolean> {
+  const markdown = renderPersonalOnlyMarkdown(personal, {
+    isPrivate: isPersonalFeedAuthenticated(personal),
+  });
+  try {
+    if (Clipboard && typeof Clipboard.setString === 'function') {
+      Clipboard.setString(markdown);
+      return true;
+    }
+  } catch {
+    // Fall through to Share sheet
+  }
+  await Share.share({ title: personal.episodeTitle, message: markdown });
+  return false;
+}
+
 export async function copyNoteMarkdown(
   note: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): Promise<boolean> {
+  const personal = usePineNotesStore.getState().personalNotes[note.episodeKey] ?? null;
   const markdown = resolveExportMarkdown(
     withLibraryPrivacy(note),
-    bookmarks ?? getBookmarksForNote(note)
+    bookmarks ?? getBookmarksForNote(note),
+    personal
   );
 
   try {
@@ -804,27 +844,48 @@ export async function copyNoteMarkdown(
 /**
  * Bulk-exports all ready notes:
  *  - Syncs every individual `.md` file cleanly to `Documents/pine_notes/`
- *  - Shares a consolidated Obsidian-ready `.md` collection file via native OS Share Sheet!
+ *  - Shares a consolidated Markdown `.md` collection file via native OS Share Sheet!
  */
 export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   exportedCount: number;
   directoryUri: string;
 }> {
-  const ready = notes.filter((n) => n.status === 'ready');
-  if (ready.length === 0) {
+  // A show saved with a login keeps its feed and audio URLs out of the shared file too.
+  const storeState = usePineNotesStore.getState();
+  if (storeState.personalNotesLoadFailed) {
+    throw new Error('Personal notes did not finish loading. Restart Spruce before exporting.');
+  }
+  const personalMap = storeState.personalNotes;
+  const ready = notes.filter((n) => n.status === 'ready').map(withLibraryPrivacy);
+  const readyKeys = new Set(ready.map((n) => n.episodeKey));
+  const standalonePersonal = Object.values(personalMap).filter(
+    (p) => p.markdown.trim() && !readyKeys.has(p.episodeKey)
+  );
+  if (ready.length === 0 && standalonePersonal.length === 0) {
     throw new Error('No ready notes to export yet.');
   }
   const bookmarksMap = collectEpisodeBookmarksMap();
-  const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap);
-  const digest = generateBulkMarkdownDigest(ready, bookmarksMap);
+  const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap, personalMap);
+  const spruceDigest =
+    ready.length > 0
+      ? generateBulkMarkdownDigest(ready, bookmarksMap, (n, bms) => {
+          const base = generateNoteMarkdown(n, bms);
+          return withPersonalSection(base, personalMap[n.episodeKey] ?? null);
+        })
+      : '';
+  const personalBlocks = standalonePersonal.map((p) =>
+    renderPersonalOnlyMarkdown(p, { isPrivate: isPersonalFeedAuthenticated(p) })
+  );
+  const digest = [spruceDigest, ...personalBlocks].filter(Boolean).join('\n\n---\n\n');
+  const totalCount = ready.length + standalonePersonal.length;
   const dateStamp = new Date().toISOString().slice(0, 10);
   await shareMarkdownFileNative(
     `spruce-notes-export-${dateStamp}.md`,
     digest,
-    `Export All ${ready.length} Notes & Transcripts (.md)`
+    `Export All ${totalCount} Notes (.md)`
   );
   return {
-    exportedCount: ready.length,
+    exportedCount: totalCount,
     directoryUri: synced.directoryUri,
   };
 }
@@ -859,18 +920,26 @@ export interface PineNotesStoreState {
   notes: EpisodeNote[];
   /** O(1) map of `episodeKey -> EpisodeNote` kept strictly synchronized with `notes`. */
   notesByKey: Record<string, EpisodeNote>;
+  /** O(1) map of `episodeKey -> PersonalNote` (free user-authored notes, separate from Spruce notes). */
+  personalNotes: Record<string, PersonalNote>;
+  /** True when `personal_notes` failed to load at startup; prevents overwriting unloaded rows. */
+  personalNotesLoadFailed: boolean;
   /**
    * Authoritative exact DAI audio-hash matches (`matchType === 'audioHash'` ONLY).
    * Key presence (`Object.prototype.hasOwnProperty.call(exactAdSegmentsByAudioHash, audioHash)`)
    * — EVEN for `[]` — proves an exact-audio server match and suppresses `episodeKey` fallback!
    */
   exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
+  /** O(1) map of verified exact-audio (`audioHash`) possible ad segments (manual Skip Ad only). */
+  exactPossibleAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
   /** O(1) map of `episodeId -> 64-hex audioHash` resolved on download or playback start. */
   episodeAudioHashById: Record<string, string>;
   /** O(1) map of `episodeKey -> 64-hex audioHash` resolved on download or playback start. */
   episodeAudioHashByKey: Record<string, string>;
   /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
   adSegmentsByKey: Record<string, NoteAdSegment[]>;
+  /** O(1) cache of episode-level (`episodeKey`) possible ad segments (manual Skip Ad only). */
+  possibleAdSegmentsByKey: Record<string, NoteAdSegment[]>;
   wallet: NotesWalletState;
   /** True when the server rejected the stored recovery key (401). The key is never auto-deleted. */
   walletInvalid: boolean;
@@ -959,6 +1028,9 @@ export interface PineNotesStoreState {
   pollPendingJobs: () => Promise<{ completed: number; failed: number }>;
   retryNote: (episodeKey: string) => Promise<EpisodeNote>;
   deleteNote: (episodeKey: string) => Promise<void>;
+  savePersonalNote: (
+    input: Omit<PersonalNote, 'createdAt' | 'updatedAt'>
+  ) => Promise<PersonalNote | null>;
 
   estimateBackfillForPending: () => Promise<BackfillEstimateResult>;
   runBackfillForPending: (episodeKeys?: string[]) => Promise<{
@@ -985,7 +1057,6 @@ let ensureWalletInFlight: Promise<string> | null = null;
 const archiveInFlight = new Set<string>();
 const archiveFailureCooldown = new Map<string, number>();
 const ARCHIVE_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
-const MS_PER_SECOND = 1000;
 // Monotonic wallet mutation sequence: prevents stale in-flight balance/health fetches
 // from overwriting a newly restored, topped-up, created, or disconnected wallet!
 let walletMutationSeq = 0;
@@ -1077,9 +1148,11 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     audioHash?: string;
     matchType: 'audioHash' | 'episodeKey';
     adSegments?: NoteAdSegment[];
+    possibleAdSegments?: NoteAdSegment[];
     updatedAt?: number;
   }): Promise<NoteAdSegment[]> => {
     const normalized = normalizeAdSegments(params.adSegments);
+    const normalizedPossible = normalizeAdSegments(params.possibleAdSegments);
 
     if (params.matchType === 'audioHash') {
       if (!isValidAudioHash(params.audioHash)) return normalized;
@@ -1090,38 +1163,61 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           ...s.exactAdSegmentsByAudioHash,
           [hash]: normalized,
         },
+        exactPossibleAdSegmentsByAudioHash: {
+          ...s.exactPossibleAdSegmentsByAudioHash,
+          [hash]: normalizedPossible,
+        },
       }));
       await NotesStorage.saveCachedAdSegments({
         audioHash: hash,
         matchType: 'audioHash',
         adSegments: normalized,
+        possibleAdSegments: normalizedPossible,
         updatedAt: params.updatedAt,
       }).catch(() => {});
       return normalized;
     }
 
     // Episode-level fallback or canonical note ads: NEVER store under `audioHash`!
-    if (normalized.length === 0 || !params.episodeKey) return [];
+    if (
+      (normalized.length === 0 && normalizedPossible.length === 0) ||
+      !params.episodeKey
+    ) {
+      return [];
+    }
     const epKey = params.episodeKey;
     set((s) => ({
-      adSegmentsByKey: {
-        ...s.adSegmentsByKey,
-        [epKey]: normalized,
-      },
+      ...(normalized.length > 0
+        ? {
+            adSegmentsByKey: {
+              ...s.adSegmentsByKey,
+              [epKey]: normalized,
+            },
+          }
+        : {}),
+      ...(normalizedPossible.length > 0
+        ? {
+            possibleAdSegmentsByKey: {
+              ...s.possibleAdSegmentsByKey,
+              [epKey]: normalizedPossible,
+            },
+          }
+        : {}),
     }));
-    await NotesStorage.saveCachedAdSegments({
-      episodeKey: epKey,
-      matchType: 'episodeKey',
-      adSegments: normalized,
-      updatedAt: params.updatedAt,
-    }).catch(() => {});
+    if (normalized.length > 0 || normalizedPossible.length > 0) {
+      await NotesStorage.saveCachedAdSegments({
+        episodeKey: epKey,
+        matchType: 'episodeKey',
+        adSegments: normalized,
+        possibleAdSegments: normalizedPossible,
+        updatedAt: params.updatedAt,
+      }).catch(() => {});
+    }
     return normalized;
   };
   const syncJobPollingTimer = () => {
     const state = get();
-    const hasActiveJobs = state.notes.some(
-      (n) => (n.status === 'queued' || n.status === 'processing') && Boolean(n.jobId)
-    );
+    const hasActiveJobs = state.notes.some(hasJobInFlight);
     if (hasActiveJobs && state.wallet.creditKey) {
       if (!jobPollTimer) {
         jobPollTimer = setInterval(() => {
@@ -1134,6 +1230,44 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       clearInterval(jobPollTimer);
       jobPollTimer = null;
     }
+  };
+
+  /** Saves a note the server answered ready, with its episode-level ad timestamps. */
+  const saveServerReadyNote = async (note: EpisodeNote, server: ServerNoteContent): Promise<EpisodeNote> => {
+    const saved = await NotesStorage.upsertNote(applyServerNoteToLocal(note, server));
+    set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+    if (
+      (saved.adSegments && saved.adSegments.length > 0) ||
+      (saved.possibleAdSegments && saved.possibleAdSegments.length > 0)
+    ) {
+      // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!)
+      await persistCachedAdSegments({
+        episodeKey: saved.episodeKey,
+        matchType: 'episodeKey',
+        adSegments: saved.adSegments,
+        possibleAdSegments: saved.possibleAdSegments,
+      });
+    }
+    return saved;
+  };
+
+  /** Saves a note whose job runs on the server, and polls it until it settles. */
+  const saveInFlightNote = async (
+    note: EpisodeNote,
+    job: Pick<EpisodeNote, 'jobId' | 'provider' | 'etaSeconds'> & { status: 'queued' | 'processing' }
+  ): Promise<EpisodeNote> => {
+    const saved = await NotesStorage.upsertNote({
+      ...note,
+      status: job.status,
+      jobId: job.jobId,
+      provider: job.provider,
+      etaSeconds: job.etaSeconds,
+      errorMessage: undefined,
+      updatedAt: Date.now(),
+    });
+    set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
+    syncJobPollingTimer();
+    return saved;
   };
 
   const persistBalanceUpdate = async (
@@ -1204,10 +1338,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     initialized: false,
     notes: [],
     notesByKey: {},
+    personalNotes: {},
+    personalNotesLoadFailed: false,
     exactAdSegmentsByAudioHash: {},
+    exactPossibleAdSegmentsByAudioHash: {},
     episodeAudioHashById: {},
     episodeAudioHashByKey: {},
     adSegmentsByKey: {},
+    possibleAdSegmentsByKey: {},
     wallet: { ...EMPTY_NOTES_WALLET },
     walletInvalid: false,
     preferences: { ...DEFAULT_NOTES_PREFERENCES },
@@ -1228,9 +1366,17 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (get().initialized) return;
       if (!initNotesPromise) {
         initNotesPromise = (async () => {
-          const [notes, wallet, storedPreferences, archivePreferences, archivedCache, cachedSplit] =
-            await Promise.all([
+          const [
+            notes,
+            personalNotesList,
+            wallet,
+            storedPreferences,
+            archivePreferences,
+            archivedCache,
+            cachedSplit,
+          ] = await Promise.all([
             NotesStorage.loadAllNotes(),
+            NotesStorage.loadPersonalNotes().catch(() => null),
             NotesStorage.loadWalletState(),
             NotesStorage.loadStoredPreferences(),
             NotesStorage.loadArchivePreferences().catch(() => ({
@@ -1241,20 +1387,41 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             NotesStorage.loadCachedAdTimestampsSplit().catch(() => ({
               byEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
+              possibleByEpisodeKey: {} as Record<string, NoteAdSegment[]>,
+              possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
             })),
           ]);
+          const personalNotesLoadFailed = personalNotesList === null;
+          const personalNotesByKey: Record<string, PersonalNote> = {};
+          for (const pn of personalNotesList ?? []) {
+            personalNotesByKey[pn.episodeKey] = pn;
+          }
           const sorted = sortNotesList(notes);
           const mergedEpisodeAds: Record<string, NoteAdSegment[]> = {
             ...cachedSplit.byEpisodeKey,
+          };
+          const mergedEpisodePossibleAds: Record<string, NoteAdSegment[]> = {
+            ...cachedSplit.possibleByEpisodeKey,
           };
           for (const n of sorted) {
             if (n.adSegments && n.adSegments.length > 0 && !mergedEpisodeAds[n.episodeKey]) {
               mergedEpisodeAds[n.episodeKey] = n.adSegments;
             }
+            if (
+              n.possibleAdSegments &&
+              n.possibleAdSegments.length > 0 &&
+              !mergedEpisodePossibleAds[n.episodeKey]
+            ) {
+              mergedEpisodePossibleAds[n.episodeKey] = n.possibleAdSegments;
+            }
           }
+          // Notes on disk, not the key alone: an iOS reinstall finds the key in the keychain.
           const preferences = resolveStoredNotesPreferences(
             storedPreferences,
-            Boolean(wallet.creditKey)
+            isOlderPaidInstall({
+              hasCreditKey: Boolean(wallet.creditKey),
+              storedNoteCount: notes.length,
+            })
           );
           if (!storedPreferences) {
             // Settle the default once, so a later top-up never turns Automatic Notes on.
@@ -1263,14 +1430,38 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           set({
             initialized: true,
             ...notesSlice(sorted),
+            personalNotes: personalNotesByKey,
+            personalNotesLoadFailed,
             exactAdSegmentsByAudioHash: cachedSplit.byAudioHash,
+            exactPossibleAdSegmentsByAudioHash: cachedSplit.possibleByAudioHash,
             adSegmentsByKey: mergedEpisodeAds,
+            possibleAdSegmentsByKey: mergedEpisodePossibleAds,
             wallet,
             preferences,
             archivePreferences,
           });
           applyArchiveSnapshot(archivedCache);
           syncJobPollingTimer();
+          // One-time background move of flat legacy `.md` files into per-show folders.
+          moveLegacyNoteFiles(sorted, async (moved, fromFilename) => {
+            if (!moved.localMdFilename) return false;
+            const updated = await NotesStorage.updateNoteLocalFilename(
+              moved.episodeKey,
+              moved.localMdFilename,
+              fromFilename
+            );
+            if (!updated) return false;
+            set((s) =>
+              notesSlice(
+                s.notes.map((item) =>
+                  item.episodeKey === moved.episodeKey && item.localMdFilename === fromFilename
+                    ? { ...item, localMdFilename: moved.localMdFilename }
+                    : item
+                )
+              )
+            );
+            return true;
+          }).catch(() => {});
           if (wallet.creditKey && (archivePreferences.enabled || archivedCache.length > 0)) {
             get()
               .refreshArchiveList()
@@ -1281,12 +1472,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           get()
             .reconcilePendingTopups()
             .catch(() => {});
+          // iOS: credit App Store purchases left unfinished, and listen for new ones
+          appStoreCredits.start();
 
           // Quiet background sync of live balance & pricing (never blocks startup offline)
           get()
             .refreshWalletBalance()
             .catch(() => {});
-          if (notes.some((n) => (n.status === 'queued' || n.status === 'processing') && n.jobId)) {
+          if (notes.some(hasJobInFlight)) {
             get()
               .pollPendingJobs()
               .catch(() => {});
@@ -1334,6 +1527,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                   get().wallet.balanceMicros + Math.round(rec.amountUsd * 1_000_000),
                 balanceUsd: res.balanceUsd,
               });
+              await NotesStorage.recordTopup({
+                id: `ln:${rec.invoiceId}`,
+                amountMicros: Math.round((res.amountUsd ?? rec.amountUsd) * 1_000_000),
+                method: 'lightning',
+                createdAt: Date.now(),
+              }).catch(() => {});
               await NotesStorage.removePendingTopup(rec.invoiceId);
               settledCount++;
             } else if (
@@ -1343,8 +1542,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             ) {
               await NotesStorage.removePendingTopup(rec.invoiceId);
             }
-          } catch {
-            // Keep persisted so next foreground/startup retries once online
+          } catch (err) {
+            // A refunded top-up never credits: stop asking. Any other failure keeps the record,
+            // so the next foreground or launch retries once online.
+            if (isRefundedTopupError(err)) {
+              await NotesStorage.removePendingTopup(rec.invoiceId).catch(() => {});
+            }
           }
         }
       } catch {
@@ -1457,12 +1660,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           "That doesn't look like a valid recovery key. Please paste the full key."
         );
       }
-      const verified = await getNotesWalletBalanceApi(valid);
-      walletMutationSeq += 1;
-      set({ wallet: verified, walletInvalid: false, lastError: null });
-      await NotesStorage.saveWalletState(verified);
-      syncJobPollingTimer();
-      notifyWalletBackupChanged();
+      // Never switches keys under an App Store credit in progress (see appStoreService.ts).
+      const verified = await appStoreCredits.afterCredits(async () => {
+        const fresh = await getNotesWalletBalanceApi(valid);
+        walletMutationSeq += 1;
+        set({ wallet: fresh, walletInvalid: false, lastError: null });
+        await NotesStorage.saveWalletState(fresh);
+        syncJobPollingTimer();
+        notifyWalletBackupChanged();
+        return fresh;
+      });
       get()
         .refreshArchiveList()
         .catch(() => {});
@@ -1471,15 +1678,17 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async disconnectCreditKey() {
       // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
-      walletMutationSeq += 1;
-      const nextWallet: NotesWalletState = {
-        ...EMPTY_NOTES_WALLET,
-        pricing: get().wallet.pricing,
-      };
-      set({ wallet: nextWallet, walletInvalid: false, lastError: null });
-      await NotesStorage.saveWalletState(nextWallet);
-      syncJobPollingTimer();
-      notifyWalletBackupChanged();
+      await appStoreCredits.afterCredits(async () => {
+        walletMutationSeq += 1;
+        const nextWallet: NotesWalletState = {
+          ...EMPTY_NOTES_WALLET,
+          pricing: get().wallet.pricing,
+        };
+        set({ wallet: nextWallet, walletInvalid: false, lastError: null });
+        await NotesStorage.saveWalletState(nextWallet);
+        syncJobPollingTimer();
+        notifyWalletBackupChanged();
+      });
     },
 
     async updatePreferences(patch) {
@@ -1623,27 +1832,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       ) {
         return null;
       }
-      const episodeKey = captureEpisodeKey({ ...input, mediaUrl });
-      const already = get().archivedEpisodes.find((it) => it.episodeKey === episodeKey);
+      // Under any key it may have been archived with, by the library's own rule for its episodes.
+      const already = findCopyBeforeArchiving({ ...input, mediaUrl }, get().archivedEpisodes, libraryCaptureOf(input));
       if (already) return already;
+      // A private feed sends no feed, guid or artwork: it is keyed by audio address and guid hash.
+      const body = buildArchiveStoreInput({ ...input, mediaUrl });
+      const { episodeKey } = body;
       if (archiveInFlight.has(episodeKey)) return null;
       archiveInFlight.add(episodeKey);
       try {
-        const res = await archiveEpisodeApi({
-          creditKey,
-          input: {
-            episodeKey,
-            mediaUrl,
-            feedUrl: input.feedUrl || undefined,
-            guid: input.episodeGuid || undefined,
-            podcastTitle: input.podcastTitle,
-            episodeTitle: input.episodeTitle,
-            // Kept with this listener's copy, so any device restores it under its show and date.
-            publishedAtMs: input.publishedAt || undefined,
-            durationMs: input.durationSec ? input.durationSec * MS_PER_SECOND : undefined,
-            artworkUrl: input.artworkUrl,
-          },
-        });
+        const res = await archiveEpisodeApi({ creditKey, input: body });
         if (get().wallet.creditKey === creditKey) {
           await persistBalanceUpdate(creditKey, res.balanceMicros);
         }
@@ -1653,7 +1851,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               podcastTitle: res.item.podcastTitle ?? input.podcastTitle,
               episodeTitle: res.item.episodeTitle ?? input.episodeTitle,
               feedUrl: res.item.feedUrl ?? (input.feedUrl || undefined),
-              guid: res.item.guid ?? (input.episodeGuid || undefined),
+              // Trimmed, as the copy index and every lookup read a guid.
+              guid: res.item.guid ?? (input.episodeGuid?.trim() || undefined),
               artworkUrl: res.item.artworkUrl ?? input.artworkUrl,
               // Also kept on this device: an older server or a private feed lists fewer details.
               publishedAtMs: res.item.publishedAtMs ?? (input.publishedAt || undefined),
@@ -1701,8 +1900,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         ) {
           return;
         }
+        if (findCopyBeforeArchiving({ ...input, mediaUrl }, state.archivedEpisodes, libraryCaptureOf(input))) return;
         const episodeKey = captureEpisodeKey({ ...input, mediaUrl });
-        if (state.archivedEpisodes.some((it) => it.episodeKey === episodeKey)) return;
         const failedAt = archiveFailureCooldown.get(episodeKey);
         if (failedAt !== undefined && Date.now() - failedAt < ARCHIVE_FAILURE_COOLDOWN_MS) return;
         try {
@@ -1803,16 +2002,22 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             audioHash: resolvedAudioHash,
             matchType: 'audioHash',
             adSegments: res.adSegments,
+            possibleAdSegments: res.possibleAdSegments,
             updatedAt: res.updatedAt,
           });
         }
-        if (res.hit && res.matchType === 'episodeKey' && res.adSegments.length > 0) {
+        if (
+          res.hit &&
+          res.matchType === 'episodeKey' &&
+          (res.adSegments.length > 0 || (res.possibleAdSegments?.length ?? 0) > 0)
+        ) {
           // Record miss for the exact audioHash attempt (with 15m TTL) while storing episodeKey fallback ONLY under episodeKey!
           recordAdLookupMiss(attemptKey);
           return await persistCachedAdSegments({
             episodeKey,
             matchType: 'episodeKey',
             adSegments: res.adSegments,
+            possibleAdSegments: res.possibleAdSegments,
             updatedAt: res.updatedAt,
           });
         }
@@ -1889,12 +2094,13 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 audioHash: resolvedAudioHash,
                 matchType: 'audioHash',
                 adSegments: lookup.adSegments,
+                possibleAdSegments: lookup.possibleAdSegments,
                 updatedAt: lookup.updatedAt,
               });
             } else if (
               lookup.hit &&
               lookup.matchType === 'episodeKey' &&
-              lookup.adSegments.length > 0
+              (lookup.adSegments.length > 0 || (lookup.possibleAdSegments?.length ?? 0) > 0)
             ) {
               recordAdLookupMiss(attemptKey);
               hit = true;
@@ -1902,6 +2108,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 episodeKey,
                 matchType: 'episodeKey',
                 adSegments: lookup.adSegments,
+                possibleAdSegments: lookup.possibleAdSegments,
                 updatedAt: lookup.updatedAt,
               });
             } else {
@@ -2008,8 +2215,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
       const episodeKey = captureEpisodeKey(input);
       const existing = get().notes.find((n) => n.episodeKey === episodeKey);
-      // A ready note opens as it is: nothing is sent, so no capture rule applies.
-      if (existing?.status === 'ready') {
+      // A ready note, or one whose job still runs, opens as it is: nothing is sent, so no
+      // capture rule applies, and a running job is never started again under another key.
+      if (existing && opensNoteAsIs(existing)) {
         return existing;
       }
 
@@ -2045,24 +2253,30 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
       }
 
-      const baseNote: EpisodeNote = existing
+      // The private record and first private source are kept on the note, so a Retry keeps the
+      // feed private and under the same key after its show's login changes or the show is gone.
+      // A note this capture turns private takes its feed and audio link, and the IDs come only
+      // from the note's own subscription (`recapturedNote`).
+      const kept = existing && recapturedNote(existing, input);
+      const baseNote: EpisodeNote = kept
         ? {
-            ...existing,
-            episodeId: input.episodeId ?? existing.episodeId,
-            podcastId: input.podcastId ?? existing.podcastId,
-            artworkUrl: input.artworkUrl ?? existing.artworkUrl,
-            transcriptUrl: input.transcriptUrl ?? existing.transcriptUrl,
-            audioHash: resolvedAudioHash ?? existing.audioHash,
-            listenedAt: input.listenedAt ?? existing.listenedAt ?? Date.now(),
+            ...kept,
+            audioHash: resolvedAudioHash ?? kept.audioHash,
+            listenedAt: input.listenedAt ?? kept.listenedAt ?? Date.now(),
             updatedAt: Date.now(),
           }
-        : {
-            ...createLocalEpisodeNoteStub({
-              ...input,
-              status: 'pending_backfill',
-            }),
-            audioHash: resolvedAudioHash,
-          };
+        : withPrivateSource(
+            {
+              ...createLocalEpisodeNoteStub({
+                ...input,
+                status: 'pending_backfill',
+              }),
+              isPrivateFeed: isPrivateFeedCapture(input),
+              privateSourceHash: input.privateSourceHash,
+              audioHash: resolvedAudioHash,
+            },
+            input
+          );
 
       const isAutoCaptureAborted = (): boolean => {
         if (!options?.isAutoCapture) return false;
@@ -2100,114 +2314,45 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         );
       }
 
-      const publicFeedUrl =
-        baseNote.feedUrl && !isPrivateEpisodeForNotes({ feedUrl: baseNote.feedUrl })
-          ? canonicalizeUrlWithoutQuery(baseNote.feedUrl, true)
-          : undefined;
-      // Match server's canonical key verification: when private/token feedUrl is omitted, key by mediaUrl!
-      const serverEpisodeKey =
-        publicFeedUrl && baseNote.episodeGuid
-          ? episodeKey
-          : computeEpisodeKey({ mediaUrl: baseNote.mediaUrl });
+      // A stored note's fresh link that changes the key `/queue` sends is tried only after a
+      // definite `/lookup` miss under its current key (`runCaptureServerStep`): the link Retry
+      // and backfill found (`captureInputForStoredNote`), else this capture's own.
+      const fallbackMediaUrl =
+        kept && fallbackNoteMediaUrl(kept, { ...input, mediaUrl: input.fallbackMediaUrl ?? input.mediaUrl });
+      // The note as sent, so a failure after a switch is saved with the new link.
+      let sentNote = baseNote;
 
       try {
-        // Step 1: Instant global deduplication cache lookup (sends ONLY `episodeKey`!)
-        const lookup = await lookupEpisodeNoteApi({
-          episodeKey: serverEpisodeKey,
-          creditKey: requestCreditKey,
-        });
-
-        if (lookup.status === 'ready') {
-          await persistBalanceUpdate(
-            requestCreditKey,
-            lookup.balanceMicros,
-            lookup.balanceUsd
-          );
-          if (isAutoCaptureAborted()) {
-            return existing ?? baseNote;
+        // `/lookup` sends only the episode key; `/queue` starts a paid job on a miss.
+        const result = await runCaptureServerStep(
+          { note: baseNote, fallbackMediaUrl },
+          {
+            lookup: (episodeKey) => lookupEpisodeNoteApi({ episodeKey, creditKey: requestCreditKey }),
+            queue: (payload) => queueEpisodeNoteApi({ creditKey: requestCreditKey, payload }),
+            // A show saved with a login is private even when its feed URL looks public.
+            keys: (note) => queueNoteKeys(note, input),
+            isAborted: isAutoCaptureAborted,
+            onSwitch: (note) => {
+              sentNote = note;
+            },
           }
-          const readyNote = applyServerNoteToLocal(baseNote, lookup.note);
-          const saved = await NotesStorage.upsertNote(readyNote);
-          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-          if (saved.adSegments && saved.adSegments.length > 0) {
-            // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!)
-            await persistCachedAdSegments({
-              episodeKey: saved.episodeKey,
-              matchType: 'episodeKey',
-              adSegments: saved.adSegments,
-            });
-          }
-          return saved;
+        );
+        if (result.via === 'aborted') return existing ?? baseNote;
+        const { answer, note } = result;
+        if (answer.status === 'ready') {
+          await persistBalanceUpdate(requestCreditKey, answer.balanceMicros, answer.balanceUsd);
         }
-
-        if (lookup.status === 'queued' || lookup.status === 'processing') {
-          if (isAutoCaptureAborted()) {
-            return existing ?? baseNote;
-          }
-          const pending: EpisodeNote = {
-            ...baseNote,
-            status: lookup.status,
-            jobId: lookup.jobId,
-            provider: lookup.provider,
-            etaSeconds: lookup.etaSeconds,
-            errorMessage: undefined,
-            updatedAt: Date.now(),
-          };
-          const saved = await NotesStorage.upsertNote(pending);
-          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-          syncJobPollingTimer();
-          return saved;
-        }
-
-        // Re-check mid-flight exclusion / auto-capture toggle BEFORE submitting a paid queue job!
-        if (isAutoCaptureAborted()) {
-          return existing ?? baseNote;
-        }
-
-        // Step 2: Cache miss -> queue a real-time speech-to-text + language-model job
-        const queued = await queueEpisodeNoteApi({
-          creditKey: requestCreditKey,
-          payload: buildQueueNotePayload(baseNote, { serverEpisodeKey, publicFeedUrl }),
-        });
-
-        if (queued.status === 'ready') {
-          await persistBalanceUpdate(
-            requestCreditKey,
-            queued.balanceMicros,
-            queued.balanceUsd
-          );
-          const readyNote = applyServerNoteToLocal(baseNote, queued.note);
-          const saved = await NotesStorage.upsertNote(readyNote);
-          set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-          if (saved.adSegments && saved.adSegments.length > 0) {
-            await persistCachedAdSegments({
-              episodeKey: saved.episodeKey,
-              matchType: 'episodeKey',
-              adSegments: saved.adSegments,
-            });
-          }
-          return saved;
-        }
-
-        const inFlight: EpisodeNote = {
-          ...baseNote,
-          status: queued.status,
-          jobId: queued.jobId,
-          provider: queued.provider,
-          etaSeconds: queued.etaSeconds,
-          errorMessage: undefined,
-          updatedAt: Date.now(),
-        };
-        const saved = await NotesStorage.upsertNote(inFlight);
-        set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-        syncJobPollingTimer();
-        return saved;
+        // Re-check mid-flight exclusion / auto-capture toggle; a `/queue` job is paid, so kept.
+        if (result.via === 'lookup' && isAutoCaptureAborted()) return existing ?? baseNote;
+        return answer.status === 'ready'
+          ? await saveServerReadyNote(note, answer.note)
+          : await saveInFlightNote(note, answer);
       } catch (err) {
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
           await persistBalanceUpdate(requestCreditKey, err.balanceMicros ?? 0, 0);
           if (!options?.isAutoCapture) {
             await persistNoteUnlessDeleted(
-              { ...baseNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
+              { ...sentNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
               startDeleteGen
             );
           }
@@ -2217,7 +2362,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
         const msg = err instanceof Error ? err.message : String(err);
         await persistNoteUnlessDeleted(
-          { ...baseNote, status: 'failed', errorMessage: msg, updatedAt: Date.now() },
+          { ...sentNote, status: 'failed', errorMessage: msg, updatedAt: Date.now() },
           startDeleteGen
         );
         set({ lastError: msg });
@@ -2234,9 +2379,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       const creditKey = get().wallet.creditKey;
       if (!creditKey || jobPollInFlight) return { completed: 0, failed: 0 };
 
-      const active = get().notes.filter(
-        (n) => (n.status === 'queued' || n.status === 'processing') && Boolean(n.jobId)
-      );
+      const active = get().notes.filter(hasJobInFlight);
       if (active.length === 0) {
         syncJobPollingTimer();
         return { completed: 0, failed: 0 };
@@ -2278,11 +2421,15 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 continue;
               }
               set((s) => notesSlice(upsertInList(s.notes, saved)));
-              if (saved.adSegments && saved.adSegments.length > 0) {
+              if (
+                (saved.adSegments && saved.adSegments.length > 0) ||
+                (saved.possibleAdSegments && saved.possibleAdSegments.length > 0)
+              ) {
                 await persistCachedAdSegments({
                   episodeKey: saved.episodeKey,
                   matchType: 'episodeKey',
                   adSegments: saved.adSegments,
+                  possibleAdSegments: saved.possibleAdSegments,
                 });
               }
               completed++;
@@ -2385,20 +2532,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (!target) {
         throw new Error('Note not found.');
       }
-      return get().captureEpisodeNow({
-        episodeId: target.episodeId,
-        podcastId: target.podcastId,
-        podcastTitle: target.podcastTitle,
-        episodeTitle: target.episodeTitle,
-        artworkUrl: target.artworkUrl,
-        feedUrl: target.feedUrl,
-        episodeGuid: target.episodeGuid,
-        mediaUrl: target.mediaUrl,
-        transcriptUrl: target.transcriptUrl,
-        publishedAt: target.publishedAt,
-        listenedAt: target.listenedAt,
-        durationSec: target.durationSec,
-      });
+      return get().captureEpisodeNow(captureInputFromNote(target));
     },
 
     async deleteNote(episodeKey) {
@@ -2409,6 +2543,69 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       syncJobPollingTimer();
     },
 
+    async savePersonalNote(input) {
+      if (get().personalNotesLoadFailed) {
+        throw new Error('Personal notes did not finish loading. Restart the app and try again.');
+      }
+      const trimmed = input.markdown.trim();
+      const existingSpruce = get().notesByKey[input.episodeKey];
+      if (!trimmed) {
+        // Persist deletion to SQLite BEFORE updating store so UI never lies on disk failure.
+        await NotesStorage.deletePersonalNote(input.episodeKey);
+        set((s) => {
+          if (!s.personalNotes[input.episodeKey]) return s;
+          const next = { ...s.personalNotes };
+          delete next[input.episodeKey];
+          return { personalNotes: next };
+        });
+        if (existingSpruce?.status === 'ready') {
+          const safeNote = withLibraryPrivacy(existingSpruce);
+          await writeNoteMarkdownFile(
+            safeNote,
+            getBookmarksForNote(safeNote),
+            get().notes,
+            null
+          ).catch(() => {});
+        }
+        return null;
+      }
+      const now = Date.now();
+      const existing = get().personalNotes[input.episodeKey];
+      const isPrivateFeed = Boolean(
+        existing?.isPrivateFeed ||
+          input.isPrivateFeed ||
+          existingSpruce?.isPrivateFeed ||
+          isPersonalFeedAuthenticated({ ...input, createdAt: now, updatedAt: now }) ||
+          (input.feedUrl && isPrivateEpisodeForNotes({ feedUrl: input.feedUrl, mediaUrl: '' }))
+      );
+      const record: PersonalNote = {
+        ...input,
+        isPrivateFeed: isPrivateFeed || undefined,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      // Persist to SQLite FIRST, then commit Zustand state.
+      await NotesStorage.savePersonalNote(record);
+      set((s) => ({
+        personalNotes: { ...s.personalNotes, [record.episodeKey]: record },
+      }));
+      if (existingSpruce?.status === 'ready') {
+        const safeNote = withLibraryPrivacy(existingSpruce);
+        const written = await writeNoteMarkdownFile(
+          safeNote,
+          getBookmarksForNote(safeNote),
+          get().notes,
+          record
+        ).catch(() => null);
+        if (written && written.filename !== existingSpruce.localMdFilename) {
+          NotesStorage.updateNoteLocalFilename(existingSpruce.episodeKey, written.filename).catch(
+            () => {}
+          );
+        }
+      }
+      return record;
+    },
+
     async estimateBackfillForPending() {
       const excludedFeeds = get().preferences.excludedFeedUrls;
       const pending = get().notes.filter(
@@ -2416,11 +2613,15 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           n.status === 'pending_backfill' &&
           !isPodcastExcludedFromNotes(n.feedUrl, excludedFeeds)
       );
-      const inputs: BackfillEpisodeInput[] = pending.map((n) => ({
-        episodeKey: n.episodeKey,
-        durationSec: n.durationSec,
-        hasTranscriptUrl: Boolean(n.transcriptUrl),
-      }));
+      // Quoted as `runBackfillForPending` sends each one: a private note under its private key.
+      // A quote is an estimate, so it stays on each note's current key; a capture that switches
+      // to a fresh link after a miss there (`runCaptureServerStep`) is a fresh job either way.
+      // Every input is built in one synchronous pass, so one library serves the whole quote.
+      const resolve = currentLibraryResolver();
+      const inputs: BackfillEpisodeInput[] = pending.map((n) => {
+        const { episode, podcast } = resolve.ownSubscription(n);
+        return backfillEstimateInput(n, podcast, episode);
+      });
       if (inputs.length === 0) {
         return {
           totalEstimatedMicros: 0,
@@ -2433,32 +2634,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
 
       try {
-        // Batch into chunks of 100 to match server's stateless max-100 cap
-        const perEpisode: BackfillEstimateResult['perEpisode'] = [];
-        let totalMicros = 0;
-        let cachedCount = 0;
-        let freshCount = 0;
-
-        for (let i = 0; i < inputs.length; i += 100) {
-          const chunk = inputs.slice(i, i + 100);
-          const res = await estimateBackfillApi({
-            episodes: chunk,
-            creditKey: get().wallet.creditKey,
-          });
-          perEpisode.push(...res.perEpisode);
-          totalMicros += res.totalEstimatedMicros;
-          cachedCount += res.cachedCount;
-          freshCount += res.freshCount;
-        }
-
-        return {
-          totalEstimatedMicros: totalMicros,
-          totalEstimatedUsd: microsToUsd(totalMicros),
-          cachedCount,
-          freshCount,
-          source: 'server',
-          perEpisode,
-        };
+        // Asked in the largest batches the server quotes for this key, and summed.
+        return await estimateBackfillApi({ episodes: inputs, creditKey: get().wallet.creditKey });
       } catch (err) {
         // Offline or server unavailable -> on-device estimate, and say why so the user can retry
         return {
@@ -2484,23 +2661,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       let failedCount = 0;
       let stoppedForCredits = false;
       let stoppedForOutage = false;
-
       for (const item of pending) {
         try {
-          const result = await get().captureEpisodeNow({
-            episodeId: item.episodeId,
-            podcastId: item.podcastId,
-            podcastTitle: item.podcastTitle,
-            episodeTitle: item.episodeTitle,
-            artworkUrl: item.artworkUrl,
-            feedUrl: item.feedUrl,
-            episodeGuid: item.episodeGuid,
-            mediaUrl: item.mediaUrl,
-            transcriptUrl: item.transcriptUrl,
-            publishedAt: item.publishedAt,
-            listenedAt: item.listenedAt,
-            durationSec: item.durationSec,
-          });
+          // The library as it is at this note: a run may outlast a feed refresh or a login edit.
+          const result = await get().captureEpisodeNow(captureInputFromNote(item, currentLibraryResolver()));
           if (result.status === 'ready') {
             readyCount++;
           } else if (result.status === 'queued' || result.status === 'processing') {
@@ -2559,7 +2723,54 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           res.updatedBalanceUsd
         );
       }
+      if (typeof res.totalCostMicros === 'number' && res.totalCostMicros > 0) {
+        await NotesStorage.recordAskNotesCharge({
+          costMicros: res.totalCostMicros,
+          at: Date.now(),
+        }).catch(() => {});
+      }
       return res;
     },
   };
+});
+
+/** iOS App Store packs: they credit the same wallet as Lightning top-ups. */
+export const appStoreCredits = createAppStoreService({
+  enabled: Platform.OS === 'ios',
+  storeKit: StoreKit,
+  wallet: {
+    ensureWalletKey: () => usePineNotesStore.getState().ensureWalletCreated(),
+    activeWalletKey: () => usePineNotesStore.getState().wallet.creditKey,
+    applyBalance: (creditKey, balance) =>
+      usePineNotesStore.getState().applyTopupResult({ creditKey, ...balance }),
+  },
+  exchange: (creditKey, transaction) =>
+    exchangeIapTopupApi({
+      creditKey,
+      platform: 'ios',
+      productId: transaction.productId,
+      receipt: transaction.jws,
+      amountUsd: nominalCreditUsd(transaction.productId),
+    }),
+  announce: (text) => AccessibilityInfo.announceForAccessibility(text),
+  finishedIds: {
+    load: () => NotesStorage.loadReportedAppStoreFinishes(),
+    save: (ids) => NotesStorage.saveReportedAppStoreFinishes(ids),
+  },
+  onCredited: (transaction) =>
+    NotesStorage.recordTopup({
+      id: `iap:${transaction.transactionId}`,
+      amountMicros: Math.round(nominalCreditUsd(transaction.productId) * 1_000_000),
+      method: 'app_store',
+      createdAt: Date.now(),
+    }),
+});
+
+export function useAppStoreCredits<T>(selector: (state: AppStoreCreditsState) => T): T {
+  return useStore(appStoreCredits.state, selector);
+}
+
+// A key that appears (created, restored, loaded) gets the purchases waiting for one.
+usePineNotesStore.subscribe((next, prev) => {
+  if (next.wallet.creditKey !== prev.wallet.creditKey) appStoreCredits.onKeyChanged();
 });

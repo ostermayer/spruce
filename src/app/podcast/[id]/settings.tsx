@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   Alert,
+  Linking,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -21,10 +23,14 @@ import {
 import {
   ActionSheetItem,
   ActionSheetModal,
+  confirmAction,
   GroupedSection,
   SettingsRow,
 } from '../../../components/DowncastUI';
-import { formatSpeed, safeDecodeParam } from '../../../engine/utils/formatters';
+import { notificationsSettingsGuidance } from '../../../engine/utils/confirmationCopy';
+import { safeDecodeParam } from '../../../engine/utils/formatters';
+import { formatSpeedLabel } from '../../../engine/playback/speedSteps';
+import { SpeedPickerModal } from '../../../components/SpeedPicker';
 import { requestNotificationPermissionIfNeeded } from '../../../engine/refresh/backgroundTask';
 import {
   isPodcastExcludedFromNotes,
@@ -62,14 +68,6 @@ const DELETE_PLAYED_LABELS: Record<AutoDeletePlayedMode, string> = {
   after_30d: 'After 30 Days',
 };
 
-const AUDIO_SPEED_OPTIONS: Array<number | null> = [
-  null, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0,
-];
-
-const VIDEO_SPEED_OPTIONS: Array<number | null> = [
-  null, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
-];
-
 const PRIORITY_OPTIONS: Array<{ val: number; label: string }> = [
   { val: 1, label: '1 — Highest Priority' },
   { val: 10, label: '10 — High' },
@@ -90,7 +88,6 @@ type PickerKind =
   | 'autoDownload'
   | 'episodesToKeep'
   | 'autoDeletePlayed'
-  | 'speed'
   | 'voiceBoost'
   | 'smartSkipMode'
   | 'skipIntro'
@@ -137,6 +134,7 @@ export default function PodcastSettingsScreen() {
   const readableContent = useReadableContentStyle();
 
   const [picker, setPicker] = useState<PickerKind>(null);
+  const [speedPickerVisible, setSpeedPickerVisible] = useState(false);
   const [customArtInput, setCustomArtInput] = useState(
     podcast?.settings.customArtworkUrl ?? ''
   );
@@ -145,11 +143,14 @@ export default function PodcastSettingsScreen() {
   );
   const [passwordInput, setPasswordInput] = useState('');
 
-  useEffect(() => {
+  // Another show's settings start from that show's saved values.
+  const [formPodcastId, setFormPodcastId] = useState(podcast?.id);
+  if (formPodcastId !== podcast?.id) {
+    setFormPodcastId(podcast?.id);
     setCustomArtInput(podcast?.settings.customArtworkUrl ?? '');
     setUsernameInput(podcast?.settings.username ?? '');
     setPasswordInput('');
-  }, [podcast?.id]);
+  }
 
   useEffect(() => {
     if (!notesInitialized) {
@@ -219,20 +220,6 @@ export default function PodcastSettingsScreen() {
               label: DELETE_PLAYED_LABELS[mode],
               selected: ps.autoDeletePlayed === mode,
               onPress: () => saveRetentionSetting({ autoDeletePlayed: mode }),
-            })
-          ),
-        };
-      case 'speed':
-        return {
-          title: 'Playback Speed Override',
-          items: (hasVideoEpisodes ? VIDEO_SPEED_OPTIONS : AUDIO_SPEED_OPTIONS).map(
-            (rate) => ({
-              label:
-                rate === null
-                  ? `Use Global (${formatSpeed(settings.defaultPlaybackSpeed)})`
-                  : formatSpeed(rate),
-              selected: ps.playbackSpeed === rate,
-              onPress: () => updatePodcastSettings(podcastId, { playbackSpeed: rate }),
             })
           ),
         };
@@ -394,10 +381,12 @@ export default function PodcastSettingsScreen() {
     if (enabled) {
       const granted = await requestNotificationPermissionIfNeeded();
       if (!granted) {
-        Alert.alert(
-          'Notifications Disabled',
-          'Please allow Spruce to send notifications in your device settings to receive new episode alerts.'
-        );
+        const guidance = notificationsSettingsGuidance(Platform.OS, 'alerts');
+        confirmAction(guidance, () => {
+          Linking.openSettings().catch(() => {
+            Alert.alert(guidance.title, guidance.message);
+          });
+        });
         return;
       }
     }
@@ -485,10 +474,10 @@ export default function PodcastSettingsScreen() {
           title="Playback Speed"
           value={
             ps.playbackSpeed !== null
-              ? formatSpeed(ps.playbackSpeed)
-              : `Global (${formatSpeed(settings.defaultPlaybackSpeed)})`
+              ? formatSpeedLabel(ps.playbackSpeed)
+              : `Global (${formatSpeedLabel(settings.defaultPlaybackSpeed)})`
           }
-          onPress={() => setPicker('speed')}
+          onPress={() => setSpeedPickerVisible(true)}
           theme={theme}
         />
         <SettingsRow
@@ -721,6 +710,23 @@ export default function PodcastSettingsScreen() {
           theme={theme}
         />
       </GroupedSection>
+
+      <SpeedPickerModal
+        visible={speedPickerVisible}
+        title="Playback Speed Override"
+        speed={ps.playbackSpeed ?? settings.defaultPlaybackSpeed}
+        media={hasVideoEpisodes ? 'video' : 'audio'}
+        useGlobalLabel={`Use Global (${formatSpeedLabel(settings.defaultPlaybackSpeed)})`}
+        usingGlobal={ps.playbackSpeed === null}
+        onUseGlobal={() => {
+          updatePodcastSettings(podcastId, { playbackSpeed: null }).catch(() => {});
+        }}
+        onChangeSpeed={(rate) => {
+          updatePodcastSettings(podcastId, { playbackSpeed: rate }).catch(() => {});
+        }}
+        onClose={() => setSpeedPickerVisible(false)}
+        theme={theme}
+      />
 
       <ActionSheetModal
         visible={picker !== null}

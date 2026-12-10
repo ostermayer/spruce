@@ -246,6 +246,22 @@ export default function AddTabScreen() {
     });
   }, [navigation, view, theme, navigateToView]);
 
+  // A new chart fetch shows its spinner and clears the last failure in this render,
+  // before the fetch effect below starts.
+  const chartFetchInputs = { view, region: settings.discoveryRegion, reloadKey: chartReloadKey };
+  const [lastChartFetchInputs, setLastChartFetchInputs] = useState(chartFetchInputs);
+  if (
+    lastChartFetchInputs.view !== view ||
+    lastChartFetchInputs.region !== settings.discoveryRegion ||
+    lastChartFetchInputs.reloadKey !== chartReloadKey
+  ) {
+    setLastChartFetchInputs(chartFetchInputs);
+    if (isChartView(view)) {
+      setLoadingDirectory(true);
+      setChartFailed(false);
+    }
+  }
+
   // Fetch the Top Podcasts or genre chart whenever opened or retried
   useEffect(() => {
     if (!isChartView(view)) return;
@@ -256,8 +272,6 @@ export default function AddTabScreen() {
     const isCurrent = () => !controller.signal.aborted && searchSeqRef.current === seq;
     const genre = view.kind === 'genre' ? view.genre : undefined;
 
-    setLoadingDirectory(true);
-    setChartFailed(false);
     fetchTopPodcastsChart(
       genre?.itunesGenreId,
       30,
@@ -685,7 +699,7 @@ export default function AddTabScreen() {
           <View
             style={[
               styles.searchField,
-              { backgroundColor: theme.isDark ? '#1A211D' : '#EFEFEF' },
+              { backgroundColor: theme.colors.surfaceHighlight },
             ]}
           >
             <Ionicons name="search" size={16} color={theme.colors.textTertiary} />
@@ -1188,7 +1202,10 @@ function DirectoryRow({
         ]}
       >
         {busy ? (
-          <ActivityIndicator size="small" color={theme.colors.accentText} />
+          <ActivityIndicator
+            size="small"
+            color={subscribed ? theme.colors.accent : theme.colors.accentText}
+          />
         ) : (
           <Text
             style={[

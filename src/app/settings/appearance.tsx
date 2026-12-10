@@ -35,7 +35,7 @@ export default function AppearanceSettingsScreen() {
   const theme = usePineTheme();
   const readableContent = useReadableContentStyle();
 
-  const currentAccent: AccentTintId = settings.accentTint ?? 'pine';
+  const currentAccent: AccentTintId = settings.accentTint ?? 'slate';
   const currentBase: ThemePreference = settings.theme ?? 'system';
 
   const triggerHaptic = () => {
@@ -121,7 +121,11 @@ export default function AppearanceSettingsScreen() {
         {STYLE_COMBO_PRESETS.map((combo, idx) => {
           const isSelected =
             currentBase === combo.theme && currentAccent === combo.accentTint;
-          const preview = resolveTheme(combo.theme, 'dark', combo.accentTint);
+          const preview = resolveTheme(
+            combo.theme,
+            theme.isDark ? 'dark' : 'light',
+            combo.accentTint
+          );
           const isLast = idx === STYLE_COMBO_PRESETS.length - 1;
           return (
             <TouchableOpacity

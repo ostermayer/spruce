@@ -140,7 +140,7 @@ Date: 2026-12-04.
 **Decision.** `NotesPreferences.autoCaptureListened` defaults to `false` for new installs. The Settings row ("Automatic Notes") shows the cost per hour. With zero credits nothing is queued silently; turning the setting on without credits opens Add credits. A manual capture (player, episode screen, Notes picker, Retry, Generate Notes Now) shows its estimated cost once (`confirmNotesCapture.ts`).
 
 **Consequences.**
-- An older install that never stored the setting but already holds a credit key keeps automatic notes (`resolveStoredNotesPreferences`), because that was its behavior. A stored value always wins.
+- An older install that never stored the setting but already holds a credit key and notes keeps automatic notes (`isOlderPaidInstall`, `resolveStoredNotesPreferences`), because that was its behavior. The key alone does not count: the iOS keychain keeps it after an uninstall, so a reinstall would otherwise turn automatic notes on. A stored value always wins.
 - Fewer automatic captures, so fewer shared cache hits for other listeners.
 - The cost confirmation is remembered (`manualCaptureCostConfirmed`), so it does not repeat.
 
@@ -278,8 +278,8 @@ Date: 2026-12-04.
 
 **Consequences.**
 - Current iPhones and iPads held upright have side insets of 0, and every iPhone is narrower than 700 pt, so phones look as before. iPads now show the 700 pt column on settings, Notes, note, episode and podcast info screens and in the show preview sheet.
-- Real iPhone Duo support needs a build with the iOS 27.1 SDK: Xcode 27.1 on macOS Tahoe 26.6 or later, or the EAS build image for SDK 58. A build from Xcode 26.2 (the local toolchain) runs on iPhone Duo but shows its content beside the status bar and camera on the outer display and centered with empty space on the inner display.
-- None of this has run on iPhone Duo. Test it in the iPhone Duo simulator in Xcode 27.1 before claiming support.
+- Real iPhone Duo support needs a build with the iOS 27.1 SDK: Xcode 27.1 on macOS Tahoe 26.6 or later, or the EAS build image for SDK 58. A build from Xcode 26.2 (the local toolchain until 2026-12-05; now Xcode 27.2) runs on iPhone Duo but shows its content beside the status bar and camera on the outer display and centered with empty space on the inner display.
+- Checked in the iPhone Duo simulator (Xcode 27.2, Duo-only runtime) on 2026-12-06. It found three bugs, now fixed: bottom tabs pass the launch window to every tab header (stale height and title width after a fold or rotation), the player artwork overflowed the outer display's short stage, and the welcome screen ran edge to edge when unfolded. Not yet run on a real iPhone Duo.
 - App Store Connect takes iPhone Duo screenshots (outer 1398 × 2034, inner 2007 × 2853). They are required from April 2027 for apps built with the iOS 27.1 SDK.
 - The fold (reserved regions) is not handled yet.
 
@@ -371,3 +371,120 @@ Date: 2026-12-04.
 - Copies archived before the deploy, and copies of private feeds, still group by title on another device and may come back with their archive date.
 - The server's copy of the subscriber-feed rules (`publicArchiveFeedUrl` in `notes-server/cacheStore.mjs`) must change with `feedPrivacy.ts`.
 - Wallet records now also hold public feed addresses, guids, publish dates, durations and artwork for archived episodes (titles were already there). Removing or expiring the copy removes them.
+
+## ADR-028: Bare Kit runs on V8 on iOS
+
+Date: 2026-12-05.
+
+**Context.** The first App Store upload (1.0.0 build 1, 2026-12-05) failed validation with error 409. `BareKit.framework` referenced private JavaScriptCore symbols (`JSScriptCreateFromString`, `JSScriptEvaluate`, `JSWeakCreate`, `JSContextGroupSetExecutionTimeLimit` and others). `app.json` had set `expo-bare-kit` `ios.engine` to `javascriptcore` to keep V8 out of the app. No newer `expo-bare-kit` (0.4.0) or `react-native-bare-kit` (0.17.1) existed. On iOS the plugin offers only `v8` and `javascriptcore`.
+
+**Decision.** `ios.engine` is `v8`. The plugin adds the `com.apple.developer.kernel.extended-virtual-addressing` entitlement, because V8's pointer compression reserves more virtual memory than an iOS app may use by default. Android stays on QuickJS.
+
+**Consequences.**
+- The iOS app is larger.
+- The App ID needs the Extended Virtual Addressing capability. Automatic signing in Xcode registers it; manual signing must enable it in the developer portal.
+- A change of engine needs `npx expo prebuild --clean`: the plugin does not remove the entitlement when the engine changes back.
+- Before each upload, check that `BareKit.framework` has no undefined `_JS*` symbols (see [app-store-submission.md](app-store-submission.md)).
+
+## ADR-029: iOS sells credits through In-App Purchase as well as Lightning
+
+Date: 2026-12-05.
+
+**Context.** App Review guideline 3.1.1 requires In-App Purchase for features unlocked inside the app, and 3.1.3(b) lets an app honor credits bought elsewhere only when the same items are also sold as In-App Purchases. Notes & Transcripts and Archive credits were sold only over Lightning. The owner's rule: "lightning payments and in app purchases are just credits", as in K.ai, which sells In-App Purchase packs and also offers Lightning top-ups.
+
+**Decision.**
+- iOS sells three StoreKit 2 consumables: `com.spruceapp.player.credits.small`, `.medium` and `.large` ("Small/Medium/Large Credit Pack", $4.99, $9.99 and $24.99). Each adds its face value ($5, $10, $25) to the same anonymous wallet that Lightning tops up.
+- The server sets the amount from its own product table and checks Apple's signed transaction against the pinned Apple Root CA - G3 (`notes-server/appleIap.mjs`). Crediting is idempotent on the transaction id.
+- The app finishes a transaction only after the server credits it, and replays unfinished transactions at launch and when the credits sheet opens.
+- The Lightning flow stays in the iOS credits sheet, below the App Store packs.
+- Sandbox transactions are refused unless `NOTES_IAP_APPLE_ALLOW_SANDBOX=1`, which is on only during App Review.
+
+**Consequences.**
+- Apple keeps its commission on App Store packs. Credits are the same either way.
+- Pack names never carry a currency amount (K.ai was rejected for that under guideline 1.1.6).
+- Android has no Play Billing; `/topup/iap` answers 501 for Android.
+- The Lightning option inside the iOS app relies on Apple's current rules for other purchase methods. If review objects, the fallback is to limit it to the US storefront or move it to a web page, as K.ai does.
+
+## ADR-030: France waits for its encryption declaration
+
+Date: 2026-12-05.
+
+**Context.** Pear sync encrypts with the Noise protocol through libsodium, which is an industry standard algorithm not provided by Apple's operating system. For that category, Apple requires the French encryption declaration only for distribution in France.
+
+**Decision.** `ITSAppUsesNonExemptEncryption` stays `false`. France is not selected in App Store Connect availability until a French declaration is filed and approved.
+
+**Consequences.** Spruce is not on the French App Store at launch. When the declaration is approved, set the keys Apple gives and add France.
+
+## ADR-031: Private feeds are sent by default, by audio link only
+
+Date: 2026-12-05.
+
+**Context.** Spruce must support private feeds (subscriber and password-protected shows) for Notes & Transcripts and Archive Mode. "Skip Private / Authenticated Feeds" was on by default, so these features did nothing for private feeds until the user found the switch.
+
+**Decision.** `skipPrivateFeeds` defaults to `false`. A private feed (token URL, private host, or a show saved with a username or password) never sends its feed address, GUID, transcript link or artwork link, and never sends the saved login. The server gets only the episode's audio link and keys the episode by it (`queueNoteKeys`, `archiveStoreIdentity`). The switch stays, for users who never want private feeds sent. Notes and archiving still start only on the user's request, or with Automatic Notes or Archive Mode turned on (both off by default).
+
+**Consequences.** A stored preference always wins, so installs that already saved the old default keep skipping private feeds. Audio that itself needs the saved login cannot be fetched by the server, and those jobs fail. A private feed's own transcript file is not used, so its episodes are always transcribed from audio. The canonical audio link drops the query, so two private episodes such as `download.php?episode=1` and `?episode=2` shared one key; a private episode with a GUID now also sends `episodeIdHash` (`sha256("pine-guid-v1|" + guid)`, never the GUID) and is keyed `pine-ep-v2` by audio link and that hash, while one without a GUID keeps the v1 audio key. A note records that its feed was private (`isPrivateFeed`), so a Retry keeps it private after its show leaves the library. ADR-032 adds a per-subscription source hash to the v2 key.
+
+## ADR-032: Private-feed keys carry a per-subscription source hash
+
+Date: 2026-12-07.
+
+**Context.** A private feed's episode key (ADR-031) hashed only the episode's audio address, without its query, and its GUID hash. Both are often public: a show that moved behind a paywall keeps its old GUIDs, and a CDN path is reused across tiers. Anyone holding the audio path and GUID could compute the key, then `POST /archive/store` it (the server links an existing catalog object to the caller's wallet with no provenance check) and `GET /archive/download-url` another listener's private copy, or buy that listener's cached transcript and notes through `/lookup` or `/queue` at half price. Two shows on one private host that share GUIDs also collided. Nothing about these keys had shipped, so the contract could change with no migration.
+
+**Decision.**
+- Every private episode key carries a source hash: `sha256("pine-ep-v2|src:" + sourceHash + "|media:" + canonical audio URL + "|gid:" + episodeIdHash)`, the `|gid:` part only when the episode has a GUID (`computePrivateEpisodeKey`; the server's `computeCanonicalEpisodeKey`).
+- `sourceHash = sha256("pine-src-v1|" + source)` (`computePrivateSourceHash`). The source is the feed address exactly as the listener subscribed to it, with the show's saved username as its userinfo (percent-encoded; an address with its own userinfo is kept as given), or, with no feed, the full audio link with its query (`privateSourceUrl`, the one rule for capture, Retry, backfill and the Archive's matching). It keeps userinfo, port, path and query as given, where feed tokens live, and drops only the scheme, the host's case, the fragment and surrounding spaces.
+- The app sends `sourceHash` (and `episodeIdHash` when there is a GUID) to `/queue` and `/archive/store`, never the feed address, GUID or token. The server validates both like `episodeIdHash` (64 lowercase hex, `400 INVALID_EPISODE_KEY` otherwise), refuses an `episodeIdHash` without a `sourceHash`, and never stores or logs either.
+- Backfill quotes send the same private key the capture will send.
+
+**Consequences.**
+- Private episodes are never shared between listeners: two subscribers of one show get different keys, so each pays full price, never the half price of a cached episode, and each archive is its own copy.
+- A rotated feed token or a changed feed address starts new keys. Notes already on the device keep their own. An Archive copy made under the old address still matches on the device that made it, which keeps its feed and GUID; on other devices it no longer matches its library episode, and archiving the episode again makes a new copy.
+- Copies made by 1.0.0 under the v1 audio key (`pine-ep-v1|media`) still match: by their listed GUID (trimmed), or, listing none, only when the episode's audio link has no query (`ownsAudioOnlyCopy`). Titles never tie a copy: member feeds repeat titles ("Bonus Episode", "Trailer"), so a title match could play another episode's audio and leave the episode never archived. Such copies are rare, as 1.0.0 archived library episodes under their feed and GUID key; one that is no longer tied to its episode may be archived again. Older keys that 1.0.0 stored (the v1 audio key for private Notes, the token-less feed key for private archives) stay computable from public details; this decision does not protect them.
+- One rule decides a copy found under a private or v1 audio key, in the library and at capture (`ownsAudioKeyCopy`): a copy that lists a feed is matched only by feed and GUID; one that lists a GUID must list the episode's. A private key with a GUID hash names the episode alone; one without (no `|gid:`) drops the query like the v1 key, so its copies follow the v1 rule. An episode's own key is used as an exact match only when it is its feed key (or a restored copy's key): without a feed or GUID it is the v1 audio key, which must pass the same rule. Archive Now and Archive Mode take the library's own answer for a library episode (`findCopyBeforeArchiving`), so an episode shown as archived is never archived and charged again.
+- A login feed's key is as secret as its address plus the saved username: the username is part of the source, lowercased (as the host is, so devices that saved "Dan" and "dan" agree), the password is not. The password loads later, from secure storage, and a key that changed once it loaded would archive the episode twice. A feed protected only by a password, with no username and no token in its address, has a source anyone who knows the feed address can hash.
+- A note keeps the private source it was first sent with: `captureEpisodeNow` records its source hash (`privateSourceHash`, SQLite `private_source_hash`, schema 5) at its first private capture and never replaces it, and `/queue`, Retry and backfill quotes use it. Removing the show, or clearing or editing its login, no longer re-keys the note, which would miss its paid transcript and start a new full-price job.
+- One rule keeps a note that a new capture or a Retry reaches (`recapturedNote`). A note once private (by its record, its recorded source, or its own feed address) stays private, even when a public capture at its address without the query reaches it; its first source is the capture's feed only when the capture is private, else its own feed, never the public address anyone can hash. A public note that a private capture reaches (a login its show gained, or the listener's token feed at its address without the query) turns private and takes the capture's feed, audio link and source together: its server key changes then anyway, its own key stays (the capture found it by that key), and a later Retry from the token feed subscribed again matches its address.
+- Otherwise Retry, backfill and a new capture of an existing note send a fresh audio link (a private feed's signed links expire) only when it comes from the note's own subscription and keeps both the note's own key and the key `/queue` sends (`refreshedNoteMediaUrl`). Both keys drop the link's query, so only the subscription tells a member's signed link from the same show's public or teaser link, or another member's token. A new token in the query keeps both. A new path keeps the key of a public note keyed by feed and GUID, but changes a private key or an audio key, so the stored link is sent instead: a changed key would charge a new full-price job, or duplicate one still running. This holds for a note without a `jobId` too, as a `/queue` answer lost to a dropped connection or a killed app leaves a charged job behind no `jobId`. The cost was that a private note whose audio link changes path (a token in the path, a new host) kept its old link, and its Retry failed until the listener deleted the note and captured the episode again. ADR-034 lifts that for a note whose own key stays: it takes the new link after a definite `/lookup` miss under its current key.
+- A capture takes the episode and show IDs, artwork and transcript link only for a note on its subscription, or one it just moved there; a note whose job still runs opens as it is (`opensNoteAsIs`), as capturing it again could re-key it, miss the running job and start a second full-price job.
+- Retry and backfill take a login, an imported-media flag, and a library episode's link and ID only from the note's own subscription: the show at the note's feed address (the same login, path and query; `isSameFeedSubscription`, however the address is spelled: scheme, host case, a default port, trailing slashes and the fragment aside, as every other matcher reads them; the recorded source hash still reads the address as given). They find it directly (`ownSubscription`), as the generic match keeps one show per address without the query and could return the same show's other subscription. Another show the note was matched to (by its audio link, or its feed's address without the query) would re-key a public note as private, recorded for good, or block its Retry as local media. A show keeps its ID when its feed moves in place (to a token feed, to another host), so the ID alone ties nothing: a listener who replaced a public subscription with the same show's token feed (same GUIDs) never sends a private signed link under the public key, and a moved show's links never go out with the old feed, whose check would fail for good.
+
+## ADR-033: App Store refunds and stale top-up claims
+
+Date: 2026-12-09.
+
+**Context.** Three gaps remained in the Notes server before App Store release. A buyer could get a refund from Apple and keep the credit, or submit the saved JWS after the refund, because a JWS signed before the refund carries no `revocationDate`. A top-up claim cut by a crash before its marker was applied blocked every other wallet with `503 TOPUP_CLAIM_PENDING` for good when its owner key never came back. And app 1.0.0 sent private feeds to `/archive/store` with their raw address under the v1 feed key, which anyone can compute from the address without its token and the guid.
+
+**Decision.**
+- Refunds arrive as App Store Server Notifications V2 at a public route, `POST /api/notes/iap/apple/notifications`. The notification is signed with the purchase chain, so it is verified by the same code as a purchase (`verifySignedPayload` in `appleIap.mjs`, shared, not copied), then its version, bundle and environment, then its nested transaction with the purchase rules except that `revocationDate` is allowed. `/topup/iap` still refuses a revoked transaction. No In-App Purchase key and no App Store Server API call is needed.
+- `REFUND` and `REVOKE` refund, `REFUND_REVERSED` reverses. Apple retries anything but a 2xx for days, so `400` is only for a payload that fails verification (outer or nested signature, chain, format, version, a missing nested transaction) and `500` only for a store failure. A verified notification the server does not act on (another type whatever its data, another bundle, sandbox while the switch is off, a transaction that is not a credit pack) answers `200` and logs a fixed reason.
+- Refund events of one purchase apply in the order of the notification's `signedDate`, recorded on the marker (`refundEventAtMs`): Apple resends an event unchanged until it gets a 2xx, so a `REFUND` retried after its `REFUND_REVERSED` must not refund again. Only a newer event applies; the identical event replayed is idempotent; anything else answers `200` unchanged. A reversal with nothing to undo is recorded too, as an ownerless record when no wallet claimed the purchase, which a claim takes over.
+- A refund debits the owner wallet by the credit, never below 0, and records the amount actually taken twice: on the marker (`refund`, `refundDebitedMicros`) and on the wallet (`refundedTopupRefs`). The marker goes `pending`, then the wallet write, then `applied`; a reversal goes `reversing`, then the wallet write, then the plain claim. The wallet record makes every step safe to repeat after a crash. A refund with no claim yet writes an ownerless refunded marker. Every later claim of a refunded purchase gets `409 TOPUP_REFUNDED`, which the app treats as final. Lightning refs are refused by both store methods.
+- Claims, refunds and settles of one top-up run one at a time under a per-ref lock, taken before any wallet lock (order: top-up, wallet, archive). A claim no longer reads another wallet's claim in flight; only a crash leaves `applied: false` behind.
+- Another wallet's `applied: false` claim older than 15 minutes (`STALE_TOPUP_CLAIM_MS`) is settled before the claim retries once: if the owner wallet holds the ref, the marker becomes applied (the claimant gets `409 TOPUP_ALREADY_CLAIMED`); if the owner is gone or does not hold it, the orphan marker is removed (the claimant is credited). The owner is found by one helper shared with refunds; a legacy 16-hex prefix counts only when it matches exactly one wallet. It lists the wallets strictly: a read error is never taken for a gone owner, as that would debit a refund 0 for good or hand a held purchase to a second wallet; the refund or reversal answers `500` (Apple retries) and the stale claim stays pending. A refunded marker is never settled. The settle takes the owner's wallet lock alone, never inside the claimant's, so two wallet locks are never held at once and no lock order between wallets is needed.
+- `/queue` and `/archive/store` refuse `feedUrl` + `guid` when the app's own rule (`classifyFeedPrivacy`, mirrored as `isPrivateFeedAddress`) calls the feed private: `400 PRIVATE_FEED_NEEDS_UPDATE`. The current app sends such feeds with `sourceHash` and no feed (ADR-032), so the server rule is kept narrower than the app's: it must never refuse what the current app sends. A wallet that already holds such an archive keeps it.
+
+**Consequences.**
+- The owner must set the Production and Sandbox notification URLs (Version 2) in App Store Connect; until then nothing is refunded. Sandbox notifications are acted on only while the sandbox switch is on.
+- A refund takes only what the balance holds. Credit held by a running job's reservation at refund time can come back to the wallet when the job releases it.
+- A purchase refunded before any claim is finished by the app on `409`; if Apple later reverses that refund, the purchase is claimable but the app no longer holds its JWS. A sandbox refund that arrives while the sandbox switch is off is ignored for good.
+- An orphaned claim costs a waiting wallet at most 15 minutes. A claim cut by a crash and settled to another wallet leaves its original owner with `409`, as if the other wallet had claimed first.
+- The v1 gate stops new v1 entries only. Notes 1.0.0 already stored under a private feed's v1 key stay readable by key through `/lookup` and the `/queue` cache hit; 1.0.0's media-only private keys, feeds whose only secret is a query token on a plain address, and login-only feeds cannot be told apart. The server sees only the canonical address the current app sends, so an app-public raw address that `new URL` rewrites into a private one (a backslash, a tab, a percent-encoded host) would be refused; no real feed has such an address.
+
+## ADR-034: A stored note takes a link that changes its server key only after a definite miss
+
+Date: 2026-12-09.
+
+**Context.** A stored note sends a fresh audio link only when the link comes from its own subscription and keeps both the note's own key and the key `/queue` sends (ADR-032). A note without a `jobId` is no proof that nothing reached the server: a `/queue` that charged and started a job can lose its answer (a dropped connection, the app killed), so re-keying such a note blindly can charge twice. But a private feed whose signed links carry the token in the path, or that moved to another CDN host, changes the private key with every new link: Retry, backfill and a fresh capture kept sending the dead link, and the note never recovered without a delete.
+
+**Decision.**
+- The capture already asks `/lookup` before `/queue`, for free on a miss. It looks up under the note's current keys first, as before. Only a definite miss (`404 {status:'miss'}`) proves there is no cached note and no job under that key, so no lost `/queue` answer charged there.
+- Only then, and only when the capture found such a link (`fallbackNoteMediaUrl`: a web link, not the note's own, that keeps the note's own key, from the note's own subscription), the note switches to the new link: its keys are recomputed and its recorded `privateSourceHash` kept. It is looked up under the new key (a hit is billed and returned as usual) and queued under it on a second miss. The note keeps the new link from the switch on, also when a request under the new key fails.
+- A ready note, a `402`, a job in flight, a network error or any other answer under the old key never switches. A link from the same show's other subscription never qualifies: a public teaser link must never replace a member note's link.
+- Retry and backfill carry the library episode's link as `fallbackMediaUrl`; a fresh capture uses its own. The server step is its own pure module (`runCaptureServerStep`, `captureServerStep.ts`) with the requests injected, tested in Node; `captureEpisodeNow` keeps every save and message.
+- Backfill quotes stay on the current key: a quote is an estimate, and a switched note is a fresh job either way.
+
+**Consequences.**
+- A private note whose links change path recovers on its next Retry, backfill or capture, at the price of one more free `/lookup`, and never charges twice: the switch needs proof that nothing is cached or running under the old key.
+- A note whose own key changes with the path still keeps its old link: a private note without a GUID or without a feed is keyed locally by its audio path, so a new path is another note. The listener deletes it and captures the episode again, which never charges twice.
+- An automatic capture turned off during the first lookup stops before the second, as a hit there is billed.

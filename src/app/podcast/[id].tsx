@@ -1,12 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActionSheetIOS,
   ActivityIndicator,
   Alert,
   FlatList,
   Linking,
   Modal,
-  Platform,
   RefreshControl,
   ScrollView,
   Share,
@@ -40,7 +38,11 @@ import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { safeDecodeParam } from '../../engine/utils/formatters';
 import { hapticSelection } from '../../engine/utils/haptics';
 import { appendShareUrl, shareableFeedUrl } from '../../engine/utils/shareUrls';
-import { episodeListSizeLabel } from '../../engine/utils/uiLabels';
+import {
+  episodeBatchScopeLabel,
+  EpisodeListScope,
+  episodeListSizeLabel,
+} from '../../engine/utils/uiLabels';
 import {
   BacklogIndex,
   countsAsUnplayed,
@@ -52,7 +54,7 @@ import { SuperSearchDivider } from '../../components/SuperSearchDivider';
 import { useSuperSearchTerms } from '../../components/useSuperSearch';
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
 
-type EpisodeFilterTab = 'unplayed' | 'all' | 'downloaded';
+type EpisodeFilterTab = EpisodeListScope;
 
 const searchShowEpisodes = createSearcher((ep: Episode) => ({
   title: ep.title,
@@ -78,7 +80,6 @@ export default function PodcastDetailScreen() {
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
   const downloadEpisode = usePineStore((s) => s.downloadEpisode);
   const cancelDownload = usePineStore((s) => s.cancelDownload);
-  const markAllEpisodesPlayed = usePineStore((s) => s.markAllEpisodesPlayed);
   const batchMarkEpisodesPlayed = usePineStore((s) => s.batchMarkEpisodesPlayed);
   const batchSetEpisodesLocked = usePineStore((s) => s.batchSetEpisodesLocked);
   const batchDeleteEpisodeDownloads = usePineStore(
@@ -118,12 +119,12 @@ export default function PodcastDetailScreen() {
     return { unplayed, all: podcastEpisodes.length, downloaded };
   }, [podcastEpisodes, backlog]);
 
+  const sortOrder: EpisodeSortOrder = podcast?.isImportedMedia
+    ? settings.localEpisodesSort === 'date_asc'
+      ? 'oldest_first'
+      : 'newest_first'
+    : podcast?.settings.episodeSortOrder ?? 'newest_first';
   const sortedPodcastEpisodes = useMemo(() => {
-    const sortOrder: EpisodeSortOrder = podcast?.isImportedMedia
-      ? settings.localEpisodesSort === 'date_asc'
-        ? 'oldest_first'
-        : 'newest_first'
-      : podcast?.settings.episodeSortOrder ?? 'newest_first';
     return [...podcastEpisodes].sort((a, b) => {
       switch (sortOrder) {
         case 'oldest_first':
@@ -140,12 +141,7 @@ export default function PodcastDetailScreen() {
           return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
       }
     });
-  }, [
-    podcastEpisodes,
-    podcast?.isImportedMedia,
-    podcast?.settings.episodeSortOrder,
-    settings.localEpisodesSort,
-  ]);
+  }, [podcastEpisodes, sortOrder]);
 
   // Direct matches drive counts and batch actions; Super Search matches are only listed.
   const episodeMatches = useMemo(() => {
@@ -200,20 +196,24 @@ export default function PodcastDetailScreen() {
     refreshPodcast,
   ]);
 
+  const hasShowActions = Boolean(podcast && !podcast.isImportedMedia);
+
   useLayoutEffect(() => {
     navigation.setOptions({
       title: podcast?.title ?? 'Podcast',
       headerRight: () => (
         <View style={styles.headerRight}>
-          <TouchableOpacity
-            onPress={() => setActionsModalVisible(true)}
-            hitSlop={6}
-            style={styles.headerBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Podcast actions"
-          >
-            <Ionicons name="ellipsis-horizontal-circle-outline" size={22} color={theme.colors.accent} />
-          </TouchableOpacity>
+          {hasShowActions ? (
+            <TouchableOpacity
+              onPress={() => setActionsModalVisible(true)}
+              hitSlop={6}
+              style={styles.headerBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Podcast actions"
+            >
+              <Ionicons name="ellipsis-horizontal-circle-outline" size={22} color={theme.colors.accent} />
+            </TouchableOpacity>
+          ) : null}
           <TouchableOpacity
             onPress={() => router.push(`/podcast/${encodeURIComponent(podcastId)}/settings`)}
             hitSlop={6}
@@ -226,7 +226,7 @@ export default function PodcastDetailScreen() {
         </View>
       ),
     });
-  }, [navigation, podcast?.title, podcastId, theme]);
+  }, [navigation, podcast?.title, hasShowActions, podcastId, theme]);
 
   if (!podcast) {
     return (
@@ -286,24 +286,52 @@ export default function PodcastDetailScreen() {
   };
 
   const isBacklog = (ep: Episode) => isBacklogEpisode(ep, backlog);
+  const visibleIds = filteredEpisodes.map((e) => e.id);
+  const downloadableIds = podcast.isImportedMedia
+    ? []
+    : filteredEpisodes
+        .filter((e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
+        .map((e) => e.id);
+  const hasDownloadable = downloadableIds.length > 0;
 
   const confirmMarkVisible = (played: boolean) => {
     confirmMarkEpisodes(
       filteredEpisodes,
       played,
-      () => batchMarkEpisodesPlayed(filteredEpisodes.map((e) => e.id), played),
+      () => batchMarkEpisodesPlayed(visibleIds, played),
       isBacklog
     );
   };
 
-  const confirmMarkWholeShow = (played: boolean) => {
-    // Match the store, which marks archived episodes of the show too.
-    const showEpisodes = episodes.filter((e) => e.podcastId === podcastId);
-    confirmMarkEpisodes(
-      showEpisodes,
-      played,
-      () => markAllEpisodesPlayed(podcastId, played),
-      isBacklog
+  const runDeleteAllDownloads = () => {
+    const deletableIds = podcast.isImportedMedia
+      ? []
+      : filteredEpisodes
+          .filter(
+            (e) =>
+              e.downloadStatus === 'downloaded' &&
+              !e.isStarred &&
+              e.id !== playback.currentEpisodeId
+          )
+          .map((e) => e.id);
+    if (deletableIds.length === 0) {
+      Alert.alert(
+        'Nothing to Delete',
+        'No unstarred, deletable downloaded episodes here.'
+      );
+      return;
+    }
+    Alert.alert(
+      'Delete All Downloads',
+      `Delete ${deletableIds.length} unstarred downloaded ${deletableIds.length === 1 ? 'episode' : 'episodes'}?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete All',
+          style: 'destructive',
+          onPress: () => batchDeleteEpisodeDownloads(deletableIds).catch(() => {}),
+        },
+      ]
     );
   };
 
@@ -403,7 +431,7 @@ export default function PodcastDetailScreen() {
                     accessibilityRole="button"
                     style={[
                       styles.chipBtn,
-                      { backgroundColor: theme.colors.accentSubtle },
+                      { backgroundColor: theme.colors.surfaceHighlight },
                     ]}
                   >
                     <Ionicons
@@ -411,7 +439,7 @@ export default function PodcastDetailScreen() {
                       size={14}
                       color={theme.colors.accent}
                     />
-                    <Text style={[styles.chipBtnText, { color: theme.colors.accent }]}>
+                    <Text style={[styles.chipBtnText, { color: theme.colors.text }]}>
                       Show Info
                     </Text>
                   </TouchableOpacity>
@@ -425,7 +453,7 @@ export default function PodcastDetailScreen() {
                       accessibilityState={{ disabled: isRefreshing, busy: isRefreshing }}
                       style={[
                         styles.chipBtn,
-                        { backgroundColor: theme.colors.accentSubtle },
+                        { backgroundColor: theme.colors.surfaceHighlight },
                       ]}
                     >
                       {isRefreshing ? (
@@ -433,7 +461,7 @@ export default function PodcastDetailScreen() {
                       ) : (
                         <Ionicons name="refresh" size={13} color={theme.colors.accent} />
                       )}
-                      <Text style={[styles.chipBtnText, { color: theme.colors.accent }]}>
+                      <Text style={[styles.chipBtnText, { color: theme.colors.text }]}>
                         Refresh
                       </Text>
                     </TouchableOpacity>
@@ -466,7 +494,7 @@ export default function PodcastDetailScreen() {
               <View
                 style={[
                   styles.searchWrap,
-                  { backgroundColor: theme.isDark ? '#1A211D' : '#EAEFEA' },
+                  { backgroundColor: theme.colors.surfaceHighlight },
                 ]}
               >
                 <Ionicons name="search" size={14} color={theme.colors.textTertiary} />
@@ -558,82 +586,11 @@ export default function PodcastDetailScreen() {
 
         <TouchableOpacity
           onPress={() => {
-            const visibleIds = filteredEpisodes.map((e) => e.id);
-            const runDeleteAll = () => {
-              const dlCount = filteredEpisodes.filter(
-                (e) =>
-                  e.downloadStatus === 'downloaded' &&
-                  !e.isStarred &&
-                  e.id !== playback.currentEpisodeId &&
-                  !podcast.isImportedMedia
-              ).length;
-              if (dlCount === 0) {
-                Alert.alert(
-                  'Nothing to Delete',
-                  'No unlocked, deletable downloaded episodes here.'
-                );
-                return;
-              }
-              Alert.alert(
-                'Delete All Downloads',
-                `Delete ${dlCount} unlocked downloaded episode(s)?`,
-                [
-                  { text: 'Cancel', style: 'cancel' },
-                  {
-                    text: 'Delete All',
-                    style: 'destructive',
-                    onPress: () => batchDeleteEpisodeDownloads(visibleIds).catch(() => {}),
-                  },
-                ]
-              );
-            };
-            if (Platform.OS === 'ios') {
-              const hasDownloadable =
-                !podcast.isImportedMedia &&
-                filteredEpisodes.some(
-                  (e) =>
-                    e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed'
-                );
-              const disabledButtonIndices: number[] = [];
-              if (filteredEpisodes.length === 0) {
-                disabledButtonIndices.push(0, 1, 2, 3, 4, 5, 6);
-              } else if (!hasDownloadable) {
-                disabledButtonIndices.push(5);
-              }
-              ActionSheetIOS.showActionSheetWithOptions(
-                {
-                  title: 'Episode Actions',
-                  options: [
-                    'Delete All',
-                    'Mark All as Played',
-                    'Mark All as Unplayed',
-                    'Lock',
-                    'Unlock',
-                    'Convert to Download',
-                    'Share Media',
-                    'Cancel',
-                  ],
-                  destructiveButtonIndex: 0,
-                  cancelButtonIndex: 7,
-                  disabledButtonIndices,
-                },
-                (idx) => {
-                  if (idx === 0) runDeleteAll();
-                  else if (idx === 1) confirmMarkVisible(true);
-                  else if (idx === 2) confirmMarkVisible(false);
-                  else if (idx === 3) batchSetEpisodesLocked(visibleIds, true).catch(() => {});
-                  else if (idx === 4) batchSetEpisodesLocked(visibleIds, false).catch(() => {});
-                  else if (idx === 5) batchDownloadEpisodes(visibleIds, false).catch(() => {});
-                  else if (idx === 6) handleShareShow();
-                }
-              );
-            } else {
-              if (filteredEpisodes.length === 0) {
-                Alert.alert('No Episodes', 'No episodes in the current view.');
-                return;
-              }
-              setBatchActionsSheetVisible(true);
+            if (filteredEpisodes.length === 0) {
+              Alert.alert('No Episodes', 'No episodes in the current view.');
+              return;
             }
+            setBatchActionsSheetVisible(true);
           }}
           style={styles.toolbarBtn}
           accessibilityRole="button"
@@ -734,141 +691,96 @@ export default function PodcastDetailScreen() {
         theme={theme}
       />
 
-      {/* Podcast actions sheet (header "…" button); settings stay on the header gear */}
+      {/* Show actions sheet (header "…" button); bulk episode actions live on bottom (≡) */}
       <ActionSheetModal
-        visible={actionsModalVisible}
+        visible={actionsModalVisible && !podcast.isImportedMedia}
         title={podcast.title}
         items={[
-          ...(podcast.isImportedMedia
-            ? []
-            : [
-                {
-                  label: 'Download Latest Unplayed Episode',
-                  icon: 'cloud-download-outline' as const,
-                  onPress: handleDownloadLatestUnplayed,
-                },
-                ...(effectiveShowValueBlock
-                  ? [
-                      {
-                        label: 'Podcast Zap (Lightning)',
-                        icon: 'flash-outline' as const,
-                        onPress: () => setTimeout(() => setZapModalVisible(true), 60),
-                      },
-                    ]
-                  : []),
-                {
-                  label: 'Refresh Artwork',
-                  icon: 'image-outline' as const,
-                  onPress: () => {
-                    refreshPodcastArtwork(podcastId)
-                      .then((res) =>
-                        Alert.alert(
-                          'Artwork Refreshed',
-                          res.updated
-                            ? `Updated show artwork for "${podcast.title}".`
-                            : `No new artwork found for "${podcast.title}".`
-                        )
-                      )
-                      .catch((err) =>
-                        Alert.alert(
-                          'Artwork Refresh Error',
-                          err instanceof Error ? err.message : String(err)
-                        )
-                      );
-                  },
-                },
-              ]),
           {
-            label: 'Mark All Episodes Played',
-            icon: 'checkmark-done-outline',
-            onPress: () => confirmMarkWholeShow(true),
+            label: 'Download Latest Unplayed Episode',
+            icon: 'cloud-download-outline',
+            onPress: handleDownloadLatestUnplayed,
           },
           {
-            label: 'Mark All Episodes Unplayed',
-            icon: 'radio-button-off-outline',
-            onPress: () => confirmMarkWholeShow(false),
+            label: 'Refresh Artwork',
+            icon: 'image-outline',
+            onPress: () => {
+              refreshPodcastArtwork(podcastId)
+                .then((res) =>
+                  Alert.alert(
+                    'Artwork Refreshed',
+                    res.updated
+                      ? `Updated show artwork for "${podcast.title}".`
+                      : `No new artwork found for "${podcast.title}".`
+                  )
+                )
+                .catch((err) =>
+                  Alert.alert(
+                    'Artwork Refresh Error',
+                    err instanceof Error ? err.message : String(err)
+                  )
+                );
+            },
+          },
+          {
+            label: 'Share Podcast',
+            icon: 'share-outline',
+            onPress: handleShareShow,
           },
         ]}
         onClose={() => setActionsModalVisible(false)}
         theme={theme}
       />
 
-      {/* Cross-Platform Downcast (≡) Episode Actions Sheet (Android) */}
+      {/* Batch Episode Actions sheet for the current tab/search view */}
       <ActionSheetModal
         visible={batchActionsSheetVisible}
         title="Episode Actions"
+        subtitle={episodeBatchScopeLabel(
+          filteredEpisodes.length,
+          filterTab,
+          searchQuery.trim().length > 0
+        )}
         items={[
           ...(!podcast.isImportedMedia
             ? [
                 {
-                  label: 'Delete All',
+                  label: 'Delete All Downloads',
+                  icon: 'trash-outline' as const,
                   destructive: true,
-                  onPress: () => {
-                    const visibleIds = filteredEpisodes.map((e) => e.id);
-                    const dlCount = filteredEpisodes.filter(
-                      (e) =>
-                        e.downloadStatus === 'downloaded' &&
-                        !e.isStarred &&
-                        e.id !== playback.currentEpisodeId
-                    ).length;
-                    if (dlCount === 0) {
-                      Alert.alert(
-                        'Nothing to Delete',
-                        'No unlocked, deletable downloaded episodes here.'
-                      );
-                      return;
-                    }
-                    Alert.alert(
-                      'Delete All Downloads',
-                      `Delete ${dlCount} unlocked downloaded episode(s)?`,
-                      [
-                        { text: 'Cancel', style: 'cancel' },
-                        {
-                          text: 'Delete All',
-                          style: 'destructive',
-                          onPress: () =>
-                            batchDeleteEpisodeDownloads(visibleIds).catch(() => {}),
-                        },
-                      ]
-                    );
-                  },
+                  onPress: runDeleteAllDownloads,
                 },
               ]
             : []),
-          { label: 'Mark All as Played', onPress: () => confirmMarkVisible(true) },
-          { label: 'Mark All as Unplayed', onPress: () => confirmMarkVisible(false) },
           {
-            label: 'Lock',
-            onPress: () =>
-              batchSetEpisodesLocked(
-                filteredEpisodes.map((e) => e.id),
-                true
-              ).catch(() => {}),
+            label: 'Mark All Played',
+            icon: 'checkmark-done-outline',
+            onPress: () => confirmMarkVisible(true),
           },
           {
-            label: 'Unlock',
-            onPress: () =>
-              batchSetEpisodesLocked(
-                filteredEpisodes.map((e) => e.id),
-                false
-              ).catch(() => {}),
+            label: 'Mark All Unplayed',
+            icon: 'radio-button-off-outline',
+            onPress: () => confirmMarkVisible(false),
           },
-          ...(!podcast.isImportedMedia &&
-          filteredEpisodes.some(
-            (e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed'
-          )
+          {
+            label: 'Star All',
+            icon: 'star',
+            onPress: () => batchSetEpisodesLocked(visibleIds, true).catch(() => {}),
+          },
+          {
+            label: 'Unstar All',
+            icon: 'star-outline',
+            onPress: () => batchSetEpisodesLocked(visibleIds, false).catch(() => {}),
+          },
+          ...(hasDownloadable
             ? [
                 {
-                  label: 'Convert to Download',
-                  onPress: () =>
-                    batchDownloadEpisodes(
-                      filteredEpisodes.map((e) => e.id),
-                      false
-                    ).catch(() => {}),
+                  label: 'Download All',
+                  icon: 'cloud-download-outline' as const,
+                  onPress: () => batchDownloadEpisodes(downloadableIds, false).catch(() => {}),
                 },
               ]
             : []),
-          { label: 'Share Media', onPress: handleShareShow },
         ]}
         onClose={() => setBatchActionsSheetVisible(false)}
         theme={theme}

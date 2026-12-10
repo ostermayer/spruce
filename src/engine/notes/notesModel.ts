@@ -1,5 +1,5 @@
 /**
- * Pine Notes — Pure Domain Model, Canonical Episode Hashing, Obsidian Markdown Exporter,
+ * Pine Notes — Pure Domain Model, Canonical Episode Hashing, Markdown Exporter,
  * Temporal & BM25 On-Device Search, 2-Stage Privacy-Preserving LLM Hybrid Search,
  * Pay-As-You-Go Top-Up Credits, and Backfill Estimator.
  *
@@ -42,7 +42,6 @@ export const NOTES_SEARCH_TIMEOUT_MS = 45_000;
 export const NOTES_CLIP_TIMEOUT_MS = 255_000;
 /** Archive store: up to 300 s audio download plus the bucket upload, inside one request. */
 export const NOTES_ARCHIVE_STORE_TIMEOUT_MS = 360_000;
-export const OBSIDIAN_URL_MAX_CHARS = 12_000;
 export const MAX_RERANK_CANDIDATES = 12;
 export const MAX_RERANK_EXCERPT_CHARS = 1_200;
 export const MAX_RERANK_SLICES_PER_CANDIDATE = 8;
@@ -155,6 +154,7 @@ export interface EpisodeNote {
   tags: string[];
   transcript: NoteTranscriptSegment[];
   adSegments?: NoteAdSegment[];
+  possibleAdSegments?: NoteAdSegment[];
   /** Optional 64-char hex O(1) audio fingerprint hash for exact DAI ad-timestamp matching. */
   audioHash?: string;
   notesMarkdown: string;
@@ -164,6 +164,19 @@ export interface EpisodeNote {
    * are not. Not stored: the notes service sets it from the library before exporting.
    */
   authenticatedFeed?: boolean;
+  /**
+   * The feed was private when the note was made: a saved login, imported media, or a private
+   * address. Kept so a Retry never sends the feed after its show leaves the library. Stored on
+   * this device only and never exported. Unset on notes made before it was recorded.
+   */
+  isPrivateFeed?: boolean;
+  /**
+   * The private source hash (`computePrivateSourceHash`) recorded at the note's first private
+   * capture, and sent with it from then on: a Retry after its show's login was edited or the
+   * show left the library still reaches the same server job. Stored on this device only and
+   * never exported. Unset on public notes and on notes made before it was recorded.
+   */
+  privateSourceHash?: string;
 
   costMicros?: number;
   cachedHit?: boolean;
@@ -227,6 +240,26 @@ export const EMPTY_NOTES_WALLET: NotesWalletState = {
   lastSyncedAt: null,
 };
 
+export interface PersonalNote {
+  episodeKey: string;
+  markdown: string;
+  podcastTitle: string;
+  episodeTitle: string;
+  feedUrl?: string;
+  artworkUrl?: string;
+  /** Unix epoch ms (0 if unknown). */
+  publishedAt: number;
+  episodeId?: string;
+  podcastId?: string;
+  /** True when created for a private or credentialed feed; stays private even after unsubscribe. */
+  isPrivateFeed?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type NotesLibraryView = 'folders' | 'tree';
+export type NotesEditorMode = 'rich' | 'markdown';
+
 export interface NotesPreferences {
   /** Paid notes for every episode listened to. Opt-in: off for new installs. */
   autoCaptureListened: boolean;
@@ -236,31 +269,61 @@ export interface NotesPreferences {
   excludedFeedUrls: string[];
   /** The listener has seen and accepted the cost of a manual "Capture notes" once. */
   manualCaptureCostConfirmed: boolean;
+  /** Notes tab presentation: artwork folder grid (default) or expandable tree. */
+  libraryView: NotesLibraryView;
+  /** Default My Notes editor mode: rich text (default) or plain Markdown. */
+  editorMode: NotesEditorMode;
 }
 
 export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
   autoCaptureListened: false,
   aiSearchEnabled: true,
-  skipPrivateFeeds: true,
+  skipPrivateFeeds: false,
   excludedFeedUrls: [],
   manualCaptureCostConfirmed: false,
+  libraryView: 'folders',
+  editorMode: 'rich',
 };
 
 /**
+ * True when this app container is an older install that used credits: it holds a credit
+ * key and notes made with it. A key alone does not count: on iOS it lives in the keychain,
+ * which outlives an uninstall, so a fresh reinstall can find one with no other data.
+ */
+export function isOlderPaidInstall(params: {
+  hasCreditKey: boolean;
+  storedNoteCount: number;
+}): boolean {
+  return params.hasCreditKey && params.storedNoteCount > 0;
+}
+
+/**
  * Preferences as stored, with defaults for missing keys. Automatic notes became opt-in;
- * an install that never stored the setting but already holds a credit key has been getting
- * automatic notes (the old default), so it keeps them. A stored value always wins.
+ * an older paid install (`isOlderPaidInstall`) that never stored the setting has been
+ * getting automatic notes (the old default), so it keeps them. A stored value always wins.
  */
 export function resolveStoredNotesPreferences(
   stored: Partial<NotesPreferences> | null,
-  hasCreditKey: boolean
+  olderPaidInstall: boolean
 ): NotesPreferences {
   const autoCaptureListened =
-    typeof stored?.autoCaptureListened === 'boolean' ? stored.autoCaptureListened : hasCreditKey;
+    typeof stored?.autoCaptureListened === 'boolean'
+      ? stored.autoCaptureListened
+      : olderPaidInstall;
+  const libraryView: NotesLibraryView =
+    stored?.libraryView === 'folders' || stored?.libraryView === 'tree'
+      ? stored.libraryView
+      : 'folders';
+  const editorMode: NotesEditorMode =
+    stored?.editorMode === 'rich' || stored?.editorMode === 'markdown'
+      ? stored.editorMode
+      : 'rich';
   return {
     ...DEFAULT_NOTES_PREFERENCES,
     ...stored,
     autoCaptureListened,
+    libraryView,
+    editorMode,
     excludedFeedUrls: normalizeExcludedFeedUrls(stored?.excludedFeedUrls),
   };
 }
@@ -321,6 +384,7 @@ export interface TopupStatusResult {
 }
 
 export interface BackfillEpisodeInput {
+  /** The key the episode's capture sends (`queueNoteKeys`): a private feed's is its private key. */
   episodeKey: string;
   durationSec: number;
   hasTranscriptUrl?: boolean;
@@ -350,6 +414,10 @@ export interface QueueNoteRequestPayload {
   mediaUrl: string;
   feedUrl?: string;
   guid?: string;
+  /** A private feed's source hash (`computePrivateSourceHash`), sent in place of its feed. */
+  sourceHash?: string;
+  /** A private feed's guid hash (`computeEpisodeIdHash`), sent in place of its guid. */
+  episodeIdHash?: string;
   podcastTitle: string;
   episodeTitle: string;
   publishedAt?: string | number;
@@ -361,6 +429,7 @@ export interface AdTimestampsLookupResult {
   hit: boolean;
   matchType?: 'audioHash' | 'episodeKey';
   adSegments: NoteAdSegment[];
+  possibleAdSegments?: NoteAdSegment[];
   updatedAt?: number;
 }
 
@@ -379,6 +448,7 @@ export interface ServerNoteContent {
   tags: string[];
   transcript: NoteTranscriptSegment[];
   adSegments?: NoteAdSegment[];
+  possibleAdSegments?: NoteAdSegment[];
   notesMarkdown: string;
   provider?: string;
   createdAt?: number;
@@ -567,6 +637,8 @@ export class NotesApiError extends Error {
   readonly retryAfterSec?: number;
   readonly balanceMicros?: number;
   readonly requiredMicros?: number;
+  /** The server's own `error` code (`TOPUP_REFUNDED`): for rules only, never shown to people. */
+  readonly serverCode?: string;
 
   constructor(
     code: NotesApiErrorCode,
@@ -576,6 +648,7 @@ export class NotesApiError extends Error {
       retryAfterSec?: number;
       balanceMicros?: number;
       requiredMicros?: number;
+      serverCode?: string;
     }
   ) {
     super(message);
@@ -585,7 +658,21 @@ export class NotesApiError extends Error {
     this.retryAfterSec = opts?.retryAfterSec;
     this.balanceMicros = opts?.balanceMicros;
     this.requiredMicros = opts?.requiredMicros;
+    this.serverCode = opts?.serverCode;
   }
+}
+
+/** The `409` a top-up answers once Apple refunded it (`/topup/iap`, the Lightning status route). */
+const TOPUP_REFUNDED_CODE = 'TOPUP_REFUNDED';
+const CONFLICT_STATUS = 409;
+
+/** The top-up was refunded: it never credits any wallet, so it is not asked about again. */
+export function isRefundedTopupError(err: unknown): boolean {
+  return (
+    err instanceof NotesApiError &&
+    err.statusCode === CONFLICT_STATUS &&
+    err.serverCode === TOPUP_REFUNDED_CODE
+  );
 }
 
 /**
@@ -796,16 +883,22 @@ export function canonicalizeUrlWithoutQuery(
 }
 
 /**
+ * What a private feed's episode sends in place of its guid, which never leaves the device:
+ * `sha256("pine-guid-v1|<guid>")`. Same contract as the server's `computeEpisodeIdHash`.
+ */
+export function computeEpisodeIdHash(guid: string): string {
+  return sha256Hex(`pine-guid-v1|${guid.trim()}`);
+}
+
+/**
  * Computes the canonical 64-char hex SHA-256 `episodeKey` shared across all Pine
  * users for instant global deduplication without exposing any private tokens:
  *  1. Preferred: `feedUrl` + `guid` -> `sha256("pine-ep-v1|feed:<canonFeed>|guid:<guid>")`
  *  2. Fallback: `mediaUrl` -> `sha256("pine-ep-v1|media:<canonMedia>")`
+ * A private feed's episode has its own key, which no other listener can work out
+ * (`computePrivateEpisodeKey`, `pine-ep-v2`).
  */
-export function computeEpisodeKey(input: {
-  feedUrl?: string;
-  guid?: string;
-  mediaUrl?: string;
-}): string {
+export function computeEpisodeKey(input: { feedUrl?: string; guid?: string; mediaUrl?: string }): string {
   const feed = (input.feedUrl ?? '').trim();
   const guid = (input.guid ?? '').trim();
   const media = (input.mediaUrl ?? '').trim();
@@ -815,10 +908,146 @@ export function computeEpisodeKey(input: {
     return sha256Hex(`pine-ep-v1|feed:${canonFeed}|guid:${guid}`);
   }
   if (media) {
-    const canonMedia = canonicalizeUrlWithoutQuery(media, true);
-    return sha256Hex(`pine-ep-v1|media:${canonMedia}`);
+    return sha256Hex(`pine-ep-v1|media:${canonicalizeUrlWithoutQuery(media, true)}`);
   }
   return sha256Hex(`pine-ep-v1|fallback:${feed}|${guid}`);
+}
+
+const WEB_SCHEME_PREFIX = /^https?:\/\//i;
+// Where an address's authority (userinfo, host, port) ends: at its path or its query.
+const AUTHORITY_END = /[/?]/;
+
+/**
+ * A private source address as its hash reads it. A feed token lives in the userinfo, the
+ * path or the query, so those stay exactly as given; only what changes while the
+ * subscription does not is dropped: surrounding spaces, the fragment, the scheme (a feed
+ * moving between http and https) and the host's case.
+ */
+function privateSourceIdentity(sourceUrl: string): string {
+  const address = sourceUrl.trim().split('#')[0].replace(WEB_SCHEME_PREFIX, '');
+  const authorityEnd = address.search(AUTHORITY_END);
+  const authority = authorityEnd === -1 ? address : address.slice(0, authorityEnd);
+  const rest = authorityEnd === -1 ? '' : address.slice(authorityEnd);
+  const hostStart = authority.lastIndexOf('@') + 1;
+  return authority.slice(0, hostStart) + authority.slice(hostStart).toLowerCase() + rest;
+}
+
+/**
+ * What a private episode sends for where it comes from, which never leaves the device:
+ * `sha256("pine-src-v1|<source address>")`. Only someone holding the address can work it out.
+ */
+export function computePrivateSourceHash(sourceUrl: string): string {
+  return sha256Hex(`pine-src-v1|${privateSourceIdentity(sourceUrl)}`);
+}
+
+const DEFAULT_PORT_BY_SCHEME: Readonly<Record<string, string>> = { 'http://': ':80', 'https://': ':443' };
+const TRAILING_SLASHES = /\/+$/;
+
+/**
+ * A feed address as one subscription, or '' for none. Dropped is only what spells the same
+ * address another way, as every other matcher reads it: the scheme (http and https are one),
+ * the host's case, a default port, trailing slashes on the path (a slash-only feed move), the
+ * fragment. The login, the path's case and the whole query stay as given: a token or a login
+ * there makes another subscription. For comparing only: a recorded source hash keeps reading
+ * the address as `privateSourceIdentity` does.
+ */
+export function feedSubscriptionIdentity(feedUrl: string | undefined): string {
+  const address = feedUrl?.trim().split('#')[0] ?? '';
+  if (!address) return '';
+  const scheme = WEB_SCHEME_PREFIX.exec(address)?.[0].toLowerCase() ?? '';
+  const rest = address.slice(scheme.length);
+  const authorityEnd = rest.search(AUTHORITY_END);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+  const pathAndQuery = authorityEnd === -1 ? '' : rest.slice(authorityEnd);
+  return subscriptionAuthority(authority, DEFAULT_PORT_BY_SCHEME[scheme]) + subscriptionPath(pathAndQuery);
+}
+
+/** The login as given, and the host lowercased without its scheme's default port. */
+function subscriptionAuthority(authority: string, defaultPort: string | undefined): string {
+  const hostStart = authority.lastIndexOf('@') + 1;
+  const host = authority.slice(hostStart).toLowerCase();
+  const bareHost = defaultPort && host.endsWith(defaultPort) ? host.slice(0, -defaultPort.length) : host;
+  return authority.slice(0, hostStart) + bareHost;
+}
+
+/** The path without trailing slashes, and the query as given. */
+function subscriptionPath(pathAndQuery: string): string {
+  const queryStart = pathAndQuery.indexOf('?');
+  const path = queryStart === -1 ? pathAndQuery : pathAndQuery.slice(0, queryStart);
+  const query = queryStart === -1 ? '' : pathAndQuery.slice(queryStart);
+  return path.replace(TRAILING_SLASHES, '') + query;
+}
+
+/**
+ * Whether two feed addresses are one subscription (`feedSubscriptionIdentity`): the same login,
+ * path and query, however the address is spelled. A private feed at a public feed's address,
+ * with a token added to its query or login, is another one.
+ */
+export function isSameFeedSubscription(feedUrl: string | undefined, otherFeedUrl: string | undefined): boolean {
+  const identity = feedSubscriptionIdentity(feedUrl);
+  return identity !== '' && identity === feedSubscriptionIdentity(otherFeedUrl);
+}
+
+const URL_SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:\/\//i;
+// Where an address's authority ends while its fragment is still on it.
+const AUTHORITY_OR_FRAGMENT_END = /[/?#]/;
+
+/**
+ * A feed address with the show's saved login name as its userinfo (`name@host`). A login
+ * feed's address may be public, so without the name anyone could work out its source. The
+ * name is lowercased, as the host is, so devices that saved "Dan" and "dan" share one source.
+ * An address with its own userinfo already names its login and is kept as given.
+ */
+function withLoginName(feedUrl: string, username: string | undefined): string {
+  const name = username?.trim().toLowerCase();
+  if (!name) return feedUrl;
+  const scheme = URL_SCHEME_PREFIX.exec(feedUrl)?.[0] ?? '';
+  const address = feedUrl.slice(scheme.length);
+  const authorityEnd = address.search(AUTHORITY_OR_FRAGMENT_END);
+  const authority = authorityEnd === -1 ? address : address.slice(0, authorityEnd);
+  return authority.includes('@') ? feedUrl : `${scheme}${encodeURIComponent(name)}@${address}`;
+}
+
+/**
+ * The address a private episode's source hash is made from: its feed as the listener
+ * subscribed to it, with the show's saved username (`withLoginName`), else (no feed) its full
+ * audio link. The password is never part of it: it loads later, from secure storage, and a
+ * key that changed once it loaded would archive the episode twice. Capture, Retry, backfill
+ * and the Archive's matching all take it from here, so they agree on the key.
+ */
+export function privateSourceUrl(feedUrl: string | undefined, mediaUrl: string, username?: string): string {
+  const feed = feedUrl?.trim();
+  return feed ? withLoginName(feed, username) : mediaUrl;
+}
+
+/** A private feed's episode as the server may know it: two hashes, never its feed or guid. */
+export interface PrivateEpisodeKey {
+  episodeKey: string;
+  /** The subscription's source (`computePrivateSourceHash`); always sent. */
+  sourceHash: string;
+  /** Sent in place of the guid; absent when the episode has no guid. */
+  episodeIdHash?: string;
+}
+
+/** Where a private episode comes from: its source address, or the hash a note recorded of it. */
+export type PrivateKeySource = { sourceUrl: string } | { sourceHash: string };
+
+/**
+ * The key of a private feed's episode (`pine-ep-v2`): its source hash, its audio address
+ * and, when it has a guid, its guid hash (`src:<sourceHash>|media:<canonMedia>|gid:<hash>`).
+ * The source is the subscriber's secret, so knowing the audio path and guid is not enough to
+ * work out the key, and listeners with different feed addresses never share one.
+ */
+export function computePrivateEpisodeKey(
+  input: { mediaUrl: string; guid?: string } & PrivateKeySource
+): PrivateEpisodeKey {
+  const sourceHash = 'sourceHash' in input ? input.sourceHash : computePrivateSourceHash(input.sourceUrl);
+  const guid = (input.guid ?? '').trim();
+  const episodeIdHash = guid ? computeEpisodeIdHash(guid) : undefined;
+  const canonMedia = canonicalizeUrlWithoutQuery(input.mediaUrl, true);
+  const guidPart = episodeIdHash ? `|gid:${episodeIdHash}` : '';
+  const episodeKey = sha256Hex(`pine-ep-v2|src:${sourceHash}|media:${canonMedia}${guidPart}`);
+  return episodeIdHash ? { episodeKey, sourceHash, episodeIdHash } : { episodeKey, sourceHash };
 }
 
 const EPISODE_KEY_RE = /^[a-f0-9]{64}$/;
@@ -938,14 +1167,15 @@ export function isPrivateEpisodeForNotes(input: {
 
 /**
  * True when a note's feed or audio URL may carry subscriber credentials (query tokens,
- * user info), points at a local file, or belongs to a password-protected show, so
- * neither URL may leave the device in an export or share. Covers every case
- * `isPrivateFeedUrl` (discovery) flags, through the shared `classifyFeedPrivacy` rules.
+ * user info), points at a local file, or belongs to a password-protected show (now, or
+ * when the note was made), so neither URL may leave the device in an export or share.
+ * Covers every case `isPrivateFeedUrl` (discovery) flags, through the shared
+ * `classifyFeedPrivacy` rules.
  */
 export function isPrivateNoteSource(
-  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed'>
+  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed' | 'isPrivateFeed'>
 ): boolean {
-  if (note.authenticatedFeed) return true;
+  if (note.authenticatedFeed || note.isPrivateFeed) return true;
   return isPrivateEpisodeForNotes({ feedUrl: note.feedUrl, mediaUrl: note.mediaUrl });
 }
 
@@ -1007,7 +1237,7 @@ export function hasUsableCredits(wallet: NotesWalletState | null | undefined): b
 /**
  * Determines whether Pine may submit a NEW episode to the Pine Notes server.
  * When balance hits $0 (or no credit key), new server jobs are blocked — while
- * 100% of existing notes, transcripts, local search, and Obsidian exports remain
+ * 100% of existing notes, transcripts, local search, and Markdown exports remain
  * accessible forever!
  */
 export function canQueueNewNoteJob(
@@ -1181,7 +1411,7 @@ export function estimateBackfillLocally(
 }
 
 // ---------------------------------------------------------------------------
-// Obsidian-Ready Markdown Generator & Export Utilities
+// Markdown Generator & Export Utilities
 // ---------------------------------------------------------------------------
 
 export function formatTimestampSec(sec: number): string {
@@ -1251,10 +1481,10 @@ function sanitizeTag(raw: string): string {
 }
 
 /**
- * Generates a clean, filesystem-safe Obsidian `.md` filename:
+ * Generates a clean, filesystem-safe Markdown `.md` filename:
  * e.g. `2025-05-14 - Darknet Diaries - Episode Title.md`
  */
-export function buildObsidianFilename(
+export function buildNoteFilename(
   note: Pick<EpisodeNote, 'podcastTitle' | 'episodeTitle' | 'publishedAt' | 'episodeKey'>
 ): string {
   const datePrefix = formatIsoDateOnly(note.publishedAt);
@@ -1274,11 +1504,11 @@ export function buildObsidianFilename(
 }
 
 /**
- * Resolves a collision-free Obsidian `.md` filename when another episode already
+ * Resolves a collision-free Markdown `.md` filename when another episode already
  * occupies `baseFilename` on disk. Returns `baseFilename` if unclaimed or owned
  * by the same `episodeKey`, otherwise appends a short deterministic key suffix.
  */
-export function resolveUniqueObsidianFilename(
+export function resolveUniqueNoteFilename(
   baseFilename: string,
   episodeKey: string,
   existingContentAtBase: string | null | undefined
@@ -1409,7 +1639,7 @@ export function correlateBookmarksWithNote(
 }
 
 /**
- * Generates an Obsidian-ready Markdown (`.md`) document with clean YAML frontmatter
+ * Generates a Markdown (`.md`) document with clean YAML frontmatter
  * and all canonical Pine Notes sections (including `## Your Bookmarks` when the user
  * has saved on-device bookmarks for this episode!):
  *  - `## TL;DR`
@@ -1420,7 +1650,7 @@ export function correlateBookmarksWithNote(
  *  - `## Figures, Stats & Notable Quotes`
  *  - `## Full Transcript` (timestamped `[MM:SS]` segments)
  */
-export function generateObsidianMarkdown(
+export function generateNoteMarkdown(
   note: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): string {
@@ -1556,44 +1786,16 @@ export function generateObsidianMarkdown(
 }
 
 /** Alias matching `renderEpisodeNoteMarkdown(note, bookmarks?)`. */
-export const renderEpisodeNoteMarkdown = generateObsidianMarkdown;
+export const renderEpisodeNoteMarkdown = generateNoteMarkdown;
 
 /**
- * Builds an `obsidian://new?name=...&content=...` deep link when content fits safely
- * within OS URL scheme limits; otherwise signals `exceedsUrlLimit: true` so the caller
- * falls back cleanly to the native OS Share Sheet with the `.md` file.
- */
-export function buildObsidianNewUri(
-  note: EpisodeNote,
-  markdownOverride?: string,
-  bookmarks?: BookmarkLike[]
-): {
-  uri: string | null;
-  exceedsUrlLimit: boolean;
-  filename: string;
-  markdown: string;
-} {
-  const filename = note.localMdFilename || buildObsidianFilename(note);
-  const markdown = markdownOverride?.trim()
-    ? markdownOverride
-    : generateObsidianMarkdown(note, bookmarks);
-  const noteName = filename.replace(/\.md$/i, '');
-  const encodedName = encodeURIComponent(noteName);
-  const encodedContent = encodeURIComponent(markdown);
-  const uri = `obsidian://new?name=${encodedName}&content=${encodedContent}`;
-  if (uri.length > OBSIDIAN_URL_MAX_CHARS) {
-    return { uri: null, exceedsUrlLimit: true, filename, markdown };
-  }
-  return { uri, exceedsUrlLimit: false, filename, markdown };
-}
-
-/**
- * Generates a consolidated Obsidian-compatible Markdown archive of all ready notes
+ * Generates a consolidated Markdown archive of all ready notes
  * for 1-tap bulk export via the OS Share Sheet.
  */
 export function generateBulkMarkdownDigest(
   notes: EpisodeNote[],
-  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>
+  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>,
+  renderNote?: (note: EpisodeNote, bookmarks?: BookmarkLike[]) => string
 ): string {
   const ready = notes.filter((n) => n.status === 'ready');
   const exportedAt = new Date().toISOString();
@@ -1614,8 +1816,8 @@ export function generateBulkMarkdownDigest(
 
   const bodies = ready.map((note) => {
     const bms = bookmarksByEpisodeKey?.[note.episodeKey];
-    const md = generateObsidianMarkdown(note, bms);
-    return `<!-- FILE: ${buildObsidianFilename(note)} -->\n\n${md}`;
+    const md = renderNote ? renderNote(note, bms) : generateNoteMarkdown(note, bms);
+    return `<!-- FILE: ${buildNoteFilename(note)} -->\n\n${md}`;
   });
 
   return `${header}\n---\n\n${bodies.join('\n---\n\n')}`;
@@ -3198,7 +3400,7 @@ export function normalizeAdSegments(
 /**
  * Strips any transcript cues that fall inside (midpoint or >50% duration overlap)
  * any validated ad/sponsor segment so ads NEVER appear in served transcripts,
- * Obsidian `.md` exports, or note search results.
+ * Markdown `.md` exports, or note search results.
  */
 export function stripAdSegmentsFromTranscript(
   transcript: readonly NoteTranscriptSegment[] | null | undefined,
@@ -3308,6 +3510,12 @@ export function normalizeServerNotePayload(
     durationSec,
     'ai'
   );
+  const rawPossibleAdSegments =
+    src.possibleAdSegments ?? src.possible_ad_segments;
+  const possibleAdSegments =
+    rawPossibleAdSegments !== undefined
+      ? normalizeAdSegments(rawPossibleAdSegments, durationSec, 'ai')
+      : undefined;
   const cleanTranscript = stripAdSegmentsFromTranscript(
     normalizeTranscriptSegments(src.transcript),
     adSegments
@@ -3331,6 +3539,7 @@ export function normalizeServerNotePayload(
     tags: toStringArray(src.tags),
     transcript: cleanTranscript,
     adSegments,
+    ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
     notesMarkdown:
       typeof src.notesMarkdown === 'string'
         ? src.notesMarkdown
@@ -3504,15 +3713,17 @@ function throwForNotesError(
       retryAfterSec,
     });
   }
+  const serverCode = errCodeUpper || undefined;
   if (status === 404) {
-    throw new NotesApiError('NOT_FOUND', serverMsg, { statusCode: status });
+    throw new NotesApiError('NOT_FOUND', serverMsg, { statusCode: status, serverCode });
   }
   if (status === 400) {
-    throw new NotesApiError('INVALID_INPUT', serverMsg, { statusCode: status });
+    throw new NotesApiError('INVALID_INPUT', serverMsg, { statusCode: status, serverCode });
   }
   throw new NotesApiError('SERVER_ERROR', serverMsg, {
     statusCode: status,
     retryAfterSec,
+    serverCode,
   });
 }
 
@@ -3869,35 +4080,79 @@ export async function exchangeIapTopupApi(params: {
 }
 
 /**
- * Stateless backfill cost calculator (`POST /api/notes/estimate-backfill`):
- * Checks which missed episodes are already instant global cache hits vs require fresh
- * speech-to-text + language-model notes, returning the exact 50%-margin charge before billing.
+ * Episodes per `/estimate-backfill` request with a credit key: the server's
+ * `MAX_BACKFILL_EPISODES` (notes-server/server.mjs). The server allows 60 quote requests a
+ * minute, so smaller batches would leave a long pending list without a quote.
  */
-export async function estimateBackfillApi(params: {
+export const BACKFILL_ESTIMATE_KEYED_BATCH_SIZE = 100;
+
+/**
+ * Episodes per request without a credit key: the server's `MAX_ANONYMOUS_BACKFILL_EPISODES`.
+ * The server also quotes a key whose idle, never-funded wallet it dropped at this size only.
+ */
+export const BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE = 10;
+
+interface BackfillEstimateParams {
   episodes: BackfillEpisodeInput[];
   creditKey?: string | null;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
-}): Promise<BackfillEstimateResult> {
-  if (params.episodes.length === 0) {
-    return {
-      totalEstimatedMicros: 0,
-      totalEstimatedUsd: 0,
-      cachedCount: 0,
-      freshCount: 0,
-      source: 'server',
-      perEpisode: [],
-    };
+}
+
+/**
+ * Stateless backfill cost calculator (`POST /api/notes/estimate-backfill`):
+ * Checks which missed episodes are already instant global cache hits vs require fresh
+ * speech-to-text + language-model notes, returning the exact 50%-margin charge before billing.
+ * Asked in the largest batches the server quotes for the request, one after another, and summed.
+ * A batch larger than the server quotes without a key that it refuses (`400`) is asked again in
+ * batches it takes, and so is the rest of the list: the key's wallet may have been dropped, and
+ * asking 100 again for every slice would only spend the 60 requests a minute. Any other error stands.
+ */
+export async function estimateBackfillApi(params: BackfillEstimateParams): Promise<BackfillEstimateResult> {
+  let size = params.creditKey ? BACKFILL_ESTIMATE_KEYED_BATCH_SIZE : BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE;
+  const batches: BackfillEstimateResult[] = [];
+  let start = 0;
+  while (start < params.episodes.length) {
+    const episodes = params.episodes.slice(start, start + size);
+    try {
+      batches.push(await estimateBackfillBatchApi({ ...params, episodes }));
+      start += episodes.length;
+    } catch (err) {
+      if (!isRefusedAsTooLarge(err, episodes.length)) throw err;
+      size = BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE;
+    }
   }
+  return sumBackfillEstimates(batches);
+}
+
+/** The server refused a batch it may quote only at the size it quotes without a key. */
+function isRefusedAsTooLarge(err: unknown, batchSize: number): boolean {
+  const mayBeTooLarge = batchSize > BACKFILL_ESTIMATE_ANONYMOUS_BATCH_SIZE;
+  return mayBeTooLarge && err instanceof NotesApiError && err.code === 'INVALID_INPUT';
+}
+
+function sumBackfillEstimates(batches: readonly BackfillEstimateResult[]): BackfillEstimateResult {
+  const totalEstimatedMicros = batches.reduce((sum, batch) => sum + batch.totalEstimatedMicros, 0);
+  return {
+    totalEstimatedMicros,
+    totalEstimatedUsd: microsToUsd(totalEstimatedMicros),
+    cachedCount: batches.reduce((sum, batch) => sum + batch.cachedCount, 0),
+    freshCount: batches.reduce((sum, batch) => sum + batch.freshCount, 0),
+    source: 'server',
+    perEpisode: batches.flatMap((batch) => batch.perEpisode),
+  };
+}
+
+/** One `/estimate-backfill` request, for at most as many episodes as the server quotes for it. */
+async function estimateBackfillBatchApi(params: BackfillEstimateParams): Promise<BackfillEstimateResult> {
   const base = getNotesApiUrl(params.apiBaseUrl);
-  const batch = params.episodes.slice(0, 100);
   const res = await fetchNotesJson(
     `${base}/estimate-backfill`,
     {
       method: 'POST',
       creditKey: params.creditKey ?? undefined,
       body: JSON.stringify({
-        episodes: batch.map((ep) => ({
+        episodes: params.episodes.map((ep) => ({
           episodeKey: ep.episodeKey,
           durationSec: Math.max(0, Math.round(ep.durationSec || 0)),
           ...(ep.hasTranscriptUrl ? { hasTranscriptUrl: true } : {}),
@@ -4002,6 +4257,12 @@ export async function lookupAdTimestampsApi(params: {
     params.durationSec,
     'ai'
   );
+  const rawPossibleAdSegments =
+    j.possibleAdSegments ?? j.possible_ad_segments;
+  const possibleAdSegments =
+    rawPossibleAdSegments !== undefined
+      ? normalizeAdSegments(rawPossibleAdSegments, params.durationSec, 'ai')
+      : undefined;
   const matchType =
     j.matchType === 'audioHash' || j.matchType === 'episodeKey' ? j.matchType : undefined;
   const updatedAt =
@@ -4015,6 +4276,7 @@ export async function lookupAdTimestampsApi(params: {
     hit: Boolean(j.hit),
     matchType,
     adSegments,
+    ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
     updatedAt,
   };
 }
@@ -4643,7 +4905,7 @@ export function createLocalEpisodeNoteStub(params: {
 
 /**
  * Merges a completed `ServerNoteContent` into a local `EpisodeNote`, regenerating
- * canonical Obsidian Markdown & filename so every ready note has complete YAML frontmatter.
+ * canonical Markdown & filename so every ready note has complete YAML frontmatter.
  */
 export function applyServerNoteToLocal(
   existing: EpisodeNote,
@@ -4659,6 +4921,14 @@ export function applyServerNoteToLocal(
           'ai'
         )
       : existing.adSegments;
+  const mergedPossibleAdSegments =
+    server.possibleAdSegments !== undefined
+      ? normalizeAdSegments(
+          server.possibleAdSegments,
+          resolvedDuration || undefined,
+          'ai'
+        )
+      : existing.possibleAdSegments;
   const cleanTranscript = stripAdSegmentsFromTranscript(
     server.transcript,
     mergedAdSegments
@@ -4684,12 +4954,15 @@ export function applyServerNoteToLocal(
     tags: server.tags,
     transcript: cleanTranscript,
     adSegments: mergedAdSegments,
+    ...(mergedPossibleAdSegments !== undefined
+      ? { possibleAdSegments: mergedPossibleAdSegments }
+      : {}),
     costMicros: server.costMicros ?? existing.costMicros,
     cachedHit: server.cachedHit ?? existing.cachedHit,
     updatedAt: now,
   };
   // Leave `localMdFilename` unassigned until `writeNoteMarkdownFile` checks disk collisions!
-  merged.notesMarkdown = generateObsidianMarkdown(merged);
+  merged.notesMarkdown = generateNoteMarkdown(merged);
   return merged;
 }
 
@@ -4751,6 +5024,10 @@ export interface ArchiveStoreInput {
   mediaUrl: string;
   feedUrl?: string;
   guid?: string;
+  /** A private feed's source hash (`computePrivateSourceHash`), sent in place of its feed. */
+  sourceHash?: string;
+  /** A private feed's guid hash (`computeEpisodeIdHash`), sent in place of its guid. */
+  episodeIdHash?: string;
   podcastTitle?: string;
   episodeTitle?: string;
   /** Details the server keeps with this listener's copy (see doc/modules/backend.md). */

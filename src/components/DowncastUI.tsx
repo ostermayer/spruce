@@ -78,14 +78,14 @@ export function CountBadge({
         {
           backgroundColor: active
             ? theme.colors.accent
-            : theme.colors.badgeBackground,
+            : theme.colors.surfaceHighlight,
         },
       ]}
     >
       <Text
         style={[
           styles.badgeText,
-          { color: active ? theme.colors.accentText : theme.colors.badgeText },
+          { color: active ? theme.colors.accentText : theme.colors.textSecondary },
         ]}
       >
         {count > 999 ? '999+' : String(count)}
@@ -268,7 +268,7 @@ export function SegmentedBar<T extends string>({
       style={[
         styles.segmentedContainer,
         {
-          backgroundColor: theme.isDark ? '#1A211D' : '#E7ECE9',
+          backgroundColor: theme.colors.surfaceHighlight,
           borderColor: theme.colors.border,
         },
       ]}
@@ -299,7 +299,7 @@ export function SegmentedBar<T extends string>({
               style={[
                 styles.segmentedLabel,
                 {
-                  color: selected ? theme.colors.accent : theme.colors.textSecondary,
+                  color: selected ? theme.colors.text : theme.colors.textSecondary,
                   fontWeight: selected ? '600' : '500',
                 },
               ]}
@@ -416,7 +416,13 @@ export function SettingsRow({
         <View
           style={[
             styles.settingsIconBox,
-            { backgroundColor: theme.colors.accentSubtle },
+            {
+              backgroundColor: destructive
+                ? theme.colors.destructiveSubtle
+                : iconColor
+                  ? theme.colors.surfaceHighlight
+                  : theme.colors.accentSubtle,
+            },
             dimmed,
           ]}
         >
@@ -474,7 +480,7 @@ export function SettingsRow({
               Promise.resolve(onSwitchChange(val)).catch(() => {});
             }}
             trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-            thumbColor="#FFFFFF"
+            thumbColor={switchValue ? theme.colors.accentText : '#FFFFFF'}
           />
         ) : null}
         {showChevron !== false &&

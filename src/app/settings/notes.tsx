@@ -11,7 +11,7 @@ import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
-import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { ActionSheetModal, GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
 import {
@@ -53,6 +53,7 @@ export default function NotesSettingsScreen() {
   const setPodcastExcluded = usePineNotesStore((s) => s.setPodcastExcluded);
 
   const [creditsModalVisible, setCreditsModalVisible] = useState(false);
+  const [editorSheetVisible, setEditorSheetVisible] = useState(false);
   const [podcastFilter, setPodcastFilter] = useState('');
 
   useLayoutEffect(() => {
@@ -118,7 +119,7 @@ export default function NotesSettingsScreen() {
           >
             <Ionicons name="warning-outline" size={18} color={theme.colors.warning} />
             <Text style={[styles.warningText, { color: theme.colors.text }]}>
-              Your recovery key wasn't recognized. Restore a valid key or remove it.
+              Your recovery key wasn’t recognized. Restore a valid key or remove it.
             </Text>
           </View>
         ) : null}
@@ -160,6 +161,23 @@ export default function NotesSettingsScreen() {
           />
         </GroupedSection>
 
+        {/* MY NOTES EDITOR */}
+        <GroupedSection
+          title="My Notes"
+          footer="Your own notes are always free, stored on this device, and included when you share or copy Markdown."
+          theme={theme}
+        >
+          <SettingsRow
+            icon="create-outline"
+            title="Editor"
+            value={preferences.editorMode === 'markdown' ? 'Markdown' : 'Rich Text'}
+            onPress={() => setEditorSheetVisible(true)}
+            showChevron
+            isLast
+            theme={theme}
+          />
+        </GroupedSection>
+
         {/* TRANSCRIPTION & SEARCH */}
         <GroupedSection
           title="Transcription & Search"
@@ -192,7 +210,7 @@ export default function NotesSettingsScreen() {
           />
           <SettingsRow
             title="Skip Private / Authenticated Feeds"
-            subtitle="Never send password-protected or private subscriber feeds for transcription"
+            subtitle="Never send private or password-protected feeds for notes or archiving"
             switchValue={preferences.skipPrivateFeeds}
             onSwitchChange={(val) => {
               updatePreferences({ skipPrivateFeeds: val }).catch(() => {});
@@ -389,6 +407,33 @@ export default function NotesSettingsScreen() {
         visible={creditsModalVisible}
         theme={theme}
         onClose={() => setCreditsModalVisible(false)}
+      />
+
+      <ActionSheetModal
+        visible={editorSheetVisible}
+        title="Default Editor"
+        items={[
+          {
+            label: 'Rich Text',
+            subtitle: 'Formatting toolbar for bold, italic, headings, lists, and links',
+            icon: 'create-outline',
+            selected: preferences.editorMode !== 'markdown',
+            onPress: () => {
+              updatePreferences({ editorMode: 'rich' }).catch(() => {});
+            },
+          },
+          {
+            label: 'Markdown',
+            subtitle: 'Plain text Markdown editor',
+            icon: 'document-text-outline',
+            selected: preferences.editorMode === 'markdown',
+            onPress: () => {
+              updatePreferences({ editorMode: 'markdown' }).catch(() => {});
+            },
+          },
+        ]}
+        onClose={() => setEditorSheetVisible(false)}
+        theme={theme}
       />
     </View>
   );

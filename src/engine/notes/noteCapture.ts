@@ -1,16 +1,14 @@
 /**
- * Capture rules shared by the Notes screens and the notes service: which episodes may
- * be sent for notes, and the exact `/queue` request body.
+ * Whether a capture is sent at all, the rule the Notes screens and the notes service share:
+ * which episodes may never be sent, and which notes already on this device open as they are.
+ * What a capture sends is `captureKeys.ts`; a stored note's recapture, `storedNoteCapture.ts`;
+ * its Archive copy, `captureArchiveMatch.ts`; the server step, `captureServerStep.ts`.
  */
 
 import { isRestoredCopy } from './archiveIdentity';
 import { isArchivePlaybackEpisode } from './archivePlayback';
-import {
-  EpisodeNote,
-  isPrivateEpisodeForNotes,
-  isValidAudioHash,
-  QueueNoteRequestPayload,
-} from './notesModel';
+import { isWebUrl } from './captureKeys';
+import { EpisodeNote, isPrivateEpisodeForNotes } from './notesModel';
 
 export type NotesCaptureBlock = 'archived_copy' | 'local_media' | 'private_feed';
 
@@ -22,9 +20,9 @@ export interface NotesCaptureCandidate {
   username?: string;
   hasPassword?: boolean;
   isImportedMedia?: boolean;
+  /** A stored note's record that its feed was private when the note was made. */
+  isPrivateFeed?: boolean;
 }
-
-const WEB_URL_RE = /^https?:\/\//i;
 
 /** What a Generate tap says for an Archive copy: downloaded back, or streamed this session. */
 export const ARCHIVED_COPY_CAPTURE_NOTICE = {
@@ -55,42 +53,25 @@ export function getNotesCaptureBlock(
 ): NotesCaptureBlock | null {
   if (isArchiveCopyCapture(input)) return 'archived_copy';
   const mediaUrl = input.mediaUrl?.trim() ?? '';
-  if (input.isImportedMedia || !WEB_URL_RE.test(mediaUrl)) return 'local_media';
+  if (input.isImportedMedia || !isWebUrl(mediaUrl)) return 'local_media';
   const allowPrivate = Boolean(options.allowPrivateOverride) || !options.skipPrivateFeeds;
-  if (!allowPrivate && isPrivateEpisodeForNotes(input)) return 'private_feed';
+  if (!allowPrivate && (input.isPrivateFeed || isPrivateEpisodeForNotes(input))) return 'private_feed';
   return null;
 }
 
+/** The note's job runs on the server: job polling (`pollPendingJobs`) settles it, ready or failed. */
+export function hasJobInFlight(note: Pick<EpisodeNote, 'status' | 'jobId'>): boolean {
+  return (note.status === 'queued' || note.status === 'processing') && Boolean(note.jobId);
+}
+
 /**
- * `/queue` body. Without a public feed the server keys the episode by its audio URL and
- * cannot verify a transcript link on another host, so the transcript link is omitted
- * and the server transcribes the audio instead of rejecting the job.
+ * A capture of a note already on this device opens it as it is: a ready note (nothing is
+ * sent), or one whose job still runs. Capturing that one again could re-key it (a public note
+ * turned private), miss the running job at `/lookup` and start a second full-price job. A job
+ * that never finishes is pruned by the server once its lifetime passes (`NOTES_JOB_TTL_MS`, a
+ * day by default, after its last change); polling then gets `404` and marks the note failed,
+ * so Retry captures it again.
  */
-export function buildQueueNotePayload(
-  note: Pick<
-    EpisodeNote,
-    | 'mediaUrl'
-    | 'episodeGuid'
-    | 'podcastTitle'
-    | 'episodeTitle'
-    | 'publishedAt'
-    | 'durationSec'
-    | 'transcriptUrl'
-    | 'audioHash'
-  >,
-  keys: { serverEpisodeKey: string; publicFeedUrl?: string }
-): QueueNoteRequestPayload {
-  const sendsFeed = Boolean(keys.publicFeedUrl && note.episodeGuid);
-  return {
-    episodeKey: keys.serverEpisodeKey,
-    ...(isValidAudioHash(note.audioHash) ? { audioHash: note.audioHash } : {}),
-    mediaUrl: note.mediaUrl,
-    ...(sendsFeed ? { feedUrl: keys.publicFeedUrl, guid: note.episodeGuid } : {}),
-    podcastTitle: note.podcastTitle,
-    episodeTitle: note.episodeTitle,
-    publishedAt:
-      note.publishedAt > 0 ? new Date(note.publishedAt).toISOString() : undefined,
-    durationSec: note.durationSec || undefined,
-    ...(sendsFeed && note.transcriptUrl ? { transcriptUrl: note.transcriptUrl } : {}),
-  };
+export function opensNoteAsIs(note: Pick<EpisodeNote, 'status' | 'jobId'>): boolean {
+  return note.status === 'ready' || hasJobInFlight(note);
 }

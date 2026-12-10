@@ -60,11 +60,12 @@ export type PlayStatus = 'unplayed' | 'in_progress' | 'played';
 
 export type ThemePreference = 'system' | 'light' | 'dark' | 'oled' | 'forest' | 'sepia';
 export type AccentTintId =
+  | 'slate'
+  | 'ocean'
   | 'pine'
   | 'crimson'
   | 'overcast'
   | 'bitcoin'
-  | 'ocean'
   | 'violet'
   | 'coral'
   | 'teal';
@@ -453,12 +454,12 @@ export const DEFAULT_PODCAST_SETTINGS: PodcastOverrideSettings = {
 
 export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   theme: 'system',
-  accentTint: 'pine',
+  accentTint: 'slate',
   rowDensity: 'compact',
   episodeListSize: 2,
   podcastsSortOrder: 'recent_desc',
   showEpisodeDescriptions: true,
-  showTabBadges: true,
+  showTabBadges: false,
   showRemainingTime: true,
 
   autoRefreshIntervalMinutes: 30,

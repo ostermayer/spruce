@@ -19,6 +19,7 @@ import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { ActionSheetModal, confirmAction } from '../../components/DowncastUI';
 import { PineLogo } from '../../components/PineLogo';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { READABLE_COLUMN } from '../../components/layoutMath';
 import { SuperSearchDivider } from '../../components/SuperSearchDivider';
 import { useSuperSearchTerms } from '../../components/useSuperSearch';
 import {
@@ -32,9 +33,7 @@ import { countsAsUnplayed, getBacklogIndex } from '../../engine/library/backlog'
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
 import {
   deleteImportedMediaConfirmation,
-  deleteShowDownloadsConfirmation,
-  nothingToDeleteNotice,
-  planShowDownloadDeletion,
+  unsubscribePodcastConfirmation,
 } from '../../engine/utils/confirmationCopy';
 
 const searchLibraryShows = createSearcher((p: Podcast) => ({ title: p.title, author: p.author }));
@@ -98,7 +97,6 @@ export default function PodcastsTabScreen() {
   const refreshAllPodcasts = usePineStore((s) => s.refreshAllPodcasts);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const unsubscribeFromPodcast = usePineStore((s) => s.unsubscribeFromPodcast);
-  const deleteDownloadsForPodcast = usePineStore((s) => s.deleteDownloadsForPodcast);
   const reorderPodcastPriorities = usePineStore((s) => s.reorderPodcastPriorities);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const theme = usePineTheme(settings.theme);
@@ -113,11 +111,10 @@ export default function PodcastsTabScreen() {
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const superSearchTerms = useSuperSearchTerms(filterQuery, !editMode);
 
-  useEffect(() => {
-    if (podcasts.length === 0 && editMode) {
-      setEditMode(false);
-    }
-  }, [podcasts.length, editMode]);
+  // Nothing left to edit: leave Edit mode in this render rather than after it paints.
+  if (podcasts.length === 0 && editMode) {
+    setEditMode(false);
+  }
 
   useEffect(() => {
     const id = setInterval(() => setNowTick((t) => t + 1), 60_000);
@@ -133,6 +130,7 @@ export default function PodcastsTabScreen() {
     [podcasts]
   );
 
+  const sortOrder = settings.podcastsSortOrder;
   const sections = useMemo(() => {
     const map = new Map<
       string,
@@ -183,12 +181,12 @@ export default function PodcastsTabScreen() {
     const list = matches.direct.map(toListItem);
 
     const sortList = (items: PodcastListItem[]) => {
-      if (editMode && settings.podcastsSortOrder === 'priority_asc') {
+      if (editMode && sortOrder === 'priority_asc') {
         return [...items].sort(
           (a, b) => a.podcast.settings.priority - b.podcast.settings.priority
         );
       }
-      switch (settings.podcastsSortOrder) {
+      switch (sortOrder) {
         case 'title_asc':
           return [...items].sort((a, b) =>
             a.podcast.title.localeCompare(b.podcast.title)
@@ -243,7 +241,7 @@ export default function PodcastsTabScreen() {
       });
     }
     return out;
-  }, [podcasts, episodes, filterQuery, superSearchTerms, settings.podcastsSortOrder, editMode]);
+  }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder, editMode]);
 
   const refreshedText = useMemo(
     () => formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll),
@@ -259,7 +257,7 @@ export default function PodcastsTabScreen() {
             Podcasts
           </Text>
           {podcasts.length > 0 ? (
-            <Text style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
+            <Text numberOfLines={1} style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
               {refreshedText}
             </Text>
           ) : null}
@@ -339,45 +337,8 @@ export default function PodcastsTabScreen() {
       handleConfirmDeleteImportedMedia(podcast);
       return;
     }
-    Alert.alert(
-      'Unsubscribe',
-      `Remove "${podcast.title}" and delete its downloaded episodes?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Unsubscribe',
-          style: 'destructive',
-          onPress: () => unsubscribeFromPodcast(podcast.id).catch(() => {}),
-        },
-      ]
-    );
-  };
-
-  const deleteShowDownloads = async (podcast: Podcast) => {
-    try {
-      const res = await deleteDownloadsForPodcast(podcast.id);
-      if (res.deletedCount === 0 && res.skippedCurrent) {
-        Alert.alert(
-          'Currently Playing',
-          'Cannot delete the currently playing episode. Switch to another episode first.'
-        );
-      }
-    } catch (err) {
-      Alert.alert('Delete Error', err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleConfirmDeleteShowDownloads = ({ podcast }: PodcastListItem) => {
-    // Read at tap time: subscribing to playback would re-render this list on every tick.
-    const { currentEpisodeId } = usePineStore.getState().playback;
-    const plan = planShowDownloadDeletion(episodes, podcast.id, currentEpisodeId);
-    if (plan.deletableCount === 0) {
-      const notice = nothingToDeleteNotice(plan);
-      Alert.alert(notice.title, notice.message);
-      return;
-    }
-    confirmAction(deleteShowDownloadsConfirmation(plan, podcast.title), () => {
-      deleteShowDownloads(podcast).catch(() => {});
+    confirmAction(unsubscribePodcastConfirmation(podcast.title), () => {
+      unsubscribeFromPodcast(podcast.id).catch(() => {});
     });
   };
 
@@ -461,52 +422,55 @@ export default function PodcastsTabScreen() {
           emptyStatePadding,
         ]}
       >
-        <PineLogo size={92} rounded />
-        <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>
-          Welcome to Spruce
-        </Text>
-        <Text style={[styles.emptyBody, { color: theme.colors.textSecondary }]}>
-          Send your OPML directly from Downcast ("Send to Application → Spruce"),
-          search podcasts in the Add tab, or start with 4 popular shows below.
-        </Text>
-
-        <TouchableOpacity
-          activeOpacity={0.8}
-          onPress={() => router.push('/(tabs)/add')}
-          accessibilityRole="button"
-          style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
-        >
-          <Ionicons name="search" size={18} color={theme.colors.accentText} />
-          <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
-            Add Podcasts or Import OPML
+        {/* A readable column: on a wide window the text and buttons stop spanning it. */}
+        <View style={[READABLE_COLUMN, styles.emptyContent]}>
+          <PineLogo size={92} rounded />
+          <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>
+            Welcome to Spruce
           </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          activeOpacity={0.8}
-          disabled={addingStarters}
-          onPress={handleAddStarterPodcasts}
-          accessibilityRole="button"
-          accessibilityState={{ disabled: addingStarters, busy: addingStarters }}
-          style={[
-            styles.secondaryBtn,
-            {
-              backgroundColor: theme.colors.surface,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          {addingStarters ? (
-            <ActivityIndicator size="small" color={theme.colors.accent} />
-          ) : (
-            <Ionicons name="sparkles-outline" size={18} color={theme.colors.accent} />
-          )}
-          <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
-            {addingStarters
-              ? 'Subscribing to Starter Shows…'
-              : 'Quick Start: Add 4 Popular Podcasts'}
+          <Text style={[styles.emptyBody, { color: theme.colors.textSecondary }]}>
+            Send your OPML directly from Downcast (“Send to Application → Spruce”),
+            search podcasts in the Add tab, or start with 4 popular shows below.
           </Text>
-        </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => router.push('/(tabs)/add')}
+            accessibilityRole="button"
+            style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
+          >
+            <Ionicons name="search" size={18} color={theme.colors.accentText} />
+            <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+              Add Podcasts or Import OPML
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.8}
+            disabled={addingStarters}
+            onPress={handleAddStarterPodcasts}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: addingStarters, busy: addingStarters }}
+            style={[
+              styles.secondaryBtn,
+              {
+                backgroundColor: theme.colors.surface,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            {addingStarters ? (
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+            ) : (
+              <Ionicons name="sparkles-outline" size={18} color={theme.colors.accent} />
+            )}
+            <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+              {addingStarters
+                ? 'Subscribing to Starter Shows…'
+                : 'Quick Start: Add 4 Popular Podcasts'}
+            </Text>
+          </TouchableOpacity>
+        </View>
       </View>
     );
   }
@@ -529,7 +493,7 @@ export default function PodcastsTabScreen() {
           style={[
             styles.searchInputWrap,
             {
-              backgroundColor: theme.isDark ? '#1A211D' : '#EFEFEF',
+              backgroundColor: theme.colors.surfaceHighlight,
             },
           ]}
         >
@@ -565,7 +529,7 @@ export default function PodcastsTabScreen() {
                   textAlign: 'center',
                 }}
               >
-                No podcasts matching "{filterQuery.trim()}".
+                No podcasts matching “{filterQuery.trim()}”.
               </Text>
             </View>
           ) : undefined
@@ -602,18 +566,21 @@ export default function PodcastsTabScreen() {
           const { podcast } = item;
           const artUri = resolvePodcastArtwork(podcast);
           const muted = section.isPlayedSection;
-          const canSwipeDeleteDownloads =
-            !editMode && item.downloadedCount > 0 && !podcast.isImportedMedia;
+          const swipeLabel = podcast.isImportedMedia ? 'Delete All' : 'Unsubscribe';
 
           return (
             <SwipeToDeleteRow
-              enabled={canSwipeDeleteDownloads}
-              actionLabel={'Delete\nDownloads'}
+              enabled={!editMode}
+              actionLabel={swipeLabel}
               actionIcon="trash-outline"
-              actionWidth={112}
-              allowFullSwipe={false}
-              accessibilityLabel={`Delete downloads for ${podcast.title}`}
-              onAction={() => handleConfirmDeleteShowDownloads(item)}
+              actionWidth={104}
+              allowFullSwipe
+              accessibilityLabel={
+                podcast.isImportedMedia
+                  ? 'Delete all imported media'
+                  : `Unsubscribe from ${podcast.title}`
+              }
+              onAction={() => handleConfirmUnsubscribe(podcast)}
             >
               <TouchableOpacity
                 activeOpacity={editMode ? 1 : 0.65}
@@ -822,6 +789,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  emptyContent: { alignItems: 'center' },
   emptyTitle: {
     fontSize: 22,
     fontWeight: '700',

@@ -9,7 +9,13 @@
 
 import { Episode, Podcast } from '../../models/types';
 import { ArchivedEpisodeItem } from './notesModel';
-import { findArchivedCopy, findLibraryEpisodeForArchive, libraryEpisodeKey } from './archiveIdentity';
+import {
+  findArchivedCopy,
+  findLibraryEpisodeForArchive,
+  libraryEpisodeKey,
+  MatchedEpisode,
+  MatchedShow,
+} from './archiveIdentity';
 import { archiveLibrary } from './archiveLibrary';
 
 /** Pseudo show of session-only archive playback. No podcast row exists with this ID. */
@@ -29,8 +35,8 @@ export type ArchivedPlaybackPlan =
  * `library` is every library show, so a shared show title ties no copy.
  */
 export function archiveKeyForEpisode(
-  episode: Pick<Episode, 'id' | 'guid' | 'mediaUrl' | 'podcastId'>,
-  podcast: Pick<Podcast, 'feedUrl' | 'title'> | undefined,
+  episode: MatchedEpisode & Pick<Episode, 'podcastId'>,
+  podcast: MatchedShow | undefined,
   archived: readonly ArchivedEpisodeItem[],
   library: readonly Pick<Podcast, 'feedUrl' | 'title'>[]
 ): string {
@@ -123,8 +129,8 @@ export function withArchivePlaybackEpisode(
 export const ARCHIVE_LINK_MIN_AGE_MS = 60_000;
 
 export interface ArchiveRecoveryInput {
-  episode: Pick<Episode, 'id' | 'guid' | 'mediaUrl' | 'podcastId'>;
-  podcast?: Pick<Podcast, 'feedUrl' | 'title' | 'isImportedMedia'>;
+  episode: MatchedEpisode & Pick<Episode, 'podcastId'>;
+  podcast?: MatchedShow & Pick<Podcast, 'isImportedMedia'>;
   /**
    * The listener's Archive, once loaded. A copy archived before the show's feed moved is then
    * found too, and an episode without a copy recovers nothing. Before it loads, the episode's

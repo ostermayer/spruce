@@ -42,6 +42,25 @@ Voice search switches the session to `.playAndRecord` with `.duckOthers`. When i
 
 iOS-only CarPlay Audio module. See [carplay.md](carplay.md).
 
+## `modules/spruce-storekit/`
+
+iOS-only Expo module `SpruceStoreKit` (StoreKit 2) for the App Store credit packs. The rules and the runtime live in `src/engine/notes/` (see [notes.md](notes.md#app-store-packs-ios)). TS wrapper: `modules/spruce-storekit/index.ts`. On Android, in Expo Go and in tests the module is missing and every wrapper returns a safe default.
+
+| Export (`index.ts`) | Native (`SpruceStoreKitModule.swift`) |
+|---|---|
+| `isStoreKitAvailable()` | Module present and `AppStore.canMakePayments` |
+| `loadProducts(ids)` → `StoreProduct[]` (`id`, `displayName`, `description`, `displayPrice`, `price`) | `Product.products(for:)`. Rejects when the App Store fails |
+| `purchase(productId)` → `StorePurchaseResult` (`purchased` with `transactionId`, `productId`, `jws`; `cancelled`; `pending`; `unverified`) | `Product.purchase(confirmIn:)` on a phone `UIWindowScene` (`session.role == .windowApplication`, the foreground-active one first; iOS 17+, so the sheet never lands on the CarPlay scene), else `purchase()`. Both run on the main actor. Rejects on a StoreKit error |
+| `finishTransaction(transactionId)` → `boolean` | Finds the verified transaction in `Transaction.unfinished` and calls `finish()`. False when it is not unfinished |
+| `unfinishedTransactions()` → `StoreTransaction[]` | Verified, unrevoked entries of `Transaction.unfinished` |
+| `addTransactionUpdateListener(listener)` | Event `onTransactionUpdate` (`StoreTransaction`). The first JS listener starts one `Transaction.updates` task (`OnStartObserving`); the last one, or `OnDestroy`, cancels it |
+
+- Only verified transactions reach JS. An unverified one is never sent to the server or finished.
+- A refunded or revoked transaction (`revocationDate` set) is finished natively and never sent to JS, from `unfinishedTransactions` and from the updates task. The server refuses it (400), so it would otherwise replay forever. Credit it already gave is taken back by the server when Apple's refund notification arrives (ADR-033).
+- Transaction ids cross the bridge as strings (`UInt64` does not fit a JS number exactly).
+- The Swift names `StoreKit.Transaction` in full: a bare `Transaction` is ambiguous with ExpoModulesCore and does not compile.
+- The podspec follows the other local modules: iOS 16.4, `swift_version` 5.9 (Swift 5 language mode), frameworks `StoreKit` and `UIKit`. The async functions use Expo's Swift-concurrency `AsyncFunction` closures; the closures do not capture the module, and the listener task is guarded by a lock because Expo calls the observing hooks off the main thread.
+
 ## Config plugins
 
 | Plugin | Platform | What it changes |
@@ -86,4 +105,5 @@ Older patches (V1 to V4 replaced the whole file; V5 was an earlier anchored vers
 - `scripts/__tests__/patch-scripts.test.js` (run by `npm test`): the expo-audio patch on pristine upstream, idempotence, upgrade from older markers, refusal on another version, loud failure with nothing written, every anchor unique in the vendored file, the non-finite guard in the DSP, and the jsi patch cases. Two cases compile the patched C with `xcrun`/`clang` and are skipped when the tools are missing.
 - `plugins/__tests__/withCarPlay.test.js` (run by `npm test`): AppDelegate injection, idempotence, loud failure on a changed template.
 - `src/engine/__tests__/native.test.ts`: the JS rules the native code depends on (stale events, the sample tap, Android video Voice Boost, fallback leveler volume, CarPlay lifecycle and payloads).
+- `src/engine/__tests__/appStorePurchases.test.ts`: the App Store pack rules the StoreKit module serves (order, finish rule, one attempt per transaction).
 - The Swift and Kotlin code has no automated tests. Device checks still needed: see [../roadmap.md](../roadmap.md).

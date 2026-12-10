@@ -105,6 +105,15 @@ export function deleteImportedMediaConfirmation(fileCount: number): Confirmation
   };
 }
 
+export function unsubscribePodcastConfirmation(podcastTitle: string): ConfirmationCopy {
+  return {
+    title: 'Unsubscribe',
+    message: `Remove “${podcastTitle}” and delete its downloaded episodes?`,
+    confirmLabel: 'Unsubscribe',
+    destructive: true,
+  };
+}
+
 /**
  * Mirrors `deleteDownloadsForPodcast`: starred episodes and the episode playing now keep their
  * files, so the confirm must count only the files that will really be deleted.
@@ -176,6 +185,46 @@ export function notesCaptureCostConfirmation(estimatedCost: string): Confirmatio
     title: 'Get notes for this episode?',
     message: `About ${estimatedCost}, paid from your credits. Later captures start without asking.`,
     confirmLabel: 'Get Notes',
+    destructive: false,
+  };
+}
+
+export interface NotificationPermissionLike {
+  granted?: boolean;
+  ios?: { allowsBadge?: boolean | null } | null;
+}
+
+/** On iOS, Badges can be turned off even while Allow Notifications is on. */
+export function isBadgePermissionGranted(
+  perms: NotificationPermissionLike | null | undefined,
+  platform: string
+): boolean {
+  if (!perms?.granted) return false;
+  if (platform === 'ios' && perms.ios?.allowsBadge === false) return false;
+  return true;
+}
+
+/** Step-by-step guidance matching the screen opened by `Linking.openSettings()`. */
+export function notificationsSettingsGuidance(
+  platform: string,
+  purpose: 'alerts' | 'badge'
+): ConfirmationCopy {
+  const openStep =
+    platform === 'ios'
+      ? 'Spruce opens in Settings. Tap Notifications and turn on Allow Notifications'
+      : 'Spruce opens in App Info. Tap Notifications and turn on notifications';
+  let message: string;
+  if (purpose === 'alerts') {
+    message = `${openStep}. Then turn on New Episode Alerts inside any podcast's Settings.`;
+  } else if (platform === 'ios') {
+    message = `${openStep}, then turn on Badges so the unplayed count can appear on the app icon.`;
+  } else {
+    message = `${openStep} so the badge count can appear on the app icon.`;
+  }
+  return {
+    title: 'Enable Notifications in Settings',
+    message,
+    confirmLabel: 'Open Settings',
     destructive: false,
   };
 }

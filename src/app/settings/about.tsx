@@ -56,7 +56,7 @@ export default function AboutDiagnosticsScreen() {
           Version {APP_VERSION} • iOS & Android • GPL-3.0-or-later
         </Text>
         <Text style={[styles.tagline, { color: theme.colors.textTertiary }]}>
-          Open-source AntennaPod-inspired podcast engine wrapped in Downcast's
+          Open-source AntennaPod-inspired podcast engine wrapped in Downcast’s
           utilitarian power-user mobile interface.
         </Text>
       </View>
