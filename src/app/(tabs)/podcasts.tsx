@@ -469,8 +469,8 @@ export default function PodcastsTabScreen() {
             Welcome to Spruce
           </Text>
           <Text style={[styles.emptyBody, { color: theme.colors.textSecondary }]}>
-            Send your OPML directly from Downcast (“Send to Application → Spruce”),
-            search podcasts in the Add tab, or start with 4 popular shows below.
+            Import your OPML from another podcast app, search podcasts in the Add
+            tab, or start with 4 popular shows below.
           </Text>
 
           <TouchableOpacity

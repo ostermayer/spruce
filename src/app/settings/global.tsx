@@ -443,7 +443,7 @@ export default function GlobalSettingsScreen() {
           title: 'List Density',
           items: (
             [
-              { val: 'compact', label: 'Compact (Downcast)' },
+              { val: 'compact', label: 'Compact' },
               { val: 'comfortable', label: 'Comfortable' },
             ] as Array<{ val: RowDensity; label: string }>
           ).map((o) => ({

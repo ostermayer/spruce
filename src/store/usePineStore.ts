@@ -5017,7 +5017,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           title: 'Imported Media',
           author: 'Local Audio & Video Files',
           description:
-            'Standalone audio and video files imported into Pine (Downcast Imported Media).',
+            'Standalone audio and video files imported into Spruce.',
           artworkUrl: '',
           categories: ['Imported'],
           explicit: false,
@@ -5090,7 +5090,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           title: 'Imported Media',
           author: 'Local & Direct URL Media',
           description:
-            'Standalone audio and video files imported into Pine from local storage or direct URLs.',
+            'Standalone audio and video files imported into Spruce from local storage or direct URLs.',
           artworkUrl: '',
           categories: ['Imported'],
           explicit: false,

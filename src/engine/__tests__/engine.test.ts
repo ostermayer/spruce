@@ -2073,7 +2073,8 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(oledBitcoin.isDark, true);
     assert.equal(oledBitcoin.colors.background, '#000000');
     assert.equal(oledBitcoin.accentId, 'bitcoin');
-    assert.equal(getActiveStyleLabel('oled', 'bitcoin'), 'Bitcoin Midnight');
+    assert.equal(getActiveStyleLabel('oled', 'bitcoin'), 'Amber Midnight');
+    assert.equal(getActiveStyleLabel('dark', 'crimson'), 'Crimson Dark');
 
     const sepiaWarm = resolveTheme('sepia', 'dark', 'overcast');
     assert.equal(sepiaWarm.isDark, false);

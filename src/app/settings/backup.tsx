@@ -161,8 +161,8 @@ export default function CloudBackupScreen() {
 
   const backupFooter =
     Platform.OS === 'ios'
-      ? 'Automatic iCloud Device Backup protects your Spruce library and your Pine Notes Credits recovery key if you lose or replace your iPhone. Downloaded audio/video files and temporary sync data are automatically excluded so backups stay tiny and reliable. This is for lost-phone backup & restore — not live multi-device sync.'
-      : 'Automatic Google Auto Backup protects your Spruce library and your Pine Notes Credits recovery key if you lose or replace your Android phone. Downloaded audio/video files and temporary sync data are excluded so backups stay compact. This is for lost-phone backup & restore — not live multi-device sync.';
+      ? 'Automatic iCloud Device Backup protects your Spruce library and your Spruce Credits recovery key if you lose or replace your iPhone. Downloaded audio/video files and temporary sync data are automatically excluded so backups stay tiny and reliable. This is for lost-phone backup & restore — not live multi-device sync.'
+      : 'Automatic Google Auto Backup protects your Spruce library and your Spruce Credits recovery key if you lose or replace your Android phone. Downloaded audio/video files and temporary sync data are excluded so backups stay compact. This is for lost-phone backup & restore — not live multi-device sync.';
 
   return (
     <ScrollView
@@ -290,7 +290,7 @@ export default function CloudBackupScreen() {
               if (backingUp || driveBusy) return;
               Alert.alert(
                 `Restore from ${providerLabel}`,
-                'Restore your Spruce library, settings, and Pine Notes Credits key from the saved device backup snapshot?',
+                'Restore your Spruce library, settings, and Spruce Credits key from the saved device backup snapshot?',
                 [
                   { text: 'Cancel', style: 'cancel' },
                   {

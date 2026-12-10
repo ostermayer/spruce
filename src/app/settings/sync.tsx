@@ -556,7 +556,7 @@ export default function SyncBackupSettingsScreen() {
       {/* ── OPTIONAL SECONDARY: GPODDER / NEXTCLOUD SERVER SYNC ────────────── */}
       <GroupedSection
         title="Optional Server Sync (gPodder / Nextcloud)"
-        footer="Only needed if you want to sync Spruce with AntennaPod or an existing gpodder.net / self-hosted Nextcloud GPodderSync server. Most people should use Device Sync above."
+        footer="Only needed if you want to sync Spruce with another gPodder-compatible app or an existing gpodder.net / self-hosted Nextcloud GPodderSync server. Most people should use Device Sync above."
         theme={theme}
       >
         <SettingsRow

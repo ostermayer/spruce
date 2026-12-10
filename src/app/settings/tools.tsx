@@ -221,7 +221,7 @@ export default function ToolsScreen() {
     >
       <GroupedSection
         title="OPML Subscriptions"
-        footer='You can also send OPML directly from Downcast via "Send to Application → Spruce".'
+        footer="You can also share an OPML file directly from your current podcast app to Spruce."
         theme={theme}
       >
         <SettingsRow

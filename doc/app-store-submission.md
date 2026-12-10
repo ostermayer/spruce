@@ -1,6 +1,6 @@
-# App Store submission checklist (iOS 1.0.0, build 3)
+# App Store submission checklist (iOS 1.0.0, build 4)
 
-The App Store Connect steps are done by hand. This list covers what Spruce 1.0.0 (3) needs. Background: [decisions.md](decisions.md) ADR-028 (Bare Kit on V8), ADR-029 (In-App Purchase credits), ADR-030 (France and encryption).
+The App Store Connect steps are done by hand. This list covers what Spruce 1.0.0 (4) needs. Background: [decisions.md](decisions.md) ADR-028 (Bare Kit on V8), ADR-029 (In-App Purchase credits), ADR-030 (France and encryption).
 
 ## 1. URLs
 
@@ -96,28 +96,32 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 
 ## 8. App Review notes (draft)
 
-> Spruce is a free podcast player. No account or login is needed.
+> Spruce is a free podcast player. No account, login, demo credentials, or special hardware are needed. Core podcast playback, offline downloads, smart playlists, OPML import/export, and Super Search work immediately with no purchase required.
 >
-> Notes & Transcripts is an optional paid feature. For an episode the user picks, it makes a transcript and notes, which stay on the device. The same credits pay for Archive, which keeps a copy of downloaded episodes. Credits are consumable In-App Purchases.
+> Notes & Transcripts is an optional paid feature that creates a transcript and episode notes (via our server and a third-party AI service) and stores them on the device. The same credits pay for Archive, which keeps a private copy of downloaded episodes. Credits are consumable In-App Purchases tied to an anonymous recovery key created automatically on first purchase (removable at any time in More → Notes & Transcripts → Add Credits). Sandbox In-App Purchase verification is enabled on our server for App Review.
 >
 > To buy credits:
 > 1. Open the More tab.
 > 2. Tap Notes & Transcripts.
 > 3. Tap Add Credits. The credits sheet opens.
 > 4. Under "Pay with the App Store", tap Add Credit on the Small Credit Pack card, and confirm with your sandbox account.
-> 5. The new balance shows in the sheet and on the Notes & Transcripts screen.
+> 5. "Credits added." appears, and the updated balance shows in the sheet and on the Notes & Transcripts screen.
 >
 > To try Notes & Transcripts after buying credits:
-> 1. Open the Add tab, tap a show in Top Podcasts, then tap + Add.
+> 1. Open the Add tab, tap Top Podcasts, tap a show, then tap + Add (or tap "Quick Start: Add 4 Popular Podcasts" on the empty Podcasts tab).
 > 2. Play an episode.
-> 3. In the player, tap the share button (Share and Episode Options), then Generate Notes & Transcripts.
-> 4. Confirm the cost. The notes appear in the Notes tab after a short wait.
+> 3. In the player, tap the share button (Share and Episode Options), then tap Generate Notes & Transcripts (or tap the document icon labeled Notes and Transcripts).
+> 4. In the "Get notes for this episode?" alert, tap Get Notes to confirm. The notes appear in the Notes tab after a short wait.
 >
-> Voice search uses on-device speech recognition only. The app has no ads, analytics or tracking.
+> To try Archive:
+> 1. Open the More tab and tap Archive.
+> 2. Use Archive Podcasts or Archive Latest Unplayed Episodes, or remove archived copies with Delete Entire Archive.
+>
+> Voice search uses on-device speech recognition only; microphone and speech recognition permissions are requested only if the user taps the microphone button. Notifications are optional and requested only if enabled in Settings. Spruce does not access the Photo Library or Face ID (those static Info.plist strings are only present because bundled framework dependencies reference Photos and LocalAuthentication symbols, and neither permission prompt is ever shown). The app has no user-generated content, ads, analytics, or tracking.
 
 ## 9. Build and upload
 
-1. Version 1.0.0, build 3 (`app.json`: `version` 1.0.0, `ios.buildNumber` "3"). Build 2 was refused on 2026-12-09 with ITMS-90683: no `NSPhotoLibraryUsageDescription`. Spruce never asks for the photo library, but ExpoFileSystem (`ph://` asset links) and ExpoVideo reference Photos APIs, and Apple requires a purpose string for any reference. `app.json` now sets one that says Spruce does not access the library. Before each upload, list the purpose strings the binaries need: `nm -u` and `strings` on `Spruce.app/Spruce` and each `Frameworks/*` binary, looking for `PHPhotoLibrary`, `CLLocationManager`, `AVCaptureDevice`, `CNContactStore`, `EKEventStore`, `CBCentralManager` and `ATTrackingManager`.
+1. Version 1.0.0, build 4 (`app.json`: `version` 1.0.0, `ios.buildNumber` "4"). Build 4 replaces the generic auto-injected `NSFaceIDUsageDescription` with `"Spruce does not access Face ID."` (`expo-secure-store` plugin `"faceIDPermission"` in `app.json`) because `ExpoSecureStore` statically links `LocalAuthentication`/`LAContext` (avoiding ITMS-90683), and cleans up user-visible third-party app/trademark names, `"Android"` labels on iOS, and legacy `"Pine Notes Credits"` copy across `src/`. Build 2 was refused on 2026-12-09 with ITMS-90683: no `NSPhotoLibraryUsageDescription`. Spruce never asks for the photo library, but ExpoFileSystem (`ph://` asset links) and ExpoVideo reference Photos APIs, and Apple requires a purpose string for any reference. `app.json` sets one that says Spruce does not access the library. Before each upload, list the purpose strings the binaries need: `nm -u` and `strings` on `Spruce.app/Spruce` and each `Frameworks/*` binary, looking for `PHPhotoLibrary`, `LAContext`, `CLLocationManager`, `AVCaptureDevice`, `CNContactStore`, `EKEventStore`, `CBCentralManager` and `ATTrackingManager`.
 2. The Bare Kit engine changed to V8 (ADR-028), so regenerate the native project: `npx expo prebuild --clean`.
 3. Open `ios/Spruce.xcworkspace` in Xcode. Use automatic signing: it registers the Extended Virtual Addressing capability that V8 needs.
 4. Select **Any iOS Device**, then **Product → Archive**.

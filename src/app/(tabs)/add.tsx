@@ -906,7 +906,7 @@ export default function AddTabScreen() {
     >
       <GroupedSection
         title="Import OPML Subscriptions"
-        footer='Tip: You can also export OPML from Downcast and choose "Send to Application → Spruce" directly from iOS!'
+        footer="Tip: You can also export an OPML file from your current podcast app and share or open it directly in Spruce."
         theme={theme}
       >
         <SettingsRow

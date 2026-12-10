@@ -196,7 +196,7 @@ export const ACCENT_TINT_OPTIONS: AccentTintOption[] = [
   },
   {
     id: 'overcast',
-    label: 'Overcast Orange',
+    label: 'Warm Orange',
     swatch: '#F97316',
     light: {
       accent: '#C2410C',
@@ -219,7 +219,7 @@ export const ACCENT_TINT_OPTIONS: AccentTintOption[] = [
   },
   {
     id: 'bitcoin',
-    label: 'Bitcoin Gold',
+    label: 'Amber Gold',
     swatch: '#F7931A',
     light: {
       accent: '#A84B07',
@@ -315,7 +315,7 @@ export const BASE_THEME_OPTIONS: BaseThemeOption[] = [
   {
     id: 'system',
     label: 'System',
-    subtitle: 'Matches iOS / Android light & dark mode',
+    subtitle: 'Matches your device light & dark mode',
     previewBg: '#1C1C1E',
     previewSurface: '#F2F2F7',
     isDarkPreview: true,
@@ -400,15 +400,15 @@ export const STYLE_COMBO_PRESETS: StyleComboPreset[] = [
   },
   {
     id: 'downcast_dark',
-    name: 'Downcast Dark',
-    subtitle: 'Charcoal dark + Classic Crimson',
+    name: 'Crimson Dark',
+    subtitle: 'Charcoal dark + Crimson',
     theme: 'dark',
     accentTint: 'crimson',
   },
   {
     id: 'bitcoin_midnight',
-    name: 'Bitcoin Midnight',
-    subtitle: 'OLED black + Bitcoin Gold',
+    name: 'Amber Midnight',
+    subtitle: 'OLED black + Amber Gold',
     theme: 'oled',
     accentTint: 'bitcoin',
   },

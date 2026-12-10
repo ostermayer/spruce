@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Constants from 'expo-constants';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
@@ -53,11 +53,11 @@ export default function AboutDiagnosticsScreen() {
         <PineLogo size={76} rounded />
         <Text style={[styles.appName, { color: theme.colors.text }]}>Spruce</Text>
         <Text style={[styles.version, { color: theme.colors.textSecondary }]}>
-          Version {APP_VERSION} • iOS & Android • GPL-3.0-or-later
+          Version {APP_VERSION} • {Platform.OS === 'ios' ? 'iOS' : 'Android'} • GPL-3.0-or-later
         </Text>
         <Text style={[styles.tagline, { color: theme.colors.textTertiary }]}>
-          Open-source AntennaPod-inspired podcast engine wrapped in Downcast’s
-          utilitarian power-user mobile interface.
+          Open-source podcast player with smart playlists, offline downloads, and
+          private on-device listening controls.
         </Text>
       </View>
 
@@ -118,7 +118,7 @@ export default function AboutDiagnosticsScreen() {
 
       <GroupedSection
         title={`Diagnostic Log (${logs.length} entries)`}
-        footer="Export local diagnostic logs for troubleshooting feed parsing, downloads, Pear P2P sync, or gPodder sync (just like Downcast's Submit Log File)."
+        footer="Export local diagnostic logs for troubleshooting feed parsing, downloads, device sync, or server sync."
         theme={theme}
       >
         <SettingsRow
