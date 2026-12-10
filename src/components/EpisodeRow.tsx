@@ -321,9 +321,12 @@ export const EpisodeRow = React.memo(function EpisodeRow({
           {
             paddingVertical: isCompact ? 10 : 13,
             backgroundColor: isCurrentEpisode
-              ? theme.colors.accentSubtle
+              ? theme.colors.surfaceHighlight
               : theme.colors.surface,
             borderBottomColor: theme.colors.separator,
+            borderLeftWidth: 3,
+            borderLeftColor: isCurrentEpisode ? theme.colors.accent : 'transparent',
+            paddingLeft: 9,
           },
         ]}
       >
@@ -351,12 +354,16 @@ export const EpisodeRow = React.memo(function EpisodeRow({
             style={[
               styles.title,
               {
-                color: episode.isPlayed
-                  ? theme.colors.textMuted
-                  : isCurrentEpisode
-                    ? theme.colors.accent
+                color: isCurrentEpisode
+                  ? theme.colors.text
+                  : episode.isPlayed
+                    ? theme.colors.textMuted
                     : theme.colors.text,
-                fontWeight: episode.isPlayed && !isCurrentEpisode ? '400' : '600',
+                fontWeight: isCurrentEpisode
+                  ? '700'
+                  : episode.isPlayed
+                    ? '400'
+                    : '600',
               },
             ]}
           >

@@ -179,3 +179,43 @@ export function notesCaptureCostConfirmation(estimatedCost: string): Confirmatio
     destructive: false,
   };
 }
+
+export interface NotificationPermissionLike {
+  granted?: boolean;
+  ios?: { allowsBadge?: boolean | null } | null;
+}
+
+/** On iOS, Badges can be turned off even while Allow Notifications is on. */
+export function isBadgePermissionGranted(
+  perms: NotificationPermissionLike | null | undefined,
+  platform: string
+): boolean {
+  if (!perms?.granted) return false;
+  if (platform === 'ios' && perms.ios?.allowsBadge === false) return false;
+  return true;
+}
+
+/** Step-by-step guidance matching the screen opened by `Linking.openSettings()`. */
+export function notificationsSettingsGuidance(
+  platform: string,
+  purpose: 'alerts' | 'badge'
+): ConfirmationCopy {
+  const openStep =
+    platform === 'ios'
+      ? 'Spruce opens in Settings. Tap Notifications and turn on Allow Notifications'
+      : 'Spruce opens in App Info. Tap Notifications and turn on notifications';
+  let message: string;
+  if (purpose === 'alerts') {
+    message = `${openStep}. Then turn on New Episode Alerts inside any podcast's Settings.`;
+  } else if (platform === 'ios') {
+    message = `${openStep}, then turn on Badges so the unplayed count can appear on the app icon.`;
+  } else {
+    message = `${openStep} so the badge count can appear on the app icon.`;
+  }
+  return {
+    title: 'Enable Notifications in Settings',
+    message,
+    confirmLabel: 'Open Settings',
+    destructive: false,
+  };
+}

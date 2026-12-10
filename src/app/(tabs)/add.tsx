@@ -699,7 +699,7 @@ export default function AddTabScreen() {
           <View
             style={[
               styles.searchField,
-              { backgroundColor: theme.isDark ? '#1A211D' : '#EFEFEF' },
+              { backgroundColor: theme.colors.surfaceHighlight },
             ]}
           >
             <Ionicons name="search" size={16} color={theme.colors.textTertiary} />
@@ -1202,7 +1202,10 @@ function DirectoryRow({
         ]}
       >
         {busy ? (
-          <ActivityIndicator size="small" color={theme.colors.accentText} />
+          <ActivityIndicator
+            size="small"
+            color={subscribed ? theme.colors.accent : theme.colors.accentText}
+          />
         ) : (
           <Text
             style={[

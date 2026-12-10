@@ -22,6 +22,17 @@ import {
 import { DownloadSlotGate } from '../downloads/downloadSlots';
 import { DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
 import {
+  buildSmartSpeedPreviewTimeline,
+  expectedPreviewWavBytes,
+  formatPreviewSeconds,
+  previewCacheKey,
+  SMART_SPEED_DESCRIPTIONS,
+  SMART_SPEED_LEVEL_ORDER,
+  synthesizeSmartSpeedPreviewWav,
+  trimmedPauseDurationMs,
+} from '../playback/smartSpeedPreview';
+import { SMART_SPEED_PROFILES } from '../playback/silenceTrimmer';
+import {
   planLibraryRetentionCleanup,
   selectEpisodesForRetentionCleanup,
 } from '../downloads/retentionRules';
@@ -1131,5 +1142,54 @@ describe('refresh and Archive playback where workstreams meet (final review FX1,
   it('a play that did not wait reads the edit log from its own start', () => {
     const log = appendQueueEditLog(EMPTY_QUEUE_EDIT_LOG, { kind: 'play_next', episodeId: 'P' });
     assert.equal(queueEditMarkForLoad(log), log.lastSeq);
+  });
+});
+
+describe('Smart Speed preview model & WAV generator', () => {
+  it('derives plain-English labels and details directly from SMART_SPEED_PROFILES', () => {
+    assert.deepEqual(SMART_SPEED_LEVEL_ORDER, ['gentle', 'balanced', 'strong']);
+    for (const lvl of SMART_SPEED_LEVEL_ORDER) {
+      const info = SMART_SPEED_DESCRIPTIONS[lvl];
+      const profile = SMART_SPEED_PROFILES[lvl];
+      assert.ok(info.label.length > 0);
+      assert.ok(info.summary.includes(`${(profile.minSilenceHoldMs / 1000).toFixed(2)}s`));
+      assert.ok(info.detail.includes(`${Number(profile.boostMultiplier.toFixed(2))}x`));
+      assert.ok(previewCacheKey(lvl).includes(String(profile.minSilenceHoldMs)));
+    }
+  });
+
+  it('trims pauses monotonically from off -> gentle -> balanced -> strong while keeping speech fixed', () => {
+    const off = buildSmartSpeedPreviewTimeline('off');
+    const gentle = buildSmartSpeedPreviewTimeline('gentle');
+    const balanced = buildSmartSpeedPreviewTimeline('balanced');
+    const strong = buildSmartSpeedPreviewTimeline('strong');
+
+    assert.equal(off.phraseDurationMs, gentle.phraseDurationMs);
+    assert.equal(gentle.phraseDurationMs, balanced.phraseDurationMs);
+    assert.equal(balanced.phraseDurationMs, strong.phraseDurationMs);
+
+    assert.ok(off.totalDurationMs > gentle.totalDurationMs);
+    assert.ok(gentle.totalDurationMs > balanced.totalDurationMs);
+    assert.ok(balanced.totalDurationMs > strong.totalDurationMs);
+    assert.equal(trimmedPauseDurationMs(300, 'gentle'), 300);
+    assert.equal(formatPreviewSeconds(4700), '4.7s');
+  });
+
+  it('synthesizes valid 16-bit PCM WAV headers with matching duration ordering', () => {
+    const wavOff = synthesizeSmartSpeedPreviewWav('off');
+    const wavGentle = synthesizeSmartSpeedPreviewWav('gentle');
+    const wavStrong = synthesizeSmartSpeedPreviewWav('strong');
+
+    const ascii = (buf: Uint8Array, start: number, len: number) =>
+      String.fromCharCode(...buf.slice(start, start + len));
+    assert.equal(ascii(wavOff, 0, 4), 'RIFF');
+    assert.equal(ascii(wavOff, 8, 4), 'WAVE');
+    assert.equal(ascii(wavOff, 12, 4), 'fmt ');
+    assert.equal(ascii(wavOff, 36, 4), 'data');
+    assert.equal(wavOff.byteLength, expectedPreviewWavBytes('off'));
+    assert.equal(wavGentle.byteLength, expectedPreviewWavBytes('gentle'));
+    assert.equal(wavStrong.byteLength, expectedPreviewWavBytes('strong'));
+    assert.ok(wavOff.byteLength > wavGentle.byteLength);
+    assert.ok(wavGentle.byteLength > wavStrong.byteLength);
   });
 });

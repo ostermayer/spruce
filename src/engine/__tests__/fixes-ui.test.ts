@@ -17,9 +17,11 @@ import {
   deleteImportedMediaConfirmation,
   deleteShowDownloadsConfirmation,
   enableAllArchiveConfirmation,
+  isBadgePermissionGranted,
   markEpisodesConfirmation,
   nothingToDeleteNotice,
   notesCaptureCostConfirmation,
+  notificationsSettingsGuidance,
   planShowDownloadDeletion,
 } from '../utils/confirmationCopy';
 import {
@@ -57,6 +59,7 @@ import { ArchivedEpisodeItem } from '../notes/notesModel';
 import {
   directoryRowLabel,
   emptyPlaylistsToggleLabel,
+  episodeBatchScopeLabel,
   episodeListSizeLabel,
   NO_SHOW_DESCRIPTION,
   noteRowLabel,
@@ -951,5 +954,59 @@ describe('DUO swipe limits follow the row width', () => {
   it('stops just past the button when full swipe is off, whatever the width', () => {
     assert.equal(swipeDragLimits(390, ACTION, false).maxLeftDrag, ACTION + 28);
     assert.equal(swipeDragLimits(1024, ACTION, false).maxLeftDrag, ACTION + 28);
+  });
+});
+
+describe('episodeBatchScopeLabel', () => {
+  it('describes tab and playlist episode counts cleanly', () => {
+    assert.equal(episodeBatchScopeLabel(0, 'all'), '0 episodes');
+    assert.equal(episodeBatchScopeLabel(1, 'unplayed'), '1 unplayed episode');
+    assert.equal(episodeBatchScopeLabel(5, 'unplayed'), '5 unplayed episodes');
+    assert.equal(episodeBatchScopeLabel(63, 'all'), '63 episodes');
+    assert.equal(episodeBatchScopeLabel(1, 'downloaded'), '1 downloaded episode');
+    assert.equal(episodeBatchScopeLabel(12), '12 episodes');
+    assert.equal(episodeBatchScopeLabel(1), '1 episode');
+  });
+
+  it('adds matching when a search filter is active', () => {
+    assert.equal(episodeBatchScopeLabel(1, 'all', true), '1 matching episode');
+    assert.equal(episodeBatchScopeLabel(3, 'unplayed', true), '3 matching unplayed episodes');
+    assert.equal(episodeBatchScopeLabel(2, 'downloaded', true), '2 matching downloaded episodes');
+  });
+});
+
+describe('quiet notification and badge defaults', () => {
+  it('ships new installs with app icon badges, tab badges, and per-show alerts off', () => {
+    assert.equal(DEFAULT_GLOBAL_SETTINGS.showTabBadges, false);
+    assert.equal(DEFAULT_PODCAST_SETTINGS.notificationsEnabled, false);
+  });
+
+  it('requires iOS Badges permission in addition to Allow Notifications', () => {
+    assert.equal(isBadgePermissionGranted({ granted: false }, 'ios'), false);
+    assert.equal(
+      isBadgePermissionGranted({ granted: true, ios: { allowsBadge: false } }, 'ios'),
+      false
+    );
+    assert.equal(
+      isBadgePermissionGranted({ granted: true, ios: { allowsBadge: true } }, 'ios'),
+      true
+    );
+    assert.equal(isBadgePermissionGranted({ granted: true }, 'ios'), true);
+    assert.equal(
+      isBadgePermissionGranted({ granted: true, ios: { allowsBadge: false } }, 'android'),
+      true
+    );
+  });
+
+  it('guides users to OS Settings with non-destructive Open Settings copy per platform and purpose', () => {
+    const iosAlerts = notificationsSettingsGuidance('ios', 'alerts');
+    const iosBadge = notificationsSettingsGuidance('ios', 'badge');
+    const androidAlerts = notificationsSettingsGuidance('android', 'alerts');
+
+    assert.equal(iosAlerts.confirmLabel, 'Open Settings');
+    assert.equal(iosAlerts.destructive, false);
+    assert.notEqual(iosAlerts.message, iosBadge.message);
+    assert.notEqual(iosAlerts.message, androidAlerts.message);
+    assert.match(iosBadge.message, /Badges/i);
   });
 });

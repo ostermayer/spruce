@@ -4,6 +4,7 @@ import { isPictureInPictureSupported, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
 import { audioController } from '../engine/playback/audioController';
 import { usePineStore } from '../store/usePineStore';
+import { getAccentTintOption } from '../theme/theme';
 
 interface VideoPodcastStageProps {
   canSwitchToAudio?: boolean;
@@ -28,6 +29,8 @@ export function VideoPodcastStage({
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
   const videoReadyGen = usePineStore((s) => s.playback.videoReadyGen);
   const forceLandscapeVideo = usePineStore((s) => s.settings.forceLandscapeVideo);
+  const accentTint = usePineStore((s) => s.settings.accentTint);
+  const videoAccent = getAccentTintOption(accentTint).dark.accent;
   const [contentFit, setContentFit] = useState<'contain' | 'cover'>('contain');
 
   // Re-read active VideoPlayer whenever episode or videoReadyGen changes
@@ -56,7 +59,7 @@ export function VideoPodcastStage({
           />
         ) : (
           <View style={styles.placeholder}>
-            <Ionicons name="videocam-outline" size={32} color="#7B857E" />
+            <Ionicons name="videocam-outline" size={32} color="#8E8E93" />
             <Text style={styles.placeholderText}>Loading video stream…</Text>
           </View>
         )}
@@ -71,7 +74,7 @@ export function VideoPodcastStage({
           style={styles.ctrlChip}
           accessibilityLabel="Fullscreen Video"
         >
-          <Ionicons name="expand-outline" size={15} color="#D8E2DC" />
+          <Ionicons name="expand-outline" size={15} color="#E5E5EA" />
           <Text style={styles.ctrlLabel}>Fullscreen</Text>
         </TouchableOpacity>
 
@@ -83,7 +86,7 @@ export function VideoPodcastStage({
             style={styles.ctrlChip}
             accessibilityLabel="Picture in Picture"
           >
-            <Ionicons name="albums-outline" size={15} color="#D8E2DC" />
+            <Ionicons name="albums-outline" size={15} color="#E5E5EA" />
             <Text style={styles.ctrlLabel}>PiP</Text>
           </TouchableOpacity>
         ) : null}
@@ -95,7 +98,7 @@ export function VideoPodcastStage({
           style={styles.ctrlChip}
           accessibilityLabel="Toggle Video Aspect Ratio"
         >
-          <Ionicons name="crop-outline" size={15} color="#D8E2DC" />
+          <Ionicons name="crop-outline" size={15} color="#E5E5EA" />
           <Text style={styles.ctrlLabel}>
             {contentFit === 'contain' ? 'Fit' : 'Fill'}
           </Text>
@@ -104,11 +107,11 @@ export function VideoPodcastStage({
         {canSwitchToAudio && onSwitchToAudio ? (
           <TouchableOpacity
             onPress={onSwitchToAudio}
-            style={[styles.ctrlChip, styles.ctrlChipAccent]}
+            style={[styles.ctrlChip, { borderWidth: StyleSheet.hairlineWidth, borderColor: videoAccent }]}
             accessibilityLabel="Switch to Audio Stream"
           >
-            <Ionicons name="headset-outline" size={15} color="#34C759" />
-            <Text style={[styles.ctrlLabel, { color: '#34C759' }]}>Audio Only</Text>
+            <Ionicons name="headset-outline" size={15} color={videoAccent} />
+            <Text style={styles.ctrlLabel}>Audio Only</Text>
           </TouchableOpacity>
         ) : null}
       </View>
@@ -139,7 +142,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   placeholderText: {
-    color: '#9BA8A0',
+    color: '#AEAEB2',
     fontSize: 13,
   },
   controlsBar: {
@@ -157,13 +160,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-  },
-  ctrlChipAccent: {
-    backgroundColor: 'rgba(52, 199, 89, 0.16)',
+    backgroundColor: 'rgba(255,255,255,0.1)',
   },
   ctrlLabel: {
-    color: '#D8E2DC',
+    color: '#F5F5F7',
     fontSize: 12,
     fontWeight: '600',
   },

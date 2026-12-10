@@ -114,19 +114,26 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
           <Ionicons
             name="folder-open-outline"
             size={Math.round(size * 0.44)}
-            color="#F2F7F4"
+            color={theme.colors.text}
           />
         </View>
       ) : size >= 80 ? (
         <View style={styles.fallbackCenter}>
-          <PineLogo size={Math.round(size * 0.68)} withBackground={false} />
+          <PineLogo
+            size={Math.round(size * 0.68)}
+            withBackground={false}
+            strokeColor={theme.colors.text}
+          />
         </View>
       ) : (
         <View style={styles.fallbackCenter}>
           <Text
             style={[
               styles.initialText,
-              { fontSize: Math.max(14, Math.round(size * 0.42)) },
+              {
+                color: theme.colors.text,
+                fontSize: Math.max(14, Math.round(size * 0.42)),
+              },
             ]}
           >
             {initial}
@@ -135,8 +142,8 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
       )}
 
       {isVideo ? (
-        <View style={[styles.videoTag, { backgroundColor: 'rgba(13, 43, 29, 0.9)' }]}>
-          <Ionicons name="videocam" size={11} color="#F2F7F4" />
+        <View style={[styles.videoTag, { backgroundColor: 'rgba(20, 20, 22, 0.85)' }]}>
+          <Ionicons name="videocam" size={11} color="#FFFFFF" />
         </View>
       ) : null}
     </View>
@@ -154,7 +161,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   initialText: {
-    color: '#F2F7F4',
     fontWeight: '700',
   },
   videoTag: {

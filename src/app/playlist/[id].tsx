@@ -1,9 +1,7 @@
 import React, { useLayoutEffect, useMemo, useState } from 'react';
 import {
-  ActionSheetIOS,
   Alert,
   FlatList,
-  Platform,
   RefreshControl,
   Share,
   StyleSheet,
@@ -32,7 +30,10 @@ import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionR
 import { safeDecodeParam } from '../../engine/utils/formatters';
 import { hapticSelection } from '../../engine/utils/haptics';
 import { shareableEpisodeUrl } from '../../engine/utils/shareUrls';
-import { episodeListSizeLabel } from '../../engine/utils/uiLabels';
+import {
+  episodeBatchScopeLabel,
+  episodeListSizeLabel,
+} from '../../engine/utils/uiLabels';
 import { horizontalSafePadding } from '../../components/layoutMath';
 
 const SORT_OPTIONS: Array<{ value: PlaylistSortOrder; label: string }> = [
@@ -163,30 +164,32 @@ export default function PlaylistDetailScreen() {
   };
 
   const runDeleteAll = () => {
-    const dlCount = matchedEpisodes.filter(
-      (e) =>
-        e.downloadStatus === 'downloaded' &&
-        !e.isStarred &&
-        e.id !== playback.currentEpisodeId &&
-        !podcastsById[e.podcastId]?.isImportedMedia
-    ).length;
-    if (dlCount === 0) {
+    const deletableIds = matchedEpisodes
+      .filter(
+        (e) =>
+          e.downloadStatus === 'downloaded' &&
+          !e.isStarred &&
+          e.id !== playback.currentEpisodeId &&
+          !podcastsById[e.podcastId]?.isImportedMedia
+      )
+      .map((e) => e.id);
+    if (deletableIds.length === 0) {
       Alert.alert(
         'Nothing to Delete',
-        'No unlocked, deletable downloaded episodes in this list.'
+        'No unstarred, deletable downloaded episodes in this list.'
       );
       return;
     }
     Alert.alert(
       'Delete All Downloads',
-      `Delete local media files for ${dlCount} unlocked episode${dlCount === 1 ? '' : 's'} in "${playlist.name}"?`,
+      `Delete local media files for ${deletableIds.length} unstarred ${deletableIds.length === 1 ? 'episode' : 'episodes'} in "${playlist.name}"?`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete All',
           style: 'destructive',
           onPress: () => {
-            batchDeleteEpisodeDownloads(matchedIds).catch(() => {});
+            batchDeleteEpisodeDownloads(deletableIds).catch(() => {});
           },
         },
       ]
@@ -218,14 +221,23 @@ export default function PlaylistDetailScreen() {
     batchSetEpisodesLocked(matchedIds, locked).catch(() => {});
   };
 
-  const runConvertToDownload = async () => {
-    const started = await batchDownloadEpisodes(matchedIds, false);
+  const downloadableIds = matchedEpisodes
+    .filter(
+      (e) =>
+        !podcastsById[e.podcastId]?.isImportedMedia &&
+        (e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
+    )
+    .map((e) => e.id);
+  const hasDownloadable = downloadableIds.length > 0;
+
+  const runDownloadAll = async () => {
+    const started = await batchDownloadEpisodes(downloadableIds, false);
     if (started === 0) {
-      Alert.alert('Already Downloaded', 'All episodes in this list are already downloaded or queued.');
+      Alert.alert('Nothing to Download', 'All downloadable episodes in this list are already downloaded or queued.');
     }
   };
 
-  const runShareMedia = () => {
+  const runShareEpisodeList = () => {
     if (matchedEpisodes.length === 0) return;
     const summary = matchedEpisodes
       .slice(0, 20)
@@ -241,66 +253,11 @@ export default function PlaylistDetailScreen() {
   };
 
   const openEpisodeActionsSheet = () => {
-    if (Platform.OS === 'ios') {
-      const hasDownloadable = matchedEpisodes.some(
-        (e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed'
-      );
-      const disabledButtonIndices: number[] = [];
-      if (matchedEpisodes.length === 0) {
-        disabledButtonIndices.push(0, 1, 2, 3, 4, 5, 6);
-      } else if (!hasDownloadable) {
-        disabledButtonIndices.push(5);
-      }
-      ActionSheetIOS.showActionSheetWithOptions(
-        {
-          title: 'Episode Actions',
-          options: [
-            'Delete All',
-            'Mark All as Played',
-            'Mark All as Unplayed',
-            'Lock',
-            'Unlock',
-            'Convert to Download',
-            'Share Media',
-            'Cancel',
-          ],
-          destructiveButtonIndex: 0,
-          cancelButtonIndex: 7,
-          disabledButtonIndices,
-        },
-        (index) => {
-          switch (index) {
-            case 0:
-              runDeleteAll();
-              break;
-            case 1:
-              runMarkAll(true);
-              break;
-            case 2:
-              runMarkAll(false);
-              break;
-            case 3:
-              runLockAll(true);
-              break;
-            case 4:
-              runLockAll(false);
-              break;
-            case 5:
-              runConvertToDownload().catch(() => {});
-              break;
-            case 6:
-              runShareMedia();
-              break;
-          }
-        }
-      );
-    } else {
-      if (matchedEpisodes.length === 0) {
-        Alert.alert('Empty Playlist', 'There are no episodes in this playlist yet.');
-        return;
-      }
-      setActionsModalVisible(true);
+    if (matchedEpisodes.length === 0) {
+      Alert.alert('Empty Playlist', 'There are no episodes in this playlist yet.');
+      return;
     }
+    setActionsModalVisible(true);
   };
 
   const handleCycleListSize = () => {
@@ -506,23 +463,48 @@ export default function PlaylistDetailScreen() {
       <ActionSheetModal
         visible={actionsModalVisible}
         title="Episode Actions"
+        subtitle={episodeBatchScopeLabel(matchedEpisodes.length)}
         items={[
-          { label: 'Delete All', destructive: true, onPress: runDeleteAll },
-          { label: 'Mark All as Played', onPress: () => runMarkAll(true) },
-          { label: 'Mark All as Unplayed', onPress: () => runMarkAll(false) },
-          { label: 'Lock', onPress: () => runLockAll(true) },
-          { label: 'Unlock', onPress: () => runLockAll(false) },
-          ...(matchedEpisodes.some(
-            (e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed'
-          )
+          {
+            label: 'Delete All Downloads',
+            icon: 'trash-outline',
+            destructive: true,
+            onPress: runDeleteAll,
+          },
+          {
+            label: 'Mark All Played',
+            icon: 'checkmark-done-outline',
+            onPress: () => runMarkAll(true),
+          },
+          {
+            label: 'Mark All Unplayed',
+            icon: 'radio-button-off-outline',
+            onPress: () => runMarkAll(false),
+          },
+          {
+            label: 'Star All',
+            icon: 'star',
+            onPress: () => runLockAll(true),
+          },
+          {
+            label: 'Unstar All',
+            icon: 'star-outline',
+            onPress: () => runLockAll(false),
+          },
+          ...(hasDownloadable
             ? [
                 {
-                  label: 'Convert to Download',
-                  onPress: () => runConvertToDownload().catch(() => {}),
+                  label: 'Download All',
+                  icon: 'cloud-download-outline' as const,
+                  onPress: () => runDownloadAll().catch(() => {}),
                 },
               ]
             : []),
-          { label: 'Share Media', onPress: runShareMedia },
+          {
+            label: 'Share Episode List',
+            icon: 'share-outline',
+            onPress: runShareEpisodeList,
+          },
         ]}
         onClose={() => setActionsModalVisible(false)}
         theme={theme}

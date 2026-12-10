@@ -533,7 +533,7 @@ export default function PodcastsTabScreen() {
           style={[
             styles.searchInputWrap,
             {
-              backgroundColor: theme.isDark ? '#1A211D' : '#EFEFEF',
+              backgroundColor: theme.colors.surfaceHighlight,
             },
           ]}
         >

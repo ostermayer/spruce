@@ -228,7 +228,7 @@ export default function CloudBackupScreen() {
                   setCloudBackupCategoryEnabled(cat.key, v).catch(() => {});
                 }}
                 trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                thumbColor="#FFFFFF"
+                thumbColor={st.enabled ? theme.colors.accentText : '#FFFFFF'}
               />
             </View>
           );

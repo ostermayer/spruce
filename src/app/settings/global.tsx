@@ -1,6 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  AppState,
+  Linking,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -18,14 +21,17 @@ import {
   GlobalSettings,
   RowDensity,
   SmartSkipMode,
-  SmartSpeedLevel,
 } from '../../models/types';
 import {
   ActionSheetItem,
   ActionSheetModal,
+  confirmAction,
   GroupedSection,
   SettingsRow,
 } from '../../components/DowncastUI';
+import { notificationsSettingsGuidance } from '../../engine/utils/confirmationCopy';
+import { SmartSpeedSheet } from '../../components/SmartSpeedSheet';
+import { SMART_SPEED_DESCRIPTIONS } from '../../engine/playback/smartSpeedPreview';
 import { formatSpeed } from '../../engine/utils/formatters';
 import { skipTrimValueLabel, stepperButtonLabels } from '../../engine/utils/uiLabels';
 import {
@@ -34,7 +40,11 @@ import {
   VOLUME_ADJUSTMENT_MAX,
   VOLUME_ADJUSTMENT_MIN,
 } from '../../engine/playback/volumeAdjustment';
-import { requestNotificationPermissionIfNeeded } from '../../engine/refresh/backgroundTask';
+import {
+  getNotificationPermissionGranted,
+  requestBadgePermissionIfNeeded,
+  requestNotificationPermissionIfNeeded,
+} from '../../engine/refresh/backgroundTask';
 import {
   formatUsdFromMicros,
   isPodcastExcludedFromNotes,
@@ -50,7 +60,6 @@ type SettingsPicker =
   | 'autoDelete'
   | 'concurrent'
   | 'speed'
-  | 'smartSpeedLevel'
   | 'resumeBack'
   | 'markPlayed'
   | 'skipFwd'
@@ -106,15 +115,6 @@ const AUTO_DEL_OPTIONS: Array<{
   { val: 'after_24h', label: 'After 24 Hours' },
   { val: 'after_7d', label: 'After 7 Days' },
   { val: 'after_30d', label: 'After 30 Days' },
-];
-
-const SMART_SPEED_LEVEL_OPTIONS: Array<{
-  val: SmartSpeedLevel;
-  label: string;
-}> = [
-  { val: 'gentle', label: 'Gentle (Natural)' },
-  { val: 'balanced', label: 'Balanced' },
-  { val: 'strong', label: 'Strong' },
 ];
 
 const REGION_OPTIONS = [
@@ -218,7 +218,44 @@ export default function GlobalSettingsScreen() {
   );
 
   const [picker, setPicker] = useState<SettingsPicker>(null);
+  const [smartSpeedSheetVisible, setSmartSpeedSheetVisible] = useState(false);
+  const [notificationsAllowed, setNotificationsAllowed] = useState<boolean | null>(null);
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
+
+  const alertEnabledShowCount = useMemo(
+    () => podcasts.filter((p) => !p.isImportedMedia && p.settings.notificationsEnabled).length,
+    [podcasts]
+  );
+
+  useEffect(() => {
+    let active = true;
+    let reqId = 0;
+    const syncPermission = () => {
+      const myReq = ++reqId;
+      getNotificationPermissionGranted()
+        .then((granted) => {
+          if (active && myReq === reqId) setNotificationsAllowed(granted);
+        })
+        .catch(() => {});
+    };
+    syncPermission();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') syncPermission();
+    });
+    return () => {
+      active = false;
+      sub.remove();
+    };
+  }, []);
+
+  const promptOpenNotificationSettings = (purpose: 'alerts' | 'badge') => {
+    const guidance = notificationsSettingsGuidance(Platform.OS, purpose);
+    confirmAction(guidance, () => {
+      Linking.openSettings().catch(() => {
+        Alert.alert(guidance.title, guidance.message);
+      });
+    });
+  };
   // Older saves may hold +1..+3, which play exactly like 0.
   const displayedVolume = clampVolumeAdjustment(volumeDraft ?? settings.volumeAdjustment);
 
@@ -272,17 +309,10 @@ export default function GlobalSettingsScreen() {
     REGION_OPTIONS.find((r) => r.code === settings.discoveryRegion)?.label ??
     'United States';
 
-  const smartSpeedLevelLabel =
-    SMART_SPEED_LEVEL_OPTIONS.find(
-      (o) => o.val === (settings.smartSpeedLevel ?? 'gentle')
-    )?.label ?? 'Gentle (Natural)';
-
-  const smartSpeedLevelSubtitle =
-    (settings.smartSpeedLevel ?? 'gentle') === 'strong'
-      ? 'Strong aggressively shortens pauses for maximum time saved'
-      : settings.smartSpeedLevel === 'balanced'
-        ? 'Balanced trims moderate pauses while keeping natural rhythm'
-        : 'Gentle preserves natural pacing with zero voice clipping';
+  const activeSmartSpeed =
+    SMART_SPEED_DESCRIPTIONS[settings.smartSpeedLevel ?? 'gentle'];
+  const smartSpeedLevelLabel = activeSmartSpeed.label;
+  const smartSpeedLevelSubtitle = activeSmartSpeed.summary;
 
   const clampSkipTrim = (seconds: number) =>
     Math.max(0, Math.min(SKIP_TRIM_MAX_SECONDS, seconds));
@@ -356,15 +386,6 @@ export default function GlobalSettingsScreen() {
             onPress: () => updateGlobalSettings({ defaultPlaybackSpeed: rate }),
           })),
         };
-      case 'smartSpeedLevel':
-        return {
-          title: 'Smart Speed Strength',
-          items: SMART_SPEED_LEVEL_OPTIONS.map((o) => ({
-            label: o.label,
-            selected: (settings.smartSpeedLevel ?? 'gentle') === o.val,
-            onPress: () => updateGlobalSettings({ smartSpeedLevel: o.val }),
-          })),
-        };
       case 'resumeBack':
         return {
           title: 'Resume-Back on Unpause',
@@ -436,23 +457,22 @@ export default function GlobalSettingsScreen() {
           title: 'Icon Badge',
           items: [
             {
+              label: 'None (Default)',
+              selected: !settings.showTabBadges,
+              onPress: () => updateGlobalSettings({ showTabBadges: false }),
+            },
+            {
               label: 'Unplayed Count',
               selected: settings.showTabBadges,
               onPress: async () => {
-                const granted = await requestNotificationPermissionIfNeeded();
+                const granted = await requestBadgePermissionIfNeeded();
                 if (!granted) {
-                  Alert.alert(
-                    'Notification Permission Needed',
-                    'Allow notifications for Spruce in device settings so the unplayed count badge can appear on the app icon.'
-                  );
+                  promptOpenNotificationSettings('badge');
+                  return;
                 }
+                setNotificationsAllowed(true);
                 await updateGlobalSettings({ showTabBadges: true });
               },
-            },
-            {
-              label: 'None',
-              selected: !settings.showTabBadges,
-              onPress: () => updateGlobalSettings({ showTabBadges: false }),
             },
           ],
         };
@@ -656,7 +676,7 @@ export default function GlobalSettingsScreen() {
           title="Smart Speed Strength"
           subtitle={smartSpeedLevelSubtitle}
           value={smartSpeedLevelLabel}
-          onPress={() => setPicker('smartSpeedLevel')}
+          onPress={() => setSmartSpeedSheetVisible(true)}
           theme={theme}
         />
         <View
@@ -910,19 +930,34 @@ export default function GlobalSettingsScreen() {
         />
         <SettingsRow
           title="Local Notifications"
+          subtitle="Off by default. Turn on alerts per show in Podcast Settings."
+          value={
+            alertEnabledShowCount > 0
+              ? notificationsAllowed === false
+                ? 'Blocked in OS'
+                : `On (${alertEnabledShowCount})`
+              : 'Off'
+          }
           onPress={async () => {
             const ok = await requestNotificationPermissionIfNeeded();
-            Alert.alert(
-              'Local Notifications',
-              ok
-                ? 'Notifications are enabled. Toggle alerts per show inside Podcast → Settings.'
-                : 'Notifications are disabled in iOS Settings for Spruce.'
-            );
+            setNotificationsAllowed(ok);
+            if (ok) {
+              Alert.alert(
+                'Notifications Ready',
+                alertEnabledShowCount > 0
+                  ? `New episode alerts are on for ${alertEnabledShowCount} ${alertEnabledShowCount === 1 ? 'show' : 'shows'}. Change per show in Podcast Settings.`
+                  : 'Spruce stays quiet by default. To get alerts for a show, open that podcast, tap Settings, then turn on New Episode Alerts.'
+              );
+            } else {
+              promptOpenNotificationSettings('alerts');
+            }
           }}
           theme={theme}
         />
         <SettingsRow
-          title={`Icon Badge: ${settings.showTabBadges ? 'Unplayed' : 'None'}`}
+          title="Icon Badge"
+          subtitle="Off by default. Shows unplayed count on the app icon and active downloads on tabs."
+          value={settings.showTabBadges ? 'Unplayed' : 'None'}
           onPress={() => setPicker('badge')}
           theme={theme}
         />
@@ -960,6 +995,16 @@ export default function GlobalSettingsScreen() {
         title={p.title}
         items={p.items}
         onClose={() => setPicker(null)}
+        theme={theme}
+      />
+
+      <SmartSpeedSheet
+        visible={smartSpeedSheetVisible}
+        selectedLevel={settings.smartSpeedLevel ?? 'gentle'}
+        onSelect={(level) => {
+          updateGlobalSettings({ smartSpeedLevel: level }).catch(() => {});
+        }}
+        onClose={() => setSmartSpeedSheetVisible(false)}
         theme={theme}
       />
     </ScrollView>

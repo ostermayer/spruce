@@ -59,11 +59,10 @@ import {
   AppStoreNoticeTone,
 } from '../engine/notes/appStorePurchases';
 
-const PINE_DARK_BG = '#0D2B1D';
-const PINE_LIGHTNING_GREEN = '#1DB954';
-const PINE_HERO_BORDER = '#1E4D36';
-const PINE_HERO_TEXT = '#F2F7F4';
-const PINE_HERO_SUBTEXT = '#B9D6C5';
+const HERO_CARD_BG = '#1C1C1E';
+const HERO_CARD_BORDER = '#2C2C30';
+const HERO_CARD_TEXT = '#F5F5F7';
+const HERO_CARD_SUBTEXT = '#AEAEB2';
 
 export interface NotesCreditsModalProps {
   visible: boolean;
@@ -756,9 +755,19 @@ export function NotesCreditsModal({
         >
           {/* Top Bar */}
           <View style={styles.topBar}>
-            <View style={styles.channelBadge}>
-              <Ionicons name="sparkles" size={13} color={PINE_LIGHTNING_GREEN} />
-              <Text style={styles.channelBadgeText}>Pay-As-You-Go Credits</Text>
+            <View
+              style={[
+                styles.channelBadge,
+                {
+                  backgroundColor: theme.colors.surfaceHighlight,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Ionicons name="sparkles" size={13} color={theme.colors.accent} />
+              <Text style={[styles.channelBadgeText, { color: theme.colors.text }]}>
+                Pay-As-You-Go Credits
+              </Text>
             </View>
             <TouchableOpacity
               onPress={onClose}
@@ -791,10 +800,10 @@ export function NotesCreditsModal({
                   style={styles.refreshMiniBtn}
                 >
                   {isRefreshingBalance ? (
-                    <ActivityIndicator size="small" color={PINE_LIGHTNING_GREEN} />
+                    <ActivityIndicator size="small" color={HERO_CARD_TEXT} />
                   ) : (
                     <>
-                      <Ionicons name="refresh" size={13} color={PINE_HERO_SUBTEXT} />
+                      <Ionicons name="refresh" size={13} color={HERO_CARD_SUBTEXT} />
                       <Text style={styles.refreshMiniText}>Refresh</Text>
                     </>
                   )}
@@ -852,13 +861,18 @@ export function NotesCreditsModal({
                 styles.panel,
                 {
                   backgroundColor: theme.colors.surface,
-                  borderColor: PINE_LIGHTNING_GREEN,
+                  borderColor: theme.colors.accent,
                 },
               ]}
             >
               <View style={styles.settledHeader}>
-                <View style={styles.settledIconCircle}>
-                  <Ionicons name="checkmark" size={26} color="#061A0E" />
+                <View
+                  style={[
+                    styles.settledIconCircle,
+                    { backgroundColor: theme.colors.accent },
+                  ]}
+                >
+                  <Ionicons name="checkmark" size={26} color={theme.colors.accentText} />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={[styles.panelTitle, { color: theme.colors.text }]}>
@@ -918,11 +932,16 @@ export function NotesCreditsModal({
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
-                  style={[styles.primaryBtn, { flex: 1, marginTop: 0 }]}
+                  style={[
+                    styles.primaryBtn,
+                    { flex: 1, marginTop: 0, backgroundColor: theme.colors.accent },
+                  ]}
                   onPress={onClose}
                   activeOpacity={0.85}
                 >
-                  <Text style={styles.primaryBtnText}>Done</Text>
+                  <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+                    Done
+                  </Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -1030,7 +1049,11 @@ export function NotesCreditsModal({
               </Text>
 
               <TouchableOpacity
-                style={[styles.primaryBtn, customAmountError ? styles.primaryBtnDisabled : null]}
+                style={[
+                  styles.primaryBtn,
+                  { backgroundColor: theme.colors.accent },
+                  customAmountError ? styles.primaryBtnDisabled : null,
+                ]}
                 onPress={startLightningTopup}
                 disabled={Boolean(customAmountError)}
                 activeOpacity={0.85}
@@ -1038,8 +1061,8 @@ export function NotesCreditsModal({
                 accessibilityState={{ disabled: Boolean(customAmountError) }}
                 accessibilityLabel={`Add ${formatUsd(effectiveAmountUsd)} in credits with Lightning`}
               >
-                <Ionicons name="flash" size={19} color="#061A0E" />
-                <Text style={styles.primaryBtnText}>
+                <Ionicons name="flash" size={19} color={theme.colors.accentText} />
+                <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
                   Add {formatUsd(effectiveAmountUsd)} with Lightning
                 </Text>
               </TouchableOpacity>
@@ -1059,7 +1082,7 @@ export function NotesCreditsModal({
                 },
               ]}
             >
-              <ActivityIndicator size="large" color={PINE_LIGHTNING_GREEN} />
+              <ActivityIndicator size="large" color={theme.colors.accent} />
               <Text style={[styles.panelTitle, { color: theme.colors.text, marginTop: 12 }]}>
                 Getting the latest Lightning quote…
               </Text>
@@ -1096,12 +1119,14 @@ export function NotesCreditsModal({
               </View>
 
               <TouchableOpacity
-                style={styles.primaryBtn}
+                style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
                 onPress={handlePayWithWallet}
                 activeOpacity={0.85}
               >
-                <Ionicons name="flash" size={19} color="#061A0E" />
-                <Text style={styles.primaryBtnText}>Pay with Lightning Wallet</Text>
+                <Ionicons name="flash" size={19} color={theme.colors.accentText} />
+                <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+                  Pay with Lightning Wallet
+                </Text>
               </TouchableOpacity>
 
               <View
@@ -1113,7 +1138,7 @@ export function NotesCreditsModal({
                   },
                 ]}
               >
-                <ActivityIndicator color={PINE_LIGHTNING_GREEN} size="small" />
+                <ActivityIndicator color={theme.colors.accent} size="small" />
                 <View style={{ flex: 1 }}>
                   <Text style={[styles.statusTitle, { color: theme.colors.text }]}>
                     {invoiceStatus === 'Processing'
@@ -1293,10 +1318,15 @@ export function NotesCreditsModal({
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
-                  style={[styles.primaryBtn, { flex: 1, marginTop: 0 }]}
+                  style={[
+                    styles.primaryBtn,
+                    { flex: 1, marginTop: 0, backgroundColor: theme.colors.accent },
+                  ]}
                   onPress={startLightningTopup}
                 >
-                  <Text style={styles.primaryBtnText}>Try Again</Text>
+                  <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+                    Try Again
+                  </Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -1753,12 +1783,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 999,
-    backgroundColor: 'rgba(29, 185, 84, 0.14)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(29, 185, 84, 0.4)',
   },
   channelBadgeText: {
-    color: PINE_LIGHTNING_GREEN,
     fontSize: 12,
     fontWeight: '700',
   },
@@ -1770,11 +1797,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   heroCard: {
-    backgroundColor: PINE_DARK_BG,
+    backgroundColor: HERO_CARD_BG,
     borderRadius: 16,
     padding: 16,
     borderWidth: 1,
-    borderColor: PINE_HERO_BORDER,
+    borderColor: HERO_CARD_BORDER,
     gap: 14,
   },
   heroLogoRow: {
@@ -1784,22 +1811,22 @@ const styles = StyleSheet.create({
   },
   heroTitleCol: { flex: 1 },
   heroTitle: {
-    color: PINE_HERO_TEXT,
+    color: HERO_CARD_TEXT,
     fontSize: 20,
     fontWeight: '800',
   },
   heroSubtitle: {
-    color: PINE_HERO_SUBTEXT,
+    color: HERO_CARD_SUBTEXT,
     fontSize: 12.5,
     marginTop: 2,
     lineHeight: 17,
   },
   balanceBox: {
-    backgroundColor: 'rgba(6, 26, 14, 0.65)',
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
     borderRadius: 12,
     padding: 14,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: PINE_HERO_BORDER,
+    borderColor: HERO_CARD_BORDER,
   },
   balanceHeaderRow: {
     flexDirection: 'row',
@@ -1807,7 +1834,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   balanceCaption: {
-    color: PINE_HERO_SUBTEXT,
+    color: HERO_CARD_SUBTEXT,
     fontSize: 11,
     fontWeight: '700',
     letterSpacing: 0.6,
@@ -1820,7 +1847,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
   },
   refreshMiniText: {
-    color: PINE_HERO_SUBTEXT,
+    color: HERO_CARD_SUBTEXT,
     fontSize: 12,
     fontWeight: '600',
   },
@@ -1832,7 +1859,7 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   balanceMeta: {
-    color: PINE_HERO_SUBTEXT,
+    color: HERO_CARD_SUBTEXT,
     fontSize: 11.5,
     marginTop: 6,
     lineHeight: 16,
@@ -1902,7 +1929,6 @@ const styles = StyleSheet.create({
   },
   primaryBtn: {
     marginTop: 14,
-    backgroundColor: PINE_LIGHTNING_GREEN,
     borderRadius: 11,
     height: 46,
     flexDirection: 'row',
@@ -1913,7 +1939,6 @@ const styles = StyleSheet.create({
   },
   primaryBtnDisabled: { opacity: 0.45 },
   primaryBtnText: {
-    color: '#061A0E',
     fontSize: 15,
     fontWeight: '800',
   },
@@ -1991,7 +2016,6 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: PINE_LIGHTNING_GREEN,
     alignItems: 'center',
     justifyContent: 'center',
   },

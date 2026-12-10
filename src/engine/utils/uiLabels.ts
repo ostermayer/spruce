@@ -135,3 +135,18 @@ export function showPreviewMeta(genres: string[], episodeCount: number | undefin
 export function directoryRowLabel(title: string, author: string, hasVideo: boolean | undefined): string {
   return [title, author, hasVideo ? 'video' : ''].filter(Boolean).join(', ');
 }
+
+export type EpisodeListScope = 'all' | 'unplayed' | 'downloaded';
+
+/** Subtitle under "Episode Actions", naming how many episodes the batch menu affects. */
+export function episodeBatchScopeLabel(
+  count: number,
+  scope: EpisodeListScope = 'all',
+  isFiltered = false
+): string {
+  const qualifier = [isFiltered ? 'matching' : '', scope === 'all' ? '' : scope]
+    .filter(Boolean)
+    .join(' ');
+  const noun = pluralize(count, 'episode', 'episodes');
+  return [String(count), qualifier, noun].filter(Boolean).join(' ');
+}

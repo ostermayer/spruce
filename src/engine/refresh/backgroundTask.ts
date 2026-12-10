@@ -4,9 +4,11 @@
  * `expo-task-manager`, and `expo-notifications`.
  */
 
+import { Platform } from 'react-native';
 import * as BackgroundTask from 'expo-background-task';
 import * as TaskManager from 'expo-task-manager';
 import * as Notifications from 'expo-notifications';
+import { isBadgePermissionGranted } from '../utils/confirmationCopy';
 
 export const PINE_BACKGROUND_REFRESH_TASK = 'PINE_BACKGROUND_FEED_REFRESH';
 
@@ -25,12 +27,33 @@ try {
   // Non-native test runtime
 }
 
+export async function getNotificationPermissionGranted(): Promise<boolean> {
+  try {
+    const existing = await Notifications.getPermissionsAsync();
+    return Boolean(existing.granted);
+  } catch {
+    return false;
+  }
+}
+
 export async function requestNotificationPermissionIfNeeded(): Promise<boolean> {
   try {
     const existing = await Notifications.getPermissionsAsync();
     if (existing.granted) return true;
     const req = await Notifications.requestPermissionsAsync();
     return req.granted;
+  } catch {
+    return false;
+  }
+}
+
+export async function requestBadgePermissionIfNeeded(): Promise<boolean> {
+  try {
+    const existing = await Notifications.getPermissionsAsync();
+    if (isBadgePermissionGranted(existing, Platform.OS)) return true;
+    if (existing.granted) return false;
+    const req = await Notifications.requestPermissionsAsync();
+    return isBadgePermissionGranted(req, Platform.OS);
   } catch {
     return false;
   }
@@ -64,7 +87,12 @@ export async function notifyNewEpisodes(
 
 export async function setAppBadgeCount(count: number): Promise<void> {
   try {
-    await Notifications.setBadgeCountAsync(Math.max(0, Math.round(count)));
+    const next = Math.max(0, Math.round(count));
+    if (next > 0) {
+      const perms = await Notifications.getPermissionsAsync();
+      if (!isBadgePermissionGranted(perms, Platform.OS)) return;
+    }
+    await Notifications.setBadgeCountAsync(next);
   } catch {
     // Ignore in unsupported/test runtimes
   }

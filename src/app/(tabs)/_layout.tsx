@@ -105,7 +105,9 @@ export default function TabsLayout() {
                 : theme.colors.textSecondary;
 
               const badgeCount =
-                route.name === 'downloads' ? activeDownloadsCount : 0;
+                settings.showTabBadges && route.name === 'downloads'
+                  ? activeDownloadsCount
+                  : 0;
 
               const onPress = () => {
                 const event = emitter.emit({

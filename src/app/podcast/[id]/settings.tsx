@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   Alert,
+  Linking,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -21,9 +23,11 @@ import {
 import {
   ActionSheetItem,
   ActionSheetModal,
+  confirmAction,
   GroupedSection,
   SettingsRow,
 } from '../../../components/DowncastUI';
+import { notificationsSettingsGuidance } from '../../../engine/utils/confirmationCopy';
 import { formatSpeed, safeDecodeParam } from '../../../engine/utils/formatters';
 import { requestNotificationPermissionIfNeeded } from '../../../engine/refresh/backgroundTask';
 import {
@@ -397,10 +401,12 @@ export default function PodcastSettingsScreen() {
     if (enabled) {
       const granted = await requestNotificationPermissionIfNeeded();
       if (!granted) {
-        Alert.alert(
-          'Notifications Disabled',
-          'Please allow Spruce to send notifications in your device settings to receive new episode alerts.'
-        );
+        const guidance = notificationsSettingsGuidance(Platform.OS, 'alerts');
+        confirmAction(guidance, () => {
+          Linking.openSettings().catch(() => {
+            Alert.alert(guidance.title, guidance.message);
+          });
+        });
         return;
       }
     }

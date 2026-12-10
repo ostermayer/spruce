@@ -2063,8 +2063,11 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
 
   it('resolves all Appearance Base Themes, Accent Tints, and One-Tap Style Combos cleanly', () => {
     assert.equal(BASE_THEME_OPTIONS.length, 6);
-    assert.equal(ACCENT_TINT_OPTIONS.length, 8);
-    assert.equal(STYLE_COMBO_PRESETS.length, 7);
+    assert.equal(ACCENT_TINT_OPTIONS.length, 9);
+    assert.equal(STYLE_COMBO_PRESETS.length, 9);
+    assert.equal(DEFAULT_GLOBAL_SETTINGS.theme, 'system');
+    assert.equal(DEFAULT_GLOBAL_SETTINGS.accentTint, 'slate');
+    assert.equal(getActiveStyleLabel('system', 'slate'), 'Classic Neutral');
 
     const oledBitcoin = resolveTheme('oled', 'light', 'bitcoin');
     assert.equal(oledBitcoin.isDark, true);
@@ -2081,6 +2084,40 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(forestPine.isDark, true);
     assert.equal(forestPine.colors.background, '#081B12');
     assert.equal(getActiveStyleLabel('forest', 'pine'), 'Spruce Forest');
+
+    // Enforce WCAG AA contrast (>= 4.5:1) for text, muted text, and accents across all palettes
+    const relativeLuminance = (hex: string): number => {
+      const h = hex.replace('#', '');
+      const [r, g, b] = [0, 2, 4].map((i) => {
+        const c = parseInt(h.slice(i, i + 2), 16) / 255;
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrastRatio = (fg: string, bg: string): number => {
+      const l1 = relativeLuminance(fg);
+      const l2 = relativeLuminance(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    for (const base of ['light', 'dark', 'oled', 'forest', 'sepia'] as const) {
+      for (const opt of ACCENT_TINT_OPTIONS) {
+        const resolved = resolveTheme(base, base === 'light' || base === 'sepia' ? 'light' : 'dark', opt.id);
+        const c = resolved.colors;
+        assert.ok(contrastRatio(c.text, c.surface) >= 7, `${base}/${opt.id} text on surface`);
+        assert.ok(contrastRatio(c.text, c.surfaceHighlight) >= 7, `${base}/${opt.id} text on highlight`);
+        assert.ok(contrastRatio(c.text, c.artworkPlaceholder) >= 7, `${base}/${opt.id} text on artworkPlaceholder`);
+        assert.ok(contrastRatio(c.textSecondary, c.surface) >= 4.5, `${base}/${opt.id} secondary`);
+        assert.ok(contrastRatio(c.textSecondary, c.surfaceHighlight) >= 4.5, `${base}/${opt.id} secondary on highlight`);
+        assert.ok(contrastRatio(c.textTertiary, c.surface) >= 4.5, `${base}/${opt.id} tertiary`);
+        assert.ok(contrastRatio(c.textMuted, c.surface) >= 4.5, `${base}/${opt.id} muted`);
+        assert.ok(contrastRatio(c.accent, c.surface) >= 4.5, `${base}/${opt.id} accent on surface`);
+        assert.ok(contrastRatio(c.accent, c.accentSubtle) >= 4.5, `${base}/${opt.id} accent on subtle`);
+        assert.ok(contrastRatio(c.accentText, c.accent) >= 4.5, `${base}/${opt.id} accentText on accent`);
+        assert.ok(contrastRatio(c.badgeText, c.badgeBackground) >= 4.5, `${base}/${opt.id} badge`);
+        assert.ok(contrastRatio(c.destructive, c.surface) >= 4.5, `${base}/${opt.id} destructive`);
+        assert.ok(contrastRatio(c.destructive, c.destructiveSubtle) >= 4.5, `${base}/${opt.id} destructive on subtle`);
+      }
+    }
 
     // Enforce native San Francisco (SF Pro) typography tokens:
     // unset fontFamily (CoreText native SF Pro on iOS) and zero manual negative letterSpacing

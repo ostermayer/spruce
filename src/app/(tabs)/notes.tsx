@@ -1251,8 +1251,10 @@ export default function NotesTabScreen() {
         style={[
           styles.creditStrip,
           {
-            backgroundColor: hasCredits ? '#0D2B1D' : theme.colors.surface,
-            borderColor: hasCredits ? '#1E4D36' : theme.colors.border,
+            backgroundColor: hasCredits
+              ? theme.colors.surfaceElevated
+              : theme.colors.surface,
+            borderColor: theme.colors.border,
           },
         ]}
       >
@@ -1261,7 +1263,7 @@ export default function NotesTabScreen() {
           style={[
             styles.creditStripNotice,
             {
-              color: hasCredits ? '#F2F7F4' : theme.colors.textSecondary,
+              color: hasCredits ? theme.colors.text : theme.colors.textSecondary,
               fontWeight: hasCredits ? '600' : '500',
             },
           ]}
@@ -1276,13 +1278,13 @@ export default function NotesTabScreen() {
           style={[
             styles.creditStripCta,
             {
-              backgroundColor: hasCredits ? '#1DB954' : theme.colors.accent,
+              backgroundColor: theme.colors.accent,
             },
           ]}
         >
           <Text
             style={{
-              color: hasCredits ? '#061A0E' : theme.colors.accentText,
+              color: theme.colors.accentText,
               fontSize: 12,
               fontWeight: '700',
             }}

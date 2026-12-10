@@ -45,7 +45,6 @@ import {
   Chapter,
   EpisodeBookmark,
   SmartSkipMode,
-  SmartSpeedLevel,
   VIDEO_MAX_SPEED,
 } from '../models/types';
 import { PodcastArtwork } from '../components/PodcastArtwork';
@@ -66,6 +65,11 @@ import {
 import { EpisodeActionSheet } from '../components/EpisodeActionSheet';
 import { ShowNotesView } from '../components/ShowNotesView';
 import { useShowNotes } from '../components/useShowNotes';
+import { useSmartSpeedPreview } from '../components/useSmartSpeedPreview';
+import {
+  SMART_SPEED_DESCRIPTIONS,
+  SMART_SPEED_LEVEL_ORDER,
+} from '../engine/playback/smartSpeedPreview';
 import {
   findActiveChapterIndex,
   sortChaptersByStart,
@@ -140,23 +144,21 @@ function isA11yAction(event: AccessibilityActionEvent, name: string): boolean {
   return event.nativeEvent.actionName === name;
 }
 
-// Dedicated Downcast-faithful dark charcoal player palette with Pine green accents
+// Dedicated neutral dark charcoal player palette (zero green cast, high contrast)
 const DC = {
-  bg: '#161716',
-  chromeBg: '#121312',
-  headerBg: '#1D1F1D',
-  notesBg: '#242522',
-  stripBg: '#191B19',
-  divider: '#2B2E2B',
-  text: '#F2F5F2',
-  textMuted: '#A2ABA4',
-  textSubtle: '#7B857E',
-  accent: '#34C759',
-  accentDim: 'rgba(52, 199, 89, 0.16)',
-  link: '#A6E8B4',
-  scrubberTrack: '#373B37',
-  hudBg: 'rgba(148, 152, 148, 0.92)',
-  hudText: '#0F1210',
+  bg: '#141416',
+  chromeBg: '#101012',
+  headerBg: '#1B1B1E',
+  notesBg: '#1E1E21',
+  stripBg: '#17171A',
+  bannerBg: '#2A2A2E',
+  divider: '#2C2C30',
+  text: '#F5F5F7',
+  textMuted: '#AEAEB2',
+  textSubtle: '#8E8E93',
+  scrubberTrack: '#36363B',
+  hudBg: 'rgba(152, 152, 158, 0.94)',
+  hudText: '#111113',
 };
 
 function snapSpeed(rate: number): number {
@@ -237,7 +239,6 @@ export default function PlayerScreen() {
   const theme = usePineTheme(settings.theme);
   const darkPlayerAccent = getAccentTintOption(settings.accentTint).dark;
   const playerAccent = darkPlayerAccent.accent;
-  const playerAccentDim = darkPlayerAccent.accentSubtle;
   const playerAccentText = darkPlayerAccent.accentText;
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
@@ -301,12 +302,28 @@ export default function PlayerScreen() {
     chaptersRetriedIndicesRef.current.clear();
   }, [episodeId]);
 
+  const {
+    playingMode: smartSpeedPreviewMode,
+    previewError: smartSpeedPreviewError,
+    togglePreview: toggleSmartSpeedPreview,
+    stopPreview: stopSmartSpeedPreview,
+  } = useSmartSpeedPreview();
+
   const [speedSheetVisible, setSpeedSheetVisible] = useState(false);
   const [speedDraft, setSpeedDraft] = useState<number | null>(null);
   const closeSpeedSheet = () => {
+    stopSmartSpeedPreview();
     setSpeedDraft(null);
     setSpeedSheetVisible(false);
   };
+  useEffect(() => {
+    stopSmartSpeedPreview();
+  }, [settings.smartSpeed, settings.smartSpeedLevel, stopSmartSpeedPreview]);
+  useEffect(() => {
+    return () => {
+      stopSmartSpeedPreview();
+    };
+  }, [stopSmartSpeedPreview]);
   const [saveSpeedPerPodcast, setSaveSpeedPerPodcast] = useState(false);
   const [sleepSheetVisible, setSleepSheetVisible] = useState(false);
   const [moreSheetVisible, setMoreSheetVisible] = useState(false);
@@ -871,7 +888,7 @@ export default function PlayerScreen() {
             style={styles.quickSkipBtn}
             accessibilityLabel={`Skip back ${longBackSec} seconds`}
           >
-            <Ionicons name="caret-back" size={12} color="#D2DBD4" />
+            <Ionicons name="caret-back" size={12} color={DC.textMuted} />
             <Text style={styles.quickSkipText}>{longBackSec}s</Text>
           </TouchableOpacity>
 
@@ -882,7 +899,7 @@ export default function PlayerScreen() {
             style={styles.quickSkipBtn}
             accessibilityLabel={`Skip back ${shortBackSec} seconds`}
           >
-            <Ionicons name="caret-back" size={12} color="#D2DBD4" />
+            <Ionicons name="caret-back" size={12} color={DC.textMuted} />
             <Text style={styles.quickSkipText}>{shortBackSec}s</Text>
           </TouchableOpacity>
 
@@ -894,7 +911,7 @@ export default function PlayerScreen() {
             accessibilityLabel={`Skip forward ${shortFwdSec} seconds`}
           >
             <Text style={styles.quickSkipText}>{shortFwdSec}s</Text>
-            <Ionicons name="caret-forward" size={12} color="#D2DBD4" />
+            <Ionicons name="caret-forward" size={12} color={DC.textMuted} />
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -905,7 +922,7 @@ export default function PlayerScreen() {
             accessibilityLabel="Skip forward 2 minutes"
           >
             <Text style={styles.quickSkipText}>2m</Text>
-            <Ionicons name="caret-forward" size={12} color="#D2DBD4" />
+            <Ionicons name="caret-forward" size={12} color={DC.textMuted} />
           </TouchableOpacity>
         </View>
 
@@ -1016,14 +1033,14 @@ export default function PlayerScreen() {
                 accessibilityState={{ selected: active }}
                 style={[
                   styles.pillBtn,
-                  active && { backgroundColor: playerAccentDim, borderColor: playerAccent },
+                  active && { backgroundColor: DC.bannerBg, borderColor: playerAccent },
                 ]}
               >
                 <Text
                   numberOfLines={1}
                   style={[
                     styles.pillText,
-                    { color: active ? playerAccent : DC.textMuted },
+                    { color: active ? DC.text : DC.textMuted },
                   ]}
                 >
                   {tab.label}
@@ -1057,10 +1074,10 @@ export default function PlayerScreen() {
                     handleSwitchMediaVariant();
                   }}
                   disabled={switchingVariant}
-                  style={[styles.switchVideoBanner, { backgroundColor: playerAccentDim }]}
+                  style={[styles.switchVideoBanner, { backgroundColor: DC.bannerBg }]}
                 >
                   <Ionicons name="videocam-outline" size={14} color={playerAccent} />
-                  <Text style={[styles.activeChapterText, { color: playerAccent }]}>
+                  <Text style={styles.activeChapterText}>
                     {switchingVariant ? 'Switching to Video…' : 'Switch to Video Stream'}
                   </Text>
                 </TouchableOpacity>
@@ -1073,14 +1090,17 @@ export default function PlayerScreen() {
                     markInteractivePress();
                     setViewTab('chapters');
                   }}
-                  style={[styles.activeChapterBanner, { backgroundColor: playerAccentDim }]}
+                  style={[
+                    styles.activeChapterBanner,
+                    { backgroundColor: DC.bannerBg, borderColor: DC.divider },
+                  ]}
                 >
                   <Ionicons
                     name={playback.isPlaying ? 'volume-high' : 'list'}
                     size={14}
                     color={playerAccent}
                   />
-                  <Text numberOfLines={1} style={[styles.activeChapterText, { color: playerAccent }]}>
+                  <Text numberOfLines={1} style={styles.activeChapterText}>
                     Ch {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
                   </Text>
                 </TouchableOpacity>
@@ -1101,8 +1121,8 @@ export default function PlayerScreen() {
                   linkStyle={[styles.notesLink, { color: playerAccent }]}
                   timestampStyle={[styles.notesTimestamp, { color: playerAccent }]}
                   activeTimestampStyle={{
-                    backgroundColor: playerAccentDim,
-                    color: playerAccent,
+                    backgroundColor: DC.bannerBg,
+                    color: DC.text,
                     fontWeight: '700',
                   }}
                   onOpenUrl={(url) => {
@@ -1129,7 +1149,7 @@ export default function PlayerScreen() {
                 onSwitchToAudio={handleSwitchMediaVariant}
               />
               {activeChapter ? (
-                <Text numberOfLines={1} style={[styles.videoChapterLabel, { color: playerAccent }]}>
+                <Text numberOfLines={1} style={styles.videoChapterLabel}>
                   Chapter {activeChapterIdx + 1}: {activeChapter.title}
                 </Text>
               ) : null}
@@ -1172,7 +1192,7 @@ export default function PlayerScreen() {
                       disabled={switchingVariant}
                       style={[
                         styles.switchVideoPill,
-                        { backgroundColor: playerAccentDim, borderColor: playerAccent },
+                        { backgroundColor: DC.bannerBg, borderColor: playerAccent },
                       ]}
                       accessibilityLabel="Switch to Video Stream"
                     >
@@ -1181,7 +1201,7 @@ export default function PlayerScreen() {
                       ) : (
                         <Ionicons name="videocam-outline" size={15} color={playerAccent} />
                       )}
-                      <Text style={[styles.switchVideoPillText, { color: playerAccent }]}>
+                      <Text style={styles.switchVideoPillText}>
                         {switchingVariant ? 'Switching…' : 'Switch to Video'}
                       </Text>
                     </TouchableOpacity>
@@ -1193,12 +1213,15 @@ export default function PlayerScreen() {
                         markInteractivePress();
                         setViewTab('chapters');
                       }}
-                      style={[styles.artworkChapterPill, { backgroundColor: playerAccentDim }]}
+                      style={[
+                        styles.artworkChapterPill,
+                        { backgroundColor: DC.bannerBg, borderColor: DC.divider },
+                      ]}
                     >
                       <Ionicons name="list" size={13} color={playerAccent} />
                       <Text
                         numberOfLines={1}
-                        style={[styles.artworkChapterText, { color: playerAccent }]}
+                        style={styles.artworkChapterText}
                       >
                         {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
                       </Text>
@@ -1283,7 +1306,7 @@ export default function PlayerScreen() {
                   style={[
                     styles.listItemRow,
                     {
-                      backgroundColor: isActive ? playerAccentDim : 'transparent',
+                      backgroundColor: isActive ? DC.bannerBg : 'transparent',
                       borderBottomColor: DC.divider,
                       borderLeftWidth: 3,
                       borderLeftColor: isActive ? playerAccent : 'transparent',
@@ -1320,7 +1343,7 @@ export default function PlayerScreen() {
                       style={{
                         fontSize: 14.5,
                         fontWeight: isActive ? '700' : '500',
-                        color: isActive ? playerAccent : DC.text,
+                        color: DC.text,
                       }}
                     >
                       {ch.title}
@@ -1392,8 +1415,11 @@ export default function PlayerScreen() {
                   style={[
                     styles.listItemRow,
                     {
-                      backgroundColor: isCur ? playerAccentDim : 'transparent',
+                      backgroundColor: isCur ? DC.bannerBg : 'transparent',
                       borderBottomColor: DC.divider,
+                      borderLeftWidth: 3,
+                      borderLeftColor: isCur ? playerAccent : 'transparent',
+                      paddingLeft: 13,
                     },
                   ]}
                   accessibilityRole="button"
@@ -1419,7 +1445,7 @@ export default function PlayerScreen() {
                       style={{
                         fontSize: 14,
                         fontWeight: isCur ? '700' : '500',
-                        color: isCur ? playerAccent : DC.text,
+                        color: DC.text,
                       }}
                     >
                       {qEp.title}
@@ -1488,7 +1514,7 @@ export default function PlayerScreen() {
                     style={[
                       styles.bookmarksNoteBanner,
                       {
-                        backgroundColor: playerAccentDim,
+                        backgroundColor: DC.bannerBg,
                         borderBottomColor: DC.divider,
                       },
                     ]}
@@ -1501,7 +1527,7 @@ export default function PlayerScreen() {
                     <Text
                       numberOfLines={1}
                       style={{
-                        color: playerAccent,
+                        color: DC.text,
                         fontWeight: '600',
                         fontSize: 13,
                         flex: 1,
@@ -1836,7 +1862,7 @@ export default function PlayerScreen() {
                 style={[
                   styles.smartSpeedMiniBtn,
                   settings.smartSpeed && {
-                    backgroundColor: playerAccentDim,
+                    backgroundColor: DC.bannerBg,
                     borderColor: playerAccent,
                   },
                 ]}
@@ -2152,7 +2178,7 @@ export default function PlayerScreen() {
                   styles.smartSpeedCard,
                   {
                     backgroundColor: effectiveRules.voiceBoost
-                      ? theme.colors.accentSubtle
+                      ? theme.colors.surfaceHighlight
                       : theme.colors.surface,
                     borderColor: effectiveRules.voiceBoost
                       ? theme.colors.accent
@@ -2189,7 +2215,7 @@ export default function PlayerScreen() {
                     showHud(v ? 'Voice Boost & Leveling on' : 'Voice Boost & Leveling off');
                   }}
                   trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                  thumbColor="#FFFFFF"
+                  thumbColor={effectiveRules.voiceBoost ? theme.colors.accentText : '#FFFFFF'}
                 />
               </View>
             ) : null}
@@ -2201,7 +2227,7 @@ export default function PlayerScreen() {
                   styles.smartSpeedCardCol,
                   {
                     backgroundColor: settings.smartSpeed
-                      ? theme.colors.accentSubtle
+                      ? theme.colors.surfaceHighlight
                       : theme.colors.surface,
                     borderColor: settings.smartSpeed
                       ? theme.colors.accent
@@ -2230,12 +2256,7 @@ export default function PlayerScreen() {
                     >
                       {(() => {
                         const lvl = settings.smartSpeedLevel ?? 'gentle';
-                        const desc =
-                          lvl === 'strong'
-                            ? 'Aggressively shortens pauses for maximum time saved'
-                            : lvl === 'balanced'
-                              ? 'Trims dead air noticeably without clipping voices'
-                              : 'Shortens long dead air gently without clipping voices';
+                        const desc = SMART_SPEED_DESCRIPTIONS[lvl].detail;
                         return settings.smartSpeedSavedSeconds >= 5
                           ? `${desc} • Saved ${formatSavedDuration(settings.smartSpeedSavedSeconds)}`
                           : desc;
@@ -2246,62 +2267,136 @@ export default function PlayerScreen() {
                     value={settings.smartSpeed}
                     onValueChange={(v) => {
                       haptic();
+                      if (!v) stopSmartSpeedPreview();
                       setSmartSpeedEnabled(v).catch(() => {});
                       showHud(v ? 'Smart Speed enabled' : 'Smart Speed disabled');
                     }}
                     trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                    thumbColor="#FFFFFF"
+                    thumbColor={settings.smartSpeed ? theme.colors.accentText : '#FFFFFF'}
                   />
                 </View>
 
                 {settings.smartSpeed ? (
-                  <View style={styles.smartSpeedChipsRow}>
-                    {(
-                      [
-                        { id: 'gentle', label: 'Gentle' },
-                        { id: 'balanced', label: 'Balanced' },
-                        { id: 'strong', label: 'Strong' },
-                      ] as Array<{ id: SmartSpeedLevel; label: string }>
-                    ).map((lvl) => {
-                      const active = (settings.smartSpeedLevel ?? 'gentle') === lvl.id;
-                      return (
-                        <TouchableOpacity
-                          accessibilityRole="button"
-                          key={lvl.id}
-                          onPress={() => {
-                            haptic();
-                            updateGlobalSettings({ smartSpeedLevel: lvl.id }).catch(
-                              () => {}
-                            );
-                            showHud(`Smart Speed: ${lvl.label}`);
-                          }}
-                          style={[
-                            styles.smartSpeedLevelChip,
-                            {
-                              backgroundColor: active
-                                ? theme.colors.accent
-                                : theme.colors.surfaceElevated,
-                              borderColor: active
-                                ? theme.colors.accent
-                                : theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              fontSize: 12,
-                              fontWeight: '700',
-                              color: active
-                                ? theme.colors.accentText
-                                : theme.colors.textSecondary,
+                  <>
+                    <View style={styles.smartSpeedChipsRow}>
+                      {SMART_SPEED_LEVEL_ORDER.map((levelId) => {
+                        const info = SMART_SPEED_DESCRIPTIONS[levelId];
+                        const active = (settings.smartSpeedLevel ?? 'gentle') === levelId;
+                        return (
+                          <TouchableOpacity
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            key={levelId}
+                            onPress={() => {
+                              haptic();
+                              stopSmartSpeedPreview();
+                              updateGlobalSettings({ smartSpeedLevel: levelId }).catch(
+                                () => {}
+                              );
+                              showHud(`Smart Speed: ${info.shortLabel}`);
                             }}
+                            style={[
+                              styles.smartSpeedLevelChip,
+                              {
+                                backgroundColor: active
+                                  ? theme.colors.accent
+                                  : theme.colors.surfaceElevated,
+                                borderColor: active
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                              },
+                            ]}
                           >
-                            {lvl.label}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                fontWeight: '700',
+                                color: active
+                                  ? theme.colors.accentText
+                                  : theme.colors.textSecondary,
+                              }}
+                            >
+                              {info.shortLabel}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+
+                    <View style={styles.smartSpeedPreviewRow}>
+                      <Text style={{ fontSize: 12, color: theme.colors.textSecondary }}>
+                        Pacing example:
+                      </Text>
+                      {(
+                        [
+                          { slot: 'off', mode: 'off' as const, label: 'Off' },
+                          {
+                            slot: 'level',
+                            mode: settings.smartSpeedLevel ?? 'gentle',
+                            label:
+                              SMART_SPEED_DESCRIPTIONS[settings.smartSpeedLevel ?? 'gentle']
+                                .shortLabel,
+                          },
+                        ]
+                      ).map((btn) => {
+                        const playing = smartSpeedPreviewMode === btn.mode;
+                        return (
+                          <TouchableOpacity
+                            key={btn.slot}
+                            hitSlop={6}
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              playing
+                                ? `Stop ${btn.label} pacing example`
+                                : `Hear ${btn.label} pacing example`
+                            }
+                            onPress={() => {
+                              haptic();
+                              toggleSmartSpeedPreview(btn.mode);
+                            }}
+                            style={[
+                              styles.smartSpeedPreviewBtn,
+                              {
+                                backgroundColor: playing
+                                  ? theme.colors.accent
+                                  : theme.colors.surfaceElevated,
+                                borderColor: playing
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name={playing ? 'stop' : 'volume-high-outline'}
+                              size={13}
+                              color={playing ? theme.colors.accentText : theme.colors.text}
+                            />
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                fontWeight: '600',
+                                color: playing ? theme.colors.accentText : theme.colors.text,
+                              }}
+                            >
+                              {playing ? 'Stop' : btn.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                    {smartSpeedPreviewError ? (
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          color: theme.colors.destructive,
+                          marginTop: 6,
+                          fontWeight: '600',
+                        }}
+                      >
+                        {smartSpeedPreviewError}
+                      </Text>
+                    ) : null}
+                  </>
                 ) : null}
               </View>
             ) : null}
@@ -2313,7 +2408,7 @@ export default function PlayerScreen() {
                 {
                   backgroundColor:
                     effectiveRules.smartSkipMode !== 'off'
-                      ? theme.colors.accentSubtle
+                      ? theme.colors.surfaceHighlight
                       : theme.colors.surface,
                   borderColor:
                     effectiveRules.smartSkipMode !== 'off'
@@ -2431,7 +2526,7 @@ export default function PlayerScreen() {
                   }
                 }}
                 trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                thumbColor="#FFFFFF"
+                thumbColor={saveSpeedPerPodcast ? theme.colors.accentText : '#FFFFFF'}
               />
             </View>
             </ScrollView>
@@ -2769,9 +2864,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: 8,
-    backgroundColor: DC.accentDim,
+    backgroundColor: DC.bannerBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DC.divider,
     marginBottom: 12,
   },
   switchVideoBanner: {
@@ -2781,7 +2878,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 8,
-    backgroundColor: DC.accentDim,
+    backgroundColor: DC.bannerBg,
     marginBottom: 10,
   },
   switchVideoPill: {
@@ -2792,12 +2889,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderRadius: 16,
-    backgroundColor: DC.accentDim,
+    backgroundColor: DC.bannerBg,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: DC.accent,
+    borderColor: DC.divider,
   },
   switchVideoPillText: {
-    color: DC.accent,
+    color: DC.text,
     fontSize: 13,
     fontWeight: '700',
   },
@@ -2819,7 +2916,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   activeChapterText: {
-    color: DC.accent,
+    color: DC.text,
     fontSize: 12.5,
     fontWeight: '600',
     flex: 1,
@@ -2839,11 +2936,11 @@ const styles = StyleSheet.create({
     fontWeight: '400',
   },
   notesLink: {
-    color: DC.link,
+    color: DC.text,
     textDecorationLine: 'underline',
   },
   notesTimestamp: {
-    color: DC.accent,
+    color: DC.text,
     fontWeight: '700',
   },
   artworkStage: {
@@ -2872,10 +2969,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 14,
-    backgroundColor: DC.accentDim,
+    backgroundColor: DC.bannerBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DC.divider,
   },
   artworkChapterText: {
-    color: DC.accent,
+    color: DC.text,
     fontSize: 12.5,
     fontWeight: '600',
     maxWidth: 260,
@@ -2891,7 +2990,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   videoChapterLabel: {
-    color: DC.accent,
+    color: DC.text,
     fontSize: 13,
     fontWeight: '600',
     textAlign: 'center',
@@ -3093,7 +3192,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   speedFractionText: {
-    color: DC.accent,
+    color: DC.text,
     fontSize: 16.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
@@ -3140,7 +3239,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   sleepInlineLabel: {
-    color: DC.accent,
+    color: DC.text,
     fontSize: 11.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
@@ -3209,6 +3308,22 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     alignItems: 'center',
+  },
+  smartSpeedPreviewRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 10,
+  },
+  smartSpeedPreviewBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    minHeight: 34,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 17,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   perShowRow: {
     flexDirection: 'row',
