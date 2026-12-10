@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 6;
+export const NOTES_SCHEMA_VERSION = 7;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -97,6 +97,15 @@ const PERSONAL_NOTES_TABLE_SQL = `
   );
 `;
 
+const CREDIT_TOPUPS_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS credit_topups (
+    id TEXT PRIMARY KEY NOT NULL,
+    amount_micros INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+`;
+
 const setVersionSql = (version: number) => `PRAGMA user_version = ${version};`;
 
 /** A new database: every table at the current schema at once. */
@@ -106,6 +115,7 @@ async function createNotesSchema(db: NotesDatabase): Promise<void> {
       NOTES_KV_TABLE_SQL +
       AD_TIMESTAMPS_CACHE_TABLE_SQL +
       PERSONAL_NOTES_TABLE_SQL +
+      CREDIT_TOPUPS_TABLE_SQL +
       setVersionSql(NOTES_SCHEMA_VERSION)
   );
 }
@@ -150,6 +160,7 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
       await addColumnIfMissing(db, 'personal_notes', 'is_private_feed', 'INTEGER NOT NULL DEFAULT 0');
     },
   },
+  { version: 7, migrate: (db) => db.execAsync(CREDIT_TOPUPS_TABLE_SQL) },
 ];
 
 /** The database's schema version (`PRAGMA user_version`); 0 for a new database. */

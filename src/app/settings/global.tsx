@@ -507,6 +507,14 @@ export default function GlobalSettingsScreen() {
           theme={theme}
         />
         <SettingsRow
+          icon="wallet-outline"
+          title="Credits & Spending"
+          subtitle="Balance, monthly note costs & top-ups"
+          value={formatUsdFromMicros(notesWallet.balanceMicros)}
+          onPress={() => router.push('/credits')}
+          theme={theme}
+        />
+        <SettingsRow
           icon="archive-outline"
           title="Archive"
           subtitle="A private copy of episodes you download"

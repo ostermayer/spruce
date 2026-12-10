@@ -13,6 +13,12 @@
  */
 
 import * as SQLite from 'expo-sqlite';
+import {
+  CreditTopupRecord,
+  ExtraSpendingCharge,
+  insertCreditTopup,
+  selectCreditTopups,
+} from './spending';
 import * as SecureStore from 'expo-secure-store';
 import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import {
@@ -986,5 +992,71 @@ export const NotesStorage = {
       }
     }
     return null;
+  },
+
+  async recordTopup(topup: CreditTopupRecord): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      await insertCreditTopup(db, topup);
+    });
+  },
+
+  async loadTopups(): Promise<CreditTopupRecord[]> {
+    const db = await getNotesDb();
+    return selectCreditTopups(db);
+  },
+
+  async recordAskNotesCharge(charge: { costMicros: number; at: number }): Promise<void> {
+    const costMicros = Math.round(charge.costMicros);
+    if (!Number.isFinite(costMicros) || costMicros <= 0) return;
+    const at = Number.isFinite(charge.at) ? Math.round(charge.at) : Date.now();
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      const row = await db.getFirstAsync<{ value: string }>(
+        'SELECT value FROM notes_kv WHERE key = ?',
+        ['pine_ask_notes_charges_v1']
+      );
+      const parsed = safeJsonParse<unknown>(row?.value, []);
+      const existing: ExtraSpendingCharge[] = Array.isArray(parsed)
+        ? (parsed as ExtraSpendingCharge[]).filter(
+            (c) =>
+              c &&
+              typeof c.id === 'string' &&
+              typeof c.costMicros === 'number' &&
+              c.costMicros > 0
+          )
+        : [];
+      const next: ExtraSpendingCharge[] = [
+        {
+          id: `ask:${at}:${existing.length}`,
+          title: 'Ask Your Notes',
+          showTitle: 'Notes Search',
+          costMicros,
+          at,
+        },
+        ...existing,
+      ].slice(0, 500);
+      await db.runAsync(UPSERT_KV_SQL, ['pine_ask_notes_charges_v1', JSON.stringify(next)]);
+    });
+  },
+
+  async loadAskNotesCharges(): Promise<ExtraSpendingCharge[]> {
+    const db = await getNotesDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM notes_kv WHERE key = ?',
+      ['pine_ask_notes_charges_v1']
+    );
+    const parsed = safeJsonParse<unknown>(row?.value, []);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as ExtraSpendingCharge[]).filter(
+      (c) =>
+        c &&
+        typeof c.id === 'string' &&
+        typeof c.costMicros === 'number' &&
+        Number.isFinite(c.costMicros) &&
+        c.costMicros > 0 &&
+        typeof c.at === 'number' &&
+        Number.isFinite(c.at)
+    );
   },
 };

@@ -51,6 +51,8 @@ export interface AppStoreServiceDeps {
   announce(text: string): void;
   /** Transaction ids already reported finished, kept across launches (`reportedFinishes.ts`). */
   finishedIds: ReportedFinishesStore;
+  /** Called once when a transaction is first credited on this device. */
+  onCredited?(transaction: AppStoreTransaction): void | Promise<void>;
 }
 
 export type AppStoreCatalog = 'loading' | 'ready' | 'unavailable';
@@ -114,7 +116,7 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     exchange: (creditKey, transaction) => deps.exchange(creditKey, transaction),
     applyBalance: (creditKey, balance) => deps.wallet.applyBalance(creditKey, balance),
     finish: (transactionId) => deps.storeKit.finishTransaction(transactionId),
-    report: (transaction, outcome) => record(transaction.transactionId, outcome),
+    report: (transaction, outcome) => record(transaction, outcome),
   });
   const reportedFinishes = createReportedFinishes(deps.finishedIds);
   let openSheets = 0;
@@ -132,7 +134,8 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     deps.announce(notice.text);
   };
 
-  const record = (transactionId: string, outcome: AppStoreCreditOutcome) => {
+  const record = (transaction: AppStoreTransaction, outcome: AppStoreCreditOutcome) => {
+    const { transactionId } = transaction;
     const waiting = state.getState().awaitingKeyIds.filter((id) => id !== transactionId);
     // A purchase reported finished already has its credits. If its StoreKit finish failed it
     // stays unfinished, and a later delivery (a retried finish, offline, the key removed, a
@@ -145,6 +148,7 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
       reportedFinishes.add(transactionId);
       if (outcome.result === 'credited') {
         state.setState((s) => ({ creditedCount: s.creditedCount + 1 }));
+        Promise.resolve(deps.onCredited?.(transaction)).catch(() => {});
       }
     }
     showNotice(noticeForCreditOutcome(outcome));

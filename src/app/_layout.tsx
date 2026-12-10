@@ -628,6 +628,10 @@ export default function RootLayout() {
                 options={{ title: 'Offline Storage', headerBackTitle: 'Back' }}
               />
               <Stack.Screen
+                name="credits"
+                options={{ title: 'Credits & Spending', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
                 name="settings/global"
                 options={{ title: 'Settings', headerBackTitle: 'More' }}
               />

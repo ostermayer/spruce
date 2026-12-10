@@ -475,6 +475,12 @@ export function NotesCreditsModal({
             setPhase('other_wallet');
             return;
           }
+          await NotesStorage.recordTopup({
+            id: `ln:${activeInv.invoiceId}`,
+            amountMicros: Math.round((res.amountUsd ?? activeInv.amountUsd) * 1_000_000),
+            method: 'lightning',
+            createdAt: Date.now(),
+          }).catch(() => {});
           await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
           const updatedWallet = await applyTopupResult({
             creditKey: invoiceKey ?? undefined,

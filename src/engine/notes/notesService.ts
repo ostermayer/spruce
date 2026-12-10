@@ -1527,6 +1527,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                   get().wallet.balanceMicros + Math.round(rec.amountUsd * 1_000_000),
                 balanceUsd: res.balanceUsd,
               });
+              await NotesStorage.recordTopup({
+                id: `ln:${rec.invoiceId}`,
+                amountMicros: Math.round((res.amountUsd ?? rec.amountUsd) * 1_000_000),
+                method: 'lightning',
+                createdAt: Date.now(),
+              }).catch(() => {});
               await NotesStorage.removePendingTopup(rec.invoiceId);
               settledCount++;
             } else if (
@@ -2705,6 +2711,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           res.updatedBalanceUsd
         );
       }
+      if (typeof res.totalCostMicros === 'number' && res.totalCostMicros > 0) {
+        await NotesStorage.recordAskNotesCharge({
+          costMicros: res.totalCostMicros,
+          at: Date.now(),
+        }).catch(() => {});
+      }
       return res;
     },
   };
@@ -2733,6 +2745,13 @@ export const appStoreCredits = createAppStoreService({
     load: () => NotesStorage.loadReportedAppStoreFinishes(),
     save: (ids) => NotesStorage.saveReportedAppStoreFinishes(ids),
   },
+  onCredited: (transaction) =>
+    NotesStorage.recordTopup({
+      id: `iap:${transaction.transactionId}`,
+      amountMicros: Math.round(nominalCreditUsd(transaction.productId) * 1_000_000),
+      method: 'app_store',
+      createdAt: Date.now(),
+    }),
 });
 
 export function useAppStoreCredits<T>(selector: (state: AppStoreCreditsState) => T): T {

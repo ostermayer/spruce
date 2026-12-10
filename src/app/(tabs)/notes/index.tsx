@@ -13,6 +13,7 @@ import {
 import { encodeShowRouteParam, LibraryShow } from '../../../engine/notes/notesLibrary';
 import { hapticSelection } from '../../../engine/utils/haptics';
 import { horizontalSafePadding } from '../../../components/layoutMath';
+import { ActionSheetModal } from '../../../components/DowncastUI';
 import { NotesCreditsModal } from '../../../components/NotesPaywallModal';
 import { BackfillPrompt } from '../../../components/notes/BackfillPrompt';
 import { CaptureEpisodePicker } from '../../../components/notes/CaptureEpisodePicker';
@@ -49,6 +50,7 @@ export default function NotesLibraryScreen() {
   const [creditsModalVisible, setCreditsModalVisible] = useState(false);
   const [creditsSuggestedUsd, setCreditsSuggestedUsd] = useState<number | undefined>(undefined);
   const [backfillVisible, setBackfillVisible] = useState(false);
+  const [settingsMenuVisible, setSettingsMenuVisible] = useState(false);
 
   const backfillAfterCreditsRef = useRef(false);
   const creditsOpenRef = useRef(false);
@@ -194,10 +196,10 @@ export default function NotesLibraryScreen() {
           </View>
           <TouchableOpacity
             hitSlop={6}
-            onPress={() => router.push('/settings/notes')}
+            onPress={() => setSettingsMenuVisible(true)}
             style={styles.headerSettingsBtn}
             accessibilityRole="button"
-            accessibilityLabel="Notes & Transcripts settings"
+            accessibilityLabel="Notes menu"
           >
             <Ionicons name="settings-outline" size={20} color={theme.colors.accent} />
           </TouchableOpacity>
@@ -332,6 +334,25 @@ export default function NotesLibraryScreen() {
         theme={theme}
         onClose={() => setCapturePickerVisible(false)}
         onNeedCredits={() => openCredits(undefined)}
+      />
+
+      <ActionSheetModal
+        visible={settingsMenuVisible}
+        title="Notes"
+        items={[
+          {
+            label: 'Credits & Spending',
+            icon: 'wallet-outline',
+            onPress: () => router.push('/credits'),
+          },
+          {
+            label: 'Notes & Transcripts Settings',
+            icon: 'settings-outline',
+            onPress: () => router.push('/settings/notes'),
+          },
+        ]}
+        onClose={() => setSettingsMenuVisible(false)}
+        theme={theme}
       />
     </View>
   );

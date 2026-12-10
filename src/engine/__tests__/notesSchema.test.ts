@@ -132,10 +132,10 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 6);
+    assert.equal(NOTES_SCHEMA_VERSION, 7);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
-    assert.deepEqual(tables.sort(), ['ad_timestamps_cache', 'episode_notes', 'notes_kv', 'personal_notes']);
+    assert.deepEqual(tables.sort(), ['ad_timestamps_cache', 'credit_topups', 'episode_notes', 'notes_kv', 'personal_notes']);
   });
 
   for (const version of [1, 2, 3, 4, 5]) {
@@ -191,7 +191,7 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 6);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
 
     const personal = {
       episodeKey: KEY(1),
