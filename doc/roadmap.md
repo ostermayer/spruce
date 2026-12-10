@@ -6,7 +6,34 @@
 - Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
 - Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip (with manual Skip Ad for possible ads), custom 0.05x playback speeds, chapters, smart and manual playlists, downloads with retention rules, swipe-to-unsubscribe, discovery (search, Top Podcasts, Browse by Category), Notes Library (Folders and Tree views), free My Notes editor, Notes & Transcripts with Credits & Spending history, Archive Mode with an Archive view, Value-for-Value zaps with unified Lightning wallet links and keysend amount confirmation, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
 - **Pricing.** The app is free on every store. Only Notes & Transcripts credits and Archive Mode charge. The one-time Zapstore unlock was removed (ADR-021).
-- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Client tests on `release/1.0.1`: `npm test` 875 passing (196 suites); notes-server 109 passing (26 suites).
+- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Client tests on `release/1.0.1`: `npm test` 880 passing (197 suites); notes-server 341 passing (69 suites across server + deploy scripts).
+
+## Handoff Checklist (2026-12-10)
+
+### Ready to Ship / Owner Actions
+- [ ] **Google Play upload:** Upload signed `.aab` at `/Volumes/WT/scratch/spruce/android-1.0.1/spruce-1.0.1-vc2-release.aab` (105 MB, `1.0.1`, `versionCode 2`, signed with `CN=Spruce, O=Null Research LLC`, `jarsigner -verify` passed).
+- [ ] **Zapstore first-time proof & publish:** GitHub Release `v1.0.1` is live at `https://github.com/ostermayer/spruce/releases/tag/v1.0.1` with signed `spruce-1.0.1-arm64-v8a.apk` (58 MB). `zsp check` passes with 0 warnings. Run `cd "/Volumes/WT/worktrees/spruce/release-1.0.1" && zsp` once to register certificate ownership proof (`2f80dc08...f20b`), then run `zsp publish -q`.
+- [ ] **Merge App PR #1:** `https://github.com/ostermayer/spruce/pull/1` (`release/1.0.1` -> `main`).
+- [ ] **iOS 1.0.1 build & App Store Connect:** Build iOS 1.0.1 (build 1) to `/Volumes/WT/scratch/spruce/build-1.0.1-1` and submit once Apple approves 1.0.0.
+- [ ] **Server PRs & live deploy (`ostermayer/spruce-server`):**
+  - Merge PR #1 (`deploy-from-github`): `https://github.com/ostermayer/spruce-server/pull/1`
+  - Merge PR #2 (`website-no-obsidian`): `https://github.com/ostermayer/spruce-server/pull/2`
+  - Merge PR #3 (`provider-routing`, 312/312 tests): `https://github.com/ostermayer/spruce-server/pull/3`
+  - Merge PR #4 (`two-model-pipeline`, 341/341 tests): `https://github.com/ostermayer/spruce-server/pull/4`
+  - Open SSH session (`ssh -fN dan@spruceapp.fm` with YubiKey touch), push Groq secret (`website/set-secret.sh GROQ_API_KEY` + `NOTES_GROQ_ZDR_CONFIRMED=1`), deploy via `website/deploy.sh --notes-server dan@spruceapp.fm`, run rollback proof and `/internal/status` check, then close SSH (`ssh -O exit dan@spruceapp.fm`).
+- [ ] **Paid two-model eval (`notes-server/scripts/evalPipeline.mjs`):** Run 10-episode comparison across provider orders (< $1 spend) once server PRs are merged and check whether FP4 hosts need reordering.
+- [ ] **Physical device smoke tests (iOS & Android):** Wallet hand-off (Wallet of Satoshi, Strike, Phoenix, Muun, Glow, Blink, Zeus keysend), background playback, rich text / Markdown My Notes editor, Markdown file sharing, swipe-to-unsubscribe while playing.
+- [ ] **Clean up worktrees after merges & deploys:** Remove `/Volumes/WT/worktrees/spruce/release-1.0.1` and `/Volumes/WT/worktrees/spruce-server/{deploy-from-github,website-no-obsidian,provider-routing,two-model-pipeline}` and scratch build artifacts once verified.
+
+### 75% Margin Accounting Action Items (Audit of 2026-12-10)
+Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightning (41.2% on Apple 15% Small Business Program, 28.6% on standard 30% Apple/Google IAP), and Archive at `$0.03/GB-mo` goes negative under shared 50% discount, 30-day grace, or egress. Before scaling traffic:
+- [ ] **Choose pricing option (Option A recommended):**
+  - **Option A (keeps retail IAP packs at `$4.99 / $9.99 / $24.99`, fair to Lightning):** Set `NOTES_MARGIN_MULTIPLIER = 4.2` (76.2% margin; 1h two-model fresh note ~$0.069), credit net-of-fee USD on Apple IAP (`$4.20 / $8.45 / $21.20` on 15% SBP, or `$3.45 / $6.95 / $17.45` on 30% standard), and raise `ARCHIVE_STORAGE_MICROS_PER_GB_MONTH` to `120_000` (`$0.12/GB-mo`, shared `$0.06/GB-mo`).
+  - **Option B (keeps full `$5 / $10 / $25` face value on IAP):** Set `NOTES_MARGIN_MULTIPLIER` to `4.8` (15% SBP) or `5.8` (30% standard) and Archive to `120_000` (SBP) or `175_000` (30% standard).
+- [ ] **Fix Archive billing leaks (`notes-server/cacheStore.mjs`, `server.mjs`):** Reduce `ARCHIVE_GRACE_PERIOD_DAYS` from 30 to 7, block `/archive/download-url` while in grace, advance grace renewals from `item.paidThroughMs` (fixes 29 days of free storage on renewal), and exclude unpaid-grace wallets from `getArchiveOwnerCount` (fixes solo payer receiving shared 50% off).
+- [ ] **Bound Super Search & pre-debits (`searchExpand.mjs`, `server.mjs`):** Lower `SEARCH_EXPAND_MODEL_CALLS_PER_WINDOW` from 600 to 60 + add a daily spend cap, size `/search-rerank` holds to request body length, and reserve `/queue` holds from the first non-open-circuit provider.
+- [ ] **Apple IAP refund defense (`appleIap.mjs`):** Implement Apple `CONSUMPTION_REQUEST` reporting and confirm `NOTES_IAP_APPLE_ALLOW_SANDBOX` is disabled after App Review.
+- [ ] **Sync client pricing constants (`src/engine/notes/notesModel.ts`, `appStorePurchases.ts`):** Update `DEFAULT_NOTES_PRICING` and `NOMINAL_CREDIT_USD` to match the chosen server config.
 
 ## Planned work
 
