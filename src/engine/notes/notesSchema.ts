@@ -91,6 +91,7 @@ const PERSONAL_NOTES_TABLE_SQL = `
     published_at INTEGER NOT NULL DEFAULT 0,
     episode_id TEXT,
     podcast_id TEXT,
+    is_private_feed INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );

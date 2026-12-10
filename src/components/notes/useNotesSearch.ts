@@ -66,8 +66,10 @@ export function useNotesSearch(notes: EpisodeNote[]) {
     if (matchedPersonal.length === 0) return spruceHits;
 
     const seenKeys = new Set(spruceHits.map((h) => h.note.episodeKey));
+    const remainingSlots = Math.max(0, 30 - spruceHits.length);
     const extra: NoteSearchHit[] = [];
     for (const p of matchedPersonal) {
+      if (extra.length >= remainingSlots) break;
       if (seenKeys.has(p.episodeKey)) continue;
       seenKeys.add(p.episodeKey);
       const existingNote = notesByKey[p.episodeKey];

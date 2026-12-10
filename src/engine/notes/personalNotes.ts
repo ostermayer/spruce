@@ -21,17 +21,17 @@ function formatIsoDate(epochMs: number): string {
 }
 
 export function isPrivatePersonalNote(
-  personal: Pick<PersonalNote, 'feedUrl'>,
+  personal: Pick<PersonalNote, 'feedUrl' | 'isPrivateFeed'>,
   authenticatedFeed = false
 ): boolean {
-  if (authenticatedFeed) return true;
+  if (authenticatedFeed || personal.isPrivateFeed) return true;
   if (!personal.feedUrl?.trim()) return false;
   return isPrivateEpisodeForNotes({ feedUrl: personal.feedUrl, mediaUrl: '' });
 }
 
 /**
  * Inserts `## My Notes\n\n<text>\n\n` before Spruce's sections (keeping YAML frontmatter
- * and the top title header valid at the start of the document when present).
+ * and the top title header intact at the start of the document when present).
  * Returns `markdown` unchanged when there is no personal text.
  */
 export function withPersonalSection(
@@ -44,23 +44,26 @@ export function withPersonalSection(
   const section = `## My Notes\n\n${body}\n\n`;
   if (!markdown.trim()) return section;
 
-  // Insert right before the first `## ` Spruce section so YAML frontmatter stays at byte 0.
-  const firstH2 = markdown.search(/\n## /);
+  // Always skip past YAML frontmatter first so frontmatter text can never be split.
+  const fmMatch = /^---\n[\s\S]*?\n---\n*/.exec(markdown);
+  const fmPrefix = fmMatch ? fmMatch[0] : '';
+  const bodyPart = fmMatch ? markdown.slice(fmPrefix.length) : markdown;
+
+  const firstH2 = bodyPart.search(/(?:^|\n)## /);
   if (firstH2 >= 0) {
-    const before = markdown.slice(0, firstH2).replace(/\n+$/, '');
-    const after = markdown.slice(firstH2 + 1);
-    return `${before}\n\n${section}${after}`;
+    const splitAt = bodyPart[firstH2] === '\n' ? firstH2 + 1 : firstH2;
+    const before = `${fmPrefix}${bodyPart.slice(0, splitAt)}`.replace(/\n+$/, '');
+    const after = bodyPart.slice(splitAt);
+    return before ? `${before}\n\n${section}${after}` : `${section}${after}`;
   }
 
-  // If frontmatter is present without `## ` sections, place My Notes right after frontmatter.
-  const fmMatch = /^---\n[\s\S]*?\n---\n*/.exec(markdown);
-  if (fmMatch) {
-    const fm = fmMatch[0].replace(/\n+$/, '');
-    const rest = markdown.slice(fmMatch[0].length).replace(/^\n+/, '');
+  if (fmPrefix) {
+    const fm = fmPrefix.replace(/\n+$/, '');
+    const rest = bodyPart.replace(/^\n+/, '');
     return rest ? `${fm}\n\n${section}${rest}` : `${fm}\n\n${section}`;
   }
 
-  return `${section}${markdown.replace(/^\n+/, '')}`;
+  return `${section}${bodyPart.replace(/^\n+/, '')}`;
 }
 
 /** Renders a complete standalone `.md` document for an episode with only personal notes. */
@@ -94,8 +97,9 @@ export function renderPersonalOnlyMarkdown(
 }
 
 /**
- * Detects Markdown syntax that TipTap StarterKit + Link cannot faithfully preserve
- * (GFM tables, footnotes, raw HTML tags, task checkboxes, or math blocks).
+ * Detects Markdown syntax that TipTap StarterKit + Link cannot faithfully preserve:
+ * GFM tables, footnotes, images, reference-style links, raw HTML tags, task checkboxes,
+ * or display math blocks.
  */
 export function hasUnsupportedRichMarkdown(markdown: string): boolean {
   if (!markdown.trim()) return false;
@@ -103,8 +107,17 @@ export function hasUnsupportedRichMarkdown(markdown: string): boolean {
   if (/^\s*\|?\s*:?-{3,}:?\s*\|/m.test(markdown)) return true;
   // Footnote references or definitions ([^1], [^note]: ...)
   if (/\[\^[^\]]+\]/.test(markdown)) return true;
-  // Raw HTML tags or comments (<div, <table, <br>, <!--, etc.)
-  if (/<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9-]*(\s[^>]*)?\/?>/.test(markdown)) return true;
+  // Markdown images (![alt](url)) - no Image extension in StarterKit
+  if (/!\[[^\]]*\]\([^)]*\)/.test(markdown)) return true;
+  // Reference-style link definitions ([id]: https://...) or usages ([text][id])
+  if (/^\s*\[[^\]]+\]:\s+\S+/m.test(markdown) || /\[[^\]]+\]\[[^\]]*\]/.test(markdown)) {
+    return true;
+  }
+  // Raw HTML comments or tags (excluding standard <https://...> and <mailto:...> autolinks)
+  const withoutAutolinks = markdown.replace(/<(?:https?:\/\/|mailto:)[^>\s]+>/gi, '');
+  if (/<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9-]*(\s[^>]*)?\/?>/.test(withoutAutolinks)) {
+    return true;
+  }
   // Task list checkboxes (- [ ] or - [x])
   if (/^\s*[-*+]\s+\[[ xX]\]\s+/m.test(markdown)) return true;
   // Display math fences ($$)

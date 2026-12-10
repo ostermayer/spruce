@@ -103,8 +103,11 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
   );
 
   const confirmDeleteNote = useCallback(
-    (note: EpisodeNote, onDeleted?: () => void) => {
-      Alert.alert('Delete Note', describeNoteDeletion(note), [
+    (note: EpisodeNote, onDeleted?: () => void, hasPersonalNotes = false) => {
+      const detail = hasPersonalNotes
+        ? `${describeNoteDeletion(note)} Your My Notes for this episode will be kept.`
+        : describeNoteDeletion(note);
+      Alert.alert('Delete Note', detail, [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
@@ -128,7 +131,7 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
   const confirmDeleteDocument = useCallback(
     (doc: LibraryDocument, onDeleted?: () => void) => {
       if (doc.note) {
-        confirmDeleteNote(doc.note, onDeleted);
+        confirmDeleteNote(doc.note, onDeleted, Boolean(doc.personal?.markdown.trim()));
       } else if (doc.personal) {
         confirmDeletePersonal(doc.personal, onDeleted);
       }

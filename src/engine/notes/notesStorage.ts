@@ -239,7 +239,8 @@ export async function ensureNoteMarkdownFile(
   others?: readonly EpisodeNote[],
   personal?: PersonalNote | null
 ): Promise<{ uri: string; filename: string; markdown: string }> {
-  if ((bookmarks && bookmarks.length > 0) || Boolean(personal?.markdown.trim())) {
+  const hasPersonal = Boolean(personal?.markdown.trim());
+  if ((bookmarks && bookmarks.length > 0) || hasPersonal) {
     return writeNoteMarkdownFile(note, bookmarks, others, personal);
   }
   const rootDir = getPineNotesDirectory();
@@ -247,13 +248,14 @@ export async function ensureNoteMarkdownFile(
   if (note.localMdFilename && !isPrivateNoteSource(note)) {
     const existing = resolveNoteFile(rootDir, note.localMdFilename).file;
     if (existing.exists) {
-      const markdown = note.notesMarkdown?.trim()
-        ? note.notesMarkdown
-        : await existing.text();
-      return { uri: existing.uri, filename: note.localMdFilename, markdown };
+      const existingText = await existing.text().catch(() => '');
+      // Regenerate if a previously deleted My Notes section still lingers in the cached file.
+      if (existingText && !existingText.includes('\n## My Notes\n')) {
+        return { uri: existing.uri, filename: note.localMdFilename, markdown: existingText };
+      }
     }
   }
-  return writeNoteMarkdownFile(note, undefined, others, personal);
+  return writeNoteMarkdownFile(note, undefined, others, null);
 }
 
 export function deleteNoteMarkdownFile(filename: string | undefined): void {
@@ -367,14 +369,26 @@ export async function moveLegacyNoteFiles(
 
 export async function syncAllReadyNotesToMarkdownFiles(
   notes: EpisodeNote[],
-  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>
+  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>,
+  personalByEpisodeKey?: Record<string, PersonalNote>
 ): Promise<{ count: number; directoryUri: string }> {
   const dir = getPineNotesDirectory();
+  let personalMap = personalByEpisodeKey;
+  if (!personalMap) {
+    const loaded = await NotesStorage.loadPersonalNotes().catch(() => [] as PersonalNote[]);
+    personalMap = {};
+    for (const p of loaded) personalMap[p.episodeKey] = p;
+  }
   let count = 0;
   for (const note of notes) {
     if (note.status !== 'ready') continue;
     try {
-      await writeNoteMarkdownFile(note, bookmarksByEpisodeKey?.[note.episodeKey], notes);
+      await writeNoteMarkdownFile(
+        note,
+        bookmarksByEpisodeKey?.[note.episodeKey],
+        notes,
+        personalMap[note.episodeKey] ?? null
+      );
       count++;
     } catch {
       // Continue syncing remaining notes

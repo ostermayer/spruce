@@ -898,7 +898,8 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
     throw new Error('No ready notes to export yet.');
   }
   const bookmarksMap = collectEpisodeBookmarksMap();
-  const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap);
+  const personalMap = usePineNotesStore.getState().personalNotes;
+  const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap, personalMap);
   const digest = generateBulkMarkdownDigest(ready, bookmarksMap);
   const dateStamp = new Date().toISOString().slice(0, 10);
   await shareMarkdownFileNative(
@@ -944,6 +945,8 @@ export interface PineNotesStoreState {
   notesByKey: Record<string, EpisodeNote>;
   /** O(1) map of `episodeKey -> PersonalNote` (free user-authored notes, separate from Spruce notes). */
   personalNotes: Record<string, PersonalNote>;
+  /** True when `personal_notes` failed to load at startup; prevents overwriting unloaded rows. */
+  personalNotesLoadFailed: boolean;
   /**
    * Authoritative exact DAI audio-hash matches (`matchType === 'audioHash'` ONLY).
    * Key presence (`Object.prototype.hasOwnProperty.call(exactAdSegmentsByAudioHash, audioHash)`)
@@ -1324,6 +1327,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     notes: [],
     notesByKey: {},
     personalNotes: {},
+    personalNotesLoadFailed: false,
     exactAdSegmentsByAudioHash: {},
     episodeAudioHashById: {},
     episodeAudioHashByKey: {},
@@ -1358,7 +1362,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             cachedSplit,
           ] = await Promise.all([
             NotesStorage.loadAllNotes(),
-            NotesStorage.loadPersonalNotes().catch(() => [] as PersonalNote[]),
+            NotesStorage.loadPersonalNotes().catch(() => null),
             NotesStorage.loadWalletState(),
             NotesStorage.loadStoredPreferences(),
             NotesStorage.loadArchivePreferences().catch(() => ({
@@ -1371,8 +1375,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
             })),
           ]);
+          const personalNotesLoadFailed = personalNotesList === null;
           const personalNotesByKey: Record<string, PersonalNote> = {};
-          for (const pn of personalNotesList) {
+          for (const pn of personalNotesList ?? []) {
             personalNotesByKey[pn.episodeKey] = pn;
           }
           const sorted = sortNotesList(notes);
@@ -1400,6 +1405,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             initialized: true,
             ...notesSlice(sorted),
             personalNotes: personalNotesByKey,
+            personalNotesLoadFailed,
             exactAdSegmentsByAudioHash: cachedSplit.byAudioHash,
             adSegmentsByKey: mergedEpisodeAds,
             wallet,
@@ -2492,40 +2498,64 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async savePersonalNote(input) {
+      if (get().personalNotesLoadFailed) {
+        throw new Error('Personal notes did not finish loading. Restart the app and try again.');
+      }
       const trimmed = input.markdown.trim();
       const existingSpruce = get().notesByKey[input.episodeKey];
       if (!trimmed) {
+        // Persist deletion to SQLite BEFORE updating store so UI never lies on disk failure.
+        await NotesStorage.deletePersonalNote(input.episodeKey);
         set((s) => {
           if (!s.personalNotes[input.episodeKey]) return s;
           const next = { ...s.personalNotes };
           delete next[input.episodeKey];
           return { personalNotes: next };
         });
-        await NotesStorage.deletePersonalNote(input.episodeKey);
         if (existingSpruce?.status === 'ready') {
           const safeNote = withLibraryPrivacy(existingSpruce);
-          writeNoteMarkdownFile(safeNote, getBookmarksForNote(safeNote), get().notes, null).catch(
-            () => {}
-          );
+          await writeNoteMarkdownFile(
+            safeNote,
+            getBookmarksForNote(safeNote),
+            get().notes,
+            null
+          ).catch(() => {});
         }
         return null;
       }
       const now = Date.now();
       const existing = get().personalNotes[input.episodeKey];
+      const isPrivateFeed = Boolean(
+        existing?.isPrivateFeed ||
+          input.isPrivateFeed ||
+          existingSpruce?.isPrivateFeed ||
+          isPersonalFeedAuthenticated({ ...input, createdAt: now, updatedAt: now }) ||
+          (input.feedUrl && isPrivateEpisodeForNotes({ feedUrl: input.feedUrl, mediaUrl: '' }))
+      );
       const record: PersonalNote = {
         ...input,
+        isPrivateFeed: isPrivateFeed || undefined,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
+      // Persist to SQLite FIRST, then commit Zustand state.
+      await NotesStorage.savePersonalNote(record);
       set((s) => ({
         personalNotes: { ...s.personalNotes, [record.episodeKey]: record },
       }));
-      await NotesStorage.savePersonalNote(record);
       if (existingSpruce?.status === 'ready') {
         const safeNote = withLibraryPrivacy(existingSpruce);
-        writeNoteMarkdownFile(safeNote, getBookmarksForNote(safeNote), get().notes, record).catch(
-          () => {}
-        );
+        const written = await writeNoteMarkdownFile(
+          safeNote,
+          getBookmarksForNote(safeNote),
+          get().notes,
+          record
+        ).catch(() => null);
+        if (written && written.filename !== existingSpruce.localMdFilename) {
+          NotesStorage.updateNoteLocalFilename(existingSpruce.episodeKey, written.filename).catch(
+            () => {}
+          );
+        }
       }
       return record;
     },

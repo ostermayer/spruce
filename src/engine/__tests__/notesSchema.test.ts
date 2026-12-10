@@ -203,6 +203,7 @@ describe('Notes database: schema and migrations', () => {
       publishedAt: 1_700_000_000_001,
       episodeId: 'ep-1',
       podcastId: 'pod-1',
+      isPrivateFeed: true,
       createdAt: 1_700_000_300_000,
       updatedAt: 1_700_000_400_000,
     };

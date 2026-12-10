@@ -142,6 +142,19 @@ describe('personalNotes', () => {
     assert.ok(standalone.includes('## My Notes'));
     assert.ok(standalone.includes('Private show thought'));
 
+    // Persisted isPrivateFeed keeps feed_url redacted even after unsubscribing from a Basic-Auth show
+    const unsubPrivateAuth = makePersonal({
+      feedUrl: 'https://members.example.com/feed.xml',
+      isPrivateFeed: true,
+      markdown: 'Auth show thought',
+    });
+    assert.equal(renderPersonalOnlyMarkdown(unsubPrivateAuth).includes('feed_url:'), false);
+
+    // Frontmatter containing a multiline `\n## ` string must never be split by withPersonalSection
+    const trickyFm = '---\ntitle: "Line 1\n## Not a heading"\n---\n\n# Ep\n\n## TL;DR\n\nBody.\n';
+    const withTricky = withPersonalSection(trickyFm, { markdown: 'My note' });
+    assert.ok(withTricky.startsWith('---\ntitle: "Line 1\n## Not a heading"\n---\n\n# Ep\n\n## My Notes'));
+
     const privateSpruce = makeNote({
       feedUrl: 'https://members.example.com/rss/42?token=SECRET123',
       mediaUrl: 'https://cdn.example.com/ep1.mp3?sig=SECRET456',
@@ -155,9 +168,11 @@ describe('personalNotes', () => {
 
   it('flags unsupported Markdown structures before switching to Rich Text', () => {
     assert.equal(hasUnsupportedRichMarkdown('## Heading\n\n**Bold** and *italic*\n\n- item 1\n- item 2'), false);
-    assert.equal(hasUnsupportedRichMarkdown('[Spruce](https://spruceapp.fm)'), false);
+    assert.equal(hasUnsupportedRichMarkdown('[Spruce](https://spruceapp.fm) and <https://spruceapp.fm>'), false);
     assert.equal(hasUnsupportedRichMarkdown('| Col A | Col B |\n| --- | --- |\n| 1 | 2 |'), true);
     assert.equal(hasUnsupportedRichMarkdown('Claim[^1]\n\n[^1]: Source'), true);
+    assert.equal(hasUnsupportedRichMarkdown('![diagram](https://example.com/a.png)'), true);
+    assert.equal(hasUnsupportedRichMarkdown('[Spruce][1]\n\n[1]: https://spruceapp.fm'), true);
     assert.equal(hasUnsupportedRichMarkdown('<details><summary>More</summary></details>'), true);
     assert.equal(hasUnsupportedRichMarkdown('- [x] Done task'), true);
     assert.equal(normalizeMarkdownForRoundTrip('a  \r\n\r\n\r\nb  '), 'a\n\nb');

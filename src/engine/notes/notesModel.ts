@@ -251,6 +251,8 @@ export interface PersonalNote {
   publishedAt: number;
   episodeId?: string;
   podcastId?: string;
+  /** True when created for a private or credentialed feed; stays private even after unsubscribe. */
+  isPrivateFeed?: boolean;
   createdAt: number;
   updatedAt: number;
 }

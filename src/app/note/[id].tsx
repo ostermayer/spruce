@@ -97,7 +97,8 @@ export default function NoteDetailScreen() {
   const storeNote = usePineNotesStore((s) =>
     s.notes.find((n) => n.id === rawId || n.episodeKey === rawId || n.episodeId === rawId)
   );
-  const personalNotesMap = usePineNotesStore((s) => s.personalNotes);
+  const personalLookupKey = storeNote?.episodeKey ?? rawId;
+  const personalNote = usePineNotesStore((s) => s.personalNotes[personalLookupKey]);
   const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
   const pollPendingJobs = usePineNotesStore((s) => s.pollPendingJobs);
   const retryNote = usePineNotesStore((s) => s.retryNote);
@@ -187,7 +188,6 @@ export default function NoteDetailScreen() {
   }, [storeNote, rawId]);
 
   const note = storeNote ?? fallbackNote;
-  const personalNote = personalNotesMap[note?.episodeKey ?? rawId];
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -646,6 +646,8 @@ export default function NoteDetailScreen() {
                   handleGetSpruceNotes().catch(() => {});
                 }}
                 accessibilityRole="button"
+                accessibilityLabel={capturingSpruce ? 'Getting Spruce notes' : 'Get Spruce notes'}
+                accessibilityHint="Uses Spruce credits"
                 accessibilityState={{ disabled: capturingSpruce, busy: capturingSpruce }}
                 style={[styles.stateActionBtn, { backgroundColor: theme.colors.accent }]}
               >
@@ -1982,7 +1984,7 @@ const styles = StyleSheet.create({
   },
   myNotesEditBtn: {
     minWidth: 44,
-    minHeight: 36,
+    minHeight: 44,
     alignItems: 'flex-end',
     justifyContent: 'center',
   },
@@ -1991,6 +1993,7 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   myNotesPromptBtn: {
-    paddingVertical: 6,
+    minHeight: 44,
+    justifyContent: 'center',
   },
 });

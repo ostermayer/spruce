@@ -228,7 +228,6 @@ export default function PlayerScreen() {
   );
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const notesList = usePineNotesStore((s) => s.notes);
-  const personalNotesMap = usePineNotesStore((s) => s.personalNotes);
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
   const insets = useSafeAreaInsets();
@@ -258,6 +257,11 @@ export default function PlayerScreen() {
   const activePlaylist = playback.activePlaylistId
     ? playlists.find((p) => p.id === playback.activePlaylistId)
     : undefined;
+
+  const activePersonalNoteKey = episode ? noteKeyForEpisode(episode, podcast) : '';
+  const hasCurrentPersonalNote = usePineNotesStore((s) =>
+    Boolean(activePersonalNoteKey && s.personalNotes[activePersonalNoteKey]?.markdown.trim())
+  );
 
   const isVideo = playback.activeMediaType === 'video';
   const hasOppositeVariant = Boolean(
@@ -1992,12 +1996,7 @@ export default function PlayerScreen() {
             <Ionicons
               name="create-outline"
               size={22}
-              color={
-                (existingEpisodeNote && personalNotesMap[existingEpisodeNote.episodeKey]) ||
-                personalNotesMap[noteKeyForEpisode(episode, podcast)]
-                  ? playerAccent
-                  : DC.textMuted
-              }
+              color={hasCurrentPersonalNote ? playerAccent : DC.textMuted}
             />
           </TouchableOpacity>
 
