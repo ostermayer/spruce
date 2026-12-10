@@ -1,6 +1,6 @@
-# App Store submission checklist (iOS 1.0.0, build 2)
+# App Store submission checklist (iOS 1.0.0, build 3)
 
-The App Store Connect steps are done by hand. This list covers what Spruce 1.0.0 (2) needs. Background: [decisions.md](decisions.md) ADR-028 (Bare Kit on V8), ADR-029 (In-App Purchase credits), ADR-030 (France and encryption).
+The App Store Connect steps are done by hand. This list covers what Spruce 1.0.0 (3) needs. Background: [decisions.md](decisions.md) ADR-028 (Bare Kit on V8), ADR-029 (In-App Purchase credits), ADR-030 (France and encryption).
 
 ## 1. URLs
 
@@ -66,7 +66,7 @@ Not collected:
 | Contact Info (name, email, phone, address, other) | No account and no in-app form that reaches us. Help & Feedback only links to spruceapp.fm. Email to support happens outside the app. The optional "Your name or @handle" field in the zap sheet (`BoostZapModal.tsx`) goes only to the creator's Lightning service, is not saved, and never reaches our server. |
 | Health & Fitness, Sensitive Info, Contacts, Browsing History | None used. |
 | Financial Info (payment, credit, other) | Apple handles In-App Purchase payments. Lightning payments come from the user's own wallet app. The server never receives card or bank data. |
-| Location | Not used. IP addresses are not stored: Caddy access logs are off (site `log { output discard }`), and the global `log default` block excludes the loggers that would write the client IP and URI (`http.log.error`, `http.handlers.reverse_proxy`, `http.stdlib`). The notes server never logs IPs. Rate limits use an in-RAM HMAC. True only after the Caddyfile is deployed (Open items). |
+| Location | Not used. IP addresses are not stored: Caddy access logs are off (site `log { output discard }`), and the global `log default` block excludes the loggers that would write the client IP and URI (`http.log.error`, `http.handlers.reverse_proxy`, `http.stdlib`). The notes server never logs IPs. Rate limits use an in-RAM HMAC. Deployed 2026-12-09. |
 | User Content (audio, photos, emails, other) | Voice search is on-device only. Bookmark labels are never sent. Note excerpts for AI-Enhanced Search are not stored by the server. Episode audio and transcripts are podcast content, not user content. |
 | Identifiers → Device ID | No advertising ID, no vendor ID sent. The Pear device ID goes only to the user's own devices. |
 | Diagnostics | No crash or analytics SDK. The diagnostic log stays on the device unless the user shares it. |
@@ -117,7 +117,7 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 
 ## 9. Build and upload
 
-1. Version 1.0.0, build 2 (`app.json`: `version` 1.0.0, `ios.buildNumber` "2").
+1. Version 1.0.0, build 3 (`app.json`: `version` 1.0.0, `ios.buildNumber` "3"). Build 2 was refused on 2026-12-09 with ITMS-90683: no `NSPhotoLibraryUsageDescription`. Spruce never asks for the photo library, but ExpoFileSystem (`ph://` asset links) and ExpoVideo reference Photos APIs, and Apple requires a purpose string for any reference. `app.json` now sets one that says Spruce does not access the library. Before each upload, list the purpose strings the binaries need: `nm -u` and `strings` on `Spruce.app/Spruce` and each `Frameworks/*` binary, looking for `PHPhotoLibrary`, `CLLocationManager`, `AVCaptureDevice`, `CNContactStore`, `EKEventStore`, `CBCentralManager` and `ATTrackingManager`.
 2. The Bare Kit engine changed to V8 (ADR-028), so regenerate the native project: `npx expo prebuild --clean`.
 3. Open `ios/Spruce.xcworkspace` in Xcode. Use automatic signing: it registers the Extended Virtual Addressing capability that V8 needs.
 4. Select **Any iOS Device**, then **Product → Archive**.
@@ -132,7 +132,7 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 - **Service provider terms.** The policy says providers may use data only to do the work for us and protect it at least as well as the policy. Confirm this against each speech-to-text, AI, hosting and storage provider's API terms (retention, no training). In the code, only the backup speech-to-text slot has a zero-data-retention gate (`NOTES_BACKUP_ZDR_CONFIRMED`).
 - **BTCPay host.** The README says BTCPay is self-hosted. The policy says only "BTCPay Server, the payment software we use". Confirm who hosts it.
 - **Who we are.** The policy names "the developer who makes Spruce". Add a legal name (the App Store seller) if you want it for GDPR.
-- **Deploy the Caddyfile.** `website/Caddyfile` now has a global `log default { exclude http.log.error http.handlers.reverse_proxy http.stdlib }`. Without it, a 502 from the notes API (`http.log.error`, ERROR for 5xx), a proxy abort mid-response (reverse_proxy "aborting with incomplete response", WARN) or a recovered panic (`http.stdlib`, ERROR) writes the request (`remote_ip`, `client_ip`, `uri` with directory search words) to journald. Run `SPRUCE_HOST=user@host website/deploy.sh --caddy`; it runs `caddy validate` before it installs. The policy's "does not record your IP address" is true only after this deploy. Side effect: Caddy no longer logs failed requests at all, so diagnose notes-server outages with `journalctl -u pine-notes`.
+- **Caddyfile deployed (2026-12-09).** `website/Caddyfile` has a global `log default { exclude http.log.error http.handlers.reverse_proxy http.stdlib }`. Without it, a 502 from the notes API (`http.log.error`, ERROR for 5xx), a proxy abort mid-response (reverse_proxy "aborting with incomplete response", WARN) or a recovered panic (`http.stdlib`, ERROR) writes the request (`remote_ip`, `client_ip`, `uri` with directory search words) to journald. It went live on 2026-12-09 with `website/deploy.sh --caddy dan@spruceapp.fm` (it runs `caddy validate` before it installs). A bare-IP request and a 404 then wrote no `remote_ip`, `client_ip` or `uri` to the journal. Side effect: Caddy no longer logs failed requests at all, so diagnose notes-server outages with `journalctl -u pine-notes`.
 - **Log retention.** Nothing in the repo sets journald retention (`website/bootstrap-server.sh` does not touch `journald.conf`), so the default size limit applies and there is no time limit. The policy says exactly that. Setting `MaxRetentionSec=` would let the policy name a number of days.
 - **Backups ignore the in-app switches for notes.** `plugins/withCloudBackup.js` always includes `SQLite/pine_notes.db*`, `pine_notes/` and `pine_notes_credit_key_v1.json` in the OS backup. On iOS the recovery key is also a non-`ThisDeviceOnly` keychain item (`AFTER_FIRST_UNLOCK`, `notesStorage.ts`), so the keychain backup carries it too, and it can survive deleting the app. The policy says both, and how to opt out.
 - **Retention set in the env.** The policy says job records last "about one day" and unpaid archives stay "30 more days". Both are env settings: `NOTES_JOB_TTL_MS` (default 24 h from the job's last update, up to 7 days; files are pruned every 30 min) and `ARCHIVE_GRACE_PERIOD_DAYS` (default 30, up to 365). Keep `/etc/pine-notes.env` at the defaults, or update the policy.
