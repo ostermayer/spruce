@@ -105,6 +105,15 @@ export function deleteImportedMediaConfirmation(fileCount: number): Confirmation
   };
 }
 
+export function unsubscribePodcastConfirmation(podcastTitle: string): ConfirmationCopy {
+  return {
+    title: 'Unsubscribe',
+    message: `Remove “${podcastTitle}” and delete its downloaded episodes?`,
+    confirmLabel: 'Unsubscribe',
+    destructive: true,
+  };
+}
+
 /**
  * Mirrors `deleteDownloadsForPodcast`: starred episodes and the episode playing now keep their
  * files, so the confirm must count only the files that will really be deleted.

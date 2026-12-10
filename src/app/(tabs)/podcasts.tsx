@@ -33,9 +33,7 @@ import { countsAsUnplayed, getBacklogIndex } from '../../engine/library/backlog'
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
 import {
   deleteImportedMediaConfirmation,
-  deleteShowDownloadsConfirmation,
-  nothingToDeleteNotice,
-  planShowDownloadDeletion,
+  unsubscribePodcastConfirmation,
 } from '../../engine/utils/confirmationCopy';
 
 const searchLibraryShows = createSearcher((p: Podcast) => ({ title: p.title, author: p.author }));
@@ -99,7 +97,6 @@ export default function PodcastsTabScreen() {
   const refreshAllPodcasts = usePineStore((s) => s.refreshAllPodcasts);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const unsubscribeFromPodcast = usePineStore((s) => s.unsubscribeFromPodcast);
-  const deleteDownloadsForPodcast = usePineStore((s) => s.deleteDownloadsForPodcast);
   const reorderPodcastPriorities = usePineStore((s) => s.reorderPodcastPriorities);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const theme = usePineTheme(settings.theme);
@@ -340,45 +337,8 @@ export default function PodcastsTabScreen() {
       handleConfirmDeleteImportedMedia(podcast);
       return;
     }
-    Alert.alert(
-      'Unsubscribe',
-      `Remove "${podcast.title}" and delete its downloaded episodes?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Unsubscribe',
-          style: 'destructive',
-          onPress: () => unsubscribeFromPodcast(podcast.id).catch(() => {}),
-        },
-      ]
-    );
-  };
-
-  const deleteShowDownloads = async (podcast: Podcast) => {
-    try {
-      const res = await deleteDownloadsForPodcast(podcast.id);
-      if (res.deletedCount === 0 && res.skippedCurrent) {
-        Alert.alert(
-          'Currently Playing',
-          'Cannot delete the currently playing episode. Switch to another episode first.'
-        );
-      }
-    } catch (err) {
-      Alert.alert('Delete Error', err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleConfirmDeleteShowDownloads = ({ podcast }: PodcastListItem) => {
-    // Read at tap time: subscribing to playback would re-render this list on every tick.
-    const { currentEpisodeId } = usePineStore.getState().playback;
-    const plan = planShowDownloadDeletion(episodes, podcast.id, currentEpisodeId);
-    if (plan.deletableCount === 0) {
-      const notice = nothingToDeleteNotice(plan);
-      Alert.alert(notice.title, notice.message);
-      return;
-    }
-    confirmAction(deleteShowDownloadsConfirmation(plan, podcast.title), () => {
-      deleteShowDownloads(podcast).catch(() => {});
+    confirmAction(unsubscribePodcastConfirmation(podcast.title), () => {
+      unsubscribeFromPodcast(podcast.id).catch(() => {});
     });
   };
 
@@ -606,18 +566,21 @@ export default function PodcastsTabScreen() {
           const { podcast } = item;
           const artUri = resolvePodcastArtwork(podcast);
           const muted = section.isPlayedSection;
-          const canSwipeDeleteDownloads =
-            !editMode && item.downloadedCount > 0 && !podcast.isImportedMedia;
+          const swipeLabel = podcast.isImportedMedia ? 'Delete All' : 'Unsubscribe';
 
           return (
             <SwipeToDeleteRow
-              enabled={canSwipeDeleteDownloads}
-              actionLabel={'Delete\nDownloads'}
+              enabled={!editMode}
+              actionLabel={swipeLabel}
               actionIcon="trash-outline"
-              actionWidth={112}
-              allowFullSwipe={false}
-              accessibilityLabel={`Delete downloads for ${podcast.title}`}
-              onAction={() => handleConfirmDeleteShowDownloads(item)}
+              actionWidth={104}
+              allowFullSwipe
+              accessibilityLabel={
+                podcast.isImportedMedia
+                  ? 'Delete all imported media'
+                  : `Unsubscribe from ${podcast.title}`
+              }
+              onAction={() => handleConfirmUnsubscribe(podcast)}
             >
               <TouchableOpacity
                 activeOpacity={editMode ? 1 : 0.65}

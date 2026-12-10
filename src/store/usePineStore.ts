@@ -2978,13 +2978,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       inFlightRefreshByPodcast.delete(podcastId);
 
       const podcastEpisodes = get().episodes.filter((e) => e.podcastId === podcastId);
+      // Stop playback first so native players release any open media files before deletion.
+      stopPlaybackOfRemovedEpisodes(podcastEpisodes);
       for (const ep of podcastEpisodes) {
         pendingDownloadClaims.delete(ep.id);
         activeDownloadTokens.delete(ep.id);
         cancelEpisodeDownload(ep.id);
         deleteLocalMediaFile(ep.localFileUri);
       }
-      stopPlaybackOfRemovedEpisodes(podcastEpisodes);
       // Leave the store before the first await, so stale refreshes and backfills see it gone.
       const plan = removePodcastFromLibrary(podcast, {
         deletedAt: options?.remoteDeletedAt ?? Date.now(),
