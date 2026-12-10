@@ -240,6 +240,8 @@ export const EMPTY_NOTES_WALLET: NotesWalletState = {
   lastSyncedAt: null,
 };
 
+export type NotesLibraryView = 'folders' | 'tree';
+
 export interface NotesPreferences {
   /** Paid notes for every episode listened to. Opt-in: off for new installs. */
   autoCaptureListened: boolean;
@@ -249,6 +251,8 @@ export interface NotesPreferences {
   excludedFeedUrls: string[];
   /** The listener has seen and accepted the cost of a manual "Capture notes" once. */
   manualCaptureCostConfirmed: boolean;
+  /** Notes tab presentation: artwork folder grid (default) or expandable tree. */
+  libraryView: NotesLibraryView;
 }
 
 export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
@@ -257,6 +261,7 @@ export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
   skipPrivateFeeds: false,
   excludedFeedUrls: [],
   manualCaptureCostConfirmed: false,
+  libraryView: 'folders',
 };
 
 /**
@@ -284,10 +289,15 @@ export function resolveStoredNotesPreferences(
     typeof stored?.autoCaptureListened === 'boolean'
       ? stored.autoCaptureListened
       : olderPaidInstall;
+  const libraryView: NotesLibraryView =
+    stored?.libraryView === 'folders' || stored?.libraryView === 'tree'
+      ? stored.libraryView
+      : 'folders';
   return {
     ...DEFAULT_NOTES_PREFERENCES,
     ...stored,
     autoCaptureListened,
+    libraryView,
     excludedFeedUrls: normalizeExcludedFeedUrls(stored?.excludedFeedUrls),
   };
 }

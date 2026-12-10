@@ -2948,6 +2948,27 @@ describe('UI-51 / X20 automatic notes are opt-in and never queue silently', () =
     assert.equal(manualCaptureStep({ hasCredits: false, costConfirmed: false }), 'capture');
     assert.equal(resolveStoredNotesPreferences(null, true).manualCaptureCostConfirmed, false);
   });
+
+  it('defaults libraryView to folders and keeps a valid saved view', () => {
+    assert.equal(resolveStoredNotesPreferences(null, false).libraryView, 'folders');
+    assert.equal(
+      resolveStoredNotesPreferences({ aiSearchEnabled: true }, false).libraryView,
+      'folders'
+    );
+    assert.equal(
+      resolveStoredNotesPreferences(
+        { libraryView: 'invalid' as unknown as 'folders' },
+        false
+      ).libraryView,
+      'folders'
+    );
+    const saved = resolveStoredNotesPreferences({ libraryView: 'tree' }, false);
+    const roundTripped = resolveStoredNotesPreferences(
+      JSON.parse(JSON.stringify(saved)),
+      false
+    );
+    assert.equal(roundTripped.libraryView, 'tree');
+  });
 });
 
 describe('Skip Private Feeds uses the shared feed privacy rules', () => {
