@@ -155,6 +155,7 @@ export interface EpisodeNote {
   tags: string[];
   transcript: NoteTranscriptSegment[];
   adSegments?: NoteAdSegment[];
+  possibleAdSegments?: NoteAdSegment[];
   /** Optional 64-char hex O(1) audio fingerprint hash for exact DAI ad-timestamp matching. */
   audioHash?: string;
   notesMarkdown: string;
@@ -429,6 +430,7 @@ export interface AdTimestampsLookupResult {
   hit: boolean;
   matchType?: 'audioHash' | 'episodeKey';
   adSegments: NoteAdSegment[];
+  possibleAdSegments?: NoteAdSegment[];
   updatedAt?: number;
 }
 
@@ -447,6 +449,7 @@ export interface ServerNoteContent {
   tags: string[];
   transcript: NoteTranscriptSegment[];
   adSegments?: NoteAdSegment[];
+  possibleAdSegments?: NoteAdSegment[];
   notesMarkdown: string;
   provider?: string;
   createdAt?: number;
@@ -3536,6 +3539,12 @@ export function normalizeServerNotePayload(
     durationSec,
     'ai'
   );
+  const rawPossibleAdSegments =
+    src.possibleAdSegments ?? src.possible_ad_segments;
+  const possibleAdSegments =
+    rawPossibleAdSegments !== undefined
+      ? normalizeAdSegments(rawPossibleAdSegments, durationSec, 'ai')
+      : undefined;
   const cleanTranscript = stripAdSegmentsFromTranscript(
     normalizeTranscriptSegments(src.transcript),
     adSegments
@@ -3559,6 +3568,7 @@ export function normalizeServerNotePayload(
     tags: toStringArray(src.tags),
     transcript: cleanTranscript,
     adSegments,
+    ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
     notesMarkdown:
       typeof src.notesMarkdown === 'string'
         ? src.notesMarkdown
@@ -4276,6 +4286,12 @@ export async function lookupAdTimestampsApi(params: {
     params.durationSec,
     'ai'
   );
+  const rawPossibleAdSegments =
+    j.possibleAdSegments ?? j.possible_ad_segments;
+  const possibleAdSegments =
+    rawPossibleAdSegments !== undefined
+      ? normalizeAdSegments(rawPossibleAdSegments, params.durationSec, 'ai')
+      : undefined;
   const matchType =
     j.matchType === 'audioHash' || j.matchType === 'episodeKey' ? j.matchType : undefined;
   const updatedAt =
@@ -4289,6 +4305,7 @@ export async function lookupAdTimestampsApi(params: {
     hit: Boolean(j.hit),
     matchType,
     adSegments,
+    ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
     updatedAt,
   };
 }
@@ -4933,6 +4950,14 @@ export function applyServerNoteToLocal(
           'ai'
         )
       : existing.adSegments;
+  const mergedPossibleAdSegments =
+    server.possibleAdSegments !== undefined
+      ? normalizeAdSegments(
+          server.possibleAdSegments,
+          resolvedDuration || undefined,
+          'ai'
+        )
+      : existing.possibleAdSegments;
   const cleanTranscript = stripAdSegmentsFromTranscript(
     server.transcript,
     mergedAdSegments
@@ -4958,6 +4983,9 @@ export function applyServerNoteToLocal(
     tags: server.tags,
     transcript: cleanTranscript,
     adSegments: mergedAdSegments,
+    ...(mergedPossibleAdSegments !== undefined
+      ? { possibleAdSegments: mergedPossibleAdSegments }
+      : {}),
     costMicros: server.costMicros ?? existing.costMicros,
     cachedHit: server.cachedHit ?? existing.cachedHit,
     updatedAt: now,

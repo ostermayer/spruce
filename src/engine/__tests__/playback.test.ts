@@ -590,7 +590,7 @@ describe('smart skip (E47, E48, E49, E50)', () => {
   });
 
   it('keeps a precise AI boundary when a sponsor chapter overlaps it', () => {
-    const segments = resolveEpisodeAdSegments({
+    const { autoSkip: segments } = resolveEpisodeAdSegments({
       aiSegments: [{ startSec: 100, endSec: 130, confidence: 0.9 }],
       chapters: [chapter('c0', 0, 'Intro'), chapter('c1', 100, 'Sponsor: Acme'), chapter('c2', 300, 'Interview')],
       durationSec: 3600,
@@ -625,7 +625,7 @@ describe('smart skip (E47, E48, E49, E50)', () => {
   });
 
   it('never joins a sure ad chapter with an unsure neighbour into one auto-skip', () => {
-    const segments = resolveEpisodeAdSegments({
+    const { autoSkip: segments } = resolveEpisodeAdSegments({
       chapters: [
         chapter('c0', 0, 'Intro'),
         chapter('c1', 60, 'Ad break'),
@@ -650,7 +650,7 @@ describe('smart skip (E47, E48, E49, E50)', () => {
   });
 
   it('keeps ads apart when real content sits between them', () => {
-    const apart = resolveEpisodeAdSegments({
+    const { autoSkip: apart } = resolveEpisodeAdSegments({
       aiSegments: [
         { startSec: 100, endSec: 130, confidence: 0.9 },
         { startSec: 132.5, endSec: 160, confidence: 0.9 },
@@ -658,7 +658,7 @@ describe('smart skip (E47, E48, E49, E50)', () => {
       durationSec: 3600,
     });
     assert.equal(apart.length, 2);
-    const touching = resolveEpisodeAdSegments({
+    const { autoSkip: touching } = resolveEpisodeAdSegments({
       aiSegments: [
         { startSec: 100, endSec: 130, confidence: 0.9 },
         { startSec: 130.3, endSec: 160, confidence: 0.9 },

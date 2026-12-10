@@ -102,6 +102,7 @@
     "src/engine/__tests__/native.test.ts",
     "src/engine/__tests__/sync.test.ts",
     "src/engine/__tests__/playback.test.ts",
+    "src/engine/__tests__/smartSkip.test.ts",
     "src/engine/__tests__/speedSteps.test.ts",
     "src/engine/__tests__/search.test.ts",
     "src/engine/__tests__/captureServerStep.test.ts",

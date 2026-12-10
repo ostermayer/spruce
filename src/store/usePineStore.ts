@@ -1757,7 +1757,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ? resolveEpisodeAdSegments({
               aiSegments: exactAdSegs,
               durationSec: effectiveDurationMs / 1000,
-            })
+            }).autoSkip
           : [];
     } else {
       const aiSegments: SmartSkipRawSegment[] = [];
@@ -1773,7 +1773,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         chapters: episode.chapters,
         transcript: matchingNote?.transcript,
         durationSec: effectiveDurationMs / 1000,
-      });
+      }).autoSkip;
     }
 
     smartSkipCacheKey = cacheKey;

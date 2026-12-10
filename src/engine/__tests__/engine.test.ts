@@ -2445,7 +2445,7 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(trAds[0].source, 'transcript');
 
     // 3. Resolution merges AI + chapters cleanly, drops low-confidence (< 0.75) AI segments, prefers AI source
-    const resolved = resolveEpisodeAdSegments({
+    const { autoSkip: resolved } = resolveEpisodeAdSegments({
       aiSegments: [
         { startSec: 118, endSec: 196, sponsor: 'Acme Coffee', confidence: 0.96, source: 'ai' },
         { startSec: 500, endSec: 540, sponsor: 'Uncertain Mention', confidence: 0.52, source: 'ai' },
@@ -2955,7 +2955,7 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
   });
 
   it('keeps undone/rewound Smart Skip ad ranges dismissed even when AI boundaries shift slightly on refresh', () => {
-    const initialSegments = resolveEpisodeAdSegments({
+    const { autoSkip: initialSegments } = resolveEpisodeAdSegments({
       aiSegments: [
         { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 },
         { startSec: 600, endSec: 645, sponsor: 'CloudHost', confidence: 0.9 },
@@ -2971,7 +2971,7 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     ];
 
     // Later, AI ad timestamps update slightly (118s-168s instead of 120s-165s -> brand-new key!)
-    const updatedSegments = resolveEpisodeAdSegments({
+    const { autoSkip: updatedSegments } = resolveEpisodeAdSegments({
       aiSegments: [
         { startSec: 118, endSec: 168, sponsor: 'AcmeVPN', confidence: 0.96 },
         { startSec: 600, endSec: 645, sponsor: 'CloudHost', confidence: 0.9 },
