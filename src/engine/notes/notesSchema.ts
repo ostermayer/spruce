@@ -114,10 +114,19 @@ async function createNotesSchema(db: NotesDatabase): Promise<void> {
  * Adds a column to `episode_notes` unless it is there: a migration that ran before its
  * `user_version` was written runs again on the next launch.
  */
-async function addNoteColumnIfMissing(db: NotesDatabase, column: string, definition: string): Promise<void> {
-  const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(episode_notes)', []);
+async function addColumnIfMissing(
+  db: NotesDatabase,
+  table: 'episode_notes' | 'personal_notes',
+  column: string,
+  definition: string
+): Promise<void> {
+  const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`, []);
   if (columns.some((c) => c.name === column)) return;
-  await db.execAsync(`ALTER TABLE episode_notes ADD COLUMN ${column} ${definition};`);
+  await db.execAsync(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+}
+
+function addNoteColumnIfMissing(db: NotesDatabase, column: string, definition: string): Promise<void> {
+  return addColumnIfMissing(db, 'episode_notes', column, definition);
 }
 
 interface MigrationStep {
@@ -134,7 +143,13 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
   { version: 4, migrate: (db) => addNoteColumnIfMissing(db, 'is_private_feed', 'INTEGER') },
   // NULL: a public note, or one made before its private source was recorded.
   { version: 5, migrate: (db) => addNoteColumnIfMissing(db, 'private_source_hash', 'TEXT') },
-  { version: 6, migrate: (db) => db.execAsync(PERSONAL_NOTES_TABLE_SQL) },
+  {
+    version: 6,
+    migrate: async (db) => {
+      await db.execAsync(PERSONAL_NOTES_TABLE_SQL);
+      await addColumnIfMissing(db, 'personal_notes', 'is_private_feed', 'INTEGER NOT NULL DEFAULT 0');
+    },
+  },
 ];
 
 /** The database's schema version (`PRAGMA user_version`); 0 for a new database. */

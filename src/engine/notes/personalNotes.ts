@@ -103,6 +103,8 @@ export function renderPersonalOnlyMarkdown(
  */
 export function hasUnsupportedRichMarkdown(markdown: string): boolean {
   if (!markdown.trim()) return false;
+  // Leading YAML frontmatter block
+  if (/^---\n[\s\S]*?\n---(?:\n|$)/.test(markdown.trimStart())) return true;
   // GFM table separator row (e.g. | --- | --- | or --- | ---)
   if (/^\s*\|?\s*:?-{3,}:?\s*\|/m.test(markdown)) return true;
   // Footnote references or definitions ([^1], [^note]: ...)

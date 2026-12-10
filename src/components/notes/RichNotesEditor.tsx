@@ -224,6 +224,7 @@ export default function RichNotesEditor({
           aria-pressed={Boolean(editor?.isActive('bold'))}
           style={btnStyle(Boolean(editor?.isActive('bold')))}
           onMouseDown={keepFocus}
+          onPointerDown={keepFocus}
           onClick={() => editor?.chain().focus().toggleBold().run()}
         >
           B
@@ -234,6 +235,7 @@ export default function RichNotesEditor({
           aria-pressed={Boolean(editor?.isActive('italic'))}
           style={{ ...btnStyle(Boolean(editor?.isActive('italic'))), fontStyle: 'italic' }}
           onMouseDown={keepFocus}
+          onPointerDown={keepFocus}
           onClick={() => editor?.chain().focus().toggleItalic().run()}
         >
           I
@@ -244,6 +246,7 @@ export default function RichNotesEditor({
           aria-pressed={Boolean(editor?.isActive('heading', { level: 2 }))}
           style={btnStyle(Boolean(editor?.isActive('heading', { level: 2 })))}
           onMouseDown={keepFocus}
+          onPointerDown={keepFocus}
           onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}
         >
           H
@@ -254,6 +257,7 @@ export default function RichNotesEditor({
           aria-pressed={Boolean(editor?.isActive('bulletList'))}
           style={btnStyle(Boolean(editor?.isActive('bulletList')))}
           onMouseDown={keepFocus}
+          onPointerDown={keepFocus}
           onClick={() => editor?.chain().focus().toggleBulletList().run()}
         >
           • List
@@ -264,6 +268,7 @@ export default function RichNotesEditor({
           aria-pressed={Boolean(editor?.isActive('orderedList'))}
           style={btnStyle(Boolean(editor?.isActive('orderedList')))}
           onMouseDown={keepFocus}
+          onPointerDown={keepFocus}
           onClick={() => editor?.chain().focus().toggleOrderedList().run()}
         >
           1. List
@@ -274,6 +279,7 @@ export default function RichNotesEditor({
           aria-pressed={Boolean(editor?.isActive('link') || linkBarOpen)}
           style={btnStyle(Boolean(editor?.isActive('link') || linkBarOpen))}
           onMouseDown={keepFocus}
+          onPointerDown={keepFocus}
           onClick={openOrRemoveLink}
         >
           Link

@@ -65,6 +65,7 @@ import {
   exchangeIapTopupApi,
   formatTimestampSec,
   generateBulkMarkdownDigest,
+  generateObsidianMarkdown,
   getArchiveDownloadUrlApi,
   getNotesApiUrl,
   getNotesWalletBalanceApi,
@@ -113,7 +114,7 @@ import {
   writeNoteMarkdownFile,
 } from './notesStorage';
 import { noteFileName, splitNotePath } from './noteFilePaths';
-import { renderPersonalOnlyMarkdown } from './personalNotes';
+import { renderPersonalOnlyMarkdown, withPersonalSection } from './personalNotes';
 
 export * from './notesModel';
 export {
@@ -893,22 +894,49 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   directoryUri: string;
 }> {
   // A show saved with a login keeps its feed and audio URLs out of the shared file too.
+  const storeState = usePineNotesStore.getState();
+  if (storeState.personalNotesLoadFailed) {
+    throw new Error('Personal notes did not finish loading. Restart Spruce before exporting.');
+  }
+  const personalMap = storeState.personalNotes;
   const ready = notes.filter((n) => n.status === 'ready').map(withLibraryPrivacy);
-  if (ready.length === 0) {
+  const readyKeys = new Set(ready.map((n) => n.episodeKey));
+  const standalonePersonal = Object.values(personalMap).filter(
+    (p) => p.markdown.trim() && !readyKeys.has(p.episodeKey)
+  );
+  if (ready.length === 0 && standalonePersonal.length === 0) {
     throw new Error('No ready notes to export yet.');
   }
   const bookmarksMap = collectEpisodeBookmarksMap();
-  const personalMap = usePineNotesStore.getState().personalNotes;
   const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap, personalMap);
-  const digest = generateBulkMarkdownDigest(ready, bookmarksMap);
+  const readyWithPersonal = ready.map((n) => {
+    const personal = personalMap[n.episodeKey];
+    if (!personal?.markdown.trim()) return n;
+    return {
+      ...n,
+      notesMarkdown: withPersonalSection(
+        n.notesMarkdown || generateObsidianMarkdown(n, bookmarksMap[n.episodeKey]),
+        personal
+      ),
+    };
+  });
+  const spruceDigest =
+    readyWithPersonal.length > 0
+      ? generateBulkMarkdownDigest(readyWithPersonal, bookmarksMap)
+      : '';
+  const personalBlocks = standalonePersonal.map((p) =>
+    renderPersonalOnlyMarkdown(p, { isPrivate: isPersonalFeedAuthenticated(p) })
+  );
+  const digest = [spruceDigest, ...personalBlocks].filter(Boolean).join('\n\n---\n\n');
+  const totalCount = ready.length + standalonePersonal.length;
   const dateStamp = new Date().toISOString().slice(0, 10);
   await shareMarkdownFileNative(
     `spruce-notes-export-${dateStamp}.md`,
     digest,
-    `Export All ${ready.length} Notes & Transcripts (.md)`
+    `Export All ${totalCount} Notes (.md)`
   );
   return {
-    exportedCount: ready.length,
+    exportedCount: totalCount,
     directoryUri: synced.directoryUri,
   };
 }

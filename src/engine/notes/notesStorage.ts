@@ -251,7 +251,8 @@ export async function ensureNoteMarkdownFile(
       const existingText = await existing.text().catch(() => '');
       // Regenerate if a previously deleted My Notes section still lingers in the cached file.
       if (existingText && !existingText.includes('\n## My Notes\n')) {
-        return { uri: existing.uri, filename: note.localMdFilename, markdown: existingText };
+        const markdown = note.notesMarkdown?.trim() ? note.notesMarkdown : existingText;
+        return { uri: existing.uri, filename: note.localMdFilename, markdown };
       }
     }
   }
