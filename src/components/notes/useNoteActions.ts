@@ -1,0 +1,257 @@
+import { useCallback, useState } from 'react';
+import { Alert } from 'react-native';
+import { router } from 'expo-router';
+import {
+  EpisodeNote,
+  exportAllNotesMarkdown,
+  exportAudioClipMp3,
+  NoteAudioClip,
+  NotesApiError,
+  playClipFromNote,
+  playOrRedownloadFromNote,
+  shareNoteMarkdownFile,
+  usePineNotesStore,
+} from '../../engine/notes/notesService';
+import { hapticImpact, hapticNotification } from '../../engine/utils/haptics';
+import { confirmNotesCaptureCost } from '../confirmNotesCapture';
+
+function describeNoteDeletion(note: EpisodeNote): string {
+  if (note.status === 'ready') {
+    return `Permanently remove the saved note, transcript, and .md file for "${note.episodeTitle}"?`;
+  }
+  if (note.status === 'queued' || note.status === 'processing') {
+    return `Remove "${note.episodeTitle}" from your notes? Notes already being made are still charged.`;
+  }
+  return `Remove "${note.episodeTitle}" from your notes?`;
+}
+
+/** Shared note actions across Folders, Tree, Show detail, Processing, and Search views. */
+export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
+  const retryNote = usePineNotesStore((s) => s.retryNote);
+  const deleteNote = usePineNotesStore((s) => s.deleteNote);
+
+  const [exportingAll, setExportingAll] = useState(false);
+  const [exportingClipKey, setExportingClipKey] = useState<string | null>(null);
+
+  const openNote = useCallback((note: EpisodeNote) => {
+    router.push(`/note/${encodeURIComponent(note.id)}`);
+  }, []);
+
+  const shareNoteMarkdown = useCallback((note: EpisodeNote) => {
+    shareNoteMarkdownFile(note).catch((err) =>
+      Alert.alert('Export Error', err instanceof Error ? err.message : String(err))
+    );
+  }, []);
+
+  const confirmDeleteNote = useCallback(
+    (note: EpisodeNote, onDeleted?: () => void) => {
+      Alert.alert('Delete Note', describeNoteDeletion(note), [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            deleteNote(note.episodeKey)
+              .then(() => {
+                hapticNotification();
+                onDeleted?.();
+              })
+              .catch((err) =>
+                Alert.alert('Delete Failed', err instanceof Error ? err.message : String(err))
+              );
+          },
+        },
+      ]);
+    },
+    [deleteNote]
+  );
+
+  const retryFailedNote = useCallback(
+    (note: EpisodeNote) => {
+      const run = async () => {
+        if (!(await confirmNotesCaptureCost(note))) return;
+        await retryNote(note.episodeKey);
+      };
+      run().catch((err) => {
+        if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+          onNeedCredits(undefined);
+        } else {
+          Alert.alert('Retry Failed', err instanceof Error ? err.message : String(err));
+        }
+      });
+    },
+    [retryNote, onNeedCredits]
+  );
+
+  const exportAllMarkdown = useCallback(async (notes: EpisodeNote[], readyCount: number) => {
+    if (readyCount === 0) {
+      Alert.alert('Nothing to Export', 'Generate or capture at least one ready note first.');
+      return;
+    }
+    setExportingAll(true);
+    try {
+      const res = await exportAllNotesMarkdown(notes);
+      hapticNotification();
+      Alert.alert(
+        'Markdown Export Ready',
+        `Saved ${res.exportedCount} individual .md file${
+          res.exportedCount === 1 ? '' : 's'
+        } and opened the share sheet.`
+      );
+    } catch (err) {
+      Alert.alert(
+        'Export Error',
+        err instanceof Error ? err.message : 'Could not export Markdown files.'
+      );
+    } finally {
+      setExportingAll(false);
+    }
+  }, []);
+
+  const playOrRedownload = useCallback(
+    async (note: EpisodeNote, mode: 'play' | 'download', startPositionSec?: number) => {
+      try {
+        const res = await playOrRedownloadFromNote(note, { mode, startPositionSec });
+        if (res.action === 'played') {
+          router.push('/player');
+          return;
+        }
+        if (res.action === 'downloaded') {
+          hapticNotification();
+          Alert.alert('Download Started', `Redownloading "${note.episodeTitle}"…`);
+          return;
+        }
+        if (res.action === 'already_downloaded') {
+          Alert.alert('Already Downloaded', `"${note.episodeTitle}" is already on this device.`);
+          return;
+        }
+        if (res.action === 'needs_resubscribe') {
+          Alert.alert(
+            'Redownload Episode',
+            res.message ||
+              `Re-subscribe to "${note.podcastTitle}" to ${
+                mode === 'download' ? 'redownload' : 'play'
+              } this episode in Spruce?`,
+            [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: mode === 'download' ? 'Re-Subscribe & Download' : 'Re-Subscribe & Play',
+                onPress: async () => {
+                  try {
+                    const retry = await playOrRedownloadFromNote(note, {
+                      mode,
+                      startPositionSec,
+                      allowResubscribe: true,
+                    });
+                    if (retry.action === 'played') router.push('/player');
+                    else if (retry.action === 'downloaded') {
+                      Alert.alert('Download Started', `Redownloading "${note.episodeTitle}"…`);
+                    }
+                  } catch (innerErr) {
+                    Alert.alert(
+                      'Episode Unavailable',
+                      innerErr instanceof Error ? innerErr.message : String(innerErr)
+                    );
+                  }
+                },
+              },
+            ]
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (mode === 'download' && msg.toLowerCase().includes('wi-fi')) {
+          Alert.alert('Wi-Fi Only Downloads', msg, [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Download Anyway',
+              onPress: () => {
+                playOrRedownloadFromNote(note, {
+                  mode: 'download',
+                  bypassWifiCheck: true,
+                }).catch(() => {});
+              },
+            },
+          ]);
+          return;
+        }
+        Alert.alert('Action Failed', msg);
+      }
+    },
+    []
+  );
+
+  const playClip = useCallback(async (note: EpisodeNote, clip: NoteAudioClip) => {
+    try {
+      const res = await playClipFromNote(note, clip.startSec, clip.endSec);
+      if (res.action === 'played') {
+        hapticImpact();
+        router.push('/player');
+        return;
+      }
+      if (res.action === 'needs_resubscribe') {
+        Alert.alert(
+          'Play Audio Clip',
+          res.message || `Re-subscribe to "${note.podcastTitle}" to play this audio clip in Spruce?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Re-Subscribe & Play Clip',
+              onPress: async () => {
+                try {
+                  const retry = await playClipFromNote(note, clip.startSec, clip.endSec, {
+                    allowResubscribe: true,
+                  });
+                  if (retry.action === 'played') router.push('/player');
+                } catch (innerErr) {
+                  Alert.alert(
+                    'Clip Unavailable',
+                    innerErr instanceof Error ? innerErr.message : String(innerErr)
+                  );
+                }
+              },
+            },
+          ]
+        );
+      }
+    } catch (err) {
+      Alert.alert('Clip Playback Error', err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const shareClipMp3 = useCallback(
+    async (note: EpisodeNote, clip: NoteAudioClip) => {
+      const clipId = `${note.episodeKey}:${clip.startSec}-${clip.endSec}`;
+      setExportingClipKey(clipId);
+      try {
+        await exportAudioClipMp3(note, clip);
+        hapticNotification();
+      } catch (err) {
+        if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+          onNeedCredits(undefined);
+        } else {
+          Alert.alert(
+            'Clip Export Error',
+            err instanceof Error ? err.message : 'Could not export audio clip.'
+          );
+        }
+      } finally {
+        setExportingClipKey(null);
+      }
+    },
+    [onNeedCredits]
+  );
+
+  return {
+    openNote,
+    shareNoteMarkdown,
+    confirmDeleteNote,
+    retryFailedNote,
+    exportAllMarkdown,
+    playOrRedownload,
+    playClip,
+    shareClipMp3,
+    exportingAll,
+    exportingClipKey,
+  };
+}

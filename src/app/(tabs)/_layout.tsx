@@ -181,7 +181,7 @@ export default function TabsLayout() {
       <Tabs.Screen name="playlists" options={{ title: 'Playlists' }} />
       <Tabs.Screen name="add" options={{ title: 'Add Podcasts' }} />
       <Tabs.Screen name="downloads" options={{ title: 'Downloads' }} />
-      <Tabs.Screen name="notes" options={{ title: 'Notes' }} />
+      <Tabs.Screen name="notes" options={{ title: 'Notes', headerShown: false }} />
       <Tabs.Screen name="more" options={{ title: 'More' }} />
     </Tabs>
   );
