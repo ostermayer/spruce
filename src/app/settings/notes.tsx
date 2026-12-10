@@ -11,7 +11,7 @@ import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
-import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { ActionSheetModal, GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
 import {
@@ -53,6 +53,7 @@ export default function NotesSettingsScreen() {
   const setPodcastExcluded = usePineNotesStore((s) => s.setPodcastExcluded);
 
   const [creditsModalVisible, setCreditsModalVisible] = useState(false);
+  const [editorSheetVisible, setEditorSheetVisible] = useState(false);
   const [podcastFilter, setPodcastFilter] = useState('');
 
   useLayoutEffect(() => {
@@ -155,6 +156,23 @@ export default function NotesSettingsScreen() {
                 </Text>
               </View>
             }
+            isLast
+            theme={theme}
+          />
+        </GroupedSection>
+
+        {/* MY NOTES EDITOR */}
+        <GroupedSection
+          title="My Notes"
+          footer="Your own notes are always free, stored on this device, and included when you share or copy Markdown."
+          theme={theme}
+        >
+          <SettingsRow
+            icon="create-outline"
+            title="Editor"
+            value={preferences.editorMode === 'markdown' ? 'Markdown' : 'Rich Text'}
+            onPress={() => setEditorSheetVisible(true)}
+            showChevron
             isLast
             theme={theme}
           />
@@ -389,6 +407,33 @@ export default function NotesSettingsScreen() {
         visible={creditsModalVisible}
         theme={theme}
         onClose={() => setCreditsModalVisible(false)}
+      />
+
+      <ActionSheetModal
+        visible={editorSheetVisible}
+        title="Default Editor"
+        items={[
+          {
+            label: 'Rich Text',
+            subtitle: 'Formatting toolbar for bold, italic, headings, lists, and links',
+            icon: 'create-outline',
+            selected: preferences.editorMode !== 'markdown',
+            onPress: () => {
+              updatePreferences({ editorMode: 'rich' }).catch(() => {});
+            },
+          },
+          {
+            label: 'Markdown',
+            subtitle: 'Plain text Markdown editor',
+            icon: 'document-text-outline',
+            selected: preferences.editorMode === 'markdown',
+            onPress: () => {
+              updatePreferences({ editorMode: 'markdown' }).catch(() => {});
+            },
+          },
+        ]}
+        onClose={() => setEditorSheetVisible(false)}
+        theme={theme}
       />
     </View>
   );

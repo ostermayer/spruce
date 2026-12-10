@@ -1,0 +1,87 @@
+{
+  "wallets": [
+    {
+      "id": "default",
+      "name": "Default Wallet",
+      "scheme": "lightning",
+      "invoiceUrl": "lightning:{invoice}",
+      "keysend": true,
+      "verified": "source"
+    },
+    {
+      "id": "phoenix",
+      "name": "Phoenix",
+      "scheme": "phoenix",
+      "invoiceUrl": "phoenix:lightning:{invoice}",
+      "androidPackage": "fr.acinq.phoenix.mainnet",
+      "verified": "source"
+    },
+    {
+      "id": "zeusln",
+      "name": "Zeus",
+      "scheme": "zeusln",
+      "invoiceUrl": "zeusln:lightning:{invoice}",
+      "androidPackage": "app.zeusln.zeus",
+      "keysend": true,
+      "verified": "source"
+    },
+    {
+      "id": "muun",
+      "name": "Muun",
+      "scheme": "muun",
+      "invoiceUrl": "muun:{invoice}",
+      "androidPackage": "io.muun.apollo",
+      "verified": "source"
+    },
+    {
+      "id": "glow",
+      "name": "Glow",
+      "scheme": "glow",
+      "invoiceUrl": "glow:{invoice}",
+      "verified": "source"
+    },
+    {
+      "id": "blink",
+      "name": "Blink",
+      "scheme": "blink",
+      "invoiceUrl": "blink://{invoice}",
+      "androidPackage": "com.galoyapp",
+      "verified": "source"
+    },
+    {
+      "id": "alby",
+      "name": "Alby Go",
+      "scheme": "alby",
+      "invoiceUrl": "alby:lightning:{invoice}",
+      "androidPackage": "com.getalby.mobile",
+      "verified": "source"
+    },
+    {
+      "id": "walletofsatoshi",
+      "name": "Wallet of Satoshi",
+      "scheme": "walletofsatoshi",
+      "invoiceUrl": "walletofsatoshi:lightning:{invoice}",
+      "androidPackage": "com.livingroomofsatoshi.wallet",
+      "verified": "device-test"
+    },
+    {
+      "id": "strike",
+      "name": "Strike",
+      "scheme": "strike",
+      "invoiceUrl": "strike:lightning:{invoice}",
+      "androidPackage": "zapsolutions.strike",
+      "verified": "device-test"
+    },
+    {
+      "id": "bluewallet",
+      "name": "BlueWallet",
+      "scheme": "bluewallet",
+      "invoiceUrl": "bluewallet:lightning:{invoice}",
+      "androidPackage": "io.bluewallet.bluewallet",
+      "verified": "source"
+    }
+  ],
+  "extraQuerySchemes": [
+    "bitcoin"
+  ]
+}

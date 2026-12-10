@@ -14,9 +14,14 @@ import { feedIdentity, showTitleIdentity } from './archiveLibrary';
 import { ArchivedEpisodeItem } from './notesModel';
 
 export const UNKNOWN_SHOW_TITLE = 'Unknown show';
-const UNKNOWN_SHOW_KEY = 'unknown';
+export const UNKNOWN_SHOW_KEY = 'unknown';
 const FEED_KEY_PREFIX = 'feed:';
 const TITLE_KEY_PREFIX = 'title:';
+
+export interface ShowSource {
+  feedUrl?: string;
+  podcastTitle?: string;
+}
 
 export interface ArchiveShow {
   /** Library show ID, else feed, else title. Changes only if the show joins or leaves the library. */
@@ -37,13 +42,13 @@ export function foldForSearch(text: string | undefined): string {
   return text ? normalizeSearchText(text) : '';
 }
 
-interface LibraryShows {
+export interface LibraryShows {
   byFeed: Map<string, Podcast>;
   /** Null when two library shows share the title, so neither is guessed. */
   byTitle: Map<string, Podcast | null>;
 }
 
-function indexLibraryShows(podcasts: readonly Podcast[]): LibraryShows {
+export function indexLibraryShows(podcasts: readonly Podcast[]): LibraryShows {
   const byFeed = new Map<string, Podcast>();
   const byTitle = new Map<string, Podcast | null>();
   for (const podcast of podcasts) {
@@ -60,18 +65,27 @@ function indexLibraryShows(podcasts: readonly Podcast[]): LibraryShows {
  * By feed, else by a unique title. A copy whose feed is not in the library stays apart even
  * when a library show has its title: two feeds may share a name.
  */
-function libraryShowFor(item: ArchivedEpisodeItem, library: LibraryShows): Podcast | undefined {
-  const feed = feedIdentity(item.feedUrl);
+function libraryShowFor(source: ShowSource, library: LibraryShows): Podcast | undefined {
+  const feed = feedIdentity(source.feedUrl);
   if (feed) return library.byFeed.get(feed);
-  return library.byTitle.get(showTitleIdentity(item.podcastTitle)) ?? undefined;
+  return library.byTitle.get(showTitleIdentity(source.podcastTitle)) ?? undefined;
 }
 
-function showKeyFor(item: ArchivedEpisodeItem, podcast: Podcast | undefined): string {
+function showKeyFor(source: ShowSource, podcast: Podcast | undefined): string {
   if (podcast) return `show:${podcast.id}`;
-  const feed = feedIdentity(item.feedUrl);
+  const feed = feedIdentity(source.feedUrl);
   if (feed) return `${FEED_KEY_PREFIX}${feed}`;
-  const title = showTitleIdentity(item.podcastTitle);
+  const title = showTitleIdentity(source.podcastTitle);
   return title ? `${TITLE_KEY_PREFIX}${title}` : UNKNOWN_SHOW_KEY;
+}
+
+/** Shared show matcher used by both Archive browsing and Notes Library folders/tree. */
+export function libraryShowKey(
+  source: ShowSource,
+  library: LibraryShows
+): { key: string; podcast?: Podcast } {
+  const podcast = libraryShowFor(source, library);
+  return { key: showKeyFor(source, podcast), podcast };
 }
 
 interface ShowGroup {
@@ -139,8 +153,7 @@ export function groupArchiveShows(
   const library = indexLibraryShows(podcasts);
   const groups = new Map<string, ShowGroup>();
   for (const item of items) {
-    const podcast = libraryShowFor(item, library);
-    const key = showKeyFor(item, podcast);
+    const { key, podcast } = libraryShowKey(item, library);
     const group = groups.get(key);
     if (group) group.items.push(item);
     else groups.set(key, { podcast, items: [item] });

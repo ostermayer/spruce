@@ -121,13 +121,13 @@ function formatCustomRecord(recipient: ValueRecipient): string {
 }
 
 function keysendInfoText(hasLnAddresses: boolean, hasCopyOnlyNodes: boolean): string {
-  const intro = hasLnAddresses
-    ? 'Keysend node recipients do not issue BOLT11 invoices.'
-    : 'This feed pays creators through Lightning keysend nodes, not Lightning Addresses.';
+  if (!hasLnAddresses) {
+    return "This show takes Lightning payments by keysend. Phoenix, Muun, Glow, Wallet of Satoshi, Blink, Alby Go, Primal and Strike can't send keysend. Use Zeus, or a wallet connected with NWC that supports keysend.";
+  }
   const howTo = hasCopyOnlyNodes
-    ? 'Copy the recipient details, send them from a keysend wallet (Zeus, Alby, Fountain or NWC) with the custom record shown, then tap Mark Paid.'
-    : 'Open a keysend wallet (like Zeus), or copy the node pubkey and Boostagram (TLV 7629169) into any keysend or NWC wallet.';
-  return `${intro} ${howTo}`;
+    ? 'Copy the recipient details, include the custom record shown when sending from Zeus or a keysend-capable NWC wallet, then tap Done.'
+    : 'Use Zeus, or copy the node pubkey and Boostagram (TLV 7629169) into a keysend-capable NWC wallet, then tap Done.';
+  return `Keysend recipients do not issue BOLT11 invoices. ${howTo}`;
 }
 
 function secondaryCopyLabel(recipient: ValueRecipient, totalRecipients: number): string {
@@ -158,13 +158,24 @@ async function openFirstUrl(urls: readonly string[]): Promise<boolean> {
  * next episode while the user is in their wallet, the rest of the split must
  * still go to the episode the user chose.
  */
-function useTargetSnapshot(visible: boolean, live: ZapTargetSnapshot): ZapTargetSnapshot {
-  const [snapshot, setSnapshot] = useState({ visible, target: live });
+interface PendingZeusSelection {
+  openId: number;
+  targetKey: string;
+  valueBlock: ValueBlock;
+  entry: ZapEntry;
+}
+
+function useTargetSnapshot(
+  visible: boolean,
+  live: ZapTargetSnapshot
+): { target: ZapTargetSnapshot; openId: number } {
+  const [snapshot, setSnapshot] = useState({ visible, target: live, openId: 0 });
   if (snapshot.visible !== visible) {
-    setSnapshot({ visible, target: live });
-    return live;
+    const nextOpenId = snapshot.openId + 1;
+    setSnapshot({ visible, target: live, openId: nextOpenId });
+    return { target: live, openId: nextOpenId };
   }
-  return visible ? snapshot.target : live;
+  return { target: visible ? snapshot.target : live, openId: snapshot.openId };
 }
 
 function useZapSession(): ZapSessionState {
@@ -247,7 +258,7 @@ function useSettlementPolling(active: boolean, session: ZapSessionState): void {
 export function BoostZapModal(props: BoostZapModalProps) {
   const { visible, onClose, theme } = props;
   const insets = useSafeAreaInsets();
-  const target = useTargetSnapshot(visible, {
+  const { target, openId } = useTargetSnapshot(visible, {
     valueBlock: props.valueBlock,
     podcastTitle: props.podcastTitle,
     feedUrl: props.feedUrl,
@@ -274,9 +285,12 @@ export function BoostZapModal(props: BoostZapModalProps) {
   const [resolvingKey, setResolvingKey] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
+  const [pendingZeus, setPendingZeus] = useState<PendingZeusSelection | null>(null);
+  const [amountCopiedFor, setAmountCopiedFor] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const amountCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const session = useZapSession();
   useWalletReturn(visible);
@@ -390,17 +404,42 @@ export function BoostZapModal(props: BoostZapModalProps) {
   );
   const keysendOpensZeus = zeusInstalled || selectedWallet.id === 'zeusln';
 
+  const pendingZeusEntry =
+    visible &&
+    pendingZeus &&
+    pendingZeus.openId === openId &&
+    pendingZeus.targetKey === targetKey &&
+    pendingZeus.valueBlock === valueBlock
+      ? pendingZeus.entry
+      : null;
+
+  const pendingCopyScopeKey = pendingZeusEntry
+    ? `${openId}:${recipientRefKey(targetKey, pendingZeusEntry.key)}`
+    : null;
+  const amountCopied =
+    pendingCopyScopeKey !== null && amountCopiedFor === pendingCopyScopeKey;
+
   const abortInvoiceRequest = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
     setResolvingKey(null);
   }, []);
 
+  const clearPendingZeus = useCallback(() => {
+    setPendingZeus(null);
+    setAmountCopiedFor(null);
+    if (amountCopiedTimerRef.current) {
+      clearTimeout(amountCopiedTimerRef.current);
+      amountCopiedTimerRef.current = null;
+    }
+  }, []);
+
   const handleClose = useCallback(() => {
     abortInvoiceRequest();
+    clearPendingZeus();
     setErrorMessage(null);
     onClose();
-  }, [abortInvoiceRequest, onClose]);
+  }, [abortInvoiceRequest, clearPendingZeus, onClose]);
 
   // The LNURL comment is part of the invoice: an edit cancels a request in flight.
   const handleSenderNameChange = useCallback(
@@ -458,6 +497,9 @@ export function BoostZapModal(props: BoostZapModalProps) {
       abortRef.current?.abort();
       if (copiedTimerRef.current) {
         clearTimeout(copiedTimerRef.current);
+      }
+      if (amountCopiedTimerRef.current) {
+        clearTimeout(amountCopiedTimerRef.current);
       }
     };
   }, []);
@@ -667,32 +709,80 @@ export function BoostZapModal(props: BoostZapModalProps) {
       }
       setErrorMessage(null);
       setActiveKey(entry.key);
-      const info = buildKeysendFallbackInfo(entry.alloc.recipient, entry.alloc.sats, boostagramJson);
-      hapticImpact(ImpactFeedbackStyle.Medium);
-      const enterAmount = `Enter ${formatSats(entry.alloc.sats)} sats in wallet`;
-      flashCopied(copyBoostMessageForKeysend() ? `${enterAmount} (message copied)` : enterAmount);
-
-      const handoffId = recordHandoff(entry);
-      const walletUrls = keysendOpensZeus
-        ? [info.zeusDeepLinkUrl, info.deepLinkUrl]
-        : [info.deepLinkUrl];
-      if (await openFirstUrl(walletUrls)) return;
-
-      recordHandoffFailed(entry, handoffId);
-      setErrorMessage(
-        `No keysend wallet opened for ${entry.alloc.recipient.name}. Use "Copy Node Pubkey & Boostagram" to send via a keysend-capable wallet (Zeus, Alby, Fountain, or NWC).`
-      );
+      setAmountCopiedFor(null);
+      if (amountCopiedTimerRef.current) {
+        clearTimeout(amountCopiedTimerRef.current);
+        amountCopiedTimerRef.current = null;
+      }
+      setPendingZeus({ openId, targetKey, valueBlock, entry });
+      hapticSelection();
     },
-    [
-      boostagramJson,
-      copyBoostMessageForKeysend,
-      flashCopied,
-      handleCopyKeysendNode,
-      keysendOpensZeus,
-      recordHandoff,
-      recordHandoffFailed,
-    ]
+    [handleCopyKeysendNode, openId, targetKey, valueBlock]
   );
+
+  const handleCopyPendingAmount = useCallback(() => {
+    if (!pendingZeusEntry || !pendingCopyScopeKey) return;
+    try {
+      Clipboard.setString(String(pendingZeusEntry.alloc.sats));
+      hapticNotification(NotificationFeedbackType.Success);
+      const copiedKey = pendingCopyScopeKey;
+      setAmountCopiedFor(copiedKey);
+      if (amountCopiedTimerRef.current) {
+        clearTimeout(amountCopiedTimerRef.current);
+      }
+      amountCopiedTimerRef.current = setTimeout(() => {
+        setAmountCopiedFor((prev) => (prev === copiedKey ? null : prev));
+        amountCopiedTimerRef.current = null;
+      }, COPIED_TOAST_MS);
+    } catch {
+      // OS clipboard unavailable
+    }
+  }, [pendingCopyScopeKey, pendingZeusEntry]);
+
+  const handleCancelPendingZeus = useCallback(() => {
+    clearPendingZeus();
+    hapticSelection();
+  }, [clearPendingZeus]);
+
+  const handleConfirmLaunchZeus = useCallback(async () => {
+    if (!pendingZeusEntry) return;
+    const entry = pendingZeusEntry;
+    clearPendingZeus();
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+    setCopiedLabel(null);
+    setErrorMessage(null);
+    setActiveKey(entry.key);
+
+    const info = buildKeysendFallbackInfo(
+      entry.alloc.recipient,
+      entry.alloc.sats,
+      boostagramJson
+    );
+    hapticImpact(ImpactFeedbackStyle.Medium);
+    copyBoostMessageForKeysend();
+
+    const handoffId = recordHandoff(entry);
+    const walletUrls = keysendOpensZeus
+      ? [info.zeusDeepLinkUrl, info.deepLinkUrl]
+      : [info.deepLinkUrl];
+    if (await openFirstUrl(walletUrls)) return;
+
+    recordHandoffFailed(entry, handoffId);
+    setErrorMessage(
+      `No keysend wallet opened for ${entry.alloc.recipient.name}. Use "Copy Node Pubkey & Boostagram" to send via Zeus or a wallet connected with NWC that supports keysend.`
+    );
+  }, [
+    boostagramJson,
+    clearPendingZeus,
+    copyBoostMessageForKeysend,
+    keysendOpensZeus,
+    pendingZeusEntry,
+    recordHandoff,
+    recordHandoffFailed,
+  ]);
 
   /** Pays one recipient the only safe way its type allows. */
   const runRecipientAction = useCallback(
@@ -834,7 +924,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
       visible={visible}
       transparent
       animationType="slide"
-      onRequestClose={handleClose}
+      onRequestClose={pendingZeusEntry ? handleCancelPendingZeus : handleClose}
     >
       <KeyboardAvoidingView
         style={styles.flex}
@@ -911,8 +1001,21 @@ export function BoostZapModal(props: BoostZapModalProps) {
               </TouchableOpacity>
             </View>
 
-            {/* Body */}
-            <ScrollView
+            {pendingZeusEntry ? (
+              <KeysendAmountPrompt
+                recipientName={pendingZeusEntry.alloc.recipient.name}
+                sats={pendingZeusEntry.alloc.sats}
+                hasBoostMessage={message.trim().length > 0}
+                amountCopied={amountCopied}
+                onCopyAmount={handleCopyPendingAmount}
+                onOpenZeus={handleConfirmLaunchZeus}
+                onCancel={handleCancelPendingZeus}
+                theme={theme}
+              />
+            ) : (
+              <>
+                {/* Body */}
+                <ScrollView
               style={styles.scroll}
               contentContainerStyle={styles.scrollContent}
               keyboardShouldPersistTaps="handled"
@@ -1435,7 +1538,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
                                   activeOpacity={0.75}
                                   onPress={() => handleConfirmPaid(entry)}
                                   accessibilityRole="button"
-                                  accessibilityLabel={`Mark ${recipientName} paid`}
+                                  accessibilityLabel={`Done paying ${recipientName}`}
                                   style={[
                                     styles.smallActionBtn,
                                     {
@@ -1455,7 +1558,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
                                       { color: theme.colors.accent },
                                     ]}
                                   >
-                                    Mark Paid
+                                    Done
                                   </Text>
                                 </TouchableOpacity>
                               </>
@@ -1818,10 +1921,169 @@ export function BoostZapModal(props: BoostZapModalProps) {
                 </>
               )}
             </View>
+              </>
+            )}
           </Pressable>
         </Pressable>
       </KeyboardAvoidingView>
     </Modal>
+  );
+}
+
+interface KeysendAmountPromptProps {
+  recipientName: string;
+  sats: number;
+  hasBoostMessage: boolean;
+  amountCopied: boolean;
+  onCopyAmount: () => void;
+  onOpenZeus: () => void;
+  onCancel: () => void;
+  theme: PineTheme;
+}
+
+/** Shows the exact keysend amount before handing off to Zeus, since the URI cannot carry it. */
+function KeysendAmountPrompt({
+  recipientName,
+  sats,
+  hasBoostMessage,
+  amountCopied,
+  onCopyAmount,
+  onOpenZeus,
+  onCancel,
+  theme,
+}: KeysendAmountPromptProps) {
+  const formattedSats = formatSats(sats);
+
+  return (
+    <>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        <View
+          style={[
+            styles.zeusConfirmCard,
+            {
+              backgroundColor: theme.colors.surface,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={2}
+            style={[
+              styles.zeusRecipientName,
+              { color: theme.colors.textSecondary },
+            ]}
+          >
+            {recipientName}
+          </Text>
+
+          <Text
+            style={[styles.zeusAmountHeading, { color: theme.colors.text }]}
+          >
+            Enter {formattedSats} sats in Zeus
+          </Text>
+
+          <Text
+            style={[
+              styles.zeusHelperText,
+              { color: theme.colors.textSecondary },
+            ]}
+          >
+            {hasBoostMessage
+              ? 'Keysend links do not carry the amount. Your boost message will be copied when Zeus opens.'
+              : 'Keysend links open the recipient without pre-filling the amount.'}
+          </Text>
+
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={onCopyAmount}
+            accessibilityRole="button"
+            accessibilityLabel={
+              amountCopied ? 'Amount copied' : `Copy ${formattedSats} sats`
+            }
+            style={[
+              styles.zeusCopyBtn,
+              {
+                backgroundColor: amountCopied
+                  ? theme.colors.accentSubtle
+                  : theme.colors.surfaceElevated,
+                borderColor: amountCopied
+                  ? theme.colors.accent
+                  : theme.colors.border,
+              },
+            ]}
+          >
+            <Ionicons
+              name={amountCopied ? 'checkmark-circle-outline' : 'copy-outline'}
+              size={16}
+              color={amountCopied ? theme.colors.accent : theme.colors.text}
+            />
+            <Text
+              accessibilityLiveRegion="polite"
+              style={[
+                styles.zeusCopyBtnText,
+                { color: amountCopied ? theme.colors.accent : theme.colors.text },
+              ]}
+            >
+              {amountCopied ? 'Copied' : 'Copy Amount'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </ScrollView>
+
+      <View
+        style={[
+          styles.footer,
+          { borderTopColor: theme.colors.separator },
+        ]}
+      >
+        <TouchableOpacity
+          activeOpacity={0.8}
+          onPress={onOpenZeus}
+          accessibilityRole="button"
+          accessibilityLabel={`Open Zeus to pay ${recipientName}`}
+          style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
+        >
+          <Ionicons
+            name="flash"
+            size={18}
+            color={theme.colors.accentText}
+            style={{ marginRight: 6 }}
+          />
+          <Text
+            style={[styles.primaryBtnText, { color: theme.colors.accentText }]}
+          >
+            Open Zeus
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          activeOpacity={0.75}
+          onPress={onCancel}
+          accessibilityRole="button"
+          accessibilityLabel="Back"
+          style={[
+            styles.secondaryBtn,
+            {
+              backgroundColor: theme.colors.surface,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.secondaryBtnText,
+              { color: theme.colors.textSecondary },
+            ]}
+          >
+            Back
+          </Text>
+        </TouchableOpacity>
+      </View>
+    </>
   );
 }
 
@@ -1871,7 +2133,7 @@ function PaymentCheckPrompt({
           activeOpacity={0.8}
           onPress={onMarkPaid}
           accessibilityRole="button"
-          accessibilityLabel={`Mark ${recipientName} paid`}
+          accessibilityLabel={`Done paying ${recipientName}`}
           style={[
             styles.primaryBtn,
             styles.checkPromptButton,
@@ -1885,7 +2147,7 @@ function PaymentCheckPrompt({
             style={{ marginRight: 6 }}
           />
           <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
-            Mark Paid
+            Done
           </Text>
         </TouchableOpacity>
       </View>
@@ -2246,5 +2508,46 @@ const styles = StyleSheet.create({
   },
   checkPromptButton: {
     flex: 1,
+  },
+  zeusConfirmCard: {
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 20,
+    paddingVertical: 24,
+    alignItems: 'center',
+    gap: 10,
+  },
+  zeusRecipientName: {
+    fontSize: 15,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  zeusAmountHeading: {
+    fontSize: 26,
+    fontWeight: '700',
+    lineHeight: 32,
+    textAlign: 'center',
+    fontVariant: ['tabular-nums'],
+  },
+  zeusHelperText: {
+    fontSize: 13,
+    lineHeight: 18,
+    textAlign: 'center',
+    marginTop: 2,
+  },
+  zeusCopyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginTop: 8,
+  },
+  zeusCopyBtnText: {
+    fontSize: 14,
+    fontWeight: '600',
   },
 });

@@ -1,11 +1,17 @@
 {
   "name": "pine",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "GPL-3.0-or-later",
   "main": "expo-router/entry",
   "dependencies": {
+    "@expo/metro-runtime": "~58.0.19",
     "@expo/vector-icons": "^15.0.2",
     "@react-native-community/slider": "5.2.1",
+    "@tiptap/extension-link": "^3.35.2",
+    "@tiptap/markdown": "^3.35.2",
+    "@tiptap/pm": "^3.35.2",
+    "@tiptap/react": "^3.35.2",
+    "@tiptap/starter-kit": "^3.35.2",
     "b4a": "^1.9.0",
     "bare-stow-runtime": "^0.1.2",
     "corestore": "^7.16.1",
@@ -35,12 +41,14 @@
     "hypercore-crypto": "^3.7.0",
     "hyperswarm": "^4.17.2",
     "react": "19.3.0",
+    "react-dom": "19.3.0",
     "react-native": "0.88.1",
     "react-native-bare-kit": "^0.17.1",
     "react-native-gesture-handler": "~3.3.0",
     "react-native-safe-area-context": "~5.11.1",
     "react-native-screens": "~4.30.1",
     "react-native-svg": "15.16.0",
+    "react-native-web": "^0.21.4",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
@@ -55,7 +63,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "typecheck": "tsc --noEmit",
-    "test": "./node_modules/.bin/tsc -p tsconfig.test.json && node --test .test-dist/engine/__tests__/engine.test.js .test-dist/engine/__tests__/v4v.test.js .test-dist/engine/__tests__/notes.test.js .test-dist/engine/__tests__/appStorePurchases.test.js .test-dist/engine/__tests__/sync.test.js .test-dist/engine/__tests__/playback.test.js .test-dist/engine/__tests__/fixes-ui.test.js .test-dist/engine/__tests__/discovery.test.js .test-dist/engine/__tests__/native.test.js .test-dist/engine/__tests__/search.test.js .test-dist/engine/__tests__/showNotes.test.js .test-dist/engine/__tests__/captureServerStep.test.js .test-dist/engine/__tests__/notesSchema.test.js scripts/__tests__/patch-scripts.test.js plugins/__tests__/withCarPlay.test.js plugins/__tests__/withCloudBackup.test.js workers/__tests__/pear-sync.test.mjs",
+    "test": "./node_modules/.bin/tsc -p tsconfig.test.json && node --test .test-dist/engine/__tests__/engine.test.js .test-dist/engine/__tests__/v4v.test.js .test-dist/engine/__tests__/lightningWallets.test.js .test-dist/engine/__tests__/notes.test.js .test-dist/engine/__tests__/notesLibrary.test.js .test-dist/engine/__tests__/noteFilePaths.test.js .test-dist/engine/__tests__/personalNotes.test.js .test-dist/engine/__tests__/creditsDisplay.test.js .test-dist/engine/__tests__/spending.test.js .test-dist/engine/__tests__/appStorePurchases.test.js .test-dist/engine/__tests__/sync.test.js .test-dist/engine/__tests__/playback.test.js .test-dist/engine/__tests__/smartSkip.test.js .test-dist/engine/__tests__/speedSteps.test.js .test-dist/engine/__tests__/fixes-ui.test.js .test-dist/engine/__tests__/discovery.test.js .test-dist/engine/__tests__/native.test.js .test-dist/engine/__tests__/search.test.js .test-dist/engine/__tests__/showNotes.test.js .test-dist/engine/__tests__/captureServerStep.test.js .test-dist/engine/__tests__/notesSchema.test.js scripts/__tests__/patch-scripts.test.js plugins/__tests__/withCarPlay.test.js plugins/__tests__/withCloudBackup.test.js workers/__tests__/pear-sync.test.mjs",
     "lint": "expo lint"
   },
   "private": true

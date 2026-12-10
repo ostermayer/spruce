@@ -206,6 +206,12 @@ export default function MoreTabScreen() {
           theme={theme}
         />
         <SettingsRow
+          title="Credits & Spending"
+          value={formatUsdFromMicros(notesWallet.balanceMicros)}
+          onPress={() => router.push('/credits')}
+          theme={theme}
+        />
+        <SettingsRow
           title="Archive"
           value={notesArchiveEnabled ? 'On' : 'Off'}
           onPress={() => router.push('/settings/archive')}

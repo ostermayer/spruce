@@ -1,5 +1,5 @@
 /**
- * What a note may carry when it leaves the device (Obsidian export, Markdown share,
+ * What a note may carry when it leaves the device (Markdown file share,
  * clip quote share). Private feed and enclosure URLs hold subscriber tokens, so they
  * are never written into shared text.
  */
@@ -8,19 +8,27 @@ import {
   BookmarkLike,
   EpisodeNote,
   formatTimestampSec,
-  generateObsidianMarkdown,
+  generateNoteMarkdown,
   isPrivateNoteSource,
   NoteAudioClip,
+  PersonalNote,
 } from './notesModel';
+import { withPersonalSection } from './personalNotes';
 
 /**
  * Markdown for export. Reuses the stored copy only when it is safe; notes with private
  * URLs are regenerated because copies saved by older versions still contain the URLs.
+ * Prepends `## My Notes` when a personal note exists for the episode.
  */
-export function resolveExportMarkdown(note: EpisodeNote, bookmarks?: BookmarkLike[]): string {
+export function resolveExportMarkdown(
+  note: EpisodeNote,
+  bookmarks?: BookmarkLike[],
+  personal?: PersonalNote | null
+): string {
   const stored = note.notesMarkdown?.trim() ? note.notesMarkdown : '';
   const needsFresh = (bookmarks && bookmarks.length > 0) || !stored || isPrivateNoteSource(note);
-  return needsFresh ? generateObsidianMarkdown(note, bookmarks) : stored;
+  const base = needsFresh ? generateNoteMarkdown(note, bookmarks) : stored;
+  return withPersonalSection(base, personal);
 }
 
 /** Text for sharing a clip as a quote. The audio link is added only for public episodes. */

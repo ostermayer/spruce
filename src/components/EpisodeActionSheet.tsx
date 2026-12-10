@@ -7,6 +7,7 @@ import { ActionSheetItem, ActionSheetModal } from './DowncastUI';
 import { formatDurationCompact, formatRelativeDate } from '../engine/utils/formatters';
 import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
 import { isArchivePlaybackEpisode } from '../engine/notes/archivePlayback';
+import { openMyNotesForEpisode } from './notes/myNotesNavigation';
 import {
   getBacklogIndex,
   isBacklogEpisode,
@@ -216,6 +217,11 @@ export function EpisodeActionSheet({
                 },
               },
             ]),
+        {
+          label: 'My Notes',
+          icon: 'create-outline',
+          onPress: () => openMyNotesForEpisode(episode, podcast),
+        },
         {
           label: 'Episode Details & Show Notes',
           icon: 'document-text-outline',

@@ -1,0 +1,40 @@
+import React from 'react';
+import { Stack } from 'expo-router';
+import { usePineStore } from '../../../store/usePineStore';
+import { PINE_TYPOGRAPHY, usePineTheme } from '../../../theme/theme';
+
+export const unstable_settings = {
+  anchor: 'index',
+};
+
+/**
+ * Nested Stack inside the Notes tab so folder detail and processing screens keep
+ * native iOS swipe-back, Android back, and the bottom tab bar + MiniPlayerBar.
+ */
+export default function NotesTabStackLayout() {
+  const settings = usePineStore((s) => s.settings);
+  const theme = usePineTheme(settings.theme);
+
+  return (
+    <Stack
+      screenOptions={{
+        headerStyle: {
+          backgroundColor: theme.colors.headerBackground,
+        },
+        headerTitleStyle: {
+          color: theme.colors.text,
+          ...PINE_TYPOGRAPHY.screenHeader,
+        },
+        headerTintColor: theme.colors.accent,
+        headerBackButtonDisplayMode: 'minimal',
+        contentStyle: {
+          backgroundColor: theme.colors.groupedBackground,
+        },
+      }}
+    >
+      <Stack.Screen name="index" options={{ title: 'Notes' }} />
+      <Stack.Screen name="show/[show]" options={{ title: 'Show Notes' }} />
+      <Stack.Screen name="processing" options={{ title: 'Processing' }} />
+    </Stack>
+  );
+}

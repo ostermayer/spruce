@@ -3,7 +3,7 @@
  *
  * Uses Expo SDK 58 APIs:
  *  - `expo-sqlite` (`pine_notes.db` — isolated from `pine_podcasts.db` so playback ticks never block notes)
- *  - `expo-file-system` (`Directory`, `File`, `Paths`) storing real Obsidian-ready `.md` files in
+ *  - `expo-file-system` (`Directory`, `File`, `Paths`) storing real Markdown `.md` files in
  *    `Documents/pine_notes/` (permanently owned by the user & eligible for iOS iCloud / Android Google Backup!)
  *  - `expo-secure-store` + Documents JSON fallback for the anonymous `pine_...` credit key so custom
  *    Android FOSS ROMs without Keystore support never lose remaining top-up credits.
@@ -13,6 +13,12 @@
  */
 
 import * as SQLite from 'expo-sqlite';
+import {
+  CreditTopupRecord,
+  ExtraSpendingCharge,
+  insertCreditTopup,
+  selectCreditTopups,
+} from './spending';
 import * as SecureStore from 'expo-secure-store';
 import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import {
@@ -21,7 +27,6 @@ import {
   ArchivePreferences,
   AUDIO_FP_SLICE_BYTES,
   BookmarkLike,
-  buildObsidianFilename,
   canonicalizeUrlWithoutQuery,
   computeAudioFingerprintHash,
   DEFAULT_ARCHIVE_PREFERENCES,
@@ -45,12 +50,28 @@ import {
   NotesPreferences,
   NotesPricingInfo,
   NotesWalletState,
-  resolveUniqueObsidianFilename,
+  PersonalNote,
+  resolveUniqueNoteFilename,
 } from './notesModel';
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
-import { safeJsonParse, selectAllNotes, selectNote, upsertNoteRow } from './noteRows';
+import {
+  deletePersonalNoteRow,
+  safeJsonParse,
+  selectAllNotes,
+  selectAllPersonalNotes,
+  selectNote,
+  upsertNoteRow,
+  upsertPersonalNoteRow,
+} from './noteRows';
+import {
+  folderForNewNote,
+  noteFileName,
+  planNoteFileMoves,
+  relativeNotePath,
+  splitNotePath,
+} from './noteFilePaths';
 
 const NOTES_DB_NAME = 'pine_notes.db';
 export const PINE_NOTES_DIR_NAME = 'pine_notes';
@@ -105,7 +126,7 @@ async function getNotesDb(): Promise<SQLite.SQLiteDatabase> {
 }
 
 // ---------------------------------------------------------------------------
-// Documents/pine_notes/ Obsidian Markdown File Storage
+// Documents/pine_notes/ Markdown File Storage
 // ---------------------------------------------------------------------------
 
 export function getPineNotesDirectory(): Directory {
@@ -116,41 +137,91 @@ export function getPineNotesDirectory(): Directory {
   return dir;
 }
 
+function resolveNoteFile(
+  rootDir: Directory,
+  storedPath: string
+): { parentDir: Directory; file: File; folder?: string; fileName: string } {
+  const { folder, file } = splitNotePath(storedPath);
+  const parentDir = folder ? new Directory(rootDir, folder) : rootDir;
+  return {
+    parentDir,
+    file: new File(parentDir, file),
+    folder,
+    fileName: file,
+  };
+}
+
+function ensureDirExists(dir: Directory): void {
+  if (!dir.exists) {
+    dir.create({ intermediates: true, idempotent: true });
+  }
+}
+
+async function resolveUniqueFileInDir(
+  parentDir: Directory,
+  baseFileName: string,
+  episodeKey: string
+): Promise<{ fileName: string; file: File; ownedExisting: boolean; existingContent: string }> {
+  const stem = baseFileName.replace(/\.md$/i, '');
+  let candidateName = baseFileName;
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const candidateFile = new File(parentDir, candidateName);
+    if (!candidateFile.exists) {
+      return { fileName: candidateName, file: candidateFile, ownedExisting: false, existingContent: '' };
+    }
+    let existingContent = '';
+    try {
+      existingContent = await candidateFile.text();
+    } catch {
+      existingContent = '';
+    }
+    if (
+      existingContent.length > 0 &&
+      resolveUniqueNoteFilename(candidateName, episodeKey, existingContent) === candidateName
+    ) {
+      return { fileName: candidateName, file: candidateFile, ownedExisting: true, existingContent };
+    }
+    if (attempt === 0) {
+      const keyed = resolveUniqueNoteFilename(baseFileName, episodeKey, existingContent || 'other');
+      candidateName = keyed !== candidateName ? keyed : `${stem} (2).md`;
+    } else {
+      candidateName = `${stem} (${attempt + 2}).md`;
+    }
+  }
+  const fallbackName = `${stem} (${episodeKey.slice(0, 8)}-${Date.now()}).md`;
+  return { fileName: fallbackName, file: new File(parentDir, fallbackName), ownedExisting: false, existingContent: '' };
+}
+
 /**
- * Resolves a collision-free filename inside `Documents/pine_notes/` for a note and
- * atomically writes its complete Obsidian-ready Markdown (`.md`) file.
+ * Resolves a collision-free relative path inside `Documents/pine_notes/<Show>/` for a note
+ * and atomically writes its complete Markdown (`.md`) file.
  */
 export async function writeNoteMarkdownFile(
   note: EpisodeNote,
-  bookmarks?: BookmarkLike[]
+  bookmarks?: BookmarkLike[],
+  others?: readonly EpisodeNote[],
+  personal?: PersonalNote | null
 ): Promise<{ uri: string; filename: string; markdown: string }> {
-  const dir = getPineNotesDirectory();
-  const baseFilename = note.localMdFilename || buildObsidianFilename(note);
-  const markdown = resolveExportMarkdown(note, bookmarks);
+  const rootDir = getPineNotesDirectory();
+  const basePath =
+    note.localMdFilename ||
+    relativeNotePath(folderForNewNote(note, others ?? []), noteFileName(note));
+  const markdown = resolveExportMarkdown(note, bookmarks, personal);
 
-  let filename = baseFilename;
-  let targetFile = new File(dir, filename);
+  const initial = resolveNoteFile(rootDir, basePath);
+  ensureDirExists(initial.parentDir);
 
-  // Always verify episode_key ownership on existing files so two episodes sharing a
-  // sanitized title/date can NEVER overwrite each other's Obsidian `.md` file!
-  if (targetFile.exists) {
-    try {
-      const existingContent = await targetFile.text();
-      const uniqueName = resolveUniqueObsidianFilename(
-        baseFilename,
-        note.episodeKey,
-        existingContent
-      );
-      if (uniqueName !== filename) {
-        filename = uniqueName;
-        targetFile = new File(dir, filename);
-      }
-    } catch {
-      // Proceed with overwrite if unreadable
-    }
-  }
+  // Verify episode_key ownership in a loop so multi-collisions never overwrite another note.
+  const resolved = await resolveUniqueFileInDir(
+    initial.parentDir,
+    initial.fileName,
+    note.episodeKey
+  );
+  const filename = initial.folder
+    ? relativeNotePath(initial.folder, resolved.fileName)
+    : resolved.fileName;
 
-  const tmpFile = new File(dir, `.${note.episodeKey.slice(0, 12)}.tmp`);
+  const tmpFile = new File(initial.parentDir, `.${note.episodeKey.slice(0, 12)}.tmp`);
   try {
     if (tmpFile.exists) tmpFile.delete();
   } catch {
@@ -159,59 +230,173 @@ export async function writeNoteMarkdownFile(
   tmpFile.create({ overwrite: true });
   await tmpFile.write(markdown);
   try {
-    if (targetFile.exists) targetFile.delete();
+    if (resolved.file.exists) resolved.file.delete();
   } catch {
     // ignore
   }
-  await tmpFile.move(targetFile);
+  await tmpFile.move(resolved.file);
 
-  return { uri: targetFile.uri, filename, markdown };
+  return { uri: resolved.file.uri, filename, markdown };
 }
 
 export async function ensureNoteMarkdownFile(
   note: EpisodeNote,
-  bookmarks?: BookmarkLike[]
+  bookmarks?: BookmarkLike[],
+  others?: readonly EpisodeNote[],
+  personal?: PersonalNote | null
 ): Promise<{ uri: string; filename: string; markdown: string }> {
-  if (bookmarks && bookmarks.length > 0) {
-    return writeNoteMarkdownFile(note, bookmarks);
+  const hasPersonal = Boolean(personal?.markdown.trim());
+  if ((bookmarks && bookmarks.length > 0) || hasPersonal) {
+    return writeNoteMarkdownFile(note, bookmarks, others, personal);
   }
-  const dir = getPineNotesDirectory();
+  const rootDir = getPineNotesDirectory();
   // Private notes are rewritten so files saved by older versions lose their private URLs.
   if (note.localMdFilename && !isPrivateNoteSource(note)) {
-    const existing = new File(dir, note.localMdFilename);
+    const existing = resolveNoteFile(rootDir, note.localMdFilename).file;
     if (existing.exists) {
-      const markdown = note.notesMarkdown?.trim()
-        ? note.notesMarkdown
-        : await existing.text();
-      return { uri: existing.uri, filename: note.localMdFilename, markdown };
+      const existingText = await existing.text().catch(() => '');
+      // Regenerate if a previously deleted My Notes section still lingers in the cached file.
+      if (existingText && !/^## My Notes$/m.test(existingText)) {
+        const markdown = note.notesMarkdown?.trim() ? note.notesMarkdown : existingText;
+        return { uri: existing.uri, filename: note.localMdFilename, markdown };
+      }
     }
   }
-  return writeNoteMarkdownFile(note);
+  return writeNoteMarkdownFile(note, undefined, others, null);
 }
 
 export function deleteNoteMarkdownFile(filename: string | undefined): void {
   if (!filename) return;
   try {
-    const dir = getPineNotesDirectory();
-    const file = new File(dir, filename);
+    const rootDir = getPineNotesDirectory();
+    const { parentDir, file, folder } = resolveNoteFile(rootDir, filename);
     if (file.exists) {
       file.delete();
+    }
+    if (folder && parentDir.exists && parentDir.list().length === 0) {
+      parentDir.delete();
     }
   } catch {
     // Non-fatal cleanup error
   }
 }
 
+/**
+ * One-time crash-safe migration moving flat legacy `.md` files into per-show folders.
+ * Re-checks DB state before and after each move and saves each note's updated `localMdFilename`
+ * only after its file exists at the target.
+ */
+export async function moveLegacyNoteFiles(
+  notes: EpisodeNote[],
+  save: (note: EpisodeNote, fromFilename: string) => Promise<boolean>
+): Promise<number> {
+  const moves = planNoteFileMoves(notes);
+  if (moves.length === 0) return 0;
+
+  const rootDir = getPineNotesDirectory();
+  const byKey = new Map(notes.map((n) => [n.episodeKey, n]));
+  let movedCount = 0;
+
+  for (const move of moves) {
+    const note = byKey.get(move.episodeKey);
+    if (!note) continue;
+    try {
+      const live = await NotesStorage.getNoteById(move.episodeKey);
+      if (!live || live.localMdFilename !== move.from) continue;
+
+      const src = resolveNoteFile(rootDir, move.from);
+      const initialDst = resolveNoteFile(rootDir, move.to);
+
+      // If source is already gone, check whether a previous interrupted run already placed it.
+      if (!src.file.exists) {
+        if (initialDst.file.exists) {
+          const existingContent = await initialDst.file.text().catch(() => '');
+          if (
+            existingContent.length > 0 &&
+            resolveUniqueNoteFilename(initialDst.fileName, note.episodeKey, existingContent) ===
+              initialDst.fileName
+          ) {
+            if (await save({ ...live, localMdFilename: move.to }, move.from)) movedCount++;
+          }
+        }
+        continue;
+      }
+
+      ensureDirExists(initialDst.parentDir);
+      const resolved = await resolveUniqueFileInDir(
+        initialDst.parentDir,
+        initialDst.fileName,
+        note.episodeKey
+      );
+      const finalTo = initialDst.folder
+        ? relativeNotePath(initialDst.folder, resolved.fileName)
+        : resolved.fileName;
+
+      if (resolved.ownedExisting) {
+        const srcContent = await src.file.text().catch(() => '');
+        if (srcContent && srcContent === resolved.existingContent) {
+          try {
+            src.file.delete();
+          } catch {
+            // ignore stale source cleanup error
+          }
+        } else if (srcContent) {
+          // Keep the newer source content rather than losing an edit made before move finished.
+          try {
+            resolved.file.delete();
+          } catch {
+            // ignore
+          }
+          await src.file.move(resolved.file);
+        }
+      } else {
+        await src.file.move(resolved.file);
+      }
+
+      const saved = await save({ ...live, localMdFilename: finalTo }, move.from);
+      if (saved) {
+        movedCount++;
+      } else {
+        // Note was deleted or concurrently replaced while moving; clean up destination if unreferenced.
+        const after = await NotesStorage.getNoteById(move.episodeKey);
+        if (!after && resolved.file.exists) {
+          try {
+            resolved.file.delete();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // Skip failing file so remaining notes still migrate safely.
+    }
+  }
+  return movedCount;
+}
+
 export async function syncAllReadyNotesToMarkdownFiles(
   notes: EpisodeNote[],
-  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>
+  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>,
+  personalByEpisodeKey?: Record<string, PersonalNote>
 ): Promise<{ count: number; directoryUri: string }> {
   const dir = getPineNotesDirectory();
+  let personalMap = personalByEpisodeKey;
+  if (!personalMap) {
+    // Let DB read failures propagate instead of overwriting disk files with an empty personal map.
+    const loaded = await NotesStorage.loadPersonalNotes();
+    personalMap = {};
+    for (const p of loaded) personalMap[p.episodeKey] = p;
+  }
   let count = 0;
   for (const note of notes) {
     if (note.status !== 'ready') continue;
     try {
-      await writeNoteMarkdownFile(note, bookmarksByEpisodeKey?.[note.episodeKey]);
+      await writeNoteMarkdownFile(
+        note,
+        bookmarksByEpisodeKey?.[note.episodeKey],
+        notes,
+        personalMap[note.episodeKey] ?? null
+      );
       count++;
     } catch {
       // Continue syncing remaining notes
@@ -383,15 +568,27 @@ export const NotesStorage = {
     return selectNote(await getNotesDb(), idOrKey);
   },
 
-  async upsertNote(note: EpisodeNote): Promise<EpisodeNote> {
+  async upsertNote(note: EpisodeNote, others?: readonly EpisodeNote[]): Promise<EpisodeNote> {
     let noteToPersist = note;
 
-    // Permanently save Obsidian-ready `.md` file whenever a note is ready
-    if (note.status === 'ready') {
+    // Preserve a foldered path written by background migration while this note was in memory.
+    const existingRow = await NotesStorage.getNoteById(note.episodeKey);
+    if (
+      existingRow?.localMdFilename &&
+      splitNotePath(existingRow.localMdFilename).folder &&
+      (!note.localMdFilename || !splitNotePath(note.localMdFilename).folder)
+    ) {
+      noteToPersist = { ...noteToPersist, localMdFilename: existingRow.localMdFilename };
+    }
+
+    // Permanently save Markdown `.md` file whenever a note is ready
+    if (noteToPersist.status === 'ready') {
       try {
-        const written = await writeNoteMarkdownFile(note);
+        const peerNotes =
+          others ?? (noteToPersist.localMdFilename ? undefined : await NotesStorage.loadAllNotes());
+        const written = await writeNoteMarkdownFile(noteToPersist, undefined, peerNotes);
         noteToPersist = {
-          ...note,
+          ...noteToPersist,
           localMdFilename: written.filename,
           notesMarkdown: written.markdown,
         };
@@ -407,6 +604,26 @@ export const NotesStorage = {
     return noteToPersist;
   },
 
+  async updateNoteLocalFilename(
+    episodeKey: string,
+    localMdFilename: string,
+    expectedPreviousFilename?: string
+  ): Promise<boolean> {
+    return runSerialized(async () => {
+      const db = await getNotesDb();
+      const res = expectedPreviousFilename
+        ? await db.runAsync(
+            'UPDATE episode_notes SET local_md_filename = ? WHERE episode_key = ? AND local_md_filename = ?',
+            [localMdFilename, episodeKey, expectedPreviousFilename]
+          )
+        : await db.runAsync(
+            'UPDATE episode_notes SET local_md_filename = ? WHERE episode_key = ?',
+            [localMdFilename, episodeKey]
+          );
+      return (res.changes ?? 0) > 0;
+    });
+  },
+
   async deleteNote(idOrKey: string): Promise<void> {
     const existing = await this.getNoteById(idOrKey);
     if (existing?.localMdFilename) {
@@ -418,6 +635,23 @@ export const NotesStorage = {
         idOrKey,
         idOrKey,
       ]);
+    });
+  },
+
+  async loadPersonalNotes(): Promise<PersonalNote[]> {
+    return selectAllPersonalNotes(await getNotesDb());
+  },
+
+  async savePersonalNote(note: PersonalNote): Promise<PersonalNote> {
+    await runSerialized(async () => {
+      await upsertPersonalNoteRow(await getNotesDb(), note);
+    });
+    return note;
+  },
+
+  async deletePersonalNote(episodeKey: string): Promise<void> {
+    await runSerialized(async () => {
+      await deletePersonalNoteRow(await getNotesDb(), episodeKey);
     });
   },
 
@@ -674,25 +908,35 @@ export const NotesStorage = {
   async loadCachedAdTimestampsSplit(): Promise<{
     byEpisodeKey: Record<string, NoteAdSegment[]>;
     byAudioHash: Record<string, NoteAdSegment[]>;
+    possibleByEpisodeKey: Record<string, NoteAdSegment[]>;
+    possibleByAudioHash: Record<string, NoteAdSegment[]>;
   }> {
     const db = await getNotesDb();
     const rows = await db.getAllAsync<{
       cache_key: string;
       key_type: string;
       ad_segments_json: string;
-    }>('SELECT cache_key, key_type, ad_segments_json FROM ad_timestamps_cache');
+      possible_ad_segments_json?: string;
+    }>('SELECT cache_key, key_type, ad_segments_json, possible_ad_segments_json FROM ad_timestamps_cache');
     const byEpisodeKey: Record<string, NoteAdSegment[]> = {};
     const byAudioHash: Record<string, NoteAdSegment[]> = {};
+    const possibleByEpisodeKey: Record<string, NoteAdSegment[]> = {};
+    const possibleByAudioHash: Record<string, NoteAdSegment[]> = {};
     for (const row of rows) {
       const parsed = normalizeAdSegments(safeJsonParse<unknown>(row.ad_segments_json, []));
+      const parsedPossible = normalizeAdSegments(
+        safeJsonParse<unknown>(row.possible_ad_segments_json, [])
+      );
       if (row.key_type === 'audioHash' && isValidAudioHash(row.cache_key)) {
         // Key presence (EVEN for `[]`) marks a verified exact-audio server match!
         byAudioHash[row.cache_key] = parsed;
-      } else if (row.key_type === 'episodeKey' && isValidEpisodeKey(row.cache_key) && parsed.length > 0) {
-        byEpisodeKey[row.cache_key] = parsed;
+        possibleByAudioHash[row.cache_key] = parsedPossible;
+      } else if (row.key_type === 'episodeKey' && isValidEpisodeKey(row.cache_key)) {
+        if (parsed.length > 0) byEpisodeKey[row.cache_key] = parsed;
+        if (parsedPossible.length > 0) possibleByEpisodeKey[row.cache_key] = parsedPossible;
       }
     }
-    return { byEpisodeKey, byAudioHash };
+    return { byEpisodeKey, byAudioHash, possibleByEpisodeKey, possibleByAudioHash };
   },
 
   async saveCachedAdSegments(params: {
@@ -700,17 +944,22 @@ export const NotesStorage = {
     audioHash?: string;
     matchType?: 'audioHash' | 'episodeKey';
     adSegments: NoteAdSegment[];
+    possibleAdSegments?: NoteAdSegment[];
     updatedAt?: number;
   }): Promise<void> {
     const normalized = normalizeAdSegments(params.adSegments);
-    const entries: Array<{ key: string; type: 'episodeKey' | 'audioHash' }> = [];
+    const normalizedPossible = normalizeAdSegments(params.possibleAdSegments);
+    const entries: { key: string; type: 'episodeKey' | 'audioHash' }[] = [];
 
     if (params.matchType === 'audioHash') {
       // Exact DAI audioHash provenance ONLY: persist even when `[]` (verified ad-free cut)!
       if (isValidAudioHash(params.audioHash)) {
         entries.push({ key: params.audioHash, type: 'audioHash' });
       }
-    } else if (isValidEpisodeKey(params.episodeKey) && normalized.length > 0) {
+    } else if (
+      isValidEpisodeKey(params.episodeKey) &&
+      (normalized.length > 0 || normalizedPossible.length > 0)
+    ) {
       // Episode-level fallback or canonical note ads: NEVER store under `audioHash`!
       entries.push({ key: params.episodeKey, type: 'episodeKey' });
     }
@@ -718,18 +967,20 @@ export const NotesStorage = {
 
     const now = params.updatedAt ?? Date.now();
     const serialized = JSON.stringify(normalized);
+    const serializedPossible = JSON.stringify(normalizedPossible);
 
     await runSerialized(async () => {
       const db = await getNotesDb();
       for (const entry of entries) {
         await db.runAsync(
-          `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, updated_at)
-           VALUES (?, ?, ?, ?)
+          `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
+           VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(cache_key) DO UPDATE SET
              key_type = excluded.key_type,
              ad_segments_json = excluded.ad_segments_json,
+             possible_ad_segments_json = excluded.possible_ad_segments_json,
              updated_at = excluded.updated_at`,
-          [entry.key, entry.type, serialized, now]
+          [entry.key, entry.type, serialized, serializedPossible, now]
         );
       }
     });
@@ -759,5 +1010,71 @@ export const NotesStorage = {
       }
     }
     return null;
+  },
+
+  async recordTopup(topup: CreditTopupRecord): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      await insertCreditTopup(db, topup);
+    });
+  },
+
+  async loadTopups(): Promise<CreditTopupRecord[]> {
+    const db = await getNotesDb();
+    return selectCreditTopups(db);
+  },
+
+  async recordAskNotesCharge(charge: { costMicros: number; at: number }): Promise<void> {
+    const costMicros = Math.round(charge.costMicros);
+    if (!Number.isFinite(costMicros) || costMicros <= 0) return;
+    const at = Number.isFinite(charge.at) ? Math.round(charge.at) : Date.now();
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      const row = await db.getFirstAsync<{ value: string }>(
+        'SELECT value FROM notes_kv WHERE key = ?',
+        ['pine_ask_notes_charges_v1']
+      );
+      const parsed = safeJsonParse<unknown>(row?.value, []);
+      const existing: ExtraSpendingCharge[] = Array.isArray(parsed)
+        ? (parsed as ExtraSpendingCharge[]).filter(
+            (c) =>
+              c &&
+              typeof c.id === 'string' &&
+              typeof c.costMicros === 'number' &&
+              c.costMicros > 0
+          )
+        : [];
+      const next: ExtraSpendingCharge[] = [
+        {
+          id: `ask:${at}:${existing.length}`,
+          title: 'Ask Your Notes',
+          showTitle: 'Notes Search',
+          costMicros,
+          at,
+        },
+        ...existing,
+      ].slice(0, 500);
+      await db.runAsync(UPSERT_KV_SQL, ['pine_ask_notes_charges_v1', JSON.stringify(next)]);
+    });
+  },
+
+  async loadAskNotesCharges(): Promise<ExtraSpendingCharge[]> {
+    const db = await getNotesDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM notes_kv WHERE key = ?',
+      ['pine_ask_notes_charges_v1']
+    );
+    const parsed = safeJsonParse<unknown>(row?.value, []);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as ExtraSpendingCharge[]).filter(
+      (c) =>
+        c &&
+        typeof c.id === 'string' &&
+        typeof c.costMicros === 'number' &&
+        Number.isFinite(c.costMicros) &&
+        c.costMicros > 0 &&
+        typeof c.at === 'number' &&
+        Number.isFinite(c.at)
+    );
   },
 };

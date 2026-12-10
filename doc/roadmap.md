@@ -2,43 +2,65 @@
 
 ## Current state
 
-- Version 1.0.0 (`app.json` `version`, `CHANGELOG.md` entry dated 2026-12-02). Bundle id and package `com.spruceapp.player`.
+- Version 1.0.1 (`app.json` `version`, iOS build `1`, Android `versionCode` `2`, `CHANGELOG.md` entry dated 2026-12-10). Bundle id and package `com.spruceapp.player`.
 - Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
-- Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip, chapters, smart and manual playlists, downloads with retention rules, discovery (search, Top Podcasts, Browse by Category), Notes & Transcripts with Lightning credits, Archive Mode with an Archive view, Value-for-Value zaps, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
+- Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip (with manual Skip Ad for possible ads), custom 0.05x playback speeds, chapters, smart and manual playlists, downloads with retention rules, swipe-to-unsubscribe, discovery (search, Top Podcasts, Browse by Category), Notes Library (Folders and Tree views), free My Notes editor, Notes & Transcripts with Credits & Spending history, Archive Mode with an Archive view, Value-for-Value zaps with unified Lightning wallet links and keysend amount confirmation, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
 - **Pricing.** The app is free on every store. Only Notes & Transcripts credits and Archive Mode charge. The one-time Zapstore unlock was removed (ADR-021).
-- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Tests: `npm test` 422 passing (100 suites), notes-server 109 passing (26 suites).
+- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Client tests on `release/1.0.1`: `npm test` 880 passing (197 suites); notes-server 341 passing (69 suites across server + deploy scripts).
+
+## Handoff Checklist (2026-12-10)
+
+### Ready to Ship / Owner Actions
+- [ ] **Google Play upload:** Upload signed `.aab` at `/Volumes/WT/scratch/spruce/android-1.0.1/spruce-1.0.1-vc2-release.aab` (105 MB, `1.0.1`, `versionCode 2`, signed with `CN=Spruce, O=Null Research LLC`, `jarsigner -verify` passed).
+- [ ] **Zapstore first-time proof & publish:** GitHub Release `v1.0.1` is live at `https://github.com/ostermayer/spruce/releases/tag/v1.0.1` with signed `spruce-1.0.1-arm64-v8a.apk` (58 MB). `zsp check` passes with 0 warnings. Run `cd "/Volumes/WT/worktrees/spruce/release-1.0.1" && zsp` once to register certificate ownership proof (`2f80dc08...f20b`), then run `zsp publish -q`.
+- [ ] **Merge App PR #1:** `https://github.com/ostermayer/spruce/pull/1` (`release/1.0.1` -> `main`).
+- [ ] **iOS 1.0.1 build & App Store Connect:** Build iOS 1.0.1 (build 1) to `/Volumes/WT/scratch/spruce/build-1.0.1-1` and submit once Apple approves 1.0.0.
+- [ ] **Server PRs & live deploy (`ostermayer/spruce-server`):**
+  - Merge PR #1 (`deploy-from-github`): `https://github.com/ostermayer/spruce-server/pull/1`
+  - Merge PR #2 (`website-no-obsidian`): `https://github.com/ostermayer/spruce-server/pull/2`
+  - Merge PR #3 (`provider-routing`, 312/312 tests): `https://github.com/ostermayer/spruce-server/pull/3`
+  - Merge PR #4 (`two-model-pipeline`, 341/341 tests): `https://github.com/ostermayer/spruce-server/pull/4`
+  - Open SSH session (`ssh -fN dan@spruceapp.fm` with YubiKey touch), push Groq secret (`website/set-secret.sh GROQ_API_KEY` + `NOTES_GROQ_ZDR_CONFIRMED=1`), deploy via `website/deploy.sh --notes-server dan@spruceapp.fm`, run rollback proof and `/internal/status` check, then close SSH (`ssh -O exit dan@spruceapp.fm`).
+- [ ] **Paid two-model eval (`notes-server/scripts/evalPipeline.mjs`):** Run 10-episode comparison across provider orders (< $1 spend) once server PRs are merged and check whether FP4 hosts need reordering.
+- [ ] **Physical device smoke tests (iOS & Android):** Wallet hand-off (Wallet of Satoshi, Strike, Phoenix, Muun, Glow, Blink, Zeus keysend), background playback, rich text / Markdown My Notes editor, Markdown file sharing, swipe-to-unsubscribe while playing.
+- [ ] **Clean up worktrees after merges & deploys:** Remove `/Volumes/WT/worktrees/spruce/release-1.0.1` and `/Volumes/WT/worktrees/spruce-server/{deploy-from-github,website-no-obsidian,provider-routing,two-model-pipeline}` and scratch build artifacts once verified.
+
+### 75% Margin Accounting Action Items (Audit of 2026-12-10)
+Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightning (41.2% on Apple 15% Small Business Program, 28.6% on standard 30% Apple/Google IAP), and Archive at `$0.03/GB-mo` goes negative under shared 50% discount, 30-day grace, or egress. Before scaling traffic:
+- [ ] **Choose pricing option (Option A recommended):**
+  - **Option A (keeps retail IAP packs at `$4.99 / $9.99 / $24.99`, fair to Lightning):** Set `NOTES_MARGIN_MULTIPLIER = 4.2` (76.2% margin; 1h two-model fresh note ~$0.069), credit net-of-fee USD on Apple IAP (`$4.20 / $8.45 / $21.20` on 15% SBP, or `$3.45 / $6.95 / $17.45` on 30% standard), and raise `ARCHIVE_STORAGE_MICROS_PER_GB_MONTH` to `120_000` (`$0.12/GB-mo`, shared `$0.06/GB-mo`).
+  - **Option B (keeps full `$5 / $10 / $25` face value on IAP):** Set `NOTES_MARGIN_MULTIPLIER` to `4.8` (15% SBP) or `5.8` (30% standard) and Archive to `120_000` (SBP) or `175_000` (30% standard).
+- [ ] **Fix Archive billing leaks (`notes-server/cacheStore.mjs`, `server.mjs`):** Reduce `ARCHIVE_GRACE_PERIOD_DAYS` from 30 to 7, block `/archive/download-url` while in grace, advance grace renewals from `item.paidThroughMs` (fixes 29 days of free storage on renewal), and exclude unpaid-grace wallets from `getArchiveOwnerCount` (fixes solo payer receiving shared 50% off).
+- [ ] **Bound Super Search & pre-debits (`searchExpand.mjs`, `server.mjs`):** Lower `SEARCH_EXPAND_MODEL_CALLS_PER_WINDOW` from 600 to 60 + add a daily spend cap, size `/search-rerank` holds to request body length, and reserve `/queue` holds from the first non-open-circuit provider.
+- [ ] **Apple IAP refund defense (`appleIap.mjs`):** Implement Apple `CONSUMPTION_REQUEST` reporting and confirm `NOTES_IAP_APPLE_ALLOW_SANDBOX` is disabled after App Review.
+- [ ] **Sync client pricing constants (`src/engine/notes/notesModel.ts`, `appStorePurchases.ts`):** Update `DEFAULT_NOTES_PRICING` and `NOMINAL_CREDIT_USD` to match the chosen server config.
 
 ## Planned work
 
-### 1.0.1 (agreed with the owner on 2026-12-09)
+### Version 1.0.1 (prepared on `release/1.0.1`)
+- [x] **Notes library (Folders and Tree views):** Replaced the flat Notes tab card list with an Expo Router Stack (`src/app/(tabs)/notes/*`), shared library model (`notesLibrary.ts`), per-show artwork Folders grid (default) and expandable Tree view, per-show `.md` folders (`noteFilePaths.ts`, one-time crash-safe launch move), and Processing screen.
+- [x] **My Notes (free personal notes):** Added `personal_notes` table (schema v6), Rich Text (`'use dom'` TipTap + `@tiptap/markdown`) and plain Markdown editors sharing one Markdown string with round-trip safety, autosave on pause/blur/background/close, `## My Notes` prepended on Share/Copy, full-length local search, Notes library merging, Settings Editor preference, and entry points from the note screen, episode menu, and player.
+- [x] **Swipe to unsubscribe:** Podcasts tab swipe shows one red Unsubscribe action with confirmation (removing the show and its downloads); Delete All Downloads stays on the show screen.
+- [x] **One speed picker everywhere (0.05x steps):** Shared `SpeedPicker` and `speedSteps.ts` across global Settings, per-show overrides (with Use Global), and the player (audio 0.5x to 2.0x, video 0.5x to 3.0x), with the player speed sheet laid out to fit 6.3-inch phones without clipping.
+- [x] **Low-credits bar rule:** Notes tab shows the credits bar only when balance is $1.00 or less, or when there are no credits (`creditsDisplay.ts`).
+- [x] **Credits & Spending page:** Added `src/app/credits.tsx`, `spending.ts`, and `credit_topups` (schema v7) showing balance, Add Credits, monthly Notes and Ask Your Notes spending by episode, Archive cost and renewal, and local top-ups recorded from 1.0.1 onward.
+- [x] **Plain Markdown sharing:** Removed third-party note app tie-ins and custom URL queries from the app, config, and store copy; notes share and copy as standard `.md` files.
+- [x] **Zap payment check says Done:** Updated both post-zap confirmation actions in `BoostZapModal.tsx` from Mark Paid to Done.
+- [x] **Unified Lightning wallet list:** Single `src/engine/v4v/lightningWallets.json` source feeding `LIGHTNING_WALLETS`, iOS `LSApplicationQueriesSchemes`, and Android `<queries>`. Fixed Phoenix links, added Muun, Glow, and Blink, and removed Primal and Breez.
+- [x] **Keysend guidance and amount confirmation:** Added clear wallet guidance for keysend-only shows and a pre-switch confirmation step showing the exact satoshi amount with a Copy Amount button before opening Zeus.
+- [x] **Manual Skip Ad pill for possible ads:** Possible ad segments are never auto-skipped and instead surface a manual Skip Ad pill in the player.
+- [x] **Version 1.0.1 bump, changelog, and Zapstore copy:** Updated `app.json` (`1.0.1`, iOS build `1`, Android `versionCode` `2`), `package.json`, `CHANGELOG.md`, and `zapstore.yaml`.
+- [ ] **Three-store release (App Store, GitHub Android APK, Zapstore):** Pending Android device verification and owner approval gates (`doc/plans/2026-12-10-release-1.0.1.md`, Task 11).
 
-Found while testing the 1.0.0 TestFlight build:
-
-- **Swipe to unsubscribe.** On the Podcasts tab, the swipe shows one red **Unsubscribe** button for every show (full swipe allowed), with the existing confirmation. It removes the show and its downloads. **Delete Downloads** leaves the swipe; the show screen keeps **Delete All Downloads**. Today the swipe only deletes downloads, and only for shows that have some.
-- **Custom playback speeds.** One speed picker (slider, − and + in 0.05x steps, one-tap presets) for Settings → Playback Speed, a show's Playback Speed Override (with **Use Global**), and the player. Audio stays 0.5x–2x (expo-audio's ceiling), video up to 3x. Today Settings and show settings offer only fixed presets.
-- **Speed sheet fits.** The player's speed sheet clips its last row on a 6.3-inch iPhone. Move the **this show only** switch under the speed presets, show and flash the scroll bar, and fit the sheet without scrolling on that size.
-- **Credits bar.** The Notes tab shows the balance bar only at $1.00 or less, or with no credits.
-- **Credits & Spending page.** Reached from the Notes tab gear and More. Balance and **Add Credits**; Notes spending by month from each note's stored cost (tap a month for each episode); Archive's monthly cost, size and next renewal; top-ups saved on the device from 1.0.1. Built on the device only: the server keeps no charge history (privacy). Check whether paid "Ask Your Notes" answers return their cost to the app.
-- **No "Obsidian" in the app.** Notes are plain Markdown: the note screen keeps one **Share** button (the iOS share sheet with the `.md` file, where Obsidian, Files and Notes appear) and **Copy**; the **Obsidian** button and its `obsidian://new` link go, and so does `obsidian` in `LSApplicationQueriesSchemes`. Also reword the Notes tab "Obsidian Export Ready" alert and "Obsidian-ready .md files" copy, the Charcoal Dark theme subtitle ("obsidian surfaces"), and the website's "export to Obsidian".
-- **Zap payment check.** "Did the payment go through?" offers **Done** and **Try Again** (today **Mark Paid** and **Try Again**).
-- **Wallet buttons** (research of 2026-12-09, wallets' own source where open). Fix Phoenix: it strips `phoenix:` and parses the rest, so today's `phoenix:pay?invoice=<inv>` fails; use `phoenix:lightning:<inv>` (checked in ACINQ/phoenix `SceneDelegate.handleExternalURL`). Add Muun `muun:<inv>`, Glow (Breez, Spark) `glow:<inv>` and Blink `blink://<inv>`, plus their schemes in `LSApplicationQueriesSchemes` (at most 25 entries for apps linked on iOS 27). Remove Primal (its iOS app has no URL route that takes an invoice; reach it through NWC) and Breez (the legacy app is gone from the App Store; Breez on iOS is now Glow). Wallet of Satoshi `walletofsatoshi:lightning:<inv>` and Strike are confirmed only by other apps' code: test both on a device. "Spark" is a protocol, not an app; Wallet of Satoshi, Glow, Primal and Blink run on it. Bare `lightning:` opens an undefined wallet when several are installed, so it stays the fallback.
-- **Keysend zaps and amounts.** None of Phoenix, Muun, Glow, Wallet of Satoshi, Blink, Alby Go, Primal or Strike can send keysend from a link. For a show that lists only keysend recipients, say plainly that it needs Zeus or a wallet connected through NWC that supports keysend. A keysend link cannot carry an amount, message or TLV record: ZEUS's `handleAnything` opens Send with only the pubkey, and rejects `lightning:<pubkey>?amount=`. Show the amount to enter before Spruce switches to the wallet, not only as a flash during the switch.
-
-**Release 1.0.1 on all three stores** (owner, 2026-12-09): App Store, Android APK on GitHub releases, and Zapstore.
-
-- The live Android build is `v1.0.0` (GitHub release of 2026-12-05, `spruce-1.0.0-arm64-v8a.apk`, `versionCode` 1). It predates the App Store work (82b5e24, 1dce483, f44f6c5), so 1.0.1 brings those cross-platform fixes to Android too (private notes, refunds handling, release hardening).
-- Bump `version` to 1.0.1, `android.versionCode` to 2, and reset `ios.buildNumber` to 1. Add a `CHANGELOG.md` 1.0.1 entry (Zapstore reads its release notes from it).
-- Each 1.0.1 feature must work on Android: the notes editor library, the notes folders and file layout, swipe actions, the speed picker, the Credits & Spending page (Lightning top-ups only; StoreKit stays iOS-only).
-- The wallet list lives in three places: `LIGHTNING_WALLETS` (`value4value.ts`), iOS `LSApplicationQueriesSchemes` (`app.json`) and Android package-visibility queries (`APP_QUERY_SCHEMES` in `plugins/withCloudBackup.js`). Change all three together, ideally from one list. Android's `lightning:` chooser lets the user pick the wallet, so only iOS needs the named buttons to pick one.
-- `zapstore.yaml` copy: drop "Obsidian-ready" and keep Lightning wording (fine on Zapstore; the App Store copy stays free of it).
-- Build the arm64 release APK, sign it with the Spruce release key (see setup notes; never print the password), publish GitHub release `v1.0.1`, then `zsp publish` with the Spruce Nostr key (never print the nsec).
-- Test on a real Android device: wallet hand-off, background playback, notes editor, file sharing.
+### Version 1.0.2 (Audio Engine, Smart Speed, and Playback)
+- **Fix Smart Speed choppiness and word clipping:** Smart Speed currently introduces noticeable choppiness and cuts off words too often. Overhaul the audio engine and Smart Speed DSP pipeline in 1.0.2 so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android.
+- **Continuous Play review:** When playing a single episode from inside a podcast, continuous play should advance to the next episode in that show, or if no more episodes remain in that show, advance to the next unplayed episode from the Unplayed playlist.
 
 ### Later
 
 - **Nostr Wallet Connect (NIP-47).** Owner request, 2026-12-09. Spruce would pay zaps itself through the user's connected wallet: invoices and keysend with the Boostagram TLV (7629169) and split custom records, amounts filled in, and the result known without asking the user. Keysend is the optional NWC-04 extension (`pay_keysend` with `tlv_records`) since NIP-47 was cut back on 2026-08-01: Alby Hub, Zeus and LNbits support it; Primal and Spark-based wallets do not, so they pay invoice splits only. Pair through the NWC-07 `nostrnwc[+app]://connect?appname&appicon&callback` link (Alby Go, Primal) or a pasted connection string. Open points: the connection secret lives in the Keychain/Keystore and never syncs; the privacy policy and App Privacy answers change; check App Review rules on in-app crypto payments before shipping it in the iOS build.
 
-### Open threads that the code shows
+### Open platform threads
 
 - **CarPlay entitlement.** `plugins/withCarPlay.js` adds `com.apple.developer.carplay-audio` only when `enableEntitlement` is true or `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1`. `app.json` sets it to `false` until Apple approves the request. See NAT-26 below.
 - **iOS App Store submission (1.0.0 build 2).** Build 1 was refused for private JavaScriptCore symbols in Bare Kit; iOS now runs Bare Kit on V8 (ADR-028). iOS sells credits through StoreKit 2 consumables as well as Lightning (ADR-029). France waits for its encryption declaration (ADR-030). The App Store Connect steps are in [app-store-submission.md](app-store-submission.md).

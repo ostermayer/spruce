@@ -618,16 +618,15 @@ describe('V4V: buildWalletDeepLink & buildKeysendFallbackInfo', () => {
     assert.equal(buildWalletDeepLink('lightning', SAMPLE_BOLT11), `lightning:${SAMPLE_BOLT11}`);
     assert.equal(
       buildWalletDeepLink('phoenix', SAMPLE_BOLT11),
-      `phoenix:pay?invoice=${SAMPLE_BOLT11}`
+      `phoenix:lightning:${SAMPLE_BOLT11}`
     );
     assert.equal(
       buildWalletDeepLink('zeusln', SAMPLE_BOLT11),
       `zeusln:lightning:${SAMPLE_BOLT11}`
     );
-    assert.equal(
-      buildWalletDeepLink('breez', SAMPLE_BOLT11),
-      `breez:lightning:${SAMPLE_BOLT11}`
-    );
+    assert.equal(buildWalletDeepLink('muun', SAMPLE_BOLT11), `muun:${SAMPLE_BOLT11}`);
+    assert.equal(buildWalletDeepLink('glow', SAMPLE_BOLT11), `glow:${SAMPLE_BOLT11}`);
+    assert.equal(buildWalletDeepLink('blink', SAMPLE_BOLT11), `blink://${SAMPLE_BOLT11}`);
     assert.equal(
       buildWalletDeepLink('alby', SAMPLE_BOLT11),
       `alby:lightning:${SAMPLE_BOLT11}`
@@ -641,10 +640,6 @@ describe('V4V: buildWalletDeepLink & buildKeysendFallbackInfo', () => {
       `strike:lightning:${SAMPLE_BOLT11}`
     );
     assert.equal(
-      buildWalletDeepLink('primal', SAMPLE_BOLT11),
-      `primal:lightning:${SAMPLE_BOLT11}`
-    );
-    assert.equal(
       buildWalletDeepLink('bluewallet', SAMPLE_BOLT11),
       `bluewallet:lightning:${SAMPLE_BOLT11}`
     );
@@ -656,7 +651,7 @@ describe('V4V: buildWalletDeepLink & buildKeysendFallbackInfo', () => {
     );
     assert.equal(
       buildWalletDeepLink('phoenix', `lntb500n1${BECH32_DATA_SAMPLE}`),
-      `phoenix:pay?invoice=lntb500n1${BECH32_DATA_SAMPLE}`
+      `phoenix:lightning:lntb500n1${BECH32_DATA_SAMPLE}`
     );
     assert.equal(
       buildWalletDeepLink('lightning', `lnbcrt100n1${BECH32_DATA_SAMPLE}`),
@@ -682,6 +677,8 @@ describe('V4V: buildWalletDeepLink & buildKeysendFallbackInfo', () => {
       'tel',
       'sms',
       'mailto',
+      'primal',
+      'breez',
       'unknownwallet',
       'bad scheme!',
       'lightning://evil',

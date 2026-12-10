@@ -15,6 +15,8 @@
  *  - Keysend node fallback URI + copyable Boostagram TLV payload
  */
 
+import lightningWalletsConfig from './lightningWallets.json';
+
 export type ValueRecipientType = 'node' | 'lnaddress';
 
 export interface ValueRecipient {
@@ -69,12 +71,27 @@ export interface LnurlPayInvoiceResult {
   verifyUrl?: string;
 }
 
+export type WalletVerificationSource = 'source' | 'device-test';
+
+export interface WalletConfigEntry {
+  id: string;
+  name: string;
+  scheme: string;
+  invoiceUrl: string;
+  androidPackage?: string;
+  keysend?: boolean;
+  verified: WalletVerificationSource;
+}
+
 export interface WalletAppDescriptor {
   id: string;
   name: string;
   scheme: string;
   probeUrl: string;
+  invoiceUrl: string;
+  androidPackage?: string;
   supportsKeysendDeepLink?: boolean;
+  verified: WalletVerificationSource;
 }
 
 export interface KeysendFallbackInfo {
@@ -93,68 +110,48 @@ export const BOOSTAGRAM_TLV_KEY = 7629169 as const;
 
 export const DEFAULT_ZAP_PRESET_SATS = [100, 500, 1000, 2500, 5000, 10000] as const;
 
+const rawWalletEntries = lightningWalletsConfig.wallets as readonly WalletConfigEntry[];
+
 /**
- * Supported Lightning wallet deep-link descriptors.
- * Scheme names match `LSApplicationQueriesSchemes` in `app.json`.
+ * Non-wallet URL schemes queried by the app (shared with `plugins/withCloudBackup.js`).
  */
-export const LIGHTNING_WALLETS: readonly WalletAppDescriptor[] = [
-  {
-    id: 'default',
-    name: 'Default Wallet',
-    scheme: 'lightning',
-    probeUrl: 'lightning:',
-    supportsKeysendDeepLink: true,
-  },
-  {
-    id: 'phoenix',
-    name: 'Phoenix',
-    scheme: 'phoenix',
-    probeUrl: 'phoenix:',
-  },
-  {
-    id: 'zeusln',
-    name: 'Zeus',
-    scheme: 'zeusln',
-    probeUrl: 'zeusln:',
-    supportsKeysendDeepLink: true,
-  },
-  {
-    id: 'alby',
-    name: 'Alby Go',
-    scheme: 'alby',
-    probeUrl: 'alby:',
-  },
-  {
-    id: 'primal',
-    name: 'Primal',
-    scheme: 'primal',
-    probeUrl: 'primal:',
-  },
-  {
-    id: 'breez',
-    name: 'Breez',
-    scheme: 'breez',
-    probeUrl: 'breez:',
-  },
-  {
-    id: 'walletofsatoshi',
-    name: 'Wallet of Satoshi',
-    scheme: 'walletofsatoshi',
-    probeUrl: 'walletofsatoshi:',
-  },
-  {
-    id: 'strike',
-    name: 'Strike',
-    scheme: 'strike',
-    probeUrl: 'strike:',
-  },
-  {
-    id: 'bluewallet',
-    name: 'BlueWallet',
-    scheme: 'bluewallet',
-    probeUrl: 'bluewallet:',
-  },
-] as const;
+export const EXTRA_QUERY_SCHEMES: readonly string[] = Object.freeze(
+  lightningWalletsConfig.extraQuerySchemes.map((scheme) => scheme.trim().toLowerCase())
+);
+
+/**
+ * Supported Lightning wallet deep-link descriptors, built from `lightningWallets.json`.
+ * The same file drives iOS `LSApplicationQueriesSchemes` and Android `<queries>`
+ * via `plugins/withCloudBackup.js`.
+ */
+export const LIGHTNING_WALLETS: readonly WalletAppDescriptor[] = Object.freeze(
+  rawWalletEntries.map((entry) => ({
+    id: entry.id,
+    name: entry.name,
+    scheme: entry.scheme,
+    probeUrl: `${entry.scheme}:`,
+    invoiceUrl: entry.invoiceUrl,
+    ...(entry.androidPackage ? { androidPackage: entry.androidPackage } : {}),
+    ...(entry.keysend ? { supportsKeysendDeepLink: true } : {}),
+    verified: entry.verified,
+  }))
+);
+
+/**
+ * Deduplicated URL schemes queried on iOS and Android, built from `lightningWallets.json`.
+ */
+export const LIGHTNING_QUERY_SCHEMES: readonly string[] = Object.freeze(
+  Array.from(
+    new Set([
+      ...LIGHTNING_WALLETS.map((wallet) => wallet.scheme.trim().toLowerCase()),
+      ...EXTRA_QUERY_SCHEMES,
+    ])
+  )
+);
+
+const WALLET_INVOICE_TEMPLATES = new Map<string, string>(
+  LIGHTNING_WALLETS.map((wallet) => [wallet.scheme.trim().toLowerCase(), wallet.invoiceUrl])
+);
 
 const LNURL_TIMEOUT_MS = 15_000;
 // Verify checks repeat every few seconds, so one slow check must not stall the rest.
@@ -169,16 +166,6 @@ const BECH32_LNURL_RE = /^lnurl1[02-9ac-hj-np-z]{6,}$/i;
 // Strict BOLT #11 HRP + Bech32 data charset (excludes 1, b, i, o in data part)
 const BOLT11_INVOICE_RE =
   /^(lnbcrt|lnbc|lntb)(?:([1-9]\d{0,18})([munp]?))?1([02-9ac-hj-np-z]{6,})$/i;
-
-const LIGHTNING_PREFIXED_WALLET_SCHEMES = new Set([
-  'zeusln',
-  'breez',
-  'alby',
-  'walletofsatoshi',
-  'strike',
-  'primal',
-  'bluewallet',
-]);
 
 function asArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
@@ -1030,16 +1017,16 @@ export async function checkLnurlPaymentSettled(
 
 /**
  * Builds a safe mobile deep link to launch a Lightning wallet with a BOLT11 invoice.
- *
- * Supported wallet formats:
+ * Formats come from `src/engine/v4v/lightningWallets.json`:
  *  - `lightning` -> `lightning:<bolt11>`
- *  - `phoenix` -> `phoenix:pay?invoice=<bolt11>`
+ *  - `phoenix` -> `phoenix:lightning:<bolt11>`
  *  - `zeusln` -> `zeusln:lightning:<bolt11>`
- *  - `breez` -> `breez:lightning:<bolt11>`
+ *  - `muun` -> `muun:<bolt11>`
+ *  - `glow` -> `glow:<bolt11>`
+ *  - `blink` -> `blink://<bolt11>`
  *  - `alby` -> `alby:lightning:<bolt11>`
  *  - `walletofsatoshi` -> `walletofsatoshi:lightning:<bolt11>`
  *  - `strike` -> `strike:lightning:<bolt11>`
- *  - `primal` -> `primal:lightning:<bolt11>`
  *  - `bluewallet` -> `bluewallet:lightning:<bolt11>`
  */
 export function buildWalletDeepLink(scheme: string, bolt11: string): string {
@@ -1048,21 +1035,13 @@ export function buildWalletDeepLink(scheme: string, bolt11: string): string {
     throw new Error('Invalid BOLT11 invoice for wallet deep link.');
   }
 
-  const normalizedScheme = scheme.trim().toLowerCase().replace(/:$/, '');
-
-  if (!normalizedScheme || normalizedScheme === 'lightning') {
-    return `lightning:${cleanBolt11}`;
+  const normalizedScheme = scheme.trim().toLowerCase().replace(/:$/, '') || 'lightning';
+  const template = WALLET_INVOICE_TEMPLATES.get(normalizedScheme);
+  if (!template) {
+    throw new Error(`Unsupported wallet URL scheme: "${scheme}"`);
   }
 
-  if (normalizedScheme === 'phoenix') {
-    return `phoenix:pay?invoice=${encodeURIComponent(cleanBolt11)}`;
-  }
-
-  if (LIGHTNING_PREFIXED_WALLET_SCHEMES.has(normalizedScheme)) {
-    return `${normalizedScheme}:lightning:${cleanBolt11}`;
-  }
-
-  throw new Error(`Unsupported wallet URL scheme: "${scheme}"`);
+  return template.replace('{invoice}', () => cleanBolt11);
 }
 
 /**

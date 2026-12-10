@@ -164,7 +164,7 @@ usePineStore (120 s listened, or finished) ──> usePineNotesStore.onEpisodeLi
 lookupEpisodeNoteApi / queueEpisodeNoteApi ──HTTPS──> notes-server /api/notes/lookup, /queue
    ▼
 pollNoteJobApi (/jobs/:jobId) ──> applyServerNoteToLocal ──> NotesStorage (pine_notes.db)
-                                                   └──> writeNoteMarkdownFile (Documents/pine_notes/*.md)
+                                                   └──> writeNoteMarkdownFile (Documents/pine_notes/<Show>/*.md)
 ```
 
 The client authenticates only with an anonymous bearer credit key (`pine_...`). Automatic Notes is opt-in (ADR-012). Nothing is queued without credits, and a manual Mark Played or swipe Delete never starts paid capture (ADR-015). A manual capture without credits is kept locally as pending backfill with no server request. Smart Skip reads ad segments from notes and from `/api/notes/ad-timestamps/lookup`. See [modules/notes.md](modules/notes.md) and [modules/backend.md](modules/backend.md).
@@ -193,7 +193,7 @@ Store mutations call `scheduleCloudBackupSnapshot()` (1.5 s debounce). `writeClo
 |---|---|---|
 | `SQLite/pine_podcasts.db*` | `PineDatabase` | Excluded (iOS AppDelegate helper and native `excludePodcastDatabaseFromICloudBackup`, Android rules) |
 | `SQLite/pine_notes.db*` | `NotesStorage` | Included |
-| `Documents/pine_notes/*.md` | `writeNoteMarkdownFile` | Included |
+| `Documents/pine_notes/<Show>/*.md` | `writeNoteMarkdownFile` / `moveLegacyNoteFiles` | Included |
 | `Documents/pine_cloud_backup.json` | `writeCloudBackupSnapshot` | Included |
 | `Documents/pine_media/` | `downloadManager` | Excluded |
 | `Documents/pine_pear_store/` | Pear worklet (Corestore) | Excluded |
@@ -228,7 +228,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
 | Downloads | `transferPolicy.ts`, `downloadSlots.ts` | `downloadManager`, `downloadEpisode`, network listener in `initialize`, `refreshPodcast` |
 | Playback | `queueSelection.ts`, `startPosition.ts`, `playbackTransitions.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
-| Notes | `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts`, `storedNoteCapture.ts`, `captureServerStep.ts`, `notesSchema.ts`, `noteRows.ts`, `reportedFinishes.ts`, `archivePlayback.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts` | `notesService`, Notes tab search, Archive view, stream error recovery, credits modal |
+| Notes | `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts`, `storedNoteCapture.ts`, `captureServerStep.ts`, `notesSchema.ts`, `noteRows.ts`, `reportedFinishes.ts`, `archivePlayback.ts`, `notesLibrary.ts`, `noteFilePaths.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts` | `notesService`, Notes tab Stack (`src/app/(tabs)/notes/*`, `src/components/notes/*`), Archive view, stream error recovery, credits modal |
 | Sync | `pearApply.ts`, `libraryState.ts`, `pendingEpisodeStates.ts`, `gpodderCredentials.ts`, `backupValidation.ts` | `applyRemotePearSnapshot`, `unsubscribeFromPodcast`, refresh and subscribe, `syncWithGPodder`, backup restore |
 | Utils | `shareUrls.ts`, `confirmationCopy.ts`, `playbackDisplay.ts`, `uiLabels.ts`, `showNotesDocument.ts`, `showNotesBuilder.ts`, `htmlTokenizer.ts` | Share sheets, confirm dialogs, player scrubber, transcript view, settings steppers, `ShowNotesView` (player and episode Notes) |
 | V4V | `zapProgress.ts` | `BoostZapModal` |

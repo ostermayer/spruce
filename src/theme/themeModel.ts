@@ -331,7 +331,7 @@ export const BASE_THEME_OPTIONS: BaseThemeOption[] = [
   {
     id: 'dark',
     label: 'Charcoal Dark',
-    subtitle: 'Low-glare neutral graphite surfaces',
+    subtitle: 'Low-glare neutral charcoal surfaces',
     previewBg: '#111113',
     previewSurface: '#1C1C1E',
     isDarkPreview: true,

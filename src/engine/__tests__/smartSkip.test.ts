@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  findSmartSkipTarget,
+  resolveEpisodeAdSegments,
+  SmartSkipTranscriptCue,
+} from '../playback/smartSkip';
+import {
+  applyServerNoteToLocal,
+  EpisodeNote,
+  lookupAdTimestampsApi,
+  normalizeServerNotePayload,
+  NotesFetchLike,
+} from '../notes/notesModel';
+
+const SAMPLE_EPISODE_KEY = 'a'.repeat(64);
+const SAMPLE_AUDIO_HASH = 'b'.repeat(64);
+
+function makeLocalNote(overrides: Partial<EpisodeNote> = {}): EpisodeNote {
+  return {
+    id: 'note-1',
+    episodeKey: SAMPLE_EPISODE_KEY,
+    podcastTitle: 'Tech Show',
+    episodeTitle: 'Episode 1',
+    feedUrl: 'https://example.com/feed.xml',
+    episodeGuid: 'ep-1',
+    mediaUrl: 'https://example.com/ep-1.mp3',
+    publishedAt: 1_700_000_000_000,
+    listenedAt: 1_700_000_000_000,
+    durationSec: 1800,
+    status: 'processing',
+    summary: '',
+    highlights: [],
+    booksAndTools: [],
+    peopleAndOrgs: [],
+    links: [],
+    figuresAndQuotes: [],
+    tags: [],
+    transcript: [],
+    notesMarkdown: '',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+describe('smartSkip possible ads', () => {
+  it('possible ads are never auto-skipped', () => {
+    const resolved = resolveEpisodeAdSegments({
+      possibleAiSegments: [
+        { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.65 },
+        { startSec: 500, endSec: 540, sponsor: 'HighConfPossible', confidence: 0.95 },
+      ],
+      durationSec: 1800,
+    });
+
+    assert.deepEqual(resolved.autoSkip, []);
+    assert.equal(resolved.possible.length, 2);
+    assert.equal(resolved.possible[0].startSec, 120);
+    assert.equal(resolved.possible[0].endSec, 165);
+    assert.equal(resolved.possible[0].sponsor, 'AcmeVPN');
+    assert.equal(resolved.possible[1].startSec, 500);
+    assert.equal(resolved.possible[1].endSec, 540);
+    assert.equal(findSmartSkipTarget(130, resolved.autoSkip, new Set()), null);
+    assert.equal(findSmartSkipTarget(510, resolved.autoSkip, new Set()), null);
+  });
+
+  it('the scanner does not auto-skip inside a possible ad', () => {
+    const transcript: SmartSkipTranscriptCue[] = [
+      { startSec: 10, endSec: 20, text: 'Welcome to the show.' },
+      { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
+      { startSec: 212, endSec: 235, text: 'Use promo code SPRUCE for 20% off your first month.' },
+      { startSec: 235, endSec: 245, text: 'Visit acme dot com slash spruce today.' },
+      { startSec: 246, endSec: 254, text: 'And now back to the show!' },
+      { startSec: 600, endSec: 612, text: 'This episode is brought to you by Roaster Co.' },
+      { startSec: 612, endSec: 635, text: 'Use promo code COFFEE for 15% off your first order.' },
+      { startSec: 646, endSec: 654, text: 'And now back to the show!' },
+    ];
+
+    const resolved = resolveEpisodeAdSegments({
+      possibleAiSegments: [{ startSec: 195, endSec: 255, sponsor: 'Acme Cloud', confidence: 0.62 }],
+      transcript,
+      durationSec: 1800,
+    });
+
+    // Overlapping scanner hit [200, 246] is dropped; non-overlapping hit [600, 646] stays auto-skip.
+    assert.equal(resolved.autoSkip.length, 1);
+    assert.equal(resolved.autoSkip[0].startSec, 600);
+    assert.equal(resolved.autoSkip[0].endSec, 646);
+    assert.equal(findSmartSkipTarget(215, resolved.autoSkip, new Set()), null);
+    assert.equal(resolved.possible.length, 1);
+    assert.equal(resolved.possible[0].startSec, 195);
+    assert.equal(resolved.possible[0].endSec, 255);
+  });
+
+  it('a possible ad overlapping a confirmed ad keeps only the outside part of 10 s or more', () => {
+    // 1. Middle split where both outside parts are >= 10s
+    const middleBoth = resolveEpisodeAdSegments({
+      aiSegments: [{ startSec: 130, endSec: 160, sponsor: 'Confirmed', confidence: 0.92 }],
+      possibleAiSegments: [{ startSec: 100, endSec: 200, sponsor: 'Possible', confidence: 0.65 }],
+      durationSec: 1800,
+    });
+    assert.equal(middleBoth.autoSkip.length, 1);
+    assert.deepEqual(
+      middleBoth.possible.map((s) => [s.startSec, s.endSec]),
+      [
+        [100, 130],
+        [160, 200],
+      ]
+    );
+    assert.notEqual(middleBoth.possible[0].key, middleBoth.possible[1].key);
+
+    // 2. Middle split where the left piece is < 10s (dropped) and the right piece is >= 10s (kept)
+    const middleOneSide = resolveEpisodeAdSegments({
+      aiSegments: [{ startSec: 109, endSec: 160, confidence: 0.9 }],
+      possibleAiSegments: [{ startSec: 100, endSec: 180, confidence: 0.6 }],
+      durationSec: 1800,
+    });
+    assert.deepEqual(
+      middleOneSide.possible.map((s) => [s.startSec, s.endSec]),
+      [[160, 180]]
+    );
+
+    // 3. Exact 10s remaining on the left is kept; 9s remaining on the right is dropped
+    const boundary = resolveEpisodeAdSegments({
+      aiSegments: [{ startSec: 110, endSec: 141, confidence: 0.9 }],
+      possibleAiSegments: [{ startSec: 100, endSec: 150, confidence: 0.6 }],
+      durationSec: 1800,
+    });
+    assert.deepEqual(
+      boundary.possible.map((s) => [s.startSec, s.endSec]),
+      [[100, 110]]
+    );
+
+    // 4. Fully covered (or both outside parts < 10s) leaves no possible pieces
+    const fullyCovered = resolveEpisodeAdSegments({
+      aiSegments: [{ startSec: 105, endSec: 145, confidence: 0.9 }],
+      possibleAiSegments: [{ startSec: 100, endSec: 150, confidence: 0.6 }],
+      durationSec: 1800,
+    });
+    assert.deepEqual(fullyCovered.possible, []);
+  });
+
+  it('records without possibleAdSegments behave as before', async () => {
+    const transcript: SmartSkipTranscriptCue[] = [
+      { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
+      { startSec: 212, endSec: 235, text: 'Use promo code SPRUCE for 20% off your first month.' },
+      { startSec: 246, endSec: 254, text: 'And now back to the show!' },
+    ];
+
+    const fromTranscript = resolveEpisodeAdSegments({
+      transcript,
+      durationSec: 1800,
+    });
+    assert.equal(fromTranscript.autoSkip.length, 1);
+    assert.equal(fromTranscript.autoSkip[0].startSec, 200);
+    assert.equal(fromTranscript.autoSkip[0].endSec, 246);
+    assert.deepEqual(fromTranscript.possible, []);
+
+    const withEmptyPossible = resolveEpisodeAdSegments({
+      aiSegments: [{ startSec: 100, endSec: 140, sponsor: 'Acme', confidence: 0.9 }],
+      possibleAiSegments: [],
+      durationSec: 1800,
+    });
+    assert.equal(withEmptyPossible.autoSkip.length, 1);
+    assert.equal(withEmptyPossible.autoSkip[0].startSec, 100);
+    assert.equal(withEmptyPossible.autoSkip[0].endSec, 140);
+    assert.deepEqual(withEmptyPossible.possible, []);
+
+    // Server note payload without possibleAdSegments leaves it undefined
+    const legacyServerNote = normalizeServerNotePayload(
+      {
+        episodeKey: SAMPLE_EPISODE_KEY,
+        durationSec: 1800,
+        summary: 'Summary',
+        adSegments: [{ startSec: 100, endSec: 140, sponsor: 'Acme', confidence: 0.92 }],
+      },
+      SAMPLE_EPISODE_KEY
+    );
+    assert.equal(legacyServerNote.adSegments?.length, 1);
+    assert.equal(legacyServerNote.possibleAdSegments, undefined);
+
+    const appliedLegacy = applyServerNoteToLocal(makeLocalNote(), legacyServerNote);
+    assert.equal(appliedLegacy.possibleAdSegments, undefined);
+
+    // Server note payload and lookup API WITH possibleAdSegments sanitize and carry them
+    const serverNoteWithPossible = normalizeServerNotePayload(
+      {
+        episodeKey: SAMPLE_EPISODE_KEY,
+        durationSec: 1800,
+        summary: 'Summary',
+        adSegments: [{ startSec: 100, endSec: 140, sponsor: 'Acme', confidence: 0.92 }],
+        possible_ad_segments: [
+          { startSec: 300, endSec: 345, sponsor: 'MaybeCo', confidence: 0.64 },
+          { startSec: 400, endSec: 402, confidence: 0.7 }, // < 5s dropped by normalizeAdSegments
+        ],
+      },
+      SAMPLE_EPISODE_KEY
+    );
+    assert.equal(serverNoteWithPossible.possibleAdSegments?.length, 1);
+    assert.equal(serverNoteWithPossible.possibleAdSegments?.[0].startSec, 300);
+    assert.equal(serverNoteWithPossible.possibleAdSegments?.[0].endSec, 345);
+    assert.equal(serverNoteWithPossible.possibleAdSegments?.[0].sponsor, 'MaybeCo');
+
+    const appliedWithPossible = applyServerNoteToLocal(makeLocalNote(), serverNoteWithPossible);
+    assert.equal(appliedWithPossible.possibleAdSegments?.length, 1);
+    assert.equal(appliedWithPossible.possibleAdSegments?.[0].startSec, 300);
+
+    const mockFetch: NotesFetchLike = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          hit: true,
+          matchType: 'audioHash',
+          adSegments: [{ startSec: 60, endSec: 105, sponsor: 'ConfirmedCo', confidence: 0.95 }],
+          possibleAdSegments: [{ startSec: 500, endSec: 540, sponsor: 'MaybeCo', confidence: 0.6 }],
+        }),
+    });
+    const lookupRes = await lookupAdTimestampsApi({
+      audioHash: SAMPLE_AUDIO_HASH,
+      episodeKey: SAMPLE_EPISODE_KEY,
+      durationSec: 1800,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(lookupRes.hit, true);
+    assert.equal(lookupRes.adSegments.length, 1);
+    assert.equal(lookupRes.possibleAdSegments?.length, 1);
+    assert.equal(lookupRes.possibleAdSegments?.[0].startSec, 500);
+    assert.equal(lookupRes.possibleAdSegments?.[0].endSec, 540);
+    assert.equal(lookupRes.possibleAdSegments?.[0].source, 'ai');
+  });
+});
