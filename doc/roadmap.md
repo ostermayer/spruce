@@ -2,21 +2,32 @@
 
 ## Current state
 
-- Version 1.0.0 (`app.json` `version`, `CHANGELOG.md` entry dated 2026-12-02). Bundle id and package `com.spruceapp.player`.
+- Version 1.0.1 (`app.json` `version`, iOS build `1`, Android `versionCode` `2`, `CHANGELOG.md` entry dated 2026-12-10). Bundle id and package `com.spruceapp.player`.
 - Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
-- Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip, chapters, smart and manual playlists, downloads with retention rules, discovery (search, Top Podcasts, Browse by Category), Notes & Transcripts with Lightning credits, Archive Mode with an Archive view, Value-for-Value zaps, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
+- Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip (with manual Skip Ad for possible ads), custom 0.05x playback speeds, chapters, smart and manual playlists, downloads with retention rules, swipe-to-unsubscribe, discovery (search, Top Podcasts, Browse by Category), Notes Library (Folders and Tree views), free My Notes editor, Notes & Transcripts with Credits & Spending history, Archive Mode with an Archive view, Value-for-Value zaps with unified Lightning wallet links and keysend amount confirmation, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
 - **Pricing.** The app is free on every store. Only Notes & Transcripts credits and Archive Mode charge. The one-time Zapstore unlock was removed (ADR-021).
-- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Tests: `npm test` 422 passing (100 suites), notes-server 109 passing (26 suites).
+- **Audit of 2026-12-04.** A multi-model review of the UI, engine, backend and native code ([decisions.md](decisions.md), ADR-008). Confirmed findings were fixed. Most rules moved into pure, tested modules (see [architecture.md](architecture.md)). Nine product decisions became ADR-011 to ADR-019. Client tests on `release/1.0.1`: `npm test` 875 passing (196 suites); notes-server 109 passing (26 suites).
 
 ## Planned work
 
-### Version 1.0.1 (in progress on `release/1.0.1`)
-- **Notes library (Folders and Tree views) - Done:** Replaced the flat Notes tab card list with an Expo Router Stack (`src/app/(tabs)/notes/*`), shared library model (`notesLibrary.ts`), per-show artwork Folders grid (default) and expandable Tree view, per-show `.md` folders (`noteFilePaths.ts`, one-time crash-safe launch move), and Processing screen.
-- **My Notes (free personal notes) - Done:** Added `personal_notes` table (schema v6), Rich Text (`'use dom'` TipTap + `@tiptap/markdown`) and plain Markdown editors sharing one Markdown string with round-trip safety, autosave on pause/blur/background/close, `## My Notes` prepended on Share/Copy, full-length local search, Notes library merging, Settings Editor preference, and entry points from the note screen, episode menu, and player.
-- **1.0.1 release polish:** Remaining 1.0.1 release plan (`doc/plans/2026-12-10-release-1.0.1.md`).
+### Version 1.0.1 (prepared on `release/1.0.1`)
+- [x] **Notes library (Folders and Tree views):** Replaced the flat Notes tab card list with an Expo Router Stack (`src/app/(tabs)/notes/*`), shared library model (`notesLibrary.ts`), per-show artwork Folders grid (default) and expandable Tree view, per-show `.md` folders (`noteFilePaths.ts`, one-time crash-safe launch move), and Processing screen.
+- [x] **My Notes (free personal notes):** Added `personal_notes` table (schema v6), Rich Text (`'use dom'` TipTap + `@tiptap/markdown`) and plain Markdown editors sharing one Markdown string with round-trip safety, autosave on pause/blur/background/close, `## My Notes` prepended on Share/Copy, full-length local search, Notes library merging, Settings Editor preference, and entry points from the note screen, episode menu, and player.
+- [x] **Swipe to unsubscribe:** Podcasts tab swipe shows one red Unsubscribe action with confirmation (removing the show and its downloads); Delete All Downloads stays on the show screen.
+- [x] **One speed picker everywhere (0.05x steps):** Shared `SpeedPicker` and `speedSteps.ts` across global Settings, per-show overrides (with Use Global), and the player (audio 0.5x to 2.0x, video 0.5x to 3.0x), with the player speed sheet laid out to fit 6.3-inch phones without clipping.
+- [x] **Low-credits bar rule:** Notes tab shows the credits bar only when balance is $1.00 or less, or when there are no credits (`creditsDisplay.ts`).
+- [x] **Credits & Spending page:** Added `src/app/credits.tsx`, `spending.ts`, and `credit_topups` (schema v7) showing balance, Add Credits, monthly Notes and Ask Your Notes spending by episode, Archive cost and renewal, and local top-ups recorded from 1.0.1 onward.
+- [x] **Plain Markdown sharing:** Removed third-party note app tie-ins and custom URL queries from the app, config, and store copy; notes share and copy as standard `.md` files.
+- [x] **Zap payment check says Done:** Updated both post-zap confirmation actions in `BoostZapModal.tsx` from Mark Paid to Done.
+- [x] **Unified Lightning wallet list:** Single `src/engine/v4v/lightningWallets.json` source feeding `LIGHTNING_WALLETS`, iOS `LSApplicationQueriesSchemes`, and Android `<queries>`. Fixed Phoenix links, added Muun, Glow, and Blink, and removed Primal and Breez.
+- [x] **Keysend guidance and amount confirmation:** Added clear wallet guidance for keysend-only shows and a pre-switch confirmation step showing the exact satoshi amount with a Copy Amount button before opening Zeus.
+- [x] **Manual Skip Ad pill for possible ads:** Possible ad segments are never auto-skipped and instead surface a manual Skip Ad pill in the player.
+- [x] **Version 1.0.1 bump, changelog, and Zapstore copy:** Updated `app.json` (`1.0.1`, iOS build `1`, Android `versionCode` `2`), `package.json`, `CHANGELOG.md`, and `zapstore.yaml`.
+- [ ] **Three-store release (App Store, GitHub Android APK, Zapstore):** Pending Android device verification and owner approval gates (`doc/plans/2026-12-10-release-1.0.1.md`, Task 11).
 
-### Version 1.0.2 (Audio Engine and Smart Speed Priority)
+### Version 1.0.2 (Audio Engine, Smart Speed, and Playback)
 - **Fix Smart Speed choppiness and word clipping:** Smart Speed currently introduces noticeable choppiness and cuts off words too often. Overhaul the audio engine and Smart Speed DSP pipeline in 1.0.2 so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android.
+- **Continuous Play review:** When playing a single episode from inside a podcast, continuous play should advance to the next episode in that show, or if no more episodes remain in that show, advance to the next unplayed episode from the Unplayed playlist.
 
 ### Open platform threads
 
