@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 5;
+export const NOTES_SCHEMA_VERSION = 6;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -80,12 +80,32 @@ const AD_TIMESTAMPS_CACHE_TABLE_SQL = `
   );
 `;
 
+const PERSONAL_NOTES_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS personal_notes (
+    episode_key TEXT PRIMARY KEY NOT NULL,
+    markdown TEXT NOT NULL,
+    podcast_title TEXT NOT NULL,
+    episode_title TEXT NOT NULL,
+    feed_url TEXT,
+    artwork_url TEXT,
+    published_at INTEGER NOT NULL DEFAULT 0,
+    episode_id TEXT,
+    podcast_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`;
+
 const setVersionSql = (version: number) => `PRAGMA user_version = ${version};`;
 
 /** A new database: every table at the current schema at once. */
 async function createNotesSchema(db: NotesDatabase): Promise<void> {
   await db.execAsync(
-    EPISODE_NOTES_TABLE_SQL + NOTES_KV_TABLE_SQL + AD_TIMESTAMPS_CACHE_TABLE_SQL + setVersionSql(NOTES_SCHEMA_VERSION)
+    EPISODE_NOTES_TABLE_SQL +
+      NOTES_KV_TABLE_SQL +
+      AD_TIMESTAMPS_CACHE_TABLE_SQL +
+      PERSONAL_NOTES_TABLE_SQL +
+      setVersionSql(NOTES_SCHEMA_VERSION)
   );
 }
 
@@ -113,6 +133,7 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
   { version: 4, migrate: (db) => addNoteColumnIfMissing(db, 'is_private_feed', 'INTEGER') },
   // NULL: a public note, or one made before its private source was recorded.
   { version: 5, migrate: (db) => addNoteColumnIfMissing(db, 'private_source_hash', 'TEXT') },
+  { version: 6, migrate: (db) => db.execAsync(PERSONAL_NOTES_TABLE_SQL) },
 ];
 
 /** The database's schema version (`PRAGMA user_version`); 0 for a new database. */

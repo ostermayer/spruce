@@ -91,6 +91,7 @@ import {
   NotesApiError,
   NotesPreferences,
   NotesWalletState,
+  PersonalNote,
   pollNoteJobApi,
   pollTopupInvoiceStatusApi,
   queueEpisodeNoteApi,
@@ -902,6 +903,8 @@ export interface PineNotesStoreState {
   notes: EpisodeNote[];
   /** O(1) map of `episodeKey -> EpisodeNote` kept strictly synchronized with `notes`. */
   notesByKey: Record<string, EpisodeNote>;
+  /** O(1) map of `episodeKey -> PersonalNote` (free user-authored notes, separate from Spruce notes). */
+  personalNotes: Record<string, PersonalNote>;
   /**
    * Authoritative exact DAI audio-hash matches (`matchType === 'audioHash'` ONLY).
    * Key presence (`Object.prototype.hasOwnProperty.call(exactAdSegmentsByAudioHash, audioHash)`)
@@ -1002,6 +1005,9 @@ export interface PineNotesStoreState {
   pollPendingJobs: () => Promise<{ completed: number; failed: number }>;
   retryNote: (episodeKey: string) => Promise<EpisodeNote>;
   deleteNote: (episodeKey: string) => Promise<void>;
+  savePersonalNote: (
+    input: Omit<PersonalNote, 'createdAt' | 'updatedAt'>
+  ) => Promise<PersonalNote | null>;
 
   estimateBackfillForPending: () => Promise<BackfillEstimateResult>;
   runBackfillForPending: (episodeKeys?: string[]) => Promise<{
@@ -1278,6 +1284,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     initialized: false,
     notes: [],
     notesByKey: {},
+    personalNotes: {},
     exactAdSegmentsByAudioHash: {},
     episodeAudioHashById: {},
     episodeAudioHashByKey: {},
@@ -1302,9 +1309,17 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (get().initialized) return;
       if (!initNotesPromise) {
         initNotesPromise = (async () => {
-          const [notes, wallet, storedPreferences, archivePreferences, archivedCache, cachedSplit] =
-            await Promise.all([
+          const [
+            notes,
+            personalNotesList,
+            wallet,
+            storedPreferences,
+            archivePreferences,
+            archivedCache,
+            cachedSplit,
+          ] = await Promise.all([
             NotesStorage.loadAllNotes(),
+            NotesStorage.loadPersonalNotes().catch(() => [] as PersonalNote[]),
             NotesStorage.loadWalletState(),
             NotesStorage.loadStoredPreferences(),
             NotesStorage.loadArchivePreferences().catch(() => ({
@@ -1317,6 +1332,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
             })),
           ]);
+          const personalNotesByKey: Record<string, PersonalNote> = {};
+          for (const pn of personalNotesList) {
+            personalNotesByKey[pn.episodeKey] = pn;
+          }
           const sorted = sortNotesList(notes);
           const mergedEpisodeAds: Record<string, NoteAdSegment[]> = {
             ...cachedSplit.byEpisodeKey,
@@ -1341,6 +1360,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           set({
             initialized: true,
             ...notesSlice(sorted),
+            personalNotes: personalNotesByKey,
             exactAdSegmentsByAudioHash: cachedSplit.byAudioHash,
             adSegmentsByKey: mergedEpisodeAds,
             wallet,
@@ -2430,6 +2450,32 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       await NotesStorage.deleteNote(episodeKey);
       noteDeleteGenByKey.set(episodeKey, (noteDeleteGenByKey.get(episodeKey) ?? 0) + 1);
       syncJobPollingTimer();
+    },
+
+    async savePersonalNote(input) {
+      const trimmed = input.markdown.trim();
+      if (!trimmed) {
+        set((s) => {
+          if (!s.personalNotes[input.episodeKey]) return s;
+          const next = { ...s.personalNotes };
+          delete next[input.episodeKey];
+          return { personalNotes: next };
+        });
+        await NotesStorage.deletePersonalNote(input.episodeKey);
+        return null;
+      }
+      const now = Date.now();
+      const existing = get().personalNotes[input.episodeKey];
+      const record: PersonalNote = {
+        ...input,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      set((s) => ({
+        personalNotes: { ...s.personalNotes, [record.episodeKey]: record },
+      }));
+      await NotesStorage.savePersonalNote(record);
+      return record;
     },
 
     async estimateBackfillForPending() {

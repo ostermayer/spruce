@@ -13,6 +13,7 @@ import {
   NoteQuote,
   NoteStatus,
   NoteTranscriptSegment,
+  PersonalNote,
 } from './notesModel';
 import { NotesBindValue, NotesDatabase } from './notesSchema';
 
@@ -227,4 +228,77 @@ export async function selectNote(db: NotesDatabase, idOrKey: string): Promise<Ep
     [idOrKey, idOrKey, idOrKey]
   );
   return row ? noteFromRow(row) : null;
+}
+
+export interface PersonalNoteRow {
+  episode_key: string;
+  markdown: string;
+  podcast_title: string;
+  episode_title: string;
+  feed_url: string | null;
+  artwork_url: string | null;
+  published_at: number;
+  episode_id: string | null;
+  podcast_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export function personalNoteFromRow(row: PersonalNoteRow): PersonalNote {
+  return {
+    episodeKey: row.episode_key,
+    markdown: row.markdown,
+    podcastTitle: row.podcast_title,
+    episodeTitle: row.episode_title,
+    feedUrl: row.feed_url ?? undefined,
+    artworkUrl: row.artwork_url ?? undefined,
+    publishedAt: row.published_at || 0,
+    episodeId: row.episode_id ?? undefined,
+    podcastId: row.podcast_id ?? undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+const UPSERT_PERSONAL_NOTE_SQL = `INSERT INTO personal_notes (
+  episode_key, markdown, podcast_title, episode_title, feed_url, artwork_url,
+  published_at, episode_id, podcast_id, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(episode_key) DO UPDATE SET
+  markdown = excluded.markdown,
+  podcast_title = CASE WHEN excluded.podcast_title != '' THEN excluded.podcast_title ELSE personal_notes.podcast_title END,
+  episode_title = CASE WHEN excluded.episode_title != '' THEN excluded.episode_title ELSE personal_notes.episode_title END,
+  feed_url = COALESCE(excluded.feed_url, personal_notes.feed_url),
+  artwork_url = COALESCE(excluded.artwork_url, personal_notes.artwork_url),
+  published_at = CASE WHEN excluded.published_at > 0 THEN excluded.published_at ELSE personal_notes.published_at END,
+  episode_id = COALESCE(excluded.episode_id, personal_notes.episode_id),
+  podcast_id = COALESCE(excluded.podcast_id, personal_notes.podcast_id),
+  updated_at = excluded.updated_at`;
+
+export async function selectAllPersonalNotes(db: NotesDatabase): Promise<PersonalNote[]> {
+  const rows = await db.getAllAsync<PersonalNoteRow>(
+    'SELECT * FROM personal_notes ORDER BY updated_at DESC',
+    []
+  );
+  return rows.map(personalNoteFromRow);
+}
+
+export async function upsertPersonalNoteRow(db: NotesDatabase, note: PersonalNote): Promise<void> {
+  await db.runAsync(UPSERT_PERSONAL_NOTE_SQL, [
+    note.episodeKey,
+    note.markdown,
+    note.podcastTitle || '',
+    note.episodeTitle || '',
+    note.feedUrl ?? null,
+    note.artworkUrl ?? null,
+    note.publishedAt || 0,
+    note.episodeId ?? null,
+    note.podcastId ?? null,
+    note.createdAt,
+    note.updatedAt,
+  ]);
+}
+
+export async function deletePersonalNoteRow(db: NotesDatabase, episodeKey: string): Promise<void> {
+  await db.runAsync('DELETE FROM personal_notes WHERE episode_key = ?', [episodeKey]);
 }

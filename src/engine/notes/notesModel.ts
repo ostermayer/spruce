@@ -240,7 +240,23 @@ export const EMPTY_NOTES_WALLET: NotesWalletState = {
   lastSyncedAt: null,
 };
 
+export interface PersonalNote {
+  episodeKey: string;
+  markdown: string;
+  podcastTitle: string;
+  episodeTitle: string;
+  feedUrl?: string;
+  artworkUrl?: string;
+  /** Unix epoch ms (0 if unknown). */
+  publishedAt: number;
+  episodeId?: string;
+  podcastId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type NotesLibraryView = 'folders' | 'tree';
+export type NotesEditorMode = 'rich' | 'markdown';
 
 export interface NotesPreferences {
   /** Paid notes for every episode listened to. Opt-in: off for new installs. */
@@ -253,6 +269,8 @@ export interface NotesPreferences {
   manualCaptureCostConfirmed: boolean;
   /** Notes tab presentation: artwork folder grid (default) or expandable tree. */
   libraryView: NotesLibraryView;
+  /** Default My Notes editor mode: rich text (default) or plain Markdown. */
+  editorMode: NotesEditorMode;
 }
 
 export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
@@ -262,6 +280,7 @@ export const DEFAULT_NOTES_PREFERENCES: NotesPreferences = {
   excludedFeedUrls: [],
   manualCaptureCostConfirmed: false,
   libraryView: 'folders',
+  editorMode: 'rich',
 };
 
 /**
@@ -293,11 +312,16 @@ export function resolveStoredNotesPreferences(
     stored?.libraryView === 'folders' || stored?.libraryView === 'tree'
       ? stored.libraryView
       : 'folders';
+  const editorMode: NotesEditorMode =
+    stored?.editorMode === 'rich' || stored?.editorMode === 'markdown'
+      ? stored.editorMode
+      : 'rich';
   return {
     ...DEFAULT_NOTES_PREFERENCES,
     ...stored,
     autoCaptureListened,
     libraryView,
+    editorMode,
     excludedFeedUrls: normalizeExcludedFeedUrls(stored?.excludedFeedUrls),
   };
 }

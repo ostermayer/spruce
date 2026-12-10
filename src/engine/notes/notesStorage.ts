@@ -44,12 +44,21 @@ import {
   NotesPreferences,
   NotesPricingInfo,
   NotesWalletState,
+  PersonalNote,
   resolveUniqueObsidianFilename,
 } from './notesModel';
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
-import { safeJsonParse, selectAllNotes, selectNote, upsertNoteRow } from './noteRows';
+import {
+  deletePersonalNoteRow,
+  safeJsonParse,
+  selectAllNotes,
+  selectAllPersonalNotes,
+  selectNote,
+  upsertNoteRow,
+  upsertPersonalNoteRow,
+} from './noteRows';
 import {
   folderForNewNote,
   noteFileName,
@@ -602,6 +611,23 @@ export const NotesStorage = {
         idOrKey,
         idOrKey,
       ]);
+    });
+  },
+
+  async loadPersonalNotes(): Promise<PersonalNote[]> {
+    return selectAllPersonalNotes(await getNotesDb());
+  },
+
+  async savePersonalNote(note: PersonalNote): Promise<PersonalNote> {
+    await runSerialized(async () => {
+      await upsertPersonalNoteRow(await getNotesDb(), note);
+    });
+    return note;
+  },
+
+  async deletePersonalNote(episodeKey: string): Promise<void> {
+    await runSerialized(async () => {
+      await deletePersonalNoteRow(await getNotesDb(), episodeKey);
     });
   },
 

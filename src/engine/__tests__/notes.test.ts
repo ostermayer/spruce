@@ -2969,6 +2969,23 @@ describe('UI-51 / X20 automatic notes are opt-in and never queue silently', () =
     );
     assert.equal(roundTripped.libraryView, 'tree');
   });
+
+  it('defaults editorMode to rich and survives a save and load round trip', () => {
+    assert.equal(resolveStoredNotesPreferences(null, false).editorMode, 'rich');
+    assert.equal(
+      resolveStoredNotesPreferences(
+        { editorMode: 'invalid' as unknown as 'rich' },
+        false
+      ).editorMode,
+      'rich'
+    );
+    const saved = resolveStoredNotesPreferences({ editorMode: 'markdown' }, false);
+    const roundTripped = resolveStoredNotesPreferences(
+      JSON.parse(JSON.stringify(saved)),
+      false
+    );
+    assert.equal(roundTripped.editorMode, 'markdown');
+  });
 });
 
 describe('Skip Private Feeds uses the shared feed privacy rules', () => {
