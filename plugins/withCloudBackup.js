@@ -7,7 +7,7 @@
  *  - Android:
  *      - Sets `android:allowBackup="true"`, `android:fullBackupContent="@xml/pine_backup_rules"`,
  *        and `android:dataExtractionRules="@xml/pine_data_extraction_rules"` (Android 12+ / API 31+).
- *      - Backs up the notes database (`files/SQLite/pine_notes.db*`), Obsidian notes
+ *      - Backs up the notes database (`files/SQLite/pine_notes.db*`), Markdown notes
  *        (`files/pine_notes/`), `files/pine_cloud_backup.json`, the notes credit key, `databases/`,
  *        and shared prefs.
  *      - Excludes `pine_podcasts.db*` (files and databases domains) and the Keystore-bound
@@ -33,7 +33,7 @@ const {
 
 const FULL_BACKUP_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Strict domain="file" allowlist: backs up Notes DB (SQLite/pine_notes.db*), Obsidian .md notes
+    <!-- Strict domain="file" allowlist: backs up Notes DB (SQLite/pine_notes.db*), Markdown .md notes
          (pine_notes/), toggle-filtered Cloud Backup snapshot (pine_cloud_backup.json), and anonymous credit key.
          Podcasts SQLite DB (pine_podcasts.db*) is explicitly excluded so the 4 in-app Cloud Backup category
          toggles strictly govern what podcast data is backed up! Large media (pine_media/) & Pear store excluded. -->
@@ -164,7 +164,7 @@ const HELPER_METHODS = [
   '  }',
 ].join('\n');
 
-// Android 11+ (API 30+) package visibility queries for Lightning wallets & Obsidian export
+// Android 11+ (API 30+) package visibility queries for Lightning wallets
 const APP_QUERY_SCHEMES = [
   'lightning',
   'bitcoin',
@@ -176,7 +176,6 @@ const APP_QUERY_SCHEMES = [
   'strike',
   'primal',
   'bluewallet',
-  'obsidian',
 ];
 const SPEECH_RECOGNITION_ACTION = 'android.speech.RecognitionService';
 

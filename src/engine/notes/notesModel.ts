@@ -1,5 +1,5 @@
 /**
- * Pine Notes — Pure Domain Model, Canonical Episode Hashing, Obsidian Markdown Exporter,
+ * Pine Notes — Pure Domain Model, Canonical Episode Hashing, Markdown Exporter,
  * Temporal & BM25 On-Device Search, 2-Stage Privacy-Preserving LLM Hybrid Search,
  * Pay-As-You-Go Top-Up Credits, and Backfill Estimator.
  *
@@ -42,7 +42,6 @@ export const NOTES_SEARCH_TIMEOUT_MS = 45_000;
 export const NOTES_CLIP_TIMEOUT_MS = 255_000;
 /** Archive store: up to 300 s audio download plus the bucket upload, inside one request. */
 export const NOTES_ARCHIVE_STORE_TIMEOUT_MS = 360_000;
-export const OBSIDIAN_URL_MAX_CHARS = 12_000;
 export const MAX_RERANK_CANDIDATES = 12;
 export const MAX_RERANK_EXCERPT_CHARS = 1_200;
 export const MAX_RERANK_SLICES_PER_CANDIDATE = 8;
@@ -1235,7 +1234,7 @@ export function hasUsableCredits(wallet: NotesWalletState | null | undefined): b
 /**
  * Determines whether Pine may submit a NEW episode to the Pine Notes server.
  * When balance hits $0 (or no credit key), new server jobs are blocked — while
- * 100% of existing notes, transcripts, local search, and Obsidian exports remain
+ * 100% of existing notes, transcripts, local search, and Markdown exports remain
  * accessible forever!
  */
 export function canQueueNewNoteJob(
@@ -1409,7 +1408,7 @@ export function estimateBackfillLocally(
 }
 
 // ---------------------------------------------------------------------------
-// Obsidian-Ready Markdown Generator & Export Utilities
+// Markdown Generator & Export Utilities
 // ---------------------------------------------------------------------------
 
 export function formatTimestampSec(sec: number): string {
@@ -1479,10 +1478,10 @@ function sanitizeTag(raw: string): string {
 }
 
 /**
- * Generates a clean, filesystem-safe Obsidian `.md` filename:
+ * Generates a clean, filesystem-safe Markdown `.md` filename:
  * e.g. `2025-05-14 - Darknet Diaries - Episode Title.md`
  */
-export function buildObsidianFilename(
+export function buildNoteFilename(
   note: Pick<EpisodeNote, 'podcastTitle' | 'episodeTitle' | 'publishedAt' | 'episodeKey'>
 ): string {
   const datePrefix = formatIsoDateOnly(note.publishedAt);
@@ -1502,11 +1501,11 @@ export function buildObsidianFilename(
 }
 
 /**
- * Resolves a collision-free Obsidian `.md` filename when another episode already
+ * Resolves a collision-free Markdown `.md` filename when another episode already
  * occupies `baseFilename` on disk. Returns `baseFilename` if unclaimed or owned
  * by the same `episodeKey`, otherwise appends a short deterministic key suffix.
  */
-export function resolveUniqueObsidianFilename(
+export function resolveUniqueNoteFilename(
   baseFilename: string,
   episodeKey: string,
   existingContentAtBase: string | null | undefined
@@ -1637,7 +1636,7 @@ export function correlateBookmarksWithNote(
 }
 
 /**
- * Generates an Obsidian-ready Markdown (`.md`) document with clean YAML frontmatter
+ * Generates a Markdown (`.md`) document with clean YAML frontmatter
  * and all canonical Pine Notes sections (including `## Your Bookmarks` when the user
  * has saved on-device bookmarks for this episode!):
  *  - `## TL;DR`
@@ -1648,7 +1647,7 @@ export function correlateBookmarksWithNote(
  *  - `## Figures, Stats & Notable Quotes`
  *  - `## Full Transcript` (timestamped `[MM:SS]` segments)
  */
-export function generateObsidianMarkdown(
+export function generateNoteMarkdown(
   note: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): string {
@@ -1784,39 +1783,10 @@ export function generateObsidianMarkdown(
 }
 
 /** Alias matching `renderEpisodeNoteMarkdown(note, bookmarks?)`. */
-export const renderEpisodeNoteMarkdown = generateObsidianMarkdown;
+export const renderEpisodeNoteMarkdown = generateNoteMarkdown;
 
 /**
- * Builds an `obsidian://new?name=...&content=...` deep link when content fits safely
- * within OS URL scheme limits; otherwise signals `exceedsUrlLimit: true` so the caller
- * falls back cleanly to the native OS Share Sheet with the `.md` file.
- */
-export function buildObsidianNewUri(
-  note: EpisodeNote,
-  markdownOverride?: string,
-  bookmarks?: BookmarkLike[]
-): {
-  uri: string | null;
-  exceedsUrlLimit: boolean;
-  filename: string;
-  markdown: string;
-} {
-  const filename = note.localMdFilename || buildObsidianFilename(note);
-  const markdown = markdownOverride?.trim()
-    ? markdownOverride
-    : generateObsidianMarkdown(note, bookmarks);
-  const noteName = filename.replace(/\.md$/i, '');
-  const encodedName = encodeURIComponent(noteName);
-  const encodedContent = encodeURIComponent(markdown);
-  const uri = `obsidian://new?name=${encodedName}&content=${encodedContent}`;
-  if (uri.length > OBSIDIAN_URL_MAX_CHARS) {
-    return { uri: null, exceedsUrlLimit: true, filename, markdown };
-  }
-  return { uri, exceedsUrlLimit: false, filename, markdown };
-}
-
-/**
- * Generates a consolidated Obsidian-compatible Markdown archive of all ready notes
+ * Generates a consolidated Markdown archive of all ready notes
  * for 1-tap bulk export via the OS Share Sheet.
  */
 export function generateBulkMarkdownDigest(
@@ -1842,8 +1812,8 @@ export function generateBulkMarkdownDigest(
 
   const bodies = ready.map((note) => {
     const bms = bookmarksByEpisodeKey?.[note.episodeKey];
-    const md = generateObsidianMarkdown(note, bms);
-    return `<!-- FILE: ${buildObsidianFilename(note)} -->\n\n${md}`;
+    const md = generateNoteMarkdown(note, bms);
+    return `<!-- FILE: ${buildNoteFilename(note)} -->\n\n${md}`;
   });
 
   return `${header}\n---\n\n${bodies.join('\n---\n\n')}`;
@@ -3426,7 +3396,7 @@ export function normalizeAdSegments(
 /**
  * Strips any transcript cues that fall inside (midpoint or >50% duration overlap)
  * any validated ad/sponsor segment so ads NEVER appear in served transcripts,
- * Obsidian `.md` exports, or note search results.
+ * Markdown `.md` exports, or note search results.
  */
 export function stripAdSegmentsFromTranscript(
   transcript: readonly NoteTranscriptSegment[] | null | undefined,
@@ -4917,7 +4887,7 @@ export function createLocalEpisodeNoteStub(params: {
 
 /**
  * Merges a completed `ServerNoteContent` into a local `EpisodeNote`, regenerating
- * canonical Obsidian Markdown & filename so every ready note has complete YAML frontmatter.
+ * canonical Markdown & filename so every ready note has complete YAML frontmatter.
  */
 export function applyServerNoteToLocal(
   existing: EpisodeNote,
@@ -4963,7 +4933,7 @@ export function applyServerNoteToLocal(
     updatedAt: now,
   };
   // Leave `localMdFilename` unassigned until `writeNoteMarkdownFile` checks disk collisions!
-  merged.notesMarkdown = generateObsidianMarkdown(merged);
+  merged.notesMarkdown = generateNoteMarkdown(merged);
   return merged;
 }
 

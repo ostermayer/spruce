@@ -3,7 +3,7 @@
  *
  * Uses Expo SDK 58 APIs:
  *  - `expo-sqlite` (`pine_notes.db` — isolated from `pine_podcasts.db` so playback ticks never block notes)
- *  - `expo-file-system` (`Directory`, `File`, `Paths`) storing real Obsidian-ready `.md` files in
+ *  - `expo-file-system` (`Directory`, `File`, `Paths`) storing real Markdown `.md` files in
  *    `Documents/pine_notes/` (permanently owned by the user & eligible for iOS iCloud / Android Google Backup!)
  *  - `expo-secure-store` + Documents JSON fallback for the anonymous `pine_...` credit key so custom
  *    Android FOSS ROMs without Keystore support never lose remaining top-up credits.
@@ -51,7 +51,7 @@ import {
   NotesPricingInfo,
   NotesWalletState,
   PersonalNote,
-  resolveUniqueObsidianFilename,
+  resolveUniqueNoteFilename,
 } from './notesModel';
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
@@ -126,7 +126,7 @@ async function getNotesDb(): Promise<SQLite.SQLiteDatabase> {
 }
 
 // ---------------------------------------------------------------------------
-// Documents/pine_notes/ Obsidian Markdown File Storage
+// Documents/pine_notes/ Markdown File Storage
 // ---------------------------------------------------------------------------
 
 export function getPineNotesDirectory(): Directory {
@@ -177,12 +177,12 @@ async function resolveUniqueFileInDir(
     }
     if (
       existingContent.length > 0 &&
-      resolveUniqueObsidianFilename(candidateName, episodeKey, existingContent) === candidateName
+      resolveUniqueNoteFilename(candidateName, episodeKey, existingContent) === candidateName
     ) {
       return { fileName: candidateName, file: candidateFile, ownedExisting: true, existingContent };
     }
     if (attempt === 0) {
-      const keyed = resolveUniqueObsidianFilename(baseFileName, episodeKey, existingContent || 'other');
+      const keyed = resolveUniqueNoteFilename(baseFileName, episodeKey, existingContent || 'other');
       candidateName = keyed !== candidateName ? keyed : `${stem} (2).md`;
     } else {
       candidateName = `${stem} (${attempt + 2}).md`;
@@ -313,7 +313,7 @@ export async function moveLegacyNoteFiles(
           const existingContent = await initialDst.file.text().catch(() => '');
           if (
             existingContent.length > 0 &&
-            resolveUniqueObsidianFilename(initialDst.fileName, note.episodeKey, existingContent) ===
+            resolveUniqueNoteFilename(initialDst.fileName, note.episodeKey, existingContent) ===
               initialDst.fileName
           ) {
             if (await save({ ...live, localMdFilename: move.to }, move.from)) movedCount++;

@@ -1,5 +1,5 @@
 /**
- * Pine Notes — Runtime Orchestrator, Reactive Store, Obsidian Exporter,
+ * Pine Notes — Runtime Orchestrator, Reactive Store, Markdown Exporter,
  * Missed-Episode Backfill Engine, and Player / MP3 Redownload Bridge.
  *
  * Strictly zero user-account / listening-history tracking:
@@ -51,7 +51,6 @@ import {
   BackfillEpisodeInput,
   BackfillEstimateResult,
   BookmarkLike,
-  buildObsidianNewUri,
   canonicalizeUrlWithoutQuery,
   checkNotesHealthApi,
   createLocalEpisodeNoteStub,
@@ -65,7 +64,7 @@ import {
   exchangeIapTopupApi,
   formatTimestampSec,
   generateBulkMarkdownDigest,
-  generateObsidianMarkdown,
+  generateNoteMarkdown,
   getArchiveDownloadUrlApi,
   getNotesApiUrl,
   getNotesWalletBalanceApi,
@@ -263,7 +262,7 @@ export function getBookmarksForNote(note: EpisodeNote): EpisodeBookmark[] {
 
 /**
  * Builds a map of `episodeKey -> BookmarkLike[]` purely on-device for local search
- * indexing and bulk Obsidian Markdown export.
+ * indexing and bulk Markdown export.
  */
 export function collectEpisodeBookmarksMap(): Record<string, BookmarkLike[]> {
   const state = usePineStore.getState();
@@ -704,7 +703,7 @@ export async function exportAudioClipMp3(
 }
 
 // ---------------------------------------------------------------------------
-// Obsidian & Native OS Markdown Exporters
+// Native OS Markdown Exporters
 // ---------------------------------------------------------------------------
 
 function getTempNotesExportDirectory(): Directory {
@@ -750,54 +749,10 @@ async function shareMarkdownFileNative(
 }
 
 /**
- * Exports a single note to Obsidian:
- *  1. Ensures the `.md` file is saved permanently in `Documents/pine_notes/`
- *  2. If Obsidian is installed AND the note fits safely inside OS URL limits, opens
- *     `obsidian://new?name=...&content=...` directly!
- *  3. Otherwise gracefully falls back to the native OS Share Sheet with the `.md` file!
+ * Shares a single note as a Markdown (`.md`) file via the native OS Share Sheet,
+ * ensuring the permanent copy in `Documents/pine_notes/` is saved first.
  */
-export async function exportNoteToObsidian(
-  sourceNote: EpisodeNote,
-  bookmarks?: BookmarkLike[]
-): Promise<{
-  method: 'obsidian_uri' | 'share_sheet';
-  filename: string;
-  reason?: string;
-}> {
-  const note = withLibraryPrivacy(sourceNote);
-  const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
-  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks);
-  const { uri, exceedsUrlLimit, filename, markdown } = buildObsidianNewUri(
-    note,
-    saved.markdown,
-    resolvedBookmarks
-  );
-
-  if (uri && !exceedsUrlLimit) {
-    try {
-      const canOpenObsidian = await Linking.canOpenURL('obsidian://');
-      if (canOpenObsidian) {
-        await Linking.openURL(uri);
-        return { method: 'obsidian_uri', filename };
-      }
-    } catch {
-      // Fall through cleanly to Share Sheet
-    }
-  }
-
-  await shareMarkdownFileNative(
-    filename,
-    markdown,
-    `Export "${note.episodeTitle}" to Obsidian`
-  );
-  return {
-    method: 'share_sheet',
-    filename,
-    reason: exceedsUrlLimit ? 'note_exceeds_uri_limit' : 'obsidian_not_detected',
-  };
-}
-
-export async function shareNoteMarkdownFile(
+export async function shareNoteFile(
   sourceNote: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): Promise<{ filename: string }> {
@@ -823,6 +778,8 @@ export async function shareNoteMarkdownFile(
   );
   return { filename: saved.filename };
 }
+
+export const shareNoteMarkdownFile = shareNoteFile;
 
 function isPersonalFeedAuthenticated(personal: PersonalNote): boolean {
   const { podcasts } = usePineStore.getState();
@@ -887,7 +844,7 @@ export async function copyNoteMarkdown(
 /**
  * Bulk-exports all ready notes:
  *  - Syncs every individual `.md` file cleanly to `Documents/pine_notes/`
- *  - Shares a consolidated Obsidian-ready `.md` collection file via native OS Share Sheet!
+ *  - Shares a consolidated Markdown `.md` collection file via native OS Share Sheet!
  */
 export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   exportedCount: number;
@@ -915,7 +872,7 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
     return {
       ...n,
       notesMarkdown: withPersonalSection(
-        n.notesMarkdown || generateObsidianMarkdown(n, bookmarksMap[n.episodeKey]),
+        n.notesMarkdown || generateNoteMarkdown(n, bookmarksMap[n.episodeKey]),
         personal
       ),
     };

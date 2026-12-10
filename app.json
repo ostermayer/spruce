@@ -37,8 +37,7 @@
           "walletofsatoshi",
           "strike",
           "primal",
-          "bluewallet",
-          "obsidian"
+          "bluewallet"
         ],
         "CFBundleDocumentTypes": [
           {

@@ -1,5 +1,5 @@
 /**
- * What a note may carry when it leaves the device (Obsidian export, Markdown share,
+ * What a note may carry when it leaves the device (Markdown file share,
  * clip quote share). Private feed and enclosure URLs hold subscriber tokens, so they
  * are never written into shared text.
  */
@@ -8,7 +8,7 @@ import {
   BookmarkLike,
   EpisodeNote,
   formatTimestampSec,
-  generateObsidianMarkdown,
+  generateNoteMarkdown,
   isPrivateNoteSource,
   NoteAudioClip,
   PersonalNote,
@@ -27,7 +27,7 @@ export function resolveExportMarkdown(
 ): string {
   const stored = note.notesMarkdown?.trim() ? note.notesMarkdown : '';
   const needsFresh = (bookmarks && bookmarks.length > 0) || !stored || isPrivateNoteSource(note);
-  const base = needsFresh ? generateObsidianMarkdown(note, bookmarks) : stored;
+  const base = needsFresh ? generateNoteMarkdown(note, bookmarks) : stored;
   return withPersonalSection(base, personal);
 }
 

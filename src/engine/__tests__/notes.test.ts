@@ -11,8 +11,7 @@ import {
   BACKFILL_ESTIMATE_KEYED_BATCH_SIZE,
   AUDIO_FP_SLICE_BYTES,
   BookmarkLike,
-  buildObsidianFilename,
-  buildObsidianNewUri,
+  buildNoteFilename,
   buildRerankCandidates,
   canQueueNewNoteJob,
   checkNotesHealthApi,
@@ -37,7 +36,7 @@ import {
   formatTimestampSec,
   formatUsdFromMicros,
   generateBulkMarkdownDigest,
-  generateObsidianMarkdown,
+  generateNoteMarkdown,
   getNotesApiUrl,
   getNotesWalletBalanceApi,
   hasUsableCredits,
@@ -64,7 +63,7 @@ import {
   privateSourceUrl,
   queueEpisodeNoteApi,
   renderEpisodeNoteMarkdown,
-  resolveUniqueObsidianFilename,
+  resolveUniqueNoteFilename,
   sanitizeAudioClips,
   searchNotesHybridPure,
   searchNotesLocally,
@@ -289,12 +288,12 @@ describe('Pure-JS SHA-256 & Canonical computeEpisodeKey', () => {
   });
 });
 
-describe('Obsidian-Ready Markdown Generator & URI Fallback', () => {
+describe('Markdown Generator & Filenames', () => {
   it('renders YAML frontmatter and all 6 canonical sections with timestamps', () => {
     const note = makeSampleNote({
       episodeTitle: 'Episode "Quotes" & Blades',
     });
-    const md = generateObsidianMarkdown(note);
+    const md = generateNoteMarkdown(note);
 
     assert.match(md, /^---\n/);
     assert.match(md, /title: "Episode \\"Quotes\\" & Blades"/);
@@ -324,32 +323,19 @@ describe('Obsidian-Ready Markdown Generator & URI Fallback', () => {
     const injected = makeSampleNote({
       summary: 'Clean summary ![tracker](https://evil.example/px.png) <img src="https://evil.example/x.gif"> done.',
     });
-    const safeMd = generateObsidianMarkdown(injected);
+    const safeMd = generateNoteMarkdown(injected);
     assert.equal(safeMd.includes('https://evil.example'), false);
     assert.equal(safeMd.includes('!['), false);
     assert.equal(safeMd.includes('<img'), false);
   });
 
-  it('builds safe Obsidian filenames and detects URL length limits for Share Sheet fallback', () => {
+  it('builds safe Markdown filenames', () => {
     const note = makeSampleNote({
       episodeTitle: 'Knives: Sharp/Clean? *Best* Tools',
     });
-    const filename = buildObsidianFilename(note);
+    const filename = buildNoteFilename(note);
     assert.equal(filename.endsWith('.md'), true);
     assert.equal(/[<>:"/\\|?*]/.test(filename), false);
-
-    const shortUri = buildObsidianNewUri(note);
-    assert.equal(shortUri.exceedsUrlLimit, false);
-    assert.ok(shortUri.uri?.startsWith('obsidian://new?name='));
-
-    const hugeTranscript = Array.from({ length: 400 }, (_, i) => ({
-      startSec: i * 10,
-      endSec: (i + 1) * 10,
-      text: 'This is a long podcast transcript sentence repeated to exceed OS URL scheme limits cleanly.',
-    }));
-    const longUri = buildObsidianNewUri(makeSampleNote({ transcript: hugeTranscript }));
-    assert.equal(longUri.exceedsUrlLimit, true);
-    assert.equal(longUri.uri, null);
   });
 
   it('formats timestamps properly for both MM:SS and H:MM:SS', () => {
@@ -406,7 +392,7 @@ describe('100% On-Device Bookmark <-> Notes & Transcript Correlation', () => {
     assert.ok(correlated[1].contextQuote.includes('15 degree angle'));
     assert.equal(correlated[1].nearestHighlight?.timeSec, 740);
 
-    // Renders `## Your Bookmarks` in Obsidian Markdown
+    // Renders `## Your Bookmarks` in Markdown
     const md = renderEpisodeNoteMarkdown(note, bookmarks);
     assert.ok(md.includes('## Your Bookmarks'));
     assert.ok(md.includes('- **[02:10]** Great knife advice'));
@@ -680,7 +666,7 @@ describe('Permanent Ownership at $0 Balance, Private-Feed Protection & Credits A
 
     // Existing ready note remains 100% readable, searchable, and exportable even at $0.00!
     const existingNote = makeSampleNote();
-    assert.ok(generateObsidianMarkdown(existingNote).includes('## TL;DR'));
+    assert.ok(generateNoteMarkdown(existingNote).includes('## TL;DR'));
     assert.equal(searchNotesLocally([existingNote], 'whetstone').length, 1);
   });
 
@@ -1393,8 +1379,8 @@ describe('Review #115 Regressions (Date-Only Queries, 402 Balance, 503 QUEUE_BUS
     );
   });
 
-  it('prevents Obsidian filename collisions for distinct episodes sharing identical date, show & title', () => {
-    const base = buildObsidianFilename({
+  it('prevents Markdown filename collisions for distinct episodes sharing identical date, show & title', () => {
+    const base = buildNoteFilename({
       podcastTitle: 'Daily News',
       episodeTitle: 'Morning Update',
       publishedAt: Date.UTC(2025, 4, 10),
@@ -1405,12 +1391,12 @@ describe('Review #115 Regressions (Date-Only Queries, 402 Balance, 503 QUEUE_BUS
 
     // Same episode owns the base filename -> keeps exact filename
     assert.equal(
-      resolveUniqueObsidianFilename(base, epAKey, `---\nepisode_key: "${epAKey}"\n---`),
+      resolveUniqueNoteFilename(base, epAKey, `---\nepisode_key: "${epAKey}"\n---`),
       base
     );
 
     // Different episode already occupies base filename -> gets deterministic suffix instead of overwriting!
-    const collided = resolveUniqueObsidianFilename(
+    const collided = resolveUniqueNoteFilename(
       base,
       epBKey,
       `---\nepisode_key: "${epAKey}"\n---`
@@ -1713,7 +1699,7 @@ describe('Smart Skip Ad Segments, DAI Audio Fingerprint & Ad-Free Transcripts (#
     assert.equal((queueBody as Record<string, unknown> | null)?.audioHash, audioHash);
   });
 
-  it('strips ad cues from transcripts, Obsidian Markdown exports, and local search while preserving adSegments (#161)', () => {
+  it('strips ad cues from transcripts, Markdown exports, and local search while preserving adSegments (#161)', () => {
     const adSegments = [
       { startSec: 300, endSec: 390, sponsor: 'BetterSleep', confidence: 0.96, source: 'ai' as const },
     ];
@@ -1746,7 +1732,7 @@ describe('Smart Skip Ad Segments, DAI Audio Fingerprint & Ad-Free Transcripts (#
       adSegments,
     });
 
-    const md = generateObsidianMarkdown(noteWithRawAds);
+    const md = generateNoteMarkdown(noteWithRawAds);
     assert.equal(md.includes('SNOOZE40'), false);
     assert.equal(md.includes('BetterSleep'), false);
     assert.ok(md.includes('sourdough fermentation basics'));
@@ -2809,15 +2795,15 @@ describe('Private URLs never leave the device in exports or shares (E81, E82)', 
     mediaUrl: 'https://cdn.example.com/private.mp3?token=abc123',
   });
 
-  it('Obsidian Markdown omits private feed and audio URLs', () => {
+  it('Markdown export omits private feed and audio URLs', () => {
     assert.equal(isPrivateNoteSource(privateNote), true);
-    const md = generateObsidianMarkdown(privateNote);
+    const md = generateNoteMarkdown(privateNote);
     assert.equal(md.includes('secret_token_xyz'), false);
     assert.equal(md.includes('token=abc123'), false);
     assert.equal(/audio_url:|feed_url:/.test(md), false);
     assert.match(md, /episode_key: /);
 
-    const publicMd = generateObsidianMarkdown(makeSampleNote());
+    const publicMd = generateNoteMarkdown(makeSampleNote());
     assert.match(publicMd, /feed_url: "https:\/\/feeds\.example\.com\/culinary-craft\.xml"/);
   });
 
@@ -2831,19 +2817,19 @@ describe('Private URLs never leave the device in exports or shares (E81, E82)', 
   it('a note recorded as private keeps its URLs out, and the record itself is never exported', () => {
     const note = makeSampleNote({ isPrivateFeed: true, notesMarkdown: '# Stored\n' });
     assert.equal(isPrivateNoteSource(note), true);
-    const md = generateObsidianMarkdown(note);
+    const md = generateNoteMarkdown(note);
     assert.equal(/audio_url:|feed_url:/.test(md), false);
     assert.equal(md.includes('feeds.example.com'), false);
     assert.equal(/private_feed|privatefeed/i.test(md), false);
     assert.equal(/private_feed|privatefeed/i.test(resolveExportMarkdown(note)), false);
-    const publicMd = generateObsidianMarkdown(makeSampleNote({ isPrivateFeed: false }));
+    const publicMd = generateNoteMarkdown(makeSampleNote({ isPrivateFeed: false }));
     assert.equal(/private_feed|privatefeed/i.test(publicMd), false);
   });
 
   it('a password-protected show is private even when its URLs look public', () => {
     const authNote = makeSampleNote({ authenticatedFeed: true, notesMarkdown: '# Stored\n' });
     assert.equal(isPrivateNoteSource(authNote), true);
-    const md = generateObsidianMarkdown(authNote);
+    const md = generateNoteMarkdown(authNote);
     assert.equal(/audio_url:|feed_url:/.test(md), false);
     assert.equal(md.includes('feeds.example.com'), false);
     assert.notEqual(resolveExportMarkdown(authNote), '# Stored\n');

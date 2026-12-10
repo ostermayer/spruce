@@ -166,7 +166,7 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
       const res = await exportAllNotesMarkdown(notes);
       hapticNotification();
       Alert.alert(
-        'Markdown Export Ready',
+        'Notes Ready to Share',
         `Saved ${res.exportedCount} individual .md file${
           res.exportedCount === 1 ? '' : 's'
         } and opened the share sheet.`
