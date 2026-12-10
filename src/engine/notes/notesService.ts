@@ -110,8 +110,10 @@ import {
   NotesStorage,
   PendingTopupRecord,
   syncAllReadyNotesToMarkdownFiles,
+  writeNoteMarkdownFile,
 } from './notesStorage';
-import { splitNotePath } from './noteFilePaths';
+import { noteFileName, splitNotePath } from './noteFilePaths';
+import { renderPersonalOnlyMarkdown } from './personalNotes';
 
 export * from './notesModel';
 export {
@@ -800,11 +802,9 @@ export async function shareNoteMarkdownFile(
 ): Promise<{ filename: string }> {
   const note = withLibraryPrivacy(sourceNote);
   const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
-  const saved = await ensureNoteMarkdownFile(
-    note,
-    resolvedBookmarks,
-    usePineNotesStore.getState().notes
-  );
+  const state = usePineNotesStore.getState();
+  const personal = state.personalNotes[sourceNote.episodeKey] ?? null;
+  const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks, state.notes, personal);
   if (saved.filename && saved.filename !== sourceNote.localMdFilename) {
     NotesStorage.updateNoteLocalFilename(sourceNote.episodeKey, saved.filename).catch(() => {});
     usePineNotesStore.setState((s) => ({
@@ -823,13 +823,52 @@ export async function shareNoteMarkdownFile(
   return { filename: saved.filename };
 }
 
+function isPersonalFeedAuthenticated(personal: PersonalNote): boolean {
+  const { podcasts } = usePineStore.getState();
+  const pod = podcasts.find(
+    (p) =>
+      (personal.podcastId && p.id === personal.podcastId) ||
+      (personal.feedUrl && p.feedUrl === personal.feedUrl)
+  );
+  return Boolean(pod?.settings.username || pod?.settings.hasPassword);
+}
+
+export async function sharePersonalNoteMarkdownFile(
+  personal: PersonalNote
+): Promise<{ filename: string }> {
+  const markdown = renderPersonalOnlyMarkdown(personal, {
+    isPrivate: isPersonalFeedAuthenticated(personal),
+  });
+  const filename = noteFileName(personal);
+  await shareMarkdownFileNative(filename, markdown, `Share "${personal.episodeTitle}" (.md)`);
+  return { filename };
+}
+
+export async function copyPersonalNoteMarkdown(personal: PersonalNote): Promise<boolean> {
+  const markdown = renderPersonalOnlyMarkdown(personal, {
+    isPrivate: isPersonalFeedAuthenticated(personal),
+  });
+  try {
+    if (Clipboard && typeof Clipboard.setString === 'function') {
+      Clipboard.setString(markdown);
+      return true;
+    }
+  } catch {
+    // Fall through to Share sheet
+  }
+  await Share.share({ title: personal.episodeTitle, message: markdown });
+  return false;
+}
+
 export async function copyNoteMarkdown(
   note: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): Promise<boolean> {
+  const personal = usePineNotesStore.getState().personalNotes[note.episodeKey] ?? null;
   const markdown = resolveExportMarkdown(
     withLibraryPrivacy(note),
-    bookmarks ?? getBookmarksForNote(note)
+    bookmarks ?? getBookmarksForNote(note),
+    personal
   );
 
   try {
@@ -2454,6 +2493,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async savePersonalNote(input) {
       const trimmed = input.markdown.trim();
+      const existingSpruce = get().notesByKey[input.episodeKey];
       if (!trimmed) {
         set((s) => {
           if (!s.personalNotes[input.episodeKey]) return s;
@@ -2462,6 +2502,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           return { personalNotes: next };
         });
         await NotesStorage.deletePersonalNote(input.episodeKey);
+        if (existingSpruce?.status === 'ready') {
+          const safeNote = withLibraryPrivacy(existingSpruce);
+          writeNoteMarkdownFile(safeNote, getBookmarksForNote(safeNote), get().notes, null).catch(
+            () => {}
+          );
+        }
         return null;
       }
       const now = Date.now();
@@ -2475,6 +2521,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         personalNotes: { ...s.personalNotes, [record.episodeKey]: record },
       }));
       await NotesStorage.savePersonalNote(record);
+      if (existingSpruce?.status === 'ready') {
+        const safeNote = withLibraryPrivacy(existingSpruce);
+        writeNoteMarkdownFile(safeNote, getBookmarksForNote(safeNote), get().notes, record).catch(
+          () => {}
+        );
+      }
       return record;
     },
 

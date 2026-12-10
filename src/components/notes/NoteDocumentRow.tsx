@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { EpisodeNote } from '../../engine/notes/notesModel';
+import { LibraryDocument } from '../../engine/notes/notesLibrary';
 import { formatDurationCompact } from '../../engine/utils/formatters';
 import { spokenDuration } from '../../engine/utils/uiLabels';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
@@ -41,21 +42,23 @@ function statusSpeechSuffix(note: EpisodeNote): string {
 }
 
 export interface NoteDocumentRowProps {
-  note: EpisodeNote;
+  note?: EpisodeNote;
+  document?: LibraryDocument;
   theme: PineTheme;
   indented?: boolean;
-  onOpen: (note: EpisodeNote) => void;
-  onShare: (note: EpisodeNote) => void;
-  onDelete: (note: EpisodeNote) => void;
+  onOpen: (target: LibraryDocument) => void;
+  onShare: (target: LibraryDocument) => void;
+  onDelete: (target: LibraryDocument) => void;
   onRetry?: (note: EpisodeNote) => void;
 }
 
 /**
  * Single note document row shared by Folders detail, Tree view, and Processing list.
- * Sibling pressables keep Share / Retry reachable to VoiceOver; swipe reveals Delete.
+ * Supports both Spruce notes and personal-only ("My Notes") documents.
  */
 export function NoteDocumentRow({
-  note,
+  note: directNote,
+  document,
   theme,
   indented = false,
   onOpen,
@@ -64,25 +67,40 @@ export function NoteDocumentRow({
   onRetry,
 }: NoteDocumentRowProps) {
   const { fontScale } = useWindowDimensions();
-  const dateStr = formatPublishDate(note.publishedAt || note.createdAt);
-  const durationStr = note.durationSec > 0 ? formatDurationCompact(note.durationSec * 1000) : '';
-  const spokenTime = note.durationSec > 0 ? spokenDuration(note.durationSec * 1000) : '';
-  const statusSpeech = statusSpeechSuffix(note);
-  const rowLabel = [dateStr, note.episodeTitle, spokenTime, statusSpeech]
+  const doc: LibraryDocument = document ?? {
+    episodeKey: directNote!.episodeKey,
+    note: directNote,
+    podcastTitle: directNote!.podcastTitle,
+    episodeTitle: directNote!.episodeTitle,
+    artworkUrl: directNote!.artworkUrl,
+    publishedAt: directNote!.publishedAt,
+    lastActivityAt: directNote!.listenedAt || directNote!.createdAt,
+  };
+  const note = doc.note;
+  const hasPersonal = Boolean(doc.personal?.markdown.trim());
+  const isPersonalOnly = !note && hasPersonal;
+  const canShare = Boolean(note?.status === 'ready' || isPersonalOnly);
+
+  const dateStr = formatPublishDate(doc.publishedAt || doc.lastActivityAt);
+  const durationSec = note?.durationSec ?? 0;
+  const durationStr = durationSec > 0 ? formatDurationCompact(durationSec * 1000) : '';
+  const spokenTime = durationSec > 0 ? spokenDuration(durationSec * 1000) : '';
+  const statusSpeech = note ? statusSpeechSuffix(note) : 'My Notes';
+  const rowLabel = [dateStr, doc.episodeTitle, spokenTime, statusSpeech]
     .filter(Boolean)
     .join(', ');
 
   const actions = [
-    ...(note.status === 'ready' ? [SHARE_ACTION] : []),
-    ...(note.status === 'failed' && onRetry ? [RETRY_ACTION] : []),
+    ...(canShare ? [SHARE_ACTION] : []),
+    ...(note?.status === 'failed' && onRetry ? [RETRY_ACTION] : []),
     DELETE_ACTION,
   ];
 
   const handleAccessibilityAction = (event: AccessibilityActionEvent) => {
     const name = event.nativeEvent.actionName;
-    if (name === SHARE_ACTION.name) onShare(note);
-    else if (name === RETRY_ACTION.name) onRetry?.(note);
-    else if (name === DELETE_ACTION.name) onDelete(note);
+    if (name === SHARE_ACTION.name) onShare(doc);
+    else if (name === RETRY_ACTION.name && note) onRetry?.(note);
+    else if (name === DELETE_ACTION.name) onDelete(doc);
   };
 
   return (
@@ -91,8 +109,8 @@ export function NoteDocumentRow({
       actionLabel="Delete"
       actionIcon="trash-outline"
       allowFullSwipe={false}
-      accessibilityLabel={`Delete note ${note.episodeTitle}`}
-      onAction={() => onDelete(note)}
+      accessibilityLabel={`Delete note ${doc.episodeTitle}`}
+      onAction={() => onDelete(doc)}
     >
       <View
         style={[
@@ -109,13 +127,15 @@ export function NoteDocumentRow({
           accessibilityLabel={rowLabel}
           accessibilityActions={actions}
           onAccessibilityAction={handleAccessibilityAction}
-          onPress={() => onOpen(note)}
+          onPress={() => onOpen(doc)}
           style={({ pressed }) => [styles.mainArea, pressed && { opacity: 0.65 }]}
         >
           <Ionicons
-            name="document-text-outline"
+            name={isPersonalOnly ? 'create-outline' : 'document-text-outline'}
             size={18}
-            color={note.status === 'failed' ? theme.colors.destructive : theme.colors.textSecondary}
+            color={
+              note?.status === 'failed' ? theme.colors.destructive : theme.colors.textSecondary
+            }
             style={styles.docIcon}
           />
           <View style={styles.textCol}>
@@ -123,7 +143,7 @@ export function NoteDocumentRow({
               numberOfLines={fontScale > 1.35 ? 4 : 2}
               style={[styles.title, { color: theme.colors.text }]}
             >
-              {note.episodeTitle}
+              {doc.episodeTitle}
             </Text>
             <View style={styles.metaRow}>
               {dateStr ? (
@@ -139,9 +159,17 @@ export function NoteDocumentRow({
                   {durationStr}
                 </Text>
               ) : null}
-              {note.status !== 'ready' ? <NoteStatusPill note={note} theme={theme} /> : null}
+              {isPersonalOnly ? (
+                <View style={[styles.myNotesPill, { backgroundColor: theme.colors.surfaceHighlight }]}>
+                  <Text style={[styles.myNotesPillText, { color: theme.colors.textSecondary }]}>
+                    My Notes
+                  </Text>
+                </View>
+              ) : note && note.status !== 'ready' ? (
+                <NoteStatusPill note={note} theme={theme} />
+              ) : null}
             </View>
-            {note.status === 'failed' && note.errorMessage ? (
+            {note?.status === 'failed' && note.errorMessage ? (
               <Text
                 numberOfLines={2}
                 style={[styles.errorText, { color: theme.colors.destructive }]}
@@ -152,20 +180,20 @@ export function NoteDocumentRow({
           </View>
         </Pressable>
 
-        {note.status === 'ready' ? (
+        {canShare ? (
           <TouchableOpacity
-            onPress={() => onShare(note)}
+            onPress={() => onShare(doc)}
             accessibilityRole="button"
-            accessibilityLabel={`Share ${note.episodeTitle} as Markdown`}
+            accessibilityLabel={`Share ${doc.episodeTitle} as Markdown`}
             style={styles.actionBtn}
           >
             <Ionicons name="share-outline" size={19} color={theme.colors.accent} />
           </TouchableOpacity>
-        ) : note.status === 'failed' && onRetry ? (
+        ) : note?.status === 'failed' && onRetry ? (
           <TouchableOpacity
             onPress={() => onRetry(note)}
             accessibilityRole="button"
-            accessibilityLabel={`Retry ${note.episodeTitle}`}
+            accessibilityLabel={`Retry ${doc.episodeTitle}`}
             style={styles.actionBtn}
           >
             <Ionicons name="refresh-outline" size={19} color={theme.colors.accent} />
@@ -205,6 +233,8 @@ const styles = StyleSheet.create({
   },
   metaText: { fontSize: 12 },
   metaDot: { fontSize: 12 },
+  myNotesPill: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999 },
+  myNotesPillText: { fontSize: 11, fontWeight: '600' },
   errorText: { fontSize: 12, lineHeight: 16 },
   actionBtn: {
     minWidth: 44,

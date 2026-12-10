@@ -7,11 +7,14 @@ import {
   exportAudioClipMp3,
   NoteAudioClip,
   NotesApiError,
+  PersonalNote,
   playClipFromNote,
   playOrRedownloadFromNote,
   shareNoteMarkdownFile,
+  sharePersonalNoteMarkdownFile,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { LibraryDocument } from '../../engine/notes/notesLibrary';
 import { hapticImpact, hapticNotification } from '../../engine/utils/haptics';
 import { confirmNotesCaptureCost } from '../confirmNotesCapture';
 
@@ -29,6 +32,7 @@ function describeNoteDeletion(note: EpisodeNote): string {
 export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
   const retryNote = usePineNotesStore((s) => s.retryNote);
   const deleteNote = usePineNotesStore((s) => s.deleteNote);
+  const savePersonalNote = usePineNotesStore((s) => s.savePersonalNote);
 
   const [exportingAll, setExportingAll] = useState(false);
   const [exportingClipKey, setExportingClipKey] = useState<string | null>(null);
@@ -37,11 +41,66 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
     router.push(`/note/${encodeURIComponent(note.id)}`);
   }, []);
 
+  const openDocument = useCallback((doc: LibraryDocument) => {
+    router.push(`/note/${encodeURIComponent(doc.note?.id ?? doc.episodeKey)}`);
+  }, []);
+
   const shareNoteMarkdown = useCallback((note: EpisodeNote) => {
     shareNoteMarkdownFile(note).catch((err) =>
       Alert.alert('Export Error', err instanceof Error ? err.message : String(err))
     );
   }, []);
+
+  const shareDocumentMarkdown = useCallback((doc: LibraryDocument) => {
+    if (doc.note) {
+      shareNoteMarkdownFile(doc.note).catch((err) =>
+        Alert.alert('Export Error', err instanceof Error ? err.message : String(err))
+      );
+      return;
+    }
+    if (doc.personal) {
+      sharePersonalNoteMarkdownFile(doc.personal).catch((err) =>
+        Alert.alert('Export Error', err instanceof Error ? err.message : String(err))
+      );
+    }
+  }, []);
+
+  const confirmDeletePersonal = useCallback(
+    (personal: PersonalNote, onDeleted?: () => void) => {
+      Alert.alert(
+        'Delete My Notes',
+        `Remove your personal notes for "${personal.episodeTitle}"?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Delete',
+            style: 'destructive',
+            onPress: () => {
+              savePersonalNote({
+                episodeKey: personal.episodeKey,
+                markdown: '',
+                podcastTitle: personal.podcastTitle,
+                episodeTitle: personal.episodeTitle,
+                feedUrl: personal.feedUrl,
+                artworkUrl: personal.artworkUrl,
+                publishedAt: personal.publishedAt,
+                episodeId: personal.episodeId,
+                podcastId: personal.podcastId,
+              })
+                .then(() => {
+                  hapticNotification();
+                  onDeleted?.();
+                })
+                .catch((err) =>
+                  Alert.alert('Delete Failed', err instanceof Error ? err.message : String(err))
+                );
+            },
+          },
+        ]
+      );
+    },
+    [savePersonalNote]
+  );
 
   const confirmDeleteNote = useCallback(
     (note: EpisodeNote, onDeleted?: () => void) => {
@@ -64,6 +123,17 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
       ]);
     },
     [deleteNote]
+  );
+
+  const confirmDeleteDocument = useCallback(
+    (doc: LibraryDocument, onDeleted?: () => void) => {
+      if (doc.note) {
+        confirmDeleteNote(doc.note, onDeleted);
+      } else if (doc.personal) {
+        confirmDeletePersonal(doc.personal, onDeleted);
+      }
+    },
+    [confirmDeleteNote, confirmDeletePersonal]
   );
 
   const retryFailedNote = useCallback(
@@ -244,8 +314,11 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
 
   return {
     openNote,
+    openDocument,
     shareNoteMarkdown,
+    shareDocumentMarkdown,
     confirmDeleteNote,
+    confirmDeleteDocument,
     retryFailedNote,
     exportAllMarkdown,
     playOrRedownload,

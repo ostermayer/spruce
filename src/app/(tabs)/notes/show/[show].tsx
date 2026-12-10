@@ -75,7 +75,7 @@ export default function NotesShowFolderScreen() {
       ]}
     >
       <FlatList
-        data={show.notes}
+        data={show.documents}
         keyExtractor={(item) => item.episodeKey}
         onScrollBeginDrag={closeAllOpenSwipeRows}
         contentContainerStyle={[styles.content, READABLE_COLUMN]}
@@ -114,11 +114,11 @@ export default function NotesShowFolderScreen() {
         }
         renderItem={({ item }) => (
           <NoteDocumentRow
-            note={item}
+            document={item}
             theme={theme}
-            onOpen={actions.openNote}
-            onShare={actions.shareNoteMarkdown}
-            onDelete={(n) => actions.confirmDeleteNote(n)}
+            onOpen={actions.openDocument}
+            onShare={actions.shareDocumentMarkdown}
+            onDelete={(d) => actions.confirmDeleteDocument(d)}
             onRetry={actions.retryFailedNote}
           />
         )}

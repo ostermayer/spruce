@@ -290,9 +290,9 @@ export default function NotesLibraryScreen() {
             handlePullRefresh().catch(() => {});
           }}
           onToggleShow={toggleTreeShow}
-          onOpenNote={actions.openNote}
-          onShareNote={actions.shareNoteMarkdown}
-          onDeleteNote={(n) => actions.confirmDeleteNote(n)}
+          onOpenDocument={actions.openDocument}
+          onShareDocument={actions.shareDocumentMarkdown}
+          onDeleteDocument={(d) => actions.confirmDeleteDocument(d)}
           onRetryNote={actions.retryFailedNote}
           ListEmptyComponent={emptyElement}
         />

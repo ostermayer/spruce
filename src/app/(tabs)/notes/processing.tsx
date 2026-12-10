@@ -141,9 +141,9 @@ export default function NotesProcessingScreen() {
           <NoteDocumentRow
             note={item}
             theme={theme}
-            onOpen={actions.openNote}
-            onShare={actions.shareNoteMarkdown}
-            onDelete={(n) => actions.confirmDeleteNote(n)}
+            onOpen={actions.openDocument}
+            onShare={actions.shareDocumentMarkdown}
+            onDelete={(d) => actions.confirmDeleteDocument(d)}
             onRetry={actions.retryFailedNote}
           />
         )}

@@ -10,6 +10,11 @@ import {
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { HybridSearchScheduler } from '../../engine/notes/hybridSearchScheduler';
+import {
+  personalNoteAsSearchEpisodeNote,
+  personalNoteMatchSnippet,
+  searchPersonalNotes,
+} from '../../engine/notes/personalNotes';
 import { appendRelated } from '../../engine/search/localSearch';
 import { superSearchNoteHits } from '../../engine/search/superSearchNotes';
 import { useSuperSearchTerms } from '../useSuperSearch';
@@ -20,6 +25,8 @@ export function useNotesSearch(notes: EpisodeNote[]) {
   const podcasts = usePineStore((s) => s.podcasts);
   const wallet = usePineNotesStore((s) => s.wallet);
   const preferences = usePineNotesStore((s) => s.preferences);
+  const personalNotes = usePineNotesStore((s) => s.personalNotes);
+  const notesByKey = usePineNotesStore((s) => s.notesByKey);
   const searchNotes = usePineNotesStore((s) => s.searchNotes);
 
   const [query, setQuery] = useState('');
@@ -51,11 +58,29 @@ export function useNotesSearch(notes: EpisodeNote[]) {
   const instantLocalHits = useMemo<NoteSearchHit[]>(() => {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    return searchNotesLocally(readyNotes, trimmed, {
+    const spruceHits = searchNotesLocally(readyNotes, trimmed, {
       limit: 30,
       bookmarksByEpisodeKey: bookmarksMap,
     });
-  }, [readyNotes, query, bookmarksMap]);
+    const matchedPersonal = searchPersonalNotes(Object.values(personalNotes), trimmed);
+    if (matchedPersonal.length === 0) return spruceHits;
+
+    const seenKeys = new Set(spruceHits.map((h) => h.note.episodeKey));
+    const extra: NoteSearchHit[] = [];
+    for (const p of matchedPersonal) {
+      if (seenKeys.has(p.episodeKey)) continue;
+      seenKeys.add(p.episodeKey);
+      const existingNote = notesByKey[p.episodeKey];
+      extra.push({
+        note: existingNote ?? personalNoteAsSearchEpisodeNote(p),
+        score: 1,
+        matchReason: 'Matched in My Notes',
+        matchedQuote: personalNoteMatchSnippet(p, trimmed),
+        source: 'local',
+      });
+    }
+    return [...spruceHits, ...extra];
+  }, [readyNotes, personalNotes, notesByKey, query, bookmarksMap]);
 
   const superSearchTerms = useSuperSearchTerms(
     query,

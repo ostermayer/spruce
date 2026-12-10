@@ -3,12 +3,13 @@ import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { usePineNotesStore } from '../../engine/notes/notesService';
 import { buildNotesLibrary, LibraryShow } from '../../engine/notes/notesLibrary';
 import { countNotesByStatus, NotesStatusCounts } from '../../engine/notes/notesListModel';
-import { EpisodeNote } from '../../engine/notes/notesModel';
+import { EpisodeNote, PersonalNote } from '../../engine/notes/notesModel';
 import { Podcast } from '../../models/types';
 
 export interface NotesLibrarySnapshot {
   initialized: boolean;
   notes: EpisodeNote[];
+  personalNotes: Record<string, PersonalNote>;
   shows: LibraryShow[];
   counts: NotesStatusCounts;
   podcastsById: Record<string, Podcast>;
@@ -16,6 +17,7 @@ export interface NotesLibrarySnapshot {
 
 // Share one derived snapshot across index, show/[show], and processing while store refs match.
 let cachedNotesRef: EpisodeNote[] | null = null;
+let cachedPersonalRef: Record<string, PersonalNote> | null = null;
 let cachedPodcastsRef: Podcast[] | null = null;
 let cachedDerived: {
   shows: LibraryShow[];
@@ -23,15 +25,25 @@ let cachedDerived: {
   podcastsById: Record<string, Podcast>;
 } | null = null;
 
-function deriveSharedLibrary(notes: EpisodeNote[], podcasts: Podcast[]) {
-  if (cachedDerived && cachedNotesRef === notes && cachedPodcastsRef === podcasts) {
+function deriveSharedLibrary(
+  notes: EpisodeNote[],
+  personalNotes: Record<string, PersonalNote>,
+  podcasts: Podcast[]
+) {
+  if (
+    cachedDerived &&
+    cachedNotesRef === notes &&
+    cachedPersonalRef === personalNotes &&
+    cachedPodcastsRef === podcasts
+  ) {
     return cachedDerived;
   }
   cachedNotesRef = notes;
+  cachedPersonalRef = personalNotes;
   cachedPodcastsRef = podcasts;
   cachedDerived = {
     podcastsById: selectPodcastsById(podcasts),
-    shows: buildNotesLibrary(notes, podcasts),
+    shows: buildNotesLibrary(notes, podcasts, Object.values(personalNotes)),
     counts: countNotesByStatus(notes),
   };
   return cachedDerived;
@@ -42,8 +54,12 @@ export function useNotesLibrary(): NotesLibrarySnapshot {
   const podcasts = usePineStore((s) => s.podcasts);
   const initialized = usePineNotesStore((s) => s.initialized);
   const notes = usePineNotesStore((s) => s.notes);
+  const personalNotes = usePineNotesStore((s) => s.personalNotes);
 
-  const derived = useMemo(() => deriveSharedLibrary(notes, podcasts), [notes, podcasts]);
+  const derived = useMemo(
+    () => deriveSharedLibrary(notes, personalNotes, podcasts),
+    [notes, personalNotes, podcasts]
+  );
 
-  return { initialized, notes, ...derived };
+  return { initialized, notes, personalNotes, ...derived };
 }

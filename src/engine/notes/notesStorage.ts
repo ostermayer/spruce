@@ -193,13 +193,14 @@ async function resolveUniqueFileInDir(
 export async function writeNoteMarkdownFile(
   note: EpisodeNote,
   bookmarks?: BookmarkLike[],
-  others?: readonly EpisodeNote[]
+  others?: readonly EpisodeNote[],
+  personal?: PersonalNote | null
 ): Promise<{ uri: string; filename: string; markdown: string }> {
   const rootDir = getPineNotesDirectory();
   const basePath =
     note.localMdFilename ||
     relativeNotePath(folderForNewNote(note, others ?? []), noteFileName(note));
-  const markdown = resolveExportMarkdown(note, bookmarks);
+  const markdown = resolveExportMarkdown(note, bookmarks, personal);
 
   const initial = resolveNoteFile(rootDir, basePath);
   ensureDirExists(initial.parentDir);
@@ -235,10 +236,11 @@ export async function writeNoteMarkdownFile(
 export async function ensureNoteMarkdownFile(
   note: EpisodeNote,
   bookmarks?: BookmarkLike[],
-  others?: readonly EpisodeNote[]
+  others?: readonly EpisodeNote[],
+  personal?: PersonalNote | null
 ): Promise<{ uri: string; filename: string; markdown: string }> {
-  if (bookmarks && bookmarks.length > 0) {
-    return writeNoteMarkdownFile(note, bookmarks, others);
+  if ((bookmarks && bookmarks.length > 0) || Boolean(personal?.markdown.trim())) {
+    return writeNoteMarkdownFile(note, bookmarks, others, personal);
   }
   const rootDir = getPineNotesDirectory();
   // Private notes are rewritten so files saved by older versions lose their private URLs.
@@ -251,7 +253,7 @@ export async function ensureNoteMarkdownFile(
       return { uri: existing.uri, filename: note.localMdFilename, markdown };
     }
   }
-  return writeNoteMarkdownFile(note, undefined, others);
+  return writeNoteMarkdownFile(note, undefined, others, personal);
 }
 
 export function deleteNoteMarkdownFile(filename: string | undefined): void {

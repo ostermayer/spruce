@@ -9,7 +9,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { LibraryShow } from '../../engine/notes/notesLibrary';
+import { LibraryDocument, LibraryShow } from '../../engine/notes/notesLibrary';
 import { EpisodeNote } from '../../engine/notes/notesModel';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../PodcastArtwork';
@@ -19,7 +19,7 @@ import { NoteDocumentRow } from './NoteDocumentRow';
 
 type TreeRowItem =
   | { kind: 'show'; key: string; show: LibraryShow; expanded: boolean }
-  | { kind: 'note'; key: string; note: EpisodeNote };
+  | { kind: 'doc'; key: string; doc: LibraryDocument };
 
 export interface NotesTreeProps {
   shows: readonly LibraryShow[];
@@ -28,9 +28,9 @@ export interface NotesTreeProps {
   refreshing: boolean;
   onRefresh: () => void;
   onToggleShow: (showKey: string) => void;
-  onOpenNote: (note: EpisodeNote) => void;
-  onShareNote: (note: EpisodeNote) => void;
-  onDeleteNote: (note: EpisodeNote) => void;
+  onOpenDocument: (doc: LibraryDocument) => void;
+  onShareDocument: (doc: LibraryDocument) => void;
+  onDeleteDocument: (doc: LibraryDocument) => void;
   onRetryNote: (note: EpisodeNote) => void;
   ListHeaderComponent?: React.ReactElement;
   ListEmptyComponent?: React.ReactElement;
@@ -44,9 +44,9 @@ export function NotesTree({
   refreshing,
   onRefresh,
   onToggleShow,
-  onOpenNote,
-  onShareNote,
-  onDeleteNote,
+  onOpenDocument,
+  onShareDocument,
+  onDeleteDocument,
   onRetryNote,
   ListHeaderComponent,
   ListEmptyComponent,
@@ -59,8 +59,8 @@ export function NotesTree({
       const expanded = openKeys.has(show.key);
       out.push({ kind: 'show', key: `show:${show.key}`, show, expanded });
       if (expanded) {
-        for (const note of show.notes) {
-          out.push({ kind: 'note', key: `note:${show.key}:${note.episodeKey}`, note });
+        for (const doc of show.documents) {
+          out.push({ kind: 'doc', key: `doc:${show.key}:${doc.episodeKey}`, doc });
         }
       }
     }
@@ -84,15 +84,15 @@ export function NotesTree({
       ListHeaderComponent={ListHeaderComponent}
       ListEmptyComponent={ListEmptyComponent}
       renderItem={({ item }) => {
-        if (item.kind === 'note') {
+        if (item.kind === 'doc') {
           return (
             <NoteDocumentRow
-              note={item.note}
+              document={item.doc}
               theme={theme}
               indented
-              onOpen={onOpenNote}
-              onShare={onShareNote}
-              onDelete={onDeleteNote}
+              onOpen={onOpenDocument}
+              onShare={onShareDocument}
+              onDelete={onDeleteDocument}
               onRetry={onRetryNote}
             />
           );
