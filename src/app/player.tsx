@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityActionEvent,
   AccessibilityActionInfo,
@@ -40,12 +40,9 @@ import {
 } from '../engine/utils/artwork';
 import { hapticImpact } from '../engine/utils/haptics';
 import {
-  AUDIO_MAX_SPEED,
-  AUDIO_MIN_SPEED,
   Chapter,
   EpisodeBookmark,
   SmartSkipMode,
-  VIDEO_MAX_SPEED,
 } from '../models/types';
 import { PodcastArtwork } from '../components/PodcastArtwork';
 import { AdjustableControl } from '../components/AdjustableControl';
@@ -90,7 +87,6 @@ import { ARCHIVED_COPY_CAPTURE_NOTICE, isArchiveCopyCapture } from '../engine/no
 import {
   formatDateTimeShort,
   formatDurationCompact,
-  formatSpeed,
   formatSpeedFraction,
   formatTimeMs,
 } from '../engine/utils/formatters';
@@ -104,27 +100,21 @@ import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
 import {
   percentValueText,
   playbackPositionValueText,
-  speedValueText,
   stepWithinRange,
 } from '../engine/utils/uiLabels';
 import { fullScreenTopPadding, horizontalSafePadding } from '../components/layoutMath';
+import { SpeedPicker } from '../components/SpeedPicker';
+import { clampSpeed, formatSpeedLabel } from '../engine/playback/speedSteps';
 
 type PlayerViewTab = 'notes' | 'artwork' | 'chapters' | 'queue' | 'marks';
 
-const AUDIO_SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-// The speed slider moves in 0.05x steps (20 per 1x); rounding keeps rates free of float noise.
-const SPEED_SLIDER_STEP = 0.05;
-const SPEED_STEPS_PER_UNIT = 20;
 // One VoiceOver swipe up or down on the seek and volume sliders.
 const SEEK_A11Y_STEP_MS = 30_000;
 const VOLUME_A11Y_STEP = 0.1;
-const VIDEO_SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 // The player draws its own top bar, so only these edges come from the safe area. The sides
 // keep controls clear of iPhone Duo's side camera and vertical status bar.
 const PLAYER_SAFE_AREA_EDGES: Edge[] = ['bottom', 'left', 'right'];
-const SPEED_SHEET_PADDING = 20;
-const SPEED_PRESET_COLUMNS = 3;
-const SPEED_PRESET_GAP = 8;
+const SPEED_SHEET_PADDING = 16;
 const SLEEP_TIMER_MINUTES = [5, 10, 15, 30, 45, 60];
 
 // Native hardware system volume and AirPlay views (iOS MPVolumeView, AVRoutePickerView).
@@ -161,10 +151,6 @@ const DC = {
   hudBg: 'rgba(152, 152, 158, 0.94)',
   hudText: '#111113',
 };
-
-function snapSpeed(rate: number): number {
-  return Math.round(rate * SPEED_STEPS_PER_UNIT) / SPEED_STEPS_PER_UNIT;
-}
 
 function formatSavedDuration(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
@@ -316,12 +302,18 @@ export default function PlayerScreen() {
   } = useSmartSpeedPreview();
 
   const [speedSheetVisible, setSpeedSheetVisible] = useState(false);
-  const [speedDraft, setSpeedDraft] = useState<number | null>(null);
+  const speedScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const closeSpeedSheet = () => {
     stopSmartSpeedPreview();
-    setSpeedDraft(null);
     setSpeedSheetVisible(false);
   };
+  useEffect(() => {
+    if (!speedSheetVisible) return;
+    const timer = setTimeout(() => {
+      speedScrollRef.current?.flashScrollIndicators();
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [speedSheetVisible]);
   useEffect(() => {
     stopSmartSpeedPreview();
   }, [settings.smartSpeed, settings.smartSpeedLevel, stopSmartSpeedPreview]);
@@ -788,10 +780,6 @@ export default function PlayerScreen() {
     );
   }
 
-  const maxAllowedSpeed = isVideo ? VIDEO_MAX_SPEED : AUDIO_MAX_SPEED;
-  const speedPresets = isVideo ? VIDEO_SPEED_PRESETS : AUDIO_SPEED_PRESETS;
-  const displayedModalSpeed = speedDraft ?? playback.playbackSpeed;
-
   const knownDurationMs = resolveScrubberDurationMs(playback.durationMs, episode.durationMs);
   const hasDuration = knownDurationMs > 0;
   const displayPosMs = effectivePositionMs;
@@ -815,11 +803,8 @@ export default function PlayerScreen() {
     }
   };
   const commitSpeed = (rate: number) => {
-    setSpeedDraft(null);
-    setPlaybackSpeed(snapSpeed(rate), saveSpeedPerPodcast).catch(() => {});
-  };
-  const stepSpeedByA11y = (delta: number) => {
-    commitSpeed(stepWithinRange(displayedModalSpeed, delta, AUDIO_MIN_SPEED, maxAllowedSpeed));
+    const mediaKind = isVideo ? 'video' : 'audio';
+    setPlaybackSpeed(clampSpeed(rate, mediaKind), saveSpeedPerPodcast).catch(() => {});
   };
 
   const podcastArtworkUri = resolvePodcastArtwork(podcast);
@@ -1828,7 +1813,6 @@ export default function PlayerScreen() {
               accessibilityRole="button"
               onPress={() => {
                 haptic();
-                setSpeedDraft(null);
                 setSaveSpeedPerPodcast(
                   Boolean(
                     podcast &&
@@ -1841,13 +1825,13 @@ export default function PlayerScreen() {
               onLongPress={() => {
                 haptic();
                 cyclePlaybackSpeed()
-                  .then((next) => showHud(`Speed ${formatSpeedFraction(next)}`))
+                  .then((next) => showHud(`Speed ${formatSpeedLabel(next)}`))
                   .catch(alertControlNotChanged("Couldn't Change Speed"));
               }}
               delayLongPress={280}
               hitSlop={6}
               style={styles.speedFractionBtn}
-              accessibilityLabel={`Playback speed ${formatSpeed(playback.playbackSpeed)}. Tap for speed and Smart Speed controls, hold to cycle presets`}
+              accessibilityLabel={`Playback speed ${formatSpeedLabel(playback.playbackSpeed)}. Tap for speed and Smart Speed controls, hold to cycle presets`}
             >
               <Text style={[styles.speedFractionText, { color: playerAccent }]}>
                 {formatSpeedFraction(playback.playbackSpeed)}
@@ -2116,83 +2100,57 @@ export default function PlayerScreen() {
               {
                 backgroundColor: theme.colors.surfaceElevated,
                 borderColor: theme.colors.border,
-                maxHeight: '88%',
+                maxHeight: '92%',
                 ...horizontalSafePadding(insets, SPEED_SHEET_PADDING),
-                paddingBottom: Math.max(20, insets.bottom + 12),
+                paddingBottom: Math.max(14, insets.bottom + 8),
               },
             ]}
             onPress={(e) => e.stopPropagation()}
           >
             <ScrollView
-              showsVerticalScrollIndicator={false}
+              ref={speedScrollRef}
+              showsVerticalScrollIndicator
+              persistentScrollbar
               bounces={false}
-              contentContainerStyle={{ paddingBottom: 6 }}
+              contentContainerStyle={{ paddingBottom: 4 }}
             >
               <Text style={[styles.sheetTitle, { color: theme.colors.text }]}>
-                Playback Speed: {formatSpeed(displayedModalSpeed)} ({formatSpeedFraction(displayedModalSpeed)})
+                Playback Speed
               </Text>
-            <Text
-              style={{ color: theme.colors.textSecondary, fontSize: 12.5, marginTop: 2 }}
-            >
-              0.5x – {formatSpeed(maxAllowedSpeed)} with automatic voice pitch correction
-            </Text>
 
-            <AdjustableControl
-              label="Playback speed"
-              valueText={speedValueText(displayedModalSpeed)}
-              onIncrement={() => stepSpeedByA11y(SPEED_SLIDER_STEP)}
-              onDecrement={() => stepSpeedByA11y(-SPEED_SLIDER_STEP)}
-            >
-              <Slider
-                style={{ width: '100%', height: 42, marginTop: 10 }}
-                minimumValue={AUDIO_MIN_SPEED}
-                maximumValue={maxAllowedSpeed}
-                step={SPEED_SLIDER_STEP}
-                value={Math.min(maxAllowedSpeed, displayedModalSpeed)}
-                minimumTrackTintColor={theme.colors.accent}
-                maximumTrackTintColor={theme.colors.scrubberTrack}
-                thumbTintColor={theme.colors.accent}
-                onValueChange={(val) => setSpeedDraft(snapSpeed(val))}
-                onSlidingComplete={commitSpeed}
-              />
-            </AdjustableControl>
+              <View style={{ marginTop: 6 }}>
+                <SpeedPicker
+                  compact
+                  speed={playback.playbackSpeed}
+                  media={isVideo ? 'video' : 'audio'}
+                  theme={theme}
+                  onChangeSpeed={commitSpeed}
+                />
+              </View>
 
-            <View style={styles.presetGrid}>
-              {speedPresets.map((rate) => {
-                const active = Math.abs(displayedModalSpeed - rate) < 0.02;
-                return (
-                  <View key={rate} style={styles.presetCell}>
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      onPress={() => {
-                        haptic();
-                        setSpeedDraft(null);
-                        setPlaybackSpeed(rate, saveSpeedPerPodcast).catch(() => {});
-                      }}
-                      style={[
-                        styles.presetChip,
-                        {
-                          backgroundColor: active
-                            ? theme.colors.accent
-                            : theme.colors.surface,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          color: active ? theme.colors.accentText : theme.colors.text,
-                          fontWeight: '700',
-                          fontSize: 13,
-                        }}
-                      >
-                        {formatSpeedFraction(rate)}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
-                );
-              })}
-            </View>
+              <View
+                style={[styles.perShowRow, { borderTopColor: theme.colors.separator }]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.text, fontSize: 13.5, flex: 1, marginRight: 8 }}
+                >
+                  This show only ({podcast?.title ?? 'podcast'})
+                </Text>
+                <Switch
+                  value={saveSpeedPerPodcast}
+                  onValueChange={(v) => {
+                    setSaveSpeedPerPodcast(v);
+                    if (v) {
+                      setPlaybackSpeed(playback.playbackSpeed, true).catch(() => {});
+                    } else {
+                      clearCurrentPodcastSpeedOverride().catch(() => {});
+                    }
+                  }}
+                  trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                  thumbColor={saveSpeedPerPodcast ? theme.colors.accentText : '#FFFFFF'}
+                />
+              </View>
 
             {/* Studio Broadcast Voice Boost (Audio on iOS; Audio + Video on Android DynamicsProcessing) */}
             {!(Platform.OS === 'ios' && isVideo) ? (
@@ -2530,27 +2488,6 @@ export default function PlayerScreen() {
                   );
                 })}
               </View>
-            </View>
-
-            <View
-              style={[styles.perShowRow, { borderTopColor: theme.colors.separator }]}
-            >
-              <Text style={{ color: theme.colors.text, fontSize: 14, flex: 1 }}>
-                Override speed for “{podcast?.title ?? 'this podcast'}” only
-              </Text>
-              <Switch
-                value={saveSpeedPerPodcast}
-                onValueChange={(v) => {
-                  setSaveSpeedPerPodcast(v);
-                  if (v) {
-                    setPlaybackSpeed(playback.playbackSpeed, true).catch(() => {});
-                  } else {
-                    clearCurrentPodcastSpeedOverride().catch(() => {});
-                  }
-                }}
-                trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                thumbColor={saveSpeedPerPodcast ? theme.colors.accentText : '#FFFFFF'}
-              />
             </View>
             </ScrollView>
 
@@ -3276,44 +3213,25 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 18,
     borderTopRightRadius: 18,
     borderTopWidth: StyleSheet.hairlineWidth,
-    padding: SPEED_SHEET_PADDING,
-    paddingBottom: 32,
+    paddingHorizontal: SPEED_SHEET_PADDING,
+    paddingTop: 14,
+    paddingBottom: 20,
   },
-  sheetTitle: { fontSize: 17, fontWeight: '600' },
-  // Cells split the row exactly. Each pads half a gap on both sides, and the grid's negative
-  // margin takes that back at the edges, so the outer chips line up with the slider and the
-  // cards at any sheet width. (Three 31% chips left 7% of the row, less the gaps, empty.)
-  presetGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    rowGap: SPEED_PRESET_GAP,
-    marginHorizontal: -SPEED_PRESET_GAP / 2,
-    marginTop: 10,
-  },
-  presetCell: {
-    width: `${100 / SPEED_PRESET_COLUMNS}%`,
-    paddingHorizontal: SPEED_PRESET_GAP / 2,
-  },
-  presetChip: {
-    paddingVertical: 10,
-    borderRadius: 9,
-    borderWidth: 1,
-    alignItems: 'center',
-  },
+  sheetTitle: { fontSize: 16, fontWeight: '700' },
   smartSpeedCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginTop: 14,
-    paddingHorizontal: 12,
-    paddingVertical: 11,
-    borderRadius: 12,
+    marginTop: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 11,
     borderWidth: 1,
   },
   smartSpeedCardCol: {
-    marginTop: 14,
-    paddingHorizontal: 12,
-    paddingVertical: 11,
-    borderRadius: 12,
+    marginTop: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 11,
     borderWidth: 1,
   },
   smartSpeedTopRow: {

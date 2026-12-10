@@ -31,8 +31,9 @@ import {
 } from '../../components/DowncastUI';
 import { notificationsSettingsGuidance } from '../../engine/utils/confirmationCopy';
 import { SmartSpeedSheet } from '../../components/SmartSpeedSheet';
+import { SpeedPickerModal } from '../../components/SpeedPicker';
 import { SMART_SPEED_DESCRIPTIONS } from '../../engine/playback/smartSpeedPreview';
-import { formatSpeed } from '../../engine/utils/formatters';
+import { formatSpeedLabel } from '../../engine/playback/speedSteps';
 import { skipTrimValueLabel, stepperButtonLabels } from '../../engine/utils/uiLabels';
 import {
   clampVolumeAdjustment,
@@ -59,7 +60,6 @@ type SettingsPicker =
   | 'keep'
   | 'autoDelete'
   | 'concurrent'
-  | 'speed'
   | 'resumeBack'
   | 'markPlayed'
   | 'skipFwd'
@@ -218,6 +218,7 @@ export default function GlobalSettingsScreen() {
   );
 
   const [picker, setPicker] = useState<SettingsPicker>(null);
+  const [speedPickerVisible, setSpeedPickerVisible] = useState(false);
   const [smartSpeedSheetVisible, setSmartSpeedSheetVisible] = useState(false);
   const [notificationsAllowed, setNotificationsAllowed] = useState<boolean | null>(null);
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
@@ -375,15 +376,6 @@ export default function GlobalSettingsScreen() {
             label: `${n} simultaneous`,
             selected: settings.concurrentDownloads === n,
             onPress: () => updateGlobalSettings({ concurrentDownloads: n }),
-          })),
-        };
-      case 'speed':
-        return {
-          title: 'Playback Speed',
-          items: [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0].map((rate) => ({
-            label: formatSpeed(rate),
-            selected: Math.abs(settings.defaultPlaybackSpeed - rate) < 0.01,
-            onPress: () => updateGlobalSettings({ defaultPlaybackSpeed: rate }),
           })),
         };
       case 'resumeBack':
@@ -650,8 +642,8 @@ export default function GlobalSettingsScreen() {
         />
         <SettingsRow
           title="Playback Speed"
-          value={formatSpeed(settings.defaultPlaybackSpeed)}
-          onPress={() => setPicker('speed')}
+          value={formatSpeedLabel(settings.defaultPlaybackSpeed)}
+          onPress={() => setSpeedPickerVisible(true)}
           theme={theme}
         />
         <SettingsRow
@@ -996,6 +988,18 @@ export default function GlobalSettingsScreen() {
         items={p.items}
         onClose={() => setPicker(null)}
         theme={theme}
+      />
+
+      <SpeedPickerModal
+        visible={speedPickerVisible}
+        title="Playback Speed"
+        speed={settings.defaultPlaybackSpeed}
+        media="audio"
+        theme={theme}
+        onChangeSpeed={(rate) => {
+          updateGlobalSettings({ defaultPlaybackSpeed: rate }).catch(() => {});
+        }}
+        onClose={() => setSpeedPickerVisible(false)}
       />
 
       <SmartSpeedSheet
