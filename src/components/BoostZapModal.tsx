@@ -1435,7 +1435,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
                                   activeOpacity={0.75}
                                   onPress={() => handleConfirmPaid(entry)}
                                   accessibilityRole="button"
-                                  accessibilityLabel={`Mark ${recipientName} paid`}
+                                  accessibilityLabel={`Done paying ${recipientName}`}
                                   style={[
                                     styles.smallActionBtn,
                                     {
@@ -1455,7 +1455,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
                                       { color: theme.colors.accent },
                                     ]}
                                   >
-                                    Mark Paid
+                                    Done
                                   </Text>
                                 </TouchableOpacity>
                               </>
@@ -1871,7 +1871,7 @@ function PaymentCheckPrompt({
           activeOpacity={0.8}
           onPress={onMarkPaid}
           accessibilityRole="button"
-          accessibilityLabel={`Mark ${recipientName} paid`}
+          accessibilityLabel={`Done paying ${recipientName}`}
           style={[
             styles.primaryBtn,
             styles.checkPromptButton,
@@ -1885,7 +1885,7 @@ function PaymentCheckPrompt({
             style={{ marginRight: 6 }}
           />
           <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
-            Mark Paid
+            Done
           </Text>
         </TouchableOpacity>
       </View>
