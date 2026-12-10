@@ -181,6 +181,7 @@ import {
   findActiveManualAdSegment,
   findContainingAdSegment,
   findSmartSkipTarget,
+  isSmartSkipSegmentDismissed,
   resolveEpisodeAdSegments,
   resolveExactAudioHash,
   SmartSkipDismissedRange,
@@ -280,6 +281,7 @@ export interface PlaybackState {
   sleepRemainingMs: number | null;
   clipEndMs: number | null;
   activeAdSegment: SmartSkipSegment | null;
+  activePossibleAdSegment: SmartSkipSegment | null;
   lastSmartSkipNotice: SmartSkipNotice | null;
   playbackError: string | null;
 }
@@ -506,6 +508,7 @@ export interface PineStoreState {
   setVoiceBoostEnabled: (enabled: boolean, saveToCurrentPodcast?: boolean) => Promise<void>;
   setSmartSkipMode: (mode: SmartSkipMode, saveToCurrentPodcast?: boolean) => Promise<void>;
   skipActiveAdSegment: () => Promise<void>;
+  skipActivePossibleAdSegment: () => Promise<void>;
   undoLastSmartSkip: () => Promise<void>;
   dismissSmartSkipNotice: () => void;
   setPlayerVolume: (volume: number) => void;
@@ -603,9 +606,13 @@ const dismissedSmartSkipKeys = new Set<string>();
 let dismissedSmartSkipRanges: SmartSkipDismissedRange[] = [];
 let smartSkipCacheKey = '';
 let smartSkipLastExactAdRef: unknown = null;
+let smartSkipLastExactPossibleAdRef: unknown = null;
 let smartSkipLastAdCacheRef: unknown = null;
+let smartSkipLastPossibleAdCacheRef: unknown = null;
 let smartSkipLastNoteAdRef: unknown = null;
+let smartSkipLastNotePossibleAdRef: unknown = null;
 let smartSkipCachedSegments: SmartSkipSegment[] = [];
+let smartSkipCachedPossibleSegments: SmartSkipSegment[] = [];
 let thresholdFiredForEpisodeId: string | null = null;
 let archiveFallbackTriedForGen = 0;
 let usingArchivedMediaForGen = 0;
@@ -1367,6 +1374,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         isPlaying: false,
         positionMs: 0,
         durationMs: 0,
+        activeAdSegment: null,
+        activePossibleAdSegment: null,
       },
     }));
   };
@@ -1734,31 +1743,47 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const exactAdSegs = hasExactAudioMatch
       ? notesState.exactAdSegmentsByAudioHash[resolvedAudioHash!]
       : undefined;
+    const exactPossibleAdSegs = hasExactAudioMatch
+      ? notesState.exactPossibleAdSegmentsByAudioHash[resolvedAudioHash!]
+      : undefined;
     const cachedAdSegs = notesState.adSegmentsByKey[epKey];
+    const cachedPossibleAdSegs = notesState.possibleAdSegmentsByKey[epKey];
     const matchingNote =
       notesState.notesByKey[epKey] ??
       notesState.notes.find((n) => n.episodeId && n.episodeId === episode.id);
     const noteAdSegs = matchingNote?.adSegments;
+    const notePossibleAdSegs = matchingNote?.possibleAdSegments;
     const durationSec = Math.round(effectiveDurationMs / 1000);
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${durationSec}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${durationSec}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
       exactAdSegs === smartSkipLastExactAdRef &&
+      exactPossibleAdSegs === smartSkipLastExactPossibleAdRef &&
       cachedAdSegs === smartSkipLastAdCacheRef &&
-      noteAdSegs === smartSkipLastNoteAdRef
+      cachedPossibleAdSegs === smartSkipLastPossibleAdCacheRef &&
+      noteAdSegs === smartSkipLastNoteAdRef &&
+      notePossibleAdSegs === smartSkipLastNotePossibleAdRef
     ) {
       return smartSkipCachedSegments;
     }
 
     if (hasExactAudioMatch) {
       // Authoritative exact DAI audio-hash result (even `[]`) suppresses episodeKey & canonical note fallback!
-      smartSkipCachedSegments =
-        Array.isArray(exactAdSegs) && exactAdSegs.length > 0
-          ? resolveEpisodeAdSegments({
-              aiSegments: exactAdSegs,
-              durationSec: effectiveDurationMs / 1000,
-            }).autoSkip
-          : [];
+      const hasExactAuto = Array.isArray(exactAdSegs) && exactAdSegs.length > 0;
+      const hasExactPossible =
+        Array.isArray(exactPossibleAdSegs) && exactPossibleAdSegs.length > 0;
+      if (hasExactAuto || hasExactPossible) {
+        const resolved = resolveEpisodeAdSegments({
+          aiSegments: hasExactAuto ? exactAdSegs : undefined,
+          possibleAiSegments: hasExactPossible ? exactPossibleAdSegs : undefined,
+          durationSec: effectiveDurationMs / 1000,
+        });
+        smartSkipCachedSegments = resolved.autoSkip;
+        smartSkipCachedPossibleSegments = resolved.possible;
+      } else {
+        smartSkipCachedSegments = [];
+        smartSkipCachedPossibleSegments = [];
+      }
     } else {
       const aiSegments: SmartSkipRawSegment[] = [];
       if (Array.isArray(cachedAdSegs) && cachedAdSegs.length > 0) {
@@ -1768,19 +1793,45 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         aiSegments.push(...noteAdSegs);
       }
 
-      smartSkipCachedSegments = resolveEpisodeAdSegments({
+      const possibleAiSegments: SmartSkipRawSegment[] = [];
+      if (Array.isArray(cachedPossibleAdSegs) && cachedPossibleAdSegs.length > 0) {
+        possibleAiSegments.push(...cachedPossibleAdSegs);
+      }
+      if (Array.isArray(notePossibleAdSegs) && notePossibleAdSegs.length > 0) {
+        possibleAiSegments.push(...notePossibleAdSegs);
+      }
+
+      const resolved = resolveEpisodeAdSegments({
         aiSegments: aiSegments.length > 0 ? aiSegments : undefined,
+        possibleAiSegments: possibleAiSegments.length > 0 ? possibleAiSegments : undefined,
         chapters: episode.chapters,
         transcript: matchingNote?.transcript,
         durationSec: effectiveDurationMs / 1000,
-      }).autoSkip;
+      });
+      smartSkipCachedSegments = resolved.autoSkip;
+      smartSkipCachedPossibleSegments = resolved.possible;
     }
 
     smartSkipCacheKey = cacheKey;
     smartSkipLastExactAdRef = exactAdSegs;
+    smartSkipLastExactPossibleAdRef = exactPossibleAdSegs;
     smartSkipLastAdCacheRef = cachedAdSegs;
+    smartSkipLastPossibleAdCacheRef = cachedPossibleAdSegs;
     smartSkipLastNoteAdRef = noteAdSegs;
+    smartSkipLastNotePossibleAdRef = notePossibleAdSegs;
     return smartSkipCachedSegments;
+  };
+
+  const findActivePossibleAdSegment = (
+    posSec: number,
+    segments: SmartSkipSegment[]
+  ): SmartSkipSegment | null => {
+    const seg = findContainingAdSegment(posSec, segments);
+    if (!seg) return null;
+    if (isSmartSkipSegmentDismissed(seg, dismissedSmartSkipKeys, dismissedSmartSkipRanges)) {
+      return null;
+    }
+    return seg;
   };
 
   /** Live balance of a credit key, or null when it cannot be checked right now. */
@@ -1848,19 +1899,42 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       st.settings,
       st.playback.activeMediaType
     );
-    if (rules.smartSkipMode !== 'manual') {
+    if (rules.smartSkipMode === 'off') {
       set((s) => ({
         playback: {
           ...s.playback,
           activeAdSegment: null,
-          ...(rules.smartSkipMode === 'off' ? { lastSmartSkipNotice: null } : {}),
+          activePossibleAdSegment: null,
+          lastSmartSkipNotice: null,
         },
       }));
     } else if (st.playback.clipEndMs === null) {
       const effectiveDur = st.playback.durationMs || curEp.durationMs;
       const segments = getSmartSkipSegmentsForEpisode(curEp, curPod, effectiveDur);
-      const active = findActiveManualAdSegment(st.playback.positionMs / 1000, segments);
-      set((s) => ({ playback: { ...s.playback, activeAdSegment: active } }));
+      const posSec = st.playback.positionMs / 1000;
+      const active =
+        rules.smartSkipMode === 'manual'
+          ? findActiveManualAdSegment(posSec, segments)
+          : null;
+      const activePossible = findActivePossibleAdSegment(
+        posSec,
+        smartSkipCachedPossibleSegments
+      );
+      set((s) => ({
+        playback: {
+          ...s.playback,
+          activeAdSegment: active,
+          activePossibleAdSegment: activePossible,
+        },
+      }));
+    } else {
+      set((s) => ({
+        playback: {
+          ...s.playback,
+          activeAdSegment: null,
+          activePossibleAdSegment: null,
+        },
+      }));
     }
     if (rules.smartSkipMode !== 'off') {
       const isLocal =
@@ -2050,7 +2124,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
       } else {
         audioController.pause();
-        set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
+        set((s) => ({
+          playback: {
+            ...s.playback,
+            isPlaying: false,
+            activeAdSegment: null,
+            activePossibleAdSegment: null,
+          },
+        }));
         if (podcast) {
           await get().runRetentionCleanupForPodcast(podcast.id, null);
         }
@@ -2366,51 +2447,64 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (state.playback.activeAdSegment !== null) {
         set((s) => ({ playback: { ...s.playback, activeAdSegment: null } }));
       }
-      if (
-        status.isPlaying &&
-        !status.isBuffering &&
-        state.playback.clipEndMs === null
-      ) {
+      if (state.playback.clipEndMs === null) {
         const segments = getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDuration);
-        const target = findSmartSkipTarget(
-          posSec,
-          segments,
-          dismissedSmartSkipKeys,
-          dismissedSmartSkipRanges
-        );
-        if (target) {
-          dismissedSmartSkipKeys.add(target.key);
-          dismissedSmartSkipRanges.push({
-            startSec: target.startSec,
-            endSec: target.endSec,
-          });
-          const rawTargetMs = Math.round(target.endSec * 1000);
-          const targetMs =
-            effectiveDuration > 0 ? Math.min(effectiveDuration, rawTargetMs) : rawTargetMs;
-          lastPersistedPosMs = targetMs;
-          audioController.seekToMs(targetMs).catch(() => {});
-          set((s) => ({
-            playback: {
-              ...s.playback,
-              positionMs: targetMs,
-              activeAdSegment: null,
-              lastSmartSkipNotice: {
-                segmentKey: target.key,
-                startSec: target.startSec,
-                endSec: target.endSec,
-                sponsor: target.sponsor,
-                savedSec: Math.max(1, Math.round(target.endSec - posSec)),
-                atMs: now,
-              },
-            },
-          }));
-          recordLog(
-            'info',
-            'SmartSkip',
-            `Auto-skipped ${target.sponsor ? `${target.sponsor} ` : ''}ad (${Math.round(target.startSec)}s → ${Math.round(target.endSec)}s).`
+        if (status.isPlaying && !status.isBuffering) {
+          const target = findSmartSkipTarget(
+            posSec,
+            segments,
+            dismissedSmartSkipKeys,
+            dismissedSmartSkipRanges
           );
-          return;
+          if (target) {
+            dismissedSmartSkipKeys.add(target.key);
+            dismissedSmartSkipRanges.push({
+              startSec: target.startSec,
+              endSec: target.endSec,
+            });
+            const rawTargetMs = Math.round(target.endSec * 1000);
+            const targetMs =
+              effectiveDuration > 0 ? Math.min(effectiveDuration, rawTargetMs) : rawTargetMs;
+            lastPersistedPosMs = targetMs;
+            audioController.seekToMs(targetMs).catch(() => {});
+            set((s) => ({
+              playback: {
+                ...s.playback,
+                positionMs: targetMs,
+                activeAdSegment: null,
+                activePossibleAdSegment: null,
+                lastSmartSkipNotice: {
+                  segmentKey: target.key,
+                  startSec: target.startSec,
+                  endSec: target.endSec,
+                  sponsor: target.sponsor,
+                  savedSec: Math.max(1, Math.round(target.endSec - posSec)),
+                  atMs: now,
+                },
+              },
+            }));
+            recordLog(
+              'info',
+              'SmartSkip',
+              `Auto-skipped ${target.sponsor ? `${target.sponsor} ` : ''}ad (${Math.round(target.startSec)}s → ${Math.round(target.endSec)}s).`
+            );
+            return;
+          }
         }
+        const possibleActive = findActivePossibleAdSegment(
+          posSec,
+          smartSkipCachedPossibleSegments
+        );
+        if (
+          (state.playback.activePossibleAdSegment?.key ?? null) !==
+          (possibleActive?.key ?? null)
+        ) {
+          set((s) => ({
+            playback: { ...s.playback, activePossibleAdSegment: possibleActive },
+          }));
+        }
+      } else if (state.playback.activePossibleAdSegment !== null) {
+        set((s) => ({ playback: { ...s.playback, activePossibleAdSegment: null } }));
       }
     } else if (
       effectiveRules.smartSkipMode === 'manual' &&
@@ -2418,11 +2512,34 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     ) {
       const segments = getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDuration);
       const manualActive = findActiveManualAdSegment(posSec, segments);
-      if ((state.playback.activeAdSegment?.key ?? null) !== (manualActive?.key ?? null)) {
-        set((s) => ({ playback: { ...s.playback, activeAdSegment: manualActive } }));
+      const possibleActive = findActivePossibleAdSegment(
+        posSec,
+        smartSkipCachedPossibleSegments
+      );
+      if (
+        (state.playback.activeAdSegment?.key ?? null) !== (manualActive?.key ?? null) ||
+        (state.playback.activePossibleAdSegment?.key ?? null) !==
+          (possibleActive?.key ?? null)
+      ) {
+        set((s) => ({
+          playback: {
+            ...s.playback,
+            activeAdSegment: manualActive,
+            activePossibleAdSegment: possibleActive,
+          },
+        }));
       }
-    } else if (state.playback.activeAdSegment !== null) {
-      set((s) => ({ playback: { ...s.playback, activeAdSegment: null } }));
+    } else if (
+      state.playback.activeAdSegment !== null ||
+      state.playback.activePossibleAdSegment !== null
+    ) {
+      set((s) => ({
+        playback: {
+          ...s.playback,
+          activeAdSegment: null,
+          activePossibleAdSegment: null,
+        },
+      }));
     }
 
     if (
@@ -2520,6 +2637,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       sleepRemainingMs: null,
       clipEndMs: null,
       activeAdSegment: null,
+      activePossibleAdSegment: null,
       lastSmartSkipNotice: null,
       playbackError: null,
     },
@@ -4042,6 +4160,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             durationMs: 0,
             clipEndMs: null,
             activeAdSegment: null,
+            activePossibleAdSegment: null,
           },
         }));
       }
@@ -4800,6 +4919,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             isPlaying: false,
             positionMs: 0,
             durationMs: 0,
+            activeAdSegment: null,
+            activePossibleAdSegment: null,
           },
         }));
       }
@@ -5503,9 +5624,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       dismissedSmartSkipRanges = [];
       smartSkipCacheKey = '';
       smartSkipLastExactAdRef = null;
+      smartSkipLastExactPossibleAdRef = null;
       smartSkipLastAdCacheRef = null;
+      smartSkipLastPossibleAdCacheRef = null;
       smartSkipLastNoteAdRef = null;
+      smartSkipLastNotePossibleAdRef = null;
       smartSkipCachedSegments = [];
+      smartSkipCachedPossibleSegments = [];
       lastChapterIdxForSleep = getActiveChapterIndex(episode.chapters, startPos);
       chapterSleepArmed = get().playback.sleepTimer.type === 'end_of_chapter';
 
@@ -5533,6 +5658,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               ? options.clipEndMs
               : null,
           activeAdSegment: null,
+          activePossibleAdSegment: null,
           lastSmartSkipNotice: null,
           playbackError: null,
         },
@@ -5827,6 +5953,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       lastPersistedPosMs = clamped;
 
       let nextActiveAdSegment: SmartSkipSegment | null = null;
+      let nextActivePossibleAdSegment: SmartSkipSegment | null = null;
       if (playback.currentEpisodeId) {
         const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
         if (curEp) {
@@ -5851,6 +5978,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           if (rules.smartSkipMode === 'manual') {
             nextActiveAdSegment = findActiveManualAdSegment(clamped / 1000, segments);
           }
+          if (rules.smartSkipMode !== 'off') {
+            nextActivePossibleAdSegment = findActivePossibleAdSegment(
+              clamped / 1000,
+              smartSkipCachedPossibleSegments
+            );
+          }
         }
       }
 
@@ -5860,6 +5993,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           positionMs: clamped,
           clipEndMs: null,
           activeAdSegment: nextActiveAdSegment,
+          activePossibleAdSegment: nextActivePossibleAdSegment,
           ...(clamped < prevPosMs ? { lastSmartSkipNotice: null } : {}),
         },
       }));
@@ -6132,6 +6266,51 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         'info',
         'SmartSkip',
         `Manually skipped ${target.sponsor ? `${target.sponsor} ` : ''}ad (${Math.round(target.startSec)}s → ${Math.round(target.endSec)}s).`
+      );
+    },
+
+    skipActivePossibleAdSegment: async () => {
+      const state = get();
+      const ep = state.episodes.find((e) => e.id === state.playback.currentEpisodeId);
+      if (!ep) return;
+      const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
+      const effectiveDur = state.playback.durationMs || ep.durationMs;
+      const posSec = state.playback.positionMs / 1000;
+      let target = state.playback.activePossibleAdSegment;
+      if (!target) {
+        getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDur);
+        target = findActivePossibleAdSegment(posSec, smartSkipCachedPossibleSegments);
+      }
+      if (!target) return;
+
+      dismissedSmartSkipKeys.add(target.key);
+      dismissedSmartSkipRanges.push({
+        startSec: target.startSec,
+        endSec: target.endSec,
+      });
+      const rawTargetMs = Math.round(target.endSec * 1000);
+      const targetMs =
+        effectiveDur > 0 ? Math.min(effectiveDur, rawTargetMs) : rawTargetMs;
+      const savedSec = Math.max(1, Math.round(target.endSec - posSec));
+
+      set((s) => ({
+        playback: {
+          ...s.playback,
+          activePossibleAdSegment: null,
+          lastSmartSkipNotice: {
+            segmentKey: target.key,
+            startSec: target.startSec,
+            endSec: target.endSec,
+            savedSec,
+            atMs: Date.now(),
+          },
+        },
+      }));
+      await get().seekToMs(targetMs);
+      recordLog(
+        'info',
+        'SmartSkip',
+        `Manually skipped possible ${target.sponsor ? `${target.sponsor} ` : ''}ad (${Math.round(target.startSec)}s → ${Math.round(target.endSec)}s).`
       );
     },
 

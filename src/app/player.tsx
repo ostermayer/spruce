@@ -196,6 +196,7 @@ export default function PlayerScreen() {
   const setVoiceBoostEnabled = usePineStore((s) => s.setVoiceBoostEnabled);
   const setSmartSkipMode = usePineStore((s) => s.setSmartSkipMode);
   const skipActiveAdSegment = usePineStore((s) => s.skipActiveAdSegment);
+  const skipActivePossibleAdSegment = usePineStore((s) => s.skipActivePossibleAdSegment);
   const undoLastSmartSkip = usePineStore((s) => s.undoLastSmartSkip);
   const dismissSmartSkipNotice = usePineStore((s) => s.dismissSmartSkipNotice);
   const setPlayerVolume = usePineStore((s) => s.setPlayerVolume);
@@ -1614,6 +1615,37 @@ export default function PlayerScreen() {
                   Math.max(1, playback.activeAdSegment.endSec - playback.positionMs / 1000)
                 )}
                 )
+              </Text>
+            </TouchableOpacity>
+          </View>
+        ) : effectiveRules.smartSkipMode !== 'off' &&
+          playback.activePossibleAdSegment &&
+          !isScrubbing ? (
+          <View pointerEvents="box-none" style={styles.smartSkipFloatingWrap}>
+            <TouchableOpacity
+              onPress={() => {
+                haptic();
+                skipActivePossibleAdSegment().catch(() => {});
+              }}
+              activeOpacity={0.85}
+              style={[
+                styles.manualSkipAdBtn,
+                {
+                  backgroundColor: playerAccent,
+                  borderColor: 'rgba(255,255,255,0.22)',
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Skip possible ad, ${Math.max(
+                1,
+                Math.round(
+                  playback.activePossibleAdSegment.endSec - playback.positionMs / 1000
+                )
+              )} seconds`}
+            >
+              <Ionicons name="play-skip-forward" size={16} color={playerAccentText} />
+              <Text style={[styles.manualSkipAdText, { color: playerAccentText }]}>
+                Skip Ad
               </Text>
             </TouchableOpacity>
           </View>
