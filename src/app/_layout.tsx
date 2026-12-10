@@ -609,6 +609,10 @@ export default function RootLayout() {
                 options={{ title: 'Episode Note', headerBackTitle: 'Notes' }}
               />
               <Stack.Screen
+                name="note/[id]/edit"
+                options={{ title: 'My Notes', presentation: 'modal' }}
+              />
+              <Stack.Screen
                 name="playlist/[id]"
                 options={{ title: 'Playlist', headerBackTitle: 'Playlists' }}
               />

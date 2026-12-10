@@ -5,6 +5,8 @@ import { EpisodeNote, PersonalNote } from '../notes/notesModel';
 import { resolveExportMarkdown } from '../notes/noteSharing';
 import { buildNotesLibrary, searchLibraryDocuments } from '../notes/notesLibrary';
 import {
+  hasUnsupportedRichMarkdown,
+  normalizeMarkdownForRoundTrip,
   personalNoteSearchText,
   renderPersonalOnlyMarkdown,
   searchPersonalNotes,
@@ -149,5 +151,15 @@ describe('personalNotes', () => {
     assert.equal(merged.includes('SECRET123'), false);
     assert.equal(merged.includes('SECRET456'), false);
     assert.ok(merged.includes('## My Notes'));
+  });
+
+  it('flags unsupported Markdown structures before switching to Rich Text', () => {
+    assert.equal(hasUnsupportedRichMarkdown('## Heading\n\n**Bold** and *italic*\n\n- item 1\n- item 2'), false);
+    assert.equal(hasUnsupportedRichMarkdown('[Spruce](https://spruceapp.fm)'), false);
+    assert.equal(hasUnsupportedRichMarkdown('| Col A | Col B |\n| --- | --- |\n| 1 | 2 |'), true);
+    assert.equal(hasUnsupportedRichMarkdown('Claim[^1]\n\n[^1]: Source'), true);
+    assert.equal(hasUnsupportedRichMarkdown('<details><summary>More</summary></details>'), true);
+    assert.equal(hasUnsupportedRichMarkdown('- [x] Done task'), true);
+    assert.equal(normalizeMarkdownForRoundTrip('a  \r\n\r\n\r\nb  '), 'a\n\nb');
   });
 });

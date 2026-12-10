@@ -93,6 +93,34 @@ export function renderPersonalOnlyMarkdown(
   return `${frontmatter}\n\n# ${title}\n\n${meta}\n\n## My Notes\n\n${body}\n`;
 }
 
+/**
+ * Detects Markdown syntax that TipTap StarterKit + Link cannot faithfully preserve
+ * (GFM tables, footnotes, raw HTML tags, task checkboxes, or math blocks).
+ */
+export function hasUnsupportedRichMarkdown(markdown: string): boolean {
+  if (!markdown.trim()) return false;
+  // GFM table separator row (e.g. | --- | --- | or --- | ---)
+  if (/^\s*\|?\s*:?-{3,}:?\s*\|/m.test(markdown)) return true;
+  // Footnote references or definitions ([^1], [^note]: ...)
+  if (/\[\^[^\]]+\]/.test(markdown)) return true;
+  // Raw HTML tags or comments (<div, <table, <br>, <!--, etc.)
+  if (/<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9-]*(\s[^>]*)?\/?>/.test(markdown)) return true;
+  // Task list checkboxes (- [ ] or - [x])
+  if (/^\s*[-*+]\s+\[[ xX]\]\s+/m.test(markdown)) return true;
+  // Display math fences ($$)
+  if (/^\s*\$\$/m.test(markdown)) return true;
+  return false;
+}
+
+/** Normalizes benign Markdown formatting whitespace so round-trip comparison ignores cosmetic spacing. */
+export function normalizeMarkdownForRoundTrip(markdown: string): string {
+  return markdown
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 /** Full searchable text for a personal note (never truncates long notes). */
 export function personalNoteSearchText(p: PersonalNote): string {
   return [p.podcastTitle, p.episodeTitle, p.markdown].filter(Boolean).join('\n');
