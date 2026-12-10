@@ -53,6 +53,11 @@ export interface SmartSkipTranscriptCue {
   text: string;
 }
 
+export interface ResolvedEpisodeAdSegments {
+  autoSkip: SmartSkipSegment[];
+  possible: SmartSkipSegment[];
+}
+
 const MIN_AD_SEC = 10;
 const MAX_AD_SEC = 360;
 const MIN_TRANSCRIPT_AD_SEC = 15;
@@ -334,18 +339,118 @@ function mergeOverlappingSegment(prev: SmartSkipSegment, seg: SmartSkipSegment):
   prev.sponsor = prevWins ? prev.sponsor || seg.sponsor : seg.sponsor || prev.sponsor;
 }
 
+function segmentsOverlap(
+  a: Pick<SmartSkipSegment, 'startSec' | 'endSec'>,
+  b: Pick<SmartSkipSegment, 'startSec' | 'endSec'>
+): boolean {
+  return a.startSec < b.endSec && b.startSec < a.endSec;
+}
+
+function normalizePossibleSegments(
+  possibleAiSegments: SmartSkipRawSegment[] | undefined,
+  durationSec: number
+): SmartSkipSegment[] {
+  if (!Array.isArray(possibleAiSegments) || possibleAiSegments.length === 0) return [];
+  const candidates: SmartSkipSegment[] = [];
+  for (const seg of possibleAiSegments) {
+    const conf = typeof seg.confidence === 'number' ? seg.confidence : WEAK_CHAPTER_CONFIDENCE;
+    if (!Number.isFinite(conf)) continue;
+    const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec);
+    if (!bounds) continue;
+    const source: SmartSkipSource = seg.source ?? 'ai';
+    candidates.push({
+      key: makeSmartSkipSegmentKey(bounds.startSec, bounds.endSec),
+      startSec: bounds.startSec,
+      endSec: bounds.endSec,
+      sponsor: cleanSponsorName(seg.sponsor),
+      confidence: Math.min(1, Math.max(0, conf)),
+      source,
+    });
+  }
+  if (candidates.length === 0) return [];
+
+  candidates.sort((a, b) => a.startSec - b.startSec || b.confidence - a.confidence);
+
+  const merged: SmartSkipSegment[] = [];
+  for (const seg of candidates) {
+    const prev = merged[merged.length - 1];
+    if (!prev || seg.startSec > prev.endSec + AD_MERGE_GAP_SEC) {
+      merged.push({ ...seg });
+      continue;
+    }
+    const prevWins = prev.confidence >= seg.confidence;
+    const nextStart = Math.min(prev.startSec, seg.startSec);
+    const nextEnd = Math.min(nextStart + MAX_AD_SEC, Math.max(prev.endSec, seg.endSec));
+    prev.startSec = nextStart;
+    prev.endSec = nextEnd;
+    prev.key = makeSmartSkipSegmentKey(nextStart, nextEnd);
+    prev.confidence = Math.max(prev.confidence, seg.confidence);
+    prev.sponsor = prevWins ? prev.sponsor || seg.sponsor : seg.sponsor || prev.sponsor;
+  }
+  return merged;
+}
+
+function subtractConfirmedSegments(
+  span: SmartSkipSegment,
+  confirmed: readonly SmartSkipSegment[]
+): SmartSkipSegment[] {
+  let pieces: { startSec: number; endSec: number }[] = [
+    { startSec: span.startSec, endSec: span.endSec },
+  ];
+
+  for (const cut of confirmed) {
+    if (cut.endSec <= span.startSec || cut.startSec >= span.endSec) continue;
+    const nextPieces: { startSec: number; endSec: number }[] = [];
+    for (const piece of pieces) {
+      if (cut.endSec <= piece.startSec || cut.startSec >= piece.endSec) {
+        nextPieces.push(piece);
+        continue;
+      }
+      if (cut.startSec > piece.startSec) {
+        nextPieces.push({ startSec: piece.startSec, endSec: cut.startSec });
+      }
+      if (cut.endSec < piece.endSec) {
+        nextPieces.push({ startSec: cut.endSec, endSec: piece.endSec });
+      }
+    }
+    pieces = nextPieces;
+    if (pieces.length === 0) break;
+  }
+
+  const out: SmartSkipSegment[] = [];
+  for (const piece of pieces) {
+    const startSec = Math.round(piece.startSec * 10) / 10;
+    const endSec = Math.round(piece.endSec * 10) / 10;
+    if (Math.round(endSec * 10) - Math.round(startSec * 10) < MIN_AD_SEC * 10) continue;
+    out.push({
+      key: makeSmartSkipSegmentKey(startSec, endSec),
+      startSec,
+      endSec,
+      sponsor: span.sponsor,
+      confidence: span.confidence,
+      source: span.source,
+    });
+  }
+  return out;
+}
+
 /**
  * Merges and deduplicates AI, chapter, and transcript ad segments cleanly.
  * Overlapping segments from different sources keep the bounds of the higher-priority source
  * (`ai > chapter > transcript`); only segments from the same source are joined.
+ *
+ * `possibleAiSegments` are never placed in `autoSkip`, suppress overlapping transcript-scanner
+ * hits, and are trimmed/split against confirmed `autoSkip` segments (keeping pieces >= 10s).
  */
 export function resolveEpisodeAdSegments(params: {
   aiSegments?: SmartSkipRawSegment[];
+  possibleAiSegments?: SmartSkipRawSegment[];
   chapters?: Chapter[];
   transcript?: SmartSkipTranscriptCue[];
   durationSec: number;
-}): SmartSkipSegment[] {
-  const { aiSegments, chapters, transcript, durationSec } = params;
+}): ResolvedEpisodeAdSegments {
+  const { aiSegments, possibleAiSegments, chapters, transcript, durationSec } = params;
+  const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec);
   const candidates: SmartSkipSegment[] = [];
 
   if (Array.isArray(aiSegments)) {
@@ -372,33 +477,52 @@ export function resolveEpisodeAdSegments(params: {
 
   // Run on-device transcript scanner as fallback (or to catch segments missed when no AI segments exist)
   if (Array.isArray(transcript) && transcript.length > 0 && candidates.length === 0) {
-    candidates.push(...detectSponsorTranscriptSegments(transcript, durationSec));
-  }
-
-  if (candidates.length === 0) return [];
-
-  candidates.sort(
-    (a, b) =>
-      a.startSec - b.startSec ||
-      SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source] ||
-      b.confidence - a.confidence
-  );
-
-  const merged: SmartSkipSegment[] = [];
-  for (const seg of candidates) {
-    const prev = merged[merged.length - 1];
-    if (
-      !prev ||
-      seg.startSec > prev.endSec + AD_MERGE_GAP_SEC ||
-      splitsAutoSkipRange(prev, seg)
-    ) {
-      merged.push({ ...seg });
-      continue;
+    const transcriptSegments = detectSponsorTranscriptSegments(transcript, durationSec);
+    for (const seg of transcriptSegments) {
+      if (rawPossible.some((p) => segmentsOverlap(seg, p))) continue;
+      candidates.push(seg);
     }
-    mergeOverlappingSegment(prev, seg);
   }
 
-  return merged.slice(0, MAX_SEGMENTS);
+  let autoSkip: SmartSkipSegment[] = [];
+  if (candidates.length > 0) {
+    candidates.sort(
+      (a, b) =>
+        a.startSec - b.startSec ||
+        SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source] ||
+        b.confidence - a.confidence
+    );
+
+    const merged: SmartSkipSegment[] = [];
+    for (const seg of candidates) {
+      const prev = merged[merged.length - 1];
+      if (
+        !prev ||
+        seg.startSec > prev.endSec + AD_MERGE_GAP_SEC ||
+        splitsAutoSkipRange(prev, seg)
+      ) {
+        merged.push({ ...seg });
+        continue;
+      }
+      mergeOverlappingSegment(prev, seg);
+    }
+    autoSkip = merged.slice(0, MAX_SEGMENTS);
+  }
+
+  if (rawPossible.length === 0) {
+    return { autoSkip, possible: [] };
+  }
+
+  const confirmedAutoSkip = autoSkip.filter((seg) => seg.confidence >= MIN_AUTO_SKIP_CONFIDENCE);
+  const possible: SmartSkipSegment[] = [];
+  for (const span of rawPossible) {
+    possible.push(...subtractConfirmedSegments(span, confirmedAutoSkip));
+  }
+
+  return {
+    autoSkip,
+    possible: possible.slice(0, MAX_SEGMENTS),
+  };
 }
 
 /**
