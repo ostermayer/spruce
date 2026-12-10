@@ -5,6 +5,7 @@
     "moduleResolution": "node",
     "ignoreDeprecations": "6.0",
     "esModuleInterop": true,
+    "resolveJsonModule": true,
     "strict": true,
     "skipLibCheck": true,
     "types": [
@@ -77,6 +78,7 @@
     "src/engine/sync/libraryState.ts",
     "src/engine/sync/pearApply.ts",
     "src/engine/sync/pendingEpisodeStates.ts",
+    "src/engine/v4v/lightningWallets.json",
     "src/engine/v4v/value4value.ts",
     "src/engine/v4v/zapProgress.ts",
     "src/engine/v4v/lightningPayment.ts",
@@ -88,6 +90,7 @@
     "src/components/sheetPresentation.ts",
     "src/engine/__tests__/engine.test.ts",
     "src/engine/__tests__/v4v.test.ts",
+    "src/engine/__tests__/lightningWallets.test.ts",
     "src/engine/__tests__/notes.test.ts",
     "src/engine/__tests__/notesLibrary.test.ts",
     "src/engine/__tests__/noteFilePaths.test.ts",

@@ -27,18 +27,6 @@
         "NSMicrophoneUsageDescription": "Spruce uses the microphone for private on-device voice search.",
         "NSSpeechRecognitionUsageDescription": "Spruce uses speech recognition so you can speak search queries for podcasts and notes.",
         "NSPhotoLibraryUsageDescription": "Spruce does not access your photo library.",
-        "LSApplicationQueriesSchemes": [
-          "lightning",
-          "bitcoin",
-          "zeusln",
-          "phoenix",
-          "breez",
-          "alby",
-          "walletofsatoshi",
-          "strike",
-          "primal",
-          "bluewallet"
-        ],
         "CFBundleDocumentTypes": [
           {
             "CFBundleTypeName": "OPML Podcast Subscriptions",
