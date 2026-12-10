@@ -804,6 +804,16 @@ export async function shareNoteMarkdownFile(
     resolvedBookmarks,
     usePineNotesStore.getState().notes
   );
+  if (saved.filename && saved.filename !== sourceNote.localMdFilename) {
+    NotesStorage.updateNoteLocalFilename(sourceNote.episodeKey, saved.filename).catch(() => {});
+    usePineNotesStore.setState((s) => ({
+      notes: s.notes.map((item) =>
+        item.episodeKey === sourceNote.episodeKey
+          ? { ...item, localMdFilename: saved.filename }
+          : item
+      ),
+    }));
+  }
   await shareMarkdownFileNative(
     splitNotePath(saved.filename).file,
     saved.markdown,
@@ -1340,18 +1350,24 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           applyArchiveSnapshot(archivedCache);
           syncJobPollingTimer();
           // One-time background move of flat legacy `.md` files into per-show folders.
-          moveLegacyNoteFiles(sorted, async (moved) => {
-            if (!moved.localMdFilename) return;
-            await NotesStorage.updateNoteLocalFilename(moved.episodeKey, moved.localMdFilename);
+          moveLegacyNoteFiles(sorted, async (moved, fromFilename) => {
+            if (!moved.localMdFilename) return false;
+            const updated = await NotesStorage.updateNoteLocalFilename(
+              moved.episodeKey,
+              moved.localMdFilename,
+              fromFilename
+            );
+            if (!updated) return false;
             set((s) =>
               notesSlice(
                 s.notes.map((item) =>
-                  item.episodeKey === moved.episodeKey
+                  item.episodeKey === moved.episodeKey && item.localMdFilename === fromFilename
                     ? { ...item, localMdFilename: moved.localMdFilename }
                     : item
                 )
               )
             );
+            return true;
           }).catch(() => {});
           if (wallet.creditKey && (archivePreferences.enabled || archivedCache.length > 0)) {
             get()

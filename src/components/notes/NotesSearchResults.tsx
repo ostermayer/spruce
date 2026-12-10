@@ -28,7 +28,6 @@ export interface NotesSearchResultsProps {
   allTopics: string[];
   exportingClipKey: string | null;
   theme: PineTheme;
-  ListHeaderComponent?: React.ReactElement;
   onPlayOrRedownload: (note: EpisodeNote, mode: 'play' | 'download', startSec?: number) => void;
   onPlayClip: (note: EpisodeNote, clip: NoteAudioClip) => void;
   onShareClipMp3: (note: EpisodeNote, clip: NoteAudioClip) => void;
@@ -98,7 +97,6 @@ export function NotesSearchResults({
   allTopics,
   exportingClipKey,
   theme,
-  ListHeaderComponent,
   onPlayOrRedownload,
   onPlayClip,
   onShareClipMp3,
@@ -110,12 +108,11 @@ export function NotesSearchResults({
       contentContainerStyle={[styles.content, READABLE_COLUMN]}
       keyboardShouldPersistTaps="handled"
       ListHeaderComponent={
-        <>
-          {ListHeaderComponent}
+        hybridResult?.aiAnswer || allTopics.length > 0 ? (
           <View style={styles.aiWrap}>
             <AiAnswerSummary hybridResult={hybridResult} allTopics={allTopics} theme={theme} />
           </View>
-        </>
+        ) : undefined
       }
       ListEmptyComponent={
         <View style={styles.empty}>
@@ -180,6 +177,9 @@ export function NotesSearchResults({
               >
                 {item.bestTimestampSec !== undefined ? (
                   <TouchableOpacity
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Play from ${formatTimestampSec(item.bestTimestampSec)}`}
                     onPress={() => onPlayOrRedownload(note, 'play', item.bestTimestampSec)}
                     style={[styles.tsPill, { backgroundColor: theme.colors.surfaceHighlight }]}
                   >
@@ -215,6 +215,9 @@ export function NotesSearchResults({
                     >
                       <View style={styles.clipActions}>
                         <TouchableOpacity
+                          hitSlop={6}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Play clip from ${formatTimestampSec(clip.startSec)} to ${formatTimestampSec(clip.endSec)}`}
                           onPress={() => onPlayClip(note, clip)}
                           style={[styles.clipPlayBtn, { backgroundColor: theme.colors.accent }]}
                         >
@@ -224,6 +227,10 @@ export function NotesSearchResults({
                           </Text>
                         </TouchableOpacity>
                         <TouchableOpacity
+                          hitSlop={6}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Share clip from ${formatTimestampSec(clip.startSec)} to ${formatTimestampSec(clip.endSec)} as MP3`}
+                          accessibilityState={{ disabled: isExporting, busy: isExporting }}
                           disabled={isExporting}
                           onPress={() => onShareClipMp3(note, clip)}
                           style={[styles.clipShareBtn, { backgroundColor: theme.colors.surface, borderColor: theme.colors.border }]}
@@ -251,6 +258,8 @@ export function NotesSearchResults({
 
             <View style={styles.actionsRow}>
               <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={`Open notes for ${note.episodeTitle}`}
                 onPress={() => router.push(`/note/${encodeURIComponent(note.id)}`)}
                 style={[styles.actionBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
               >
@@ -258,6 +267,8 @@ export function NotesSearchResults({
                 <Text style={[styles.actionText, { color: theme.colors.text }]}>Notes</Text>
               </TouchableOpacity>
               <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={`Open transcript for ${note.episodeTitle}`}
                 onPress={() => {
                   const tParam = item.bestTimestampSec !== undefined ? `&t=${item.bestTimestampSec}` : '';
                   router.push(`/note/${encodeURIComponent(note.id)}?tab=transcript${tParam}`);
@@ -268,6 +279,8 @@ export function NotesSearchResults({
                 <Text style={[styles.actionText, { color: theme.colors.text }]}>Transcript</Text>
               </TouchableOpacity>
               <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={`Play ${note.episodeTitle}`}
                 onPress={() => onPlayOrRedownload(note, 'play', item.bestTimestampSec)}
                 style={[styles.actionBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
               >
@@ -307,7 +320,7 @@ const styles = StyleSheet.create({
   topRow: { flexDirection: 'row', gap: 10 },
   metaCol: { flex: 1, gap: 3 },
   showLabel: { fontSize: 12, fontWeight: '600' },
-  epTitle: { fontSize: 15, fontWeight: '600', lineHeight: 20 },
+  epTitle: { fontSize: 15, fontWeight: '600' },
   metaLine: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
   dateText: { fontSize: 12 },
   matchBadge: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
@@ -325,9 +338,9 @@ const styles = StyleSheet.create({
   clipShareText: { fontSize: 12, fontWeight: '600' },
   clipQuote: { fontSize: 12, lineHeight: 17 },
   actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  actionBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, minHeight: 36, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
+  actionBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, minHeight: 42, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
   actionText: { fontSize: 13, fontWeight: '600' },
-  iconBtn: { width: 38, minHeight: 36, alignItems: 'center', justifyContent: 'center', borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
+  iconBtn: { width: 42, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
   empty: { alignItems: 'center', paddingVertical: 48, paddingHorizontal: 24, gap: 8 },
   emptyTitle: { fontSize: 16, fontWeight: '700' },
   emptySub: { fontSize: 13, textAlign: 'center', lineHeight: 19 },

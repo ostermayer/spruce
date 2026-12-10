@@ -8,14 +8,37 @@ import { EpisodeNote } from './notesModel';
 
 export const MAX_SHOW_FOLDER_CHARS = 80;
 export const MAX_EPISODE_FILE_CHARS = 100;
+export const MAX_SEGMENT_UTF8_BYTES = 180;
 export const UNKNOWN_SHOW_FOLDER = 'Unknown show';
 
-// eslint-disable-next-line no-control-regex
 const UNSAFE_PATH_CHARS = /[<>:"/\\|?*\u0000-\u001f\u007f]/g;
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
-function truncateCodePoints(text: string, maxChars: number): string {
-  const chars = Array.from(text);
-  return chars.length > maxChars ? chars.slice(0, maxChars).join('') : text;
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp <= 0x7f) bytes += 1;
+    else if (cp <= 0x7ff) bytes += 2;
+    else if (cp <= 0xffff) bytes += 3;
+    else bytes += 4;
+  }
+  return bytes;
+}
+
+function truncateSafe(text: string, maxChars: number, maxBytes = MAX_SEGMENT_UTF8_BYTES): string {
+  let out = '';
+  let charCount = 0;
+  let byteCount = 0;
+  for (const ch of text) {
+    if (charCount >= maxChars) break;
+    const chBytes = utf8ByteLength(ch);
+    if (byteCount + chBytes > maxBytes) break;
+    out += ch;
+    charCount += 1;
+    byteCount += chBytes;
+  }
+  return out;
 }
 
 function cleanSegment(raw: string | undefined, maxChars: number): string {
@@ -24,8 +47,11 @@ function cleanSegment(raw: string | undefined, maxChars: number): string {
     .replace(UNSAFE_PATH_CHARS, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[.\s]+|[.\s]+$/g, '');
-  const capped = truncateCodePoints(cleaned, maxChars).replace(/[.\s]+$/g, '');
+  let capped = truncateSafe(cleaned, maxChars).replace(/[.\s]+$/g, '');
   if (!capped || capped === '.' || capped === '..') return '';
+  if (WINDOWS_RESERVED_NAME.test(capped)) {
+    capped = `${capped}_`;
+  }
   return capped;
 }
 
@@ -62,15 +88,26 @@ export function relativeNotePath(folder: string, file: string): string {
   return `${folder}/${file}`;
 }
 
-/** Splits a stored `localMdFilename` into `{ folder?, file }`. Flat legacy names omit `folder`. */
+function isSafeStoredSegment(seg: string): boolean {
+  if (!seg || seg === '.' || seg === '..') return false;
+  if (seg.includes('/') || seg.includes('\\')) return false;
+  if (/[\u0000-\u001f\u007f]/.test(seg)) return false;
+  return true;
+}
+
+/**
+ * Splits a stored `localMdFilename` into `{ folder?, file }`. Flat legacy names omit `folder`.
+ * Rejects path traversal segments (`..`, `.`, nested slashes, backslashes) so reads/deletes
+ * never escape `Documents/pine_notes/`.
+ */
 export function splitNotePath(stored: string): { folder?: string; file: string } {
   const normalized = stored.replace(/^\/+|\/+$/g, '');
-  const slashIdx = normalized.indexOf('/');
-  if (slashIdx <= 0) return { file: normalized };
-  return {
-    folder: normalized.slice(0, slashIdx),
-    file: normalized.slice(slashIdx + 1),
-  };
+  const parts = normalized.split('/');
+  if (parts.length === 2 && isSafeStoredSegment(parts[0]) && isSafeStoredSegment(parts[1])) {
+    return { folder: parts[0], file: parts[1] };
+  }
+  const safeFlat = cleanSegment(parts[parts.length - 1] ?? stored, MAX_EPISODE_FILE_CHARS + 16);
+  return { file: safeFlat || 'note.md' };
 }
 
 function noteShowIdentity(note: Pick<EpisodeNote, 'feedUrl' | 'podcastTitle'>): string {
@@ -81,7 +118,11 @@ function noteShowIdentity(note: Pick<EpisodeNote, 'feedUrl' | 'podcastTitle'>): 
 
 function suffixedFolder(base: string, index: number): string {
   const suffix = ` (${index})`;
-  const stem = truncateCodePoints(base, MAX_SHOW_FOLDER_CHARS - suffix.length).replace(/[.\s]+$/g, '');
+  const stem = truncateSafe(
+    base,
+    MAX_SHOW_FOLDER_CHARS - suffix.length,
+    MAX_SEGMENT_UTF8_BYTES - suffix.length
+  ).replace(/[.\s]+$/g, '');
   return `${stem || UNKNOWN_SHOW_FOLDER}${suffix}`;
 }
 

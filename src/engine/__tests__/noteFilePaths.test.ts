@@ -57,6 +57,12 @@ describe('noteFilePaths', () => {
     assert.equal(cleaned.length, MAX_SHOW_FOLDER_CHARS);
     assert.equal(cleaned.includes('/'), false);
     assert.equal(cleaned.includes('..'), false);
+
+    // Windows reserved names and UTF-8 multi-byte APFS 255-byte safety
+    assert.equal(showFolderName('AUX'), 'AUX_');
+    assert.equal(showFolderName('con'), 'con_');
+    const emojiTitle = '🎙️'.repeat(100);
+    assert.ok(Buffer.byteLength(showFolderName(emojiTitle), 'utf8') <= 200);
   });
 
   it('noteFileName uses the publish date and cleaned episode title', () => {
@@ -81,6 +87,10 @@ describe('noteFilePaths', () => {
       folder: 'TBPN',
       file: '2026-12-06 Ep.md',
     });
+    // Path traversal segments must never return a parent folder escape
+    assert.equal(splitNotePath('../../../etc/passwd.md').folder, undefined);
+    assert.equal(splitNotePath('../escape.md').folder, undefined);
+    assert.equal(splitNotePath('a/b/c.md').folder, undefined);
   });
 
   it('folderForNewNote joins the folder of the same feed even after a title change', () => {

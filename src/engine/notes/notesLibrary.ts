@@ -98,6 +98,33 @@ function noteMatchesTerms(note: EpisodeNote, showTitleFolded: string, terms: rea
   return terms.every((term) => haystack.includes(term));
 }
 
+/** URL-safe route token for `LibraryShow.key` (safe even when feed keys contain `/` or `%`). */
+export function encodeShowRouteParam(showKey: string): string {
+  const bytes = new TextEncoder().encode(showKey);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/** Decodes a route token from `encodeShowRouteParam` (falls back to raw string for plain keys). */
+export function decodeShowRouteParam(param: string | undefined): string {
+  if (!param) return '';
+  if (param.length % 2 === 0 && /^[0-9a-f]+$/i.test(param)) {
+    try {
+      const bytes = new Uint8Array(param.length / 2);
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = parseInt(param.slice(i * 2, i * 2 + 2), 16);
+      }
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      // Fall back to plain string if not valid UTF-8 hex
+    }
+  }
+  return param;
+}
+
 /** Instant local folded search across episode titles, show titles, summaries, and tags. */
 export function searchNotesLibrary(
   shows: readonly LibraryShow[],

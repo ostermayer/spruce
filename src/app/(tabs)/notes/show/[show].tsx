@@ -4,7 +4,7 @@ import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../../../store/usePineStore';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../../../theme/theme';
-import { safeDecodeParam } from '../../../../engine/utils/formatters';
+import { decodeShowRouteParam } from '../../../../engine/notes/notesLibrary';
 import { horizontalSafePadding, READABLE_COLUMN } from '../../../../components/layoutMath';
 import { NotesCreditsModal } from '../../../../components/NotesPaywallModal';
 import { PodcastArtwork } from '../../../../components/PodcastArtwork';
@@ -16,7 +16,7 @@ import { useNotesLibrary } from '../../../../components/notes/useNotesLibrary';
 /** Folder detail screen listing every note document for one show, newest episode first. */
 export default function NotesShowFolderScreen() {
   const { show: rawShow } = useLocalSearchParams<{ show: string }>();
-  const showKey = safeDecodeParam(rawShow);
+  const showKey = decodeShowRouteParam(Array.isArray(rawShow) ? rawShow[0] : rawShow);
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const settings = usePineStore((s) => s.settings);
@@ -35,7 +35,8 @@ export default function NotesShowFolderScreen() {
     }
     // Once the last note in this folder is deleted, return to the Notes library.
     if (initialized && hadShowRef.current) {
-      router.back();
+      if (router.canGoBack()) router.back();
+      else router.replace('/(tabs)/notes');
     }
   }, [initialized, show]);
 

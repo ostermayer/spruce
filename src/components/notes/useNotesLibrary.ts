@@ -14,15 +14,36 @@ export interface NotesLibrarySnapshot {
   podcastsById: Record<string, Podcast>;
 }
 
+// Share one derived snapshot across index, show/[show], and processing while store refs match.
+let cachedNotesRef: EpisodeNote[] | null = null;
+let cachedPodcastsRef: Podcast[] | null = null;
+let cachedDerived: {
+  shows: LibraryShow[];
+  counts: NotesStatusCounts;
+  podcastsById: Record<string, Podcast>;
+} | null = null;
+
+function deriveSharedLibrary(notes: EpisodeNote[], podcasts: Podcast[]) {
+  if (cachedDerived && cachedNotesRef === notes && cachedPodcastsRef === podcasts) {
+    return cachedDerived;
+  }
+  cachedNotesRef = notes;
+  cachedPodcastsRef = podcasts;
+  cachedDerived = {
+    podcastsById: selectPodcastsById(podcasts),
+    shows: buildNotesLibrary(notes, podcasts),
+    counts: countNotesByStatus(notes),
+  };
+  return cachedDerived;
+}
+
 /** Shared hook feeding Folders, Tree, Show detail, and Processing screens from one model. */
 export function useNotesLibrary(): NotesLibrarySnapshot {
   const podcasts = usePineStore((s) => s.podcasts);
   const initialized = usePineNotesStore((s) => s.initialized);
   const notes = usePineNotesStore((s) => s.notes);
 
-  const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
-  const shows = useMemo(() => buildNotesLibrary(notes, podcasts), [notes, podcasts]);
-  const counts = useMemo(() => countNotesByStatus(notes), [notes]);
+  const derived = useMemo(() => deriveSharedLibrary(notes, podcasts), [notes, podcasts]);
 
-  return { initialized, notes, shows, counts, podcastsById };
+  return { initialized, notes, ...derived };
 }

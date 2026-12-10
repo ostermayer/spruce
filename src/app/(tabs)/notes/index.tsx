@@ -10,7 +10,7 @@ import {
   NotesWalletState,
   usePineNotesStore,
 } from '../../../engine/notes/notesService';
-import { LibraryShow } from '../../../engine/notes/notesLibrary';
+import { encodeShowRouteParam, LibraryShow } from '../../../engine/notes/notesLibrary';
 import { hapticSelection } from '../../../engine/utils/haptics';
 import { horizontalSafePadding } from '../../../components/layoutMath';
 import { NotesCreditsModal } from '../../../components/NotesPaywallModal';
@@ -115,7 +115,7 @@ export default function NotesLibraryScreen() {
   }, []);
 
   const handleOpenShow = useCallback((show: LibraryShow) => {
-    router.push(`/(tabs)/notes/show/${encodeURIComponent(show.key)}`);
+    router.push(`/(tabs)/notes/show/${encodeShowRouteParam(show.key)}`);
   }, []);
 
   const handlePullRefresh = useCallback(async () => {
@@ -135,6 +135,7 @@ export default function NotesLibraryScreen() {
       title: 'Notes',
       headerLeft: () => (
         <TouchableOpacity
+          hitSlop={6}
           onPress={() => setCapturePickerVisible(true)}
           style={styles.headerBtnLeft}
           accessibilityRole="button"
@@ -155,6 +156,7 @@ export default function NotesLibraryScreen() {
             ]}
           >
             <TouchableOpacity
+              hitSlop={6}
               onPress={() => setLibraryView('folders')}
               accessibilityRole="button"
               accessibilityLabel="Folders view"
@@ -173,6 +175,7 @@ export default function NotesLibraryScreen() {
               />
             </TouchableOpacity>
             <TouchableOpacity
+              hitSlop={6}
               onPress={() => setLibraryView('tree')}
               accessibilityRole="button"
               accessibilityLabel="Tree view"
@@ -190,6 +193,7 @@ export default function NotesLibraryScreen() {
             </TouchableOpacity>
           </View>
           <TouchableOpacity
+            hitSlop={6}
             onPress={() => router.push('/settings/notes')}
             style={styles.headerSettingsBtn}
             accessibilityRole="button"
@@ -243,6 +247,7 @@ export default function NotesLibraryScreen() {
       <TouchableOpacity
         onPress={() => setCapturePickerVisible(true)}
         accessibilityRole="button"
+        accessibilityLabel="Capture episode"
         style={[styles.emptyBtn, { backgroundColor: theme.colors.accent }]}
       >
         <Ionicons name="add" size={18} color={theme.colors.accentText} />
@@ -261,6 +266,9 @@ export default function NotesLibraryScreen() {
         horizontalSafePadding(insets),
       ]}
     >
+      {/* Kept outside the swappable list so typing never unmounts the focused search input. */}
+      {headerElement}
+
       {search.isSearching ? (
         <NotesSearchResults
           hits={search.activeSearchHits}
@@ -268,7 +276,6 @@ export default function NotesLibraryScreen() {
           allTopics={search.activeAllTopics}
           exportingClipKey={actions.exportingClipKey}
           theme={theme}
-          ListHeaderComponent={headerElement}
           onPlayOrRedownload={actions.playOrRedownload}
           onPlayClip={actions.playClip}
           onShareClipMp3={actions.shareClipMp3}
@@ -287,7 +294,6 @@ export default function NotesLibraryScreen() {
           onShareNote={actions.shareNoteMarkdown}
           onDeleteNote={(n) => actions.confirmDeleteNote(n)}
           onRetryNote={actions.retryFailedNote}
-          ListHeaderComponent={headerElement}
           ListEmptyComponent={emptyElement}
         />
       ) : (
@@ -299,7 +305,6 @@ export default function NotesLibraryScreen() {
             handlePullRefresh().catch(() => {});
           }}
           onOpenShow={handleOpenShow}
-          ListHeaderComponent={headerElement}
           ListEmptyComponent={emptyElement}
         />
       )}
@@ -334,12 +339,17 @@ export default function NotesLibraryScreen() {
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  headerBtnLeft: { paddingHorizontal: 10, paddingVertical: 6 },
+  headerBtnLeft: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   headerRightRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    marginRight: 4,
+    gap: 6,
+    marginRight: 2,
   },
   viewSwitch: {
     flexDirection: 'row',
@@ -349,14 +359,18 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   viewSwitchBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 5,
+    minWidth: 36,
+    minHeight: 34,
     borderRadius: 6,
-    minWidth: 32,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  headerSettingsBtn: { padding: 6 },
+  headerSettingsBtn: {
+    minWidth: 40,
+    minHeight: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   emptyWrap: {
     alignItems: 'center',
     paddingVertical: 48,

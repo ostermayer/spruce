@@ -43,7 +43,9 @@ export interface NotesHeaderProps {
 
 function buildProcessingSummary(counts: NotesStatusCounts): string {
   const parts: string[] = [];
-  if (counts.processing > 0) parts.push(`${counts.processing} processing`);
+  const activeCount = Math.max(0, counts.processing - counts.pendingBackfill);
+  if (activeCount > 0) parts.push(`${activeCount} processing`);
+  if (counts.pendingBackfill > 0) parts.push(`${counts.pendingBackfill} waiting for credits`);
   if (counts.failed > 0) parts.push(`${counts.failed} failed`);
   return parts.join(' · ');
 }
@@ -112,6 +114,7 @@ export function NotesHeader({
         <VoiceSearchButton onTranscript={onVoiceTranscript} size={30} />
 
         <TouchableOpacity
+          hitSlop={8}
           onPress={() => {
             onToggleAiSearch(!aiSearchEnabled);
             hapticSelection();
@@ -233,6 +236,7 @@ export function NotesHeader({
       ) : counts.ready > 0 ? (
         <View style={styles.exportRow}>
           <TouchableOpacity
+            hitSlop={6}
             onPress={onExportAll}
             disabled={exportingAll}
             accessibilityRole="button"
@@ -337,6 +341,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    minHeight: 36,
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 18,

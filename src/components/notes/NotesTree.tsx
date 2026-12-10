@@ -173,7 +173,6 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 15,
     fontWeight: '600',
-    lineHeight: 20,
   },
   countPill: {
     minWidth: 26,

@@ -196,7 +196,6 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 15,
     fontWeight: '600',
-    lineHeight: 20,
   },
   metaRow: {
     flexDirection: 'row',

@@ -6,6 +6,8 @@ import { ArchivedEpisodeItem, EpisodeNote } from '../notes/notesModel';
 import { groupArchiveShows, UNKNOWN_SHOW_TITLE } from '../notes/archiveShows';
 import {
   buildNotesLibrary,
+  decodeShowRouteParam,
+  encodeShowRouteParam,
   noteActivityAt,
   searchNotesLibrary,
 } from '../notes/notesLibrary';
@@ -292,5 +294,20 @@ describe('notesLibrary', () => {
       ['feed:alpha.example.com/feed.xml', 'show:pod_1']
     );
     assert.equal(grouped[1].title, 'Beta Show');
+  });
+
+  it('round-trips show route keys containing slashes, percent escapes, and Unicode safely', () => {
+    const keys = [
+      'show:pod_123',
+      'feed:unsub.example.com/a%20b/feed.xml',
+      'title:café 🎙️',
+      'unknown',
+    ];
+    for (const key of keys) {
+      const encoded = encodeShowRouteParam(key);
+      assert.equal(encoded.includes('/'), false);
+      assert.equal(encoded.includes('%'), false);
+      assert.equal(decodeShowRouteParam(encoded), key);
+    }
   });
 });

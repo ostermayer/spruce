@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -49,6 +49,7 @@ export function BackfillPrompt({
   const [estimate, setEstimate] = useState<BackfillEstimateResult | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const runningRef = useRef(false);
   const [estimateNonce, setEstimateNonce] = useState(0);
 
   const retryEstimate = useCallback(() => {
@@ -79,9 +80,11 @@ export function BackfillPrompt({
     return () => {
       cancelled = true;
     };
-  }, [visible, estimateNonce, estimateBackfillForPending]);
+  }, [visible, pendingCount, estimateNonce, estimateBackfillForPending]);
 
   const handleConfirm = async () => {
+    if (runningRef.current) return;
+    runningRef.current = true;
     setRunning(true);
     try {
       const res = await runBackfillForPending();
@@ -103,6 +106,7 @@ export function BackfillPrompt({
         err instanceof Error ? err.message : 'Could not process queued episodes right now.'
       );
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   };
@@ -220,10 +224,13 @@ export function BackfillPrompt({
 
           {needsTopup && estimate ? (
             <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="Add credits"
               onPress={() => {
                 const neededUsd = Math.max(2, Math.ceil(estimate.totalEstimatedUsd));
                 onClose();
-                onOpenCredits(neededUsd);
+                // Wait for this Modal to finish dismissing on iOS before opening the credits sheet.
+                setTimeout(() => onOpenCredits(neededUsd), 250);
               }}
               style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
             >
@@ -234,11 +241,19 @@ export function BackfillPrompt({
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityState={{ disabled: estimating || running || !estimate, busy: running }}
               disabled={estimating || running || !estimate}
               onPress={() => {
                 handleConfirm().catch(() => {});
               }}
-              style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
+              style={[
+                styles.primaryBtn,
+                {
+                  backgroundColor: theme.colors.accent,
+                  opacity: estimating || running || !estimate ? 0.5 : 1,
+                },
+              ]}
             >
               {running ? (
                 <ActivityIndicator size="small" color={theme.colors.accentText} />
@@ -255,10 +270,16 @@ export function BackfillPrompt({
           )}
 
           <View style={styles.secondaryRow}>
-            <TouchableOpacity disabled={running} onPress={onClose} style={styles.linkBtn}>
+            <TouchableOpacity
+              accessibilityRole="button"
+              disabled={running}
+              onPress={onClose}
+              style={styles.linkBtn}
+            >
               <Text style={{ color: theme.colors.textSecondary, fontWeight: '600' }}>Not Now</Text>
             </TouchableOpacity>
             <TouchableOpacity
+              accessibilityRole="button"
               disabled={running}
               onPress={() => {
                 Alert.alert(

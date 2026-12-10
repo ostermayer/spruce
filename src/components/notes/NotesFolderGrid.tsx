@@ -46,7 +46,7 @@ export function NotesFolderGrid({
   const numColumns = folderGridColumns(width, fontScale);
   const usableWidth = Math.min(width, READABLE_CONTENT_MAX_WIDTH) - GRID_PADDING * 2;
   const cellWidth = Math.max(100, Math.floor((usableWidth - GRID_GAP * (numColumns - 1)) / numColumns));
-  const artSize = Math.max(76, cellWidth - 16);
+  const artSize = Math.max(48, cellWidth - 16);
 
   return (
     <FlatList
@@ -130,7 +130,6 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 14,
     fontWeight: '600',
-    lineHeight: 18,
     textAlign: 'center',
     width: '100%',
   },

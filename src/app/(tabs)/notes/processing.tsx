@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SectionList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../../store/usePineStore';
 import { usePineTheme } from '../../../theme/theme';
-import { EpisodeNote } from '../../../engine/notes/notesModel';
+import { EpisodeNote, NotesWalletState } from '../../../engine/notes/notesModel';
+import { usePineNotesStore } from '../../../engine/notes/notesService';
 import { horizontalSafePadding, READABLE_COLUMN } from '../../../components/layoutMath';
 import { NotesCreditsModal } from '../../../components/NotesPaywallModal';
 import { closeAllOpenSwipeRows } from '../../../components/SwipeToDeleteRow';
@@ -30,10 +31,40 @@ export default function NotesProcessingScreen() {
   const [creditsSuggestedUsd, setCreditsSuggestedUsd] = useState<number | undefined>(undefined);
   const [backfillVisible, setBackfillVisible] = useState(false);
 
-  const openCredits = (suggestedUsd?: number) => {
+  const backfillAfterCreditsRef = useRef(false);
+  const creditsOpenRef = useRef(false);
+  const creditsOnScreenRef = useRef(false);
+  useEffect(() => {
+    creditsOpenRef.current = creditsVisible;
+    if (creditsVisible) creditsOnScreenRef.current = true;
+  }, [creditsVisible]);
+
+  const openCredits = useCallback((suggestedUsd?: number) => {
     setCreditsSuggestedUsd(suggestedUsd);
     setCreditsVisible(true);
-  };
+  }, []);
+
+  const closeCredits = useCallback(() => {
+    creditsOpenRef.current = false;
+    setCreditsVisible(false);
+  }, []);
+
+  const handleTopupCompleted = useCallback((updatedWallet: NotesWalletState) => {
+    const hasQueued = usePineNotesStore
+      .getState()
+      .notes.some((n) => n.status === 'pending_backfill');
+    const wantsPrompt = updatedWallet.balanceMicros > 0 && hasQueued;
+    if (wantsPrompt && !creditsOnScreenRef.current) setBackfillVisible(true);
+    else backfillAfterCreditsRef.current = wantsPrompt;
+  }, []);
+
+  const handleCreditsDismissed = useCallback(() => {
+    if (creditsOpenRef.current) return;
+    creditsOnScreenRef.current = false;
+    if (!backfillAfterCreditsRef.current) return;
+    backfillAfterCreditsRef.current = false;
+    setBackfillVisible(true);
+  }, []);
 
   const actions = useNoteActions(openCredits);
 
@@ -64,7 +95,7 @@ export default function NotesProcessingScreen() {
     >
       <SectionList
         sections={sections}
-        keyExtractor={(item) => item.episodeKey}
+        keyExtractor={(item) => `${item.status}:${item.episodeKey}`}
         stickySectionHeadersEnabled={false}
         onScrollBeginDrag={closeAllOpenSwipeRows}
         contentContainerStyle={[styles.content, READABLE_COLUMN]}
@@ -130,7 +161,9 @@ export default function NotesProcessingScreen() {
         visible={creditsVisible}
         theme={theme}
         suggestedUsd={creditsSuggestedUsd}
-        onClose={() => setCreditsVisible(false)}
+        onClose={closeCredits}
+        onTopupCompleted={handleTopupCompleted}
+        onDismissed={handleCreditsDismissed}
       />
     </View>
   );
