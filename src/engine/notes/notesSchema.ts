@@ -76,6 +76,7 @@ const AD_TIMESTAMPS_CACHE_TABLE_SQL = `
     cache_key TEXT PRIMARY KEY NOT NULL,
     key_type TEXT NOT NULL,
     ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
   );
 `;
@@ -126,7 +127,7 @@ async function createNotesSchema(db: NotesDatabase): Promise<void> {
  */
 async function addColumnIfMissing(
   db: NotesDatabase,
-  table: 'episode_notes' | 'personal_notes',
+  table: 'episode_notes' | 'personal_notes' | 'ad_timestamps_cache',
   column: string,
   definition: string
 ): Promise<void> {
@@ -160,7 +161,14 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
       await addColumnIfMissing(db, 'personal_notes', 'is_private_feed', 'INTEGER NOT NULL DEFAULT 0');
     },
   },
-  { version: 7, migrate: (db) => db.execAsync(CREDIT_TOPUPS_TABLE_SQL) },
+  {
+    version: 7,
+    migrate: async (db) => {
+      await db.execAsync(CREDIT_TOPUPS_TABLE_SQL);
+      await addColumnIfMissing(db, 'personal_notes', 'is_private_feed', 'INTEGER NOT NULL DEFAULT 0');
+      await addColumnIfMissing(db, 'ad_timestamps_cache', 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
+    },
+  },
 ];
 
 /** The database's schema version (`PRAGMA user_version`); 0 for a new database. */

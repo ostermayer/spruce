@@ -214,6 +214,50 @@ describe('Notes database: schema and migrations', () => {
     assert.deepEqual(await selectAllPersonalNotes(db), []);
   });
 
+  it('schema step 7 upgrades an early v6 database missing is_private_feed and possible_ad_segments_json', async () => {
+    const raw = legacyDatabase(5);
+    insertLegacyRows(raw, 5);
+    // Simulate a schema-6 database created before is_private_feed existed.
+    raw.exec(`
+      CREATE TABLE personal_notes (
+        episode_key TEXT PRIMARY KEY NOT NULL,
+        markdown TEXT NOT NULL,
+        podcast_title TEXT NOT NULL,
+        episode_title TEXT NOT NULL,
+        feed_url TEXT,
+        artwork_url TEXT,
+        published_at INTEGER NOT NULL DEFAULT 0,
+        episode_id TEXT,
+        podcast_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      PRAGMA user_version = 6;
+    `);
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
+
+    const personalCols = (raw.prepare('PRAGMA table_info(personal_notes)').all() as { name: string }[]).map((c) => c.name);
+    assert.ok(personalCols.includes('is_private_feed'));
+    const adCacheCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
+    assert.ok(adCacheCols.includes('possible_ad_segments_json'));
+
+    await upsertPersonalNoteRow(db, {
+      episodeKey: KEY(2),
+      markdown: 'Upgraded note',
+      podcastTitle: 'Show',
+      episodeTitle: 'Ep 2',
+      publishedAt: 1_700_000_000_000,
+      isPrivateFeed: true,
+      createdAt: 1_700_000_100_000,
+      updatedAt: 1_700_000_200_000,
+    });
+    const loaded = await selectAllPersonalNotes(db);
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].isPrivateFeed, true);
+  });
+
   it('a current database is left as it is', async () => {
     const raw = new DatabaseSync(':memory:');
     const db = nodeNotesDatabase(raw);

@@ -197,6 +197,7 @@ export function SpeedPicker({
             <TouchableOpacity
               key={rate}
               activeOpacity={0.75}
+              hitSlop={compact ? 4 : undefined}
               accessibilityRole="button"
               accessibilityLabel={`Set speed to ${formatSpeedLabel(rate)}`}
               accessibilityState={{ selected: active }}
@@ -357,7 +358,7 @@ const styles = StyleSheet.create({
   presetChip: {
     minWidth: '30%',
     flexGrow: 1,
-    minHeight: 38,
+    minHeight: 44,
     paddingHorizontal: 8,
     borderRadius: 9,
     borderWidth: StyleSheet.hairlineWidth,
@@ -367,7 +368,7 @@ const styles = StyleSheet.create({
   presetChipCompact: {
     minWidth: '15%',
     flexGrow: 1,
-    minHeight: 34,
+    minHeight: 38,
     paddingHorizontal: 6,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,

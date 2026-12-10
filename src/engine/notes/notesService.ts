@@ -866,20 +866,12 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   }
   const bookmarksMap = collectEpisodeBookmarksMap();
   const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap, personalMap);
-  const readyWithPersonal = ready.map((n) => {
-    const personal = personalMap[n.episodeKey];
-    if (!personal?.markdown.trim()) return n;
-    return {
-      ...n,
-      notesMarkdown: withPersonalSection(
-        n.notesMarkdown || generateNoteMarkdown(n, bookmarksMap[n.episodeKey]),
-        personal
-      ),
-    };
-  });
   const spruceDigest =
-    readyWithPersonal.length > 0
-      ? generateBulkMarkdownDigest(readyWithPersonal, bookmarksMap)
+    ready.length > 0
+      ? generateBulkMarkdownDigest(ready, bookmarksMap, (n, bms) => {
+          const base = generateNoteMarkdown(n, bms);
+          return withPersonalSection(base, personalMap[n.episodeKey] ?? null);
+        })
       : '';
   const personalBlocks = standalonePersonal.map((p) =>
     renderPersonalOnlyMarkdown(p, { isPrivate: isPersonalFeedAuthenticated(p) })
@@ -1180,6 +1172,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         audioHash: hash,
         matchType: 'audioHash',
         adSegments: normalized,
+        possibleAdSegments: normalizedPossible,
         updatedAt: params.updatedAt,
       }).catch(() => {});
       return normalized;
@@ -1211,11 +1204,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           }
         : {}),
     }));
-    if (normalized.length > 0) {
+    if (normalized.length > 0 || normalizedPossible.length > 0) {
       await NotesStorage.saveCachedAdSegments({
         episodeKey: epKey,
         matchType: 'episodeKey',
         adSegments: normalized,
+        possibleAdSegments: normalizedPossible,
         updatedAt: params.updatedAt,
       }).catch(() => {});
     }
@@ -1393,6 +1387,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             NotesStorage.loadCachedAdTimestampsSplit().catch(() => ({
               byEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
+              possibleByEpisodeKey: {} as Record<string, NoteAdSegment[]>,
+              possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
             })),
           ]);
           const personalNotesLoadFailed = personalNotesList === null;
@@ -1404,7 +1400,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           const mergedEpisodeAds: Record<string, NoteAdSegment[]> = {
             ...cachedSplit.byEpisodeKey,
           };
-          const mergedEpisodePossibleAds: Record<string, NoteAdSegment[]> = {};
+          const mergedEpisodePossibleAds: Record<string, NoteAdSegment[]> = {
+            ...cachedSplit.possibleByEpisodeKey,
+          };
           for (const n of sorted) {
             if (n.adSegments && n.adSegments.length > 0 && !mergedEpisodeAds[n.episodeKey]) {
               mergedEpisodeAds[n.episodeKey] = n.adSegments;
@@ -1435,6 +1433,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             personalNotes: personalNotesByKey,
             personalNotesLoadFailed,
             exactAdSegmentsByAudioHash: cachedSplit.byAudioHash,
+            exactPossibleAdSegmentsByAudioHash: cachedSplit.possibleByAudioHash,
             adSegmentsByKey: mergedEpisodeAds,
             possibleAdSegmentsByKey: mergedEpisodePossibleAds,
             wallet,

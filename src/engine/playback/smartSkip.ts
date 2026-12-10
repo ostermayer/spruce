@@ -354,7 +354,7 @@ function normalizePossibleSegments(
   const candidates: SmartSkipSegment[] = [];
   for (const seg of possibleAiSegments) {
     const conf = typeof seg.confidence === 'number' ? seg.confidence : WEAK_CHAPTER_CONFIDENCE;
-    if (!Number.isFinite(conf)) continue;
+    if (!Number.isFinite(conf) || conf <= 0) continue;
     const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec);
     if (!bounds) continue;
     const source: SmartSkipSource = seg.source ?? 'ai';

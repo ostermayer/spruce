@@ -6276,11 +6276,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
       const effectiveDur = state.playback.durationMs || ep.durationMs;
       const posSec = state.playback.positionMs / 1000;
-      let target = state.playback.activePossibleAdSegment;
-      if (!target) {
-        getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDur);
-        target = findActivePossibleAdSegment(posSec, smartSkipCachedPossibleSegments);
-      }
+      getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDur);
+      const currentActive = state.playback.activePossibleAdSegment;
+      const target =
+        (currentActive &&
+          smartSkipCachedPossibleSegments.find((s) => s.key === currentActive.key)) ??
+        findActivePossibleAdSegment(posSec, smartSkipCachedPossibleSegments);
       if (!target) return;
 
       dismissedSmartSkipKeys.add(target.key);

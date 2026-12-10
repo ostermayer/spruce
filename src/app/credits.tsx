@@ -57,11 +57,9 @@ function estimateArchiveNextRenewalLabel(
     .sort((a, b) => a - b)[0];
   if (!oldest) return 'Billed monthly';
   const now = Date.now();
-  let next = oldest + THIRTY_DAYS_MS;
-  while (next <= now) {
-    next += THIRTY_DAYS_MS;
-  }
-  return formatShortDate(next);
+  if (oldest >= now) return formatShortDate(oldest + THIRTY_DAYS_MS);
+  const cycles = Math.floor((now - oldest) / THIRTY_DAYS_MS) + 1;
+  return formatShortDate(oldest + cycles * THIRTY_DAYS_MS);
 }
 
 /**
@@ -273,25 +271,16 @@ export default function CreditsSpendingScreen() {
                   ? bucket.episodes.map((ep, epIdx) => {
                       const isAsk = ep.episodeKey.startsWith('ask:');
                       const isLastEp = isLastMonth && epIdx === bucket.episodes.length - 1;
-                      return (
-                        <TouchableOpacity
-                          key={`${ep.episodeKey}-${epIdx}`}
-                          disabled={isAsk}
-                          activeOpacity={0.7}
-                          onPress={() => {
-                            if (!isAsk) {
-                              router.push(`/note/${encodeURIComponent(ep.episodeKey)}`);
-                            }
-                          }}
-                          style={[
-                            styles.episodeRow,
-                            { backgroundColor: theme.colors.surfaceElevated },
-                            !isLastEp && {
-                              borderBottomWidth: StyleSheet.hairlineWidth,
-                              borderBottomColor: theme.colors.separator,
-                            },
-                          ]}
-                        >
+                      const rowStyle = [
+                        styles.episodeRow,
+                        { backgroundColor: theme.colors.surfaceElevated },
+                        !isLastEp && {
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: theme.colors.separator,
+                        },
+                      ];
+                      const content = (
+                        <>
                           <View style={styles.episodeTextCol}>
                             <Text
                               numberOfLines={1}
@@ -319,6 +308,32 @@ export default function CreditsSpendingScreen() {
                           >
                             {formatUsdFromMicros(ep.costMicros)}
                           </Text>
+                        </>
+                      );
+                      if (isAsk) {
+                        return (
+                          <View
+                            key={`${ep.episodeKey}-${epIdx}`}
+                            accessible
+                            accessibilityLabel={`${ep.title}, ${formatShortDate(ep.at)}, ${formatUsdFromMicros(ep.costMicros)}`}
+                            style={rowStyle}
+                          >
+                            {content}
+                          </View>
+                        );
+                      }
+                      return (
+                        <TouchableOpacity
+                          key={`${ep.episodeKey}-${epIdx}`}
+                          activeOpacity={0.7}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${ep.title}, ${ep.showTitle}, ${formatUsdFromMicros(ep.costMicros)}`}
+                          onPress={() => {
+                            router.push(`/note/${encodeURIComponent(ep.episodeKey)}`);
+                          }}
+                          style={rowStyle}
+                        >
+                          {content}
                         </TouchableOpacity>
                       );
                     })

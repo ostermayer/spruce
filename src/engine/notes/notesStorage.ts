@@ -256,7 +256,7 @@ export async function ensureNoteMarkdownFile(
     if (existing.exists) {
       const existingText = await existing.text().catch(() => '');
       // Regenerate if a previously deleted My Notes section still lingers in the cached file.
-      if (existingText && !existingText.includes('\n## My Notes\n')) {
+      if (existingText && !/^## My Notes$/m.test(existingText)) {
         const markdown = note.notesMarkdown?.trim() ? note.notesMarkdown : existingText;
         return { uri: existing.uri, filename: note.localMdFilename, markdown };
       }
@@ -382,7 +382,8 @@ export async function syncAllReadyNotesToMarkdownFiles(
   const dir = getPineNotesDirectory();
   let personalMap = personalByEpisodeKey;
   if (!personalMap) {
-    const loaded = await NotesStorage.loadPersonalNotes().catch(() => [] as PersonalNote[]);
+    // Let DB read failures propagate instead of overwriting disk files with an empty personal map.
+    const loaded = await NotesStorage.loadPersonalNotes();
     personalMap = {};
     for (const p of loaded) personalMap[p.episodeKey] = p;
   }
@@ -907,25 +908,35 @@ export const NotesStorage = {
   async loadCachedAdTimestampsSplit(): Promise<{
     byEpisodeKey: Record<string, NoteAdSegment[]>;
     byAudioHash: Record<string, NoteAdSegment[]>;
+    possibleByEpisodeKey: Record<string, NoteAdSegment[]>;
+    possibleByAudioHash: Record<string, NoteAdSegment[]>;
   }> {
     const db = await getNotesDb();
     const rows = await db.getAllAsync<{
       cache_key: string;
       key_type: string;
       ad_segments_json: string;
-    }>('SELECT cache_key, key_type, ad_segments_json FROM ad_timestamps_cache');
+      possible_ad_segments_json?: string;
+    }>('SELECT cache_key, key_type, ad_segments_json, possible_ad_segments_json FROM ad_timestamps_cache');
     const byEpisodeKey: Record<string, NoteAdSegment[]> = {};
     const byAudioHash: Record<string, NoteAdSegment[]> = {};
+    const possibleByEpisodeKey: Record<string, NoteAdSegment[]> = {};
+    const possibleByAudioHash: Record<string, NoteAdSegment[]> = {};
     for (const row of rows) {
       const parsed = normalizeAdSegments(safeJsonParse<unknown>(row.ad_segments_json, []));
+      const parsedPossible = normalizeAdSegments(
+        safeJsonParse<unknown>(row.possible_ad_segments_json, [])
+      );
       if (row.key_type === 'audioHash' && isValidAudioHash(row.cache_key)) {
         // Key presence (EVEN for `[]`) marks a verified exact-audio server match!
         byAudioHash[row.cache_key] = parsed;
-      } else if (row.key_type === 'episodeKey' && isValidEpisodeKey(row.cache_key) && parsed.length > 0) {
-        byEpisodeKey[row.cache_key] = parsed;
+        possibleByAudioHash[row.cache_key] = parsedPossible;
+      } else if (row.key_type === 'episodeKey' && isValidEpisodeKey(row.cache_key)) {
+        if (parsed.length > 0) byEpisodeKey[row.cache_key] = parsed;
+        if (parsedPossible.length > 0) possibleByEpisodeKey[row.cache_key] = parsedPossible;
       }
     }
-    return { byEpisodeKey, byAudioHash };
+    return { byEpisodeKey, byAudioHash, possibleByEpisodeKey, possibleByAudioHash };
   },
 
   async saveCachedAdSegments(params: {
@@ -933,17 +944,22 @@ export const NotesStorage = {
     audioHash?: string;
     matchType?: 'audioHash' | 'episodeKey';
     adSegments: NoteAdSegment[];
+    possibleAdSegments?: NoteAdSegment[];
     updatedAt?: number;
   }): Promise<void> {
     const normalized = normalizeAdSegments(params.adSegments);
-    const entries: Array<{ key: string; type: 'episodeKey' | 'audioHash' }> = [];
+    const normalizedPossible = normalizeAdSegments(params.possibleAdSegments);
+    const entries: { key: string; type: 'episodeKey' | 'audioHash' }[] = [];
 
     if (params.matchType === 'audioHash') {
       // Exact DAI audioHash provenance ONLY: persist even when `[]` (verified ad-free cut)!
       if (isValidAudioHash(params.audioHash)) {
         entries.push({ key: params.audioHash, type: 'audioHash' });
       }
-    } else if (isValidEpisodeKey(params.episodeKey) && normalized.length > 0) {
+    } else if (
+      isValidEpisodeKey(params.episodeKey) &&
+      (normalized.length > 0 || normalizedPossible.length > 0)
+    ) {
       // Episode-level fallback or canonical note ads: NEVER store under `audioHash`!
       entries.push({ key: params.episodeKey, type: 'episodeKey' });
     }
@@ -951,18 +967,20 @@ export const NotesStorage = {
 
     const now = params.updatedAt ?? Date.now();
     const serialized = JSON.stringify(normalized);
+    const serializedPossible = JSON.stringify(normalizedPossible);
 
     await runSerialized(async () => {
       const db = await getNotesDb();
       for (const entry of entries) {
         await db.runAsync(
-          `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, updated_at)
-           VALUES (?, ?, ?, ?)
+          `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
+           VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(cache_key) DO UPDATE SET
              key_type = excluded.key_type,
              ad_segments_json = excluded.ad_segments_json,
+             possible_ad_segments_json = excluded.possible_ad_segments_json,
              updated_at = excluded.updated_at`,
-          [entry.key, entry.type, serialized, now]
+          [entry.key, entry.type, serialized, serializedPossible, now]
         );
       }
     });

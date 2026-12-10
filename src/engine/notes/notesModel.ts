@@ -1794,7 +1794,8 @@ export const renderEpisodeNoteMarkdown = generateNoteMarkdown;
  */
 export function generateBulkMarkdownDigest(
   notes: EpisodeNote[],
-  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>
+  bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>,
+  renderNote?: (note: EpisodeNote, bookmarks?: BookmarkLike[]) => string
 ): string {
   const ready = notes.filter((n) => n.status === 'ready');
   const exportedAt = new Date().toISOString();
@@ -1815,7 +1816,7 @@ export function generateBulkMarkdownDigest(
 
   const bodies = ready.map((note) => {
     const bms = bookmarksByEpisodeKey?.[note.episodeKey];
-    const md = generateNoteMarkdown(note, bms);
+    const md = renderNote ? renderNote(note, bms) : generateNoteMarkdown(note, bms);
     return `<!-- FILE: ${buildNoteFilename(note)} -->\n\n${md}`;
   });
 
