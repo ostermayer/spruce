@@ -74,7 +74,7 @@ function describeNoteDeletion(note: EpisodeNote): string {
  *      - Bookmark badges highlighted directly on matching transcript segments!
  *  - Tappable `[MM:SS]` timestamps on highlights, quotes, bookmarks, & transcript segments
  *    jump straight into Pine's audio player (streaming or redownloading MP3 if deleted).
- *  - 1-tap Obsidian export (`obsidian://new` with Share Sheet `.md` fallback), Share `.md`,
+ *  - My Notes personal editor (Rich Text and Markdown), Share `.md`,
  *    Copy Markdown, and Redownload MP3.
  */
 export default function NoteDetailScreen() {

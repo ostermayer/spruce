@@ -12,7 +12,8 @@
 
 ### Version 1.0.1 (in progress on `release/1.0.1`)
 - **Notes library (Folders and Tree views) - Done:** Replaced the flat Notes tab card list with an Expo Router Stack (`src/app/(tabs)/notes/*`), shared library model (`notesLibrary.ts`), per-show artwork Folders grid (default) and expandable Tree view, per-show `.md` folders (`noteFilePaths.ts`, one-time crash-safe launch move), and Processing screen.
-- **My Notes and 1.0.1 polish:** Remaining 1.0.1 plans (`my-notes`, `release-1.0.1`).
+- **My Notes (free personal notes) - Done:** Added `personal_notes` table (schema v6), Rich Text (`'use dom'` TipTap + `@tiptap/markdown`) and plain Markdown editors sharing one Markdown string with round-trip safety, autosave on pause/blur/background/close, `## My Notes` prepended on Share/Copy, full-length local search, Notes library merging, Settings Editor preference, and entry points from the note screen, episode menu, and player.
+- **1.0.1 release polish:** Remaining 1.0.1 release plan (`doc/plans/2026-12-10-release-1.0.1.md`).
 
 ### Version 1.0.2 (Audio Engine and Smart Speed Priority)
 - **Fix Smart Speed choppiness and word clipping:** Smart Speed currently introduces noticeable choppiness and cuts off words too often. Overhaul the audio engine and Smart Speed DSP pipeline in 1.0.2 so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android.
