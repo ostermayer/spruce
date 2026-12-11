@@ -259,6 +259,7 @@ class SprucePlayBillingModule : Module() {
     return BillingClient.newBuilder(applicationContext)
       .setListener(purchasesUpdatedListener)
       .enablePendingPurchases(pendingPurchasesParams)
+      .enableAutoServiceReconnection()
       .build()
   }
 
@@ -466,10 +467,15 @@ class SprucePlayBillingModule : Module() {
     return detailsList
   }
 
+  private fun selectOneTimeOffer(details: ProductDetails): ProductDetails.OneTimePurchaseOfferDetails? {
+    return details.oneTimePurchaseOfferDetailsList?.firstOrNull()
+      ?: details.oneTimePurchaseOfferDetails
+  }
+
   private suspend fun loadProductsInternal(ids: List<String>): List<Map<String, Any>> {
     val detailsList = queryProductDetailsInternal(ids)
     return detailsList.mapNotNull { details ->
-      val offer = details.oneTimePurchaseOfferDetails ?: return@mapNotNull null
+      val offer = selectOneTimeOffer(details) ?: return@mapNotNull null
       mapOf(
         "id" to details.productId,
         "displayName" to details.name.ifBlank { details.title },
@@ -549,9 +555,14 @@ class SprucePlayBillingModule : Module() {
         client = ensureConnected()
       }
 
-      val productDetailsParams = BillingFlowParams.ProductDetailsParams.newBuilder()
+      val selectedOffer = selectOneTimeOffer(productDetails)
+      val productDetailsParamsBuilder = BillingFlowParams.ProductDetailsParams.newBuilder()
         .setProductDetails(productDetails)
-        .build()
+      val offerToken = selectedOffer?.offerToken
+      if (!offerToken.isNullOrBlank()) {
+        productDetailsParamsBuilder.setOfferToken(offerToken)
+      }
+      val productDetailsParams = productDetailsParamsBuilder.build()
       val flowParams = BillingFlowParams.newBuilder()
         .setProductDetailsParamsList(listOf(productDetailsParams))
         .build()

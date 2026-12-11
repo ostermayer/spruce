@@ -210,7 +210,7 @@ All Google Play graphics are pre-rendered in authentic Apple San Francisco (`SF 
 ### Prerequisites
 
 1. Complete **Setup → Payments profile** (Google merchant account, tax forms, bank account) in Google Play Console.
-2. Upload at least one signed `.aab` build containing `com.android.vending.BILLING` (merged automatically by `modules/spruce-play-billing` via `com.android.billingclient:billing-ktx:7.1.1`) to the **Internal testing** track. Play Console unlocks **Monetize with Play → Products → In-app products** only after an AAB with `BILLING` permission has been uploaded.
+2. Upload at least one signed `.aab` build containing `com.android.vending.BILLING` (merged automatically by `modules/spruce-play-billing` via `com.android.billingclient:billing-ktx:8.0.0`) to the **Internal testing** track. Play Console unlocks **Monetize with Play → Products → In-app products** only after an AAB with `BILLING` permission has been uploaded.
 
 ### Create Three One-Time Products (Consumable)
 

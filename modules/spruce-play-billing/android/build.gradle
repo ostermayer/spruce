@@ -16,6 +16,6 @@ android {
 }
 
 dependencies {
-  // Google Play Billing Library v7 (KTX coroutine extensions + automatic com.android.vending.BILLING permission).
-  implementation "com.android.billingclient:billing-ktx:7.1.1"
+  // Google Play Billing Library v8 (KTX coroutine extensions + automatic com.android.vending.BILLING permission).
+  implementation "com.android.billingclient:billing-ktx:8.0.0"
 }
