@@ -45,18 +45,16 @@ import {
   TopupInvoice,
   TopupInvoiceStatus,
   appStoreCredits,
+  showLightningCreditTopups,
   useAppStoreCredits,
   usePineNotesStore,
 } from '../engine/notes/notesService';
 import { formatTopupLimitUsd, parseCustomTopupUsd } from '../engine/notes/topupAmount';
 import {
-  APP_STORE_AWAITING_KEY_TEXT,
-  APP_STORE_KEY_CHANGE_WAIT_TEXT,
-  APP_STORE_NEW_KEY_ACTION,
-  APP_STORE_PRIVACY_TEXT,
-  APP_STORE_UNAVAILABLE_TEXT,
   appStorePackEstimate,
   AppStoreNoticeTone,
+  StoreLabels,
+  storeLabelsFor,
 } from '../engine/notes/appStorePurchases';
 
 const HERO_CARD_BG = '#1C1C1E';
@@ -186,6 +184,8 @@ function NotesCreditsModalBody({
   onTopupCompleted?: (wallet: NotesWalletState) => void;
 }) {
   const insets = useSafeAreaInsets();
+  const storeLabels = storeLabelsFor(appStoreCredits.provider);
+  const canUseLightningTopups = showLightningCreditTopups();
 
   const wallet = usePineNotesStore((s) => s.wallet);
   const isRefreshingBalance = usePineNotesStore((s) => s.isRefreshingBalance);
@@ -289,42 +289,44 @@ function NotesCreditsModalBody({
     if (!justOpened) return;
 
     const store = usePineNotesStore.getState();
-    store
-      .reconcilePendingTopups()
-      .then(async (rec) => {
-        if (!mountedRef.current || !visibleRef.current) return;
-        if (rec.settledCount > 0) {
-          onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet);
-          return;
-        }
-        // Restore any still-active pending Lightning invoice across app restarts!
-        if (!invoiceRef.current) {
-          const pending = await NotesStorage.loadPendingTopups().catch(() => []);
-          if (!mountedRef.current || !visibleRef.current || invoiceRef.current) return;
-          const activePending = pending.find((p) => p.expiresAtMs > Date.now());
-          if (activePending) {
-            const restoredInv: TopupInvoice = {
-              invoiceId: activePending.invoiceId,
-              bolt11: activePending.bolt11,
-              amountSats: activePending.amountSats,
-              amountUsd: activePending.amountUsd,
-              expiresAt: new Date(activePending.expiresAtMs).toISOString(),
-              expiresAtMs: activePending.expiresAtMs,
-              checkoutLink: activePending.checkoutLink,
-              creditKey: activePending.creditKey,
-            };
-            invoiceRef.current = restoredInv;
-            setInvoice(restoredInv);
-            setInvoiceStatus('New');
-            setRemainingMs(Math.max(0, restoredInv.expiresAtMs - Date.now()));
-            setPhase('invoice_ready');
+    if (canUseLightningTopups) {
+      store
+        .reconcilePendingTopups()
+        .then(async (rec) => {
+          if (!mountedRef.current || !visibleRef.current) return;
+          if (rec.settledCount > 0) {
+            onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet);
+            return;
           }
-        }
-      })
-      .catch(() => {});
+          // Restore any still-active pending Lightning invoice across app restarts!
+          if (!invoiceRef.current) {
+            const pending = await NotesStorage.loadPendingTopups().catch(() => []);
+            if (!mountedRef.current || !visibleRef.current || invoiceRef.current) return;
+            const activePending = pending.find((p) => p.expiresAtMs > Date.now());
+            if (activePending) {
+              const restoredInv: TopupInvoice = {
+                invoiceId: activePending.invoiceId,
+                bolt11: activePending.bolt11,
+                amountSats: activePending.amountSats,
+                amountUsd: activePending.amountUsd,
+                expiresAt: new Date(activePending.expiresAtMs).toISOString(),
+                expiresAtMs: activePending.expiresAtMs,
+                checkoutLink: activePending.checkoutLink,
+                creditKey: activePending.creditKey,
+              };
+              invoiceRef.current = restoredInv;
+              setInvoice(restoredInv);
+              setInvoiceStatus('New');
+              setRemainingMs(Math.max(0, restoredInv.expiresAtMs - Date.now()));
+              setPhase('invoice_ready');
+            }
+          }
+        })
+        .catch(() => {});
+    }
 
     store.refreshWalletBalance().catch(() => {});
-  }, [visible]);
+  }, [visible, canUseLightningTopups]);
 
   // Each App Store purchase credited to this key counts once, wherever it came from (the
   // purchase, the replay on open, an Ask to Buy approval). Only the sheet on screen reports it.
@@ -399,7 +401,7 @@ function NotesCreditsModalBody({
   const effectiveAmountUsd = customAmount.status === 'ok' ? customAmount.amountUsd : selectedUsd;
 
   const startLightningTopup = useCallback(async () => {
-    if (customAmountError) return;
+    if (!canUseLightningTopups || customAmountError) return;
     const amount = effectiveAmountUsd;
     const { minUsd, maxUsd } = topupBounds;
     if (!Number.isFinite(amount) || amount < minUsd || amount > maxUsd) {
@@ -477,12 +479,12 @@ function NotesCreditsModalBody({
       );
       setPhase('error');
     }
-  }, [customAmountError, effectiveAmountUsd, topupBounds, topupRangeLabel]);
+  }, [canUseLightningTopups, customAmountError, effectiveAmountUsd, topupBounds, topupRangeLabel]);
 
   const checkInvoiceStatus = useCallback(
     async (manual = false, expireIfUnsettled = false) => {
       const activeInv = invoiceRef.current;
-      if (!activeInv || !visibleRef.current || pollInFlightRef.current) return;
+      if (!canUseLightningTopups || !activeInv || !visibleRef.current || pollInFlightRef.current) return;
 
       const isStillSameInvoice = () =>
         mountedRef.current &&
@@ -578,11 +580,11 @@ function NotesCreditsModalBody({
         }
       }
     },
-    [applyTopupResult]
+    [applyTopupResult, canUseLightningTopups]
   );
 
   useEffect(() => {
-    if (!visible || phase !== 'invoice_ready' || !invoice) return;
+    if (!canUseLightningTopups || !visible || phase !== 'invoice_ready' || !invoice) return;
 
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let countdownTimer: ReturnType<typeof setInterval> | null = null;
@@ -642,7 +644,7 @@ function NotesCreditsModalBody({
       stopTimers();
       appSub.remove();
     };
-  }, [visible, phase, invoice, checkInvoiceStatus]);
+  }, [canUseLightningTopups, visible, phase, invoice, checkInvoiceStatus]);
 
   const handlePayWithWallet = useCallback(async () => {
     if (!invoice) return;
@@ -672,7 +674,7 @@ function NotesCreditsModalBody({
     async (key: string) => {
       // The purchase is credited to the current key; switching now could strand it.
       if (appStoreCredits.isPurchaseInFlight()) {
-        setRestoreError(APP_STORE_KEY_CHANGE_WAIT_TEXT);
+        setRestoreError(storeLabels.keyChangeWaitText);
         return;
       }
       setRestoreBusy(true);
@@ -698,7 +700,7 @@ function NotesCreditsModalBody({
         if (mountedRef.current) setRestoreBusy(false);
       }
     },
-    [restoreCreditKey]
+    [restoreCreditKey, storeLabels]
   );
 
   const handleRestoreKey = useCallback(async () => {
@@ -712,14 +714,16 @@ function NotesCreditsModalBody({
       return;
     }
     if (appStoreCredits.isPurchaseInFlight()) {
-      setRestoreError(APP_STORE_KEY_CHANGE_WAIT_TEXT);
+      setRestoreError(storeLabels.keyChangeWaitText);
       return;
     }
     setRestoreError(null);
 
     const current = usePineNotesStore.getState().wallet;
     if (current.creditKey && current.creditKey !== normalized) {
-      const pending = await NotesStorage.loadPendingTopups().catch(() => []);
+      const pending = canUseLightningTopups
+        ? await NotesStorage.loadPendingTopups().catch(() => [])
+        : [];
       const hasPendingForCurrent = pending.some((p) => p.creditKey === current.creditKey);
       if (current.balanceMicros > 0 || hasPendingForCurrent) {
         const currentKey = current.creditKey;
@@ -749,11 +753,11 @@ function NotesCreditsModalBody({
       }
     }
     await performRestore(normalized);
-  }, [restoreKeyInput, performRestore, copyTextSafe]);
+  }, [restoreKeyInput, performRestore, copyTextSafe, storeLabels, canUseLightningTopups]);
 
   const handleDisconnectKey = useCallback(() => {
     if (appStoreCredits.isPurchaseInFlight()) {
-      Alert.alert('App Store Purchase in Progress', APP_STORE_KEY_CHANGE_WAIT_TEXT);
+      Alert.alert(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
       return;
     }
     const keyToCopy = usePineNotesStore.getState().wallet.creditKey;
@@ -777,7 +781,7 @@ function NotesCreditsModalBody({
           style: 'destructive' as const,
           onPress: () => {
             if (appStoreCredits.isPurchaseInFlight()) {
-              Alert.alert('App Store Purchase in Progress', APP_STORE_KEY_CHANGE_WAIT_TEXT);
+              Alert.alert(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
               return;
             }
             disconnectCreditKey().catch(() => {});
@@ -785,7 +789,7 @@ function NotesCreditsModalBody({
         },
       ]
     );
-  }, [disconnectCreditKey, copyTextSafe]);
+  }, [disconnectCreditKey, copyTextSafe, storeLabels]);
 
   const resetToPackPicker = useCallback(() => {
     loadSeqRef.current += 1;
@@ -800,9 +804,6 @@ function NotesCreditsModalBody({
     const rate = wallet.pricing.estPerHourAudioUsd || 0.028;
     return Math.max(1, Math.floor(effectiveAmountUsd / rate));
   }, [effectiveAmountUsd, wallet.pricing.estPerHourAudioUsd]);
-
-  // Native StoreKit / Play Billing consumable packs are not wired yet; keep hidden until live.
-  const showStoreButton = false;
 
   return (
     <KeyboardAvoidingView
@@ -909,26 +910,30 @@ function NotesCreditsModalBody({
             </View>
           ) : null}
 
-          {/* APP STORE PACKS (iOS) — Lightning follows under its own heading */}
+          {/* STORE PACKS (App Store on iOS, Google Play on Android) */}
           {appStoreCredits.enabled ? (
-            <>
-              <AppStoreCreditsSection
-                theme={theme}
-                perHourUsd={wallet.pricing.estPerHourAudioUsd}
-                hasRecoveryKey={Boolean(wallet.creditKey)}
-                restoreBusy={restoreBusy}
-              />
-              <Text
-                style={[styles.paymentHeading, { color: theme.colors.text }]}
-                accessibilityRole="header"
-              >
-                Pay with Lightning
-              </Text>
-            </>
+            <AppStoreCreditsSection
+              theme={theme}
+              storeLabels={storeLabels}
+              perHourUsd={wallet.pricing.estPerHourAudioUsd}
+              hasRecoveryKey={Boolean(wallet.creditKey)}
+              restoreBusy={restoreBusy}
+            />
           ) : null}
 
-          {/* SETTLED CONFIRMATION */}
-          {phase === 'settled' ? (
+          {canUseLightningTopups ? (
+            <>
+              {appStoreCredits.enabled ? (
+                <Text
+                  style={[styles.paymentHeading, { color: theme.colors.text }]}
+                  accessibilityRole="header"
+                >
+                  Pay with Lightning
+                </Text>
+              ) : null}
+
+              {/* SETTLED CONFIRMATION */}
+              {phase === 'settled' ? (
             <View
               style={[
                 styles.panel,
@@ -1139,7 +1144,6 @@ function NotesCreditsModalBody({
                   Add {formatUsd(effectiveAmountUsd)} with Lightning
                 </Text>
               </TouchableOpacity>
-              {showStoreButton ? null : null}
             </View>
           ) : null}
 
@@ -1404,6 +1408,8 @@ function NotesCreditsModalBody({
               </View>
             </View>
           ) : null}
+            </>
+          ) : null}
 
           {/* PERMANENT OWNERSHIP & PRIVACY PROMISE */}
           <View
@@ -1630,16 +1636,18 @@ function noticeColor(tone: AppStoreNoticeTone, theme: PineTheme): string {
 }
 
 /**
- * iOS App Store packs (guideline 3.1.1). Each card shows the App Store's own name and localized
- * price; no pack is named after an amount (guideline 1.1.6).
+ * Native store credit packs (App Store on iOS, Google Play on Android). Each card shows the
+ * store's own name and localized price; no pack is named after an amount (guideline 1.1.6).
  */
 function AppStoreCreditsSection({
   theme,
+  storeLabels,
   perHourUsd,
   hasRecoveryKey,
   restoreBusy,
 }: {
   theme: PineTheme;
+  storeLabels: StoreLabels;
   /** The wallet's estimated cost of one hour of notes, as the Lightning packs use it. */
   perHourUsd: number;
   hasRecoveryKey: boolean;
@@ -1665,7 +1673,7 @@ function AppStoreCreditsSection({
         style={[styles.paymentHeading, { color: theme.colors.text }]}
         accessibilityRole="header"
       >
-        Pay with the App Store
+        {storeLabels.payWithHeading}
       </Text>
       <View
         style={[
@@ -1677,17 +1685,18 @@ function AppStoreCreditsSection({
         {catalog === 'loading' && products.length === 0 ? (
           <ActivityIndicator
             color={theme.colors.accent}
-            accessibilityLabel="Loading App Store prices"
+            accessibilityLabel={storeLabels.loadingPricesLabel}
           />
         ) : null}
         {catalog === 'unavailable' ? (
           <Text style={[styles.storeBody, { color: theme.colors.textSecondary }]}>
-            {APP_STORE_UNAVAILABLE_TEXT}
+            {storeLabels.unavailableText}
           </Text>
         ) : null}
         {waitingForKey ? (
           <AppStoreAwaitingKeyNotice
             theme={theme}
+            storeLabels={storeLabels}
             creatingKey={busy?.action === 'new_key'}
             disabled={busy !== null || restoreBusy}
           />
@@ -1699,6 +1708,7 @@ function AppStoreCreditsSection({
             displayName={product.displayName}
             displayPrice={product.displayPrice}
             estimate={appStorePackEstimate(product.id, perHourUsd)}
+            purchaseSheetHint={storeLabels.purchaseSheetHint}
             busy={busy?.action === 'purchase' && busy.productId === product.id}
             disabled={busy !== null || restoreBusy || waitingForKey}
             onBuy={() => buy(product.id)}
@@ -1711,7 +1721,7 @@ function AppStoreCreditsSection({
         ) : null}
         {products.length > 0 ? (
           <Text style={[styles.storeFootnote, { color: theme.colors.textSecondary }]}>
-            {APP_STORE_PRIVACY_TEXT}
+            {storeLabels.privacyText}
           </Text>
         ) : null}
       </View>
@@ -1722,10 +1732,12 @@ function AppStoreCreditsSection({
 /** A paid purchase found no Recovery Key on this device: restore one, or make a new one. */
 function AppStoreAwaitingKeyNotice({
   theme,
+  storeLabels,
   creatingKey,
   disabled,
 }: {
   theme: PineTheme;
+  storeLabels: StoreLabels;
   creatingKey: boolean;
   disabled: boolean;
 }) {
@@ -1738,7 +1750,7 @@ function AppStoreAwaitingKeyNotice({
       ]}
     >
       <Text style={[styles.storeBody, { color: theme.colors.text }]}>
-        {APP_STORE_AWAITING_KEY_TEXT}
+        {storeLabels.awaitingKeyText}
       </Text>
       <TouchableOpacity
         style={[
@@ -1750,7 +1762,7 @@ function AppStoreAwaitingKeyNotice({
         disabled={disabled}
         activeOpacity={0.85}
         accessibilityRole="button"
-        accessibilityLabel={APP_STORE_NEW_KEY_ACTION}
+        accessibilityLabel={storeLabels.newKeyAction}
         accessibilityHint="Creates a new Recovery Key on this device and adds the waiting credits to it."
         accessibilityState={{ disabled, busy: creatingKey }}
       >
@@ -1758,7 +1770,7 @@ function AppStoreAwaitingKeyNotice({
           <ActivityIndicator size="small" color={theme.colors.accentText} />
         ) : (
           <Text style={[styles.storeBuyText, { color: theme.colors.accentText }]}>
-            {APP_STORE_NEW_KEY_ACTION}
+            {storeLabels.newKeyAction}
           </Text>
         )}
       </TouchableOpacity>
@@ -1771,6 +1783,7 @@ function AppStorePackCard({
   displayName,
   displayPrice,
   estimate,
+  purchaseSheetHint,
   busy,
   disabled,
   onBuy,
@@ -1780,6 +1793,7 @@ function AppStorePackCard({
   displayPrice: string;
   /** Hours of notes the pack buys; never an amount of money (guideline 1.1.6). */
   estimate: string | null;
+  purchaseSheetHint: string;
   busy: boolean;
   disabled: boolean;
   onBuy: () => void;
@@ -1815,7 +1829,7 @@ function AppStorePackCard({
         accessibilityLabel={[`Add Credit, ${displayName}`, displayPrice, estimate]
           .filter(Boolean)
           .join(', ')}
-        accessibilityHint="Opens the App Store purchase sheet."
+        accessibilityHint={purchaseSheetHint}
         accessibilityState={{ disabled, busy }}
       >
         {busy ? (

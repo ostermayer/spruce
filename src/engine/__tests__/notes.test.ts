@@ -4061,6 +4061,17 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
           addTransactionUpdateListener: () => null,
         };
       }
+      if (spec.endsWith('modules/spruce-play-billing')) {
+        return {
+          isPlayBillingAvailable: () => false,
+          isInstalledFromGooglePlay: () => false,
+          loadProducts: async () => [],
+          purchase: async () => ({ status: 'cancelled' }),
+          finishTransaction: async () => false,
+          unfinishedTransactions: async () => [],
+          addTransactionUpdateListener: () => null,
+        };
+      }
       if (spec.endsWith('store/usePineStore')) {
         return {
           usePineStore: {

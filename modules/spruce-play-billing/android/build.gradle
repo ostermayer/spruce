@@ -1,0 +1,21 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.spruceapp.playbilling'
+version = '1.0.0'
+
+android {
+  namespace "com.spruceapp.playbilling"
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+    consumerProguardFiles 'proguard-rules.pro'
+  }
+}
+
+dependencies {
+  // Google Play Billing Library v7 (KTX coroutine extensions + automatic com.android.vending.BILLING permission).
+  implementation "com.android.billingclient:billing-ktx:7.1.1"
+}

@@ -28,6 +28,7 @@ import {
   ExtraSpendingCharge,
   formatMonthHeading,
   spendingByMonth,
+  topupMethodLabel,
 } from '../engine/notes/spending';
 import { hapticSelection } from '../engine/utils/haptics';
 
@@ -65,7 +66,7 @@ function estimateArchiveNextRenewalLabel(
 
 /**
  * Credits & Spending screen:
- *  1. Current balance & Add Credits (StoreKit on iOS, Lightning on both)
+ *  1. Current balance & Add Credits (App Store on iOS, Google Play on Play installs, Lightning where available)
  *  2. Notes spending by calendar month (tap a month to inspect episodes)
  *  3. Archive plan summary (hidden when there is no Archive plan)
  *  4. Top-ups history from 1.0.1 onward
@@ -130,6 +131,7 @@ export default function CreditsSpendingScreen() {
     setRefreshing(true);
     try {
       await Promise.all([
+        appStoreCredits.enabled ? appStoreCredits.replay().catch(() => {}) : Promise.resolve(),
         reloadLocalHistory(),
         wallet.creditKey ? refreshWalletBalance().catch(() => {}) : Promise.resolve(),
         wallet.creditKey ? refreshArchiveList().catch(() => {}) : Promise.resolve(),
@@ -403,7 +405,7 @@ export default function CreditsSpendingScreen() {
             >
               <View style={styles.episodeTextCol}>
                 <Text style={[styles.topupTitle, { color: theme.colors.text }]}>
-                  {item.method === 'app_store' ? 'App Store' : 'Lightning'}
+                  {topupMethodLabel(item.method)}
                 </Text>
                 <Text
                   style={[

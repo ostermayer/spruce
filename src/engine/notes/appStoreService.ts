@@ -6,7 +6,6 @@
  */
 import { createStore, StoreApi } from 'zustand/vanilla';
 import {
-  APP_STORE_COPY,
   APP_STORE_CREDIT_PRODUCT_IDS,
   AppStoreCreditOutcome,
   AppStoreNotice,
@@ -19,10 +18,12 @@ import {
   noticeForCreditOutcome,
   noticeForPurchaseStatus,
   orderAppStoreProducts,
+  storeCopyFor,
+  StoreProvider,
 } from './appStorePurchases';
 import { createReportedFinishes, ReportedFinishesStore } from './reportedFinishes';
 
-/** The StoreKit module (`modules/spruce-storekit`). */
+/** The native store billing module (`modules/spruce-storekit` or `modules/spruce-play-billing`). */
 export interface AppStoreKit {
   isStoreKitAvailable(): boolean;
   loadProducts(ids: readonly string[]): Promise<AppStoreProduct[]>;
@@ -41,8 +42,10 @@ export interface AppStoreWalletAccess {
 }
 
 export interface AppStoreServiceDeps {
-  /** False off iOS: every call is then a no-op. */
+  /** False when store billing is unavailable on this platform/install: every call is a no-op. */
   enabled: boolean;
+  /** Which native store backs this service (`'app_store'` on iOS, `'google_play'` on Android). */
+  provider?: StoreProvider;
   storeKit: AppStoreKit;
   wallet: AppStoreWalletAccess;
   /** `POST /topup/iap`. */
@@ -52,7 +55,7 @@ export interface AppStoreServiceDeps {
   /** Transaction ids already reported finished, kept across launches (`reportedFinishes.ts`). */
   finishedIds: ReportedFinishesStore;
   /** Called once when a transaction is first credited on this device. */
-  onCredited?(transaction: AppStoreTransaction): void | Promise<void>;
+  onCredited?(transaction: AppStoreTransaction, balance?: CreditedBalance): void | Promise<void>;
 }
 
 export type AppStoreCatalog = 'loading' | 'ready' | 'unavailable';
@@ -75,6 +78,7 @@ export interface AppStoreCreditsState {
 
 export interface AppStoreService {
   enabled: boolean;
+  provider: StoreProvider;
   state: StoreApi<AppStoreCreditsState>;
   /** Once per launch: listens to `Transaction.updates`, then replays unfinished purchases. */
   start(): void;
@@ -110,13 +114,15 @@ const INITIAL_STATE: AppStoreCreditsState = {
 };
 
 export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreService {
+  const provider: StoreProvider = deps.provider ?? 'app_store';
+  const copy = storeCopyFor(provider);
   const state = createStore<AppStoreCreditsState>(() => ({ ...INITIAL_STATE }));
   const creditor = createAppStoreCreditor({
     activeWalletKey: () => deps.wallet.activeWalletKey(),
     exchange: (creditKey, transaction) => deps.exchange(creditKey, transaction),
     applyBalance: (creditKey, balance) => deps.wallet.applyBalance(creditKey, balance),
     finish: (transactionId) => deps.storeKit.finishTransaction(transactionId),
-    report: (transaction, outcome) => record(transaction, outcome),
+    report: (transaction, outcome, balance) => record(transaction, outcome, balance),
   });
   const reportedFinishes = createReportedFinishes(deps.finishedIds);
   let openSheets = 0;
@@ -134,7 +140,11 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     deps.announce(notice.text);
   };
 
-  const record = async (transaction: AppStoreTransaction, outcome: AppStoreCreditOutcome) => {
+  const record = async (
+    transaction: AppStoreTransaction,
+    outcome: AppStoreCreditOutcome,
+    balance?: CreditedBalance
+  ) => {
     const { transactionId } = transaction;
     const waiting = state.getState().awaitingKeyIds.filter((id) => id !== transactionId);
     // A purchase reported finished already has its credits. If its StoreKit finish failed it
@@ -148,14 +158,14 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
       reportedFinishes.add(transactionId);
       if (outcome.result === 'credited') {
         try {
-          await deps.onCredited?.(transaction);
+          await deps.onCredited?.(transaction, balance);
         } catch {
           // A failing local top-up log must not suppress the credited count or notice.
         }
         state.setState((s) => ({ creditedCount: s.creditedCount + 1 }));
       }
     }
-    showNotice(noticeForCreditOutcome(outcome));
+    showNotice(noticeForCreditOutcome(outcome, provider));
   };
 
   // The creditor reports each attempt once, through `record`.
@@ -248,18 +258,18 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
       try {
         await createKey();
       } catch {
-        showNotice(APP_STORE_COPY.offline);
+        showNotice(copy.offline);
         return;
       }
       let result: AppStorePurchaseResult;
       try {
         result = await deps.storeKit.purchase(productId);
       } catch {
-        showNotice(noticeForPurchaseStatus('failed'));
+        showNotice(noticeForPurchaseStatus('failed', provider));
         return;
       }
       if (result.status !== 'purchased') {
-        showNotice(noticeForPurchaseStatus(result.status));
+        showNotice(noticeForPurchaseStatus(result.status, provider));
         return;
       }
       await credit(result);
@@ -278,7 +288,7 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
       // the replay, not asking for another pass, posts a failing purchase only once.
       await replayInProgress();
     } catch {
-      showNotice(APP_STORE_COPY.offline);
+      showNotice(copy.offline);
     } finally {
       state.setState({ busy: null });
     }
@@ -301,6 +311,7 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
 
   return {
     enabled: deps.enabled,
+    provider,
     state,
     start() {
       if (!deps.enabled || listening) return;

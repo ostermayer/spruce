@@ -1,0 +1,9 @@
+{
+  "name": "spruce-play-billing",
+  "version": "1.0.0",
+  "description": "Google Play Billing Library v7 consumable purchases for Spruce Notes credits",
+  "main": "index.ts",
+  "license": "GPL-3.0-or-later",
+  "author": "Spruce",
+  "homepage": "https://spruceapp.fm"
+}

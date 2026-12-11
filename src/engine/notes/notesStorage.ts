@@ -17,6 +17,7 @@ import {
   CreditTopupRecord,
   ExtraSpendingCharge,
   insertCreditTopup,
+  normalizeCreditTopupMethod,
   selectCreditTopups,
 } from './spending';
 import * as SecureStore from 'expo-secure-store';
@@ -950,7 +951,7 @@ export const NotesStorage = {
     });
   },
 
-  /** App Store transactions already reported finished (`reportedFinishes.ts`), oldest first. */
+  /** Store purchases already reported finished (`reportedFinishes.ts`), oldest first. */
   async loadReportedAppStoreFinishes(): Promise<string[]> {
     const db = await getNotesDb();
     const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
@@ -1080,9 +1081,13 @@ export const NotesStorage = {
   },
 
   async recordTopup(topup: CreditTopupRecord): Promise<void> {
+    const normalized: CreditTopupRecord = {
+      ...topup,
+      method: normalizeCreditTopupMethod(topup.method),
+    };
     await runSerialized(async () => {
       const db = await getNotesDb();
-      await insertCreditTopup(db, topup);
+      await insertCreditTopup(db, normalized);
     });
   },
 

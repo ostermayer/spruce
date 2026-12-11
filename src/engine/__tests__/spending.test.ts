@@ -12,8 +12,10 @@ import {
 import {
   formatMonthHeading,
   insertCreditTopup,
+  normalizeCreditTopupMethod,
   selectCreditTopups,
   spendingByMonth,
+  topupMethodLabel,
 } from '../notes/spending';
 
 function nodeNotesDatabase(db: DatabaseSync): NotesDatabase {
@@ -200,5 +202,56 @@ describe('credit_topups schema step 7', () => {
     assert.equal(loaded[1].id, 'ln:inv-123');
     assert.equal(loaded[1].amountMicros, 5_000_000);
     assert.equal(loaded[1].method, 'lightning');
+  });
+
+  it('persists and reads back google_play top-ups alongside app_store and lightning', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+
+    await insertCreditTopup(db, {
+      id: 'ln:inv-1',
+      amountMicros: 5_000_000,
+      method: 'lightning',
+      createdAt: 1_700_000_100_000,
+    });
+    await insertCreditTopup(db, {
+      id: 'iap:tx-ios-2',
+      amountMicros: 10_000_000,
+      method: 'app_store',
+      createdAt: 1_700_000_200_000,
+    });
+    await insertCreditTopup(db, {
+      id: 'iap:GPA.3311-2233-4455-66778',
+      amountMicros: 25_000_000,
+      method: 'google_play',
+      createdAt: 1_700_000_300_000,
+    });
+    // Duplicate Google Play purchase id is ignored idempotently
+    await insertCreditTopup(db, {
+      id: 'iap:GPA.3311-2233-4455-66778',
+      amountMicros: 1_000_000,
+      method: 'google_play',
+      createdAt: 1_700_000_400_000,
+    });
+
+    const loaded = await selectCreditTopups(db);
+    assert.equal(loaded.length, 3);
+    assert.deepEqual(
+      loaded.map((t) => ({ id: t.id, amountMicros: t.amountMicros, method: t.method })),
+      [
+        { id: 'iap:GPA.3311-2233-4455-66778', amountMicros: 25_000_000, method: 'google_play' },
+        { id: 'iap:tx-ios-2', amountMicros: 10_000_000, method: 'app_store' },
+        { id: 'ln:inv-1', amountMicros: 5_000_000, method: 'lightning' },
+      ]
+    );
+
+    assert.equal(normalizeCreditTopupMethod('google_play'), 'google_play');
+    assert.equal(normalizeCreditTopupMethod('app_store'), 'app_store');
+    assert.equal(normalizeCreditTopupMethod('lightning'), 'lightning');
+    assert.equal(normalizeCreditTopupMethod('unknown'), 'lightning');
+    assert.equal(topupMethodLabel('google_play'), 'Google Play');
+    assert.equal(topupMethodLabel('app_store'), 'App Store');
+    assert.equal(topupMethodLabel('lightning'), 'Lightning');
   });
 });

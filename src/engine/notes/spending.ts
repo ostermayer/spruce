@@ -8,7 +8,20 @@
 import { EpisodeNote } from './notesModel';
 import { NotesDatabase } from './notesSchema';
 
-export type CreditTopupMethod = 'app_store' | 'lightning';
+export type CreditTopupMethod = 'app_store' | 'google_play' | 'lightning';
+
+export function normalizeCreditTopupMethod(method: unknown): CreditTopupMethod {
+  if (method === 'app_store' || method === 'google_play' || method === 'lightning') {
+    return method;
+  }
+  return 'lightning';
+}
+
+export function topupMethodLabel(method: CreditTopupMethod): string {
+  if (method === 'app_store') return 'App Store';
+  if (method === 'google_play') return 'Google Play';
+  return 'Lightning';
+}
 
 export interface CreditTopupRecord {
   id: string;
@@ -149,11 +162,12 @@ export async function insertCreditTopup(db: NotesDatabase, topup: CreditTopupRec
   if (!cleanId) return;
   const amountMicros = Math.max(0, Math.round(Number.isFinite(topup.amountMicros) ? topup.amountMicros : 0));
   if (amountMicros <= 0) return;
+  const method = normalizeCreditTopupMethod(topup.method);
   const createdAt = Number.isFinite(topup.createdAt) ? Math.round(topup.createdAt) : Date.now();
   await db.runAsync(
     `INSERT OR IGNORE INTO credit_topups (id, amount_micros, method, created_at)
      VALUES (?, ?, ?, ?)`,
-    [cleanId, amountMicros, topup.method, createdAt]
+    [cleanId, amountMicros, method, createdAt]
   );
 }
 
@@ -166,7 +180,7 @@ export async function selectCreditTopups(db: NotesDatabase): Promise<CreditTopup
   return rows.map((row) => ({
     id: row.id,
     amountMicros: Math.max(0, Math.round(Number(row.amount_micros) || 0)),
-    method: row.method === 'app_store' ? 'app_store' : 'lightning',
+    method: normalizeCreditTopupMethod(row.method),
     createdAt: Number(row.created_at) || 0,
   }));
 }

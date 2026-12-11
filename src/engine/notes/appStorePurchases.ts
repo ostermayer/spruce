@@ -1,10 +1,11 @@
 /**
- * App Store credit packs (iOS, Apple guideline 3.1.1). Pure rules, tested in Node.
+ * In-app store credit packs (Apple App Store on iOS, Google Play Billing on Android).
+ * Pure rules, tested in Node.
  *
- * A pack is a StoreKit consumable. The notes server verifies Apple's signed transaction and
- * credits the same anonymous wallet Lightning top-ups use. A transaction is finished only once
- * the server has credited it (or another wallet already has, or Apple refunded it), so a paid
- * purchase that is not credited yet stays unfinished and StoreKit hands it back later.
+ * A pack is a store consumable. The notes server verifies the store receipt/token and
+ * credits the same anonymous wallet Lightning top-ups use. A transaction is finished/consumed
+ * only once the server has credited it (or another wallet already has, or the store refunded it),
+ * so a paid purchase that is not credited yet stays unfinished and the store replays it later.
  */
 import { DEFAULT_NOTES_PRICING, isRefundedTopupError, NotesApiError } from './notesModel';
 
@@ -26,10 +27,14 @@ const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
 };
 
 /**
- * The conflicts `/topup/iap` returns: `TOPUP_REFUNDED` (Apple refunded the purchase) or
- * `TOPUP_ALREADY_CLAIMED` (another wallet holds it). Neither will ever credit this wallet.
+ * Permanent rejections from `/topup/iap`:
+ * - 409: `TOPUP_REFUNDED` (store refunded/canceled) or `TOPUP_ALREADY_CLAIMED` (another key holds it).
+ * - 400 `IAP_VERIFICATION_FAILED`: store permanently rejected the receipt/token (e.g. expired test purchase).
+ * None of these will ever credit this wallet, so the transaction must be finished/consumed.
  */
 const CONFLICT_STATUS = 409;
+const BAD_REQUEST_STATUS = 400;
+const IAP_VERIFICATION_FAILED_CODE = 'IAP_VERIFICATION_FAILED';
 
 export interface AppStoreProduct {
   id: string;
@@ -59,12 +64,16 @@ export type AppStoreCreditOutcome =
   | { action: 'finish'; result: 'credited_other_key' }
   /** Another Recovery Key already holds this purchase: finish, crediting nothing here. */
   | { action: 'finish'; result: 'claimed_elsewhere' }
-  /** Apple refunded this purchase: finish, crediting nothing. */
+  /** The store refunded or canceled this purchase: finish, crediting nothing. */
   | { action: 'finish'; result: 'refunded' }
-  /** Not credited yet (offline, server error, not configured): keep, StoreKit replays it. */
+  /** The server permanently rejected the receipt/token (`400 IAP_VERIFICATION_FAILED`): finish. */
+  | { action: 'finish'; result: 'rejected' }
+  /** Not credited yet (offline, server error, not configured): keep, store replays it. */
   | { action: 'keep'; result: 'retry_later' }
   /** The device has no Recovery Key: keep, until the user restores one or adds a new one. */
   | { action: 'keep'; result: 'needs_key' };
+
+export type StoreProvider = 'app_store' | 'google_play';
 
 export type AppStoreNoticeTone = 'success' | 'info' | 'warning';
 
@@ -100,6 +109,16 @@ export const APP_STORE_COPY = {
   },
 } as const satisfies Record<string, AppStoreNotice>;
 
+export type StoreCopy = { readonly [K in keyof typeof APP_STORE_COPY]: AppStoreNotice };
+
+const GOOGLE_PLAY_COPY: StoreCopy = Object.freeze({
+  ...APP_STORE_COPY,
+  unverified: {
+    tone: 'warning',
+    text: "Google Play couldn't verify this purchase, so no credits were added.",
+  },
+});
+
 export const APP_STORE_UNAVAILABLE_TEXT = 'App Store purchases are not available right now.';
 export const APP_STORE_PRIVACY_TEXT =
   'App Store purchases are private. Spruce never sees your name or card.';
@@ -108,6 +127,70 @@ export const APP_STORE_KEY_CHANGE_WAIT_TEXT =
 export const APP_STORE_AWAITING_KEY_TEXT =
   'An App Store purchase is waiting for its credits. Restore your Recovery Key to add them to it, or add them to a new key.';
 export const APP_STORE_NEW_KEY_ACTION = 'Add to a New Key';
+
+export interface StoreLabels {
+  readonly storeName: string;
+  readonly payWithHeading: string;
+  readonly loadingPricesLabel: string;
+  readonly purchaseSheetHint: string;
+  readonly unavailableText: string;
+  readonly privacyText: string;
+  readonly keyChangeWaitText: string;
+  readonly inProgressAlertTitle: string;
+  readonly awaitingKeyText: string;
+  readonly newKeyAction: string;
+}
+
+const APP_STORE_LABELS: StoreLabels = Object.freeze({
+  storeName: 'App Store',
+  payWithHeading: 'Pay with the App Store',
+  loadingPricesLabel: 'Loading App Store prices',
+  purchaseSheetHint: 'Opens the App Store purchase sheet.',
+  unavailableText: APP_STORE_UNAVAILABLE_TEXT,
+  privacyText: APP_STORE_PRIVACY_TEXT,
+  keyChangeWaitText: APP_STORE_KEY_CHANGE_WAIT_TEXT,
+  inProgressAlertTitle: 'App Store Purchase in Progress',
+  awaitingKeyText: APP_STORE_AWAITING_KEY_TEXT,
+  newKeyAction: APP_STORE_NEW_KEY_ACTION,
+});
+
+const GOOGLE_PLAY_LABELS: StoreLabels = Object.freeze({
+  storeName: 'Google Play',
+  payWithHeading: 'Pay with Google Play',
+  loadingPricesLabel: 'Loading Google Play prices',
+  purchaseSheetHint: 'Opens the Google Play purchase sheet.',
+  unavailableText: 'Google Play purchases are not available right now.',
+  privacyText: 'Google Play purchases are private. Spruce never sees your name or card.',
+  keyChangeWaitText: 'Wait until your Google Play purchase finishes, then try again.',
+  inProgressAlertTitle: 'Google Play Purchase in Progress',
+  awaitingKeyText:
+    'A Google Play purchase is waiting for its credits. Restore your Recovery Key to add them to it, or add them to a new key.',
+  newKeyAction: APP_STORE_NEW_KEY_ACTION,
+});
+
+export function storeCopyFor(provider: StoreProvider = 'app_store'): StoreCopy {
+  return provider === 'google_play' ? GOOGLE_PLAY_COPY : APP_STORE_COPY;
+}
+
+export function storeLabelsFor(provider: StoreProvider = 'app_store'): StoreLabels {
+  return provider === 'google_play' ? GOOGLE_PLAY_LABELS : APP_STORE_LABELS;
+}
+
+/**
+ * Google Play Payments Policy compliance: builds installed from Google Play MUST use Google Play
+ * Billing exclusively for digital credit packs. Direct APK / Zapstore / F-Droid / GrapheneOS
+ * Android builds and iOS keep Lightning top-ups available.
+ */
+export function shouldShowLightningTopups({
+  platform,
+  isGooglePlayInstall,
+}: {
+  platform: string;
+  isGooglePlayInstall: boolean;
+}): boolean {
+  if (platform === 'android' && isGooglePlayInstall) return false;
+  return true;
+}
 
 export function isAppStoreCreditProduct(productId: string): boolean {
   return Object.prototype.hasOwnProperty.call(NOMINAL_CREDIT_USD, productId);
@@ -145,40 +228,61 @@ export function orderAppStoreProducts(products: readonly AppStoreProduct[]): App
 }
 
 /**
- * What a failed credit call means for the transaction. Only a 409 lets it finish: refunded,
- * else claimed by another key (the only other conflict the server sends).
+ * What a failed credit call means for the transaction.
+ * Finishes only on permanent rejections:
+ * - 409 `TOPUP_REFUNDED` -> `refunded`
+ * - 409 (other conflict) -> `claimed_elsewhere`
+ * - 400 `IAP_VERIFICATION_FAILED` -> `rejected`
+ * Every transient / outage / server error (503, 5xx, 429, 501, network) keeps the transaction so
+ * the store replays it later.
  */
 export function outcomeForCreditError(err: unknown): AppStoreCreditOutcome {
   if (isRefundedTopupError(err)) return { action: 'finish', result: 'refunded' };
   if (err instanceof NotesApiError && err.statusCode === CONFLICT_STATUS) {
     return { action: 'finish', result: 'claimed_elsewhere' };
   }
+  if (
+    err instanceof NotesApiError &&
+    err.statusCode === BAD_REQUEST_STATUS &&
+    err.serverCode === IAP_VERIFICATION_FAILED_CODE
+  ) {
+    return { action: 'finish', result: 'rejected' };
+  }
   return { action: 'keep', result: 'retry_later' };
 }
 
 /** The message for a credit attempt. None while the purchase waits for a Recovery Key. */
-export function noticeForCreditOutcome(outcome: AppStoreCreditOutcome): AppStoreNotice | null {
+export function noticeForCreditOutcome(
+  outcome: AppStoreCreditOutcome,
+  provider: StoreProvider = 'app_store'
+): AppStoreNotice | null {
+  const copy = storeCopyFor(provider);
   if (outcome.result === 'needs_key') return null;
-  if (outcome.result === 'credited') return APP_STORE_COPY.credited;
-  if (outcome.result === 'credited_other_key') return APP_STORE_COPY.creditedOtherKey;
-  if (outcome.result === 'claimed_elsewhere') return APP_STORE_COPY.claimedElsewhere;
-  if (outcome.result === 'refunded') return APP_STORE_COPY.refunded;
-  return APP_STORE_COPY.retryLater;
+  if (outcome.result === 'credited') return copy.credited;
+  if (outcome.result === 'credited_other_key') return copy.creditedOtherKey;
+  if (outcome.result === 'claimed_elsewhere') return copy.claimedElsewhere;
+  if (outcome.result === 'refunded') return copy.refunded;
+  if (outcome.result === 'rejected') return copy.unverified;
+  return copy.retryLater;
 }
 
 /** The message for a purchase sheet that did not produce a verified transaction. */
 export function noticeForPurchaseStatus(
-  status: 'cancelled' | 'pending' | 'unverified' | 'failed'
+  status: 'cancelled' | 'pending' | 'unverified' | 'failed',
+  provider: StoreProvider = 'app_store'
 ): AppStoreNotice | null {
-  if (status === 'pending') return APP_STORE_COPY.pending;
-  if (status === 'unverified') return APP_STORE_COPY.unverified;
-  if (status === 'failed') return APP_STORE_COPY.failed;
+  const copy = storeCopyFor(provider);
+  if (status === 'pending') return copy.pending;
+  if (status === 'unverified') return copy.unverified;
+  if (status === 'failed') return copy.failed;
   return null;
 }
 
 export interface CreditedBalance {
   balanceMicros: number;
   balanceUsd?: number;
+  creditedMicros?: number;
+  amountMicros?: number;
 }
 
 export interface AppStoreCreditorDeps {
@@ -192,7 +296,11 @@ export interface AppStoreCreditorDeps {
    * Hears each attempt's outcome once, after the finish and before the chain moves on, so no
    * key change comes between the credit and its message. Overlapping deliveries share it.
    */
-  report?(transaction: AppStoreTransaction, outcome: AppStoreCreditOutcome): unknown;
+  report?(
+    transaction: AppStoreTransaction,
+    outcome: AppStoreCreditOutcome,
+    balance?: CreditedBalance
+  ): unknown;
 }
 
 export interface AppStoreCreditor {
@@ -231,11 +339,12 @@ export function createAppStoreCreditor(deps: AppStoreCreditorDeps): AppStoreCred
     return run;
   }
 
-  /** The outcome, and whether StoreKit now considers the transaction finished. */
+  /** The outcome, and whether the store now considers the transaction finished. */
   const creditOnce = (transaction: AppStoreTransaction) =>
     runExclusive(async () => {
       const creditKey = deps.activeWalletKey();
-      let outcome = await exchangeAndApply(deps, creditKey, transaction);
+      const exchanged = await exchangeAndApply(deps, creditKey, transaction);
+      let outcome = exchanged.outcome;
       const settled =
         outcome.action === 'finish' &&
         (await deps.finish(transaction.transactionId).catch(() => false));
@@ -244,7 +353,7 @@ export function createAppStoreCreditor(deps: AppStoreCreditorDeps): AppStoreCred
         outcome = CREDITED_OTHER_KEY;
       }
       try {
-        await deps.report?.(transaction, outcome);
+        await deps.report?.(transaction, outcome, exchanged.balance);
       } catch {
         // A failing listener must not undo a finished credit.
       }
@@ -274,17 +383,17 @@ async function exchangeAndApply(
   deps: AppStoreCreditorDeps,
   creditKey: string | null | undefined,
   transaction: AppStoreTransaction
-): Promise<AppStoreCreditOutcome> {
-  if (!creditKey) return KEEP_FOR_KEY;
+): Promise<{ outcome: AppStoreCreditOutcome; balance?: CreditedBalance }> {
+  if (!creditKey) return { outcome: KEEP_FOR_KEY };
   let balance: CreditedBalance;
   try {
     balance = await deps.exchange(creditKey, transaction);
   } catch (err) {
-    return outcomeForCreditError(err);
+    return { outcome: outcomeForCreditError(err) };
   }
   // The server credited `creditKey`. Show its balance only while that key is still active.
-  if (deps.activeWalletKey() !== creditKey) return CREDITED_OTHER_KEY;
+  if (deps.activeWalletKey() !== creditKey) return { outcome: CREDITED_OTHER_KEY, balance };
   // A failed local save must not keep a credited purchase unfinished.
   await deps.applyBalance(creditKey, balance).catch(() => {});
-  return { action: 'finish', result: 'credited' };
+  return { outcome: { action: 'finish', result: 'credited' }, balance };
 }

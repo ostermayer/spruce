@@ -10,6 +10,7 @@ import {
   appStorePackEstimate,
   AppStoreCreditorDeps,
   AppStoreProduct,
+  AppStorePurchaseResult,
   AppStoreTransaction,
   createAppStoreCreditor,
   nominalCreditUsd,
@@ -17,6 +18,10 @@ import {
   noticeForPurchaseStatus,
   orderAppStoreProducts,
   outcomeForCreditError,
+  shouldShowLightningTopups,
+  storeCopyFor,
+  storeLabelsFor,
+  StoreProvider,
 } from '../notes/appStorePurchases';
 import {
   exchangeIapTopupApi,
@@ -247,11 +252,27 @@ describe('App Store packs: crediting against the server', () => {
     assert.deepEqual(rec.finished, ['43']);
   });
 
+  it('400 IAP_VERIFICATION_FAILED: finishes as rejected without touching this wallet', async () => {
+    const rec = recorder({
+      exchange: serverExchange(fetchAnswering(400, { error: 'IAP_VERIFICATION_FAILED' })),
+    });
+    const outcome = await createAppStoreCreditor(rec.deps).credit(transaction('43b'));
+    assert.deepEqual(outcome, { action: 'finish', result: 'rejected' });
+    assert.deepEqual(rec.applied, []);
+    assert.deepEqual(rec.finished, ['43b']);
+    assert.deepEqual(noticeForCreditOutcome(outcome, 'app_store'), APP_STORE_COPY.unverified);
+    assert.deepEqual(
+      noticeForCreditOutcome(outcome, 'google_play'),
+      storeCopyFor('google_play').unverified
+    );
+  });
+
   for (const [status, error] of [
-    [400, 'IAP_VERIFICATION_FAILED'],
+    [400, 'INVALID_INPUT'],
     [501, 'IAP_NOT_CONFIGURED'],
     [500, 'INTERNAL'],
     [503, 'UNAVAILABLE'],
+    [503, 'IAP_VERIFIER_UNAVAILABLE'],
   ] as const) {
     it(`${status} ${error}: keeps the transaction unfinished`, async () => {
       const rec = recorder({ exchange: serverExchange(fetchAnswering(status, { error })) });
@@ -1358,5 +1379,320 @@ describe('App Store packs: reported finishes survive a restart', () => {
 
     assert.equal(h.service.state.getState().creditedCount, 1);
     assert.deepEqual(h.announced, [creditedText]);
+  });
+});
+
+describe('Google Play Billing: copy, labels, policy gating, and service flow', () => {
+  it('storeCopyFor and storeLabelsFor return crisp Google Play copy with zero Apple/App Store mentions', () => {
+    const gpCopy = storeCopyFor('google_play');
+    const gpLabels = storeLabelsFor('google_play');
+    assert.equal(gpLabels.storeName, 'Google Play');
+    assert.equal(gpLabels.payWithHeading, 'Pay with Google Play');
+    assert.equal(gpLabels.unavailableText, 'Google Play purchases are not available right now.');
+    assert.equal(
+      gpLabels.privacyText,
+      'Google Play purchases are private. Spruce never sees your name or card.'
+    );
+    assert.equal(
+      gpLabels.keyChangeWaitText,
+      'Wait until your Google Play purchase finishes, then try again.'
+    );
+    assert.equal(gpLabels.inProgressAlertTitle, 'Google Play Purchase in Progress');
+    assert.equal(
+      gpLabels.awaitingKeyText,
+      'A Google Play purchase is waiting for its credits. Restore your Recovery Key to add them to it, or add them to a new key.'
+    );
+    assert.equal(
+      gpCopy.unverified.text,
+      "Google Play couldn't verify this purchase, so no credits were added."
+    );
+    assert.equal(
+      noticeForPurchaseStatus('unverified', 'google_play')?.text,
+      "Google Play couldn't verify this purchase, so no credits were added."
+    );
+
+    const allGpStrings = [
+      ...Object.values(gpCopy).map((n) => n.text),
+      ...Object.values(gpLabels),
+    ];
+    for (const text of allGpStrings) {
+      assert.doesNotMatch(text, /apple|app store/i, `unexpected Apple copy in Google Play text: ${text}`);
+      assert.doesNotMatch(text, /[$€£¥]|\d/, `unexpected currency/digits in Google Play text: ${text}`);
+    }
+
+    const iosCopy = storeCopyFor('app_store');
+    const iosLabels = storeLabelsFor('app_store');
+    assert.equal(iosCopy, APP_STORE_COPY);
+    assert.equal(iosLabels.storeName, 'App Store');
+    assert.equal(iosLabels.payWithHeading, 'Pay with the App Store');
+    assert.equal(iosLabels.inProgressAlertTitle, 'App Store Purchase in Progress');
+    for (const text of [...Object.values(iosCopy).map((n) => n.text), ...Object.values(iosLabels)]) {
+      assert.doesNotMatch(text, /google play/i, `unexpected Google Play copy in iOS text: ${text}`);
+    }
+  });
+
+  it('shouldShowLightningTopups enforces Google Play Payments Policy while keeping iOS and sideload APKs intact', () => {
+    assert.equal(shouldShowLightningTopups({ platform: 'android', isGooglePlayInstall: true }), false);
+    assert.equal(shouldShowLightningTopups({ platform: 'android', isGooglePlayInstall: false }), true);
+    assert.equal(shouldShowLightningTopups({ platform: 'ios', isGooglePlayInstall: false }), true);
+    assert.equal(shouldShowLightningTopups({ platform: 'ios', isGooglePlayInstall: true }), true);
+    assert.equal(shouldShowLightningTopups({ platform: 'web', isGooglePlayInstall: false }), true);
+    assert.equal(shouldShowLightningTopups({ platform: 'web', isGooglePlayInstall: true }), true);
+  });
+
+  it('runs the full Google Play purchase -> server credit -> consume -> replay -> refund -> claimed-elsewhere lifecycle', async () => {
+    const provider: StoreProvider = 'google_play';
+    let walletKey: string | undefined = KEY_A;
+    let unfinished: AppStoreTransaction[] = [];
+    const listenerRef: { current: ((tx: AppStoreTransaction) => void) | null } = { current: null };
+    let nextPurchaseResult: AppStorePurchaseResult = { status: 'cancelled' };
+    const seenRequests: { url: string; init?: unknown }[] = [];
+    let serverResponder: () => { status: number; body: unknown } = () => ({
+      status: 200,
+      body: { credited: true, balanceMicros: 5_000_000, balanceUsd: 5, creditedMicros: 5_000_000 },
+    });
+    const applied: { key: string; micros: number }[] = [];
+    const consumed: string[] = [];
+    const creditedLog: { id: string; creditedMicros?: number }[] = [];
+    const announced: string[] = [];
+
+    const playKit: AppStoreKit = {
+      isStoreKitAvailable: () => true,
+      loadProducts: async () => [
+        product(LARGE, 24.99, 'Large Credit Pack'),
+        product(SMALL, 4.99, 'Small Credit Pack'),
+        product(MEDIUM, 9.99, 'Medium Credit Pack'),
+      ],
+      purchase: async () => nextPurchaseResult,
+      finishTransaction: async (txId) => {
+        consumed.push(txId);
+        unfinished = unfinished.filter((t) => t.transactionId !== txId);
+        return true;
+      },
+      unfinishedTransactions: async () => [...unfinished],
+      addTransactionUpdateListener: (listener) => {
+        listenerRef.current = listener;
+        return null;
+      },
+    };
+
+    const service = createAppStoreService({
+      enabled: true,
+      provider,
+      storeKit: playKit,
+      wallet: {
+        ensureWalletKey: async () => {
+          if (!walletKey) walletKey = KEY_NEW;
+          return walletKey;
+        },
+        activeWalletKey: () => walletKey,
+        applyBalance: async (creditKey, balance) => {
+          applied.push({ key: creditKey, micros: balance.balanceMicros });
+        },
+      },
+      exchange: (creditKey, tx) => {
+        const answer = serverResponder();
+        return exchangeIapTopupApi({
+          creditKey,
+          platform: 'android',
+          productId: tx.productId,
+          receipt: tx.jws,
+          amountUsd: nominalCreditUsd(tx.productId),
+          apiBaseUrl: 'https://notes.example.test/api/notes',
+          fetchImpl: fetchAnswering(answer.status, answer.body, seenRequests),
+        });
+      },
+      announce: (text) => announced.push(text),
+      finishedIds: memoryFinishes().store,
+      onCredited: (tx, balance) => {
+        creditedLog.push({ id: tx.transactionId, creditedMicros: balance?.creditedMicros });
+      },
+    });
+
+    assert.equal(service.provider, 'google_play');
+    assert.equal(serviceHarness(KEY_A).service.provider, 'app_store');
+
+    service.start();
+    const close = service.open();
+    await drain();
+
+    assert.equal(service.state.getState().catalog, 'ready');
+    assert.deepEqual(
+      service.state.getState().products.map((p) => p.id),
+      [SMALL, MEDIUM, LARGE]
+    );
+
+    // 1. Unverified purchase uses Google Play copy (never mentions Apple)
+    nextPurchaseResult = { status: 'unverified' };
+    await service.purchase(SMALL);
+    assert.equal(
+      service.state.getState().notice?.text,
+      "Google Play couldn't verify this purchase, so no credits were added."
+    );
+
+    // 2. Successful purchase -> android server verification -> consume -> log
+    const gpaTx: AppStoreTransaction = {
+      transactionId: 'GPA.3311-2233-4455-66778',
+      productId: SMALL,
+      jws: 'gp-purchase-token-small-1',
+    };
+    nextPurchaseResult = { status: 'purchased', ...gpaTx };
+    await service.purchase(SMALL);
+
+    assert.equal(seenRequests.length, 1);
+    const body = JSON.parse((seenRequests[0].init as { body: string }).body);
+    assert.deepEqual(body, {
+      platform: 'android',
+      productId: SMALL,
+      receipt: 'gp-purchase-token-small-1',
+      amountUsd: 5,
+    });
+    assert.deepEqual(applied, [{ key: KEY_A, micros: 5_000_000 }]);
+    assert.deepEqual(consumed, ['GPA.3311-2233-4455-66778']);
+    assert.deepEqual(creditedLog, [{ id: 'GPA.3311-2233-4455-66778', creditedMicros: 5_000_000 }]);
+    assert.equal(service.state.getState().creditedCount, 1);
+    assert.equal(service.state.getState().notice?.text, 'Credits added.');
+
+    // 3. Transient 503 keeps purchase unconsumed; replay after recovery credits & consumes
+    const retryTx: AppStoreTransaction = {
+      transactionId: 'GPA.3311-2233-4455-99999',
+      productId: MEDIUM,
+      jws: 'gp-purchase-token-medium-2',
+    };
+    unfinished = [retryTx];
+    serverResponder = () => ({ status: 503, body: { error: 'IAP_VERIFIER_UNAVAILABLE' } });
+    await service.replay();
+    assert.equal(consumed.includes(retryTx.transactionId), false);
+    assert.equal(service.state.getState().creditedCount, 1);
+    assert.equal(
+      service.state.getState().notice?.text,
+      'Your purchase went through. Your credits will appear soon.'
+    );
+
+    serverResponder = () => ({
+      status: 200,
+      body: { credited: true, balanceMicros: 15_000_000, balanceUsd: 15 },
+    });
+    await service.replay();
+    assert.equal(consumed.includes(retryTx.transactionId), true);
+    assert.equal(service.state.getState().creditedCount, 2);
+
+    // 4. Delayed pending approval delivered via listener
+    const delayedTx: AppStoreTransaction = {
+      transactionId: 'gp_deadbeef0123456789abcdef01234567',
+      productId: LARGE,
+      jws: 'gp-purchase-token-large-3',
+    };
+    unfinished = [delayedTx];
+    listenerRef.current?.(delayedTx);
+    await drain();
+    assert.equal(consumed.includes(delayedTx.transactionId), true);
+    assert.equal(service.state.getState().creditedCount, 3);
+
+    // 5. Refund (409 TOPUP_REFUNDED) consumes without crediting
+    const refundedTx: AppStoreTransaction = {
+      transactionId: 'GPA.3311-0000-0000-00001',
+      productId: SMALL,
+      jws: 'gp-purchase-token-refunded',
+    };
+    unfinished = [refundedTx];
+    serverResponder = () => ({ status: 409, body: { error: 'TOPUP_REFUNDED' } });
+    await service.replay();
+    assert.equal(consumed.includes(refundedTx.transactionId), true);
+    assert.equal(service.state.getState().creditedCount, 3);
+    assert.equal(
+      service.state.getState().notice?.text,
+      'This purchase was refunded, so no credits were added.'
+    );
+
+    // 6. Claimed elsewhere (409 TOPUP_ALREADY_CLAIMED) consumes without crediting
+    const claimedTx: AppStoreTransaction = {
+      transactionId: 'GPA.3311-0000-0000-00002',
+      productId: SMALL,
+      jws: 'gp-purchase-token-claimed',
+    };
+    unfinished = [claimedTx];
+    serverResponder = () => ({ status: 409, body: { error: 'TOPUP_ALREADY_CLAIMED' } });
+    await service.replay();
+    assert.equal(consumed.includes(claimedTx.transactionId), true);
+    assert.equal(service.state.getState().creditedCount, 3);
+    assert.equal(
+      service.state.getState().notice?.text,
+      'This purchase was already added to another Recovery Key. Restore that key to use these credits.'
+    );
+
+    // 7. Permanent rejection (400 IAP_VERIFICATION_FAILED) consumes and shows Google Play unverified notice
+    const rejectedTx: AppStoreTransaction = {
+      transactionId: 'GPA.3311-0000-0000-00003',
+      productId: SMALL,
+      jws: 'gp-purchase-token-expired-test',
+    };
+    unfinished = [rejectedTx];
+    serverResponder = () => ({ status: 400, body: { error: 'IAP_VERIFICATION_FAILED' } });
+    await service.replay();
+    assert.equal(consumed.includes(rejectedTx.transactionId), true);
+    assert.equal(service.state.getState().creditedCount, 3);
+    assert.equal(
+      service.state.getState().notice?.text,
+      "Google Play couldn't verify this purchase, so no credits were added."
+    );
+
+    for (const msg of announced) {
+      assert.doesNotMatch(msg, /apple|app store/i);
+    }
+
+    close();
+  });
+
+  it('disabled Google Play service (e.g. de-Googled GrapheneOS sideload) is a complete no-op', async () => {
+    let calls = 0;
+    const service = createAppStoreService({
+      enabled: false,
+      provider: 'google_play',
+      storeKit: {
+        isStoreKitAvailable: () => {
+          calls += 1;
+          return false;
+        },
+        loadProducts: async () => {
+          calls += 1;
+          return [];
+        },
+        purchase: async () => {
+          calls += 1;
+          return { status: 'cancelled' };
+        },
+        finishTransaction: async () => {
+          calls += 1;
+          return false;
+        },
+        unfinishedTransactions: async () => {
+          calls += 1;
+          return [];
+        },
+        addTransactionUpdateListener: () => {
+          calls += 1;
+          return null;
+        },
+      },
+      wallet: {
+        ensureWalletKey: async () => KEY_A,
+        activeWalletKey: () => KEY_A,
+        applyBalance: async () => {},
+      },
+      exchange: async () => ({ balanceMicros: 0 }),
+      announce: () => {},
+      finishedIds: memoryFinishes().store,
+    });
+
+    assert.equal(service.enabled, false);
+    assert.equal(service.provider, 'google_play');
+    service.start();
+    const close = service.open();
+    await service.purchase(SMALL);
+    await service.replay();
+    service.onKeyChanged();
+    close();
+    assert.equal(calls, 0);
   });
 });

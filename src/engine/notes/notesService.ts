@@ -16,6 +16,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { create, useStore } from 'zustand';
 import * as StoreKit from '../../../modules/spruce-storekit';
+import * as PlayBilling from '../../../modules/spruce-play-billing';
 import { Episode, EpisodeBookmark, Podcast } from '../../models/types';
 import { usePineStore } from '../../store/usePineStore';
 import { isPrivateFeedUrl } from '../discovery/directoryService';
@@ -40,8 +41,8 @@ import { buildClipQuoteShareMessage, resolveExportMarkdown } from './noteSharing
 import { keepLocalArchiveDetails } from './archiveShows';
 import { archiveLibrary } from './archiveLibrary';
 import { captureEpisodeKey, libraryEpisodeKey } from './archiveIdentity';
-import { AppStoreCreditsState, createAppStoreService } from './appStoreService';
-import { nominalCreditUsd } from './appStorePurchases';
+import { AppStoreCreditsState, AppStoreKit, createAppStoreService } from './appStoreService';
+import { nominalCreditUsd, shouldShowLightningTopups, StoreProvider } from './appStorePurchases';
 import {
   applyServerNoteToLocal,
   archiveEpisodeApi,
@@ -1561,7 +1562,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           get()
             .reconcilePendingTopups()
             .catch(() => {});
-          // iOS: credit App Store purchases left unfinished, and listen for new ones
+          // Credit any App Store / Google Play purchases left unfinished, and listen for new ones
           appStoreCredits.start();
 
           // Quiet background sync of live balance & pricing (never blocks startup offline)
@@ -1586,6 +1587,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async reconcilePendingTopups() {
+      if (!showLightningCreditTopups()) return { settledCount: 0 };
       if (reconcileTopupsInFlight) return { settledCount: 0 };
       if (NotesStorage.hasPendingTopupsHint() === false) return { settledCount: 0 };
       reconcileTopupsInFlight = true;
@@ -1653,6 +1655,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       // otherwise a pre-hydration refresh could race with SecureStore/disk key loading.
       if (!get().initialized) {
         return get().wallet;
+      }
+      if (appStoreCredits.enabled) {
+        appStoreCredits.replay().catch(() => {});
       }
       if (NotesStorage.hasPendingTopupsHint() === true) {
         get()
@@ -1763,7 +1768,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           "That doesn't look like a valid recovery key. Please paste the full key."
         );
       }
-      // Never switches keys under an App Store credit in progress (see appStoreService.ts).
+      // Never switches keys under a store credit in progress (see appStoreService.ts).
       const verified = await appStoreCredits.afterCredits(async () => {
         const fresh = await getNotesWalletBalanceApi(valid);
         walletMutationSeq += 1;
@@ -2488,6 +2493,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         get()
           .reconcilePendingTopups()
           .catch(() => {});
+        if (appStoreCredits.enabled && get().initialized) {
+          appStoreCredits.replay().catch(() => {});
+        }
       }
 
       if (silent && !isNotesPollingEnvironmentActive()) {
@@ -2905,10 +2913,49 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   };
 });
 
-/** iOS App Store packs: they credit the same wallet as Lightning top-ups. */
+const isIos = Platform.OS === 'ios';
+const isAndroid = Platform.OS === 'android';
+// Memoized once at module init to avoid sync PackageManager IPC on every render.
+const IS_GOOGLE_PLAY_INSTALL = isAndroid && PlayBilling.isInstalledFromGooglePlay();
+
+const playBillingKit: AppStoreKit = {
+  isStoreKitAvailable: PlayBilling.isPlayBillingAvailable,
+  loadProducts: PlayBilling.loadProducts,
+  purchase: PlayBilling.purchase,
+  finishTransaction: PlayBilling.finishTransaction,
+  unfinishedTransactions: PlayBilling.unfinishedTransactions,
+  addTransactionUpdateListener: PlayBilling.addTransactionUpdateListener,
+};
+
+const storeProvider: StoreProvider = isAndroid ? 'google_play' : 'app_store';
+const storePlatform: 'ios' | 'android' = isAndroid ? 'android' : 'ios';
+const storeTopupMethod = isAndroid ? 'google_play' : 'app_store';
+// On Android, enable Play Billing ONLY on Google Play installs (`com.android.vending`):
+// sideloaded / GitHub / Zapstore APKs do not carry Play App Signing keys and show clean Lightning-only.
+const storeBillingEnabled = isIos ? true : isAndroid ? IS_GOOGLE_PLAY_INSTALL : false;
+
+/** True only when this Android build was installed from Google Play (`com.android.vending`). */
+export function isGooglePlayInstall(): boolean {
+  return IS_GOOGLE_PLAY_INSTALL;
+}
+
+/**
+ * Whether Lightning credit top-ups are offered in the Credits sheet.
+ * Hidden on Google Play Android installs for Google Play Payments Policy compliance;
+ * kept enabled on iOS and direct-APK / Zapstore / F-Droid / GrapheneOS Android installs.
+ */
+export function showLightningCreditTopups(): boolean {
+  return shouldShowLightningTopups({
+    platform: Platform.OS,
+    isGooglePlayInstall: IS_GOOGLE_PLAY_INSTALL,
+  });
+}
+
+/** Store credit packs (App Store on iOS, Google Play on Android): same wallet as Lightning. */
 export const appStoreCredits = createAppStoreService({
-  enabled: Platform.OS === 'ios',
-  storeKit: StoreKit,
+  enabled: storeBillingEnabled,
+  provider: storeProvider,
+  storeKit: isAndroid ? playBillingKit : StoreKit,
   wallet: {
     ensureWalletKey: () => usePineNotesStore.getState().ensureWalletCreated(),
     activeWalletKey: () => usePineNotesStore.getState().wallet.creditKey,
@@ -2918,7 +2965,7 @@ export const appStoreCredits = createAppStoreService({
   exchange: (creditKey, transaction) =>
     exchangeIapTopupApi({
       creditKey,
-      platform: 'ios',
+      platform: storePlatform,
       productId: transaction.productId,
       receipt: transaction.jws,
       amountUsd: nominalCreditUsd(transaction.productId),
@@ -2928,13 +2975,24 @@ export const appStoreCredits = createAppStoreService({
     load: () => NotesStorage.loadReportedAppStoreFinishes(),
     save: (ids) => NotesStorage.saveReportedAppStoreFinishes(ids),
   },
-  onCredited: (transaction) =>
-    NotesStorage.recordTopup({
-      id: `iap:${transaction.transactionId}`,
-      amountMicros: Math.round(nominalCreditUsd(transaction.productId) * 1_000_000),
-      method: 'app_store',
+  onCredited: (transaction, balance) => {
+    const serverMicros =
+      typeof balance?.creditedMicros === 'number' &&
+      Number.isFinite(balance.creditedMicros) &&
+      balance.creditedMicros > 0
+        ? Math.round(balance.creditedMicros)
+        : typeof balance?.amountMicros === 'number' &&
+            Number.isFinite(balance.amountMicros) &&
+            balance.amountMicros > 0
+          ? Math.round(balance.amountMicros)
+          : Math.round(nominalCreditUsd(transaction.productId) * 1_000_000);
+    return NotesStorage.recordTopup({
+      id: `iap:${storePlatform}:${transaction.transactionId}`,
+      amountMicros: serverMicros,
+      method: storeTopupMethod,
       createdAt: Date.now(),
-    }),
+    });
+  },
 });
 
 export function useAppStoreCredits<T>(selector: (state: AppStoreCreditsState) => T): T {
@@ -2944,4 +3002,16 @@ export function useAppStoreCredits<T>(selector: (state: AppStoreCreditsState) =>
 // A key that appears (created, restored, loaded) gets the purchases waiting for one.
 usePineNotesStore.subscribe((next, prev) => {
   if (next.wallet.creditKey !== prev.wallet.creditKey) appStoreCredits.onKeyChanged();
+});
+
+// Network recovery: replay any unfinished App Store / Google Play purchases once back online.
+usePineStore.subscribe((next, prev) => {
+  if (
+    prev?.networkBlockKind === 'offline' &&
+    next?.networkBlockKind !== 'offline' &&
+    appStoreCredits.enabled &&
+    usePineNotesStore.getState().initialized
+  ) {
+    appStoreCredits.replay().catch(() => {});
+  }
 });
