@@ -17,6 +17,8 @@ const VOICE_BOOST_DSP_C = `#define PINE_MAX_DSP_CHANNELS 8
 #define PINE_METER_STRIDE 4
 #define PINE_METER_STRIDE_MIN_FRAMES 256
 #define PINE_LIMITER_CEILING 0.89125f
+// -6 dBFS in linear amplitude (10^(-6/20))
+#define PINE_PEAK_THRESHOLD_LINEAR 0.50118723f
 
 typedef struct PineBiquadCoeffs {
   float b0, b1, b2, a1, a2;
@@ -36,7 +38,7 @@ typedef struct PineVoiceBoostDSP {
   PineBiquadState presenceState[PINE_MAX_DSP_CHANNELS];
   float speechRmsDb;
   float agcGainDb;
-  float peakEnvDb;
+  float peakEnvLinear;
   float peakAttackCoeff;
   float peakReleaseCoeff;
   Boolean initialized;
@@ -99,7 +101,7 @@ static void pineInitVoiceBoostDSP(PineVoiceBoostDSP *dsp, double sampleRate) {
   dsp->presence = pineDesignPeakingEq(fs, 3000.0, 0.85, 2.5);
   dsp->speechRmsDb = -20.0f;
   dsp->agcGainDb = 0.0f;
-  dsp->peakEnvDb = -40.0f;
+  dsp->peakEnvLinear = 0.0f;
   // Fast Stage-2 peak follower: 5 ms attack, 60 ms release
   dsp->peakAttackCoeff = expf((float)(-1.0 / (0.005 * fs)));
   dsp->peakReleaseCoeff = expf((float)(-1.0 / (0.060 * fs)));
@@ -202,14 +204,19 @@ static void pineSilenceBlock(const PineChannelLayout *layout) {
   }
 }
 
-// Stage 2: fast peak follower that cuts 4:1 above -6 dBFS.
-static float pinePeakProtectionGain(PineVoiceBoostDSP *dsp, float peak) {
-  float peakDb = 20.0f * log10f(peak + 1e-6f);
-  float coeff = peakDb > dsp->peakEnvDb ? dsp->peakAttackCoeff : dsp->peakReleaseCoeff;
-  dsp->peakEnvDb = coeff * dsp->peakEnvDb + (1.0f - coeff) * peakDb;
-  if (dsp->peakEnvDb <= -6.0f) return 1.0f;
-  float cutDb = -((dsp->peakEnvDb + 6.0f) * 0.75f);
-  return powf(10.0f, cutDb * 0.05f);
+// Stage 2: linear-domain peak follower that cuts 4:1 above -6 dBFS (0.501187f).
+// Below threshold: 1 multiply-add/sample with zero log10f/powf calls.
+// Above threshold: (T / env)^0.75 = sqrtf(r) * sqrtf(sqrtf(r)), exact 4:1 gain reduction.
+static inline float pinePeakProtectionGain(PineVoiceBoostDSP *dsp, float peak) {
+  float env = dsp->peakEnvLinear;
+  float coeff = peak > env ? dsp->peakAttackCoeff : dsp->peakReleaseCoeff;
+  env = peak + coeff * (env - peak);
+  if (env < 1e-12f) env = 0.0f;
+  dsp->peakEnvLinear = env;
+  if (env <= PINE_PEAK_THRESHOLD_LINEAR) return 1.0f;
+  float ratio = PINE_PEAK_THRESHOLD_LINEAR / env;
+  float root = sqrtf(ratio);
+  return root * sqrtf(root);
 }
 
 // Ramps the Stage-1 AGC gain across the block, then applies peak protection and the limiter.

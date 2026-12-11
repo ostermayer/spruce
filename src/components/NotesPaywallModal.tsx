@@ -97,6 +97,8 @@ const PHASES_KEPT_ON_CLOSE: ReadonlySet<TopupPhase> = new Set(['select_pack', 'i
 interface SheetPresentation {
   /** The value for the native Modal: on iOS it follows `visible` one transition at a time. */
   presented: boolean;
+  /** True while presented OR settling (animating dismissal on iOS) so closing never flashes blank. */
+  mounted: boolean;
   onShow: () => void;
   onDismiss: () => void;
 }
@@ -126,13 +128,17 @@ function useSheetPresentation(visible: boolean, onDismissed?: () => void): Sheet
     setNative((state) => sheetArrived(state, false));
     onDismissedRef.current?.();
   }, []);
-  return { presented: Platform.OS === 'ios' ? next.sent : visible, onShow, onDismiss };
+  const presented = Platform.OS === 'ios' ? next.sent : visible;
+  const mounted = Platform.OS === 'ios' ? next.sent || next.settling : visible;
+  return { presented, mounted, onShow, onDismiss };
 }
 
 /**
  * Pay-as-you-go credits modal (exported as both `NotesCreditsModal` and `NotesPaywallModal`).
  * Shows the live balance, 1-tap Lightning top-up packs, and a plain-language
  * Backup & Restore section for the private Recovery Key.
+ * Keeps only the native Modal shell & `useSheetPresentation` lifecycle mounted while hidden so
+ * closed sheets never subscribe to stores or reconcile on parent renders.
  */
 export function NotesCreditsModal({
   visible,
@@ -142,8 +148,44 @@ export function NotesCreditsModal({
   onTopupCompleted,
   onDismissed,
 }: NotesCreditsModalProps) {
-  const insets = useSafeAreaInsets();
   const sheet = useSheetPresentation(visible, onDismissed);
+
+  return (
+    <Modal
+      visible={sheet.presented}
+      animationType="slide"
+      presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
+      onRequestClose={onClose}
+      onShow={sheet.onShow}
+      onDismiss={sheet.onDismiss}
+    >
+      {sheet.mounted ? (
+        <NotesCreditsModalBody
+          visible={visible}
+          theme={theme}
+          suggestedUsd={suggestedUsd}
+          onClose={onClose}
+          onTopupCompleted={onTopupCompleted}
+        />
+      ) : null}
+    </Modal>
+  );
+}
+
+function NotesCreditsModalBody({
+  visible,
+  theme,
+  suggestedUsd,
+  onClose,
+  onTopupCompleted,
+}: {
+  visible: boolean;
+  theme: PineTheme;
+  suggestedUsd?: number;
+  onClose: () => void;
+  onTopupCompleted?: (wallet: NotesWalletState) => void;
+}) {
+  const insets = useSafeAreaInsets();
 
   const wallet = usePineNotesStore((s) => s.wallet);
   const isRefreshingBalance = usePineNotesStore((s) => s.isRefreshingBalance);
@@ -542,29 +584,62 @@ export function NotesCreditsModal({
   useEffect(() => {
     if (!visible || phase !== 'invoice_ready' || !invoice) return;
 
-    const pollTimer = setInterval(() => {
-      checkInvoiceStatus(false);
-    }, NOTES_TOPUP_POLL_INTERVAL_MS);
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let countdownTimer: ReturnType<typeof setInterval> | null = null;
 
-    const countdownTimer = setInterval(() => {
-      if (!mountedRef.current) return;
+    const stopTimers = () => {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (countdownTimer !== null) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+    };
+
+    const syncRemainingAndMaybeExpire = (): boolean => {
+      if (!mountedRef.current) return false;
       const left = Math.max(0, invoice.expiresAtMs - Date.now());
       setRemainingMs(left);
       if (left <= 0 && !expiryCheckFiredRef.current && !pollInFlightRef.current) {
         expiryCheckFiredRef.current = true;
         checkInvoiceStatus(false, true);
+        return true;
       }
-    }, 1000);
+      return false;
+    };
+
+    const startTimers = () => {
+      if (pollTimer !== null || countdownTimer !== null) return;
+      pollTimer = setInterval(() => {
+        checkInvoiceStatus(false);
+      }, NOTES_TOPUP_POLL_INTERVAL_MS);
+      countdownTimer = setInterval(() => {
+        syncRemainingAndMaybeExpire();
+      }, 1000);
+    };
+
+    // Pause both the 3s invoice HTTP poll and 1s countdown when backgrounded (e.g. inside a Lightning wallet),
+    // and check invoice status immediately upon returning to active.
+    if (AppState.currentState === 'active') {
+      startTimers();
+    }
 
     const appSub = AppState.addEventListener('change', (next) => {
       if (next === 'active') {
-        checkInvoiceStatus(false);
+        const triggeredExpiryCheck = syncRemainingAndMaybeExpire();
+        if (!triggeredExpiryCheck) {
+          checkInvoiceStatus(false);
+        }
+        startTimers();
+      } else {
+        stopTimers();
       }
     });
 
     return () => {
-      clearInterval(pollTimer);
-      clearInterval(countdownTimer);
+      stopTimers();
       appSub.remove();
     };
   }, [visible, phase, invoice, checkInvoiceStatus]);
@@ -730,24 +805,16 @@ export function NotesCreditsModal({
   const showStoreButton = false;
 
   return (
-    <Modal
-      visible={sheet.presented}
-      animationType="slide"
-      presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
-      onRequestClose={onClose}
-      onShow={sheet.onShow}
-      onDismiss={sheet.onDismiss}
+    <KeyboardAvoidingView
+      style={[
+        styles.container,
+        {
+          backgroundColor: theme.isDark ? '#07140E' : theme.colors.groupedBackground,
+          ...horizontalSafePadding(insets),
+        },
+      ]}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <KeyboardAvoidingView
-        style={[
-          styles.container,
-          {
-            backgroundColor: theme.isDark ? '#07140E' : theme.colors.groupedBackground,
-            ...horizontalSafePadding(insets),
-          },
-        ]}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
         <ScrollView
           contentContainerStyle={[
             styles.scrollContent,
@@ -1553,7 +1620,6 @@ export function NotesCreditsModal({
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
-    </Modal>
   );
 }
 

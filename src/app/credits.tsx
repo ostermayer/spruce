@@ -15,6 +15,7 @@ import { GroupedSection, SettingsRow } from '../components/DowncastUI';
 import { NotesCreditsModal } from '../components/NotesPaywallModal';
 import { useReadableContentStyle } from '../components/safeLayout';
 import {
+  appStoreCredits,
   formatArchiveMonthlyCost,
   formatArchiveSize,
   formatUsdFromMicros,
@@ -90,15 +91,15 @@ export default function CreditsSpendingScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [openMonths, setOpenMonths] = useState<Set<string>>(() => new Set());
   const [topups, setTopups] = useState<CreditTopupRecord[]>([]);
-  const [askCharges, setAskCharges] = useState<ExtraSpendingCharge[]>([]);
+  const [extraCharges, setExtraCharges] = useState<ExtraSpendingCharge[]>([]);
 
   const reloadLocalHistory = useCallback(async () => {
-    const [loadedTopups, loadedAsk] = await Promise.all([
+    const [loadedTopups, loadedExtra] = await Promise.all([
       NotesStorage.loadTopups().catch(() => [] as CreditTopupRecord[]),
-      NotesStorage.loadAskNotesCharges().catch(() => [] as ExtraSpendingCharge[]),
+      NotesStorage.loadExtraSpendingCharges().catch(() => [] as ExtraSpendingCharge[]),
     ]);
     setTopups(loadedTopups);
-    setAskCharges(loadedAsk);
+    setExtraCharges(loadedExtra);
   }, []);
 
   useEffect(() => {
@@ -106,6 +107,14 @@ export default function CreditsSpendingScreen() {
       initializeNotes().catch(() => {});
     }
   }, [initialized, initializeNotes]);
+
+  useEffect(() => {
+    return appStoreCredits.state.subscribe((next, prev) => {
+      if (next.creditedCount !== prev.creditedCount) {
+        reloadLocalHistory().catch(() => {});
+      }
+    });
+  }, [reloadLocalHistory]);
 
   useFocusEffect(
     useCallback(() => {
@@ -131,8 +140,8 @@ export default function CreditsSpendingScreen() {
   }, [reloadLocalHistory, refreshWalletBalance, refreshArchiveList, wallet.creditKey]);
 
   const months = useMemo(
-    () => spendingByMonth(notes, undefined, askCharges),
-    [notes, askCharges]
+    () => spendingByMonth(notes, undefined, extraCharges),
+    [notes, extraCharges]
   );
 
   const toggleMonth = (month: string) => {
@@ -269,7 +278,8 @@ export default function CreditsSpendingScreen() {
 
                 {expanded
                   ? bucket.episodes.map((ep, epIdx) => {
-                      const isAsk = ep.episodeKey.startsWith('ask:');
+                      const isExtraCharge =
+                        ep.episodeKey.startsWith('ask:') || ep.episodeKey.startsWith('clip:');
                       const isLastEp = isLastMonth && epIdx === bucket.episodes.length - 1;
                       const rowStyle = [
                         styles.episodeRow,
@@ -310,7 +320,7 @@ export default function CreditsSpendingScreen() {
                           </Text>
                         </>
                       );
-                      if (isAsk) {
+                      if (isExtraCharge) {
                         return (
                           <View
                             key={`${ep.episodeKey}-${epIdx}`}

@@ -2,6 +2,7 @@ import React from 'react';
 import {
   ActivityIndicator,
   FlatList,
+  Platform,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -11,11 +12,14 @@ import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import {
   EpisodeNote,
+  findLibraryEpisodeForNote,
   formatTimestampSec,
   HybridSearchResult,
   NoteAudioClip,
   NoteSearchHit,
+  usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { usePineStore } from '../../store/usePineStore';
 import { formatRelativeDate } from '../../engine/utils/formatters';
 import { noteRowLabel } from '../../engine/utils/uiLabels';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
@@ -101,10 +105,19 @@ export function NotesSearchResults({
   onPlayClip,
   onShareClipMp3,
 }: NotesSearchResultsProps) {
+  const notesByKey = usePineNotesStore((s) => s.notesByKey);
+  const episodes = usePineStore((s) => s.episodes);
+  const podcasts = usePineStore((s) => s.podcasts);
+
   return (
     <FlatList
       data={hits}
+      extraData={{ notesByKey, episodes, podcasts }}
       keyExtractor={(item) => item.note.episodeKey}
+      windowSize={7}
+      maxToRenderPerBatch={8}
+      initialNumToRender={10}
+      removeClippedSubviews={Platform.OS === 'android'}
       contentContainerStyle={[styles.content, READABLE_COLUMN]}
       keyboardShouldPersistTaps="handled"
       ListHeaderComponent={
@@ -126,6 +139,11 @@ export function NotesSearchResults({
       renderItem={({ item }) => {
         const note = item.note;
         const dateLabel = formatRelativeDate(note.publishedAt || note.listenedAt || note.createdAt);
+        const storedSpruce = notesByKey[note.episodeKey];
+        const hasTranscript = Boolean(storedSpruce && storedSpruce.transcript.length > 0);
+        const hasMediaUrl = Boolean(note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl.trim()));
+        const hasLibraryEpisode = Boolean(findLibraryEpisodeForNote(note).episode);
+        const canPlayOrDownload = hasMediaUrl || hasLibraryEpisode;
         return (
           <View
             style={[
@@ -175,7 +193,7 @@ export function NotesSearchResults({
                   { backgroundColor: theme.colors.surfaceElevated, borderLeftColor: theme.colors.accent },
                 ]}
               >
-                {item.bestTimestampSec !== undefined ? (
+                {item.bestTimestampSec !== undefined && canPlayOrDownload ? (
                   <TouchableOpacity
                     hitSlop={6}
                     accessibilityRole="button"
@@ -266,35 +284,41 @@ export function NotesSearchResults({
                 <Ionicons name="document-text-outline" size={14} color={theme.colors.accent} />
                 <Text style={[styles.actionText, { color: theme.colors.text }]}>Notes</Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                accessibilityRole="button"
-                accessibilityLabel={`Open transcript for ${note.episodeTitle}`}
-                onPress={() => {
-                  const tParam = item.bestTimestampSec !== undefined ? `&t=${item.bestTimestampSec}` : '';
-                  router.push(`/note/${encodeURIComponent(note.id)}?tab=transcript${tParam}`);
-                }}
-                style={[styles.actionBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
-              >
-                <Ionicons name="chatbox-ellipses-outline" size={14} color={theme.colors.accent} />
-                <Text style={[styles.actionText, { color: theme.colors.text }]}>Transcript</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                accessibilityRole="button"
-                accessibilityLabel={`Play ${note.episodeTitle}`}
-                onPress={() => onPlayOrRedownload(note, 'play', item.bestTimestampSec)}
-                style={[styles.actionBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
-              >
-                <Ionicons name="play" size={14} color={theme.colors.accentText} />
-                <Text style={[styles.actionText, { color: theme.colors.accentText, fontWeight: '700' }]}>Play</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => onPlayOrRedownload(note, 'download')}
-                accessibilityRole="button"
-                accessibilityLabel="Redownload MP3"
-                style={[styles.iconBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
-              >
-                <Ionicons name="cloud-download-outline" size={16} color={theme.colors.accent} />
-              </TouchableOpacity>
+              {hasTranscript ? (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel={`Open transcript for ${note.episodeTitle}`}
+                  onPress={() => {
+                    const tParam = item.bestTimestampSec !== undefined ? `&t=${item.bestTimestampSec}` : '';
+                    router.push(`/note/${encodeURIComponent(note.id)}?tab=transcript${tParam}`);
+                  }}
+                  style={[styles.actionBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
+                >
+                  <Ionicons name="chatbox-ellipses-outline" size={14} color={theme.colors.accent} />
+                  <Text style={[styles.actionText, { color: theme.colors.text }]}>Transcript</Text>
+                </TouchableOpacity>
+              ) : null}
+              {canPlayOrDownload ? (
+                <>
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityLabel={`Play ${note.episodeTitle}`}
+                    onPress={() => onPlayOrRedownload(note, 'play', item.bestTimestampSec)}
+                    style={[styles.actionBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
+                  >
+                    <Ionicons name="play" size={14} color={theme.colors.accentText} />
+                    <Text style={[styles.actionText, { color: theme.colors.accentText, fontWeight: '700' }]}>Play</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => onPlayOrRedownload(note, 'download')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Redownload MP3"
+                    style={[styles.iconBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
+                  >
+                    <Ionicons name="cloud-download-outline" size={16} color={theme.colors.accent} />
+                  </TouchableOpacity>
+                </>
+              ) : null}
             </View>
           </View>
         );

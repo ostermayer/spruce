@@ -371,7 +371,9 @@ export async function fetchPodcastIndexTrending(
 
 /**
  * Fetches one Podcast Index `{ feed }` lookup. A miss is null: Podcast Index answers a
- * known-but-empty lookup with `feed: []`, and an unknown one with a non-2xx status.
+ * known-but-empty lookup with `feed: []`, and an unknown feed with HTTP 404/410.
+ * Transient HTTP errors (429 rate-limit, 5xx, auth failures) throw so callers never
+ * negative-cache an outage as a definitive miss.
  */
 async function fetchSinglePodcastIndexFeed(
   url: string,
@@ -387,7 +389,10 @@ async function fetchSinglePodcastIndexFeed(
     DISCOVERY_TIMEOUT_MS,
     signal
   );
-  if (!res.ok) return null;
+  if (!res.ok) {
+    if (res.status === 404 || res.status === 410) return null;
+    throw new Error(`Podcast Index lookup failed (HTTP ${res.status})`);
+  }
 
   const { feed } = res.data;
   const raw = Array.isArray(feed) ? feed[0] : feed;

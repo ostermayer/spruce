@@ -134,7 +134,7 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     deps.announce(notice.text);
   };
 
-  const record = (transaction: AppStoreTransaction, outcome: AppStoreCreditOutcome) => {
+  const record = async (transaction: AppStoreTransaction, outcome: AppStoreCreditOutcome) => {
     const { transactionId } = transaction;
     const waiting = state.getState().awaitingKeyIds.filter((id) => id !== transactionId);
     // A purchase reported finished already has its credits. If its StoreKit finish failed it
@@ -147,8 +147,12 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     if (outcome.action === 'finish') {
       reportedFinishes.add(transactionId);
       if (outcome.result === 'credited') {
+        try {
+          await deps.onCredited?.(transaction);
+        } catch {
+          // A failing local top-up log must not suppress the credited count or notice.
+        }
         state.setState((s) => ({ creditedCount: s.creditedCount + 1 }));
-        Promise.resolve(deps.onCredited?.(transaction)).catch(() => {});
       }
     }
     showNotice(noticeForCreditOutcome(outcome));

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect } from 'react';
 import {
   Modal,
   Pressable,
@@ -33,32 +33,29 @@ const TIMELINES: Record<SmartSpeedPreviewMode, SmartSpeedPreviewTimeline> = {
 
 const HEAR_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 };
 
-/**
- * Interactive Smart Speed Strength picker: explains each strength in plain English,
- * visualizes how much pause time is trimmed, and plays an offline pacing example.
- */
-export function SmartSpeedSheet({
-  visible,
-  selectedLevel,
-  onSelect,
-  onClose,
-  theme,
-}: {
+interface SmartSpeedSheetProps {
   visible: boolean;
   selectedLevel: SmartSpeedLevel;
   onSelect: (level: SmartSpeedLevel) => void;
   onClose: () => void;
   theme: PineTheme;
-}) {
+}
+
+function SmartSpeedSheetContent({
+  selectedLevel,
+  onSelect,
+  onClose,
+  theme,
+}: Omit<SmartSpeedSheetProps, 'visible'>) {
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const { playingMode, previewError, togglePreview, stopPreview } = useSmartSpeedPreview();
-  const prevVisibleRef = useRef(visible);
 
   useEffect(() => {
-    if (prevVisibleRef.current && !visible) stopPreview();
-    prevVisibleRef.current = visible;
-  }, [visible, stopPreview]);
+    return () => {
+      stopPreview();
+    };
+  }, [stopPreview]);
 
   const handleClose = () => {
     stopPreview();
@@ -102,7 +99,7 @@ export function SmartSpeedSheet({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={handleClose}>
+    <Modal visible transparent animationType="fade" onRequestClose={handleClose}>
       <Pressable
         accessible={false}
         importantForAccessibility="no"
@@ -277,6 +274,23 @@ export function SmartSpeedSheet({
         </Pressable>
       </Pressable>
     </Modal>
+  );
+}
+
+/**
+ * Interactive Smart Speed Strength picker: explains each strength in plain English,
+ * visualizes how much pause time is trimmed, and plays an offline pacing example.
+ * Heavy hooks (`useSmartSpeedPreview`, `useWindowDimensions`, safe-area insets) only mount while visible.
+ */
+export function SmartSpeedSheet(props: SmartSpeedSheetProps) {
+  if (!props.visible) return null;
+  return (
+    <SmartSpeedSheetContent
+      selectedLevel={props.selectedLevel}
+      onSelect={props.onSelect}
+      onClose={props.onClose}
+      theme={props.theme}
+    />
   );
 }
 

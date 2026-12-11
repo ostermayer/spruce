@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   Alert,
   FlatList,
+  Platform,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -579,6 +580,10 @@ export default function OfflineStorageScreen() {
         keyExtractor={(ep) => ep.id}
         contentContainerStyle={{ paddingBottom: 40 }}
         onScrollBeginDrag={closeAllOpenSwipeRows}
+        windowSize={7}
+        maxToRenderPerBatch={8}
+        initialNumToRender={10}
+        removeClippedSubviews={Platform.OS === 'android'}
         ListHeaderComponent={renderHeader}
         ListEmptyComponent={
           <View

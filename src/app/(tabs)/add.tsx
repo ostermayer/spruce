@@ -118,13 +118,13 @@ function reportMediaImport({ imported, failures }: MediaImportOutcome) {
 export default function AddTabScreen() {
   const navigation = useNavigation();
   const podcasts = usePineStore((s) => s.podcasts);
-  const settings = usePineStore((s) => s.settings);
+  const discoveryRegion = usePineStore((s) => s.settings.discoveryRegion);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const importOpmlXml = usePineStore((s) => s.importOpmlXml);
   const importLocalMediaFile = usePineStore((s) => s.importLocalMediaFile);
   const importMediaFromUrl = usePineStore((s) => s.importMediaFromUrl);
   const playEpisode = usePineStore((s) => s.playEpisode);
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
 
   const [view, setView] = useState<AddView>({ kind: 'home' });
@@ -248,11 +248,11 @@ export default function AddTabScreen() {
 
   // A new chart fetch shows its spinner and clears the last failure in this render,
   // before the fetch effect below starts.
-  const chartFetchInputs = { view, region: settings.discoveryRegion, reloadKey: chartReloadKey };
+  const chartFetchInputs = { view, region: discoveryRegion, reloadKey: chartReloadKey };
   const [lastChartFetchInputs, setLastChartFetchInputs] = useState(chartFetchInputs);
   if (
     lastChartFetchInputs.view !== view ||
-    lastChartFetchInputs.region !== settings.discoveryRegion ||
+    lastChartFetchInputs.region !== discoveryRegion ||
     lastChartFetchInputs.reloadKey !== chartReloadKey
   ) {
     setLastChartFetchInputs(chartFetchInputs);
@@ -275,7 +275,7 @@ export default function AddTabScreen() {
     fetchTopPodcastsChart(
       genre?.itunesGenreId,
       30,
-      settings.discoveryRegion || 'us',
+      discoveryRegion || 'us',
       controller.signal,
       { genreKey: genre?.id, podcastIndexCategory: genre?.podcastIndexCategory }
     )
@@ -290,7 +290,7 @@ export default function AddTabScreen() {
       });
 
     return () => controller.abort();
-  }, [view, settings.discoveryRegion, chartReloadKey]);
+  }, [view, discoveryRegion, chartReloadKey]);
 
   // Offline, or every directory unreachable: matching shows already on this phone.
   const localResults = (searchText: string, filter: MediaFilter) => {
@@ -320,7 +320,7 @@ export default function AddTabScreen() {
       topTerm,
       SUPER_SEARCH_DIRECTORY_LIMIT,
       signal,
-      settings.discoveryRegion || 'us',
+      discoveryRegion || 'us',
       { mediaFilter: filter }
     ).catch((): IdentifiedDirectoryPodcast[] => []);
     if (!isCurrent()) return;
@@ -349,7 +349,7 @@ export default function AddTabScreen() {
         trimmed,
         DIRECTORY_SEARCH_LIMIT,
         controller.signal,
-        settings.discoveryRegion || 'us',
+        discoveryRegion || 'us',
         { mediaFilter: filter }
       );
       if (!isCurrent()) return;
@@ -585,6 +585,10 @@ export default function AddTabScreen() {
         <FlatList
           data={results}
           keyExtractor={(item) => `${item.id}_${item.feedUrl}`}
+          windowSize={7}
+          maxToRenderPerBatch={8}
+          initialNumToRender={10}
+          removeClippedSubviews={Platform.OS === 'android'}
           ListHeaderComponent={
             view.kind === 'search' && searchNotice ? (
               <SearchNotice notice={searchNotice} theme={theme} />

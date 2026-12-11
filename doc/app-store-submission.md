@@ -127,7 +127,7 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 4. Select **Any iOS Device**, then **Product → Archive**.
 5. Before you upload, check that Bare Kit has no private JavaScriptCore symbols (the cause of the build 1 rejection). This must print nothing:
    `nm -u "<archive>.xcarchive/Products/Applications/Spruce.app/Frameworks/BareKit.framework/BareKit" | grep '_JS'`
-6. **Distribute App → App Store Connect → Upload.** When the build has processed, select it on the 1.0.0 version page.
+6. **Distribute App → App Store Connect → Upload.** When the build has processed, select it on the matching version page.
 7. SDK: the iOS 26.2 SDK is accepted until April 2027. After that, the iOS 27 SDK is required. This Mac has Xcode 27.2 (iOS 27.2 SDK) since 2026-12-05, which meets both. An iOS 27 SDK build also opts into iPhone Duo resizing; the Duo layouts were checked in the Duo simulator on 2026-12-06. Upload the iPhone Duo screenshots from `assets/app-store/screenshots/duo-outer/` (1398 × 2034) and `duo-inner/` (2007 × 2853) to the iPhone Duo slots: they earn the "made for iPhone Duo" badge and become required from April 2027. Upload only from a release Xcode, not a beta.
 
 ## 10. Open items

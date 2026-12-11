@@ -1,7 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import * as vm from 'node:vm';
+import ts from 'typescript';
 
 import {
   DEFAULT_GLOBAL_SETTINGS,
@@ -1018,5 +1024,525 @@ describe('Bounded fetch (E77, E79)', () => {
       fetchTextWithDeadline(FEED, {}, { timeoutMs: 1000, maxBytes: 1024 })
     );
     assert.equal(res.text, '<rss/>');
+  });
+});
+
+function loadRuntimeTsModule(
+  relPath: string,
+  stubs: Record<string, unknown>
+): Record<string, unknown> {
+  const repoRoot = path.resolve(__dirname, '../../..');
+  const nodeRequire = createRequire(__filename);
+  const cache = new Map<string, { exports: Record<string, unknown> }>();
+
+  const loadAbs = (absPath: string): Record<string, unknown> => {
+    const resolved =
+      absPath.endsWith('.ts') || absPath.endsWith('.tsx')
+        ? absPath
+        : fs.existsSync(`${absPath}.ts`)
+          ? `${absPath}.ts`
+          : `${absPath}.tsx`;
+    const hit = cache.get(resolved);
+    if (hit) return hit.exports;
+
+    const source = fs.readFileSync(resolved, 'utf8');
+    const transpiled = ts.transpileModule(source, {
+      fileName: resolved,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        esModuleInterop: true,
+      },
+    }).outputText;
+
+    const mod: { exports: Record<string, unknown> } = { exports: {} };
+    cache.set(resolved, mod);
+
+    const localRequire = (spec: string): unknown => {
+      if (Object.prototype.hasOwnProperty.call(stubs, spec)) return stubs[spec];
+      for (const [k, v] of Object.entries(stubs)) {
+        if (k.startsWith('suffix:') && spec.endsWith(k.slice('suffix:'.length))) return v;
+      }
+      if (spec.startsWith('.')) {
+        const target = path.resolve(path.dirname(resolved), spec);
+        if (fs.existsSync(`${target}.ts`) || fs.existsSync(`${target}.tsx`)) {
+          return loadAbs(target);
+        }
+        if (target.endsWith('.json') && fs.existsSync(target)) {
+          return JSON.parse(fs.readFileSync(target, 'utf8'));
+        }
+      }
+      return nodeRequire(spec);
+    };
+
+    const fn = vm.runInThisContext(
+      `(function (exports, require, module, __filename, __dirname) {\n${transpiled}\n})`,
+      { filename: resolved }
+    ) as (
+      exports: Record<string, unknown>,
+      req: (spec: string) => unknown,
+      moduleObj: { exports: Record<string, unknown> },
+      filename: string,
+      dirname: string
+    ) => void;
+    fn(mod.exports, localRequire, mod, resolved, path.dirname(resolved));
+    return mod.exports;
+  };
+
+  return loadAbs(path.join(repoRoot, relPath));
+}
+
+describe('Battery audit: SQLite WAL, refresh diff-skip, log batch prune & kv metadata', () => {
+  it('sets PRAGMA synchronous = NORMAL, skips unchanged refreshed rows, batches addLog prune, and hydrates kv metadata', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    const execSqls: string[] = [];
+    const runSqls: string[] = [];
+    let exclusiveTxCount = 0;
+
+    interface FakeSqliteDb {
+      execAsync: (sql: string) => Promise<void>;
+      runAsync: (sql: string, params?: (string | number | null)[]) => Promise<{ changes: number }>;
+      getFirstAsync: <T>(sql: string, params?: (string | number | null)[]) => Promise<T | null>;
+      getAllAsync: <T>(sql: string, params?: (string | number | null)[]) => Promise<T[]>;
+      withExclusiveTransactionAsync: (fn: (txn: FakeSqliteDb) => Promise<void>) => Promise<void>;
+    }
+    const fakeDb: FakeSqliteDb = {
+      execAsync: async (sql: string) => {
+        execSqls.push(sql);
+        sqlite.exec(sql);
+      },
+      runAsync: async (sql: string, params: (string | number | null)[] = []) => {
+        runSqls.push(sql);
+        return { changes: Number(sqlite.prepare(sql).run(...params).changes) };
+      },
+      getFirstAsync: async <T>(sql: string, params: (string | number | null)[] = []) =>
+        (sqlite.prepare(sql).get(...params) as T | undefined) ?? null,
+      getAllAsync: async <T>(sql: string, params: (string | number | null)[] = []) =>
+        sqlite.prepare(sql).all(...params) as T[],
+      withExclusiveTransactionAsync: async (fn: (txn: FakeSqliteDb) => Promise<void>) => {
+        exclusiveTxCount += 1;
+        sqlite.exec('BEGIN');
+        try {
+          await fn(fakeDb);
+          sqlite.exec('COMMIT');
+        } catch (err) {
+          sqlite.exec('ROLLBACK');
+          throw err;
+        }
+      },
+    };
+
+    try {
+      const dbMod = loadRuntimeTsModule('src/engine/storage/database.ts', {
+        'expo-sqlite': { openDatabaseAsync: async () => fakeDb },
+        'suffix:modules/pine-system-volume': {
+          excludePodcastDatabaseFromICloudBackup: () => {},
+        },
+      }) as {
+        PineDatabase: {
+          loadAll: () => Promise<{
+            settings: typeof DEFAULT_GLOBAL_SETTINGS;
+            smartSpeedSavedSeconds: number;
+            v4vCheckCache: {
+              feedCheckedAt: Record<string, number>;
+              dirNegativeAt: Record<string, number>;
+            };
+          }>;
+          upsertPodcast: (p: Podcast) => Promise<void>;
+          upsertEpisodesBatch: (eps: Episode[]) => Promise<void>;
+          upsertRefreshedEpisodesBatch: (eps: Episode[]) => Promise<void>;
+          saveSmartSpeedSavedSeconds: (s: number) => Promise<void>;
+          saveCloudBackupMeta: (m: {
+            settings?: number | null;
+            episodes?: number | null;
+            podcasts?: number | null;
+            playlists?: number | null;
+          }) => Promise<void>;
+          saveV4vCheckCache: (c: {
+            feedCheckedAt: Record<string, number>;
+            dirNegativeAt: Record<string, number>;
+          }) => Promise<void>;
+          addLog: (entry: {
+            id: string;
+            timestamp: number;
+            level: 'info' | 'warn' | 'error';
+            category: string;
+            message: string;
+          }) => Promise<void>;
+        };
+      };
+
+      await dbMod.PineDatabase.loadAll();
+      assert.ok(
+        execSqls.some(
+          (sql) =>
+            sql.includes('PRAGMA journal_mode = WAL;') &&
+            sql.includes('PRAGMA synchronous = NORMAL;')
+        ),
+        'PineDatabase must set PRAGMA synchronous = NORMAL with WAL'
+      );
+
+      const pod: Podcast = {
+        id: 'pod_1',
+        feedUrl: 'https://feeds.example.com/pod1.xml',
+        title: 'Show One',
+        author: 'Host',
+        description: 'Desc',
+        artworkUrl: 'https://cdn.example.com/art.jpg',
+        categories: [],
+        explicit: false,
+        lastRefreshedAt: 1000,
+        subscribedAt: 1000,
+        updatedAt: 0,
+        settings: { ...DEFAULT_PODCAST_SETTINGS },
+      };
+      const epBase = (id: string, title: string): Episode => ({
+        id,
+        podcastId: 'pod_1',
+        guid: id,
+        title,
+        description: 'Episode desc',
+        pubDate: 1_700_000_000_000,
+        durationMs: 3600_000,
+        positionMs: 0,
+        mediaUrl: `https://cdn.example.com/${id}.mp3`,
+        mediaType: 'audio',
+        mimeType: 'audio/mpeg',
+        fileSizeBytes: 50_000_000,
+        explicit: false,
+        isPlayed: false,
+        isStarred: false,
+        downloadStatus: 'not_downloaded',
+        downloadProgress: 0,
+        chapters: [],
+        bookmarks: [],
+        isArchived: false,
+        updatedAt: 0,
+        addedAt: 1000,
+      });
+
+      await dbMod.PineDatabase.upsertPodcast(pod);
+      const eps = [epBase('ep_1', 'One'), epBase('ep_2', 'Two'), epBase('ep_3', 'Three')];
+      await dbMod.PineDatabase.upsertEpisodesBatch(eps);
+
+      // Re-running upsertRefreshedEpisodesBatch with identical metadata should skip ALL writes!
+      const txBefore = exclusiveTxCount;
+      const runsBefore = runSqls.length;
+      await dbMod.PineDatabase.upsertRefreshedEpisodesBatch(eps);
+      assert.equal(exclusiveTxCount, txBefore, 'unchanged refresh batch must not open a write tx');
+      assert.equal(runSqls.length, runsBefore, 'unchanged refresh batch must issue 0 INSERT/UPDATE statements');
+
+      // Modifying only ep_2 should write ONLY ep_2 (1 statement, not 3)
+      const modified = [eps[0], { ...eps[1], title: 'Two (Updated)' }, eps[2]];
+      await dbMod.PineDatabase.upsertRefreshedEpisodesBatch(modified);
+      assert.equal(exclusiveTxCount, txBefore + 1);
+      assert.equal(runSqls.length, runsBefore + 1);
+
+      // addLog prunes diagnostic_logs only on every 25th insert
+      const deleteCount = () =>
+        runSqls.filter((s) => s.startsWith('DELETE FROM diagnostic_logs')).length;
+      const delBefore = deleteCount();
+      for (let i = 1; i <= 24; i++) {
+        await dbMod.PineDatabase.addLog({
+          id: `log_${i}`,
+          timestamp: 1000 + i,
+          level: 'info',
+          category: 'Test',
+          message: `msg ${i}`,
+        });
+      }
+      assert.equal(deleteCount(), delBefore, 'first 24 log inserts must not trigger LIMIT 200 prune');
+      await dbMod.PineDatabase.addLog({
+        id: 'log_25',
+        timestamp: 1025,
+        level: 'info',
+        category: 'Test',
+        message: 'msg 25',
+      });
+      assert.equal(deleteCount(), delBefore + 1, '25th log insert triggers batched prune');
+
+      // kv_store persistence for smartSpeedSavedSeconds, cloud_backup_meta, and v4v_check_cache
+      await dbMod.PineDatabase.saveSmartSpeedSavedSeconds(420);
+      await dbMod.PineDatabase.saveCloudBackupMeta({
+        settings: 9001,
+        episodes: 9002,
+        podcasts: 9003,
+        playlists: 9004,
+      });
+      await dbMod.PineDatabase.saveV4vCheckCache({
+        feedCheckedAt: { pod_1: 123456 },
+        dirNegativeAt: { 'https://feeds.example.com/pod1.xml': 654321 },
+      });
+
+      const hydrated = await dbMod.PineDatabase.loadAll();
+      assert.equal(hydrated.smartSpeedSavedSeconds, 420);
+      assert.equal(hydrated.settings.cloudBackup.episodes.lastBackedUpAt, 9002);
+      assert.equal(hydrated.v4vCheckCache.feedCheckedAt.pod_1, 123456);
+      assert.equal(
+        hydrated.v4vCheckCache.dirNegativeAt['https://feeds.example.com/pod1.xml'],
+        654321
+      );
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+describe('Battery audit: PearSyncClient suspend/resume/terminate & shared DownloadManager stall sweep', () => {
+  it('PearSyncClient sends suspend/resume IPC commands and cleanly terminates the Bare worklet', async () => {
+    const sent: Record<string, unknown>[] = [];
+    let terminateCalls = 0;
+    class FakeBareIpc extends EventEmitter {
+      write(buf: Uint8Array) {
+        const line = Buffer.from(buf).toString('utf8').trim();
+        if (line) sent.push(JSON.parse(line) as Record<string, unknown>);
+      }
+      async terminate() {
+        terminateCalls += 1;
+        return 0;
+      }
+    }
+    const ipc = new FakeBareIpc();
+
+    const mod = loadRuntimeTsModule('src/engine/sync/pearSyncClient.ts', {
+      'expo-bare-kit/workers/workers/pear-sync': {
+        default: { start: async () => ({ ipc }) },
+      },
+      'suffix:downloads/downloadManager': {
+        getPearStoragePath: () => '/tmp/pear-test',
+      },
+    }) as {
+      pearSyncClient: {
+        start: (p: {
+          syncKey: string;
+          deviceId: string;
+          snapshot: PearSyncSnapshot;
+        }) => Promise<boolean>;
+        suspend: () => void;
+        resume: () => void;
+        terminate: () => Promise<void>;
+        isSessionActive: () => boolean;
+        isSuspended: () => boolean;
+      };
+    };
+
+    const snap: PearSyncSnapshot = {
+      version: 1,
+      deviceId: 'dev_1',
+      generatedAt: 1000,
+      subscriptions: {},
+      episodes: {},
+      playlists: {},
+    };
+
+    const started = await mod.pearSyncClient.start({
+      syncKey: 'sync-key-123',
+      deviceId: 'dev_1',
+      snapshot: snap,
+    });
+    assert.equal(started, true);
+    assert.equal(mod.pearSyncClient.isSessionActive(), true);
+    assert.equal(mod.pearSyncClient.isSuspended(), false);
+
+    mod.pearSyncClient.suspend();
+    assert.equal(mod.pearSyncClient.isSuspended(), true);
+    mod.pearSyncClient.suspend(); // duplicate suspend is a no-op
+    assert.equal(sent.filter((m) => m.type === 'suspend').length, 1);
+
+    mod.pearSyncClient.resume();
+    assert.equal(mod.pearSyncClient.isSuspended(), false);
+    assert.equal(sent.filter((m) => m.type === 'resume').length, 1);
+
+    await mod.pearSyncClient.terminate();
+    assert.equal(mod.pearSyncClient.isSessionActive(), false);
+    assert.equal(terminateCalls, 1);
+    assert.ok(sent.some((m) => m.type === 'stop'));
+  });
+
+  it('DeepSeek H1 & GLM L-2: PearSyncClient re-asserts active session on searching/connected and clears stale rxBytes on stop/start', async () => {
+    const sent: Record<string, unknown>[] = [];
+    const statuses: string[] = [];
+    class FakeBareIpc extends EventEmitter {
+      write(buf: Uint8Array) {
+        const line = Buffer.from(buf).toString('utf8').trim();
+        if (line) sent.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    }
+    const ipc = new FakeBareIpc();
+
+    const mod = loadRuntimeTsModule('src/engine/sync/pearSyncClient.ts', {
+      'expo-bare-kit/workers/workers/pear-sync': {
+        default: { start: async () => ({ ipc }) },
+      },
+      'suffix:downloads/downloadManager': {
+        getPearStoragePath: () => '/tmp/pear-test',
+      },
+    }) as {
+      pearSyncClient: {
+        setListeners: (e: {
+          onStatus: (s: string, peers: number) => void;
+          onRemoteSnapshot: () => void;
+        }) => void;
+        start: (p: {
+          syncKey: string;
+          deviceId: string;
+          snapshot: PearSyncSnapshot;
+        }) => Promise<boolean>;
+        stop: () => void;
+        suspend: () => void;
+        isSessionActive: () => boolean;
+        getState: () => { status: string; peerCount: number };
+      };
+    };
+
+    mod.pearSyncClient.setListeners({
+      onStatus: (s) => statuses.push(s),
+      onRemoteSnapshot: () => {},
+    });
+
+    const snap: PearSyncSnapshot = {
+      version: 1,
+      deviceId: 'dev_1',
+      generatedAt: 1000,
+      subscriptions: {},
+      episodes: {},
+      playlists: {},
+    };
+
+    await mod.pearSyncClient.start({ syncKey: 'k1', deviceId: 'dev_1', snapshot: snap });
+    // Even if a transient disconnected status arrives, a subsequent searching/connected frame re-asserts session active
+    ipc.emit('data', Buffer.from(`${JSON.stringify({ type: 'status', status: 'disconnected', peerCount: 0 })}\n`));
+    assert.equal(mod.pearSyncClient.isSessionActive(), false);
+    ipc.emit('data', Buffer.from(`${JSON.stringify({ type: 'status', status: 'searching', peerCount: 0 })}\n`));
+    assert.equal(mod.pearSyncClient.isSessionActive(), true);
+    mod.pearSyncClient.suspend();
+    assert.equal(sent.filter((m) => m.type === 'suspend').length, 1);
+
+    // Emit a truncated partial JSON chunk, then explicitly stop()
+    ipc.emit('data', Buffer.from('{"type":"status","status":"con'));
+    mod.pearSyncClient.stop();
+    assert.equal(mod.pearSyncClient.isSessionActive(), false);
+
+    // Stale in-flight searching frame while explicitly stopped must NOT revive session or status
+    ipc.emit('data', Buffer.from(`${JSON.stringify({ type: 'status', status: 'searching', peerCount: 0 })}\n`));
+    assert.equal(mod.pearSyncClient.isSessionActive(), false);
+    assert.equal(mod.pearSyncClient.getState().status, 'disconnected');
+
+    // Restarting after stop() must cleanly parse the very first frame (rxBytes was cleared)
+    await mod.pearSyncClient.start({ syncKey: 'k1', deviceId: 'dev_1', snapshot: snap });
+    ipc.emit('data', Buffer.from(`${JSON.stringify({ type: 'status', status: 'connected', peerCount: 2 })}\n`));
+    assert.equal(mod.pearSyncClient.isSessionActive(), true);
+    assert.equal(mod.pearSyncClient.getState().status, 'connected');
+    assert.equal(mod.pearSyncClient.getState().peerCount, 2);
+  });
+
+  it('Carbon #4, DeepSeek L2, GLM L-3: usePineStore preserves live Pear positions, guards local switch re-entrancy, and resets chapter sleep state', () => {
+    const repoRoot = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(repoRoot, 'src/store/usePineStore.ts'), 'utf8');
+
+    // GLM L-3: setSleepTimer resets both chapterSleepArmed and lastChapterIdxForSleep
+    const sleepTimerStart = storeSrc.indexOf('setSleepTimer: (mode) => {');
+    assert.ok(sleepTimerStart !== -1, 'setSleepTimer must exist in usePineStore.ts');
+    const sleepTimerSlice = storeSrc.slice(sleepTimerStart, sleepTimerStart + 700);
+    assert.ok(sleepTimerSlice.includes('chapterSleepArmed = false;'), 'setSleepTimer resets chapterSleepArmed');
+    assert.ok(
+      sleepTimerSlice.includes('lastChapterIdxForSleep = -1;'),
+      'setSleepTimer resets lastChapterIdxForSleep'
+    );
+
+    // DeepSeek L2: trySwitchCurrentToLocalFile guards re-entrant loadAndPlay calls with localSwitchInFlight
+    const switchStart = storeSrc.indexOf('const trySwitchCurrentToLocalFile = async');
+    assert.ok(switchStart !== -1, 'trySwitchCurrentToLocalFile must exist');
+    const switchSlice = storeSrc.slice(switchStart, switchStart + 3500);
+    assert.ok(switchSlice.includes("if (localSwitchInFlight) return 'fallback';"));
+    assert.ok(switchSlice.includes('localSwitchInFlight = true;'));
+    assert.ok(switchSlice.includes('localSwitchInFlight = false;'));
+
+    // Carbon #4: createPearSyncGroup, joinPearSyncGroup, and triggerPearSyncNow build snapshots with live position
+    for (const actionName of [
+      'createPearSyncGroup: async',
+      'joinPearSyncGroup: async',
+      'triggerPearSyncNow: async',
+    ]) {
+      const idx = storeSrc.indexOf(actionName);
+      assert.ok(idx !== -1, `${actionName} must exist`);
+      const slice = storeSrc.slice(idx, idx + 800);
+      assert.ok(
+        slice.includes('episodes: episodesWithLivePosition()'),
+        `${actionName} must pass episodesWithLivePosition() into buildLocalPearSnapshot`
+      );
+    }
+  });
+
+  it('downloadManager stall watchdog shares one 30s interval, avoids per-chunk setTimeout churn, and stops when idle', (t) => {
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+    let timeoutCalls = 0;
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+      timeoutCalls += 1;
+      return origSetTimeout(...args);
+    }) as typeof setTimeout;
+
+    try {
+      const dm = loadRuntimeTsModule('src/engine/downloads/downloadManager.ts', {
+        'expo-file-system': {
+          Directory: class {},
+          File: class {},
+          DownloadTask: class {},
+          Paths: { document: 'file:///tmp', cache: 'file:///tmp' },
+        },
+        'expo-network': {
+          getNetworkStateAsync: async () => ({ isConnected: true, isInternetReachable: true }),
+          addNetworkStateListener: () => ({ remove: () => {} }),
+        },
+        'expo-sharing': { isAvailableAsync: async () => false, shareAsync: async () => {} },
+      }) as {
+        createStallWatchdog: (onStall: () => void) => {
+          kick: () => void;
+          stop: () => void;
+          isStalled: () => boolean;
+        };
+        getActiveStallWatchdogCount: () => number;
+      };
+
+      let stalledA = 0;
+      let stalledB = 0;
+      const wA = dm.createStallWatchdog(() => {
+        stalledA += 1;
+      });
+      const wB = dm.createStallWatchdog(() => {
+        stalledB += 1;
+      });
+
+      wA.kick();
+      wB.kick();
+      assert.equal(dm.getActiveStallWatchdogCount(), 2);
+
+      // 100 rapid chunk kicks must allocate ZERO setTimeout timers!
+      for (let i = 0; i < 100; i++) {
+        wA.kick();
+        wB.kick();
+      }
+      assert.equal(timeoutCalls, 0);
+
+      // Keep wA alive while wB goes silent for 180s
+      for (let step = 0; step < 5; step++) {
+        t.mock.timers.tick(30_000);
+        wA.kick();
+      }
+      assert.equal(stalledA, 0);
+      assert.equal(stalledB, 0);
+
+      t.mock.timers.tick(30_000); // 180s elapsed for wB
+      assert.equal(stalledA, 0);
+      assert.equal(stalledB, 1);
+      assert.equal(wB.isStalled(), true);
+      assert.equal(dm.getActiveStallWatchdogCount(), 1);
+
+      wA.stop();
+      assert.equal(dm.getActiveStallWatchdogCount(), 0);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
   });
 });

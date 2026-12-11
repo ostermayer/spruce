@@ -8,11 +8,11 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router, useNavigation } from 'expo-router';
+import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { PineTheme, PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
-import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { GroupedSection, SettingsRow, useAppActive } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { EpisodeRow } from '../../components/EpisodeRow';
 import { EpisodeActionSheet } from '../../components/EpisodeActionSheet';
@@ -20,14 +20,14 @@ import {
   closeAllOpenSwipeRows,
   SwipeToDeleteRow,
 } from '../../components/SwipeToDeleteRow';
-import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionRules';
+import { clampSpeedForMediaType } from '../../engine/downloads/retentionRules';
 import {
   resolveEpisodeArtwork,
   resolvePodcastArtwork,
 } from '../../engine/utils/artwork';
 import { formatFileSize } from '../../engine/utils/formatters';
 import { requestDownloadNow } from '../../components/downloadNow';
-import { Episode, GlobalSettings, Podcast } from '../../models/types';
+import { Episode, Podcast, RowDensity } from '../../models/types';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 
 const ETA_CLOCK_INTERVAL_MS = 1000;
@@ -46,7 +46,9 @@ function formatEtaShort(remainingSeconds: number): string {
 interface DownloadedEpisodeRowProps {
   episode: Episode;
   podcast: Podcast | undefined;
-  settings: GlobalSettings;
+  defaultPlaybackSpeed: number;
+  showRemainingTime: boolean;
+  rowDensity: RowDensity;
   isCurrentEpisode: boolean;
   isPlaying: boolean;
   theme: PineTheme;
@@ -60,7 +62,9 @@ interface DownloadedEpisodeRowProps {
 const DownloadedEpisodeRow = React.memo(function DownloadedEpisodeRow({
   episode,
   podcast,
-  settings,
+  defaultPlaybackSpeed,
+  showRemainingTime,
+  rowDensity,
   isCurrentEpisode,
   isPlaying,
   theme,
@@ -71,9 +75,9 @@ const DownloadedEpisodeRow = React.memo(function DownloadedEpisodeRow({
 }: DownloadedEpisodeRowProps) {
   const episodeId = episode.id;
   const isImportedMedia = Boolean(podcast?.isImportedMedia);
-  const effectiveSpeed = useMemo(
-    () => resolveEffectivePlaybackRules(podcast, settings, episode.mediaType).playbackSpeed,
-    [podcast, settings, episode.mediaType]
+  const effectiveSpeed = clampSpeedForMediaType(
+    podcast?.settings.playbackSpeed ?? defaultPlaybackSpeed,
+    episode.mediaType
   );
   const handlePlay = useCallback(() => onPlay(episodeId), [onPlay, episodeId]);
   const handleDetails = useCallback(() => onDetails(episodeId), [onDetails, episodeId]);
@@ -90,9 +94,9 @@ const DownloadedEpisodeRow = React.memo(function DownloadedEpisodeRow({
       isPlaying={isPlaying}
       showPodcastInfo
       showDescription={false}
-      showRemainingTime={settings.showRemainingTime}
+      showRemainingTime={showRemainingTime}
       effectiveSpeed={effectiveSpeed}
-      density={settings.rowDensity}
+      density={rowDensity}
       theme={theme}
       swipeMode="download_only"
       onPressPlay={handlePlay}
@@ -115,9 +119,16 @@ const keyForEpisode = (ep: Episode) => ep.id;
  */
 export default function DownloadsTabScreen() {
   const navigation = useNavigation();
+  const isFocused = useIsFocused();
+  const appActive = useAppActive();
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
-  const settings = usePineStore((s) => s.settings);
+  const downloadQueuePaused = usePineStore((s) => s.settings.downloadQueuePaused);
+  const wifiOnlyDownloads = usePineStore((s) => s.settings.wifiOnlyDownloads);
+  const concurrentDownloads = usePineStore((s) => s.settings.concurrentDownloads);
+  const defaultPlaybackSpeed = usePineStore((s) => s.settings.defaultPlaybackSpeed);
+  const showRemainingTime = usePineStore((s) => s.settings.showRemainingTime);
+  const rowDensity = usePineStore((s) => s.settings.rowDensity);
   // Only what the rows need: the status tick replaces the whole playback slice 4x per second.
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
   const isPlaying = usePineStore((s) => s.playback.isPlaying);
@@ -133,7 +144,7 @@ export default function DownloadsTabScreen() {
   const deleteDownload = usePineStore((s) => s.deleteDownload);
   const deleteImportedEpisode = usePineStore((s) => s.deleteImportedEpisode);
   const toggleDownloadQueuePaused = usePineStore((s) => s.toggleDownloadQueuePaused);
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
 
   const [editModeRequested, setEditModeRequested] = useState(false);
@@ -158,16 +169,16 @@ export default function DownloadsTabScreen() {
   // Kickstart queued transfers if screen is opened with idle slots & queue active
   useEffect(() => {
     if (
-      !settings.downloadQueuePaused &&
+      !downloadQueuePaused &&
       queuedDownloads.length > 0 &&
-      activeDownloads.length < Math.max(1, settings.concurrentDownloads)
+      activeDownloads.length < Math.max(1, concurrentDownloads)
     ) {
       drainQueuedDownloads().catch(() => {});
     }
   }, [
-    settings.downloadQueuePaused,
-    settings.wifiOnlyDownloads,
-    settings.concurrentDownloads,
+    downloadQueuePaused,
+    wifiOnlyDownloads,
+    concurrentDownloads,
     queuedDownloads.length,
     activeDownloads.length,
     drainQueuedDownloads,
@@ -217,13 +228,18 @@ export default function DownloadsTabScreen() {
   // Edit mode ends by itself once the queue is empty.
   const editMode = editModeRequested && hasQueueItems;
 
-  // Clock for the ETA labels; ticks only while a transfer runs.
+  // Clock for the ETA labels; ticks only while focused, foregrounded, and actively downloading.
   const hasActiveDownloads = activeDownloads.length > 0;
+  const shouldTickEta = isFocused && appActive && hasActiveDownloads;
   useEffect(() => {
-    if (!hasActiveDownloads) return;
+    if (!shouldTickEta) return;
+    const immediate = setTimeout(() => setNowMs(Date.now()), 0);
     const timer = setInterval(() => setNowMs(Date.now()), ETA_CLOCK_INTERVAL_MS);
-    return () => clearInterval(timer);
-  }, [hasActiveDownloads]);
+    return () => {
+      clearTimeout(immediate);
+      clearInterval(timer);
+    };
+  }, [shouldTickEta]);
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -292,7 +308,9 @@ export default function DownloadsTabScreen() {
         <DownloadedEpisodeRow
           episode={item}
           podcast={podcastsById[item.podcastId]}
-          settings={settings}
+          defaultPlaybackSpeed={defaultPlaybackSpeed}
+          showRemainingTime={showRemainingTime}
+          rowDensity={rowDensity}
           isCurrentEpisode={isCurrent}
           isPlaying={isCurrent && isPlaying}
           theme={theme}
@@ -307,7 +325,9 @@ export default function DownloadsTabScreen() {
       currentEpisodeId,
       isPlaying,
       podcastsById,
-      settings,
+      defaultPlaybackSpeed,
+      showRemainingTime,
+      rowDensity,
       theme,
       handlePlay,
       handleDetails,
@@ -327,7 +347,7 @@ export default function DownloadsTabScreen() {
           accessibilityRole="button"
         >
           <Text style={[styles.pauseTopText, { color: theme.colors.accent }]}>
-            {settings.downloadQueuePaused
+            {downloadQueuePaused
               ? 'Resume Download Queue'
               : 'Pause Download Queue'}
           </Text>
@@ -483,7 +503,7 @@ export default function DownloadsTabScreen() {
                 const pod = podcastsById[ep.podcastId];
                 const artUri = resolveEpisodeArtwork(ep, pod);
                 const podcastArtUri = resolvePodcastArtwork(pod);
-                const queueStatusLabel = settings.downloadQueuePaused
+                const queueStatusLabel = downloadQueuePaused
                   ? 'Paused'
                   : networkBlockKind === 'offline'
                     ? 'Offline'

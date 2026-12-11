@@ -103,23 +103,22 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   onRemoveFromPlaylist,
   reorderControls,
 }: EpisodeRowProps) {
-  const liveProgress = usePineStore((s) => s.downloadProgressById[episode.id]);
+  const liveProgress = usePineStore((s) =>
+    episode.downloadStatus === 'downloading'
+      ? s.downloadProgressById[episode.id]
+      : undefined
+  );
   const isSilentStreamCache = usePineStore((s) =>
     Boolean(s.silentStreamCacheById[episode.id])
   );
-  const storeListSize = usePineStore((s) => s.settings.episodeListSize ?? 2);
-  const downloadEpisode = usePineStore((s) => s.downloadEpisode);
-  const deleteDownload = usePineStore((s) => s.deleteDownload);
-  const dismissEpisode = usePineStore((s) => s.dismissEpisode);
-  const deleteImportedEpisode = usePineStore((s) => s.deleteImportedEpisode);
-  const cancelDownload = usePineStore((s) => s.cancelDownload);
-  const toggleEpisodeStarred = usePineStore((s) => s.toggleEpisodeStarred);
+  const activeListSize = usePineStore((s) =>
+    listSize !== undefined ? listSize : (s.settings.episodeListSize ?? 2)
+  );
   // Older than the subscription and untouched: shown without the unplayed dot.
   const isBacklog = usePineStore((s) =>
     isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes))
   );
   const isArchivedCopy = useIsArchivedCopy(episode, podcast);
-  const activeListSize = listSize !== undefined ? listSize : storeListSize;
   const downloadProgress =
     liveProgress !== undefined ? liveProgress : episode.downloadProgress;
 
@@ -138,8 +137,9 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   );
 
   const handleSwipeAction = useCallback(() => {
+    const store = usePineStore.getState();
     if (swipeConfig.kind === 'cancel') {
-      cancelDownload(episode.id);
+      store.cancelDownload(episode.id);
       return;
     }
     if (swipeConfig.kind === 'remove_from_playlist') {
@@ -147,7 +147,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       return;
     }
     if (swipeConfig.kind === 'unstar') {
-      toggleEpisodeStarred(episode.id).catch(() => {});
+      store.toggleEpisodeStarred(episode.id).catch(() => {});
       return;
     }
     if (swipeConfig.kind === 'delete_imported') {
@@ -159,14 +159,18 @@ export const EpisodeRow = React.memo(function EpisodeRow({
           {
             text: 'Delete',
             style: 'destructive',
-            onPress: () => deleteImportedEpisode(episode.id).catch(() => {}),
+            onPress: () =>
+              usePineStore
+                .getState()
+                .deleteImportedEpisode(episode.id)
+                .catch(() => {}),
           },
         ]
       );
       return;
     }
     if (swipeConfig.kind === 'delete_episode') {
-      dismissEpisode(episode.id).catch((err) =>
+      store.dismissEpisode(episode.id).catch((err) =>
         Alert.alert(
           'Cannot Delete Episode',
           err instanceof Error ? err.message : String(err)
@@ -175,30 +179,23 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       return;
     }
     if (swipeConfig.kind === 'delete') {
-      deleteDownload(episode.id).catch((err) =>
+      store.deleteDownload(episode.id).catch((err) =>
         Alert.alert(
           'Cannot Delete Download',
           err instanceof Error ? err.message : String(err)
         )
       );
     }
-  }, [
-    swipeConfig.kind,
-    episode.id,
-    episode.title,
-    cancelDownload,
-    onRemoveFromPlaylist,
-    toggleEpisodeStarred,
-    deleteImportedEpisode,
-    dismissEpisode,
-    deleteDownload,
-  ]);
+  }, [swipeConfig.kind, episode.id, episode.title, onRemoveFromPlaylist]);
 
   const handleDownloadGlyphPress = useCallback(() => {
     if (episode.downloadStatus === 'downloaded') {
       onOpenMenu();
     } else if (isSilentStreamCache) {
-      downloadEpisode(episode.id, { automatic: false }).catch(() => {});
+      usePineStore
+        .getState()
+        .downloadEpisode(episode.id, { automatic: false })
+        .catch(() => {});
     } else {
       onPressDownloadAction();
     }
@@ -207,7 +204,6 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     episode.id,
     isSilentStreamCache,
     onOpenMenu,
-    downloadEpisode,
     onPressDownloadAction,
   ]);
 

@@ -118,15 +118,15 @@ try {
           const { usePineStore } = require('../../store/usePineStore') as {
             usePineStore: {
               getState: () => {
-                initialize: () => Promise<void>;
-                refreshDuePodcasts: () => Promise<unknown>;
+                initialize: (options?: { headless?: boolean }) => Promise<void>;
+                refreshDuePodcasts: (options?: { headless?: boolean }) => Promise<unknown>;
                 drainQueuedDownloads: () => Promise<void>;
               };
             };
           };
           const store = usePineStore.getState();
-          await store.initialize();
-          await store.refreshDuePodcasts();
+          await store.initialize({ headless: true });
+          await store.refreshDuePodcasts({ headless: true });
           await store.drainQueuedDownloads();
         }
         return BackgroundTask.BackgroundTaskResult.Success;

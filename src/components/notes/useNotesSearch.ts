@@ -19,6 +19,27 @@ import { appendRelated } from '../../engine/search/localSearch';
 import { superSearchNoteHits } from '../../engine/search/superSearchNotes';
 import { useSuperSearchTerms } from '../useSuperSearch';
 
+/** Merges local `My Notes` matches alongside Spruce/AI hits without duplicating episode keys. */
+export function mergePersonalSearchHits(
+  primaryHits: readonly NoteSearchHit[],
+  personalHits: readonly NoteSearchHit[],
+  limit = 30
+): NoteSearchHit[] {
+  if (personalHits.length === 0) return [...primaryHits];
+  const seenKeys = new Set(primaryHits.map((h) => h.note.episodeKey));
+  const out = [...primaryHits];
+  const maxPersonalExtra = Math.max(10, limit - primaryHits.length);
+  let added = 0;
+  for (const hit of personalHits) {
+    if (added >= maxPersonalExtra) break;
+    if (seenKeys.has(hit.note.episodeKey)) continue;
+    seenKeys.add(hit.note.episodeKey);
+    out.push(hit);
+    added += 1;
+  }
+  return out;
+}
+
 /** Encapsulates instant local search, Super Search, and paid AI hybrid search for Notes. */
 export function useNotesSearch(notes: EpisodeNote[]) {
   const episodes = usePineStore((s) => s.episodes);
@@ -55,6 +76,22 @@ export function useNotesSearch(notes: EpisodeNote[]) {
     return collectEpisodeBookmarksMap();
   }, [episodes, podcasts]);
 
+  const personalLocalHits = useMemo<NoteSearchHit[]>(() => {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const matchedPersonal = searchPersonalNotes(Object.values(personalNotes), trimmed);
+    return matchedPersonal.map((p) => {
+      const existingNote = notesByKey[p.episodeKey];
+      return {
+        note: existingNote ?? personalNoteAsSearchEpisodeNote(p),
+        score: 1,
+        matchReason: 'Matched in My Notes',
+        matchedQuote: personalNoteMatchSnippet(p, trimmed),
+        source: 'local',
+      };
+    });
+  }, [personalNotes, notesByKey, query]);
+
   const instantLocalHits = useMemo<NoteSearchHit[]>(() => {
     const trimmed = query.trim();
     if (!trimmed) return [];
@@ -62,27 +99,8 @@ export function useNotesSearch(notes: EpisodeNote[]) {
       limit: 30,
       bookmarksByEpisodeKey: bookmarksMap,
     });
-    const matchedPersonal = searchPersonalNotes(Object.values(personalNotes), trimmed);
-    if (matchedPersonal.length === 0) return spruceHits;
-
-    const seenKeys = new Set(spruceHits.map((h) => h.note.episodeKey));
-    const remainingSlots = Math.max(0, 30 - spruceHits.length);
-    const extra: NoteSearchHit[] = [];
-    for (const p of matchedPersonal) {
-      if (extra.length >= remainingSlots) break;
-      if (seenKeys.has(p.episodeKey)) continue;
-      seenKeys.add(p.episodeKey);
-      const existingNote = notesByKey[p.episodeKey];
-      extra.push({
-        note: existingNote ?? personalNoteAsSearchEpisodeNote(p),
-        score: 1,
-        matchReason: 'Matched in My Notes',
-        matchedQuote: personalNoteMatchSnippet(p, trimmed),
-        source: 'local',
-      });
-    }
-    return [...spruceHits, ...extra];
-  }, [readyNotes, personalNotes, notesByKey, query, bookmarksMap]);
+    return mergePersonalSearchHits(spruceHits, personalLocalHits, 30);
+  }, [readyNotes, personalLocalHits, query, bookmarksMap]);
 
   const superSearchTerms = useSuperSearchTerms(
     query,
@@ -160,11 +178,13 @@ export function useNotesSearch(notes: EpisodeNote[]) {
   const activeSearchHits = useMemo<NoteSearchHit[]>(() => {
     if (!isSearching) return [];
     if (activeHybridResult && activeHybridResult.mode !== 'local') {
-      return activeHybridResult.hits;
+      return mergePersonalSearchHits(activeHybridResult.hits, personalLocalHits, 30);
     }
-    const direct = activeHybridResult?.hits ?? instantLocalHits;
-    return appendRelated(direct, superSearchHits, (hit) => hit.note.id).map((t) => t.item);
-  }, [isSearching, activeHybridResult, instantLocalHits, superSearchHits]);
+    const direct = activeHybridResult
+      ? mergePersonalSearchHits(activeHybridResult.hits, personalLocalHits, 30)
+      : instantLocalHits;
+    return appendRelated(direct, superSearchHits, (hit) => hit.note.episodeKey).map((t) => t.item);
+  }, [isSearching, activeHybridResult, instantLocalHits, personalLocalHits, superSearchHits]);
 
   const activeAllTopics = useMemo<string[]>(() => {
     if (!isSearching) return [];

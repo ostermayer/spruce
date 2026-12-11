@@ -12,7 +12,7 @@
  */
 const { VOICE_BOOST_DSP_C } = require('./voiceBoostDsp');
 
-const MARKER = 'PINE_VOICE_BOOST_DSP_V6';
+const MARKER = 'PINE_VOICE_BOOST_DSP_V7';
 
 const lines = (...rows) => `${rows.join('\n')}\n`;
 

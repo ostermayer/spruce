@@ -11,7 +11,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { router, useFocusEffect, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import {
@@ -23,14 +23,24 @@ import {
   isBacklogEpisode,
   nextPlayedForToggle,
 } from '../../engine/library/backlog';
-import { usePineTheme } from '../../theme/theme';
-import { EpisodeBookmark, TranscriptCue } from '../../models/types';
+import { PineTheme, usePineTheme } from '../../theme/theme';
+import { Chapter, Episode, EpisodeBookmark, TranscriptCue } from '../../models/types';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { BoostZapModal } from '../../components/BoostZapModal';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
-import { confirmAction, SegmentedBar } from '../../components/DowncastUI';
+import {
+  confirmAction,
+  findEpisodeById,
+  findPodcastById,
+  SegmentedBar,
+  useAppActive,
+} from '../../components/DowncastUI';
 import { ShowNotesView } from '../../components/ShowNotesView';
-import { useShowNotes } from '../../components/useShowNotes';
+import {
+  activeShowNoteTimestampIndex,
+  parseShowNotes,
+  showNoteTimestamps,
+} from '../../engine/utils/showNotesDocument';
 import { fetchTranscriptCues } from '../../engine/parser/feedParser';
 import {
   findActiveChapterIndex,
@@ -63,28 +73,389 @@ import { useReadableContentStyle } from '../../components/safeLayout';
 
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
 
+const EpisodeShowNotesSection = React.memo(function EpisodeShowNotesSection({
+  episode,
+  isCurrent,
+  theme,
+  onJumpToTimestamp,
+}: {
+  episode: Episode;
+  isCurrent: boolean;
+  theme: PineTheme;
+  onJumpToTimestamp: (ms: number) => void;
+}) {
+  const notes = useMemo(
+    () => parseShowNotes(episode.descriptionHtml, episode.description ?? '', episode.durationMs),
+    [episode.descriptionHtml, episode.description, episode.durationMs]
+  );
+  const timestamps = useMemo(() => showNoteTimestamps(notes), [notes]);
+  const activeTimestampIndex = usePineStore((s) => {
+    if (!isCurrent || timestamps.length === 0) return -1;
+    return activeShowNoteTimestampIndex(timestamps, s.playback.positionMs);
+  });
+
+  const textStyle = useMemo(
+    () => [styles.notesText, { color: theme.colors.text }],
+    [theme.colors.text]
+  );
+  const linkStyle = useMemo(
+    () => ({ color: theme.colors.accent, textDecorationLine: 'underline' as const }),
+    [theme.colors.accent]
+  );
+  const timestampStyle = useMemo(
+    () => ({ color: theme.colors.accent, fontWeight: '700' as const }),
+    [theme.colors.accent]
+  );
+  const activeTimestampStyle = useMemo(
+    () => ({
+      backgroundColor: theme.colors.surfaceHighlight,
+      color: theme.colors.text,
+      fontWeight: '700' as const,
+    }),
+    [theme.colors.surfaceHighlight, theme.colors.text]
+  );
+
+  const handleOpenUrl = useCallback((url: string) => {
+    Linking.openURL(url).catch(() => {});
+  }, []);
+
+  const handleTimestampPress = useCallback(
+    (ms: number) => {
+      onJumpToTimestamp(ms);
+    },
+    [onJumpToTimestamp]
+  );
+
+  return (
+    <View style={styles.bodyPad}>
+      {notes.blocks.length === 0 ? (
+        <Text style={{ color: theme.colors.textSecondary }}>
+          No show notes available for this episode.
+        </Text>
+      ) : (
+        <ShowNotesView
+          notes={notes}
+          activeTimestampIndex={activeTimestampIndex}
+          textStyle={textStyle}
+          linkStyle={linkStyle}
+          timestampStyle={timestampStyle}
+          activeTimestampStyle={activeTimestampStyle}
+          onOpenUrl={handleOpenUrl}
+          onTimestampPress={handleTimestampPress}
+        />
+      )}
+    </View>
+  );
+});
+
+const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
+  sortedChapters,
+  episodePositionMs,
+  isCurrent,
+  isPlaying,
+  theme,
+  onJumpToTimestamp,
+  detailScrollRef,
+  chaptersContainerYRef,
+  userDraggingScrollRef,
+  scrollPausedUntilRef,
+}: {
+  sortedChapters: Chapter[];
+  episodePositionMs: number;
+  isCurrent: boolean;
+  isPlaying: boolean;
+  theme: PineTheme;
+  onJumpToTimestamp: (ms: number) => void;
+  detailScrollRef: React.RefObject<ComponentRef<typeof ScrollView> | null>;
+  chaptersContainerYRef: React.MutableRefObject<number>;
+  userDraggingScrollRef: React.MutableRefObject<boolean>;
+  scrollPausedUntilRef: React.MutableRefObject<number>;
+}) {
+  const chapterRowOffsetsRef = useRef<Record<number, number>>({});
+
+  const activeChapterIdx = usePineStore((s) => {
+    if (sortedChapters.length === 0) return -1;
+    const posMs = isCurrent ? s.playback.positionMs : episodePositionMs;
+    return isCurrent || posMs > 0
+      ? findActiveChapterIndex(sortedChapters, posMs)
+      : -1;
+  });
+
+  useEffect(() => {
+    scrollPausedUntilRef.current = 0;
+  }, [scrollPausedUntilRef]);
+
+  useEffect(() => {
+    if (activeChapterIdx < 0) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const attempt = () => {
+      if (cancelled) return;
+      if (userDraggingScrollRef.current) {
+        timer = setTimeout(attempt, 400);
+        return;
+      }
+      const waitMs = scrollPausedUntilRef.current - Date.now();
+      if (waitMs > 0) {
+        timer = setTimeout(attempt, waitMs + 50);
+        return;
+      }
+      const rowY = chapterRowOffsetsRef.current[activeChapterIdx];
+      if (typeof rowY === 'number') {
+        const targetY = Math.max(0, chaptersContainerYRef.current + rowY - 120);
+        detailScrollRef.current?.scrollTo({ y: targetY, animated: true });
+      }
+    };
+    timer = setTimeout(attempt, 90);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [
+    activeChapterIdx,
+    detailScrollRef,
+    chaptersContainerYRef,
+    userDraggingScrollRef,
+    scrollPausedUntilRef,
+  ]);
+
+  return (
+    <View
+      onLayout={(e) => {
+        chaptersContainerYRef.current = e.nativeEvent.layout.y;
+      }}
+    >
+      {sortedChapters.length === 0 ? (
+        <View style={styles.emptyTab}>
+          <Ionicons name="list-outline" size={28} color={theme.colors.textTertiary} />
+          <Text style={{ color: theme.colors.textSecondary, marginTop: 8 }}>
+            No embedded or timestamped chapters found for this episode.
+          </Text>
+        </View>
+      ) : (
+        sortedChapters.map((ch, idx) => {
+          const isActive = idx === activeChapterIdx;
+          return (
+            <TouchableOpacity
+              key={`${ch.id}_${idx}`}
+              onLayout={(e) => {
+                chapterRowOffsetsRef.current[idx] = e.nativeEvent.layout.y;
+              }}
+              onPress={() => onJumpToTimestamp(ch.startMs)}
+              style={[
+                styles.chapterRow,
+                {
+                  borderBottomColor: theme.colors.separator,
+                  backgroundColor: isActive
+                    ? theme.colors.surfaceHighlight
+                    : 'transparent',
+                  borderLeftWidth: 3,
+                  borderLeftColor: isActive ? theme.colors.accent : 'transparent',
+                  paddingLeft: 13,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityState={{ selected: isActive }}
+            >
+              <View style={{ width: 22, alignItems: 'center', justifyContent: 'center' }}>
+                {isActive ? (
+                  <Ionicons
+                    name={isCurrent && isPlaying ? 'volume-high' : 'play'}
+                    size={15}
+                    color={theme.colors.accent}
+                  />
+                ) : (
+                  <Text
+                    style={[
+                      styles.chapterNum,
+                      {
+                        color: theme.colors.textTertiary,
+                        fontVariant: ['tabular-nums'],
+                      },
+                    ]}
+                  >
+                    {idx + 1}
+                  </Text>
+                )}
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[
+                    styles.chapterTitle,
+                    {
+                      color: theme.colors.text,
+                      fontWeight: isActive ? '700' : '500',
+                    },
+                  ]}
+                >
+                  {ch.title}
+                </Text>
+                {ch.href ? (
+                  <TouchableOpacity
+                    onPress={(e) => {
+                      e.stopPropagation();
+                      Linking.openURL(ch.href!).catch(() => {});
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: theme.colors.accent,
+                        fontSize: 12,
+                        marginTop: 2,
+                        textDecorationLine: 'underline',
+                      }}
+                    >
+                      {ch.href}
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+              <Text
+                style={[
+                  styles.chapterTime,
+                  {
+                    color: isActive
+                      ? theme.colors.accent
+                      : theme.colors.textSecondary,
+                  },
+                ]}
+              >
+                {formatTimeMs(ch.startMs)}
+              </Text>
+            </TouchableOpacity>
+          );
+        })
+      )}
+    </View>
+  );
+});
+
+const EpisodeTranscriptList = React.memo(function EpisodeTranscriptList({
+  cues,
+  theme,
+  onJumpToTimestamp,
+}: {
+  cues: TranscriptCue[];
+  theme: PineTheme;
+  onJumpToTimestamp: (ms: number) => void;
+}) {
+  return (
+    <>
+      {cues.map((cue, idx) => (
+        <TouchableOpacity
+          key={idx}
+          onPress={() => onJumpToTimestamp(cue.startMs)}
+          style={[
+            styles.cueRow,
+            { borderBottomColor: theme.colors.separator },
+          ]}
+        >
+          <View style={styles.cueHeader}>
+            <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: '700' }}>
+              {formatTimeMs(cue.startMs)}
+            </Text>
+            {cue.speaker ? (
+              <Text style={{ color: theme.colors.textSecondary, fontSize: 12, fontWeight: '600' }}>
+                {cue.speaker}
+              </Text>
+            ) : null}
+          </View>
+          <Text style={{ color: theme.colors.text, fontSize: 14, lineHeight: 20 }}>
+            {cue.text}
+          </Text>
+        </TouchableOpacity>
+      ))}
+    </>
+  );
+});
+
+const EpisodeBookmarkComposer = React.memo(function EpisodeBookmarkComposer({
+  episodeId,
+  episodePositionMs,
+  isCurrent,
+  theme,
+}: {
+  episodeId: string;
+  episodePositionMs: number;
+  isCurrent: boolean;
+  theme: PineTheme;
+}) {
+  const [bookmarkNote, setBookmarkNote] = useState('');
+  const placeholderSec = usePineStore((s) =>
+    isCurrent
+      ? Math.floor(Math.max(0, s.playback.positionMs) / 1000)
+      : Math.floor(Math.max(0, episodePositionMs) / 1000)
+  );
+
+  const handleAddBookmark = useCallback(async () => {
+    const state = usePineStore.getState();
+    const posMs =
+      isCurrent && state.playback.currentEpisodeId === episodeId
+        ? state.playback.positionMs
+        : episodePositionMs;
+    await state.addBookmark(
+      episodeId,
+      posMs,
+      bookmarkNote || `Bookmark at ${formatTimeMs(posMs)}`
+    );
+    setBookmarkNote('');
+  }, [bookmarkNote, episodeId, episodePositionMs, isCurrent]);
+
+  return (
+    <View style={styles.bookmarkComposer}>
+      <TextInput
+        value={bookmarkNote}
+        onChangeText={setBookmarkNote}
+        placeholder={`Add note at ${formatTimeMs(placeholderSec * 1000)}…`}
+        placeholderTextColor={theme.colors.textTertiary}
+        style={[
+          styles.bookmarkInput,
+          {
+            color: theme.colors.text,
+            backgroundColor: theme.colors.surfaceElevated,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      />
+      <TouchableOpacity
+        onPress={handleAddBookmark}
+        style={[styles.bookmarkAddBtn, { backgroundColor: theme.colors.accent }]}
+      >
+        <Text style={{ color: theme.colors.accentText, fontWeight: '700' }}>
+          Save
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
+});
+
 export default function EpisodeDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const episodeId = safeDecodeParam(id);
+  const isFocused = useIsFocused();
+  const appActive = useAppActive();
 
-  const episode = usePineStore((s) => s.episodes.find((e) => e.id === episodeId));
+  const episode = usePineStore((s) => findEpisodeById(s.episodes, episodeId));
   const isSilentStreamCache = usePineStore((s) =>
     Boolean(s.silentStreamCacheById[episodeId])
   );
-  const podcast = usePineStore((s) =>
-    episode ? s.podcasts.find((p) => p.id === episode.podcastId) : undefined
-  );
-  const settings = usePineStore((s) => s.settings);
-  const playback = usePineStore((s) => s.playback);
+  const podcast = usePineStore((s) => {
+    const ep = findEpisodeById(s.episodes, episodeId);
+    return ep ? findPodcastById(s.podcasts, ep.podcastId) : undefined;
+  });
+  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
+  const isPlaying = usePineStore((s) => s.playback.isPlaying);
   // A backlog episode (older than the subscription) is added to Unplayed by the toggle.
-  const marksPlayed = usePineStore((s) =>
-    episode
+  const marksPlayed = usePineStore((s) => {
+    const ep = findEpisodeById(s.episodes, episodeId);
+    return ep
       ? nextPlayedForToggle(
-          episode,
-          isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes))
+          ep,
+          isBacklogEpisode(ep, getBacklogIndex(s.podcasts, s.episodes))
         )
-      : false
-  );
+      : false;
+  });
 
   const playEpisode = usePineStore((s) => s.playEpisode);
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
@@ -95,20 +466,18 @@ export default function EpisodeDetailScreen() {
   const cancelDownload = usePineStore((s) => s.cancelDownload);
   const toggleEpisodePlayed = usePineStore((s) => s.toggleEpisodePlayed);
   const toggleEpisodeStarred = usePineStore((s) => s.toggleEpisodeStarred);
-  const addBookmark = usePineStore((s) => s.addBookmark);
   const deleteBookmark = usePineStore((s) => s.deleteBookmark);
   const loadExternalChaptersForEpisode = usePineStore(
     (s) => s.loadExternalChaptersForEpisode
   );
 
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
   const readableContent = useReadableContentStyle();
 
   const [section, setSection] = useState<DetailSection>('notes');
   const [transcriptCues, setTranscriptCues] = useState<TranscriptCue[] | null>(null);
   const [loadingTranscript, setLoadingTranscript] = useState(false);
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
-  const [bookmarkNote, setBookmarkNote] = useState('');
   const [zapModalVisible, setZapModalVisible] = useState(false);
   const [notesCreditsVisible, setNotesCreditsVisible] = useState(false);
   const [capturingNote, setCapturingNote] = useState(false);
@@ -116,7 +485,6 @@ export default function EpisodeDetailScreen() {
   const pendingCaptureRef = useRef<EpisodeCaptureInput | null>(null);
   const detailScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const chaptersContainerYRef = useRef(0);
-  const chapterRowOffsetsRef = useRef<Record<number, number>>({});
   const userDraggingScrollRef = useRef(false);
   const scrollPausedUntilRef = useRef(0);
 
@@ -260,63 +628,33 @@ export default function EpisodeDetailScreen() {
     };
   }, []);
 
-  const isCurrent = Boolean(episode && playback.currentEpisodeId === episode.id);
-  const effectivePositionMs = isCurrent
-    ? playback.positionMs
-    : (episode?.positionMs ?? 0);
+  const isCurrent = Boolean(episode && currentEpisodeId === episode.id);
 
   const sortedChapters = useMemo(
     () => sortChaptersByStart(episode?.chapters ?? []),
     [episode?.chapters]
   );
 
-  const activeChapterIdx = useMemo(
-    () =>
-      isCurrent || effectivePositionMs > 0
-        ? findActiveChapterIndex(sortedChapters, effectivePositionMs)
-        : -1,
-    [sortedChapters, effectivePositionMs, isCurrent]
-  );
-
-  // Auto-scroll Episode Detail ScrollView to the active chapter when viewing Chapters
-  useEffect(() => {
-    if (section === 'chapters') {
-      scrollPausedUntilRef.current = 0;
-    }
-  }, [section]);
-
-  useEffect(() => {
-    if (section !== 'chapters' || activeChapterIdx < 0) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const attempt = () => {
-      if (cancelled) return;
-      if (userDraggingScrollRef.current) {
-        timer = setTimeout(attempt, 400);
-        return;
+  const resolvedEpisodeId = episode?.id;
+  const jumpToTimestamp = useCallback(
+    async (ms: number) => {
+      if (!resolvedEpisodeId) return;
+      try {
+        if (isCurrent) {
+          await seekToMs(ms);
+          router.push('/player');
+        } else {
+          await playEpisode(resolvedEpisodeId, { startPositionMs: ms });
+          router.push('/player');
+        }
+      } catch (err) {
+        Alert.alert(
+          'Playback Error',
+          err instanceof Error ? err.message : String(err)
+        );
       }
-      const waitMs = scrollPausedUntilRef.current - Date.now();
-      if (waitMs > 0) {
-        timer = setTimeout(attempt, waitMs + 50);
-        return;
-      }
-      const rowY = chapterRowOffsetsRef.current[activeChapterIdx];
-      if (typeof rowY === 'number') {
-        const targetY = Math.max(0, chaptersContainerYRef.current + rowY - 120);
-        detailScrollRef.current?.scrollTo({ y: targetY, animated: true });
-      }
-    };
-    timer = setTimeout(attempt, 90);
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [section, activeChapterIdx]);
-
-  const showNotes = useShowNotes(
-    episode,
-    episode?.durationMs,
-    isCurrent ? effectivePositionMs : null
+    },
+    [resolvedEpisodeId, isCurrent, seekToMs, playEpisode]
   );
 
   if (!episode) {
@@ -330,23 +668,6 @@ export default function EpisodeDetailScreen() {
   const podcastArtUri = resolvePodcastArtwork(podcast);
   const artUri = resolveEpisodeArtwork(episode, podcast);
 
-  const jumpToTimestamp = async (ms: number) => {
-    try {
-      if (isCurrent) {
-        await seekToMs(ms);
-        router.push('/player');
-      } else {
-        await playEpisode(episode.id, { startPositionMs: ms });
-        router.push('/player');
-      }
-    } catch (err) {
-      Alert.alert(
-        'Playback Error',
-        err instanceof Error ? err.message : String(err)
-      );
-    }
-  };
-
   const handlePlay = () => {
     if (isCurrent) {
       togglePlayPause().catch(() => {});
@@ -357,12 +678,6 @@ export default function EpisodeDetailScreen() {
           Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
         );
     }
-  };
-
-  const handleAddBookmark = async () => {
-    const posMs = isCurrent ? playback.positionMs : episode.positionMs;
-    await addBookmark(episode.id, posMs, bookmarkNote || `Bookmark at ${formatTimeMs(posMs)}`);
-    setBookmarkNote('');
   };
 
   const isDownloadInFlight =
@@ -519,7 +834,7 @@ export default function EpisodeDetailScreen() {
             accessibilityRole="button"
           >
             <Ionicons
-              name={isCurrent && playback.isPlaying ? 'pause' : 'play'}
+              name={isCurrent && isPlaying ? 'pause' : 'play'}
               size={18}
               color={theme.colors.accentText}
             />
@@ -527,7 +842,7 @@ export default function EpisodeDetailScreen() {
               numberOfLines={1}
               style={[styles.playPrimaryText, { color: theme.colors.accentText }]}
             >
-              {isCurrent && playback.isPlaying
+              {isCurrent && isPlaying
                 ? 'Pause'
                 : episode.positionMs > 2000 && !episode.isPlayed
                   ? `Resume (${formatTimeMs(episode.positionMs)})`
@@ -620,7 +935,11 @@ export default function EpisodeDetailScreen() {
               accessibilityState={{ busy: capturingNote, disabled: capturingNote }}
             >
               {capturingNote ? (
-                <ActivityIndicator size="small" color={theme.colors.accent} />
+                <ActivityIndicator
+                  animating={isFocused && appActive}
+                  size="small"
+                  color={theme.colors.accent}
+                />
               ) : (
                 <Ionicons
                   name={
@@ -666,143 +985,27 @@ export default function EpisodeDetailScreen() {
       </View>
 
       {section === 'notes' ? (
-        <View style={styles.bodyPad}>
-          {showNotes.notes.blocks.length === 0 ? (
-            <Text style={{ color: theme.colors.textSecondary }}>
-              No show notes available for this episode.
-            </Text>
-          ) : (
-            <ShowNotesView
-              notes={showNotes.notes}
-              activeTimestampIndex={showNotes.activeTimestampIndex}
-              textStyle={[styles.notesText, { color: theme.colors.text }]}
-              linkStyle={{ color: theme.colors.accent, textDecorationLine: 'underline' }}
-              timestampStyle={{ color: theme.colors.accent, fontWeight: '700' }}
-              activeTimestampStyle={{
-                backgroundColor: theme.colors.surfaceHighlight,
-                color: theme.colors.text,
-                fontWeight: '700',
-              }}
-              onOpenUrl={(url) => {
-                Linking.openURL(url).catch(() => {});
-              }}
-              onTimestampPress={(ms) => {
-                jumpToTimestamp(ms);
-              }}
-            />
-          )}
-        </View>
+        <EpisodeShowNotesSection
+          episode={episode}
+          isCurrent={isCurrent}
+          theme={theme}
+          onJumpToTimestamp={jumpToTimestamp}
+        />
       ) : null}
 
       {section === 'chapters' ? (
-        <View
-          onLayout={(e) => {
-            chaptersContainerYRef.current = e.nativeEvent.layout.y;
-          }}
-        >
-          {sortedChapters.length === 0 ? (
-            <View style={styles.emptyTab}>
-              <Ionicons name="list-outline" size={28} color={theme.colors.textTertiary} />
-              <Text style={{ color: theme.colors.textSecondary, marginTop: 8 }}>
-                No embedded or timestamped chapters found for this episode.
-              </Text>
-            </View>
-          ) : (
-            sortedChapters.map((ch, idx) => {
-              const isActive = idx === activeChapterIdx;
-              return (
-                <TouchableOpacity
-                  key={`${ch.id}_${idx}`}
-                  onLayout={(e) => {
-                    chapterRowOffsetsRef.current[idx] = e.nativeEvent.layout.y;
-                  }}
-                  onPress={() => jumpToTimestamp(ch.startMs)}
-                  style={[
-                    styles.chapterRow,
-                    {
-                      borderBottomColor: theme.colors.separator,
-                      backgroundColor: isActive
-                        ? theme.colors.surfaceHighlight
-                        : 'transparent',
-                      borderLeftWidth: 3,
-                      borderLeftColor: isActive ? theme.colors.accent : 'transparent',
-                      paddingLeft: 13,
-                    },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: isActive }}
-                >
-                  <View style={{ width: 22, alignItems: 'center', justifyContent: 'center' }}>
-                    {isActive ? (
-                      <Ionicons
-                        name={isCurrent && playback.isPlaying ? 'volume-high' : 'play'}
-                        size={15}
-                        color={theme.colors.accent}
-                      />
-                    ) : (
-                      <Text
-                        style={[
-                          styles.chapterNum,
-                          {
-                            color: theme.colors.textTertiary,
-                            fontVariant: ['tabular-nums'],
-                          },
-                        ]}
-                      >
-                        {idx + 1}
-                      </Text>
-                    )}
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text
-                      style={[
-                        styles.chapterTitle,
-                        {
-                          color: theme.colors.text,
-                          fontWeight: isActive ? '700' : '500',
-                        },
-                      ]}
-                    >
-                      {ch.title}
-                    </Text>
-                    {ch.href ? (
-                      <TouchableOpacity
-                        onPress={(e) => {
-                          e.stopPropagation();
-                          Linking.openURL(ch.href!).catch(() => {});
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            color: theme.colors.accent,
-                            fontSize: 12,
-                            marginTop: 2,
-                            textDecorationLine: 'underline',
-                          }}
-                        >
-                          {ch.href}
-                        </Text>
-                      </TouchableOpacity>
-                    ) : null}
-                  </View>
-                  <Text
-                    style={[
-                      styles.chapterTime,
-                      {
-                        color: isActive
-                          ? theme.colors.accent
-                          : theme.colors.textSecondary,
-                      },
-                    ]}
-                  >
-                    {formatTimeMs(ch.startMs)}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })
-          )}
-        </View>
+        <EpisodeChaptersSection
+          sortedChapters={sortedChapters}
+          episodePositionMs={episode.positionMs}
+          isCurrent={isCurrent}
+          isPlaying={isPlaying}
+          theme={theme}
+          onJumpToTimestamp={jumpToTimestamp}
+          detailScrollRef={detailScrollRef}
+          chaptersContainerYRef={chaptersContainerYRef}
+          userDraggingScrollRef={userDraggingScrollRef}
+          scrollPausedUntilRef={scrollPausedUntilRef}
+        />
       ) : null}
 
       {section === 'transcript' ? (
@@ -847,7 +1050,7 @@ export default function EpisodeDetailScreen() {
             </View>
           ) : loadingTranscript ? (
             <View style={styles.emptyTab}>
-              <ActivityIndicator color={theme.colors.accent} />
+              <ActivityIndicator animating={isFocused && appActive} color={theme.colors.accent} />
               <Text style={{ color: theme.colors.textSecondary, marginTop: 8 }}>
                 Loading Podcasting 2.0 transcript…
               </Text>
@@ -882,60 +1085,23 @@ export default function EpisodeDetailScreen() {
               {transcriptCues.map((cue) => cue.text).join('\n\n')}
             </Text>
           ) : (
-            (transcriptCues ?? []).map((cue, idx) => (
-              <TouchableOpacity
-                key={idx}
-                onPress={() => jumpToTimestamp(cue.startMs)}
-                style={[
-                  styles.cueRow,
-                  { borderBottomColor: theme.colors.separator },
-                ]}
-              >
-                <View style={styles.cueHeader}>
-                  <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: '700' }}>
-                    {formatTimeMs(cue.startMs)}
-                  </Text>
-                  {cue.speaker ? (
-                    <Text style={{ color: theme.colors.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                      {cue.speaker}
-                    </Text>
-                  ) : null}
-                </View>
-                <Text style={{ color: theme.colors.text, fontSize: 14, lineHeight: 20 }}>
-                  {cue.text}
-                </Text>
-              </TouchableOpacity>
-            ))
+            <EpisodeTranscriptList
+              cues={transcriptCues ?? []}
+              theme={theme}
+              onJumpToTimestamp={jumpToTimestamp}
+            />
           )}
         </View>
       ) : null}
 
       {section === 'bookmarks' ? (
         <View style={styles.bodyPad}>
-          <View style={styles.bookmarkComposer}>
-            <TextInput
-              value={bookmarkNote}
-              onChangeText={setBookmarkNote}
-              placeholder={`Add note at ${formatTimeMs(isCurrent ? playback.positionMs : episode.positionMs)}…`}
-              placeholderTextColor={theme.colors.textTertiary}
-              style={[
-                styles.bookmarkInput,
-                {
-                  color: theme.colors.text,
-                  backgroundColor: theme.colors.surfaceElevated,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            />
-            <TouchableOpacity
-              onPress={handleAddBookmark}
-              style={[styles.bookmarkAddBtn, { backgroundColor: theme.colors.accent }]}
-            >
-              <Text style={{ color: theme.colors.accentText, fontWeight: '700' }}>
-                Save
-              </Text>
-            </TouchableOpacity>
-          </View>
+          <EpisodeBookmarkComposer
+            episodeId={episode.id}
+            episodePositionMs={episode.positionMs}
+            isCurrent={isCurrent}
+            theme={theme}
+          />
 
           {episode.bookmarks.length > 0 ? (
             <TouchableOpacity
@@ -1022,7 +1188,7 @@ export default function EpisodeDetailScreen() {
           feedUrl={podcast?.feedUrl ?? ''}
           episodeTitle={episode.title}
           episodeGuid={episode.guid}
-          positionMs={isCurrent ? playback.positionMs : episode.positionMs}
+          positionMs={isCurrent ? undefined : episode.positionMs}
           zapTarget="episode"
           theme={theme}
         />

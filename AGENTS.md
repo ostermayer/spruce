@@ -57,3 +57,73 @@ The main disk fills up fast. Put every worktree and all large scratch work on th
 - A tool's own temp folder in `/private/tmp` is on the main disk. Use it only for small files.
 - If `/Volumes/WT` is not mounted, ask before you put large work on the main disk.
 - Remove worktrees, branches and scratch folders when the task ends.
+
+## Adversarial Multi-Model Review Pipeline
+
+All code written and systems developed across Spruce — app features, native modules, config plugins, sync/storage/playback engines, and backend/deploy changes — MUST pass a parallel, read-only adversarial multi-model review before merging or shipping.
+
+### Required adversarial reviewers (in parallel)
+
+1. **Gemini 4 Carbon (`gemini-4-carbon-high`)** — native swarm adversarial reviewer (spawn via swarm `add` with `model: "gemini-4-carbon-high"` and `workspace: "inherit"`, or interactively via Herdr `hc` template `pi-carbon` with explicit read-only instructions).
+2. **DeepSeek V4.1 Flash via `pi-durable`** — open-source flash reviewer:
+   - Primary route: `--route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017`
+   - Optional fallback route: `--route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017`
+3. **`zai-org/GLM-5.3-Flash` via DeepInfra via `pi-durable`** — open-source flash reviewer:
+   - Route: `--route deepinfra/zai-org/GLM-5.3-Flash`
+   - `durable/provider.mjs` matches model IDs strictly against `<agent-dir>/models.json` (no alias resolution). Until `zai-org/GLM-5.3-Flash` is registered directly in `~/.pi/agent/models.json`, pass `--agent-dir /Volumes/WT/scratch/spruce/<task>/agent` pointing to a scratch overlay that symlinks `~/.pi/agent/auth.json` and `~/.pi/agent/bin` and provides a `models.json` registering `zai-org/GLM-5.3-Flash` under `deepinfra` (reusing the provider's existing `baseUrl` and Keychain `apiKey` command reference — never copy raw API keys).
+
+### Cost & model guardrail
+
+- **Never use `qwen4max` (`Qwen/Qwen4-Max`)** or other expensive frontier third-party models on `pi-durable`. Stick strictly to the approved open-source flash models above.
+
+### Full codebase access rule (MANDATORY)
+
+Every `pi-durable` reviewer MUST be run with read/search access to the **entire repository codebase** — never starve a reviewer with a context-less diff snippet alone, even when the review prompt focuses on a specific diff, PR, or subsystem.
+
+- **Verified CLI entrypoint:** Run `node ~/.pi/agent/durable/run.mjs` (backed by `@earendil-works/pi-durable`; there is no standalone `pi-durable` binary on `PATH`). It supervises `durable/review.mjs`, persists requests/tool calls to SQLite for crash-safe retries, and writes the final JSON result (extractable via `jq -r .text <out>`) to `--out`.
+- **Mandatory tools & roots:** Always pass `--tools read,grep,find,ls` (without `--tools`, `pi-durable` gives the model no tools at all) and set the working directory and first `--root` to the full repository root (the first `--root` sets `ScopedEnv`'s `cwd` and relative-path anchor so the reviewer can trace callers, types, schemas, tests, and cross-module invariants). Pass a second `--root` for a scratch folder holding the review brief and diff patches when needed. Optional `--min-tool-calls <n>` enforces a reading floor before accepting an answer.
+- **Thinking levels:** Use `--thinking high` (or `--thinking max`); `durable/review.mjs` exits `64` if the requested level is not mapped in the model's `thinkingLevelMap`.
+- **Session & scratch placement:** Keep `--session` and `--out` under `/Volumes/WT/scratch/spruce/<task>/` **outside** every `--root` directory (so tools cannot read session SQLite logs, git never sees them, and the main disk does not fill up). Use a fresh `--session` directory per review job.
+- **Secrets & context hygiene:** `pi-durable`'s `read` and `ls` tools do not apply `.gitignore` — keep `.env` and secret files out of every `--root`. `pi-durable` does not load Pi extensions, skills, or `AGENTS.md`, so put any required review context directly in the brief.
+- **Background execution:** For long parallel runs, launch `node ~/.pi/agent/durable/run.mjs` inside background Herdr terminals (`hc run --bg --name <name> --cwd "<repo-root>" ...`) so you stay reachable while all three reviewers work in parallel.
+
+### Verified `pi-durable` invocation examples
+
+```bash
+REPO="/Users/Dan/spruce podcast player"
+SCRATCH="/Volumes/WT/scratch/spruce/review-<task>"
+
+# DeepSeek V4.1 Flash (DeepInfra primary, Fireworks fallback)
+node ~/.pi/agent/durable/run.mjs \
+  --prompt "$SCRATCH/brief/review-brief.md" \
+  --out "$SCRATCH/deepseek/answer.json" \
+  --session "$SCRATCH/deepseek/session" \
+  --route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017 \
+  --route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017 \
+  --tools read,grep,find,ls \
+  --root "$REPO" --root "$SCRATCH/brief" \
+  --thinking high
+
+# zai-org/GLM-5.3-Flash via DeepInfra (add --agent-dir "$SCRATCH/glm/agent" if not yet in ~/.pi/agent/models.json)
+node ~/.pi/agent/durable/run.mjs \
+  --prompt "$SCRATCH/brief/review-brief.md" \
+  --out "$SCRATCH/glm/answer.json" \
+  --session "$SCRATCH/glm/session" \
+  --route deepinfra/zai-org/GLM-5.3-Flash \
+  --tools read,grep,find,ls \
+  --root "$REPO" --root "$SCRATCH/brief" \
+  --thinking high
+```
+
+### Review discipline & verification
+
+- All reviewers run **read-only** and adversarially, hunting for concrete bugs, race conditions, data loss, security/privacy leaks, merge regressions, and App Store Review traps — every finding must include exact `file:line` citations and a severity level (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`).
+- Verify every reported finding directly against source files before acting; fix every confirmed issue cleanly and discard false positives.
+- **Tie-breaker rule:** If there is ever a continuing disagreement between the open-source flash reviewers (`DeepSeek V4.1 Flash` / `zai-org/GLM-5.3-Flash`) and Neon (`gemini-4-neon-*`), **Gemini 4 Carbon (`gemini-4-carbon-high`) breaks the tie** (give Carbon both positions and the exact `file:line` context, and follow Carbon's ruling).
+- Verify fixes before declaring any task done:
+
+```bash
+npm run typecheck
+npm run lint
+npm test
+```

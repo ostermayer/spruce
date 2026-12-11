@@ -1,11 +1,30 @@
 import React from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { useIsFocused } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { EpisodeNote } from '../../engine/notes/notesModel';
 import { PineTheme } from '../../theme/theme';
+import { useAppActive } from '../DowncastUI';
+
+function ProcessingStatusPill({ theme }: { theme: PineTheme }) {
+  const isFocused = useIsFocused();
+  const appActive = useAppActive();
+  return (
+    <View style={[styles.pill, { backgroundColor: theme.colors.surfaceHighlight }]}>
+      <ActivityIndicator
+        animating={isFocused && appActive}
+        size={10}
+        color={theme.colors.accent}
+      />
+      <Text style={[styles.text, { color: theme.colors.textSecondary }]}>
+        Transcribing…
+      </Text>
+    </View>
+  );
+}
 
 /** Compact note processing status pill reused on document rows and the processing list. */
-export function NoteStatusPill({
+export const NoteStatusPill = React.memo(function NoteStatusPill({
   note,
   theme,
 }: {
@@ -20,15 +39,16 @@ export function NoteStatusPill({
       </View>
     );
   }
-  if (note.status === 'queued' || note.status === 'processing') {
+  if (note.status === 'queued') {
     return (
       <View style={[styles.pill, { backgroundColor: theme.colors.surfaceHighlight }]}>
-        <ActivityIndicator size={10} color={theme.colors.accent} />
-        <Text style={[styles.text, { color: theme.colors.textSecondary }]}>
-          {note.status === 'processing' ? 'Transcribing…' : 'Queued'}
-        </Text>
+        <Ionicons name="time-outline" size={12} color={theme.colors.textSecondary} />
+        <Text style={[styles.text, { color: theme.colors.textSecondary }]}>Queued</Text>
       </View>
     );
+  }
+  if (note.status === 'processing') {
+    return <ProcessingStatusPill theme={theme} />;
   }
   if (note.status === 'pending_backfill') {
     return (
@@ -44,7 +64,7 @@ export function NoteStatusPill({
       <Text style={[styles.text, { color: theme.colors.destructive }]}>Failed</Text>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   pill: {

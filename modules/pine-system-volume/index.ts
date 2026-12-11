@@ -41,6 +41,7 @@ interface PineSystemVolumeNativeModule {
   isNativeSmartSpeedMeterSupported?(): boolean;
   isVoiceRecognitionSupported(): boolean;
   configureSpokenAudioSession(): boolean;
+  deactivateAudioSession?(): boolean;
   setVoiceBoostEnabled(enabled: boolean): boolean;
   setVoiceBoostActive(active: boolean): boolean;
   setSmartSpeedSamplingEnabled?(enabled: boolean): boolean;
@@ -148,6 +149,21 @@ export function configureSpokenAudioSession(): boolean {
   if (!nativeModule) return false;
   try {
     return Boolean(nativeModule.configureSpokenAudioSession());
+  } catch {
+    return false;
+  }
+}
+
+export function deactivateAudioSession(): boolean {
+  if (
+    Platform.OS !== 'ios' ||
+    !nativeModule ||
+    typeof nativeModule.deactivateAudioSession !== 'function'
+  ) {
+    return false;
+  }
+  try {
+    return Boolean(nativeModule.deactivateAudioSession());
   } catch {
     return false;
   }

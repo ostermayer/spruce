@@ -5,10 +5,18 @@ import { createRefCountedLifecycle } from '../carplay/carplayLifecycle';
 import { buildCarPlayLibrarySnapshot, shouldApplyChapterCommand } from '../carplay/carplayModel';
 import {
   acceptVideoEvent,
+  AUDIO_UPDATE_INTERVAL_MS,
+  computeNativeSmartSpeedSamplingWanted,
   computeSamplingWanted,
+  computeVideoTimeUpdateInterval,
+  createIdleSessionDeactivator,
   fallbackLevelerVolume,
+  FINISH_IDLE_DEACTIVATE_MS,
   isSameVideoSource,
   isStaleAudioStatus,
+  PAUSE_IDLE_DEACTIVATE_MS,
+  VIDEO_ACTIVE_TIME_UPDATE_INTERVAL_SEC,
+  VIDEO_BACKGROUND_TIME_UPDATE_INTERVAL_SEC,
   videoVoiceBoostActive,
   type NativeSamplingInput,
 } from '../playback/playbackGuards';
@@ -148,6 +156,114 @@ describe('fallback leveler volume (NAT-11)', () => {
     assert.equal(fallbackLevelerVolume(1, 1, 0.5), 0.5);
     assert.equal(fallbackLevelerVolume(1, 1, 0), 0.05);
     assert.equal(fallbackLevelerVolume(0.6, 1, 1), 0.6);
+  });
+});
+
+describe('battery playback guards (Smart Speed meter, video ticks, idle session deactivation)', () => {
+  it('uses 500ms foreground and 1000ms background video update cadences', () => {
+    assert.equal(AUDIO_UPDATE_INTERVAL_MS, 500);
+    assert.equal(VIDEO_ACTIVE_TIME_UPDATE_INTERVAL_SEC, 0.5);
+    assert.equal(VIDEO_BACKGROUND_TIME_UPDATE_INTERVAL_SEC, 1.0);
+    assert.equal(PAUSE_IDLE_DEACTIVATE_MS, 120_000);
+    assert.equal(FINISH_IDLE_DEACTIVATE_MS, 3_000);
+  });
+
+  it('enables native Smart Speed sampling only while Smart Speed is on and audio is actively playing', () => {
+    const playingAudio = {
+      backend: 'audio' as const,
+      hasActiveEpisode: true,
+      isPlaying: true,
+      smartSpeedEnabled: true,
+    };
+    assert.equal(computeNativeSmartSpeedSamplingWanted(playingAudio), true);
+    assert.equal(computeNativeSmartSpeedSamplingWanted({ ...playingAudio, isPlaying: false }), false);
+    assert.equal(computeNativeSmartSpeedSamplingWanted({ ...playingAudio, smartSpeedEnabled: false }), false);
+    assert.equal(computeNativeSmartSpeedSamplingWanted({ ...playingAudio, backend: 'video' }), false);
+    assert.equal(computeNativeSmartSpeedSamplingWanted({ ...playingAudio, hasActiveEpisode: false }), false);
+  });
+
+  it('throttles video time updates to 1s in background/PiP and stops them when paused or inactive', () => {
+    const playingVideo = {
+      backend: 'video' as const,
+      hasActiveEpisode: true,
+      isPlaying: true,
+      inBackground: false,
+    };
+    assert.equal(computeVideoTimeUpdateInterval(playingVideo), 0.5);
+    assert.equal(computeVideoTimeUpdateInterval({ ...playingVideo, inBackground: true }), 1.0);
+    assert.equal(computeVideoTimeUpdateInterval({ ...playingVideo, isPlaying: false }), 0);
+    assert.equal(computeVideoTimeUpdateInterval({ ...playingVideo, isPlaying: false, inBackground: true }), 0);
+    assert.equal(computeVideoTimeUpdateInterval({ ...playingVideo, backend: 'audio' }), 0);
+    assert.equal(computeVideoTimeUpdateInterval({ ...playingVideo, hasActiveEpisode: false }), 0);
+  });
+
+  it('deactivates audio session after idle pause, preserves earlier finish deadline, and cancels on play', () => {
+    let clock = 1_000;
+    let nextId = 1;
+    const timers = new Map<number, { at: number; cb: () => void }>();
+    let playing = false;
+    let deactivations = 0;
+
+    const deactivator = createIdleSessionDeactivator({
+      canDeactivate: () => !playing,
+      deactivate: () => {
+        deactivations += 1;
+      },
+      now: () => clock,
+      setTimer: (cb, ms) => {
+        const id = nextId++;
+        timers.set(id, { at: clock + ms, cb });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (handle) => {
+        timers.delete(handle as unknown as number);
+      },
+    });
+
+    const advance = (ms: number) => {
+      clock += ms;
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.at <= clock) {
+          timers.delete(id);
+          entry.cb();
+        }
+      }
+    };
+
+    // Brief pause (90s) then play cancels deactivation cleanly
+    deactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+    assert.equal(deactivator.isScheduled(), true);
+    advance(90_000);
+    assert.equal(deactivations, 0);
+    deactivator.cancel();
+    assert.equal(deactivator.isScheduled(), false);
+    advance(60_000);
+    assert.equal(deactivations, 0);
+
+    // Extended pause (120s) deactivates once
+    deactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+    advance(120_000);
+    assert.equal(deactivations, 1);
+    assert.equal(deactivator.isScheduled(), false);
+
+    // Finish (3s) followed by pause (120s) preserves the earlier 3s deadline
+    deactivator.schedule(FINISH_IDLE_DEACTIVATE_MS);
+    deactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+    advance(3_000);
+    assert.equal(deactivations, 2);
+
+    // Playing state blocks stale timer callback
+    deactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+    playing = true;
+    advance(120_000);
+    assert.equal(deactivations, 2);
+
+    // Immediate stopAndClear deactivation cancels pending timer and runs when stopped
+    playing = false;
+    deactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+    deactivator.deactivateNow();
+    assert.equal(deactivations, 3);
+    assert.equal(deactivator.isScheduled(), false);
   });
 });
 

@@ -9,10 +9,11 @@
  *   add timestamped bookmark, jump to chapter, skip/toggle playback).
  */
 
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import {
   type CarPlayCommandEvent,
   hasNativeCarPlayModule,
+  isCarPlayConnected,
   showCarPlayNowPlaying,
   subscribeCarPlayCommands,
   subscribeCarPlayConnection,
@@ -33,11 +34,24 @@ let cleanupFns: (() => void)[] = [];
 let librarySyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastLibraryJson = '';
 let lastNowPlayingJson = '';
+let libraryDirty = false;
+let lastAppState: string | null | undefined = AppState.currentState;
 
-function pushFullLibrarySnapshot(force = false): void {
-  if (!hasNativeCarPlayModule()) return;
+function clearLibrarySyncTimer(): void {
+  if (librarySyncTimer) {
+    clearTimeout(librarySyncTimer);
+    librarySyncTimer = null;
+  }
+}
+
+function pushFullLibrarySnapshot(force = false): boolean {
+  if (!hasNativeCarPlayModule()) return false;
+  const initialState = usePineStore.getState();
+  if (!initialState.initialized) return false;
+  if (isCarPlayConnected()) {
+    initialState.flushLivePlaybackState?.();
+  }
   const state = usePineStore.getState();
-  if (!state.initialized) return;
 
   try {
     const snap = buildCarPlayLibrarySnapshot({
@@ -48,19 +62,25 @@ function pushFullLibrarySnapshot(force = false): void {
       settings: state.settings,
     });
     const json = JSON.stringify(snap);
-    if (!force && json === lastLibraryJson) return;
+    if (!force && json === lastLibraryJson) {
+      libraryDirty = false;
+      return false;
+    }
     // Remember only what native accepted, so a rejected snapshot is sent again next time.
     if (updateCarPlayLibrarySnapshot(json)) {
       lastLibraryJson = json;
       lastNowPlayingJson = JSON.stringify(snap.nowPlaying);
+      libraryDirty = false;
+      return true;
     }
   } catch {
     // CarPlay sync must never break playback or UI
   }
+  return false;
 }
 
 function pushNowPlayingOnly(force = false): void {
-  if (!hasNativeCarPlayModule()) return;
+  if (!hasNativeCarPlayModule() || !isCarPlayConnected()) return;
   const state = usePineStore.getState();
   if (!state.initialized) return;
 
@@ -82,9 +102,21 @@ function pushNowPlayingOnly(force = false): void {
 }
 
 function scheduleLibrarySnapshotPush(): void {
-  if (librarySyncTimer) clearTimeout(librarySyncTimer);
+  if (!hasNativeCarPlayModule()) return;
+  if (!isCarPlayConnected()) {
+    // While disconnected, defer all Smart Playlist evaluation & disk caching until CarPlay
+    // connects or the app backgrounds (flushed at most once on background transition).
+    libraryDirty = true;
+    clearLibrarySyncTimer();
+    return;
+  }
+  clearLibrarySyncTimer();
   librarySyncTimer = setTimeout(() => {
     librarySyncTimer = null;
+    if (!isCarPlayConnected()) {
+      libraryDirty = true;
+      return;
+    }
     pushFullLibrarySnapshot(false);
   }, 180);
 }
@@ -142,19 +174,21 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
       }
 
       case 'cycle_speed': {
-        const nextSpeed = getNextCarPlaySpeed(live.playback.playbackSpeed);
-        const currentEp = live.playback.currentEpisodeId
-          ? live.episodes.find((e) => e.id === live.playback.currentEpisodeId)
+        live.flushLivePlaybackState?.();
+        const latest = usePineStore.getState();
+        const nextSpeed = getNextCarPlaySpeed(latest.playback.playbackSpeed);
+        const currentEp = latest.playback.currentEpisodeId
+          ? latest.episodes.find((e) => e.id === latest.playback.currentEpisodeId)
           : undefined;
         const currentPod = currentEp
-          ? live.podcasts.find((p) => p.id === currentEp.podcastId)
+          ? latest.podcasts.find((p) => p.id === currentEp.podcastId)
           : undefined;
         const preservePerShow = Boolean(
           currentPod &&
             currentPod.settings.playbackSpeed !== null &&
             currentPod.settings.playbackSpeed !== undefined
         );
-        await live.setPlaybackSpeed(nextSpeed, preservePerShow);
+        await latest.setPlaybackSpeed(nextSpeed, preservePerShow);
         pushNowPlayingOnly(true);
         break;
       }
@@ -169,10 +203,12 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
       }
 
       case 'add_bookmark': {
-        const epId = live.playback.currentEpisodeId;
+        live.flushLivePlaybackState?.();
+        const latest = usePineStore.getState();
+        const epId = latest.playback.currentEpisodeId;
         if (epId) {
-          const posMs = Math.max(0, Math.round(live.playback.positionMs));
-          await live.addBookmark(epId, posMs, `CarPlay Bookmark (${formatTimeMs(posMs)})`);
+          const posMs = Math.max(0, Math.round(latest.playback.positionMs));
+          await latest.addBookmark(epId, posMs, `CarPlay Bookmark (${formatTimeMs(posMs)})`);
         }
         break;
       }
@@ -190,9 +226,15 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
 }
 
 function attachBridge(): void {
+  lastAppState = AppState.currentState;
+
   const connSub = subscribeCarPlayConnection((evt) => {
     if (evt.connected) {
+      clearLibrarySyncTimer();
       pushFullLibrarySnapshot(true);
+    } else if (librarySyncTimer !== null) {
+      clearLibrarySyncTimer();
+      libraryDirty = true;
     }
   });
   if (connSub) cleanupFns.push(() => connSub.remove());
@@ -201,6 +243,23 @@ function attachBridge(): void {
     handleCarPlayCommand(cmd).catch(() => {});
   });
   if (cmdSub) cleanupFns.push(() => cmdSub.remove());
+
+  const appStateSub = AppState.addEventListener('change', (next) => {
+    const prev = lastAppState;
+    lastAppState = next;
+    // Flush the cold-launch disk cache snapshot at most once when leaving to background
+    // while disconnected, only if library state actually changed.
+    if (
+      next === 'background' &&
+      prev !== 'background' &&
+      libraryDirty &&
+      !isCarPlayConnected() &&
+      hasNativeCarPlayModule()
+    ) {
+      pushFullLibrarySnapshot(false);
+    }
+  });
+  cleanupFns.push(() => appStateSub.remove());
 
   const unsubStore = usePineStore.subscribe((state, prevState) => {
     if (!state.initialized) return;
@@ -218,6 +277,8 @@ function attachBridge(): void {
       return;
     }
 
+    if (!isCarPlayConnected()) return;
+
     const nowPlayingChanged =
       state.playback.isPlaying !== prevState.playback.isPlaying ||
       state.playback.playbackSpeed !== prevState.playback.playbackSpeed;
@@ -229,15 +290,17 @@ function attachBridge(): void {
   cleanupFns.push(unsubStore);
 
   if (usePineStore.getState().initialized) {
-    pushFullLibrarySnapshot(true);
+    if (isCarPlayConnected()) {
+      pushFullLibrarySnapshot(true);
+    } else {
+      libraryDirty = true;
+    }
   }
 }
 
 function detachBridge(): void {
-  if (librarySyncTimer) {
-    clearTimeout(librarySyncTimer);
-    librarySyncTimer = null;
-  }
+  clearLibrarySyncTimer();
+  libraryDirty = false;
   for (const fn of cleanupFns) {
     try {
       fn();

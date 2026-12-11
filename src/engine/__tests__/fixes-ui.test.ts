@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { parseTranscript } from '../parser/feedParser';
 import { createIncomingUrlBus } from '../utils/incomingFileBus';
 import {
@@ -88,6 +90,17 @@ import {
   resolveSwipeOutcome,
   swipeDragLimits,
 } from '../../components/swipeMath';
+import {
+  ACCENT_TINT_OPTIONS,
+  DARK_THEME,
+  LIGHT_THEME,
+  resolveTheme,
+} from '../../theme/themeModel';
+import {
+  nextSheetPresentation,
+  SHEET_AT_REST,
+  sheetArrived,
+} from '../../components/sheetPresentation';
 // SN show-notes suite: imported here so `npm test` runs it without a package.json change.
 
 // Regression tests for the 2026-12-04 multi-model review fixes (fixes-ui batch).
@@ -1008,5 +1021,169 @@ describe('quiet notification and badge defaults', () => {
     assert.notEqual(iosAlerts.message, iosBadge.message);
     assert.notEqual(iosAlerts.message, androidAlerts.message);
     assert.match(iosBadge.message, /Badges/i);
+  });
+});
+
+describe('resolveTheme caching and immutability', () => {
+  it('returns referentially identical PineTheme objects across repeated calls', () => {
+    for (const base of ['light', 'dark', 'oled', 'forest', 'sepia'] as const) {
+      for (const accent of ACCENT_TINT_OPTIONS) {
+        const a = resolveTheme(base, 'light', accent.id);
+        const b = resolveTheme(base, 'dark', accent.id);
+        assert.strictEqual(a, b, `${base}:${accent.id} must be cached regardless of systemScheme`);
+        assert.strictEqual(a.colors, b.colors);
+        assert.equal(Object.isFrozen(a), true);
+        assert.equal(Object.isFrozen(a.colors), true);
+      }
+    }
+  });
+
+  it('shares cached references between system preference and resolved base palettes', () => {
+    assert.strictEqual(resolveTheme('system', 'light', 'slate'), LIGHT_THEME);
+    assert.strictEqual(resolveTheme('system', null, 'slate'), LIGHT_THEME);
+    assert.strictEqual(resolveTheme('system', undefined, 'slate'), LIGHT_THEME);
+    assert.strictEqual(resolveTheme('system', 'dark', 'slate'), DARK_THEME);
+    assert.strictEqual(
+      resolveTheme('system', 'dark', 'ocean'),
+      resolveTheme('dark', 'light', 'ocean')
+    );
+    assert.notStrictEqual(
+      resolveTheme('dark', 'dark', 'ocean'),
+      resolveTheme('dark', 'dark', 'pine')
+    );
+    assert.notStrictEqual(
+      resolveTheme('dark', 'dark', 'slate'),
+      resolveTheme('oled', 'dark', 'slate')
+    );
+  });
+
+  it('keeps NotesPaywallModal sheet mounted only while presented or settling on iOS', () => {
+    const atRest = SHEET_AT_REST;
+    assert.equal(atRest.sent || atRest.settling, false);
+
+    const opening = nextSheetPresentation(atRest, true);
+    assert.equal(opening.sent, true);
+    assert.equal(opening.settling, true);
+    assert.equal(opening.sent || opening.settling, true);
+
+    const shown = sheetArrived(opening, true);
+    assert.equal(shown.sent, true);
+    assert.equal(shown.settling, false);
+    assert.equal(shown.sent || shown.settling, true);
+
+    const closing = nextSheetPresentation(shown, false);
+    assert.equal(closing.sent, false);
+    assert.equal(closing.settling, true);
+    // Still mounted during native iOS slide-down dismiss animation
+    assert.equal(closing.sent || closing.settling, true);
+
+    const dismissed = sheetArrived(closing, false);
+    assert.equal(dismissed.sent, false);
+    assert.equal(dismissed.settling, false);
+    // Unmounted once at rest
+    assert.equal(dismissed.sent || dismissed.settling, false);
+  });
+});
+
+describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor flush safety', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+
+  it('enforces taller Play-only MiniPlayerBar layout, SF Pro typography, and active freeze contract', () => {
+    const src = fs.readFileSync(path.join(repoRoot, 'src/components/MiniPlayerBar.tsx'), 'utf8');
+
+    // Skip-forward button removed completely
+    assert.equal(src.includes('skipForward'), false);
+    assert.equal(src.includes('play-forward'), false);
+    assert.equal(src.includes('skipBox'), false);
+    assert.equal(src.includes('skipLabel'), false);
+
+    // Taller ~76pt geometry & >=44pt HIG Play/Pause target
+    assert.ok(src.includes('size={52}'));
+    assert.ok(src.includes('radius={8}'));
+    assert.ok(src.includes('minHeight: 76'));
+    assert.ok(src.includes('paddingVertical: 12'));
+    assert.ok(src.includes('paddingLeft: 14'));
+    assert.ok(src.includes('height: 3'));
+    assert.ok(src.includes('fontSize: 15'));
+    assert.ok(src.includes('fontSize: 12.5'));
+    assert.ok(src.includes("fontVariant: ['tabular-nums']"));
+    assert.equal(src.includes('fontFamily'), false);
+    assert.ok(src.includes('width: 48'));
+    assert.ok(src.includes('height: 48'));
+    assert.ok(src.includes('size={28}'));
+    assert.ok(src.includes('marginLeft: 2'));
+
+    // Carbon #3 active freeze prop on MiniPlayerBar + tick children
+    assert.ok(src.includes('active = true'));
+    assert.ok(src.includes('createActiveGatedSelector'));
+    assert.ok(src.includes('<MiniPlayerProgressBar theme={theme} active={active} />'));
+    assert.ok(src.includes('active={active}'));
+  });
+
+  it('freezes active-gated selector while inactive and snaps immediately upon reactivation', () => {
+    // Mirror the exact createActiveGatedSelector contract
+    let selectorCalls = 0;
+    let hasValue = false;
+    let cached = 0;
+    const select = (state: { pos: number }, active: boolean): number => {
+      if (active || !hasValue) {
+        selectorCalls++;
+        cached = state.pos;
+        hasValue = true;
+      }
+      return cached;
+    };
+
+    // Seeds initial value even if mounted while inactive
+    assert.equal(select({ pos: 10 }, false), 10);
+    assert.equal(selectorCalls, 1);
+    // Freezes across subsequent playback ticks while inactive
+    assert.equal(select({ pos: 25 }, false), 10);
+    assert.equal(select({ pos: 40 }, false), 10);
+    assert.equal(selectorCalls, 1);
+    // Immediately snaps to latest live state when active flips true
+    assert.equal(select({ pos: 40 }, true), 40);
+    assert.equal(selectorCalls, 2);
+    // Freezes again when covered by /player or detail stack
+    assert.equal(select({ pos: 55 }, false), 40);
+    assert.equal(selectorCalls, 2);
+  });
+
+  it('keeps TabsLayout MiniPlayerBar mounted with active prop and WeakMap-caches download count', () => {
+    const src = fs.readFileSync(path.join(repoRoot, 'src/app/(tabs)/_layout.tsx'), 'utf8');
+
+    // Keeps MiniPlayerBar mounted so modal presentations & swipe-back have zero 76pt layout jump
+    assert.ok(src.includes('<MiniPlayerBar active={showTabMiniPlayer} />'));
+    assert.equal(src.includes('{showTabMiniPlayer ? <MiniPlayerBar'), false);
+
+    // WeakMap-backed O(1) activeDownloadsCount cache keyed by (episodes, silentStreamCacheById)
+    assert.ok(src.includes('activeDownloadsCountCache = new WeakMap'));
+    assert.ok(src.includes('countActiveDownloadsCached(s.episodes, s.silentStreamCacheById)'));
+  });
+
+  it('flushes pending debounced RichNotesEditor edits on unmount, pagehide, blur, and back without breaking hydration gate', () => {
+    const richSrc = fs.readFileSync(
+      path.join(repoRoot, 'src/components/notes/RichNotesEditor.tsx'),
+      'utf8'
+    );
+    const editSrc = fs.readFileSync(
+      path.join(repoRoot, 'src/app/note/[id]/edit.tsx'),
+      'utf8'
+    );
+
+    // RichNotesEditor: unmount & pagehide flush via flushPendingChangeNow, still gated on isHydratedRef
+    assert.ok(richSrc.includes('!hasPendingChangeRef.current || !isHydratedRef.current'));
+    assert.ok(richSrc.includes("window.addEventListener('pagehide', handlePageHide)"));
+    const unmountIdx = richSrc.indexOf("window.removeEventListener('pagehide', handlePageHide)");
+    assert.ok(unmountIdx > 0);
+    const unmountSection = richSrc.slice(unmountIdx, unmountIdx + 350);
+    assert.ok(unmountSection.includes('flushPendingChangeNow(editor)'));
+
+    // edit.tsx: blur, transitionStart (closing), AppState, and Android Back all flush rich editor before saving
+    assert.ok(editSrc.includes('flushRichAndSave'));
+    assert.ok(editSrc.includes("navigation.addListener('blur'"));
+    assert.ok(editSrc.includes("navigation.addListener('transitionStart'"));
+    assert.ok(editSrc.includes("BackHandler.addEventListener('hardwareBackPress'"));
+    assert.ok(editSrc.includes('dismissingOrBlurredRef.current || unmountedRef.current'));
   });
 });

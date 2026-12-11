@@ -14,7 +14,7 @@ import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { hapticNotification } from '../../engine/utils/haptics';
 import { usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
+import { PineTheme, usePineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { SegmentedBar } from '../../components/DowncastUI';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
@@ -55,6 +55,108 @@ const searchTranscriptSegments = createSearcher((seg: NoteTranscriptSegment) => 
 
 type ViewerTab = 'notes' | 'transcript';
 
+interface IndexedTranscriptSegment {
+  seg: NoteTranscriptSegment;
+  index: number;
+}
+
+const NoteTranscriptList = React.memo(function NoteTranscriptList({
+  segments,
+  bookmarksBySegmentIndex,
+  highlightedSec,
+  theme,
+  onSegmentLayout,
+  onPlayAtSec,
+}: {
+  segments: IndexedTranscriptSegment[];
+  bookmarksBySegmentIndex: Map<number, CorrelatedBookmark[]>;
+  highlightedSec: number | null;
+  theme: PineTheme;
+  onSegmentLayout: (index: number, seg: NoteTranscriptSegment, y: number) => void;
+  onPlayAtSec: (startSec: number) => void;
+}) {
+  return (
+    <>
+      {segments.map(({ seg, index }) => {
+        const segBookmarks = bookmarksBySegmentIndex.get(index) ?? [];
+        const isTarget =
+          highlightedSec !== null &&
+          highlightedSec >= seg.startSec &&
+          highlightedSec <= Math.max(seg.endSec, seg.startSec + 6);
+        const hasBookmark = segBookmarks.length > 0;
+
+        return (
+          <TouchableOpacity
+            key={`${seg.startSec}-${index}`}
+            activeOpacity={0.7}
+            onLayout={(e) => onSegmentLayout(index, seg, e.nativeEvent.layout.y)}
+            onPress={() => onPlayAtSec(seg.startSec)}
+            style={[
+              styles.cueRow,
+              {
+                borderBottomColor: theme.colors.separator,
+                backgroundColor: isTarget
+                  ? theme.colors.accentSubtle
+                  : hasBookmark
+                    ? 'rgba(240, 178, 58, 0.09)'
+                    : 'transparent',
+                borderLeftColor: hasBookmark
+                  ? theme.colors.starred
+                  : isTarget
+                    ? theme.colors.accent
+                    : 'transparent',
+              },
+            ]}
+          >
+            <View style={styles.cueHeader}>
+              <Text style={[styles.cueTime, { color: theme.colors.accent }]}>
+                [{formatTimestampSec(seg.startSec)}]
+              </Text>
+              {seg.speaker ? (
+                <Text
+                  style={[
+                    styles.cueSpeaker,
+                    { color: theme.colors.textSecondary },
+                  ]}
+                >
+                  {seg.speaker}
+                </Text>
+              ) : null}
+              {segBookmarks.map((cb) => (
+                <View
+                  key={cb.bookmark.id}
+                  style={[
+                    styles.cueBookmarkBadge,
+                    { backgroundColor: 'rgba(240, 178, 58, 0.22)' },
+                  ]}
+                >
+                  <Ionicons
+                    name="bookmark"
+                    size={10}
+                    color={theme.colors.starred}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.cueBookmarkText,
+                      { color: theme.colors.starred },
+                    ]}
+                  >
+                    {cb.displayLabel}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            <Text style={[styles.cueBody, { color: theme.colors.text }]}>
+              {seg.text}
+            </Text>
+          </TouchableOpacity>
+        );
+      })}
+    </>
+  );
+});
+
 function describeNoteDeletion(note: EpisodeNote): string {
   if (note.status === 'ready') {
     return `Permanently remove the saved note, transcript, and .md file for "${note.episodeTitle}"?`;
@@ -84,13 +186,13 @@ export default function NoteDetailScreen() {
   const rawId = safeDecodeParam(params.id);
   const tabParam = Array.isArray(params.tab) ? params.tab[0] : params.tab;
 
-  const settings = usePineStore((s) => s.settings);
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
-  const playback = usePineStore((s) => s.playback);
+  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
+  const isPlaying = usePineStore((s) => s.playback.isPlaying);
   const pausePlayback = usePineStore((s) => s.pausePlayback);
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
 
   const initialized = usePineNotesStore((s) => s.initialized);
@@ -358,8 +460,8 @@ export default function NoteDetailScreen() {
   );
 
   const handlePrimaryPlayToggle = useCallback(async () => {
-    if (libraryEpisode && playback.currentEpisodeId === libraryEpisode.id) {
-      if (playback.isPlaying) {
+    if (libraryEpisode && currentEpisodeId === libraryEpisode.id) {
+      if (isPlaying) {
         await pausePlayback();
       } else {
         await togglePlayPause();
@@ -369,12 +471,34 @@ export default function NoteDetailScreen() {
     await handlePlayOrRedownload('play');
   }, [
     libraryEpisode,
-    playback.currentEpisodeId,
-    playback.isPlaying,
+    currentEpisodeId,
+    isPlaying,
     pausePlayback,
     togglePlayPause,
     handlePlayOrRedownload,
   ]);
+
+  const handlePlaySegment = useCallback(
+    (startSec: number) => {
+      handlePlayOrRedownload('play', startSec);
+    },
+    [handlePlayOrRedownload]
+  );
+
+  const handleSegmentLayout = useCallback(
+    (index: number, seg: NoteTranscriptSegment, y: number) => {
+      segmentYMapRef.current[index] = y;
+      const pendingSec = pendingScrollSecRef.current;
+      if (
+        pendingSec !== null &&
+        pendingSec >= seg.startSec &&
+        pendingSec <= Math.max(seg.endSec, seg.startSec + 6)
+      ) {
+        scrollToSegmentForSec(pendingSec);
+      }
+    },
+    [scrollToSegmentForSec]
+  );
 
   const handleOpenMyNotes = useCallback(() => {
     if (note) {
@@ -697,8 +821,8 @@ export default function NoteDetailScreen() {
 
   const isCurrentPlaying =
     Boolean(libraryEpisode) &&
-    playback.currentEpisodeId === libraryEpisode?.id &&
-    playback.isPlaying;
+    currentEpisodeId === libraryEpisode?.id &&
+    isPlaying;
   const isDownloaded = libraryEpisode?.downloadStatus === 'downloaded';
   const isDownloading =
     libraryEpisode?.downloadStatus === 'downloading' ||
@@ -1546,94 +1670,14 @@ export default function NoteDetailScreen() {
                 </Text>
               </View>
             ) : (
-              filteredTranscript.map(({ seg, index }) => {
-                const segBookmarks = bookmarksBySegmentIndex.get(index) ?? [];
-                const isTarget =
-                  highlightedSec !== null &&
-                  highlightedSec >= seg.startSec &&
-                  highlightedSec <= Math.max(seg.endSec, seg.startSec + 6);
-                const hasBookmark = segBookmarks.length > 0;
-
-                return (
-                  <TouchableOpacity
-                    key={`${seg.startSec}-${index}`}
-                    activeOpacity={0.7}
-                    onLayout={(e) => {
-                      segmentYMapRef.current[index] = e.nativeEvent.layout.y;
-                      const pendingSec = pendingScrollSecRef.current;
-                      if (
-                        pendingSec !== null &&
-                        pendingSec >= seg.startSec &&
-                        pendingSec <= Math.max(seg.endSec, seg.startSec + 6)
-                      ) {
-                        scrollToSegmentForSec(pendingSec);
-                      }
-                    }}
-                    onPress={() => handlePlayOrRedownload('play', seg.startSec)}
-                    style={[
-                      styles.cueRow,
-                      {
-                        borderBottomColor: theme.colors.separator,
-                        backgroundColor: isTarget
-                          ? theme.colors.accentSubtle
-                          : hasBookmark
-                            ? 'rgba(240, 178, 58, 0.09)'
-                            : 'transparent',
-                        borderLeftColor: hasBookmark
-                          ? theme.colors.starred
-                          : isTarget
-                            ? theme.colors.accent
-                            : 'transparent',
-                      },
-                    ]}
-                  >
-                    <View style={styles.cueHeader}>
-                      <Text
-                        style={[styles.cueTime, { color: theme.colors.accent }]}
-                      >
-                        [{formatTimestampSec(seg.startSec)}]
-                      </Text>
-                      {seg.speaker ? (
-                        <Text
-                          style={[
-                            styles.cueSpeaker,
-                            { color: theme.colors.textSecondary },
-                          ]}
-                        >
-                          {seg.speaker}
-                        </Text>
-                      ) : null}
-                      {segBookmarks.map((cb) => (
-                        <View
-                          key={cb.bookmark.id}
-                          style={[
-                            styles.cueBookmarkBadge,
-                            { backgroundColor: 'rgba(240, 178, 58, 0.22)' },
-                          ]}
-                        >
-                          <Ionicons
-                            name="bookmark"
-                            size={10}
-                            color={theme.colors.starred}
-                          />
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              styles.cueBookmarkText,
-                              { color: theme.colors.starred },
-                            ]}
-                          >
-                            {cb.displayLabel}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                    <Text style={[styles.cueBody, { color: theme.colors.text }]}>
-                      {seg.text}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })
+              <NoteTranscriptList
+                segments={filteredTranscript}
+                bookmarksBySegmentIndex={bookmarksBySegmentIndex}
+                highlightedSec={highlightedSec}
+                theme={theme}
+                onSegmentLayout={handleSegmentLayout}
+                onPlayAtSec={handlePlaySegment}
+              />
             )}
           </View>
         ) : null}

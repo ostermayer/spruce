@@ -466,10 +466,10 @@ async function fetchProxyTrending(options?: {
   }
 }
 
-async function lookupProxyByFeedUrl(
+async function lookupProxyByFeedUrlDetailed(
   feedUrl: string,
   signal?: AbortSignal
-): Promise<DirectoryPodcast | null> {
+): Promise<{ ok: boolean; feed: DirectoryPodcast | null }> {
   try {
     const base = getNotesApiUrl();
     const url = `${base}/directory/byfeedurl?url=${encodeURIComponent(feedUrl)}`;
@@ -479,16 +479,23 @@ async function lookupProxyByFeedUrl(
       6_000,
       signal
     );
-    if (!res.ok) return null;
+    if (!res.ok) return { ok: false, feed: null };
     const data = res.data;
-    if (data.available === false) return null;
+    if (data.available === false) return { ok: false, feed: null };
     const raw = Array.isArray(data.feed)
       ? data.feed[0]
       : (data.feed ?? (Array.isArray(data.feeds) ? data.feeds[0] : undefined));
-    return raw ? mapPodcastIndexFeed(raw) : null;
+    return { ok: true, feed: raw ? mapPodcastIndexFeed(raw) : null };
   } catch {
-    return null;
+    return { ok: false, feed: null };
   }
+}
+
+async function lookupProxyByFeedUrl(
+  feedUrl: string,
+  signal?: AbortSignal
+): Promise<DirectoryPodcast | null> {
+  return (await lookupProxyByFeedUrlDetailed(feedUrl, signal)).feed;
 }
 
 /**
@@ -856,6 +863,94 @@ export async function lookupFreshPodcastArtwork(
   return null;
 }
 
+/** 30-day negative TTL for Podcast Index V4V lookups (most feeds never publish `<podcast:value>`). */
+export const V4V_NEGATIVE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const v4vNegativeCacheByFeedUrl = new Map<string, number>();
+
+export function seedV4vNegativeCache(entries: Record<string, number>): void {
+  for (const [key, checkedAt] of Object.entries(entries)) {
+    if (typeof checkedAt === 'number' && Number.isFinite(checkedAt) && checkedAt > 0) {
+      const norm = normalizeFeedUrl(key);
+      const prev = v4vNegativeCacheByFeedUrl.get(norm) ?? 0;
+      if (checkedAt > prev) {
+        v4vNegativeCacheByFeedUrl.set(norm, checkedAt);
+      }
+    }
+  }
+}
+
+export function isV4vLookupNegativelyCached(feedUrl: string, nowMs = Date.now()): boolean {
+  const norm = normalizeFeedUrl(feedUrl);
+  const checkedAt = v4vNegativeCacheByFeedUrl.get(norm);
+  if (!checkedAt) return false;
+  if (nowMs - checkedAt < V4V_NEGATIVE_CACHE_TTL_MS) return true;
+  v4vNegativeCacheByFeedUrl.delete(norm);
+  return false;
+}
+
+export function clearV4vLookupCache(): void {
+  v4vNegativeCacheByFeedUrl.clear();
+}
+
+export interface V4vLookupResult {
+  valueBlock?: ValueBlock;
+  /** True when the directory definitively answered (safe to persist a 30-day negative cache). */
+  authoritative: boolean;
+  /** True when answered directly from the negative cache without hitting the network. */
+  fromCache: boolean;
+}
+
+/**
+ * Detailed Podcast Index API fallback for Podcasting 2.0 Value-for-Value (`feed.value`).
+ * Caches definitive negative misses for 30 days so shows without `<podcast:value>` never
+ * fire redundant HTTP requests on every feed refresh. Strictly skips private/authenticated feeds.
+ */
+export async function lookupPodcastIndexValueBlockDetailed(
+  feedUrl: string,
+  options?: {
+    podcastIndexCreds?: PodcastIndexCredentials;
+    signal?: AbortSignal;
+    settings?: { username?: string; hasPassword?: boolean };
+    nowMs?: number;
+    bypassNegativeCache?: boolean;
+  }
+): Promise<V4vLookupResult> {
+  if (isPrivateFeedUrl(feedUrl, options?.settings)) {
+    return { valueBlock: undefined, authoritative: false, fromCache: false };
+  }
+  const nowMs = options?.nowMs ?? Date.now();
+  const norm = normalizeFeedUrl(feedUrl);
+  if (!options?.bypassNegativeCache && isV4vLookupNegativelyCached(norm, nowMs)) {
+    return { valueBlock: undefined, authoritative: true, fromCache: true };
+  }
+
+  const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
+  if (!creds) {
+    const res = await lookupProxyByFeedUrlDetailed(feedUrl, options?.signal);
+    if (!res.ok) {
+      return { valueBlock: undefined, authoritative: false, fromCache: false };
+    }
+    if (res.feed?.valueBlock) {
+      v4vNegativeCacheByFeedUrl.delete(norm);
+      return { valueBlock: res.feed.valueBlock, authoritative: true, fromCache: false };
+    }
+    v4vNegativeCacheByFeedUrl.set(norm, nowMs);
+    return { valueBlock: undefined, authoritative: true, fromCache: false };
+  }
+  try {
+    const pi = await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal);
+    if (pi?.valueBlock) {
+      v4vNegativeCacheByFeedUrl.delete(norm);
+      return { valueBlock: pi.valueBlock, authoritative: true, fromCache: false };
+    }
+    v4vNegativeCacheByFeedUrl.set(norm, nowMs);
+    return { valueBlock: undefined, authoritative: true, fromCache: false };
+  } catch {
+    return { valueBlock: undefined, authoritative: false, fromCache: false };
+  }
+}
+
 /**
  * Secondary Podcast Index API fallback for Podcasting 2.0 Value-for-Value (`feed.value`):
  * used when an RSS feed omits `<podcast:value>` or hasn't been re-parsed yet and Podcast Index
@@ -867,20 +962,10 @@ export async function lookupPodcastIndexValueBlock(
     podcastIndexCreds?: PodcastIndexCredentials;
     signal?: AbortSignal;
     settings?: { username?: string; hasPassword?: boolean };
+    nowMs?: number;
+    bypassNegativeCache?: boolean;
   }
 ): Promise<ValueBlock | undefined> {
-  if (isPrivateFeedUrl(feedUrl, options?.settings)) {
-    return undefined;
-  }
-  const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
-  if (!creds) {
-    const proxyHit = await lookupProxyByFeedUrl(feedUrl, options?.signal);
-    return proxyHit?.valueBlock;
-  }
-  try {
-    const pi = await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal);
-    return pi?.valueBlock;
-  } catch {
-    return undefined;
-  }
+  const res = await lookupPodcastIndexValueBlockDetailed(feedUrl, options);
+  return res.valueBlock;
 }

@@ -17,6 +17,7 @@ import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
 import {
   AutoDeletePlayedMode,
   AutoDownloadMode,
+  DEFAULT_OPEN_SCREEN,
   EpisodesToKeepMode,
   GlobalSettings,
   RowDensity,
@@ -55,6 +56,7 @@ import { useReadableContentStyle } from '../../components/safeLayout';
 
 type SettingsPicker =
   | null
+  | 'defaultOpenScreen'
   | 'refresh'
   | 'newAction'
   | 'keep'
@@ -191,7 +193,13 @@ function StepperControl({
  */
 export default function GlobalSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
+  const smartSpeedSavedSeconds = usePineStore(
+    (s) =>
+      (s as { smartSpeedSavedSeconds?: number }).smartSpeedSavedSeconds ??
+      s.settings.smartSpeedSavedSeconds
+  );
   const podcasts = usePineStore((s) => s.podcasts);
+  const playlists = usePineStore((s) => s.playlists);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const previewRetentionCleanup = usePineStore((s) => s.previewRetentionCleanup);
   const notesWallet = usePineNotesStore((s) => s.wallet);
@@ -222,6 +230,27 @@ export default function GlobalSettingsScreen() {
   const [smartSpeedSheetVisible, setSmartSpeedSheetVisible] = useState(false);
   const [notificationsAllowed, setNotificationsAllowed] = useState<boolean | null>(null);
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
+
+  const sortedPlaylists = useMemo(
+    () => [...playlists].sort((a, b) => a.displayOrder - b.displayOrder),
+    [playlists]
+  );
+
+  const defaultOpenScreen = settings.defaultOpenScreen ?? DEFAULT_OPEN_SCREEN;
+  const effectiveSelectedPlaylistId = useMemo(() => {
+    if (defaultOpenScreen.type !== 'playlist') return null;
+    return sortedPlaylists.some((pl) => pl.id === defaultOpenScreen.playlistId)
+      ? defaultOpenScreen.playlistId
+      : 'pl_unplayed';
+  }, [defaultOpenScreen, sortedPlaylists]);
+
+  const defaultOpenScreenLabel = useMemo(() => {
+    if (defaultOpenScreen.type === 'podcasts') return 'Podcasts';
+    const matched = sortedPlaylists.find((pl) => pl.id === defaultOpenScreen.playlistId);
+    if (matched) return matched.name;
+    const fallbackUnplayed = sortedPlaylists.find((pl) => pl.id === 'pl_unplayed');
+    return fallbackUnplayed?.name ?? 'Unplayed';
+  }, [defaultOpenScreen, sortedPlaylists]);
 
   const alertEnabledShowCount = useMemo(
     () => podcasts.filter((p) => !p.isImportedMedia && p.settings.notificationsEnabled).length,
@@ -333,6 +362,26 @@ export default function GlobalSettingsScreen() {
 
   const getPicker = (): { title: string; items: ActionSheetItem[] } => {
     switch (picker) {
+      case 'defaultOpenScreen':
+        return {
+          title: 'Default Open Screen',
+          items: [
+            {
+              label: 'Podcasts',
+              selected: defaultOpenScreen.type === 'podcasts',
+              onPress: () =>
+                updateGlobalSettings({ defaultOpenScreen: { type: 'podcasts' } }),
+            },
+            ...sortedPlaylists.map((pl) => ({
+              label: pl.name,
+              selected: effectiveSelectedPlaylistId === pl.id,
+              onPress: () =>
+                updateGlobalSettings({
+                  defaultOpenScreen: { type: 'playlist', playlistId: pl.id },
+                }),
+            })),
+          ],
+        };
       case 'refresh':
         return {
           title: 'Scheduled Feed Refresh',
@@ -525,6 +574,18 @@ export default function GlobalSettingsScreen() {
         />
       </GroupedSection>
 
+      {/* STARTUP */}
+      <GroupedSection title="Startup" theme={theme}>
+        <SettingsRow
+          title="Default Open Screen"
+          subtitle="Opens to Now Playing automatically whenever you're in the middle of an episode"
+          value={defaultOpenScreenLabel}
+          onPress={() => setPicker('defaultOpenScreen')}
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
+
       {/* AUTOMATIC FEED REFRESHING (Screenshot 11) */}
       <GroupedSection
         title="Automatic Feed Refreshing"
@@ -664,8 +725,8 @@ export default function GlobalSettingsScreen() {
         <SettingsRow
           title="Trim Silence (Smart Speed)"
           subtitle={
-            settings.smartSpeedSavedSeconds >= 5
-              ? `Shortens dead air dynamically • Saved ${formatSavedShort(settings.smartSpeedSavedSeconds)}`
+            smartSpeedSavedSeconds >= 5
+              ? `Shortens dead air dynamically • Saved ${formatSavedShort(smartSpeedSavedSeconds)}`
               : 'Automatically shortens dead air without changing voices'
           }
           switchValue={settings.smartSpeed}
@@ -815,8 +876,15 @@ export default function GlobalSettingsScreen() {
           theme={theme}
         />
         <SettingsRow
+          title="Skip Buttons on Player"
+          subtitle="Replaces the 30s quick skip buttons with previous/next chapter and episode skip buttons"
+          switchValue={settings.showSkipButtonsOnPlayer}
+          onSwitchChange={(v) => updateGlobalSettings({ showSkipButtonsOnPlayer: v })}
+          theme={theme}
+        />
+        <SettingsRow
           title="Gestures"
-          subtitle="Tap left/right of player to skip, double-tap center to play/pause"
+          subtitle="Tap left/right of player to seek (keep tapping to escalate 10s → 30s → 1m+), double-tap center to play/pause"
           switchValue={settings.gesturesEnabled}
           onSwitchChange={(v) => updateGlobalSettings({ gesturesEnabled: v })}
           theme={theme}

@@ -8,6 +8,7 @@ import {
   selectAllNotes,
   selectAllPersonalNotes,
   selectNote,
+  selectPersonalNote,
   upsertNoteRow,
   upsertPersonalNoteRow,
 } from '../notes/noteRows';
@@ -372,5 +373,53 @@ describe('Notes database: rows', () => {
     assert.equal(note?.status, 'pending_backfill');
     assert.deepEqual(note?.tags, []);
     assert.deepEqual(note?.adSegments, []);
+  });
+
+  it('persists personal_notes edits even when device clock jumps backward', async () => {
+    const db = await freshDatabase();
+    const initial = {
+      episodeKey: KEY(10),
+      markdown: 'Saved while clock was ahead',
+      podcastTitle: 'Clock Show',
+      episodeTitle: 'Episode 10',
+      feedUrl: 'https://feeds.example.com/clock.xml',
+      publishedAt: 1_700_000_000_000,
+      createdAt: 1_999_999_000_000,
+      updatedAt: 2_000_000_000_000,
+    };
+    await upsertPersonalNoteRow(db, initial);
+
+    // Simulate NTP/timezone/manual clock stepping backward behind stored updated_at.
+    await upsertPersonalNoteRow(db, {
+      ...initial,
+      markdown: 'Edited after backward clock skew',
+      updatedAt: 1_700_000_500_000,
+    });
+
+    const loaded = await selectPersonalNote(db, KEY(10));
+    assert.ok(loaded);
+    assert.equal(loaded.markdown, 'Edited after backward clock skew');
+    assert.equal(loaded.updatedAt, 2_000_000_000_000, 'updated_at stays monotonically non-decreasing');
+  });
+
+  it('throws if personal_notes upsert modifies zero rows', async () => {
+    const fakeDb: NotesDatabase = {
+      execAsync: async () => {},
+      runAsync: async () => ({ changes: 0 }),
+      getFirstAsync: async () => null,
+      getAllAsync: async () => [],
+    };
+    await assert.rejects(
+      upsertPersonalNoteRow(fakeDb, {
+        episodeKey: KEY(11),
+        markdown: 'Should fail loudly',
+        podcastTitle: 'Show',
+        episodeTitle: 'Ep',
+        publishedAt: 0,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+      }),
+      /Failed to persist personal note/
+    );
   });
 });

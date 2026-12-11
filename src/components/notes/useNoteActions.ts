@@ -156,21 +156,39 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
     [retryNote, onNeedCredits]
   );
 
-  const exportAllMarkdown = useCallback(async (notes: EpisodeNote[], readyCount: number) => {
-    if (readyCount === 0) {
-      Alert.alert('Nothing to Export', 'Generate or capture at least one ready note first.');
+  const exportAllMarkdown = useCallback(async (notes: EpisodeNote[], exportableCount?: number) => {
+    const hasReady = notes.some((n) => n.status === 'ready');
+    const hasPersonal = Object.values(usePineNotesStore.getState().personalNotes).some(
+      (p) => p.markdown.trim().length > 0
+    );
+    const canExport =
+      (typeof exportableCount === 'number' && exportableCount > 0) || hasReady || hasPersonal;
+    if (!canExport) {
+      Alert.alert(
+        'Nothing to Export',
+        'Write a personal note or capture at least one ready note first.'
+      );
       return;
     }
     setExportingAll(true);
     try {
       const res = await exportAllNotesMarkdown(notes);
       hapticNotification();
-      Alert.alert(
-        'Notes Ready to Share',
-        `Saved ${res.exportedCount} individual .md file${
-          res.exportedCount === 1 ? '' : 's'
-        } and opened the share sheet.`
-      );
+      const summary =
+        res.syncedFileCount > 0 && res.syncedFileCount === res.exportedCount
+          ? `Saved ${res.syncedFileCount} individual .md file${
+              res.syncedFileCount === 1 ? '' : 's'
+            } and opened the share sheet.`
+          : res.syncedFileCount > 0
+            ? `Exported ${res.exportedCount} note${
+                res.exportedCount === 1 ? '' : 's'
+              } (${res.syncedFileCount} individual .md file${
+                res.syncedFileCount === 1 ? '' : 's'
+              } synced) and opened the share sheet.`
+            : `Exported ${res.exportedCount} note${
+                res.exportedCount === 1 ? '' : 's'
+              } as Markdown and opened the share sheet.`;
+      Alert.alert('Notes Ready to Share', summary);
     } catch (err) {
       Alert.alert(
         'Export Error',

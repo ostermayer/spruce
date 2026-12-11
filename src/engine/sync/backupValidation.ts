@@ -6,7 +6,9 @@
 
 import {
   DEFAULT_GLOBAL_SETTINGS,
+  DEFAULT_OPEN_SCREEN,
   DEFAULT_PODCAST_SETTINGS,
+  DefaultOpenScreen,
   EpisodeBookmark,
   GlobalSettings,
   Playlist,
@@ -60,8 +62,30 @@ export function normalizeAgainstDefaults<T extends object>(defaults: T, incoming
   return out as T;
 }
 
+export function normalizeDefaultOpenScreen(raw: unknown): DefaultOpenScreen {
+  if (!isRecord(raw)) return { ...DEFAULT_OPEN_SCREEN };
+  if (raw.type === 'podcasts') return { type: 'podcasts' };
+  if (
+    raw.type === 'playlist' &&
+    typeof raw.playlistId === 'string' &&
+    raw.playlistId.trim().length > 0
+  ) {
+    return { type: 'playlist', playlistId: raw.playlistId.trim() };
+  }
+  return { ...DEFAULT_OPEN_SCREEN };
+}
+
 export function normalizeBackupSettings(incoming: unknown): GlobalSettings {
-  return normalizeAgainstDefaults(DEFAULT_GLOBAL_SETTINGS, incoming);
+  const normalized = normalizeAgainstDefaults(DEFAULT_GLOBAL_SETTINGS, incoming);
+  const rawDefaultOpenScreen = isRecord(incoming) ? incoming.defaultOpenScreen : undefined;
+  return {
+    ...normalized,
+    defaultOpenScreen: normalizeDefaultOpenScreen(rawDefaultOpenScreen),
+    showSkipButtonsOnPlayer:
+      typeof normalized.showSkipButtonsOnPlayer === 'boolean'
+        ? normalized.showSkipButtonsOnPlayer
+        : DEFAULT_GLOBAL_SETTINGS.showSkipButtonsOnPlayer,
+  };
 }
 
 function numberOr(value: unknown, fallback: number): number {

@@ -621,6 +621,8 @@ interface ServiceHarness {
   passes: number;
   /** Runs as each pass asks StoreKit, after `passes` counts it. */
   onPass?: () => void;
+  /** Optional hook called when a transaction is credited (e.g. SQLite top-up log). */
+  onCredited?: (transaction: AppStoreTransaction) => void | Promise<void>;
 }
 
 /** Reported finishes kept in memory, as the notes database keeps them across launches. */
@@ -715,6 +717,7 @@ function serviceHarness(
     },
     announce: (text) => h.announced.push(text),
     finishedIds,
+    onCredited: (tx) => h.onCredited?.(tx),
   });
   return h;
 }
@@ -1309,5 +1312,51 @@ describe('App Store packs: reported finishes survive a restart', () => {
     await finishes.ready();
     await drain();
     assert.deepEqual(memory.ids, ['saved-1', 'early']);
+  });
+
+  it('awaits onCredited (SQLite top-up log) before incrementing creditedCount', async () => {
+    const h = serviceHarness(KEY_A);
+    const dbGate = deferred();
+    let topupCommitted = false;
+    let sawCommittedOnIncrement = false;
+
+    h.onCredited = async () => {
+      await dbGate.promise;
+      topupCommitted = true;
+    };
+    h.service.state.subscribe((next, prev) => {
+      if (next.creditedCount > prev.creditedCount) {
+        sawCommittedOnIncrement = topupCommitted;
+      }
+    });
+
+    h.purchaseResult = transaction('210', SMALL);
+    h.service.open();
+    const bought = h.service.purchase(SMALL);
+    await drain();
+
+    assert.equal(h.finished.includes('210'), true);
+    assert.equal(h.service.state.getState().creditedCount, 0, 'creditedCount waits for onCredited');
+    assert.notEqual(h.service.state.getState().busy, null, 'purchase stays busy until onCredited finishes');
+
+    dbGate.resolve();
+    await bought;
+    assert.equal(h.service.state.getState().creditedCount, 1);
+    assert.equal(h.service.state.getState().busy, null);
+    assert.equal(sawCommittedOnIncrement, true, 'subscriber sees committed top-up row immediately');
+    assert.deepEqual(h.announced, [creditedText]);
+  });
+
+  it('a failing onCredited still increments creditedCount and announces success', async () => {
+    const h = serviceHarness(KEY_A);
+    h.onCredited = async () => {
+      throw new Error('SQLite write failed');
+    };
+    h.unfinished = [transaction('211')];
+    h.service.open();
+    await h.service.replay();
+
+    assert.equal(h.service.state.getState().creditedCount, 1);
+    assert.deepEqual(h.announced, [creditedText]);
   });
 });

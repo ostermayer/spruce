@@ -38,7 +38,7 @@ interface BlockProps extends ShowNotesViewProps {
 }
 
 /** Show notes as paragraphs, headings and nested lists with hanging indents. */
-export function ShowNotesView(props: ShowNotesViewProps) {
+export const ShowNotesView = React.memo(function ShowNotesView(props: ShowNotesViewProps) {
   const fontSize = StyleSheet.flatten(props.textStyle)?.fontSize ?? FALLBACK_FONT_SIZE;
   const { blocks } = props.notes;
   return (
@@ -54,7 +54,7 @@ export function ShowNotesView(props: ShowNotesViewProps) {
       ))}
     </View>
   );
-}
+});
 
 function gapBefore(previous: ShowNoteBlock | undefined, block: ShowNoteBlock): number {
   if (!previous) return 0;

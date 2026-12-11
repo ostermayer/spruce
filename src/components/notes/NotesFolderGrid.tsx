@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   FlatList,
+  Platform,
   RefreshControl,
   StyleSheet,
   Text,
@@ -54,6 +55,10 @@ export function NotesFolderGrid({
       data={shows}
       numColumns={numColumns}
       keyExtractor={(item) => item.key}
+      windowSize={7}
+      maxToRenderPerBatch={8}
+      initialNumToRender={10}
+      removeClippedSubviews={Platform.OS === 'android'}
       contentContainerStyle={[styles.content, READABLE_COLUMN]}
       columnWrapperStyle={styles.row}
       keyboardShouldPersistTaps="handled"

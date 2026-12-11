@@ -29,6 +29,7 @@ export interface NotesHeaderProps {
   wallet: NotesWalletState;
   isPollingJobs: boolean;
   counts: NotesStatusCounts;
+  canExportAll?: boolean;
   exportingAll: boolean;
   searchHitCount: number;
   searchModeLabel?: string;
@@ -59,6 +60,7 @@ export function NotesHeader({
   wallet,
   isPollingJobs,
   counts,
+  canExportAll,
   exportingAll,
   searchHitCount,
   searchModeLabel,
@@ -75,6 +77,7 @@ export function NotesHeader({
   const aiPill = describeAiSearchPill(aiSearchEnabled, hasCredits);
   const attentionCount = counts.processing + counts.failed;
   const processingSummary = buildProcessingSummary(counts);
+  const showExportAll = canExportAll ?? counts.ready > 0;
 
   return (
     <View style={styles.stack}>
@@ -236,7 +239,7 @@ export function NotesHeader({
             {searchModeLabel ? ` · ${searchModeLabel}` : ''}
           </Text>
         </View>
-      ) : counts.ready > 0 ? (
+      ) : showExportAll ? (
         <View style={styles.exportRow}>
           <TouchableOpacity
             hitSlop={6}

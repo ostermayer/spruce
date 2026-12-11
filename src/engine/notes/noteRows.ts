@@ -282,8 +282,7 @@ ON CONFLICT(episode_key) DO UPDATE SET
   episode_id = COALESCE(excluded.episode_id, personal_notes.episode_id),
   podcast_id = COALESCE(excluded.podcast_id, personal_notes.podcast_id),
   is_private_feed = CASE WHEN personal_notes.is_private_feed = 1 OR excluded.is_private_feed = 1 THEN 1 ELSE 0 END,
-  updated_at = excluded.updated_at
-WHERE excluded.updated_at >= personal_notes.updated_at`;
+  updated_at = MAX(excluded.updated_at, personal_notes.updated_at)`;
 
 export async function selectAllPersonalNotes(db: NotesDatabase): Promise<PersonalNote[]> {
   const rows = await db.getAllAsync<PersonalNoteRow>(
@@ -293,8 +292,19 @@ export async function selectAllPersonalNotes(db: NotesDatabase): Promise<Persona
   return rows.map(personalNoteFromRow);
 }
 
+export async function selectPersonalNote(
+  db: NotesDatabase,
+  episodeKey: string
+): Promise<PersonalNote | null> {
+  const row = await db.getFirstAsync<PersonalNoteRow>(
+    'SELECT * FROM personal_notes WHERE episode_key = ? LIMIT 1',
+    [episodeKey]
+  );
+  return row ? personalNoteFromRow(row) : null;
+}
+
 export async function upsertPersonalNoteRow(db: NotesDatabase, note: PersonalNote): Promise<void> {
-  await db.runAsync(UPSERT_PERSONAL_NOTE_SQL, [
+  const res = await db.runAsync(UPSERT_PERSONAL_NOTE_SQL, [
     note.episodeKey,
     note.markdown,
     note.podcastTitle || '',
@@ -308,6 +318,9 @@ export async function upsertPersonalNoteRow(db: NotesDatabase, note: PersonalNot
     note.createdAt,
     note.updatedAt,
   ]);
+  if ((res.changes ?? 0) === 0) {
+    throw new Error('Failed to persist personal note.');
+  }
 }
 
 export async function deletePersonalNoteRow(db: NotesDatabase, episodeKey: string): Promise<void> {

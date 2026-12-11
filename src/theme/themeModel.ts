@@ -595,6 +595,8 @@ export function getAccentTintOption(accentTint?: AccentTintId): AccentTintOption
   );
 }
 
+const RESOLVED_THEME_CACHE = new Map<string, PineTheme>();
+
 export function resolveTheme(
   preference: ThemePreference,
   systemScheme: 'light' | 'dark' | null | undefined,
@@ -609,30 +611,41 @@ export function resolveTheme(
         ? preference
         : 'dark';
 
-  const base = BASE_SURFACES[baseId];
   const accentOpt = getAccentTintOption(accentTint);
+  const cacheKey = `${baseId}:${accentOpt.id}`;
+  const cached = RESOLVED_THEME_CACHE.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const base = BASE_SURFACES[baseId];
   const accentSet = base.isDark ? accentOpt.dark : accentOpt.light;
 
-  return {
+  const colors: PineThemeColors = Object.freeze({
+    ...base,
+    accent: accentSet.accent,
+    accentPressed: accentSet.accentPressed,
+    accentSubtle: accentSet.accentSubtle,
+    accentText: accentSet.accentText,
+    unplayedDot: accentSet.accent,
+    inProgressDot: accentSet.inProgressDot,
+    badgeBackground: accentSet.badgeBackground,
+    badgeText: accentSet.badgeText,
+    downloadActive: accentSet.accent,
+    downloadedBadge: accentSet.accent,
+    scrubberFill: accentSet.accent,
+    scrubberThumb: base.isDark ? base.scrubberThumb : accentSet.accent,
+  });
+
+  const resolved: PineTheme = Object.freeze({
     isDark: base.isDark,
     baseId,
     accentId: accentOpt.id,
-    colors: {
-      ...base,
-      accent: accentSet.accent,
-      accentPressed: accentSet.accentPressed,
-      accentSubtle: accentSet.accentSubtle,
-      accentText: accentSet.accentText,
-      unplayedDot: accentSet.accent,
-      inProgressDot: accentSet.inProgressDot,
-      badgeBackground: accentSet.badgeBackground,
-      badgeText: accentSet.badgeText,
-      downloadActive: accentSet.accent,
-      downloadedBadge: accentSet.accent,
-      scrubberFill: accentSet.accent,
-      scrubberThumb: base.isDark ? base.scrubberThumb : accentSet.accent,
-    },
-  };
+    colors,
+  });
+
+  RESOLVED_THEME_CACHE.set(cacheKey, resolved);
+  return resolved;
 }
 
 export function getActiveStyleLabel(

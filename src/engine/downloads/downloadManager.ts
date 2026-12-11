@@ -57,6 +57,42 @@ const EXPORT_DIR_NAME = 'pine_exports';
 const PEAR_DIR_NAME = 'pine_pear_store';
 const NETWORK_CACHE_TTL_MS = 2500;
 const STALL_WATCHDOG_MS = 180_000; // 3 minutes without progress -> cancel & fail cleanly
+const STALL_CHECK_INTERVAL_MS = 30_000; // Single 30s sweep across all active transfers
+
+interface StallWatchdogEntry {
+  lastProgressAt: number;
+  stalled: boolean;
+  onStall: () => void;
+}
+
+const activeWatchdogs = new Set<StallWatchdogEntry>();
+let stallSweepInterval: ReturnType<typeof setInterval> | null = null;
+
+function stopStallSweepIfIdle(): void {
+  if (activeWatchdogs.size === 0 && stallSweepInterval !== null) {
+    clearInterval(stallSweepInterval);
+    stallSweepInterval = null;
+  }
+}
+
+function ensureStallSweepRunning(): void {
+  if (stallSweepInterval !== null || activeWatchdogs.size === 0) return;
+  stallSweepInterval = setInterval(() => {
+    const now = Date.now();
+    for (const entry of Array.from(activeWatchdogs)) {
+      if (now - entry.lastProgressAt >= STALL_WATCHDOG_MS) {
+        entry.stalled = true;
+        activeWatchdogs.delete(entry);
+        try {
+          entry.onStall();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    stopStallSweepIfIdle();
+  }, STALL_CHECK_INTERVAL_MS);
+}
 
 interface TransferEntry {
   token: number;
@@ -289,7 +325,7 @@ function buildDownloadHeaders(
   feedPassword: string | undefined
 ): Record<string, string> {
   const headers: Record<string, string> = {
-    'User-Agent': 'PinePodcastPlayer/1.0 (AntennaPod-Engine)',
+    'User-Agent': 'SprucePodcastPlayer/1.0',
   };
   const authHeader = buildScopedBasicAuthHeader(
     episode.mediaUrl,
@@ -301,25 +337,28 @@ function buildDownloadHeaders(
   return headers;
 }
 
-function createStallWatchdog(onStall: () => void) {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let stalled = false;
-  const stop = () => {
-    if (timer) clearTimeout(timer);
-    timer = null;
+export function createStallWatchdog(onStall: () => void) {
+  const entry: StallWatchdogEntry = {
+    lastProgressAt: Date.now(),
+    stalled: false,
+    onStall,
   };
   const kick = () => {
-    stop();
-    timer = setTimeout(() => {
-      stalled = true;
-      try {
-        onStall();
-      } catch {
-        // ignore
-      }
-    }, STALL_WATCHDOG_MS);
+    entry.lastProgressAt = Date.now();
+    if (!entry.stalled && !activeWatchdogs.has(entry)) {
+      activeWatchdogs.add(entry);
+      ensureStallSweepRunning();
+    }
   };
-  return { kick, stop, isStalled: () => stalled };
+  const stop = () => {
+    activeWatchdogs.delete(entry);
+    stopStallSweepIfIdle();
+  };
+  return { kick, stop, isStalled: () => entry.stalled };
+}
+
+export function getActiveStallWatchdogCount(): number {
+  return activeWatchdogs.size;
 }
 
 /** Captive portals and login pages answer 200 with an HTML body; never keep one as media. */
@@ -605,7 +644,7 @@ export async function downloadDirectMediaToLibrary(params: {
       effectiveUrl,
       {
         method: 'HEAD',
-        headers: { 'User-Agent': 'PinePodcastPlayer/1.0 (AntennaPod-Engine)' },
+        headers: { 'User-Agent': 'SprucePodcastPlayer/1.0' },
       },
       12_000
     );
@@ -615,7 +654,7 @@ export async function downloadDirectMediaToLibrary(params: {
         {
           method: 'GET',
           headers: {
-            'User-Agent': 'PinePodcastPlayer/1.0 (AntennaPod-Engine)',
+            'User-Agent': 'SprucePodcastPlayer/1.0',
             Range: 'bytes=0-0',
           },
         },
@@ -665,26 +704,19 @@ export async function downloadDirectMediaToLibrary(params: {
   activeImportPartNames.add(partFile.name);
 
   let task: DownloadTask | null = null;
-  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-  let stalled = false;
-
-  const resetWatchdog = () => {
-    if (watchdogTimer) clearTimeout(watchdogTimer);
-    watchdogTimer = setTimeout(() => {
-      stalled = true;
-      try {
-        task?.cancel();
-      } catch {
-        // ignore
-      }
-    }, STALL_WATCHDOG_MS);
-  };
+  const watchdog = createStallWatchdog(() => {
+    try {
+      task?.cancel();
+    } catch {
+      // ignore
+    }
+  });
 
   try {
     task = new DownloadTask(effectiveUrl, partFile, {
-      headers: { 'User-Agent': 'PinePodcastPlayer/1.0 (AntennaPod-Engine)' },
+      headers: { 'User-Agent': 'SprucePodcastPlayer/1.0' },
       onProgress: (data) => {
-        resetWatchdog();
+        watchdog.kick();
         const ratio =
           data.totalBytes > 0
             ? Math.min(1, Math.max(0, data.bytesWritten / data.totalBytes))
@@ -692,13 +724,10 @@ export async function downloadDirectMediaToLibrary(params: {
         params.onProgress?.(ratio, data.bytesWritten, data.totalBytes);
       },
     });
-    resetWatchdog();
+    watchdog.kick();
     const downloaded = await task.downloadAsync();
-    if (watchdogTimer) {
-      clearTimeout(watchdogTimer);
-      watchdogTimer = null;
-    }
-    if (stalled) {
+    watchdog.stop();
+    if (watchdog.isStalled()) {
       safeDeleteFile(partFile);
       throw new Error('Download timed out while fetching media URL.');
     }
@@ -743,7 +772,7 @@ export async function downloadDirectMediaToLibrary(params: {
     throw err;
   } finally {
     activeImportPartNames.delete(partFile.name);
-    if (watchdogTimer) clearTimeout(watchdogTimer);
+    watchdog.stop();
     try {
       task?.release();
     } catch {

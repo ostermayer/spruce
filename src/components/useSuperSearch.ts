@@ -1,5 +1,9 @@
-import { useEffect, useState } from 'react';
-import { useNetworkState } from 'expo-network';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  addNetworkStateListener,
+  getNetworkStateAsync,
+  NetworkState,
+} from 'expo-network';
 import { usePineStore } from '../store/usePineStore';
 import { getNotesApiUrl } from '../engine/notes/notesModel';
 import { isNetworkDefinitelyOffline } from '../engine/downloads/networkPolicy';
@@ -17,9 +21,67 @@ const sharedClient = new SuperSearchClient({
 
 const NO_TERMS: readonly string[] = [];
 
+// Single module-level ExpoNetwork subscription shared across all mounted callers of
+// `useDeviceOffline()` and `useSuperSearchAvailable()` so screens do not register duplicate
+// native listeners or re-render on online-to-online interface transitions.
+let sharedDeviceOffline = false;
+const offlineListeners = new Set<() => void>();
+let sharedNetworkSub: ReturnType<typeof addNetworkStateListener> | null = null;
+let sharedNetworkFetchGen = 0;
+
+function updateSharedDeviceOffline(state: NetworkState): void {
+  const nextOffline = isNetworkDefinitelyOffline(state);
+  if (nextOffline !== sharedDeviceOffline) {
+    sharedDeviceOffline = nextOffline;
+    for (const listener of offlineListeners) listener();
+  }
+}
+
+function subscribeDeviceOffline(listener: () => void): () => void {
+  offlineListeners.add(listener);
+  if (!sharedNetworkSub) {
+    const gen = ++sharedNetworkFetchGen;
+    try {
+      sharedNetworkSub = addNetworkStateListener((nextState) => {
+        sharedNetworkFetchGen += 1;
+        updateSharedDeviceOffline(nextState);
+      });
+    } catch {
+      sharedNetworkSub = null;
+    }
+    getNetworkStateAsync()
+      .then((initialState) => {
+        if (sharedNetworkFetchGen === gen && offlineListeners.size > 0) {
+          updateSharedDeviceOffline(initialState);
+        }
+      })
+      .catch(() => {});
+  }
+  return () => {
+    offlineListeners.delete(listener);
+    if (offlineListeners.size === 0) {
+      sharedNetworkFetchGen += 1;
+      try {
+        sharedNetworkSub?.remove();
+      } catch {
+        // Ignore teardown errors on platforms without a native listener.
+      }
+      sharedNetworkSub = null;
+    }
+  };
+}
+
+function getDeviceOfflineSnapshot(): boolean {
+  return sharedDeviceOffline;
+}
+
 /** True only when the device reports no connection; unknown counts as online. */
 export function useDeviceOffline(): boolean {
-  return isNetworkDefinitelyOffline(useNetworkState());
+  return useSyncExternalStore(
+    subscribeDeviceOffline,
+    getDeviceOfflineSnapshot,
+    () => false
+  );
 }
 
 /** True when Super Search may run now: the setting is on and the device is not offline. */

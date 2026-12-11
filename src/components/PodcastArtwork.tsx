@@ -72,6 +72,22 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
     return reloadedEpochByUrl.get(effectiveUri) !== artworkCacheEpoch;
   }, [effectiveUri, artworkCacheEpoch]);
 
+  const imageSource = useMemo(
+    () =>
+      effectiveUri
+        ? {
+            uri: effectiveUri,
+            cache: shouldBypassCacheOnce ? ('reload' as const) : ('default' as const),
+          }
+        : undefined,
+    [effectiveUri, shouldBypassCacheOnce]
+  );
+
+  const imageStyle = useMemo(
+    () => ({ width: size, height: size, borderRadius: radius }),
+    [size, radius]
+  );
+
   const initial = (Array.from(title?.trim() ?? '')[0] ?? 'P').toUpperCase();
 
   return (
@@ -87,14 +103,11 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
         },
       ]}
     >
-      {effectiveUri ? (
+      {effectiveUri && imageSource ? (
         <Image
           key={`${effectiveUri}::${artworkCacheEpoch}`}
-          source={{
-            uri: effectiveUri,
-            cache: shouldBypassCacheOnce ? 'reload' : 'default',
-          }}
-          style={{ width: size, height: size, borderRadius: radius }}
+          source={imageSource}
+          style={imageStyle}
           onLoad={() => {
             if (artworkCacheEpoch > 0) {
               markUrlReloadedForEpoch(effectiveUri, artworkCacheEpoch);
@@ -108,6 +121,8 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
             }
           }}
           resizeMode="cover"
+          resizeMethod="resize"
+          fadeDuration={0}
         />
       ) : isImportedMedia ? (
         <View style={styles.fallbackCenter}>

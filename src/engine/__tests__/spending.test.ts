@@ -123,6 +123,37 @@ describe('spendingByMonth', () => {
     assert.equal(months[0].totalMicros, 21_500);
     assert.equal(months[0].episodes[0].title, 'Ask Your Notes');
   });
+
+  it('includes paid MP3 audio clip charges in the same monthly breakdown', () => {
+    const note = makeNote({
+      episodeKey: 'ep1',
+      costMicros: 20_000,
+      createdAt: Date.UTC(2026, 4, 2, 12, 0),
+    });
+    const months = spendingByMonth([note], 'UTC', [
+      {
+        id: 'ask:1:0',
+        title: 'Ask Your Notes',
+        showTitle: 'Notes Search',
+        costMicros: 1_500,
+        at: Date.UTC(2026, 4, 3, 12, 0),
+      },
+      {
+        id: 'clip:2:1',
+        title: 'Audio Clip: Best Moment',
+        showTitle: 'Tech Show',
+        costMicros: 2_500,
+        at: Date.UTC(2026, 4, 4, 12, 0),
+      },
+    ]);
+    assert.equal(months.length, 1);
+    assert.equal(months[0].totalMicros, 24_000);
+    assert.deepEqual(
+      months[0].episodes.map((e) => e.episodeKey),
+      ['clip:2:1', 'ask:1:0', 'ep1']
+    );
+    assert.equal(months[0].episodes[0].title, 'Audio Clip: Best Moment');
+  });
 });
 
 describe('credit_topups schema step 7', () => {

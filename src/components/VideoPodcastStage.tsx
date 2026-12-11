@@ -1,10 +1,20 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { isPictureInPictureSupported, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
 import { audioController } from '../engine/playback/audioController';
 import { usePineStore } from '../store/usePineStore';
 import { getAccentTintOption } from '../theme/theme';
+
+const FULLSCREEN_OPTIONS_LANDSCAPE = {
+  enable: true,
+  orientation: 'landscape' as const,
+};
+
+const FULLSCREEN_OPTIONS_DEFAULT = {
+  enable: true,
+  orientation: 'default' as const,
+};
 
 interface VideoPodcastStageProps {
   canSwitchToAudio?: boolean;
@@ -21,7 +31,7 @@ interface VideoPodcastStageProps {
  *  - Optional 1-tap Video -> Audio switch for dual-format RSS feeds
  *  - Background audio playback continues seamlessly when switching to Notes or locking screen
  */
-export function VideoPodcastStage({
+export const VideoPodcastStage = React.memo(function VideoPodcastStage({
   canSwitchToAudio = false,
   onSwitchToAudio,
 }: VideoPodcastStageProps) {
@@ -37,7 +47,10 @@ export function VideoPodcastStage({
   const player = currentEpisodeId && videoReadyGen >= 0
     ? audioController.getActiveVideoPlayer()
     : null;
-  const pipSupported = isPictureInPictureSupported();
+  const pipSupported = useMemo(() => isPictureInPictureSupported(), []);
+  const fullscreenOptions = forceLandscapeVideo
+    ? FULLSCREEN_OPTIONS_LANDSCAPE
+    : FULLSCREEN_OPTIONS_DEFAULT;
 
   return (
     <View style={styles.outer}>
@@ -52,10 +65,7 @@ export function VideoPodcastStage({
             nativeControls
             allowsPictureInPicture
             startsPictureInPictureAutomatically
-            fullscreenOptions={{
-              enable: true,
-              orientation: forceLandscapeVideo ? 'landscape' : 'default',
-            }}
+            fullscreenOptions={fullscreenOptions}
           />
         ) : (
           <View style={styles.placeholder}>
@@ -117,7 +127,7 @@ export function VideoPodcastStage({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   outer: {

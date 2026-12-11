@@ -105,6 +105,136 @@ export function videoVoiceBoostActive(input: {
   return input.voiceBoostEnabled && input.isPlaying && !input.finished && !input.failed;
 }
 
+export const AUDIO_UPDATE_INTERVAL_MS = 500;
+export const VIDEO_ACTIVE_TIME_UPDATE_INTERVAL_SEC = 0.5;
+export const VIDEO_BACKGROUND_TIME_UPDATE_INTERVAL_SEC = 1.0;
+export const PAUSE_IDLE_DEACTIVATE_MS = 120_000;
+export const FINISH_IDLE_DEACTIVATE_MS = 3_000;
+
+export interface NativeSmartSpeedSamplingInput {
+  backend: MediaType;
+  hasActiveEpisode: boolean;
+  isPlaying: boolean;
+  smartSpeedEnabled: boolean;
+}
+
+/**
+ * iOS `PineSmartSpeedMeter` polls the patched tap at 20 Hz via a DispatchSourceTimer.
+ * Run it only when Smart Speed is enabled and the audio backend is actively playing, so
+ * paused, idle, finished, errored, or video states produce zero timer wakeups.
+ */
+export function computeNativeSmartSpeedSamplingWanted(
+  input: NativeSmartSpeedSamplingInput
+): boolean {
+  return (
+    input.smartSpeedEnabled &&
+    input.backend === 'audio' &&
+    input.hasActiveEpisode &&
+    input.isPlaying
+  );
+}
+
+export interface VideoTimeUpdateIntervalInput {
+  backend: MediaType;
+  hasActiveEpisode: boolean;
+  isPlaying: boolean;
+  inBackground: boolean;
+}
+
+/**
+ * `expo-video` on Android runs an unconditional Handler timer whenever `timeUpdateEventInterval > 0`.
+ * Stop it (`0`) whenever video is paused, stopped, or inactive; while actively playing, run at
+ * `0.5s` in the foreground and throttle to `1.0s` in background/PiP so sleep timer, Smart Skip,
+ * skip-outro, mark-played, and 12s SQLite persistence keep working while React UI renders pause.
+ */
+export function computeVideoTimeUpdateInterval(
+  input: VideoTimeUpdateIntervalInput
+): number {
+  if (
+    input.backend !== 'video' ||
+    !input.hasActiveEpisode ||
+    !input.isPlaying
+  ) {
+    return 0;
+  }
+  return input.inBackground
+    ? VIDEO_BACKGROUND_TIME_UPDATE_INTERVAL_SEC
+    : VIDEO_ACTIVE_TIME_UPDATE_INTERVAL_SEC;
+}
+
+export interface IdleSessionDeactivatorOptions {
+  canDeactivate: () => boolean;
+  deactivate: () => void;
+  setTimer?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+  now?: () => number;
+}
+
+export interface IdleSessionDeactivator {
+  /** Arms deactivation after `delayMs`; keeps an already-armed earlier deadline intact. */
+  schedule: (delayMs: number) => void;
+  /** Cancels any pending idle deactivation timer (e.g. on play or loadAndPlay). */
+  cancel: () => void;
+  /** Cancels any pending timer and immediately deactivates if `canDeactivate()` holds. */
+  deactivateNow: () => void;
+  /** True while an idle deactivation timer is armed. */
+  isScheduled: () => boolean;
+}
+
+/**
+ * Manages delayed audio-session deactivation after pause/finish so brief pauses preserve
+ * instant AirPods/Lock Screen resume while extended pauses and stops let the OS sleep.
+ */
+export function createIdleSessionDeactivator(
+  options: IdleSessionDeactivatorOptions
+): IdleSessionDeactivator {
+  const scheduleFn = options.setTimer ?? ((cb, ms) => setTimeout(cb, ms));
+  const cancelFn = options.clearTimer ?? ((handle) => clearTimeout(handle));
+  const nowFn = options.now ?? (() => Date.now());
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let deadlineMs: number | null = null;
+
+  const cancel = (): void => {
+    if (timer !== null) {
+      cancelFn(timer);
+      timer = null;
+    }
+    deadlineMs = null;
+  };
+
+  const schedule = (delayMs: number): void => {
+    const safeDelay = Math.max(0, delayMs);
+    const nextDeadline = nowFn() + safeDelay;
+    if (timer !== null && deadlineMs !== null && deadlineMs <= nextDeadline) {
+      return;
+    }
+    cancel();
+    deadlineMs = nextDeadline;
+    timer = scheduleFn(() => {
+      timer = null;
+      deadlineMs = null;
+      if (options.canDeactivate()) {
+        options.deactivate();
+      }
+    }, safeDelay);
+  };
+
+  const deactivateNow = (): void => {
+    cancel();
+    if (options.canDeactivate()) {
+      options.deactivate();
+    }
+  };
+
+  return {
+    schedule,
+    cancel,
+    deactivateNow,
+    isScheduled: () => timer !== null,
+  };
+}
+
 /**
  * Volume for the fallback leveler and the sleep-timer fade: a muted player stays muted, the
  * result never exceeds 1, and it never drops below the audible floor or the user's own lower volume.

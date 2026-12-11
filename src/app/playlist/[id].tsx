@@ -1,7 +1,8 @@
-import React, { useLayoutEffect, useMemo, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useState } from 'react';
 import {
   Alert,
   FlatList,
+  Platform,
   RefreshControl,
   Share,
   StyleSheet,
@@ -13,20 +14,28 @@ import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
-import { Episode, PlaylistSortOrder } from '../../models/types';
+import { PineTheme, usePineTheme } from '../../theme/theme';
+import {
+  Episode,
+  EpisodeListSize,
+  PlaylistSortOrder,
+  Podcast,
+  RowDensity,
+} from '../../models/types';
 import { evaluatePlaylist } from '../../engine/playlists/smartPlaylistEngine';
 import { getBacklogIndex, isBacklogEpisode } from '../../engine/library/backlog';
 import { EpisodeRow } from '../../components/EpisodeRow';
 import { EpisodeActionSheet } from '../../components/EpisodeActionSheet';
 import { closeAllOpenSwipeRows } from '../../components/SwipeToDeleteRow';
+import { EpisodeSwipeMode } from '../../components/swipeMath';
 import {
   ActionSheetModal,
   confirmMarkEpisodes,
   EpisodeActionsCircleIcon,
+  findEpisodeById,
   ListSizeIcon,
 } from '../../components/DowncastUI';
-import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionRules';
+import { clampSpeedForMediaType } from '../../engine/downloads/retentionRules';
 import { safeDecodeParam } from '../../engine/utils/formatters';
 import { hapticSelection } from '../../engine/utils/haptics';
 import { shareableEpisodeUrl } from '../../engine/utils/shareUrls';
@@ -47,6 +56,114 @@ const SORT_OPTIONS: { value: PlaylistSortOrder; label: string }[] = [
   { value: 'manual', label: 'Manual Order' },
 ];
 
+const extractEpisodeId = (ep: Episode) => ep.id;
+
+interface PlaylistEpisodeListRowProps {
+  episode: Episode;
+  podcast: Podcast | undefined;
+  isCurrentEpisode: boolean;
+  isPlaying: boolean;
+  showDescription: boolean;
+  showRemainingTime: boolean;
+  effectiveSpeed: number;
+  density: RowDensity;
+  listSize: EpisodeListSize;
+  theme: PineTheme;
+  swipeMode: EpisodeSwipeMode;
+  canRemoveFromManual: boolean;
+  showReorderControls: boolean;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  onPressPlay: (episodeId: string) => void;
+  onPressDetails: (episodeId: string) => void;
+  onPressDownloadAction: (episodeId: string) => void;
+  onOpenMenu: (episodeId: string) => void;
+  onRemoveFromPlaylist: (episodeId: string) => void;
+  onMoveEpisode: (episodeId: string, delta: -1 | 1) => void;
+}
+
+const PlaylistEpisodeListRow = React.memo(function PlaylistEpisodeListRow({
+  episode,
+  podcast,
+  isCurrentEpisode,
+  isPlaying,
+  showDescription,
+  showRemainingTime,
+  effectiveSpeed,
+  density,
+  listSize,
+  theme,
+  swipeMode,
+  canRemoveFromManual,
+  showReorderControls,
+  canMoveUp,
+  canMoveDown,
+  onPressPlay,
+  onPressDetails,
+  onPressDownloadAction,
+  onOpenMenu,
+  onRemoveFromPlaylist,
+  onMoveEpisode,
+}: PlaylistEpisodeListRowProps) {
+  const episodeId = episode.id;
+  const handlePlay = useCallback(() => onPressPlay(episodeId), [onPressPlay, episodeId]);
+  const handleDetails = useCallback(() => onPressDetails(episodeId), [onPressDetails, episodeId]);
+  const handleDownload = useCallback(
+    () => onPressDownloadAction(episodeId),
+    [onPressDownloadAction, episodeId]
+  );
+  const handleMenu = useCallback(() => onOpenMenu(episodeId), [onOpenMenu, episodeId]);
+  const handleRemove = useCallback(
+    () => onRemoveFromPlaylist(episodeId),
+    [onRemoveFromPlaylist, episodeId]
+  );
+  const handleMoveUp = useCallback(
+    () => onMoveEpisode(episodeId, -1),
+    [onMoveEpisode, episodeId]
+  );
+  const handleMoveDown = useCallback(
+    () => onMoveEpisode(episodeId, 1),
+    [onMoveEpisode, episodeId]
+  );
+
+  const reorderControls = useMemo(
+    () =>
+      showReorderControls
+        ? {
+            canMoveUp,
+            canMoveDown,
+            onMoveUp: handleMoveUp,
+            onMoveDown: handleMoveDown,
+            onRemove: handleRemove,
+          }
+        : undefined,
+    [showReorderControls, canMoveUp, canMoveDown, handleMoveUp, handleMoveDown, handleRemove]
+  );
+
+  return (
+    <EpisodeRow
+      episode={episode}
+      podcast={podcast}
+      isCurrentEpisode={isCurrentEpisode}
+      isPlaying={isPlaying}
+      showPodcastInfo
+      showDescription={showDescription}
+      showRemainingTime={showRemainingTime}
+      effectiveSpeed={effectiveSpeed}
+      density={density}
+      listSize={listSize}
+      theme={theme}
+      swipeMode={swipeMode}
+      onRemoveFromPlaylist={canRemoveFromManual ? handleRemove : undefined}
+      onPressPlay={handlePlay}
+      onPressDetails={handleDetails}
+      onPressDownloadAction={handleDownload}
+      onOpenMenu={handleMenu}
+      reorderControls={reorderControls}
+    />
+  );
+});
+
 /**
  * Exact Downcast Playlist Detail Screen (Screenshots 0, 2, 3, 4):
  *  - Header: "< Playlists" | Playlist Name | "Sort"
@@ -63,20 +180,17 @@ export default function PlaylistDetailScreen() {
   const playlist = usePineStore((s) => s.playlists.find((p) => p.id === playlistId));
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
-  const settings = usePineStore((s) => s.settings);
-  const playback = usePineStore((s) => s.playback);
+  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
+  const isPlaying = usePineStore((s) => s.playback.isPlaying);
+  const defaultPlaybackSpeed = usePineStore((s) => s.settings.defaultPlaybackSpeed);
+  const showEpisodeDescriptions = usePineStore(
+    (s) => s.settings.showEpisodeDescriptions
+  );
+  const showRemainingTime = usePineStore((s) => s.settings.showRemainingTime);
+  const rowDensity = usePineStore((s) => s.settings.rowDensity);
+  const episodeListSize = usePineStore((s) => s.settings.episodeListSize ?? 2);
 
-  const playPlaylist = usePineStore((s) => s.playPlaylist);
-  const togglePlayPause = usePineStore((s) => s.togglePlayPause);
-  const downloadEpisode = usePineStore((s) => s.downloadEpisode);
-  const cancelDownload = usePineStore((s) => s.cancelDownload);
   const updatePlaylist = usePineStore((s) => s.updatePlaylist);
-  const moveEpisodeInManualPlaylistById = usePineStore(
-    (s) => s.moveEpisodeInManualPlaylistById
-  );
-  const removeEpisodeFromManualPlaylist = usePineStore(
-    (s) => s.removeEpisodeFromManualPlaylist
-  );
   const batchMarkEpisodesPlayed = usePineStore((s) => s.batchMarkEpisodesPlayed);
   const batchSetEpisodesLocked = usePineStore((s) => s.batchSetEpisodesLocked);
   const batchDeleteEpisodeDownloads = usePineStore(
@@ -86,7 +200,7 @@ export default function PlaylistDetailScreen() {
   const cycleEpisodeListSize = usePineStore((s) => s.cycleEpisodeListSize);
   const refreshAllPodcasts = usePineStore((s) => s.refreshAllPodcasts);
 
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
 
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [sortSheetVisible, setSortSheetVisible] = useState(false);
@@ -118,6 +232,151 @@ export default function PlaylistDetailScreen() {
     });
   }, [navigation, playlist?.name, theme.colors.textSecondary]);
 
+  const activePlaylistId = playlist?.id ?? '';
+  const isManualPlaylist = Boolean(playlist && !playlist.isSmart);
+  const playlistSwipeMode: EpisodeSwipeMode = !playlist || !playlist.isSmart
+    ? 'manual_playlist'
+    : playlist.rules?.downloadStatus === 'downloaded'
+      ? 'download_only'
+      : playlist.rules?.starred === 'starred' && playlist.rules?.playStatus === 'any'
+        ? 'starred'
+        : 'episode';
+
+  const handlePlayRowById = useCallback(
+    (epId: string) => {
+      const state = usePineStore.getState();
+      if (state.playback.currentEpisodeId === epId) {
+        state.togglePlayPause().catch(() => {});
+        return;
+      }
+      if (!activePlaylistId) return;
+      state.playPlaylist(activePlaylistId, epId).catch((err) =>
+        Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
+      );
+    },
+    [activePlaylistId]
+  );
+
+  const handleDetailsById = useCallback((epId: string) => {
+    router.push(`/episode/${encodeURIComponent(epId)}`);
+  }, []);
+
+  const handleDownloadRowById = useCallback((epId: string) => {
+    const state = usePineStore.getState();
+    const ep = findEpisodeById(state.episodes, epId);
+    if (!ep) return;
+    if (ep.downloadStatus === 'downloading' || ep.downloadStatus === 'queued') {
+      state.cancelDownload(ep.id);
+    } else {
+      state.downloadEpisode(ep.id, { automatic: false }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('wi-fi')) {
+          Alert.alert('Wi-Fi Only Downloads', msg, [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Download Anyway',
+              onPress: () =>
+                usePineStore
+                  .getState()
+                  .downloadEpisode(ep.id, {
+                    bypassWifiCheck: true,
+                    automatic: false,
+                  })
+                  .catch(() => {}),
+            },
+          ]);
+        } else {
+          Alert.alert('Download', msg);
+        }
+      });
+    }
+  }, []);
+
+  const handleOpenMenuById = useCallback((epId: string) => {
+    setSelectedEpisodeId(epId);
+  }, []);
+
+  const handleRemoveFromPlaylistById = useCallback(
+    (epId: string) => {
+      if (!activePlaylistId) return;
+      usePineStore
+        .getState()
+        .removeEpisodeFromManualPlaylist(activePlaylistId, epId)
+        .catch(() => {});
+    },
+    [activePlaylistId]
+  );
+
+  const handleMoveEpisodeById = useCallback(
+    (epId: string, delta: -1 | 1) => {
+      if (!activePlaylistId) return;
+      usePineStore
+        .getState()
+        .moveEpisodeInManualPlaylistById(activePlaylistId, epId, delta)
+        .catch(() => {});
+    },
+    [activePlaylistId]
+  );
+
+  const matchedCount = matchedEpisodes.length;
+
+  const renderPlaylistEpisodeItem = useCallback(
+    ({ item, index }: { item: Episode; index: number }) => {
+      const pod = podcastsById[item.podcastId];
+      const effectiveSpeed = clampSpeedForMediaType(
+        pod?.settings.playbackSpeed ?? defaultPlaybackSpeed,
+        item.mediaType
+      );
+      const isCurrent = currentEpisodeId === item.id;
+      return (
+        <PlaylistEpisodeListRow
+          episode={item}
+          podcast={pod}
+          isCurrentEpisode={isCurrent}
+          isPlaying={isCurrent && isPlaying}
+          showDescription={showEpisodeDescriptions}
+          showRemainingTime={showRemainingTime}
+          effectiveSpeed={effectiveSpeed}
+          density={rowDensity}
+          listSize={episodeListSize}
+          theme={theme}
+          swipeMode={playlistSwipeMode}
+          canRemoveFromManual={isManualPlaylist}
+          showReorderControls={reorderMode && isManualPlaylist}
+          canMoveUp={index > 0}
+          canMoveDown={index < matchedCount - 1}
+          onPressPlay={handlePlayRowById}
+          onPressDetails={handleDetailsById}
+          onPressDownloadAction={handleDownloadRowById}
+          onOpenMenu={handleOpenMenuById}
+          onRemoveFromPlaylist={handleRemoveFromPlaylistById}
+          onMoveEpisode={handleMoveEpisodeById}
+        />
+      );
+    },
+    [
+      podcastsById,
+      defaultPlaybackSpeed,
+      currentEpisodeId,
+      isPlaying,
+      showEpisodeDescriptions,
+      showRemainingTime,
+      rowDensity,
+      episodeListSize,
+      theme,
+      playlistSwipeMode,
+      isManualPlaylist,
+      reorderMode,
+      matchedCount,
+      handlePlayRowById,
+      handleDetailsById,
+      handleDownloadRowById,
+      handleOpenMenuById,
+      handleRemoveFromPlaylistById,
+      handleMoveEpisodeById,
+    ]
+  );
+
   if (!playlist) {
     return (
       <View style={[styles.center, { backgroundColor: theme.colors.background }]}>
@@ -128,48 +387,13 @@ export default function PlaylistDetailScreen() {
 
   const matchedIds = matchedEpisodes.map((e) => e.id);
 
-  const handlePlayRow = (ep: Episode) => {
-    if (playback.currentEpisodeId === ep.id) {
-      togglePlayPause().catch(() => {});
-      return;
-    }
-    playPlaylist(playlist.id, ep.id).catch((err) =>
-      Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
-    );
-  };
-
-  const handleDownloadRow = (ep: Episode) => {
-    if (ep.downloadStatus === 'downloading' || ep.downloadStatus === 'queued') {
-      cancelDownload(ep.id);
-    } else {
-      downloadEpisode(ep.id, { automatic: false }).catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes('wi-fi')) {
-          Alert.alert('Wi-Fi Only Downloads', msg, [
-            { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Download Anyway',
-              onPress: () =>
-                downloadEpisode(ep.id, {
-                  bypassWifiCheck: true,
-                  automatic: false,
-                }).catch(() => {}),
-            },
-          ]);
-        } else {
-          Alert.alert('Download', msg);
-        }
-      });
-    }
-  };
-
   const runDeleteAll = () => {
     const deletableIds = matchedEpisodes
       .filter(
         (e) =>
           e.downloadStatus === 'downloaded' &&
           !e.isStarred &&
-          e.id !== playback.currentEpisodeId &&
+          e.id !== currentEpisodeId &&
           !podcastsById[e.podcastId]?.isImportedMedia
       )
       .map((e) => e.id);
@@ -287,7 +511,11 @@ export default function PlaylistDetailScreen() {
     >
       <FlatList
         data={matchedEpisodes}
-        keyExtractor={(ep) => ep.id}
+        keyExtractor={extractEpisodeId}
+        windowSize={7}
+        maxToRenderPerBatch={8}
+        initialNumToRender={10}
+        removeClippedSubviews={Platform.OS === 'android'}
         contentInsetAdjustmentBehavior="never"
         onScrollBeginDrag={closeAllOpenSwipeRows}
         refreshControl={
@@ -328,69 +556,7 @@ export default function PlaylistDetailScreen() {
             ) : null}
           </View>
         }
-        renderItem={({ item, index }) => {
-          const pod = podcastsById[item.podcastId];
-          const effectiveSpeed = resolveEffectivePlaybackRules(
-            pod,
-            settings,
-            item.mediaType
-          ).playbackSpeed;
-          const playlistSwipeMode = !playlist.isSmart
-            ? 'manual_playlist'
-            : playlist.rules?.downloadStatus === 'downloaded'
-              ? 'download_only'
-              : playlist.rules?.starred === 'starred' && playlist.rules?.playStatus === 'any'
-                ? 'starred'
-                : 'episode';
-          return (
-            <EpisodeRow
-              episode={item}
-              podcast={pod}
-              isCurrentEpisode={playback.currentEpisodeId === item.id}
-              isPlaying={playback.isPlaying}
-              showPodcastInfo
-              showDescription={settings.showEpisodeDescriptions}
-              showRemainingTime={settings.showRemainingTime}
-              effectiveSpeed={effectiveSpeed}
-              density={settings.rowDensity}
-              listSize={settings.episodeListSize}
-              theme={theme}
-              swipeMode={playlistSwipeMode}
-              onRemoveFromPlaylist={
-                !playlist.isSmart
-                  ? () =>
-                      removeEpisodeFromManualPlaylist(playlist.id, item.id).catch(() => {})
-                  : undefined
-              }
-              onPressPlay={() => handlePlayRow(item)}
-              onPressDetails={() =>
-                router.push(`/episode/${encodeURIComponent(item.id)}`)
-              }
-              onPressDownloadAction={() => handleDownloadRow(item)}
-              onOpenMenu={() => setSelectedEpisodeId(item.id)}
-              reorderControls={
-                reorderMode && !playlist.isSmart
-                  ? {
-                      canMoveUp: index > 0,
-                      canMoveDown: index < matchedEpisodes.length - 1,
-                      onMoveUp: () =>
-                        moveEpisodeInManualPlaylistById(playlist.id, item.id, -1).catch(
-                          () => {}
-                        ),
-                      onMoveDown: () =>
-                        moveEpisodeInManualPlaylistById(playlist.id, item.id, 1).catch(
-                          () => {}
-                        ),
-                      onRemove: () =>
-                        removeEpisodeFromManualPlaylist(playlist.id, item.id).catch(
-                          () => {}
-                        ),
-                    }
-                  : undefined
-              }
-            />
-          );
-        }}
+        renderItem={renderPlaylistEpisodeItem}
       />
 
       {/* Exact Downcast Playlist Bottom Toolbar (Screenshots 0, 2, 3, 4) */}
@@ -400,7 +566,7 @@ export default function PlaylistDetailScreen() {
           {
             backgroundColor: theme.colors.tabBarBackground,
             borderTopColor: theme.colors.separator,
-            paddingBottom: playback.currentEpisodeId ? 10 : Math.max(insets.bottom, 10),
+            paddingBottom: currentEpisodeId ? 10 : Math.max(insets.bottom, 10),
           },
         ]}
       >
@@ -427,11 +593,11 @@ export default function PlaylistDetailScreen() {
           onPress={handleCycleListSize}
           style={styles.toolbarBtn}
           accessibilityRole="button"
-          accessibilityLabel={episodeListSizeLabel(settings.episodeListSize ?? 2)}
+          accessibilityLabel={episodeListSizeLabel(episodeListSize)}
           accessibilityHint="Changes how much of each description shows"
         >
           <ListSizeIcon
-            sizeLevel={settings.episodeListSize ?? 2}
+            sizeLevel={episodeListSize}
             size={28}
             color={theme.colors.textSecondary}
           />

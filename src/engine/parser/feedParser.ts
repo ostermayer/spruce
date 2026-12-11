@@ -1104,7 +1104,7 @@ export async function fetchAndParseFeed(
 
   const headers: Record<string, string> = {
     Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
-    'User-Agent': 'SprucePodcastPlayer/1.0 (AntennaPod-Engine)',
+    'User-Agent': 'SprucePodcastPlayer/1.0',
   };
 
   const authHeader = buildBasicAuthHeader(username, password);

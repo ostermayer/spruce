@@ -65,8 +65,8 @@ export default function AboutDiagnosticsScreen() {
         title="Player Gestures & Controls"
         footer={
           settings.gesturesEnabled
-            ? `Swipe skip currently requires ${settings.singleFingerSwipeSkip ? '1 finger' : '2 fingers'} (configurable in Settings → Player Controls).`
-            : 'Player gestures are currently turned off in Settings → Player Controls.'
+            ? `Swipe skip currently requires ${settings.singleFingerSwipeSkip ? '1 finger' : '2 fingers'} (configurable in Settings → Player).`
+            : 'Player gestures are currently turned off in Settings → Player.'
         }
         theme={theme}
       >
@@ -78,22 +78,38 @@ export default function AboutDiagnosticsScreen() {
         />
         <SettingsRow
           icon="arrow-forward-outline"
-          title={
-            settings.singleFingerSwipeSkip
-              ? 'Tap Right or 1-Finger Swipe Right'
-              : 'Tap Right or 2-Finger Swipe Right'
-          }
-          subtitle={`Skip forward ${settings.skipForwardSeconds}s`}
+          title="Tap Right Side of Player"
+          subtitle="Jump forward 10s; keep tapping to escalate (30s, 1m, 2m, 3m, 5m+)"
           theme={theme}
         />
         <SettingsRow
           icon="arrow-back-outline"
+          title="Tap Left Side of Player"
+          subtitle="Jump backward 10s; keep tapping to escalate (30s, 1m, 2m, 3m, 5m+)"
+          theme={theme}
+        />
+        <SettingsRow
+          icon="swap-horizontal-outline"
           title={
             settings.singleFingerSwipeSkip
-              ? 'Tap Left or 1-Finger Swipe Left'
-              : 'Tap Left or 2-Finger Swipe Left'
+              ? '1-Finger Swipe Left / Right'
+              : '2-Finger Swipe Left / Right'
           }
-          subtitle={`Skip backward ${settings.skipBackwardSeconds}s`}
+          subtitle={`Skip backward ${settings.skipBackwardSeconds}s or forward ${settings.skipForwardSeconds}s`}
+          theme={theme}
+        />
+        <SettingsRow
+          icon="play-skip-forward-outline"
+          title={
+            settings.showSkipButtonsOnPlayer
+              ? 'Transport Controls: Chapter & Episode Skip'
+              : 'Transport Controls: -30s / +30s Quick Skip'
+          }
+          subtitle={
+            settings.showSkipButtonsOnPlayer
+              ? 'Switch back to 30s quick skip in Settings → Player → Skip Buttons on Player'
+              : 'Switch to previous/next chapter & episode skip in Settings → Player → Skip Buttons on Player'
+          }
           theme={theme}
         />
         <SettingsRow

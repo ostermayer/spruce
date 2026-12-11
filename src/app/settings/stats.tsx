@@ -15,8 +15,9 @@ export default function ListeningStatsScreen() {
   const stats = usePineStore((s) => s.stats);
   const podcasts = usePineStore((s) => s.podcasts);
   const episodes = usePineStore((s) => s.episodes);
-  const settings = usePineStore((s) => s.settings);
-  const theme = usePineTheme(settings.theme);
+  const themePref = usePineStore((s) => s.settings.theme);
+  const smartSpeedSavedSeconds = usePineStore((s) => s.smartSpeedSavedSeconds);
+  const theme = usePineTheme(themePref);
   const readableContent = useReadableContentStyle();
 
   const subscribedCount = useMemo(
@@ -25,10 +26,10 @@ export default function ListeningStatsScreen() {
   );
 
   const smartSpeedSavedLabel = useMemo(() => {
-    const s = Math.max(0, Math.round(settings.smartSpeedSavedSeconds || 0));
+    const s = Math.max(0, Math.round(smartSpeedSavedSeconds || 0));
     if (s < 60) return `${s}s`;
     return formatDurationCompact(s * 1000);
-  }, [settings.smartSpeedSavedSeconds]);
+  }, [smartSpeedSavedSeconds]);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 

@@ -9,6 +9,7 @@ import { EpisodeNote } from './notesModel';
 export const MAX_SHOW_FOLDER_CHARS = 80;
 export const MAX_EPISODE_FILE_CHARS = 100;
 export const MAX_SEGMENT_UTF8_BYTES = 180;
+export const MAX_STORED_FILE_UTF8_BYTES = 255;
 export const UNKNOWN_SHOW_FOLDER = 'Unknown show';
 
 const UNSAFE_PATH_CHARS = /[<>:"/\\|?*\u0000-\u001f\u007f]/g;
@@ -41,13 +42,17 @@ function truncateSafe(text: string, maxChars: number, maxBytes = MAX_SEGMENT_UTF
   return out;
 }
 
-function cleanSegment(raw: string | undefined, maxChars: number): string {
+function cleanSegment(
+  raw: string | undefined,
+  maxChars: number,
+  maxBytes = MAX_SEGMENT_UTF8_BYTES
+): string {
   if (!raw) return '';
   const cleaned = raw
     .replace(UNSAFE_PATH_CHARS, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[.\s]+|[.\s]+$/g, '');
-  let capped = truncateSafe(cleaned, maxChars).replace(/[.\s]+$/g, '');
+  let capped = truncateSafe(cleaned, maxChars, maxBytes).replace(/[.\s]+$/g, '');
   if (!capped || capped === '.' || capped === '..') return '';
   if (WINDOWS_RESERVED_NAME.test(capped)) {
     capped = `${capped}_`;
@@ -106,7 +111,15 @@ export function splitNotePath(stored: string): { folder?: string; file: string }
   if (parts.length === 2 && isSafeStoredSegment(parts[0]) && isSafeStoredSegment(parts[1])) {
     return { folder: parts[0], file: parts[1] };
   }
-  const safeFlat = cleanSegment(parts[parts.length - 1] ?? stored, MAX_EPISODE_FILE_CHARS + 16);
+  if (parts.length === 1 && isSafeStoredSegment(parts[0])) {
+    return { file: parts[0] };
+  }
+  // Sanitize unsafe/multi-segment fallback without truncating below APFS's 255-byte limit.
+  const safeFlat = cleanSegment(
+    parts[parts.length - 1] ?? stored,
+    MAX_STORED_FILE_UTF8_BYTES,
+    MAX_STORED_FILE_UTF8_BYTES
+  );
   return { file: safeFlat || 'note.md' };
 }
 

@@ -26,6 +26,7 @@ import { createVideoPlayer, VideoPlayer } from 'expo-video';
 import {
   addSmartSpeedRmsListener,
   configureSpokenAudioSession,
+  deactivateAudioSession,
   isNativeVoiceBoostSupported,
   notePlaybackSessionClaim,
   setNativeSmartSpeedSamplingEnabled,
@@ -51,10 +52,16 @@ import { resolveEpisodeArtwork } from '../utils/artwork';
 import { computePcmRms, SilenceTrimmer } from './silenceTrimmer';
 import {
   acceptVideoEvent,
+  AUDIO_UPDATE_INTERVAL_MS,
+  computeNativeSmartSpeedSamplingWanted,
   computeSamplingWanted,
+  computeVideoTimeUpdateInterval,
+  createIdleSessionDeactivator,
   fallbackLevelerVolume,
+  FINISH_IDLE_DEACTIVATE_MS,
   isSameVideoSource,
   isStaleAudioStatus,
+  PAUSE_IDLE_DEACTIVATE_MS,
   videoVoiceBoostActive,
 } from './playbackGuards';
 import {
@@ -134,10 +141,130 @@ class PinePlaybackController {
   private voiceBoostLeveler = new VoiceBoostLeveler();
   private voiceBoostEnabled = true;
   private lastNativeVoiceBoostActive: boolean | null = null;
+  private lastNativeSmartSpeedSampling: boolean | null = null;
+  private lastVideoTimeUpdateInterval: number | null = null;
+  private videoHasMediaItem = false;
+  private appInBackground = AppState.currentState === 'background';
+  private lastAudioPlaying = false;
+  private lastVideoPlaying = false;
   private samplingActive = false;
   private androidRecordAudioGranted: boolean | null = null;
   private androidRecordAudioRequestInFlight = false;
   private androidRecordAudioPrompted = false;
+
+  private readonly idleSessionDeactivator = createIdleSessionDeactivator({
+    canDeactivate: () =>
+      !this.intendsToPlay &&
+      !this.audioPlayer?.playing &&
+      !this.videoPlayer?.playing,
+    deactivate: () => {
+      if (Platform.OS === 'ios') {
+        deactivateAudioSession();
+      }
+    },
+  });
+
+  private syncNativeSmartSpeedSampling(isPlayingOverride?: boolean): void {
+    const wanted = computeNativeSmartSpeedSamplingWanted({
+      backend: this.activeBackend,
+      hasActiveEpisode: this.activeEpisodeId !== null,
+      isPlaying: isPlayingOverride ?? Boolean(this.audioPlayer?.playing),
+      smartSpeedEnabled: this.silenceTrimmer.isEnabled(),
+    });
+    if (this.lastNativeSmartSpeedSampling === wanted) return;
+    this.lastNativeSmartSpeedSampling = wanted;
+    setNativeSmartSpeedSamplingEnabled(wanted);
+  }
+
+  private syncVideoTimeUpdateInterval(isPlayingOverride?: boolean): void {
+    const vp = this.videoPlayer;
+    if (!vp) return;
+    const nextInterval = computeVideoTimeUpdateInterval({
+      backend: this.activeBackend,
+      hasActiveEpisode: this.activeEpisodeId !== null,
+      isPlaying: isPlayingOverride ?? Boolean(vp.playing),
+      inBackground: this.appInBackground,
+    });
+    if (this.lastVideoTimeUpdateInterval === nextInterval) return;
+    this.lastVideoTimeUpdateInterval = nextInterval;
+    try {
+      vp.timeUpdateEventInterval = nextInterval;
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearVideoMediaItem(vp: VideoPlayer, force = false): void {
+    this.expectedVideoUri = null;
+    this.videoSourceGen = 0;
+    this.videoSwapGen = 0;
+    this.lastVideoPlaying = false;
+    this.syncVideoTimeUpdateInterval(false);
+    try {
+      vp.pause();
+    } catch {
+      // ignore
+    }
+    try {
+      vp.showNowPlayingNotification = false;
+    } catch {
+      // ignore
+    }
+    if (!force && !this.videoHasMediaItem) return;
+    this.videoHasMediaItem = false;
+    try {
+      const pending = vp.replaceAsync(null);
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private emitAudioStatusNow(): void {
+    if (this.activeBackend !== 'audio' || !this.activeEpisodeId || !this.audioPlayer) {
+      return;
+    }
+    try {
+      const status = this.audioPlayer.currentStatus;
+      if (!status) return;
+      if (
+        this.appliedAudioRateForGen !== this.generation &&
+        isStaleAudioStatus(status, () => Boolean(this.audioPlayer?.currentStatus?.isLoaded))
+      ) {
+        return;
+      }
+      this.onStatusCallback?.({
+        generation: this.generation,
+        episodeId: this.activeEpisodeId,
+        mediaType: 'audio',
+        positionMs: Math.round((status.currentTime || 0) * 1000),
+        durationMs: Math.round((status.duration || 0) * 1000),
+        isPlaying: Boolean(status.playing),
+        isBuffering: Boolean(status.isBuffering),
+        isLoaded: Boolean(status.isLoaded),
+        didJustFinish: false,
+        effectivePlaybackRate: this.silenceTrimmer.getBaseRate(),
+        error: status.error ?? null,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  setAppInBackground(inBackground: boolean): void {
+    const wasInBackground = this.appInBackground;
+    this.appInBackground = inBackground;
+    this.syncVideoTimeUpdateInterval();
+    if (!inBackground && wasInBackground) {
+      if (this.activeBackend === 'video') {
+        this.emitVideoStatusNow?.();
+      } else if (this.activeBackend === 'audio') {
+        this.emitAudioStatusNow();
+      }
+    }
+  }
 
   private syncNativeVoiceBoostActive(active: boolean): void {
     if (this.lastNativeVoiceBoostActive === active) return;
@@ -205,7 +332,7 @@ class PinePlaybackController {
       });
       configureSpokenAudioSession();
       setNativeVoiceBoostEnabled(this.voiceBoostEnabled);
-      setNativeSmartSpeedSamplingEnabled(this.silenceTrimmer.isEnabled());
+      this.syncNativeSmartSpeedSampling();
       this.audioModeConfigured = true;
     } catch {
       // May fail in non-native test environments
@@ -301,7 +428,7 @@ class PinePlaybackController {
   setSmartSpeed(enabled: boolean): void {
     const prevTrimming = this.silenceTrimmer.getIsTrimming();
     this.silenceTrimmer.setEnabled(enabled);
-    setNativeSmartSpeedSamplingEnabled(enabled);
+    this.syncNativeSmartSpeedSampling();
     if (!enabled) {
       this.syncNativeSampling();
       if (prevTrimming && this.activeBackend === 'audio' && this.audioPlayer) {
@@ -358,8 +485,11 @@ class PinePlaybackController {
   private ensureAudioPlayer(): AudioPlayer {
     if (!this.audioPlayer) {
       this.audioPlayer = createAudioPlayer(null, {
-        updateInterval: 250,
-        keepAudioSessionActive: true,
+        updateInterval: AUDIO_UPDATE_INTERVAL_MS,
+        // iOS keeps AVAudioSession active across brief pauses (15-90s) for instant AirPods/Lock
+        // Screen resume, then idleSessionDeactivator deactivates after PAUSE_IDLE_DEACTIVATE_MS.
+        // Android abandons audio focus immediately on pause/finish while MediaSession stays resumable.
+        keepAudioSessionActive: Platform.OS === 'ios',
         allowsExternalPlayback: true,
       });
       this.audioPlayer.shouldCorrectPitch = true;
@@ -378,8 +508,28 @@ class PinePlaybackController {
           this.releaseFallbackLeveler();
 
           // Bridge calls happen only on transitions; iOS keeps its tap through pauses.
-          this.syncNativeSampling({ isLoaded: status.isLoaded, isPlaying: status.playing });
-          this.syncNativeVoiceBoostActive(this.voiceBoostEnabled && status.playing);
+          const isEffectivelyPlaying =
+            status.playing && !status.didJustFinish && !status.error;
+          this.syncNativeSampling({ isLoaded: status.isLoaded, isPlaying: isEffectivelyPlaying });
+          this.syncNativeSmartSpeedSampling(isEffectivelyPlaying);
+          this.syncNativeVoiceBoostActive(this.voiceBoostEnabled && isEffectivelyPlaying);
+          if (isEffectivelyPlaying) {
+            this.intendsToPlay = true;
+            this.idleSessionDeactivator.cancel();
+          } else if (status.error) {
+            this.intendsToPlay = false;
+            this.idleSessionDeactivator.schedule(FINISH_IDLE_DEACTIVATE_MS);
+          } else if (
+            this.lastAudioPlaying &&
+            status.isLoaded &&
+            !status.isBuffering &&
+            !status.didJustFinish
+          ) {
+            // External pause (AirPods / Lock Screen / Bluetooth disconnect)
+            this.intendsToPlay = false;
+            this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+          }
+          this.lastAudioPlaying = isEffectivelyPlaying;
           if (!status.playing) {
             const { restoreRate } = this.silenceTrimmer.reset();
             if (restoreRate !== null && this.audioPlayer) {
@@ -425,13 +575,32 @@ class PinePlaybackController {
               ?.seekTo(seekTarget / 1000)
               .then(() => {
                 if (this.generation !== expectedGen || this.seekCancelled) return;
-                if (shouldPlay) this.audioPlayer?.play();
+                if (shouldPlay) {
+                  configureSpokenAudioSession();
+                  this.idleSessionDeactivator.cancel();
+                  this.audioPlayer?.play();
+                  this.syncNativeSmartSpeedSampling(true);
+                }
               })
               .catch(() => {
                 if (this.generation !== expectedGen || this.seekCancelled) return;
-                if (shouldPlay) this.audioPlayer?.play();
+                if (shouldPlay) {
+                  configureSpokenAudioSession();
+                  this.idleSessionDeactivator.cancel();
+                  this.audioPlayer?.play();
+                  this.syncNativeSmartSpeedSampling(true);
+                }
               });
             return;
+          }
+
+          const didJustFinish =
+            status.didJustFinish && this.appliedAudioRateForGen === this.generation;
+          if (didJustFinish) {
+            this.intendsToPlay = false;
+            this.lastAudioPlaying = false;
+            this.syncNativeSmartSpeedSampling(false);
+            this.idleSessionDeactivator.schedule(FINISH_IDLE_DEACTIVATE_MS);
           }
 
           this.onStatusCallback?.({
@@ -443,8 +612,7 @@ class PinePlaybackController {
             isPlaying: status.playing,
             isBuffering: status.isBuffering,
             isLoaded: status.isLoaded,
-            didJustFinish:
-              status.didJustFinish && this.appliedAudioRateForGen === this.generation,
+            didJustFinish,
             effectivePlaybackRate: this.silenceTrimmer.getBaseRate(),
             error: status.error,
           });
@@ -520,7 +688,8 @@ class PinePlaybackController {
       vp.allowsExternalPlayback = true;
       vp.staysActiveInBackground = true;
       vp.showNowPlayingNotification = true;
-      vp.timeUpdateEventInterval = 0.25;
+      vp.timeUpdateEventInterval = 0;
+      this.lastVideoTimeUpdateInterval = 0;
       this.videoPlayer = vp;
 
       const emitVideoStatus = (didJustFinish = false, errorMsg: string | null = null) => {
@@ -535,6 +704,20 @@ class PinePlaybackController {
           waitsForItemSwap: Platform.OS === 'ios',
         };
         if (!acceptVideoEvent(gate)) return;
+        const videoPlayingNow =
+          Boolean(this.videoPlayer.playing) && !didJustFinish && errorMsg === null;
+        this.syncVideoTimeUpdateInterval(videoPlayingNow);
+        if (videoPlayingNow) {
+          this.intendsToPlay = true;
+          this.idleSessionDeactivator.cancel();
+        } else if (didJustFinish || errorMsg !== null) {
+          this.intendsToPlay = false;
+          this.idleSessionDeactivator.schedule(FINISH_IDLE_DEACTIVATE_MS);
+        } else if (this.lastVideoPlaying && this.videoPlayer.status !== 'loading') {
+          this.intendsToPlay = false;
+          this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+        }
+        this.lastVideoPlaying = videoPlayingNow;
         // expo-video handles notification, lock-screen and Bluetooth pauses natively.
         this.syncNativeVoiceBoostActive(
           videoVoiceBoostActive({
@@ -561,7 +744,9 @@ class PinePlaybackController {
             // ignore
           }
           if (shouldPlay) {
+            this.idleSessionDeactivator.cancel();
             this.videoPlayer.play();
+            this.syncVideoTimeUpdateInterval(true);
             if (this.pendingVideoPlaybackRate !== null) {
               this.videoPlayer.preservesPitch = true;
               this.videoPlayer.playbackRate = this.pendingVideoPlaybackRate;
@@ -569,6 +754,9 @@ class PinePlaybackController {
             }
           } else {
             this.videoPlayer.pause();
+            this.lastVideoPlaying = false;
+            this.syncVideoTimeUpdateInterval(false);
+            this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
           }
           return;
         }
@@ -628,6 +816,7 @@ class PinePlaybackController {
   }): Promise<LoadResult> {
     const gen = ++this.generation;
     this.seekCancelled = false;
+    this.idleSessionDeactivator.cancel();
     await this.ensureAudioMode();
     if (this.generation !== gen) {
       return {
@@ -691,6 +880,7 @@ class PinePlaybackController {
     if (effectiveMediaType === 'video') {
       if (this.audioPlayer) {
         this.audioPlayer.pause();
+        this.lastAudioPlaying = false;
         try {
           this.audioPlayer.clearLockScreenControls();
         } catch {
@@ -699,9 +889,12 @@ class PinePlaybackController {
       }
       this.activeBackend = 'video';
       this.syncNativeSampling();
+      this.syncNativeSmartSpeedSampling(false);
       const vp = this.ensureVideoPlayer();
       this.targetVoiceBoost(vp);
       vp.pause();
+      this.lastVideoPlaying = false;
+      this.syncVideoTimeUpdateInterval(false);
       vp.volume = this.baseVolume;
       vp.showNowPlayingNotification = true;
       const clampedRate = Math.min(
@@ -729,6 +922,7 @@ class PinePlaybackController {
             : ('auto' as const);
 
       this.expectedVideoUri = uri;
+      this.videoHasMediaItem = true;
       try {
         await vp.replaceAsync({
           uri,
@@ -747,11 +941,7 @@ class PinePlaybackController {
 
       if (this.generation !== gen) {
         if (this.activeEpisodeId === null || this.activeBackend !== 'video') {
-          try {
-            vp.pause();
-          } catch {
-            // ignore
-          }
+          this.clearVideoMediaItem(vp, true);
         }
         return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
       }
@@ -768,30 +958,35 @@ class PinePlaybackController {
       }
       if (this.pendingAutoPlay && this.pendingSeekMs === null && !this.seekCancelled) {
         notePlaybackSessionClaim();
+        this.idleSessionDeactivator.cancel();
         vp.play();
+        this.syncVideoTimeUpdateInterval(true);
         vp.playbackRate = clampedRate;
         this.pendingVideoPlaybackRate = null;
         this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
         this.pendingAutoPlay = false;
       } else {
         vp.pause();
+        this.lastVideoPlaying = false;
+        this.syncVideoTimeUpdateInterval(false);
         this.syncNativeVoiceBoostActive(false);
+        if (!this.pendingAutoPlay) {
+          this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+        }
       }
 
       return { generation: gen, effectiveRate: clampedRate, superseded: false, playingLocal: useLocal };
     }
 
     // Audio backend path — ensure iOS AVAudioSession stays in .spokenAudio mode for speech clarity
-    configureSpokenAudioSession();
+    if (effectiveAutoPlay) {
+      configureSpokenAudioSession();
+    }
     if (this.videoPlayer) {
-      this.videoPlayer.pause();
-      try {
-        this.videoPlayer.showNowPlayingNotification = false;
-      } catch {
-        // ignore
-      }
+      this.clearVideoMediaItem(this.videoPlayer);
     }
     this.activeBackend = 'audio';
+    this.syncNativeSmartSpeedSampling(false);
     const player = this.ensureAudioPlayer();
     this.targetVoiceBoost(player);
     player.volume = this.baseVolume;
@@ -862,15 +1057,29 @@ class PinePlaybackController {
       }
       if (this.pendingAutoPlay) {
         this.pendingAutoPlay = false;
+        this.idleSessionDeactivator.cancel();
         player.play();
         this.syncNativeSampling({ isPlaying: true });
+        this.syncNativeSmartSpeedSampling(true);
+      } else {
+        this.lastAudioPlaying = false;
+        this.syncNativeSampling({ isPlaying: false });
+        this.syncNativeSmartSpeedSampling(false);
+        this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
       }
     } else if (this.pendingAutoPlay && this.pendingSeekMs === null) {
       this.pendingAutoPlay = false;
+      this.idleSessionDeactivator.cancel();
       player.play();
       this.syncNativeSampling({ isPlaying: true });
+      this.syncNativeSmartSpeedSampling(true);
     } else {
+      this.lastAudioPlaying = false;
       this.syncNativeSampling({ isPlaying: false });
+      this.syncNativeSmartSpeedSampling(false);
+      if (!this.pendingAutoPlay) {
+        this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+      }
     }
 
     return { generation: gen, effectiveRate: clampedRate, superseded: false, playingLocal: useLocal };
@@ -894,15 +1103,22 @@ class PinePlaybackController {
     this.pendingSeekMs = null;
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
+    this.lastAudioPlaying = false;
+    this.lastVideoPlaying = false;
     try {
-      if (this.activeBackend === 'video') this.videoPlayer?.pause();
-      else this.audioPlayer?.pause();
+      if (this.activeBackend === 'video' && this.videoPlayer) {
+        this.clearVideoMediaItem(this.videoPlayer, true);
+      } else {
+        this.audioPlayer?.pause();
+      }
     } catch {
       // ignore
     }
     // Later player events are ignored (no active episode), so release native processing now.
     this.syncNativeSampling();
+    this.syncNativeSmartSpeedSampling(false);
     this.syncNativeVoiceBoostActive(false);
+    this.idleSessionDeactivator.deactivateNow();
   }
 
   private fadedBaseVolume(): number {
@@ -913,6 +1129,7 @@ class PinePlaybackController {
     this.intendsToPlay = true;
     // A new Play supersedes an earlier Pause, so a deferred seek may resume playback again.
     this.seekCancelled = false;
+    this.idleSessionDeactivator.cancel();
     const targetVolume = this.fadedBaseVolume();
     if (this.activeBackend === 'video') {
       if (!this.videoPlayer) return;
@@ -922,6 +1139,8 @@ class PinePlaybackController {
       }
       notePlaybackSessionClaim();
       this.videoPlayer.play();
+      this.syncVideoTimeUpdateInterval(true);
+      this.syncNativeSmartSpeedSampling(false);
       if (this.pendingVideoPlaybackRate !== null) {
         this.videoPlayer.preservesPitch = true;
         this.videoPlayer.playbackRate = this.pendingVideoPlaybackRate;
@@ -939,16 +1158,21 @@ class PinePlaybackController {
     this.audioPlayer.play();
     this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
     this.syncNativeSampling({ isPlaying: true });
+    this.syncNativeSmartSpeedSampling(true);
   }
 
-  pause(): void {
+  pause(options?: { deactivateImmediately?: boolean }): void {
     // Always cancel pending autoplay & in-flight seek autoplay so a loading track never starts after Pause!
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
     this.seekCancelled = true;
+    this.lastAudioPlaying = false;
+    this.lastVideoPlaying = false;
     // iOS keeps the tap (and its Voice Boost AGC) through a pause; Android stops its Visualizer.
     this.syncNativeSampling({ isPlaying: false });
+    this.syncNativeSmartSpeedSampling(false);
     this.syncNativeVoiceBoostActive(false);
+    this.syncVideoTimeUpdateInterval(false);
     const { restoreRate } = this.silenceTrimmer.reset();
     this.onSmartSpeedCallback?.(0, false);
     if (restoreRate !== null && this.audioPlayer) {
@@ -963,6 +1187,11 @@ class PinePlaybackController {
     } else {
       this.audioPlayer?.pause();
     }
+    if (options?.deactivateImmediately) {
+      this.idleSessionDeactivator.deactivateNow();
+    } else {
+      this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
+    }
   }
 
   stopAndClear(): void {
@@ -971,26 +1200,25 @@ class PinePlaybackController {
     this.pendingSeekMs = null;
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
+    this.lastAudioPlaying = false;
+    this.lastVideoPlaying = false;
     this.pendingVideoPlaybackRate = null;
     this.syncNativeSampling();
+    this.syncNativeSmartSpeedSampling(false);
     this.syncNativeVoiceBoostActive(false);
     this.silenceTrimmer.reset();
     this.onSmartSpeedCallback?.(0, false);
     this.voiceBoostLeveler.reset();
     this.audioPlayer?.pause();
     if (this.videoPlayer) {
-      this.videoPlayer.pause();
-      try {
-        this.videoPlayer.showNowPlayingNotification = false;
-      } catch {
-        // ignore
-      }
+      this.clearVideoMediaItem(this.videoPlayer);
     }
     try {
       this.audioPlayer?.clearLockScreenControls();
     } catch {
       // ignore
     }
+    this.idleSessionDeactivator.deactivateNow();
   }
 
   async seekToMs(positionMs: number): Promise<void> {

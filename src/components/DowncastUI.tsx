@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Alert,
+  AppState,
   Modal,
   Pressable,
   ScrollView,
@@ -14,7 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
 import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
-import { Episode, EpisodeListSize, PlayStatus } from '../models/types';
+import { Episode, EpisodeListSize, PlayStatus, Podcast } from '../models/types';
 import {
   alreadyMarkedNotice,
   ConfirmationCopy,
@@ -22,6 +23,93 @@ import {
   markEpisodesConfirmation,
 } from '../engine/utils/confirmationCopy';
 import { horizontalSafePadding } from './layoutMath';
+
+const episodeIndexCache = new WeakMap<readonly Episode[], Map<string, Episode>>();
+const podcastIndexCache = new WeakMap<readonly Podcast[], Map<string, Podcast>>();
+
+/**
+ * O(1) WeakMap-backed lookup for Episode by id, keyed by the immutable Zustand array reference.
+ * Prevents repeated O(N) scans inside Zustand selectors across mounted rows and screens.
+ */
+export function findEpisodeById(
+  episodes: readonly Episode[],
+  id: string | null | undefined
+): Episode | undefined {
+  if (!id) return undefined;
+  let index = episodeIndexCache.get(episodes);
+  if (!index) {
+    index = new Map<string, Episode>();
+    for (let i = 0; i < episodes.length; i++) {
+      const ep = episodes[i];
+      index.set(ep.id, ep);
+    }
+    episodeIndexCache.set(episodes, index);
+  }
+  return index.get(id);
+}
+
+/**
+ * O(1) WeakMap-backed lookup for Podcast by id, keyed by the immutable Zustand array reference.
+ */
+export function findPodcastById(
+  podcasts: readonly Podcast[],
+  id: string | null | undefined
+): Podcast | undefined {
+  if (!id) return undefined;
+  let index = podcastIndexCache.get(podcasts);
+  if (!index) {
+    index = new Map<string, Podcast>();
+    for (let i = 0; i < podcasts.length; i++) {
+      const pod = podcasts[i];
+      index.set(pod.id, pod);
+    }
+    podcastIndexCache.set(podcasts, index);
+  }
+  return index.get(id);
+}
+
+let sharedAppActive = AppState.currentState === 'active';
+const appActiveListeners = new Set<() => void>();
+let appActiveSub: ReturnType<typeof AppState.addEventListener> | null = null;
+
+function subscribeAppActive(listener: () => void): () => void {
+  appActiveListeners.add(listener);
+  if (!appActiveSub) {
+    sharedAppActive = AppState.currentState === 'active';
+    appActiveSub = AppState.addEventListener('change', (nextState) => {
+      const nextActive = nextState === 'active';
+      if (nextActive !== sharedAppActive) {
+        sharedAppActive = nextActive;
+        for (const fn of appActiveListeners) fn();
+      }
+    });
+  }
+  return () => {
+    appActiveListeners.delete(listener);
+    if (appActiveListeners.size === 0 && appActiveSub) {
+      appActiveSub.remove();
+      appActiveSub = null;
+    }
+  };
+}
+
+function getAppActiveSnapshot(): boolean {
+  if (!appActiveSub) {
+    sharedAppActive = AppState.currentState === 'active';
+  }
+  return sharedAppActive;
+}
+
+/**
+ * Shared `AppState === 'active'` hook backed by a single module-level native listener.
+ */
+export function useAppActive(): boolean {
+  return React.useSyncExternalStore(
+    subscribeAppActive,
+    getAppActiveSnapshot,
+    () => true
+  );
+}
 
 /**
  * Native Cancel / confirm alert for actions that change or remove user data.
@@ -586,10 +674,113 @@ function ActionSheetRow({
   );
 }
 
+interface ActionSheetModalProps {
+  visible: boolean;
+  title?: string;
+  subtitle?: string;
+  items: ActionSheetItem[];
+  onClose: () => void;
+  theme: PineTheme;
+}
+
+function ActionSheetModalContent({
+  title,
+  subtitle,
+  items,
+  onClose,
+  theme,
+}: Omit<ActionSheetModalProps, 'visible'>) {
+  const insets = useSafeAreaInsets();
+  return (
+    <Pressable
+      accessible={false}
+      importantForAccessibility="no"
+      style={styles.sheetBackdrop}
+      onPress={onClose}
+    >
+      <Pressable
+        accessible={false}
+        importantForAccessibility="no"
+        accessibilityViewIsModal
+        onAccessibilityEscape={onClose}
+        style={[
+          styles.sheetContainer,
+          {
+            backgroundColor: theme.colors.surfaceElevated,
+            borderColor: theme.colors.border,
+            paddingBottom: Math.max(18, insets.bottom + 6),
+            ...horizontalSafePadding(insets),
+          },
+        ]}
+        onPress={(e) => e.stopPropagation()}
+      >
+        <View style={styles.sheetHandleWrap}>
+          <View style={[styles.sheetHandle, { backgroundColor: theme.colors.border }]} />
+        </View>
+
+        {title ? (
+          <View
+            style={[
+              styles.sheetHeader,
+              { borderBottomColor: theme.colors.separator },
+            ]}
+          >
+            <Text
+              accessibilityRole="header"
+              numberOfLines={2}
+              style={[styles.sheetTitle, { color: theme.colors.text }]}
+            >
+              {title}
+            </Text>
+            {subtitle ? (
+              <Text
+                numberOfLines={1}
+                style={[styles.sheetSubtitle, { color: theme.colors.textSecondary }]}
+              >
+                {subtitle}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        <ScrollView style={{ maxHeight: 420 }} bounces={false}>
+          {items.map((item, idx) => (
+            <ActionSheetRow
+              key={`${item.label}_${idx}`}
+              item={item}
+              isLast={idx === items.length - 1}
+              onSelect={() => {
+                onClose();
+                Promise.resolve(item.onPress()).catch(() => {});
+              }}
+              theme={theme}
+            />
+          ))}
+        </ScrollView>
+
+        <TouchableOpacity
+          accessibilityRole="button"
+          activeOpacity={0.7}
+          onPress={onClose}
+          style={[
+            styles.sheetCancelBtn,
+            { borderTopColor: theme.colors.separator },
+          ]}
+        >
+          <Text style={[styles.sheetCancelText, { color: theme.colors.accent }]}>
+            Cancel
+          </Text>
+        </TouchableOpacity>
+      </Pressable>
+    </Pressable>
+  );
+}
+
 /**
  * Clean native-styled bottom sheet modal for Downcast context menus & pickers.
  * The backdrop and sheet are not accessibility elements (an accessible Pressable would merge
  * every row into one label); the sheet is modal for VoiceOver and the escape gesture closes it.
+ * Heavy inner content and safe-area hooks only mount while `visible` is true.
  */
 export function ActionSheetModal({
   visible,
@@ -598,15 +789,8 @@ export function ActionSheetModal({
   items,
   onClose,
   theme,
-}: {
-  visible: boolean;
-  title?: string;
-  subtitle?: string;
-  items: ActionSheetItem[];
-  onClose: () => void;
-  theme: PineTheme;
-}) {
-  const insets = useSafeAreaInsets();
+}: ActionSheetModalProps) {
+  if (!visible) return null;
   return (
     <Modal
       visible={visible}
@@ -614,87 +798,13 @@ export function ActionSheetModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <Pressable
-        accessible={false}
-        importantForAccessibility="no"
-        style={styles.sheetBackdrop}
-        onPress={onClose}
-      >
-        <Pressable
-          accessible={false}
-          importantForAccessibility="no"
-          accessibilityViewIsModal
-          onAccessibilityEscape={onClose}
-          style={[
-            styles.sheetContainer,
-            {
-              backgroundColor: theme.colors.surfaceElevated,
-              borderColor: theme.colors.border,
-              paddingBottom: Math.max(18, insets.bottom + 6),
-              ...horizontalSafePadding(insets),
-            },
-          ]}
-          onPress={(e) => e.stopPropagation()}
-        >
-          <View style={styles.sheetHandleWrap}>
-            <View style={[styles.sheetHandle, { backgroundColor: theme.colors.border }]} />
-          </View>
-
-          {title ? (
-            <View
-              style={[
-                styles.sheetHeader,
-                { borderBottomColor: theme.colors.separator },
-              ]}
-            >
-              <Text
-                accessibilityRole="header"
-                numberOfLines={2}
-                style={[styles.sheetTitle, { color: theme.colors.text }]}
-              >
-                {title}
-              </Text>
-              {subtitle ? (
-                <Text
-                  numberOfLines={1}
-                  style={[styles.sheetSubtitle, { color: theme.colors.textSecondary }]}
-                >
-                  {subtitle}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-
-          <ScrollView style={{ maxHeight: 420 }} bounces={false}>
-            {items.map((item, idx) => (
-              <ActionSheetRow
-                key={`${item.label}_${idx}`}
-                item={item}
-                isLast={idx === items.length - 1}
-                onSelect={() => {
-                  onClose();
-                  Promise.resolve(item.onPress()).catch(() => {});
-                }}
-                theme={theme}
-              />
-            ))}
-          </ScrollView>
-
-          <TouchableOpacity
-            accessibilityRole="button"
-            activeOpacity={0.7}
-            onPress={onClose}
-            style={[
-              styles.sheetCancelBtn,
-              { borderTopColor: theme.colors.separator },
-            ]}
-          >
-            <Text style={[styles.sheetCancelText, { color: theme.colors.accent }]}>
-              Cancel
-            </Text>
-          </TouchableOpacity>
-        </Pressable>
-      </Pressable>
+      <ActionSheetModalContent
+        title={title}
+        subtitle={subtitle}
+        items={items}
+        onClose={onClose}
+        theme={theme}
+      />
     </Modal>
   );
 }

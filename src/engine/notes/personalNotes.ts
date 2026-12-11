@@ -96,10 +96,43 @@ export function renderPersonalOnlyMarkdown(
   return `${frontmatter}\n\n# ${title}\n\n${meta}\n\n## My Notes\n\n${body}\n`;
 }
 
+const UNSAFE_URI_CHARS = /[\u0000-\u001F\u007F\s]/;
+
+/**
+ * Strict URI allowlist for My Notes links (both rich-text editor and Markdown guard).
+ * Allows only explicit `https:`, `http:`, and `mailto:` destinations; rejects
+ * `javascript:`, `file:`, `data:`, `vbscript:`, control-character obfuscation,
+ * protocol-relative (`//...`), and relative filesystem paths (`/etc/passwd`).
+ */
+export function isSafeNoteLinkUri(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || UNSAFE_URI_CHARS.test(trimmed)) return false;
+  if (trimmed.startsWith('//')) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+    if (!/^https?:\/\/[^/\s]/i.test(trimmed)) return false;
+    return parsed.hostname.length > 0;
+  }
+
+  if (parsed.protocol === 'mailto:') {
+    return parsed.pathname.trim().length > 0;
+  }
+
+  return false;
+}
+
 /**
  * Detects Markdown syntax that TipTap StarterKit + Link cannot faithfully preserve:
  * GFM tables, footnotes, images, reference-style links, raw HTML tags, task checkboxes,
- * or display math blocks.
+ * display math blocks, or unsafe / non-http(s)/mailto link destinations.
  */
 export function hasUnsupportedRichMarkdown(markdown: string): boolean {
   if (!markdown.trim()) return false;
@@ -114,6 +147,25 @@ export function hasUnsupportedRichMarkdown(markdown: string): boolean {
   // Reference-style link definitions ([id]: https://...) or usages ([text][id])
   if (/^\s*\[[^\]]+\]:\s+\S+/m.test(markdown) || /\[[^\]]+\]\[[^\]]*\]/.test(markdown)) {
     return true;
+  }
+  // Inline Markdown links with unsafe or non-http(s)/mailto destinations
+  const inlineLinkPattern =
+    /\[[^\]\n]+\]\(\s*(?:<([^>\n]+)>|((?:[^\s()]|\([^\s()]*\))+))(?:\s+[^)\n]*)?\s*\)/g;
+  for (const match of markdown.matchAll(inlineLinkPattern)) {
+    if (match.index !== undefined && match.index > 0 && markdown[match.index - 1] === '!') {
+      continue;
+    }
+    const href = match[1] ?? match[2] ?? '';
+    if (!isSafeNoteLinkUri(href)) {
+      return true;
+    }
+  }
+  // Angle-bracket autolinks with non-http(s)/mailto schemes (e.g. <javascript:...>, <file:///...>)
+  const angleSchemePattern = /<([a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]+)>/g;
+  for (const match of markdown.matchAll(angleSchemePattern)) {
+    if (!isSafeNoteLinkUri(match[1])) {
+      return true;
+    }
   }
   // Raw HTML comments or tags (excluding standard <https://...> and <mailto:...> autolinks)
   const withoutAutolinks = markdown.replace(/<(?:https?:\/\/|mailto:)[^>\s]+>/gi, '');

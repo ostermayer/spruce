@@ -32,7 +32,24 @@ export const MIN_TOPUP_USD = 1;
 export const MAX_TOPUP_USD = 100;
 
 export const NOTES_TOPUP_POLL_INTERVAL_MS = 3_000;
-export const NOTES_JOB_POLL_INTERVAL_MS = 2_500;
+export const NOTES_JOB_POLL_INTERVAL_MS = 3_000;
+export const NOTES_JOB_POLL_BACKOFF_MS = [3_000, 5_000, 10_000, 20_000, 30_000] as const;
+
+/**
+ * Adaptive backoff schedule for pending Notes transcription job polling:
+ * starts at 3s on new job / state progress, then backs off to 5s -> 10s -> 20s -> 30s
+ * on consecutive unchanged or errored polls.
+ */
+export function nextNotesJobPollDelayMs(consecutiveNoProgressPolls: number): number {
+  const idx = Math.max(
+    0,
+    Math.min(
+      NOTES_JOB_POLL_BACKOFF_MS.length - 1,
+      Math.floor(Number.isFinite(consecutiveNoProgressPolls) ? consecutiveNoProgressPolls : 0)
+    )
+  );
+  return NOTES_JOB_POLL_BACKOFF_MS[idx];
+}
 export const NOTES_FETCH_TIMEOUT_MS = 20_000;
 // Per-endpoint deadlines sit above the server's worst case. The server keeps the fee for
 // work it finishes, so a client that gives up first pays for an answer it never sees.

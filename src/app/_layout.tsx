@@ -1,9 +1,10 @@
 import '../components/installSecureRandom';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   AppState,
+  AppStateStatus,
   Linking,
   Modal,
   Platform,
@@ -34,6 +35,13 @@ import {
   registerIncomingUrlListener,
 } from '../engine/utils/incomingFileBus';
 import { startCarPlayBridge } from '../engine/carplay/carplayBridge';
+import {
+  isDeepLinkLaunchUrl,
+  markInitialLaunchRouteCompleted,
+  resolveInitialLaunchRoutes,
+} from '../engine/navigation/launchRoute';
+import { audioController } from '../engine/playback/audioController';
+import { pearSyncClient } from '../engine/sync/pearSyncClient';
 import { removeLegacyUnlockReceipt } from '../engine/storage/legacyUnlockCleanup';
 import { DismissUndoHud } from '../components/DismissUndoHud';
 
@@ -86,7 +94,7 @@ function handleCustomSchemeLink(url: string) {
     const store = usePineStore.getState();
 
     if (host === 'now-playing' || host === 'player') {
-      router.push('/player');
+      router.navigate('/player');
       return;
     }
 
@@ -121,11 +129,13 @@ function handleCustomSchemeLink(url: string) {
     }
 
     if (host === 'skip-forward') {
+      store.flushLivePlaybackState();
+      const livePb = usePineStore.getState().playback;
       const customSec = Number(parsed.searchParams.get('seconds'));
       if (Number.isFinite(customSec) && customSec > 0) {
         const target = Math.min(
-          store.playback.durationMs || Number.MAX_SAFE_INTEGER,
-          store.playback.positionMs + customSec * 1000
+          livePb.durationMs || Number.MAX_SAFE_INTEGER,
+          livePb.positionMs + customSec * 1000
         );
         store.seekToMs(target).catch(alertShortcutFailure);
       } else {
@@ -135,9 +145,11 @@ function handleCustomSchemeLink(url: string) {
     }
 
     if (host === 'skip-back') {
+      store.flushLivePlaybackState();
+      const livePb = usePineStore.getState().playback;
       const customSec = Number(parsed.searchParams.get('seconds'));
       if (Number.isFinite(customSec) && customSec > 0) {
-        const target = Math.max(0, store.playback.positionMs - customSec * 1000);
+        const target = Math.max(0, livePb.positionMs - customSec * 1000);
         store.seekToMs(target).catch(alertShortcutFailure);
       } else {
         store.skipBackward().catch(alertShortcutFailure);
@@ -189,7 +201,7 @@ function handleCustomSchemeLink(url: string) {
       store
         .playPlaylist(pathId)
         .then((ok) => {
-          if (ok) router.push('/player');
+          if (ok) router.navigate('/player');
           else Alert.alert('Nothing to play', 'This playlist is missing or has no episodes.');
         })
         .catch(alertShortcutFailure);
@@ -209,7 +221,7 @@ function handleCustomSchemeLink(url: string) {
       if (target) {
         store
           .playEpisode(target.id)
-          .then(() => router.push('/player'))
+          .then(() => router.navigate('/player'))
           .catch(alertShortcutFailure);
       }
       return;
@@ -228,7 +240,7 @@ function handleCustomSchemeLink(url: string) {
               onPress: () => {
                 store
                   .subscribeToFeed(feedUrl)
-                  .then(() => router.push('/(tabs)/podcasts'))
+                  .then(() => router.navigate('/(tabs)/podcasts'))
                   .catch((err) =>
                     Alert.alert(
                       'Subscription Failed',
@@ -290,9 +302,12 @@ function DetailStackMiniPlayer() {
   const segList = segments as string[];
   const rootSeg = segList[0];
   const secondSeg = segList[1];
-  const isTabScreen = !rootSeg || rootSeg === '(tabs)';
+  const thirdSeg = segList[2];
+  const isTabScreen = !rootSeg || rootSeg === 'index' || rootSeg === '(tabs)';
   const isModalScreen =
-    rootSeg === 'player' || (rootSeg === 'playlist' && secondSeg === 'editor');
+    rootSeg === 'player' ||
+    (rootSeg === 'playlist' && secondSeg === 'editor') ||
+    (rootSeg === 'note' && thirdSeg === 'edit');
 
   if (isTabScreen || isModalScreen) return null;
 
@@ -311,21 +326,173 @@ function DetailStackMiniPlayer() {
 export default function RootLayout() {
   const initialized = usePineStore((s) => s.initialized);
   const initialize = usePineStore((s) => s.initialize);
-  const settings = usePineStore((s) => s.settings);
-  const theme = usePineTheme(settings.theme);
+  const themePref = usePineStore((s) => s.settings.theme);
+  const theme = usePineTheme(themePref);
+  const segments = useSegments();
+  const segmentsRef = useRef<string[]>(segments as string[]);
+  const launchRoutedRef = useRef(false);
+  const splashHiddenRef = useRef(false);
+  const initSplashSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [launchRouteReady, setLaunchRouteReady] = useState(false);
   const [importProgress, setImportProgress] = useState<ImportBannerState | null>(null);
+
+  const hideSplashOnce = useCallback(() => {
+    if (initSplashSafetyTimerRef.current) {
+      clearTimeout(initSplashSafetyTimerRef.current);
+      initSplashSafetyTimerRef.current = null;
+    }
+    if (splashHiddenRef.current) return;
+    splashHiddenRef.current = true;
+    SplashScreen.hideAsync().catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    segmentsRef.current = segments as string[];
+  }, [segments]);
 
   useEffect(() => {
     const stopCarPlay = startCarPlayBridge();
-    initialize().finally(() => {
-      SplashScreen.hideAsync().catch(() => {});
-      usePineNotesStore.getState().initializeNotes().catch(() => {});
-      removeLegacyUnlockReceipt();
-    });
+    let mounted = true;
+    // Unconditional 10s mount safety timer so a wedged DB open can never trap the native splash forever.
+    initSplashSafetyTimerRef.current = setTimeout(() => {
+      initSplashSafetyTimerRef.current = null;
+      hideSplashOnce();
+    }, 10_000);
+
+    const startInit = () => {
+      initialize()
+        .then(() => {
+          if (!mounted) return;
+          usePineNotesStore.getState().initializeNotes().catch(() => {});
+          removeLegacyUnlockReceipt();
+        })
+        .catch((err) => {
+          if (!mounted) return;
+          markInitialLaunchRouteCompleted();
+          setLaunchRouteReady(true);
+          hideSplashOnce();
+          router.replace('/(tabs)/podcasts');
+          const detail =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Spruce could not open your local library database.';
+          Alert.alert('Could Not Open Library', detail, [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Retry', onPress: startInit },
+          ]);
+        });
+    };
+
+    startInit();
     return () => {
+      mounted = false;
+      if (initSplashSafetyTimerRef.current) {
+        clearTimeout(initSplashSafetyTimerRef.current);
+        initSplashSafetyTimerRef.current = null;
+      }
       stopCarPlay();
     };
-  }, [initialize]);
+  }, [initialize, hideSplashOnce]);
+
+  // One-time cold-launch routing: honors Default Open Screen + Auto-Open to Now Playing
+  // while letting cold-start deep links / Siri Shortcuts / OPML files take precedence.
+  useEffect(() => {
+    if (!initialized || launchRoutedRef.current) return;
+    launchRoutedRef.current = true;
+
+    let cancelled = false;
+    let finished = false;
+    const finishLaunchRouting = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(splashFallbackTimer);
+      markInitialLaunchRouteCompleted();
+      setLaunchRouteReady(true);
+      hideSplashOnce();
+    };
+    // Safety fallback so SplashScreen & deep-link listeners never hang (e.g. if rAF is paused in background).
+    const splashFallbackTimer = setTimeout(finishLaunchRouting, 1_500);
+    const rafHandles: number[] = [];
+    const scheduleFrame = (fn: () => void) => {
+      const id = requestAnimationFrame(() => {
+        if (!cancelled) fn();
+      });
+      rafHandles.push(id);
+    };
+
+    Linking.getInitialURL()
+      .catch(() => null)
+      .then((initialUrl) => {
+        if (cancelled) {
+          hideSplashOnce();
+          return;
+        }
+        const onIndexRoute =
+          segmentsRef.current.length === 0 || segmentsRef.current[0] === 'index';
+
+        if (isDeepLinkLaunchUrl(initialUrl)) {
+          if (onIndexRoute) {
+            router.replace('/(tabs)/podcasts');
+          }
+          // Wait 2 frames so router.replace commits behind SplashScreen before revealing UI
+          scheduleFrame(() => {
+            scheduleFrame(finishLaunchRouting);
+          });
+          return;
+        }
+
+        const state = usePineStore.getState();
+        const launch = resolveInitialLaunchRoutes({
+          defaultOpenScreen: state.settings.defaultOpenScreen,
+          playlists: state.playlists,
+          playback: state.playback,
+          episodes: state.episodes,
+          hasLibraryContent: state.podcasts.length > 0 || state.episodes.length > 0,
+        });
+
+        router.replace(launch.baseTab);
+
+        const pushPlaylist =
+          launch.baseTab === '/(tabs)/playlists' && Boolean(launch.playlistId);
+
+        if (pushPlaylist && launch.playlistId) {
+          const targetPlaylistId = launch.playlistId;
+          scheduleFrame(() => {
+            router.push({
+              pathname: '/playlist/[id]',
+              params: { id: targetPlaylistId },
+            });
+            if (launch.openNowPlaying) {
+              scheduleFrame(() => {
+                router.push('/player');
+                scheduleFrame(finishLaunchRouting);
+              });
+            } else {
+              scheduleFrame(finishLaunchRouting);
+            }
+          });
+        } else if (launch.openNowPlaying) {
+          scheduleFrame(() => {
+            router.push('/player');
+            scheduleFrame(finishLaunchRouting);
+          });
+        } else {
+          scheduleFrame(() => {
+            scheduleFrame(finishLaunchRouting);
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) finishLaunchRouting();
+        else hideSplashOnce();
+      });
+
+    return () => {
+      cancelled = true;
+      clearTimeout(splashFallbackTimer);
+      for (const id of rafHandles) cancelAnimationFrame(id);
+    };
+  }, [initialized, hideSplashOnce]);
 
   const handleIncomingDocumentFile = useCallback(async (uri: string) => {
     const filename = extractFilenameFromUri(uri);
@@ -354,7 +521,7 @@ export default function RootLayout() {
                   name: filename,
                   mimeType: isVideo ? `video/${ext}` : `audio/${ext}`,
                 });
-                router.push('/(tabs)/podcasts');
+                router.navigate('/(tabs)/podcasts');
                 Alert.alert('Imported', `"${filename}" added to Imported Media.`);
               } catch (err) {
                 Alert.alert(
@@ -404,7 +571,7 @@ export default function RootLayout() {
               setImportProgress({ title: 'Restoring Backup…', detail: filename });
               try {
                 const res = await store.importFullBackupJson(content);
-                router.push('/(tabs)/podcasts');
+                router.navigate('/(tabs)/podcasts');
                 Alert.alert(
                   'Backup Restored',
                   `Restored ${res.podcastsRestored} podcast(s) and ${res.playlistsRestored} playlist(s).`
@@ -473,7 +640,7 @@ export default function RootLayout() {
                     detail: `${done} / ${total} podcasts`,
                   });
                 });
-                router.push('/(tabs)/podcasts');
+                router.navigate('/(tabs)/podcasts');
                 Alert.alert(
                   'OPML Import Complete',
                   `Subscribed to ${res.imported} podcast(s). Skipped ${res.skipped} already subscribed, ${res.failed} failed.`
@@ -514,7 +681,7 @@ export default function RootLayout() {
 
   // Siri Shortcuts, Android Intents, Pear P2P Pairing, and iOS "Send to Application" OPML files
   useEffect(() => {
-    if (!initialized) return;
+    if (!initialized || !launchRouteReady) return;
 
     const unregisterBus = registerIncomingUrlListener(handleIncomingUrl);
 
@@ -531,31 +698,111 @@ export default function RootLayout() {
       unregisterBus();
       sub.remove();
     };
-  }, [initialized, handleIncomingUrl]);
+  }, [initialized, launchRouteReady, handleIncomingUrl]);
 
-  // Adaptive per-podcast refresh on foreground resume + drain queued downloads + retention
+  // AppState lifecycle: suspend Pear P2P & Notes polling in background, notify audioController,
+  // flush live playback/stats/backup on background, and run foreground maintenance ONLY on
+  // genuine 'background' -> 'active' returns (not transient 'inactive' -> 'active' overlays!).
   useEffect(() => {
     if (!initialized) return;
 
+    const PEAR_BACKGROUND_SUSPEND_GRACE_MS = 1_500;
+    const FOREGROUND_MAINTENANCE_COOLDOWN_MS = 60_000;
+
+    // Seed audioController immediately with the initial AppState so background launches stay accurate.
+    (
+      audioController as { setAppInBackground?: (inBackground: boolean) => void }
+    ).setAppInBackground?.(AppState.currentState !== 'active');
+
+    let previousAppState: AppStateStatus | string | null | undefined = AppState.currentState;
+    let wasInBackground = AppState.currentState === 'background';
+    let pearSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastRetentionCleanupAt = 0;
+    let lastGPodderSyncAt = 0;
+
     const appSub = AppState.addEventListener('change', (next) => {
-      // The icon badge is seen from the Home Screen, so recount it on the way out.
-      if (next === 'background') {
-        usePineStore.getState().refreshAppIconBadge();
+      const prev = previousAppState;
+      previousAppState = next;
+
+      (
+        audioController as { setAppInBackground?: (inBackground: boolean) => void }
+      ).setAppInBackground?.(next !== 'active');
+
+      if (next !== 'active') {
+        usePineNotesStore.getState().pauseJobPolling();
       }
+
+      if (next === 'background') {
+        wasInBackground = true;
+        usePineStore.getState().handleAppBackground();
+
+        if (pearSuspendTimer) clearTimeout(pearSuspendTimer);
+        pearSuspendTimer = setTimeout(() => {
+          pearSuspendTimer = null;
+          if (AppState.currentState !== 'active') {
+            pearSyncClient.suspend();
+          }
+        }, PEAR_BACKGROUND_SUSPEND_GRACE_MS);
+        return;
+      }
+
       if (next === 'active') {
+        if (pearSuspendTimer) {
+          clearTimeout(pearSuspendTimer);
+          pearSuspendTimer = null;
+        }
+
         const state = usePineStore.getState();
+        // Immediately sync any screen-off live position/trimming/sleep updates into React UI
+        state.flushLivePlaybackState();
+
+        const returnedFromBackground = wasInBackground || prev === 'background';
+        wasInBackground = false;
+
+        if (!returnedFromBackground) {
+          // Transient 'inactive' -> 'active' (Control Center / Face ID / Share sheet / alerts):
+          // resume Notes timer if needed, without firing heavy refresh/retention/sync bursts.
+          usePineNotesStore.getState().resumeJobPollingIfNeeded();
+          return;
+        }
+
+        // Genuine foreground return from background (covers iOS 'background'->'inactive'->'active'
+        // as well as Android 'background'->'active').
+        state.resumeOrStartPearSync().catch(() => {});
+
         if (state.settings.autoRefreshIntervalMinutes > 0) {
           state.refreshDuePodcasts().catch(() => {});
         }
         state.drainQueuedDownloads().catch(() => {});
-        state.runRetentionCleanupAll().catch(() => {});
-        usePineNotesStore.getState().pollPendingJobs().catch(() => {});
-        if (state.settings.gpodder.enabled && state.settings.gpodder.hasPassword) {
+
+        const now = Date.now();
+        if (now - lastRetentionCleanupAt >= FOREGROUND_MAINTENANCE_COOLDOWN_MS) {
+          lastRetentionCleanupAt = now;
+          state.runRetentionCleanupAll().catch(() => {});
+        }
+
+        usePineNotesStore
+          .getState()
+          .pollPendingJobs({ silent: true, reconcileTopups: true })
+          .catch(() => {});
+
+        if (
+          state.settings.gpodder.enabled &&
+          state.settings.gpodder.hasPassword &&
+          now - lastGPodderSyncAt >= FOREGROUND_MAINTENANCE_COOLDOWN_MS
+        ) {
+          lastGPodderSyncAt = now;
           state.syncWithGPodder().catch(() => {});
         }
       }
     });
-    return () => appSub.remove();
+    return () => {
+      appSub.remove();
+      if (pearSuspendTimer) {
+        clearTimeout(pearSuspendTimer);
+        pearSuspendTimer = null;
+      }
+    };
   }, [initialized]);
 
   const headerOpts = {
@@ -577,6 +824,10 @@ export default function RootLayout() {
           <View style={{ flex: 1 }}>
             <Stack screenOptions={headerOpts}>
               <Stack.Screen
+                name="index"
+                options={{ headerShown: false, animation: 'none' }}
+              />
+              <Stack.Screen
                 name="(tabs)"
                 options={{ headerShown: false, title: 'Back' }}
               />
@@ -585,7 +836,7 @@ export default function RootLayout() {
                 options={{
                   headerShown: false,
                   presentation: 'fullScreenModal',
-                  animation: 'slide_from_bottom',
+                  animation: launchRouteReady ? 'slide_from_bottom' : 'none',
                   // On iOS a full-screen modal's own view controller sets the status bar, so
                   // expo-status-bar (root controller) cannot lighten it over the dark player.
                   // Dismissing the modal hands control back, restoring the previous style.
@@ -614,7 +865,11 @@ export default function RootLayout() {
               />
               <Stack.Screen
                 name="playlist/[id]"
-                options={{ title: 'Playlist', headerBackTitle: 'Playlists' }}
+                options={{
+                  title: 'Playlist',
+                  headerBackTitle: 'Playlists',
+                  animation: launchRouteReady ? 'default' : 'none',
+                }}
               />
               <Stack.Screen
                 name="playlist/editor"

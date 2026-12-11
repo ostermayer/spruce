@@ -1,9 +1,10 @@
-import { ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityActionEvent,
   AccessibilityActionInfo,
   ActivityIndicator,
   Alert,
+  AppState,
   FlatList,
   Linking,
   Modal,
@@ -24,6 +25,8 @@ import { Ionicons } from '@expo/vector-icons';
 import Slider from '@react-native-community/slider';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { VideoAirPlayButton } from 'expo-video';
+import Svg, { Path } from 'react-native-svg';
+import { useShallow } from 'zustand/react/shallow';
 import {
   addSystemVolumeListener,
   getNativeAirPlayRoutePickerView,
@@ -42,6 +45,9 @@ import { hapticImpact } from '../engine/utils/haptics';
 import {
   Chapter,
   EpisodeBookmark,
+  GlobalSettings,
+  Podcast,
+  SleepTimerMode,
   SmartSkipMode,
 } from '../models/types';
 import { PodcastArtwork } from '../components/PodcastArtwork';
@@ -61,9 +67,15 @@ import {
 } from '../components/DowncastUI';
 import { EpisodeActionSheet } from '../components/EpisodeActionSheet';
 import { ShowNotesView } from '../components/ShowNotesView';
-import { useShowNotes } from '../components/useShowNotes';
+import {
+  activeShowNoteTimestampIndex,
+  parseShowNotes,
+  ShowNotesDocument,
+  ShowNoteTimestamp,
+  showNoteTimestamps,
+} from '../engine/utils/showNotesDocument';
 import { openMyNotesForEpisode } from '../components/notes/myNotesNavigation';
-import { useSmartSpeedPreview } from '../components/useSmartSpeedPreview';
+import { stopSmartSpeedPreview, useSmartSpeedPreview } from '../components/useSmartSpeedPreview';
 import {
   SMART_SPEED_DESCRIPTIONS,
   SMART_SPEED_LEVEL_ORDER,
@@ -73,7 +85,13 @@ import {
   sortChaptersByStart,
 } from '../engine/playback/chapterNavigation';
 import { resolvePlayerTapZone } from '../engine/playback/playerGestures';
-import { formatAdDurationShort } from '../engine/playback/smartSkip';
+import {
+  formatTapSeekOverlay,
+  registerTapSeek,
+  TAP_SEEK_COMBO_WINDOW_MS,
+  TapSeekState,
+} from '../engine/playback/tapSeek';
+import { formatAdDurationShort, SmartSkipSegment } from '../engine/playback/smartSkip';
 import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRules';
 import { resolveEffectiveValueBlock } from '../engine/v4v/value4value';
 import {
@@ -130,6 +148,11 @@ const QUEUE_ROW_A11Y_ACTIONS: AccessibilityActionInfo[] = [
 const BOOKMARK_ROW_A11Y_ACTIONS: AccessibilityActionInfo[] = [
   { name: 'delete', label: 'Delete bookmark' },
 ];
+const ACTIVE_TIMESTAMP_STYLE = {
+  backgroundColor: '#2A2A2E',
+  color: '#F5F5F7',
+  fontWeight: '700' as const,
+};
 
 function isA11yAction(event: AccessibilityActionEvent, name: string): boolean {
   return event.nativeEvent.actionName === name;
@@ -163,17 +186,1081 @@ function formatSavedDuration(seconds: number): string {
   return `${hrs}h ${remMin}m`;
 }
 
+const selectSmartSpeedSavedSeconds = (
+  s: ReturnType<typeof usePineStore.getState>
+): number =>
+  (s as { smartSpeedSavedSeconds?: number }).smartSpeedSavedSeconds ??
+  s.settings.smartSpeedSavedSeconds;
+
 /**
- * Full-Screen Faithful Downcast Now Playing Screen + Overcast Smart Speed:
- *  - Top quick-skip strip: < | ◀ 30s | ◀ 15s | 30s ▶ | 2m ▶
+ * Crisp Apple Podcasts / Overcast-style circular `-30` / `+30` skip icon.
+ * Uses native system typography (San Francisco on iOS) with zero custom fontFamily.
+ */
+const Skip30Icon = React.memo(function Skip30Icon({
+  direction,
+  size = 34,
+  color,
+}: {
+  direction: 'back' | 'forward';
+  size?: number;
+  color: string;
+}) {
+  const isBack = direction === 'back';
+  const arcPath = isBack
+    ? 'M 7.61 14 A 12 12 0 1 0 18 8'
+    : 'M 28.39 14 A 12 12 0 1 1 18 8';
+  const arrowPath = isBack
+    ? 'M 21.5 4.5 L 17.4 8 L 21.5 11.5'
+    : 'M 14.5 4.5 L 18.6 8 L 14.5 11.5';
+  return (
+    <View style={[styles.skip30Wrap, { width: size, height: size }]}>
+      <Svg width={size} height={size} viewBox="0 0 36 36">
+        <Path
+          d={arcPath}
+          fill="none"
+          stroke={color}
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+        <Path
+          d={arrowPath}
+          fill="none"
+          stroke={color}
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </Svg>
+      <View pointerEvents="none" style={styles.skip30DigitsOverlay}>
+        <Text allowFontScaling={false} style={[styles.skip30Digits, { color }]}>
+          30
+        </Text>
+      </View>
+    </View>
+  );
+});
+
+/**
+ * YouTube-style translucent side overlay displayed during an active left/right tap-to-seek
+ * combo. Pure declarative render (no continuous animation loop) so idle battery cost is zero.
+ */
+const TapSeekOverlay = React.memo(function TapSeekOverlay({
+  state,
+  playerAccent,
+}: {
+  state: TapSeekState | null;
+  playerAccent: string;
+}) {
+  if (!state) return null;
+  const copy = formatTapSeekOverlay(state);
+  const isLeft = state.direction === 'left';
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        styles.tapSeekZoneOverlay,
+        isLeft ? styles.tapSeekZoneLeft : styles.tapSeekZoneRight,
+      ]}
+    >
+      <View
+        style={[
+          styles.tapSeekPill,
+          isLeft ? styles.tapSeekPillLeft : styles.tapSeekPillRight,
+        ]}
+      >
+        <Text style={styles.tapSeekPrimaryText}>{copy.primary}</Text>
+        {copy.hint ? (
+          <Text style={[styles.tapSeekHintText, { color: playerAccent }]}>
+            {copy.hint}
+          </Text>
+        ) : null}
+      </View>
+    </View>
+  );
+});
+
+/**
+ * Isolated Show Notes body subscribed only to the primitive active timestamp index,
+ * keeping `PlayerScreen` and `ShowNotesView` completely out of playback-tick re-renders.
+ */
+const PlayerShowNotesContent = React.memo(function PlayerShowNotesContent({
+  notes,
+  timestamps,
+  playerAccent,
+  tapSeekTargetMs,
+  onOpenUrl,
+  onTimestampPress,
+}: {
+  notes: ShowNotesDocument;
+  timestamps: readonly ShowNoteTimestamp[];
+  playerAccent: string;
+  tapSeekTargetMs: number | null;
+  onOpenUrl: (url: string) => void;
+  onTimestampPress: (ms: number, label: string) => void;
+}) {
+  const activeTimestampIndex = usePineStore((s) => {
+    if (timestamps.length === 0) return -1;
+    const posMs = tapSeekTargetMs !== null ? tapSeekTargetMs : s.playback.positionMs;
+    return activeShowNoteTimestampIndex(timestamps, posMs);
+  });
+  const linkStyle = useMemo(
+    () => [styles.notesLink, { color: playerAccent }],
+    [playerAccent]
+  );
+  const timestampStyle = useMemo(
+    () => [styles.notesTimestamp, { color: playerAccent }],
+    [playerAccent]
+  );
+  return (
+    <ShowNotesView
+      notes={notes}
+      activeTimestampIndex={activeTimestampIndex}
+      selectable
+      textStyle={styles.notesBody}
+      linkStyle={linkStyle}
+      timestampStyle={timestampStyle}
+      activeTimestampStyle={ACTIVE_TIMESTAMP_STYLE}
+      onOpenUrl={onOpenUrl}
+      onTimestampPress={onTimestampPress}
+    />
+  );
+});
+
+/**
+ * Isolated bookmark-creation header button on the Marks tab (quantized to whole seconds).
+ */
+const AddBookmarkHeaderButton = React.memo(function AddBookmarkHeaderButton({
+  episodeId,
+  playerAccent,
+  addBookmark,
+  showHud,
+}: {
+  episodeId: string;
+  playerAccent: string;
+  addBookmark: (episodeId: string, positionMs: number, note: string) => Promise<void>;
+  showHud: (msg: string) => void;
+}) {
+  const positionSec = usePineStore((s) => Math.floor(s.playback.positionMs / 1000));
+  return (
+    <TouchableOpacity
+      accessibilityRole="button"
+      onPress={async () => {
+        hapticImpact();
+        const pos = usePineStore.getState().playback.positionMs;
+        await addBookmark(episodeId, pos, `Saved at ${formatTimeMs(pos)}`);
+        showHud(`Saved mark at ${formatTimeMs(pos)}`);
+      }}
+      style={[styles.addMarkBtn, { borderBottomColor: DC.divider }]}
+    >
+      <Ionicons name="bookmark-outline" size={18} color={playerAccent} />
+      <Text style={{ color: playerAccent, fontWeight: '600', fontSize: 14 }}>
+        Add Bookmark at {formatTimeMs(positionSec * 1000)}
+      </Text>
+    </TouchableOpacity>
+  );
+});
+
+/**
+ * Isolated floating "Skip Ad" pill subscribed to remaining ad seconds only while an ad
+ * segment is active.
+ */
+const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
+  kind,
+  segment,
+  playerAccent,
+  playerAccentText,
+  onSkip,
+}: {
+  kind: 'manual' | 'possible';
+  segment: SmartSkipSegment;
+  playerAccent: string;
+  playerAccentText: string;
+  onSkip: () => void;
+}) {
+  const remainingSec = usePineStore((s) =>
+    Math.max(1, Math.round(segment.endSec - s.playback.positionMs / 1000))
+  );
+  return (
+    <View pointerEvents="box-none" style={styles.smartSkipFloatingWrap}>
+      <TouchableOpacity
+        onPress={onSkip}
+        activeOpacity={0.85}
+        style={[
+          styles.manualSkipAdBtn,
+          {
+            backgroundColor: playerAccent,
+            borderColor: 'rgba(255,255,255,0.22)',
+          },
+        ]}
+        accessibilityRole="button"
+        accessibilityLabel={
+          kind === 'manual'
+            ? 'Skip active sponsor ad'
+            : `Skip possible ad, ${remainingSec} seconds`
+        }
+      >
+        <Ionicons name="play-skip-forward" size={16} color={playerAccentText} />
+        <Text style={[styles.manualSkipAdText, { color: playerAccentText }]}>
+          {kind === 'manual'
+            ? `${segment.sponsor ? `Skip ${segment.sponsor} Ad` : 'Skip Ad'} (${formatAdDurationShort(remainingSec)})`
+            : 'Skip Ad'}
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
+});
+
+/**
+ * Focused scrubber + elapsed/remaining readout + Smart Speed trimming badge.
+ * Subscribes to live playback tick primitives (`positionMs`, `durationMs`, `smartSpeedTrimming`)
+ * so the rest of `PlayerScreen` never re-renders during playback ticks or slider dragging.
+ */
+const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
+  episodeId,
+  episodeDurationMs,
+  playbackSpeed,
+  isBuffering,
+  smartSpeedEnabled,
+  showRemainingTime,
+  playerAccent,
+  tapSeekTargetMs,
+  onScrubStart,
+  onScrubEnd,
+  onClearTapSeek,
+  seekToMs,
+}: {
+  episodeId: string;
+  episodeDurationMs: number;
+  playbackSpeed: number;
+  isBuffering: boolean;
+  smartSpeedEnabled: boolean;
+  showRemainingTime: boolean;
+  playerAccent: string;
+  tapSeekTargetMs: number | null;
+  onScrubStart: () => void;
+  onScrubEnd: () => void;
+  onClearTapSeek: () => void;
+  seekToMs: (ms: number) => Promise<void>;
+}) {
+  const positionMs = usePineStore((s) => s.playback.positionMs);
+  const playbackDurationMs = usePineStore((s) => s.playback.durationMs);
+  const smartSpeedTrimming = usePineStore((s) => s.playback.smartSpeedTrimming);
+
+  const [lastEpisodeId, setLastEpisodeId] = useState(episodeId);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubValueMs, setScrubValueMs] = useState(0);
+  const scrubEpisodeIdRef = useRef<string | null>(null);
+
+  if (episodeId !== lastEpisodeId) {
+    setLastEpisodeId(episodeId);
+    setIsScrubbing(false);
+    setScrubValueMs(0);
+  }
+
+  useEffect(() => {
+    scrubEpisodeIdRef.current = null;
+  }, [episodeId]);
+
+  const knownDurationMs = resolveScrubberDurationMs(playbackDurationMs, episodeDurationMs);
+  const hasDuration = knownDurationMs > 0;
+  const displayPosMs = isScrubbing
+    ? scrubValueMs
+    : tapSeekTargetMs !== null
+      ? tapSeekTargetMs
+      : positionMs;
+  const rawRemainingMs = hasDuration ? Math.max(0, knownDurationMs - displayPosMs) : 0;
+  const effectiveSpeed = Math.max(0.5, playbackSpeed || 1);
+  const remainingMs = Math.round(rawRemainingMs / effectiveSpeed);
+
+  const seekByA11yStep = useCallback(
+    (deltaMs: number) => {
+      onClearTapSeek();
+      const currentMs = usePineStore.getState().playback.positionMs;
+      seekToMs(stepWithinRange(currentMs, deltaMs, 0, knownDurationMs)).catch(() => {});
+    },
+    [knownDurationMs, onClearTapSeek, seekToMs]
+  );
+
+  return (
+    <View style={styles.scrubberWrap}>
+      <AdjustableControl
+        label="Playback position"
+        valueText={playbackPositionValueText(displayPosMs, knownDurationMs)}
+        disabled={!hasDuration}
+        onIncrement={() => seekByA11yStep(SEEK_A11Y_STEP_MS)}
+        onDecrement={() => seekByA11yStep(-SEEK_A11Y_STEP_MS)}
+      >
+        <Slider
+          style={styles.edgeSlider}
+          disabled={!hasDuration}
+          minimumValue={0}
+          maximumValue={hasDuration ? knownDurationMs : 1}
+          value={hasDuration ? Math.min(displayPosMs, knownDurationMs) : 0}
+          minimumTrackTintColor={playerAccent}
+          maximumTrackTintColor={DC.scrubberTrack}
+          thumbTintColor={playerAccent}
+          onSlidingStart={(val) => {
+            if (!hasDuration) return;
+            scrubEpisodeIdRef.current = episodeId;
+            setIsScrubbing(true);
+            setScrubValueMs(val);
+            onScrubStart();
+          }}
+          onValueChange={(val) => {
+            if (hasDuration && scrubEpisodeIdRef.current === episodeId) {
+              setScrubValueMs(val);
+            }
+          }}
+          onSlidingComplete={(val) => {
+            const startedForId = scrubEpisodeIdRef.current;
+            scrubEpisodeIdRef.current = null;
+            setIsScrubbing(false);
+            onScrubEnd();
+            if (!hasDuration || startedForId !== episodeId) return;
+            seekToMs(Math.round(val)).catch(() => {});
+          }}
+        />
+      </AdjustableControl>
+      <View style={styles.timeRow}>
+        <Text style={styles.timeText}>{formatTimeMs(displayPosMs)}</Text>
+        {isBuffering ? (
+          <Text style={[styles.centerStatusText, { color: playerAccent }]}>
+            Buffering…
+          </Text>
+        ) : smartSpeedEnabled && smartSpeedTrimming ? (
+          <View style={styles.trimPulseBadge}>
+            <Ionicons name="flash" size={11} color={playerAccent} />
+            <Text style={[styles.centerStatusText, { color: playerAccent }]}>
+              Trimming silence
+            </Text>
+          </View>
+        ) : null}
+        <Text style={styles.timeText}>
+          {hasDuration
+            ? showRemainingTime
+              ? `-${formatTimeMs(remainingMs)}`
+              : formatTimeMs(knownDurationMs)
+            : '--:--'}
+        </Text>
+      </View>
+    </View>
+  );
+});
+
+/**
+ * Isolated bottom-utility sleep timer button so duration countdown ticks never re-render
+ * `PlayerScreen`.
+ */
+const SleepTimerUtilityButton = React.memo(function SleepTimerUtilityButton({
+  sleepTimerType,
+  playerAccent,
+  onPress,
+}: {
+  sleepTimerType: SleepTimerMode['type'];
+  playerAccent: string;
+  onPress: () => void;
+}) {
+  const sleepBadgeLabel = usePineStore((s) =>
+    s.playback.sleepTimer.type === 'duration' && s.playback.sleepRemainingMs
+      ? formatTimeMs(s.playback.sleepRemainingMs)
+      : s.playback.sleepTimer.type === 'end_of_episode'
+        ? 'End Ep'
+        : s.playback.sleepTimer.type === 'end_of_chapter'
+          ? 'End Ch'
+          : null
+  );
+  const active = sleepTimerType !== 'off' && Boolean(sleepBadgeLabel);
+  return (
+    <TouchableOpacity
+      accessibilityRole="button"
+      onPress={onPress}
+      hitSlop={8}
+      style={styles.bottomUtilBtn}
+      accessibilityLabel="Sleep Timer"
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        <Ionicons
+          name={active ? 'timer' : 'timer-outline'}
+          size={23}
+          color={active ? playerAccent : DC.textMuted}
+        />
+        {sleepBadgeLabel ? (
+          <Text style={[styles.sleepInlineLabel, { color: playerAccent }]}>
+            {sleepBadgeLabel}
+          </Text>
+        ) : null}
+      </View>
+    </TouchableOpacity>
+  );
+});
+
+interface PlayerSleepTimerSheetProps {
+  visible: boolean;
+  sleepTimer: SleepTimerMode;
+  hasChapters: boolean;
+  theme: ReturnType<typeof usePineTheme>;
+  extendSleepTimer: (mins: number) => void;
+  setSleepTimer: (mode: SleepTimerMode) => void;
+  showHud: (msg: string) => void;
+  onClose: () => void;
+}
+
+function PlayerSleepTimerSheetBody({
+  visible,
+  sleepTimer,
+  hasChapters,
+  theme,
+  extendSleepTimer,
+  setSleepTimer,
+  showHud,
+  onClose,
+}: PlayerSleepTimerSheetProps) {
+  const sleepBadgeLabel = usePineStore((s) =>
+    s.playback.sleepTimer.type === 'duration' && s.playback.sleepRemainingMs
+      ? formatTimeMs(s.playback.sleepRemainingMs)
+      : s.playback.sleepTimer.type === 'end_of_episode'
+        ? 'End Ep'
+        : s.playback.sleepTimer.type === 'end_of_chapter'
+          ? 'End Ch'
+          : null
+  );
+  return (
+    <ActionSheetModal
+      visible={visible}
+      title="Sleep Timer"
+      subtitle={
+        sleepBadgeLabel
+          ? `Active: ${sleepBadgeLabel} (fades out gently before pausing)`
+          : 'Automatically pause playback with a gentle fade-out'
+      }
+      items={[
+        ...(sleepTimer.type === 'duration'
+          ? [
+              {
+                label: 'Extend Timer (+5 minutes)',
+                icon: 'add-circle-outline' as const,
+                onPress: () => extendSleepTimer(5),
+              },
+            ]
+          : []),
+        ...(sleepTimer.type !== 'off'
+          ? [
+              {
+                label: 'Turn Off Sleep Timer',
+                icon: 'close-circle-outline' as const,
+                destructive: true,
+                onPress: () => setSleepTimer({ type: 'off' }),
+              },
+            ]
+          : []),
+        ...SLEEP_TIMER_MINUTES.map((mins) => ({
+          label: `${mins} Minutes`,
+          icon: 'timer-outline' as const,
+          onPress: () => {
+            setSleepTimer({
+              type: 'duration',
+              endsAtMs: Date.now() + mins * 60000,
+              durationMinutes: mins,
+            });
+            showHud(`Sleep timer: ${mins}m`);
+          },
+        })),
+        {
+          label: 'End of Current Episode',
+          icon: 'stop-circle-outline' as const,
+          selected: sleepTimer.type === 'end_of_episode',
+          onPress: () => {
+            setSleepTimer({ type: 'end_of_episode' });
+            showHud('Sleep at end of episode');
+          },
+        },
+        ...(hasChapters
+          ? [
+              {
+                label: 'End of Current Chapter',
+                icon: 'list-outline' as const,
+                selected: sleepTimer.type === 'end_of_chapter',
+                onPress: () => {
+                  setSleepTimer({ type: 'end_of_chapter' });
+                  showHud('Sleep at end of chapter');
+                },
+              },
+            ]
+          : []),
+      ]}
+      onClose={onClose}
+      theme={theme}
+    />
+  );
+}
+
+const PlayerSleepTimerSheet = React.memo(function PlayerSleepTimerSheet(
+  props: PlayerSleepTimerSheetProps
+) {
+  if (!props.visible) return null;
+  return <PlayerSleepTimerSheetBody {...props} />;
+});
+
+interface PlayerSpeedSheetProps {
+  visible: boolean;
+  podcast: Podcast | undefined;
+  isVideo: boolean;
+  playbackSpeed: number;
+  settings: GlobalSettings;
+  effectiveVoiceBoost: boolean;
+  effectiveSmartSkipMode: SmartSkipMode;
+  saveSpeedPerPodcast: boolean;
+  setSaveSpeedPerPodcast: (value: boolean) => void;
+  theme: ReturnType<typeof usePineTheme>;
+  insets: ReturnType<typeof useSafeAreaInsets>;
+  onCommitSpeed: (rate: number) => void;
+  onClose: () => void;
+  showHud: (msg: string) => void;
+  setPlaybackSpeed: (rate: number, perPodcast?: boolean) => Promise<void>;
+  clearCurrentPodcastSpeedOverride: () => Promise<void>;
+  setVoiceBoostEnabled: (enabled: boolean, perPodcast?: boolean) => Promise<void>;
+  setSmartSpeedEnabled: (enabled: boolean) => Promise<void>;
+  setSmartSkipMode: (mode: SmartSkipMode, perPodcast?: boolean) => Promise<void>;
+  updateGlobalSettings: (patch: Partial<GlobalSettings>) => Promise<void>;
+}
+
+function PlayerSpeedSheetBody({
+  visible,
+  podcast,
+  isVideo,
+  playbackSpeed,
+  settings,
+  effectiveVoiceBoost,
+  effectiveSmartSkipMode,
+  saveSpeedPerPodcast,
+  setSaveSpeedPerPodcast,
+  theme,
+  insets,
+  onCommitSpeed,
+  onClose,
+  showHud,
+  setPlaybackSpeed,
+  clearCurrentPodcastSpeedOverride,
+  setVoiceBoostEnabled,
+  setSmartSpeedEnabled,
+  setSmartSkipMode,
+  updateGlobalSettings,
+}: PlayerSpeedSheetProps) {
+  const smartSpeedSavedSeconds = usePineStore(selectSmartSpeedSavedSeconds);
+  const {
+    playingMode: smartSpeedPreviewMode,
+    previewError: smartSpeedPreviewError,
+    togglePreview: toggleSmartSpeedPreview,
+    stopPreview: stopPreview,
+  } = useSmartSpeedPreview();
+  const speedScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      speedScrollRef.current?.flashScrollIndicators();
+    }, 120);
+    return () => clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    stopPreview();
+  }, [settings.smartSpeed, settings.smartSpeedLevel, stopPreview]);
+
+  useEffect(() => {
+    return () => {
+      stopSmartSpeedPreview();
+    };
+  }, []);
+
+  const handleClose = () => {
+    stopPreview();
+    onClose();
+  };
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={handleClose}
+    >
+      {/* Not accessibility elements: an accessible Pressable merges the sheet into one label. */}
+      <Pressable
+        accessible={false}
+        importantForAccessibility="no"
+        style={styles.modalBackdrop}
+        onPress={handleClose}
+      >
+        <Pressable
+          accessible={false}
+          importantForAccessibility="no"
+          accessibilityViewIsModal
+          onAccessibilityEscape={handleClose}
+          style={[
+            styles.speedSheet,
+            {
+              backgroundColor: theme.colors.surfaceElevated,
+              borderColor: theme.colors.border,
+              maxHeight: '92%',
+              ...horizontalSafePadding(insets, SPEED_SHEET_PADDING),
+              paddingBottom: Math.max(14, insets.bottom + 8),
+            },
+          ]}
+          onPress={(e) => e.stopPropagation()}
+        >
+          <ScrollView
+            ref={speedScrollRef}
+            showsVerticalScrollIndicator
+            persistentScrollbar
+            bounces={false}
+            contentContainerStyle={{ paddingBottom: 4 }}
+          >
+            <Text style={[styles.sheetTitle, { color: theme.colors.text }]}>
+              Playback Speed
+            </Text>
+
+            <View style={{ marginTop: 6 }}>
+              <SpeedPicker
+                compact
+                speed={playbackSpeed}
+                media={isVideo ? 'video' : 'audio'}
+                theme={theme}
+                onChangeSpeed={onCommitSpeed}
+              />
+            </View>
+
+            <View
+              style={[styles.perShowRow, { borderTopColor: theme.colors.separator }]}
+            >
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.colors.text, fontSize: 13.5, flex: 1, marginRight: 8 }}
+              >
+                This show only ({podcast?.title ?? 'podcast'})
+              </Text>
+              <Switch
+                value={saveSpeedPerPodcast}
+                onValueChange={(v) => {
+                  setSaveSpeedPerPodcast(v);
+                  if (v) {
+                    setPlaybackSpeed(playbackSpeed, true).catch(() => {});
+                  } else {
+                    clearCurrentPodcastSpeedOverride().catch(() => {});
+                  }
+                }}
+                trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                thumbColor={saveSpeedPerPodcast ? theme.colors.accentText : '#FFFFFF'}
+              />
+            </View>
+
+            {/* Studio Broadcast Voice Boost (Audio on iOS; Audio + Video on Android DynamicsProcessing) */}
+            {!(Platform.OS === 'ios' && isVideo) ? (
+              <View
+                style={[
+                  styles.smartSpeedCard,
+                  {
+                    backgroundColor: effectiveVoiceBoost
+                      ? theme.colors.surfaceHighlight
+                      : theme.colors.surface,
+                    borderColor: effectiveVoiceBoost
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name={effectiveVoiceBoost ? 'mic' : 'mic-outline'}
+                  size={20}
+                  color={
+                    effectiveVoiceBoost
+                      ? theme.colors.accent
+                      : theme.colors.textSecondary
+                  }
+                />
+                <View style={{ flex: 1, marginHorizontal: 10 }}>
+                  <Text style={{ color: theme.colors.text, fontSize: 14.5, fontWeight: '700' }}>
+                    Voice Boost &amp; Leveling
+                  </Text>
+                  <Text style={{ color: theme.colors.textSecondary, fontSize: 12, marginTop: 2 }}>
+                    Levels loud voices down and quiet voices up automatically
+                  </Text>
+                </View>
+                <Switch
+                  value={effectiveVoiceBoost}
+                  onValueChange={(v) => {
+                    hapticImpact();
+                    setVoiceBoostEnabled(
+                      v,
+                      podcast?.settings.voiceBoost !== null &&
+                        podcast?.settings.voiceBoost !== undefined
+                    ).catch(() => {});
+                    showHud(v ? 'Voice Boost & Leveling on' : 'Voice Boost & Leveling off');
+                  }}
+                  trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                  thumbColor={effectiveVoiceBoost ? theme.colors.accentText : '#FFFFFF'}
+                />
+              </View>
+            ) : null}
+
+            {/* Overcast-Style Dead-Air Trimming (Smart Speed) right next to Speed */}
+            {!isVideo ? (
+              <View
+                style={[
+                  styles.smartSpeedCardCol,
+                  {
+                    backgroundColor: settings.smartSpeed
+                      ? theme.colors.surfaceHighlight
+                      : theme.colors.surface,
+                    borderColor: settings.smartSpeed
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.smartSpeedTopRow}>
+                  <Ionicons
+                    name={settings.smartSpeed ? 'flash' : 'flash-outline'}
+                    size={20}
+                    color={
+                      settings.smartSpeed
+                        ? theme.colors.accent
+                        : theme.colors.textSecondary
+                    }
+                  />
+                  <View style={{ flex: 1, marginHorizontal: 10 }}>
+                    <Text
+                      style={{ color: theme.colors.text, fontSize: 14.5, fontWeight: '700' }}
+                    >
+                      Smart Speed (Trim Silence)
+                    </Text>
+                    <Text
+                      style={{ color: theme.colors.textSecondary, fontSize: 12, marginTop: 2 }}
+                    >
+                      {(() => {
+                        const lvl = settings.smartSpeedLevel ?? 'gentle';
+                        const desc = SMART_SPEED_DESCRIPTIONS[lvl].detail;
+                        return smartSpeedSavedSeconds >= 5
+                          ? `${desc} • Saved ${formatSavedDuration(smartSpeedSavedSeconds)}`
+                          : desc;
+                      })()}
+                    </Text>
+                  </View>
+                  <Switch
+                    value={settings.smartSpeed}
+                    onValueChange={(v) => {
+                      hapticImpact();
+                      if (!v) stopPreview();
+                      setSmartSpeedEnabled(v).catch(() => {});
+                      showHud(v ? 'Smart Speed enabled' : 'Smart Speed disabled');
+                    }}
+                    trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                    thumbColor={settings.smartSpeed ? theme.colors.accentText : '#FFFFFF'}
+                  />
+                </View>
+
+                {settings.smartSpeed ? (
+                  <>
+                    <View style={styles.smartSpeedChipsRow}>
+                      {SMART_SPEED_LEVEL_ORDER.map((levelId) => {
+                        const info = SMART_SPEED_DESCRIPTIONS[levelId];
+                        const active = (settings.smartSpeedLevel ?? 'gentle') === levelId;
+                        return (
+                          <TouchableOpacity
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            key={levelId}
+                            onPress={() => {
+                              hapticImpact();
+                              stopPreview();
+                              updateGlobalSettings({ smartSpeedLevel: levelId }).catch(
+                                () => {}
+                              );
+                              showHud(`Smart Speed: ${info.shortLabel}`);
+                            }}
+                            style={[
+                              styles.smartSpeedLevelChip,
+                              {
+                                backgroundColor: active
+                                  ? theme.colors.accent
+                                  : theme.colors.surfaceElevated,
+                                borderColor: active
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                fontWeight: '700',
+                                color: active
+                                  ? theme.colors.accentText
+                                  : theme.colors.textSecondary,
+                              }}
+                            >
+                              {info.shortLabel}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+
+                    <View style={styles.smartSpeedPreviewRow}>
+                      <Text style={{ fontSize: 12, color: theme.colors.textSecondary }}>
+                        Pacing example:
+                      </Text>
+                      {(
+                        [
+                          { slot: 'off', mode: 'off' as const, label: 'Off' },
+                          {
+                            slot: 'level',
+                            mode: settings.smartSpeedLevel ?? 'gentle',
+                            label:
+                              SMART_SPEED_DESCRIPTIONS[settings.smartSpeedLevel ?? 'gentle']
+                                .shortLabel,
+                          },
+                        ]
+                      ).map((btn) => {
+                        const playing = smartSpeedPreviewMode === btn.mode;
+                        return (
+                          <TouchableOpacity
+                            key={btn.slot}
+                            hitSlop={6}
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              playing
+                                ? `Stop ${btn.label} pacing example`
+                                : `Hear ${btn.label} pacing example`
+                            }
+                            onPress={() => {
+                              hapticImpact();
+                              toggleSmartSpeedPreview(btn.mode);
+                            }}
+                            style={[
+                              styles.smartSpeedPreviewBtn,
+                              {
+                                backgroundColor: playing
+                                  ? theme.colors.accent
+                                  : theme.colors.surfaceElevated,
+                                borderColor: playing
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name={playing ? 'stop' : 'volume-high-outline'}
+                              size={13}
+                              color={playing ? theme.colors.accentText : theme.colors.text}
+                            />
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                fontWeight: '600',
+                                color: playing ? theme.colors.accentText : theme.colors.text,
+                              }}
+                            >
+                              {playing ? 'Stop' : btn.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                    {smartSpeedPreviewError ? (
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          color: theme.colors.destructive,
+                          marginTop: 6,
+                          fontWeight: '600',
+                        }}
+                      >
+                        {smartSpeedPreviewError}
+                      </Text>
+                    ) : null}
+                  </>
+                ) : null}
+              </View>
+            ) : null}
+
+            {/* Smart Skip (Auto / Manual / Off) — works for both Audio & Video */}
+            <View
+              style={[
+                styles.smartSpeedCardCol,
+                {
+                  backgroundColor:
+                    effectiveSmartSkipMode !== 'off'
+                      ? theme.colors.surfaceHighlight
+                      : theme.colors.surface,
+                  borderColor:
+                    effectiveSmartSkipMode !== 'off'
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                },
+              ]}
+            >
+              <View style={styles.smartSpeedTopRow}>
+                <Ionicons
+                  name={
+                    effectiveSmartSkipMode !== 'off'
+                      ? 'play-skip-forward'
+                      : 'play-skip-forward-outline'
+                  }
+                  size={20}
+                  color={
+                    effectiveSmartSkipMode !== 'off'
+                      ? theme.colors.accent
+                      : theme.colors.textSecondary
+                  }
+                />
+                <View style={{ flex: 1, marginLeft: 10 }}>
+                  <Text
+                    style={{
+                      color: theme.colors.text,
+                      fontSize: 15,
+                      fontWeight: '600',
+                    }}
+                  >
+                    Smart Skip (Ads)
+                  </Text>
+                  <Text
+                    style={{ color: theme.colors.textSecondary, fontSize: 12, marginTop: 2 }}
+                  >
+                    {effectiveSmartSkipMode === 'auto'
+                      ? 'Auto Smart Skip — jumps past detected sponsor reads'
+                      : effectiveSmartSkipMode === 'manual'
+                        ? 'Manual Smart Skip — shows a Skip Ad button on the player'
+                        : 'Off — sponsor reads play normally'}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.smartSpeedChipsRow}>
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'manual', label: 'Manual' },
+                    { id: 'off', label: 'Off' },
+                  ] as { id: SmartSkipMode; label: string }[]
+                ).map((opt) => {
+                  const active = effectiveSmartSkipMode === opt.id;
+                  const hasPodOverride =
+                    podcast?.settings.smartSkipMode !== null &&
+                    podcast?.settings.smartSkipMode !== undefined;
+                  return (
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      key={opt.id}
+                      onPress={() => {
+                        hapticImpact();
+                        setSmartSkipMode(opt.id, hasPodOverride).catch(() => {});
+                        showHud(
+                          opt.id === 'auto'
+                            ? 'Auto Smart Skip enabled'
+                            : opt.id === 'manual'
+                              ? 'Manual Smart Skip enabled'
+                              : 'Smart Skip off'
+                        );
+                      }}
+                      style={[
+                        styles.smartSpeedLevelChip,
+                        {
+                          backgroundColor: active
+                            ? theme.colors.accent
+                            : theme.colors.surfaceElevated,
+                          borderColor: active
+                            ? theme.colors.accent
+                            : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: '600',
+                          color: active
+                            ? theme.colors.accentText
+                            : theme.colors.textSecondary,
+                        }}
+                      >
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+          </ScrollView>
+
+          <TouchableOpacity
+            accessibilityRole="button"
+            onPress={handleClose}
+            style={[styles.doneBtn, { backgroundColor: theme.colors.accent }]}
+          >
+            <Text
+              style={{ color: theme.colors.accentText, fontWeight: '700', fontSize: 15 }}
+            >
+              Done
+            </Text>
+          </TouchableOpacity>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
+const PlayerSpeedSheet = React.memo(function PlayerSpeedSheet(
+  props: PlayerSpeedSheetProps
+) {
+  if (!props.visible) return null;
+  return <PlayerSpeedSheetBody {...props} />;
+});
+
+/**
+ * Full-Screen Now Playing Screen + Overcast Smart Speed:
+ *  - Clean top bar: Close button on the left + optional Episode Actions menu on the right
  *  - Compact header with Podcast + Episode titles, 56px artwork thumb, playlist position & timestamp
  *  - Big scrollable Show Notes right on the main canvas (auto-Video for video podcasts)
- *  - Full-width slim scrubber + elapsed/remaining readout
- *  - Bottom Downcast transport: Continuous Play toggle (with center HUD toast), ⏮, ⏸/▶, ⏭, 1¼X + ⚡ Smart Speed
- *  - Inline volume slider + Sleep Timer, Bookmark, Share/More, and native AirPlay
+ *    with YouTube-style escalating left/right tap-to-seek and double-tap center play/pause
+ *  - Isolated full-width slim scrubber + elapsed/remaining readout (`PlayerScrubberDock`)
+ *  - Bottom transport: Continuous Play toggle, -30s / +30s (or chapter/episode skip when enabled),
+ *    Play/Pause, 1¼X + ⚡ Smart Speed
+ *  - Inline volume slider + Sleep Timer, Bookmark, My Notes, Notes & Transcripts, Share/More, AirPlay
  */
 export default function PlayerScreen() {
-  const playback = usePineStore((s) => s.playback);
+  // Subscribe ONLY to non-tick playback primitives so 2-7 Hz positionMs/smartSpeedTrimming
+  // updates never re-render PlayerScreen, ShowNotesView, VideoPodcastStage, or modals.
+  const {
+    currentEpisodeId,
+    queueEpisodeIds,
+    activePlaylistId,
+    activeMediaType,
+    isPlaying,
+    isBuffering,
+    playbackSpeed,
+    volume,
+    sleepTimer,
+    activeAdSegment,
+    activePossibleAdSegment,
+    lastSmartSkipNotice,
+    playbackError,
+  } = usePineStore(
+    useShallow((s) => ({
+      currentEpisodeId: s.playback.currentEpisodeId,
+      queueEpisodeIds: s.playback.queueEpisodeIds,
+      activePlaylistId: s.playback.activePlaylistId,
+      activeMediaType: s.playback.activeMediaType,
+      isPlaying: s.playback.isPlaying,
+      isBuffering: s.playback.isBuffering,
+      playbackSpeed: s.playback.playbackSpeed,
+      volume: s.playback.volume,
+      sleepTimer: s.playback.sleepTimer,
+      activeAdSegment: s.playback.activeAdSegment,
+      activePossibleAdSegment: s.playback.activePossibleAdSegment,
+      lastSmartSkipNotice: s.playback.lastSmartSkipNotice,
+      playbackError: s.playback.playbackError,
+    }))
+  );
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
   const playlists = usePineStore((s) => s.playlists);
@@ -235,14 +1322,12 @@ export default function PlayerScreen() {
     [episodes]
   );
 
-  const episode = playback.currentEpisodeId
-    ? episodesById.get(playback.currentEpisodeId)
-    : undefined;
+  const episode = currentEpisodeId ? episodesById.get(currentEpisodeId) : undefined;
   const podcast = episode ? podcastsById[episode.podcastId] : undefined;
   const archiveShowTitle = useArchivePlaybackShowTitle(episode);
   const showTitle = podcast?.title ?? archiveShowTitle ?? 'Spruce';
-  const activePlaylist = playback.activePlaylistId
-    ? playlists.find((p) => p.id === playback.activePlaylistId)
+  const activePlaylist = activePlaylistId
+    ? playlists.find((p) => p.id === activePlaylistId)
     : undefined;
 
   const activePersonalNoteKey = episode ? noteKeyForEpisode(episode, podcast) : '';
@@ -250,7 +1335,7 @@ export default function PlayerScreen() {
     Boolean(activePersonalNoteKey && s.personalNotes[activePersonalNoteKey]?.markdown.trim())
   );
 
-  const isVideo = playback.activeMediaType === 'video';
+  const isVideo = activeMediaType === 'video';
   const hasOppositeVariant = Boolean(
     episode?.alternateMediaUrl &&
       episode?.alternateMediaType &&
@@ -262,9 +1347,11 @@ export default function PlayerScreen() {
   // Auto-switch to video stage whenever a video episode loads, and notes for audio
   const episodeId = episode?.id ?? null;
   const [lastEpisodeId, setLastEpisodeId] = useState(episodeId);
-  const scrubEpisodeIdRef = useRef<string | null>(null);
-  const [isScrubbing, setIsScrubbing] = useState(false);
-  const [scrubValueMs, setScrubValueMs] = useState(0);
+  const [isScrubbingUi, setIsScrubbingUi] = useState(false);
+  const isScrubbingRef = useRef(false);
+  const [tapSeekState, setTapSeekState] = useState<TapSeekState | null>(null);
+  const tapSeekStateRef = useRef<TapSeekState | null>(null);
+  const tapSeekExpiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [artworkStageLayout, setArtworkStageLayout] = useState({ width: 0, height: 0 });
   // The pills and hint under the artwork, measured: a short stage shrinks the artwork to fit them.
   const [artworkCaptionHeight, setArtworkCaptionHeight] = useState(0);
@@ -283,48 +1370,32 @@ export default function PlayerScreen() {
 
   if (episodeId !== lastEpisodeId) {
     setLastEpisodeId(episodeId);
-    setIsScrubbing(false);
-    setScrubValueMs(0);
+    setIsScrubbingUi(false);
+    setTapSeekState(null);
     if (episodeId) {
-      setViewTab(playback.activeMediaType === 'video' ? 'artwork' : 'notes');
+      setViewTab(activeMediaType === 'video' ? 'artwork' : 'notes');
     }
   }
-  // A scrub or chapter retry belongs to the episode it started on.
+  // A scrub, tap-seek combo, or chapter retry belongs to the episode it started on.
   useEffect(() => {
-    scrubEpisodeIdRef.current = null;
     chaptersRetriedIndicesRef.current.clear();
+    isScrubbingRef.current = false;
+    if (tapSeekExpiryTimerRef.current) {
+      clearTimeout(tapSeekExpiryTimerRef.current);
+      tapSeekExpiryTimerRef.current = null;
+    }
+    tapSeekStateRef.current = null;
   }, [episodeId]);
 
-  const {
-    playingMode: smartSpeedPreviewMode,
-    previewError: smartSpeedPreviewError,
-    togglePreview: toggleSmartSpeedPreview,
-    stopPreview: stopSmartSpeedPreview,
-  } = useSmartSpeedPreview();
-
   const [speedSheetVisible, setSpeedSheetVisible] = useState(false);
-  const speedScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
-  const closeSpeedSheet = () => {
+  const closeSpeedSheet = useCallback(() => {
     stopSmartSpeedPreview();
     setSpeedSheetVisible(false);
-  };
-  useEffect(() => {
-    if (!speedSheetVisible) return;
-    const timer = setTimeout(() => {
-      speedScrollRef.current?.flashScrollIndicators();
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [speedSheetVisible]);
-  useEffect(() => {
-    stopSmartSpeedPreview();
-  }, [settings.smartSpeed, settings.smartSpeedLevel, stopSmartSpeedPreview]);
-  useEffect(() => {
-    return () => {
-      stopSmartSpeedPreview();
-    };
-  }, [stopSmartSpeedPreview]);
+  }, [setSpeedSheetVisible]);
   const [saveSpeedPerPodcast, setSaveSpeedPerPodcast] = useState(false);
   const [sleepSheetVisible, setSleepSheetVisible] = useState(false);
+  const openSleepSheet = useCallback(() => setSleepSheetVisible(true), []);
+  const closeSleepSheet = useCallback(() => setSleepSheetVisible(false), []);
   const [moreSheetVisible, setMoreSheetVisible] = useState(false);
   const [episodeActionsVisible, setEpisodeActionsVisible] = useState(false);
   const [zapModalVisible, setZapModalVisible] = useState(false);
@@ -338,29 +1409,41 @@ export default function PlayerScreen() {
   const resumeAfterCreditsCloseRef = useRef<EpisodeCaptureInput | null>(null);
 
   // Note capture awaits the server; navigating after the user left would pop the wrong screen.
+  // Also gate ActivityIndicator spinners on focus + active AppState to avoid offscreen 60-120Hz spins.
+  const [isFocused, setIsFocused] = useState(true);
+  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
   const isScreenFocusedRef = useRef(false);
   useFocusEffect(
     useCallback(() => {
       isScreenFocusedRef.current = true;
+      setIsFocused(true);
       return () => {
         isScreenFocusedRef.current = false;
+        setIsFocused(false);
       };
     }, [])
   );
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      setAppActive(nextState === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+  const spinnersActive = isFocused && appActive;
 
   // Native hardware system volume sync (iOS MPVolumeView + Android AudioManager STREAM_MUSIC)
   const useAndroidHardwareVolume =
     Platform.OS === 'android' && hasNativeSystemVolumeModule();
   const [hardwareVolume, setHardwareVolume] = useState<number>(
-    () => getSystemVolume() ?? playback.volume
+    () => getSystemVolume() ?? volume
   );
   const isDraggingVolumeRef = useRef(false);
 
   useEffect(() => {
     if (!useAndroidHardwareVolume) return;
-    const sub = addSystemVolumeListener(({ volume }) => {
+    const sub = addSystemVolumeListener(({ volume: nextVolume }) => {
       if (!isDraggingVolumeRef.current) {
-        setHardwareVolume(volume);
+        setHardwareVolume(nextVolume);
       }
     });
     // The listener sends no first value: read once after subscribing, so a press since the
@@ -391,6 +1474,45 @@ export default function PlayerScreen() {
         : undefined,
     [episodeNoteKey, notesList]
   );
+
+  const dismissPlayer = useCallback(() => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)/podcasts');
+    }
+  }, []);
+
+  const showHud = useCallback((msg: string) => {
+    setHudMessage(msg);
+    if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = setTimeout(() => {
+      hudTimerRef.current = null;
+      setHudMessage(null);
+    }, 1300);
+  }, []);
+
+  const clearTapSeekCombo = useCallback(() => {
+    if (tapSeekExpiryTimerRef.current) {
+      clearTimeout(tapSeekExpiryTimerRef.current);
+      tapSeekExpiryTimerRef.current = null;
+    }
+    if (tapSeekStateRef.current !== null) {
+      tapSeekStateRef.current = null;
+      setTapSeekState(null);
+    }
+  }, []);
+
+  const handleScrubStart = useCallback(() => {
+    isScrubbingRef.current = true;
+    setIsScrubbingUi(true);
+    clearTapSeekCombo();
+  }, [clearTapSeekCombo]);
+
+  const handleScrubEnd = useCallback(() => {
+    isScrubbingRef.current = false;
+    setIsScrubbingUi(false);
+  }, []);
 
   const handleOpenOrCaptureNote = async () => {
     if (!episode || capturingNote) return;
@@ -463,11 +1585,11 @@ export default function PlayerScreen() {
   const effectiveRules = resolveEffectivePlaybackRules(
     podcast,
     settings,
-    playback.activeMediaType
+    activeMediaType
   );
 
   // Auto-dismiss the "Skipped Ad · Undo" pill after remaining 6s TTL (accounts for reopened player!)
-  const smartSkipNoticeAt = playback.lastSmartSkipNotice?.atMs ?? null;
+  const smartSkipNoticeAt = lastSmartSkipNotice?.atMs ?? null;
   useEffect(() => {
     if (!smartSkipNoticeAt) return;
     const remainingMs = Math.max(0, 6000 - (Date.now() - smartSkipNoticeAt));
@@ -481,9 +1603,10 @@ export default function PlayerScreen() {
     return () => clearTimeout(timer);
   }, [smartSkipNoticeAt, dismissSmartSkipNotice]);
 
-  const handleSwitchMediaVariant = async () => {
+  const handleSwitchMediaVariant = useCallback(async () => {
     if (switchingVariant || !hasOppositeVariant) return;
-    haptic();
+    clearTapSeekCombo();
+    hapticImpact();
     setSwitchingVariant(true);
     try {
       const nextType = await switchCurrentEpisodeMediaVariant();
@@ -501,21 +1624,15 @@ export default function PlayerScreen() {
     } finally {
       setSwitchingVariant(false);
     }
-  };
-
-  const dismissPlayer = () => {
-    if (router.canGoBack()) {
-      router.back();
-    } else {
-      router.replace('/(tabs)/podcasts');
-    }
-  };
-
-  const showHud = (msg: string) => {
-    setHudMessage(msg);
-    if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
-    hudTimerRef.current = setTimeout(() => setHudMessage(null), 1300);
-  };
+  }, [
+    switchingVariant,
+    hasOppositeVariant,
+    clearTapSeekCombo,
+    switchCurrentEpisodeMediaVariant,
+    showHud,
+    setViewTab,
+    setSwitchingVariant,
+  ]);
 
   /** A control whose change didn't save says so, instead of looking like the tap did nothing. */
   const alertControlNotChanged = (title: string) => () => Alert.alert(title, 'Try again.');
@@ -524,26 +1641,46 @@ export default function PlayerScreen() {
     hapticImpact();
   };
 
-  const quickSkipBySeconds = (deltaSeconds: number, label: string) => {
-    haptic();
-    const cur = usePineStore.getState().playback;
-    const maxMs =
-      cur.durationMs > 0
-        ? cur.durationMs
-        : episode?.durationMs || Number.MAX_SAFE_INTEGER;
-    const target = Math.max(0, Math.min(maxMs, cur.positionMs + deltaSeconds * 1000));
-    seekToMs(target).catch(() => {});
-    showHud(label);
-  };
+  const quickSkipBySeconds = useCallback(
+    (deltaSeconds: number, label: string) => {
+      clearTapSeekCombo();
+      hapticImpact();
+      const cur = usePineStore.getState().playback;
+      const curEp = cur.currentEpisodeId
+        ? usePineStore.getState().episodes.find((e) => e.id === cur.currentEpisodeId)
+        : undefined;
+      const maxMs =
+        cur.durationMs > 0
+          ? cur.durationMs
+          : curEp?.durationMs || Number.MAX_SAFE_INTEGER;
+      const target = Math.max(0, Math.min(maxMs, cur.positionMs + deltaSeconds * 1000));
+      seekToMs(target).catch(() => {});
+      showHud(label);
+    },
+    [clearTapSeekCombo, seekToMs, showHud]
+  );
 
-  const effectivePositionMs = isScrubbing ? scrubValueMs : playback.positionMs;
   const sortedChapters = useMemo(
     () => sortChaptersByStart(episode?.chapters ?? []),
     [episode?.chapters]
   );
+  // Primitive integer selector: only changes when playback crosses a chapter boundary.
+  const liveActiveChapterIdx = usePineStore((s) =>
+    sortedChapters.length === 0
+      ? -1
+      : findActiveChapterIndex(sortedChapters, s.playback.positionMs)
+  );
+  const activeTapSeekState =
+    tapSeekState && (!tapSeekState.episodeId || tapSeekState.episodeId === episodeId)
+      ? tapSeekState
+      : null;
+  const tapSeekTargetMs = activeTapSeekState?.targetPosMs ?? null;
   const activeChapterIdx = useMemo(
-    () => findActiveChapterIndex(sortedChapters, effectivePositionMs),
-    [sortedChapters, effectivePositionMs]
+    () =>
+      tapSeekTargetMs !== null && sortedChapters.length > 0
+        ? findActiveChapterIndex(sortedChapters, tapSeekTargetMs)
+        : liveActiveChapterIdx,
+    [tapSeekTargetMs, sortedChapters, liveActiveChapterIdx]
   );
   const activeChapter =
     activeChapterIdx >= 0 ? sortedChapters[activeChapterIdx] : undefined;
@@ -604,26 +1741,83 @@ export default function PlayerScreen() {
   }, [viewTab, activeChapterIdx, sortedChapters.length]);
 
   useEffect(() => {
+    const tapActionTimers = tapActionTimersRef.current;
     return () => {
       if (chaptersRetryTimerRef.current) clearTimeout(chaptersRetryTimerRef.current);
       if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
-      for (const t of tapActionTimersRef.current) clearTimeout(t);
-      tapActionTimersRef.current.clear();
+      if (tapSeekExpiryTimerRef.current) clearTimeout(tapSeekExpiryTimerRef.current);
+      for (const t of tapActionTimers) clearTimeout(t);
+      tapActionTimers.clear();
     };
   }, []);
 
-  const showNotes = useShowNotes(
-    episode,
-    episode?.durationMs || playback.durationMs || undefined,
-    effectivePositionMs
+  // Only fall back to playback.durationMs (quantized to whole seconds) when RSS duration is 0.
+  const episodeDurationMs = episode?.durationMs ?? 0;
+  const showNotesMaxDurationMs = usePineStore((s) => {
+    if (episodeDurationMs > 0) return episodeDurationMs;
+    const d = s.playback.durationMs;
+    return d > 0 ? Math.floor(d / 1000) * 1000 : 0;
+  });
+  const parsedShowNotes = useMemo(
+    () =>
+      parseShowNotes(
+        episode?.descriptionHtml,
+        episode?.description ?? '',
+        showNotesMaxDurationMs || undefined
+      ),
+    [episode?.descriptionHtml, episode?.description, showNotesMaxDurationMs]
+  );
+  const showNoteTimestampsList = useMemo(
+    () => showNoteTimestamps(parsedShowNotes),
+    [parsedShowNotes]
   );
 
-  const markInteractivePress = () => {
+  const markInteractivePress = useCallback(() => {
     lastInteractivePressAtRef.current = Date.now();
-  };
+  }, []);
 
-  // Downcast Touch Gestures:
-  //  - Tap left / right side of player stage: Media-Skip Backward / Forward by settings interval
+  const handleShowNotesOpenUrl = useCallback(
+    (url: string) => {
+      markInteractivePress();
+      Linking.openURL(url).catch(() => {});
+    },
+    [markInteractivePress]
+  );
+
+  const handleShowNotesTimestampPress = useCallback(
+    (ms: number, label: string) => {
+      markInteractivePress();
+      clearTapSeekCombo();
+      hapticImpact();
+      seekToMs(ms).catch(() => {});
+      showHud(`Jumped to ${label}`);
+    },
+    [markInteractivePress, clearTapSeekCombo, seekToMs, showHud]
+  );
+
+  const handleSkipActiveAd = useCallback(() => {
+    clearTapSeekCombo();
+    hapticImpact();
+    skipActiveAdSegment().catch(() => {});
+  }, [clearTapSeekCombo, skipActiveAdSegment]);
+
+  const handleSkipActivePossibleAd = useCallback(() => {
+    clearTapSeekCombo();
+    hapticImpact();
+    skipActivePossibleAdSegment().catch(() => {});
+  }, [clearTapSeekCombo, skipActivePossibleAdSegment]);
+
+  const commitSpeed = useCallback(
+    (rate: number) => {
+      const mediaKind = isVideo ? 'video' : 'audio';
+      setPlaybackSpeed(clampSpeed(rate, mediaKind), saveSpeedPerPodcast).catch(() => {});
+    },
+    [isVideo, saveSpeedPerPodcast, setPlaybackSpeed]
+  );
+
+  // Player Touch Gestures:
+  //  - Tap left / right side of player stage: YouTube-style cumulative escalating tap-to-seek
+  //    (10s -> 30s -> 1m -> 2m -> 3m -> 5m+ anchored from tap 1 within 950ms window)
   //  - Double-tap center (or 2-finger double-tap anywhere): Play / Pause
   //  - 2-finger (or optional 1-finger) horizontal swipe: Media-Skip Backward / Forward
   const playerGesture = useMemo(() => {
@@ -653,6 +1847,7 @@ export default function PlayerScreen() {
           if (now - lastCenterTapAtRef.current <= 320) {
             lastCenterTapAtRef.current = 0;
             scheduleGuardedTapAction(() => {
+              clearTapSeekCombo();
               hapticImpact();
               const willPlay = !usePineStore.getState().playback.isPlaying;
               togglePlayPause().catch(() => {});
@@ -665,19 +1860,44 @@ export default function PlayerScreen() {
         }
 
         lastCenterTapAtRef.current = 0;
-        if (zone === 'left') {
-          scheduleGuardedTapAction(() => {
-            hapticImpact();
-            skipBackward().catch(() => {});
-            showHud(`-${effectiveRules.skipBackwardSeconds}s`);
+        scheduleGuardedTapAction(() => {
+          if (isScrubbingRef.current) return;
+          const storeState = usePineStore.getState();
+          const curPlayback = storeState.playback;
+          const liveEpId = curPlayback.currentEpisodeId;
+          if (!liveEpId) return;
+          const curEp = storeState.episodes.find((e) => e.id === liveEpId);
+          const knownDur = resolveScrubberDurationMs(
+            curPlayback.durationMs,
+            curEp?.durationMs ?? 0
+          );
+          const next = registerTapSeek(tapSeekStateRef.current, {
+            direction: zone,
+            nowMs: Date.now(),
+            currentPosMs: curPlayback.positionMs,
+            durationMs: knownDur,
+            episodeId: liveEpId,
           });
-        } else {
-          scheduleGuardedTapAction(() => {
-            hapticImpact();
-            skipForward().catch(() => {});
-            showHud(`+${effectiveRules.skipForwardSeconds}s`);
-          });
-        }
+          tapSeekStateRef.current = next;
+          setTapSeekState(next);
+          if (hudTimerRef.current) {
+            clearTimeout(hudTimerRef.current);
+            hudTimerRef.current = null;
+          }
+          setHudMessage(null);
+          hapticImpact();
+          if (next.targetPosMs !== curPlayback.positionMs) {
+            seekToMs(next.targetPosMs).catch(() => {});
+          }
+          if (tapSeekExpiryTimerRef.current) {
+            clearTimeout(tapSeekExpiryTimerRef.current);
+          }
+          tapSeekExpiryTimerRef.current = setTimeout(() => {
+            tapSeekExpiryTimerRef.current = null;
+            tapSeekStateRef.current = null;
+            setTapSeekState(null);
+          }, TAP_SEEK_COMBO_WINDOW_MS);
+        });
       });
 
     const doubleTapTwoFingers = Gesture.Tap()
@@ -689,6 +1909,8 @@ export default function PlayerScreen() {
       // eslint-disable-next-line react-hooks/refs -- RNGH stores this gesture callback and calls it on touch events, never during render
       .onEnd((_evt, success) => {
         if (!success) return;
+        markInteractivePress();
+        clearTapSeekCombo();
         hapticImpact();
         const willPlay = !usePineStore.getState().playback.isPlaying;
         togglePlayPause().catch(() => {});
@@ -704,10 +1926,14 @@ export default function PlayerScreen() {
       // eslint-disable-next-line react-hooks/refs -- RNGH stores this gesture callback and calls it on touch events, never during render
       .onEnd((evt) => {
         if (evt.translationX > 45) {
+          markInteractivePress();
+          clearTapSeekCombo();
           hapticImpact();
           skipForward().catch(() => {});
           showHud(`+${effectiveRules.skipForwardSeconds}s`);
         } else if (evt.translationX < -45) {
+          markInteractivePress();
+          clearTapSeekCombo();
           hapticImpact();
           skipBackward().catch(() => {});
           showHud(`-${effectiveRules.skipBackwardSeconds}s`);
@@ -721,12 +1947,15 @@ export default function PlayerScreen() {
   }, [
     settings.gesturesEnabled,
     settings.singleFingerSwipeSkip,
-    settings.hapticFeedback,
     effectiveRules.skipForwardSeconds,
     effectiveRules.skipBackwardSeconds,
     togglePlayPause,
     skipForward,
     skipBackward,
+    seekToMs,
+    showHud,
+    clearTapSeekCombo,
+    markInteractivePress,
   ]);
 
   // Both layouts share the root SafeAreaView, so the key keeps one sheet instance across them:
@@ -777,23 +2006,11 @@ export default function PlayerScreen() {
           </Text>
         </View>
         {notesCreditsSheet}
-    </SafeAreaView>
+      </SafeAreaView>
     );
   }
 
-  const knownDurationMs = resolveScrubberDurationMs(playback.durationMs, episode.durationMs);
-  const hasDuration = knownDurationMs > 0;
-  const displayPosMs = effectivePositionMs;
-  const rawRemainingMs = hasDuration ? Math.max(0, knownDurationMs - displayPosMs) : 0;
-  const effectiveSpeed = Math.max(0.5, playback.playbackSpeed || 1);
-  const remainingMs = Math.round(rawRemainingMs / effectiveSpeed);
-
-  // VoiceOver / TalkBack swipe up or down on a slider; dragging keeps its own handlers.
-  const seekByA11yStep = (deltaMs: number) => {
-    const currentMs = usePineStore.getState().playback.positionMs;
-    seekToMs(stepWithinRange(currentMs, deltaMs, 0, knownDurationMs)).catch(() => {});
-  };
-  const volumeLevel = useAndroidHardwareVolume ? hardwareVolume : playback.volume;
+  const volumeLevel = useAndroidHardwareVolume ? hardwareVolume : volume;
   const stepVolumeByA11y = (delta: number) => {
     const next = stepWithinRange(volumeLevel, delta, 0, 1);
     if (useAndroidHardwareVolume) {
@@ -803,17 +2020,13 @@ export default function PlayerScreen() {
       setPlayerVolume(next);
     }
   };
-  const commitSpeed = (rate: number) => {
-    const mediaKind = isVideo ? 'video' : 'audio';
-    setPlaybackSpeed(clampSpeed(rate, mediaKind), saveSpeedPerPodcast).catch(() => {});
-  };
 
   const podcastArtworkUri = resolvePodcastArtwork(podcast);
   const artworkUri =
     activeChapter?.imageUrl || resolveEpisodeArtwork(episode, podcast);
 
-  const queueIdx = playback.queueEpisodeIds.indexOf(episode.id);
-  const queueLen = playback.queueEpisodeIds.length;
+  const queueIdx = queueEpisodeIds.indexOf(episode.id);
+  const queueLen = queueEpisodeIds.length;
   const contextLabel = activePlaylist
     ? `${activePlaylist.name.toLowerCase()}${queueIdx >= 0 ? ` (${queueIdx + 1} of ${queueLen})` : ''}`
     : `${showTitle}${queueIdx >= 0 && queueLen > 1 ? ` (${queueIdx + 1} of ${queueLen})` : ''}`;
@@ -823,20 +2036,6 @@ export default function PlayerScreen() {
   const continuousPlayActive = activePlaylist
     ? activePlaylist.continuousPlay
     : settings.continuousPlayback;
-
-  const sleepBadgeLabel =
-    playback.sleepTimer.type === 'duration' && playback.sleepRemainingMs
-      ? formatTimeMs(playback.sleepRemainingMs)
-      : playback.sleepTimer.type === 'end_of_episode'
-        ? 'End Ep'
-        : playback.sleepTimer.type === 'end_of_chapter'
-          ? 'End Ch'
-          : null;
-
-  const shortBackSec = effectiveRules.skipBackwardSeconds;
-  const longBackSec = Math.max(30, shortBackSec * 2);
-  const shortFwdSec = effectiveRules.skipForwardSeconds;
-  const longFwdSec = 120;
 
   const confirmDeleteBookmark = (bookmark: EpisodeBookmark) => {
     confirmAction(deleteBookmarkConfirmation(bookmark), () => {
@@ -851,7 +2050,7 @@ export default function PlayerScreen() {
     >
       <StatusBar style="light" />
 
-      {/* 1. Downcast Top Quick-Skip Bar: < | ◀ 30s | ◀ 15s | 30s ▶ | 2m ▶ */}
+      {/* 1. Clean Top Navigation Bar: Close on left, optional Episode Actions on right */}
       <View
         style={[
           styles.topSkipBar,
@@ -871,52 +2070,6 @@ export default function PlayerScreen() {
         >
           <Ionicons name="chevron-back" size={28} color={DC.text} />
         </TouchableOpacity>
-
-        <View style={styles.quickSkipsRow}>
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => quickSkipBySeconds(-longBackSec, `-${longBackSec}s`)}
-            hitSlop={8}
-            style={styles.quickSkipBtn}
-            accessibilityLabel={`Skip back ${longBackSec} seconds`}
-          >
-            <Ionicons name="caret-back" size={12} color={DC.textMuted} />
-            <Text style={styles.quickSkipText}>{longBackSec}s</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => quickSkipBySeconds(-shortBackSec, `-${shortBackSec}s`)}
-            hitSlop={8}
-            style={styles.quickSkipBtn}
-            accessibilityLabel={`Skip back ${shortBackSec} seconds`}
-          >
-            <Ionicons name="caret-back" size={12} color={DC.textMuted} />
-            <Text style={styles.quickSkipText}>{shortBackSec}s</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => quickSkipBySeconds(shortFwdSec, `+${shortFwdSec}s`)}
-            hitSlop={8}
-            style={styles.quickSkipBtn}
-            accessibilityLabel={`Skip forward ${shortFwdSec} seconds`}
-          >
-            <Text style={styles.quickSkipText}>{shortFwdSec}s</Text>
-            <Ionicons name="caret-forward" size={12} color={DC.textMuted} />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => quickSkipBySeconds(longFwdSec, '+2m')}
-            hitSlop={8}
-            style={styles.quickSkipBtn}
-            accessibilityLabel="Skip forward 2 minutes"
-          >
-            <Text style={styles.quickSkipText}>2m</Text>
-            <Ionicons name="caret-forward" size={12} color={DC.textMuted} />
-          </TouchableOpacity>
-        </View>
 
         {settings.showActionsButton ? (
           <TouchableOpacity
@@ -1088,7 +2241,7 @@ export default function PlayerScreen() {
                   ]}
                 >
                   <Ionicons
-                    name={playback.isPlaying ? 'volume-high' : 'list'}
+                    name={isPlaying ? 'volume-high' : 'list'}
                     size={14}
                     color={playerAccent}
                   />
@@ -1098,35 +2251,20 @@ export default function PlayerScreen() {
                 </TouchableOpacity>
               ) : null}
 
-              {showNotes.notes.blocks.length === 0 ? (
+              {parsedShowNotes.blocks.length === 0 ? (
                 <View style={styles.emptyNotesWrap}>
                   <Text style={styles.emptyNotesText}>
                     No show notes available for this episode.
                   </Text>
                 </View>
               ) : (
-                <ShowNotesView
-                  notes={showNotes.notes}
-                  activeTimestampIndex={showNotes.activeTimestampIndex}
-                  selectable
-                  textStyle={styles.notesBody}
-                  linkStyle={[styles.notesLink, { color: playerAccent }]}
-                  timestampStyle={[styles.notesTimestamp, { color: playerAccent }]}
-                  activeTimestampStyle={{
-                    backgroundColor: DC.bannerBg,
-                    color: DC.text,
-                    fontWeight: '700',
-                  }}
-                  onOpenUrl={(url) => {
-                    markInteractivePress();
-                    Linking.openURL(url).catch(() => {});
-                  }}
-                  onTimestampPress={(ms, label) => {
-                    markInteractivePress();
-                    haptic();
-                    seekToMs(ms).catch(() => {});
-                    showHud(`Jumped to ${label}`);
-                  }}
+                <PlayerShowNotesContent
+                  notes={parsedShowNotes}
+                  timestamps={showNoteTimestampsList}
+                  playerAccent={playerAccent}
+                  tapSeekTargetMs={tapSeekTargetMs}
+                  onOpenUrl={handleShowNotesOpenUrl}
+                  onTimestampPress={handleShowNotesTimestampPress}
                 />
               )}
             </ScrollView>
@@ -1189,7 +2327,11 @@ export default function PlayerScreen() {
                       accessibilityLabel="Switch to Video Stream"
                     >
                       {switchingVariant ? (
-                        <ActivityIndicator size="small" color={playerAccent} />
+                        <ActivityIndicator
+                          size="small"
+                          color={playerAccent}
+                          animating={spinnersActive}
+                        />
                       ) : (
                         <Ionicons name="videocam-outline" size={15} color={playerAccent} />
                       )}
@@ -1221,7 +2363,7 @@ export default function PlayerScreen() {
                   ) : null}
                   {settings.gesturesEnabled ? (
                     <Text style={styles.gestureHint}>
-                      Tap sides: -{shortBackSec}s / +{shortFwdSec}s • Double-tap center: Play/Pause
+                      Tap sides to seek (keep tapping to escalate) • Double-tap center: Play/Pause
                     </Text>
                   ) : null}
                 </View>
@@ -1235,8 +2377,12 @@ export default function PlayerScreen() {
             ref={chaptersListRef}
             style={styles.stageScroll}
             data={sortedChapters}
-            extraData={`${activeChapterIdx}|${playback.isPlaying}`}
+            extraData={`${activeChapterIdx}|${isPlaying}`}
             keyExtractor={(ch, idx) => `${ch.id}_${idx}`}
+            windowSize={7}
+            maxToRenderPerBatch={8}
+            initialNumToRender={12}
+            removeClippedSubviews={Platform.OS === 'android'}
             onScrollBeginDrag={() => {
               chaptersDraggingRef.current = true;
             }}
@@ -1291,6 +2437,7 @@ export default function PlayerScreen() {
               return (
                 <TouchableOpacity
                   onPress={() => {
+                    clearTapSeekCombo();
                     haptic();
                     chaptersScrollPausedUntilRef.current = 0;
                     seekToMs(ch.startMs).catch(() => {});
@@ -1312,7 +2459,7 @@ export default function PlayerScreen() {
                   <View style={{ width: 26, alignItems: 'flex-start', justifyContent: 'center' }}>
                     {isActive ? (
                       <Ionicons
-                        name={playback.isPlaying ? 'volume-high' : 'play'}
+                        name={isPlaying ? 'volume-high' : 'play'}
                         size={15}
                         color={playerAccent}
                       />
@@ -1376,9 +2523,13 @@ export default function PlayerScreen() {
         {viewTab === 'queue' ? (
           <FlatList
             style={styles.stageScroll}
-            data={playback.queueEpisodeIds}
+            data={queueEpisodeIds}
             extraData={episode.id}
             keyExtractor={(qId, idx) => `${qId}_${idx}`}
+            windowSize={7}
+            maxToRenderPerBatch={8}
+            initialNumToRender={12}
+            removeClippedSubviews={Platform.OS === 'android'}
             ListEmptyComponent={
               <View style={styles.emptyCenter}>
                 <Text style={{ color: DC.textMuted }}>Queue is empty.</Text>
@@ -1394,8 +2545,8 @@ export default function PlayerScreen() {
                   onPress={() => {
                     if (!isCur) {
                       playEpisode(qId, {
-                        playlistId: playback.activePlaylistId,
-                        queueIds: playback.queueEpisodeIds,
+                        playlistId: activePlaylistId,
+                        queueIds: queueEpisodeIds,
                       }).catch((err) =>
                         Alert.alert(
                           'Playback Error',
@@ -1479,23 +2630,18 @@ export default function PlayerScreen() {
             style={styles.stageScroll}
             data={episode.bookmarks}
             keyExtractor={(bm) => bm.id}
+            windowSize={7}
+            maxToRenderPerBatch={8}
+            initialNumToRender={12}
+            removeClippedSubviews={Platform.OS === 'android'}
             ListHeaderComponent={
               <View>
-                <TouchableOpacity
-                  accessibilityRole="button"
-                  onPress={async () => {
-                    haptic();
-                    const pos = playback.positionMs;
-                    await addBookmark(episode.id, pos, `Saved at ${formatTimeMs(pos)}`);
-                    showHud(`Saved mark at ${formatTimeMs(pos)}`);
-                  }}
-                  style={[styles.addMarkBtn, { borderBottomColor: DC.divider }]}
-                >
-                  <Ionicons name="bookmark-outline" size={18} color={playerAccent} />
-                  <Text style={{ color: playerAccent, fontWeight: '600', fontSize: 14 }}>
-                    Add Bookmark at {formatTimeMs(playback.positionMs)}
-                  </Text>
-                </TouchableOpacity>
+                <AddBookmarkHeaderButton
+                  episodeId={episode.id}
+                  playerAccent={playerAccent}
+                  addBookmark={addBookmark}
+                  showHud={showHud}
+                />
                 {episode.bookmarks.length > 0 ? (
                   <TouchableOpacity
                     accessibilityRole="button"
@@ -1544,6 +2690,7 @@ export default function PlayerScreen() {
             renderItem={({ item: bm }) => (
               <TouchableOpacity
                 onPress={() => {
+                  clearTapSeekCombo();
                   haptic();
                   seekToMs(bm.positionMs).catch(() => {});
                   showHud(`Jumped to ${formatTimeMs(bm.positionMs)}`);
@@ -1585,81 +2732,37 @@ export default function PlayerScreen() {
 
         {/* Smart Skip Floating Controls: Manual "Skip Ad" button OR Auto "Skipped Ad · Undo" pill */}
         {effectiveRules.smartSkipMode === 'manual' &&
-        playback.activeAdSegment &&
-        !isScrubbing ? (
-          <View pointerEvents="box-none" style={styles.smartSkipFloatingWrap}>
-            <TouchableOpacity
-              onPress={() => {
-                haptic();
-                skipActiveAdSegment().catch(() => {});
-              }}
-              activeOpacity={0.85}
-              style={[
-                styles.manualSkipAdBtn,
-                {
-                  backgroundColor: playerAccent,
-                  borderColor: 'rgba(255,255,255,0.22)',
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel="Skip active sponsor ad"
-            >
-              <Ionicons name="play-skip-forward" size={16} color={playerAccentText} />
-              <Text style={[styles.manualSkipAdText, { color: playerAccentText }]}>
-                {playback.activeAdSegment.sponsor
-                  ? `Skip ${playback.activeAdSegment.sponsor} Ad`
-                  : 'Skip Ad'}
-                {' '}
-                (
-                {formatAdDurationShort(
-                  Math.max(1, playback.activeAdSegment.endSec - playback.positionMs / 1000)
-                )}
-                )
-              </Text>
-            </TouchableOpacity>
-          </View>
+        activeAdSegment &&
+        !isScrubbingUi ? (
+          <SmartSkipAdOverlay
+            kind="manual"
+            segment={activeAdSegment}
+            playerAccent={playerAccent}
+            playerAccentText={playerAccentText}
+            onSkip={handleSkipActiveAd}
+          />
         ) : effectiveRules.smartSkipMode !== 'off' &&
-          playback.activePossibleAdSegment &&
-          !isScrubbing ? (
-          <View pointerEvents="box-none" style={styles.smartSkipFloatingWrap}>
-            <TouchableOpacity
-              onPress={() => {
-                haptic();
-                skipActivePossibleAdSegment().catch(() => {});
-              }}
-              activeOpacity={0.85}
-              style={[
-                styles.manualSkipAdBtn,
-                {
-                  backgroundColor: playerAccent,
-                  borderColor: 'rgba(255,255,255,0.22)',
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={`Skip possible ad, ${Math.max(
-                1,
-                Math.round(
-                  playback.activePossibleAdSegment.endSec - playback.positionMs / 1000
-                )
-              )} seconds`}
-            >
-              <Ionicons name="play-skip-forward" size={16} color={playerAccentText} />
-              <Text style={[styles.manualSkipAdText, { color: playerAccentText }]}>
-                Skip Ad
-              </Text>
-            </TouchableOpacity>
-          </View>
-        ) : playback.lastSmartSkipNotice ? (
+          activePossibleAdSegment &&
+          !isScrubbingUi ? (
+          <SmartSkipAdOverlay
+            kind="possible"
+            segment={activePossibleAdSegment}
+            playerAccent={playerAccent}
+            playerAccentText={playerAccentText}
+            onSkip={handleSkipActivePossibleAd}
+          />
+        ) : lastSmartSkipNotice ? (
           <View pointerEvents="box-none" style={styles.smartSkipFloatingWrap}>
             <View style={styles.smartSkipUndoPill}>
               <Ionicons name="play-skip-forward" size={14} color={playerAccent} />
               <Text numberOfLines={1} style={styles.smartSkipUndoLabel}>
-                {playback.lastSmartSkipNotice.sponsor
-                  ? `Skipped ${playback.lastSmartSkipNotice.sponsor} Ad (${formatAdDurationShort(playback.lastSmartSkipNotice.savedSec)})`
-                  : `Skipped Ad (${formatAdDurationShort(playback.lastSmartSkipNotice.savedSec)})`}
+                {lastSmartSkipNotice.sponsor
+                  ? `Skipped ${lastSmartSkipNotice.sponsor} Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`
+                  : `Skipped Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`}
               </Text>
               <TouchableOpacity
                 onPress={() => {
+                  clearTapSeekCombo();
                   haptic();
                   undoLastSmartSkip().catch(() => {});
                 }}
@@ -1676,6 +2779,9 @@ export default function PlayerScreen() {
           </View>
         ) : null}
 
+        {/* YouTube-style Cumulative Escalating Tap-to-Seek Side Overlay */}
+        <TapSeekOverlay state={activeTapSeekState} playerAccent={playerAccent} />
+
         {/* Exact Downcast Center Translucent HUD Toast (works across Notes, Artwork & Video!) */}
         {hudMessage ? (
           <View pointerEvents="none" style={styles.hudCenterOverlay}>
@@ -1686,81 +2792,34 @@ export default function PlayerScreen() {
         ) : null}
       </View>
 
-      {playback.playbackError ? (
+      {playbackError ? (
         <View style={[styles.errorBar, { backgroundColor: theme.colors.destructive }]}>
           <Text numberOfLines={2} style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
-            {playback.playbackError}
+            {playbackError}
           </Text>
         </View>
       ) : null}
 
-      {/* 6. Bottom Downcast Dock: Full-width Scrubber + Transport + Volume + Utilities */}
+      {/* 6. Bottom Dock: Isolated Scrubber + Transport + Volume + Utilities */}
       <View style={[styles.bottomDock, { backgroundColor: DC.chromeBg }]}>
-        {/* Full-width Slim Scrubber */}
-        <View style={styles.scrubberWrap}>
-          <AdjustableControl
-            label="Playback position"
-            valueText={playbackPositionValueText(displayPosMs, knownDurationMs)}
-            disabled={!hasDuration}
-            onIncrement={() => seekByA11yStep(SEEK_A11Y_STEP_MS)}
-            onDecrement={() => seekByA11yStep(-SEEK_A11Y_STEP_MS)}
-          >
-            <Slider
-              style={styles.edgeSlider}
-              disabled={!hasDuration}
-              minimumValue={0}
-              maximumValue={hasDuration ? knownDurationMs : 1}
-              value={hasDuration ? Math.min(displayPosMs, knownDurationMs) : 0}
-              minimumTrackTintColor={playerAccent}
-              maximumTrackTintColor={DC.scrubberTrack}
-              thumbTintColor={playerAccent}
-              onSlidingStart={(val) => {
-                if (!hasDuration) return;
-                scrubEpisodeIdRef.current = episode.id;
-                setIsScrubbing(true);
-                setScrubValueMs(val);
-              }}
-              onValueChange={(val) => {
-                if (hasDuration && scrubEpisodeIdRef.current === episode.id) {
-                  setScrubValueMs(val);
-                }
-              }}
-              onSlidingComplete={(val) => {
-                const startedForId = scrubEpisodeIdRef.current;
-                scrubEpisodeIdRef.current = null;
-                setIsScrubbing(false);
-                if (!hasDuration || startedForId !== episode.id) return;
-                seekToMs(Math.round(val)).catch(() => {});
-              }}
-            />
-          </AdjustableControl>
-          <View style={styles.timeRow}>
-            <Text style={styles.timeText}>{formatTimeMs(displayPosMs)}</Text>
-            {playback.isBuffering ? (
-              <Text style={[styles.centerStatusText, { color: playerAccent }]}>
-                Buffering…
-              </Text>
-            ) : settings.smartSpeed && playback.smartSpeedTrimming ? (
-              <View style={styles.trimPulseBadge}>
-                <Ionicons name="flash" size={11} color={playerAccent} />
-                <Text style={[styles.centerStatusText, { color: playerAccent }]}>
-                  Trimming silence
-                </Text>
-              </View>
-            ) : null}
-            <Text style={styles.timeText}>
-              {hasDuration
-                ? settings.showRemainingTime
-                  ? `-${formatTimeMs(remainingMs)}`
-                  : formatTimeMs(knownDurationMs)
-                : '--:--'}
-            </Text>
-          </View>
-        </View>
+        <PlayerScrubberDock
+          episodeId={episode.id}
+          episodeDurationMs={episode.durationMs}
+          playbackSpeed={playbackSpeed}
+          isBuffering={isBuffering}
+          smartSpeedEnabled={settings.smartSpeed}
+          showRemainingTime={settings.showRemainingTime}
+          playerAccent={playerAccent}
+          tapSeekTargetMs={tapSeekTargetMs}
+          onScrubStart={handleScrubStart}
+          onScrubEnd={handleScrubEnd}
+          onClearTapSeek={clearTapSeekCombo}
+          seekToMs={seekToMs}
+        />
 
-        {/* Primary Transport Row: Continuous Play | ⏮ | ⏸/▶ | ⏭ | 1¼X + ⚡ */}
+        {/* Primary Transport Row: Continuous Play | -30s (or ⏮) | ⏸/▶ | +30s (or ⏭) | 1¼X + ⚡ */}
         <View style={styles.transportRow}>
-          {/* Continuous Play Toggle (Circled in user screenshot!) */}
+          {/* Continuous Play Toggle */}
           <TouchableOpacity
             accessibilityRole="button"
             onPress={() => {
@@ -1786,18 +2845,31 @@ export default function PlayerScreen() {
             />
           </TouchableOpacity>
 
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => {
-              haptic();
-              skipToPreviousChapter().catch(() => {});
-            }}
-            hitSlop={8}
-            style={styles.transportBtn}
-            accessibilityLabel="Previous Chapter or Episode"
-          >
-            <Ionicons name="play-skip-back" size={30} color={DC.text} />
-          </TouchableOpacity>
+          {settings.showSkipButtonsOnPlayer ? (
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => {
+                clearTapSeekCombo();
+                haptic();
+                skipToPreviousChapter().catch(() => {});
+              }}
+              hitSlop={8}
+              style={styles.transportBtn}
+              accessibilityLabel="Previous Chapter or Episode"
+            >
+              <Ionicons name="play-skip-back" size={30} color={DC.text} />
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => quickSkipBySeconds(-30, '-30s')}
+              hitSlop={8}
+              style={styles.transportBtn}
+              accessibilityLabel="Skip back 30 seconds"
+            >
+              <Skip30Icon direction="back" size={34} color={DC.text} />
+            </TouchableOpacity>
+          )}
 
           <TouchableOpacity
             accessibilityRole="button"
@@ -1812,32 +2884,45 @@ export default function PlayerScreen() {
             }}
             hitSlop={8}
             style={styles.playPauseBtn}
-            accessibilityLabel={playback.isPlaying ? 'Pause' : 'Play'}
+            accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
           >
-            {playback.isBuffering ? (
-              <ActivityIndicator size="large" color={DC.text} />
+            {isBuffering ? (
+              <ActivityIndicator size="large" color={DC.text} animating={spinnersActive} />
             ) : (
               <Ionicons
-                name={playback.isPlaying ? 'pause' : 'play'}
+                name={isPlaying ? 'pause' : 'play'}
                 size={42}
                 color={DC.text}
-                style={!playback.isPlaying ? { marginLeft: 4 } : undefined}
+                style={!isPlaying ? { marginLeft: 4 } : undefined}
               />
             )}
           </TouchableOpacity>
 
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => {
-              haptic();
-              skipToNextChapter().catch(() => {});
-            }}
-            hitSlop={8}
-            style={styles.transportBtn}
-            accessibilityLabel="Next Chapter or Episode"
-          >
-            <Ionicons name="play-skip-forward" size={30} color={DC.text} />
-          </TouchableOpacity>
+          {settings.showSkipButtonsOnPlayer ? (
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => {
+                clearTapSeekCombo();
+                haptic();
+                skipToNextChapter().catch(() => {});
+              }}
+              hitSlop={8}
+              style={styles.transportBtn}
+              accessibilityLabel="Next Chapter or Episode"
+            >
+              <Ionicons name="play-skip-forward" size={30} color={DC.text} />
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => quickSkipBySeconds(30, '+30s')}
+              hitSlop={8}
+              style={styles.transportBtn}
+              accessibilityLabel="Skip forward 30 seconds"
+            >
+              <Skip30Icon direction="forward" size={34} color={DC.text} />
+            </TouchableOpacity>
+          )}
 
           {/* Speed (1¼X) + Overcast Smart Speed (⚡) Right Next To Each Other */}
           <View style={styles.speedSmartCluster}>
@@ -1863,10 +2948,10 @@ export default function PlayerScreen() {
               delayLongPress={280}
               hitSlop={6}
               style={styles.speedFractionBtn}
-              accessibilityLabel={`Playback speed ${formatSpeedLabel(playback.playbackSpeed)}. Tap for speed and Smart Speed controls, hold to cycle presets`}
+              accessibilityLabel={`Playback speed ${formatSpeedLabel(playbackSpeed)}. Tap for speed and Smart Speed controls, hold to cycle presets`}
             >
               <Text style={[styles.speedFractionText, { color: playerAccent }]}>
-                {formatSpeedFraction(playback.playbackSpeed)}
+                {formatSpeedFraction(playbackSpeed)}
               </Text>
             </TouchableOpacity>
 
@@ -1949,7 +3034,7 @@ export default function PlayerScreen() {
                   style={styles.volumeTrack}
                   minimumValue={0}
                   maximumValue={1}
-                  value={playback.volume}
+                  value={volume}
                   minimumTrackTintColor={playerAccent}
                   maximumTrackTintColor={DC.scrubberTrack}
                   thumbTintColor="#FFFFFF"
@@ -1963,32 +3048,17 @@ export default function PlayerScreen() {
 
         {/* Downcast Bottom Utility Icons: Sleep Timer | Bookmark | Pine Notes | Share/More | AirPlay */}
         <View style={styles.bottomUtilityRow}>
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => setSleepSheetVisible(true)}
-            hitSlop={8}
-            style={styles.bottomUtilBtn}
-            accessibilityLabel="Sleep Timer"
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Ionicons
-                name={sleepBadgeLabel ? 'timer' : 'timer-outline'}
-                size={23}
-                color={sleepBadgeLabel ? playerAccent : DC.textMuted}
-              />
-              {sleepBadgeLabel ? (
-                <Text style={[styles.sleepInlineLabel, { color: playerAccent }]}>
-                  {sleepBadgeLabel}
-                </Text>
-              ) : null}
-            </View>
-          </TouchableOpacity>
+          <SleepTimerUtilityButton
+            sleepTimerType={sleepTimer.type}
+            playerAccent={playerAccent}
+            onPress={openSleepSheet}
+          />
 
           <TouchableOpacity
             accessibilityRole="button"
             onPress={async () => {
               haptic();
-              const pos = playback.positionMs;
+              const pos = usePineStore.getState().playback.positionMs;
               await addBookmark(episode.id, pos, `Saved at ${formatTimeMs(pos)}`);
               showHud(`Bookmarked ${formatTimeMs(pos)}`);
             }}
@@ -2027,7 +3097,11 @@ export default function PlayerScreen() {
             accessibilityLabel="Notes and Transcripts"
           >
             {capturingNote ? (
-              <ActivityIndicator size="small" color={playerAccent} />
+              <ActivityIndicator
+                size="small"
+                color={playerAccent}
+                animating={spinnersActive}
+              />
             ) : (
               <Ionicons
                 name={
@@ -2108,502 +3182,40 @@ export default function PlayerScreen() {
         </View>
       </View>
 
-      {/* Speed & Overcast Smart Speed Modal */}
-      <Modal
+      {/* Speed & Overcast Smart Speed Modal (mounted only while open) */}
+      <PlayerSpeedSheet
         visible={speedSheetVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={closeSpeedSheet}
-      >
-        {/* Not accessibility elements: an accessible Pressable merges the sheet into one label. */}
-        <Pressable
-          accessible={false}
-          importantForAccessibility="no"
-          style={styles.modalBackdrop}
-          onPress={closeSpeedSheet}
-        >
-          <Pressable
-            accessible={false}
-            importantForAccessibility="no"
-            accessibilityViewIsModal
-            onAccessibilityEscape={closeSpeedSheet}
-            style={[
-              styles.speedSheet,
-              {
-                backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.border,
-                maxHeight: '92%',
-                ...horizontalSafePadding(insets, SPEED_SHEET_PADDING),
-                paddingBottom: Math.max(14, insets.bottom + 8),
-              },
-            ]}
-            onPress={(e) => e.stopPropagation()}
-          >
-            <ScrollView
-              ref={speedScrollRef}
-              showsVerticalScrollIndicator
-              persistentScrollbar
-              bounces={false}
-              contentContainerStyle={{ paddingBottom: 4 }}
-            >
-              <Text style={[styles.sheetTitle, { color: theme.colors.text }]}>
-                Playback Speed
-              </Text>
-
-              <View style={{ marginTop: 6 }}>
-                <SpeedPicker
-                  compact
-                  speed={playback.playbackSpeed}
-                  media={isVideo ? 'video' : 'audio'}
-                  theme={theme}
-                  onChangeSpeed={commitSpeed}
-                />
-              </View>
-
-              <View
-                style={[styles.perShowRow, { borderTopColor: theme.colors.separator }]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{ color: theme.colors.text, fontSize: 13.5, flex: 1, marginRight: 8 }}
-                >
-                  This show only ({podcast?.title ?? 'podcast'})
-                </Text>
-                <Switch
-                  value={saveSpeedPerPodcast}
-                  onValueChange={(v) => {
-                    setSaveSpeedPerPodcast(v);
-                    if (v) {
-                      setPlaybackSpeed(playback.playbackSpeed, true).catch(() => {});
-                    } else {
-                      clearCurrentPodcastSpeedOverride().catch(() => {});
-                    }
-                  }}
-                  trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                  thumbColor={saveSpeedPerPodcast ? theme.colors.accentText : '#FFFFFF'}
-                />
-              </View>
-
-            {/* Studio Broadcast Voice Boost (Audio on iOS; Audio + Video on Android DynamicsProcessing) */}
-            {!(Platform.OS === 'ios' && isVideo) ? (
-              <View
-                style={[
-                  styles.smartSpeedCard,
-                  {
-                    backgroundColor: effectiveRules.voiceBoost
-                      ? theme.colors.surfaceHighlight
-                      : theme.colors.surface,
-                    borderColor: effectiveRules.voiceBoost
-                      ? theme.colors.accent
-                      : theme.colors.border,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name={effectiveRules.voiceBoost ? 'mic' : 'mic-outline'}
-                  size={20}
-                  color={
-                    effectiveRules.voiceBoost
-                      ? theme.colors.accent
-                      : theme.colors.textSecondary
-                  }
-                />
-                <View style={{ flex: 1, marginHorizontal: 10 }}>
-                  <Text style={{ color: theme.colors.text, fontSize: 14.5, fontWeight: '700' }}>
-                    Voice Boost &amp; Leveling
-                  </Text>
-                  <Text style={{ color: theme.colors.textSecondary, fontSize: 12, marginTop: 2 }}>
-                    Levels loud voices down and quiet voices up automatically
-                  </Text>
-                </View>
-                <Switch
-                  value={effectiveRules.voiceBoost}
-                  onValueChange={(v) => {
-                    haptic();
-                    setVoiceBoostEnabled(
-                      v,
-                      podcast?.settings.voiceBoost !== null &&
-                        podcast?.settings.voiceBoost !== undefined
-                    ).catch(() => {});
-                    showHud(v ? 'Voice Boost & Leveling on' : 'Voice Boost & Leveling off');
-                  }}
-                  trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                  thumbColor={effectiveRules.voiceBoost ? theme.colors.accentText : '#FFFFFF'}
-                />
-              </View>
-            ) : null}
-
-            {/* Overcast-Style Dead-Air Trimming (Smart Speed) right next to Speed */}
-            {!isVideo ? (
-              <View
-                style={[
-                  styles.smartSpeedCardCol,
-                  {
-                    backgroundColor: settings.smartSpeed
-                      ? theme.colors.surfaceHighlight
-                      : theme.colors.surface,
-                    borderColor: settings.smartSpeed
-                      ? theme.colors.accent
-                      : theme.colors.border,
-                  },
-                ]}
-              >
-                <View style={styles.smartSpeedTopRow}>
-                  <Ionicons
-                    name={settings.smartSpeed ? 'flash' : 'flash-outline'}
-                    size={20}
-                    color={
-                      settings.smartSpeed
-                        ? theme.colors.accent
-                        : theme.colors.textSecondary
-                    }
-                  />
-                  <View style={{ flex: 1, marginHorizontal: 10 }}>
-                    <Text
-                      style={{ color: theme.colors.text, fontSize: 14.5, fontWeight: '700' }}
-                    >
-                      Smart Speed (Trim Silence)
-                    </Text>
-                    <Text
-                      style={{ color: theme.colors.textSecondary, fontSize: 12, marginTop: 2 }}
-                    >
-                      {(() => {
-                        const lvl = settings.smartSpeedLevel ?? 'gentle';
-                        const desc = SMART_SPEED_DESCRIPTIONS[lvl].detail;
-                        return settings.smartSpeedSavedSeconds >= 5
-                          ? `${desc} • Saved ${formatSavedDuration(settings.smartSpeedSavedSeconds)}`
-                          : desc;
-                      })()}
-                    </Text>
-                  </View>
-                  <Switch
-                    value={settings.smartSpeed}
-                    onValueChange={(v) => {
-                      haptic();
-                      if (!v) stopSmartSpeedPreview();
-                      setSmartSpeedEnabled(v).catch(() => {});
-                      showHud(v ? 'Smart Speed enabled' : 'Smart Speed disabled');
-                    }}
-                    trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                    thumbColor={settings.smartSpeed ? theme.colors.accentText : '#FFFFFF'}
-                  />
-                </View>
-
-                {settings.smartSpeed ? (
-                  <>
-                    <View style={styles.smartSpeedChipsRow}>
-                      {SMART_SPEED_LEVEL_ORDER.map((levelId) => {
-                        const info = SMART_SPEED_DESCRIPTIONS[levelId];
-                        const active = (settings.smartSpeedLevel ?? 'gentle') === levelId;
-                        return (
-                          <TouchableOpacity
-                            accessibilityRole="button"
-                            accessibilityState={{ selected: active }}
-                            key={levelId}
-                            onPress={() => {
-                              haptic();
-                              stopSmartSpeedPreview();
-                              updateGlobalSettings({ smartSpeedLevel: levelId }).catch(
-                                () => {}
-                              );
-                              showHud(`Smart Speed: ${info.shortLabel}`);
-                            }}
-                            style={[
-                              styles.smartSpeedLevelChip,
-                              {
-                                backgroundColor: active
-                                  ? theme.colors.accent
-                                  : theme.colors.surfaceElevated,
-                                borderColor: active
-                                  ? theme.colors.accent
-                                  : theme.colors.border,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={{
-                                fontSize: 12,
-                                fontWeight: '700',
-                                color: active
-                                  ? theme.colors.accentText
-                                  : theme.colors.textSecondary,
-                              }}
-                            >
-                              {info.shortLabel}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-
-                    <View style={styles.smartSpeedPreviewRow}>
-                      <Text style={{ fontSize: 12, color: theme.colors.textSecondary }}>
-                        Pacing example:
-                      </Text>
-                      {(
-                        [
-                          { slot: 'off', mode: 'off' as const, label: 'Off' },
-                          {
-                            slot: 'level',
-                            mode: settings.smartSpeedLevel ?? 'gentle',
-                            label:
-                              SMART_SPEED_DESCRIPTIONS[settings.smartSpeedLevel ?? 'gentle']
-                                .shortLabel,
-                          },
-                        ]
-                      ).map((btn) => {
-                        const playing = smartSpeedPreviewMode === btn.mode;
-                        return (
-                          <TouchableOpacity
-                            key={btn.slot}
-                            hitSlop={6}
-                            accessibilityRole="button"
-                            accessibilityLabel={
-                              playing
-                                ? `Stop ${btn.label} pacing example`
-                                : `Hear ${btn.label} pacing example`
-                            }
-                            onPress={() => {
-                              haptic();
-                              toggleSmartSpeedPreview(btn.mode);
-                            }}
-                            style={[
-                              styles.smartSpeedPreviewBtn,
-                              {
-                                backgroundColor: playing
-                                  ? theme.colors.accent
-                                  : theme.colors.surfaceElevated,
-                                borderColor: playing
-                                  ? theme.colors.accent
-                                  : theme.colors.border,
-                              },
-                            ]}
-                          >
-                            <Ionicons
-                              name={playing ? 'stop' : 'volume-high-outline'}
-                              size={13}
-                              color={playing ? theme.colors.accentText : theme.colors.text}
-                            />
-                            <Text
-                              style={{
-                                fontSize: 12,
-                                fontWeight: '600',
-                                color: playing ? theme.colors.accentText : theme.colors.text,
-                              }}
-                            >
-                              {playing ? 'Stop' : btn.label}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                    {smartSpeedPreviewError ? (
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          color: theme.colors.destructive,
-                          marginTop: 6,
-                          fontWeight: '600',
-                        }}
-                      >
-                        {smartSpeedPreviewError}
-                      </Text>
-                    ) : null}
-                  </>
-                ) : null}
-              </View>
-            ) : null}
-
-            {/* Smart Skip (Auto / Manual / Off) — works for both Audio & Video */}
-            <View
-              style={[
-                styles.smartSpeedCardCol,
-                {
-                  backgroundColor:
-                    effectiveRules.smartSkipMode !== 'off'
-                      ? theme.colors.surfaceHighlight
-                      : theme.colors.surface,
-                  borderColor:
-                    effectiveRules.smartSkipMode !== 'off'
-                      ? theme.colors.accent
-                      : theme.colors.border,
-                },
-              ]}
-            >
-              <View style={styles.smartSpeedTopRow}>
-                <Ionicons
-                  name={
-                    effectiveRules.smartSkipMode !== 'off'
-                      ? 'play-skip-forward'
-                      : 'play-skip-forward-outline'
-                  }
-                  size={20}
-                  color={
-                    effectiveRules.smartSkipMode !== 'off'
-                      ? theme.colors.accent
-                      : theme.colors.textSecondary
-                  }
-                />
-                <View style={{ flex: 1, marginLeft: 10 }}>
-                  <Text
-                    style={{
-                      color: theme.colors.text,
-                      fontSize: 15,
-                      fontWeight: '600',
-                    }}
-                  >
-                    Smart Skip (Ads)
-                  </Text>
-                  <Text
-                    style={{ color: theme.colors.textSecondary, fontSize: 12, marginTop: 2 }}
-                  >
-                    {effectiveRules.smartSkipMode === 'auto'
-                      ? 'Auto Smart Skip — jumps past detected sponsor reads'
-                      : effectiveRules.smartSkipMode === 'manual'
-                        ? 'Manual Smart Skip — shows a Skip Ad button on the player'
-                        : 'Off — sponsor reads play normally'}
-                  </Text>
-                </View>
-              </View>
-
-              <View style={styles.smartSpeedChipsRow}>
-                {(
-                  [
-                    { id: 'auto', label: 'Auto' },
-                    { id: 'manual', label: 'Manual' },
-                    { id: 'off', label: 'Off' },
-                  ] as Array<{ id: SmartSkipMode; label: string }>
-                ).map((opt) => {
-                  const active = effectiveRules.smartSkipMode === opt.id;
-                  const hasPodOverride =
-                    podcast?.settings.smartSkipMode !== null &&
-                    podcast?.settings.smartSkipMode !== undefined;
-                  return (
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      key={opt.id}
-                      onPress={() => {
-                        haptic();
-                        setSmartSkipMode(opt.id, hasPodOverride).catch(() => {});
-                        showHud(
-                          opt.id === 'auto'
-                            ? 'Auto Smart Skip enabled'
-                            : opt.id === 'manual'
-                              ? 'Manual Smart Skip enabled'
-                              : 'Smart Skip off'
-                        );
-                      }}
-                      style={[
-                        styles.smartSpeedLevelChip,
-                        {
-                          backgroundColor: active
-                            ? theme.colors.accent
-                            : theme.colors.surfaceElevated,
-                          borderColor: active
-                            ? theme.colors.accent
-                            : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          fontWeight: '600',
-                          color: active
-                            ? theme.colors.accentText
-                            : theme.colors.textSecondary,
-                        }}
-                      >
-                        {opt.label}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-            </View>
-            </ScrollView>
-
-            <TouchableOpacity
-              accessibilityRole="button"
-              onPress={closeSpeedSheet}
-              style={[styles.doneBtn, { backgroundColor: theme.colors.accent }]}
-            >
-              <Text
-                style={{ color: theme.colors.accentText, fontWeight: '700', fontSize: 15 }}
-              >
-                Done
-              </Text>
-            </TouchableOpacity>
-          </Pressable>
-        </Pressable>
-      </Modal>
-
-      {/* Sleep Timer Sheet */}
-      <ActionSheetModal
-        visible={sleepSheetVisible}
-        title="Sleep Timer"
-        subtitle={
-          sleepBadgeLabel
-            ? `Active: ${sleepBadgeLabel} (fades out gently before pausing)`
-            : 'Automatically pause playback with a gentle fade-out'
-        }
-        items={[
-          ...(playback.sleepTimer.type === 'duration'
-            ? [
-                {
-                  label: 'Extend Timer (+5 minutes)',
-                  icon: 'add-circle-outline' as const,
-                  onPress: () => extendSleepTimer(5),
-                },
-              ]
-            : []),
-          ...(playback.sleepTimer.type !== 'off'
-            ? [
-                {
-                  label: 'Turn Off Sleep Timer',
-                  icon: 'close-circle-outline' as const,
-                  destructive: true,
-                  onPress: () => setSleepTimer({ type: 'off' }),
-                },
-              ]
-            : []),
-          ...SLEEP_TIMER_MINUTES.map((mins) => ({
-            label: `${mins} Minutes`,
-            icon: 'timer-outline' as const,
-            onPress: () => {
-              setSleepTimer({
-                type: 'duration',
-                endsAtMs: Date.now() + mins * 60000,
-                durationMinutes: mins,
-              });
-              showHud(`Sleep timer: ${mins}m`);
-            },
-          })),
-          {
-            label: 'End of Current Episode',
-            icon: 'stop-circle-outline' as const,
-            selected: playback.sleepTimer.type === 'end_of_episode',
-            onPress: () => {
-              setSleepTimer({ type: 'end_of_episode' });
-              showHud('Sleep at end of episode');
-            },
-          },
-          ...(episode.chapters.length > 0
-            ? [
-                {
-                  label: 'End of Current Chapter',
-                  icon: 'list-outline' as const,
-                  selected: playback.sleepTimer.type === 'end_of_chapter',
-                  onPress: () => {
-                    setSleepTimer({ type: 'end_of_chapter' });
-                    showHud('Sleep at end of chapter');
-                  },
-                },
-              ]
-            : []),
-        ]}
-        onClose={() => setSleepSheetVisible(false)}
+        podcast={podcast}
+        isVideo={isVideo}
+        playbackSpeed={playbackSpeed}
+        settings={settings}
+        effectiveVoiceBoost={effectiveRules.voiceBoost}
+        effectiveSmartSkipMode={effectiveRules.smartSkipMode}
+        saveSpeedPerPodcast={saveSpeedPerPodcast}
+        setSaveSpeedPerPodcast={setSaveSpeedPerPodcast}
         theme={theme}
+        insets={insets}
+        onCommitSpeed={commitSpeed}
+        onClose={closeSpeedSheet}
+        showHud={showHud}
+        setPlaybackSpeed={setPlaybackSpeed}
+        clearCurrentPodcastSpeedOverride={clearCurrentPodcastSpeedOverride}
+        setVoiceBoostEnabled={setVoiceBoostEnabled}
+        setSmartSpeedEnabled={setSmartSpeedEnabled}
+        setSmartSkipMode={setSmartSkipMode}
+        updateGlobalSettings={updateGlobalSettings}
+      />
+
+      {/* Sleep Timer Sheet (subscribes to countdown only while open) */}
+      <PlayerSleepTimerSheet
+        visible={sleepSheetVisible}
+        sleepTimer={sleepTimer}
+        hasChapters={episode.chapters.length > 0}
+        theme={theme}
+        extendSleepTimer={extendSleepTimer}
+        setSleepTimer={setSleepTimer}
+        showHud={showHud}
+        onClose={closeSleepSheet}
       />
 
       {/* Share & More Player Actions Sheet */}
@@ -2636,10 +3248,11 @@ export default function PlayerScreen() {
             label: 'Share Episode & Current Timestamp',
             icon: 'share-outline',
             onPress: () => {
+              const posMs = usePineStore.getState().playback.positionMs;
               Share.share({
                 title: episode.title,
                 message: appendShareUrl(
-                  `Listening to "${episode.title}" (${podcast?.title ?? ''}) at ${formatTimeMs(playback.positionMs)}`,
+                  `Listening to "${episode.title}" (${podcast?.title ?? ''}) at ${formatTimeMs(posMs)}`,
                   shareableEpisodeUrl(episode, podcast)
                 ),
               }).catch(() => {});
@@ -2714,7 +3327,6 @@ export default function PlayerScreen() {
           feedUrl={podcast?.feedUrl ?? ''}
           episodeTitle={episode.title}
           episodeGuid={episode.guid}
-          positionMs={playback.positionMs}
           zapTarget="episode"
           theme={theme}
         />
@@ -2729,6 +3341,7 @@ const styles = StyleSheet.create({
   topSkipBar: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     paddingHorizontal: 8,
     paddingBottom: 6,
     minHeight: 48,
@@ -2742,34 +3355,87 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  quickSkipsRow: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-    paddingHorizontal: 2,
-  },
-  quickSkipBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 3,
-    minWidth: 50,
-    minHeight: 44,
-    paddingHorizontal: 6,
-    paddingVertical: 8,
-  },
-  quickSkipText: {
-    color: DC.text,
-    fontSize: 15,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-  },
   topActionBtn: {
     width: 44,
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  skip30Wrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  skip30DigitsOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: 4,
+  },
+  skip30Digits: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+  },
+  tapSeekZoneOverlay: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: '46%',
+    justifyContent: 'center',
+    zIndex: 19,
+  },
+  tapSeekZoneLeft: {
+    left: 0,
+    alignItems: 'flex-start',
+  },
+  tapSeekZoneRight: {
+    right: 0,
+    alignItems: 'flex-end',
+  },
+  tapSeekPill: {
+    width: '100%',
+    height: '72%',
+    minHeight: 150,
+    maxHeight: 260,
+    backgroundColor: 'rgba(16, 16, 20, 0.80)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+  },
+  tapSeekPillLeft: {
+    borderTopRightRadius: 130,
+    borderBottomRightRadius: 130,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderRightWidth: StyleSheet.hairlineWidth,
+  },
+  tapSeekPillRight: {
+    borderTopLeftRadius: 130,
+    borderBottomLeftRadius: 130,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+  },
+  tapSeekPrimaryText: {
+    color: '#FFFFFF',
+    fontSize: 22,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+    textAlign: 'center',
+  },
+  tapSeekHintText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    marginTop: 4,
+    textAlign: 'center',
   },
   emptyTitle: {
     flex: 1,

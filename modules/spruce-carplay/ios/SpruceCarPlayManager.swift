@@ -186,10 +186,25 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     }
 
     DispatchQueue.main.async {
+      let previous = self.snapshot?.nowPlaying
       self.snapshot?.nowPlaying = decoded
       if self.interfaceController != nil {
         self.applyNowPlayingButtons()
-        self.applySnapshotToTemplates()
+        // The 4 root list tabs only depend on currentEpisodeId and isPlaying (for row playing indicators).
+        // Skip full 4-tab rebuilds on speed, star, chapter, or position metadata updates.
+        let playbackIdentityChanged =
+          previous?.episodeId != decoded.episodeId ||
+          previous?.isPlaying != decoded.isPlaying
+        if playbackIdentityChanged {
+          self.applySnapshotToTemplates()
+        } else if case .upNextAndChapters = self.activeDetailKind {
+          let detailChanged =
+            !Self.chaptersEqual(previous?.chapters ?? [], decoded.chapters) ||
+            previous?.upNextEpisodeIds != decoded.upNextEpisodeIds
+          if detailChanged {
+            self.refreshActiveDetailTemplateIfVisible()
+          }
+        }
       }
     }
     return true
@@ -592,6 +607,19 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
         self.pendingCommands.append(QueuedCommand(payload: payload, queuedAt: queuedAt))
       }
     }
+  }
+
+  private static func chaptersEqual(
+    _ lhs: [CarPlayChapterPayload],
+    _ rhs: [CarPlayChapterPayload]
+  ) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    for (a, b) in zip(lhs, rhs) {
+      if a.title != b.title || a.startMs != b.startMs || a.subtitle != b.subtitle {
+        return false
+      }
+    }
+    return true
   }
 
   private static func sfSymbolForPlaylistIcon(_ icon: String?) -> String {

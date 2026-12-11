@@ -26,6 +26,7 @@ import {
   SyncEpisodeAction,
 } from '../../models/types';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
+import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
 import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
 import { generateUid } from '../utils/formatters';
 
@@ -35,9 +36,26 @@ const SCHEMA_VERSION = 5;
 // The window is kept short: an edit then undo this soon after insert looks untouched.
 const INSERT_REVISION_WINDOW_MS = 2 * 60 * 1000;
 const GPODDER_PENDING_ADDS_KEY = 'gpodder_pending_adds';
+const SMART_SPEED_SAVED_KEY = 'smart_speed_saved_seconds';
+const CLOUD_BACKUP_META_KEY = 'cloud_backup_meta';
+const V4V_CHECK_CACHE_KEY = 'v4v_check_cache';
+const LOG_PRUNE_BATCH_SIZE = 25;
+
+export interface V4vCheckCache {
+  feedCheckedAt: Record<string, number>;
+  dirNegativeAt: Record<string, number>;
+}
+
+export interface CloudBackupMeta {
+  settings?: number | null;
+  episodes?: number | null;
+  podcasts?: number | null;
+  playlists?: number | null;
+}
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+let logInsertsSincePrune = 0;
 
 // Serialized async mutex for all DB writes & transactions so concurrent feed refreshes
 // and playback position ticks can NEVER collide on shared SQLite transaction state.
@@ -288,7 +306,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (!initPromise) {
     initPromise = (async () => {
       const db = await SQLite.openDatabaseAsync(DB_NAME);
-      await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+      await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
       await runMigrations(db);
       excludePodcastDatabaseFromICloudBackup();
       dbInstance = db;
@@ -349,6 +367,104 @@ interface DownloadStateRow {
   local_file_uri: string | null;
   downloaded_at: number | null;
   download_error: string | null;
+}
+
+interface RefreshedEpisodeSnapshotRow extends DownloadStateRow {
+  id: string;
+  title: string;
+  description: string;
+  description_html: string | null;
+  pub_date: number;
+  duration_ms: number;
+  media_url: string;
+  media_type: string;
+  mime_type: string;
+  file_size_bytes: number;
+  alternate_media_url: string | null;
+  alternate_media_type: string | null;
+  alternate_mime_type: string | null;
+  artwork_url: string | null;
+  link: string | null;
+  season: number | null;
+  episode_number: number | null;
+  episode_type: string | null;
+  explicit: number;
+  chapters_url: string | null;
+  chapters_json: string;
+  transcript_url: string | null;
+  transcript_type: string | null;
+  value_json: string | null;
+}
+
+const REFRESHED_EPISODE_COMPARE_COLUMNS =
+  `id, title, description, description_html, pub_date, duration_ms, media_url, media_type,
+   mime_type, file_size_bytes, alternate_media_url, alternate_media_type, alternate_mime_type,
+   artwork_url, link, season, episode_number, episode_type, explicit, chapters_url, chapters_json,
+   transcript_url, transcript_type, value_json, ${DOWNLOAD_STATE_COLUMNS}`;
+
+/**
+ * Returns true if any feed-owned column on `existing` would change under
+ * `upsertRefreshedEpisodesBatch`'s `ON CONFLICT(id) DO UPDATE` rules.
+ */
+export function hasRefreshedEpisodeMetadataChanged(
+  existing: RefreshedEpisodeSnapshotRow,
+  ep: Episode,
+  chaptersJson: string,
+  valueJson: string | null
+): boolean {
+  const sameSource = existing.media_url === ep.mediaUrl && existing.media_type === ep.mediaType;
+  if (!sameSource) return true;
+
+  const nextPubDate = ep.pubDate > 0 ? ep.pubDate : existing.pub_date;
+  const nextDuration = existing.duration_ms > 0 ? existing.duration_ms : ep.durationMs;
+  const nextAltUrl = ep.alternateMediaUrl ?? existing.alternate_media_url;
+  const nextAltType = ep.alternateMediaType ?? existing.alternate_media_type;
+  const nextAltMime = ep.alternateMimeType ?? existing.alternate_mime_type;
+  const nextArtwork =
+    ep.artworkUrl && ep.artworkUrl.length > 0 ? ep.artworkUrl : existing.artwork_url;
+  const nextChaptersJson = chaptersJson !== '[]' ? chaptersJson : existing.chapters_json;
+
+  return (
+    existing.title !== ep.title ||
+    existing.description !== ep.description ||
+    existing.description_html !== (ep.descriptionHtml ?? null) ||
+    existing.pub_date !== nextPubDate ||
+    existing.duration_ms !== nextDuration ||
+    existing.mime_type !== ep.mimeType ||
+    existing.file_size_bytes !== ep.fileSizeBytes ||
+    existing.alternate_media_url !== nextAltUrl ||
+    existing.alternate_media_type !== nextAltType ||
+    existing.alternate_mime_type !== nextAltMime ||
+    existing.artwork_url !== nextArtwork ||
+    existing.link !== (ep.link ?? null) ||
+    existing.season !== (ep.season ?? null) ||
+    existing.episode_number !== (ep.episodeNumber ?? null) ||
+    existing.episode_type !== (ep.episodeType ?? null) ||
+    existing.explicit !== (ep.explicit ? 1 : 0) ||
+    existing.chapters_url !== (ep.chaptersUrl ?? null) ||
+    existing.chapters_json !== nextChaptersJson ||
+    existing.transcript_url !== (ep.transcriptUrl ?? null) ||
+    existing.transcript_type !== (ep.transcriptType ?? null) ||
+    existing.value_json !== valueJson
+  );
+}
+
+function sanitizeTimestampMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof key === 'string' && key.length > 0 && typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function pickNewerTimestamp(a: number | null | undefined, b: number | null | undefined): number | null {
+  const va = typeof a === 'number' && Number.isFinite(a) && a > 0 ? a : null;
+  const vb = typeof b === 'number' && Number.isFinite(b) && b > 0 ? b : null;
+  if (va !== null && vb !== null) return Math.max(va, vb);
+  return va ?? vb;
 }
 
 interface EpisodeRow {
@@ -525,6 +641,8 @@ export const PineDatabase = {
     episodes: Episode[];
     playlists: Playlist[];
     settings: GlobalSettings;
+    smartSpeedSavedSeconds: number;
+    v4vCheckCache: V4vCheckCache;
     stats: Record<string, ListeningStatEntry>;
     syncActions: SyncEpisodeAction[];
     subscriptionDeltas: PendingSubscriptionDelta[];
@@ -575,23 +693,38 @@ export const PineDatabase = {
       );
     }
 
-    const settingsRow = await db.getFirstAsync<{ value: string }>(
-      'SELECT value FROM kv_store WHERE key = ?',
-      ['global_settings']
+    const kvRows = await db.getAllAsync<{ key: string; value: string }>(
+      `SELECT key, value FROM kv_store WHERE key IN (?, ?, ?, ?, ?, ?)`,
+      [
+        'global_settings',
+        'playback_session',
+        'sync_tombstones',
+        SMART_SPEED_SAVED_KEY,
+        CLOUD_BACKUP_META_KEY,
+        V4V_CHECK_CACHE_KEY,
+      ]
     );
-    const playbackRow = await db.getFirstAsync<{ value: string }>(
-      'SELECT value FROM kv_store WHERE key = ?',
-      ['playback_session']
-    );
-    const tombstonesRow = await db.getFirstAsync<{ value: string }>(
-      'SELECT value FROM kv_store WHERE key = ?',
-      ['sync_tombstones']
-    );
+    const kvByKey = new Map<string, string>();
+    for (const r of kvRows) kvByKey.set(r.key, r.value);
 
     const parsedSettings = safeJsonParse<Partial<GlobalSettings>>(
-      settingsRow?.value,
+      kvByKey.get('global_settings'),
       {}
     );
+    const parsedCloudMeta = safeJsonParse<CloudBackupMeta>(
+      kvByKey.get(CLOUD_BACKUP_META_KEY),
+      {}
+    );
+    const rawSavedSec = kvByKey.get(SMART_SPEED_SAVED_KEY);
+    const parsedSavedSec = rawSavedSec !== undefined ? Number(rawSavedSec) : NaN;
+    const rawV4vCache = safeJsonParse<{ feedCheckedAt?: unknown; dirNegativeAt?: unknown }>(
+      kvByKey.get(V4V_CHECK_CACHE_KEY),
+      {}
+    );
+    const v4vCheckCache: V4vCheckCache = {
+      feedCheckedAt: sanitizeTimestampMap(rawV4vCache.feedCheckedAt),
+      dirNegativeAt: sanitizeTimestampMap(rawV4vCache.dirNegativeAt),
+    };
 
     // Ensure every installation has a unique persistent random deviceId
     const pearDeviceId =
@@ -613,23 +746,40 @@ export const PineDatabase = {
     const settings: GlobalSettings = {
       ...DEFAULT_GLOBAL_SETTINGS,
       ...parsedSettings,
+      defaultOpenScreen: normalizeDefaultOpenScreen(parsedSettings.defaultOpenScreen),
       smartSkipMode: normalizedSmartSkipMode,
       cloudBackup: {
         settings: {
           ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.settings,
           ...(parsedSettings.cloudBackup?.settings ?? {}),
+          lastBackedUpAt: pickNewerTimestamp(
+            parsedSettings.cloudBackup?.settings?.lastBackedUpAt,
+            parsedCloudMeta.settings
+          ),
         },
         episodes: {
           ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.episodes,
           ...(parsedSettings.cloudBackup?.episodes ?? {}),
+          lastBackedUpAt: pickNewerTimestamp(
+            parsedSettings.cloudBackup?.episodes?.lastBackedUpAt,
+            parsedCloudMeta.episodes
+          ),
         },
         podcasts: {
           ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.podcasts,
           ...(parsedSettings.cloudBackup?.podcasts ?? {}),
+          lastBackedUpAt: pickNewerTimestamp(
+            parsedSettings.cloudBackup?.podcasts?.lastBackedUpAt,
+            parsedCloudMeta.podcasts
+          ),
         },
         playlists: {
           ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.playlists,
           ...(parsedSettings.cloudBackup?.playlists ?? {}),
+          lastBackedUpAt: pickNewerTimestamp(
+            parsedSettings.cloudBackup?.playlists?.lastBackedUpAt,
+            parsedCloudMeta.playlists
+          ),
         },
       },
       pearSync: {
@@ -648,18 +798,23 @@ export const PineDatabase = {
       await this.saveSettings(settings);
     }
 
+    const smartSpeedSavedSeconds =
+      Number.isFinite(parsedSavedSec) && parsedSavedSec >= 0
+        ? Math.round(parsedSavedSec)
+        : Math.max(0, Math.round(settings.smartSpeedSavedSeconds || 0));
+
     const playbackSession = safeJsonParse<{
       lastEpisodeId?: string | null;
       lastQueueIds?: string[];
       lastPlaylistId?: string | null;
       queueEdits?: unknown;
-    }>(playbackRow?.value, {});
+    }>(kvByKey.get('playback_session'), {});
 
     const tombstones = safeJsonParse<{
       unsubscribedFeeds: Record<string, number>;
       deletedPlaylists: Record<string, number>;
       deletedBookmarks?: Record<string, number>;
-    }>(tombstonesRow?.value, {
+    }>(kvByKey.get('sync_tombstones'), {
       unsubscribedFeeds: {},
       deletedPlaylists: {},
       deletedBookmarks: {},
@@ -740,6 +895,8 @@ export const PineDatabase = {
       episodes: episodeRows.map(mapEpisodeRow),
       playlists: playlistRows.map(mapPlaylistRow),
       settings,
+      smartSpeedSavedSeconds,
+      v4vCheckCache,
       stats,
       syncActions,
       subscriptionDeltas,
@@ -948,14 +1105,44 @@ export const PineDatabase = {
     const keepIds = options.keepDownloadStateIds;
     await runSerialized(async () => {
       const db = await getDb();
+
+      // Load existing feed-owned columns in one query per podcast so unchanged rows
+      // skip SQLite writes (and WAL page dirties) completely.
+      const existingById = new Map<string, RefreshedEpisodeSnapshotRow>();
+      const podcastIds = Array.from(new Set(episodes.map((e) => e.podcastId)));
+      for (const podId of podcastIds) {
+        const rows = await db.getAllAsync<RefreshedEpisodeSnapshotRow>(
+          `SELECT ${REFRESHED_EPISODE_COMPARE_COLUMNS} FROM episodes WHERE podcast_id = ?`,
+          [podId]
+        );
+        for (const row of rows) existingById.set(row.id, row);
+      }
+
+      const toWrite: {
+        ep: Episode;
+        chaptersJson: string;
+        valueJson: string | null;
+        keptDownload: DownloadStateRow | null;
+      }[] = [];
+      for (const ep of episodes) {
+        const chaptersJson = JSON.stringify(ep.chapters);
+        const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
+        const existing = existingById.get(ep.id);
+        if (existing && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson)) {
+          continue;
+        }
+        toWrite.push({
+          ep,
+          chaptersJson,
+          valueJson,
+          keptDownload: keepIds?.has(ep.id) ? (existing ?? null) : null,
+        });
+      }
+
+      if (toWrite.length === 0) return;
+
       await db.withExclusiveTransactionAsync(async (txn) => {
-        for (const ep of episodes) {
-          const keptDownload = keepIds?.has(ep.id)
-            ? await txn.getFirstAsync<DownloadStateRow>(
-                `SELECT ${DOWNLOAD_STATE_COLUMNS} FROM episodes WHERE id = ?`,
-                [ep.id]
-              )
-            : null;
+        for (const { ep, chaptersJson, valueJson, keptDownload } of toWrite) {
           await txn.runAsync(
             `INSERT INTO episodes (
               id, podcast_id, guid, title, description, description_html, pub_date,
@@ -1034,10 +1221,10 @@ export const PineDatabase = {
               ep.downloadedAt ?? null,
               ep.downloadError ?? null,
               ep.chaptersUrl ?? null,
-              JSON.stringify(ep.chapters),
+              chaptersJson,
               ep.transcriptUrl ?? null,
               ep.transcriptType ?? null,
-              ep.valueBlock ? JSON.stringify(ep.valueBlock) : null,
+              valueJson,
               JSON.stringify(ep.bookmarks),
               ep.isArchived ? 1 : 0,
               ep.updatedAt ?? 0,
@@ -1340,6 +1527,36 @@ export const PineDatabase = {
     });
   },
 
+  async saveSmartSpeedSavedSeconds(seconds: number): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+        [SMART_SPEED_SAVED_KEY, String(Math.max(0, Math.round(seconds)))]
+      );
+    });
+  },
+
+  async saveCloudBackupMeta(meta: CloudBackupMeta): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+        [CLOUD_BACKUP_META_KEY, JSON.stringify(meta)]
+      );
+    });
+  },
+
+  async saveV4vCheckCache(cache: V4vCheckCache): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync(
+        'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+        [V4V_CHECK_CACHE_KEY, JSON.stringify(cache)]
+      );
+    });
+  },
+
   async savePlaybackSession(session: {
     lastEpisodeId: string | null;
     lastQueueIds: string[];
@@ -1604,14 +1821,19 @@ export const PineDatabase = {
         'INSERT OR REPLACE INTO diagnostic_logs (id, timestamp, level, category, message) VALUES (?, ?, ?, ?, ?)',
         [entry.id, entry.timestamp, entry.level, entry.category, entry.message]
       );
-      await db.runAsync(
-        'DELETE FROM diagnostic_logs WHERE id NOT IN (SELECT id FROM diagnostic_logs ORDER BY timestamp DESC LIMIT 200)'
-      );
+      logInsertsSincePrune += 1;
+      if (logInsertsSincePrune >= LOG_PRUNE_BATCH_SIZE) {
+        logInsertsSincePrune = 0;
+        await db.runAsync(
+          'DELETE FROM diagnostic_logs WHERE id NOT IN (SELECT id FROM diagnostic_logs ORDER BY timestamp DESC LIMIT 200)'
+        );
+      }
     });
   },
 
   async clearLogs(): Promise<void> {
     await runSerialized(async () => {
+      logInsertsSincePrune = 0;
       const db = await getDb();
       await db.runAsync('DELETE FROM diagnostic_logs');
     });

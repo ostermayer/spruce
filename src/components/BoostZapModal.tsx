@@ -27,6 +27,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { NotificationFeedbackType, ImpactFeedbackStyle } from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PineTheme } from '../theme/theme';
+import { usePineStore } from '../store/usePineStore';
 import { horizontalSafePadding } from './layoutMath';
 import {
   hapticImpact,
@@ -122,11 +123,11 @@ function formatCustomRecord(recipient: ValueRecipient): string {
 
 function keysendInfoText(hasLnAddresses: boolean, hasCopyOnlyNodes: boolean): string {
   if (!hasLnAddresses) {
-    return "This show takes Lightning payments by keysend. Phoenix, Muun, Glow, Wallet of Satoshi, Blink, Alby Go, Primal and Strike can't send keysend. Use Zeus, or a wallet connected with NWC that supports keysend.";
+    return "This show takes Lightning payments by keysend. Phoenix, Muun, Glow, Wallet of Satoshi, Blink, Alby Go, BlueWallet and Strike can't send keysend. Use Zeus or another keysend-capable Lightning wallet.";
   }
   const howTo = hasCopyOnlyNodes
-    ? 'Copy the recipient details, include the custom record shown when sending from Zeus or a keysend-capable NWC wallet, then tap Done.'
-    : 'Use Zeus, or copy the node pubkey and Boostagram (TLV 7629169) into a keysend-capable NWC wallet, then tap Done.';
+    ? 'Copy the recipient details, include the custom record shown when sending from Zeus or another keysend-capable Lightning wallet, then tap Done.'
+    : 'Use Zeus, or copy the node pubkey and Boostagram (TLV 7629169) into a keysend-capable Lightning wallet, then tap Done.';
   return `Keysend recipients do not issue BOLT11 invoices. ${howTo}`;
 }
 
@@ -165,18 +166,8 @@ interface PendingZeusSelection {
   entry: ZapEntry;
 }
 
-function useTargetSnapshot(
-  visible: boolean,
-  live: ZapTargetSnapshot
-): { target: ZapTargetSnapshot; openId: number } {
-  const [snapshot, setSnapshot] = useState({ visible, target: live, openId: 0 });
-  if (snapshot.visible !== visible) {
-    const nextOpenId = snapshot.openId + 1;
-    setSnapshot({ visible, target: live, openId: nextOpenId });
-    return { target: live, openId: nextOpenId };
-  }
-  return { target: visible ? snapshot.target : live, openId: snapshot.openId };
-}
+// Monotonic counter tagging each BoostZapModal open so stale async work never bleeds across opens.
+let nextBoostOpenId = 0;
 
 function useZapSession(): ZapSessionState {
   return useSyncExternalStore(zapSessionStore.subscribe, zapSessionStore.getState);
@@ -254,18 +245,38 @@ function useSettlementPolling(active: boolean, session: ZapSessionState): void {
  *   Copy BOLT11 fallback, and Keysend Node Pubkey + Boostagram TLV fallback.
  * - A recipient counts as paid only when its LNURL verify URL says so or the
  *   user confirms it; coming back from the wallet proves nothing.
+ * - Heavy body, timers, wallet probes, and session hooks mount ONLY while `visible` is true.
  */
 export function BoostZapModal(props: BoostZapModalProps) {
+  if (!props.visible) return null;
+  return <BoostZapModalContent {...props} />;
+}
+
+function BoostZapModalContent(props: BoostZapModalProps) {
   const { visible, onClose, theme } = props;
   const insets = useSafeAreaInsets();
-  const { target, openId } = useTargetSnapshot(visible, {
-    valueBlock: props.valueBlock,
-    podcastTitle: props.podcastTitle,
-    feedUrl: props.feedUrl,
-    episodeTitle: props.episodeTitle,
-    episodeGuid: props.episodeGuid,
-    positionMs: props.positionMs,
-    zapTarget: props.zapTarget ?? (props.episodeTitle ? 'episode' : 'podcast'),
+  // Freeze the zap target once on open; if `positionMs` is omitted for an episode zap,
+  // snapshot the live playback position from the store without subscribing the parent to ticks.
+  const [{ target, openId }] = useState<{ target: ZapTargetSnapshot; openId: number }>(() => {
+    const zapTarget = props.zapTarget ?? (props.episodeTitle ? 'episode' : 'podcast');
+    const resolvedPositionMs =
+      props.positionMs !== undefined
+        ? props.positionMs
+        : zapTarget === 'episode'
+          ? usePineStore.getState().playback.positionMs
+          : undefined;
+    return {
+      openId: ++nextBoostOpenId,
+      target: {
+        valueBlock: props.valueBlock,
+        podcastTitle: props.podcastTitle,
+        feedUrl: props.feedUrl,
+        episodeTitle: props.episodeTitle,
+        episodeGuid: props.episodeGuid,
+        positionMs: resolvedPositionMs,
+        zapTarget,
+      },
+    };
   });
   const { valueBlock, podcastTitle, feedUrl, episodeTitle, episodeGuid, positionMs } = target;
   const resolvedTarget = target.zapTarget;
@@ -772,7 +783,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
 
     recordHandoffFailed(entry, handoffId);
     setErrorMessage(
-      `No keysend wallet opened for ${entry.alloc.recipient.name}. Use "Copy Node Pubkey & Boostagram" to send via Zeus or a wallet connected with NWC that supports keysend.`
+      `No keysend wallet opened for ${entry.alloc.recipient.name}. Use "Copy Node Pubkey & Boostagram" to send via Zeus or another keysend-capable Lightning wallet.`
     );
   }, [
     boostagramJson,
@@ -1005,6 +1016,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
               <KeysendAmountPrompt
                 recipientName={pendingZeusEntry.alloc.recipient.name}
                 sats={pendingZeusEntry.alloc.sats}
+                opensZeus={keysendOpensZeus}
                 hasBoostMessage={message.trim().length > 0}
                 amountCopied={amountCopied}
                 onCopyAmount={handleCopyPendingAmount}
@@ -1274,8 +1286,8 @@ export function BoostZapModal(props: BoostZapModalProps) {
                     { color: theme.colors.textTertiary },
                   ]}
                 >
-                  Opens your device&apos;s default Lightning wallet (Phoenix, Zeus, Alby Go,
-                  Primal, Breez, Strike, Wallet of Satoshi, BlueWallet, etc.).
+                  Opens your device&apos;s default Lightning wallet (Phoenix, Zeus, Muun, Glow,
+                  Blink, Alby Go, Strike, Wallet of Satoshi, BlueWallet, etc.).
                 </Text>
               ) : null}
 
@@ -1933,6 +1945,7 @@ export function BoostZapModal(props: BoostZapModalProps) {
 interface KeysendAmountPromptProps {
   recipientName: string;
   sats: number;
+  opensZeus: boolean;
   hasBoostMessage: boolean;
   amountCopied: boolean;
   onCopyAmount: () => void;
@@ -1941,10 +1954,11 @@ interface KeysendAmountPromptProps {
   theme: PineTheme;
 }
 
-/** Shows the exact keysend amount before handing off to Zeus, since the URI cannot carry it. */
+/** Shows the exact keysend amount before handing off to the wallet, since the URI cannot carry it. */
 function KeysendAmountPrompt({
   recipientName,
   sats,
+  opensZeus,
   hasBoostMessage,
   amountCopied,
   onCopyAmount,
@@ -1953,6 +1967,7 @@ function KeysendAmountPrompt({
   theme,
 }: KeysendAmountPromptProps) {
   const formattedSats = formatSats(sats);
+  const openWalletLabel = opensZeus ? 'Open Zeus' : 'Open Wallet';
 
   return (
     <>
@@ -1983,7 +1998,9 @@ function KeysendAmountPrompt({
           <Text
             style={[styles.zeusAmountHeading, { color: theme.colors.text }]}
           >
-            Enter {formattedSats} sats in Zeus
+            {opensZeus
+              ? `Enter ${formattedSats} sats in Zeus`
+              : `Enter ${formattedSats} sats in your keysend wallet`}
           </Text>
 
           <Text
@@ -1993,7 +2010,9 @@ function KeysendAmountPrompt({
             ]}
           >
             {hasBoostMessage
-              ? 'Keysend links do not carry the amount. Your boost message will be copied when Zeus opens.'
+              ? opensZeus
+                ? 'Keysend links do not carry the amount. Your boost message will be copied when Zeus opens.'
+                : 'Keysend links do not carry the amount. Your boost message will be copied when your wallet opens.'
               : 'Keysend links open the recipient without pre-filling the amount.'}
           </Text>
 
@@ -2044,7 +2063,11 @@ function KeysendAmountPrompt({
           activeOpacity={0.8}
           onPress={onOpenZeus}
           accessibilityRole="button"
-          accessibilityLabel={`Open Zeus to pay ${recipientName}`}
+          accessibilityLabel={
+            opensZeus
+              ? `Open Zeus to pay ${recipientName}`
+              : `Open wallet to pay ${recipientName}`
+          }
           style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
         >
           <Ionicons
@@ -2056,7 +2079,7 @@ function KeysendAmountPrompt({
           <Text
             style={[styles.primaryBtnText, { color: theme.colors.accentText }]}
           >
-            Open Zeus
+            {openWalletLabel}
           </Text>
         </TouchableOpacity>
 

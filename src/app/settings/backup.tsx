@@ -325,7 +325,7 @@ export default function CloudBackupScreen() {
       {/* 1-Tap Manual File Export / Restore to iCloud Drive or Google Drive */}
       <GroupedSection
         title={`Manual ${driveLabel} Copy`}
-        footer={`Save a portable .json copy directly to ${driveLabel} or Files, or restore a previous backup file anytime. Private feed passwords and device sync keys stay securely on this device.`}
+        footer={`Save a portable .json copy of your shows, playlists, progress, settings, and Recovery Key directly to ${driveLabel} or Files, or restore a previous backup file anytime. My Notes, Notes & Transcripts, and Credits history are backed up automatically via ${providerLabel}, not the manual .json file. Private feed passwords and device sync keys stay securely on this device.`}
         theme={theme}
       >
         <SettingsRow

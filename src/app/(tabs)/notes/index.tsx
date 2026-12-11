@@ -1,9 +1,8 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { usePineStore } from '../../../store/usePineStore';
 import { usePineTheme } from '../../../theme/theme';
 import {
   NotesLibraryView,
@@ -32,10 +31,9 @@ import { useNotesSearch } from '../../../components/notes/useNotesSearch';
 export default function NotesLibraryScreen() {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const settings = usePineStore((s) => s.settings);
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
 
-  const { initialized, notes, shows, counts, podcastsById } = useNotesLibrary();
+  const { initialized, notes, personalNotes, shows, counts, podcastsById } = useNotesLibrary();
   const wallet = usePineNotesStore((s) => s.wallet);
   const preferences = usePineNotesStore((s) => s.preferences);
   const isPollingJobs = usePineNotesStore((s) => s.isPollingJobs);
@@ -96,6 +94,18 @@ export default function NotesLibraryScreen() {
   const actions = useNoteActions(openCredits);
   const search = useNotesSearch(notes);
   const libraryView: NotesLibraryView = preferences.libraryView ?? 'folders';
+  const exportableCount = useMemo(() => {
+    const readyKeys = new Set(
+      notes.filter((n) => n.status === 'ready').map((n) => n.episodeKey)
+    );
+    let standalonePersonalCount = 0;
+    for (const p of Object.values(personalNotes)) {
+      if (p.markdown.trim() && !readyKeys.has(p.episodeKey)) {
+        standalonePersonalCount += 1;
+      }
+    }
+    return counts.ready + standalonePersonalCount;
+  }, [notes, personalNotes, counts.ready]);
 
   const setLibraryView = useCallback(
     (next: NotesLibraryView) => {
@@ -217,6 +227,7 @@ export default function NotesLibraryScreen() {
       wallet={wallet}
       isPollingJobs={isPollingJobs}
       counts={counts}
+      canExportAll={exportableCount > 0}
       exportingAll={actions.exportingAll}
       searchHitCount={search.activeSearchHits.length}
       searchModeLabel={
@@ -233,7 +244,7 @@ export default function NotesLibraryScreen() {
       onOpenCredits={() => openCredits(undefined)}
       onOpenProcessing={() => router.push('/(tabs)/notes/processing')}
       onExportAll={() => {
-        actions.exportAllMarkdown(notes, counts.ready).catch(() => {});
+        actions.exportAllMarkdown(notes, exportableCount).catch(() => {});
       }}
     />
   );

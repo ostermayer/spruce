@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   AppState,
+  BackHandler,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -12,7 +13,13 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import type { DOMProps } from 'expo/dom';
+import {
+  type NativeStackNavigationProp,
+  router,
+  useLocalSearchParams,
+  useNavigation,
+} from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../../store/usePineStore';
 import { PineTheme, usePineTheme } from '../../../theme/theme';
@@ -24,7 +31,9 @@ import {
 import { hapticSelection } from '../../../engine/utils/haptics';
 import { horizontalSafePadding } from '../../../components/layoutMath';
 import { MarkdownNotesEditor } from '../../../components/notes/MarkdownNotesEditor';
-import RichNotesEditor from '../../../components/notes/RichNotesEditor';
+import RichNotesEditor, {
+  type RichNotesEditorHandle,
+} from '../../../components/notes/RichNotesEditor';
 import {
   canRoundTripInRichEditor,
   RICH_TEXT_UNSUPPORTED_MESSAGE,
@@ -32,6 +41,51 @@ import {
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const IOS_MODAL_HEADER_HEIGHT = 56;
+const RICH_FLUSH_TIMEOUT_MS = 250;
+const KEYBOARD_SETTLE_MS = 32;
+
+const RICH_EDITOR_DOM_PROPS: DOMProps = {
+  style: { flex: 1 },
+  scrollEnabled: false,
+  bounces: false,
+};
+
+interface RichEditorHostProps {
+  editorRef: React.RefObject<RichNotesEditorHandle | null>;
+  initialMarkdown: string;
+  getLatestMarkdown: () => Promise<string>;
+  accentColor: string;
+  accentTextColor: string;
+  backgroundColor: string;
+  surfaceColor: string;
+  textColor: string;
+  mutedColor: string;
+  borderColor: string;
+  destructiveColor: string;
+  fontScale: number;
+  onChange: (md: string) => Promise<void>;
+  onBlur: () => Promise<void>;
+  onFlushComplete: (md: string | null) => Promise<void>;
+}
+
+/**
+ * Memoized host around the Expo DOM component so `saveStatus` updates in the parent
+ * never re-render the WebView wrapper or re-serialize `$$props` across the bridge.
+ */
+const RichEditorHost = memo(function RichEditorHost({
+  editorRef,
+  ...props
+}: RichEditorHostProps) {
+  // Expo SDK 58 `RawWebView` writes `ref.current = new Proxy(...)` only when `ref.current == null`
+  // during render, so React does not clear it on unmount. Reset on unmount so a remounted session
+  // binds a fresh proxy instead of calling `requestFlush()` against a dead WebView.
+  useEffect(() => {
+    return () => {
+      editorRef.current = null;
+    };
+  }, [editorRef]);
+  return <RichNotesEditor ref={editorRef} dom={RICH_EDITOR_DOM_PROPS} {...props} />;
+});
 
 function singleParam(raw: string | string[] | undefined): string {
   return (Array.isArray(raw) ? raw[0] : raw) ?? '';
@@ -64,7 +118,8 @@ function HydratedPersonalNotesEditor({
   metadata: EditorMetadata;
   theme: PineTheme;
 }) {
-  const navigation = useNavigation();
+  const navigation =
+    useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
   const insets = useSafeAreaInsets();
   const { fontScale } = useWindowDimensions();
   const savePersonalNote = usePineNotesStore((s) => s.savePersonalNote);
@@ -75,19 +130,42 @@ function HydratedPersonalNotesEditor({
       : defaultMode
   );
   const [draft, setDraft] = useState(initialMarkdown);
-  const [richKey, setRichKey] = useState(0);
+  const [richSession, setRichSession] = useState(() => ({
+    key: 0,
+    initialMarkdown,
+  }));
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 
-  const draftRef = useRef(draft);
+  const draftRef = useRef(initialMarkdown);
+  const modeRef = useRef<NotesEditorMode>(mode);
   const lastSavedRef = useRef<string | null>(initialMarkdown);
   const metadataRef = useRef(metadata);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const closingRef = useRef(false);
+  const switchingRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const dismissingOrBlurredRef = useRef(false);
+  const richEditorRef = useRef<RichNotesEditorHandle | null>(null);
+  const flushWaitersRef = useRef<(() => void)[]>([]);
+  const flushTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   useEffect(() => {
     metadataRef.current = metadata;
   }, [metadata]);
+
+  const resolveFlushWaiters = useCallback(() => {
+    if (flushTimeoutRef.current !== null) {
+      clearTimeout(flushTimeoutRef.current);
+      flushTimeoutRef.current = null;
+    }
+    const waiters = flushWaitersRef.current.splice(0);
+    for (const resolve of waiters) resolve();
+  }, []);
 
   const flushSave = useCallback((): Promise<void> => {
     if (timerRef.current !== null) {
@@ -99,7 +177,7 @@ function HydratedPersonalNotesEditor({
       const current = draftRef.current;
       if (current === lastSavedRef.current) return;
       const previous = lastSavedRef.current;
-      setSaveStatus('saving');
+      if (!unmountedRef.current) setSaveStatus('saving');
       try {
         await savePersonalNote({
           episodeKey,
@@ -107,10 +185,10 @@ function HydratedPersonalNotesEditor({
           ...metadataRef.current,
         });
         lastSavedRef.current = current;
-        setSaveStatus('saved');
+        if (!unmountedRef.current) setSaveStatus('saved');
       } catch (err) {
         lastSavedRef.current = previous;
-        setSaveStatus('error');
+        if (!unmountedRef.current) setSaveStatus('error');
         throw err;
       }
     });
@@ -124,47 +202,101 @@ function HydratedPersonalNotesEditor({
     flushRef.current = flushSave;
   }, [flushSave]);
 
-  const handleDraftChange = useCallback((next: string) => {
-    draftRef.current = next;
-    setDraft(next);
-    setSaveStatus('idle');
+  const scheduleAutosave = useCallback(() => {
+    setSaveStatus((prev) => (prev === 'idle' ? prev : 'idle'));
     if (timerRef.current !== null) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       flushRef.current().catch(() => {});
     }, AUTOSAVE_DEBOUNCE_MS);
   }, []);
 
-  // Flush on background, navigation blur/dismiss, and unmount.
-  useEffect(() => {
-    const appSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active') {
-        flushRef.current().catch(() => {});
-      }
-    });
-    const navUnsub = navigation.addListener('blur', () => {
-      flushRef.current().catch(() => {});
-    });
-    return () => {
-      appSub.remove();
-      navUnsub();
-      flushRef.current().catch(() => {});
-    };
-  }, [navigation]);
+  const handleMarkdownChange = useCallback(
+    (next: string) => {
+      draftRef.current = next;
+      setDraft(next);
+      scheduleAutosave();
+    },
+    [scheduleAutosave]
+  );
 
-  const handleSwitchMode = useCallback(
-    (next: NotesEditorMode) => {
-      if (next === mode) return;
-      if (next === 'rich' && !canRoundTripInRichEditor(draftRef.current)) {
-        Alert.alert('Rich Text Unavailable', RICH_TEXT_UNSUPPORTED_MESSAGE);
+  const getLatestMarkdown = useCallback(async () => draftRef.current, []);
+
+  const handleRichFlushComplete = useCallback(
+    async (md: string | null) => {
+      if (typeof md === 'string' && md !== draftRef.current) {
+        draftRef.current = md;
+      }
+      resolveFlushWaiters();
+    },
+    [resolveFlushWaiters]
+  );
+
+  const settleActiveEditor = useCallback(async (): Promise<void> => {
+    if (modeRef.current === 'rich') {
+      const triggerFlush = richEditorRef.current?.requestFlush;
+      if (!triggerFlush) {
+        await new Promise<void>((resolve) => setTimeout(resolve, KEYBOARD_SETTLE_MS));
         return;
       }
-      hapticSelection();
-      Keyboard.dismiss();
-      flushRef.current().catch(() => {});
-      if (next === 'rich') setRichKey((k) => k + 1);
-      setMode(next);
+      await new Promise<void>((resolve) => {
+        flushWaitersRef.current.push(resolve);
+        if (flushTimeoutRef.current === null) {
+          flushTimeoutRef.current = setTimeout(resolveFlushWaiters, RICH_FLUSH_TIMEOUT_MS);
+        }
+        try {
+          triggerFlush();
+        } catch {
+          resolveFlushWaiters();
+        }
+      });
+      return;
+    }
+
+    await new Promise<void>((resolve) => setTimeout(resolve, KEYBOARD_SETTLE_MS));
+  }, [resolveFlushWaiters]);
+
+  const flushRichAndSave = useCallback(() => {
+    if (closingRef.current) return;
+    if (modeRef.current === 'rich' && richEditorRef.current?.requestFlush) {
+      settleActiveEditor()
+        .catch(() => {})
+        .finally(() => {
+          flushRef.current().catch(() => {});
+        });
+      return;
+    }
+    flushRef.current().catch(() => {});
+  }, [settleActiveEditor]);
+
+  const handleSwitchMode = useCallback(
+    async (next: NotesEditorMode) => {
+      if (next === modeRef.current || switchingRef.current || closingRef.current) return;
+      switchingRef.current = true;
+      try {
+        Keyboard.dismiss();
+        await settleActiveEditor();
+        if (closingRef.current) return;
+        if (next === 'rich' && !canRoundTripInRichEditor(draftRef.current)) {
+          Alert.alert('Rich Text Unavailable', RICH_TEXT_UNSUPPORTED_MESSAGE);
+          return;
+        }
+        hapticSelection();
+        flushRef.current().catch(() => {});
+        if (next === 'rich') {
+          richEditorRef.current = null;
+          setRichSession((prev) => ({
+            key: prev.key + 1,
+            initialMarkdown: draftRef.current,
+          }));
+        } else {
+          setDraft(draftRef.current);
+        }
+        setMode(next);
+      } finally {
+        switchingRef.current = false;
+      }
     },
-    [mode]
+    [settleActiveEditor]
   );
 
   const navigateOut = useCallback(() => {
@@ -177,6 +309,7 @@ function HydratedPersonalNotesEditor({
     closingRef.current = true;
     Keyboard.dismiss();
     try {
+      await settleActiveEditor();
       await flushRef.current();
       navigateOut();
     } catch {
@@ -190,7 +323,59 @@ function HydratedPersonalNotesEditor({
         ]
       );
     }
-  }, [navigateOut]);
+  }, [navigateOut, settleActiveEditor]);
+
+  const handleDoneRef = useRef(handleDone);
+  useEffect(() => {
+    handleDoneRef.current = handleDone;
+  }, [handleDone]);
+
+  // Flush pending rich-editor debounce and save on background, blur, swipe-down dismiss,
+  // Android hardware Back, and unmount so the last <=300ms of typing are never dropped.
+  useEffect(() => {
+    unmountedRef.current = false;
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        flushRichAndSave();
+      }
+    });
+    const focusUnsub = navigation.addListener('focus', () => {
+      dismissingOrBlurredRef.current = false;
+    });
+    const blurUnsub = navigation.addListener('blur', () => {
+      dismissingOrBlurredRef.current = true;
+      flushRichAndSave();
+    });
+    const transitionStartUnsub = navigation.addListener('transitionStart', (e) => {
+      if (e.data.closing) {
+        dismissingOrBlurredRef.current = true;
+        flushRichAndSave();
+      }
+    });
+    const gestureCancelUnsub = navigation.addListener('gestureCancel', () => {
+      dismissingOrBlurredRef.current = false;
+    });
+    const backSub =
+      Platform.OS === 'android'
+        ? BackHandler.addEventListener('hardwareBackPress', () => {
+            if (!navigation.isFocused() || closingRef.current) return false;
+            handleDoneRef.current().catch(() => {});
+            return true;
+          })
+        : null;
+    return () => {
+      unmountedRef.current = true;
+      dismissingOrBlurredRef.current = true;
+      appSub.remove();
+      focusUnsub();
+      blurUnsub();
+      transitionStartUnsub();
+      gestureCancelUnsub();
+      backSub?.remove();
+      resolveFlushWaiters();
+      flushRef.current().catch(() => {});
+    };
+  }, [navigation, resolveFlushWaiters, flushRichAndSave]);
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -212,9 +397,14 @@ function HydratedPersonalNotesEditor({
 
   const handleRichChange = useCallback(
     async (md: string) => {
-      handleDraftChange(md);
+      draftRef.current = md;
+      if (dismissingOrBlurredRef.current || unmountedRef.current) {
+        flushRef.current().catch(() => {});
+        return;
+      }
+      scheduleAutosave();
     },
-    [handleDraftChange]
+    [scheduleAutosave]
   );
 
   const handleRichBlur = useCallback(async () => {
@@ -279,7 +469,9 @@ function HydratedPersonalNotesEditor({
             return (
               <TouchableOpacity
                 key={opt.id}
-                onPress={() => handleSwitchMode(opt.id)}
+                onPress={() => {
+                  handleSwitchMode(opt.id).catch(() => {});
+                }}
                 accessibilityRole="button"
                 accessibilityState={{ selected: active }}
                 style={[styles.modeBtn, active && { backgroundColor: theme.colors.surface }]}
@@ -303,10 +495,11 @@ function HydratedPersonalNotesEditor({
 
       {mode === 'rich' ? (
         <View style={styles.editorFill}>
-          <RichNotesEditor
-            key={`rich-${episodeKey}-${richKey}`}
-            dom={{ style: { flex: 1 }, scrollEnabled: true }}
-            initialMarkdown={draft}
+          <RichEditorHost
+            key={`rich-${episodeKey}-${richSession.key}`}
+            editorRef={richEditorRef}
+            initialMarkdown={richSession.initialMarkdown}
+            getLatestMarkdown={getLatestMarkdown}
             accentColor={theme.colors.accent}
             accentTextColor={theme.colors.accentText}
             backgroundColor={theme.colors.background}
@@ -318,12 +511,13 @@ function HydratedPersonalNotesEditor({
             fontScale={fontScale}
             onChange={handleRichChange}
             onBlur={handleRichBlur}
+            onFlushComplete={handleRichFlushComplete}
           />
         </View>
       ) : (
         <MarkdownNotesEditor
           markdown={draft}
-          onChange={handleDraftChange}
+          onChange={handleMarkdownChange}
           onBlur={() => {
             flushRef.current().catch(() => {});
           }}

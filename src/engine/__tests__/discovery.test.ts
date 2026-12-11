@@ -6,14 +6,19 @@ import { mapITunesSearchItem } from '../discovery/appleDirectory';
 import {
   APPLE_CHART_PATIENCE_MS,
   CHART_ENRICHMENT_DEADLINE_MS,
+  clearV4vLookupCache,
   fetchTopPodcastsChart,
   isPrivateFeedUrl,
+  isV4vLookupNegativelyCached,
+  lookupPodcastIndexValueBlockDetailed,
   mapITunesSearchItemWithIdentity,
   mapPodcastIndexFeedWithIdentity,
   mergeDirectoryResults,
+  seedV4vNegativeCache,
   STARTER_VIDEO_PODCASTS,
   TOP_CHART_DEADLINE_MS,
   TRENDING_PREFETCH_DELAY_MS,
+  V4V_NEGATIVE_CACHE_TTL_MS,
 } from '../discovery/directoryService';
 import { storefrontLanguageFilter } from '../discovery/storefrontLanguages';
 import { getNotesApiUrl } from '../notes/notesModel';
@@ -790,5 +795,130 @@ describe('U2 Video Podcasts chart never passes off the starter shows as live', (
       assert.ok(chart.some((row) => row.feedUrl === LIVE_VIDEO_SHOW.feedUrl));
       assert.ok(chart.some(isStarter));
     });
+  });
+});
+
+describe('Battery audit: V4V directory lookup 30-day negative caching', () => {
+  it('caches definitive negative V4V responses for 30 days and skips redundant HTTP requests', async () => {
+    clearV4vLookupCache();
+    let fetchCount = 0;
+    const feedUrl = 'https://feeds.example.com/no-v4v-show.xml';
+    const stub = (async () => {
+      fetchCount += 1;
+      return json({ available: true, feed: { id: 10, title: 'No V4V', url: feedUrl } });
+    }) as typeof fetch;
+
+    const t0 = 1_700_000_000_000;
+    await withFetch(stub, async () => {
+      const first = await lookupPodcastIndexValueBlockDetailed(feedUrl, { nowMs: t0 });
+      assert.equal(first.valueBlock, undefined);
+      assert.equal(first.authoritative, true);
+      assert.equal(first.fromCache, false);
+      assert.equal(fetchCount, 1);
+      assert.equal(isV4vLookupNegativelyCached(feedUrl, t0 + 1000), true);
+
+      // Second call within 30 days hits cache with ZERO network calls
+      const second = await lookupPodcastIndexValueBlockDetailed(feedUrl, {
+        nowMs: t0 + V4V_NEGATIVE_CACHE_TTL_MS - 1_000,
+      });
+      assert.equal(second.valueBlock, undefined);
+      assert.equal(second.fromCache, true);
+      assert.equal(fetchCount, 1);
+
+      // After 30 days, re-queries the directory
+      const third = await lookupPodcastIndexValueBlockDetailed(feedUrl, {
+        nowMs: t0 + V4V_NEGATIVE_CACHE_TTL_MS + 1_000,
+      });
+      assert.equal(third.fromCache, false);
+      assert.equal(fetchCount, 2);
+    });
+    clearV4vLookupCache();
+  });
+
+  it('never negative-caches transient network/500 errors and honors seeded kv_store cache', async () => {
+    clearV4vLookupCache();
+    let fetchCount = 0;
+    const feedUrl = 'https://feeds.example.com/flaky-show.xml';
+    const failStub = (async () => {
+      fetchCount += 1;
+      return json({}, 503);
+    }) as typeof fetch;
+
+    const t0 = 1_700_000_000_000;
+    await withFetch(failStub, async () => {
+      const res = await lookupPodcastIndexValueBlockDetailed(feedUrl, { nowMs: t0 });
+      assert.equal(res.authoritative, false);
+      assert.equal(isV4vLookupNegativelyCached(feedUrl, t0 + 1000), false);
+      assert.equal(fetchCount, 1);
+    });
+
+    // Seeding persisted kv_store negative timestamps suppresses cold-launch HTTP calls
+    seedV4vNegativeCache({ [feedUrl]: t0 });
+    await withFetch(failStub, async () => {
+      const res = await lookupPodcastIndexValueBlockDetailed(feedUrl, { nowMs: t0 + 5_000 });
+      assert.equal(res.fromCache, true);
+      assert.equal(fetchCount, 1);
+    });
+    clearV4vLookupCache();
+  });
+
+  it('DeepSeek M1: direct Podcast Index 429/503 errors are non-authoritative and never 30-day cached, while 404/empty 200 are authoritative', async () => {
+    clearV4vLookupCache();
+    const t0 = 1_700_000_000_000;
+
+    for (const status of [429, 503]) {
+      const feedUrl = `https://feeds.example.com/pi-transient-${status}.xml`;
+      let calls = 0;
+      const stub = (async () => {
+        calls += 1;
+        return json({}, status);
+      }) as typeof fetch;
+
+      await withFetch(stub, async () => {
+        const res = await lookupPodcastIndexValueBlockDetailed(feedUrl, {
+          podcastIndexCreds: CREDS,
+          nowMs: t0,
+        });
+        assert.equal(res.valueBlock, undefined);
+        assert.equal(res.authoritative, false, `HTTP ${status} must not be treated as authoritative miss`);
+        assert.equal(res.fromCache, false);
+        assert.equal(isV4vLookupNegativelyCached(feedUrl, t0 + 1_000), false);
+        assert.equal(calls, 1);
+      });
+    }
+
+    // HTTP 404 from Podcast Index is an authoritative miss and gets 30-day negative cached
+    const missingFeedUrl = 'https://feeds.example.com/pi-not-found.xml';
+    let notFoundCalls = 0;
+    const notFoundStub = (async () => {
+      notFoundCalls += 1;
+      return json({}, 404);
+    }) as typeof fetch;
+    await withFetch(notFoundStub, async () => {
+      const res = await lookupPodcastIndexValueBlockDetailed(missingFeedUrl, {
+        podcastIndexCreds: CREDS,
+        nowMs: t0,
+      });
+      assert.equal(res.valueBlock, undefined);
+      assert.equal(res.authoritative, true);
+      assert.equal(res.fromCache, false);
+      assert.equal(isV4vLookupNegativelyCached(missingFeedUrl, t0 + 1_000), true);
+      assert.equal(notFoundCalls, 1);
+    });
+
+    // HTTP 200 with empty feed array is also an authoritative miss
+    const emptyFeedUrl = 'https://feeds.example.com/pi-empty-200.xml';
+    const emptyStub = (async () => json({ feed: [] }, 200)) as typeof fetch;
+    await withFetch(emptyStub, async () => {
+      const res = await lookupPodcastIndexValueBlockDetailed(emptyFeedUrl, {
+        podcastIndexCreds: CREDS,
+        nowMs: t0,
+      });
+      assert.equal(res.valueBlock, undefined);
+      assert.equal(res.authoritative, true);
+      assert.equal(isV4vLookupNegativelyCached(emptyFeedUrl, t0 + 1_000), true);
+    });
+
+    clearV4vLookupCache();
   });
 });

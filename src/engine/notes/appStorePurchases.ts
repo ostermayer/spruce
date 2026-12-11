@@ -192,7 +192,7 @@ export interface AppStoreCreditorDeps {
    * Hears each attempt's outcome once, after the finish and before the chain moves on, so no
    * key change comes between the credit and its message. Overlapping deliveries share it.
    */
-  report?(transaction: AppStoreTransaction, outcome: AppStoreCreditOutcome): void;
+  report?(transaction: AppStoreTransaction, outcome: AppStoreCreditOutcome): unknown;
 }
 
 export interface AppStoreCreditor {
@@ -244,7 +244,7 @@ export function createAppStoreCreditor(deps: AppStoreCreditorDeps): AppStoreCred
         outcome = CREDITED_OTHER_KEY;
       }
       try {
-        deps.report?.(transaction, outcome);
+        await deps.report?.(transaction, outcome);
       } catch {
         // A failing listener must not undo a finished credit.
       }

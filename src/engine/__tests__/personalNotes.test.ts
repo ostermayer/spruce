@@ -1,11 +1,23 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  createDocument,
+  Extension,
+  flattenExtensions,
+  getSchema,
+  sortExtensions,
+} from '@tiptap/core';
+import { StarterKit } from '@tiptap/starter-kit';
+import { Markdown, MarkdownManager } from '@tiptap/markdown';
 import { DEFAULT_PODCAST_SETTINGS, Podcast } from '../../models/types';
 import { EpisodeNote, PersonalNote } from '../notes/notesModel';
 import { resolveExportMarkdown } from '../notes/noteSharing';
 import { buildNotesLibrary, searchLibraryDocuments } from '../notes/notesLibrary';
 import {
   hasUnsupportedRichMarkdown,
+  isSafeNoteLinkUri,
   normalizeMarkdownForRoundTrip,
   personalNoteSearchText,
   renderPersonalOnlyMarkdown,
@@ -169,12 +181,200 @@ describe('personalNotes', () => {
   it('flags unsupported Markdown structures before switching to Rich Text', () => {
     assert.equal(hasUnsupportedRichMarkdown('## Heading\n\n**Bold** and *italic*\n\n- item 1\n- item 2'), false);
     assert.equal(hasUnsupportedRichMarkdown('[Spruce](https://spruceapp.fm) and <https://spruceapp.fm>'), false);
+    assert.equal(
+      hasUnsupportedRichMarkdown('[Wiki](https://en.wikipedia.org/wiki/Podcast_(media)) and <mailto:hi@spruceapp.fm>'),
+      false
+    );
     assert.equal(hasUnsupportedRichMarkdown('| Col A | Col B |\n| --- | --- |\n| 1 | 2 |'), true);
     assert.equal(hasUnsupportedRichMarkdown('Claim[^1]\n\n[^1]: Source'), true);
     assert.equal(hasUnsupportedRichMarkdown('![diagram](https://example.com/a.png)'), true);
     assert.equal(hasUnsupportedRichMarkdown('[Spruce][1]\n\n[1]: https://spruceapp.fm'), true);
     assert.equal(hasUnsupportedRichMarkdown('<details><summary>More</summary></details>'), true);
+    assert.equal(hasUnsupportedRichMarkdown('<u>underlined</u>'), true);
     assert.equal(hasUnsupportedRichMarkdown('- [x] Done task'), true);
+    assert.equal(hasUnsupportedRichMarkdown('[Click](javascript:alert(1))'), true);
+    assert.equal(hasUnsupportedRichMarkdown('[Click](<javascript:alert(1)>)'), true);
+    assert.equal(hasUnsupportedRichMarkdown('[Secret](file:///etc/passwd)'), true);
+    assert.equal(hasUnsupportedRichMarkdown('[Data](data:text/html,hello)'), true);
+    assert.equal(hasUnsupportedRichMarkdown('[Rel](/etc/passwd)'), true);
+    assert.equal(hasUnsupportedRichMarkdown('<javascript:alert(1)>'), true);
+    assert.equal(hasUnsupportedRichMarkdown('<file:///etc/passwd>'), true);
     assert.equal(normalizeMarkdownForRoundTrip('a  \r\n\r\n\r\nb  '), 'a\n\nb');
+  });
+
+  it('validates safe link URIs strictly for My Notes', () => {
+    for (const safe of [
+      'https://spruceapp.fm',
+      'http://example.com/path?a=1#frag',
+      'https://en.wikipedia.org/wiki/Podcast_(media)',
+      'HTTPS://SPRUCEAPP.FM/notes',
+      'mailto:hello@spruceapp.fm',
+    ]) {
+      assert.equal(isSafeNoteLinkUri(safe), true, `expected safe URI: ${safe}`);
+    }
+
+    for (const unsafe of [
+      '',
+      '   ',
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(1)',
+      'java\tscript:alert(1)',
+      'java\nscript:alert(1)',
+      'file:///etc/passwd',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'blob:https://example.com/abc',
+      '//evil.com/phish',
+      '/etc/passwd',
+      '../secret.db',
+      'https://',
+      'https:///etc/passwd',
+      'mailto:',
+    ]) {
+      assert.equal(isSafeNoteLinkUri(unsafe), false, `expected rejected URI: ${JSON.stringify(unsafe)}`);
+    }
+  });
+
+  it('configures TipTap v3 StarterKit without Underline, with a single openOnClick:false Link, and strips unsafe Markdown links', () => {
+    const SafeMarkdownLink = Extension.create({
+      name: 'safeMarkdownLink',
+      priority: 1001,
+      markdownTokenName: 'link',
+      parseMarkdown(token, helpers) {
+        const href = typeof token.href === 'string' ? token.href : '';
+        const inline = helpers.parseInline(token.tokens || []);
+        if (!isSafeNoteLinkUri(href)) {
+          return inline;
+        }
+        return helpers.applyMark('link', inline, {
+          href,
+          title: token.title || null,
+        });
+      },
+    });
+
+    const extensions = [
+      StarterKit.configure({
+        underline: false,
+        link: {
+          openOnClick: false,
+          autolink: true,
+          defaultProtocol: 'https',
+          HTMLAttributes: {
+            target: null,
+            rel: 'noopener noreferrer nofollow',
+            class: null,
+          },
+          isAllowedUri: (url) => isSafeNoteLinkUri(url),
+          shouldAutoLink: (url) => isSafeNoteLinkUri(url),
+        },
+      }),
+      SafeMarkdownLink,
+      Markdown,
+    ];
+
+    const flattened = sortExtensions(flattenExtensions(extensions));
+    const underlineExtensions = flattened.filter((ext) => ext.name === 'underline');
+    const linkExtensions = flattened.filter((ext) => ext.name === 'link');
+
+    assert.equal(underlineExtensions.length, 0, 'StarterKit must disable underline');
+    assert.equal(linkExtensions.length, 1, 'Link extension must be registered exactly once');
+    assert.equal(linkExtensions[0].options.openOnClick, false, 'Link must have openOnClick: false');
+    assert.equal(linkExtensions[0].options.autolink, true, 'Link must keep autolink: true');
+    assert.equal(
+      linkExtensions[0].options.isAllowedUri('javascript:alert(1)', {
+        defaultValidate: () => true,
+        protocols: [],
+        defaultProtocol: 'https',
+      }),
+      false
+    );
+    assert.equal(
+      linkExtensions[0].options.isAllowedUri('file:///etc/passwd', {
+        defaultValidate: () => true,
+        protocols: [],
+        defaultProtocol: 'https',
+      }),
+      false
+    );
+    assert.equal(
+      linkExtensions[0].options.isAllowedUri('https://spruceapp.fm', {
+        defaultValidate: () => true,
+        protocols: [],
+        defaultProtocol: 'https',
+      }),
+      true
+    );
+
+    const schema = getSchema(extensions);
+    assert.equal(schema.marks.underline, undefined, 'Schema must not include underline mark');
+    assert.ok(schema.marks.link, 'Schema must include link mark');
+
+    // Empty-doc hydration payload remains schema-valid and serializes to empty markdown
+    const emptyDoc = createDocument({ type: 'doc', content: [{ type: 'paragraph' }] }, schema);
+    emptyDoc.check();
+
+    const manager = new MarkdownManager({ extensions });
+    assert.equal(manager.serialize(emptyDoc.toJSON()), '');
+
+    // Safe Markdown links round-trip cleanly
+    const safeDoc = manager.parse('Check [Spruce](https://spruceapp.fm) and **bold** *italic*');
+    const safeSerialized = manager.serialize(safeDoc);
+    assert.equal(safeSerialized, 'Check [Spruce](https://spruceapp.fm) and **bold** *italic*');
+    assert.equal(hasUnsupportedRichMarkdown(safeSerialized), false);
+
+    // Unsafe Markdown link schemes never create a link mark
+    for (const unsafeMd of [
+      '[Evil](javascript:alert(1))',
+      '[Leak](file:///etc/passwd)',
+      '[Data](data:text/html,<b>x</b>)',
+      '[Rel](/etc/passwd)',
+    ]) {
+      const parsed = manager.parse(unsafeMd);
+      const serializedJson = JSON.stringify(parsed);
+      assert.equal(
+        serializedJson.includes('"type":"link"'),
+        false,
+        `expected no link mark for ${unsafeMd}, got ${serializedJson}`
+      );
+    }
+  });
+
+  it('enforces RichNotesEditor, modal edit screen, and DetailStackMiniPlayer safety contracts', () => {
+    const repoRoot = path.resolve(__dirname, '..', '..', '..');
+    const richEditorSrc = fs.readFileSync(
+      path.join(repoRoot, 'src/components/notes/RichNotesEditor.tsx'),
+      'utf8'
+    );
+    const editScreenSrc = fs.readFileSync(
+      path.join(repoRoot, 'src/app/note/[id]/edit.tsx'),
+      'utf8'
+    );
+    const rootLayoutSrc = fs.readFileSync(path.join(repoRoot, 'src/app/_layout.tsx'), 'utf8');
+
+    // RichNotesEditor: single Link via StarterKit, no Underline, safe links, anti-zoom, hydration, flush
+    assert.equal(richEditorSrc.includes('@tiptap/extension-link'), false);
+    assert.ok(richEditorSrc.includes('underline: false'));
+    assert.ok(richEditorSrc.includes('openOnClick: false'));
+    assert.ok(richEditorSrc.includes('isAllowedUri:'));
+    assert.ok(richEditorSrc.includes('handleDOMEvents'));
+    assert.ok(richEditorSrc.includes('-webkit-touch-callout: none'));
+    assert.ok(richEditorSrc.includes('Math.max(16,'));
+    assert.ok(richEditorSrc.includes('fontSize: 16'));
+    assert.ok(richEditorSrc.includes('shouldRerenderOnTransaction: false'));
+    assert.ok(richEditorSrc.includes('useEditorState'));
+    assert.ok(richEditorSrc.includes('getLatestMarkdown'));
+    assert.ok(richEditorSrc.includes('emitUpdate: false'));
+    assert.ok(richEditorSrc.includes('useDOMImperativeHandle'));
+
+    // edit.tsx: mount-stable initialMarkdown, WKWebView scroll locked, reload getter, settle before unmount
+    assert.equal(editScreenSrc.includes('initialMarkdown={draft}'), false);
+    assert.ok(editScreenSrc.includes('scrollEnabled: false'));
+    assert.ok(editScreenSrc.includes('bounces: false'));
+    assert.ok(editScreenSrc.includes('getLatestMarkdown={getLatestMarkdown}'));
+    assert.ok(editScreenSrc.includes('await settleActiveEditor()'));
+
+    // _layout.tsx: DetailStackMiniPlayer hidden on note/[id]/edit modal
+    assert.ok(rootLayoutSrc.includes("rootSeg === 'note' && thirdSeg === 'edit'"));
   });
 });

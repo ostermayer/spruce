@@ -25,10 +25,26 @@ interface BareIpcLike {
   on: (event: string, listener: (data: Uint8Array) => void) => void;
   write: (data: Uint8Array) => void;
   end?: () => void;
+  destroy?: () => void;
+  terminate?: () => Promise<number | undefined> | void;
 }
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const NEWLINE_BYTE = 0x0a;
+
+async function shutdownIpc(ipc: BareIpcLike): Promise<void> {
+  try {
+    if (typeof ipc.terminate === 'function') {
+      await ipc.terminate();
+    } else if (typeof ipc.destroy === 'function') {
+      ipc.destroy();
+    } else if (typeof ipc.end === 'function') {
+      ipc.end();
+    }
+  } catch {
+    // Ignore teardown errors
+  }
+}
 
 class PearSyncClient {
   private ipc: BareIpcLike | null = null;
@@ -39,6 +55,10 @@ class PearSyncClient {
   private rxBytes: Uint8Array = b4a.alloc(0);
   private startingPromise: Promise<boolean> | null = null;
   private startGen = 0;
+  private workerGen = 0;
+  private hasActiveSession = false;
+  private explicitlyStopped = false;
+  private suspended = false;
 
   setListeners(events: PearSyncEvents): void {
     this.events = events;
@@ -46,6 +66,14 @@ class PearSyncClient {
 
   getState(): { status: PearSwarmStatus; peerCount: number; lastError: string | null } {
     return { status: this.status, peerCount: this.peerCount, lastError: this.lastError };
+  }
+
+  isSessionActive(): boolean {
+    return this.hasActiveSession && this.ipc !== null;
+  }
+
+  isSuspended(): boolean {
+    return this.suspended;
   }
 
   private emitStatus(status: PearSwarmStatus, peerCount: number, error?: string): void {
@@ -90,7 +118,20 @@ class PearSyncClient {
             message?: string;
           };
           if (msg.type === 'status' && msg.status) {
-            this.emitStatus(msg.status, msg.peerCount ?? 0);
+            if (msg.status === 'disconnected') {
+              this.hasActiveSession = false;
+              this.suspended = false;
+              this.emitStatus(msg.status, msg.peerCount ?? 0);
+            } else if (!this.explicitlyStopped) {
+              if (
+                msg.status === 'connecting' ||
+                msg.status === 'searching' ||
+                msg.status === 'connected'
+              ) {
+                this.hasActiveSession = true;
+              }
+              this.emitStatus(msg.status, msg.peerCount ?? 0);
+            }
           } else if (msg.type === 'remote_snapshot' && msg.snapshot) {
             this.events?.onRemoteSnapshot(msg.snapshot);
           } else if (msg.type === 'error' && msg.message) {
@@ -108,6 +149,7 @@ class PearSyncClient {
     if (this.ipc) return true;
     if (this.startingPromise) return this.startingPromise;
 
+    const myWorkerGen = this.workerGen;
     this.startingPromise = (async () => {
       try {
         // Dynamic import so Metro packs via expo-bare-kit without crashing Expo Go / tests
@@ -122,12 +164,18 @@ class PearSyncClient {
         }
 
         const { ipc } = await worker.start();
+        if (myWorkerGen !== this.workerGen) {
+          // Terminated while booting — shut down the late worklet cleanly instead of adopting it.
+          await shutdownIpc(ipc);
+          return false;
+        }
         this.rxBytes = b4a.alloc(0);
         ipc.on('data', (chunk: Uint8Array) => this.handleRxChunk(chunk));
         this.ipc = ipc;
 
         return true;
       } catch (err) {
+        if (myWorkerGen !== this.workerGen) return false;
         this.ipc = null;
         this.rxBytes = b4a.alloc(0);
         this.emitStatus(
@@ -151,9 +199,13 @@ class PearSyncClient {
     snapshot: PearSyncSnapshot;
   }): Promise<boolean> {
     const myGen = ++this.startGen;
+    this.explicitlyStopped = false;
+    this.rxBytes = b4a.alloc(0);
     const ok = await this.ensureWorker();
     if (!ok || myGen !== this.startGen) return false;
 
+    this.hasActiveSession = true;
+    this.suspended = false;
     const storagePath = getPearStoragePath();
     this.emitStatus('connecting', 0);
     this.send({
@@ -176,14 +228,59 @@ class PearSyncClient {
     this.send({ type: 'request_sync' });
   }
 
+  /**
+   * Suspends Hyperswarm DHT / UDP relay keepalives without destroying the Bare worklet,
+   * eliminating 3s cellular/Wi-Fi radio wakeups during screen-off background playback.
+   */
+  suspend(): void {
+    if (!this.ipc || !this.hasActiveSession || this.suspended) return;
+    this.suspended = true;
+    this.send({ type: 'suspend' });
+  }
+
+  /** Resumes a previously suspended Hyperswarm session when returning to foreground. */
+  resume(): void {
+    if (!this.ipc || !this.hasActiveSession || !this.suspended) return;
+    this.suspended = false;
+    this.send({ type: 'resume' });
+  }
+
   stop(): void {
     this.startGen++;
+    this.explicitlyStopped = true;
+    this.hasActiveSession = false;
+    this.suspended = false;
+    this.rxBytes = b4a.alloc(0);
     if (!this.ipc) {
       this.emitStatus('disconnected', 0);
       return;
     }
     this.send({ type: 'stop' });
     this.emitStatus('disconnected', 0);
+  }
+
+  /**
+   * Permanently terminates the BareKit Worklet and IPC channel (used on `leavePearSyncGroup()`),
+   * freeing the native Bare VM thread and RocksDB handles cleanly.
+   */
+  async terminate(): Promise<void> {
+    this.startGen++;
+    this.workerGen++;
+    this.explicitlyStopped = true;
+    this.hasActiveSession = false;
+    this.suspended = false;
+    const currentIpc = this.ipc;
+    this.ipc = null;
+    this.rxBytes = b4a.alloc(0);
+    this.emitStatus('disconnected', 0);
+
+    if (!currentIpc) return;
+    try {
+      currentIpc.write(b4a.from(`${JSON.stringify({ type: 'stop' })}\n`));
+    } catch {
+      // Ignore write failures on shutting-down worker
+    }
+    await shutdownIpc(currentIpc);
   }
 }
 

@@ -1,6 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { EpisodeNote } from '../notes/notesModel';
+import {
+  buildNoteFilename,
+  EpisodeNote,
+  resolveUniqueNoteFilename,
+} from '../notes/notesModel';
 import {
   folderForNewNote,
   MAX_SHOW_FOLDER_CHARS,
@@ -91,6 +95,55 @@ describe('noteFilePaths', () => {
     assert.equal(splitNotePath('../../../etc/passwd.md').folder, undefined);
     assert.equal(splitNotePath('../escape.md').folder, undefined);
     assert.equal(splitNotePath('a/b/c.md').folder, undefined);
+  });
+
+  it('splitNotePath round-trips max-length legacy 1.0.0 flat filenames and collision suffixes', () => {
+    const legacyNote = makeNote({
+      episodeKey: 'abcdef1234567890abcdef1234567890',
+      podcastTitle: 'P'.repeat(40),
+      episodeTitle: 'E'.repeat(68),
+      publishedAt: Date.UTC(2025, 4, 14),
+    });
+    const maxLegacy = buildNoteFilename(legacyNote);
+    assert.equal(maxLegacy.length, 127);
+    assert.deepEqual(splitNotePath(maxLegacy), { file: maxLegacy });
+
+    const collided = resolveUniqueNoteFilename(maxLegacy, legacyNote.episodeKey, 'other note content');
+    assert.equal(collided.length, 136);
+    assert.ok(collided.endsWith(' (abcdef).md'));
+    assert.deepEqual(splitNotePath(collided), { file: collided });
+
+    // Multi-byte UTF-8 legacy flat name between 180 and 255 bytes must not be truncated
+    const utf8Legacy = `2025-05-14 - ${'é'.repeat(95)}.md`;
+    const byteLen = Buffer.byteLength(utf8Legacy, 'utf8');
+    assert.ok(byteLen > 180 && byteLen <= 255);
+    assert.deepEqual(splitNotePath(utf8Legacy), { file: utf8Legacy });
+
+    // CJK legacy 1.0.0 flat filename (>255 UTF-8 bytes, <=255 APFS chars) and dot-prefixed show names stay verbatim
+    const cjkLegacy = buildNoteFilename(
+      makeNote({
+        podcastTitle: '日'.repeat(40),
+        episodeTitle: '本'.repeat(68),
+        publishedAt: Date.UTC(2025, 4, 14),
+      })
+    );
+    assert.ok(Buffer.byteLength(cjkLegacy, 'utf8') > 255);
+    assert.deepEqual(splitNotePath(cjkLegacy), { file: cjkLegacy });
+
+    const dotPrefixedLegacy = buildNoteFilename(
+      makeNote({
+        podcastTitle: '.NET Rocks!',
+        episodeTitle: 'Modern C#',
+        publishedAt: 0,
+      })
+    );
+    assert.ok(dotPrefixedLegacy.startsWith('.NET Rocks!'));
+    assert.deepEqual(splitNotePath(dotPrefixedLegacy), { file: dotPrefixedLegacy });
+
+    // Traversal and backslash-escaped single segments are still sanitized
+    assert.deepEqual(splitNotePath('..'), { file: 'note.md' });
+    assert.deepEqual(splitNotePath('.'), { file: 'note.md' });
+    assert.equal(splitNotePath('..\\evil.md').file.includes('\\'), false);
   });
 
   it('folderForNewNote joins the folder of the same feed even after a title change', () => {

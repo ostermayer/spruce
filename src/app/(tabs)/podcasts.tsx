@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Platform,
   RefreshControl,
   SectionList,
   StyleSheet,
@@ -10,13 +11,13 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router, useNavigation } from 'expo-router';
+import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { Podcast, PodcastSortOrder } from '../../models/types';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
-import { ActionSheetModal, confirmAction } from '../../components/DowncastUI';
+import { ActionSheetModal, confirmAction, useAppActive } from '../../components/DowncastUI';
 import { PineLogo } from '../../components/PineLogo';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 import { READABLE_COLUMN } from '../../components/layoutMath';
@@ -90,16 +91,18 @@ function formatRefreshedSubtitle(lastMs: number, isRefreshing: boolean): string 
  */
 export default function PodcastsTabScreen() {
   const navigation = useNavigation();
+  const isFocused = useIsFocused();
+  const appActive = useAppActive();
   const podcasts = usePineStore((s) => s.podcasts);
   const episodes = usePineStore((s) => s.episodes);
-  const settings = usePineStore((s) => s.settings);
+  const sortOrder = usePineStore((s) => s.settings.podcastsSortOrder);
   const isRefreshingAll = usePineStore((s) => s.isRefreshingAll);
   const refreshAllPodcasts = usePineStore((s) => s.refreshAllPodcasts);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const unsubscribeFromPodcast = usePineStore((s) => s.unsubscribeFromPodcast);
   const reorderPodcastPriorities = usePineStore((s) => s.reorderPodcastPriorities);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
   const emptyStatePadding = useHorizontalSafeArea(EMPTY_STATE_SIDE_PADDING);
 
@@ -107,7 +110,6 @@ export default function PodcastsTabScreen() {
   const [filterQuery, setFilterQuery] = useState('');
   const [sortSheetVisible, setSortSheetVisible] = useState(false);
   const [addingStarters, setAddingStarters] = useState(false);
-  const [nowTick, setNowTick] = useState(0);
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const superSearchTerms = useSuperSearchTerms(filterQuery, !editMode);
 
@@ -115,11 +117,6 @@ export default function PodcastsTabScreen() {
   if (podcasts.length === 0 && editMode) {
     setEditMode(false);
   }
-
-  useEffect(() => {
-    const id = setInterval(() => setNowTick((t) => t + 1), 60_000);
-    return () => clearInterval(id);
-  }, []);
 
   const lastRefreshedMs = useMemo(
     () =>
@@ -130,7 +127,33 @@ export default function PodcastsTabScreen() {
     [podcasts]
   );
 
-  const sortOrder = settings.podcastsSortOrder;
+  const [refreshedText, setRefreshedText] = useState(() =>
+    formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll)
+  );
+  const [lastRefreshedInputs, setLastRefreshedInputs] = useState({
+    lastRefreshedMs,
+    isRefreshingAll,
+  });
+  if (
+    lastRefreshedInputs.lastRefreshedMs !== lastRefreshedMs ||
+    lastRefreshedInputs.isRefreshingAll !== isRefreshingAll
+  ) {
+    setLastRefreshedInputs({ lastRefreshedMs, isRefreshingAll });
+    setRefreshedText(formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll));
+  }
+
+  // Only tick relative-time labels while this tab is visible and the app is active,
+  // and skip state updates when the formatted string has not changed.
+  useEffect(() => {
+    if (!isFocused || !appActive || isRefreshingAll || !lastRefreshedMs) return;
+    const syncLabel = () => {
+      const next = formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll);
+      setRefreshedText((prev) => (prev === next ? prev : next));
+    };
+    syncLabel();
+    const id = setInterval(syncLabel, 60_000);
+    return () => clearInterval(id);
+  }, [isFocused, appActive, isRefreshingAll, lastRefreshedMs]);
   const sections = useMemo(() => {
     const map = new Map<
       string,
@@ -243,11 +266,7 @@ export default function PodcastsTabScreen() {
     return out;
   }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder, editMode]);
 
-  const refreshedText = useMemo(
-    () => formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll),
-    // nowTick ensures relative timestamp updates every minute
-    [lastRefreshedMs, isRefreshingAll, nowTick]
-  );
+  const refreshSpinnerAnimating = isRefreshingAll && isFocused && appActive;
 
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -307,7 +326,11 @@ export default function PodcastsTabScreen() {
               accessibilityState={{ disabled: isRefreshingAll, busy: isRefreshingAll }}
             >
               {isRefreshingAll ? (
-                <ActivityIndicator size="small" color={theme.colors.accent} />
+                <ActivityIndicator
+                  animating={refreshSpinnerAnimating}
+                  size="small"
+                  color={theme.colors.accent}
+                />
               ) : (
                 <Ionicons name="refresh-outline" size={20} color={theme.colors.textSecondary} />
               )}
@@ -322,6 +345,7 @@ export default function PodcastsTabScreen() {
     theme,
     refreshedText,
     isRefreshingAll,
+    refreshSpinnerAnimating,
     refreshAllPodcasts,
   ]);
 
@@ -460,7 +484,11 @@ export default function PodcastsTabScreen() {
             ]}
           >
             {addingStarters ? (
-              <ActivityIndicator size="small" color={theme.colors.accent} />
+              <ActivityIndicator
+                animating={isFocused && appActive}
+                size="small"
+                color={theme.colors.accent}
+              />
             ) : (
               <Ionicons name="sparkles-outline" size={18} color={theme.colors.accent} />
             )}
@@ -514,6 +542,10 @@ export default function PodcastsTabScreen() {
       <SectionList
         sections={sections}
         keyExtractor={(item) => item.podcast.id}
+        windowSize={7}
+        maxToRenderPerBatch={8}
+        initialNumToRender={10}
+        removeClippedSubviews={Platform.OS === 'android'}
         stickySectionHeadersEnabled={false}
         contentInsetAdjustmentBehavior="never"
         onScrollBeginDrag={closeAllOpenSwipeRows}
@@ -657,7 +689,7 @@ export default function PodcastsTabScreen() {
                 </Text>
               </View>
 
-              {editMode && settings.podcastsSortOrder === 'priority_asc' ? (
+              {editMode && sortOrder === 'priority_asc' ? (
                 <View style={styles.priorityControls}>
                   <TouchableOpacity
                     onPress={() => handleMovePriority(section.data, index, -1)}
@@ -706,7 +738,7 @@ export default function PodcastsTabScreen() {
         title="Sort Podcasts"
         items={(Object.keys(SORT_LABELS) as PodcastSortOrder[]).map((order) => ({
           label: SORT_LABELS[order],
-          selected: settings.podcastsSortOrder === order,
+          selected: sortOrder === order,
           onPress: () => updateGlobalSettings({ podcastsSortOrder: order }),
         }))}
         onClose={() => setSortSheetVisible(false)}

@@ -3,7 +3,7 @@ import ObjectiveC
 
 private let TAP_CLASS_NAME = "PineVoiceBoostTap"
 private let POLL_INTERVAL = DispatchTimeInterval.milliseconds(50)
-private let POLL_LEEWAY = DispatchTimeInterval.milliseconds(10)
+private let POLL_LEEWAY = DispatchTimeInterval.milliseconds(25)
 
 /// Class methods of `PineVoiceBoostTap`, which scripts/patch-expo-audio-voice-boost.js adds to
 /// expo-audio's AudioTapProcessor.m. They are found at runtime, so an unpatched build still links
@@ -76,6 +76,7 @@ final class PineSmartSpeedMeter: @unchecked Sendable {
 
   func stop() {
     queue.sync {
+      self.samplingEnabled = false
       self.onLevel = nil
       self.updateTimer()
     }

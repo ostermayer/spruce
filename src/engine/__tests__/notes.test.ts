@@ -1,6 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { DatabaseSync } from 'node:sqlite';
+import ts from 'typescript';
 // The Archive suite runs with this file; package.json lists the suites npm test runs.
 import './archive.test';
 
@@ -94,7 +101,9 @@ import {
   NOTES_ARCHIVE_STORE_TIMEOUT_MS,
   NOTES_CLIP_TIMEOUT_MS,
   NOTES_FETCH_TIMEOUT_MS,
+  NOTES_JOB_POLL_BACKOFF_MS,
   NOTES_SEARCH_TIMEOUT_MS,
+  nextNotesJobPollDelayMs,
   resolveTopupBounds,
   searchExpandApi,
 } from '../notes/notesModel';
@@ -3768,5 +3777,831 @@ describe('/archive/store sends feed and guid by the rule /queue uses', () => {
     const sentKey = computeEpisodeKey({ feedUrl: archiveBody.feedUrl, guid: archiveBody.guid });
     assert.equal(archiveBody.episodeKey, sentKey);
     assert.equal(queueBody.episodeKey, sentKey);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Runtime NotesStorage / NotesService / Search-Merge Integration Harness
+// ---------------------------------------------------------------------------
+
+interface NotesRuntimeHarness {
+  tmpRoot: string;
+  docsDir: string;
+  secureStore: Map<string, string>;
+  sharedFiles: string[];
+  setBeforeMoveHook: (fn: ((srcPath: string, destPath: string) => void) | null) => void;
+  execStatements: string[];
+  appState: { currentState: string };
+  pineStoreState: { networkBlockKind: 'none' | 'offline' | 'wifi_only' };
+  notesStorage: {
+    NotesStorage: {
+      loadAllNotes: () => Promise<EpisodeNote[]>;
+      loadPendingTopups: () => Promise<unknown[]>;
+      hasPendingTopupsHint: () => boolean | null;
+      upsertPendingTopup: (rec: Record<string, unknown>) => Promise<void>;
+      removePendingTopup: (invoiceId: string) => Promise<void>;
+      upsertNote: (note: EpisodeNote, others?: readonly EpisodeNote[]) => Promise<EpisodeNote>;
+      getNoteById: (idOrKey: string) => Promise<EpisodeNote | null>;
+      savePersonalNote: (note: {
+        episodeKey: string;
+        markdown: string;
+        podcastTitle: string;
+        episodeTitle: string;
+        publishedAt: number;
+        createdAt: number;
+        updatedAt: number;
+      }) => Promise<unknown>;
+      loadWalletState: () => Promise<NotesWalletState>;
+      saveWalletState: (wallet: NotesWalletState, options?: { clearKey?: boolean }) => Promise<void>;
+      loadExtraSpendingCharges: () => Promise<
+        { id: string; title: string; showTitle: string; costMicros: number; at: number }[]
+      >;
+    };
+    loadPersistedCreditKey: () => Promise<string | null>;
+    savePersistedCreditKey: (key: string) => Promise<void>;
+    writeNoteMarkdownFile: (
+      note: EpisodeNote,
+      bookmarks?: BookmarkLike[],
+      others?: readonly EpisodeNote[],
+      personal?: { markdown: string } | null
+    ) => Promise<{ uri: string; filename: string; markdown: string }>;
+    syncAllReadyNotesToMarkdownFiles: (
+      notes: EpisodeNote[],
+      bookmarks?: Record<string, BookmarkLike[]>,
+      personal?: Record<string, { episodeKey: string; markdown: string }>
+    ) => Promise<{ count: number; directoryUri: string; updatedFilenames: Record<string, string> }>;
+  };
+  notesService: {
+    usePineNotesStore: {
+      getState: () => {
+        initialized: boolean;
+        notes: EpisodeNote[];
+        notesByKey: Record<string, EpisodeNote>;
+        isPollingJobs: boolean;
+        personalNotes: Record<string, { episodeKey: string; markdown: string }>;
+        wallet: NotesWalletState;
+        initializeNotes: () => Promise<void>;
+        refreshWalletBalance: () => Promise<NotesWalletState>;
+        ensureWalletCreated: () => Promise<string>;
+        disconnectCreditKey: () => Promise<void>;
+        pollPendingJobs: (options?: {
+          silent?: boolean;
+          reconcileTopups?: boolean;
+        }) => Promise<{ completed: number; failed: number }>;
+        pauseJobPolling: () => void;
+        resumeJobPollingIfNeeded: () => void;
+        savePersonalNote: (input: {
+          episodeKey: string;
+          markdown: string;
+          podcastTitle: string;
+          episodeTitle: string;
+          publishedAt: number;
+        }) => Promise<unknown>;
+      };
+      setState: (patch: Record<string, unknown>) => void;
+      subscribe: (listener: (state: Record<string, unknown>) => void) => () => void;
+    };
+    exportAllNotesMarkdown: (notes: EpisodeNote[]) => Promise<{
+      exportedCount: number;
+      syncedFileCount: number;
+      directoryUri: string;
+    }>;
+    exportAudioClipMp3: (
+      note: EpisodeNote,
+      clip: { title: string; startSec: number; endSec: number; quote?: string }
+    ) => Promise<{ method: string; filename?: string; reason?: string }>;
+  };
+  mergePersonalSearchHits: (
+    primaryHits: readonly { note: EpisodeNote; score: number; matchReason: string; source: 'local' | 'ai_rerank' }[],
+    personalHits: readonly { note: EpisodeNote; score: number; matchReason: string; source: 'local' | 'ai_rerank' }[],
+    limit?: number
+  ) => { note: EpisodeNote; score: number; matchReason: string; source: 'local' | 'ai_rerank' }[];
+  cleanup: () => void;
+}
+
+function createNotesRuntimeHarness(): NotesRuntimeHarness {
+  const repoRoot = path.resolve(__dirname, '../../..');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'spruce-notes-runtime-'));
+  const docsDir = path.join(tmpRoot, 'docs');
+  const cacheDir = path.join(tmpRoot, 'cache');
+  fs.mkdirSync(docsDir, { recursive: true });
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const secureStore = new Map<string, string>();
+  const sharedFiles: string[] = [];
+  const sqliteDb = new DatabaseSync(':memory:');
+  const execStatements: string[] = [];
+  const appState = { currentState: 'active' };
+  const pineStoreState: { networkBlockKind: 'none' | 'offline' | 'wifi_only' } = {
+    networkBlockKind: 'none',
+  };
+  let beforeMoveHook: ((srcPath: string, destPath: string) => void) | null = null;
+
+  const toFsPath = (uri: string): string => (uri.startsWith('file://') ? uri.slice('file://'.length) : uri);
+  const toUri = (fsPath: string): string => (fsPath.startsWith('file://') ? fsPath : `file://${fsPath}`);
+
+  function joinPaths(parts: (string | { uri: string })[]): string {
+    const segs = parts.map((p) => (typeof p === 'string' ? toFsPath(p) : toFsPath(p.uri)));
+    return path.join(...segs);
+  }
+
+  class MockDirectory {
+    uri: string;
+    constructor(...uris: (string | { uri: string })[]) {
+      this.uri = toUri(joinPaths(uris));
+    }
+    get exists(): boolean {
+      const p = toFsPath(this.uri);
+      return fs.existsSync(p) && fs.statSync(p).isDirectory();
+    }
+    create(): void {
+      fs.mkdirSync(toFsPath(this.uri), { recursive: true });
+    }
+    list(): MockFile[] {
+      const p = toFsPath(this.uri);
+      if (!fs.existsSync(p)) return [];
+      return fs.readdirSync(p).map((entry) => new MockFile(this, entry));
+    }
+    delete(): void {
+      fs.rmSync(toFsPath(this.uri), { recursive: true, force: true });
+    }
+  }
+
+  class MockFile {
+    uri: string;
+    constructor(...uris: (string | { uri: string })[]) {
+      this.uri = toUri(joinPaths(uris));
+    }
+    get exists(): boolean {
+      const p = toFsPath(this.uri);
+      return fs.existsSync(p) && fs.statSync(p).isFile();
+    }
+    create(opts?: { overwrite?: boolean }): void {
+      const p = toFsPath(this.uri);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      if (!opts?.overwrite && fs.existsSync(p)) {
+        throw new Error(`File exists: ${p}`);
+      }
+      fs.writeFileSync(p, '');
+    }
+    async write(content: string | Uint8Array): Promise<void> {
+      fs.writeFileSync(toFsPath(this.uri), content);
+    }
+    async text(): Promise<string> {
+      return fs.readFileSync(toFsPath(this.uri), 'utf8');
+    }
+    delete(): void {
+      fs.unlinkSync(toFsPath(this.uri));
+    }
+    async move(dest: MockFile, opts?: { overwrite?: boolean }): Promise<void> {
+      const srcPath = toFsPath(this.uri);
+      const destPath = toFsPath(dest.uri);
+      beforeMoveHook?.(srcPath, destPath);
+      if (fs.existsSync(destPath)) {
+        if (!opts?.overwrite) throw new Error(`Destination exists: ${destPath}`);
+        fs.unlinkSync(destPath);
+      }
+      fs.renameSync(srcPath, destPath);
+      this.uri = dest.uri;
+    }
+  }
+
+  const fakeDb = {
+    execAsync: async (source: string) => {
+      execStatements.push(source);
+      sqliteDb.exec(source);
+    },
+    runAsync: async (source: string, params: (string | number | null)[] = []) => ({
+      changes: Number(sqliteDb.prepare(source).run(...params).changes),
+    }),
+    getFirstAsync: async <T>(source: string, params: (string | number | null)[] = []) =>
+      (sqliteDb.prepare(source).get(...params) as T | undefined) ?? null,
+    getAllAsync: async <T>(source: string, params: (string | number | null)[] = []) =>
+      sqliteDb.prepare(source).all(...params) as T[],
+  };
+
+  const stubs: Record<string, unknown> = {
+    'expo-sqlite': { openDatabaseAsync: async () => fakeDb },
+    'expo-secure-store': {
+      AFTER_FIRST_UNLOCK: 'AFTER_FIRST_UNLOCK',
+      getItemAsync: async (key: string) => secureStore.get(key) ?? null,
+      setItemAsync: async (key: string, value: string) => {
+        secureStore.set(key, value);
+      },
+      deleteItemAsync: async (key: string) => {
+        secureStore.delete(key);
+      },
+    },
+    'expo-file-system': {
+      Directory: MockDirectory,
+      File: MockFile,
+      FileMode: { ReadOnly: 'r' },
+      Paths: { document: toUri(docsDir), cache: toUri(cacheDir) },
+    },
+    'expo-sharing': {
+      isAvailableAsync: async () => true,
+      shareAsync: async (uri: string) => {
+        sharedFiles.push(uri);
+      },
+    },
+    'react-native': {
+      Platform: { OS: 'ios' },
+      AppState: appState,
+      AccessibilityInfo: { announceForAccessibility: () => {} },
+      Clipboard: { setString: () => {} },
+      Linking: { openURL: async () => {} },
+      Share: { share: async () => ({ action: 'sharedAction' }) },
+    },
+    react: {
+      useCallback: <T>(fn: T) => fn,
+      useEffect: () => {},
+      useMemo: <T>(fn: () => T) => fn(),
+      useRef: <T>(initial: T) => ({ current: initial }),
+      useState: <T>(initial: T) => [initial, () => {}],
+    },
+  };
+
+  const nodeRequire = createRequire(__filename);
+  const moduleCache = new Map<string, { exports: Record<string, unknown> }>();
+
+  function loadTsModule(absFilePath: string): Record<string, unknown> {
+    const resolved = absFilePath.endsWith('.ts') || absFilePath.endsWith('.tsx')
+      ? absFilePath
+      : fs.existsSync(`${absFilePath}.ts`)
+        ? `${absFilePath}.ts`
+        : `${absFilePath}.tsx`;
+    const cached = moduleCache.get(resolved);
+    if (cached) return cached.exports;
+
+    const source = fs.readFileSync(resolved, 'utf8');
+    const transpiled = ts.transpileModule(source, {
+      fileName: resolved,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        esModuleInterop: true,
+        jsx: ts.JsxEmit.React,
+      },
+    }).outputText;
+
+    const mod: { exports: Record<string, unknown> } = { exports: {} };
+    moduleCache.set(resolved, mod);
+
+    const localRequire = (spec: string): unknown => {
+      if (Object.prototype.hasOwnProperty.call(stubs, spec)) {
+        return stubs[spec];
+      }
+      if (spec.endsWith('modules/spruce-storekit')) {
+        return {
+          isStoreKitAvailable: () => false,
+          loadProducts: async () => [],
+          purchase: async () => ({ status: 'cancelled' }),
+          finishTransaction: async () => false,
+          unfinishedTransactions: async () => [],
+          addTransactionUpdateListener: () => null,
+        };
+      }
+      if (spec.endsWith('store/usePineStore')) {
+        return {
+          usePineStore: {
+            getState: () => ({
+              episodes: [],
+              podcasts: [],
+              playback: {},
+              networkBlockKind: pineStoreState.networkBlockKind,
+            }),
+            subscribe: () => () => {},
+          },
+        };
+      }
+      if (spec.endsWith('useSuperSearch')) {
+        return { useSuperSearchTerms: () => [] };
+      }
+      if (spec.startsWith('.')) {
+        const target = path.resolve(path.dirname(resolved), spec);
+        if (fs.existsSync(`${target}.ts`) || fs.existsSync(`${target}.tsx`)) {
+          return loadTsModule(target);
+        }
+        if (target.endsWith('.json') && fs.existsSync(target)) {
+          return JSON.parse(fs.readFileSync(target, 'utf8'));
+        }
+        if (fs.existsSync(`${target}.json`)) {
+          return JSON.parse(fs.readFileSync(`${target}.json`, 'utf8'));
+        }
+      }
+      return nodeRequire(spec);
+    };
+
+    const fn = vm.runInThisContext(
+      `(function (exports, require, module, __filename, __dirname) {\n${transpiled}\n})`,
+      { filename: resolved }
+    ) as (
+      exports: Record<string, unknown>,
+      req: (spec: string) => unknown,
+      moduleObj: { exports: Record<string, unknown> },
+      filename: string,
+      dirname: string
+    ) => void;
+    fn(mod.exports, localRequire, mod, resolved, path.dirname(resolved));
+    return mod.exports;
+  }
+
+  const notesStorage = loadTsModule(
+    path.join(repoRoot, 'src/engine/notes/notesStorage.ts')
+  ) as unknown as NotesRuntimeHarness['notesStorage'];
+  const notesService = loadTsModule(
+    path.join(repoRoot, 'src/engine/notes/notesService.ts')
+  ) as unknown as NotesRuntimeHarness['notesService'];
+  const useNotesSearch = loadTsModule(
+    path.join(repoRoot, 'src/components/notes/useNotesSearch.ts')
+  ) as unknown as { mergePersonalSearchHits: NotesRuntimeHarness['mergePersonalSearchHits'] };
+
+  return {
+    tmpRoot,
+    docsDir,
+    secureStore,
+    sharedFiles,
+    setBeforeMoveHook: (fn) => {
+      beforeMoveHook = fn;
+    },
+    execStatements,
+    appState,
+    pineStoreState,
+    notesStorage,
+    notesService,
+    mergePersonalSearchHits: useNotesSearch.mergePersonalSearchHits,
+    cleanup: () => {
+      sqliteDb.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    },
+  };
+}
+
+describe('1.0.1 runtime regression fixes (wallet key safety, .md sync, clip spend, search merge)', () => {
+  const VALID_KEY = `pine_${'a'.repeat(64)}`;
+
+  it('pre-hydration refreshWalletBalance() and saveWalletState(null) never delete a saved Recovery Key, while disconnectCreditKey() does', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true, pricing: DEFAULT_NOTES_PRICING }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      await h.notesStorage.savePersistedCreditKey(VALID_KEY);
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), VALID_KEY);
+      assert.equal(h.notesService.usePineNotesStore.getState().initialized, false);
+
+      // Pull-to-refresh or modal open BEFORE initializeNotes() finishes must NOT hit `/health` or clear the key.
+      await h.notesService.usePineNotesStore.getState().refreshWalletBalance();
+      assert.equal(fetchCalls, 0);
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), VALID_KEY);
+
+      // Direct saveWalletState with creditKey: null without explicit clearKey must ALSO preserve the persisted key.
+      await h.notesStorage.NotesStorage.saveWalletState({
+        ...EMPTY_NOTES_WALLET,
+        pricing: DEFAULT_NOTES_PRICING,
+      });
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), VALID_KEY);
+
+      // ensureWalletCreated() before initializeNotes() hydrates the persisted key instead of minting a new wallet.
+      const ensuredKey = await h.notesService.usePineNotesStore.getState().ensureWalletCreated();
+      assert.equal(ensuredKey, VALID_KEY);
+      assert.equal(h.notesService.usePineNotesStore.getState().initialized, true);
+      assert.equal(h.notesService.usePineNotesStore.getState().wallet.creditKey, VALID_KEY);
+
+      await h.notesService.usePineNotesStore.getState().disconnectCreditKey();
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), null);
+      assert.equal(h.secureStore.size, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('upsertNote preserves ## My Notes on disk without polluting episode_notes.notes_markdown, and handles concurrent/fallback .md writes', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const episodeKey = '1'.repeat(64);
+      await h.notesStorage.NotesStorage.savePersonalNote({
+        episodeKey,
+        markdown: 'My key personal takeaway before transcription completed.',
+        podcastTitle: 'Daily Tech',
+        episodeTitle: 'AI Episode',
+        publishedAt: Date.UTC(2026, 5, 1),
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+      });
+
+      const readyNote = makeSampleNote({
+        id: episodeKey,
+        episodeKey,
+        podcastTitle: 'Daily Tech',
+        episodeTitle: 'AI Episode',
+        publishedAt: Date.UTC(2026, 5, 1),
+        notesMarkdown: '',
+        localMdFilename: undefined,
+      });
+      const saved = await h.notesStorage.NotesStorage.upsertNote(readyNote);
+      assert.ok(saved.localMdFilename);
+      assert.equal(
+        /^## My Notes$/m.test(saved.notesMarkdown),
+        false,
+        'episode_notes.notes_markdown stays free of ## My Notes'
+      );
+
+      const diskPath = path.join(h.docsDir, 'pine_notes', saved.localMdFilename);
+      const diskText = fs.readFileSync(diskPath, 'utf8');
+      assert.equal((diskText.match(/^## My Notes$/gm) ?? []).length, 1);
+      assert.ok(diskText.includes('My key personal takeaway before transcription completed.'));
+
+      // Re-saving via upsertNote (e.g. onEpisodeListened) keeps exactly one ## My Notes on disk and none in DB.
+      const reSaved = await h.notesStorage.NotesStorage.upsertNote({
+        ...saved,
+        listenedAt: Date.now(),
+      });
+      assert.equal(/^## My Notes$/m.test(reSaved.notesMarkdown), false);
+      const diskText2 = fs.readFileSync(diskPath, 'utf8');
+      assert.equal((diskText2.match(/^## My Notes$/gm) ?? []).length, 1);
+
+      // Concurrent writeNoteMarkdownFile calls use unique temp names and leave zero .tmp files behind.
+      await Promise.all([
+        h.notesStorage.writeNoteMarkdownFile(reSaved, undefined, [reSaved], {
+          markdown: 'Concurrent edit 1',
+        }),
+        h.notesStorage.writeNoteMarkdownFile(reSaved, undefined, [reSaved], {
+          markdown: 'Concurrent edit 2',
+        }),
+      ]);
+      const dirEntries = fs.readdirSync(path.dirname(diskPath));
+      assert.equal(
+        dirEntries.some((name) => name.endsWith('.tmp')),
+        false,
+        'no leftover .tmp files'
+      );
+      assert.ok(fs.readFileSync(diskPath, 'utf8').includes('Concurrent edit 2'));
+
+      // Simulate move failing right after deleting destination: fallback must restore the file without leaving .tmp.
+      let failedOnce = false;
+      h.setBeforeMoveHook((_src, dest) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          if (fs.existsSync(dest)) fs.unlinkSync(dest);
+          throw new Error('simulated rename failure');
+        }
+      });
+      await h.notesStorage.writeNoteMarkdownFile(reSaved, undefined, [reSaved], {
+        markdown: 'Fallback write survived',
+      });
+      h.setBeforeMoveHook(null);
+      assert.ok(fs.readFileSync(diskPath, 'utf8').includes('Fallback write survived'));
+      assert.equal(
+        fs.readdirSync(path.dirname(diskPath)).some((name) => name.endsWith('.tmp')),
+        false
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('savePersonalNote and exportAllNotesMarkdown sync localMdFilename in store and report accurate counts', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const episodeKey = '2'.repeat(64);
+      const readyWithoutFile = makeSampleNote({
+        id: episodeKey,
+        episodeKey,
+        podcastTitle: 'History Show',
+        episodeTitle: 'Episode Without File',
+        publishedAt: Date.UTC(2026, 6, 2),
+        localMdFilename: undefined,
+      });
+      h.notesService.usePineNotesStore.setState({
+        initialized: true,
+        notes: [readyWithoutFile],
+        notesByKey: { [episodeKey]: readyWithoutFile },
+        personalNotes: {},
+      });
+
+      await h.notesService.usePineNotesStore.getState().savePersonalNote({
+        episodeKey,
+        markdown: 'First personal thought',
+        podcastTitle: 'History Show',
+        episodeTitle: 'Episode Without File',
+        publishedAt: Date.UTC(2026, 6, 2),
+      });
+      const afterPersonal = h.notesService.usePineNotesStore.getState();
+      assert.ok(afterPersonal.notesByKey[episodeKey].localMdFilename);
+      assert.equal(
+        afterPersonal.notes[0].localMdFilename,
+        afterPersonal.notesByKey[episodeKey].localMdFilename
+      );
+
+      // Personal-only export succeeds and reports syncedFileCount = 0, exportedCount = 1.
+      const personalOnlyKey = '3'.repeat(64);
+      h.notesService.usePineNotesStore.setState({
+        notes: [],
+        notesByKey: {},
+        personalNotes: {
+          [personalOnlyKey]: {
+            episodeKey: personalOnlyKey,
+            markdown: 'Standalone note only',
+            podcastTitle: 'Solo Show',
+            episodeTitle: 'Solo Ep',
+            publishedAt: Date.UTC(2026, 6, 3),
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_000_000,
+          },
+        },
+      });
+      const personalExport = await h.notesService.exportAllNotesMarkdown([]);
+      assert.equal(personalExport.exportedCount, 1);
+      assert.equal(personalExport.syncedFileCount, 0);
+
+      // Mixed export syncs missing localMdFilename back into Zustand store and reports exact counts.
+      const unfiledKey = '4'.repeat(64);
+      const unfiledReady = makeSampleNote({
+        id: unfiledKey,
+        episodeKey: unfiledKey,
+        podcastTitle: 'Mixed Show',
+        episodeTitle: 'Mixed Ep',
+        publishedAt: Date.UTC(2026, 6, 4),
+        localMdFilename: undefined,
+      });
+      h.notesService.usePineNotesStore.setState({
+        notes: [unfiledReady],
+        notesByKey: { [unfiledKey]: unfiledReady },
+      });
+      const mixedExport = await h.notesService.exportAllNotesMarkdown([unfiledReady]);
+      assert.equal(mixedExport.exportedCount, 2);
+      assert.equal(mixedExport.syncedFileCount, 1);
+      assert.ok(h.notesService.usePineNotesStore.getState().notesByKey[unfiledKey].localMdFilename);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('exportAudioClipMp3 records paid MP3 clip charges for Credits & Spending', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([0x49, 0x44, 0x33, 0x03]), {
+        status: 200,
+        headers: {
+          'content-type': 'audio/mpeg',
+          'x-pine-balance-micros': '4997500',
+        },
+      })) as typeof fetch;
+
+    try {
+      h.notesService.usePineNotesStore.setState({
+        initialized: true,
+        wallet: {
+          ...EMPTY_NOTES_WALLET,
+          creditKey: VALID_KEY,
+          balanceMicros: 5_000_000,
+          balanceUsd: 5,
+        },
+      });
+
+      const note = makeSampleNote({
+        podcastTitle: 'Clip Show',
+        episodeTitle: 'Clip Episode',
+        mediaUrl: 'https://cdn.example.com/clip-ep.mp3',
+        durationSec: 1800,
+      });
+      const res = await h.notesService.exportAudioClipMp3(note, {
+        title: 'Key Quote',
+        startSec: 10,
+        endSec: 40,
+      });
+      assert.equal(res.method, 'mp3_share');
+
+      // Allow fire-and-forget SQLite writeChain call to settle
+      await new Promise((r) => setTimeout(r, 20));
+      const charges = await h.notesStorage.NotesStorage.loadExtraSpendingCharges();
+      assert.equal(charges.length, 1);
+      assert.ok(charges[0].id.startsWith('clip:'));
+      assert.equal(charges[0].title, 'Audio Clip: Key Quote');
+      assert.equal(charges[0].showTitle, 'Clip Show');
+      assert.equal(charges[0].costMicros, 2_500);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('mergePersonalSearchHits preserves My Notes hits alongside AI reranked hits without duplicates', () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const spruceA = makeSampleNote({ id: 'a', episodeKey: 'a' });
+      const personalA = makeSampleNote({ id: 'a', episodeKey: 'a' });
+      const personalB = makeSampleNote({ id: 'b', episodeKey: 'b' });
+
+      const aiHits = [
+        { note: spruceA, score: 10, matchReason: 'AI match', source: 'ai_rerank' as const },
+      ];
+      const personalHits = [
+        { note: personalA, score: 1, matchReason: 'Matched in My Notes', source: 'local' as const },
+        { note: personalB, score: 1, matchReason: 'Matched in My Notes', source: 'local' as const },
+      ];
+
+      const merged = h.mergePersonalSearchHits(aiHits, personalHits);
+      assert.deepEqual(
+        merged.map((hit) => hit.note.episodeKey),
+        ['a', 'b']
+      );
+      assert.equal(merged[0].source, 'ai_rerank');
+      assert.equal(merged[1].matchReason, 'Matched in My Notes');
+
+      // Even when AI search returns 0 Spruce hits, personal-only hits remain visible.
+      const onlyPersonal = h.mergePersonalSearchHits([], [personalHits[1]]);
+      assert.deepEqual(
+        onlyPersonal.map((hit) => hit.note.episodeKey),
+        ['b']
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('Battery audit: nextNotesJobPollDelayMs steps through 3s -> 5s -> 10s -> 20s -> 30s', () => {
+    assert.deepEqual([...NOTES_JOB_POLL_BACKOFF_MS], [3_000, 5_000, 10_000, 20_000, 30_000]);
+    assert.equal(nextNotesJobPollDelayMs(0), 3_000);
+    assert.equal(nextNotesJobPollDelayMs(1), 5_000);
+    assert.equal(nextNotesJobPollDelayMs(2), 10_000);
+    assert.equal(nextNotesJobPollDelayMs(3), 20_000);
+    assert.equal(nextNotesJobPollDelayMs(4), 30_000);
+    assert.equal(nextNotesJobPollDelayMs(99), 30_000);
+    assert.equal(nextNotesJobPollDelayMs(-5), 3_000);
+  });
+
+  it('Battery audit: notesStorage sets PRAGMA synchronous = NORMAL and caches pending-topup hint', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      await h.notesStorage.NotesStorage.loadAllNotes();
+      assert.ok(
+        h.execStatements.some(
+          (sql) =>
+            sql.includes('PRAGMA journal_mode = WAL;') &&
+            sql.includes('PRAGMA synchronous = NORMAL;')
+        ),
+        'notesStorage should configure WAL with synchronous = NORMAL'
+      );
+
+      assert.equal(h.notesStorage.NotesStorage.hasPendingTopupsHint(), null);
+      const empty = await h.notesStorage.NotesStorage.loadPendingTopups();
+      assert.equal(empty.length, 0);
+      assert.equal(h.notesStorage.NotesStorage.hasPendingTopupsHint(), false);
+
+      await h.notesStorage.NotesStorage.upsertPendingTopup({
+        invoiceId: 'inv_1',
+        amountUsd: 5,
+        amountSats: 5000,
+        bolt11: 'lnbc1test',
+        checkoutLink: null,
+        expiresAtMs: Date.now() + 60_000,
+        createdAt: Date.now(),
+      });
+      assert.equal(h.notesStorage.NotesStorage.hasPendingTopupsHint(), true);
+
+      await h.notesStorage.NotesStorage.removePendingTopup('inv_1');
+      assert.equal(h.notesStorage.NotesStorage.hasPendingTopupsHint(), false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('Battery audit: notesService pauses job polling in background/offline, backs off, and keeps isPollingJobs quiet on silent ticks', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const activeTimers = new Map<ReturnType<typeof setTimeout>, number>();
+
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      const handle = origSetTimeout(fn, ms, ...rest);
+      activeTimers.set(handle, typeof ms === 'number' ? ms : 0);
+      return handle;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: ReturnType<typeof setTimeout>) => {
+      activeTimers.delete(handle);
+      return origClearTimeout(handle);
+    }) as typeof clearTimeout;
+
+    let jobPollFetches = 0;
+    let topupFetches = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes('/jobs/')) {
+        jobPollFetches += 1;
+        return new Response(
+          JSON.stringify({
+            jobId: 'job_bat_1',
+            episodeKey: 'ep_bat_1',
+            status: 'processing',
+            provider: 'deepgram',
+            etaSeconds: 30,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/topup/')) {
+        topupFetches += 1;
+      }
+      return new Response(JSON.stringify({ ok: true, pricing: DEFAULT_NOTES_PRICING }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const store = h.notesService.usePineNotesStore;
+      const inFlightNote = makeSampleNote({
+        id: 'ep_bat_1',
+        episodeKey: 'ep_bat_1',
+        status: 'processing',
+        jobId: 'job_bat_1',
+        provider: 'deepgram',
+        etaSeconds: 30,
+      });
+      await h.notesStorage.NotesStorage.upsertPendingTopup({
+        invoiceId: 'inv_silent_skip',
+        creditKey: VALID_KEY,
+        amountUsd: 5,
+        amountSats: 5000,
+        bolt11: 'lnbc1test',
+        checkoutLink: null,
+        expiresAtMs: Date.now() + 60_000,
+        createdAt: Date.now(),
+      });
+      store.setState({
+        initialized: true,
+        notes: [inFlightNote],
+        notesByKey: { [inFlightNote.episodeKey]: inFlightNote },
+        wallet: {
+          ...EMPTY_NOTES_WALLET,
+          creditKey: VALID_KEY,
+          balanceMicros: 500_000,
+          balanceUsd: 0.5,
+        },
+      });
+
+      const isPollingTransitions: boolean[] = [];
+      const unsub = store.subscribe((state) => {
+        isPollingTransitions.push(Boolean(state.isPollingJobs));
+      });
+
+      // Silent foreground polls must NOT flip isPollingJobs or trigger top-up reconciliation,
+      // and must back off on unchanged job progress (5s -> 10s -> 20s -> 30s).
+      const pollBackoffDelays: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        await store.getState().pollPendingJobs({ silent: true });
+        const delays = Array.from(activeTimers.values());
+        assert.equal(delays.length, 1, 'exactly one pending job poll timer should be active');
+        pollBackoffDelays.push(delays[0]);
+      }
+      assert.equal(jobPollFetches, 4);
+      assert.equal(topupFetches, 0, 'silent job poll must not unconditionally reconcile topups');
+      assert.ok(
+        isPollingTransitions.every((v) => v === false),
+        'silent job polls must never flip isPollingJobs true'
+      );
+      assert.deepEqual(pollBackoffDelays, [5_000, 10_000, 20_000, 30_000]);
+
+      // Backgrounding pauses timer and blocks silent polling with 0 HTTP calls
+      h.appState.currentState = 'background';
+      store.getState().pauseJobPolling();
+      assert.equal(activeTimers.size, 0, 'pauseJobPolling must cancel pending timer');
+      await store.getState().pollPendingJobs({ silent: true });
+      assert.equal(jobPollFetches, 4, 'background silent poll must make zero HTTP requests');
+      assert.equal(activeTimers.size, 0, 'background must not schedule poll timers');
+
+      // Offline active state also blocks silent polling
+      h.appState.currentState = 'active';
+      h.pineStoreState.networkBlockKind = 'offline';
+      await store.getState().pollPendingJobs({ silent: true });
+      assert.equal(jobPollFetches, 4, 'offline silent poll must make zero HTTP requests');
+      assert.equal(activeTimers.size, 0, 'offline must not schedule poll timers');
+
+      unsub();
+      store.getState().pauseJobPolling();
+    } finally {
+      for (const handle of activeTimers.keys()) origClearTimeout(handle);
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
   });
 });

@@ -134,6 +134,9 @@ module.exports = function start({ ipc }) {
   let localDeviceId = 'pine-mobile';
   let latestSnapshot = null;
   let sessionGen = 0;
+  let swarmSuspended = false;
+  let desiredSuspended = false;
+  let wakeFlush = null;
 
   // Serialize async start/stop/push commands so stop() during start() can never race!
   let cmdChain = Promise.resolve();
@@ -167,7 +170,7 @@ module.exports = function start({ ipc }) {
   }
 
   function broadcastSnapshot() {
-    if (!latestSnapshot) return;
+    if (!latestSnapshot || swarmSuspended) return;
     for (const peer of authedPeers) {
       sendToPeer(peer, { type: 'snapshot', snapshot: latestSnapshot });
     }
@@ -186,7 +189,12 @@ module.exports = function start({ ipc }) {
     }
   }
 
-  async function stopSwarmInternal() {
+  async function stopSwarmInternal({ notify = true } = {}) {
+    swarmSuspended = false;
+    if (wakeFlush) {
+      wakeFlush();
+      wakeFlush = null;
+    }
     authedPeers.clear();
     if (swarm) {
       const s = swarm;
@@ -208,11 +216,54 @@ module.exports = function start({ ipc }) {
       }
     }
     activeSyncKey = null;
-    sendToUI({ type: 'status', status: 'disconnected', peerCount: 0 });
+    if (notify) {
+      sendToUI({ type: 'status', status: 'disconnected', peerCount: 0 });
+    }
+  }
+
+  async function suspendSwarmInternal(gen) {
+    if (gen !== sessionGen || !swarm || swarmSuspended || !desiredSuspended) return;
+    swarmSuspended = true;
+    // Cleanly close surviving peer sockets so resume always re-runs authenticated handshakes
+    // and exchanges `latestSnapshot` instead of leaving half-open connections outside `authedPeers`.
+    for (const peer of authedPeers) {
+      try {
+        peer.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    authedPeers.clear();
+    try {
+      if (typeof swarm.suspend === 'function') {
+        await swarm.suspend();
+      }
+    } catch {
+      // Non-fatal suspend error
+    }
+  }
+
+  async function resumeSwarmInternal(gen) {
+    if (gen !== sessionGen || !swarm || !swarmSuspended || desiredSuspended) return;
+    swarmSuspended = false;
+    try {
+      if (typeof swarm.resume === 'function') {
+        await swarm.resume();
+      }
+    } catch {
+      // Non-fatal resume error
+    }
+    if (gen === sessionGen && !swarmSuspended) {
+      sendToUI({
+        type: 'status',
+        status: authedPeers.size > 0 ? 'connected' : 'searching',
+        peerCount: authedPeers.size,
+      });
+    }
   }
 
   async function startSwarmInternal(gen, { storagePath, syncKey, deviceId, snapshot }) {
-    await stopSwarmInternal();
+    await stopSwarmInternal({ notify: false });
     if (gen !== sessionGen) return;
 
     activeSyncKey = syncKey;
@@ -238,7 +289,7 @@ module.exports = function start({ ipc }) {
     const nextCore = store.get({ name: 'pine-sync-snapshots' });
     await nextCore.ready();
     if (gen !== sessionGen) {
-      await stopSwarmInternal();
+      await stopSwarmInternal({ notify: false });
       return;
     }
     logCore = nextCore;
@@ -246,7 +297,7 @@ module.exports = function start({ ipc }) {
     if (latestSnapshot) {
       await persistSnapshotToCore(latestSnapshot);
       if (gen !== sessionGen) {
-        await stopSwarmInternal();
+        await stopSwarmInternal({ notify: false });
         return;
       }
     }
@@ -255,7 +306,7 @@ module.exports = function start({ ipc }) {
     swarm = nextSwarm;
 
     nextSwarm.on('connection', (conn) => {
-      if (gen !== sessionGen) {
+      if (gen !== sessionGen || swarmSuspended) {
         conn.destroy();
         return;
       }
@@ -348,6 +399,11 @@ module.exports = function start({ ipc }) {
             return;
           }
           if (!peerAuthenticated) {
+            if (swarmSuspended) {
+              clearTimeout(authTimer);
+              conn.destroy();
+              return;
+            }
             peerAuthenticated = true;
             clearTimeout(authTimer);
             authedPeers.add(conn);
@@ -383,7 +439,7 @@ module.exports = function start({ ipc }) {
 
       const cleanup = () => {
         clearTimeout(authTimer);
-        if (authedPeers.delete(conn) && gen === sessionGen) {
+        if (authedPeers.delete(conn) && gen === sessionGen && !swarmSuspended) {
           sendToUI({
             type: 'status',
             status: authedPeers.size > 0 ? 'connected' : 'searching',
@@ -399,13 +455,36 @@ module.exports = function start({ ipc }) {
     const topic = deriveTopic(syncKey);
     const discovery = nextSwarm.join(topic, { server: true, client: true });
 
-    // Race discovery.flushed() against a 20s timeout so DHT stalls never hang UI in 'connecting' forever
-    await Promise.race([
-      discovery.flushed(),
-      new Promise((resolve) => setTimeout(resolve, FLUSH_TIMEOUT_MS)),
-    ]);
+    // Race discovery.flushed() against a 20s timeout so DHT stalls never hang UI in 'connecting' forever.
+    // Always clear the timeout once flushed() settles or if suspend/stop cancels the wait early.
+    let flushTimer = null;
+    const flushPromise = Promise.resolve(discovery.flushed());
+    flushPromise.catch(() => {});
+    try {
+      await Promise.race([
+        flushPromise,
+        new Promise((resolve) => {
+          const finish = () => {
+            if (wakeFlush === finish) wakeFlush = null;
+            resolve();
+          };
+          wakeFlush = finish;
+          flushTimer = setTimeout(finish, FLUSH_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      wakeFlush = null;
+    }
 
     if (gen !== sessionGen) return;
+    if (desiredSuspended) {
+      await suspendSwarmInternal(gen);
+      return;
+    }
 
     sendToUI({
       type: 'status',
@@ -433,6 +512,11 @@ module.exports = function start({ ipc }) {
       (cmd) => {
         if (!cmd || typeof cmd !== 'object') return;
         if (cmd.type === 'start') {
+          desiredSuspended = false;
+          if (wakeFlush) {
+            wakeFlush();
+            wakeFlush = null;
+          }
           const gen = ++sessionGen;
           enqueueCmd(() => startSwarmOrDisconnect(gen, cmd));
         } else if (cmd.type === 'push_snapshot' && cmd.snapshot) {
@@ -445,12 +529,30 @@ module.exports = function start({ ipc }) {
           });
         } else if (cmd.type === 'request_sync') {
           enqueueCmd(async () => {
+            if (swarmSuspended) return;
             for (const peer of authedPeers) {
               sendToPeer(peer, { type: 'request_snapshot' });
             }
             broadcastSnapshot();
           });
+        } else if (cmd.type === 'suspend') {
+          desiredSuspended = true;
+          if (wakeFlush) {
+            wakeFlush();
+            wakeFlush = null;
+          }
+          const gen = sessionGen;
+          enqueueCmd(() => suspendSwarmInternal(gen));
+        } else if (cmd.type === 'resume') {
+          desiredSuspended = false;
+          const gen = sessionGen;
+          enqueueCmd(() => resumeSwarmInternal(gen));
         } else if (cmd.type === 'stop') {
+          desiredSuspended = false;
+          if (wakeFlush) {
+            wakeFlush();
+            wakeFlush = null;
+          }
           ++sessionGen;
           enqueueCmd(() => stopSwarmInternal());
         }
@@ -461,5 +563,46 @@ module.exports = function start({ ipc }) {
     )
   );
 
+  // Suspend/resume Hyperswarm DHT automatically when Bare runtime suspends/resumes the worklet
+  const bareRuntime = typeof globalThis !== 'undefined' ? globalThis.Bare : undefined;
+  const onBareSuspend = () => {
+    desiredSuspended = true;
+    if (wakeFlush) {
+      wakeFlush();
+      wakeFlush = null;
+    }
+    const gen = sessionGen;
+    enqueueCmd(() => suspendSwarmInternal(gen));
+  };
+  const onBareResume = () => {
+    desiredSuspended = false;
+    const gen = sessionGen;
+    enqueueCmd(() => resumeSwarmInternal(gen));
+  };
+  if (bareRuntime && typeof bareRuntime.on === 'function') {
+    bareRuntime.on('suspend', onBareSuspend);
+    bareRuntime.on('resume', onBareResume);
+  }
+
   sendToUI({ type: 'ready' });
+
+  // Return cleanup hook so `bare-stow-runtime` closes Hyperswarm & Corestore on `ipc.terminate()`
+  return async () => {
+    desiredSuspended = false;
+    if (wakeFlush) {
+      wakeFlush();
+      wakeFlush = null;
+    }
+    ++sessionGen;
+    if (bareRuntime) {
+      if (typeof bareRuntime.off === 'function') {
+        bareRuntime.off('suspend', onBareSuspend);
+        bareRuntime.off('resume', onBareResume);
+      } else if (typeof bareRuntime.removeListener === 'function') {
+        bareRuntime.removeListener('suspend', onBareSuspend);
+        bareRuntime.removeListener('resume', onBareResume);
+      }
+    }
+    await stopSwarmInternal();
+  };
 };

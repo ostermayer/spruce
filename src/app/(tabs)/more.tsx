@@ -35,7 +35,12 @@ const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
 export default function MoreTabScreen() {
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
-  const settings = usePineStore((s) => s.settings);
+  const themePref = usePineStore((s) => s.settings.theme);
+  const accentTint = usePineStore((s) => s.settings.accentTint);
+  const pearSyncEnabled = usePineStore((s) => s.settings.pearSync.enabled);
+  const gpodderEnabled = usePineStore((s) => s.settings.gpodder.enabled);
+  const gpodderServerType = usePineStore((s) => s.settings.gpodder.serverType);
+  const cloudBackup = usePineStore((s) => s.settings.cloudBackup);
   const pearRuntime = usePineStore((s) => s.pearRuntime);
   const notesWallet = usePineNotesStore((s) => s.wallet);
   const notesExcludedFeedUrls = usePineNotesStore(
@@ -46,7 +51,7 @@ export default function MoreTabScreen() {
   );
   const notesInitialized = usePineNotesStore((s) => s.initialized);
   const initializeNotes = usePineNotesStore((s) => s.initializeNotes);
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
 
   const notesExcludedCount = useMemo(
@@ -93,9 +98,9 @@ export default function MoreTabScreen() {
   }, [episodes, podcasts]);
 
   const syncValue = useMemo(() => {
-    if (!settings.pearSync.enabled) {
-      if (!settings.gpodder.enabled) return 'Off';
-      return settings.gpodder.serverType === 'nextcloud' ? 'Nextcloud' : 'gPodder';
+    if (!pearSyncEnabled) {
+      if (!gpodderEnabled) return 'Off';
+      return gpodderServerType === 'nextcloud' ? 'Nextcloud' : 'gPodder';
     }
     if (pearRuntime.status === 'connected') {
       return `${pearRuntime.peerCount} peer${pearRuntime.peerCount === 1 ? '' : 's'}`;
@@ -107,10 +112,10 @@ export default function MoreTabScreen() {
       return 'Unavailable';
     }
     return 'Disconnected';
-  }, [settings.pearSync.enabled, settings.gpodder.enabled, pearRuntime]);
+  }, [pearSyncEnabled, gpodderEnabled, gpodderServerType, pearRuntime]);
 
   const cloudBackupValue = useMemo(() => {
-    const cb = settings.cloudBackup;
+    const cb = cloudBackup;
     if (!isAnyCloudBackupEnabled(cb)) return 'Off';
     const hasBackup =
       (cb.settings.enabled && cb.settings.lastBackedUpAt) ||
@@ -118,7 +123,7 @@ export default function MoreTabScreen() {
       (cb.podcasts.enabled && cb.podcasts.lastBackedUpAt) ||
       (cb.playlists.enabled && cb.playlists.lastBackedUpAt);
     return hasBackup ? 'Up to date' : 'On';
-  }, [settings.cloudBackup]);
+  }, [cloudBackup]);
 
   const notesSummaryValue = useMemo(() => {
     const balance =
@@ -171,7 +176,7 @@ export default function MoreTabScreen() {
                 numberOfLines={1}
                 style={[styles.styleValueLabel, { color: theme.colors.textSecondary }]}
               >
-                {getActiveStyleLabel(settings.theme, settings.accentTint)}
+                {getActiveStyleLabel(themePref, accentTint)}
               </Text>
             </View>
           }

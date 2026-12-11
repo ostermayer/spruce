@@ -29,11 +29,10 @@ export default function PlaylistsTabScreen() {
   const playlists = usePineStore((s) => s.playlists);
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
-  const settings = usePineStore((s) => s.settings);
   const deletePlaylist = usePineStore((s) => s.deletePlaylist);
   const reorderPlaylists = usePineStore((s) => s.reorderPlaylists);
 
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
   const [editMode, setEditMode] = useState(false);
   const [showEmpty, setShowEmpty] = useState(false);

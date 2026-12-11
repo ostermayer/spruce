@@ -25,6 +25,7 @@ public final class PineSystemVolumeModule: Module {
   private var recognitionTask: SFSpeechRecognitionTask?
   private var audioEngine: AVAudioEngine?
   private var silenceTimer: Timer?
+  private var backgroundObserver: NSObjectProtocol?
   private var latestTranscript: String = ""
   private var isListening: Bool = false
   private var voiceSessionId: UInt64 = 0
@@ -35,6 +36,8 @@ public final class PineSystemVolumeModule: Module {
   private let playbackClaimLock = NSLock()
   private var playbackSessionClaims: UInt64 = 0
   private var claimsAtCaptureStart: UInt64 = 0
+  private var voiceCaptureActive: Bool = false
+  private var lastSmartSpeedSamplingEnabled: Bool?
 
   public func definition() -> ModuleDefinition {
     Name("PineSystemVolume")
@@ -73,6 +76,10 @@ public final class PineSystemVolumeModule: Module {
 
     Function("configureSpokenAudioSession") { () -> Bool in
       return self.claimSessionForPlayback()
+    }
+
+    Function("deactivateAudioSession") { () -> Bool in
+      return self.deactivatePlaybackSession()
     }
 
     // expo-video manages its own session; it only records that playback is about to start.
@@ -116,6 +123,15 @@ public final class PineSystemVolumeModule: Module {
     }
 
     Function("setSmartSpeedSamplingEnabled") { (enabled: Bool) -> Bool in
+      self.playbackClaimLock.lock()
+      let unchanged = self.lastSmartSpeedSamplingEnabled == enabled
+      if !unchanged {
+        self.lastSmartSpeedSamplingEnabled = enabled
+      }
+      self.playbackClaimLock.unlock()
+      if unchanged {
+        return true
+      }
       self.smartSpeedMeter.setSamplingEnabled(enabled)
       UserDefaults.standard.set(enabled, forKey: SMART_SPEED_SAMPLING_DEFAULTS_KEY)
       NotificationCenter.default.post(
@@ -243,7 +259,26 @@ public final class PineSystemVolumeModule: Module {
   private func markCaptureStart() {
     playbackClaimLock.lock()
     claimsAtCaptureStart = playbackSessionClaims
+    voiceCaptureActive = true
     playbackClaimLock.unlock()
+  }
+
+  /// Deactivates the shared AVAudioSession after extended idle pause or stopAndClear so iOS
+  /// can suspend the app overnight and let interrupted apps resume. Skips if voice search is
+  /// actively capturing microphone audio.
+  private func deactivatePlaybackSession() -> Bool {
+    playbackClaimLock.lock()
+    defer { playbackClaimLock.unlock() }
+    guard !voiceCaptureActive else {
+      return false
+    }
+    do {
+      let session = AVAudioSession.sharedInstance()
+      try session.setActive(false, options: .notifyOthersOnDeactivation)
+      return true
+    } catch {
+      return false
+    }
   }
 
   /// Restores the spoken-audio category without activating it, then hands audio focus back so
@@ -252,6 +287,7 @@ public final class PineSystemVolumeModule: Module {
   private func releaseVoiceCaptureSession() {
     playbackClaimLock.lock()
     defer { playbackClaimLock.unlock() }
+    voiceCaptureActive = false
     if playbackSessionClaims != claimsAtCaptureStart {
       _ = applySpokenPlaybackSession()
       return
@@ -369,6 +405,18 @@ public final class PineSystemVolumeModule: Module {
     self.audioEngine = engine
     self.latestTranscript = ""
     self.isListening = true
+    if let existing = self.backgroundObserver {
+      NotificationCenter.default.removeObserver(existing)
+    }
+    self.backgroundObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self, self.isListening else { return }
+      self.voiceSessionId &+= 1
+      self.stopVoiceRecognitionInternal(emitFinal: false)
+    }
     self.sendEvent(VOICE_STATE_EVENT, ["listening": true])
     // Auto-close microphone if user stays silent so AVAudioEngine never stays open indefinitely
     self.armSilenceAutoStop(timeout: 9.0, sessionId: sessionId)
@@ -414,6 +462,10 @@ public final class PineSystemVolumeModule: Module {
   private func stopVoiceRecognitionInternal(emitFinal: Bool) {
     silenceTimer?.invalidate()
     silenceTimer = nil
+    if let observer = backgroundObserver {
+      NotificationCenter.default.removeObserver(observer)
+      backgroundObserver = nil
+    }
 
     let finalText = latestTranscript
     let wasListening = isListening

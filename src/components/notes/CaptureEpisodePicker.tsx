@@ -37,14 +37,12 @@ export interface CaptureEpisodePickerProps {
   onNeedCredits: () => void;
 }
 
-/** Episode picker modal for manually capturing notes for any subscribed episode. */
-export function CaptureEpisodePicker({
-  visible,
+function CaptureEpisodePickerContent({
   podcastsById,
   theme,
   onClose,
   onNeedCredits,
-}: CaptureEpisodePickerProps) {
+}: Omit<CaptureEpisodePickerProps, 'visible'>) {
   const insets = useSafeAreaInsets();
   const episodes = usePineStore((s) => s.episodes);
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
@@ -126,100 +124,123 @@ export function CaptureEpisodePicker({
   };
 
   return (
+    <View
+      style={[
+        styles.root,
+        {
+          backgroundColor: theme.colors.background,
+          paddingTop: Math.max(insets.top + 12, 20),
+          ...horizontalSafePadding(insets),
+        },
+      ]}
+    >
+      <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
+        <Text style={[styles.title, { color: theme.colors.text }]}>Capture Episode Notes</Text>
+        <TouchableOpacity
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Close episode picker"
+        >
+          <Text style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
+        </TouchableOpacity>
+      </View>
+
+      <View style={styles.searchWrap}>
+        <TextInput
+          value={captureSearch}
+          onChangeText={setCaptureSearch}
+          placeholder="Filter episodes by title or podcast…"
+          accessibilityLabel="Filter episodes to capture"
+          placeholderTextColor={theme.colors.textTertiary}
+          style={[
+            styles.searchInput,
+            {
+              color: theme.colors.text,
+              backgroundColor: theme.colors.surfaceHighlight,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        />
+      </View>
+
+      <FlatList
+        data={pickableEpisodes}
+        keyExtractor={(ep) => ep.id}
+        windowSize={7}
+        maxToRenderPerBatch={8}
+        initialNumToRender={10}
+        removeClippedSubviews={Platform.OS === 'android'}
+        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom + 24, 32) }}
+        ListEmptyComponent={
+          <View style={styles.empty}>
+            <Text style={{ color: theme.colors.textSecondary }}>
+              Subscribe to a podcast first to capture episode notes.
+            </Text>
+          </View>
+        }
+        renderItem={({ item: ep }) => {
+          const pod = podcastsById[ep.podcastId];
+          const busy = capturingEpisodeId === ep.id;
+          return (
+            <TouchableOpacity
+              disabled={busy}
+              onPress={() => {
+                handleSelect(ep.id).catch(() => {});
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Capture notes for ${ep.title}`}
+              style={[styles.row, { borderBottomColor: theme.colors.separator }]}
+            >
+              <PodcastArtwork
+                uri={ep.artworkUrl || pod?.artworkUrl}
+                title={pod?.title ?? ep.title}
+                size={46}
+                radius={7}
+                theme={theme}
+              />
+              <View style={styles.rowText}>
+                <Text numberOfLines={1} style={[styles.showName, { color: theme.colors.textSecondary }]}>
+                  {pod?.title || 'Podcast'}
+                </Text>
+                <Text numberOfLines={2} style={[styles.epName, { color: theme.colors.text }]}>
+                  {ep.title}
+                </Text>
+              </View>
+              {busy ? (
+                <ActivityIndicator color={theme.colors.accent} size="small" />
+              ) : (
+                <Ionicons name="sparkles-outline" size={20} color={theme.colors.accent} />
+              )}
+            </TouchableOpacity>
+          );
+        }}
+      />
+    </View>
+  );
+}
+
+/** Episode picker modal for manually capturing notes for any subscribed episode. */
+export function CaptureEpisodePicker({
+  visible,
+  podcastsById,
+  theme,
+  onClose,
+  onNeedCredits,
+}: CaptureEpisodePickerProps) {
+  if (!visible) return null;
+  return (
     <Modal
       visible={visible}
       animationType="slide"
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
       onRequestClose={onClose}
     >
-      <View
-        style={[
-          styles.root,
-          {
-            backgroundColor: theme.colors.background,
-            paddingTop: Math.max(insets.top + 12, 20),
-            ...horizontalSafePadding(insets),
-          },
-        ]}
-      >
-        <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
-          <Text style={[styles.title, { color: theme.colors.text }]}>Capture Episode Notes</Text>
-          <TouchableOpacity
-            onPress={onClose}
-            accessibilityRole="button"
-            accessibilityLabel="Close episode picker"
-          >
-            <Text style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
-          </TouchableOpacity>
-        </View>
-
-        <View style={styles.searchWrap}>
-          <TextInput
-            value={captureSearch}
-            onChangeText={setCaptureSearch}
-            placeholder="Filter episodes by title or podcast…"
-            accessibilityLabel="Filter episodes to capture"
-            placeholderTextColor={theme.colors.textTertiary}
-            style={[
-              styles.searchInput,
-              {
-                color: theme.colors.text,
-                backgroundColor: theme.colors.surfaceHighlight,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          />
-        </View>
-
-        <FlatList
-          data={pickableEpisodes}
-          keyExtractor={(ep) => ep.id}
-          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom + 24, 32) }}
-          ListEmptyComponent={
-            <View style={styles.empty}>
-              <Text style={{ color: theme.colors.textSecondary }}>
-                Subscribe to a podcast first to capture episode notes.
-              </Text>
-            </View>
-          }
-          renderItem={({ item: ep }) => {
-            const pod = podcastsById[ep.podcastId];
-            const busy = capturingEpisodeId === ep.id;
-            return (
-              <TouchableOpacity
-                disabled={busy}
-                onPress={() => {
-                  handleSelect(ep.id).catch(() => {});
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={`Capture notes for ${ep.title}`}
-                style={[styles.row, { borderBottomColor: theme.colors.separator }]}
-              >
-                <PodcastArtwork
-                  uri={ep.artworkUrl || pod?.artworkUrl}
-                  title={pod?.title ?? ep.title}
-                  size={46}
-                  radius={7}
-                  theme={theme}
-                />
-                <View style={styles.rowText}>
-                  <Text numberOfLines={1} style={[styles.showName, { color: theme.colors.textSecondary }]}>
-                    {pod?.title || 'Podcast'}
-                  </Text>
-                  <Text numberOfLines={2} style={[styles.epName, { color: theme.colors.text }]}>
-                    {ep.title}
-                  </Text>
-                </View>
-                {busy ? (
-                  <ActivityIndicator color={theme.colors.accent} size="small" />
-                ) : (
-                  <Ionicons name="sparkles-outline" size={20} color={theme.colors.accent} />
-                )}
-              </TouchableOpacity>
-            );
-          }}
-        />
-      </View>
+      <CaptureEpisodePickerContent
+        podcastsById={podcastsById}
+        theme={theme}
+        onClose={onClose}
+        onNeedCredits={onNeedCredits}
+      />
     </Modal>
   );
 }

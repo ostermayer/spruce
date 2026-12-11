@@ -76,6 +76,15 @@ export type RowDensity = 'compact' | 'comfortable';
 
 export type EpisodeListSize = 0 | 1 | 2 | 3;
 
+export type DefaultOpenScreen =
+  | { type: 'podcasts' }
+  | { type: 'playlist'; playlistId: string };
+
+export const DEFAULT_OPEN_SCREEN: DefaultOpenScreen = {
+  type: 'playlist',
+  playlistId: 'pl_unplayed',
+};
+
 export interface DownloadTransferMetrics {
   progress: number;
   bytesWritten: number;
@@ -334,6 +343,7 @@ export interface GlobalSettings {
   // Appearance & Downcast Layout
   theme: ThemePreference;
   accentTint: AccentTintId;
+  defaultOpenScreen: DefaultOpenScreen;
   rowDensity: RowDensity;
   episodeListSize: EpisodeListSize; // 0 = minimal, 1 = 1-line desc, 2 = 3-line desc, 3 = 5-line full
   podcastsSortOrder: PodcastSortOrder;
@@ -374,6 +384,7 @@ export interface GlobalSettings {
   forceLandscapeVideo: boolean;
   lockScreenArtwork: boolean;
   showActionsButton: boolean;
+  showSkipButtonsOnPlayer: boolean;
   remoteMediaSkip: boolean;
   volumeAdjustment: number; // -3 .. +3
   localEpisodesSort: 'date_asc' | 'date_desc';
@@ -455,6 +466,7 @@ export const DEFAULT_PODCAST_SETTINGS: PodcastOverrideSettings = {
 export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   theme: 'system',
   accentTint: 'slate',
+  defaultOpenScreen: DEFAULT_OPEN_SCREEN,
   rowDensity: 'compact',
   episodeListSize: 2,
   podcastsSortOrder: 'recent_desc',
@@ -492,6 +504,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   forceLandscapeVideo: false,
   lockScreenArtwork: true,
   showActionsButton: false,
+  showSkipButtonsOnPlayer: false,
   remoteMediaSkip: true,
   volumeAdjustment: 0,
   localEpisodesSort: 'date_asc',

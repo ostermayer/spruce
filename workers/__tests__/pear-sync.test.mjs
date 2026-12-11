@@ -27,22 +27,41 @@ async function waitFor(predicate, label) {
   assert.fail(`Timed out waiting for ${label}`);
 }
 
-function loadSyncWorker({ corestoreReadyError = null } = {}) {
+function loadSyncWorker({ corestoreReadyError = null, flushPromiseFactory = null, bare = null } = {}) {
   const swarms = [];
+  const stores = [];
   class FakeSwarm extends EventEmitter {
     constructor(options) {
       super();
       this.options = options;
+      this.suspendCalls = 0;
+      this.resumeCalls = 0;
+      this.destroyCalls = 0;
       swarms.push(this);
     }
 
     join() {
-      return { flushed: async () => {} };
+      return { flushed: () => (flushPromiseFactory ? flushPromiseFactory() : Promise.resolve()) };
     }
 
-    async destroy() {}
+    async suspend() {
+      this.suspendCalls += 1;
+    }
+
+    async resume() {
+      this.resumeCalls += 1;
+    }
+
+    async destroy() {
+      this.destroyCalls += 1;
+    }
   }
   class FakeCorestore {
+    constructor() {
+      this.closeCalls = 0;
+      stores.push(this);
+    }
+
     async ready() {
       if (corestoreReadyError) throw corestoreReadyError;
     }
@@ -51,7 +70,9 @@ function loadSyncWorker({ corestoreReadyError = null } = {}) {
       return { length: 0, ready: async () => {}, append: async () => {}, clear: async () => {} };
     }
 
-    async close() {}
+    async close() {
+      this.closeCalls += 1;
+    }
   }
   const fakeCrypto = {
     data: (buf) => crypto.createHash('sha256').update(buf).digest(),
@@ -61,12 +82,21 @@ function loadSyncWorker({ corestoreReadyError = null } = {}) {
   const workerRequire = createRequire(WORKER_PATH);
   const workerModule = { exports: {} };
   const source = fs.readFileSync(WORKER_PATH, 'utf8');
-  vm.compileFunction(source, ['require', 'module', 'exports'], { filename: WORKER_PATH })(
-    (name) => fakes[name] ?? workerRequire(name),
-    workerModule,
-    workerModule.exports
-  );
-  return { start: workerModule.exports, swarms };
+  const prevBare = globalThis.Bare;
+  if (bare !== null) globalThis.Bare = bare;
+  try {
+    vm.compileFunction(source, ['require', 'module', 'exports'], { filename: WORKER_PATH })(
+      (name) => fakes[name] ?? workerRequire(name),
+      workerModule,
+      workerModule.exports
+    );
+  } finally {
+    if (bare !== null) {
+      if (prevBare === undefined) delete globalThis.Bare;
+      else globalThis.Bare = prevBare;
+    }
+  }
+  return { start: workerModule.exports, swarms, stores };
 }
 
 class FakeIpc extends EventEmitter {
@@ -118,12 +148,27 @@ function connectedConnPair() {
 }
 
 async function startSyncWorker(deviceId, options) {
-  const { start, swarms } = loadSyncWorker(options);
+  const { start, swarms, stores } = loadSyncWorker(options);
   const ipc = new FakeIpc();
-  start({ ipc });
+  const prevBare = globalThis.Bare;
+  if (options?.bare) globalThis.Bare = options.bare;
+  let stopHook;
+  try {
+    stopHook = start({ ipc });
+  } finally {
+    if (options?.bare) {
+      if (prevBare === undefined) delete globalThis.Bare;
+      else globalThis.Bare = prevBare;
+    }
+  }
   ipc.send({ type: 'start', storagePath: '/unused', syncKey: 'shared-sync-key', deviceId });
-  await waitFor(() => ipc.messages.some((m) => m.status === 'searching' || m.type === 'error'), 'the worker to start');
-  return { ipc, swarm: swarms[0] };
+  if (!options?.skipWaitForStart) {
+    await waitFor(
+      () => ipc.messages.some((m) => m.status === 'searching' || m.type === 'error'),
+      'the worker to start'
+    );
+  }
+  return { ipc, swarm: swarms[0], swarms, stores, stopHook };
 }
 
 function strangerConn() {
@@ -187,5 +232,120 @@ describe('B23 / B35 / B34: P2P sync worker', () => {
     await waitFor(() => ipc.messages.some((m) => m.type === 'error'), 'the start error');
     assert.equal(ipc.statuses().at(-1), 'disconnected');
     assert.equal(ipc.messages.at(-1).message, 'storage busy');
+  });
+
+  it('suspends and resumes Hyperswarm via explicit IPC commands and Bare lifecycle events', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bare = new EventEmitter();
+    const { ipc, swarm, stopHook } = await startSyncWorker('dev-a', { bare });
+
+    ipc.send({ type: 'suspend' });
+    await waitFor(() => swarm.suspendCalls === 1, 'swarm suspend via IPC');
+    // Duplicate suspend is a no-op
+    ipc.send({ type: 'suspend' });
+    await nextTurn();
+    await nextTurn();
+    assert.equal(swarm.suspendCalls, 1);
+
+    ipc.send({ type: 'resume' });
+    await waitFor(() => swarm.resumeCalls === 1, 'swarm resume via IPC');
+
+    bare.emit('suspend');
+    await waitFor(() => swarm.suspendCalls === 2, 'swarm suspend via Bare event');
+    bare.emit('resume');
+    await waitFor(() => swarm.resumeCalls === 2, 'swarm resume via Bare event');
+
+    // Cleanup hook destroys swarm and removes Bare listeners
+    await stopHook();
+    assert.equal(swarm.destroyCalls, 1);
+    assert.equal(bare.listenerCount('suspend'), 0);
+    assert.equal(bare.listenerCount('resume'), 0);
+  });
+
+  it('clears the 20s FLUSH_TIMEOUT_MS timer once discovery.flushed() resolves and wakes immediately on suspend', async () => {
+    const activeTimers = new Set();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    globalThis.setTimeout = (fn, ms, ...rest) => {
+      const handle = origSetTimeout(() => {
+        activeTimers.delete(handle);
+        fn(...rest);
+      }, ms);
+      if (ms === 20_000) activeTimers.add(handle);
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      activeTimers.delete(handle);
+      return origClearTimeout(handle);
+    };
+    try {
+      const { stopHook } = await startSyncWorker('dev-a');
+      assert.equal(activeTimers.size, 0, '20s flush timer should be cleared after flushed() resolves');
+      await stopHook();
+
+      // Suspend arriving while flushed() is still pending should cancel the wait immediately
+      const neverFlush = () => new Promise(() => {});
+      const pending = await startSyncWorker('dev-b', {
+        flushPromiseFactory: neverFlush,
+        skipWaitForStart: true,
+      });
+      await waitFor(() => pending.swarms.length === 1, 'swarm to be created');
+      assert.equal(activeTimers.size, 1);
+      pending.ipc.send({ type: 'suspend' });
+      await waitFor(() => pending.swarms[0].suspendCalls === 1, 'pending flush to suspend immediately');
+      assert.equal(activeTimers.size, 0, '20s flush timer should be cleared when woken by suspend');
+      await pending.stopHook();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  });
+
+  it('DeepSeek H1: start does not emit a spurious disconnected status frame before connecting/searching', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { ipc, stopHook } = await startSyncWorker('dev-a');
+    assert.deepEqual(ipc.statuses(), ['connecting', 'searching']);
+    await stopHook();
+  });
+
+  it('GLM M-1: suspend destroys active authenticated peers and resume re-authenticates and exchanges latestSnapshot', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const deviceA = await startSyncWorker('dev-a');
+    const deviceB = await startSyncWorker('dev-b');
+
+    const snapshotV1 = { version: 1, marker: 'before-suspend' };
+    deviceA.ipc.send({ type: 'push_snapshot', snapshot: snapshotV1 });
+    await nextTurn();
+
+    const [connA1, connB1] = connectedConnPair();
+    deviceA.swarm.emit('connection', connA1);
+    deviceB.swarm.emit('connection', connB1);
+    await waitFor(() => deviceA.ipc.statuses().includes('connected'), 'A connects to B before suspend');
+    await waitFor(() => deviceB.ipc.statuses().includes('connected'), 'B connects to A before suspend');
+
+    // Suspending device A must destroy its surviving peer socket before suspending the swarm
+    deviceA.ipc.send({ type: 'suspend' });
+    await waitFor(() => deviceA.swarm.suspendCalls === 1, 'A suspends');
+    assert.equal(connA1.destroyed, true, 'active peer socket must be destroyed on suspend');
+
+    // Resume device A with an updated snapshot; a freshly reconnected peer must re-authenticate & receive it
+    const snapshotV2 = { version: 2, marker: 'after-resume' };
+    deviceA.ipc.send({ type: 'push_snapshot', snapshot: snapshotV2 });
+    deviceA.ipc.send({ type: 'resume' });
+    await waitFor(() => deviceA.swarm.resumeCalls === 1, 'A resumes');
+
+    const [connA2, connB2] = connectedConnPair();
+    deviceA.swarm.emit('connection', connA2);
+    deviceB.swarm.emit('connection', connB2);
+    await waitFor(
+      () =>
+        deviceB.ipc.messages.some(
+          (m) => m.type === 'remote_snapshot' && m.snapshot?.marker === 'after-resume'
+        ),
+      'B receives latestSnapshot after A resumes and re-authenticates'
+    );
+
+    await deviceA.stopHook();
+    await deviceB.stopHook();
   });
 });

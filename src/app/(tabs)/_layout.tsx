@@ -1,11 +1,12 @@
 import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { Tabs } from 'expo-router';
+import { Tabs, useSegments } from 'expo-router';
 import type { BottomTabHeaderProps } from 'expo-router/js-tabs';
 import { Header, getHeaderTitle } from 'expo-router/react-navigation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
+import { Episode } from '../../models/types';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
 import { MiniPlayerBar } from '../../components/MiniPlayerBar';
 import { horizontalSafePadding } from '../../components/layoutMath';
@@ -57,6 +58,40 @@ function renderTabHeader({ options, route }: BottomTabHeaderProps) {
   return <Header {...options} title={getHeaderTitle(options, route.name)} />;
 }
 
+// WeakMap cache keyed by (episodes, silentStreamCacheById) identity so 2Hz playback ticks
+// never walk the entire episodes array inside the tab badge selector.
+const activeDownloadsCountCache = new WeakMap<
+  readonly Episode[],
+  WeakMap<Record<string, boolean>, number>
+>();
+
+export function countActiveDownloadsCached(
+  episodes: readonly Episode[],
+  silentStreamCacheById: Record<string, boolean>
+): number {
+  let bySilent = activeDownloadsCountCache.get(episodes);
+  if (!bySilent) {
+    bySilent = new WeakMap<Record<string, boolean>, number>();
+    activeDownloadsCountCache.set(episodes, bySilent);
+  }
+  const cached = bySilent.get(silentStreamCacheById);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let count = 0;
+  for (let i = 0; i < episodes.length; i++) {
+    const e = episodes[i];
+    if (
+      (e.downloadStatus === 'downloading' || e.downloadStatus === 'queued') &&
+      !silentStreamCacheById[e.id]
+    ) {
+      count++;
+    }
+  }
+  bySilent.set(silentStreamCacheById, count);
+  return count;
+}
+
 /**
  * Exact Downcast 6-Tab Mobile Navigation Layout:
  *   Podcasts | Playlists | Add | Downloads | Notes | More
@@ -64,16 +99,19 @@ function renderTabHeader({ options, route }: BottomTabHeaderProps) {
  */
 export default function TabsLayout() {
   const insets = useSafeAreaInsets();
-  const settings = usePineStore((s) => s.settings);
-  const episodes = usePineStore((s) => s.episodes);
-  const silentStreamCacheById = usePineStore((s) => s.silentStreamCacheById);
-  const theme = usePineTheme(settings.theme);
+  const segments = useSegments();
+  const theme = usePineTheme();
+  const activeDownloadsCount = usePineStore((s) =>
+    s.settings.showTabBadges
+      ? countActiveDownloadsCached(s.episodes, s.silentStreamCacheById)
+      : 0
+  );
 
-  const activeDownloadsCount = episodes.filter(
-    (e) =>
-      (e.downloadStatus === 'downloading' || e.downloadStatus === 'queued') &&
-      !silentStreamCacheById[e.id]
-  ).length;
+  // Keep MiniPlayerBar mounted to avoid any 76pt layout jump during modal presentations or
+  // interactive iOS swipe-back, while freezing live tick selectors via `active={showTabMiniPlayer}`
+  // whenever a pushed detail screen (DetailStackMiniPlayer) or modal (/player) covers the tabs.
+  const rootSeg = (segments as string[])[0];
+  const showTabMiniPlayer = !rootSeg || rootSeg === '(tabs)';
 
   return (
     <Tabs
@@ -83,7 +121,7 @@ export default function TabsLayout() {
             backgroundColor: theme.colors.tabBarBackground,
           }}
         >
-          <MiniPlayerBar />
+          <MiniPlayerBar active={showTabMiniPlayer} />
           <View
             style={[
               styles.tabBar,
@@ -104,10 +142,7 @@ export default function TabsLayout() {
                 ? theme.colors.accent
                 : theme.colors.textSecondary;
 
-              const badgeCount =
-                settings.showTabBadges && route.name === 'downloads'
-                  ? activeDownloadsCount
-                  : 0;
+              const badgeCount = route.name === 'downloads' ? activeDownloadsCount : 0;
 
               const onPress = () => {
                 const event = emitter.emit({

@@ -12,7 +12,7 @@
     "userInterfaceStyle": "automatic",
     "ios": {
       "bundleIdentifier": "com.spruceapp.player",
-      "buildNumber": "1",
+      "buildNumber": "2",
       "supportsTablet": true,
       "infoPlist": {
         "UIBackgroundModes": [
@@ -135,7 +135,7 @@
     },
     "android": {
       "package": "com.spruceapp.player",
-      "versionCode": 2,
+      "versionCode": 3,
       "adaptiveIcon": {
         "backgroundColor": "#0D2B1D",
         "foregroundImage": "./assets/android-icon-foreground.png",

@@ -1,10 +1,11 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   FlatList,
   Linking,
   Modal,
+  Platform,
   RefreshControl,
   ScrollView,
   Share,
@@ -14,26 +15,35 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../store/usePineStore';
-import { usePineTheme } from '../../theme/theme';
-import { Episode, EpisodeSortOrder } from '../../models/types';
+import { PineTheme, usePineTheme } from '../../theme/theme';
+import {
+  Episode,
+  EpisodeListSize,
+  EpisodeSortOrder,
+  Podcast,
+  RowDensity,
+} from '../../models/types';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { BoostZapModal } from '../../components/BoostZapModal';
 import {
   ActionSheetModal,
   confirmMarkEpisodes,
   EpisodeActionsCircleIcon,
+  findEpisodeById,
+  findPodcastById,
   ListSizeIcon,
   SegmentedBar,
+  useAppActive,
 } from '../../components/DowncastUI';
 import { EpisodeRow } from '../../components/EpisodeRow';
 import { EpisodeActionSheet } from '../../components/EpisodeActionSheet';
 import { closeAllOpenSwipeRows } from '../../components/SwipeToDeleteRow';
 import { canDownloadOnCurrentNetwork } from '../../engine/downloads/downloadManager';
-import { resolveEffectivePlaybackRules } from '../../engine/downloads/retentionRules';
+import { clampSpeedForMediaType } from '../../engine/downloads/retentionRules';
 import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { safeDecodeParam } from '../../engine/utils/formatters';
 import { hapticSelection } from '../../engine/utils/haptics';
@@ -61,25 +71,105 @@ const searchShowEpisodes = createSearcher((ep: Episode) => ({
   body: ep.description,
 }));
 
+const extractEpisodeId = (ep: Episode) => ep.id;
+
+interface PodcastEpisodeListRowProps {
+  episode: Episode;
+  podcast: Podcast;
+  showSuperSearchDivider: boolean;
+  isCurrentEpisode: boolean;
+  isPlaying: boolean;
+  showDescription: boolean;
+  showRemainingTime: boolean;
+  effectiveSpeed: number;
+  density: RowDensity;
+  listSize: EpisodeListSize;
+  theme: PineTheme;
+  onPressPlay: (episodeId: string) => void;
+  onPressDetails: (episodeId: string) => void;
+  onPressDownloadAction: (episodeId: string) => void;
+  onOpenMenu: (episodeId: string) => void;
+}
+
+const PodcastEpisodeListRow = React.memo(function PodcastEpisodeListRow({
+  episode,
+  podcast,
+  showSuperSearchDivider,
+  isCurrentEpisode,
+  isPlaying,
+  showDescription,
+  showRemainingTime,
+  effectiveSpeed,
+  density,
+  listSize,
+  theme,
+  onPressPlay,
+  onPressDetails,
+  onPressDownloadAction,
+  onOpenMenu,
+}: PodcastEpisodeListRowProps) {
+  const episodeId = episode.id;
+  const handlePlay = useCallback(() => onPressPlay(episodeId), [onPressPlay, episodeId]);
+  const handleDetails = useCallback(() => onPressDetails(episodeId), [onPressDetails, episodeId]);
+  const handleDownload = useCallback(
+    () => onPressDownloadAction(episodeId),
+    [onPressDownloadAction, episodeId]
+  );
+  const handleMenu = useCallback(() => onOpenMenu(episodeId), [onOpenMenu, episodeId]);
+
+  return (
+    <>
+      {showSuperSearchDivider ? <SuperSearchDivider theme={theme} /> : null}
+      <EpisodeRow
+        episode={episode}
+        podcast={podcast}
+        isCurrentEpisode={isCurrentEpisode}
+        isPlaying={isPlaying}
+        showPodcastInfo
+        showDescription={showDescription}
+        showRemainingTime={showRemainingTime}
+        effectiveSpeed={effectiveSpeed}
+        density={density}
+        listSize={listSize}
+        theme={theme}
+        onPressPlay={handlePlay}
+        onPressDetails={handleDetails}
+        onPressDownloadAction={handleDownload}
+        onOpenMenu={handleMenu}
+      />
+    </>
+  );
+});
+
 export default function PodcastDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const podcastId = safeDecodeParam(id);
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+  const appActive = useAppActive();
 
-  const podcast = usePineStore((s) => s.podcasts.find((p) => p.id === podcastId));
+  const podcast = usePineStore((s) => findPodcastById(s.podcasts, podcastId));
   const episodes = usePineStore((s) => s.episodes);
   const backlog: BacklogIndex = usePineStore((s) => getBacklogIndex(s.podcasts, s.episodes));
-  const settings = usePineStore((s) => s.settings);
-  const playback = usePineStore((s) => s.playback);
+  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
+  const isPlaying = usePineStore((s) => s.playback.isPlaying);
+  const localEpisodesSort = usePineStore((s) => s.settings.localEpisodesSort);
+  const autoRefreshIntervalMinutes = usePineStore(
+    (s) => s.settings.autoRefreshIntervalMinutes
+  );
+  const wifiOnlyRefresh = usePineStore((s) => s.settings.wifiOnlyRefresh);
+  const showEpisodeDescriptions = usePineStore(
+    (s) => s.settings.showEpisodeDescriptions
+  );
+  const showRemainingTime = usePineStore((s) => s.settings.showRemainingTime);
+  const defaultPlaybackSpeed = usePineStore((s) => s.settings.defaultPlaybackSpeed);
+  const rowDensity = usePineStore((s) => s.settings.rowDensity);
+  const episodeListSize = usePineStore((s) => s.settings.episodeListSize ?? 2);
   const isRefreshing = usePineStore((s) => Boolean(s.refreshingPodcastIds[podcastId]));
 
   const refreshPodcast = usePineStore((s) => s.refreshPodcast);
   const refreshPodcastArtwork = usePineStore((s) => s.refreshPodcastArtwork);
-  const playEpisode = usePineStore((s) => s.playEpisode);
-  const togglePlayPause = usePineStore((s) => s.togglePlayPause);
-  const downloadEpisode = usePineStore((s) => s.downloadEpisode);
-  const cancelDownload = usePineStore((s) => s.cancelDownload);
   const batchMarkEpisodesPlayed = usePineStore((s) => s.batchMarkEpisodesPlayed);
   const batchSetEpisodesLocked = usePineStore((s) => s.batchSetEpisodesLocked);
   const batchDeleteEpisodeDownloads = usePineStore(
@@ -90,7 +180,7 @@ export default function PodcastDetailScreen() {
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
 
-  const theme = usePineTheme(settings.theme);
+  const theme = usePineTheme();
 
   const [filterTab, setFilterTab] = useState<EpisodeFilterTab>('unplayed');
   const [searchQuery, setSearchQuery] = useState('');
@@ -120,7 +210,7 @@ export default function PodcastDetailScreen() {
   }, [podcastEpisodes, backlog]);
 
   const sortOrder: EpisodeSortOrder = podcast?.isImportedMedia
-    ? settings.localEpisodesSort === 'date_asc'
+    ? localEpisodesSort === 'date_asc'
       ? 'oldest_first'
       : 'newest_first'
     : podcast?.settings.episodeSortOrder ?? 'newest_first';
@@ -174,11 +264,11 @@ export default function PodcastDetailScreen() {
   // bypass stale HTTP 304 caches and populate <podcast:value> automatically (respects Manual Only & Wi-Fi Only).
   useEffect(() => {
     if (!podcast || podcast.isImportedMedia || effectiveShowValueBlock) return;
-    if (settings.autoRefreshIntervalMinutes <= 0) return;
+    if (autoRefreshIntervalMinutes <= 0) return;
     if (v4vCheckedPodcastIdRef.current === podcast.id) return;
     v4vCheckedPodcastIdRef.current = podcast.id;
     let cancelled = false;
-    canDownloadOnCurrentNetwork(settings.wifiOnlyRefresh)
+    canDownloadOnCurrentNetwork(wifiOnlyRefresh)
       .then((net) => {
         if (!cancelled && net.allowed) {
           refreshPodcast(podcast.id, false).catch(() => {});
@@ -191,10 +281,122 @@ export default function PodcastDetailScreen() {
   }, [
     podcast,
     effectiveShowValueBlock,
-    settings.autoRefreshIntervalMinutes,
-    settings.wifiOnlyRefresh,
+    autoRefreshIntervalMinutes,
+    wifiOnlyRefresh,
     refreshPodcast,
   ]);
+
+  const sortedPodcastEpisodesRef = useRef(sortedPodcastEpisodes);
+  useEffect(() => {
+    sortedPodcastEpisodesRef.current = sortedPodcastEpisodes;
+  }, [sortedPodcastEpisodes]);
+
+  const handlePlayEpisodeById = useCallback((epId: string) => {
+    const state = usePineStore.getState();
+    if (state.playback.currentEpisodeId === epId) {
+      state.togglePlayPause().catch(() => {});
+      return;
+    }
+    const queueIds = sortedPodcastEpisodesRef.current
+      .filter((item) => item.id === epId || !item.isPlayed)
+      .map((item) => item.id);
+    state.playEpisode(epId, { playlistId: null, queueIds }).catch((err) =>
+      Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
+    );
+  }, []);
+
+  const handleDetailsById = useCallback((epId: string) => {
+    router.push(`/episode/${encodeURIComponent(epId)}`);
+  }, []);
+
+  const handleDownloadById = useCallback((epId: string) => {
+    const state = usePineStore.getState();
+    const ep = findEpisodeById(state.episodes, epId);
+    if (!ep) return;
+    if (ep.downloadStatus === 'downloading' || ep.downloadStatus === 'queued') {
+      state.cancelDownload(ep.id);
+      return;
+    }
+    state.downloadEpisode(ep.id, { automatic: false }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('wi-fi')) {
+        Alert.alert('Wi-Fi Only Downloads', msg, [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Download Anyway',
+            onPress: () =>
+              usePineStore
+                .getState()
+                .downloadEpisode(ep.id, {
+                  bypassWifiCheck: true,
+                  automatic: false,
+                })
+                .catch(() => {}),
+          },
+        ]);
+      } else {
+        Alert.alert('Download Error', msg);
+      }
+    });
+  }, []);
+
+  const handleOpenMenuById = useCallback((epId: string) => {
+    setSelectedEpisodeId(epId);
+  }, []);
+
+  const audioEffectiveSpeed = clampSpeedForMediaType(
+    podcast?.settings.playbackSpeed ?? defaultPlaybackSpeed,
+    'audio'
+  );
+  const videoEffectiveSpeed = clampSpeedForMediaType(
+    podcast?.settings.playbackSpeed ?? defaultPlaybackSpeed,
+    'video'
+  );
+
+  const renderEpisodeItem = useCallback(
+    ({ item }: { item: Episode }) => {
+      if (!podcast) return null;
+      const isCurrent = currentEpisodeId === item.id;
+      return (
+        <PodcastEpisodeListRow
+          episode={item}
+          podcast={podcast}
+          showSuperSearchDivider={item.id === firstSuperSearchId}
+          isCurrentEpisode={isCurrent}
+          isPlaying={isCurrent && isPlaying}
+          showDescription={showEpisodeDescriptions}
+          showRemainingTime={showRemainingTime}
+          effectiveSpeed={
+            item.mediaType === 'video' ? videoEffectiveSpeed : audioEffectiveSpeed
+          }
+          density={rowDensity}
+          listSize={episodeListSize}
+          theme={theme}
+          onPressPlay={handlePlayEpisodeById}
+          onPressDetails={handleDetailsById}
+          onPressDownloadAction={handleDownloadById}
+          onOpenMenu={handleOpenMenuById}
+        />
+      );
+    },
+    [
+      podcast,
+      currentEpisodeId,
+      isPlaying,
+      firstSuperSearchId,
+      showEpisodeDescriptions,
+      showRemainingTime,
+      audioEffectiveSpeed,
+      videoEffectiveSpeed,
+      rowDensity,
+      episodeListSize,
+      theme,
+      handlePlayEpisodeById,
+      handleDetailsById,
+      handleDownloadById,
+      handleOpenMenuById,
+    ]
+  );
 
   const hasShowActions = Boolean(podcast && !podcast.isImportedMedia);
 
@@ -238,44 +440,6 @@ export default function PodcastDetailScreen() {
 
   const artUri = resolvePodcastArtwork(podcast);
 
-  const handlePlayEpisode = (ep: Episode) => {
-    if (playback.currentEpisodeId === ep.id) {
-      togglePlayPause().catch(() => {});
-      return;
-    }
-    const queueIds = sortedPodcastEpisodes
-      .filter((item) => item.id === ep.id || !item.isPlayed)
-      .map((item) => item.id);
-    playEpisode(ep.id, { playlistId: null, queueIds }).catch((err) =>
-      Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
-    );
-  };
-
-  const handleDownloadAction = (ep: Episode) => {
-    if (ep.downloadStatus === 'downloading' || ep.downloadStatus === 'queued') {
-      cancelDownload(ep.id);
-      return;
-    }
-    downloadEpisode(ep.id, { automatic: false }).catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.toLowerCase().includes('wi-fi')) {
-        Alert.alert('Wi-Fi Only Downloads', msg, [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Download Anyway',
-            onPress: () =>
-              downloadEpisode(ep.id, {
-                bypassWifiCheck: true,
-                automatic: false,
-              }).catch(() => {}),
-          },
-        ]);
-      } else {
-        Alert.alert('Download Error', msg);
-      }
-    });
-  };
-
   const handlePullRefresh = async () => {
     setPullRefreshing(true);
     try {
@@ -311,7 +475,7 @@ export default function PodcastDetailScreen() {
             (e) =>
               e.downloadStatus === 'downloaded' &&
               !e.isStarred &&
-              e.id !== playback.currentEpisodeId
+              e.id !== currentEpisodeId
           )
           .map((e) => e.id);
     if (deletableIds.length === 0) {
@@ -350,7 +514,7 @@ export default function PodcastDetailScreen() {
       Alert.alert('Nothing to Download', 'All unplayed episodes are already downloaded.');
       return;
     }
-    handleDownloadAction(latest);
+    handleDownloadById(latest.id);
   };
 
   return (
@@ -363,7 +527,11 @@ export default function PodcastDetailScreen() {
     >
       <FlatList
         data={listedEpisodes}
-        keyExtractor={(ep) => ep.id}
+        keyExtractor={extractEpisodeId}
+        windowSize={7}
+        maxToRenderPerBatch={8}
+        initialNumToRender={10}
+        removeClippedSubviews={Platform.OS === 'android'}
         contentInsetAdjustmentBehavior="never"
         onScrollBeginDrag={closeAllOpenSwipeRows}
         refreshControl={
@@ -457,7 +625,11 @@ export default function PodcastDetailScreen() {
                       ]}
                     >
                       {isRefreshing ? (
-                        <ActivityIndicator size={12} color={theme.colors.accent} />
+                        <ActivityIndicator
+                          animating={isFocused && appActive}
+                          size={12}
+                          color={theme.colors.accent}
+                        />
                       ) : (
                         <Ionicons name="refresh" size={13} color={theme.colors.accent} />
                       )}
@@ -533,33 +705,7 @@ export default function PodcastDetailScreen() {
             ) : null}
           </View>
         }
-        renderItem={({ item }) => (
-          <>
-            {item.id === firstSuperSearchId ? <SuperSearchDivider theme={theme} /> : null}
-            <EpisodeRow
-              episode={item}
-              podcast={podcast}
-              isCurrentEpisode={playback.currentEpisodeId === item.id}
-              isPlaying={playback.isPlaying}
-              showPodcastInfo
-              showDescription={settings.showEpisodeDescriptions}
-              showRemainingTime={settings.showRemainingTime}
-              effectiveSpeed={
-                resolveEffectivePlaybackRules(podcast, settings, item.mediaType)
-                  .playbackSpeed
-              }
-              density={settings.rowDensity}
-              listSize={settings.episodeListSize}
-              theme={theme}
-              onPressPlay={() => handlePlayEpisode(item)}
-              onPressDetails={() =>
-                router.push(`/episode/${encodeURIComponent(item.id)}`)
-              }
-              onPressDownloadAction={() => handleDownloadAction(item)}
-              onOpenMenu={() => setSelectedEpisodeId(item.id)}
-            />
-          </>
-        )}
+        renderItem={renderEpisodeItem}
       />
 
       {/* Exact Downcast Bottom Toolbar on Podcast Detail too */}
@@ -569,7 +715,7 @@ export default function PodcastDetailScreen() {
           {
             backgroundColor: theme.colors.tabBarBackground,
             borderTopColor: theme.colors.separator,
-            paddingBottom: playback.currentEpisodeId ? 10 : Math.max(insets.bottom, 10),
+            paddingBottom: currentEpisodeId ? 10 : Math.max(insets.bottom, 10),
           },
         ]}
       >
@@ -606,11 +752,11 @@ export default function PodcastDetailScreen() {
           }}
           style={styles.toolbarBtn}
           accessibilityRole="button"
-          accessibilityLabel={episodeListSizeLabel(settings.episodeListSize ?? 2)}
+          accessibilityLabel={episodeListSizeLabel(episodeListSize)}
           accessibilityHint="Changes how much of each description shows"
         >
           <ListSizeIcon
-            sizeLevel={settings.episodeListSize ?? 2}
+            sizeLevel={episodeListSize}
             size={28}
             color={theme.colors.textSecondary}
           />
@@ -646,13 +792,13 @@ export default function PodcastDetailScreen() {
                 {
                   label: 'Newest First',
                   icon: 'arrow-down-outline',
-                  selected: settings.localEpisodesSort === 'date_desc',
+                  selected: localEpisodesSort === 'date_desc',
                   onPress: () => updateGlobalSettings({ localEpisodesSort: 'date_desc' }),
                 },
                 {
                   label: 'Oldest First',
                   icon: 'arrow-up-outline',
-                  selected: settings.localEpisodesSort === 'date_asc',
+                  selected: localEpisodesSort === 'date_asc',
                   onPress: () => updateGlobalSettings({ localEpisodesSort: 'date_asc' }),
                 },
               ]
@@ -793,6 +939,7 @@ export default function PodcastDetailScreen() {
         presentationStyle="pageSheet"
         onRequestClose={() => setInfoModalVisible(false)}
       >
+        {infoModalVisible ? (
         <View
           style={[
             styles.modalContainer,
@@ -891,6 +1038,7 @@ export default function PodcastDetailScreen() {
             ) : null}
           </ScrollView>
         </View>
+        ) : null}
       </Modal>
     </View>
   );

@@ -11,7 +11,7 @@
  *  - Bookmark <-> Note/Transcript correlation runs 100% on-device.
  */
 
-import { AccessibilityInfo, Clipboard, Linking, Platform, Share } from 'react-native';
+import { AccessibilityInfo, AppState, Clipboard, Linking, Platform, Share } from 'react-native';
 import { Directory, File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { create, useStore } from 'zustand';
@@ -87,7 +87,8 @@ import {
   NoteAdSegment,
   NoteAudioClip,
   NOTES_CLIP_TIMEOUT_MS,
-  NOTES_JOB_POLL_INTERVAL_MS,
+  NOTES_JOB_POLL_BACKOFF_MS,
+  nextNotesJobPollDelayMs,
   NotesApiError,
   NotesPreferences,
   NotesWalletState,
@@ -104,6 +105,7 @@ import {
   validateClipWindow,
 } from './notesModel';
 import {
+  clearPersistedCreditKey,
   computeLocalFileAudioHash,
   ensureNoteMarkdownFile,
   moveLegacyNoteFiles,
@@ -650,13 +652,33 @@ export async function exportAudioClipMp3(
       return shareClipQuoteFallback(note, clip, 'empty_audio');
     }
 
+    const costHeader = res.headers.get('x-pine-cost-micros');
+    const parsedHeaderCost =
+      costHeader && /^\d+$/.test(costHeader.trim()) ? Number(costHeader.trim()) : undefined;
     const balanceHeader = res.headers.get('x-pine-balance-micros');
+    const liveWalletBefore = usePineNotesStore.getState().wallet;
+    const prevMicros =
+      liveWalletBefore.creditKey === state.wallet.creditKey
+        ? liveWalletBefore.balanceMicros
+        : state.wallet.balanceMicros;
+    const clipChargeTitle = clip.title?.trim()
+      ? `Audio Clip: ${clip.title.trim()}`
+      : `Audio Clip: ${note.episodeTitle}`;
+    const clipChargeShow = note.podcastTitle || 'Audio Clip';
+    let clipCostMicros =
+      parsedHeaderCost !== undefined && Number.isFinite(parsedHeaderCost) && parsedHeaderCost > 0
+        ? parsedHeaderCost
+        : 0;
+
     if (balanceHeader && /^\d+$/.test(balanceHeader.trim())) {
       const nextMicros = Number(balanceHeader.trim());
       if (
         Number.isFinite(nextMicros) &&
         usePineNotesStore.getState().wallet.creditKey === state.wallet.creditKey
       ) {
+        if (clipCostMicros <= 0 && prevMicros > nextMicros) {
+          clipCostMicros = prevMicros - nextMicros;
+        }
         usePineNotesStore
           .getState()
           .applyTopupResult({
@@ -666,7 +688,34 @@ export async function exportAudioClipMp3(
           .catch(() => {});
       }
     } else {
-      state.refreshWalletBalance().catch(() => {});
+      state
+        .refreshWalletBalance()
+        .then((fresh) => {
+          if (
+            clipCostMicros <= 0 &&
+            fresh.creditKey === state.wallet.creditKey &&
+            prevMicros > fresh.balanceMicros
+          ) {
+            NotesStorage.recordExtraSpendingCharge({
+              idPrefix: 'clip',
+              title: clipChargeTitle,
+              showTitle: clipChargeShow,
+              costMicros: prevMicros - fresh.balanceMicros,
+              at: Date.now(),
+            }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (clipCostMicros > 0) {
+      NotesStorage.recordExtraSpendingCharge({
+        idPrefix: 'clip',
+        title: clipChargeTitle,
+        showTitle: clipChargeShow,
+        costMicros: clipCostMicros,
+        at: Date.now(),
+      }).catch(() => {});
     }
 
     const filename = sanitizeClipFilename(note, clip);
@@ -763,13 +812,15 @@ export async function shareNoteFile(
   const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks, state.notes, personal);
   if (saved.filename && saved.filename !== sourceNote.localMdFilename) {
     NotesStorage.updateNoteLocalFilename(sourceNote.episodeKey, saved.filename).catch(() => {});
-    usePineNotesStore.setState((s) => ({
-      notes: s.notes.map((item) =>
-        item.episodeKey === sourceNote.episodeKey
-          ? { ...item, localMdFilename: saved.filename }
-          : item
-      ),
-    }));
+    usePineNotesStore.setState((s) =>
+      notesSlice(
+        s.notes.map((item) =>
+          item.episodeKey === sourceNote.episodeKey
+            ? { ...item, localMdFilename: saved.filename }
+            : item
+        )
+      )
+    );
   }
   await shareMarkdownFileNative(
     splitNotePath(saved.filename).file,
@@ -848,6 +899,7 @@ export async function copyNoteMarkdown(
  */
 export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   exportedCount: number;
+  syncedFileCount: number;
   directoryUri: string;
 }> {
   // A show saved with a login keeps its feed and audio URLs out of the shared file too.
@@ -866,6 +918,18 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   }
   const bookmarksMap = collectEpisodeBookmarksMap();
   const synced = await syncAllReadyNotesToMarkdownFiles(ready, bookmarksMap, personalMap);
+  if (Object.keys(synced.updatedFilenames).length > 0) {
+    usePineNotesStore.setState((s) =>
+      notesSlice(
+        s.notes.map((item) => {
+          const nextFilename = synced.updatedFilenames[item.episodeKey];
+          return nextFilename && nextFilename !== item.localMdFilename
+            ? { ...item, localMdFilename: nextFilename }
+            : item;
+        })
+      )
+    );
+  }
   const spruceDigest =
     ready.length > 0
       ? generateBulkMarkdownDigest(ready, bookmarksMap, (n, bms) => {
@@ -886,6 +950,7 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   );
   return {
     exportedCount: totalCount,
+    syncedFileCount: synced.count,
     directoryUri: synced.directoryUri,
   };
 }
@@ -1025,7 +1090,12 @@ export interface PineNotesStoreState {
     options?: { allowPrivateOverride?: boolean; isAutoCapture?: boolean }
   ) => Promise<EpisodeNote>;
 
-  pollPendingJobs: () => Promise<{ completed: number; failed: number }>;
+  pollPendingJobs: (options?: {
+    silent?: boolean;
+    reconcileTopups?: boolean;
+  }) => Promise<{ completed: number; failed: number }>;
+  pauseJobPolling: () => void;
+  resumeJobPollingIfNeeded: () => void;
   retryNote: (episodeKey: string) => Promise<EpisodeNote>;
   deleteNote: (episodeKey: string) => Promise<void>;
   savePersonalNote: (
@@ -1050,8 +1120,9 @@ export interface PineNotesStoreState {
 }
 
 let initNotesPromise: Promise<void> | null = null;
-let jobPollTimer: ReturnType<typeof setInterval> | null = null;
+let jobPollTimer: ReturnType<typeof setTimeout> | null = null;
 let jobPollInFlight = false;
+let jobPollNoProgressStreak = 0;
 let reconcileTopupsInFlight = false;
 let ensureWalletInFlight: Promise<string> | null = null;
 const archiveInFlight = new Set<string>();
@@ -1215,21 +1286,38 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     }
     return normalized;
   };
-  const syncJobPollingTimer = () => {
-    const state = get();
-    const hasActiveJobs = state.notes.some(hasJobInFlight);
-    if (hasActiveJobs && state.wallet.creditKey) {
-      if (!jobPollTimer) {
-        jobPollTimer = setInterval(() => {
-          get()
-            .pollPendingJobs()
-            .catch(() => {});
-        }, NOTES_JOB_POLL_INTERVAL_MS);
-      }
-    } else if (jobPollTimer) {
-      clearInterval(jobPollTimer);
+  const isNotesPollingEnvironmentActive = (): boolean => {
+    if ((AppState?.currentState ?? 'active') !== 'active') return false;
+    if (usePineStore.getState().networkBlockKind === 'offline') return false;
+    return true;
+  };
+
+  const clearJobPollTimer = () => {
+    if (jobPollTimer !== null) {
+      clearTimeout(jobPollTimer);
       jobPollTimer = null;
     }
+  };
+
+  const syncJobPollingTimer = (resetBackoff = false) => {
+    if (resetBackoff) {
+      jobPollNoProgressStreak = 0;
+    }
+    clearJobPollTimer();
+    if (jobPollInFlight) return;
+    const state = get();
+    const hasActiveJobs = state.notes.some(hasJobInFlight);
+    if (!hasActiveJobs || !state.wallet.creditKey || !isNotesPollingEnvironmentActive()) {
+      return;
+    }
+    const delayMs = nextNotesJobPollDelayMs(jobPollNoProgressStreak);
+    jobPollTimer = setTimeout(() => {
+      jobPollTimer = null;
+      if (!isNotesPollingEnvironmentActive()) return;
+      get()
+        .pollPendingJobs({ silent: true })
+        .catch(() => {});
+    }, delayMs);
   };
 
   /** Saves a note the server answered ready, with its episode-level ad timestamps. */
@@ -1266,7 +1354,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       updatedAt: Date.now(),
     });
     set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-    syncJobPollingTimer();
+    syncJobPollingTimer(true);
     return saved;
   };
 
@@ -1427,6 +1515,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             // Settle the default once, so a later top-up never turns Automatic Notes on.
             await NotesStorage.savePreferences(preferences).catch(() => {});
           }
+          walletMutationSeq += 1;
           set({
             initialized: true,
             ...notesSlice(sorted),
@@ -1479,9 +1568,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           get()
             .refreshWalletBalance()
             .catch(() => {});
-          if (notes.some(hasJobInFlight)) {
+          if (notes.some(hasJobInFlight) && isNotesPollingEnvironmentActive()) {
             get()
-              .pollPendingJobs()
+              .pollPendingJobs({ silent: true })
               .catch(() => {});
           }
         })().catch((err) => {
@@ -1498,6 +1587,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async reconcilePendingTopups() {
       if (reconcileTopupsInFlight) return { settledCount: 0 };
+      if (NotesStorage.hasPendingTopupsHint() === false) return { settledCount: 0 };
       reconcileTopupsInFlight = true;
       let settledCount = 0;
       try {
@@ -1559,6 +1649,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async refreshWalletBalance() {
+      // Never hit `/health` or persist wallet metadata before startup hydration finishes;
+      // otherwise a pre-hydration refresh could race with SecureStore/disk key loading.
+      if (!get().initialized) {
+        return get().wallet;
+      }
+      if (NotesStorage.hasPendingTopupsHint() === true) {
+        get()
+          .reconcilePendingTopups()
+          .catch(() => {});
+      }
       const startSeq = walletMutationSeq;
       const current = get().wallet;
       const startKey = current.creditKey;
@@ -1605,6 +1705,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async ensureWalletCreated() {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
       const existingKey = get().wallet.creditKey;
       if (existingKey) return existingKey;
       // In-flight lock: concurrent callers share one creation so we never mint duplicate wallets.
@@ -1685,6 +1788,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           pricing: get().wallet.pricing,
         };
         set({ wallet: nextWallet, walletInvalid: false, lastError: null });
+        await clearPersistedCreditKey();
         await NotesStorage.saveWalletState(nextWallet);
         syncJobPollingTimer();
         notifyWalletBackupChanged();
@@ -2370,25 +2474,48 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
     },
 
-    async pollPendingJobs() {
-      // Also reconcile any pending Lightning top-ups on foreground resume
-      get()
-        .reconcilePendingTopups()
-        .catch(() => {});
+    pauseJobPolling() {
+      clearJobPollTimer();
+    },
+
+    resumeJobPollingIfNeeded() {
+      syncJobPollingTimer(false);
+    },
+
+    async pollPendingJobs(options) {
+      const silent = Boolean(options?.silent);
+      if (options?.reconcileTopups) {
+        get()
+          .reconcilePendingTopups()
+          .catch(() => {});
+      }
+
+      if (silent && !isNotesPollingEnvironmentActive()) {
+        clearJobPollTimer();
+        return { completed: 0, failed: 0 };
+      }
 
       const creditKey = get().wallet.creditKey;
       if (!creditKey || jobPollInFlight) return { completed: 0, failed: 0 };
 
       const active = get().notes.filter(hasJobInFlight);
       if (active.length === 0) {
-        syncJobPollingTimer();
+        syncJobPollingTimer(false);
         return { completed: 0, failed: 0 };
       }
 
+      if (!silent) {
+        jobPollNoProgressStreak = 0;
+      }
+      clearJobPollTimer();
       jobPollInFlight = true;
-      set({ isPollingJobs: true });
+      if (!silent) {
+        set({ isPollingJobs: true });
+      }
       let completed = 0;
       let failed = 0;
+      let anyProgress = false;
+      let anyTransientError = false;
 
       try {
         for (const item of active) {
@@ -2406,7 +2533,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
             if (poll.status === 'ready' && !poll.note) {
               // The job is done but the server could not load its note this time. Keep
-              // polling; saving now would store an empty "ready" note and stop the job.
+              // polling with backoff; saving now would store an empty "ready" note.
+              anyTransientError = true;
               continue;
             }
             if (poll.status === 'ready' && poll.note) {
@@ -2433,6 +2561,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 });
               }
               completed++;
+              anyProgress = true;
             } else if (poll.status === 'failed') {
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 continue;
@@ -2451,6 +2580,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               }
               set((s) => notesSlice(upsertInList(s.notes, saved)));
               failed++;
+              anyProgress = true;
             } else if (
               poll.status !== item.status ||
               poll.provider !== item.provider ||
@@ -2472,6 +2602,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 continue;
               }
               set((s) => notesSlice(upsertInList(s.notes, saved)));
+              anyProgress = true;
             }
           } catch (err) {
             if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
@@ -2495,6 +2626,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 ...notesSlice(upsertInList(s.notes, saved)),
                 lastDepletedAt: Date.now(),
               }));
+              anyProgress = true;
             } else if (err instanceof NotesApiError && err.code === 'NOT_FOUND') {
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 continue;
@@ -2513,15 +2645,28 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               }
               set((s) => notesSlice(upsertInList(s.notes, saved)));
               failed++;
+              anyProgress = true;
+            } else {
+              // Network errors and 503s (server storage briefly unavailable) are retryable:
+              // back off so we don't pin the cellular radio in RRC_CONNECTED.
+              anyTransientError = true;
             }
-            // Network errors and 503s (server storage briefly unavailable) are retryable:
-            // the job stays queued and the next poll tick asks again.
           }
         }
       } finally {
         jobPollInFlight = false;
-        set({ isPollingJobs: false });
-        syncJobPollingTimer();
+        if (!silent) {
+          set({ isPollingJobs: false });
+        }
+        if (anyProgress && !anyTransientError) {
+          jobPollNoProgressStreak = 0;
+        } else {
+          jobPollNoProgressStreak = Math.min(
+            jobPollNoProgressStreak + 1,
+            NOTES_JOB_POLL_BACKOFF_MS.length - 1
+          );
+        }
+        syncJobPollingTimer(false);
       }
 
       return { completed, failed };
@@ -2560,29 +2705,45 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         });
         if (existingSpruce?.status === 'ready') {
           const safeNote = withLibraryPrivacy(existingSpruce);
-          await writeNoteMarkdownFile(
+          const written = await writeNoteMarkdownFile(
             safeNote,
             getBookmarksForNote(safeNote),
             get().notes,
             null
-          ).catch(() => {});
+          ).catch(() => null);
+          if (written && written.filename !== existingSpruce.localMdFilename) {
+            await NotesStorage.updateNoteLocalFilename(
+              existingSpruce.episodeKey,
+              written.filename
+            ).catch(() => {});
+            set((s) =>
+              notesSlice(
+                s.notes.map((item) =>
+                  item.episodeKey === existingSpruce.episodeKey
+                    ? { ...item, localMdFilename: written.filename }
+                    : item
+                )
+              )
+            );
+          }
         }
         return null;
       }
       const now = Date.now();
       const existing = get().personalNotes[input.episodeKey];
+      const updatedAt = existing ? Math.max(now, existing.updatedAt) : now;
       const isPrivateFeed = Boolean(
         existing?.isPrivateFeed ||
           input.isPrivateFeed ||
           existingSpruce?.isPrivateFeed ||
-          isPersonalFeedAuthenticated({ ...input, createdAt: now, updatedAt: now }) ||
+          isPersonalFeedAuthenticated({ ...input, createdAt: now, updatedAt }) ||
           (input.feedUrl && isPrivateEpisodeForNotes({ feedUrl: input.feedUrl, mediaUrl: '' }))
       );
       const record: PersonalNote = {
         ...input,
         isPrivateFeed: isPrivateFeed || undefined,
         createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
+        updatedAt,
       };
       // Persist to SQLite FIRST, then commit Zustand state.
       await NotesStorage.savePersonalNote(record);
@@ -2598,8 +2759,18 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           record
         ).catch(() => null);
         if (written && written.filename !== existingSpruce.localMdFilename) {
-          NotesStorage.updateNoteLocalFilename(existingSpruce.episodeKey, written.filename).catch(
-            () => {}
+          await NotesStorage.updateNoteLocalFilename(
+            existingSpruce.episodeKey,
+            written.filename
+          ).catch(() => {});
+          set((s) =>
+            notesSlice(
+              s.notes.map((item) =>
+                item.episodeKey === existingSpruce.episodeKey
+                  ? { ...item, localMdFilename: written.filename }
+                  : item
+              )
+            )
           );
         }
       }

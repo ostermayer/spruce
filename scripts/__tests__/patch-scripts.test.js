@@ -17,7 +17,23 @@ const AUDIO_SCRIPT = path.join(SCRIPTS_DIR, 'patch-expo-audio-voice-boost.js');
 const JSI_SCRIPT = path.join(SCRIPTS_DIR, 'patch-expo-jsi-swift62.js');
 const PRISTINE_TAP = path.join(SCRIPTS_DIR, 'vendor', 'expo-audio-58.0.12', 'AudioTapProcessor.m');
 const { MARKER, TAP_PROCESSOR_EDITS } = require('../expo-audio-voice-boost/tapProcessorEdits');
+const {
+  AUDIO_PLAYER_SWIFT_MARKER,
+  AUDIO_PLAYER_SWIFT_V1_MARKER,
+  AUDIO_PLAYER_SWIFT_EDITS,
+  AUDIO_PLAYER_SWIFT_UPGRADE_V1_EDITS,
+} = require('../expo-audio-voice-boost/audioPlayerSwiftEdits');
+const {
+  BASE_AUDIO_PLAYER_KT_MARKER,
+  BASE_AUDIO_PLAYER_KT_EDITS,
+} = require('../expo-audio-voice-boost/baseAudioPlayerKtEdits');
 const { VOICE_BOOST_DSP_C } = require('../expo-audio-voice-boost/voiceBoostDsp');
+const {
+  BASE_AUDIO_PLAYER_KT_RELATIVE,
+  patchAudioPlayerSwift,
+  patchBaseAudioPlayerKt,
+  patchExpoAudio,
+} = require('../patch-expo-audio-voice-boost');
 const { PATCH_FROM, PATCH_TO } = require('../patch-expo-jsi-swift62');
 
 const JSI_RELATIVE = path.join('apple', 'Sources', 'ExpoModulesJSI', 'Runtime', 'Values', 'JavaScriptObject.swift');
@@ -37,12 +53,54 @@ function makePackage(version, relativeFile, contents) {
   return dir;
 }
 
-function makeExpoAudio(contents, version = '58.0.12') {
-  return makePackage(version, path.join('ios', 'AudioTapProcessor.m'), contents);
+function pristineFromEdits(edits, wrapperHeader = '', wrapperFooter = '') {
+  return [wrapperHeader, ...edits.map((e) => e.anchor), wrapperFooter].filter(Boolean).join('\n');
+}
+
+const PRISTINE_AUDIO_PLAYER_SWIFT = pristineFromEdits(
+  AUDIO_PLAYER_SWIFT_EDITS,
+  '',
+  '  public override func sharedObjectWillRelease() {}\n}\n'
+);
+
+const PRISTINE_BASE_AUDIO_PLAYER_KT = pristineFromEdits(
+  BASE_AUDIO_PLAYER_KT_EDITS,
+  '',
+  '}\n'
+);
+
+function makeExpoAudio(
+  tapContents,
+  version = '58.0.12',
+  {
+    swiftContents = PRISTINE_AUDIO_PLAYER_SWIFT,
+    ktContents = PRISTINE_BASE_AUDIO_PLAYER_KT,
+  } = {}
+) {
+  const dir = makePackage(version, path.join('ios', 'AudioTapProcessor.m'), tapContents);
+  if (swiftContents !== null) {
+    const swiftFile = path.join(dir, 'ios', 'AudioPlayer.swift');
+    fs.mkdirSync(path.dirname(swiftFile), { recursive: true });
+    fs.writeFileSync(swiftFile, swiftContents);
+  }
+  if (ktContents !== null) {
+    const ktFile = path.join(dir, BASE_AUDIO_PLAYER_KT_RELATIVE);
+    fs.mkdirSync(path.dirname(ktFile), { recursive: true });
+    fs.writeFileSync(ktFile, ktContents);
+  }
+  return dir;
 }
 
 function tapFile(dir) {
   return path.join(dir, 'ios', 'AudioTapProcessor.m');
+}
+
+function swiftPlayerFile(dir) {
+  return path.join(dir, 'ios', 'AudioPlayer.swift');
+}
+
+function ktBasePlayerFile(dir) {
+  return path.join(dir, BASE_AUDIO_PLAYER_KT_RELATIVE);
 }
 
 function run(script, dir) {
@@ -85,7 +143,7 @@ describe('patch-expo-audio-voice-boost (NAT-06)', () => {
     }
   });
 
-  for (const older of ['PINE_VOICE_BOOST_DSP_V4', 'PINE_VOICE_BOOST_DSP_V5']) {
+  for (const older of ['PINE_VOICE_BOOST_DSP_V4', 'PINE_VOICE_BOOST_DSP_V5', 'PINE_VOICE_BOOST_DSP_V6']) {
     it(`replaces an older patch (${older}) with upstream plus the current edits`, () => {
       const dir = makeExpoAudio(`// ${older} — older Spruce patch\nint legacy;\n`);
       const result = run(AUDIO_SCRIPT, dir);
@@ -146,6 +204,72 @@ describe('patch-expo-audio-voice-boost (NAT-06)', () => {
     );
     assert.equal(result.status, 0, result.stderr);
   });
+
+  it('patches AudioPlayer.swift and BaseAudioPlayer.kt idempotently and fails loudly on anchor drift', () => {
+    const dir = makeExpoAudio(fs.readFileSync(PRISTINE_TAP, 'utf8'));
+    const first = patchExpoAudio(dir);
+    assert.match(first, new RegExp(MARKER));
+    assert.match(first, new RegExp(AUDIO_PLAYER_SWIFT_MARKER));
+    assert.match(first, new RegExp(BASE_AUDIO_PLAYER_KT_MARKER));
+
+    const swiftPatched = fs.readFileSync(swiftPlayerFile(dir), 'utf8');
+    assert.ok(swiftPatched.includes('syncNowPlayingIfNeeded'));
+    assert.ok(swiftPatched.includes('useFreshTime: true'));
+    assert.ok(swiftPatched.includes('self.resetNowPlayingSyncState()'));
+    assert.ok(swiftPatched.includes('else if !useFreshTime, let extrapolated = expectedElapsed'));
+    assert.ok(swiftPatched.includes('try? AVAudioSession.sharedInstance().setActive(true)'));
+    assert.ok(swiftPatched.includes('ref.publisher(for: \\.timeControlStatus)'));
+    assert.ok(swiftPatched.includes('AVPlayerItemTimeJumped'));
+
+    // Upgrading an already-V1-patched AudioPlayer.swift must match pristine -> V2 byte-for-byte
+    const v1Synthetic = [
+      ...AUDIO_PLAYER_SWIFT_UPGRADE_V1_EDITS.map((e) => e.anchor),
+    ].join('\n');
+    assert.ok(v1Synthetic.includes(AUDIO_PLAYER_SWIFT_V1_MARKER));
+    const v1Dir = makeExpoAudio(fs.readFileSync(PRISTINE_TAP, 'utf8'), '58.0.12', {
+      swiftContents: v1Synthetic,
+    });
+    const upgraded = patchAudioPlayerSwift(v1Dir);
+    assert.match(upgraded, new RegExp(`Applied ${AUDIO_PLAYER_SWIFT_MARKER}`));
+    const upgradedSwift = fs.readFileSync(swiftPlayerFile(v1Dir), 'utf8');
+    assert.ok(upgradedSwift.includes(AUDIO_PLAYER_SWIFT_MARKER));
+    assert.ok(upgradedSwift.includes('self.syncNowPlayingIfNeeded(useFreshTime: true)'));
+    assert.ok(upgradedSwift.includes('self.resetNowPlayingSyncState()'));
+
+    const ktPatched = fs.readFileSync(ktBasePlayerFile(dir), 'utf8');
+    assert.ok(ktPatched.includes('protected fun stopUpdating()'));
+    assert.ok(ktPatched.includes('startUpdateLoop()'));
+    assert.equal(ktPatched.includes('import kotlinx.coroutines.flow.onStart'), false);
+
+    const swiftBefore = sha256(swiftPlayerFile(dir));
+    const ktBefore = sha256(ktBasePlayerFile(dir));
+    const second = patchExpoAudio(dir);
+    assert.match(second, /AudioPlayer\.swift already has/);
+    assert.match(second, /BaseAudioPlayer\.kt already has/);
+    assert.equal(sha256(swiftPlayerFile(dir)), swiftBefore);
+    assert.equal(sha256(ktBasePlayerFile(dir)), ktBefore);
+
+    const brokenSwiftDir = makeExpoAudio(fs.readFileSync(PRISTINE_TAP, 'utf8'), '58.1.0', {
+      swiftContents: 'import ExpoModulesCore\n// upstream changed\n',
+    });
+    assert.throws(() => patchAudioPlayerSwift(brokenSwiftDir), /anchors no longer match/);
+
+    const brokenKtDir = makeExpoAudio(fs.readFileSync(PRISTINE_TAP, 'utf8'), '58.1.0', {
+      ktContents: 'package expo.modules.audio\n// upstream changed\n',
+    });
+    assert.throws(() => patchBaseAudioPlayerKt(brokenKtDir), /anchors no longer match/);
+  });
+
+  it('keeps the real node_modules/expo-audio package patched cleanly and idempotently', () => {
+    const realPkg = path.join(__dirname, '..', '..', 'node_modules', 'expo-audio');
+    const first = run(AUDIO_SCRIPT, realPkg);
+    assert.equal(first.status, 0, first.stderr);
+    const second = run(AUDIO_SCRIPT, realPkg);
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stdout, new RegExp(`already has ${MARKER}`));
+    assert.match(second.stdout, new RegExp(`already has ${AUDIO_PLAYER_SWIFT_MARKER}`));
+    assert.match(second.stdout, new RegExp(`already has ${BASE_AUDIO_PLAYER_KT_MARKER}`));
+  });
 });
 
 describe('Voice Boost DSP non-finite guard (NAT-12)', () => {
@@ -199,6 +323,63 @@ int main(void) {
     assert.equal(build.status, 0, build.stderr);
     const result = spawnSync(binary, [], { encoding: 'utf8' });
     assert.equal(result.status, 0, `harness exit ${result.status}`);
+    assert.equal(result.stdout.trim(), 'ok');
+  });
+
+  it('uses linear-domain peak follower with zero per-sample log10f/powf and exact 4:1 cut above -6 dBFS', { skip: !hasTool('xcrun', ['--find', 'clang']) }, () => {
+    const peakFnMatch = VOICE_BOOST_DSP_C.match(
+      /static inline float pinePeakProtectionGain[\s\S]*?\n\}/
+    );
+    assert.ok(peakFnMatch, 'pinePeakProtectionGain function not found');
+    assert.equal(peakFnMatch[0].includes('log10f'), false, 'pinePeakProtectionGain must not call log10f');
+    assert.equal(peakFnMatch[0].includes('powf'), false, 'pinePeakProtectionGain must not call powf');
+
+    const peakHarness = `
+#include <CoreAudio/CoreAudioTypes.h>
+#include <CoreMedia/CMBase.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+${VOICE_BOOST_DSP_C}
+int main(void) {
+  PineVoiceBoostDSP dsp;
+  pineInitVoiceBoostDSP(&dsp, 48000.0);
+
+  // Below -6 dBFS (0.501187f): gain must stay exact unity 1.0f
+  for (int i = 0; i < 4800; i++) {
+    float g = pinePeakProtectionGain(&dsp, 0.35f);
+    if (g != 1.0f) return 2;
+  }
+
+  // At 0 dBFS (1.0f): 4:1 compression above -6 dBFS -> -4.5 dB cut = 10^(-4.5/20) ~= 0.595662f
+  float g = 1.0f;
+  for (int i = 0; i < 4800; i++) {
+    g = pinePeakProtectionGain(&dsp, 1.0f);
+    if (!isfinite(g) || g <= 0.0f || g > 1.0f) return 3;
+  }
+  float expected = powf(10.0f, -4.5f / 20.0f);
+  if (fabsf(g - expected) > 0.001f) {
+    fprintf(stderr, "expected %.6f got %.6f\\n", expected, g);
+    return 4;
+  }
+
+  // Silence decay must flush denormals cleanly to 0 and restore unity gain
+  for (int i = 0; i < 48000 * 5; i++) {
+    g = pinePeakProtectionGain(&dsp, 0.0f);
+  }
+  if (g != 1.0f || dsp.peakEnvLinear != 0.0f) return 5;
+  printf("ok\\n");
+  return 0;
+}
+`;
+    const dir = scratchDir();
+    const source = path.join(dir, 'peak.c');
+    const binary = path.join(dir, 'peak');
+    fs.writeFileSync(source, peakHarness);
+    const build = spawnSync('xcrun', ['clang', '-Wall', '-Werror', '-o', binary, source], { encoding: 'utf8' });
+    assert.equal(build.status, 0, build.stderr);
+    const result = spawnSync(binary, [], { encoding: 'utf8' });
+    assert.equal(result.status, 0, `peak harness exit ${result.status}: ${result.stderr}`);
     assert.equal(result.stdout.trim(), 'ok');
   });
 });
