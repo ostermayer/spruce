@@ -65,8 +65,8 @@ All code written and systems developed across Spruce — app features, native mo
 ### Required adversarial reviewers (in parallel)
 
 1. **Gemini 4 Carbon (`gemini-4-carbon-high`)** — native swarm adversarial reviewer (spawn via swarm `add` with `model: "gemini-4-carbon-high"` and `workspace: "inherit"`, or interactively via Herdr `hc` template `pi-carbon` with explicit read-only instructions).
-2. **GPT-6.2-Astra (`gpt-6.2-astra`, `xhigh`) via Codex CLI** — read-only Codex adversarial reviewer:
-   - Model & effort: `-m gpt-6.2-astra -c model_reasoning_effort="xhigh"`
+2. **GPT-6.3-Astra (`gpt-6.3-astra`, `xhigh`) via Codex CLI** — read-only Codex adversarial reviewer:
+   - Model & effort: `-m gpt-6.3-astra -c model_reasoning_effort="xhigh"`
    - Enforce read-only full-repo access via `-s read-only -C "$REPO" --ephemeral -o "$SCRATCH/astra/answer.md"`, piping the review brief on stdin (`- < "$SCRATCH/brief/review-brief.md"`). Never pass `--add-dir` on read-only reviews (it grants write access).
 3. **DeepSeek V4.1 Flash via `pi-durable`** — open-source flash reviewer:
    - Primary route: `--route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017`
@@ -77,16 +77,16 @@ All code written and systems developed across Spruce — app features, native mo
 
 ### Cost & model guardrail
 
-- **Never use `qwen4max` (`Qwen/Qwen4-Max`)** or other expensive frontier third-party models on `pi-durable`. Stick strictly to the approved reviewers above (`gemini-4-carbon-high`, Codex `gpt-6.2-astra` `xhigh`, and the open-source flash models on `pi-durable`).
+- **Never use `qwen4max` (`Qwen/Qwen4-Max`)** or other expensive frontier third-party models on `pi-durable`. Stick strictly to the approved reviewers above (`gemini-4-carbon-high`, Codex `gpt-6.3-astra` `xhigh`, and the open-source flash models on `pi-durable`).
 
 ### Full codebase access rule (MANDATORY)
 
 Every external reviewer (Codex CLI and `pi-durable`) MUST be run with read/search access to the **entire repository codebase** — never starve a reviewer with a context-less diff snippet alone, even when the review prompt focuses on a specific diff, PR, or subsystem.
 
-- **Codex CLI (`gpt-6.2-astra`, `xhigh`):** Run `codex exec -m gpt-6.2-astra -c model_reasoning_effort="xhigh" -s read-only -C "$REPO" --ephemeral -o "$SCRATCH/astra/answer.md" - < "$SCRATCH/brief/review-brief.md"`. `-C "$REPO"` anchors Astra at the full repository root so it can read callers, types, tests, and `git diff` directly inside a strict read-only sandbox, while `-o` writes the final review markdown cleanly under `/Volumes/WT/scratch/spruce/<task>/` outside the repo.
+- **Codex CLI (`gpt-6.3-astra`, `xhigh`):** Run `codex exec -m gpt-6.3-astra -c model_reasoning_effort="xhigh" -s read-only -C "$REPO" --ephemeral -o "$SCRATCH/astra/answer.md" - < "$SCRATCH/brief/review-brief.md"`. `-C "$REPO"` anchors Astra at the full repository root so it can read callers, types, tests, and `git diff` directly inside a strict read-only sandbox, while `-o` writes the final review markdown cleanly under `/Volumes/WT/scratch/spruce/<task>/` outside the repo.
 - **Verified `pi-durable` CLI entrypoint:** Run `node ~/.pi/agent/durable/run.mjs` (backed by `@earendil-works/pi-durable`; there is no standalone `pi-durable` binary on `PATH`). It supervises `durable/review.mjs`, persists requests/tool calls to SQLite for crash-safe retries, and writes the final JSON result (extractable via `jq -r .text <out>`) to `--out`.
 - **Mandatory `pi-durable` tools & roots:** Always pass `--tools read,grep,find,ls` (without `--tools`, `pi-durable` gives the model no tools at all) and set the working directory and first `--root` to the full repository root (the first `--root` sets `ScopedEnv`'s `cwd` and relative-path anchor so the reviewer can trace callers, types, schemas, tests, and cross-module invariants). Pass a second `--root` for a scratch folder holding the review brief and diff patches when needed. Optional `--min-tool-calls <n>` enforces a reading floor before accepting an answer.
-- **Thinking levels:** Use `--thinking high` (or `--thinking max`) on `pi-durable` (`durable/review.mjs` exits `64` if the requested level is not mapped in the model's `thinkingLevelMap`), and `-c model_reasoning_effort="xhigh"` on Codex `gpt-6.2-astra`.
+- **Thinking levels:** Use `--thinking high` (or `--thinking max`) on `pi-durable` (`durable/review.mjs` exits `64` if the requested level is not mapped in the model's `thinkingLevelMap`), and `-c model_reasoning_effort="xhigh"` on Codex `gpt-6.3-astra`.
 - **Session & scratch placement:** Keep `--session` and `--out` / `-o` under `/Volumes/WT/scratch/spruce/<task>/` **outside** every `--root` directory (so tools cannot read session SQLite logs, git never sees them, and the main disk does not fill up). Use a fresh `--session` directory per `pi-durable` review job.
 - **Secrets & context hygiene:** `pi-durable`'s `read` and `ls` tools do not apply `.gitignore` — keep `.env` and secret files out of every `--root`. `pi-durable` does not load Pi extensions, skills, or `AGENTS.md`, so put any required review context directly in the brief.
 - **Background execution:** For long parallel runs, launch `codex exec` and `node ~/.pi/agent/durable/run.mjs` in parallel (or inside background Herdr terminals `hc run --bg --name <name> --cwd "<repo-root>" ...`) so you stay reachable while all four reviewers work in parallel.
@@ -97,9 +97,9 @@ Every external reviewer (Codex CLI and `pi-durable`) MUST be run with read/searc
 REPO="/Users/Dan/spruce podcast player"
 SCRATCH="/Volumes/WT/scratch/spruce/review-<task>"
 
-# GPT-6.2-Astra (xhigh) via Codex CLI (read-only sandbox, full repository access)
+# GPT-6.3-Astra (xhigh) via Codex CLI (read-only sandbox, full repository access)
 codex exec \
-  -m gpt-6.2-astra \
+  -m gpt-6.3-astra \
   -c model_reasoning_effort="xhigh" \
   -s read-only \
   -C "$REPO" \
@@ -133,7 +133,7 @@ node ~/.pi/agent/durable/run.mjs \
 
 - All reviewers run **read-only** and adversarially, hunting for concrete bugs, race conditions, data loss, security/privacy leaks, merge regressions, and App Store Review traps — every finding must include exact `file:line` citations and a severity level (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`).
 - Verify every reported finding directly against source files before acting; fix every confirmed issue cleanly and discard false positives.
-- **Tie-breaker rule:** If there is ever a continuing disagreement between the external reviewers (`GPT-6.2-Astra`, `DeepSeek V4.1 Flash`, `zai-org/GLM-5.3-Flash`) and Neon (`gemini-4-neon-*`), **Gemini 4 Carbon (`gemini-4-carbon-high`) breaks the tie** (give Carbon both positions and the exact `file:line` context, and follow Carbon's ruling).
+- **Tie-breaker rule:** If there is ever a continuing disagreement between the external reviewers (`GPT-6.3-Astra`, `DeepSeek V4.1 Flash`, `zai-org/GLM-5.3-Flash`) and Neon (`gemini-4-neon-*`), **Gemini 4 Carbon (`gemini-4-carbon-high`) breaks the tie** (give Carbon both positions and the exact `file:line` context, and follow Carbon's ruling).
 - Verify fixes before declaring any task done:
 
 ```bash
