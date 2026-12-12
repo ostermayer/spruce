@@ -118,6 +118,12 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 > 2. Use Archive Podcasts or Archive Latest Unplayed Episodes, or remove archived copies with Delete Entire Archive.
 >
 > Voice search uses on-device speech recognition only; microphone and speech recognition permissions are requested only if the user taps the microphone button. Notifications are optional and requested only if enabled in Settings. Spruce does not access the Photo Library or Face ID (those static Info.plist strings are only present because bundled framework dependencies reference Photos and LocalAuthentication symbols, and neither permission prompt is ever shown). The app has no user-generated content, ads, analytics, or tracking.
+>
+> Advertising: Spruce contains no advertising. It has no ad SDK, does not link AdSupport, AppTrackingTransparency or AdServices, and never reads the advertising identifier. The words "Ad" and "Skip Ad" in the app belong to Smart Skip, an optional feature that lets listeners skip sponsor segments inside podcast episodes. Those sponsor segments are part of the publishers' own audio from public RSS feeds. Spruce does not insert, serve, sell or earn money from them.
+
+### Age Rating: Advertising = No
+
+On 2026-12-12 Apple's automated scan stopped review of 1.0.0 (build 4). It said the app "may include advertising" while the Age Rating answer was "No". The scan most likely matched the Smart Skip strings ("Skip Ad", "Smart Skip (Ads)", "Skipped Ad"). Keep the answer **No**. Reply to the message to confirm, and keep the Advertising paragraph above in the App Review Information notes.
 
 ## 9. Build and upload
 
