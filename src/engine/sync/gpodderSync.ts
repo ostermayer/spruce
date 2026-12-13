@@ -20,13 +20,20 @@ import {
   Podcast,
   SyncEpisodeAction,
 } from '../../models/types';
-import { buildBasicAuthHeader, normalizeFeedUrl } from '../utils/formatters';
 import {
+  buildBasicAuthHeader,
+  isImportedMediaFeedUrl,
+  normalizeFeedUrl,
+} from '../utils/formatters';
+import {
+  backupPodcastRecord,
+  MAX_TIME_AHEAD_MS,
   normalizeBackupEpisodeState,
   normalizeBackupPlaylist,
   normalizeBackupPodcast,
   normalizeBackupSettings,
 } from './backupValidation';
+import { hasUserEpisodeState } from './pearSyncModel';
 
 export interface GPodderSubscriptionDelta {
   add: string[];
@@ -554,6 +561,102 @@ export function planRemoteAdds(
   return [...planned];
 }
 
+/**
+ * Where a show added by an incremental gPodder pull starts its "Newest only" backlog: the
+ * previous sync, because the server sends only URLs and the add happened after that.
+ * Undefined ("now") for the first pull, which is a library import like OPML, and for a
+ * missing or future previous sync time.
+ */
+export function gpodderAddSubscribedAt(
+  account: Pick<GPodderSyncConfig, 'lastSubscriptionsTimestamp' | 'lastSyncedAt'>,
+  nowMs: number
+): number | undefined {
+  // A restored account can hold any value here: only a real past time anchors.
+  const { lastSyncedAt } = account;
+  const isIncremental = isPositiveTime(account.lastSubscriptionsTimestamp);
+  return isIncremental && isPositiveTime(lastSyncedAt) && lastSyncedAt <= nowMs
+    ? lastSyncedAt
+    : undefined;
+}
+
+/** A gPodder add that failed; the next sync retries it from the same backlog anchor. */
+export interface GPodderPendingAdd {
+  feedUrl: string;
+  /** Missing in the URL-only format older builds stored: the retry takes the current anchor. */
+  backlogAnchor?: number;
+}
+
+function isPositiveTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * Stored pending adds of one account. URLs stay a plain list, so an older build still reads
+ * them; anchors sit beside them by URL.
+ */
+export function serializeGPodderPendingAdds(
+  identityKey: string,
+  adds: readonly GPodderPendingAdd[]
+): string {
+  const anchors: Record<string, number> = {};
+  for (const add of adds) {
+    if (isPositiveTime(add.backlogAnchor)) anchors[add.feedUrl] = add.backlogAnchor;
+  }
+  return JSON.stringify({ identity: identityKey, urls: adds.map((add) => add.feedUrl), anchors });
+}
+
+/** Reads both the URL-only format of older builds and the one with anchors. */
+export function parseGPodderPendingAdds(stored: unknown, identityKey: string): GPodderPendingAdd[] {
+  if (!stored || typeof stored !== 'object') return [];
+  const { identity, urls, anchors } = stored as Record<string, unknown>;
+  if (identity !== identityKey || !Array.isArray(urls)) return [];
+  const anchorByUrl =
+    anchors && typeof anchors === 'object' ? (anchors as Record<string, unknown>) : {};
+  return urls
+    .filter((url): url is string => typeof url === 'string')
+    .map((feedUrl) => {
+      const anchor = anchorByUrl[feedUrl];
+      return isPositiveTime(anchor) ? { feedUrl, backlogAnchor: anchor } : { feedUrl };
+    });
+}
+
+/**
+ * `planRemoteAdds` with each add's backlog anchor. Only a retry that no local unsubscribe
+ * cancelled keeps its stored anchor; a fresh add of the same URL takes the current one.
+ */
+export function planAnchoredRemoteAdds(
+  pendingAdds: readonly GPodderPendingAdd[],
+  pulledAdds: string[],
+  removedFeedUrls: string[],
+  localRemovedFeedUrls: string[],
+  currentAnchor: number | undefined
+): GPodderPendingAdd[] {
+  const locallyRemoved = new Set(localRemovedFeedUrls.map(normalizeFeedUrl));
+  const retries = pendingAdds.filter((add) => !locallyRemoved.has(normalizeFeedUrl(add.feedUrl)));
+  const retryUrls = retries.map((add) => add.feedUrl);
+  const planned = planRemoteAdds(retryUrls, pulledAdds, removedFeedUrls);
+  return withBacklogAnchors(planned, retries, currentAnchor);
+}
+
+/** Each planned add with its backlog anchor: a retry keeps the one it was first tried with. */
+export function withBacklogAnchors(
+  planned: readonly string[],
+  pendingAdds: readonly GPodderPendingAdd[],
+  currentAnchor: number | undefined
+): GPodderPendingAdd[] {
+  const stored = new Map<string, number>();
+  for (const add of pendingAdds) {
+    if (isPositiveTime(add.backlogAnchor)) {
+      stored.set(normalizeFeedUrl(add.feedUrl), add.backlogAnchor);
+    }
+  }
+  const fallback = isPositiveTime(currentAnchor) ? currentAnchor : undefined;
+  return planned.map((feedUrl) => ({
+    feedUrl,
+    backlogAnchor: stored.get(normalizeFeedUrl(feedUrl)) ?? fallback,
+  }));
+}
+
 /** Single-flight wrapper: a call while a run is in flight joins that run. */
 export function createSingleFlight<T>(): (task: () => Promise<T>) => Promise<T> {
   let inFlight: Promise<T> | null = null;
@@ -589,6 +692,8 @@ export interface PineBackupPayload {
     playedAt?: number;
     isStarred: boolean;
     bookmarks: Episode['bookmarks'];
+    /** The state's sync revision, so a restore never beats a newer peer state. */
+    updatedAt?: number;
   }>;
 }
 
@@ -601,8 +706,10 @@ export function serializePineBackup(
   playlists: Playlist[],
   pendingStates: PineBackupEpisodeState[] = []
 ): string {
+  // As in the cloud backup, imported media stay on this device.
   const feedUrlByPodcastId = new Map<string, string>();
   for (const p of podcasts) {
+    if (p.isImportedMedia || isImportedMediaFeedUrl(p.feedUrl)) continue;
     feedUrlByPodcastId.set(p.id, normalizeFeedUrl(p.feedUrl));
   }
 
@@ -619,25 +726,11 @@ export function serializePineBackup(
     },
   };
 
-  const sanitizedPodcasts = podcasts
-    .filter((p) => !p.isImportedMedia)
-    .map((p) => ({
-      ...p,
-      feedUrl: normalizeFeedUrl(p.feedUrl),
-      settings: {
-        ...p.settings,
-        hasPassword: false,
-      },
-    }));
+  const sanitizedPodcasts = podcasts.filter((p) => !p.isImportedMedia).map(backupPodcastRecord);
 
+  // The same filter as the cloud backup, so an explicit Mark Unplayed is kept.
   const episodeStates: PineBackupEpisodeState[] = episodes
-    .filter(
-      (ep) =>
-        ep.positionMs > 0 ||
-        ep.isPlayed ||
-        ep.isStarred ||
-        ep.bookmarks.length > 0
-    )
+    .filter(hasUserEpisodeState)
     .map((ep) => ({
       podcastFeedUrl: feedUrlByPodcastId.get(ep.podcastId) ?? '',
       guid: ep.guid,
@@ -648,13 +741,14 @@ export function serializePineBackup(
       playedAt: ep.playedAt,
       isStarred: ep.isStarred,
       bookmarks: ep.bookmarks,
+      updatedAt: ep.updatedAt,
     }))
     .filter((s) => Boolean(s.podcastFeedUrl));
   const liveKeys = new Set(episodeStates.map((st) => `${st.podcastFeedUrl}::${st.guid}`));
   // States still waiting for their episode (or show) to appear must survive a re-export.
   for (const pending of pendingStates) {
     const feedUrl = normalizeFeedUrl(pending.podcastFeedUrl);
-    if (liveKeys.has(`${feedUrl}::${pending.guid}`)) continue;
+    if (isImportedMediaFeedUrl(feedUrl) || liveKeys.has(`${feedUrl}::${pending.guid}`)) continue;
     episodeStates.push({ ...pending, podcastFeedUrl: feedUrl });
   }
 
@@ -675,7 +769,7 @@ export function serializePineBackup(
  * Validates every required top-level and nested structure before restore begins
  * so truncated or malformed backup files NEVER partially mutate the database.
  */
-export function parsePineBackup(jsonText: string): PineBackupPayload {
+export function parsePineBackup(jsonText: string, nowMs = Date.now()): PineBackupPayload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
@@ -702,7 +796,7 @@ export function parsePineBackup(jsonText: string): PineBackupPayload {
   }
 
   const podcasts = obj.podcasts.map((p) => {
-    const normalized = normalizeBackupPodcast(p);
+    const normalized = normalizeBackupPodcast(p, nowMs);
     if (!normalized) throw new Error('Backup contains an invalid podcast entry.');
     return normalized;
   });
@@ -714,7 +808,11 @@ export function parsePineBackup(jsonText: string): PineBackupPayload {
   const episodeStates = obj.episodeStates.map((st) => {
     const normalized = normalizeBackupEpisodeState(st);
     if (!normalized) throw new Error('Backup contains an invalid episode state entry.');
-    return normalized;
+    // Keep a plausible revision, so the restore does not stamp the state as newest.
+    const updatedAt = (st as { updatedAt?: unknown }).updatedAt;
+    return isPositiveTime(updatedAt) && updatedAt <= nowMs + MAX_TIME_AHEAD_MS
+      ? { ...normalized, updatedAt }
+      : normalized;
   });
 
   return {

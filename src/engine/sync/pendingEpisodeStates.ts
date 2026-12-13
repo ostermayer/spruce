@@ -6,7 +6,7 @@
  */
 
 import { Episode } from '../../models/types';
-import { normalizeFeedUrl } from '../utils/formatters';
+import { isImportedMediaFeedUrl, normalizeFeedUrl } from '../utils/formatters';
 import { BackupEpisodeState, normalizeBackupEpisodeState } from './backupValidation';
 import {
   applyRemoteActions,
@@ -64,12 +64,16 @@ export function partitionEpisodeStates<S extends { podcastFeedUrl: string; guid:
   return { apply, pending };
 }
 
-/** Validates states read from a backup file; malformed entries are dropped. */
+/**
+ * Validates states read from a backup file; malformed entries are dropped. So are imported
+ * media, which an older backup may carry: they are local files, so the restore neither applies
+ * them nor keeps them pending.
+ */
 export function normalizeRestoredStates(raw: unknown[]): RestoredEpisodeState[] {
   const states: RestoredEpisodeState[] = [];
   for (const entry of raw) {
     const state = normalizeBackupEpisodeState(entry);
-    if (!state) continue;
+    if (!state || isImportedMediaFeedUrl(state.podcastFeedUrl)) continue;
     const updatedAt = (entry as { updatedAt?: unknown }).updatedAt;
     states.push(typeof updatedAt === 'number' ? { ...state, updatedAt } : state);
   }
@@ -197,11 +201,17 @@ export function prunePendingStates(
   return [...fresh.filter((p) => p.source === 'restore'), ...gpodder];
 }
 
-/** Restored states still waiting for their episode, for backup snapshots. */
+/**
+ * Restored states still waiting for their episode, for backup snapshots (JSON and cloud). A
+ * state with no revision of its own keeps the one it was given, so a later restore of that
+ * backup does not stamp it newer than a peer's state.
+ */
 export function pendingRestoreStates(pending: PendingEpisodeState[]): RestoredEpisodeState[] {
-  return pending
-    .map((p) => p.restore)
-    .filter((st): st is RestoredEpisodeState => Boolean(st));
+  const states: RestoredEpisodeState[] = [];
+  for (const p of pending) {
+    if (p.restore) states.push({ ...p.restore, updatedAt: p.restore.updatedAt ?? p.revision });
+  }
+  return states;
 }
 
 function applyPendingRestores(

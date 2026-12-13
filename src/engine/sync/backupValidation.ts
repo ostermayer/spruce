@@ -19,8 +19,23 @@ import { normalizeFeedUrl, stableId } from '../utils/formatters';
 
 type JsonRecord = Record<string, unknown>;
 
+/**
+ * A show as a backup (JSON or cloud) carries it: a normalized feed URL, no password flag, and
+ * no local-only field. `awaitingFirstEpisodes` describes this device's rows only.
+ */
+export function backupPodcastRecord(podcast: Podcast): Podcast {
+  const { awaitingFirstEpisodes, ...shared } = podcast;
+  return {
+    ...shared,
+    feedUrl: normalizeFeedUrl(podcast.feedUrl),
+    settings: { ...podcast.settings, hasPassword: false },
+  };
+}
+
 const DEFAULT_PLAYLIST_ICON = 'list';
 const DEFAULT_PLAYLIST_SORT: Playlist['sortOrder'] = 'newest_first';
+/** A stored time later than this past now is a wrong clock or a hand edit. */
+export const MAX_TIME_AHEAD_MS = 24 * 60 * 60 * 1000;
 
 function isRecord(value: unknown): value is JsonRecord {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -100,12 +115,27 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
 }
 
+/**
+ * A restored show's membership time, kept so an older Pear tombstone cannot remove the show
+ * again. Only a finite time above 0, from its subscribe time up to a day past the restore,
+ * is kept.
+ */
+export function restoredPeerSubscribedAt(
+  value: unknown,
+  subscribedAt: number,
+  nowMs: number
+): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  return value >= subscribedAt && value <= nowMs + MAX_TIME_AHEAD_MS ? value : undefined;
+}
+
 /** Fills every NOT NULL podcast column; returns null when the feed URL or title is missing. */
-export function normalizeBackupPodcast(raw: unknown): Podcast | null {
+export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcast | null {
   if (!isRecord(raw) || typeof raw.feedUrl !== 'string' || typeof raw.title !== 'string') {
     return null;
   }
   const feedUrl = raw.feedUrl;
+  const subscribedAt = numberOr(raw.subscribedAt, 0);
   return {
     ...(raw as unknown as Podcast),
     id: stringOr(raw.id, stableId('pod', normalizeFeedUrl(feedUrl))),
@@ -118,7 +148,8 @@ export function normalizeBackupPodcast(raw: unknown): Podcast | null {
     explicit: raw.explicit === true,
     isImportedMedia: raw.isImportedMedia === true,
     lastRefreshedAt: numberOr(raw.lastRefreshedAt, 0),
-    subscribedAt: numberOr(raw.subscribedAt, 0),
+    subscribedAt,
+    peerSubscribedAt: restoredPeerSubscribedAt(raw.peerSubscribedAt, subscribedAt, nowMs),
     updatedAt: numberOr(raw.updatedAt, 0),
     settings: normalizeAgainstDefaults(DEFAULT_PODCAST_SETTINGS, raw.settings),
   };

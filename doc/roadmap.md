@@ -102,6 +102,7 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 
 | Area | Item |
 |---|---|
+| Client | A stale gPodder removal unsubscribes a show the listener subscribed to again later, and writes a fresh Pear tombstone. The removal path predates ADR-038. |
 | Backend | Smart Skip sampled audio hashes can be poisoned through an attacker-owned feed (needs a full-file hash, v2). |
 | Backend | App Store refunds (handled since 2026-12-09, ADR-033, ordered by `signedDate`): the debit stops at the balance, so credit held by a running job can come back; a purchase refunded before any claim and later reversed is claimable, but the app already finished it. |
 | Backend | BTCPay invoice metadata matches the wallet by a 16-hex `walletHashPrefix`. A key ground to collide with a victim's prefix could claim that victim's invoice if its id leaked. Top-up markers now use a full owner tag; invoices do not. |
@@ -111,10 +112,7 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Backend | `/archive/store` has no per-wallet concurrency limit: one funded wallet can hold both upload slots with slow media (300 s download timeout) or all 8 feed-check slots with slow feeds (15 s each), so other listeners get `ARCHIVE_BUSY`. Add a per-wallet cap (1–2) for uploads and feed checks together. |
 | Backend | Two concurrent archive uploads can both pass the affordability check (wasted upload, no money lost). |
 | Backend | `text/plain` transcripts are not checked for a plausible length. Follower charge tokens are trimmed at 1000. Ad detection is not chunked past about 110k characters. |
-| Client | Queuing a backlog episode does not count as a touch ("Newest only"). |
 | Client | The iTunes-id "Added" match on the Add tab lasts only for the session (component state). |
-| Client | A Pear peer can move `subscribedAt` forward, which moves the backlog line. |
-| Client | Subscriptions added by gPodder and by a full JSON backup restore start their backlog at "now". |
 | Client | Session-only archive playback saves no progress across launches. |
 | Client | A private note keyed locally by its audio path (no GUID, or no feed) whose audio link changes path keeps its old link, as a new path is another note: Retry and backfill fail until the listener deletes the note and captures the episode again (never a double charge). A note with a feed and GUID now takes such a link after a definite `/lookup` miss (ADR-034). Say in the failed note that deleting and capturing again helps. |
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |

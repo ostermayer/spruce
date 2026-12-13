@@ -154,6 +154,23 @@ export function selectEpisodesForAutoDownload(
 }
 
 /**
+ * The first downloads of a new subscription pick as a fresh subscribe now would. An anchored
+ * (gPodder) or restored line still decides what counts as unplayed in the library, but it never
+ * widens this set (ADR-038). Turning on auto-download later keeps the show's own line.
+ */
+export function selectInitialSubscribeDownloads(
+  podcast: Podcast,
+  podcastEpisodes: Episode[],
+  globalSettings: GlobalSettings,
+  nowMs = Date.now()
+): string[] {
+  const asFreshSubscribe = { ...podcast, subscribedAt: Math.max(podcast.subscribedAt, nowMs) };
+  return selectEpisodesForAutoDownload(asFreshSubscribe, podcastEpisodes, globalSettings, undefined, {
+    isInitialSubscribe: true,
+  });
+}
+
+/**
  * Evaluates Smart Playlists that have `autoDownloadMatching: true` enabled
  * and returns un-downloaded episode IDs that should be queued.
  */

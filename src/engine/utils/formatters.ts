@@ -336,6 +336,14 @@ export function normalizeFeedUrl(rawUrl: string): string {
   }
 }
 
+/** The feed URL of the Imported Media show. Its files are local, so no backup carries them. */
+export const IMPORTED_MEDIA_FEED_URL = 'pine://imported-media';
+
+/** The one test for imported media in backups: a legacy backup has no container show. */
+export function isImportedMediaFeedUrl(feedUrl: string): boolean {
+  return normalizeFeedUrl(feedUrl) === normalizeFeedUrl(IMPORTED_MEDIA_FEED_URL);
+}
+
 export function extractCredentialsFromUrl(rawUrl: string): {
   cleanUrl: string;
   username?: string;

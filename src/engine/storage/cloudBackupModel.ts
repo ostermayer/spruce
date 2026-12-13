@@ -16,7 +16,9 @@ import {
   Playlist,
   Podcast,
 } from '../../models/types';
-import { normalizeFeedUrl } from '../utils/formatters';
+import { backupPodcastRecord } from '../sync/backupValidation';
+import { hasUserEpisodeState } from '../sync/pearSyncModel';
+import { isImportedMediaFeedUrl, normalizeFeedUrl } from '../utils/formatters';
 
 export const CLOUD_BACKUP_FILENAME = 'pine_cloud_backup.json';
 /**
@@ -93,11 +95,11 @@ export function buildCloudBackupSnapshot(params: {
   const now = params.nowMs ?? Date.now();
   const cfg = params.settings.cloudBackup ?? DEFAULT_GLOBAL_SETTINGS.cloudBackup;
 
+  // Imported files are local to this device: no backup carries their states.
   const feedUrlByPodcastId = new Map<string, string>();
   for (const p of params.podcasts) {
-    if (!p.isImportedMedia) {
-      feedUrlByPodcastId.set(p.id, normalizeFeedUrl(p.feedUrl));
-    }
+    if (p.isImportedMedia || isImportedMediaFeedUrl(p.feedUrl)) continue;
+    feedUrlByPodcastId.set(p.id, normalizeFeedUrl(p.feedUrl));
   }
 
   const sanitizedSettings: GlobalSettings | undefined = cfg.settings.enabled
@@ -134,30 +136,12 @@ export function buildCloudBackupSnapshot(params: {
     : undefined;
 
   const sanitizedPodcasts: Podcast[] | undefined = cfg.podcasts.enabled
-    ? params.podcasts
-        .filter((p) => !p.isImportedMedia)
-        .map((p) => ({
-          ...p,
-          feedUrl: normalizeFeedUrl(p.feedUrl),
-          settings: {
-            ...p.settings,
-            hasPassword: false,
-          },
-        }))
+    ? params.podcasts.filter((p) => !p.isImportedMedia).map(backupPodcastRecord)
     : undefined;
 
   const liveEpisodeStates: CloudBackupEpisodeState[] | undefined = cfg.episodes.enabled
     ? params.episodes
-        .filter(
-          (ep) =>
-            feedUrlByPodcastId.has(ep.podcastId) &&
-            (ep.positionMs > 0 ||
-              ep.isPlayed ||
-              ep.isStarred ||
-              ep.bookmarks.length > 0 ||
-              // A Mark Unplayed on an older episode leaves only its revision behind.
-              (ep.updatedAt ?? 0) > 0)
-        )
+        .filter((ep) => feedUrlByPodcastId.has(ep.podcastId) && hasUserEpisodeState(ep))
         .map((ep) => ({
           podcastFeedUrl: feedUrlByPodcastId.get(ep.podcastId)!,
           guid: ep.guid,
@@ -221,6 +205,7 @@ function withPendingStates(
   const liveKeys = new Set(live.map((st) => `${st.podcastFeedUrl}::${st.guid}`));
   const extra = pending
     .map((st) => ({ ...st, podcastFeedUrl: normalizeFeedUrl(st.podcastFeedUrl) }))
+    .filter((st) => !isImportedMediaFeedUrl(st.podcastFeedUrl))
     .filter((st) => !liveKeys.has(`${st.podcastFeedUrl}::${st.guid}`));
   return [...live, ...extra];
 }

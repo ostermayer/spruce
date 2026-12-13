@@ -21,16 +21,21 @@ import {
   applyRemoteActions,
   buildPlayedStateActions,
   createSingleFlight,
+  gpodderAddSubscribedAt,
   GPodderRemoteEpisodeAction,
+  parseGPodderPendingAdds,
   parseGPodderTimestamp,
   parsePineBackup,
   performGPodderSync,
+  planAnchoredRemoteAdds,
   planRemoteAdds,
   pruneAcknowledgedActions,
   selectLatestStateActions,
+  serializeGPodderPendingAdds,
   serializePineBackup,
   summarizePineBackup,
   toGPodderPayload,
+  withBacklogAnchors,
 } from '../sync/gpodderSync';
 import {
   bindGPodderSecret,
@@ -39,10 +44,29 @@ import {
 } from '../sync/gpodderCredentials';
 import {
   buildLocalPearSnapshot,
+  membershipSubscribedAt,
   mergeBookmarks,
   mergePearSnapshots,
   PearSyncSnapshot,
 } from '../sync/pearSyncModel';
+import {
+  anchoredSubscribeTimes,
+  buildBacklogIndex,
+  countsAsUnplayed,
+} from '../library/backlog';
+import { MAX_TIME_AHEAD_MS, restoredPeerSubscribedAt } from '../sync/backupValidation';
+import {
+  boundedLearnedTime,
+  isMembershipNotSaved,
+  learnedMembershipTime,
+  raiseMembershipRowFirst,
+  refreshNewEpisodeEffects,
+  restoredArtworkPatch,
+  refreshValidators,
+  restoredShowAnchors,
+  withLiveShowSettings,
+  withPeerSubscribedAt,
+} from '../library/libraryEdits';
 import {
   applyPearEpisodeStates,
   isMergeWinnerApplicable,
@@ -56,8 +80,11 @@ import {
   withUnsubscribeTombstone,
 } from '../sync/libraryState';
 import {
+  applyRestoredState,
   movePendingStatesToFeed,
+  normalizeRestoredStates,
   partitionEpisodeStates,
+  pendingRestoreStates,
   pendingFromGPodderActions,
   pendingFromRestoreStates,
   prunePendingStates,
@@ -76,6 +103,11 @@ import {
   fetchTextWithDeadline,
   parsePodcastFeedXml,
 } from '../parser/feedParser';
+import {
+  selectEpisodesForAutoDownload,
+  selectInitialSubscribeDownloads,
+} from '../downloads/retentionRules';
+import { IMPORTED_MEDIA_FEED_URL } from '../utils/formatters';
 
 const FEED = 'https://feeds.example.com/show.xml';
 const T0 = 1_800_000_000_000;
@@ -187,6 +219,14 @@ describe('Sync revisions (E01, E14, N1)', () => {
     const snap = snapshot('dev_b', {
       podcasts: [makePodcast()],
       episodes: [makeEpisode()],
+    });
+    assert.deepEqual(Object.keys(snap.episodes), []);
+  });
+
+  it('E01: an episode touched only by queuing is not in the Pear snapshot', () => {
+    const snap = snapshot('dev_b', {
+      podcasts: [makePodcast()],
+      episodes: [makeEpisode({ listenerTouchedAt: T0 + 5 })],
     });
     assert.deepEqual(Object.keys(snap.episodes), []);
   });
@@ -366,6 +406,250 @@ describe('Pear apply (E03, E04, E05, E11, E13)', () => {
     assert.deepEqual(merged.subscribedAtToRaise, [{ feedUrl: FEED, subscribedAt: T0 + 500 }]);
   });
 
+  it('E05: a raised re-subscribe time is sent as both subscribe time and revision', () => {
+    const raised = makePodcast({ subscribedAt: T0, peerSubscribedAt: T0 + 500, updatedAt: T0 + 10 });
+    assert.equal(membershipSubscribedAt(raised), T0 + 500);
+    const sub = snapshot('dev_a', { podcasts: [raised] }).subscriptions[FEED];
+    assert.equal(sub.subscribedAt, T0 + 500);
+    assert.equal(sub.updatedAt, T0 + 500);
+    assert.equal(sub.settingsUpdatedAt, T0 + 10);
+    // Once raised, the same peer snapshot raises nothing again.
+    const again = mergePearSnapshots(
+      snapshot('dev_a', { podcasts: [raised] }),
+      snapshot('dev_b', { podcasts: [makePodcast({ subscribedAt: T0 + 500 })] })
+    );
+    assert.deepEqual(again.subscribedAtToRaise, []);
+  });
+
+  it('E05: a tombstone dated between the two subscribe times does not unsubscribe', () => {
+    const raised = makePodcast({ subscribedAt: T0, peerSubscribedAt: T0 + 500 });
+    const merged = mergePearSnapshots(
+      snapshot('dev_a', { podcasts: [raised] }),
+      snapshot('dev_c', { unsubscribedFeeds: { [FEED]: T0 + 300 } })
+    );
+    assert.deepEqual(merged.feedsToUnsubscribe, []);
+  });
+
+  it('E05: a peer time that is not newer leaves the show as it is', () => {
+    const show = makePodcast({ subscribedAt: T0 + 100 });
+    assert.equal(withPeerSubscribedAt(show, T0 + 100), show);
+    assert.equal(withPeerSubscribedAt(show, T0), show);
+    const raised = withPeerSubscribedAt(show, T0 + 500);
+    assert.equal(raised.peerSubscribedAt, T0 + 500);
+    assert.equal(raised.subscribedAt, T0 + 100);
+    assert.equal(withPeerSubscribedAt(raised, T0 + 400), raised);
+  });
+
+  it('E05: a peer re-subscribe leaves the "Newest only" line where it was', () => {
+    const show = makePodcast();
+    const episodes = [
+      makeEpisode({ id: 'old', guid: 'old', pubDate: T0 - 2_000 }),
+      makeEpisode({ id: 'at_subscribe', guid: 'at_subscribe', pubDate: T0 - 1_000 }),
+      makeEpisode({ id: 'since', guid: 'since', pubDate: T0 + 200 }),
+    ];
+    const before = buildBacklogIndex([show], episodes);
+    const after = buildBacklogIndex([withPeerSubscribedAt(show, T0 + 500)], episodes);
+    assert.equal(before.newestAtSubscribeByPodcastId.get('pod_1')?.episodeId, 'at_subscribe');
+    assert.deepEqual(after.newestAtSubscribeByPodcastId, before.newestAtSubscribeByPodcastId);
+  });
+
+  it('E05: a peer raise writes the row before memory, and the raise is pushed', () => {
+    // Store wiring has no runtime test; this pins the raise and the restore paths.
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const between = (from: string, to: string) => {
+      const start = storeSrc.indexOf(from);
+      const end = storeSrc.indexOf(to, start);
+      assert.ok(start !== -1 && end > start, `${from} must exist`);
+      return storeSrc.slice(start, end);
+    };
+    const peer = between('const raisePeerSubscribedAt = async', 'const raisePeerMembership');
+    assert.ok(peer.includes('if (pod && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;'));
+    assert.ok(peer.includes('if (raised) schedulePearSnapshotPush();'));
+    const raise = between('const raisePeerMembership = (', 'const applyMergedSubscriptions');
+    assert.ok(raise.includes('raiseMembershipRowFirst('));
+    assert.ok(raise.includes('writeRow: (at) => PineDatabase.patchPodcastPeerSubscribedAt(podcastId, at),'));
+    // Both restores pass the backup's membership time, and the cloud fallback keeps it.
+    assert.equal(storeSrc.split('remotePeerSubscribedAt: anchors.remotePeerSubscribedAt,').length - 1, 2);
+    assert.equal(storeSrc.split(' peerSubscribedAt: anchors.remotePeerSubscribedAt,').length - 1, 1);
+    const fromPeer = between('const subscribeFromPeer = async', 'const applyPeerSettings');
+    assert.ok(fromPeer.includes('remoteSubscribedAt: sub.subscribedAt || undefined,'));
+  });
+
+  it('a failed membership write leaves memory as it was, and a retry raises both', async () => {
+    const show = makePodcast({ subscribedAt: 100 });
+    let live = show;
+    let row = 100;
+    const io = (fail: boolean) => ({
+      writeRow: async (at: number) => {
+        if (fail) throw new Error('disk full');
+        row = Math.max(row, at);
+      },
+      applyLive: (at: number) => {
+        live = withPeerSubscribedAt(live, at);
+      },
+    });
+    await assert.rejects(
+      raiseMembershipRowFirst(live, 300, T0, io(true)),
+      (error) => isMembershipNotSaved(error)
+    );
+    assert.equal(membershipSubscribedAt(live), 100);
+    assert.equal(row, 100);
+    assert.equal(await raiseMembershipRowFirst(live, 300, T0, io(false)), true);
+    assert.equal(membershipSubscribedAt(live), 300);
+    assert.equal(row, 300);
+    assert.equal(live.subscribedAt, 100, 'the backlog line stays');
+    // Nothing to raise: no write at all.
+    assert.equal(await raiseMembershipRowFirst(live, 200, T0, io(true)), false);
+    assert.equal(isMembershipNotSaved(new Error('other')), false);
+    // A restore onto a show already here does not count it, logs, and leaves it as it was.
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const skips = storeSrc.split('if (isMembershipNotSaved(error)) {').slice(1);
+    assert.equal(skips.length, 2);
+    for (const skip of skips) {
+      const branch = skip.slice(0, skip.indexOf('}'));
+      assert.ok(branch.includes('MEMBERSHIP_NOT_RESTORED_LOG'));
+      assert.ok(/\b(return|continue);/.test(branch));
+      assert.equal(branch.includes('podcastsRestored++'), false);
+    }
+  });
+
+  it('a restore\'s artwork write keeps a mark cleared and a membership raised meanwhile', () => {
+    const marked = makePodcast({ subscribedAt: 100, artworkUrl: '', awaitingFirstEpisodes: true });
+    const artwork = restoredArtworkPatch(marked, 'https://art.example/a.jpg', T0);
+    assert.deepEqual(artwork, { artworkUrl: 'https://art.example/a.jpg', artworkUpdatedAt: T0 });
+    // While the write runs, a refresh clears the mark and a peer raises the membership.
+    const live = withPeerSubscribedAt({ ...marked, awaitingFirstEpisodes: undefined }, 300);
+    const after = { ...live, ...artwork };
+    assert.equal(after.awaitingFirstEpisodes, undefined);
+    assert.equal(membershipSubscribedAt(after), 300);
+    assert.equal(after.artworkUrl, 'https://art.example/a.jpg');
+    // The live record decides: a show that has artwork, or no fallback, gets no write.
+    assert.equal(restoredArtworkPatch({ ...live, artworkUrl: 'https://x/a.jpg' }, 'https://y', T0), undefined);
+    assert.equal(restoredArtworkPatch(live, '', T0), undefined);
+    assert.equal(restoredArtworkPatch(undefined, 'https://y', T0), undefined);
+    // The store writes only the two columns and spreads the patch over the live record.
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const branch = storeSrc.slice(
+      storeSrc.indexOf('subscribeToFeed: async'),
+      storeSrc.indexOf('const inFlight = inFlightSubscribeByUrl.get(cleanUrl);')
+    );
+    assert.ok(branch.includes('get().podcasts.find((p) => p.id === existing.id),'));
+    assert.ok(branch.includes('await PineDatabase.patchPodcastArtwork(existing.id, artworkUrl, artworkUpdatedAt);'));
+    assert.equal(branch.includes('upsertPodcast('), false);
+  });
+
+  it('a show already here takes the later learned time as membership; its line stays', async () => {
+    const [t1, t3] = [T0 - 30_000, T0 - 10_000];
+    const raise = async (learnedAt: number | undefined) => {
+      let live = makePodcast({ subscribedAt: t1 });
+      const raised = await raiseMembershipRowFirst(live, learnedAt, T0, {
+        writeRow: async () => {},
+        applyLive: (at) => {
+          live = withPeerSubscribedAt(live, at);
+        },
+      });
+      return { raised, live };
+    };
+    // A restore of a backup from before v7: a subscribe time T3 and no membership time.
+    const restore = await raise(learnedMembershipTime(t3, undefined, T0));
+    assert.equal(restore.raised, true);
+    assert.equal(membershipSubscribedAt(restore.live), t3);
+    assert.equal(restore.live.subscribedAt, t1, 'the backlog line stays');
+    // A v7 backup's line T1 with membership T3, and a peer's subscribe time T3, agree.
+    assert.equal(learnedMembershipTime(t1, t3, T0), t3);
+    assert.equal(learnedMembershipTime(t3, undefined, T0), t3);
+    // Invalid times give none, so nothing is raised; a far-future time counts as a day ahead.
+    for (const bad of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.equal(learnedMembershipTime(bad, bad, T0), undefined);
+      assert.equal((await raise(learnedMembershipTime(bad, bad, T0))).raised, false);
+    }
+    assert.equal(learnedMembershipTime(T0 + 365 * MAX_TIME_AHEAD_MS, undefined, T0), T0 + MAX_TIME_AHEAD_MS);
+    // A time not later than the membership raises nothing.
+    assert.equal((await raise(learnedMembershipTime(t1 - 1, undefined, T0))).raised, false);
+    // Both callers reach the existing-show branch with their subscribe time.
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    assert.ok(storeSrc.includes('remoteSubscribedAt: sub.subscribedAt || undefined,'));
+    const branch = storeSrc.slice(
+      storeSrc.indexOf('subscribeToFeed: async'),
+      storeSrc.indexOf('const inFlight = inFlightSubscribeByUrl.get(cleanUrl);')
+    );
+    assert.ok(branch.includes('options?.remoteSubscribedAt,\n          options?.remotePeerSubscribedAt,'));
+  });
+
+  it('a restore onto a show already here raises its membership, after the artwork write', () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const branch = storeSrc.slice(
+      storeSrc.indexOf('subscribeToFeed: async'),
+      storeSrc.indexOf('const inFlight = inFlightSubscribeByUrl.get(cleanUrl);')
+    );
+    const artwork = branch.indexOf('(p.id === existing.id ? { ...p, ...artwork } : p)');
+    const raise = branch.indexOf('if (await raisePeerMembership(existing.id, learnedAt)) {');
+    const refresh = branch.indexOf('await get().refreshPodcast(existing.id, true);');
+    assert.ok(artwork !== -1 && raise > artwork && refresh > raise);
+    // Both restore paths reach this branch with the backup's membership time.
+    assert.equal(storeSrc.split('remotePeerSubscribedAt: anchors.remotePeerSubscribedAt,').length - 1, 2);
+    // The raise moves membership only: the backlog line stays.
+    const here = makePodcast({ subscribedAt: T0 - 5_000 });
+    const raised = withPeerSubscribedAt(here, boundedLearnedTime(T0 + 300, T0));
+    assert.equal(raised.subscribedAt, T0 - 5_000);
+    assert.equal(membershipSubscribedAt(raised), T0 + 300);
+  });
+
+  it('a new show stores its membership time, and a Pear unsubscribe reads it live', () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const work = storeSrc.slice(storeSrc.indexOf('const work = (async () => {'));
+    const insert = work.indexOf(
+      'await PineDatabase.upsertPodcast({ ...podcast, awaitingFirstEpisodes: true });'
+    );
+    // A row left by a failed subscribe keeps its times on upsert, so the time is written.
+    const patch = work.indexOf('await PineDatabase.patchPodcastPeerSubscribedAt(podcast.id, podcast.peerSubscribedAt);');
+    const episodeWrite = work.indexOf(
+      'await PineDatabase.upsertEpisodesBatch(episodes, { firstStoreOf: podcast.id });'
+    );
+    assert.ok(patch > insert && patch < episodeWrite);
+    // A Pear unsubscribe compares the live membership with no await before the removal.
+    const unsub = storeSrc.slice(storeSrc.indexOf('unsubscribeFromPodcast: async'));
+    const guard = unsub.indexOf('membershipSubscribedAt(podcast) > remoteDeletedAt');
+    const removal = unsub.indexOf('removePodcastFromLibrary(podcast');
+    assert.ok(guard !== -1 && guard < removal);
+    assert.equal(unsub.slice(guard, removal).includes('await '), false);
+  });
+
+  it('a learned time is bounded: past tomorrow is clamped, and none or 0 means no raise', () => {
+    const DAY = MAX_TIME_AHEAD_MS;
+    assert.equal(boundedLearnedTime(T0 + 10 * DAY, T0), T0 + DAY);
+    assert.equal(boundedLearnedTime(T0 - 5, T0), T0 - 5);
+    for (const bad of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.equal(boundedLearnedTime(bad, T0), 0);
+    }
+  });
+
+  it('E05: a feed refresh keeps a peer re-subscribe made while it ran', () => {
+    const refreshed = makePodcast({ title: 'Refreshed' });
+    const live = withPeerSubscribedAt(makePodcast(), T0 + 500);
+    assert.equal(withLiveShowSettings(refreshed, live).peerSubscribedAt, T0 + 500);
+    const unchanged = { ...live, title: 'Refreshed' };
+    assert.equal(withLiveShowSettings(unchanged, live), unchanged);
+  });
+
   it('E11: a synced position re-seeks a loaded, paused player only', () => {
     const prev = makeEpisode({ positionMs: 600_000 });
     const next = makeEpisode({ positionMs: 1_800_000 });
@@ -505,6 +789,375 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     const feed = 'https://a.example/feed';
     assert.deepEqual(planRemoteAdds([feed], [], [], [feed]), []);
     assert.deepEqual(planRemoteAdds([feed], [], [], ['https://b.example/feed']), [feed]);
+  });
+
+  it('a show added by the first gPodder pull starts its backlog now, like an import', () => {
+    const first = { lastSubscriptionsTimestamp: 0, lastSyncedAt: null };
+    assert.equal(gpodderAddSubscribedAt(first, T0), undefined);
+    assert.equal(gpodderAddSubscribedAt({ ...first, lastSyncedAt: T0 - 1_000 }, T0), undefined);
+  });
+
+  it('a show added by a later gPodder pull starts its backlog at the previous sync', () => {
+    const account = { lastSubscriptionsTimestamp: 1_765_000_000, lastSyncedAt: T0 - 60_000 };
+    assert.equal(gpodderAddSubscribedAt(account, T0), T0 - 60_000);
+    assert.equal(gpodderAddSubscribedAt({ ...account, lastSyncedAt: T0 }, T0), T0);
+  });
+
+  it('a missing or future previous gPodder sync time starts the backlog now', () => {
+    const account = { lastSubscriptionsTimestamp: 1_765_000_000, lastSyncedAt: null };
+    assert.equal(gpodderAddSubscribedAt(account, T0), undefined);
+    assert.equal(gpodderAddSubscribedAt({ ...account, lastSyncedAt: 0 }, T0), undefined);
+    assert.equal(gpodderAddSubscribedAt({ ...account, lastSyncedAt: T0 + 1 }, T0), undefined);
+    // A restored account can hold anything: only a finite time above 0 anchors.
+    for (const bad of ['1765000000000', Number.NaN, -5]) {
+      const restored = { ...account, lastSyncedAt: bad as unknown as number };
+      assert.equal(gpodderAddSubscribedAt(restored, T0), undefined);
+    }
+    const feed = 'https://a.example/feed';
+    const badStored = [{ feedUrl: feed, backlogAnchor: 'x' as unknown as number }];
+    assert.deepEqual(withBacklogAnchors([feed], badStored, Number.NaN), [
+      { feedUrl: feed, backlogAnchor: undefined },
+    ]);
+  });
+
+  it('a first download picks as a fresh subscribe, whatever the anchor', () => {
+    const latest3 = { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'latest_3' as const };
+    const eps = [1, 2, 3, 4].map((n) =>
+      makeEpisode({ id: `e${n}`, guid: `e${n}`, pubDate: T0 - 20_000 + n * 5_000 })
+    );
+    // The anchor makes e2 to e4 new. e3 was played elsewhere, but the action did not match.
+    const anchored = makePodcast({
+      ...anchoredSubscribeTimes(T0, T0 - 10_000, eps),
+      settings: { ...latest3, episodesToKeep: 'all' },
+    });
+    const fresh = makePodcast({ settings: anchored.settings });
+    const first = (show: Podcast) =>
+      selectInitialSubscribeDownloads(show, eps, DEFAULT_GLOBAL_SETTINGS, T0);
+    assert.deepEqual(first(anchored), first(fresh));
+    assert.deepEqual(first(anchored), ['e4']);
+    // The library still shows the anchored episodes as unplayed; only e1 is backlog.
+    const index = buildBacklogIndex([anchored], eps);
+    assert.deepEqual(
+      eps.filter((ep) => countsAsUnplayed(ep, index)).map((ep) => ep.id),
+      ['e2', 'e3', 'e4']
+    );
+    // Turning on auto-download later keeps the show's own line, as on main.
+    const later = selectEpisodesForAutoDownload(anchored, eps, DEFAULT_GLOBAL_SETTINGS, undefined, {
+      isInitialSubscribe: true,
+    });
+    assert.deepEqual(later, ['e4', 'e3', 'e2']);
+  });
+
+  it('a restore with an old subscribe time downloads as a fresh subscribe, and keeps its line', () => {
+    const month = 30 * 86_400_000;
+    const eps = [1, 2, 3, 4, 5].map((n) =>
+      makeEpisode({ id: `r${n}`, guid: `r${n}`, pubDate: T0 - month + n * 86_400_000 })
+    );
+    const restored = makePodcast({
+      subscribedAt: T0 - month,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'latest_5', episodesToKeep: 'all' },
+    });
+    assert.deepEqual(selectInitialSubscribeDownloads(restored, eps, DEFAULT_GLOBAL_SETTINGS, T0), [
+      'r5',
+    ]);
+    const index = buildBacklogIndex([restored], eps);
+    assert.equal(eps.filter((ep) => countsAsUnplayed(ep, index)).length, 5);
+  });
+
+  it("a show's first stored episodes download as a fresh subscribe, whatever path made the row", () => {
+    const day = 86_400_000;
+    const feed = Array.from({ length: 32 }, (_, i) =>
+      makeEpisode({ id: `d${i}`, guid: `d${i}`, pubDate: T0 - (31 - i) * day })
+    );
+    const allNew = { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'all_new' as const };
+    const settings = { ...allNew, episodesToKeep: 'all' as const };
+    // A gPodder subscribe whose episode write failed, and an offline restore whose
+    // membership moved the line back: both rows sit 31 days back with no episodes.
+    const cutShort = makePodcast({ ...anchoredSubscribeTimes(T0, T0 - 31 * day, feed), settings });
+    const restoredOffline = makePodcast({
+      subscribedAt: T0 - 31 * day,
+      peerSubscribedAt: T0,
+      settings,
+    });
+    const everyId = new Set(feed.map((ep) => ep.id));
+    for (const show of [cutShort, restoredOffline]) {
+      // The new-episode rule would take the whole feed.
+      const asNew = selectEpisodesForAutoDownload(show, feed, DEFAULT_GLOBAL_SETTINGS, everyId);
+      assert.equal(asNew.length, 32);
+      assert.deepEqual(selectInitialSubscribeDownloads(show, feed, DEFAULT_GLOBAL_SETTINGS, T0), [
+        'd31',
+      ]);
+    }
+    // The refresh picks the first-subscribe rule for a row saved without its episodes.
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const refresh = storeSrc.slice(storeSrc.indexOf('const latestById = new Map<string, Episode>();'));
+    const first = refresh.indexOf('const isFirstEpisodeStore = latestPodcast.awaitingFirstEpisodes');
+    const merge = refresh.indexOf('for (const incoming of res.parsed.episodes) {');
+    assert.ok(first !== -1 && first < merge, 'decided before the merge stores episodes');
+    assert.ok(refresh.includes('? selectInitialSubscribeDownloads(\n                  mergedPodcast,'));
+  });
+
+  it('only a row saved without its episodes gets the first-store rules', () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    // The interrupted subscribe: the row is written marked, and its episode write clears it.
+    const work = storeSrc.slice(storeSrc.indexOf('const work = (async () => {'));
+    const markedInsert = work.indexOf(
+      'await PineDatabase.upsertPodcast({ ...podcast, awaitingFirstEpisodes: true });'
+    );
+    const episodeWrite = work.indexOf(
+      'await PineDatabase.upsertEpisodesBatch(episodes, { firstStoreOf: podcast.id });'
+    );
+    assert.ok(markedInsert !== -1 && episodeWrite > markedInsert);
+    // The offline restore: both fallback rows are marked.
+    assert.equal(storeSrc.split('              awaitingFirstEpisodes: true,\n            };').length - 1, 1);
+    assert.equal(storeSrc.split('                    awaitingFirstEpisodes: true,\n                  };').length - 1, 1);
+    // The refresh reads the mark, not an empty list, and its episode write ends the wait.
+    const refresh = storeSrc.slice(storeSrc.indexOf('const latestById = new Map<string, Episode>();'));
+    assert.ok(refresh.includes('const isFirstEpisodeStore = latestPodcast.awaitingFirstEpisodes === true;'));
+    assert.ok(refresh.includes('firstStoreOf: isFirstEpisodeStore ? podcastId : undefined,'));
+    assert.equal(refresh.includes('latestById.size === 0'), false);
+    // The empty-feed subscribe and a legacy row are not marked: two releases refresh normally.
+    const allNew = { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'all_new' as const };
+    const show = makePodcast({ subscribedAt: T0 - 10_000, settings: allNew });
+    const releases = [1, 2].map((n) =>
+      makeEpisode({ id: `x${n}`, guid: `x${n}`, pubDate: T0 - 10_000 + n * 1_000 })
+    );
+    const isFirstEpisodeStore = show.awaitingFirstEpisodes === true;
+    assert.equal(isFirstEpisodeStore, false);
+    const effects = refreshNewEpisodeEffects(releases, isFirstEpisodeStore, true);
+    assert.equal(effects.notify, true);
+    assert.deepEqual(effects.archive.map((ep) => ep.id), ['x1', 'x2']);
+    const newIds = new Set(['x1', 'x2']);
+    assert.deepEqual(
+      selectEpisodesForAutoDownload(show, releases, DEFAULT_GLOBAL_SETTINGS, newIds),
+      ['x2', 'x1']
+    );
+  });
+
+  it('a row waiting for its first episodes sends no conditional headers, so it cannot get 304', () => {
+    const restored = { etag: '"v1"', lastModified: 'Tue, 01 Dec 2026 10:00:00 GMT' };
+    assert.deepEqual(refreshValidators({ ...restored, awaitingFirstEpisodes: true }, false), {});
+    assert.deepEqual(refreshValidators(restored, false), restored);
+    assert.deepEqual(refreshValidators(restored, true), {});
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const fetch = storeSrc.slice(storeSrc.indexOf('const res = await fetchAndParseFeed(podcastAtStart.feedUrl, {'));
+    const call = fetch.slice(0, fetch.indexOf('});'));
+    assert.ok(call.includes('...refreshValidators(podcastAtStart, bypassConditionalCache),'));
+    assert.equal(/etag:|lastModified:/.test(call), false);
+  });
+
+  it('the first downloads are picked after the pending states apply', () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const work = storeSrc.slice(storeSrc.indexOf('const work = (async () => {'));
+    const pending = work.indexOf('await applyPendingStatesForPodcast(podcast.id);');
+    const pick = work.indexOf('startInitialSubscribeDownloads(podcast.id);');
+    assert.ok(pending !== -1 && pick > pending);
+    const helper = storeSrc.slice(
+      storeSrc.indexOf('const startInitialSubscribeDownloads = (podcastId: string) => {'),
+      storeSrc.indexOf('const gpodderIdentityKey =')
+    );
+    assert.ok(helper.includes('const liveEpisodes = s.episodes.filter((e) => e.podcastId === podcastId);'));
+    assert.ok(helper.includes('selectInitialSubscribeDownloads(podcast, liveEpisodes, s.settings)'));
+    const refresh = storeSrc.slice(storeSrc.indexOf('const latestById = new Map<string, Episode>();'));
+    const refreshPending = refresh.indexOf('await applyPendingStatesForPodcast(podcastId);');
+    const refreshPick = refresh.indexOf('get().episodes.filter((e) => e.podcastId === podcastId),');
+    assert.ok(refreshPending !== -1 && refreshPick > refreshPending);
+    // A restore marks the newest episode played and the one before it in progress. Picked
+    // before the pending states, the played one would download; after them, the next one.
+    const latest3 = { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'latest_3' as const };
+    const show = makePodcast({ settings: { ...latest3, episodesToKeep: 'all' } });
+    const eps = [1, 2, 3].map((n) =>
+      makeEpisode({ id: `p${n}`, guid: `p${n}`, pubDate: T0 - 3_000 + n * 1_000 })
+    );
+    assert.deepEqual(selectInitialSubscribeDownloads(show, eps, DEFAULT_GLOBAL_SETTINGS, T0), ['p3']);
+    const restoredState = (guid: string, isPlayed: boolean, positionMs: number) => ({
+      key: `restore::${guid}`,
+      source: 'restore' as const,
+      podcastFeedUrl: FEED,
+      createdAt: T0,
+      revision: T0,
+      restore: { podcastFeedUrl: FEED, guid, positionMs, isPlayed, isStarred: false, bookmarks: [] },
+    });
+    const pendingStates = [restoredState('p3', true, 0), restoredState('p2', false, 60_000)];
+    const { changed } = resolvePendingStates(pendingStates, eps, actionCtx);
+    const afterPending = eps.map((ep) => changed.find((c) => c.id === ep.id) ?? ep);
+    assert.deepEqual(
+      selectInitialSubscribeDownloads(show, afterPending, DEFAULT_GLOBAL_SETTINGS, T0),
+      ['p2']
+    );
+  });
+
+  it('a cloud restore picks first downloads after its episode states apply', () => {
+    const latest3 = { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'latest_3' as const };
+    const show = makePodcast({ settings: { ...latest3, episodesToKeep: 'all' } });
+    const eps = [1, 2, 3].map((n) =>
+      makeEpisode({ id: `p${n}`, guid: `p${n}`, pubDate: T0 - 3_000 + n * 1_000 })
+    );
+    const raw = [
+      { podcastFeedUrl: FEED, guid: 'p3', positionMs: 0, isPlayed: true, isStarred: false, bookmarks: [] },
+      { podcastFeedUrl: FEED, guid: 'p2', positionMs: 60_000, isPlayed: false, isStarred: false, bookmarks: [] },
+    ];
+    const { apply } = partitionEpisodeStates(normalizeRestoredStates(raw), eps, new Map([['pod_1', FEED]]));
+    const restored = apply.map(({ episode, state }) => applyRestoredState(episode, state, T0));
+    const live = eps.map((ep) => restored.find((r) => r.id === ep.id) ?? ep);
+    // Picked before the states, the played p3 would download and p2 would not.
+    assert.deepEqual(selectInitialSubscribeDownloads(show, eps, DEFAULT_GLOBAL_SETTINGS, T0), ['p3']);
+    assert.deepEqual(selectInitialSubscribeDownloads(show, live, DEFAULT_GLOBAL_SETTINGS, T0), ['p2']);
+    // The store: the cloud restore subscribes without downloads and picks after step 4.
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const cloud = storeSrc.slice(
+      storeSrc.indexOf('// 3. Podcasts (restore in parallel batches'),
+      storeSrc.indexOf('// Stamp lastRestoredAt on all restored categories')
+    );
+    assert.ok(cloud.includes('skipAutoDownload: true,'));
+    assert.ok(cloud.includes('if (!existingPod) newlySubscribedIds.add(subscribed.id);'));
+    const states = cloud.indexOf('await applyRestoredEpisodeStates(snap.episodeStates);');
+    const pick = cloud.indexOf('for (const podcastId of newlySubscribedIds) startInitialSubscribeDownloads(podcastId);');
+    assert.ok(states !== -1 && pick > states);
+    // Two callers only, subscribeToFeed and the cloud restore: the JSON restore downloads nothing.
+    assert.equal(storeSrc.split('startInitialSubscribeDownloads(').length - 1, 2);
+  });
+
+  it('an empty successful refresh ends the wait; the next releases refresh normally', () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const start = storeSrc.indexOf('const mergedPodcast: Podcast = {');
+    const merged = storeSrc.slice(start, storeSrc.indexOf('};', start));
+    // Memory: the refreshed record never keeps the mark. SQLite: the batch clears it, even empty.
+    assert.ok(merged.includes('awaitingFirstEpisodes: undefined,'));
+    assert.ok(storeSrc.includes('firstStoreOf: isFirstEpisodeStore ? podcastId : undefined,'));
+    // The 304 path keeps the mark: it never reaches the merge.
+    const notModified = storeSrc.indexOf('if (res.notModified || !res.parsed) {');
+    assert.ok(notModified !== -1 && notModified < start);
+    // The next refresh with two releases: one notification, two Archive calls, two downloads.
+    const show = makePodcast({
+      subscribedAt: T0 - 10_000,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'all_new' },
+    });
+    const releases = [1, 2].map((n) =>
+      makeEpisode({ id: `y${n}`, guid: `y${n}`, pubDate: T0 - 10_000 + n * 1_000 })
+    );
+    const effects = refreshNewEpisodeEffects(releases, show.awaitingFirstEpisodes === true, true);
+    assert.equal(effects.notify, true);
+    assert.equal(effects.archive.length, 2);
+    const ids = selectEpisodesForAutoDownload(show, releases, DEFAULT_GLOBAL_SETTINGS, new Set(['y1', 'y2']));
+    assert.equal(ids.length, 2);
+  });
+
+  it('a first episode store announces and archives nothing; a later new episode does both', () => {
+    const backCatalogue = [1, 2, 3].map((n) => makeEpisode({ id: `b${n}`, guid: `b${n}` }));
+    assert.deepEqual(refreshNewEpisodeEffects(backCatalogue, true, true), {
+      notify: false,
+      archive: [],
+    });
+    // The second refresh finds one new episode: one notification, one Archive call.
+    const fresh = makeEpisode({ id: 'n1', guid: 'n1' });
+    const second = refreshNewEpisodeEffects([fresh], false, true);
+    assert.equal(second.notify, true);
+    assert.deepEqual(second.archive.map((ep) => ep.id), ['n1']);
+    assert.equal(refreshNewEpisodeEffects([fresh], false, false).notify, false);
+    // The refresh sends both only through these effects.
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const start = storeSrc.indexOf('const latestById = new Map<string, Episode>();');
+    const refresh = storeSrc.slice(start, storeSrc.indexOf('await adoptMovedFeedUrl(', start));
+    assert.ok(refresh.includes('isFirstEpisodeStore,\n              mergedPodcast.settings.notificationsEnabled'));
+    assert.ok(refresh.includes('if (effects.notify) {'));
+    assert.ok(refresh.includes('for (const newEp of effects.archive) {'));
+    assert.equal(refresh.split('maybeAutoArchiveEpisode(').length - 1, 1);
+    assert.equal(refresh.split('notifyNewEpisodes(').length - 1, 1);
+  });
+
+  it('a gPodder add keeps membership at now, so an older Pear tombstone cannot remove it', () => {
+    const lastSyncedAt = T0 - 60_000;
+    const feed = [makeEpisode({ pubDate: T0 - 120_000 }), makeEpisode({ id: 'ep_2', guid: 'g2' })];
+    const times = anchoredSubscribeTimes(T0, lastSyncedAt, feed);
+    assert.deepEqual(times, { subscribedAt: lastSyncedAt, peerSubscribedAt: T0 });
+    const added = snapshot('dev_a', { podcasts: [makePodcast(times)] });
+    assert.equal(added.subscriptions[FEED].subscribedAt, T0);
+    assert.equal(added.subscriptions[FEED].updatedAt, T0);
+    const tombstone = snapshot('dev_c', { unsubscribedFeeds: { [FEED]: T0 - 30_000 } });
+    assert.deepEqual(mergePearSnapshots(added, tombstone).feedsToUnsubscribe, []);
+  });
+
+  it('a gPodder anchor applies only when the feed lists an episode at or before it', () => {
+    const anchor = T0 - 60_000;
+    const undated = [makeEpisode({ pubDate: 0, addedAt: T0 }), makeEpisode({ pubDate: 0, addedAt: T0 })];
+    assert.deepEqual(anchoredSubscribeTimes(T0, anchor, undated), { subscribedAt: T0 });
+    const allNewer = [makeEpisode({ pubDate: anchor + 1 }), makeEpisode({ pubDate: T0 })];
+    assert.deepEqual(anchoredSubscribeTimes(T0, anchor, allNewer), { subscribedAt: T0 });
+    const normal = [makeEpisode({ pubDate: anchor }), makeEpisode({ pubDate: T0 })];
+    assert.equal(anchoredSubscribeTimes(T0, anchor, normal).subscribedAt, anchor);
+    assert.deepEqual(anchoredSubscribeTimes(T0, undefined, normal), { subscribedAt: T0 });
+    assert.deepEqual(anchoredSubscribeTimes(T0, T0, normal), { subscribedAt: T0 });
+  });
+
+  it('a gPodder anchor needs every episode dated: a mixed feed starts its backlog now', () => {
+    const anchor = T0 - 60_000;
+    const mixed = [
+      makeEpisode({ id: 'dated', guid: 'dated', pubDate: anchor - 1_000 }),
+      makeEpisode({ id: 'undated', guid: 'undated', pubDate: 0, addedAt: T0 }),
+    ];
+    assert.deepEqual(anchoredSubscribeTimes(T0, anchor, mixed), { subscribedAt: T0 });
+    // With the anchor, the undated episode would list after the line and count as new.
+    const index = buildBacklogIndex([makePodcast({ subscribedAt: T0 })], mixed);
+    assert.equal(index.newestAtSubscribeByPodcastId.get('pod_1')?.episodeId, 'undated');
+    assert.deepEqual(anchoredSubscribeTimes(T0, anchor, []), { subscribedAt: T0 });
+  });
+
+  it('an undated gPodder feed keeps "Newest only" on: one episode counts', () => {
+    const undated = ['a', 'b', 'c'].map((id) =>
+      makeEpisode({ id, guid: id, pubDate: 0, addedAt: T0 })
+    );
+    const show = makePodcast(anchoredSubscribeTimes(T0, T0 - 60_000, undated));
+    const index = buildBacklogIndex([show], undated);
+    assert.equal(index.newestAtSubscribeByPodcastId.has('pod_1'), true);
+  });
+
+  it('a retried gPodder add keeps the anchor it was first tried with', () => {
+    const feed = 'https://a.example/feed';
+    const other = 'https://b.example/feed';
+    const pending = [{ feedUrl: feed, backlogAnchor: T0 - 5_000 }, { feedUrl: other }];
+    assert.deepEqual(withBacklogAnchors([feed, other], pending, T0), [
+      { feedUrl: feed, backlogAnchor: T0 - 5_000 },
+      { feedUrl: other, backlogAnchor: T0 },
+    ]);
+    // Older builds read `urls` and ignore the anchors beside them.
+    const stored = JSON.parse(serializeGPodderPendingAdds('id', pending));
+    assert.deepEqual(stored.urls, [feed, other]);
+    assert.deepEqual(parseGPodderPendingAdds(stored, 'id'), pending);
+    assert.deepEqual(parseGPodderPendingAdds(stored, 'other-account'), []);
+  });
+
+  it('a fresh add of a URL whose retry a local unsubscribe cancelled takes the current anchor', () => {
+    const feed = 'https://a.example/feed';
+    const pending = [{ feedUrl: feed, backlogAnchor: T0 - 20 * 86_400_000 }];
+    assert.deepEqual(planAnchoredRemoteAdds(pending, [feed], [], [feed], T0), [
+      { feedUrl: feed, backlogAnchor: T0 },
+    ]);
+    // A retry that survives keeps its first anchor, also when the pull lists it again.
+    assert.deepEqual(planAnchoredRemoteAdds(pending, [feed], [], [], T0), pending);
+    // A local unsubscribe with no new add cancels the retry, as before.
+    assert.deepEqual(planAnchoredRemoteAdds(pending, [], [], [feed], T0), []);
   });
 
   it('E23: an older action uploaded late never replaces a newer stored one', () => {
@@ -743,6 +1396,224 @@ describe('Backup and restore (E02, E16, E19, E25, UI-06)', () => {
     assert.equal(backup.podcasts[0].settings.priority, DEFAULT_PODCAST_SETTINGS.priority);
     assert.equal(backup.episodeStates[0].isPlayed, false);
     assert.deepEqual(backup.episodeStates[0].bookmarks, []);
+  });
+
+  it('E16: JSON and cloud backups both keep an explicit Mark Unplayed', () => {
+    const unplayed = makeEpisode({ id: 'u', guid: 'u', updatedAt: T0 });
+    const untouched = makeEpisode({ id: 'v', guid: 'v' });
+    const json = JSON.parse(
+      serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [makePodcast()], [unplayed, untouched], [])
+    );
+    assert.deepEqual(json.episodeStates.map((st: { guid: string }) => st.guid), ['u']);
+    const cloud = buildCloudBackupSnapshot({
+      deviceId: 'dev',
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      podcasts: [makePodcast()],
+      episodes: [unplayed, untouched],
+      playlists: [],
+      nowMs: T0,
+    });
+    assert.deepEqual(cloud.episodeStates?.map((st) => st.guid), ['u']);
+  });
+
+  it('E16: a JSON backup keeps each state\'s revision, so a restore never stamps it newest', () => {
+    const played = makeEpisode({ isPlayed: true, updatedAt: T0 - 9_000 });
+    const json = serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [makePodcast()], [played], []);
+    assert.equal(JSON.parse(json).episodeStates[0].updatedAt, T0 - 9_000);
+    const restored = normalizeRestoredStates(parsePineBackup(json, T0).episodeStates);
+    assert.equal(restored[0].updatedAt, T0 - 9_000);
+    // An older export has no revision: the restore time stays the fallback.
+    const legacy = JSON.parse(json);
+    delete legacy.episodeStates[0].updatedAt;
+    const parsed = parsePineBackup(JSON.stringify(legacy), T0);
+    assert.equal(normalizeRestoredStates(parsed.episodeStates)[0].updatedAt, undefined);
+  });
+
+  it('E16: a JSON revision past tomorrow, or not a time, is dropped for the restore time', () => {
+    const json = JSON.parse(
+      serializePineBackup(
+        DEFAULT_GLOBAL_SETTINGS,
+        [makePodcast()],
+        [makeEpisode({ isPlayed: true, updatedAt: T0 })],
+        []
+      )
+    );
+    const revisionAfterParse = (updatedAt: unknown) => {
+      json.episodeStates[0].updatedAt = updatedAt;
+      return parsePineBackup(JSON.stringify(json), T0).episodeStates[0].updatedAt;
+    };
+    assert.equal(revisionAfterParse(T0 + MAX_TIME_AHEAD_MS), T0 + MAX_TIME_AHEAD_MS);
+    assert.equal(revisionAfterParse(T0 + MAX_TIME_AHEAD_MS + 1), undefined);
+    for (const bad of [String(T0), 0, -1]) assert.equal(revisionAfterParse(bad), undefined);
+  });
+
+  it('E16: a pending restore state keeps its revision in a new backup, so a newer peer state wins', () => {
+    const [t1, t2, t3] = [T0 - 3_000, T0 - 2_000, T0];
+    const legacy = {
+      podcastFeedUrl: FEED,
+      guid: 'later',
+      positionMs: 1_000,
+      isPlayed: false,
+      isStarred: false,
+      bookmarks: [],
+    };
+    // Restored at t1 without a revision while its episode is absent: it waits with t1.
+    const exported = pendingRestoreStates(pendingFromRestoreStates([legacy], t1, t1));
+    assert.equal(exported[0].updatedAt, t1);
+    const json = serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [makePodcast()], [], [], exported);
+    const cloud = buildCloudBackupSnapshot({
+      deviceId: 'dev',
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      podcasts: [makePodcast()],
+      episodes: [],
+      playlists: [],
+      pendingEpisodeStates: exported,
+      nowMs: t3,
+    });
+    const fromJson = normalizeRestoredStates(parsePineBackup(json, t3).episodeStates);
+    const fromCloud = normalizeRestoredStates(cloud.episodeStates ?? []);
+    for (const states of [fromJson, fromCloud]) {
+      // Restored again at t3: it still waits with t1, so the peer's t2 progress stays.
+      const waiting = pendingFromRestoreStates(states, t3, t3);
+      assert.equal(waiting[0].revision, t1);
+      const peers = makeEpisode({ id: 'ep_l', guid: 'later', positionMs: 9_000, updatedAt: t2 });
+      assert.deepEqual(resolvePendingStates(waiting, [peers], actionCtx).changed, []);
+    }
+  });
+
+  it('E16: imported media in a legacy JSON are not restored and never exported again', () => {
+    const importedState = {
+      podcastFeedUrl: IMPORTED_MEDIA_FEED_URL,
+      guid: 'local',
+      positionMs: 99_000,
+      isPlayed: true,
+      isStarred: false,
+      bookmarks: [],
+    };
+    const legacy = JSON.parse(serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [], [], []));
+    legacy.episodeStates = [importedState];
+    const states = normalizeRestoredStates(parsePineBackup(JSON.stringify(legacy), T0).episodeStates);
+    assert.deepEqual(states, []);
+    // The local imported file keeps its own progress; nothing waits as pending.
+    const local = makeEpisode({ id: 'l', guid: 'local', podcastId: 'pod_x', positionMs: 5 });
+    const byId = new Map([['pod_x', IMPORTED_MEDIA_FEED_URL]]);
+    assert.deepEqual(partitionEpisodeStates(states, [local], byId), { apply: [], pending: [] });
+    // A show with that URL is left out even without the imported flag (an older container).
+    const container = makePodcast({ id: 'pod_x', feedUrl: IMPORTED_MEDIA_FEED_URL });
+    const played = { ...local, isPlayed: true };
+    const json = JSON.parse(
+      serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [container], [played], [], [importedState])
+    );
+    assert.deepEqual(json.episodeStates, []);
+    const cloud = buildCloudBackupSnapshot({
+      deviceId: 'dev',
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      podcasts: [container],
+      episodes: [played],
+      playlists: [],
+      pendingEpisodeStates: [importedState],
+      nowMs: T0,
+    });
+    assert.deepEqual(cloud.episodeStates, []);
+  });
+
+  it('E16: a JSON backup leaves imported media out, as the cloud backup does', () => {
+    const imported = makePodcast({
+      id: 'pod_local',
+      feedUrl: 'pine://imported-media',
+      isImportedMedia: true,
+    });
+    const local = makeEpisode({ id: 'l', guid: 'l', podcastId: 'pod_local', isPlayed: true });
+    const pendingLocal = {
+      podcastFeedUrl: 'pine://imported-media',
+      guid: 'gone',
+      positionMs: 5,
+      isPlayed: false,
+      isStarred: false,
+      bookmarks: [],
+    };
+    const pendingFeed = { ...pendingLocal, podcastFeedUrl: FEED, guid: 'later' };
+    const json = JSON.parse(
+      serializePineBackup(
+        DEFAULT_GLOBAL_SETTINGS,
+        [makePodcast(), imported],
+        [local, makeEpisode({ isStarred: true })],
+        [],
+        [pendingLocal, pendingFeed]
+      )
+    );
+    assert.deepEqual(json.podcasts.map((p: Podcast) => p.id), ['pod_1']);
+    assert.deepEqual(json.episodeStates.map((st: { guid: string }) => st.guid), ['g1', 'later']);
+  });
+
+  it('E16: backups leave the local wait-for-first-episodes mark out', () => {
+    const waiting = makePodcast({ awaitingFirstEpisodes: true });
+    const json = JSON.parse(serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [waiting], [], []));
+    assert.equal('awaitingFirstEpisodes' in json.podcasts[0], false);
+    const cloud = buildCloudBackupSnapshot({
+      deviceId: 'dev',
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      podcasts: [waiting],
+      episodes: [],
+      playlists: [],
+      nowMs: T0,
+    });
+    assert.equal('awaitingFirstEpisodes' in (cloud.podcasts?.[0] ?? {}), false);
+    assert.equal(cloud.podcasts?.[0].settings.hasPassword, false);
+  });
+
+  it('E16: backup exports carry the membership time beside the backlog line', () => {
+    const show = makePodcast({ peerSubscribedAt: T0 + 500 });
+    const json = JSON.parse(serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [show], [], []));
+    assert.equal(json.podcasts[0].peerSubscribedAt, T0 + 500);
+    assert.equal(json.podcasts[0].subscribedAt, T0);
+    const cloud = buildCloudBackupSnapshot({
+      deviceId: 'dev',
+      settings: DEFAULT_GLOBAL_SETTINGS,
+      podcasts: [show],
+      episodes: [],
+      playlists: [],
+      nowMs: T0,
+    });
+    assert.equal(cloud.podcasts?.[0].peerSubscribedAt, T0 + 500);
+    assert.equal(cloud.podcasts?.[0].subscribedAt, T0);
+  });
+
+  it('E16: a restored show keeps its membership, so an older tombstone cannot remove it', () => {
+    const show = makePodcast({ peerSubscribedAt: T0 + 500 });
+    const json = serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [show], [], []);
+    const restored = parsePineBackup(json, T0 + 1_000).podcasts[0];
+    assert.equal(restored.subscribedAt, T0);
+    assert.equal(restored.peerSubscribedAt, T0 + 500);
+    const anchors = restoredShowAnchors(restored, T0 + 1_000);
+    assert.equal(anchors.remotePeerSubscribedAt, T0 + 500);
+    const tombstone = snapshot('dev_c', { unsubscribedFeeds: { [FEED]: T0 + 300 } });
+    const merged = mergePearSnapshots(snapshot('dev_a', { podcasts: [restored] }), tombstone);
+    assert.deepEqual(merged.feedsToUnsubscribe, []);
+  });
+
+  it('E16: a restore drops a membership time before the subscribe or past tomorrow', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const restoredPeer = (peerSubscribedAt: unknown) => {
+      const raw = { ...makePodcast(), peerSubscribedAt };
+      const empty = JSON.parse(serializePineBackup(DEFAULT_GLOBAL_SETTINGS, [], [], []));
+      const json = JSON.stringify({ ...empty, podcasts: [raw] });
+      return parsePineBackup(json, T0).podcasts[0].peerSubscribedAt;
+    };
+    assert.equal(restoredPeer(T0), T0);
+    assert.equal(restoredPeer(T0 + DAY), T0 + DAY);
+    assert.equal(restoredPeer(T0 - 1), undefined);
+    assert.equal(restoredPeer(T0 + DAY + 1), undefined);
+    assert.equal(restoredPeer('soon'), undefined);
+    assert.equal(restoredPeer(null), undefined);
+    // A show without a subscribe time still needs a real membership time.
+    assert.equal(restoredPeerSubscribedAt(0, 0, T0), undefined);
+    assert.equal(restoredPeerSubscribedAt(-1, 0, T0), undefined);
+    assert.equal(restoredPeerSubscribedAt(T0, 0, T0), T0);
+    const cloudAnchors = restoredShowAnchors({ subscribedAt: 0, updatedAt: 0, peerSubscribedAt: 0 }, T0);
+    assert.equal(cloudAnchors.remotePeerSubscribedAt, undefined);
+    const anchors = restoredShowAnchors({ subscribedAt: T0, updatedAt: 0, peerSubscribedAt: -5 }, T0);
+    assert.equal(anchors.remotePeerSubscribedAt, undefined);
   });
 
   it('UI-06: summarizePineBackup reports the date and counts without changing anything', () => {
@@ -1282,6 +2153,215 @@ describe('Battery audit: SQLite WAL, refresh diff-skip, log batch prune & kv met
         hydrated.v4vCheckCache.dirNegativeAt['https://feeds.example.com/pod1.xml'],
         654321
       );
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+type SqlParam = string | number | null;
+
+interface ExpoSqliteDbStub {
+  execAsync: (sql: string) => Promise<void>;
+  runAsync: (sql: string, params?: SqlParam[]) => Promise<{ changes: number }>;
+  getFirstAsync: (sql: string, params?: SqlParam[]) => Promise<unknown>;
+  getAllAsync: (sql: string, params?: SqlParam[]) => Promise<unknown[]>;
+  withExclusiveTransactionAsync: (fn: (txn: ExpoSqliteDbStub) => Promise<void>) => Promise<void>;
+}
+
+/** expo-sqlite's async calls over node:sqlite: enough to run PineDatabase in Node. */
+function expoSqliteOver(sqlite: DatabaseSync): ExpoSqliteDbStub {
+  const db: ExpoSqliteDbStub = {
+    execAsync: async (sql: string) => {
+      sqlite.exec(sql);
+    },
+    runAsync: async (sql: string, params: SqlParam[] = []) => ({
+      changes: Number(sqlite.prepare(sql).run(...params).changes),
+    }),
+    getFirstAsync: async (sql: string, params: SqlParam[] = []) =>
+      sqlite.prepare(sql).get(...params) ?? null,
+    getAllAsync: async (sql: string, params: SqlParam[] = []) => sqlite.prepare(sql).all(...params),
+    withExclusiveTransactionAsync: async (fn) => {
+      sqlite.exec('BEGIN');
+      try {
+        await fn(db);
+        sqlite.exec('COMMIT');
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+  return db;
+}
+
+interface PineDatabaseUnderTest {
+  loadAll: () => Promise<{ podcasts: Podcast[]; episodes: Episode[] }>;
+  upsertPodcast: (p: Podcast) => Promise<void>;
+  upsertEpisodesBatch: (eps: Episode[], options?: { firstStoreOf?: string }) => Promise<void>;
+  upsertRefreshedEpisodesBatch: (
+    eps: Episode[],
+    options?: { firstStoreOf?: string }
+  ) => Promise<void>;
+  updateEpisodeUserStatesBatch: (eps: Episode[]) => Promise<void>;
+  markEpisodeListenerTouched: (id: string, at: number) => Promise<void>;
+  patchPodcastPeerSubscribedAt: (id: string, at: number) => Promise<void>;
+  loadGPodderPendingAdds: (identity: string) => Promise<unknown[]>;
+  saveGPodderPendingAdds: (identity: string, adds: unknown[]) => Promise<void>;
+}
+
+/** A fresh module each time, so its migrations run again on the same database. */
+function openPineDatabase(sqlite: DatabaseSync): PineDatabaseUnderTest {
+  const mod = loadRuntimeTsModule('src/engine/storage/database.ts', {
+    'expo-sqlite': { openDatabaseAsync: async () => expoSqliteOver(sqlite) },
+    'suffix:modules/pine-system-volume': { excludePodcastDatabaseFromICloudBackup: () => {} },
+  }) as { PineDatabase: PineDatabaseUnderTest };
+  return mod.PineDatabase;
+}
+
+/** The v5 layout: rows are written, then the columns v6 and v7 add are taken away again. */
+async function createV5Database(
+  sqlite: DatabaseSync,
+  seed: (db: PineDatabaseUnderTest) => Promise<void>
+): Promise<void> {
+  const db = openPineDatabase(sqlite);
+  await db.loadAll();
+  await seed(db);
+  sqlite.exec(`
+    ALTER TABLE episodes DROP COLUMN listener_touched_at;
+    ALTER TABLE podcasts DROP COLUMN peer_subscribed_at;
+    ALTER TABLE podcasts DROP COLUMN awaiting_first_episodes;
+    PRAGMA user_version = 5;
+  `);
+}
+
+const userVersion = (sqlite: DatabaseSync) =>
+  Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+
+describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
+  it('a v5 database upgrades in place, keeping every row', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      await createV5Database(sqlite, async (v5) => {
+        await v5.upsertPodcast(makePodcast());
+        await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
+      });
+      const loaded = await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 7);
+      assert.equal(loaded.podcasts[0].subscribedAt, T0);
+      assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
+      // A row from an older build is not marked, so it refreshes normally.
+      assert.equal(loaded.podcasts[0].awaitingFirstEpisodes, undefined);
+      assert.equal(loaded.episodes[0].isStarred, true);
+      assert.equal(loaded.episodes[0].updatedAt, T0 + 5);
+      assert.equal(loaded.episodes[0].listenerTouchedAt, undefined);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('a migration cut short after its column was added runs again cleanly', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      await openPineDatabase(sqlite).loadAll();
+      sqlite.exec('PRAGMA user_version = 5;');
+      await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 7);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('no upsert or user-state write clears the queue touch or the peer subscribe time', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([makeEpisode()]);
+      await db.markEpisodeListenerTouched('ep_1', T0 + 10);
+      await db.patchPodcastPeerSubscribedAt('pod_1', T0 + 500);
+      await db.patchPodcastPeerSubscribedAt('pod_1', T0 + 400);
+      await db.upsertPodcast(makePodcast({ title: 'Renamed', updatedAt: T0 + 20 }));
+      await db.upsertEpisodesBatch([makeEpisode({ title: 'Edited' })]);
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ title: 'Refreshed' })]);
+      await db.updateEpisodeUserStatesBatch([makeEpisode({ isPlayed: true, updatedAt: T0 + 30 })]);
+      const { podcasts, episodes } = await db.loadAll();
+      assert.equal(podcasts[0].subscribedAt, T0);
+      assert.equal(podcasts[0].peerSubscribedAt, T0 + 500);
+      assert.equal(episodes[0].listenerTouchedAt, T0 + 10);
+      assert.equal(episodes[0].updatedAt, T0 + 30);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('a new show row stores its peer time in the insert; a later upsert never moves it', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast({ subscribedAt: T0 - 60_000, peerSubscribedAt: T0 }));
+      await db.upsertPodcast(makePodcast({ subscribedAt: T0 + 9, peerSubscribedAt: T0 + 9 }));
+      const [stored] = (await db.loadAll()).podcasts;
+      assert.equal(stored.subscribedAt, T0 - 60_000);
+      assert.equal(stored.peerSubscribedAt, T0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('a row saved without its episodes stays marked until an episode write stores them', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    const marked = async (db: PineDatabaseUnderTest, id: string) =>
+      (await db.loadAll()).podcasts.find((p) => p.id === id)?.awaitingFirstEpisodes === true;
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      // An interrupted subscribe: the marked row lands, its episode write never does.
+      const cut = makePodcast({ id: 'cut', feedUrl: 'https://cut.example/feed' });
+      await db.upsertPodcast({ ...cut, awaitingFirstEpisodes: true });
+      assert.equal(await marked(db, 'cut'), true);
+      // A later write of the record never clears or sets the mark; only the episode write does.
+      await db.upsertPodcast({ ...cut, title: 'Renamed' });
+      assert.equal(await marked(db, 'cut'), true);
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ podcastId: 'cut' })], {
+        firstStoreOf: 'cut',
+      });
+      assert.equal(await marked(db, 'cut'), false);
+      await db.upsertPodcast({ ...cut, awaitingFirstEpisodes: true });
+      assert.equal(await marked(db, 'cut'), false);
+      // An empty feed still ends the wait: the subscribe's fetch succeeded.
+      const empty = makePodcast({ id: 'empty', feedUrl: 'https://empty.example/feed' });
+      await db.upsertPodcast({ ...empty, awaitingFirstEpisodes: true });
+      await db.upsertEpisodesBatch([], { firstStoreOf: 'empty' });
+      assert.equal(await marked(db, 'empty'), false);
+      // So does a refresh whose successful fetch lists none.
+      const restored = makePodcast({ id: 'restored', feedUrl: 'https://restored.example/feed' });
+      await db.upsertPodcast({ ...restored, awaitingFirstEpisodes: true });
+      await db.upsertRefreshedEpisodesBatch([], { firstStoreOf: 'restored' });
+      assert.equal(await marked(db, 'restored'), false);
+      // A row from an older build has no mark.
+      await db.upsertPodcast(makePodcast({ id: 'legacy', feedUrl: 'https://legacy.example/feed' }));
+      assert.equal(await marked(db, 'legacy'), false);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('pending gPodder adds keep their anchors and still read the URL-only format', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      const feed = 'https://a.example/feed';
+      sqlite
+        .prepare('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)')
+        .run('gpodder_pending_adds', JSON.stringify({ identity: 'id', urls: [feed] }));
+      assert.deepEqual(await db.loadGPodderPendingAdds('id'), [{ feedUrl: feed }]);
+      const add = { feedUrl: feed, backlogAnchor: T0 };
+      await db.saveGPodderPendingAdds('id', [add]);
+      assert.deepEqual(await db.loadGPodderPendingAdds('id'), [add]);
     } finally {
       sqlite.close();
     }

@@ -27,11 +27,19 @@ import {
 } from '../../models/types';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
+import {
+  GPodderPendingAdd,
+  parseGPodderPendingAdds,
+  serializeGPodderPendingAdds,
+} from '../sync/gpodderSync';
 import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
 import { generateUid } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 7;
+/** Ends a show's wait for its first episodes; runs in the write that stores them. */
+const CLEAR_AWAITING_FIRST_EPISODES =
+  'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
 // Older builds stamped the revision while inserting, seconds after the parse set added_at.
 // The window is kept short: an edit then undo this soon after insert looks untouched.
 const INSERT_REVISION_WINDOW_MS = 2 * 60 * 1000;
@@ -268,6 +276,28 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 5;
   }
 
+  if (version < 6) {
+    // v6: a local-only listener touch (queuing), kept apart from the sync revision.
+    await tryAlter(
+      'ALTER TABLE episodes ADD COLUMN listener_touched_at INTEGER NOT NULL DEFAULT 0'
+    );
+    await db.execAsync('PRAGMA user_version = 6;');
+    version = 6;
+  }
+
+  if (version < 7) {
+    // v7: a peer's later re-subscribe is kept apart from this device's backlog line, and a
+    // row saved without its episodes is marked until they are stored.
+    await tryAlter(
+      'ALTER TABLE podcasts ADD COLUMN peer_subscribed_at INTEGER NOT NULL DEFAULT 0'
+    );
+    await tryAlter(
+      'ALTER TABLE podcasts ADD COLUMN awaiting_first_episodes INTEGER NOT NULL DEFAULT 0'
+    );
+    await db.execAsync('PRAGMA user_version = 7;');
+    version = 7;
+  }
+
   if (version < SCHEMA_VERSION) {
     await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
@@ -347,6 +377,8 @@ interface PodcastRow {
   consecutive_errors: number;
   estimated_cadence_ms: number | null;
   subscribed_at: number;
+  peer_subscribed_at: number;
+  awaiting_first_episodes?: number;
   updated_at: number;
   etag: string | null;
   last_modified: string | null;
@@ -507,6 +539,7 @@ interface EpisodeRow {
   bookmarks_json: string;
   is_archived: number;
   updated_at: number;
+  listener_touched_at: number;
   added_at: number;
 }
 
@@ -547,6 +580,8 @@ function mapPodcastRow(row: PodcastRow): Podcast {
     consecutiveErrors: row.consecutive_errors ?? 0,
     estimatedCadenceMs: row.estimated_cadence_ms ?? undefined,
     subscribedAt: row.subscribed_at,
+    peerSubscribedAt: row.peer_subscribed_at || undefined,
+    awaitingFirstEpisodes: row.awaiting_first_episodes === 1 || undefined,
     updatedAt: row.updated_at,
     etag: row.etag ?? undefined,
     lastModified: row.last_modified ?? undefined,
@@ -614,6 +649,7 @@ function mapEpisodeRow(row: EpisodeRow): Episode {
     bookmarks: safeJsonParse(row.bookmarks_json, []),
     isArchived: Boolean(row.is_archived),
     updatedAt: row.updated_at,
+    listenerTouchedAt: row.listener_touched_at || undefined,
     addedAt: row.added_at,
   };
 }
@@ -913,6 +949,9 @@ export const PineDatabase = {
    * CRITICAL FIX: Uses `ON CONFLICT(id) DO UPDATE SET ...` instead of `INSERT OR REPLACE`
    * so updating podcast settings, priorities, or refresh timestamps NEVER triggers
    * `ON DELETE CASCADE` on child `episodes`!
+   * `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with
+   * a new row: a stale record can never move them. A peer raise goes through
+   * `patchPodcastPeerSubscribedAt`; the episode write that first stores episodes clears the mark.
    */
   async upsertPodcast(podcast: Podcast): Promise<void> {
     await runSerialized(async () => {
@@ -922,8 +961,9 @@ export const PineDatabase = {
           id, feed_url, title, author, description, artwork_url, link, language,
           categories_json, explicit, is_imported_media, last_refreshed_at, artwork_updated_at,
           next_refresh_at, consecutive_errors, estimated_cadence_ms,
-          subscribed_at, updated_at, etag, last_modified, funding_url, funding_label, value_json, settings_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          subscribed_at, peer_subscribed_at, awaiting_first_episodes, updated_at, etag,
+          last_modified, funding_url, funding_label, value_json, settings_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           feed_url = excluded.feed_url,
           title = excluded.title,
@@ -965,6 +1005,8 @@ export const PineDatabase = {
           podcast.consecutiveErrors ?? 0,
           podcast.estimatedCadenceMs ?? null,
           podcast.subscribedAt,
+          podcast.peerSubscribedAt ?? 0,
+          podcast.awaitingFirstEpisodes ? 1 : 0,
           podcast.updatedAt ?? 0,
           podcast.etag ?? null,
           podcast.lastModified ?? null,
@@ -1099,10 +1141,12 @@ export const PineDatabase = {
    */
   async upsertRefreshedEpisodesBatch(
     episodes: Episode[],
-    options: { keepDownloadStateIds?: ReadonlySet<string> } = {}
+    options: { keepDownloadStateIds?: ReadonlySet<string>; firstStoreOf?: string } = {}
   ): Promise<void> {
-    if (episodes.length === 0) return;
     const keepIds = options.keepDownloadStateIds;
+    const firstStoreOf = options.firstStoreOf;
+    // A successful fetch ends the wait for first episodes, also when the feed lists none.
+    if (episodes.length === 0 && !firstStoreOf) return;
     await runSerialized(async () => {
       const db = await getDb();
 
@@ -1139,9 +1183,13 @@ export const PineDatabase = {
         });
       }
 
-      if (toWrite.length === 0) return;
+      if (toWrite.length === 0) {
+        if (firstStoreOf) await db.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
+        return;
+      }
 
       await db.withExclusiveTransactionAsync(async (txn) => {
+        if (firstStoreOf) await txn.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
         for (const { ep, chaptersJson, valueJson, keptDownload } of toWrite) {
           await txn.runAsync(
             `INSERT INTO episodes (
@@ -1255,11 +1303,17 @@ export const PineDatabase = {
   /**
    * Serialized exclusive transaction for full episode upserts (initial subscribe / restore / sync).
    */
-  async upsertEpisodesBatch(episodes: Episode[]): Promise<void> {
-    if (episodes.length === 0) return;
+  async upsertEpisodesBatch(
+    episodes: Episode[],
+    options: { firstStoreOf?: string } = {}
+  ): Promise<void> {
+    const { firstStoreOf } = options;
+    if (episodes.length === 0 && !firstStoreOf) return;
     await runSerialized(async () => {
       const db = await getDb();
       await db.withExclusiveTransactionAsync(async (txn) => {
+        // The same transaction ends the show's wait for its first episodes.
+        if (firstStoreOf) await txn.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
         for (const ep of episodes) {
           await txn.runAsync(
             `INSERT INTO episodes (
@@ -1392,6 +1446,21 @@ export const PineDatabase = {
         'UPDATE episodes SET is_starred = ?, updated_at = ? WHERE id = ?',
         [isStarred ? 1 : 0, Date.now(), episodeId]
       );
+    });
+  },
+
+  /**
+   * Local-only touch (queuing). Leaves `updated_at` alone: it is the sync revision, and a
+   * stamped one would beat a peer's played state. No upsert writes this column, so a
+   * refresh or a user-state write keeps it.
+   */
+  async markEpisodeListenerTouched(episodeId: string, touchedAt: number): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('UPDATE episodes SET listener_touched_at = ? WHERE id = ?', [
+        Math.round(touchedAt),
+        episodeId,
+      ]);
     });
   },
 
@@ -1712,14 +1781,18 @@ export const PineDatabase = {
     });
   },
 
-  /** Update-only: a peer re-subscribed later, so the membership revision moves forward. */
-  async patchPodcastSubscribedAt(podcastId: string, subscribedAt: number): Promise<void> {
+  /**
+   * Update-only: a peer re-subscribed later, so the membership revision moves forward.
+   * `subscribed_at` (the backlog line) stays. `upsertPodcast` sets this column only on a new
+   * row, so a raise survives every refresh.
+   */
+  async patchPodcastPeerSubscribedAt(podcastId: string, peerSubscribedAt: number): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
-      await db.runAsync('UPDATE podcasts SET subscribed_at = ? WHERE id = ?', [
-        subscribedAt,
-        podcastId,
-      ]);
+      await db.runAsync(
+        'UPDATE podcasts SET peer_subscribed_at = MAX(peer_subscribed_at, ?) WHERE id = ?',
+        [Math.round(peerSubscribedAt), podcastId]
+      );
     });
   },
 
@@ -1793,23 +1866,21 @@ export const PineDatabase = {
   },
 
   /** Failed remote gPodder subscription adds, bound to the account they came from. */
-  async loadGPodderPendingAdds(identityKey: string): Promise<string[]> {
+  async loadGPodderPendingAdds(identityKey: string): Promise<GPodderPendingAdd[]> {
     const db = await getDb();
     const row = await db.getFirstAsync<{ value: string }>(
       'SELECT value FROM kv_store WHERE key = ?',
       [GPODDER_PENDING_ADDS_KEY]
     );
-    const parsed = safeJsonParse<{ identity?: string; urls?: unknown }>(row?.value, {});
-    if (parsed.identity !== identityKey || !Array.isArray(parsed.urls)) return [];
-    return parsed.urls.filter((u): u is string => typeof u === 'string');
+    return parseGPodderPendingAdds(safeJsonParse<unknown>(row?.value, null), identityKey);
   },
 
-  async saveGPodderPendingAdds(identityKey: string, urls: string[]): Promise<void> {
+  async saveGPodderPendingAdds(identityKey: string, adds: GPodderPendingAdd[]): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
       await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
         GPODDER_PENDING_ADDS_KEY,
-        JSON.stringify({ identity: identityKey, urls }),
+        serializeGPodderPendingAdds(identityKey, adds),
       ]);
     });
   },

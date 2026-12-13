@@ -19,8 +19,12 @@ Product rule (ADR-011): when the listener subscribes to a show, only its newest 
 | `isBacklogEpisode(episode, index)` | True for an untouched, unplayed episode dated at or before the show's newest-at-subscribe episode (and not that episode). |
 | `countsAsUnplayed(episode, index)` | `!isPlayed && !isBacklogEpisode`. Used for counts, the Unplayed playlist, the badge and auto-download. |
 | `nextPlayedForToggle(episode, isBacklog)` | The Mark toggle on a backlog episode adds it to Unplayed (`false`); any other episode flips. |
+| `anchoredSubscribeTimes(subscribedAt, anchor, episodes)` | A gPodder add whose backlog starts at an earlier `anchor`: `{ subscribedAt: anchor, peerSubscribedAt: subscribedAt }`, so membership stays at the subscribe time. Only when every episode has a real `pubDate` and one is at or before the anchor; otherwise `{ subscribedAt }`. An undated episode lists at its fetch time, after any anchor, so it would count as new; with no episode at or before the anchor, none would mark the line. Used by `subscribeToFeed` (`backlogAnchor`). |
+| `withQueueTouch(episode, nowMs)` | Play Next and Add to Queue: sets `listenerTouchedAt`. Returns the episode itself when it is played or already marked. A downloaded episode is still marked, because a download can be deleted. `updatedAt` stays as it is (ADR-038). |
 
-"Touched" (`hasListenerTouch`): `positionMs > 0`, starred, `downloadStatus !== 'not_downloaded'`, a bookmark, or `updatedAt > 0` (any user edit; schema v5 keeps `updatedAt = 0` for untouched rows, see [storage.md](storage.md)).
+"Touched" (`hasListenerTouch`): `positionMs > 0`, starred, `downloadStatus !== 'not_downloaded'`, a bookmark, `updatedAt > 0` (any user edit; schema v5 keeps `updatedAt = 0` for untouched rows, see [storage.md](storage.md)), or `listenerTouchedAt > 0` (queued on this device; schema v6, never synced).
+
+The line is this device's own `subscribedAt`. A Pear peer's later re-subscribe goes to `peerSubscribedAt`, which only membership reads (ADR-038, [sync.md](sync.md)).
 
 Where the rule applies:
 
@@ -33,6 +37,7 @@ Where the rule applies:
 | Shortcut deep links `play`, `play-podcast` | `_layout.tsx` picks the newest episode that `countsAsUnplayed` |
 | Row status dot | `EpisodeRow` hides the unplayed dot for a backlog episode |
 | Mark actions | `toggleEpisodePlayed`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed` |
+| Queue touch | `playNextInQueue`, `addToQueueEnd` call `touchQueuedEpisode` (`withQueueTouch`, `markEpisodeListenerTouched`, badge) |
 | CarPlay Unplayed tab | `buildCarPlayLibrarySnapshot` |
 
 ## `libraryEdits.ts`
@@ -47,10 +52,17 @@ Where the rule applies:
 | `syncCarriesEpisodeStates(settings)` | True when a paired Pear sync or gPodder is on, so a played state may leave the device. |
 | `restoreDismissSnapshot(episode, snapshot, { nowMs, syncOn })` | Undo: restores played state and position exactly. The revision goes back to the snapshot's, so an untouched back-catalogue episode stays out of Unplayed. When sync was on at the swipe or is on now, the revision moves to `nowMs` instead, so the swipe's synced played state cannot win the next sync. |
 | `withPodcastSettingsPatch(podcast, patch, { hasPassword, revision })` | A show's settings edit, applied to the live record so fields another writer changed meanwhile survive. `hasPassword` changes only with a password edit. Used by `updatePodcastSettings`. |
-| `withLiveShowSettings(refreshed, live)` | A feed refresh keeps the live settings, their revision and `subscribedAt`, so a settings edit made during the refresh survives. Returns `refreshed` itself when nothing changed. Used by `refreshPodcast`. |
+| `withLiveShowSettings(refreshed, live)` | A feed refresh keeps the live settings, their revision, `subscribedAt` and `peerSubscribedAt`, so a settings edit or a peer's re-subscribe made during the refresh survives. Returns `refreshed` itself when nothing changed. Used by `refreshPodcast`. |
+| `withPeerSubscribedAt(podcast, at)` | A Pear peer's later re-subscribe: sets `peerSubscribedAt` and leaves `subscribedAt` (the backlog line) alone. Returns the show itself when `at` is not newer than `membershipSubscribedAt`, so it never lowers it. Used by the store's `raisePeerSubscribedAt`. |
+| `learnedMembershipTime(remoteSubscribedAt, remotePeerSubscribedAt, nowMs)` | The membership a restore or a Pear subscribe learns for a show already here: the later of the two times, each through `boundedLearnedTime`; undefined when neither is valid. A backup from before v7 and a Pear peer send only a subscribe time, and it is a membership time too. Used by `subscribeToFeed`'s existing-show branch. |
+| `restoredArtworkPatch(live, artworkUrl, nowMs)` | A restore's fallback artwork for a show here without any (read from the live record): only `artworkUrl` and `artworkUpdatedAt`. The store writes them with `patchPodcastArtwork` and spreads them over the live record, so a first-episode mark cleared or a membership raised while the write ran stays. |
+| `raiseMembershipRowFirst(podcast, learnedAt, nowMs, { writeRow, applyLive })` | Raises a show's membership to a later learned time (bounded): the row first, then memory. A failed write changes neither and throws an error that `isMembershipNotSaved` recognizes, so a retry raises again and a restore does not count the show. Returns false when there is nothing to raise. Used by the store's `raisePeerMembership`. |
+| `boundedLearnedTime(at, nowMs)` | A subscribe or membership time learned from elsewhere: clamped to at most a day ahead (`MAX_TIME_AHEAD_MS`); 0 (no time) when missing, not finite, or 0 or less. Used by `raisePeerSubscribedAt` and the new-show insert. |
 | `withEpisodesAddedDuringRefresh(refreshed, liveShowEpisodes, idsAtStart)` | A feed refresh rebuilds its show from the episodes it read at its start; an episode added to the show while it ran (downloaded back from the Archive) is kept as it is live. An episode the refresh started with stays the refresh's to keep or leave out, and none is doubled. Returns `refreshed` itself when nothing was added. Used by `refreshPodcast`. |
+| `refreshValidators(podcast, bypassConditionalCache)` | The `etag` and `lastModified` a refresh sends: none when it bypasses the cache, and none while the row waits for its first episodes (`awaitingFirstEpisodes`), so a restored show cannot get a 304 and stay empty. Used by `refreshPodcast`. |
+| `refreshNewEpisodeEffects(newEpisodes, isFirstEpisodeStore, notificationsEnabled)` | What a refresh announces and sends to the Archive for its new episodes. The first stored episodes of a show (a row saved without them) are back catalogue, as on a fresh subscribe: no notification and no per-episode Archive. Used by `refreshPodcast` (ADR-038). |
 | `withPlaylistPatch(playlist, patch, nowMs)` | A playlist edit on the live record, so overlapping edits build on each other. Used by `updatePlaylist`. |
-| `restoredShowAnchors(show)` | `{ remoteSubscribedAt, remoteUpdatedAt }` for a show restored from a backup: the original subscribe time keeps "Newest only" anchored, and the settings revision (0 for untouched defaults) never beats another device's real edits. Used by `restoreFromCloudBackupSnapshot` and `importFullBackupJson`. |
+| `restoredShowAnchors(show, nowMs?)` | `{ remoteSubscribedAt, remotePeerSubscribedAt, remoteUpdatedAt }` for a show restored from a backup: the original subscribe time keeps "Newest only" anchored, the membership time (checked by `restoredPeerSubscribedAt`) keeps an older Pear tombstone from removing the show again, and the settings revision (0 for untouched defaults) never beats another device's real edits. Used by `restoreFromCloudBackupSnapshot` and `importFullBackupJson`. For a show already here, `subscribeToFeed` raises its membership to `remotePeerSubscribedAt`; the line stays. |
 | `removeEpisodeFromPlaylists(playlists, episodeId, nowMs)` | Removes a deleted episode from manual playlists. |
 | `appendPodcastOnce(podcasts, podcast)` | Adds the Imported Media container only once when two imports overlap. |
 
@@ -65,14 +77,16 @@ Where the rule applies:
 
 - A show without `subscribedAt` (`0`) and imported media keep the old behavior: every unplayed episode counts.
 - Undated episodes share `addedAt`; the tie-break still picks one newest episode.
-- A Pear peer can raise `subscribedAt` (`raisePeerSubscribedAt` in the store), which moves the backlog line forward. See [../roadmap.md](../roadmap.md).
-- Subscriptions added by gPodder sync or by a full JSON backup restore get `subscribedAt = now`, so their backlog starts at that moment. Cloud backup restore keeps the original `subscribedAt` when the snapshot has one.
-- Queuing a backlog episode does not count as a touch.
+- A Pear peer's later re-subscribe raises `peerSubscribedAt` only (`raisePeerSubscribedAt` in the store), so this device keeps its own line. A line that a peer moved before schema v7 stays where it is (forward-only).
+- A show added by an incremental gPodder pull starts its backlog at the previous gPodder sync (`gpodderAddSubscribedAt`), when every episode is dated and one is from before then (`anchoredSubscribeTimes`); a feed with any undated episode, or one whose episodes are all newer, starts at the subscribe time. Its membership time is the subscribe time (`peerSubscribedAt`). A retried add keeps its first anchor. The first pull is a library import and starts at "now", like OPML. Cloud and JSON backup restores keep the original `subscribedAt` when the backup has one, and a valid `peerSubscribedAt`; older backups without them start at the restore time.
+- Queuing a backlog episode (Play Next, Add to Queue) is a touch on this device only. It stays in Unplayed after it leaves Up Next. Other devices see no change, because the touch is never synced.
+- Refresh merges copy `listenerTouchedAt` and `peerSubscribedAt` by name, because they rebuild records from the parsed feed.
 - With Device Sync or gPodder on, Undo of a swipe Delete moves the episode's revision forward, and any revision counts as a touch: an untouched back-catalogue episode then shows as unplayed. See [../roadmap.md](../roadmap.md), Known limitations.
 
 ## Tests
 
-- `src/engine/__tests__/fixes-ui.test.ts`: "X07 Newest only: a new subscription counts only its newest episode as unplayed".
+- `src/engine/__tests__/fixes-ui.test.ts`: "X07 Newest only: a new subscription counts only its newest episode as unplayed" (also the queue touch).
+- `src/engine/__tests__/sync.test.ts`: "Pear apply" E05 (a peer re-subscribe never moves the line; `withPeerSubscribedAt`, `withLiveShowSettings`); a failed membership write leaves memory as it was (`raiseMembershipRowFirst`).
 - `src/engine/__tests__/playback.test.ts`: "played state edits", "library edits (E39a, E44)", "swipe Delete safety and Undo (UI-10)".
 - `src/engine/__tests__/native.test.ts`: "CarPlay \"Newest only\" unplayed rule".
 

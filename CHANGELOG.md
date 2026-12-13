@@ -5,6 +5,15 @@ All notable changes to **Spruce** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **"Newest only" keeps episodes you queue**: An older episode you add with Play Next or Add to Queue now stays in Unplayed, even after you take it out of Up Next. This applies on the device where you queued it.
+- **Device Sync no longer moves your Newest only start**: When you subscribe again to a show on another device, this device keeps its own start point for older episodes. Start points that sync already moved stay as they are.
+- **gPodder shows start at your last sync**: A show added on another gPodder or Nextcloud client now starts Newest only at your previous sync, so episodes published since then count as unplayed. Your first sync still imports your library with only each show's newest episode unplayed.
+- **Restored shows stay quiet**: A show restored without its episodes no longer archives or announces its whole back catalogue on its first refresh. A cloud restore no longer downloads episodes you already played.
+
 ## [1.0.1] - 2026-12-10
 
 ### Added
