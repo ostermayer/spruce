@@ -59,6 +59,7 @@ import {
   getBacklogIndex,
   isBacklogEpisode,
 } from '../../engine/library/backlog';
+import { buildShowQueueIds } from '../../engine/playback/showQueue';
 import { horizontalSafePadding, READABLE_COLUMN } from '../../components/layoutMath';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 import { DetailMiniPlayer } from '../../components/DetailMiniPlayer';
@@ -305,9 +306,11 @@ export default function PodcastDetailScreen() {
       state.togglePlayPause().catch(() => {});
       return;
     }
-    const queueIds = sortedPodcastEpisodesRef.current
-      .filter((item) => item.id === epId || !item.isPlayed)
-      .map((item) => item.id);
+    const queueIds = buildShowQueueIds(
+      sortedPodcastEpisodesRef.current,
+      epId,
+      getBacklogIndex(state.podcasts, state.episodes)
+    );
     state.playEpisode(epId, { playlistId: null, queueIds }).catch((err) =>
       Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
     );

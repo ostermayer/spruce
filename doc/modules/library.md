@@ -16,7 +16,8 @@ Product rule (ADR-011): when the listener subscribes to a show, only its newest 
 | `episodeListDate(episode)` | `pubDate`, else `addedAt`. The date lists sort by. |
 | `buildBacklogIndex(podcasts, episodes)` | `BacklogIndex`: per show, the newest episode dated at or before `subscribedAt`. Ties fall back to season, episode number, then id, so exactly one episode wins. |
 | `getBacklogIndex(podcasts, episodes)` | Same index, cached in a `WeakMap` per (`episodes` array, `podcasts` array or record). One index per library snapshot. |
-| `isBacklogEpisode(episode, index)` | True for an untouched, unplayed episode dated at or before the show's newest-at-subscribe episode (and not that episode). |
+| `isBackCatalogueEpisode(episode, index)` | True for an episode dated at or before the show's newest-at-subscribe episode (and not that episode), touched or not. |
+| `isBacklogEpisode(episode, index)` | True for an untouched, unplayed back-catalogue episode (`isBackCatalogueEpisode`). |
 | `countsAsUnplayed(episode, index)` | `!isPlayed && !isBacklogEpisode`. Used for counts, the Unplayed playlist, the badge and auto-download. |
 | `nextPlayedForToggle(episode, isBacklog)` | The Mark toggle on a backlog episode adds it to Unplayed (`false`); any other episode flips. |
 | `anchoredSubscribeTimes(subscribedAt, anchor, episodes)` | A gPodder add whose backlog starts at an earlier `anchor`: `{ subscribedAt: anchor, peerSubscribedAt: subscribedAt }`, so membership stays at the subscribe time. Only when every episode has a real `pubDate` and one is at or before the anchor; otherwise `{ subscribedAt }`. An undated episode lists at its fetch time, after any anchor, so it would count as new; with no episode at or before the anchor, none would mark the line. Used by `subscribeToFeed` (`backlogAnchor`). |
@@ -39,6 +40,7 @@ Where the rule applies:
 | Mark actions | `toggleEpisodePlayed`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed` |
 | Queue touch | `playNextInQueue`, `addToQueueEnd` call `touchQueuedEpisode` (`withQueueTouch`, `markEpisodeListenerTouched`, badge) |
 | CarPlay Unplayed tab | `buildCarPlayLibrarySnapshot` |
+| Show queue | `buildShowQueueIds` (`playback/showQueue.ts`) leaves backlog episodes out unless the started episode is in the back catalogue (see [playback.md](playback.md)) |
 
 ## `libraryEdits.ts`
 

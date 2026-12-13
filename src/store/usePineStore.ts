@@ -99,12 +99,13 @@ import {
   createBuiltInPlaylists,
   DEFAULT_SMART_RULES,
   evaluatePlaylist,
-  sortByPriorityThenNewest,
 } from '../engine/playlists/smartPlaylistEngine';
 import {
   clampSpeedForMediaType,
   planLibraryRetentionCleanup,
   resolveEffectivePlaybackRules,
+  RetentionShield,
+  retentionShieldIds,
   selectEpisodesForAutoDownload,
   selectInitialSubscribeDownloads,
   selectSmartPlaylistAutoDownloadIds,
@@ -136,43 +137,90 @@ import {
 } from '../engine/downloads/transferPolicy';
 import {
   appendQueueEditLog,
-  applyQueueEditAction,
+  applyQueueEdit,
   compactQueueEdits,
   consumePinnedEpisode,
+  dropQueuePins,
   EMPTY_QUEUE_EDIT_LOG,
   EMPTY_QUEUE_EDITS,
-  NextEpisodeSelection,
+  isPlacedByListener,
+  keepLiveQueueIds,
   QueueEditAction,
   queueEditActionsAfter,
   QueueEditLog,
   queueEditMarkForLoad,
   QueueEdits,
-  queueEditsFromActions,
   recordQueueEditAction,
   reinsertQueueEpisode,
-  replayQueueEditActions,
-  resolveNextEpisode,
+  replayQueueEdits,
   sanitizeQueueEdits,
-} from '../engine/playback/queueSelection';
+} from '../engine/playback/queueEdits';
 import { normalizeSmartSpeedLevel } from '../engine/playback/smartSpeedProfiles';
 import {
+  HeldEnd,
+  heldEndAfterStatus,
+  LastStatus,
+  positionToSave,
+} from '../engine/playback/heldEnd';
+import {
+  compactRunIds,
+  ContinuousNextSelection,
+  needsUnplayedAtCommit,
+  resolveContinuousNext,
+  sanitizeRunIds,
+} from '../engine/playback/showContinuation';
+import { buildShowQueueIds } from '../engine/playback/showQueue';
+import { planPlaylistStart } from '../engine/playback/playlistQueue';
+import {
   correctSkipIntroStart,
+  flushedProgress,
+  holdAfterStatus,
+  holdForClearedLoad,
   PendingStart,
   pendingStartAfterSeek,
   pendingStartOf,
+  playedMarkPosition,
+  progressForSave,
+  reachesSkipOutro,
   resolveStartPositionMs,
+  SavedEndHold,
   settleStartPosition,
 } from '../engine/playback/startPosition';
-import { HeldEnd, heldEndAfterStatus, LastStatus, positionToSave } from '../engine/playback/heldEnd';
 import {
+  GPodderMarkHold,
+  gpodderPlaySeconds,
+  liveMarkDurations,
+  markHoldsPlayActions,
+} from '../engine/playback/gpodderMarkHold';
+import { canSeekInPlace, PendingPlaySlot } from '../engine/playback/pendingPlays';
+import {
+  AdvanceTarget,
   classifyExternalTransition,
+  externalChangeIsListenerAction,
   classifyLoadFailure,
+  advanceStillWanted,
   classifyLoadOutcome,
+  CompletionMarks,
+  completionMayAdvance,
+  CompletionOutcome,
+  completionRetentionShield,
+  replacedEpisodeCleanup,
   isListenedForNotes,
+  nextStillWanted,
   PlayedMarkTrigger,
   resolveResumeBackTargetMs,
-  resumeClipEndMs,
+  selfPauseSettled,
+  StreamErrorMark,
+  streamRecovered,
 } from '../engine/playback/playbackTransitions';
+import {
+  clipBoundaryStep,
+  clipEndsEpisode,
+  clipStopMark,
+  ClipStopMark,
+  echoesClipStop,
+  resumeClipEndMs,
+} from '../engine/playback/clipWindow';
 import {
   applyBulkPlayedState,
   appendPodcastOnce,
@@ -472,6 +520,8 @@ export interface PineStoreState {
       skipNotesCapture?: boolean;
       /** Why it is marked played. Only real listening ('threshold', 'finished') may start paid Notes capture; the default is 'manual'. */
       trigger?: PlayedMarkTrigger;
+      /** Completion runs one cleanup itself, once it knows the next episode. */
+      skipRetention?: boolean;
     }
   ) => Promise<void>;
   /**
@@ -520,10 +570,8 @@ export interface PineStoreState {
   deleteDownloadsForPodcast: (
     podcastId: string
   ) => Promise<{ deletedCount: number; skippedCurrent: boolean }>;
-  runRetentionCleanupForPodcast: (
-    podcastId: string,
-    shieldEpisodeId?: string | null
-  ) => Promise<number>;
+  /** `shield` keeps one episode, several, or none (`null`); omitted, what plays or loads. */
+  runRetentionCleanupForPodcast: (podcastId: string, shield?: RetentionShield) => Promise<number>;
   runRetentionCleanupAll: () => Promise<number>;
   importLocalMediaFile: (params: {
     uri: string;
@@ -564,6 +612,15 @@ export interface PineStoreState {
       keepQueueEdits?: boolean;
       /** Internal: the queue-edit log position at the tap, for a play that waited before loading. */
       queueEditsSince?: number;
+      /**
+       * Internal: Next, auto-advance and Notes plays check this at each load step. False stops
+       * quietly and gives the player back to the store's episode.
+       */
+      stillWanted?: () => boolean;
+      /** Internal: an app-started advance; it leaves the listener's play-intent mark alone. */
+      automatic?: boolean;
+      /** Internal: a Loop Lists step; once it commits, its queue counts as wrapped. */
+      wrapsQueue?: boolean;
     }
   ) => Promise<void>;
   playEpisodeClip: (
@@ -571,7 +628,15 @@ export interface PineStoreState {
     startMs: number,
     endMs: number
   ) => Promise<void>;
-  setActiveClipEndMs: (endMs: number | null) => void;
+  /**
+   * Sets a Notes clip end, only while that episode and item still play. Returns the clip's
+   * window, for `clearClipEnd`, or null when it was not set.
+   */
+  setActiveClipEndMs: (episodeId: string, endMs: number, generation: number) => number | null;
+  /** Clears a clip end set by `setActiveClipEndMs`, unless a newer clip replaced it. */
+  clearClipEnd: (clip: number) => void;
+  /** Arms the clip end once its seek has landed, while the listener started nothing since. */
+  armClipEnd: (episodeId: string, intent: PlayIntentMark) => void;
   playPlaylist: (playlistId: string, startEpisodeId?: string) => Promise<boolean>;
   /** Streams an archived copy that is not in the library; its progress is kept on this device. */
   playArchivedEpisode: (item: ArchivedEpisodeItem) => Promise<void>;
@@ -689,6 +754,141 @@ let playRequestCounter = 0;
 let lastLoadStartReqId = 0;
 /** The last play request for a session-only archive stream: a key change cancels it. */
 let archiveStreamReqId = 0;
+/** The play request still loading: completion yields to it, retention keeps its episode. */
+const pendingPlay = new PendingPlaySlot();
+/**
+ * Bumped by each listener action on the player or the current episode (pause, resume, seek,
+ * clip, sleep timer, Mark Played, delete, dismiss): completion yields.
+ */
+let listenerActionCounter = 0;
+/** A failed advance's message stays until the next explicit play, resume or episode change. */
+let stickyPlaybackError = false;
+/** Where the native stream error on screen hit; a stream that plays on past it clears it. */
+let streamErrorMark: StreamErrorMark | null = null;
+/** The generation Skip Outro paused itself; its queued playing statuses are not a resume. */
+let selfPauseGen = 0;
+/** The latest controller item that sent a settled playing status: its load has started it. */
+let playedGen = 0;
+/** Bumped by every play request the listener makes; app-started advances leave it alone. */
+let listenerPlayCounter = 0;
+/** The episode a Notes clip end belongs to; read only while `clipEndMs` is set. */
+let clipEpisodeId: string | null = null;
+/** A new clip end counts only once a status shows the player inside the clip (its seek landed). */
+let clipEndArmed = false;
+/**
+ * Where a clip last stopped playback: statuses that item still sends with no listener action
+ * since are that stop's echo, not Skip Outro's cue and not an episode end.
+ */
+let clipStoppedAt: ClipStopMark | null = null;
+/** Bumped by each clip end installed: a superseded clip clears only its own window. */
+let clipWindowSeq = 0;
+/**
+ * Unplayed episodes the listener passed with Next in this run. The Unplayed fallback leaves
+ * them out; a new queue (a tap, a playlist) starts a new run.
+ */
+const passedEpisodeIds = new Set<string>();
+/**
+ * Episodes the Unplayed fallback appended in this run. Next or an advance to one of them
+ * still needs it unplayed when it commits: a sync may mark it played meanwhile.
+ */
+const fallbackAppendedIds = new Set<string>();
+/**
+ * Loop Lists wrapped the current queue: until a new queue, Next and the advance follow its
+ * order and play played entries again, so every entry stays reachable (round 10).
+ */
+let queueWrapped = false;
+
+/** Adds ids to a run's set as its newest, so a saved session keeps the newest ones. */
+function rememberRunIds(run: Set<string>, ids: readonly string[]): void {
+  for (const id of ids) {
+    run.delete(id);
+    run.add(id);
+  }
+}
+
+/** Replaces a run's set with the ids a saved session restored. */
+function restoreRunIds(run: Set<string>, ids: readonly string[]): void {
+  run.clear();
+  rememberRunIds(run, ids);
+}
+
+/** What the listener had started at one moment: their play requests and actions. */
+export interface PlayIntentMark {
+  listenerPlay: number;
+  listenerAction: number;
+}
+
+/** True while no listener action (pause, resume, seek, clip, timer, mark) came after the mark. */
+export function noListenerActionSince(mark: PlayIntentMark): boolean {
+  return mark.listenerAction === listenerActionCounter;
+}
+
+/** Taken before a slow step (a feed refresh, a seek) that ends in playing something. */
+export function getPlayIntentMark(): PlayIntentMark {
+  return { listenerPlay: listenerPlayCounter, listenerAction: listenerActionCounter };
+}
+
+/**
+ * True while the listener started nothing new since the mark: no play, pause, resume, seek or
+ * clip. An auto-advance does not count: it must not cancel a play the listener asked for.
+ */
+export function isPlayIntentCurrent(mark: PlayIntentMark): boolean {
+  return (
+    mark.listenerPlay === listenerPlayCounter && mark.listenerAction === listenerActionCounter
+  );
+}
+
+/** The controller item playing now, so a Notes clip end binds to the item it was set for. */
+export function getPlaybackGeneration(): number {
+  return activePlaybackGen;
+}
+
+function noteListenerAction(): void {
+  listenerActionCounter++;
+}
+
+/** The native player holds this episode as the store's live item: no load replaced it. */
+function playerHoldsLiveItem(episodeId: string, requestLoading: boolean): boolean {
+  return canSeekInPlace({
+    episodeId,
+    storeGeneration: activePlaybackGen,
+    playerGeneration: audioController.getGeneration(),
+    playerEpisodeId: audioController.getActiveEpisodeId(),
+    requestLoading,
+  });
+}
+
+/**
+ * Whether a Notes tap may seek this (current) episode in place: the native player holds it as
+ * the store's live item and no play request is loading. Otherwise the tap reloads it.
+ */
+export function canSeekCurrentInPlace(episodeId: string): boolean {
+  return playerHoldsLiveItem(episodeId, pendingPlay.hasRequest);
+}
+
+/** A listener tap whose play request comes after a slow step (a Notes feed refresh). */
+export interface ListenerTap {
+  /** Taken after the tap counted itself, so the tap does not cancel its own play. */
+  intent: PlayIntentMark;
+  /** Ends the tap's hold on the pending-play slot; call it once its request has started. */
+  release: () => void;
+}
+
+/**
+ * Starts a listener tap. It counts as a listener action at once, so a completion running
+ * meanwhile yields, and it holds the pending-play slot, so a completion that starts before
+ * the tap's request yields too.
+ */
+export function beginListenerTap(): ListenerTap {
+  noteListenerAction();
+  return { intent: getPlayIntentMark(), release: pendingPlay.holdForTap() };
+}
+
+/** Claims the next play request; the listener's own requests also move the play-intent mark. */
+function claimPlayRequest(origin: 'listener' | 'automatic'): number {
+  if (origin === 'listener') listenerPlayCounter++;
+  return ++playRequestCounter;
+}
 let clipOpSeq = 0;
 let lastKnownNetworkState: SimpleNetworkState | null = null;
 let pearMergeChain: Promise<void> = Promise.resolve();
@@ -704,6 +904,7 @@ const CLOUD_BACKUP_PLAYBACK_THROTTLE_MS = 5 * 60_000;
 const SILENT_STREAM_CACHE_DELAY_MS = 45_000;
 /** A playback error asks the Archive again this long after an ask that got no answer. */
 const ARCHIVE_RECOVERY_RETRY_MS = 15_000;
+const STREAM_BLOCKED_MESSAGE = 'Streaming blocked by network settings.';
 const V4V_NEGATIVE_PRUNE_AGE_MS = 60 * 24 * 60 * 60 * 1000;
 let accumulatedSmartSpeedMs = 0;
 let lastSmartSpeedFlushAt = 0;
@@ -713,6 +914,47 @@ let smartSpeedSavedDirty = false;
 let activePlaybackGen = 0;
 let latestPlaybackEpisodeId: string | null = null;
 let latestPlaybackPosMs = 0;
+/** A completion's saved end for the live load: no position write of that load undercuts it. */
+let savedEndHold: SavedEndHold | null = null;
+/**
+ * The live episode a played mark reported finished to gPodder: its later play actions wait
+ * until the listener plays, moves, reloads or unmarks it (rounds 16–18, `gpodderMarkHold.ts`).
+ */
+const gpodderMarkHold = new GPodderMarkHold();
+
+/** The listener is back on this episode: its gPodder play actions report again. */
+function releaseGPodderMark(episodeId: string | null): void {
+  gpodderMarkHold.release(episodeId);
+}
+
+/**
+ * The app moves the live marker itself (a seek, a reset, a clip, a load): the hold ends, and
+ * so does a gPodder mark hold of that episode. A load of another episode leaves it.
+ */
+function moveLiveMarker(positionMs: number): void {
+  latestPlaybackPosMs = positionMs;
+  savedEndHold = null;
+  releaseGPodderMark(latestPlaybackEpisodeId);
+}
+
+/**
+ * The native load was cleared (dropped or failed): the next Play loads cold. A saved end of the
+ * live episode stays with it (round 14), so a later background write still keeps the end.
+ */
+function clearPlaybackGeneration(): void {
+  const live = { episodeId: latestPlaybackEpisodeId, generation: activePlaybackGen };
+  savedEndHold = holdForClearedLoad(savedEndHold, live);
+  activePlaybackGen = 0;
+}
+
+/**
+ * What a write of this episode's position saves: every write of the current episode (periodic,
+ * background, pause, switch, flush, gPodder) goes through here, so the saved end holds.
+ */
+function positionForSave(episodeId: string, positionMs: number, durationMs: number) {
+  const write = { episodeId, generation: activePlaybackGen, positionMs, durationMs };
+  return progressForSave(savedEndHold, write);
+}
 let latestPlaybackDurationMs = 0;
 let latestSmartSpeedTrimming = false;
 let latestSleepRemainingMs: number | null = null;
@@ -866,6 +1108,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         lastPlaylistId: pb.activePlaylistId,
         // Play Next and queue removals must survive a restart with the queue they edit.
         queueEdits: compactQueueEdits(queueEdits),
+        // So must the run: what Next passed, and what the Unplayed fallback appended.
+        passedIds: compactRunIds(passedEpisodeIds),
+        fallbackIds: compactRunIds(fallbackAppendedIds),
+        wrapped: queueWrapped,
       }).catch(() => {});
     }, 300);
   };
@@ -940,11 +1186,26 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     smartSpeedTrimming?: boolean
   ) => {
     latestPlaybackEpisodeId = episodeId;
-    latestPlaybackPosMs = positionMs;
+    moveLiveMarker(positionMs);
     latestPlaybackDurationMs = durationMs;
     if (smartSpeedTrimming !== undefined) {
       latestSmartSpeedTrimming = smartSpeedTrimming;
     }
+  };
+
+  /**
+   * A played mark saved the end as the position. The live marker stays with the player, so a
+   * Skip Backward starts where it is; the end holds for saving instead (round 13): no later
+   * pause, background or switch write of this load writes an earlier point (Skip Outro's) or a
+   * shorter duration (the player's, under a longer feed duration) over it.
+   */
+  const holdSavedEnd = (episodeId: string, positionMs: number, durationMs: number) => {
+    if (latestPlaybackEpisodeId !== episodeId) return;
+    // The played mark wrote it: the periodic write has nothing new to save.
+    lastPersistedPosMs = positionMs;
+    const generation = activePlaybackGen;
+    const heldDurationMs = Math.max(durationMs, positionMs);
+    savedEndHold = { episodeId, generation, positionMs, durationMs: heldDurationMs };
   };
 
   /** Episodes with the live player position: position ticks reach SQLite, not this list. */
@@ -1247,6 +1508,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   ) => {
     const { settings } = get();
     if (!settings.gpodder.enabled || !podcast || podcast.isImportedMedia) return;
+    // A total that falls short of the position grows to it, as in a position flush.
+    const total =
+      totalSec !== undefined && positionSec !== undefined
+        ? flushedProgress(positionSec, totalSec).durationMs
+        : totalSec;
     queueGPodderActions([
       buildGPodderStateAction({
         podcast,
@@ -1257,9 +1523,26 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         nowMs: Date.now(),
         startedSec,
         positionSec,
-        totalSec,
+        totalSec: total,
       }),
     ]);
+  };
+
+  /**
+   * A gPodder play action for the current episode at its live position: as saved, so a
+   * completion's end holds there too (round 14), in whole seconds. None while a played mark of
+   * that episode holds (round 16): the mark's own action stays the latest.
+   */
+  const enqueueGPodderPlay = (
+    podcast: Podcast | undefined,
+    episode: Episode,
+    positionMs: number,
+    durationMs: number
+  ) => {
+    const save = positionForSave(episode.id, positionMs, durationMs);
+    const report = gpodderPlaySeconds(gpodderMarkHold.heldEpisodeId, episode.id, save);
+    if (!report) return;
+    enqueueGPodderAction(podcast, episode, 'play', 0, report.positionSec, report.totalSec);
   };
 
   /** Queues actions; a queued action with the same id is replaced by the newer one. */
@@ -1298,7 +1581,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const prev = next ? previous.get(next.id) : undefined;
     if (!next || !prev || !shouldReseekLoadedPlayer(prev, next, pb)) return;
     lastPersistedPosMs = next.positionMs;
-    latestPlaybackPosMs = next.positionMs;
+    moveLiveMarker(next.positionMs);
     set((s) => ({ playback: { ...s.playback, positionMs: next.positionMs } }));
     seekPlayer(next.positionMs).catch(() => {});
   };
@@ -1654,14 +1937,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return PineDatabase.updateEpisodePlaybackPosition(ep.id, positionMs, durationMs, isPlayed, playedAt);
   };
 
-  const commitCurrentPositionToEpisodesList = (episodeId: string, livePositionMs: number, durationMs: number) => {
+  const commitCurrentPositionToEpisodesList = (
+    episodeId: string,
+    livePositionMs: number,
+    liveDurationMs: number
+  ) => {
     const ep = get().episodes.find((e) => e.id === episodeId);
     if (!ep) return;
-    const positionMs = positionToSave(heldEnd, episodeId, livePositionMs, durationMs || ep.durationMs);
-    if (ep.positionMs === positionMs && (durationMs <= 0 || ep.durationMs === durationMs)) {
-      return;
-    }
-    const nextDur = durationMs > 0 ? durationMs : ep.durationMs;
+    // The saved end holds, and never a position past its duration (the live one, else saved).
+    const known = liveDurationMs > 0 ? liveDurationMs : ep.durationMs;
+    const save = positionForSave(episodeId, livePositionMs, known);
+    // Then an Archive stream's held end, as `persistEpisodePosition` applies it on save.
+    const positionMs = positionToSave(heldEnd, episodeId, save.positionMs, save.durationMs);
+    const nextDur = save.durationMs;
+    if (ep.positionMs === positionMs && ep.durationMs === nextDur) return;
     const updated: Episode = {
       ...ep,
       positionMs,
@@ -1737,7 +2026,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       lastPersistedPosMs = positionMs;
     }
     audioController.stopAndClear();
-    activePlaybackGen = 0;
+    clearPlaybackGeneration();
     set((s) => ({
       playback: { ...s.playback, positionMs, isPlaying: false, isBuffering: false, playbackError: message },
     }));
@@ -1933,9 +2222,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
   };
 
-  const stopPlaybackOfRemovedEpisodes = (removed: Episode[]) => {
-    const currentId = get().playback.currentEpisodeId;
-    if (!currentId || !removed.some((e) => e.id === currentId)) return;
+  /**
+   * Stops and forgets the current episode (deleted, dismissed, unsubscribed). The listener did
+   * it, so a completion still running yields, and any load in flight is superseded: it must not
+   * commit audio the store no longer tracks. A key change supersedes only a stream's own play
+   * (`clearArchiveProgress`), so it passes `supersedeLoads` false.
+   */
+  const clearCurrentEpisode = (supersedeLoads = true) => {
+    noteListenerAction();
+    if (supersedeLoads) playRequestCounter++;
     clipOpSeq++;
     pendingLocalSwitchEpisodeId = null;
     syncLivePlaybackRef(null, 0, 0, false);
@@ -1947,12 +2242,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         activeMediaType: 'audio',
         usingAlternateMedia: false,
         isPlaying: false,
+        isBuffering: false,
         positionMs: 0,
         durationMs: 0,
+        clipEndMs: null,
         activeAdSegment: null,
         activePossibleAdSegment: null,
       },
     }));
+  };
+
+  const stopPlaybackOfRemovedEpisodes = (removed: Episode[], supersedeLoads = true) => {
+    const currentId = get().playback.currentEpisodeId;
+    if (currentId && removed.some((e) => e.id === currentId)) clearCurrentEpisode(supersedeLoads);
   };
 
   /** Runs on the latest state with no await in between, so concurrent unsubscribes compose. */
@@ -2760,6 +3062,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       pausedAtMs = shouldPlay ? null : Date.now();
       lastStatusPlaying = shouldPlay;
       lastStatusPlayingGen = loadRes.generation;
+      stickyPlaybackError = false;
 
       set((s) => ({
         playback: {
@@ -2796,19 +3099,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     queueEditLog = appendQueueEditLog(queueEditLog, action);
   };
 
-  /** Applies an explicit queue edit to Up Next and records it. */
+  /**
+   * Applies an explicit queue edit to Up Next and records it, so the two always agree: Add to
+   * Queue moves the episode to the end and records it as appended (round 12).
+   */
   const editQueue = (action: QueueEditAction) => {
-    set((s) => ({
-      playback: {
-        ...s.playback,
-        queueEpisodeIds: applyQueueEditAction(
-          s.playback.queueEpisodeIds,
-          s.playback.currentEpisodeId,
-          action
-        ),
-      },
-    }));
-    recordQueueEdit(action);
+    const { queueEpisodeIds, currentEpisodeId } = get().playback;
+    // Add to Queue on the current episode has nowhere to move it (the action sheet hides it):
+    // nothing changes, and nothing is logged for a load to replay elsewhere.
+    if (action.kind === 'add_to_end' && action.episodeId === currentEpisodeId) return;
+    const edited = applyQueueEdit(queueEpisodeIds, currentEpisodeId, queueEdits, action);
+    set((s) => ({ playback: { ...s.playback, queueEpisodeIds: edited.queue } }));
+    queueEdits = edited.edits;
+    queueEditLog = appendQueueEditLog(queueEditLog, action);
     scheduleSessionSave();
   };
 
@@ -2828,150 +3131,434 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   // Play Next and the user's queue order win; Priority Play only orders app-picked episodes.
+  // A show that runs out moves on to an Unplayed snapshot before Loop Lists repeats it (ADR-041).
   const resolveNextEpisodeSelection = (
     currentEpisodeId: string,
     curState: PineStoreState,
     options: { allowLoop: boolean; queueIds?: string[] }
-  ): NextEpisodeSelection => {
+  ): ContinuousNextSelection => {
     const activePlaylist = curState.playback.activePlaylistId
       ? curState.playlists.find((pl) => pl.id === curState.playback.activePlaylistId)
       : undefined;
-    return resolveNextEpisode({
-      currentEpisodeId,
-      queueIds: options.queueIds ?? curState.playback.queueEpisodeIds,
-      queueEdits,
-      activePlaylist,
-      episodes: curState.episodes,
-      podcastsById: buildPodcastsMap(curState.podcasts),
-      priorityPlay: curState.settings.priorityPlay,
-      allowLoop: options.allowLoop && curState.settings.loopLists,
+    return resolveContinuousNext(
+      {
+        currentEpisodeId,
+        queueIds: options.queueIds ?? curState.playback.queueEpisodeIds,
+        queueEdits,
+        activePlaylist,
+        episodes: curState.episodes,
+        podcastsById: buildPodcastsMap(curState.podcasts),
+        priorityPlay: curState.settings.priorityPlay,
+        allowLoop: options.allowLoop && curState.settings.loopLists,
+        loopLists: curState.settings.loopLists,
+        wrapped: queueWrapped && curState.settings.loopLists,
+        unplayedOnlyIds: fallbackAppendedIds,
+      },
+      { playlists: curState.playlists, passedIds: [...passedEpisodeIds] }
+    );
+  };
+
+  /** Marks a play request as loading until it settles, so completion and retention yield. */
+  const trackPendingPlay = async <T>(episodeId: string, play: () => Promise<T>): Promise<T> => {
+    const before = playRequestCounter;
+    const run = play();
+    // A request claims its number synchronously, before its first await, or returned early.
+    const reqId = pendingPlay.take(before, playRequestCounter, episodeId);
+    try {
+      return await run;
+    } finally {
+      pendingPlay.release(reqId);
+    }
+  };
+
+  /**
+   * Starts playing the chosen next episode, checking `stillWanted` at each load step. The
+   * session keeps its playlist (none in a show). Only Next is the listener's own request.
+   */
+  const startAdvance = (
+    nextId: string,
+    selection: ContinuousNextSelection,
+    how: { automatic: boolean; stillWanted: () => boolean }
+  ) => {
+    if (selection.source === 'unplayed_fallback') {
+      queueEdits = dropQueuePins(queueEdits);
+      rememberRunIds(fallbackAppendedIds, selection.appendedIds ?? []);
+    }
+    const done = get().playEpisode(nextId, {
+      playlistId: get().playback.activePlaylistId,
+      queueIds: selection.queueIds,
+      keepQueueEdits: true,
+      startPositionMs: selection.looped ? 0 : undefined,
+      wrapsQueue: selection.looped,
+      automatic: how.automatic,
+      stillWanted: how.stillWanted,
     });
+    // playEpisode claims its request number before its first await.
+    return { done, reqId: playRequestCounter };
+  };
+
+  /** A failed advance pauses and says why, unless a newer request already owns playback. */
+  const pauseAfterFailedAdvance = (err: unknown, advanceReqId: number, logLabel: string) => {
+    if (playRequestCounter !== advanceReqId) return;
+    audioController.pause();
+    const msg = err instanceof Error ? err.message : 'Unable to advance to next episode.';
+    // The outgoing episode's pause status must not wipe the reason away.
+    stickyPlaybackError = true;
+    streamErrorMark = null;
+    set((s) => ({ playback: { ...s.playback, isPlaying: false, playbackError: msg } }));
+    recordLog('warn', 'Playback', `${logLabel}: ${msg}`);
+  };
+
+  /**
+   * The media variant a load of the current episode keeps when the player no longer holds it
+   * (a dropped load cleared it, or an advance replaced it): the Audio Only or Video choice stays.
+   */
+  const clearedPlayerVariant = (
+    state: PineStoreState,
+    episode: Episode
+  ): { url: string; type: MediaType } | null => {
+    const { playback } = state;
+    // Cleared (a dropped load, a cold restore) or replaced (an advance loading the next).
+    if (playback.currentEpisodeId !== episode.id) return null;
+    if (playerHoldsLiveItem(episode.id, false)) return null;
+    const { alternateMediaUrl: url, alternateMediaType: type } = episode;
+    return playback.usingAlternateMedia && url && type ? { url, type } : null;
+  };
+
+  /**
+   * Stream on Wi-Fi Only, checked on the network of this moment. Throws when it blocks the
+   * stream; false when the request was dropped while it checked.
+   */
+  const streamAllowedNow = async (dropped: () => boolean): Promise<boolean> => {
+    const net = await canStreamOnCurrentNetwork(get().settings.wifiOnlyStreaming);
+    if (dropped()) return false;
+    if (!net.allowed) throw new Error(net.reason || STREAM_BLOCKED_MESSAGE);
+    return true;
+  };
+
+  /**
+   * A dropped load that reached the native player (a Next, an auto-advance or a Notes play no
+   * longer wanted): the player and the lock screen are cleared, unless a newer load owns them
+   * by now. The store keeps its episode, paused at its live position, and the next Play loads
+   * it cold.
+   */
+  const clearDroppedLoad = (reqId: number) => {
+    if (lastLoadStartReqId !== reqId) return;
+    audioController.stopAndClear();
+    const { playback } = get();
+    if (playback.currentEpisodeId) {
+      const live = getLivePlaybackPosition(playback);
+      // Before the generation goes: a completion's saved end of that item still holds.
+      commitCurrentPositionToEpisodesList(
+        playback.currentEpisodeId,
+        live.positionMs,
+        live.durationMs
+      );
+    }
+    clearPlaybackGeneration();
+    set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
+  };
+
+  /** Retention keeps what plays, what is still loading, and any extra episode (the next one). */
+  const playbackShield = (...extra: string[]): string[] =>
+    [get().playback.currentEpisodeId, pendingPlay.episodeId, ...extra].filter(
+      (id): id is string => Boolean(id)
+    );
+
+  /**
+   * Retention after the playing episode is marked played (the threshold can be 100%): what
+   * plays, what loads, and the episode that would play next keep their files.
+   */
+  const currentEpisodeShield = (episodeId: string): string[] => {
+    const next = resolveNextEpisodeSelection(episodeId, get(), { allowLoop: true }).nextId;
+    return playbackShield(...(next ? [next] : []));
+  };
+
+  /** Retention cleanup that never fails its caller: an error is logged and playback goes on. */
+  const runRetentionCleanupQuietly = async (podcastId: string, shield?: RetentionShield) => {
+    try {
+      await get().runRetentionCleanupForPodcast(podcastId, shield);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      recordLog('warn', 'Retention', `Retention cleanup failed: ${msg}`);
+    }
+  };
+
+  const completionMarks = (): CompletionMarks => ({
+    generation: activePlaybackGen,
+    playRequest: playRequestCounter,
+    listenerAction: listenerActionCounter,
+  });
+
+  /** An episode end (or a clip that ends with it) uses up an end-of-episode or chapter timer. */
+  const consumeEpisodeEndSleepTimer = (): SleepTimerMode['type'] | null => {
+    const type = get().playback.sleepTimer.type;
+    if (type !== 'end_of_episode' && type !== 'end_of_chapter') return null;
+    chapterSleepArmed = false;
+    set((s) => ({
+      playback: { ...s.playback, sleepTimer: { type: 'off' }, sleepRemainingMs: null },
+    }));
+    return type;
+  };
+
+  /** The playlist the session plays from, if its id still resolves. */
+  const livePlaylist = (state: PineStoreState): Playlist | undefined => {
+    const id = state.playback.activePlaylistId;
+    return id ? state.playlists.find((pl) => pl.id === id) : undefined;
+  };
+
+  /** Continuous Play for the live session: its playlist's switch, or the global setting. */
+  const continuousPlayOn = (state: PineStoreState): boolean => {
+    const playlist = livePlaylist(state);
+    return playlist ? playlist.continuousPlay : state.settings.continuousPlayback;
+  };
+
+  /** Playback stops at an episode end: nothing plays next. */
+  const stopAtEpisodeEnd = () => {
+    audioController.pause();
+    set((s) => ({
+      playback: {
+        ...s.playback,
+        isPlaying: false,
+        activeAdSegment: null,
+        activePossibleAdSegment: null,
+      },
+    }));
+  };
+
+  /** The one retention cleanup after an episode end, once its outcome is known. */
+  const cleanupAfterCompletion = async (
+    finished: Episode,
+    outcome: CompletionOutcome,
+    nextId: string | null = null
+  ) => {
+    // Read now, not when the episode ended: what plays and loads at this moment stays.
+    const shield = completionRetentionShield({
+      outcome,
+      currentId: get().playback.currentEpisodeId,
+      pendingId: pendingPlay.episodeId,
+      nextId,
+      queueIds: get().playback.queueEpisodeIds,
+    });
+    await runRetentionCleanupQuietly(finished.podcastId, shield);
+  };
+
+  /**
+   * After a load commits: the played episode it replaced, kept current at its end (Continuous
+   * Play off), loses its file now if retention says so, with the shield read at this moment.
+   */
+  const cleanupReplacedEpisode = (
+    replacedId: string | null,
+    startedId: string,
+    automatic: boolean
+  ) => {
+    const replaced = get().episodes.find((e) => e.id === replacedId);
+    const podcastId = replacedEpisodeCleanup({ replaced, startedId, automatic });
+    if (!podcastId) return;
+    const shield = completionRetentionShield({
+      outcome: 'stop',
+      currentId: get().playback.currentEpisodeId,
+      pendingId: pendingPlay.episodeId,
+      nextId: null,
+      queueIds: get().playback.queueEpisodeIds,
+    });
+    // It logs its own failure; playback never waits on it.
+    runRetentionCleanupQuietly(podcastId, shield).catch(() => {});
+  };
+
+  /** The target of a Next or an auto-advance still loading, read live. */
+  const liveAdvanceTarget = (
+    state: PineStoreState,
+    nextId: string,
+    selection: ContinuousNextSelection
+  ): AdvanceTarget => {
+    const next = state.episodes.find((e) => e.id === nextId);
+    const showSubscribed =
+      next !== undefined &&
+      (isArchivePlaybackEpisode(next) || state.podcasts.some((p) => p.id === next.podcastId));
+    return {
+      next,
+      showSubscribed,
+      removed: queueEdits.removedIds.includes(nextId),
+      fromFallback: needsUnplayedAtCommit({
+        selection,
+        nextId,
+        appendedIds: fallbackAppendedIds,
+        placedByListener: isPlacedByListener(queueEdits, nextId),
+      }),
+    };
+  };
+
+  /** A duration sleep timer can pass its deadline while a finished player sends no status. */
+  const sleepDeadlinePassed = (state: PineStoreState): boolean => {
+    const timer = state.playback.sleepTimer;
+    return timer.type === 'duration' && timer.endsAtMs <= Date.now();
+  };
+
+  /** Ends a duration sleep timer whose deadline passed with no status to enforce it. */
+  const expireSleepTimer = () => {
+    latestSleepRemainingMs = null;
+    audioController.restoreBaseVolume();
+    set((s) => ({
+      playback: { ...s.playback, sleepTimer: { type: 'off' }, sleepRemainingMs: null },
+    }));
+    recordLog('info', 'Playback', 'Sleep timer expired — playback stopped at episode end.');
+  };
+
+  /** Whether an auto-advance still loading should start: checked live at each load step. */
+  const advanceWantedNow = (
+    nextId: string,
+    selection: ContinuousNextSelection,
+    atEnd: CompletionMarks
+  ): boolean => {
+    const state = get();
+    const manual = livePlaylist(state)?.isSmart === false;
+    const timerType = state.playback.sleepTimer.type;
+    const episodeEndTimerArmed = timerType === 'end_of_episode' || timerType === 'end_of_chapter';
+    const wanted = advanceStillWanted({
+      ...liveAdvanceTarget(state, nextId, selection),
+      listenerActed: listenerActionCounter !== atEnd.listenerAction,
+      continuousPlay: continuousPlayOn(state),
+      sleepTimerExpired: sleepDeadlinePassed(state),
+      episodeEndTimerArmed,
+      placedByListener: manual || isPlacedByListener(queueEdits, nextId),
+      looped: selection.looped,
+      loopLists: state.settings.loopLists,
+      playlist: livePlaylist(state),
+      nowMs: Date.now(),
+    });
+    // The episode it was set for has ended: the timer has done its job.
+    if (!wanted && episodeEndTimerArmed) consumeEpisodeEndSleepTimer();
+    return wanted;
+  };
+
+  /** Auto-advance after an episode ends, then the one retention cleanup for the finished show. */
+  const advanceAfterCompletion = async (
+    selection: ContinuousNextSelection,
+    nextId: string,
+    finished: Episode,
+    atEnd: CompletionMarks
+  ) => {
+    let dropped = false;
+    const stillWanted = () => {
+      const wanted = advanceWantedNow(nextId, selection, atEnd);
+      if (!wanted) dropped = true;
+      return wanted;
+    };
+    const advance = startAdvance(nextId, selection, { automatic: true, stillWanted });
+    try {
+      await advance.done;
+    } catch (err) {
+      pauseAfterFailedAdvance(err, advance.reqId, 'Auto-advance paused');
+    }
+    const listenerActed = listenerActionCounter !== atEnd.listenerAction;
+    // No longer wanted while it loaded, and nobody else took over: stop quietly, no error.
+    const abandoned = dropped && !listenerActed && playRequestCounter === advance.reqId;
+    if (abandoned && sleepDeadlinePassed(get())) expireSleepTimer();
+    if (abandoned) stopAtEpisodeEnd();
+    const outcome: CompletionOutcome = listenerActed ? 'yield' : abandoned ? 'stop' : 'advance';
+    await cleanupAfterCompletion(finished, outcome, nextId);
+  };
+
+  /** Counts one more finished episode for its show (an Archive stream belongs to none). */
+  const countEpisodeCompleted = async (episode: Episode) => {
+    if (isArchivePlaybackEpisode(episode)) return;
+    const existingStat = get().stats[episode.podcastId] ?? {
+      podcastId: episode.podcastId,
+      totalListenedSeconds: 0,
+      episodesCompleted: 0,
+      lastListenedAt: Date.now(),
+    };
+    const updatedStat: ListeningStatEntry = {
+      ...existingStat,
+      episodesCompleted: existingStat.episodesCompleted + 1,
+      lastListenedAt: Date.now(),
+    };
+    set((s) => ({ stats: { ...s.stats, [episode.podcastId]: updatedStat } }));
+    await PineDatabase.upsertStat(updatedStat);
+  };
+
+  const warnPlaybackFailure = (label: string) => (err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    recordLog('warn', 'Playback', `${label} failed: ${msg}`);
+  };
+
+  /**
+   * Records a finished episode: played, Notes capture, stats. A failed write is logged and
+   * completion goes on, so the next episode still plays and the cleanup still runs.
+   */
+  const recordEpisodeFinished = async (episode: Episode, podcast: Podcast | undefined) => {
+    flushListeningStats(episode.podcastId, true);
+    flushSmartSpeedSaved(true);
+    // Cleanup waits until the next episode is known, so it never deletes that one's file.
+    await get()
+      .setEpisodePlayed(episode.id, true, {
+        skipRetention: true,
+        skipNotesCapture: true,
+        trigger: 'finished',
+      })
+      .catch(warnPlaybackFailure('Marking the finished episode played'));
+    triggerPineNotesCapture(episode, podcast);
+    await countEpisodeCompleted(episode).catch(warnPlaybackFailure('Counting the episode'));
   };
 
   const handleEpisodeCompleted = async (episodeId: string) => {
     if (finishingGuardEpisodeId === episodeId) return;
     finishingGuardEpisodeId = episodeId;
-    const completedGen = activePlaybackGen;
+    // Taken when the episode ends: whatever the listener does from here on wins.
+    const atEnd = completionMarks();
+    const playLoadingAtEnd = pendingPlay.isLoading;
     try {
       const state = get();
       const episode = state.episodes.find((e) => e.id === episodeId);
       if (!episode) return;
       const podcast = state.podcasts.find((p) => p.id === episode.podcastId);
+      await recordEpisodeFinished(episode, podcast);
 
-      flushListeningStats(episode.podcastId, true);
-      flushSmartSpeedSaved(true);
-
-      await get().setEpisodePlayed(episodeId, true);
-      triggerPineNotesCapture(episode, podcast);
-
-      // Increment completed episode counter (archive streams belong to no show)
-      if (!isArchivePlaybackEpisode(episode)) {
-        const existingStat = get().stats[episode.podcastId] ?? {
-          podcastId: episode.podcastId,
-          totalListenedSeconds: 0,
-          episodesCompleted: 0,
-          lastListenedAt: Date.now(),
-        };
-        const updatedStat: ListeningStatEntry = {
-          ...existingStat,
-          episodesCompleted: existingStat.episodesCompleted + 1,
-          lastListenedAt: Date.now(),
-        };
-        set((s) => ({ stats: { ...s.stats, [episode.podcastId]: updatedStat } }));
-        await PineDatabase.upsertStat(updatedStat);
-      }
-
-      // Guard against interrupting a newly selected episode if the user switched tracks during awaits!
+      // A tap still loading at the end, or a play, pause, resume, seek or clip since, wins.
       if (
-        activePlaybackGen !== completedGen ||
-        get().playback.currentEpisodeId !== episodeId
+        !completionMayAdvance({
+          episodeId,
+          currentEpisodeId: get().playback.currentEpisodeId,
+          playLoadingAtEnd,
+          atEnd,
+          now: completionMarks(),
+        })
       ) {
-        if (podcast) {
-          await get().runRetentionCleanupForPodcast(
-            podcast.id,
-            get().playback.currentEpisodeId
-          );
-        }
+        // The episode did end: a timer set to stop there has done its job. Once another
+        // episode is current, the timer belongs to that one.
+        if (get().playback.currentEpisodeId === episodeId) consumeEpisodeEndSleepTimer();
+        await cleanupAfterCompletion(episode, 'yield');
         return;
       }
 
       // Sleep timer: consume BOTH end_of_episode AND end_of_chapter on episode boundary!
-      const latestBeforeSleep = get();
-      const sleepType = latestBeforeSleep.playback.sleepTimer.type;
-      if (sleepType === 'end_of_episode' || sleepType === 'end_of_chapter') {
+      const sleepType = consumeEpisodeEndSleepTimer();
+      if (sleepType) {
         audioController.pause({ deactivateImmediately: true });
-        chapterSleepArmed = false;
-        set((s) => ({
-          playback: {
-            ...s.playback,
-            isPlaying: false,
-            sleepTimer: { type: 'off' },
-            sleepRemainingMs: null,
-          },
-        }));
-        if (podcast) {
-          await get().runRetentionCleanupForPodcast(podcast.id, null);
-        }
+        set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
+        await cleanupAfterCompletion(episode, 'stop');
         recordLog('info', 'Playback', `Sleep timer paused at end of episode (${sleepType}).`);
         return;
       }
 
       // Re-read LATEST store state after async awaits so settings / queue / playlist toggles take effect
       const latestState = get();
-      const activePlaylist = latestState.playback.activePlaylistId
-        ? latestState.playlists.find((pl) => pl.id === latestState.playback.activePlaylistId)
-        : undefined;
-      const shouldContinue = activePlaylist
-        ? activePlaylist.continuousPlay
-        : latestState.settings.continuousPlayback;
-
-      const {
-        nextId: chosenNextId,
-        queueIds: chosenQueueIds,
-        looped: loopedToStart,
-      } = shouldContinue
+      const selection = continuousPlayOn(latestState)
         ? resolveNextEpisodeSelection(episodeId, latestState, {
             allowLoop: latestState.settings.loopLists,
           })
-        : { nextId: null, queueIds: latestState.playback.queueEpisodeIds, looped: false };
+        : null;
 
-      if (shouldContinue && chosenNextId) {
-        try {
-          await get().playEpisode(chosenNextId, {
-            playlistId: latestState.playback.activePlaylistId,
-            queueIds: chosenQueueIds,
-            keepQueueEdits: true,
-            startPositionMs: loopedToStart ? 0 : undefined,
-          });
-          if (podcast) {
-            await get().runRetentionCleanupForPodcast(podcast.id, chosenNextId);
-          }
-        } catch (err) {
-          audioController.pause();
-          const msg = err instanceof Error ? err.message : 'Unable to advance to next episode.';
-          set((s) => ({
-            playback: { ...s.playback, isPlaying: false, playbackError: msg },
-          }));
-          recordLog('warn', 'Playback', `Auto-advance paused: ${msg}`);
-          if (podcast) {
-            await get().runRetentionCleanupForPodcast(podcast.id, null);
-          }
-        }
+      if (selection?.nextId) {
+        await advanceAfterCompletion(selection, selection.nextId, episode, atEnd);
       } else {
-        audioController.pause();
-        set((s) => ({
-          playback: {
-            ...s.playback,
-            isPlaying: false,
-            activeAdSegment: null,
-            activePossibleAdSegment: null,
-          },
-        }));
-        if (podcast) {
-          await get().runRetentionCleanupForPodcast(podcast.id, null);
-        }
+        stopAtEpisodeEnd();
+        await cleanupAfterCompletion(episode, 'stop');
       }
     } finally {
+      // The completion is over: a playing status from now on is the listener's resume.
+      if (selfPauseGen === atEnd.generation) selfPauseGen = 0;
       setTimeout(() => {
         if (finishingGuardEpisodeId === episodeId) {
           finishingGuardEpisodeId = null;
@@ -2990,37 +3577,44 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     podcast: Podcast | undefined,
     status: PlaybackStatusCallbackPayload,
     storeIsPlaying: boolean,
-    durationMs: number
+    durationMs: number,
+    /** Skip Outro's own pause is pending for this item (read once, when the status came). */
+    selfPausePending: boolean
   ) => {
     const previousStatusPlaying =
       lastStatusPlayingGen === status.generation ? lastStatusPlaying : false;
-    if (status.isLoaded && !status.isBuffering) {
-      lastStatusPlaying = status.isPlaying;
+    // A playing status queued before Skip Outro's pause landed: it says nothing new.
+    const selfPauseEcho = selfPausePending && status.isPlaying;
+    const itemPlayedBefore = playedGen === status.generation;
+    if (status.isLoaded && !status.isBuffering && !selfPauseEcho) {
+      // A finished item is not playing, whatever its last status says: the paused status that
+      // can follow the end must not read as a listener's pause and block auto-advance.
+      lastStatusPlaying = status.isPlaying && !status.didJustFinish;
       lastStatusPlayingGen = status.generation;
+      if (lastStatusPlaying) playedGen = status.generation;
     }
+    if (selfPausePending && selfPauseSettled(status)) selfPauseGen = 0;
     const transition = classifyExternalTransition({
       previousStatusPlaying,
       status,
       storeIsPlaying,
+      selfPausePending,
     });
+    if (externalChangeIsListenerAction(transition, itemPlayedBefore)) noteListenerAction();
     if (transition === 'external_pause') {
       pausedAtMs = Date.now();
       flushListeningStats(ep.podcastId, true);
       flushSmartSpeedSaved(true);
       commitCurrentPositionToEpisodesList(ep.id, status.positionMs, durationMs);
-      enqueueGPodderAction(
-        podcast,
-        ep,
-        'play',
-        0,
-        Math.round(status.positionMs / 1000),
-        Math.round(durationMs / 1000)
-      );
+      enqueueGPodderPlay(podcast, ep, status.positionMs, durationMs);
       schedulePearSnapshotPush();
       schedulePlaybackCloudBackup();
       return;
     }
     if (transition !== 'external_resume') return;
+    // A play from the lock screen, a headset, CarPlay or Android Auto plays it again (round 17).
+    releaseGPodderMark(ep.id);
+    stickyPlaybackError = false;
     const target = resolveResumeBackTargetMs({
       pausedAtMs,
       nowMs: Date.now(),
@@ -3050,6 +3644,38 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
   });
 
+  /** A Notes clip stops at its end: pause there, keep that position, and leave clip mode. */
+  const stopAtClipEnd = (
+    episodeId: string,
+    clipEndMs: number,
+    durationMs: number,
+    status: { generation: number; positionMs: number }
+  ) => {
+    clipEndArmed = false;
+    // Statuses the item still sends near the stop start no Skip Outro, and no completion.
+    clipStoppedAt = clipStopMark({
+      generation: status.generation,
+      listenerAction: listenerActionCounter,
+      clipEndMs,
+      durationMs,
+      reachedMs: status.positionMs,
+    });
+    // A clip that ends with its episode uses up an end-of-episode timer.
+    if (clipEndsEpisode(clipEndMs, durationMs)) consumeEpisodeEndSleepTimer();
+    moveLiveMarker(clipEndMs);
+    audioController.pause();
+    commitCurrentPositionToEpisodesList(episodeId, clipEndMs, durationMs);
+    set((s) => ({
+      playback: {
+        ...s.playback,
+        isPlaying: false,
+        positionMs: s.playback.clipEndMs ?? clipEndMs,
+        durationMs,
+        clipEndMs: null,
+      },
+    }));
+  };
+
   // Wire unified native audio + video playback status updates
   audioController.setStatusListener((rawStatus) => {
     const state = get();
@@ -3077,6 +3703,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const now = Date.now();
     const isForeground = isAppForegroundActive();
 
+    // Skip Outro's own pause still pending for this item: a playing status is its echo (I42).
+    const selfPausePending = selfPauseGen !== 0 && selfPauseGen === status.generation;
+    const selfPauseEcho = selfPausePending && status.isPlaying;
+    // Before a jump below saves the new place, so that save sees this status's saved-end hold.
+    savedEndHold = holdAfterStatus(savedEndHold, { ...status, selfPauseEcho });
+    // Read before this status updates it: a start or a resume plays a marked episode again.
+    const wasPlaying = lastStatusPlayingGen === status.generation && lastStatusPlaying;
+    const markStatus = { episodeId: ep.id, isPlaying: status.isPlaying, wasPlaying, selfPauseEcho };
+    gpodderMarkHold.afterStatus(markStatus);
+
     // A seek from the lock screen or CarPlay never passed `seekToMs`: a jump ends a held end,
     // and the new place is saved at once (a rewind while paused gets no later save).
     const held = heldEnd;
@@ -3103,6 +3739,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const remaining = sleep.endsAtMs - now;
       if (remaining <= 0) {
         latestSleepRemainingMs = null;
+        noteListenerAction();
         audioController.pause({ deactivateImmediately: true });
         audioController.restoreBaseVolume();
         flushListeningStats(ep.podcastId, true);
@@ -3137,6 +3774,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const chIdx = getActiveChapterIndex(ep.chapters, status.positionMs);
       if (chapterSleepArmed && chIdx > lastChapterIdxForSleep) {
         latestSleepRemainingMs = null;
+        noteListenerAction();
         audioController.pause({ deactivateImmediately: true });
         chapterSleepArmed = false;
         flushListeningStats(ep.podcastId, true);
@@ -3183,14 +3821,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       skipIntroCheckGen = 0;
       const correctedStartMs = correctSkipIntroStart(skipIntroCheckStartMs, status.durationMs);
       if (correctedStartMs !== null) {
-        latestPlaybackPosMs = correctedStartMs;
+        moveLiveMarker(correctedStartMs);
         seekPlayer(correctedStartMs).catch(() => {});
         return;
       }
     }
 
     // 2c. Lock screen, CarPlay and headset play/pause reach the player, not the store.
-    handleExternalPlayStateChange(ep, podcast, status, state.playback.isPlaying, effectiveDuration);
+    handleExternalPlayStateChange(
+      ep,
+      podcast,
+      status,
+      state.playback.isPlaying,
+      effectiveDuration,
+      selfPausePending
+    );
 
     // 3. Update live playback slice: suppress pure-position ticks while screen-off/backgrounded!
     // Still commit immediately on real state transitions (play/pause/buffering/error/initial duration/chapter).
@@ -3207,9 +3852,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
     const isPlayingChanged = state.playback.isPlaying !== status.isPlaying;
     const isBufferingChanged = state.playback.isBuffering !== status.isBuffering;
+    // An error stays shown until the next explicit play, resume or load: a native start error
+    // can arrive after the load returned, and the next ordinary status must not wipe it.
+    if (status.error) {
+      stickyPlaybackError = true;
+      streamErrorMark = { generation: status.generation, positionMs: status.positionMs };
+    } else if (streamRecovered(streamErrorMark, status)) {
+      // The stream plays on past the point where it failed: the error was transient.
+      stickyPlaybackError = false;
+      streamErrorMark = null;
+    }
+    const keptError = stickyPlaybackError ? state.playback.playbackError : null;
     // A refused archive link keeps its message; the player's own error would hide it.
-    const statusError =
-      deadArchiveSource?.gen === status.generation ? deadArchiveSource.message : status.error;
+    const deadSourceError =
+      deadArchiveSource?.gen === status.generation ? deadArchiveSource.message : null;
+    const statusError = deadSourceError ?? (status.error ? status.error : keptError);
     const errorChanged = state.playback.playbackError !== statusError;
     const initialDurationResolved =
       state.playback.durationMs === 0 && effectiveDuration > 0;
@@ -3332,6 +3989,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               archiveFallbackTriedForGen = res.generation;
               usingArchivedMediaForGen = res.generation;
             }
+            stickyPlaybackError = false;
             set((s) => ({
               playback: { ...s.playback, isPlaying: true, playbackError: null },
             }));
@@ -3342,25 +4000,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
 
     // 3b. Active AI Audio Clip boundary auto-pause
-    if (
-      status.isPlaying &&
-      state.playback.clipEndMs !== null &&
-      status.positionMs >= state.playback.clipEndMs
-    ) {
-      const clipEnd = state.playback.clipEndMs;
-      latestPlaybackPosMs = clipEnd;
-      audioController.pause();
-      commitCurrentPositionToEpisodesList(ep.id, clipEnd, effectiveDuration);
-      set((s) => ({
-        playback: {
-          ...s.playback,
-          isPlaying: false,
-          positionMs: s.playback.clipEndMs ?? status.positionMs,
-          durationMs: effectiveDuration,
-          clipEndMs: null,
-        },
-      }));
-      return;
+    const clipEnd = state.playback.clipEndMs;
+    if (clipEnd !== null && clipEpisodeId !== ep.id) {
+      // A clip end set for another episode never stops this one.
+      set((s) => ({ playback: { ...s.playback, clipEndMs: null } }));
+    } else if (clipEnd !== null) {
+      const step = clipBoundaryStep({
+        armed: clipEndArmed,
+        clipEndMs: clipEnd,
+        positionMs: status.positionMs,
+        isPlaying: status.isPlaying,
+      });
+      if (step === 'arm') clipEndArmed = true;
+      if (step === 'stop') {
+        stopAtClipEnd(ep.id, clipEnd, effectiveDuration, status);
+        return;
+      }
     }
 
     // 3c. Auto-capture listened episode into Pine Notes after >= 2 minutes of REAL playback
@@ -3491,7 +4146,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             const rawTargetMs = Math.round(target.endSec * 1000);
             const targetMs =
               effectiveDuration > 0 ? Math.min(effectiveDuration, rawTargetMs) : rawTargetMs;
-            latestPlaybackPosMs = targetMs;
+            moveLiveMarker(targetMs);
             lastPersistedPosMs = targetMs;
             seekPlayer(targetMs).catch(() => {});
             set((s) => ({
@@ -3586,16 +4241,31 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     }
 
+    // A playing status queued before a clip's own stop is no cue for Skip Outro.
+    const clipStopEcho = echoesClipStop(clipStoppedAt, {
+      generation: status.generation,
+      listenerAction: listenerActionCounter,
+      positionMs: status.positionMs,
+    });
     if (
       status.isLoaded &&
       !status.isBuffering &&
       status.isPlaying &&
       !startPending &&
+      !clipStopEcho &&
       state.playback.clipEndMs === null &&
-      effectiveRules.skipOutroSeconds > 0 &&
-      effectiveDuration > effectiveRules.skipOutroSeconds * 1000 + 5000 &&
-      status.positionMs >= effectiveDuration - effectiveRules.skipOutroSeconds * 1000
+      reachesSkipOutro({
+        positionMs: status.positionMs,
+        durationMs: effectiveDuration,
+        skipOutroSeconds: effectiveRules.skipOutroSeconds,
+      })
     ) {
+      // The app's own pause: the store agrees first, so the paused status that follows is not
+      // read as the listener's pause, which would cancel this advance. Playing statuses still
+      // queued from before the pause are its echo, not the listener's resume.
+      lastStatusPlaying = false;
+      selfPauseGen = status.generation;
+      set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
       audioController.pause();
       handleEpisodeCompleted(ep.id).catch(() => {});
       return;
@@ -3619,31 +4289,45 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
 
     // 5. Narrow SQLite position persistence every 12s while playing (immediate flush on pause/seek/background)
+    const periodic = positionForSave(ep.id, status.positionMs, effectiveDuration);
     if (
       status.isLoaded &&
       !startPending &&
-      Math.abs(status.positionMs - lastPersistedPosMs) >= 3500 &&
+      Math.abs(periodic.positionMs - lastPersistedPosMs) >= 3500 &&
       now - lastPosDbWriteAt >= POSITION_DB_PERSIST_INTERVAL_MS
     ) {
-      lastPersistedPosMs = status.positionMs;
+      lastPersistedPosMs = periodic.positionMs;
       lastPosDbWriteAt = now;
       // The threshold above may have marked it played in this tick: save the store's state.
       const latest = get().episodes.find((e) => e.id === ep.id) ?? ep;
       persistEpisodePosition(
         latest,
-        status.positionMs,
-        effectiveDuration,
+        periodic.positionMs,
+        periodic.durationMs,
         latest.isPlayed,
         latest.playedAt
       ).catch(() => {});
     }
 
     if (status.didJustFinish) {
+      const finish = {
+        generation: status.generation,
+        listenerAction: listenerActionCounter,
+        positionMs: status.positionMs,
+      };
+      if (echoesClipStop(clipStoppedAt, finish)) return;
+      // The final status reports playing: false, so the clip boundary above never saw it.
+      if (state.playback.clipEndMs !== null && clipEpisodeId === ep.id) {
+        stopAtClipEnd(ep.id, state.playback.clipEndMs, effectiveDuration, status);
+        // The clip ended with the episode, so an end-of-episode or chapter timer is used up.
+        consumeEpisodeEndSleepTimer();
+        return;
+      }
       handleEpisodeCompleted(ep.id).catch(() => {});
     }
   });
 
-  return {
+  const store: PineStoreState = {
     initialized: false,
     isRefreshingAll: false,
     isRefreshingArtwork: false,
@@ -3925,6 +4609,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const validQueueIds = data.lastQueueIds.filter((id) => validEpIds.has(id));
           // Play Next pins and queue removals come back with the queue they edit.
           queueEdits = sanitizeQueueEdits(data.lastQueueEdits, validEpIds);
+          restoreRunIds(passedEpisodeIds, sanitizeRunIds(data.lastPassedIds, validEpIds));
+          restoreRunIds(fallbackAppendedIds, sanitizeRunIds(data.lastFallbackIds, validEpIds));
+          queueWrapped = data.lastQueueWrapped === true;
           const validPlaylistId =
             data.lastPlaylistId && data.playlists.some((p) => p.id === data.lastPlaylistId)
               ? data.lastPlaylistId
@@ -4051,16 +4738,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const ep = state.episodes.find((e) => e.id === epId);
         if (ep) {
           const live = getLivePlaybackPosition(state.playback);
+          const save = positionForSave(ep.id, live.positionMs, live.durationMs || ep.durationMs);
           if (
-            Math.abs(live.positionMs - lastPersistedPosMs) >= 500 &&
+            Math.abs(save.positionMs - lastPersistedPosMs) >= 500 &&
             !isStartSeekPending(activePlaybackGen)
           ) {
-            lastPersistedPosMs = live.positionMs;
+            lastPersistedPosMs = save.positionMs;
             lastPosDbWriteAt = Date.now();
             persistEpisodePosition(
               ep,
-              live.positionMs,
-              live.durationMs || ep.durationMs,
+              save.positionMs,
+              save.durationMs,
               ep.isPlayed,
               ep.playedAt
             ).catch(() => {});
@@ -5174,10 +5862,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!played && heldEnd && changedIds.has(heldEnd.episodeId)) heldEnd = null;
 
       const curEpId = get().playback.currentEpisodeId;
+      if (curEpId && changedIds.has(curEpId)) noteListenerAction();
       if (!played && curEpId && changed.some((e) => e.id === curEpId)) {
         thresholdFiredForEpisodeId = null;
         lastPersistedPosMs = 0;
-        latestPlaybackPosMs = 0;
+        moveLiveMarker(0);
         await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       }
@@ -5222,10 +5911,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const changedIds = new Set(changed.map((e) => e.id));
       if (!played && heldEnd && changedIds.has(heldEnd.episodeId)) heldEnd = null;
 
+      const currentId = get().playback.currentEpisodeId;
+      if (currentId && changedIds.has(currentId)) noteListenerAction();
       if (!played && get().playback.currentEpisodeId && targetSet.has(get().playback.currentEpisodeId!)) {
         thresholdFiredForEpisodeId = null;
         lastPersistedPosMs = 0;
-        latestPlaybackPosMs = 0;
+        moveLiveMarker(0);
         await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       }
@@ -5355,20 +6046,35 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const epoch = walletEpoch.current();
       const podcast = get().podcasts.find((p) => p.id === ep.podcastId);
       const now = Date.now();
-      const isCurrent = get().playback.currentEpisodeId === episodeId;
-      const live = getLivePlaybackPosition(get().playback);
-      const livePos = isCurrent ? live.positionMs : ep.positionMs;
+      const wasCurrent = get().playback.currentEpisodeId === episodeId;
+      // Before the first await: a release or a new load meanwhile keeps the hold off (round 18).
+      const markTicket = gpodderMarkHold.ticket(activePlaybackGen);
+      const trigger = options?.trigger ?? 'manual';
+      // The listener's own mark on the playing episode wins over a completion still running.
+      if (wasCurrent && trigger === 'manual') noteListenerAction();
+      const live = wasCurrent
+        ? getLivePlaybackPosition(get().playback)
+        : { positionMs: ep.positionMs, durationMs: 0 };
       // A stream takes the longest length known: the player's (a first play may know it only
       // there), the episode's, or the one saved on this device (an error status reports none).
       const isStream = isArchivePlaybackEpisode(ep);
-      const durationMs = isStream
-        ? Math.max(ep.durationMs, isCurrent ? live.durationMs : 0, archiveProgress.knownDurationMs(ep.guid))
+      const knownDurationMs = isStream
+        ? Math.max(ep.durationMs, live.durationMs, archiveProgress.knownDurationMs(ep.guid))
         : ep.durationMs;
-      const nextPosition = played
-        ? options?.preservePositionMs
-          ? Math.max(ep.positionMs, livePos)
-          : durationMs || ep.positionMs
-        : 0;
+      const known = { ...ep, durationMs: knownDurationMs };
+      // A manual mark of the live episode knows the player's duration too (rounds 17, 18).
+      const liveManualMark = played && wasCurrent && trigger === 'manual';
+      const feedOnly = { recordDurationMs: knownDurationMs, reportDurationMs: knownDurationMs };
+      const durations = liveManualMark ? liveMarkDurations(known, live) : feedOnly;
+      // A completion ends at the longest known duration, so a replay starts at 0.
+      const mark = playedMarkPosition({
+        episode: { ...ep, durationMs: durations.recordDurationMs },
+        livePositionMs: live.positionMs,
+        liveDurationMs: live.durationMs,
+        preservePosition: Boolean(options?.preservePositionMs),
+        trigger,
+      });
+      const nextPosition = played ? mark.positionMs : 0;
 
       // Unplayed is saved at 0, loaded or not: no held end keeps it at the end.
       if (!played && heldEnd?.episodeId === episodeId) heldEnd = null;
@@ -5377,7 +6083,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!played && get().playback.currentEpisodeId === episodeId) {
         thresholdFiredForEpisodeId = null;
         lastPersistedPosMs = 0;
-        latestPlaybackPosMs = 0;
+        moveLiveMarker(0);
         await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       } else if (
@@ -5386,19 +6092,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         get().playback.currentEpisodeId === episodeId
       ) {
         thresholdFiredForEpisodeId = episodeId;
-      } else if (played && isStream && isCurrent) {
+      } else if (played && isStream && wasCurrent) {
         // Saved at its end: later saves (a tick, a pause, the background) must not save the
         // player's position over it (Skip Outro stops short; Mark Played may play on). With no
         // length known yet, nothing is held until a status reports one.
-        heldEnd = { episodeId, endMs: durationMs };
+        heldEnd = { episodeId, endMs: knownDurationMs };
       }
 
       const updated: Episode = {
         ...ep,
-        durationMs,
         isPlayed: played,
         playedAt: played ? now : undefined,
         positionMs: nextPosition,
+        durationMs: played ? mark.durationMs : knownDurationMs,
         updatedAt: now,
       };
       set((s) => ({
@@ -5417,11 +6123,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       );
 
       // A manual Mark Played never counts as listened, so it never spends Notes credits.
-      if (played && !options?.skipNotesCapture && isListenedForNotes(options?.trigger ?? 'manual')) {
+      if (played && !options?.skipNotesCapture && isListenedForNotes(trigger)) {
         triggerPineNotesCapture(updated, podcast);
       }
 
-      const totalSec = Math.round((updated.durationMs || 0) / 1000);
+      const reportMs = Math.max(updated.durationMs || 0, durations.reportDurationMs);
+      const totalSec = Math.round(reportMs / 1000);
       const reportPosSec = played
         ? options?.preservePositionMs
           ? Math.round(nextPosition / 1000)
@@ -5436,8 +6143,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         totalSec
       );
 
-      if (played) {
-        await get().runRetentionCleanupForPodcast(ep.podcastId);
+      const isCurrent = get().playback.currentEpisodeId === episodeId;
+      // The mark reported the live episode finished: its later play actions wait (round 16).
+      const preservePosition = Boolean(options?.preservePositionMs);
+      const markHold = { played, isLive: isCurrent, preservePosition, reportedTotalSec: totalSec };
+      if (!played) releaseGPodderMark(episodeId);
+      const holds = markHoldsPlayActions(markHold);
+      gpodderMarkHold.commit(markTicket, { episodeId, generation: activePlaybackGen, holds });
+      // Only a completion moves the player's position: a manual mark resumes where it paused.
+      if (played && isCurrent && mark.movesLivePosition) {
+        holdSavedEnd(episodeId, updated.positionMs, updated.durationMs);
+      }
+      // A failed cleanup must not fail the mark, or an episode end would stop before advancing.
+      if (played && !options?.skipRetention) {
+        const shield = isCurrent ? currentEpisodeShield(episodeId) : undefined;
+        await runRetentionCleanupQuietly(ep.podcastId, shield);
       }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
@@ -5460,27 +6180,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         syncOn: syncCarriesEpisodeStates(get().settings),
       });
       pendingDismissSnapshot = snapshot;
-      if (get().playback.currentEpisodeId === episodeId) {
-        clipOpSeq++;
-        pendingLocalSwitchEpisodeId = null;
-        syncLivePlaybackRef(null, 0, 0, false);
-        audioController.stopAndClear();
-        set((s) => ({
-          playback: {
-            ...s.playback,
-            currentEpisodeId: null,
-            activeMediaType: 'audio',
-            usingAlternateMedia: false,
-            isPlaying: false,
-            isBuffering: false,
-            positionMs: 0,
-            durationMs: 0,
-            clipEndMs: null,
-            activeAdSegment: null,
-            activePossibleAdSegment: null,
-          },
-        }));
-      }
+      if (get().playback.currentEpisodeId === episodeId) clearCurrentEpisode();
       // A dismissed episode must not play next or come back with the restored session, and a
       // playlist refresh must not pick it again.
       editQueue({ kind: 'remove', episodeId });
@@ -5529,6 +6229,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Writes the restored revision as it is; the position write would stamp a new one.
       await PineDatabase.updateEpisodeUserStatesBatch([restored]);
       if (!restored.isPlayed) {
+        // Undo took the delete's played mark back, as Mark Unplayed does.
+        releaseGPodderMark(restored.id);
         const podcast = get().podcasts.find((p) => p.id === restored.podcastId);
         const posSec = Math.round(restored.positionMs / 1000);
         const totalSec = Math.round((restored.durationMs || 0) / 1000);
@@ -6250,25 +6952,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     deleteImportedEpisode: async (episodeId) => {
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep || ep.podcastId !== IMPORTED_MEDIA_PODCAST_ID) return;
-      if (get().playback.currentEpisodeId === episodeId) {
-        clipOpSeq++;
-        pendingLocalSwitchEpisodeId = null;
-        syncLivePlaybackRef(null, 0, 0, false);
-        audioController.stopAndClear();
-        set((s) => ({
-          playback: {
-            ...s.playback,
-            currentEpisodeId: null,
-            activeMediaType: 'audio',
-            usingAlternateMedia: false,
-            isPlaying: false,
-            positionMs: 0,
-            durationMs: 0,
-            activeAdSegment: null,
-            activePossibleAdSegment: null,
-          },
-        }));
-      }
+      if (get().playback.currentEpisodeId === episodeId) clearCurrentEpisode();
       deleteLocalMediaFile(ep.localFileUri);
       await PineDatabase.deleteEpisode(episodeId);
       // A dead id must not linger in manual playlists, sync snapshots or backups.
@@ -6424,16 +7108,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       return { deletedCount: targets.length, skippedCurrent };
     },
 
-    runRetentionCleanupForPodcast: async (podcastId, shieldEpisodeId) => {
+    runRetentionCleanupForPodcast: async (podcastId, shield) => {
       const state = get();
       const podcast = state.podcasts.find((p) => p.id === podcastId);
       if (!podcast || podcast.isImportedMedia) return 0;
       const podcastEps = state.episodes.filter((e) => e.podcastId === podcastId);
-      const shielded =
-        shieldEpisodeId !== undefined
-          ? shieldEpisodeId
-          : state.playback.currentEpisodeId;
-      const idsToDelete = planRetentionCleanup([podcast], state.settings, shielded);
+      const shieldIds = retentionShieldIds(shield, playbackShield());
+      const idsToDelete = planRetentionCleanup([podcast], state.settings, shieldIds[0] ?? null)
+        .filter((id) => !shieldIds.includes(id));
       if (idsToDelete.length === 0) return 0;
 
       const idSet = new Set(idsToDelete);
@@ -6741,16 +7423,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playEpisode: async (episodeId, options) => {
-      const reqId = ++playRequestCounter;
+      const state = get();
+      const episode = state.episodes.find((e) => e.id === episodeId);
+      // Gone from the library: no request is claimed, so nothing in flight is cancelled.
+      if (!episode) return;
+      const reqId = claimPlayRequest(options?.automatic ? 'automatic' : 'listener');
       // An Archive row's choice of copy holds only while its episode plays.
       if (preferredArchiveCopy?.episodeId !== episodeId) preferredArchiveCopy = null;
+      if (isArchivePlaybackEpisode(episode)) archiveStreamReqId = reqId;
       clipOpSeq++;
-      const state = get();
+      stickyPlaybackError = false;
+      // Superseded by a newer request, or a load (an advance, a Notes play) no longer wanted.
+      const dropped = () => reqId !== playRequestCounter || options?.stillWanted?.() === false;
       // The queue is built now; queue edits made during the load are replayed at commit.
       const queueEditMark = queueEditMarkForLoad(queueEditLog, options?.queueEditsSince);
-      const episode = state.episodes.find((e) => e.id === episodeId);
-      if (!episode) return;
-      if (isArchivePlaybackEpisode(episode)) archiveStreamReqId = reqId;
       const podcast = state.podcasts.find((p) => p.id === episode.podcastId);
 
       // Flush outgoing episode progress, listening stats & Smart Speed time saved before switching!
@@ -6774,41 +7460,33 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             outLive.durationMs
           );
           const outPod = state.podcasts.find((p) => p.id === outgoing.podcastId);
-          enqueueGPodderAction(
-            outPod,
-            outgoing,
-            'play',
-            0,
-            Math.round(outLive.positionMs / 1000),
-            Math.round((outLive.durationMs || outgoing.durationMs) / 1000)
-          );
+          const outDuration = outLive.durationMs || outgoing.durationMs;
+          enqueueGPodderPlay(outPod, outgoing, outLive.positionMs, outDuration);
         }
       }
 
+      const variant = clearedPlayerVariant(state, episode);
+      const mediaType = variant?.type ?? episode.mediaType;
       const isLocal =
-        episode.downloadStatus === 'downloaded' && localFileExists(episode.localFileUri);
+        !variant &&
+        episode.downloadStatus === 'downloaded' &&
+        localFileExists(episode.localFileUri);
       if (!isLocal) {
+        // A silent stream cache is the app's own copy of a stream: the episode streams on.
         if (
           (episode.downloadStatus === 'queued' ||
             episode.downloadStatus === 'downloading') &&
+          !state.silentStreamCacheById[episodeId] &&
           !state.settings.playableDownloads
         ) {
           throw new Error(
             'Playable Downloads is turned off in Settings. Wait for this download to complete or enable Playable Downloads to stream while downloading.'
           );
         }
-        const net = await canStreamOnCurrentNetwork(state.settings.wifiOnlyStreaming);
-        if (reqId !== playRequestCounter) return;
-        if (!net.allowed) {
-          throw new Error(net.reason || 'Streaming blocked by network settings.');
-        }
+        if (!(await streamAllowedNow(dropped))) return;
       }
 
-      const rules = resolveEffectivePlaybackRules(
-        podcast,
-        state.settings,
-        episode.mediaType
-      );
+      const rules = resolveEffectivePlaybackRules(podcast, state.settings, mediaType);
 
       // Threshold-marked episodes resume where the listener stopped; only finished ones restart.
       const startPosition = resolveStartPositionMs({
@@ -6826,8 +7504,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             ? 'oldest_first'
             : 'newest_first'
           : podcast?.settings.episodeSortOrder ?? 'newest_first';
+        // Archived ones too: the started episode keeps its place, and the queue drops the rest.
         const sameShow = state.episodes
-          .filter((e) => e.podcastId === episode.podcastId && !e.isArchived)
+          .filter((e) => e.podcastId === episode.podcastId)
           .sort((a, b) => {
             switch (sortOrder) {
               case 'oldest_first':
@@ -6844,10 +7523,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
             }
           });
-        // Preserve full unplayed show list (plus current episode) so Loop Lists never loops 1 track!
-        queueIds = sameShow
-          .filter((e) => e.id === episodeId || !e.isPlayed)
-          .map((e) => e.id);
+        // The show's unplayed list (plus this episode), so Loop Lists never loops one track;
+        // its untouched back catalogue only when this episode starts inside it (ADR-041).
+        queueIds = buildShowQueueIds(
+          sameShow,
+          episodeId,
+          getBacklogIndex(state.podcasts, state.episodes)
+        );
       }
 
       // Default ad-hoc playback clears stale activePlaylistId unless explicitly provided
@@ -6857,16 +7539,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const feedPassword = podcast?.settings.hasPassword
         ? await SecureSecrets.getPodcastPassword(podcast.id)
         : undefined;
-      if (reqId !== playRequestCounter) return;
+      if (dropped()) return;
       // A restored copy without its file streams from its Archive copy, not the deleted file.
       let archiveLink: string | null = null;
       try {
-        const restored = isLocal ? null : await fetchRestoredCopyLink(episode);
-        if (reqId !== playRequestCounter) return;
+        const restored = isLocal || variant ? null : await fetchRestoredCopyLink(episode);
+        if (dropped()) return;
         archiveLink = restored && requireArchiveLink(restored);
       } catch (err) {
-        // A newer play, or a recovery key change, ends this one quietly.
-        if (reqId !== playRequestCounter || err instanceof ArchiveKeyChangedError) return;
+        // A newer play, a load no longer wanted, or a recovery key change ends this one quietly.
+        if (dropped() || err instanceof ArchiveKeyChangedError) return;
         // A retry of the current episode, or a play with nothing loaded, says why in the
         // player (callers that show errors only there, too). Another loaded episode, playing
         // or paused, keeps its player as it was (its variant, its place): this play never
@@ -6878,7 +7560,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
         throw err;
       }
-      if (reqId !== playRequestCounter) return;
+      if (dropped()) return;
+      // The network can change during the waits above: Wi-Fi Only is checked again.
+      if (!isLocal && !(await streamAllowedNow(dropped))) return;
 
       // Load native controller FIRST to get the authoritative generation token!
       let loadRes: Awaited<ReturnType<typeof audioController.loadAndPlay>> | null = null;
@@ -6887,7 +7571,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episode,
         podcast,
         feedPassword,
-        overrideMediaUrl: archiveLink ?? undefined,
+        overrideMediaUrl: archiveLink ?? variant?.url,
+        overrideMediaType: variant?.type,
         startPositionMs: startPos,
         playbackRate: rules.playbackSpeed,
         skipForwardSeconds: rules.skipForwardSeconds,
@@ -6908,7 +7593,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         // A newer load owns the player and its cleanup. A Pause does not: it only cancels
         // the archive fallback below, and the failed load must still be cleared.
         if (reqId !== lastLoadStartReqId) return;
-        if (!isLocal && !podcast?.isImportedMedia && reqId === playRequestCounter) {
+        if (!isLocal && !podcast?.isImportedMedia && !dropped()) {
           try {
             // A session-only archive stream whose link expired gets a fresh link here.
             // A stream or restored copy carries its own key; a library guess must be listed.
@@ -6920,10 +7605,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             // A refusal for payment proves the server was reached: say to add credits.
             if (link.kind === 'payment_due') err = new ArchivePaymentDueError();
             const archivedUrl = link.kind === 'ok' ? link.url : null;
-            if (archivedUrl && reqId === playRequestCounter && reqId === lastLoadStartReqId) {
+            // Blocked by Wi-Fi Only now: the original failure stands.
+            const allowed = Boolean(archivedUrl) && (await streamAllowedNow(dropped));
+            if (archivedUrl && allowed && reqId === lastLoadStartReqId) {
+              // The Archive copy is the episode's own media, not the alternate variant.
               loadRes = await audioController.loadAndPlay({
                 ...playParams,
                 overrideMediaUrl: archivedUrl,
+                overrideMediaType: undefined,
               });
               usedArchivedFallback = true;
               if (isArchivePlaybackEpisode(episode)) rememberArchiveLink(episode.id, archivedUrl);
@@ -6940,16 +7629,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           });
           if (failureOwner === 'newer_load') return;
           // The controller dropped the failed load, so the next Play must load cold.
-          activePlaybackGen = 0;
+          clearPlaybackGeneration();
+          // A load no longer wanted stops quietly: no message, no alert, and the player is
+          // cleared, so it never holds an episode the store does not show.
+          const unwanted = options?.stillWanted?.() === false;
           const msg = err instanceof Error ? err.message : 'Unable to start playback.';
           set((s) => ({
             playback: {
               ...s.playback,
               isPlaying: false,
               isBuffering: false,
-              playbackError: msg,
+              playbackError: unwanted ? s.playback.playbackError : msg,
             },
           }));
+          if (unwanted) return clearDroppedLoad(reqId);
           // The listener paused during the load; the error shows in the player, not an alert.
           if (failureOwner === 'paused') return;
           throw err;
@@ -6961,12 +7654,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const loadOutcome = classifyLoadOutcome({
         superseded: loadRes.superseded,
         requestIsCurrent: reqId === playRequestCounter,
+        conditional: options?.stillWanted !== undefined,
       });
       if (loadOutcome === 'discard') return;
+      // The player and the lock screen already hold this episode: clear them.
+      if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {
+        return clearDroppedLoad(reqId);
+      }
       // The episode went while it loaded (a key change removes archive streams): drop the load.
       if (!get().episodes.some((e) => e.id === episodeId)) {
         audioController.stopAndClear();
-        activePlaybackGen = 0;
+        clearPlaybackGeneration();
         set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
         return;
       }
@@ -6992,13 +7690,23 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       skipIntroCheckGen = startPosition.skipIntroApplied ? generation : 0;
       skipIntroCheckStartMs = startPos;
       const editsDuringLoad = queueEditActionsAfter(queueEditLog, queueEditMark);
+      const replayed = replayQueueEdits(queueIds!, episodeId, editsDuringLoad);
       // A new queue drops older edits, but not the ones made while it loaded.
       queueEdits = consumePinnedEpisode(
-        options?.keepQueueEdits ? queueEdits : queueEditsFromActions(editsDuringLoad),
+        options?.keepQueueEdits ? queueEdits : replayed.edits,
         episodeId
       );
+      // A new queue is a new run: what Next passed before may come back through Unplayed.
+      if (!options?.keepQueueEdits) {
+        passedEpisodeIds.clear();
+        fallbackAppendedIds.clear();
+        queueWrapped = false;
+      }
+      if (options?.wrapsQueue) queueWrapped = true;
       // A fresh session-only link can expire again later, so it keeps a refresh of its own.
       const onArchivedCopy = usedArchivedFallback && !isArchivePlaybackEpisode(episode);
+      // The variant kept from before the player was cleared, unless the Archive copy plays.
+      const shownVariant = usedArchivedFallback ? null : variant;
       archiveFallbackTriedForGen = onArchivedCopy ? generation : 0;
       usingArchivedMediaForGen = onArchivedCopy ? generation : 0;
       lastPersistedPosMs = startPos;
@@ -7020,17 +7728,27 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       smartSkipCachedPossibleSegments = [];
       lastChapterIdxForSleep = getActiveChapterIndex(episode.chapters, startPos);
       chapterSleepArmed = get().playback.sleepTimer.type === 'end_of_chapter';
+      clipEpisodeId = episodeId;
+      clipWindowSeq++;
+      // The load resolved at its start: a status at or past the clip end now is real.
+      clipEndArmed = true;
+      const replacedId = get().playback.currentEpisodeId;
 
       set((s) => ({
         playback: {
           ...s.playback,
           currentEpisodeId: episodeId,
-          queueEpisodeIds: replayQueueEditActions(queueIds!, episodeId, editsDuringLoad),
+          queueEpisodeIds: keepLiveQueueIds(
+            replayed.queue,
+            episodeId,
+            new Set(s.episodes.map((e) => e.id)),
+            queueEdits.removedIds
+          ),
           activePlaylistId,
-          activeMediaType: episode.mediaType,
-          usingAlternateMedia: false,
+          activeMediaType: shownVariant?.type ?? episode.mediaType,
+          usingAlternateMedia: shownVariant !== null,
           videoReadyGen:
-            episode.mediaType === 'video'
+            (shownVariant?.type ?? episode.mediaType) === 'video'
               ? s.playback.videoReadyGen + 1
               : s.playback.videoReadyGen,
           positionMs: startPos,
@@ -7052,6 +7770,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
 
       scheduleSessionSave();
+      // Only now, after the commit: the new current episode and its queue are in the shield.
+      cleanupReplacedEpisode(replacedId, episodeId, options?.automatic === true);
       if (startPaused) return;
       if (state.settings.smartSpeed) {
         // First foreground playback is the moment to ask; initialize() never asks.
@@ -7098,6 +7818,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const myClipSeq = ++clipOpSeq;
         const myGen = activePlaybackGen;
         if (heldEnd?.episodeId === episodeId) heldEnd = null;
+        noteListenerAction();
+        stickyPlaybackError = false;
+        clipEpisodeId = episodeId;
+        clipWindowSeq++;
+        clipEndArmed = false;
         set((s) => ({ playback: { ...s.playback, clipEndMs: safeEnd } }));
         await seekPlayer(safeStart);
         if (
@@ -7107,7 +7832,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ) {
           return;
         }
-        latestPlaybackPosMs = safeStart;
+        moveLiveMarker(safeStart);
+        // The seek landed: from now on the clip end stops playback.
+        clipEndArmed = true;
         set((s) => ({
           playback: {
             ...s.playback,
@@ -7125,17 +7852,32 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       });
     },
 
-    setActiveClipEndMs: (endMs) => {
+    armClipEnd: (episodeId, intent) => {
+      const { playback } = get();
+      // The seek may have moved to the downloaded file (a new item): the episode and the
+      // listener's intent decide, not the item.
+      if (playback.currentEpisodeId !== episodeId || clipEpisodeId !== episodeId) return;
+      if (isPlayIntentCurrent(intent) && playback.clipEndMs !== null) clipEndArmed = true;
+    },
+
+    setActiveClipEndMs: (episodeId, endMs, generation) => {
+      // Bound to the item it was set for: a newer episode or load keeps its own clip state.
+      const { playback } = get();
+      if (playback.currentEpisodeId !== episodeId || activePlaybackGen !== generation) return null;
+      if (!Number.isFinite(endMs) || endMs <= 0) return null;
       clipOpSeq++;
-      set((s) => ({
-        playback: {
-          ...s.playback,
-          clipEndMs:
-            typeof endMs === 'number' && Number.isFinite(endMs) && endMs > 0
-              ? Math.round(endMs)
-              : null,
-        },
-      }));
+      clipEpisodeId = episodeId;
+      clipEndArmed = false;
+      set((s) => ({ playback: { ...s.playback, clipEndMs: Math.round(endMs) } }));
+      return ++clipWindowSeq;
+    },
+
+    clearClipEnd: (clip) => {
+      // A newer clip keeps its own end.
+      if (clip !== clipWindowSeq) return;
+      clipEndArmed = false;
+      if (get().playback.clipEndMs === null) return;
+      set((s) => ({ playback: { ...s.playback, clipEndMs: null } }));
     },
 
     playPlaylist: async (playlistId, startEpisodeId) => {
@@ -7144,34 +7886,26 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!playlist) return false;
 
       const podMap = buildPodcastsMap(state.podcasts);
-      const list = evaluatePlaylist(playlist, state.episodes, podMap);
-      if (list.length === 0) return false;
+      const start = planPlaylistStart({
+        playlist,
+        list: evaluatePlaylist(playlist, state.episodes, podMap),
+        podcastsById: podMap,
+        priorityPlay: state.settings.priorityPlay,
+        startEpisodeId,
+        inLibrary: (id) => state.episodes.some((e) => e.id === id),
+      });
+      if (!start) return false;
 
-      let target = list[0];
-      if (startEpisodeId) {
-        const match = list.find((e) => e.id === startEpisodeId);
-        if (match) target = match;
-      } else if (state.settings.priorityPlay) {
-        const unplayed = list.filter((e) => !e.isPlayed);
-        const prioritized = sortByPriorityThenNewest(
-          unplayed.length > 0 ? unplayed : list,
-          podMap
-        );
-        if (prioritized.length > 0) target = prioritized[0];
-      }
-
-      const queueIds = list.map((e) => e.id);
-
-      await get().playEpisode(target.id, {
+      await get().playEpisode(start.startId, {
         playlistId,
-        queueIds,
+        queueIds: start.queueIds,
       });
       return true;
     },
 
     playArchivedEpisode: async (item) => {
       // Reserve a request now: any play or pause while the link loads wins over this tap.
-      const reqId = ++playRequestCounter;
+      const reqId = claimPlayRequest('listener');
       archiveStreamReqId = reqId;
       // Play Next or Add to Queue tapped while the link loads must survive the new queue.
       const queueEditsSince = queueEditLog.lastSeq;
@@ -7209,7 +7943,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       preferredArchiveCopy = null;
       heldEnd = null;
       const streams = get().episodes.filter(isArchivePlaybackEpisode);
-      stopPlaybackOfRemovedEpisodes(streams);
+      stopPlaybackOfRemovedEpisodes(streams, false);
       deadArchiveSource = null;
       archiveLinkFetchedAtById.clear();
       if (streams.length > 0) {
@@ -7234,9 +7968,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     refreshAppIconBadge: () => syncAppIconBadge(),
 
     // An explicit placement always plays before any Priority Play pick.
+    // The current episode stays where it is: Play Next on it changes nothing.
     playNextInQueue: (episodeId) => {
-      editQueue({ kind: 'play_next', episodeId });
-      touchQueuedEpisode(episodeId);
+      if (episodeId !== get().playback.currentEpisodeId) {
+        editQueue({ kind: 'play_next', episodeId });
+        touchQueuedEpisode(episodeId);
+      }
     },
 
     addToQueueEnd: (episodeId) => {
@@ -7254,6 +7991,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       const ep = state.episodes.find((e) => e.id === epId);
       if (!ep) return;
+      // A pause or resume while an episode's completion runs wins over its auto-advance.
+      noteListenerAction();
 
       if (state.playback.isPlaying) {
         const livePos = getLivePlaybackPosition(state.playback);
@@ -7264,7 +8003,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         pausedAtMs = Date.now();
         flushListeningStats(ep.podcastId, true);
         flushSmartSpeedSaved(true);
-        lastPersistedPosMs = livePos.positionMs;
+        const saved = positionForSave(ep.id, livePos.positionMs, livePos.durationMs);
+        lastPersistedPosMs = saved.positionMs;
         lastPosDbWriteAt = Date.now();
         commitCurrentPositionToEpisodesList(
           ep.id,
@@ -7272,14 +8012,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           livePos.durationMs
         );
         const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
-        enqueueGPodderAction(
-          podcast,
-          ep,
-          'play',
-          0,
-          Math.round(livePos.positionMs / 1000),
-          Math.round((livePos.durationMs || ep.durationMs) / 1000)
-        );
+        enqueueGPodderPlay(podcast, ep, livePos.positionMs, livePos.durationMs || ep.durationMs);
         schedulePearSnapshotPush();
         schedulePlaybackCloudBackup();
         set((s) => ({
@@ -7293,6 +8026,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         return;
       }
 
+      stickyPlaybackError = false;
       // If cold-restored session (never loaded into controller yet), load now
       if (activePlaybackGen === 0) {
         // playEpisode resolves the start: a threshold-marked episode resumes, not restarts.
@@ -7337,18 +8071,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const net = await canStreamOnCurrentNetwork(state.settings.wifiOnlyStreaming);
         if (resumeReqId !== playRequestCounter || activePlaybackGen !== resumeGen) return;
         if (!net.allowed) {
-          throw new Error(net.reason || 'Streaming blocked by network settings.');
+          throw new Error(net.reason || STREAM_BLOCKED_MESSAGE);
         }
       }
 
       if (resumeBackMs !== null) {
-        latestPlaybackPosMs = resumeBackMs;
+        moveLiveMarker(resumeBackMs);
         await seekPlayer(resumeBackMs);
         if (resumeReqId !== playRequestCounter || activePlaybackGen !== resumeGen) return;
         set((s) => ({ playback: { ...s.playback, positionMs: resumeBackMs } }));
       }
       if (resumeReqId !== playRequestCounter || activePlaybackGen !== resumeGen) return;
       pausedAtMs = null;
+      // The listener plays it again (round 17): the status rule cannot tell, as this resume
+      // marks the player playing before its status arrives.
+      releaseGPodderMark(epId);
       lastStatusPlaying = true;
       audioController.play();
       // A resumed Notes clip still stops at its end.
@@ -7365,6 +8102,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     pausePlayback: () => {
       playRequestCounter++;
+      noteListenerAction();
       clipOpSeq++;
       const state = get();
       const livePos = getLivePlaybackPosition(state.playback);
@@ -7376,7 +8114,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const ep = state.episodes.find((e) => e.id === state.playback.currentEpisodeId);
         if (ep) {
           flushListeningStats(ep.podcastId, true);
-          lastPersistedPosMs = livePos.positionMs;
+          const saved = positionForSave(ep.id, livePos.positionMs, livePos.durationMs);
+          lastPersistedPosMs = saved.positionMs;
           lastPosDbWriteAt = Date.now();
           commitCurrentPositionToEpisodesList(
             ep.id,
@@ -7400,6 +8139,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     seekToMs: async (positionMs) => {
       clipOpSeq++;
+      noteListenerAction();
       const { playback, episodes, podcasts, settings } = get();
       if (!playback.currentEpisodeId) return;
       // The listener chose a place: it is saved from now on, even in a played stream.
@@ -7408,7 +8148,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const prevPosMs = livePos.positionMs;
       const maxMs = livePos.durationMs > 0 ? livePos.durationMs : Number.MAX_SAFE_INTEGER;
       const clamped = Math.max(0, Math.min(maxMs, Math.round(positionMs)));
-      latestPlaybackPosMs = clamped;
+      moveLiveMarker(clamped);
       lastPersistedPosMs = clamped;
       lastPosDbWriteAt = Date.now();
 
@@ -7557,35 +8297,36 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     playNextEpisode: async () => {
       const state = get();
-      if (!state.playback.currentEpisodeId) {
-        if (state.playback.queueEpisodeIds.length === 0) {
-          audioController.pause();
-          set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
-          return;
-        }
-        await get().playEpisode(state.playback.queueEpisodeIds[0], {
-          playlistId: state.playback.activePlaylistId,
-          queueIds: state.playback.queueEpisodeIds,
-          keepQueueEdits: true,
-        });
-        return;
+      const currentId = state.playback.currentEpisodeId;
+      const current = currentId ? state.episodes.find((e) => e.id === currentId) : undefined;
+      // Passed unplayed: the Unplayed fallback must not bring it back this run.
+      if (current && !current.isPlayed) {
+        rememberRunIds(passedEpisodeIds, [current.id]);
+        scheduleSessionSave();
       }
-      const { nextId, queueIds, looped } = resolveNextEpisodeSelection(
-        state.playback.currentEpisodeId,
-        state,
-        { allowLoop: true }
-      );
-      if (!nextId) {
+      // With nothing current, the whole queue is ahead: the same rules pick its first entry.
+      const selection = resolveNextEpisodeSelection(currentId ?? '', state, { allowLoop: true });
+      if (!selection.nextId) {
         audioController.pause();
         set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
         return;
       }
-      await get().playEpisode(nextId, {
-        playlistId: state.playback.activePlaylistId,
-        queueIds,
-        keepQueueEdits: true,
-        startPositionMs: looped ? 0 : undefined,
-      });
+      const nextId = selection.nextId;
+      const atNext = listenerActionCounter;
+      // A pause supersedes the load; a seek or resume on the old episode stops it too.
+      const stillWanted = () =>
+        nextStillWanted({
+          ...liveAdvanceTarget(get(), nextId, selection),
+          listenerActed: listenerActionCounter !== atNext,
+        });
+      const advance = startAdvance(nextId, selection, { automatic: false, stillWanted });
+      try {
+        await advance.done;
+      } catch (err) {
+        // The outgoing episode keeps playing otherwise, and the failure would go unseen.
+        pauseAfterFailedAdvance(err, advance.reqId, 'Next paused');
+        throw err;
+      }
     },
 
     playPreviousEpisode: async () => {
@@ -7848,6 +8589,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     setSleepTimer: (mode) => {
+      // A timer set while an episode ends wins over its auto-advance.
+      if (mode.type !== 'off') noteListenerAction();
       audioController.restoreBaseVolume();
       chapterSleepArmed = false;
       lastChapterIdxForSleep = -1;
@@ -7928,13 +8671,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episode.downloadStatus === 'downloaded' &&
         localFileExists(episode.localFileUri);
 
-      const reqId = ++playRequestCounter;
+      const reqId = claimPlayRequest('listener');
       clipOpSeq++;
       if (!willUseLocal) {
         const net = await canStreamOnCurrentNetwork(state.settings.wifiOnlyStreaming);
         if (reqId !== playRequestCounter) return null;
         if (!net.allowed) {
-          throw new Error(net.reason || 'Streaming blocked by network settings.');
+          throw new Error(net.reason || STREAM_BLOCKED_MESSAGE);
         }
       }
 
@@ -7970,7 +8713,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           // The controller dropped the failed load; the next Play must load cold. A Pause
           // during the switch does not hand the player over; only a newer load does.
           if (reqId === lastLoadStartReqId) {
-            activePlaybackGen = 0;
+            clearPlaybackGeneration();
             set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
           }
           throw err;
@@ -7990,6 +8733,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       beginLoadAt(loadRes.generation, startPosMs);
       pendingLocalSwitchEpisodeId = null;
       latestSmartSpeedTrimming = false;
+      stickyPlaybackError = false;
       set((s) => ({
         playback: {
           ...s.playback,
@@ -8855,6 +9599,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     syncWithGPodder: (options) =>
       gpodderSyncFlight(() => runGPodderSync(Boolean(options?.allowManual))),
   };
+
+  // Every entry that starts a load marks it pending until it settles, however it ends.
+  const { playEpisode, playArchivedEpisode, switchCurrentEpisodeMediaVariant } = store;
+  store.playEpisode = (episodeId, options) =>
+    trackPendingPlay(episodeId, () => playEpisode(episodeId, options));
+  store.playArchivedEpisode = (item) =>
+    trackPendingPlay(archivePlaybackEpisodeId(item.episodeKey), () => playArchivedEpisode(item));
+  store.switchCurrentEpisodeMediaVariant = () => {
+    const episodeId = get().playback.currentEpisodeId;
+    return episodeId
+      ? trackPendingPlay(episodeId, switchCurrentEpisodeMediaVariant)
+      : switchCurrentEpisodeMediaVariant();
+  };
+  return store;
 });
 
 export function selectPodcastsById(podcasts: Podcast[]): Record<string, Podcast> {

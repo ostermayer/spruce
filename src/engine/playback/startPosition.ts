@@ -8,6 +8,7 @@
  */
 
 import { Episode } from '../../models/types';
+import { PlayedMarkTrigger } from './playbackTransitions';
 
 /** A played episode this close to its end counts as finished and restarts from 0. */
 export const FINISHED_TAIL_MS = 10_000;
@@ -21,6 +22,115 @@ export function resolveResumePositionMs(episode: ResumeFields): number {
   if (!episode.isPlayed) return position;
   if (episode.durationMs <= 0) return 0;
   return episode.durationMs - position <= FINISHED_TAIL_MS ? 0 : position;
+}
+
+/**
+ * Where a played mark leaves an episode. Only a completion (`finished`) saves the end at the
+ * longest known duration (the player's, the feed's, or the position it reached, since a feed
+ * can understate it), and moves the live position there, so a replay restarts from 0. A
+ * threshold mark keeps the listener's position. A manual mark saves the feed's end but leaves
+ * the player where it is, so a resume carries on from there.
+ */
+export function playedMarkPosition(params: {
+  episode: Pick<Episode, 'positionMs' | 'durationMs'>;
+  livePositionMs: number;
+  liveDurationMs: number;
+  preservePosition: boolean;
+  trigger: PlayedMarkTrigger;
+}): { positionMs: number; durationMs: number; movesLivePosition: boolean } {
+  const { episode } = params;
+  const finished = params.trigger === 'finished';
+  const durationMs = finished
+    ? Math.max(episode.durationMs, params.liveDurationMs, params.livePositionMs)
+    : episode.durationMs;
+  const positionMs = params.preservePosition
+    ? Math.max(episode.positionMs, params.livePositionMs)
+    : durationMs || episode.positionMs;
+  return { positionMs, durationMs, movesLivePosition: finished };
+}
+
+/** The end and duration a completion saved for the live load (its episode and item), in ms. */
+export interface SavedEndHold {
+  episodeId: string;
+  generation: number;
+  positionMs: number;
+  durationMs: number;
+}
+
+/**
+ * A player status ends a saved-end hold when it plays (a resume) or comes from another load.
+ * A paused status of that load, sent before the completion, may still arrive late: it leaves
+ * the hold, and the live marker follows it, so a relative seek starts where the player is. So
+ * does a playing status queued before Skip Outro's own pause landed (`selfPauseEcho`, round
+ * 15): it says nothing new.
+ */
+export function holdAfterStatus(
+  hold: SavedEndHold | null,
+  status: { episodeId: string; generation: number; isPlaying: boolean; selfPauseEcho?: boolean }
+): SavedEndHold | null {
+  if (hold === null || (status.isPlaying && !status.selfPauseEcho)) return null;
+  const sameLoad = hold.episodeId === status.episodeId && hold.generation === status.generation;
+  return sameLoad ? hold : null;
+}
+
+/** Skip Outro needs at least this much audio before the outro, or it would cut in too soon. */
+const SKIP_OUTRO_MIN_LEAD_MS = 5_000;
+
+/**
+ * Skip Outro's cue: the last `skipOutroSeconds` of a duration that is known and long enough.
+ * With no known duration it never fires (round 18: a position is never taken for one).
+ */
+export function reachesSkipOutro(params: {
+  positionMs: number;
+  durationMs: number;
+  skipOutroSeconds: number;
+}): boolean {
+  const outroMs = params.skipOutroSeconds * 1000;
+  if (outroMs <= 0 || params.durationMs <= outroMs + SKIP_OUTRO_MIN_LEAD_MS) return false;
+  return params.positionMs >= params.durationMs - outroMs;
+}
+
+/**
+ * The hold when the native load is cleared and the live generation goes to 0 (a dropped or
+ * failed load) while its episode is still the live one (round 14): it moves to generation 0
+ * with it, so later writes of that episode (a background write) still keep the end. A hold of
+ * another load or episode stays as it is.
+ */
+export function holdForClearedLoad(
+  hold: SavedEndHold | null,
+  live: { episodeId: string | null; generation: number }
+): SavedEndHold | null {
+  if (hold === null || hold.generation !== live.generation) return hold;
+  return hold.episodeId === live.episodeId ? { ...hold, generation: 0 } : hold;
+}
+
+/**
+ * What a write of an episode's position saves (round 13). While a completion's saved end holds
+ * for that episode's live load, never less than that end and its duration, so a late paused
+ * status or Skip Outro's earlier pause point never undoes it. Any other write goes as it is.
+ * Never a position past its own duration (`flushedProgress`).
+ */
+export function progressForSave(
+  hold: SavedEndHold | null,
+  write: { episodeId: string; generation: number; positionMs: number; durationMs: number }
+): { positionMs: number; durationMs: number } {
+  const held =
+    hold !== null && hold.episodeId === write.episodeId && hold.generation === write.generation;
+  if (!held) return flushedProgress(write.positionMs, write.durationMs);
+  const positionMs = Math.max(write.positionMs, hold.positionMs);
+  return flushedProgress(positionMs, Math.max(write.durationMs, hold.durationMs));
+}
+
+/**
+ * What a position flush writes: never a position past its own duration. A known duration that
+ * falls short (the player's, under a longer saved end) grows to the position instead, so the
+ * saved end stays where a completion put it. An unknown duration stays unknown.
+ */
+export function flushedProgress(
+  positionMs: number,
+  durationMs: number
+): { positionMs: number; durationMs: number } {
+  return { positionMs, durationMs: durationMs > 0 ? Math.max(durationMs, positionMs) : 0 };
 }
 
 export interface StartPosition {

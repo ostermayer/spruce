@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import {
   DEFAULT_GLOBAL_SETTINGS,
   DEFAULT_PODCAST_SETTINGS,
@@ -20,7 +22,21 @@ import {
   validateDownloadedPayload,
 } from '../downloads/transferPolicy';
 import { DownloadSlotGate } from '../downloads/downloadSlots';
-import { DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
+import { createBuiltInPlaylists, DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
+import { ARCHIVE_PLAYBACK_PODCAST_ID } from '../notes/archivePlayback';
+import {
+  compactRunIds,
+  ContinuationContext,
+  MAX_PERSISTED_RUN_IDS,
+  MAX_UNPLAYED_SNAPSHOT,
+  needsUnplayedAtCommit,
+  resolveContinuousNext,
+  sanitizeRunIds,
+  UNPLAYED_PLAYLIST_ID,
+} from '../playback/showContinuation';
+import { buildShowQueueIds } from '../playback/showQueue';
+import { orderPlaylistQueue, planPlaylistStart } from '../playback/playlistQueue';
+import { canSeekInPlace, PendingPlaySlot } from '../playback/pendingPlays';
 import {
   buildSmartSpeedPreviewTimeline,
   expectedPreviewWavBytes,
@@ -34,48 +50,92 @@ import {
 import { SMART_SPEED_PROFILES } from '../playback/smartSpeedProfiles';
 import {
   planLibraryRetentionCleanup,
+  retentionShieldIds,
   selectEpisodesForRetentionCleanup,
 } from '../downloads/retentionRules';
+import { CARPLAY_UP_NEXT_SOURCE, isCarPlayUpNextTap } from '../carplay/carplayModel';
+import { playsAppPickedEntry } from '../playback/advanceTarget';
 import {
   appendQueueEditLog,
+  appendQueueEpisode,
+  applyQueueEdit,
   applyQueueEditAction,
   clearQueueRemoval,
   compactQueueEdits,
   consumePinnedEpisode,
+  dropQueuePins,
   EMPTY_QUEUE_EDIT_LOG,
   EMPTY_QUEUE_EDITS,
+  isPlacedByListener,
+  keepLiveQueueIds,
   MAX_LOGGED_QUEUE_EDITS,
   MAX_PERSISTED_QUEUE_EDITS,
-  mergeRefreshedQueue,
-  NextEpisodeInput,
   pinQueueEpisode,
   QueueEditAction,
   queueEditActionsAfter,
   queueEditMarkForLoad,
-  queueEditsFromActions,
+  recordQueueEditAction,
   reinsertQueueEpisode,
   removeQueueEpisode,
-  replayQueueEditActions,
-  resolveNextEpisode,
+  replayQueueEdits,
   sanitizeQueueEdits,
+} from '../playback/queueEdits';
+import {
+  mergeRefreshedQueue,
+  NextEpisodeInput,
+  QueuePlacements,
+  resolveNextEpisode,
+  returnPassedPins,
 } from '../playback/queueSelection';
 import {
   correctSkipIntroStart,
+  flushedProgress,
+  holdAfterStatus,
+  holdForClearedLoad,
+  progressForSave,
+  playedMarkPosition,
+  reachesSkipOutro,
   resolveResumePositionMs,
   resolveStartPositionMs,
 } from '../playback/startPosition';
+import { positionToSave } from '../playback/heldEnd';
+import {
+  GPodderMarkHold,
+  gpodderPlaySeconds,
+  liveMarkDurations,
+  markHoldsPlayActions,
+  MarkHoldStatus,
+} from '../playback/gpodderMarkHold';
+
 import {
   classifyExternalTransition,
   classifyLoadFailure,
+  advanceStillWanted,
   classifyLoadOutcome,
+  CompletionMarks,
+  completionMayAdvance,
+  CompletionOutcome,
+  completionRetentionShield,
   computeLeveledVolume,
+  externalChangeIsListenerAction,
   isListenedForNotes,
   isLocalPlaybackSource,
   MIN_AUDIBLE_VOLUME,
+  nextStillWanted,
+  replacedEpisodeCleanup,
   resolveResumeBackTargetMs,
-  resumeClipEndMs,
+  selfPauseSettled,
   shouldPromptForSmartSpeedPermission,
+  streamRecovered,
 } from '../playback/playbackTransitions';
+import {
+  CLIP_ECHO_TOLERANCE_MS,
+  clipBoundaryStep,
+  clipEndsEpisode,
+  clipStopMark,
+  echoesClipStop,
+  resumeClipEndMs,
+} from '../playback/clipWindow';
 import {
   detectSponsorChapters,
   findSmartSkipTarget,
@@ -110,6 +170,12 @@ import { getEpisodeSwipeActionConfig } from '../../components/swipeMath';
 // Regression tests for the 2026-12-04 multi-model review fixes (downloads + playback batch).
 
 const NOW = 1_800_000_000_000;
+/** The queue a load commits, with the edits made while it loaded replayed onto it. */
+const replayQueueEditActions = (
+  loadedQueue: readonly string[],
+  loadedEpisodeId: string,
+  actions: readonly QueueEditAction[]
+) => replayQueueEdits(loadedQueue, loadedEpisodeId, actions).queue;
 const MIN = 60_000;
 
 function makePodcast(overrides: Partial<Podcast> = {}): Podcast {
@@ -446,17 +512,23 @@ describe('next episode: Play Next and queue order win (E45, UI-13)', () => {
     assert.equal(resolveNextEpisode(base).nextId, 'B');
   });
 
-  it('lets Priority Play choose inside a smart playlist', () => {
-    assert.equal(resolveNextEpisode({ ...base, activePlaylist: smartPlaylist }).nextId, 'C');
+  it('lets Priority Play order what comes after the current one in a smart playlist', () => {
+    // A stays where it is; the upcoming part, with the new C and X, goes by priority (G5).
+    // Equal priorities keep the playlist's own order, not the old queue's (round 5 I5).
+    const result = resolveNextEpisode({ ...base, activePlaylist: smartPlaylist });
+    assert.deepEqual(result.queueIds, ['A', 'C', 'X', 'B']);
+    assert.equal(result.nextId, 'C');
+    const fromTop = { ...base, currentEpisodeId: 'C', activePlaylist: smartPlaylist };
+    assert.equal(resolveNextEpisode(fromTop).nextId, 'A');
   });
 
-  it('lets Priority Play choose across shows without a playlist', () => {
+  it('advances a show queue by position, even with Priority Play (round 2 E1)', () => {
     const result = resolveNextEpisode({
       ...base,
       queueIds: ['A', 'B', 'C'],
       activePlaylist: undefined,
     });
-    assert.equal(result.nextId, 'C');
+    assert.equal(result.nextId, 'B');
   });
 
   it('plays a Play Next episode before a higher-priority smart playlist episode', () => {
@@ -481,30 +553,3192 @@ describe('next episode: Play Next and queue order win (E45, UI-13)', () => {
   });
 
   it('keeps Add to Queue items at the end and re-anchors a dropped current episode', () => {
-    assert.deepEqual(
-      mergeRefreshedQueue(['A', 'B', 'Y'], ['A', 'B', 'C'], 'A', new Set(['Y'])),
-      ['A', 'B', 'C', 'Y']
-    );
-    assert.deepEqual(
-      mergeRefreshedQueue(['A', 'X'], ['B', 'C'], 'A', new Set(['X'])),
-      ['A', 'X', 'B', 'C']
-    );
+    const appended: QueuePlacements = { playNext: new Set(), appended: new Set(['Y']) };
+    assert.deepEqual(mergeRefreshedQueue(['A', 'B', 'Y'], ['A', 'B', 'C'], 'A', appended), [
+      'A',
+      'B',
+      'C',
+      'Y',
+    ]);
+    const playNext: QueuePlacements = { playNext: new Set(['X']), appended: new Set() };
+    assert.deepEqual(mergeRefreshedQueue(['A', 'X'], ['B', 'C'], 'A', playNext), [
+      'A',
+      'X',
+      'B',
+      'C',
+    ]);
   });
 
   it('pinning undoes a removal, and playing consumes the pin', () => {
     const removed = removeQueueEpisode(EMPTY_QUEUE_EDITS, 'X');
     const pinned = pinQueueEpisode(removed, 'X');
-    assert.deepEqual(pinned, { pinnedIds: ['X'], removedIds: [] });
-    assert.deepEqual(consumePinnedEpisode(pinned, 'X'), { pinnedIds: [], removedIds: [] });
+    assert.deepEqual(pinned, { pinnedIds: ['X'], appendedIds: [], removedIds: [] });
+    assert.deepEqual(consumePinnedEpisode(pinned, 'X'), EMPTY_QUEUE_EDITS);
+  });
+});
+
+describe('continuous play from a show (1.0.2)', () => {
+  const podcastsById = {
+    show: makePodcast({ id: 'show' }),
+    other: makePodcast({ id: 'other', settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 50 } }),
+    top: makePodcast({ id: 'top', settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 1 } }),
+  };
+  // Newest first, as Unplayed sorts: OP and S1 are played, S2 is the current episode.
+  const episodes = [
+    makeEpisode({ id: 'OP', podcastId: 'other', pubDate: NOW, isPlayed: true }),
+    makeEpisode({ id: 'S1', podcastId: 'show', pubDate: NOW - 1 * MIN, isPlayed: true }),
+    makeEpisode({ id: 'S2', podcastId: 'show', pubDate: NOW - 2 * MIN }),
+    makeEpisode({ id: 'O1', podcastId: 'other', pubDate: NOW - 3 * MIN }),
+    makeEpisode({ id: 'O2', podcastId: 'other', pubDate: NOW - 4 * MIN }),
+    makeEpisode({ id: 'T1', podcastId: 'top', pubDate: NOW - 5 * MIN }),
+  ];
+  const showOnly = episodes.filter((ep) => ep.podcastId === 'show');
+  const playlists = createBuiltInPlaylists();
+  const fromShow: ContinuationContext = { playlists };
+  // The show's queue ends with the current episode.
+  const exhausted: NextEpisodeInput = {
+    currentEpisodeId: 'S2',
+    queueIds: ['S1', 'S2'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes,
+    podcastsById,
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+  // The snapshot is appended after the show's queue, which keeps the history.
+  const withSnapshot = ['S1', 'S2', 'O1', 'O2', 'T1'];
+
+  it('plays the next episode of the show while the show has one', () => {
+    const s3 = makeEpisode({ id: 'S3', podcastId: 'show', pubDate: NOW - 6 * MIN });
+    const result = resolveContinuousNext(
+      { ...exhausted, queueIds: ['S1', 'S2', 'S3'], episodes: [...episodes, s3] },
+      fromShow
+    );
+    assert.equal(result.nextId, 'S3');
+    assert.equal(result.source, undefined);
+  });
+
+  it('moves on to an Unplayed snapshot without switching the active playlist', () => {
+    // Exactly these keys: no playlist id, so the session stays in show context.
+    assert.deepEqual(resolveContinuousNext(exhausted, fromShow), {
+      nextId: 'O1',
+      queueIds: withSnapshot,
+      looped: false,
+      source: 'unplayed_fallback',
+      appendedIds: ['O1', 'O2', 'T1'],
+    });
+  });
+
+  it('appends what is new in Unplayed once the snapshot runs out', () => {
+    const later = [
+      ...episodes.map((ep) => ({ ...ep, isPlayed: ep.id !== 'T1' })),
+      makeEpisode({ id: 'N1', podcastId: 'other', pubDate: NOW - 9 * MIN }),
+    ];
+    const result = resolveContinuousNext(
+      { ...exhausted, currentEpisodeId: 'T1', queueIds: withSnapshot, episodes: later },
+      fromShow
+    );
+    assert.deepEqual(result, {
+      nextId: 'N1',
+      queueIds: [...withSnapshot, 'N1'],
+      looped: false,
+      source: 'unplayed_fallback',
+      appendedIds: ['N1'],
+    });
+  });
+
+  it('prefers Unplayed over Loop Lists: new episodes come before repeats', () => {
+    const result = resolveContinuousNext({ ...exhausted, allowLoop: true }, fromShow);
+    assert.equal(result.nextId, 'O1');
+    assert.equal(result.looped, false);
+    assert.equal(result.source, 'unplayed_fallback');
+  });
+
+  it('loops to the start of the show when Unplayed holds only the current episode', () => {
+    const result = resolveContinuousNext(
+      { ...exhausted, episodes: showOnly, allowLoop: true },
+      fromShow
+    );
+    assert.deepEqual(result, { nextId: 'S1', queueIds: ['S1', 'S2'], looped: true });
+  });
+
+  it('stops when Unplayed holds only the current episode and looping is not allowed', () => {
+    const result = resolveContinuousNext({ ...exhausted, episodes: showOnly }, fromShow);
+    assert.equal(result.nextId, null);
+    assert.equal(result.source, undefined);
+  });
+
+  it('leaves an active playlist alone: its end is not a show running out', () => {
+    const downloaded = playlists.find((pl) => pl.id === 'pl_downloaded');
+    const result = resolveContinuousNext({ ...exhausted, activePlaylist: downloaded }, fromShow);
+    assert.equal(result.nextId, null);
+    assert.equal(result.source, undefined);
+  });
+
+  it('skips an episode the user removed from the queue', () => {
+    const result = resolveContinuousNext(
+      { ...exhausted, queueEdits: removeQueueEpisode(EMPTY_QUEUE_EDITS, 'O1') },
+      fromShow
+    );
+    assert.equal(result.nextId, 'O2');
+    assert.deepEqual(result.queueIds, ['S1', 'S2', 'O2', 'T1']);
+  });
+
+  it('does not continue an Archive stream into Unplayed: it belongs to no show', () => {
+    const stream = makeEpisode({
+      id: 'archive:k',
+      podcastId: ARCHIVE_PLAYBACK_PODCAST_ID,
+      isArchived: true,
+    });
+    const result = resolveContinuousNext(
+      {
+        ...exhausted,
+        currentEpisodeId: stream.id,
+        queueIds: [stream.id],
+        episodes: [...episodes, stream],
+      },
+      fromShow
+    );
+    assert.equal(result.nextId, null);
+  });
+
+  it('lets Priority Play order the Unplayed snapshot, and its top plays first', () => {
+    const result = resolveContinuousNext({ ...exhausted, priorityPlay: true }, fromShow);
+    assert.equal(result.nextId, 'T1');
+    assert.deepEqual(result.queueIds, ['S1', 'S2', 'T1', 'O1', 'O2']);
+  });
+
+  it('skips played and archived episodes of a manual Unplayed and keeps its order', () => {
+    const gone = makeEpisode({ id: 'AR', podcastId: 'other', isArchived: true });
+    const manualUnplayed: Playlist = {
+      ...makeManualPlaylist(['OP', 'AR', 'O2', 'T1', 'O1']),
+      id: UNPLAYED_PLAYLIST_ID,
+    };
+    const result = resolveContinuousNext(
+      { ...exhausted, episodes: [...episodes, gone], priorityPlay: true },
+      { playlists: [manualUnplayed] }
+    );
+    assert.equal(result.nextId, 'O2');
+    assert.deepEqual(result.queueIds, ['S1', 'S2', 'O2', 'T1', 'O1']);
+  });
+
+  it('still plays a Play Next episode first', () => {
+    const result = resolveContinuousNext(
+      {
+        ...exhausted,
+        queueIds: ['S1', 'S2', 'O2'],
+        queueEdits: pinQueueEpisode(EMPTY_QUEUE_EDITS, 'O2'),
+        priorityPlay: true,
+        allowLoop: true,
+      },
+      fromShow
+    );
+    assert.equal(result.nextId, 'O2');
+    assert.equal(result.source, undefined);
+  });
+
+  it('never offers a played episode, even the newest one', () => {
+    const result = resolveContinuousNext(exhausted, fromShow);
+    const appended = result.queueIds.slice(exhausted.queueIds.length);
+    const playedIds = episodes.filter((ep) => ep.isPlayed).map((ep) => ep.id);
+    assert.deepEqual(playedIds, ['OP', 'S1']);
+    for (const id of playedIds) assert.equal(appended.includes(id), false);
+    assert.notEqual(result.nextId, 'OP');
+  });
+
+  it('stops when the Unplayed playlist was deleted', () => {
+    const withoutUnplayed = playlists.filter((pl) => pl.id !== UNPLAYED_PLAYLIST_ID);
+    const result = resolveContinuousNext(exhausted, { playlists: withoutUnplayed });
+    assert.equal(result.nextId, null);
+  });
+
+  it('drops stale pins on the handoff but keeps removals', () => {
+    const edits = removeQueueEpisode(pinQueueEpisode(EMPTY_QUEUE_EDITS, 'P'), 'R');
+    assert.deepEqual(dropQueuePins(edits), { pinnedIds: [], appendedIds: [], removedIds: ['R'] });
+    const noPins = removeQueueEpisode(EMPTY_QUEUE_EDITS, 'R');
+    assert.equal(dropQueuePins(noPins), noPins);
+  });
+});
+
+describe('traversal never ping-pongs or replays (round 2 E1)', () => {
+  const MAX_STEPS = 12;
+  const withPriority = (id: string, priority: number) =>
+    makePodcast({ id, settings: { ...DEFAULT_PODCAST_SETTINGS, priority } });
+  const podcastsById = {
+    show: withPriority('show', 90),
+    high: withPriority('high', 1),
+    mid: withPriority('mid', 20),
+    low: withPriority('low', 50),
+  };
+  // Newest first, as Unplayed sorts: C, B, A, then the show's own S.
+  const episodes = [
+    makeEpisode({ id: 'C', podcastId: 'low', pubDate: NOW - 1 * MIN }),
+    makeEpisode({ id: 'B', podcastId: 'mid', pubDate: NOW - 2 * MIN }),
+    makeEpisode({ id: 'A', podcastId: 'high', pubDate: NOW - 3 * MIN }),
+    makeEpisode({ id: 'S', podcastId: 'show', pubDate: NOW - 4 * MIN }),
+  ];
+  const playlists = createBuiltInPlaylists();
+  const unplayed = playlists.find((pl) => pl.id === UNPLAYED_PLAYLIST_ID)!;
+  const fromShow: NextEpisodeInput = {
+    currentEpisodeId: 'S',
+    queueIds: ['S'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes,
+    podcastsById,
+    priorityPlay: true,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+  type Step = (
+    input: NextEpisodeInput,
+    passedIds: readonly string[]
+  ) => { nextId: string | null; queueIds: string[] };
+  const continuous: Step = (input, passedIds) =>
+    resolveContinuousNext(input, { playlists, passedIds });
+  const markPlayed = (eps: Episode[], ids: string[]) =>
+    eps.map((ep) => (ids.includes(ep.id) ? { ...ep, isPlayed: true } : ep));
+
+  /**
+   * Repeated advances. `finish` marks each episode played first, as completion does; without
+   * it, each step is a Next, which records the unplayed episode it passes (playNextEpisode).
+   */
+  function walk(first: NextEpisodeInput, step: Step, finish = false): string[] {
+    const played: string[] = [];
+    const passed: string[] = [];
+    let input = first;
+    for (let i = 0; i < MAX_STEPS; i++) {
+      const before = finish
+        ? { ...input, episodes: markPlayed(input.episodes, [input.currentEpisodeId]) }
+        : input;
+      if (!finish) passed.push(input.currentEpisodeId);
+      const next = step(before, passed);
+      if (!next.nextId) break;
+      played.push(next.nextId);
+      input = { ...before, currentEpisodeId: next.nextId, queueIds: next.queueIds };
+    }
+    return played;
+  }
+
+  it('reaches A, B and C by priority from a show, then stops', () => {
+    assert.deepEqual(walk(fromShow, continuous), ['A', 'B', 'C']);
+  });
+
+  it('stops after two episodes with Priority Play and Loop Lists off', () => {
+    const two = episodes.filter((ep) => ep.id === 'S' || ep.id === 'C');
+    assert.deepEqual(walk({ ...fromShow, episodes: two, priorityPlay: false }, continuous), ['C']);
+  });
+
+  it('skips an episode played or archived after it was queued', () => {
+    const queued = { ...fromShow, queueIds: ['S', 'A', 'B', 'C'], priorityPlay: false };
+    const played = markPlayed(episodes, ['A']);
+    assert.equal(resolveNextEpisode({ ...queued, episodes: played }).nextId, 'B');
+    const archived = episodes.map((ep) => (ep.id === 'A' ? { ...ep, isArchived: true } : ep));
+    assert.equal(resolveNextEpisode({ ...queued, episodes: archived }).nextId, 'B');
+  });
+
+  it('still plays a pinned episode, and a manual playlist entry, that was played', () => {
+    const queued = {
+      ...fromShow,
+      queueIds: ['S', 'A', 'B', 'C'],
+      priorityPlay: false,
+      episodes: markPlayed(episodes, ['A']),
+    };
+    const pinned = pinQueueEpisode(EMPTY_QUEUE_EDITS, 'A');
+    assert.equal(resolveNextEpisode({ ...queued, queueEdits: pinned }).nextId, 'A');
+    const manual = makeManualPlaylist(['S', 'A', 'B', 'C']);
+    assert.equal(resolveNextEpisode({ ...queued, activePlaylist: manual }).nextId, 'A');
+  });
+
+  it('keeps a manual Unplayed order across several fallback selections', () => {
+    const manual = (ids: string[]): Playlist => ({
+      ...makeManualPlaylist(ids),
+      id: UNPLAYED_PLAYLIST_ID,
+    });
+    // The list grows after the first pick, so the fallback runs twice.
+    let steps = 0;
+    const growing: Step = (input, passedIds) =>
+      resolveContinuousNext(input, {
+        playlists: [steps++ === 0 ? manual(['B']) : manual(['C', 'B', 'A'])],
+        passedIds,
+      });
+    assert.deepEqual(walk(fromShow, growing, true), ['B', 'C', 'A']);
+  });
+
+  it('does not ping-pong in a smart playlist with Priority Play, and reaches every entry', () => {
+    const inPlaylist = (input: NextEpisodeInput) => resolveNextEpisode(input);
+    // playPlaylist queues a smart list in priority order and starts at its top (round 2 E9).
+    const queueIds = orderPlaylistQueue(unplayed, episodes, podcastsById, true).map((ep) => ep.id);
+    assert.deepEqual(queueIds, ['A', 'B', 'C', 'S']);
+    const start: NextEpisodeInput = {
+      ...fromShow,
+      currentEpisodeId: 'A',
+      queueIds,
+      activePlaylist: unplayed,
+    };
+    assert.deepEqual(walk(start, inPlaylist), ['B', 'C', 'S']);
+    assert.deepEqual(walk(start, inPlaylist, true), ['B', 'C', 'S']);
+  });
+
+  it('keeps list order in a smart playlist without Priority Play', () => {
+    const queueIds = orderPlaylistQueue(unplayed, episodes, podcastsById, false).map((ep) => ep.id);
+    assert.deepEqual(queueIds, ['C', 'B', 'A', 'S']);
+    const start: NextEpisodeInput = {
+      ...fromShow,
+      currentEpisodeId: 'C',
+      queueIds,
+      activePlaylist: unplayed,
+      priorityPlay: false,
+    };
+    assert.deepEqual(walk(start, (input) => resolveNextEpisode(input)), ['B', 'A', 'S']);
+    // A manual playlist keeps its order even with Priority Play on.
+    const manual = makeManualPlaylist(['C', 'B', 'A', 'S']);
+    const manualOrder = orderPlaylistQueue(manual, episodes, podcastsById, true).map((ep) => ep.id);
+    assert.deepEqual(manualOrder, ['C', 'B', 'A', 'S']);
+  });
+});
+
+describe('completion yields to the listener (round 2 E2, E3)', () => {
+  const marks: CompletionMarks = { generation: 3, playRequest: 7, listenerAction: 11 };
+  const finished = {
+    episodeId: 'E',
+    currentEpisodeId: 'E',
+    playLoadingAtEnd: false,
+    atEnd: marks,
+    now: marks,
+  };
+
+  it('advances when nothing happened since the episode ended', () => {
+    assert.equal(completionMayAdvance(finished), true);
+  });
+
+  it('does not advance over a tap still loading when the episode ended', () => {
+    assert.equal(completionMayAdvance({ ...finished, playLoadingAtEnd: true }), false);
+  });
+
+  it('does not advance over a seek, pause, resume, clip or sleep-timer pause', () => {
+    const now = { ...marks, listenerAction: marks.listenerAction + 1 };
+    assert.equal(completionMayAdvance({ ...finished, now }), false);
+  });
+
+  it('does not advance over a new play request or a new controller item', () => {
+    const played = { ...marks, playRequest: marks.playRequest + 1 };
+    assert.equal(completionMayAdvance({ ...finished, now: played }), false);
+    const reloaded = { ...marks, generation: marks.generation + 1 };
+    assert.equal(completionMayAdvance({ ...finished, now: reloaded }), false);
+  });
+
+  it('does not advance once another episode is current', () => {
+    assert.equal(completionMayAdvance({ ...finished, currentEpisodeId: 'F' }), false);
+  });
+});
+
+describe('retention shields what plays and loads (round 2 E4)', () => {
+  const playback = ['CUR', null, 'LOADING', 'CUR'];
+
+  it('keeps the current and the loading episode by default', () => {
+    assert.deepEqual(retentionShieldIds(undefined, playback), ['CUR', 'LOADING']);
+  });
+
+  it('keeps exactly the episodes asked for', () => {
+    assert.deepEqual(retentionShieldIds('ONE', playback), ['ONE']);
+    assert.deepEqual(retentionShieldIds(['A', 'B', 'A'], playback), ['A', 'B']);
+  });
+
+  it('keeps nothing for null', () => {
+    assert.deepEqual(retentionShieldIds(null, playback), []);
+  });
+});
+
+describe('Loop Lists replays the whole list (round 3 G2)', () => {
+  const ids = ['A', 'B', 'C'];
+  const played = ids.map((id) => makeEpisode({ id, isPlayed: true }));
+  const looping: NextEpisodeInput = {
+    currentEpisodeId: 'A',
+    queueIds: ids,
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: played,
+    podcastsById: { pod_1: makePodcast() },
+    priorityPlay: false,
+    allowLoop: true,
+    nowMs: NOW,
+  };
+  /** Steps of a list whose every entry was played in its first pass. */
+  function loopWalk(input: NextEpisodeInput, steps: number): string[] {
+    const out: string[] = [];
+    let current = input.currentEpisodeId;
+    for (let i = 0; i < steps; i++) {
+      const next = resolveNextEpisode({ ...input, currentEpisodeId: current });
+      if (!next.nextId) break;
+      out.push(next.nextId);
+      current = next.nextId;
+    }
+    return out;
+  }
+
+  it('goes on by position after a wrap instead of repeating one episode', () => {
+    assert.deepEqual(loopWalk(looping, 4), ['B', 'C', 'A', 'B']);
+    assert.equal(resolveNextEpisode(looping).looped, true);
+  });
+
+  it('skips an archived entry, an Archive stream and a removed entry', () => {
+    // Played, so only the loop pass could pick it, and only its podcast marks it as a stream.
+    const stream = makeEpisode({
+      id: 'archive:k',
+      podcastId: ARCHIVE_PLAYBACK_PODCAST_ID,
+      isPlayed: true,
+    });
+    const withGone = {
+      ...looping,
+      queueIds: ['G', 'A', 'B', stream.id, 'C'],
+      episodes: [...played, makeEpisode({ id: 'G', isPlayed: true, isArchived: true }), stream],
+      queueEdits: removeQueueEpisode(EMPTY_QUEUE_EDITS, 'B'),
+    };
+    // A skips the removed B and the stream; C wraps past the archived G at the start.
+    assert.deepEqual(loopWalk(withGone, 3), ['C', 'A', 'C']);
+  });
+});
+
+describe('a smart queue keeps its order around the current one (round 3 G5)', () => {
+  const withPriority = (id: string, priority: number) =>
+    makePodcast({ id, settings: { ...DEFAULT_PODCAST_SETTINGS, priority } });
+  const podcastsById = {
+    high: withPriority('high', 1),
+    mid: withPriority('mid', 20),
+    low: withPriority('low', 50),
+  };
+  const episodes = [
+    makeEpisode({ id: 'L2', podcastId: 'low', pubDate: NOW - 1 * MIN }),
+    makeEpisode({ id: 'M1', podcastId: 'mid', pubDate: NOW - 2 * MIN }),
+    makeEpisode({ id: 'L1', podcastId: 'low', pubDate: NOW - 3 * MIN }),
+    makeEpisode({ id: 'H1', podcastId: 'high', pubDate: NOW - 4 * MIN }),
+  ];
+  const unplayed = createBuiltInPlaylists().find((pl) => pl.id === UNPLAYED_PLAYLIST_ID)!;
+  const smart: NextEpisodeInput = {
+    currentEpisodeId: 'H1',
+    queueIds: ['H1', 'M1', 'L2', 'L1'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: unplayed,
+    episodes,
+    podcastsById,
+    priorityPlay: true,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+
+  it('keeps a Play Next item where it played once its pin is used up', () => {
+    // L2 was pinned right after the played H1; it plays now and its pin is consumed.
+    const result = resolveNextEpisode({
+      ...smart,
+      currentEpisodeId: 'L2',
+      queueIds: ['H1', 'L2', 'M1', 'L1'],
+      episodes: episodes.map((ep) => (ep.id === 'H1' ? { ...ep, isPlayed: true } : ep)),
+    });
+    assert.deepEqual(result.queueIds, ['H1', 'L2', 'M1', 'L1']);
+    assert.equal(result.nextId, 'M1');
+  });
+
+  it('does not bring back a skipped entry when the current one finishes', () => {
+    // H1 was skipped; M1 finished and left Unplayed, yet it stays the anchor.
+    const result = resolveNextEpisode({
+      ...smart,
+      currentEpisodeId: 'M1',
+      episodes: episodes.map((ep) => (ep.id === 'M1' ? { ...ep, isPlayed: true } : ep)),
+    });
+    assert.deepEqual(result.queueIds, ['H1', 'M1', 'L2', 'L1']);
+    assert.equal(result.nextId, 'L2');
+  });
+
+  it('starts a tapped row first and keeps every other entry ahead of it', () => {
+    const plan = planPlaylistStart({
+      playlist: unplayed,
+      list: episodes,
+      podcastsById,
+      priorityPlay: true,
+      startEpisodeId: 'L1',
+      inLibrary: () => true,
+    });
+    assert.deepEqual(plan, { startId: 'L1', queueIds: ['L1', 'H1', 'M1', 'L2'] });
+    const fromTapped = { ...smart, currentEpisodeId: 'L1', queueIds: plan!.queueIds };
+    assert.equal(resolveNextEpisode(fromTapped).nextId, 'H1');
+  });
+
+  it('starts at the top unplayed entry; a manual playlist starts at its first', () => {
+    const plan = (playlist: Playlist) =>
+      planPlaylistStart({
+        playlist,
+        list: episodes,
+        podcastsById,
+        priorityPlay: true,
+        inLibrary: () => true,
+      });
+    assert.deepEqual(plan(unplayed), { startId: 'H1', queueIds: ['H1', 'M1', 'L2', 'L1'] });
+    const manual = makeManualPlaylist(['L2', 'M1', 'L1', 'H1']);
+    assert.deepEqual(plan(manual), { startId: 'L2', queueIds: ['L2', 'M1', 'L1', 'H1'] });
+  });
+});
+
+describe('the Unplayed fallback leaves out only what the listener passed (round 3 G6)', () => {
+  // A show sorted newest first, started at A3 in its middle.
+  const showEpisodes = [5, 4, 3, 2, 1].map((n) =>
+    makeEpisode({ id: `A${n}`, podcastId: 'show', pubDate: NOW - (10 - n) * MIN })
+  );
+  const podcastsById = { show: makePodcast({ id: 'show' }) };
+  const context = { playlists: createBuiltInPlaylists() };
+  const atEnd: NextEpisodeInput = {
+    currentEpisodeId: 'A1',
+    queueIds: ['A5', 'A4', 'A3', 'A2', 'A1'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: showEpisodes.map((ep) =>
+      ['A3', 'A2', 'A1'].includes(ep.id) ? { ...ep, isPlayed: true } : ep
+    ),
+    podcastsById,
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+
+  it('plays the newer episodes the run never reached, each id once in the queue', () => {
+    const result = resolveContinuousNext(atEnd, context);
+    assert.equal(result.nextId, 'A5');
+    assert.deepEqual(result.queueIds, ['A3', 'A2', 'A1', 'A5', 'A4']);
+    assert.equal(new Set(result.queueIds).size, result.queueIds.length);
+  });
+
+  it('leaves out an episode the listener passed with Next', () => {
+    const result = resolveContinuousNext(atEnd, { ...context, passedIds: ['A5'] });
+    assert.equal(result.nextId, 'A4');
+  });
+
+  it('plays the queue first when the current episode is not in it', () => {
+    const fromArchive = makeEpisode({ id: 'X', podcastId: 'show', isArchived: true });
+    const result = resolveContinuousNext(
+      {
+        ...atEnd,
+        currentEpisodeId: 'X',
+        queueIds: ['A2', 'A1'],
+        episodes: [...showEpisodes, fromArchive],
+      },
+      context
+    );
+    assert.equal(result.nextId, 'A2');
+    assert.equal(result.source, undefined);
+  });
+});
+
+describe('Next with no current episode, and duplicate ids (round 3 G9, G10)', () => {
+  const base: NextEpisodeInput = {
+    currentEpisodeId: '',
+    queueIds: ['P', 'R', 'A'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: [
+      makeEpisode({ id: 'P', isPlayed: true }),
+      makeEpisode({ id: 'R', isArchived: true }),
+      makeEpisode({ id: 'A' }),
+      makeEpisode({ id: 'B' }),
+    ],
+    podcastsById: { pod_1: makePodcast() },
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+
+  it('picks the first eligible entry of the queue', () => {
+    const result = resolveNextEpisode(base);
+    assert.equal(result.nextId, 'A');
+    assert.equal(result.queueIds.includes(''), false);
+  });
+
+  it('keeps the first of a repeated id, so Next cannot bounce between two entries', () => {
+    const manual = {
+      ...base,
+      activePlaylist: makeManualPlaylist(['A', 'B']),
+      queueIds: ['A', 'B', 'A', 'B'],
+    };
+    const fromA = resolveNextEpisode({ ...manual, currentEpisodeId: 'A' });
+    assert.deepEqual(fromA.queueIds, ['A', 'B']);
+    assert.equal(fromA.nextId, 'B');
+    assert.equal(resolveNextEpisode({ ...manual, currentEpisodeId: 'B' }).nextId, null);
+  });
+});
+
+describe('one cleanup per completion, and a re-check before an advance (round 3 G3, G4)', () => {
+  it('shields what plays and loads at cleanup time, and the next one after an advance', () => {
+    const shield = (outcome: CompletionOutcome, currentId: string, pendingId: string | null) =>
+      completionRetentionShield({ outcome, currentId, pendingId, nextId: 'N', queueIds: [] });
+    // The advance committed: the finished F is neither current nor loading, so it may go.
+    assert.deepEqual(shield('advance', 'N', null), ['N']);
+    assert.deepEqual(shield('advance', 'T', 'P'), ['T', 'P', 'N']);
+    // The listener restarted F while the advance loaded: F plays, so its file stays (H1).
+    assert.deepEqual(shield('advance', 'F', null), ['F', 'N']);
+    assert.deepEqual(shield('stop', 'F', 'P'), ['F', 'P']);
+    assert.deepEqual(shield('yield', 'F', 'P'), ['F', 'P']);
+  });
+
+  const next = makeEpisode({ id: 'N' });
+  const wanted = {
+    listenerActed: false,
+    continuousPlay: true,
+    sleepTimerExpired: false,
+    episodeEndTimerArmed: false,
+    next,
+    showSubscribed: true,
+    removed: false,
+    fromFallback: false,
+    placedByListener: false,
+    looped: false,
+    loopLists: true,
+    playlist: undefined,
+    nowMs: NOW,
+  };
+
+  it('starts the next episode only while nothing says otherwise', () => {
+    assert.equal(advanceStillWanted(wanted), true);
+    assert.equal(advanceStillWanted({ ...wanted, listenerActed: true }), false);
+    assert.equal(advanceStillWanted({ ...wanted, continuousPlay: false }), false);
+    assert.equal(advanceStillWanted({ ...wanted, next: undefined }), false);
+    assert.equal(advanceStillWanted({ ...wanted, showSubscribed: false }), false);
+    assert.equal(advanceStillWanted({ ...wanted, removed: true }), false);
+  });
+
+  it('replays a played or archived one only when placed by the listener or looped', () => {
+    const playedNext = { ...wanted, next: { ...next, isPlayed: true } };
+    const archivedNext = { ...wanted, next: { ...next, isArchived: true } };
+    assert.equal(advanceStillWanted(playedNext), false);
+    assert.equal(advanceStillWanted({ ...playedNext, looped: true }), true);
+    assert.equal(advanceStillWanted({ ...playedNext, placedByListener: true }), true);
+    assert.equal(advanceStillWanted({ ...archivedNext, looped: true }), false);
+    assert.equal(advanceStillWanted({ ...archivedNext, placedByListener: true }), true);
+  });
+
+  it('commits a queue without what left the library or was removed during the load', () => {
+    const live = new Set(['A', 'B', 'C']);
+    assert.deepEqual(keepLiveQueueIds(['A', 'B', 'C', 'D'], 'B', live, ['C']), ['A', 'B']);
+    assert.deepEqual(keepLiveQueueIds(['A', 'B'], 'B', new Set(['A']), ['B']), ['A', 'B']);
+  });
+});
+
+describe('store wiring for completion (round 3 G1, G3, G6, G8)', () => {
+  const storeSrc = fs.readFileSync(
+    path.join(path.resolve(__dirname, '../../..'), 'src/store/usePineStore.ts'),
+    'utf8'
+  );
+  const sliceFrom = (marker: string, length: number) => {
+    const at = storeSrc.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return storeSrc.slice(at, at + length);
+  };
+
+  it('Skip Outro pauses as the app, so its paused status is not an external pause', () => {
+    const outro = sliceFrom('skipOutroSeconds: effectiveRules.skipOutroSeconds,\n', 700);
+    const marked = outro.indexOf('lastStatusPlaying = false;');
+    const stored = outro.indexOf('isPlaying: false');
+    const paused = outro.indexOf('audioController.pause();');
+    assert.ok(marked !== -1 && stored !== -1 && marked < paused && stored < paused);
+    const status = { isLoaded: true, isBuffering: false, isPlaying: false, didJustFinish: false };
+    const classify = (before: boolean) =>
+      classifyExternalTransition({ previousStatusPlaying: before, status, storeIsPlaying: before });
+    // Now the store and the last status already say paused.
+    assert.equal(classify(false), 'none');
+    // Before, the same status read as the listener's pause and cancelled the advance.
+    assert.equal(classify(true), 'external_pause');
+  });
+
+  it('marks the episode played without a cleanup, then cleans up once', () => {
+    const finished = sliceFrom('const recordEpisodeFinished = async', 800);
+    assert.ok(finished.includes('.setEpisodePlayed(episode.id, true, {'));
+    assert.ok(finished.includes('skipRetention: true'));
+    // The completion's own mark is not the listener's action (round 5 I3).
+    assert.ok(finished.includes("trigger: 'finished'"));
+    const completion = sliceFrom('const handleEpisodeCompleted = async', 3000);
+    assert.equal(`${finished}${completion}`.includes('runRetentionCleanupForPodcast'), false);
+  });
+
+  it('records an unplayed episode passed with Next, and a new queue starts a new run', () => {
+    const next = sliceFrom('playNextEpisode: async', 600);
+    assert.ok(next.includes('rememberRunIds(passedEpisodeIds, [current.id]);'));
+    const newRun = 'if (!options?.keepQueueEdits) {\n        passedEpisodeIds.clear();';
+    assert.ok(storeSrc.includes(newRun));
+  });
+
+  it('keeps a native error from a status until the next play, resume, load or recovery', () => {
+    const sticky = sliceFrom('if (status.error) {', 400);
+    assert.ok(sticky.includes('stickyPlaybackError = true;'));
+    assert.ok(sticky.includes('streamRecovered(streamErrorMark, status)'));
+  });
+});
+
+describe('a refresh keeps the listener placements apart (round 4 H4, H5)', () => {
+  const none: QueuePlacements = { playNext: new Set(), appended: new Set() };
+  const placements = (playNext: string[], appended: string[]): QueuePlacements => ({
+    playNext: new Set(playNext),
+    appended: new Set(appended),
+  });
+
+  it('drops an upcoming entry that left the playlist, but never the history', () => {
+    // H left the playlist after it played; B left it before it played.
+    const merged = mergeRefreshedQueue(['H', 'A', 'B', 'C'], ['A', 'C', 'D'], 'A', none);
+    assert.deepEqual(merged, ['H', 'A', 'C', 'D']);
+  });
+
+  it('keeps Play Next after the current episode and Add to Queue at the end (A, N, Z)', () => {
+    let edits = recordQueueEditAction(EMPTY_QUEUE_EDITS, { kind: 'play_next', episodeId: 'N' });
+    edits = recordQueueEditAction(edits, { kind: 'add_to_end', episodeId: 'Z' });
+    assert.deepEqual(edits, { pinnedIds: ['N'], appendedIds: ['Z'], removedIds: [] });
+    const queue = ['A', 'N', 'B', 'C', 'Z'];
+    const merged = mergeRefreshedQueue(queue, ['A', 'B', 'C', 'D'], 'A', placements(['N'], ['Z']));
+    assert.deepEqual(merged, ['A', 'N', 'B', 'C', 'D', 'Z']);
+  });
+
+  it('keeps a lone Add to Queue item at the end, not right after the current one', () => {
+    const merged = mergeRefreshedQueue(['A', 'Z'], ['A', 'B'], 'A', placements([], ['Z']));
+    assert.deepEqual(merged, ['A', 'B', 'Z']);
+  });
+
+  it('lets the latest placement win, and consuming or removing clears either kind', () => {
+    const appended = appendQueueEpisode(pinQueueEpisode(EMPTY_QUEUE_EDITS, 'X'), 'X');
+    assert.deepEqual(appended, { pinnedIds: [], appendedIds: ['X'], removedIds: [] });
+    assert.equal(isPlacedByListener(appended, 'X'), true);
+    assert.deepEqual(consumePinnedEpisode(appended, 'X'), EMPTY_QUEUE_EDITS);
+    assert.deepEqual(removeQueueEpisode(appended, 'X'), {
+      pinnedIds: [],
+      appendedIds: [],
+      removedIds: ['X'],
+    });
+  });
+
+  it('restores Add to Queue items, and a Play Next of the same id wins', () => {
+    const known = new Set(['N', 'Z', 'R']);
+    const raw = { pinnedIds: ['N'], appendedIds: ['Z', 'N'], removedIds: ['R', 'Z'] };
+    assert.deepEqual(sanitizeQueueEdits(raw, known), {
+      pinnedIds: ['N'],
+      appendedIds: ['Z'],
+      removedIds: ['R'],
+    });
+  });
+
+  it('plays a played Add to Queue item in a smart playlist: the listener placed it', () => {
+    const smart: Playlist = {
+      ...makeManualPlaylist([]),
+      id: 'pl_smart',
+      isSmart: true,
+      sortOrder: 'newest_first',
+      rules: { ...DEFAULT_SMART_RULES },
+    };
+    const result = resolveNextEpisode({
+      currentEpisodeId: 'A',
+      queueIds: ['A', 'Z'],
+      queueEdits: appendQueueEpisode(EMPTY_QUEUE_EDITS, 'Z'),
+      activePlaylist: smart,
+      episodes: [makeEpisode({ id: 'A' }), makeEpisode({ id: 'Z', isPlayed: true })],
+      podcastsById: { pod_1: makePodcast() },
+      priorityPlay: true,
+      allowLoop: false,
+      nowMs: NOW,
+    });
+    assert.equal(result.nextId, 'Z');
+  });
+});
+
+describe('advances check again before they commit (round 4 H2)', () => {
+  const target = {
+    next: makeEpisode({ id: 'N' }),
+    showSubscribed: true,
+    removed: false,
+    fromFallback: false,
+  };
+
+  it('lets an explicit Next go on only while its target is there and the listener waits', () => {
+    const waiting = { ...target, listenerActed: false };
+    assert.equal(nextStillWanted(waiting), true);
+    assert.equal(nextStillWanted({ ...waiting, listenerActed: true }), false);
+    assert.equal(nextStillWanted({ ...waiting, removed: true }), false);
+    assert.equal(nextStillWanted({ ...waiting, showSubscribed: false }), false);
+    assert.equal(nextStillWanted({ ...waiting, next: undefined }), false);
+  });
+
+  const auto = {
+    ...target,
+    listenerActed: false,
+    continuousPlay: true,
+    sleepTimerExpired: false,
+    episodeEndTimerArmed: false,
+    placedByListener: false,
+    looped: false,
+    loopLists: true,
+    playlist: undefined,
+    nowMs: NOW,
+  };
+
+  it('stops an auto-advance when a duration sleep timer passed its deadline', () => {
+    assert.equal(advanceStillWanted(auto), true);
+    assert.equal(advanceStillWanted({ ...auto, sleepTimerExpired: true }), false);
+  });
+
+  it('replays a looped entry only while Loop Lists is still on', () => {
+    const looped = { ...auto, looped: true, next: makeEpisode({ id: 'N', isPlayed: true }) };
+    const loopListsOff = { ...looped, loopLists: false };
+    assert.equal(advanceStillWanted(looped), true);
+    assert.equal(advanceStillWanted(loopListsOff), false);
+    assert.equal(advanceStillWanted({ ...loopListsOff, placedByListener: true }), false);
+  });
+});
+
+describe('Skip Outro, stream recovery and queue edges (round 4 H3, H7, H10-H13)', () => {
+  const settled = { isLoaded: true, isBuffering: false, didJustFinish: false };
+
+  it('reads a playing status queued before Skip Outro paused as its echo, not a resume', () => {
+    const playing = { ...settled, isPlaying: true };
+    const classify = (selfPausePending: boolean) =>
+      classifyExternalTransition({
+        previousStatusPlaying: false,
+        status: playing,
+        storeIsPlaying: false,
+        selfPausePending,
+      });
+    assert.equal(classify(false), 'external_resume');
+    assert.equal(classify(true), 'none');
+    assert.equal(selfPauseSettled({ ...settled, isPlaying: false }), true);
+    assert.equal(selfPauseSettled(playing), false);
+    assert.equal(selfPauseSettled({ ...settled, isPlaying: false, isBuffering: true }), false);
+  });
+
+  it('clears a stream error once the same item plays on past it, error-free', () => {
+    const mark = { generation: 5, positionMs: 1000 };
+    const status = { generation: 5, isPlaying: true, positionMs: 1500, error: null };
+    assert.equal(streamRecovered(mark, status), true);
+    assert.equal(streamRecovered(null, status), false);
+    assert.equal(streamRecovered(mark, { ...status, positionMs: 1000 }), false);
+    assert.equal(streamRecovered(mark, { ...status, generation: 6 }), false);
+    assert.equal(streamRecovered(mark, { ...status, isPlaying: false }), false);
+    assert.equal(streamRecovered(mark, { ...status, error: 'Stalled' }), false);
+  });
+
+  it('queues an archived started episode at its place, so next is next by position', () => {
+    const podcast = makePodcast();
+    const sorted = [
+      makeEpisode({ id: 'E3', pubDate: NOW - 1 * MIN }),
+      makeEpisode({ id: 'E2', pubDate: NOW - 2 * MIN, isArchived: true }),
+      makeEpisode({ id: 'Old', pubDate: NOW - 3 * MIN, isArchived: true }),
+      makeEpisode({ id: 'E1', pubDate: NOW - 4 * MIN }),
+    ];
+    const queueIds = buildShowQueueIds(sorted, 'E2', buildBacklogIndex([podcast], sorted));
+    assert.deepEqual(queueIds, ['E3', 'E2', 'E1']);
+    const next = resolveNextEpisode({
+      currentEpisodeId: 'E2',
+      queueIds,
+      queueEdits: EMPTY_QUEUE_EDITS,
+      activePlaylist: undefined,
+      episodes: sorted,
+      podcastsById: { pod_1: podcast },
+      priorityPlay: false,
+      allowLoop: false,
+      nowMs: NOW,
+    });
+    assert.equal(next.nextId, 'E1');
+  });
+
+  it('plays a tapped row that left the playlist, with the playlist after it', () => {
+    const plan = planPlaylistStart({
+      playlist: makeManualPlaylist(['A', 'B']),
+      list: [makeEpisode({ id: 'A' }), makeEpisode({ id: 'B' })],
+      podcastsById: { pod_1: makePodcast() },
+      priorityPlay: true,
+      startEpisodeId: 'Left',
+      inLibrary: () => true,
+    });
+    assert.deepEqual(plan, { startId: 'Left', queueIds: ['Left', 'A', 'B'] });
+  });
+
+  it('never loops back to a removed episode, not even the current one', () => {
+    const result = resolveNextEpisode({
+      currentEpisodeId: 'A',
+      queueIds: ['A', 'B'],
+      queueEdits: removeQueueEpisode(EMPTY_QUEUE_EDITS, 'A'),
+      activePlaylist: undefined,
+      episodes: [
+        makeEpisode({ id: 'A', isPlayed: true }),
+        makeEpisode({ id: 'B', isArchived: true }),
+      ],
+      podcastsById: { pod_1: makePodcast() },
+      priorityPlay: false,
+      allowLoop: true,
+      nowMs: NOW,
+    });
+    assert.equal(result.nextId, null);
+  });
+
+  it('appends at most MAX_UNPLAYED_SNAPSHOT episodes from Unplayed', () => {
+    const count = MAX_UNPLAYED_SNAPSHOT + 50;
+    const unplayed = Array.from({ length: count }, (_, i) =>
+      makeEpisode({ id: `U${i}`, pubDate: NOW - (i + 2) * MIN })
+    );
+    const current = makeEpisode({ id: 'C', pubDate: NOW - MIN, isPlayed: true });
+    const result = resolveContinuousNext(
+      {
+        currentEpisodeId: 'C',
+        queueIds: ['C'],
+        queueEdits: EMPTY_QUEUE_EDITS,
+        activePlaylist: undefined,
+        episodes: [current, ...unplayed],
+        podcastsById: { pod_1: makePodcast() },
+        priorityPlay: false,
+        allowLoop: false,
+        nowMs: NOW,
+      },
+      { playlists: createBuiltInPlaylists() }
+    );
+    assert.equal(result.source, 'unplayed_fallback');
+    assert.equal(result.queueIds.length, 1 + MAX_UNPLAYED_SNAPSHOT);
+  });
+});
+
+describe('store wiring for round 4 (H1, H3, H6, H8, H9)', () => {
+  const storeSrc = fs.readFileSync(
+    path.join(path.resolve(__dirname, '../../..'), 'src/store/usePineStore.ts'),
+    'utf8'
+  );
+  const sliceFrom = (marker: string, length: number) => {
+    const at = storeSrc.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return storeSrc.slice(at, at + length);
+  };
+
+  it('shields the next pick when the playing episode is marked played, and keeps its end', () => {
+    // Only a completion moves the live position (round 6 I14).
+    const marked = sliceFrom('if (played && isCurrent && mark.movesLivePosition)', 500);
+    assert.ok(marked.includes('(episodeId, updated.positionMs, updated.durationMs)'));
+    assert.ok(marked.includes('currentEpisodeShield(episodeId)'));
+  });
+
+  it('marks the generation Skip Outro paused itself', () => {
+    const outro = sliceFrom('skipOutroSeconds: effectiveRules.skipOutroSeconds,\n', 700);
+    assert.ok(outro.indexOf('selfPauseGen = status.generation;') < outro.indexOf('pause();'));
+  });
+
+  it('counts only the listener play requests in the play-intent mark', () => {
+    assert.ok(storeSrc.includes("claimPlayRequest(options?.automatic ? 'automatic' : 'listener')"));
+    const advance = sliceFrom('const advanceAfterCompletion = async', 600);
+    assert.ok(advance.includes('automatic: true'));
+    assert.ok(sliceFrom('playNextEpisode: async', 1400).includes('automatic: false'));
+  });
+
+  it('goes on with the advance when saving the finished episode fails', () => {
+    const finished = sliceFrom('const recordEpisodeFinished = async', 800);
+    const marking = ".catch(warnPlaybackFailure('Marking the finished episode played'))";
+    assert.ok(finished.includes(marking));
+  });
+});
+
+describe('the completion cleanup keeps the upcoming queue (round 5 I2)', () => {
+  const shield = (outcome: CompletionOutcome, currentId: string | null, queueIds: string[]) =>
+    completionRetentionShield({ outcome, currentId, pendingId: null, nextId: 'B', queueIds });
+
+  it('keeps every entry after the current one, whatever the outcome', () => {
+    // F finished; the advance to B was dropped, so F is still current and B still queued.
+    assert.deepEqual(shield('yield', 'F', ['H', 'F', 'B', 'C']), ['F', 'B', 'C']);
+    assert.deepEqual(shield('stop', 'F', ['H', 'F', 'B', 'C']), ['F', 'B', 'C']);
+    // After an advance the history (with F) may go.
+    assert.deepEqual(shield('advance', 'B', ['F', 'B', 'C']), ['B', 'C']);
+  });
+
+  it('keeps the whole queue when the current episode is not in it', () => {
+    assert.deepEqual(shield('yield', null, ['B', 'C']), ['B', 'C']);
+  });
+});
+
+describe('Play Next on the current one, Loop Lists, refresh order (round 5 I4, I5)', () => {
+  const none: QueuePlacements = { playNext: new Set(), appended: new Set() };
+
+  it('leaves the queue alone when Play Next targets the current episode', () => {
+    const action: QueueEditAction = { kind: 'play_next', episodeId: 'B' };
+    assert.deepEqual(applyQueueEditAction(['A', 'B', 'C'], 'B', action), ['A', 'B', 'C']);
+    assert.deepEqual(applyQueueEditAction(['A', 'B', 'C'], 'A', action), ['A', 'B', 'C']);
+    assert.deepEqual(applyQueueEditAction(['A', 'B', 'C'], 'A', { ...action, episodeId: 'C' }), [
+      'A',
+      'C',
+      'B',
+    ]);
+  });
+
+  it("puts app-picked entries in the playlist's order, so a manual reorder counts", () => {
+    assert.deepEqual(mergeRefreshedQueue(['H', 'A', 'B', 'C'], ['C', 'B', 'A'], 'A', none), [
+      'H',
+      'A',
+      'C',
+      'B',
+    ]);
+  });
+
+  it('keeps an upcoming entry that left the playlist only when the rule says so', () => {
+    const keepsLeaver = (id: string) => id === 'B';
+    assert.deepEqual(mergeRefreshedQueue(['A', 'B', 'C'], ['A', 'C'], 'A', none), ['A', 'C']);
+    assert.deepEqual(mergeRefreshedQueue(['A', 'B', 'C'], ['A', 'C'], 'A', none, { keepsLeaver }), [
+      'A',
+      'C',
+      'B',
+    ]);
+  });
+
+  const unplayedSmart: Playlist = {
+    ...makeManualPlaylist([]),
+    id: 'pl_unplayed',
+    isSmart: true,
+    sortOrder: 'newest_first',
+    rules: { ...DEFAULT_SMART_RULES },
+  };
+  // After a wrap the whole list is played again from A; N is new and unplayed.
+  const wrapped: NextEpisodeInput = {
+    currentEpisodeId: 'A',
+    queueIds: ['A', 'B', 'C'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: unplayedSmart,
+    episodes: [
+      makeEpisode({ id: 'A', isPlayed: true, pubDate: NOW - 3 * MIN }),
+      makeEpisode({ id: 'B', isPlayed: true, pubDate: NOW - 1 * MIN }),
+      makeEpisode({ id: 'C', isPlayed: true, pubDate: NOW - 2 * MIN }),
+      makeEpisode({ id: 'N', pubDate: NOW }),
+    ],
+    podcastsById: { pod_1: makePodcast() },
+    priorityPlay: true,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+
+  it('keeps played entries while Loop Lists is on, so the list does not shrink to one', () => {
+    assert.deepEqual(resolveNextEpisode(wrapped).queueIds, ['A', 'N']);
+    const looping = resolveNextEpisode({ ...wrapped, loopLists: true });
+    assert.deepEqual(looping.queueIds, ['A', 'N', 'B', 'C']);
+    assert.equal(looping.nextId, 'N');
+  });
+
+  it('still drops a removed or archived entry with Loop Lists on', () => {
+    const episodes = wrapped.episodes.map((ep) =>
+      ep.id === 'C' ? { ...ep, isArchived: true } : ep
+    );
+    const input = { ...wrapped, loopLists: true, episodes };
+    const removedB = { ...input, queueEdits: removeQueueEpisode(EMPTY_QUEUE_EDITS, 'B') };
+    assert.deepEqual(resolveNextEpisode(input).queueIds, ['A', 'N', 'B']);
+    assert.deepEqual(resolveNextEpisode(removedB).queueIds, ['A', 'N']);
+  });
+});
+
+describe('one pending-play slot, owned by its request (round 5 I6)', () => {
+  it('ignores a request that returned before it claimed a number', () => {
+    const slot = new PendingPlaySlot();
+    const older = slot.take(4, 5, 'A');
+    const early = slot.take(5, 5, 'B');
+    assert.equal(early, null);
+    slot.release(early);
+    assert.equal(slot.episodeId, 'A');
+    slot.release(older);
+    assert.equal(slot.isLoading, false);
+  });
+
+  it('lets only the newest request free the slot', () => {
+    const slot = new PendingPlaySlot();
+    const older = slot.take(0, 1, 'A');
+    const newer = slot.take(1, 2, 'B');
+    slot.release(older);
+    assert.equal(slot.episodeId, 'B');
+    slot.release(newer);
+    assert.equal(slot.episodeId, null);
+  });
+});
+
+describe('Notes clips, played marks and clip ends (round 5 I7, I8, I9)', () => {
+  const step = (armed: boolean, positionMs: number, isPlaying = true) =>
+    clipBoundaryStep({ armed, clipEndMs: 60_000, positionMs, isPlaying });
+
+  it('arms a clip end only once the player is inside the clip', () => {
+    // A status from before the clip's seek, past the clip end: it cannot use the end up.
+    assert.equal(step(false, 90_000), 'wait');
+    assert.equal(step(false, 30_000), 'arm');
+    assert.equal(step(true, 30_000), 'wait');
+    assert.equal(step(true, 60_000), 'stop');
+    assert.equal(step(true, 60_000, false), 'wait');
+  });
+
+  const noFeedDuration = { positionMs: 40 * MIN, durationMs: 0 };
+  const liveAt = { livePositionMs: 41 * MIN, liveDurationMs: 42 * MIN, preservePosition: false };
+
+  it('ends a completion at the player duration when the feed has none', () => {
+    const mark = playedMarkPosition({ episode: noFeedDuration, ...liveAt, trigger: 'finished' });
+    assert.deepEqual(mark, { positionMs: 42 * MIN, durationMs: 42 * MIN, movesLivePosition: true });
+    assert.equal(resolveResumePositionMs({ ...mark, isPlayed: true }), 0);
+  });
+
+  it('leaves the player where it is on a manual mark (round 6 I14)', () => {
+    const mark = playedMarkPosition({ episode: noFeedDuration, ...liveAt, trigger: 'manual' });
+    assert.deepEqual(mark, { positionMs: 40 * MIN, durationMs: 0, movesLivePosition: false });
+  });
+
+  it('keeps the feed duration, and the listener position for a threshold mark', () => {
+    const episode = { positionMs: 10 * MIN, durationMs: 30 * MIN };
+    const live = { livePositionMs: 28 * MIN, liveDurationMs: 31 * MIN };
+    const manual = playedMarkPosition({
+      episode,
+      ...live,
+      preservePosition: false,
+      trigger: 'manual',
+    });
+    const threshold = playedMarkPosition({
+      episode,
+      ...live,
+      preservePosition: true,
+      trigger: 'threshold',
+    });
+    assert.deepEqual(manual, {
+      positionMs: 30 * MIN,
+      durationMs: 30 * MIN,
+      movesLivePosition: false,
+    });
+    assert.deepEqual(threshold, {
+      positionMs: 28 * MIN,
+      durationMs: 30 * MIN,
+      movesLivePosition: false,
+    });
+  });
+
+  it('treats a clip that stops at the episode end as the end of the episode', () => {
+    assert.equal(clipEndsEpisode(30 * MIN - 2_000, 30 * MIN), true);
+    assert.equal(clipEndsEpisode(20 * MIN, 30 * MIN), false);
+    assert.equal(clipEndsEpisode(20 * MIN, 0), false);
+  });
+
+  it('ignores the finish that echoes such a clip stop, until the listener acts', () => {
+    const stop = { generation: 7, listenerAction: 3, echoUntilMs: 30 * MIN };
+    const at = (generation: number, listenerAction: number) =>
+      echoesClipStop(stop, { generation, listenerAction, positionMs: 30 * MIN });
+    assert.equal(at(7, 3), true);
+    assert.equal(at(7, 4), false);
+    assert.equal(at(8, 3), false);
+    assert.equal(echoesClipStop(null, { generation: 7, listenerAction: 3, positionMs: 0 }), false);
+  });
+});
+
+describe('Next with nothing current, and an end-of-episode timer (round 5 I3, I10)', () => {
+  const unplayed = makeEpisode({ id: 'U1', podcastId: 'show', pubDate: NOW - MIN });
+  const nothingCurrent: NextEpisodeInput = {
+    currentEpisodeId: '',
+    queueIds: [],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: [unplayed],
+    podcastsById: { show: makePodcast({ id: 'show' }) },
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+
+  it('starts from Unplayed when nothing is current and the queue is empty', () => {
+    const result = resolveContinuousNext(nothingCurrent, { playlists: createBuiltInPlaylists() });
+    assert.equal(result.nextId, 'U1');
+    assert.equal(result.source, 'unplayed_fallback');
+  });
+
+  it('stops an auto-advance when an end-of-episode timer was set while it loaded', () => {
+    const check = {
+      next: makeEpisode({ id: 'N' }),
+      showSubscribed: true,
+      removed: false,
+      fromFallback: false,
+      listenerActed: false,
+      continuousPlay: true,
+      sleepTimerExpired: false,
+      episodeEndTimerArmed: true,
+      placedByListener: false,
+      looped: false,
+      loopLists: false,
+      playlist: undefined,
+      nowMs: NOW,
+    };
+    assert.equal(advanceStillWanted(check), false);
+    assert.equal(advanceStillWanted({ ...check, episodeEndTimerArmed: false }), true);
+  });
+});
+
+describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+  const sliceFrom = (src: string, marker: string, length: number) => {
+    const at = src.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return src.slice(at, at + length);
+  };
+
+  it('clears the player after a load that is no longer wanted (round 6 I12)', () => {
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 12000);
+    assert.ok(play.includes('if (unwanted) return clearDroppedLoad(reqId);'));
+    const commit = "if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {";
+    assert.ok(play.includes(commit));
+    const clear = sliceFrom(storeSrc, 'const clearDroppedLoad = (reqId: number) =>', 500);
+    assert.ok(clear.includes('if (lastLoadStartReqId !== reqId) return;'));
+    assert.ok(clear.includes('audioController.stopAndClear();'));
+    assert.equal(storeSrc.includes('returnPlayerToStoreEpisode'), false);
+  });
+
+  it('checks Wi-Fi Only again after the Archive link wait', () => {
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 11000);
+    const link = play.indexOf('fetchRestoredCopyLink(episode)');
+    const recheck = play.indexOf('!(await streamAllowedNow(dropped))', link);
+    assert.ok(link !== -1 && recheck > link);
+    assert.ok(recheck < play.indexOf('audioController.loadAndPlay(playParams)'));
+  });
+
+  it('counts marks, deletes, dismisses and sleep timers on the current episode', () => {
+    const markAt = 'setEpisodePlayed: async (episodeId, played, options)';
+    const marked = sliceFrom(storeSrc, markAt, 1000);
+    assert.ok(marked.includes("const trigger = options?.trigger ?? 'manual';"));
+    assert.ok(marked.includes("if (wasCurrent && trigger === 'manual') noteListenerAction();"));
+    const clear = sliceFrom(storeSrc, 'const clearCurrentEpisode = ', 160);
+    assert.ok(clear.includes('noteListenerAction();'));
+    // It also supersedes a load in flight (round 6 I18).
+    assert.ok(clear.includes('playRequestCounter++;'));
+    assert.ok(sliceFrom(storeSrc, 'setSleepTimer: (mode) =>', 200).includes('noteListenerAction('));
+    const dismiss = sliceFrom(storeSrc, 'dismissEpisode: async', 1500);
+    assert.ok(dismiss.includes('clearCurrentEpisode()'));
+    const wanted = sliceFrom(storeSrc, 'const advanceWantedNow = (', 1200);
+    const consume = 'if (!wanted && episodeEndTimerArmed) consumeEpisodeEndSleepTimer();';
+    assert.ok(wanted.includes(consume));
+  });
+
+  it('keeps Play Next on the current episode from touching the queue', () => {
+    const next = sliceFrom(storeSrc, 'playNextInQueue: (episodeId) =>', 200);
+    assert.ok(next.includes('if (episodeId !== get().playback.currentEpisodeId)'));
+  });
+
+  it('tracks the media variant switch as a pending play', () => {
+    assert.ok(storeSrc.includes('trackPendingPlay(episodeId, switchCurrentEpisodeMediaVariant)'));
+  });
+
+  it('lets a later tap or a listener action win over a Notes play', () => {
+    const notePlay = sliceFrom(notesSrc, 'async function playNoteEpisode(', 1400);
+    assert.ok(notePlay.includes('stillWanted: () => noListenerActionSince(tapIntent)'));
+    const clip = sliceFrom(notesSrc, 'export async function playClipFromNote(', 800);
+    // The playing clip keeps its end until the new play commits.
+    assert.equal(clip.includes('setActiveClipEndMs'), false);
+  });
+
+  it('starts no completion for the finish that follows a clip stop at the end', () => {
+    const finish = sliceFrom(storeSrc, 'if (status.didJustFinish) {', 400);
+    assert.ok(finish.includes('if (echoesClipStop(clipStoppedAt, finish)) return;'));
+    const stop = sliceFrom(storeSrc, 'const stopAtClipEnd = (', 800);
+    assert.ok(stop.includes('consumeEpisodeEndSleepTimer();'));
+  });
+});
+
+describe('external changes, Loop Lists in manual playlists, clip arming (round 6)', () => {
+  it("does not count an item's first play as the listener's resume (I13)", () => {
+    // The load's own start (or its deferred seek's play) must not cancel a Next.
+    assert.equal(externalChangeIsListenerAction('external_resume', false), false);
+    assert.equal(externalChangeIsListenerAction('external_resume', true), true);
+    assert.equal(externalChangeIsListenerAction('external_pause', true), true);
+    assert.equal(externalChangeIsListenerAction('none', true), false);
+  });
+
+  const episodes = [
+    makeEpisode({ id: 'A', isPlayed: true }),
+    makeEpisode({ id: 'B', isPlayed: true }),
+    makeEpisode({ id: 'N' }),
+  ];
+  const manualLoop: NextEpisodeInput = {
+    currentEpisodeId: 'A',
+    queueIds: ['A', 'B', 'N'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: makeManualPlaylist(['A', 'N']),
+    episodes,
+    podcastsById: { pod_1: makePodcast() },
+    priorityPlay: true,
+    allowLoop: false,
+    loopLists: true,
+    nowMs: NOW,
+  };
+
+  it('drops an entry taken out of a manual playlist, even with Loop Lists (I16)', () => {
+    // B left the manual list: the listener removed it, so a played B does not stay.
+    assert.deepEqual(resolveNextEpisode(manualLoop).queueIds, ['A', 'N']);
+  });
+
+  it('arms a clip end that the first status after its seek already passed (I17)', () => {
+    const passed = { clipEndMs: 60_000, positionMs: 61_000, isPlaying: true };
+    // Armed by the seek: the first status is past the end of a short or fast clip.
+    assert.equal(clipBoundaryStep({ ...passed, armed: true }), 'stop');
+    assert.equal(clipBoundaryStep({ ...passed, armed: false }), 'wait');
+  });
+});
+
+describe('store wiring for round 6 (I13, I15, I17, I18)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+  const sliceFrom = (src: string, marker: string, length: number) => {
+    const at = src.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return src.slice(at, at + length);
+  };
+
+  it('counts an external change only after the item first played (I13)', () => {
+    const external = sliceFrom(storeSrc, 'const handleExternalPlayStateChange = (', 2000);
+    const before = external.indexOf('const itemPlayedBefore = playedGen === status.generation;');
+    const recorded = external.indexOf('if (lastStatusPlaying) playedGen = status.generation;');
+    assert.ok(before !== -1 && recorded > before);
+    const counted = 'externalChangeIsListenerAction(transition, itemPlayedBefore))';
+    assert.ok(external.includes(`${counted} noteListenerAction();`));
+  });
+
+  it('uses up an end-of-episode timer when a completion yields (I15)', () => {
+    const completion = sliceFrom(storeSrc, 'const handleEpisodeCompleted = async', 1800);
+    const consume = '=== episodeId) consumeEpisodeEndSleepTimer();';
+    const yielded = completion.indexOf("cleanupAfterCompletion(episode, 'yield')");
+    assert.ok(completion.indexOf(consume) !== -1 && completion.indexOf(consume) < yielded);
+  });
+
+  it('arms a clip end once its seek or load resolved (I17)', () => {
+    const seek = sliceFrom(notesSrc, 'async function seekCurrentNoteEpisode(', 1400);
+    const armed = seek.indexOf('store.armClipEnd(episodeId, mark)');
+    assert.ok(armed !== -1 && seek.indexOf('await seek;') < armed);
+    const clip = sliceFrom(storeSrc, 'playEpisodeClip: async', 1400);
+    const seeked = clip.indexOf('await seekPlayer(safeStart);');
+    assert.ok(seeked !== -1 && seeked < clip.indexOf('clipEndArmed = true;'));
+    const commit = sliceFrom(storeSrc, 'clipEpisodeId = episodeId;\n      clipWindowSeq++;', 200);
+    assert.ok(commit.includes('clipEndArmed = true;'));
+  });
+
+  it('supersedes a load in flight when the current episode is cleared (I18)', () => {
+    const clearAt = 'const clearCurrentEpisode = (supersedeLoads = true) =>';
+    const clear = sliceFrom(storeSrc, clearAt, 400);
+    const superseded = clear.indexOf('if (supersedeLoads) playRequestCounter++;');
+    assert.ok(superseded !== -1 && superseded < clear.indexOf('audioController.stopAndClear();'));
+    // A recovery key change cancels only a stream's own play (`archiveStreamReqId`).
+    assert.ok(storeSrc.includes('stopPlaybackOfRemovedEpisodes(streams, false);'));
+  });
+});
+
+describe('Notes taps, manual history, completion ends, fallback targets (round 7)', () => {
+  const noPlacements: QueuePlacements = { playNext: new Set(), appended: new Set() };
+
+  it('drops an entry taken out of a manual playlist from the history too (I20)', () => {
+    // A was played and taken out of the manual list while B plays; the loop wraps to B.
+    const manual: NextEpisodeInput = {
+      currentEpisodeId: 'B',
+      queueIds: ['A', 'B', 'C'],
+      queueEdits: EMPTY_QUEUE_EDITS,
+      activePlaylist: makeManualPlaylist(['B', 'C']),
+      episodes: [
+        makeEpisode({ id: 'A', isPlayed: true }),
+        makeEpisode({ id: 'B' }),
+        makeEpisode({ id: 'C' }),
+      ],
+      podcastsById: { pod_1: makePodcast() },
+      priorityPlay: true,
+      allowLoop: true,
+      loopLists: true,
+      nowMs: NOW,
+    };
+    assert.deepEqual(resolveNextEpisode(manual).queueIds, ['B', 'C']);
+    const atEnd = resolveNextEpisode({ ...manual, currentEpisodeId: 'C' });
+    assert.deepEqual(atEnd, { nextId: 'B', queueIds: ['B', 'C'], looped: true });
+  });
+
+  it('keeps the history of a smart playlist when an entry left it', () => {
+    const merged = mergeRefreshedQueue(['A', 'B', 'C'], ['B', 'C'], 'B', noPlacements, {
+      keepsPassed: () => true,
+    });
+    assert.deepEqual(merged, ['A', 'B', 'C']);
+    const manual = mergeRefreshedQueue(['A', 'B', 'C'], ['B', 'C'], 'B', noPlacements, {
+      keepsPassed: (id) => id !== 'A',
+    });
+    assert.deepEqual(manual, ['B', 'C']);
+  });
+
+  it('saves a completion at the longest known duration (I21)', () => {
+    // The feed says 30:00; the audio runs 31:00.
+    const episode = { positionMs: 10 * MIN, durationMs: 30 * MIN };
+    const finished = (livePositionMs: number, liveDurationMs: number) =>
+      playedMarkPosition({
+        episode,
+        livePositionMs,
+        liveDurationMs,
+        preservePosition: false,
+        trigger: 'finished',
+      });
+    const byPlayer = finished(31 * MIN, 31 * MIN);
+    assert.deepEqual(byPlayer, {
+      positionMs: 31 * MIN,
+      durationMs: 31 * MIN,
+      movesLivePosition: true,
+    });
+    assert.equal(finished(31 * MIN, 0).durationMs, 31 * MIN);
+    assert.equal(finished(29 * MIN, 0).durationMs, 30 * MIN);
+    // A later feed refresh puts 30:00 back: the saved end still restarts from 0.
+    const refreshed = { ...byPlayer, durationMs: 30 * MIN, isPlayed: true };
+    assert.equal(resolveResumePositionMs(refreshed), 0);
+  });
+
+  it('never picks imported media for the Unplayed fallback (I22)', () => {
+    const imported = makePodcast({ id: 'imported', isImportedMedia: true });
+    const input: NextEpisodeInput = {
+      currentEpisodeId: 'A1',
+      queueIds: ['A1'],
+      queueEdits: EMPTY_QUEUE_EDITS,
+      activePlaylist: undefined,
+      episodes: [
+        makeEpisode({ id: 'A1', podcastId: 'show', isPlayed: true }),
+        makeEpisode({ id: 'F1', podcastId: 'imported', pubDate: NOW }),
+        makeEpisode({ id: 'U1', podcastId: 'show', pubDate: NOW - MIN }),
+      ],
+      podcastsById: { show: makePodcast({ id: 'show' }), imported },
+      priorityPlay: false,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    const context = { playlists: createBuiltInPlaylists() };
+    assert.equal(resolveContinuousNext(input, context).nextId, 'U1');
+    const onlyImported = { ...input, episodes: input.episodes.slice(0, 2) };
+    assert.equal(resolveContinuousNext(onlyImported, context).nextId, null);
+  });
+
+  it('drops a fallback target that was played or archived before it started (I22)', () => {
+    const target = {
+      next: makeEpisode({ id: 'U' }),
+      showSubscribed: true,
+      removed: false,
+      fromFallback: true,
+      listenerActed: false,
+    };
+    const played = { ...target, next: makeEpisode({ id: 'U', isPlayed: true }) };
+    const archived = { ...target, next: makeEpisode({ id: 'U', isArchived: true }) };
+    assert.equal(nextStillWanted(target), true);
+    assert.equal(nextStillWanted(played), false);
+    assert.equal(nextStillWanted(archived), false);
+    // A queued entry the listener steps to with Next still plays when it is played.
+    assert.equal(nextStillWanted({ ...played, fromFallback: false }), true);
+    const auto = {
+      ...played,
+      continuousPlay: true,
+      sleepTimerExpired: false,
+      episodeEndTimerArmed: false,
+      placedByListener: true,
+      looped: false,
+      loopLists: false,
+      playlist: undefined,
+      nowMs: NOW,
+    };
+    assert.equal(advanceStillWanted(auto), false);
+  });
+
+  it('starts a playlist as if nothing was tapped when the tapped episode is gone (I23)', () => {
+    const plan = (playlist: Playlist, startEpisodeId: string) =>
+      planPlaylistStart({
+        playlist,
+        list: [makeEpisode({ id: 'A', isPlayed: true }), makeEpisode({ id: 'B' })],
+        podcastsById: { pod_1: makePodcast() },
+        priorityPlay: true,
+        startEpisodeId,
+        inLibrary: (id) => id !== 'Gone',
+      });
+    const manual = makeManualPlaylist(['A', 'B']);
+    assert.deepEqual(plan(manual, 'Gone'), { startId: 'A', queueIds: ['A', 'B'] });
+    assert.deepEqual(plan(manual, 'Left'), { startId: 'Left', queueIds: ['Left', 'A', 'B'] });
+    const smart = createBuiltInPlaylists().find((pl) => pl.id === UNPLAYED_PLAYLIST_ID)!;
+    assert.equal(plan(smart, 'Gone')?.startId, 'B');
+  });
+});
+
+describe('store wiring for round 7 (I19, I22, I23)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+  const sliceFrom = (src: string, marker: string, length: number) => {
+    const at = src.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return src.slice(at, at + length);
+  };
+
+  it('counts a Notes play tap as a listener action before any await (I19)', () => {
+    const notePlay = sliceFrom(notesSrc, 'export async function playOrRedownloadFromNote(', 800);
+    const tapped = notePlay.indexOf("options.mode === 'play' ? beginListenerTap()");
+    assert.ok(tapped !== -1 && tapped < notePlay.indexOf('await '));
+    const tap = sliceFrom(storeSrc, 'export function beginListenerTap(): ListenerTap {', 200);
+    const counted = tap.indexOf('noteListenerAction();');
+    assert.ok(counted !== -1 && counted < tap.indexOf('intent: getPlayIntentMark()'));
+  });
+
+  it('marks a fallback target as one while its load runs (I22)', () => {
+    const target = sliceFrom(storeSrc, 'const liveAdvanceTarget = (', 900);
+    assert.ok(target.includes('fromFallback: needsUnplayedAtCommit({'));
+    const next = sliceFrom(storeSrc, 'playNextEpisode: async () => {', 1600);
+    assert.ok(next.includes('...liveAdvanceTarget(get(), nextId, selection),'));
+  });
+
+  it('claims no request for an episode gone from the library (I23)', () => {
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 800);
+    const missing = play.indexOf('if (!episode) return;');
+    assert.ok(missing !== -1 && missing < play.indexOf('claimPlayRequest('));
+    assert.ok(missing < play.indexOf('stickyPlaybackError = false;'));
+    const playlist = sliceFrom(storeSrc, 'playPlaylist: async (playlistId, startEpisodeId)', 800);
+    assert.ok(playlist.includes('inLibrary: (id) => state.episodes.some((e) => e.id === id),'));
+  });
+});
+
+describe('Notes taps, newer requests, imported media and clip stops (round 8)', () => {
+  it('holds the pending-play slot for a tap until its request starts (I24)', () => {
+    const slot = new PendingPlaySlot();
+    const release = slot.holdForTap();
+    assert.equal(slot.isLoading, true);
+    assert.equal(slot.episodeId, null);
+    // The tap's request takes the slot, then the tap lets go: the request still holds it.
+    const reqId = slot.take(4, 5, 'N');
+    release();
+    assert.equal(slot.isLoading, true);
+    slot.release(reqId);
+    assert.equal(slot.isLoading, false);
+  });
+
+  it('counts each tap release once', () => {
+    const slot = new PendingPlaySlot();
+    const first = slot.holdForTap();
+    const second = slot.holdForTap();
+    first();
+    first();
+    assert.equal(slot.isLoading, true);
+    second();
+    assert.equal(slot.isLoading, false);
+  });
+
+  it('drops a conditional load that a newer request overtook (I24)', () => {
+    const outcome = (requestIsCurrent: boolean, conditional: boolean) =>
+      classifyLoadOutcome({ superseded: false, requestIsCurrent, conditional });
+    assert.equal(outcome(false, true), 'drop');
+    assert.equal(outcome(true, true), 'commit_playing');
+    assert.equal(outcome(false, false), 'commit_paused');
+    const superseded = { superseded: true, requestIsCurrent: false, conditional: true };
+    assert.equal(classifyLoadOutcome(superseded), 'discard');
+  });
+
+  it('runs no Unplayed fallback after imported media (I25)', () => {
+    const imported = makePodcast({ id: 'imported', isImportedMedia: true });
+    const input: NextEpisodeInput = {
+      currentEpisodeId: 'F2',
+      queueIds: ['F1', 'F2'],
+      queueEdits: EMPTY_QUEUE_EDITS,
+      activePlaylist: undefined,
+      episodes: [
+        makeEpisode({ id: 'F1', podcastId: 'imported', isPlayed: true }),
+        makeEpisode({ id: 'F2', podcastId: 'imported', isPlayed: true }),
+        makeEpisode({ id: 'U1', podcastId: 'show', pubDate: NOW }),
+      ],
+      podcastsById: { show: makePodcast({ id: 'show' }), imported },
+      priorityPlay: false,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    const context = { playlists: createBuiltInPlaylists() };
+    assert.equal(resolveContinuousNext(input, context).nextId, null);
+    // Loop Lists stays inside the personal files.
+    const looping = resolveContinuousNext({ ...input, allowLoop: true, loopLists: true }, context);
+    assert.deepEqual(looping, { nextId: 'F1', queueIds: ['F1', 'F2'], looped: true });
+  });
+});
+
+describe('store wiring for round 8 (I24, I26, I27)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+  const sliceFrom = (src: string, marker: string, length: number) => {
+    const at = src.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return src.slice(at, at + length);
+  };
+
+  it('holds the slot from the Notes tap until its play has started (I24)', () => {
+    const tap = sliceFrom(storeSrc, 'export function beginListenerTap(): ListenerTap {', 200);
+    assert.ok(tap.includes('release: pendingPlay.holdForTap()'));
+    const entry = sliceFrom(notesSrc, 'export async function playOrRedownloadFromNote(', 700);
+    assert.ok(entry.includes('} finally {\n    tap?.release();'));
+    const find = sliceFrom(notesSrc, 'async function findAndPlayNote(', 4000);
+    const started = find.indexOf('const playing = playNoteEpisode(');
+    const released = find.indexOf('tap?.release();');
+    assert.ok(started !== -1 && started < released && released < find.indexOf('await playing;'));
+    const completion = sliceFrom(storeSrc, 'const handleEpisodeCompleted = async', 400);
+    assert.ok(completion.includes('const playLoadingAtEnd = pendingPlay.isLoading;'));
+  });
+
+  it('drops an advance or Notes load that a newer request overtook (I24)', () => {
+    const commit = sliceFrom(storeSrc, 'const loadOutcome = classifyLoadOutcome({', 500);
+    assert.ok(commit.includes('conditional: options?.stillWanted !== undefined,'));
+    assert.ok(commit.includes("if (loadOutcome === 'drop' || options?.stillWanted?.() === false)"));
+  });
+
+  it('cleans up a superseded or failed clip and arms by intent (I26)', () => {
+    const seek = sliceFrom(notesSrc, 'async function seekCurrentNoteEpisode(', 1400);
+    const superseded = seek.indexOf('if (!isPlayIntentCurrent(mark)) {\n      dropClip();');
+    assert.ok(superseded !== -1);
+    assert.ok(seek.includes('} catch (err) {\n    dropClip();\n    throw err;'));
+    const clear = sliceFrom(storeSrc, 'clearClipEnd: (clip) => {', 300);
+    assert.ok(clear.includes('if (clip !== clipWindowSeq) return;'));
+    const arm = sliceFrom(storeSrc, 'armClipEnd: (episodeId, intent) => {', 400);
+    assert.ok(arm.includes('isPlayIntentCurrent(intent)'));
+    assert.equal(arm.includes('activePlaybackGen'), false);
+  });
+
+  it('keeps Skip Outro from acting on a clip stop echo (I26)', () => {
+    const stop = sliceFrom(storeSrc, 'const stopAtClipEnd = (', 800);
+    const mark = 'clipStoppedAt = clipStopMark(';
+    const marked = stop.indexOf(mark);
+    assert.ok(marked !== -1 && marked < stop.indexOf('if (clipEndsEpisode('));
+    const outro = sliceFrom(storeSrc, 'const clipStopEcho = echoesClipStop(clipStoppedAt, {', 1400);
+    const guarded = outro.indexOf('!clipStopEcho &&');
+    assert.ok(guarded !== -1 && guarded < outro.indexOf('handleEpisodeCompleted(ep.id)'));
+  });
+
+  it('seeks a paused current episode and reloads only a cleared player (I27)', () => {
+    const notePlay = sliceFrom(notesSrc, 'async function playNoteEpisode(', 900);
+    const seekRule = 'if (isCurrent && startMs !== undefined && canSeekCurrentInPlace(episodeId))';
+    assert.ok(notePlay.includes(seekRule));
+    assert.equal(notePlay.includes('live.isPlaying'), false);
+    const seek = sliceFrom(notesSrc, 'async function seekCurrentNoteEpisode(', 1400);
+    const resume = 'playback.isPlaying) await store.togglePlayPause();';
+    assert.ok(seek.includes(`if (!usePineStore.getState().${resume}`));
+    const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
+    assert.ok(variant.includes('if (playerHoldsLiveItem(episode.id, false)) return null;'));
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 16000);
+    assert.ok(play.includes('const variant = clearedPlayerVariant(state, episode);'));
+    assert.ok(play.includes('!state.silentStreamCacheById[episodeId] &&'));
+    assert.ok(play.includes('overrideMediaUrl: archiveLink ?? variant?.url,'));
+    assert.ok(play.includes('usingAlternateMedia: shownVariant !== null,'));
+  });
+});
+
+describe('advance loads, saved ends, fallback snapshots and clip echoes (round 9)', () => {
+  const holds = {
+    episodeId: 'A',
+    storeGeneration: 4,
+    playerGeneration: 4,
+    playerEpisodeId: 'A',
+    requestLoading: false,
+  };
+
+  it('seeks in place only while the player holds the current episode, idle (I28)', () => {
+    assert.equal(canSeekInPlace(holds), true);
+    // An advance replacing the item: the player owns B under a newer generation.
+    assert.equal(canSeekInPlace({ ...holds, playerGeneration: 5, playerEpisodeId: 'B' }), false);
+    assert.equal(canSeekInPlace({ ...holds, playerGeneration: 5 }), false);
+    assert.equal(canSeekInPlace({ ...holds, requestLoading: true }), false);
+    assert.equal(canSeekInPlace({ ...holds, storeGeneration: 0, playerGeneration: 0 }), false);
+    const slot = new PendingPlaySlot();
+    slot.holdForTap();
+    assert.equal(slot.hasRequest, false);
+    slot.take(1, 2, 'B');
+    assert.equal(slot.hasRequest, true);
+  });
+
+  it('never flushes a position past its own duration (I29)', () => {
+    assert.deepEqual(flushedProgress(180_000, 100_000), {
+      positionMs: 180_000,
+      durationMs: 180_000,
+    });
+    assert.deepEqual(flushedProgress(50_000, 100_000), { positionMs: 50_000, durationMs: 100_000 });
+    assert.deepEqual(flushedProgress(50_000, 0), { positionMs: 50_000, durationMs: 0 });
+  });
+
+  const show = makePodcast({ id: 'show' });
+  const fallbackRun: NextEpisodeInput = {
+    currentEpisodeId: 'A1',
+    queueIds: ['A1'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: [
+      makeEpisode({ id: 'A1', podcastId: 'show', isPlayed: true }),
+      makeEpisode({ id: 'U1', podcastId: 'show', pubDate: NOW }),
+      makeEpisode({ id: 'U2', podcastId: 'show', pubDate: NOW - MIN }),
+      makeEpisode({ id: 'U3', podcastId: 'show', pubDate: NOW - 2 * MIN }),
+    ],
+    podcastsById: { show },
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+  const context = { playlists: createBuiltInPlaylists() };
+
+  it('re-checks every episode the fallback appended (I30)', () => {
+    const handoff = resolveContinuousNext(fallbackRun, context);
+    assert.deepEqual(handoff.appendedIds, ['U1', 'U2', 'U3']);
+    const appendedIds = new Set(handoff.appendedIds);
+    // U1 plays; another device marks U2 played (gPodder). Selection skips it.
+    const marked = fallbackRun.episodes.map((ep) =>
+      ep.id === 'U1' || ep.id === 'U2' ? { ...ep, isPlayed: true } : ep
+    );
+    const fromU1 = { ...fallbackRun, currentEpisodeId: 'U1', queueIds: handoff.queueIds };
+    const next = resolveContinuousNext({ ...fromU1, episodes: marked }, context);
+    assert.equal(next.nextId, 'U3');
+    // U2 was picked, then marked played while it loaded: the commit drops it.
+    const toU2 = resolveContinuousNext(fromU1, context);
+    assert.equal(toU2.nextId, 'U2');
+    const check = { selection: toU2, nextId: 'U2', appendedIds, placedByListener: false };
+    assert.equal(needsUnplayedAtCommit(check), true);
+    const target = {
+      next: makeEpisode({ id: 'U2', podcastId: 'show', isPlayed: true }),
+      showSubscribed: true,
+      removed: false,
+      fromFallback: needsUnplayedAtCommit(check),
+      listenerActed: false,
+    };
+    assert.equal(nextStillWanted(target), false);
+  });
+
+  it('lets only a listener placement replay an appended episode (I30, round 10)', () => {
+    const appendedIds = new Set(['U2']);
+    const loop = { nextId: 'U2', queueIds: ['U2'], looped: true };
+    const step = { ...loop, looped: false };
+    const needs = (selection: typeof loop, nextId: string, placedByListener: boolean) =>
+      needsUnplayedAtCommit({ selection, nextId, appendedIds, placedByListener });
+    assert.equal(needs(loop, 'U2', false), true);
+    assert.equal(needs(loop, 'X', false), false);
+    assert.equal(needs(step, 'U2', true), false);
+    assert.equal(needs(step, 'X', false), false);
+    assert.equal(needs(step, 'U2', false), true);
+  });
+
+  it('saves and restores the episodes Next passed, newest kept (I31)', () => {
+    const many = Array.from({ length: MAX_PERSISTED_RUN_IDS + 20 }, (_, i) => `P${i}`);
+    const saved = compactRunIds(new Set(many));
+    assert.equal(saved.length, MAX_PERSISTED_RUN_IDS);
+    assert.equal(saved[0], 'P20');
+    assert.equal(saved.at(-1), `P${MAX_PERSISTED_RUN_IDS + 19}`);
+    const library = new Set(['A', 'B']);
+    assert.deepEqual(sanitizeRunIds(['A', 'Gone', 7, 'B', 'A'], library), ['A', 'B']);
+    assert.deepEqual(sanitizeRunIds({ A: true }, library), []);
+    assert.deepEqual(sanitizeRunIds(null, library), []);
+  });
+
+  it('bounds a clip stop echo by position (I32)', () => {
+    const stop = clipStopMark({
+      generation: 3,
+      listenerAction: 9,
+      clipEndMs: 10 * MIN,
+      durationMs: 30 * MIN,
+      reachedMs: 10 * MIN + 400,
+    });
+    const status = (positionMs: number) => ({ generation: 3, listenerAction: 9, positionMs });
+    // A playing status queued before the pause: an echo.
+    assert.equal(echoesClipStop(stop, status(10 * MIN + 500)), true);
+    // A headset resume the app could not see, then the real finish 20 minutes on.
+    assert.equal(echoesClipStop(stop, status(30 * MIN)), false);
+    assert.equal(echoesClipStop(stop, status(10 * MIN + 400 + CLIP_ECHO_TOLERANCE_MS)), true);
+    assert.equal(echoesClipStop(stop, status(10 * MIN + 400 + CLIP_ECHO_TOLERANCE_MS + 1)), false);
+    // A clip that ends the episode: the player's own finish at the end is its echo.
+    const atEnd = clipStopMark({
+      generation: 3,
+      listenerAction: 9,
+      clipEndMs: 30 * MIN - 4_000,
+      durationMs: 30 * MIN,
+      reachedMs: 30 * MIN - 4_000,
+    });
+    assert.equal(echoesClipStop(atEnd, status(30 * MIN)), true);
+  });
+});
+
+describe('store wiring for round 9 (I28-I33)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+  const sliceFrom = (src: string, marker: string, length: number) => {
+    const at = src.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return src.slice(at, at + length);
+  };
+
+  it('reloads the current episode while an advance loads (I28)', () => {
+    const notePlay = sliceFrom(notesSrc, 'async function playNoteEpisode(', 900);
+    assert.ok(notePlay.includes('canSeekCurrentInPlace(episodeId)'));
+    const holds = sliceFrom(storeSrc, 'function playerHoldsLiveItem(', 400);
+    assert.ok(holds.includes('playerEpisodeId: audioController.getActiveEpisodeId(),'));
+    const check = sliceFrom(storeSrc, 'export function canSeekCurrentInPlace(', 200);
+    assert.ok(check.includes('playerHoldsLiveItem(episodeId, pendingPlay.hasRequest)'));
+    // The reload keeps the Audio Only or Video choice of the item the advance replaced.
+    const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
+    assert.ok(variant.includes('playerHoldsLiveItem(episode.id, false)'));
+  });
+
+  it('holds the saved end and duration for saving, and guards every flush (I29, I39)', () => {
+    const hold = sliceFrom(storeSrc, 'const holdSavedEnd = (', 900);
+    assert.ok(hold.includes('const heldDurationMs = Math.max(durationMs, positionMs);'));
+    const mark = 'holdSavedEnd(episodeId, updated.positionMs, updated.durationMs);';
+    assert.ok(storeSrc.includes(mark));
+    const flush = sliceFrom(storeSrc, 'const commitCurrentPositionToEpisodesList = (', 700);
+    assert.ok(flush.includes('positionForSave(episodeId, livePositionMs, known)'));
+    const gpodder = sliceFrom(storeSrc, 'const enqueueGPodderAction = (', 900);
+    assert.ok(gpodder.includes('flushedProgress(positionSec, totalSec).durationMs'));
+  });
+
+  it('remembers the snapshot and checks its entries at commit (I30)', () => {
+    const advance = sliceFrom(storeSrc, 'const startAdvance = (', 700);
+    const remember = 'rememberRunIds(fallbackAppendedIds, selection.appendedIds ?? []);';
+    assert.ok(advance.includes(remember));
+    const target = sliceFrom(storeSrc, 'const liveAdvanceTarget = (', 900);
+    assert.ok(target.includes('fromFallback: needsUnplayedAtCommit({'));
+    assert.ok(target.includes('appendedIds: fallbackAppendedIds,'));
+  });
+
+  it('saves the run with the session and restores it against the library (I31)', () => {
+    const save = sliceFrom(storeSrc, 'const scheduleSessionSave = () => {', 900);
+    assert.ok(save.includes('passedIds: compactRunIds(passedEpisodeIds),'));
+    assert.ok(save.includes('fallbackIds: compactRunIds(fallbackAppendedIds),'));
+    const restored = 'sanitizeRunIds(data.lastPassedIds, validEpIds)';
+    assert.ok(storeSrc.includes(`restoreRunIds(passedEpisodeIds, ${restored});`));
+    const next = sliceFrom(storeSrc, 'playNextEpisode: async () => {', 900);
+    assert.ok(next.includes('rememberRunIds(passedEpisodeIds, [current.id]);'));
+  });
+
+  it('marks a clip stop with its position and passes it to every echo check (I32)', () => {
+    const stop = sliceFrom(storeSrc, 'const stopAtClipEnd = (', 800);
+    assert.ok(stop.includes('reachedMs: status.positionMs,'));
+    assert.equal(storeSrc.split('effectiveDuration, status);').length - 1, 2);
+    const finish = sliceFrom(storeSrc, 'if (status.didJustFinish) {', 400);
+    assert.ok(finish.includes('positionMs: status.positionMs,'));
+    const outro = sliceFrom(storeSrc, 'const clipStopEcho = echoesClipStop(clipStoppedAt, {', 300);
+    assert.ok(outro.includes('positionMs: status.positionMs,'));
+  });
+
+  it('marks only Up Next rows with the up_next source (I33)', () => {
+    const swiftPath = 'modules/spruce-carplay/ios/SpruceCarPlayManager.swift';
+    const swift = fs.readFileSync(path.join(root, swiftPath), 'utf8');
+    assert.equal(swift.split('source: "up_next"').length - 1, 1);
+    const upNext = sliceFrom(swift, 'if caps.upNext > 0 {', 400);
+    assert.ok(upNext.includes('source: "up_next"'));
+    const types = fs.readFileSync(path.join(root, 'modules/spruce-carplay/index.ts'), 'utf8');
+    assert.ok(types.includes("source?: 'up_next';"));
+    const bridgePath = 'src/engine/carplay/carplayBridge.ts';
+    const bridge = fs.readFileSync(path.join(root, bridgePath), 'utf8');
+    assert.ok(bridge.includes('{ episodeId: cmd.episodeId, source: cmd.source }'));
+  });
+});
+
+describe('a wrapped queue keeps every entry reachable (round 10 I34)', () => {
+  const show = makePodcast({ id: 'show' });
+  // A show queue A, B, C; A and B finished. No Unplayed playlist, so no fallback.
+  const looping: NextEpisodeInput = {
+    currentEpisodeId: 'C',
+    queueIds: ['A', 'B', 'C'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: [
+      makeEpisode({ id: 'A', podcastId: 'show', isPlayed: true }),
+      makeEpisode({ id: 'B', podcastId: 'show', isPlayed: true }),
+      makeEpisode({ id: 'C', podcastId: 'show' }),
+    ],
+    podcastsById: { show },
+    priorityPlay: false,
+    allowLoop: true,
+    loopLists: true,
+    nowMs: NOW,
+  };
+  const noUnplayed = { playlists: [] };
+  const step = (currentEpisodeId: string, wrapped: boolean) => {
+    const pick = resolveContinuousNext({ ...looping, currentEpisodeId, wrapped }, noUnplayed);
+    return [pick.nextId, pick.looped];
+  };
+
+  it('walks the whole queue again after Loop Lists wraps it, as base does', () => {
+    // The wrap itself.
+    assert.deepEqual(step('C', false), ['A', true]);
+    // Before round 10 a played B was out of reach: A went straight to C.
+    assert.deepEqual(step('A', false), ['C', false]);
+    // Once wrapped, B plays again (a replay, from its start), then C, then the wrap.
+    assert.deepEqual(step('A', true), ['B', true]);
+    assert.deepEqual(step('B', true), ['C', false]);
+    assert.deepEqual(step('C', true), ['A', true]);
+  });
+
+  it('keeps the unplayed-only rule for the entries the fallback appended', () => {
+    const episodes = [
+      makeEpisode({ id: 'S1', podcastId: 'show', isPlayed: true }),
+      makeEpisode({ id: 'O1', podcastId: 'show', isPlayed: true }),
+      makeEpisode({ id: 'O2', podcastId: 'show' }),
+    ];
+    const appended: NextEpisodeInput = {
+      ...looping,
+      currentEpisodeId: 'S1',
+      queueIds: ['S1', 'O1', 'O2'],
+      episodes,
+      wrapped: true,
+      unplayedOnlyIds: new Set(['O1', 'O2']),
+    };
+    // A sync marked O1 played: the wrapped walk passes it, the loop step too.
+    assert.equal(resolveNextEpisode(appended).nextId, 'O2');
+    const allPlayed = episodes.map((ep) => ({ ...ep, isPlayed: true }));
+    const wrap = { ...appended, currentEpisodeId: 'O2', queueIds: ['O1', 'S1', 'O2'] };
+    assert.deepEqual(resolveNextEpisode({ ...wrap, episodes: allPlayed }).nextId, 'S1');
+    // Unless the listener placed it.
+    const placed = { ...EMPTY_QUEUE_EDITS, appendedIds: ['O1'] };
+    const fromS1 = { ...appended, episodes: allPlayed, queueEdits: placed };
+    assert.equal(resolveNextEpisode(fromS1).nextId, 'O1');
+  });
+
+  it('follows the unplayed-only rule while Loop Lists has not wrapped the queue', () => {
+    const fresh = { ...looping, currentEpisodeId: 'A', wrapped: false };
+    assert.equal(resolveNextEpisode({ ...fresh, allowLoop: false }).nextId, 'C');
+  });
+});
+
+describe('store wiring for round 10 (I34)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const sliceFrom = (marker: string, length: number) => {
+    const at = storeSrc.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return storeSrc.slice(at, at + length);
+  };
+
+  it('marks the queue wrapped when a loop step commits, until a new queue', () => {
+    const select = sliceFrom('const resolveNextEpisodeSelection = (', 1100);
+    assert.ok(select.includes('wrapped: queueWrapped && curState.settings.loopLists,'));
+    assert.ok(select.includes('unplayedOnlyIds: fallbackAppendedIds,'));
+    assert.ok(sliceFrom('const startAdvance = (', 900).includes('wrapsQueue: selection.looped,'));
+    const newQueue = '      if (!options?.keepQueueEdits) {\n        passedEpisodeIds';
+    const commit = sliceFrom(newQueue, 300);
+    const cleared = commit.indexOf('queueWrapped = false;');
+    assert.ok(cleared !== -1 && cleared < commit.indexOf('if (options?.wrapsQueue) queueWrapped'));
+  });
+
+  it('saves the wrapped queue with the session and restores it', () => {
+    const save = sliceFrom('const scheduleSessionSave = () => {', 900);
+    assert.ok(save.includes('wrapped: queueWrapped,'));
+    assert.ok(storeSrc.includes('queueWrapped = data.lastQueueWrapped === true;'));
+  });
+});
+
+describe('Add to End, and cleanup of a replaced episode (rounds 11, 12)', () => {
+  const addToEndOf = (episodeId: string): QueueEditAction => ({ kind: 'add_to_end', episodeId });
+  const appended = (episodeId: string) => appendQueueEpisode(EMPTY_QUEUE_EDITS, episodeId);
+
+  it('moves any episode but the current one to the end and records it (I37)', () => {
+    const moved = applyQueueEdit(['A', 'B', 'C'], 'A', EMPTY_QUEUE_EDITS, addToEndOf('B'));
+    assert.deepEqual(moved, { queue: ['A', 'C', 'B'], edits: appended('B') });
+    const added = applyQueueEdit(['A', 'B'], 'A', EMPTY_QUEUE_EDITS, addToEndOf('D'));
+    assert.deepEqual(added, { queue: ['A', 'B', 'D'], edits: appended('D') });
+    // The current episode stays put, and nothing is recorded.
+    const current = applyQueueEdit(['A', 'B'], 'A', EMPTY_QUEUE_EDITS, addToEndOf('A'));
+    assert.deepEqual(current, { queue: ['A', 'B'], edits: EMPTY_QUEUE_EDITS });
+    // With the current episode not queued, every entry moves.
+    const unqueued = applyQueueEdit(['A', 'B'], 'Z', EMPTY_QUEUE_EDITS, addToEndOf('A'));
+    assert.deepEqual(unqueued, { queue: ['B', 'A'], edits: appended('A') });
+  });
+
+  const smart: Playlist = {
+    ...makeManualPlaylist([]),
+    id: 'pl_smart',
+    isSmart: true,
+    sortOrder: 'newest_first',
+    rules: { ...DEFAULT_SMART_RULES },
+  };
+  const abc = [
+    makeEpisode({ id: 'A', pubDate: NOW }),
+    makeEpisode({ id: 'B', pubDate: NOW - MIN }),
+    makeEpisode({ id: 'C', pubDate: NOW - 2 * MIN }),
+  ];
+  const fromEdit = (episodes: Episode[], playlist: Playlist, episodeId: string) => {
+    const edited = applyQueueEdit(['A', 'B', 'C'], 'A', EMPTY_QUEUE_EDITS, addToEndOf(episodeId));
+    const input: NextEpisodeInput = {
+      currentEpisodeId: 'A',
+      queueIds: edited.queue,
+      queueEdits: edited.edits,
+      activePlaylist: playlist,
+      episodes,
+      podcastsById: { pod_1: makePodcast() },
+      priorityPlay: true,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    return input;
+  };
+
+  it('plays C next after Add to End on B, with Priority Play on or off (I37)', () => {
+    const input = fromEdit(abc, smart, 'B');
+    assert.deepEqual(input.queueIds, ['A', 'C', 'B']);
+    assert.equal(resolveNextEpisode(input).nextId, 'C');
+    assert.equal(resolveNextEpisode({ ...input, priorityPlay: false }).nextId, 'C');
+    // B keeps its place at the end through a Priority Play refresh, and plays after C.
+    assert.equal(resolveNextEpisode({ ...input, currentEpisodeId: 'C' }).nextId, 'B');
+  });
+
+  it('plays a played Starred entry when its turn comes after Add to End (I37)', () => {
+    const starred = createBuiltInPlaylists().find((pl) => pl.id === 'pl_starred')!;
+    const episodes = abc.map((ep) => ({ ...ep, isStarred: true, isPlayed: ep.id === 'B' }));
+    // Without a placement too: Starred takes played episodes, so B plays in order (round 21).
+    const untouched = { ...fromEdit(episodes, starred, 'B'), queueIds: ['A', 'B', 'C'] };
+    assert.equal(resolveNextEpisode({ ...untouched, queueEdits: EMPTY_QUEUE_EDITS }).nextId, 'B');
+    for (const priorityPlay of [true, false]) {
+      const input = { ...fromEdit(episodes, starred, 'B'), priorityPlay };
+      assert.equal(resolveNextEpisode(input).nextId, 'C');
+      assert.equal(resolveNextEpisode({ ...input, currentEpisodeId: 'C' }).nextId, 'B');
+    }
+  });
+
+  it('records the edits made during a load by the same rule, on the loaded queue (I37)', () => {
+    const moved = replayQueueEdits(['A', 'B', 'C'], 'A', [addToEndOf('B')]);
+    assert.deepEqual(moved, { queue: ['A', 'C', 'B'], edits: appended('B') });
+    // An edit of the loading episode is recorded as it is (the commit consumes placements).
+    const removed = replayQueueEdits(['A', 'B'], 'A', [{ kind: 'remove', episodeId: 'A' }]);
+    assert.deepEqual(removed.edits.removedIds, ['A']);
+  });
+
+  const podcastA = makePodcast({
+    id: 'pod_a',
+    settings: { ...DEFAULT_PODCAST_SETTINGS, autoDeletePlayed: 'immediately' },
+  });
+  const finishedA = makeEpisode({
+    id: 'A',
+    podcastId: 'pod_a',
+    isPlayed: true,
+    playedAt: NOW,
+    downloadStatus: 'downloaded',
+    localFileUri: 'file:///A.mp3',
+  });
+  const cleanedUp = (shield: string[]) =>
+    selectEpisodesForRetentionCleanup(podcastA, [finishedA], DEFAULT_GLOBAL_SETTINGS, null, NOW)
+      .filter((id) => !shield.includes(id));
+
+  it('cleans up a finished episode kept current once another episode commits (I36)', () => {
+    // Continuous Play off: A ends and stays current, so its completion keeps its file.
+    const atEnd = completionRetentionShield({
+      outcome: 'stop',
+      currentId: 'A',
+      pendingId: null,
+      nextId: null,
+      queueIds: ['A'],
+    });
+    assert.deepEqual(cleanedUp(atEnd), []);
+    // B from another show commits: A's show is cleaned with the shield read now.
+    const replaced = { replaced: finishedA, startedId: 'B', automatic: false };
+    assert.equal(replacedEpisodeCleanup(replaced), 'pod_a');
+    const afterB = completionRetentionShield({
+      outcome: 'stop',
+      currentId: 'B',
+      pendingId: 'B',
+      nextId: null,
+      queueIds: ['B'],
+    });
+    assert.deepEqual(cleanedUp(afterB), ['A']);
+  });
+
+  it('owes no cleanup for a restart, an auto-advance or an unplayed episode (I36)', () => {
+    const owed = (replaced: Episode | undefined, startedId: string, automatic = false) =>
+      replacedEpisodeCleanup({ replaced, startedId, automatic });
+    assert.equal(owed(finishedA, 'A'), null);
+    assert.equal(owed(finishedA, 'B', true), null);
+    assert.equal(owed({ ...finishedA, isPlayed: false }, 'B'), null);
+    assert.equal(owed(undefined, 'B'), null);
+  });
+});
+
+describe('store wiring for round 11 (I35, I36)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const sliceFrom = (marker: string, length: number) => {
+    const at = storeSrc.indexOf(marker);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return storeSrc.slice(at, at + length);
+  };
+
+  it('records a live edit and a load replay by the visible queue (I35, I37)', () => {
+    const edit = sliceFrom('const editQueue = (action: QueueEditAction) => {', 900);
+    // Add to End on the current episode changes, records and logs nothing (I37).
+    const noop =
+      "if (action.kind === 'add_to_end' && action.episodeId === currentEpisodeId) return;";
+    assert.ok(edit.indexOf(noop) !== -1 && edit.indexOf(noop) < edit.indexOf('appendQueueEditLog'));
+    const applied = 'applyQueueEdit(queueEpisodeIds, currentEpisodeId, queueEdits, action)';
+    assert.ok(edit.includes(applied));
+    assert.ok(edit.includes('queueEdits = edited.edits;'));
+    const replay = 'const replayed = replayQueueEdits(queueIds!, episodeId, editsDuringLoad);';
+    const commit = sliceFrom(replay, 300);
+    assert.ok(commit.includes('options?.keepQueueEdits ? queueEdits : replayed.edits,'));
+  });
+
+  it('cleans up the replaced episode only after the commit (I36)', () => {
+    const commit = sliceFrom('const replacedId = get().playback.currentEpisodeId;', 3000);
+    const committed = commit.indexOf('currentEpisodeId: episodeId,');
+    const cleanup = commit.indexOf('cleanupReplacedEpisode(replacedId, episodeId,');
+    assert.ok(committed !== -1 && cleanup > committed);
+    const hook = sliceFrom('const cleanupReplacedEpisode = (', 900);
+    assert.ok(hook.includes("outcome: 'stop',"));
+    assert.ok(hook.includes('runRetentionCleanupQuietly(podcastId, shield).catch(() => {});'));
+  });
+});
+
+describe('a saved end holds for saving, not for the live marker (rounds 12, 13)', () => {
+  const SEC = 1_000;
+  // Skip Outro paused at 9:00; the completion saved the end at 10:00 (a 10:00 recording).
+  const hold = { episodeId: 'A', generation: 3, positionMs: 600 * SEC, durationMs: 600 * SEC };
+  const status = (positionMs: number, isPlaying = false, generation = 3) => ({
+    episodeId: 'A',
+    generation,
+    positionMs,
+    isPlaying,
+  });
+  const save = (h: typeof hold | null, positionMs: number, durationMs: number, generation = 3) =>
+    progressForSave(h, { episodeId: 'A', generation, positionMs, durationMs });
+
+  it('saves the end through every write after a late paused status (I38)', () => {
+    // The late pause at 9:00 keeps the hold; the live marker follows the player.
+    const held = holdAfterStatus(hold, status(540 * SEC));
+    assert.equal(held, hold);
+    const end = { positionMs: 600 * SEC, durationMs: 600 * SEC };
+    // Periodic (status position), background and switch writes (the live marker): the end.
+    assert.deepEqual(save(held, 540 * SEC, 600 * SEC), end);
+    assert.deepEqual(save(held, 540 * SEC, 0), end);
+  });
+
+  it('seeks Skip Backward from the real position, and saves that, as base does (I39 F1)', () => {
+    // The live marker is the player's 9:00, so a 15 s Skip Backward goes to 8:45.
+    const marker = 540 * SEC;
+    const target = marker - 15 * SEC;
+    assert.equal(target, 525 * SEC);
+    // The seek ends the hold (moveLiveMarker), and 8:45 is saved.
+    const saved = save(null, target, 600 * SEC);
+    assert.deepEqual(saved, { positionMs: 525 * SEC, durationMs: 600 * SEC });
+  });
+
+  it('writes a longer feed duration as the end of itself (I39 F2)', () => {
+    // A 10:30 feed duration over a 10:00 recording: the end and the duration are 10:30.
+    const feed = { ...hold, positionMs: 630 * SEC, durationMs: 630 * SEC };
+    const end = { positionMs: 630 * SEC, durationMs: 630 * SEC };
+    assert.deepEqual(save(feed, 540 * SEC, 600 * SEC), end); // periodic, at 9:00 of 10:00
+    assert.deepEqual(save(feed, 600 * SEC, 600 * SEC), end); // background, at 10:00 of 10:00
+  });
+
+  it('ends the hold on a resume or another load, and leaves other writes alone', () => {
+    assert.equal(holdAfterStatus(hold, status(0, true)), null);
+    assert.equal(holdAfterStatus(hold, status(1_000, false, 4)), null);
+    assert.equal(holdAfterStatus(null, status(1_000)), null);
+    assert.deepEqual(save(hold, 1_000, 600 * SEC, 4), { positionMs: 1_000, durationMs: 600 * SEC });
+    const other = progressForSave(hold, {
+      episodeId: 'B',
+      generation: 3,
+      positionMs: 1_000,
+      durationMs: 0,
+    });
+    assert.deepEqual(other, { positionMs: 1_000, durationMs: 0 });
+  });
+
+  it('routes every write of the current position through the hold (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const from = (marker: string, length: number) => {
+      const at = storeSrc.indexOf(marker);
+      assert.ok(at !== -1, `${marker} must exist`);
+      return storeSrc.slice(at, at + length);
+    };
+    // The live marker follows the player; only the hold decides what is saved.
+    const listener = from('savedEndHold = holdAfterStatus(savedEndHold, { ...status', 1600);
+    assert.ok(listener.includes('latestPlaybackPosMs = status.positionMs;'));
+    assert.equal((storeSrc.match(/latestPlaybackPosMs = /g) ?? []).length, 3);
+    const periodic = from('const periodic = positionForSave(ep.id, status.positionMs', 700);
+    assert.ok(periodic.includes('Math.abs(periodic.positionMs - lastPersistedPosMs) >= 3500'));
+    assert.ok(periodic.includes('periodic.durationMs,'));
+    const background = from('handleAppBackground: () => {', 1000);
+    assert.ok(background.includes('const save = positionForSave(ep.id, live.positionMs'));
+    assert.ok(background.includes('Math.abs(save.positionMs - lastPersistedPosMs) >= 500'));
+    // A dropped load flushes before its generation goes, so the hold still matches.
+    const dropped = from('const clearDroppedLoad = (reqId: number) => {', 700);
+    const flushed = dropped.indexOf('commitCurrentPositionToEpisodesList(');
+    assert.ok(flushed !== -1 && flushed < dropped.indexOf('clearPlaybackGeneration();'));
+    assert.ok(from('    seekToMs: async', 900).includes('moveLiveMarker(clamped);'));
+  });
+});
+
+describe('gPodder and cleared loads keep the saved end (round 14)', () => {
+  const SEC = 1_000;
+  // Skip Outro paused A at 9:00; the completion saved the end at 10:00 under item 3.
+  const hold = { episodeId: 'A', generation: 3, positionMs: 600 * SEC, durationMs: 600 * SEC };
+  const asSaved = (h: typeof hold | null, generation: number) => {
+    const save = progressForSave(h, {
+      episodeId: 'A',
+      generation,
+      positionMs: 540 * SEC,
+      durationMs: 600 * SEC,
+    });
+    return [Math.round(save.positionMs / SEC), Math.round(save.durationMs / SEC)];
+  };
+
+  it('keeps 600/600 in the gPodder action of the automatic fallback start (I40)', () => {
+    // The switch flushes A while item 3 is still the live one.
+    assert.deepEqual(asSaved(hold, 3), [600, 600]);
+  });
+
+  it('keeps the end after the fallback load fails or is cancelled (I41)', () => {
+    // Both paths clear the native load: the generation goes to 0, and the hold moves with it.
+    const cleared = holdForClearedLoad(hold, { episodeId: 'A', generation: 3 });
+    assert.deepEqual(cleared, { ...hold, generation: 0 });
+    // A later background write saves 600 of 600, so a replay of A starts at 0, as on base.
+    assert.deepEqual(asSaved(cleared, 0), [600, 600]);
+    const saved = { positionMs: 600 * SEC, durationMs: 600 * SEC, isPlayed: true };
+    assert.equal(resolveResumePositionMs(saved), 0);
+    // Before round 14 the hold stayed on item 3 and the write saved 540.
+    assert.deepEqual(asSaved(hold, 0), [540, 600]);
+  });
+
+  it('leaves a hold of another load or episode as it is (I41)', () => {
+    assert.equal(holdForClearedLoad(hold, { episodeId: 'A', generation: 4 }), hold);
+    assert.equal(holdForClearedLoad(hold, { episodeId: 'B', generation: 3 }), hold);
+    assert.equal(holdForClearedLoad(null, { episodeId: 'A', generation: 3 }), null);
+  });
+
+  it('routes gPodder play actions and every generation reset through the hold (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const play = storeSrc.slice(storeSrc.indexOf('const enqueueGPodderPlay = ('), undefined);
+    assert.ok(play.slice(0, 600).includes('positionForSave(episode.id, positionMs, durationMs)'));
+    // Three live-position actions: an external pause, the switch and a pause in the app.
+    assert.equal((storeSrc.match(/enqueueGPodderPlay\(/g) ?? []).length, 3);
+    assert.ok(storeSrc.includes('enqueueGPodderPlay(outPod, outgoing, outLive.positionMs'));
+    // The generation goes to 0 only through clearPlaybackGeneration, which carries the hold
+    // (the other match is the declaration). Five resets: round 14's three, a refused play
+    // (`stopForRefusedPlay`) and a load whose episode went.
+    assert.equal((storeSrc.match(/activePlaybackGen = 0;/g) ?? []).length, 2);
+    assert.equal((storeSrc.match(/clearPlaybackGeneration\(\);/g) ?? []).length, 5);
+    const clear = storeSrc.slice(storeSrc.indexOf('function clearPlaybackGeneration()'), undefined);
+    assert.ok(clear.slice(0, 300).includes('holdForClearedLoad(savedEndHold, live)'));
+  });
+});
+
+describe('a saved end and an Archive held end compose (merge with heldEnd)', () => {
+  const HOUR = 3_600_000;
+  const savedEnd = { episodeId: 'e', generation: 3, positionMs: HOUR, durationMs: HOUR };
+  const write = { episodeId: 'e', generation: 3, positionMs: 50 * 60_000, durationMs: 58 * 60_000 };
+  const heldAt = (endMs: number, save: { positionMs: number; durationMs: number }) =>
+    positionToSave({ episodeId: 'e', endMs }, 'e', save.positionMs, save.durationMs);
+
+  it('never lets one end undo the other', () => {
+    const save = progressForSave(savedEnd, write);
+    assert.deepEqual(save, { positionMs: HOUR, durationMs: HOUR });
+    // A shorter held end keeps the saved end; a longer one wins.
+    assert.equal(heldAt(58 * 60_000, save), HOUR);
+    assert.equal(heldAt(61 * 60_000, save), 61 * 60_000);
+    // With the saved end released, the held end alone still saves the end.
+    assert.equal(heldAt(HOUR, progressForSave(null, write)), HOUR);
+  });
+
+  it('applies both holds in every save, the saved end first (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const at = storeSrc.indexOf('const commitCurrentPositionToEpisodesList = (');
+    const commit = storeSrc.slice(at, at + 1000);
+    const saved = commit.indexOf('positionForSave(episodeId, livePositionMs, known)');
+    const held = commit.indexOf('positionToSave(heldEnd, episodeId, save.positionMs');
+    assert.ok(saved !== -1 && saved < held);
+    const persistAt = storeSrc.indexOf('const persistEpisodePosition = (');
+    const persist = storeSrc.slice(persistAt, persistAt + 500);
+    assert.ok(persist.includes('positionToSave(heldEnd, ep.id, livePositionMs'));
+    // Every database position write goes through `persistEpisodePosition`.
+    const writes = storeSrc.match(/PineDatabase\.updateEpisodePlaybackPosition\(/g) ?? [];
+    assert.equal(writes.length, 1);
+    // A jump's immediate save sees the saved-end hold after this status.
+    const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
+    const savedHold = listener.indexOf('savedEndHold = holdAfterStatus(savedEndHold');
+    assert.ok(savedHold !== -1 && savedHold < listener.indexOf('heldEnd = heldEndAfterStatus('));
+  });
+});
+
+describe('Skip Outro echoes keep the saved end (round 15 I42)', () => {
+  const SEC = 1_000;
+  // Skip Outro paused A at 9:00 under item 3; the completion then saved the end at 10:00.
+  const hold = { episodeId: 'A', generation: 3, positionMs: 600 * SEC, durationMs: 600 * SEC };
+  const playing = { episodeId: 'A', generation: 3, isPlaying: true };
+
+  it('keeps the hold through a playing echo of Skip Outro own pause (I42)', () => {
+    // The playing status was queued before the pause landed, and arrives after the completion.
+    const kept = holdAfterStatus(hold, { ...playing, selfPauseEcho: true });
+    assert.equal(kept, hold);
+    // A dropped-load commit clears the load: the hold goes with it, and the write saves the end.
+    const cleared = holdForClearedLoad(kept, { episodeId: 'A', generation: 3 });
+    const save = progressForSave(cleared, {
+      episodeId: 'A',
+      generation: 0,
+      positionMs: 540 * SEC,
+      durationMs: 600 * SEC,
+    });
+    assert.deepEqual(save, { positionMs: 600 * SEC, durationMs: 600 * SEC });
+  });
+
+  it('still ends the hold on a real playing status (I42)', () => {
+    assert.equal(holdAfterStatus(hold, playing), null);
+    assert.equal(holdAfterStatus(hold, { ...playing, selfPauseEcho: false }), null);
+  });
+
+  it('reads the echo once per status (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    // One place reads the pending self pause, before the hold rule; the handler gets it.
+    assert.equal((storeSrc.match(/selfPauseGen === status\.generation/g) ?? []).length, 1);
+    const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
+    const echoAt = listener.indexOf('const selfPauseEcho = selfPausePending && status.isPlaying;');
+    const holdAt = listener.indexOf('holdAfterStatus(savedEndHold, { ...status, selfPauseEcho })');
+    assert.ok(echoAt > 0 && holdAt > echoAt);
+    assert.ok(listener.includes('effectiveDuration,\n      selfPausePending\n    );'));
+  });
+});
+
+/** A hold set by a played mark of `episodeId` whose write landed with nothing in between. */
+function heldOn(episodeId: string): GPodderMarkHold {
+  const hold = new GPodderMarkHold();
+  hold.commit(hold.ticket(1), { episodeId, generation: 1, holds: true });
+  return hold;
+}
+
+/** The hold after one status of a held episode. */
+function heldAfter(episodeId: string, status: MarkHoldStatus): string | null {
+  const hold = heldOn(episodeId);
+  hold.afterStatus(status);
+  return hold.heldEpisodeId;
+}
+
+describe('gPodder mark holds and Loop Lists wraps (round 16)', () => {
+  const SEC = 1_000;
+  const at = (positionS: number, durationS: number) => ({
+    positionMs: positionS * SEC,
+    durationMs: durationS * SEC,
+  });
+
+  it('keeps the mark as the only action after Mark Played & Play Next at 0:30 (I44)', () => {
+    // The mark reports 600/600 and holds A; A keeps playing until the switch.
+    const tick = { episodeId: 'A', isPlaying: true, wasPlaying: true, selfPauseEcho: false };
+    const held = heldAfter('A', tick);
+    assert.equal(held, 'A');
+    // The switch's flush of A's live 30/600 sends nothing, so the mark's 600/600 stays.
+    assert.equal(gpodderPlaySeconds(held, 'A', at(30, 600)), null);
+    // The next episode reports as usual.
+    assert.deepEqual(gpodderPlaySeconds(held, 'B', at(5, 900)), { positionSec: 5, totalSec: 900 });
+  });
+
+  it('reports a replay of a played episode at its live position, as base does (I44)', () => {
+    // A resume (or a new load of A, which moves the live marker) ends the hold.
+    const resume = { episodeId: 'A', isPlaying: true, wasPlaying: false, selfPauseEcho: false };
+    const held = heldAfter('A', resume);
+    assert.equal(held, null);
+    assert.deepEqual(gpodderPlaySeconds(held, 'A', at(300, 600)), {
+      positionSec: 300,
+      totalSec: 600,
+    });
+    // Skip Outro's echo is no resume; a status of another episode leaves the hold.
+    assert.equal(heldAfter('A', { ...resume, selfPauseEcho: true }), 'A');
+    assert.equal(heldAfter('A', { ...resume, episodeId: 'B' }), 'A');
+  });
+
+  it('never sends 0/0 for an unknown duration (I44)', () => {
+    const save = progressForSave(null, { episodeId: 'A', generation: 1, ...at(30, 0) });
+    assert.deepEqual(gpodderPlaySeconds(null, 'A', save), { positionSec: 30, totalSec: 0 });
+  });
+
+  it('holds and releases the mark in the store (I44)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    assert.ok(!storeSrc.includes('reportedPlayProgress'));
+    const play = storeSrc.slice(storeSrc.indexOf('const enqueueGPodderPlay = ('), undefined);
+    assert.ok(play.slice(0, 600).includes('gpodderPlaySeconds(gpodderMarkHold.heldEpisodeId'));
+    const mark = storeSrc.slice(storeSrc.indexOf('setEpisodePlayed: async (episodeId'));
+    const hold = mark.slice(mark.indexOf('const isCurrent = get().playback.currentEpisodeId'));
+    assert.ok(hold.slice(0, 700).includes('gpodderMarkHold.commit(markTicket, {'));
+    assert.ok(hold.slice(0, 700).includes('releaseGPodderMark(episodeId);'));
+    // A live-marker move of that episode (a seek, a load of it) releases it, as do a start or
+    // a resume, Mark Unplayed and Undo of a delete.
+    const move = storeSrc.slice(storeSrc.indexOf('function moveLiveMarker('));
+    assert.ok(move.slice(0, 200).includes('releaseGPodderMark(latestPlaybackEpisodeId);'));
+    const sync = storeSrc.slice(storeSrc.indexOf('const syncLivePlaybackRef = ('));
+    const syncBody = sync.slice(0, 400);
+    const setsEpisode = syncBody.indexOf('latestPlaybackEpisodeId = episodeId;');
+    assert.ok(setsEpisode > 0 && syncBody.indexOf('moveLiveMarker(positionMs);') > setsEpisode);
+    assert.ok(storeSrc.includes('gpodderMarkHold.afterStatus(markStatus);'));
+    assert.ok(storeSrc.includes('releaseGPodderMark(restored.id);'));
+  });
+
+  const show = makePodcast({ id: 'show' });
+
+  it('never restarts the episode that just ended on a wrap (I45)', () => {
+    // A one-episode show; the fallback appended U1 and U2, both played; S1 ends after the wrap.
+    const episodes = ['S1', 'U1', 'U2'].map((id) =>
+      makeEpisode({ id, podcastId: 'show', isPlayed: true })
+    );
+    const ended: NextEpisodeInput = {
+      currentEpisodeId: 'S1',
+      queueIds: ['S1', 'U1', 'U2'],
+      queueEdits: EMPTY_QUEUE_EDITS,
+      activePlaylist: undefined,
+      episodes,
+      podcastsById: { show },
+      priorityPlay: false,
+      allowLoop: true,
+      loopLists: true,
+      wrapped: true,
+      unplayedOnlyIds: new Set(['U1', 'U2']),
+      nowMs: NOW,
+    };
+    const pick = resolveContinuousNext(ended, { playlists: createBuiltInPlaylists() });
+    assert.equal(pick.nextId, null);
+    assert.equal(pick.looped, false);
+    // A placed U1 is the listener's choice and still plays.
+    const placed = { ...EMPTY_QUEUE_EDITS, appendedIds: ['U1'] };
+    assert.equal(resolveNextEpisode({ ...ended, queueEdits: placed }).nextId, 'U1');
+  });
+
+  const downloaded = createBuiltInPlaylists().find((pl) => pl.id === 'pl_downloaded')!;
+  // The Downloaded list A, B, C with Priority Play and Loop Lists; A and B played, C ends.
+  // A's download was deleted mid-list.
+  const listEpisodes = [
+    makeEpisode({ id: 'A', podcastId: 'show', isPlayed: true }),
+    makeEpisode({ id: 'B', podcastId: 'show', isPlayed: true, downloadStatus: 'downloaded' }),
+    makeEpisode({ id: 'C', podcastId: 'show', isPlayed: true, downloadStatus: 'downloaded' }),
+  ];
+  const onDownloaded: NextEpisodeInput = {
+    currentEpisodeId: 'C',
+    queueIds: ['A', 'B', 'C'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: downloaded,
+    episodes: listEpisodes,
+    podcastsById: { show },
+    priorityPlay: true,
+    allowLoop: true,
+    loopLists: true,
+    nowMs: NOW,
+  };
+
+  it('wraps to an entry still in the smart playlist, not a deleted download (I46)', () => {
+    const pick = resolveNextEpisode(onDownloaded);
+    assert.deepEqual([pick.nextId, pick.looped], ['B', true]);
+    // The wrapped walk passes it too.
+    const walk = { ...onDownloaded, currentEpisodeId: 'C', queueIds: ['C', 'A', 'B'] };
+    assert.equal(resolveNextEpisode({ ...walk, wrapped: true, allowLoop: false }).nextId, 'B');
+  });
+
+  it('keeps placements, manual playlists and show queues as they were (I46)', () => {
+    const placed = { ...EMPTY_QUEUE_EDITS, appendedIds: ['A'] };
+    assert.equal(resolveNextEpisode({ ...onDownloaded, queueEdits: placed }).nextId, 'A');
+    const manual = { ...onDownloaded, activePlaylist: makeManualPlaylist(['A', 'B', 'C']) };
+    assert.equal(resolveNextEpisode(manual).nextId, 'A');
+    const showQueue = { ...onDownloaded, activePlaylist: undefined, priorityPlay: false };
+    assert.equal(resolveNextEpisode(showQueue).nextId, 'A');
+  });
+});
+
+describe('gPodder marks use the best known duration and plays release them (round 17)', () => {
+  const SEC = 1_000;
+
+  it('reports 600/600 for a manual mark with no feed duration at 0:30 of 600 (I47)', () => {
+    const episode = { positionMs: 20 * SEC, durationMs: 0 };
+    const live = { positionMs: 30 * SEC, durationMs: 600 * SEC };
+    const durations = liveMarkDurations(episode, live);
+    assert.deepEqual(durations, { recordDurationMs: 600 * SEC, reportDurationMs: 600 * SEC });
+    // The played record takes the player's duration, as the feed gives none: it saves the end.
+    const mark = playedMarkPosition({
+      episode: { ...episode, durationMs: durations.recordDurationMs },
+      livePositionMs: live.positionMs,
+      liveDurationMs: live.durationMs,
+      preservePosition: false,
+      trigger: 'manual',
+    });
+    const end = { positionMs: 600 * SEC, durationMs: 600 * SEC };
+    assert.deepEqual(mark, { ...end, movesLivePosition: false });
+    const mine = { played: true, isLive: true, preservePosition: false, reportedTotalSec: 600 };
+    assert.equal(markHoldsPlayActions(mine), true);
+    // A longer feed duration wins.
+    const longer = liveMarkDurations({ positionMs: 0, durationMs: 620 * SEC }, live);
+    assert.deepEqual(longer, { recordDurationMs: 620 * SEC, reportDurationMs: 620 * SEC });
+  });
+
+  it('sets no hold when no duration is known at all (I47)', () => {
+    const none = { positionMs: 0, durationMs: 0 };
+    assert.deepEqual(liveMarkDurations(none, none), { recordDurationMs: 0, reportDurationMs: 0 });
+    const mark = { played: true, isLive: true, preservePosition: false, reportedTotalSec: 0 };
+    assert.equal(markHoldsPlayActions(mark), false);
+    // So the switch's flush still reports the live point, as on round 16.
+    const save = progressForSave(null, {
+      episodeId: 'A',
+      generation: 1,
+      positionMs: 30 * SEC,
+      durationMs: 0,
+    });
+    assert.deepEqual(gpodderPlaySeconds(null, 'A', save), { positionSec: 30, totalSec: 0 });
+    // Nor does a threshold mark, another episode's mark or Mark Unplayed hold.
+    const known = { ...mark, reportedTotalSec: 600 };
+    assert.equal(markHoldsPlayActions({ ...known, preservePosition: true }), false);
+    assert.equal(markHoldsPlayActions({ ...known, isLive: false }), false);
+    assert.equal(markHoldsPlayActions({ ...known, played: false }), false);
+  });
+
+  it('reports 90/600 after a mark, a pause and an in-app resume within 5 s (I47)', () => {
+    // The in-app resume marks the player playing before its status arrives, so the status
+    // rule alone keeps the hold: the resume itself releases it.
+    const resumed = { episodeId: 'A', isPlaying: true, wasPlaying: true, selfPauseEcho: false };
+    assert.equal(heldAfter('A', resumed), 'A');
+    const pausedAt90 = { positionMs: 90 * SEC, durationMs: 600 * SEC };
+    assert.deepEqual(gpodderPlaySeconds(null, 'A', pausedAt90), { positionSec: 90, totalSec: 600 });
+  });
+
+  it('releases the hold in every explicit play and marks with the best duration (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const toggle = storeSrc.slice(storeSrc.indexOf('togglePlayPause: async () => {'));
+    const resume = toggle.slice(toggle.indexOf('releaseGPodderMark(epId);'));
+    assert.ok(toggle.indexOf('releaseGPodderMark(epId);') > 0);
+    assert.ok(resume.slice(0, 120).includes('audioController.play();'));
+    // Native remote plays (lock screen, headset, CarPlay, Android Auto) arrive as a resume.
+    const externalResume = "if (transition !== 'external_resume') return;";
+    const external = storeSrc.slice(storeSrc.indexOf(externalResume));
+    assert.ok(external.slice(0, 200).includes('releaseGPodderMark(ep.id);'));
+    // CarPlay's own play commands go through togglePlayPause.
+    const carplay = fs.readFileSync(path.join(root, 'src/engine/carplay/carplayBridge.ts'), 'utf8');
+    assert.ok(carplay.includes('await live.togglePlayPause();'));
+    const mark = storeSrc.slice(storeSrc.indexOf('setEpisodePlayed: async (episodeId'));
+    const body = mark.slice(0, 4600);
+    const liveManual = "const liveManualMark = played && wasCurrent && trigger === 'manual';";
+    assert.ok(body.includes(liveManual));
+    assert.ok(body.includes('episode: { ...ep, durationMs: durations.recordDurationMs },'));
+    assert.ok(body.includes('Math.max(updated.durationMs || 0, durations.reportDurationMs)'));
+  });
+});
+
+describe('a mark never guesses a duration or undoes a resume (round 18 I48)', () => {
+  const SEC = 1_000;
+
+  it('keeps a stream without any duration from Skip Outro and Notes (F1)', () => {
+    // No feed or player duration; Skip Outro 15 s; Mark Played at 0:30.
+    const episode = { positionMs: 0, durationMs: 0 };
+    const live = { positionMs: 30 * SEC, durationMs: 0 };
+    const durations = liveMarkDurations(episode, live);
+    assert.deepEqual(durations, { recordDurationMs: 0, reportDurationMs: 30 * SEC });
+    const mark = playedMarkPosition({
+      episode: { ...episode, durationMs: durations.recordDurationMs },
+      livePositionMs: live.positionMs,
+      liveDurationMs: live.durationMs,
+      preservePosition: false,
+      trigger: 'manual',
+    });
+    assert.equal(mark.durationMs, 0);
+    // The playing status at 0:31 has no duration either, so the record's 0 is the one in use.
+    const cue = { positionMs: 31 * SEC, skipOutroSeconds: 15 };
+    assert.equal(reachesSkipOutro({ ...cue, durationMs: mark.durationMs }), false);
+    // Round 17 saved 30 s: Skip Outro fired, and the completion asked for a paid Notes capture.
+    assert.equal(reachesSkipOutro({ ...cue, durationMs: 30 * SEC }), true);
+    // A manual mark itself never asks for one.
+    assert.equal(isListenedForNotes('manual'), false);
+    // The gPodder action still reports 30/30.
+    const totalSec = Math.round(Math.max(mark.durationMs, durations.reportDurationMs) / SEC);
+    assert.equal(totalSec, 30);
+  });
+
+  it('keeps Skip Outro as it was for a known duration (F1)', () => {
+    const outro = { skipOutroSeconds: 15, durationMs: 600 * SEC };
+    assert.equal(reachesSkipOutro({ ...outro, positionMs: 584 * SEC }), false);
+    assert.equal(reachesSkipOutro({ ...outro, positionMs: 585 * SEC }), true);
+    assert.equal(reachesSkipOutro({ ...outro, skipOutroSeconds: 0, positionMs: 599 * SEC }), false);
+    // It needs 5 s of audio before the outro.
+    assert.equal(reachesSkipOutro({ ...outro, durationMs: 20 * SEC, positionMs: 19 * SEC }), false);
+    assert.equal(reachesSkipOutro({ ...outro, durationMs: 21 * SEC, positionMs: 19 * SEC }), true);
+  });
+
+  it('reports 90/600 when a resume comes during the mark write (F2)', () => {
+    const hold = new GPodderMarkHold();
+    // Mark Played at 0:30 under item 3; its SQLite write is pending.
+    const ticket = hold.ticket(3);
+    // The in-app resume releases the hold that is not there yet.
+    hold.release('A');
+    // The write lands: the mark sets no hold, so the pause at 1:30 reports the live point.
+    hold.commit(ticket, { episodeId: 'A', generation: 3, holds: true });
+    assert.equal(hold.heldEpisodeId, null);
+    const pausedAt90 = { positionMs: 90 * SEC, durationMs: 600 * SEC };
+    assert.deepEqual(gpodderPlaySeconds(hold.heldEpisodeId, 'A', pausedAt90), {
+      positionSec: 90,
+      totalSec: 600,
+    });
+  });
+
+  it('holds after a quiet write, not after a new load or for a non-holding mark (F2)', () => {
+    const quiet = new GPodderMarkHold();
+    quiet.commit(quiet.ticket(3), { episodeId: 'A', generation: 3, holds: true });
+    assert.equal(quiet.heldEpisodeId, 'A');
+    const reloaded = new GPodderMarkHold();
+    reloaded.commit(reloaded.ticket(3), { episodeId: 'A', generation: 4, holds: true });
+    assert.equal(reloaded.heldEpisodeId, null);
+    const threshold = new GPodderMarkHold();
+    threshold.commit(threshold.ticket(3), { episodeId: 'A', generation: 3, holds: false });
+    assert.equal(threshold.heldEpisodeId, null);
+  });
+
+  it('reads the ticket before the first await and the cue from the duration in use (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const mark = storeSrc.slice(storeSrc.indexOf('setEpisodePlayed: async (episodeId'));
+    const ticketAt = mark.indexOf('const markTicket = gpodderMarkHold.ticket(activePlaybackGen);');
+    assert.ok(ticketAt > 0 && ticketAt < mark.indexOf('await '));
+    const commit = 'gpodderMarkHold.commit(markTicket, { episodeId, generation: activePlaybackGen';
+    assert.ok(mark.slice(0, 5600).includes(commit));
+    const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
+    const inUse = 'status.durationMs > 0 ? status.durationMs : ep.durationMs;';
+    assert.ok(listener.slice(0, 1200).includes(inUse));
+    assert.ok(listener.includes('durationMs: effectiveDuration,\n        skipOutroSeconds:'));
+  });
+});
+
+describe('a longer player duration and passed Play Next pins (round 19 I49)', () => {
+  const SEC = 1_000;
+
+  it('reports the player duration over a shorter feed one, and keeps the feed one (a)', () => {
+    // Feed 300 s, player 600 s, Mark Played at 0:30.
+    const episode = { positionMs: 0, durationMs: 300 * SEC };
+    const live = { positionMs: 30 * SEC, durationMs: 600 * SEC };
+    const durations = liveMarkDurations(episode, live);
+    assert.deepEqual(durations, { recordDurationMs: 300 * SEC, reportDurationMs: 600 * SEC });
+    const mark = playedMarkPosition({
+      episode: { ...episode, durationMs: durations.recordDurationMs },
+      livePositionMs: live.positionMs,
+      liveDurationMs: live.durationMs,
+      preservePosition: false,
+      trigger: 'manual',
+    });
+    assert.equal(mark.durationMs, 300 * SEC);
+    // The gPodder action: total and position are both 600 s.
+    const totalSec = Math.round(Math.max(mark.durationMs, durations.reportDurationMs) / SEC);
+    assert.equal(totalSec, 600);
+  });
+
+  const show = makePodcast({ id: 'show' });
+  const unplayed = createBuiltInPlaylists().find((pl) => pl.id === UNPLAYED_PLAYLIST_ID)!;
+  const pinX = { ...EMPTY_QUEUE_EDITS, pinnedIds: ['X'] };
+
+  it('plays a passed Play Next pin after the app-picked entries (b)', () => {
+    // Priority Play on [A, X, B, Y]: Play Next X, then the Up Next row Y. Y ends; C is new.
+    const episodes = [
+      makeEpisode({ id: 'A', podcastId: 'show', pubDate: NOW - 4 * MIN, positionMs: MIN }),
+      makeEpisode({ id: 'X', podcastId: 'show', pubDate: NOW - 3 * MIN }),
+      makeEpisode({ id: 'B', podcastId: 'show', pubDate: NOW - 2 * MIN }),
+      makeEpisode({ id: 'Y', podcastId: 'show', pubDate: NOW - MIN, isPlayed: true }),
+      makeEpisode({ id: 'C', podcastId: 'show', pubDate: NOW }),
+    ];
+    const yEnded: NextEpisodeInput = {
+      currentEpisodeId: 'Y',
+      queueIds: ['A', 'X', 'B', 'Y'],
+      queueEdits: pinX,
+      activePlaylist: unplayed,
+      episodes,
+      podcastsById: { show },
+      priorityPlay: true,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    const afterY = resolveNextEpisode(yEnded);
+    assert.equal(afterY.nextId, 'C');
+    assert.deepEqual(afterY.queueIds.slice(-2), ['C', 'X']);
+    // C ends: X's turn.
+    const cPlayed = episodes.map((ep) => (ep.id === 'C' ? { ...ep, isPlayed: true } : ep));
+    const cEnded = { ...yEnded, currentEpisodeId: 'C', queueIds: afterY.queueIds };
+    assert.equal(resolveNextEpisode({ ...cEnded, episodes: cPlayed }).nextId, 'X');
+    // Before round 19 X stayed behind Y: after Y nothing but C, after C nothing.
+  });
+
+  it('returns a passed pin in a plain queue too, before the Add to Queue entries (b)', () => {
+    const placements = { playNext: new Set(['X']), appended: new Set(['Z']) };
+    const queue = ['A', 'X', 'B', 'Y', 'D', 'Z'];
+    const all = () => true;
+    assert.deepEqual(returnPassedPins(queue, 'Y', placements, all), ['A', 'B', 'Y', 'D', 'X', 'Z']);
+    // A removed or deleted pin, an unpinned entry and a pin still ahead stay where they are.
+    assert.deepEqual(returnPassedPins(queue, 'Y', placements, () => false), queue);
+    const ahead = ['A', 'X', 'Y', 'X'];
+    assert.deepEqual(returnPassedPins(ahead, 'Y', placements, all), ahead);
+    const noPins = { playNext: new Set<string>(), appended: new Set<string>() };
+    assert.deepEqual(returnPassedPins(queue, 'Y', noPins, all), queue);
+    // A current episode outside the queue has no history.
+    assert.deepEqual(returnPassedPins(queue, 'Q', placements, all), queue);
+  });
+});
+
+describe('passed Add to Queue entries and fallback ids from the queue (Gemini I50, I51)', () => {
+  const show = makePodcast({ id: 'show' });
+  const other = makePodcast({ id: 'other' });
+  const unplayed = createBuiltInPlaylists().find((pl) => pl.id === UNPLAYED_PLAYLIST_ID)!;
+  const appendedZ = { ...EMPTY_QUEUE_EDITS, appendedIds: ['Z'] };
+  // Add to Queue Z, then W; the listener tapped W in Up Next (its placement is consumed), and
+  // W has just ended.
+  const neon: NextEpisodeInput = {
+    currentEpisodeId: 'W',
+    queueIds: ['A', 'B', 'Z', 'W'],
+    queueEdits: appendedZ,
+    activePlaylist: unplayed,
+    episodes: [
+      makeEpisode({ id: 'A', podcastId: 'show', pubDate: NOW - 4 * MIN, positionMs: MIN }),
+      makeEpisode({ id: 'B', podcastId: 'show', pubDate: NOW - 3 * MIN }),
+      makeEpisode({ id: 'Z', podcastId: 'show', pubDate: NOW - 2 * MIN }),
+      makeEpisode({ id: 'W', podcastId: 'show', pubDate: NOW - MIN, isPlayed: true }),
+    ],
+    podcastsById: { show },
+    priorityPlay: true,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+  /** The queue after W ends, and the same refresh run again on it. */
+  const twice = (input: NextEpisodeInput) => {
+    const first = resolveNextEpisode(input);
+    const again = resolveNextEpisode({ ...input, queueIds: first.queueIds });
+    return { first, again };
+  };
+
+  it('plays a passed Add to Queue entry after the current one under Priority Play (I50)', () => {
+    const { first, again } = twice(neon);
+    assert.equal(first.nextId, 'Z');
+    assert.deepEqual(first.queueIds.slice(-2), ['W', 'Z']);
+    assert.deepEqual(again.queueIds, first.queueIds);
+  });
+
+  it('plays it in a plain show queue too (I50)', () => {
+    const plain = { ...neon, activePlaylist: undefined, priorityPlay: false };
+    const { first, again } = twice(plain);
+    assert.equal(first.nextId, 'Z');
+    assert.deepEqual(first.queueIds, ['A', 'B', 'W', 'Z']);
+    assert.deepEqual(again.queueIds, first.queueIds);
+  });
+
+  it('puts passed pins before the trailing Add to Queue block, passed ones last (I50)', () => {
+    const placements = { playNext: new Set(['X']), appended: new Set(['Z', 'V']) };
+    const queue = ['A', 'X', 'Z', 'Y', 'D', 'V'];
+    const returned = returnPassedPins(queue, 'Y', placements, () => true);
+    assert.deepEqual(returned, ['A', 'Y', 'D', 'X', 'V', 'Z']);
+    assert.deepEqual(returnPassedPins(returned, 'Y', placements, () => true), returned);
+    // The same through the plain queue: D is next, then X, V and Z.
+    const edits = { ...EMPTY_QUEUE_EDITS, pinnedIds: ['X'], appendedIds: ['Z', 'V'] };
+    const plain: NextEpisodeInput = {
+      ...neon,
+      currentEpisodeId: 'Y',
+      queueIds: queue,
+      queueEdits: edits,
+      activePlaylist: undefined,
+      priorityPlay: false,
+      episodes: ['A', 'X', 'Z', 'Y', 'D', 'V'].map((id) => makeEpisode({ id, podcastId: 'show' })),
+    };
+    const { first, again } = twice(plain);
+    assert.deepEqual([first.nextId, first.queueIds], ['D', returned]);
+    assert.deepEqual(again.queueIds, returned);
+  });
+
+  it('leaves a removed entry out (I50)', () => {
+    const removed = { ...neon, queueEdits: removeQueueEpisode(appendedZ, 'Z') };
+    const pick = resolveNextEpisode(removed);
+    assert.equal(pick.nextId, null);
+    assert.ok(!pick.queueIds.includes('Z'));
+    const placements = { playNext: new Set<string>(), appended: new Set(['Z']) };
+    const queue = ['A', 'Z', 'W'];
+    assert.deepEqual(returnPassedPins(queue, 'W', placements, (id) => id !== 'Z'), queue);
+  });
+
+  // A show sorted newest first: E2 and E1 unplayed, nothing else; the listener starts at E1.
+  const e1 = makeEpisode({ id: 'E1', podcastId: 'show', pubDate: NOW - MIN });
+  const e2 = makeEpisode({ id: 'E2', podcastId: 'show', pubDate: NOW });
+  const looping: NextEpisodeInput = {
+    currentEpisodeId: 'E1',
+    queueIds: ['E2', 'E1'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: [e2, { ...e1, isPlayed: true }],
+    podcastsById: { show, other },
+    priorityPlay: false,
+    allowLoop: true,
+    loopLists: true,
+    nowMs: NOW,
+  };
+  const context = { playlists: createBuiltInPlaylists() };
+  const played = (ids: string[]) =>
+    looping.episodes.map((ep) => (ids.includes(ep.id) ? { ...ep, isPlayed: true } : ep));
+
+  it('keeps a show looping when the fallback picks an entry from its history (I51)', () => {
+    const afterE1 = resolveContinuousNext(looping, context);
+    assert.equal(afterE1.nextId, 'E2');
+    assert.equal(afterE1.source, 'unplayed_fallback');
+    assert.deepEqual(afterE1.appendedIds, []);
+    const run = { ...looping, queueIds: afterE1.queueIds, episodes: played(['E1', 'E2']) };
+    const unplayedOnlyIds = new Set(afterE1.appendedIds);
+    // E2 ends: Loop Lists wraps to E1.
+    const fromE2 = { ...run, currentEpisodeId: 'E2', unplayedOnlyIds };
+    const wrap = resolveContinuousNext(fromE2, context);
+    assert.deepEqual([wrap.nextId, wrap.looped], ['E1', true]);
+    // E1 ends in the wrapped queue: E2 plays again (before Gemini I51, playback stopped).
+    const wrapped = { ...run, wrapped: true, unplayedOnlyIds };
+    const again = resolveContinuousNext({ ...wrapped, currentEpisodeId: 'E1' }, context);
+    assert.equal(again.nextId, 'E2');
+    const next = resolveContinuousNext({ ...wrapped, currentEpisodeId: 'E2' }, context);
+    assert.equal(next.nextId, 'E1');
+  });
+
+  it('marks only the new ids of a mixed snapshot as appended (I51)', () => {
+    const o1 = makeEpisode({ id: 'O1', podcastId: 'other', pubDate: NOW - 2 * MIN });
+    const mixed = { ...looping, episodes: [...looping.episodes, o1] };
+    const pick = resolveContinuousNext(mixed, context);
+    assert.equal(pick.nextId, 'E2');
+    assert.deepEqual(pick.appendedIds, ['O1']);
+    assert.deepEqual(pick.queueIds, ['E1', 'E2', 'O1']);
+  });
+
+  it('never replays a fallback entry from another show in a loop (round 10 rule)', () => {
+    const o1 = makeEpisode({ id: 'O1', podcastId: 'other', pubDate: NOW - 2 * MIN });
+    const allPlayed = [...looping.episodes, o1].map((ep) => ({ ...ep, isPlayed: true }));
+    const run: NextEpisodeInput = {
+      ...looping,
+      queueIds: ['E1', 'E2', 'O1'],
+      episodes: allPlayed,
+      unplayedOnlyIds: new Set(['O1']),
+    };
+    const steps: (string | null)[] = [];
+    let current = 'O1';
+    let wrapped = false;
+    for (let i = 0; i < 4; i++) {
+      const pick = resolveContinuousNext({ ...run, currentEpisodeId: current, wrapped }, context);
+      steps.push(pick.nextId);
+      if (!pick.nextId) break;
+      wrapped = wrapped || pick.looped;
+      current = pick.nextId;
+    }
+    assert.deepEqual(steps, ['E1', 'E2', 'E1', 'E2']);
+  });
+});
+
+describe('played entries of smart lists, passed placements of manual lists (round 21)', () => {
+  const show = makePodcast({ id: 'show' });
+  const builtIn = (id: string) => createBuiltInPlaylists().find((pl) => pl.id === id)!;
+  const unplayedList = builtIn(UNPLAYED_PLAYLIST_ID);
+  const starred = builtIn('pl_starred');
+  const playedList: Playlist = {
+    ...unplayedList,
+    id: 'pl_played',
+    name: 'Played',
+    isBuiltIn: false,
+    rules: { ...DEFAULT_SMART_RULES, playStatus: 'played' },
+  };
+  // A, B, C newest first, all played.
+  const abc = ['A', 'B', 'C'].map((id, i) =>
+    makeEpisode({ id, podcastId: 'show', pubDate: NOW - i * MIN, isPlayed: true, isStarred: true })
+  );
+  const onList = (playlist: Playlist | undefined, episodes: Episode[]): NextEpisodeInput => ({
+    currentEpisodeId: 'A',
+    queueIds: ['A', 'B', 'C'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: playlist,
+    episodes,
+    podcastsById: { show },
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  });
+  /** The check while the advance to `next` loads, on `playlist`. */
+  const stillWanted = (next: Episode, playlist: Playlist | undefined) =>
+    advanceStillWanted({
+      next,
+      showSubscribed: true,
+      removed: false,
+      fromFallback: false,
+      listenerActed: false,
+      continuousPlay: true,
+      sleepTimerExpired: false,
+      episodeEndTimerArmed: false,
+      placedByListener: false,
+      looped: false,
+      loopLists: false,
+      playlist,
+      nowMs: NOW,
+    });
+
+  it('advances through a played smart list, and the load check agrees (I52)', () => {
+    for (const priorityPlay of [false, true]) {
+      const input = { ...onList(playedList, abc), priorityPlay };
+      assert.equal(resolveNextEpisode(input).nextId, 'B');
+      // Next from B plays the following one too.
+      assert.equal(resolveNextEpisode({ ...input, currentEpisodeId: 'B' }).nextId, 'C');
+    }
+    assert.equal(stillWanted(abc[1], playedList), true);
+  });
+
+  it('plays a played next entry of Starred (I52)', () => {
+    assert.equal(resolveNextEpisode(onList(starred, abc)).nextId, 'B');
+    assert.equal(stillWanted(abc[1], starred), true);
+  });
+
+  it('still passes a played entry of an unplayed list or a show queue (I52)', () => {
+    const mixed = abc.map((ep) => (ep.id === 'C' ? { ...ep, isPlayed: false } : ep));
+    assert.equal(resolveNextEpisode(onList(unplayedList, mixed)).nextId, 'C');
+    assert.equal(stillWanted(abc[1], unplayedList), false);
+    assert.equal(resolveNextEpisode(onList(undefined, mixed)).nextId, 'C');
+    assert.equal(stillWanted(abc[1], undefined), false);
+    // Nor does the fallback's entry or an archived one play, whatever the list.
+    const fromFallback = { playlist: starred, unplayedOnly: true, nowMs: NOW };
+    assert.equal(playsAppPickedEntry(abc[1], fromFallback), false);
+    const archived = { ...abc[1], isArchived: true };
+    const onStarred = { playlist: starred, unplayedOnly: false, nowMs: NOW };
+    assert.equal(playsAppPickedEntry(archived, onStarred), false);
+  });
+
+  it('shares one rule between selection and both load checks (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
+    const store = read('src/store/usePineStore.ts');
+    const wantedNow = store.slice(store.indexOf('const advanceWantedNow = ('));
+    assert.ok(wantedNow.slice(0, 1200).includes('playlist: livePlaylist(state),'));
+    assert.ok(wantedNow.slice(0, 1300).includes('nowMs: Date.now(),'));
+    const selection = read('src/engine/playback/queueSelection.ts');
+    const list = '{ playlist: input.activePlaylist, unplayedOnly, nowMs: input.nowMs }';
+    assert.ok(selection.includes(list));
+    assert.ok(selection.includes('return playsAppPickedEntry(episode, list);'));
+    const transitions = read('src/engine/playback/playbackTransitions.ts');
+    const check = 'playsAppPickedEntry(next, { playlist, unplayedOnly: fromFallback, nowMs })';
+    assert.ok(transitions.includes(check));
+  });
+
+  // A manual playlist [A, W, V] with Priority Play; A plays.
+  const awv = ['A', 'W', 'V', 'Z', 'Q'].map((id) => makeEpisode({ id, podcastId: 'show' }));
+  const manual = makeManualPlaylist(['A', 'W', 'V']);
+  const addToEnd = (id: string): QueueEditAction => ({ kind: 'add_to_end', episodeId: id });
+  /** Add the external Z to the end, move W and V to the end, then tap W in Up Next. */
+  const codexCase = () => {
+    let queue = ['A', 'W', 'V'];
+    let edits = EMPTY_QUEUE_EDITS;
+    for (const id of ['Z', 'W', 'V']) {
+      const edited = applyQueueEdit(queue, 'A', edits, addToEnd(id));
+      queue = edited.queue;
+      edits = edited.edits;
+    }
+    assert.deepEqual(queue, ['A', 'Z', 'W', 'V']);
+    return { queue, edits: consumePinnedEpisode(edits, 'W') };
+  };
+  const ended = (played: string[]) =>
+    awv.map((ep) => (played.includes(ep.id) ? { ...ep, isPlayed: true } : ep));
+
+  it('brings back a passed external Add to Queue entry of a manual playlist (I53)', () => {
+    const { queue, edits } = codexCase();
+    const afterW: NextEpisodeInput = {
+      currentEpisodeId: 'W',
+      queueIds: queue,
+      queueEdits: edits,
+      activePlaylist: manual,
+      episodes: ended(['W']),
+      podcastsById: { show },
+      priorityPlay: true,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    const pickW = resolveNextEpisode(afterW);
+    assert.deepEqual([pickW.nextId, pickW.queueIds], ['V', ['A', 'W', 'V', 'Z']]);
+    // V ends: Z plays, also once the listener added Z to the playlist meanwhile.
+    const afterV = {
+      ...afterW,
+      currentEpisodeId: 'V',
+      queueIds: pickW.queueIds,
+      queueEdits: consumePinnedEpisode(edits, 'V'),
+      episodes: ended(['W', 'V']),
+    };
+    assert.equal(resolveNextEpisode(afterV).nextId, 'Z');
+    const withZ = { ...afterV, activePlaylist: makeManualPlaylist(['A', 'W', 'V', 'Z']) };
+    assert.equal(resolveNextEpisode(withZ).nextId, 'Z');
+  });
+
+  it('still drops an external entry with no placement from the history (I53)', () => {
+    const input: NextEpisodeInput = {
+      currentEpisodeId: 'W',
+      queueIds: ['A', 'Q', 'W', 'V'],
+      queueEdits: EMPTY_QUEUE_EDITS,
+      activePlaylist: manual,
+      episodes: ended(['W']),
+      podcastsById: { show },
+      priorityPlay: true,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    const pick = resolveNextEpisode(input);
+    assert.deepEqual([pick.nextId, pick.queueIds], ['V', ['A', 'W', 'V']]);
+  });
+});
+
+describe('a played entry plays only while it matches the whole smart list (round 22 I54)', () => {
+  const show = makePodcast({ id: 'show' });
+  const starred = createBuiltInPlaylists().find((pl) => pl.id === 'pl_starred')!;
+  const smartList = (rules: Partial<Playlist['rules']>): Playlist => ({
+    ...starred,
+    id: 'pl_custom',
+    isBuiltIn: false,
+    rules: { ...DEFAULT_SMART_RULES, ...rules },
+  });
+  // A, B, C newest first; A plays.
+  const abc = (overrides: Record<string, Partial<Episode>>) =>
+    ['A', 'B', 'C'].map((id, i) =>
+      makeEpisode({ id, podcastId: 'show', pubDate: NOW - i * MIN, ...overrides[id] })
+    );
+  const onList = (playlist: Playlist, episodes: Episode[]): NextEpisodeInput => ({
+    currentEpisodeId: 'A',
+    queueIds: ['A', 'B', 'C'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: playlist,
+    episodes,
+    podcastsById: { show },
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  });
+  const stillWanted = (next: Episode, playlist: Playlist) =>
+    advanceStillWanted({
+      next,
+      showSubscribed: true,
+      removed: false,
+      fromFallback: false,
+      listenerActed: false,
+      continuousPlay: true,
+      sleepTimerExpired: false,
+      episodeEndTimerArmed: false,
+      placedByListener: false,
+      looped: false,
+      loopLists: true,
+      playlist,
+      nowMs: NOW,
+    });
+
+  it('passes over a played entry unstarred while A plays (Priority Play, Loop Lists)', () => {
+    const episodes = abc({
+      A: { isStarred: true },
+      B: { isPlayed: true, isStarred: false },
+      C: { isStarred: true },
+    });
+    const input = { ...onList(starred, episodes), priorityPlay: true, loopLists: true };
+    // The refresh keeps B as a loop leaver, but it no longer matches Starred.
+    assert.ok(resolveNextEpisode(input).queueIds.includes('B'));
+    assert.equal(resolveNextEpisode(input).nextId, 'C');
+    assert.equal(resolveNextEpisode({ ...input, allowLoop: true }).nextId, 'C');
+    assert.equal(stillWanted(episodes[1], starred), false);
+    // Still starred, B plays (round 21).
+    const kept = episodes.map((ep) => (ep.id === 'B' ? { ...ep, isStarred: true } : ep));
+    assert.equal(resolveNextEpisode({ ...input, episodes: kept }).nextId, 'B');
+  });
+
+  it('passes over a played entry whose download was deleted on a played + downloaded list', () => {
+    const list = smartList({ playStatus: 'played', downloadStatus: 'downloaded' });
+    const downloaded = { isPlayed: true, downloadStatus: 'downloaded' as const };
+    const episodes = abc({ A: downloaded, B: { isPlayed: true }, C: downloaded });
+    assert.equal(resolveNextEpisode(onList(list, episodes)).nextId, 'C');
+    assert.equal(stillWanted(episodes[1], list), false);
+  });
+
+  it('plays a played, starred entry of an "unplayed OR starred" list', () => {
+    const list = smartList({ matchMode: 'any', playStatus: 'unplayed', starred: 'starred' });
+    const episodes = abc({ B: { isPlayed: true, isStarred: true }, C: { isPlayed: true } });
+    assert.equal(resolveNextEpisode(onList(list, episodes)).nextId, 'B');
+    assert.equal(stillWanted(episodes[1], list), true);
+    // A played entry without the star matches neither rule: it is passed over.
+    assert.equal(stillWanted(episodes[2], list), false);
+    const fromB = { ...onList(list, episodes), currentEpisodeId: 'B' };
+    assert.equal(resolveNextEpisode(fromB).nextId, null);
+  });
+});
+
+describe('CarPlay Up Next keeps the queue (round 2 E6, round 9 I33)', () => {
+  const playback = { currentEpisodeId: 'B', queueEpisodeIds: ['A', 'B', 'C', 'D'] };
+  const upNext = (episodeId: string) =>
+    isCarPlayUpNextTap(playback, { episodeId, source: CARPLAY_UP_NEXT_SOURCE });
+
+  it('treats an Up Next row of an upcoming queue entry as an Up Next tap', () => {
+    assert.equal(upNext('C'), true);
+    assert.equal(upNext('D'), true);
+  });
+
+  it('starts fresh for an episode before the current one or outside the queue', () => {
+    assert.equal(upNext('A'), false);
+    assert.equal(upNext('B'), false);
+    assert.equal(upNext('Z'), false);
+  });
+
+  it('starts fresh for a show, Unplayed or Downloads row of a queued episode (I33)', () => {
+    assert.equal(isCarPlayUpNextTap(playback, { episodeId: 'C' }), false);
+    assert.equal(isCarPlayUpNextTap(playback, { episodeId: 'C', source: 'show' }), false);
+  });
+});
+
+describe('Add to End on an episode already in the queue (round 1 D5)', () => {
+  const addToEnd = (episodeId: string): QueueEditAction => ({ kind: 'add_to_end', episodeId });
+
+  it('moves an episode played past (before the current one) to the end', () => {
+    assert.deepEqual(applyQueueEditAction(['A', 'B', 'C', 'D'], 'C', addToEnd('A')), [
+      'B',
+      'C',
+      'D',
+      'A',
+    ]);
+  });
+
+  it('moves an upcoming episode to the end too, and keeps the current one (round 12)', () => {
+    const queue = ['A', 'B', 'C', 'D'];
+    assert.deepEqual(applyQueueEditAction(queue, 'B', addToEnd('C')), ['A', 'B', 'D', 'C']);
+    assert.deepEqual(applyQueueEditAction(queue, 'B', addToEnd('B')), queue);
+    assert.deepEqual(applyQueueEditAction(queue, null, addToEnd('A')), ['B', 'C', 'D', 'A']);
+  });
+});
+
+describe('show queue and the back catalogue (round 1 D8)', () => {
+  const DAY = 24 * 60 * MIN;
+  const subscribedAt = NOW - 30 * DAY;
+  const podcast = makePodcast({ id: 'pod_1', subscribedAt });
+  const at = (days: number) => subscribedAt + days * DAY;
+  // The show's own order, newest first.
+  const sorted = [
+    makeEpisode({ id: 'new', pubDate: at(10) }),
+    makeEpisode({ id: 'newPlayed', pubDate: at(5), isPlayed: true }),
+    makeEpisode({ id: 'atSub', pubDate: at(-1) }),
+    makeEpisode({ id: 'old1', pubDate: at(-10) }),
+    makeEpisode({ id: 'oldTouched', pubDate: at(-20), positionMs: 5 * MIN }),
+    makeEpisode({ id: 'oldPlayed', pubDate: at(-30), isPlayed: true }),
+    makeEpisode({ id: 'old2', pubDate: at(-40) }),
+  ];
+  const backlog = buildBacklogIndex([podcast], sorted);
+
+  it('starting a new episode leaves the untouched back catalogue out', () => {
+    assert.deepEqual(buildShowQueueIds(sorted, 'new', backlog), ['new', 'atSub', 'oldTouched']);
+  });
+
+  it('starting inside the back catalogue keeps it, so a binge from episode 1 works', () => {
+    assert.deepEqual(buildShowQueueIds(sorted, 'old2', backlog), [
+      'new',
+      'atSub',
+      'old1',
+      'oldTouched',
+      'old2',
+    ]);
+  });
+
+  it('resuming a back-catalogue episode mid-way is still a binge', () => {
+    assert.deepEqual(buildShowQueueIds(sorted, 'oldTouched', backlog), [
+      'new',
+      'atSub',
+      'old1',
+      'oldTouched',
+      'old2',
+    ]);
+  });
+
+  it('always includes the started episode, never other played ones, in the given order', () => {
+    assert.deepEqual(buildShowQueueIds(sorted, 'newPlayed', backlog), [
+      'new',
+      'newPlayed',
+      'atSub',
+      'oldTouched',
+    ]);
   });
 });
 
 describe('queue edits across restarts and swipe Delete (E45, UI-13, E57)', () => {
   it('restores saved edits, dropping malformed data and episodes no longer in the library', () => {
     const known = new Set(['A', 'X', 'C']);
+    // Saved before Add to Queue had its own list: no appendedIds, and it still loads (H5).
     assert.deepEqual(
       sanitizeQueueEdits({ pinnedIds: ['X', 'gone', 7, 'X'], removedIds: ['C', 'gone', 'X'] }, known),
-      { pinnedIds: ['X'], removedIds: ['C'] }
+      { pinnedIds: ['X'], appendedIds: [], removedIds: ['C'] }
     );
     assert.deepEqual(sanitizeQueueEdits('junk', known), EMPTY_QUEUE_EDITS);
     assert.deepEqual(sanitizeQueueEdits(null, known), EMPTY_QUEUE_EDITS);
@@ -512,7 +3746,7 @@ describe('queue edits across restarts and swipe Delete (E45, UI-13, E57)', () =>
 
   it('bounds the saved edits, keeping the newest', () => {
     const ids = Array.from({ length: MAX_PERSISTED_QUEUE_EDITS + 5 }, (_, i) => `ep_${i}`);
-    const compact = compactQueueEdits({ pinnedIds: [], removedIds: ids });
+    const compact = compactQueueEdits({ pinnedIds: [], appendedIds: [], removedIds: ids });
     assert.equal(compact.removedIds.length, MAX_PERSISTED_QUEUE_EDITS);
     assert.equal(compact.removedIds[0], 'ep_5');
     const restored = sanitizeQueueEdits({ pinnedIds: [], removedIds: ids }, new Set(ids));
@@ -970,8 +4204,8 @@ describe('queue edits made while an episode loads (round 4 E1)', () => {
     assert.deepEqual(replayQueueEditActions(['B', 'C'], 'B', [addToEnd('D')]), ['B', 'C', 'D']);
     assert.deepEqual(replayQueueEditActions(['B', 'D', 'C'], 'B', [addToEnd('D')]), [
       'B',
-      'D',
       'C',
+      'D',
     ]);
   });
 
@@ -1007,8 +4241,12 @@ describe('queue edits made while an episode loads (round 4 E1)', () => {
 
   it('a new queue keeps only the edits made during its load', () => {
     const actions = [playNext('P'), remove('R'), remove('C'), restore('C')];
-    assert.deepEqual(queueEditsFromActions(actions), { pinnedIds: ['P'], removedIds: ['R'] });
-    assert.deepEqual(queueEditsFromActions([]), EMPTY_QUEUE_EDITS);
+    assert.deepEqual(replayQueueEdits(['B', 'C'], 'B', actions).edits, {
+      pinnedIds: ['P'],
+      appendedIds: [],
+      removedIds: ['R'],
+    });
+    assert.deepEqual(replayQueueEdits(['B'], 'B', []).edits, EMPTY_QUEUE_EDITS);
   });
 
   it('the edit log returns the edits after a mark and stays bounded', () => {

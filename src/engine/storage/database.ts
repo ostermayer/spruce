@@ -699,6 +699,11 @@ export const PineDatabase = {
     lastPlaylistId: string | null;
     /** Raw saved queue edits; the store validates them against the library. */
     lastQueueEdits: unknown;
+    /** Raw saved run ids (passed with Next, appended by the fallback); validated by the store. */
+    lastPassedIds: unknown;
+    lastFallbackIds: unknown;
+    /** Raw saved flag: Loop Lists wrapped the saved queue. */
+    lastQueueWrapped: unknown;
   }> {
     const db = await getDb();
 
@@ -851,6 +856,9 @@ export const PineDatabase = {
       lastQueueIds?: string[];
       lastPlaylistId?: string | null;
       queueEdits?: unknown;
+      passedIds?: unknown;
+      fallbackIds?: unknown;
+      wrapped?: unknown;
     }>(kvByKey.get('playback_session'), {});
 
     const tombstones = safeJsonParse<{
@@ -949,6 +957,9 @@ export const PineDatabase = {
       lastQueueIds: playbackSession.lastQueueIds ?? [],
       lastPlaylistId: playbackSession.lastPlaylistId ?? null,
       lastQueueEdits: playbackSession.queueEdits ?? null,
+      lastPassedIds: playbackSession.passedIds ?? null,
+      lastFallbackIds: playbackSession.fallbackIds ?? null,
+      lastQueueWrapped: playbackSession.wrapped ?? false,
     };
   },
 
@@ -1637,7 +1648,10 @@ export const PineDatabase = {
     lastEpisodeId: string | null;
     lastQueueIds: string[];
     lastPlaylistId: string | null;
-    queueEdits?: { pinnedIds: string[]; removedIds: string[] };
+    queueEdits?: { pinnedIds: string[]; appendedIds: string[]; removedIds: string[] };
+    passedIds?: string[];
+    fallbackIds?: string[];
+    wrapped?: boolean;
   }): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();

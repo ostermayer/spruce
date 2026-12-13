@@ -67,6 +67,7 @@ Rule: with Wi-Fi-only on, block only `CELLULAR` and offline. `UNKNOWN` and `VPN`
 | `selectSmartPlaylistAutoDownloadIds(playlists, episodes, podcastsById, nowMs)` | Unplayed, not-downloaded episodes from smart playlists with `autoDownloadMatching`. |
 | `selectEpisodesForRetentionCleanup(podcast, episodes, settings, currentId, nowMs)` | Files to delete. See protections below. |
 | `planLibraryRetentionCleanup({ podcasts, episodes, settings, currentlyPlayingEpisodeId, nowMs })` | Dry run across the library, so a settings screen can say "Delete N downloads now?" before a rule change. |
+| `RetentionShield`, `retentionShieldIds(shield, playbackDefault)` | What a store cleanup keeps (`runRetentionCleanupForPodcast(podcastId, shield?)`): one id, a list, `null` for none, or `undefined` for the playback default (the current episode and any episode still loading). After an episode ends, the next episode is shielded too (see [playback.md](playback.md)). |
 | `clampSpeedForMediaType`, `normalizeSmartSkipMode` | Helpers. `normalizeSmartSkipMode` maps the old boolean `smartSkip` to a mode. |
 
 ### `urlImportUtils.ts` (pure)

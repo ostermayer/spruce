@@ -25,6 +25,8 @@ export interface CarPlayCommandEvent {
   playlistId?: string;
   podcastId?: string;
   chapterStartMs?: number;
+  /** Set to 'up_next' only on `play_episode` rows of the Up Next (queue) list. */
+  source?: 'up_next';
 }
 
 interface SpruceCarPlayNativeModule {

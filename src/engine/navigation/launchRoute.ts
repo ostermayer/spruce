@@ -10,8 +10,10 @@
  */
 
 import { DEFAULT_OPEN_SCREEN, DefaultOpenScreen, Episode, Playlist } from '../../models/types';
+import { UNPLAYED_PLAYLIST_ID } from '../playlists/smartPlaylistEngine';
 
-export const UNPLAYED_PLAYLIST_ID = 'pl_unplayed';
+// Re-exported so the built-in playlists and the launch screen share one id.
+export { UNPLAYED_PLAYLIST_ID };
 
 let initialLaunchRouteCompleted = false;
 
