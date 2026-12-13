@@ -2915,6 +2915,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       placedByListener: manual || isPlacedByListener(queueEdits, nextId),
       looped: selection.looped,
       loopLists: state.settings.loopLists,
+      playlist: livePlaylist(state),
+      nowMs: Date.now(),
     });
     // The episode it was set for has ended: the timer has done its job.
     if (!wanted && episodeEndTimerArmed) consumeEpisodeEndSleepTimer();

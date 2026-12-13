@@ -84,6 +84,7 @@ Write pattern for most actions: compute the new row, `await PineDatabase.<narrow
 | `playback/queueEdits.ts` | `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `playEpisode`, `initialize` (restore queue edits) |
 | `playback/pendingPlays.ts` | `PendingPlaySlot`: the play request still loading, owned by its request (`trackPendingPlay` around `playEpisode`, `playArchivedEpisode`, `switchCurrentEpisodeMediaVariant`) |
 | `playback/startPosition.ts` | `playEpisode` (`resolveStartPositionMs`), the status listener (`correctSkipIntroStart`, `reachesSkipOutro`), position writes (`progressForSave`) |
+| `playback/advanceTarget.ts` | `advanceWantedNow` (via `advanceStillWanted`), selection (`isAdvanceTarget`), the Unplayed fallback (`isFallbackTarget`) |
 | `playback/gpodderMarkHold.ts` | `setEpisodePlayed` (mark durations, ticket and commit), `enqueueGPodderPlay`, the status listener, `togglePlayPause`, external resumes, `moveLiveMarker` |
 | `playback/playbackTransitions.ts` | `togglePlayPause` (clip end, Resume-Back), the status listener (outside pauses), load commit, `setEpisodePlayed` (`isListenedForNotes`) |
 | `downloads/transferPolicy.ts` | `initialize` (rebase paths, network listener), `pauseActiveDownloadsBackToQueue`, `downloadEpisode` (commit check), `refreshPodcast` (changed enclosures) |

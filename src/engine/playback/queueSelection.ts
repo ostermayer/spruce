@@ -6,9 +6,9 @@
  * advances by position. A smart playlist with Priority Play keeps its upcoming part in
  * priority order, and its history never moves; an entry that left the playlist leaves the
  * upcoming part, unless the listener placed it or Loop Lists replays it. An entry taken out of
- * a manual playlist leaves the history too. Automatic advance passes over episodes played or
- * archived since they were queued, except explicit placements and manual playlists; Loop
- * Lists then replays the list from the next entry on. An episode the user removed from the
+ * a manual playlist leaves the history too. Automatic advance passes over archived entries and
+ * played ones, except placements, manual playlists and smart lists that take played episodes
+ * (`advanceTarget.ts`); Loop Lists then replays from the next entry. An episode removed from the
  * queue never comes back as the next episode.
  * Zero React Native / Expo imports so the rule stays unit-testable in Node.
  */
@@ -20,6 +20,7 @@ import {
   evaluatePlaylist,
   matchesSmartRulesApartFromPlayStatus,
 } from '../playlists/smartPlaylistEngine';
+import { playsAppPickedEntry } from './advanceTarget';
 import { orderPlaylistQueue } from './playlistQueue';
 import { QueueEdits } from './queueEdits';
 
@@ -142,8 +143,9 @@ function refreshedQueue(
   );
   if (refreshed.length === 0) return input.queueIds.slice();
   // Played entries leave a smart playlist through its unplayed rule; Loop Lists keeps them.
-  // An entry that left a manual playlist was taken out by the listener, history included. The
-  // listener's Play Next and Add to Queue entries stay, in it or not, so a passed pin plays.
+  // An entry that left a manual playlist was taken out by the listener, history included,
+  // unless it is placed: the listener's Play Next and Add to Queue entries stay, in it or not,
+  // so a passed placement plays (I53).
   const loopKeepsPlayed = Boolean(input.loopLists) && playlist.isSmart;
   const inPlaylist = new Set(refreshed);
   const rules: RefreshRules = {
@@ -151,15 +153,16 @@ function refreshedQueue(
     keepsLeaver: (id) => loopKeepsPlayed && replaysOnLoop(epById.get(id)),
     keepsPassed: (id) => playlist.isSmart || inPlaylist.has(id) || isPlaced(placements, id),
   };
-  const current = input.currentEpisodeId;
-  return mergeRefreshedQueue(input.queueIds, refreshed, current, placements, rules);
+  return mergeRefreshedQueue(input.queueIds, refreshed, input.currentEpisodeId, placements, rules);
 }
 
 /**
- * A Play Next episode that ended up behind the current one (the listener started a later Up
- * Next entry) plays right after the current one, after the Play Next entries already there.
- * That is where the refresh merge puts every upcoming Play Next pin, so a queue refreshed twice
- * stays the same (R2). Otherwise it never plays, and its pin is never consumed (round 19).
+ * Placements the listener passed by (a later Up Next entry was started) come back, or they
+ * would never play and their pins would never be consumed (round 19). A Play Next pin plays
+ * right after the current one, after the Play Next entries already there: that is where the
+ * refresh merge puts every upcoming Play Next pin, so a queue refreshed twice stays the same
+ * (R2). A passed Add to Queue entry comes back at the very end, in its old order (Gemini I50).
+ * Only entries that can still play and are not already ahead move: a rerun changes nothing.
  */
 export function returnPassedPins(
   queue: readonly string[],
@@ -169,15 +172,17 @@ export function returnPassedPins(
 ): string[] {
   const at = queue.indexOf(currentId);
   const ahead = new Set(queue.slice(at + 1));
-  const passedPins = queue
-    .slice(0, Math.max(at, 0))
-    .filter((id) => placements.playNext.has(id) && !ahead.has(id) && canPlay(id));
-  if (passedPins.length === 0) return queue.slice();
-  const moved = new Set(passedPins);
+  const passed = queue.slice(0, Math.max(at, 0)).filter((id) => !ahead.has(id) && canPlay(id));
+  const passedPins = passed.filter((id) => placements.playNext.has(id));
+  const passedAppended = passed.filter(
+    (id) => placements.appended.has(id) && !placements.playNext.has(id)
+  );
+  if (passedPins.length === 0 && passedAppended.length === 0) return queue.slice();
+  const moved = new Set([...passedPins, ...passedAppended]);
   const rest = queue.filter((id) => !moved.has(id));
   let insertAt = rest.indexOf(currentId) + 1;
   while (insertAt < rest.length && placements.playNext.has(rest[insertAt])) insertAt++;
-  return [...rest.slice(0, insertAt), ...passedPins, ...rest.slice(insertAt)];
+  return [...rest.slice(0, insertAt), ...passedPins, ...rest.slice(insertAt), ...passedAppended];
 }
 
 /**
@@ -244,16 +249,17 @@ function isAdvanceTarget(
   placements: QueuePlacements
 ): boolean {
   if (isListenerChoice(input, episode, placements)) return true;
-  if (input.wrapped && !input.unplayedOnlyIds?.has(episode.id)) {
+  const unplayedOnly = input.unplayedOnlyIds?.has(episode.id) === true;
+  if (input.wrapped && !unplayedOnly) {
     return isLoopTarget(episode) && staysInPlaylist(input, episode);
   }
-  return !episode.isPlayed && !episode.isArchived;
+  const list = { playlist: input.activePlaylist, unplayedOnly, nowMs: input.nowMs };
+  return playsAppPickedEntry(episode, list);
 }
 
 /**
- * A wrap replays a smart playlist's entry only while it still matches the playlist's rules
- * apart from play status (round 16): a deleted download stays out of the Downloaded list, as on
- * base. Manual playlists and show queues have no rules to match.
+ * A wrap replays a smart playlist's entry only while it matches the rules apart from play status
+ * (round 16), so a deleted download stays out of Downloaded. Manual lists and show queues pass.
  */
 function staysInPlaylist(input: NextEpisodeInput, episode: Episode): boolean {
   const playlist = input.activePlaylist;
