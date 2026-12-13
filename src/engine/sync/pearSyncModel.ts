@@ -150,7 +150,22 @@ export function formatPearKeyDisplay(syncKey: string): string {
   return `${syncKey.slice(0, 8)}-${syncKey.slice(8, 16)}…${syncKey.slice(-8)}`;
 }
 
-function hasUserEpisodeState(ep: Episode): boolean {
+/**
+ * A show's membership time: the later of this device's subscribe time and a peer's later
+ * (re-)subscribe. It guards membership against an older tombstone from a third peer. The
+ * "Newest only" backlog line reads `subscribedAt` alone, so a peer never moves it.
+ */
+export function membershipSubscribedAt(
+  pod: Pick<Podcast, 'subscribedAt' | 'peerSubscribedAt'>
+): number {
+  return Math.max(pod.subscribedAt || 0, pod.peerSubscribedAt || 0);
+}
+
+/**
+ * An episode whose state syncs and backs up. A Mark Unplayed on an older episode leaves only
+ * its revision behind, so a revision alone counts. The local queue touch does not.
+ */
+export function hasUserEpisodeState(ep: Episode): boolean {
   return (
     ep.positionMs > 0 ||
     ep.isPlayed ||
@@ -189,7 +204,9 @@ export function buildLocalPearSnapshot(params: {
     const { hasPassword: _omit, ...safeSettings } = pod.settings;
     // Untouched defaults keep revision 0 so they never beat another device's real edits.
     const settingsUpdatedAt = pod.updatedAt ?? 0;
-    const updatedAt = Math.max(settingsUpdatedAt, pod.subscribedAt || 0);
+    // Peers read this as the subscribe time, as before the backlog line and membership split.
+    const subscribedAt = membershipSubscribedAt(pod);
+    const updatedAt = Math.max(settingsUpdatedAt, subscribedAt);
     const existing = subscriptions[clean];
     if (!existing || updatedAt >= existing.updatedAt) {
       subscriptions[clean] = {
@@ -198,7 +215,7 @@ export function buildLocalPearSnapshot(params: {
         title: pod.title,
         updatedAt,
         settingsUpdatedAt,
-        subscribedAt: pod.subscribedAt || 0,
+        subscribedAt,
         settings: safeSettings,
       };
     }

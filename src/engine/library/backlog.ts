@@ -75,6 +75,25 @@ export function buildBacklogIndex(
   return { newestAtSubscribeByPodcastId: out };
 }
 
+/**
+ * Subscribe times for a show whose backlog starts at an earlier `anchor` (a gPodder add
+ * found after the previous sync). The line moves back only when every episode has a real
+ * date and one is at or before the anchor. An undated episode lists at its fetch time, after
+ * any anchor, so it would count as new; with no episode at or before the anchor, none marks
+ * the line and every one would count. Membership keeps the subscribe time, so an older Pear
+ * tombstone cannot remove the show.
+ */
+export function anchoredSubscribeTimes(
+  subscribedAt: number,
+  anchor: number | undefined,
+  episodes: readonly Pick<Episode, 'pubDate'>[]
+): Pick<Podcast, 'subscribedAt' | 'peerSubscribedAt'> {
+  if (anchor === undefined || !(anchor > 0) || anchor >= subscribedAt) return { subscribedAt };
+  const allDated = episodes.every((episode) => episode.pubDate > 0);
+  const marksLine = allDated && episodes.some((episode) => episode.pubDate <= anchor);
+  return marksLine ? { subscribedAt: anchor, peerSubscribedAt: subscribedAt } : { subscribedAt };
+}
+
 const indexCache = new WeakMap<readonly Episode[], WeakMap<object, BacklogIndex>>();
 
 /** One index per library snapshot, shared by every list, row and store decision. */
@@ -94,15 +113,30 @@ export function getBacklogIndex(
   return index;
 }
 
-/** Playing, starring, downloading, bookmarking or marking an episode makes it count again. */
+/**
+ * Playing, starring, downloading, bookmarking, marking or queuing an episode makes it count
+ * again.
+ */
 function hasListenerTouch(episode: Episode): boolean {
   return (
     episode.positionMs > 0 ||
     episode.isStarred ||
     episode.downloadStatus !== 'not_downloaded' ||
     episode.bookmarks.length > 0 ||
-    (episode.updatedAt ?? 0) > 0
+    (episode.updatedAt ?? 0) > 0 ||
+    (episode.listenerTouchedAt ?? 0) > 0
   );
+}
+
+/**
+ * Queuing an episode keeps it in Unplayed after it leaves Up Next, like a star. The mark is
+ * local; the sync revision stays as it is, so the queue never beats a peer's played state.
+ * Only a played or already queue-marked episode comes back as is: a download can be deleted
+ * and Undo can restore an old revision, so those touches do not last.
+ */
+export function withQueueTouch(episode: Episode, nowMs: number): Episode {
+  if (episode.isPlayed || (episode.listenerTouchedAt ?? 0) > 0) return episode;
+  return { ...episode, listenerTouchedAt: nowMs };
 }
 
 export function isBacklogEpisode(episode: Episode, index: BacklogIndex): boolean {

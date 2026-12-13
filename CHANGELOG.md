@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Now-playing bar**: The now-playing bar no longer shows twice when you go back from a playlist or show, and it now sits above a screen's bottom toolbar, as it does above the tab bar.
 - **Smart Speed word clipping**: Smart Speed now returns to normal speed on the first sound louder than the pause, so soft word starts and quiet speakers are no longer sped up. The silence level now adapts to each episode's room tone and speech level, and never trims more than before. Speech also returns to normal speed if Smart Speed stops getting audio levels, the player refuses a speed change, the stream buffers, or playback stops.
+- **"Newest only" keeps episodes you queue**: An older episode you add with Play Next or Add to Queue now stays in Unplayed, even after you take it out of Up Next. This applies on the device where you queued it.
+- **Device Sync no longer moves your Newest only start**: When you subscribe again to a show on another device, this device keeps its own start point for older episodes. Start points that sync already moved stay as they are.
+- **gPodder shows start at your last sync**: A show added on another gPodder or Nextcloud client now starts Newest only at your previous sync, so episodes published since then count as unplayed. Your first sync still imports your library with only each show's newest episode unplayed.
+- **Restored shows stay quiet**: A show restored without its episodes no longer archives or announces its whole back catalogue on its first refresh. A cloud restore no longer downloads episodes you already played.
 
 ## [1.0.1] - 2026-12-10
 

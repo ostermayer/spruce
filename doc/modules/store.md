@@ -66,7 +66,7 @@ Module-level variables coordinate async work outside React state:
 | `cloudBackupDebounceTimer`, `cloudBackupWriteChain`, `cloudBackupRestoreInFlight` | Debounced snapshot writes (1.5 s). |
 | Smart Skip caches (`smartSkipCachedSegments`, `dismissedSmartSkipKeys`, ...) | Avoid recomputing ad segments on every tick. |
 
-Helper closures inside `create()`: `raisePeerSubscribedAt`, `recordLog`, `scheduleSessionSave`, `schedulePearSnapshotPush`, `persistCloudBackupSnapshotNow`, `scheduleCloudBackupSnapshot`, `backfillPodcastArtworkAsync`, `backfillPodcastValueBlockAsync`, `enqueueGPodderAction`, `flushListeningStats`, `commitCurrentPositionToEpisodesList`, `syncAppIconBadge`, `pauseActiveDownloadsBackToQueue`, `applyRemotePearSnapshot`, `triggerPineNotesCapture`, `flushSmartSpeedSaved`, `getSmartSkipSegmentsForEpisode`, `restoreNotesCreditKeyFromSnapshot`, `syncSmartSkipPlaybackState`, `pauseActiveStreamForWifiPolicy`, `resolveNextEpisodeSelection`, `handleEpisodeCompleted`.
+Helper closures inside `create()`: `raisePeerSubscribedAt`, `raisePeerMembership`, `startInitialSubscribeDownloads`, `touchQueuedEpisode`, `recordLog`, `scheduleSessionSave`, `schedulePearSnapshotPush`, `persistCloudBackupSnapshotNow`, `scheduleCloudBackupSnapshot`, `backfillPodcastArtworkAsync`, `backfillPodcastValueBlockAsync`, `enqueueGPodderAction`, `flushListeningStats`, `commitCurrentPositionToEpisodesList`, `syncAppIconBadge`, `pauseActiveDownloadsBackToQueue`, `applyRemotePearSnapshot`, `triggerPineNotesCapture`, `flushSmartSpeedSaved`, `getSmartSkipSegmentsForEpisode`, `restoreNotesCreditKeyFromSnapshot`, `syncSmartSkipPlaybackState`, `pauseActiveStreamForWifiPolicy`, `resolveNextEpisodeSelection`, `handleEpisodeCompleted`.
 
 The store registers two `audioController` listeners at creation (`setSmartSpeedListener`, `setStatusListener`) and the Pear listeners (`pearSyncClient.setListeners`). See [playback.md](playback.md) and [sync.md](sync.md).
 
@@ -76,8 +76,8 @@ Write pattern for most actions: compute the new row, `await PineDatabase.<narrow
 
 | Module | Store call sites |
 |---|---|
-| `library/backlog.ts` | `syncAppIconBadge`, `toggleEpisodePlayed`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed` (also used by `evaluatePlaylist` and auto-download) |
-| `library/libraryEdits.ts` | `setEpisodePlayed`, the bulk marks, `dismissEpisode`, `undoDismissEpisode`, playlist cleanup on delete, imported-media container creation |
+| `library/backlog.ts` | `syncAppIconBadge`, `toggleEpisodePlayed`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed`, `touchQueuedEpisode` (Play Next, Add to Queue), `subscribeToFeed` (`anchoredSubscribeTimes`) (also used by `evaluatePlaylist` and auto-download) |
+| `library/libraryEdits.ts` | `setEpisodePlayed`, the bulk marks, `dismissEpisode`, `undoDismissEpisode`, playlist cleanup on delete, imported-media container creation, `refreshPodcast` (live settings), `raisePeerSubscribedAt` (`withPeerSubscribedAt`, `boundedLearnedTime`), backup restores (`restoredShowAnchors`) |
 | `playback/queueSelection.ts` | `resolveNextEpisodeSelection`, `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `playEpisode`, `initialize` (restore queue edits) |
 | `playback/startPosition.ts` | `playEpisode` (`resolveStartPositionMs`), the status listener (`correctSkipIntroStart`) |
 | `playback/playbackTransitions.ts` | `togglePlayPause` (clip end, Resume-Back), the status listener (outside pauses), load commit, `setEpisodePlayed` (`isListenedForNotes`) |
@@ -85,7 +85,7 @@ Write pattern for most actions: compute the new row, `await PineDatabase.<narrow
 | `downloads/retentionRules.ts` | auto-download after refresh, `previewRetentionCleanup`, retention cleanup |
 | `notes/archivePlayback.ts` | `playArchivedEpisode`, stream error recovery, session-only guards (no stats, no position, no download) |
 | `sync/pearApply.ts`, `sync/libraryState.ts`, `sync/pendingEpisodeStates.ts` | `applyRemotePearSnapshot`, `unsubscribeFromPodcast`, snapshot builders, refresh and subscribe (pending states) |
-| `sync/gpodderSync.ts`, `sync/gpodderCredentials.ts` | `syncWithGPodder`, `toggleEpisodePlayed` and bulk marks (state actions), gPodder settings |
+| `sync/gpodderSync.ts`, `sync/gpodderCredentials.ts` | `syncWithGPodder` (`gpodderAddSubscribedAt` and `planAnchoredRemoteAdds` for remote adds), `toggleEpisodePlayed` and bulk marks (state actions), gPodder settings |
 | `storage/cloudBackupModel.ts` | `restoreFromCloudBackupSnapshot` (`shouldAdoptRestoredCreditKey`) |
 
 ## Models (`src/models/types.ts`)

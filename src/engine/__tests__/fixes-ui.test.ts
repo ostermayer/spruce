@@ -42,6 +42,7 @@ import {
   countsAsUnplayed,
   isBacklogEpisode,
   nextPlayedForToggle,
+  withQueueTouch,
 } from '../library/backlog';
 import { applyBulkPlayedState } from '../library/libraryEdits';
 import { createBuiltInPlaylists, evaluatePlaylist } from '../playlists/smartPlaylistEngine';
@@ -524,6 +525,40 @@ describe('X07 Newest only: a new subscription counts only its newest episode as 
     assert.equal(nextPlayedForToggle(older, true), false);
     assert.equal(nextPlayedForToggle(newest, false), true);
     assert.equal(nextPlayedForToggle({ isPlayed: true }, false), false);
+  });
+
+  it('counts a queued back-catalogue episode as unplayed, without a sync revision', () => {
+    const queued = withQueueTouch(older, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(queued.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(queued.updatedAt, older.updatedAt);
+    assert.equal(isBacklogEpisode(queued, index), false);
+    assert.equal(countsAsUnplayed(queued, index), true);
+  });
+
+  it('marks a queued episode once, and never a played one', () => {
+    const played = { ...older, isPlayed: true };
+    assert.equal(withQueueTouch(played, SUBSCRIBED_AT + DAY_MS), played);
+    const queued = withQueueTouch(older, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(withQueueTouch(queued, SUBSCRIBED_AT + 2 * DAY_MS), queued);
+    // A download can be deleted, so a downloaded episode still takes the lasting mark.
+    const downloaded = { ...older, downloadStatus: 'downloaded' as const };
+    const queuedDownload = withQueueTouch(downloaded, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(queuedDownload.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+  });
+
+  it('a queued episode leaves the newest-at-subscribe episode as it was', () => {
+    const queued = withQueueTouch(oldest, SUBSCRIBED_AT + DAY_MS);
+    const after = buildBacklogIndex([show], [newest, older, queued, later]);
+    assert.deepEqual(
+      after.newestAtSubscribeByPodcastId.get('show'),
+      index.newestAtSubscribeByPodcastId.get('show')
+    );
+    assert.equal(isBacklogEpisode(older, after), true);
+  });
+
+  it('Mark on a queued back-catalogue episode marks it played', () => {
+    const queued = withQueueTouch(older, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(nextPlayedForToggle(queued, isBacklogEpisode(queued, index)), true);
   });
 
   it('counts back-catalogue episodes in the Mark Unplayed confirmation', () => {

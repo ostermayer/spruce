@@ -9,7 +9,9 @@ Keep several devices of one user in step without a Spruce server (Pear / Holepun
 
 ## Revisions
 
-Every synced record carries a revision (`updatedAt`, wall-clock ms). Untouched records keep revision 0, so they never beat another device's real edits: schema v5 stores `updatedAt = 0` for episodes the listener never touched, and untouched podcast settings also stay at 0 (see [storage.md](storage.md)). A subscription's membership revision is `max(settings revision, subscribedAt)`; its settings follow their own revision (`settingsUpdatedAt`).
+Every synced record carries a revision (`updatedAt`, wall-clock ms). Untouched records keep revision 0, so they never beat another device's real edits: schema v5 stores `updatedAt = 0` for episodes the listener never touched, and untouched podcast settings also stay at 0 (see [storage.md](storage.md)). A subscription's membership revision is `max(settings revision, membershipSubscribedAt)`; its settings follow their own revision (`settingsUpdatedAt`). `membershipSubscribedAt` is the later of this device's `subscribedAt` (the "Newest only" backlog line) and `peerSubscribedAt` (a peer's later re-subscribe, or the add time of a gPodder show whose backlog starts earlier; schema v7). Only membership reads `peerSubscribedAt` (ADR-040). Backup exports carry it, and a restore keeps a valid value (`restoredPeerSubscribedAt`).
+
+Local only, never synced: an episode's `listenerTouchedAt` (queued on this device, schema v6). An episode touched only that way stays out of Pear snapshots, gPodder actions and backups.
 
 ## Pear P2P sync
 
@@ -21,7 +23,8 @@ Every synced record carries a revision (`updatedAt`, wall-clock ms). Untouched r
 | `parsePearPairingInput(input)` | Accepts a raw key (spaces and dashes ignored) or a `spruce://`, `spruce-sync://`, `pine://` or `pine-sync://` link. Throws on anything else. |
 | `formatPearPairingLink(key)` | `spruce://pair?key=<key>` |
 | `formatPearKeyDisplay(key)` | Shortened display form |
-| `buildLocalPearSnapshot({ deviceId, podcasts, episodes, playlists, tombstones })` | `PearSyncSnapshot` (`version: 1`) with subscriptions keyed by normalized feed URL, episode states (touched episodes only), playlists and tombstones. Caps episode records at 2500, newest revision first (`MAX_SYNCED_EPISODE_RECORDS`). |
+| `buildLocalPearSnapshot({ deviceId, podcasts, episodes, playlists, tombstones })` | `PearSyncSnapshot` (`version: 1`) with subscriptions keyed by normalized feed URL, episode states (touched episodes only), playlists and tombstones. Each subscription sends `membershipSubscribedAt` as its `subscribedAt`, the same value older builds sent. Caps episode records at 2500, newest revision first (`MAX_SYNCED_EPISODE_RECORDS`). |
+| `membershipSubscribedAt(podcast)` | `max(subscribedAt, peerSubscribedAt)`: the subscribe time membership uses (snapshot and the store's unsubscribe guard). Never the backlog line. |
 | `mergePearSnapshots(local, remote)` | Deterministic last-write-wins merge. Equal revisions are broken by comparing canonical JSON, so both peers pick the same winner. Returns `PearMergeResult`: `feedsToSubscribe` (with `subscribedAt`), `feedsToUnsubscribe`, `podcastSettingsToUpdate`, `subscribedAtToRaise`, `episodeStatesToApply`, `playlistsToUpsert`, `playlistIdsToDelete`, `mergedTombstones`, `changed`. |
 | `mergeBookmarks(a, b, deletedBookmarks)` | Union by id minus deleted bookmarks. |
 | Types | `PearSubscriptionRecord`, `PearEpisodeStateRecord`, `PearPlaylistRecord`, `PearSyncTombstones`, `PearSyncSnapshot`, `PearMergeResult` |
@@ -64,7 +67,7 @@ UI-to-worklet commands: `start`, `push_snapshot`, `request_sync`, `stop`. Workle
 - `createPearSyncGroup` generates a key, stores it with `SecureSecrets.setPearSyncKey`, sets `settings.pearSync.enabled` and `hasSyncKey`, and starts the client.
 - `joinPearSyncGroup(keyOrLink)` parses the input and does the same with the given key.
 - Mutations call `schedulePearSnapshotPush()` (900 ms debounce).
-- `applyRemotePearSnapshot` runs `mergePearSnapshots`, subscribes or unsubscribes feeds, raises `subscribedAt` where a peer re-subscribed later, applies settings, episode states and playlists with the rules above, and saves merged tombstones. Merges are serialized on `pearMergeChain`.
+- `applyRemotePearSnapshot` runs `mergePearSnapshots`, subscribes or unsubscribes feeds, raises `peerSubscribedAt` where a peer re-subscribed later (`raisePeerSubscribedAt`: `raiseMembershipRowFirst` writes the bounded time (`boundedLearnedTime`) to `PineDatabase.patchPodcastPeerSubscribedAt` first and to the live record with `withPeerSubscribedAt` only after the write lands, so a failed write leaves both as they were and the next merge raises again; then `schedulePearSnapshotPush`, also for the raises saved before a failed one, so a third peer holding an older tombstone learns the newer time; `subscribedAt` stays), applies settings, episode states and playlists with the rules above, and saves merged tombstones. A tombstone unsubscribes a show only when it is newer than `membershipSubscribedAt`, read live in `unsubscribeFromPodcast` with no await before the removal. Merges are serialized on `pearMergeChain`.
 - `leavePearSyncGroup` stops the client, deletes the local Pear store and deletes the key.
 
 ## gPodder / Nextcloud (`gpodderSync.ts`, `gpodderCredentials.ts`)
@@ -79,6 +82,9 @@ UI-to-worklet commands: `start`, `push_snapshot`, `request_sync`, `stop`. Workle
 | `selectLatestStateActions`, `applyRemoteActions` | The newest remote `play` / `new` action per episode wins. Actions for episodes not fetched yet come back as `unmatched` and wait as pending states. |
 | `pruneAcknowledgedActions` | Removes only the rows the server accepted; a newer row with the same id stays queued. |
 | `planRemoteAdds` | Remote subscriptions to add, minus local unsubscribes still waiting to upload. |
+| `gpodderAddSubscribedAt(account, nowMs)` | Where a remote add starts its "Newest only" backlog: `lastSyncedAt` for an incremental pull (`lastSubscriptionsTimestamp` and `lastSyncedAt` finite times above 0, `lastSyncedAt <= nowMs`), else undefined ("now"; the first pull is a library import). `applyGPodderRemoteAdds` reads it before the sync saves its cursors. `subscribeToFeed` takes it as `backlogAnchor` and applies `anchoredSubscribeTimes` (see [library.md](library.md)): membership stays at the subscribe time. The first automatic downloads still pick as a fresh subscribe (`selectInitialSubscribeDownloads`), so the anchor never widens them. |
+| `GPodderPendingAdd`, `planAnchoredRemoteAdds(pendingAdds, pulledAdds, removed, localRemoved, currentAnchor)`, `withBacklogAnchors(planned, pendingAdds, currentAnchor)` | `planRemoteAdds` with each planned add's backlog anchor: a retry keeps the anchor stored with it; a new add, a retry that a local unsubscribe cancelled and then pulled again, or an entry in the URL-only format, takes the current one. An add tried with no anchor (an import) stores its try time, so a retry starts there. |
+| `serializeGPodderPendingAdds`, `parseGPodderPendingAdds` | The `gpodder_pending_adds` value: `{ identity, urls, anchors }`. `urls` stays a plain list, so older builds still read it; the URL-only format they wrote parses with no anchors. |
 | `createSingleFlight` | `syncWithGPodder` joins a run already in flight instead of starting a second one. |
 | `bindGPodderSecret`, `unlockGPodderSecret`, `resolveGPodderCredential`, `isSameGPodderIdentity` | A stored password is bound to the server and user it was saved for. Changing either never sends the old password to another server; the stale secret is deleted. |
 | Types | `GPodderSubscriptionDelta`, `GPodderRemoteEpisodeAction`, `GPodderSyncResult` |
@@ -95,7 +101,7 @@ States that arrive before their episode exists locally: restored backup states f
 
 ## Full JSON backup
 
-`serializePineBackup(settings, podcasts, episodes, playlists)` and `parsePineBackup(json)` produce and validate `PineBackupPayload` (`schemaVersion: 1`); `summarizePineBackup` feeds the restore confirmation. `parsePineBackup` validates the whole payload before the store changes anything. `backupValidation.ts` (`normalizeBackupSettings`, `normalizeBackupPodcast`, `normalizeBackupPlaylist`, `normalizeBackupEpisodeState`) normalizes every record against the app defaults, so a partial or hand-edited backup cannot stop a restore half way or store a wrong-typed setting. Store actions: `exportFullBackupJson`, `importFullBackupJson`. Secrets are never included.
+`serializePineBackup(settings, podcasts, episodes, playlists)` and `parsePineBackup(json)` produce and validate `PineBackupPayload` (`schemaVersion: 1`); `summarizePineBackup` feeds the restore confirmation. `parsePineBackup` validates the whole payload before the store changes anything. `backupValidation.ts` (`normalizeBackupSettings`, `normalizeBackupPodcast`, `normalizeBackupPlaylist`, `normalizeBackupEpisodeState`) normalizes every record against the app defaults, so a partial or hand-edited backup cannot stop a restore half way or store a wrong-typed setting. Store actions: `exportFullBackupJson`, `importFullBackupJson`. Secrets are never included. As in the cloud backup, episode states carry their revision (`updatedAt`). `parsePineBackup` keeps it only when it is a finite time above 0 and at most one day past now; otherwise, and for an older export without it, the restore uses the restore time. Restored states still waiting for their episode are exported by `pendingRestoreStates` with that given revision when their own is missing (JSON and cloud). Both exports write shows through `backupPodcastRecord` (`backupValidation.ts`): a normalized feed URL, no password flag, and no local-only `awaitingFirstEpisodes`. Imported media never go into a backup or come out of one: both exports leave out live and pending states at `IMPORTED_MEDIA_FEED_URL` (`isImportedMediaFeedUrl` in `formatters.ts`), and `normalizeRestoredStates` drops them, so a restore neither applies them nor keeps them pending.
 
 ## Edge cases
 
@@ -103,13 +109,16 @@ States that arrive before their episode exists locally: restored backup states f
 - Pear uses wall-clock revisions. A device with a wrong clock can win or lose merges it should not.
 - Episodes are matched across devices by normalized feed URL plus GUID, not by local ids.
 - More than 2500 touched episode records: only the newest revisions sync.
-- A Pear peer can raise `subscribedAt`, which moves the "Newest only" backlog line forward (see [library.md](library.md)).
-- Subscriptions added by gPodder and by a full JSON backup restore start their backlog at "now".
+- A Pear peer's later re-subscribe raises `peerSubscribedAt` only, so it never moves this device's "Newest only" line (see [library.md](library.md)). Lines that peers moved before schema v7 are not repaired.
+- A show added by an incremental gPodder pull starts its backlog at the previous gPodder sync when every episode is dated and one is from before then; otherwise, and for the first pull, at the subscribe time. Its membership time is the subscribe time, so a Pear tombstone dated after the previous gPodder sync cannot remove it. A retried add keeps its first anchor.
+- gPodder and Pear subscription changes share no clock. A stale gPodder add can subscribe again to a show unsubscribed through Pear, and a stale gPodder remove can remove a newer subscription. This is unchanged by ADR-040 (see [../roadmap.md](../roadmap.md)).
+- JSON and cloud backups share one episode filter (`hasUserEpisodeState` in `pearSyncModel.ts`), so both keep an explicit Mark Unplayed.
+- Backup exports (JSON and cloud) carry `peerSubscribedAt`. A restore keeps it when it is finite, above 0, at least `subscribedAt`, and at most one day past the restore (`restoredPeerSubscribedAt` in `backupValidation.ts`, used by `normalizeBackupPodcast`, `restoredShowAnchors` and the cloud restore's fallback record for a feed that cannot be fetched); otherwise it drops it.
 - Restore is an authoritative replace and stamps restored states as newest, so they spread to Pear peers (E17, open decision).
 - `leavePearSyncGroup` deletes the local Corestore data; peers keep theirs.
 
 ## Tests
 
-- `src/engine/__tests__/sync.test.ts`: sync revisions (E01, E14), Pear apply (E03 to E05, E11, E13), live playback position (E06), gPodder apply and payload (E07 to E10, E12, E15, E21, E23), gPodder credentials (UI-01), backup and restore (E02, E16, E19, E25, UI-06), unsubscribe (E43, E88), feed parsing, bounded fetch.
+- `src/engine/__tests__/sync.test.ts`: sync revisions (E01, E14; a queue-only touch stays out of the snapshot), Pear apply (E03 to E05, E11, E13; the membership and backlog-line split), live playback position (E06), gPodder apply and payload (E07 to E10, E12, E15, E21, E23; the remote-add backlog anchor, its membership time and its pending format), gPodder credentials (UI-01), backup and restore (E02, E16, E19, E25, UI-06), unsubscribe (E43, E88), feed parsing, bounded fetch, schema v6 and v7 on `node:sqlite`.
 - `src/engine/__tests__/engine.test.ts`: "Pear / Holepunch Zero-Server P2P Sync CRDT Model" and the backup and gPodder URL cases.
 - `pearSyncClient.ts` and `workers/pear-sync.js` have no automated tests.

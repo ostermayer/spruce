@@ -1075,13 +1075,15 @@ describe('edits apply onto the live record (round 4 E2, E3, E4)', () => {
   });
 
   it('a restored show keeps its subscribe time and settings revision', () => {
-    assert.deepEqual(restoredShowAnchors({ subscribedAt: NOW, updatedAt: NOW + 5 }), {
+    assert.deepEqual(restoredShowAnchors({ subscribedAt: NOW, updatedAt: NOW + 5 }, NOW), {
       remoteSubscribedAt: NOW,
+      remotePeerSubscribedAt: undefined,
       remoteUpdatedAt: NOW + 5,
     });
     // Untouched defaults keep revision 0, so they never beat another device's real edits.
-    assert.deepEqual(restoredShowAnchors({ subscribedAt: 0, updatedAt: 0 }), {
+    assert.deepEqual(restoredShowAnchors({ subscribedAt: 0, updatedAt: 0 }, NOW), {
       remoteSubscribedAt: undefined,
+      remotePeerSubscribedAt: undefined,
       remoteUpdatedAt: 0,
     });
   });

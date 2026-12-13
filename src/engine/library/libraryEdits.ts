@@ -13,6 +13,8 @@ import {
   Podcast,
   PodcastOverrideSettings,
 } from '../../models/types';
+import { MAX_TIME_AHEAD_MS, restoredPeerSubscribedAt } from '../sync/backupValidation';
+import { membershipSubscribedAt } from '../sync/pearSyncModel';
 
 /** How long the swipe-Delete Undo stays on screen before the file is deleted. */
 export const DISMISS_UNDO_WINDOW_MS = 5_000;
@@ -142,22 +144,108 @@ export function withPodcastSettingsPatch(
 }
 
 /**
- * A refresh owns the feed's fields; the settings, their revision and the subscribe time stay
- * as they are live, so a settings edit made during the refresh's writes survives. Returns
- * the refreshed record itself when nothing changed meanwhile.
+ * A refresh owns the feed's fields; the settings, their revision and the subscribe times stay
+ * as they are live, so a settings edit or a peer's re-subscribe made during the refresh's
+ * writes survives. Returns the refreshed record itself when nothing changed meanwhile.
  */
 export function withLiveShowSettings(refreshed: Podcast, live: Podcast): Podcast {
   const unchanged =
     refreshed.settings === live.settings &&
     refreshed.updatedAt === live.updatedAt &&
-    refreshed.subscribedAt === live.subscribedAt;
+    refreshed.subscribedAt === live.subscribedAt &&
+    refreshed.peerSubscribedAt === live.peerSubscribedAt;
   if (unchanged) return refreshed;
   return {
     ...refreshed,
     settings: live.settings,
     updatedAt: live.updatedAt,
     subscribedAt: live.subscribedAt,
+    peerSubscribedAt: live.peerSubscribedAt,
   };
+}
+
+/**
+ * A peer's later (re-)subscribe time raises membership only, so this device's "Newest only"
+ * line stays where it was. Returns the show itself when `at` is not newer.
+ */
+export function withPeerSubscribedAt(podcast: Podcast, at: number): Podcast {
+  if (!(at > membershipSubscribedAt(podcast))) return podcast;
+  return { ...podcast, peerSubscribedAt: at };
+}
+
+/** The only fields a restore's fallback artwork writes. */
+export type ArtworkPatch = { artworkUrl: string; artworkUpdatedAt: number };
+
+/**
+ * A restore's fallback artwork for a show here without any, read from the live record. Only
+ * the artwork fields: applied to the live record after the write, it cannot put back a
+ * first-episode mark cleared or a membership raised while the write ran.
+ */
+export function restoredArtworkPatch(
+  live: Podcast | undefined,
+  artworkUrl: string,
+  nowMs: number
+): ArtworkPatch | undefined {
+  if (!live || live.artworkUrl || !artworkUrl) return undefined;
+  return { artworkUrl, artworkUpdatedAt: nowMs };
+}
+
+const MEMBERSHIP_NOT_SAVED = 'MembershipNotSaved';
+
+/** True for the failure `raiseMembershipRowFirst` reports: the show stays as it was. */
+export function isMembershipNotSaved(error: unknown): boolean {
+  return error instanceof Error && error.name === MEMBERSHIP_NOT_SAVED;
+}
+
+/**
+ * Raises a show's membership to a later learned time (bounded); its backlog line stays. The
+ * row first, then memory: a failed write leaves both as they were, so a retry raises again,
+ * and the caller gets a `MembershipNotSaved` error. True when it raised.
+ */
+export async function raiseMembershipRowFirst(
+  podcast: Podcast | undefined,
+  learnedAt: number | undefined,
+  nowMs: number,
+  io: { writeRow: (at: number) => Promise<void>; applyLive: (at: number) => void }
+): Promise<boolean> {
+  const at = boundedLearnedTime(learnedAt, nowMs);
+  if (!podcast || withPeerSubscribedAt(podcast, at) === podcast) return false;
+  try {
+    await io.writeRow(at);
+  } catch {
+    const error = new Error('Could not save a show membership time.');
+    error.name = MEMBERSHIP_NOT_SAVED;
+    throw error;
+  }
+  io.applyLive(at);
+  return true;
+}
+
+/**
+ * The HTTP validators a refresh sends. None when the refresh bypasses the cache, and none while
+ * the row waits for its first episodes: a 304 would leave a restored show empty.
+ */
+export function refreshValidators(
+  podcast: Pick<Podcast, 'etag' | 'lastModified' | 'awaitingFirstEpisodes'>,
+  bypassConditionalCache: boolean
+): { etag?: string; lastModified?: string } {
+  if (bypassConditionalCache || podcast.awaitingFirstEpisodes) return {};
+  return { etag: podcast.etag, lastModified: podcast.lastModified };
+}
+
+/**
+ * What a refresh announces and sends to the Archive for its new episodes. The first stored
+ * episodes of a show (a row saved without them: a subscribe cut short, an offline restore) are
+ * its back catalogue, as on a fresh subscribe: no notification and no per-episode Archive. A
+ * downloaded episode is still archived by the download path.
+ */
+export function refreshNewEpisodeEffects(
+  newEpisodes: readonly Episode[],
+  isFirstEpisodeStore: boolean,
+  notificationsEnabled: boolean
+): { notify: boolean; archive: Episode[] } {
+  if (isFirstEpisodeStore) return { notify: false, archive: [] };
+  return { notify: notificationsEnabled && newEpisodes.length > 0, archive: [...newEpisodes] };
 }
 
 /**
@@ -187,15 +275,55 @@ export function withPlaylistPatch(
 }
 
 /**
- * A show restored from a backup keeps its original subscribe time, so "Newest only" stays
- * anchored to it, and its settings revision, so untouched defaults (revision 0) never beat
- * another device's real edits.
+ * A subscribe or membership time learned from elsewhere, bounded: a time more than a day
+ * ahead is a wrong clock, so it counts as a day ahead. 0 (no time) when it is missing, not
+ * finite, or 0 or less.
  */
-export function restoredShowAnchors(show: Pick<Podcast, 'subscribedAt' | 'updatedAt'>): {
+export function boundedLearnedTime(at: number | undefined, nowMs: number): number {
+  if (at === undefined || !Number.isFinite(at) || at <= 0) return 0;
+  return Math.min(at, nowMs + MAX_TIME_AHEAD_MS);
+}
+
+/**
+ * The membership a subscribe learns for a show already here: the later of the learned subscribe
+ * time and membership time, both bounded. A backup from before v7, and a Pear peer, send only a
+ * subscribe time, and it is a membership time too. Undefined when neither is valid.
+ */
+export function learnedMembershipTime(
+  remoteSubscribedAt: number | undefined,
+  remotePeerSubscribedAt: number | undefined,
+  nowMs: number
+): number | undefined {
+  const at = Math.max(
+    boundedLearnedTime(remoteSubscribedAt, nowMs),
+    boundedLearnedTime(remotePeerSubscribedAt, nowMs)
+  );
+  return at > 0 ? at : undefined;
+}
+
+/**
+ * A show restored from a backup keeps its original subscribe time, so "Newest only" stays
+ * anchored to it; its membership time, so an older Pear tombstone cannot remove it again;
+ * and its settings revision, so untouched defaults (revision 0) never beat another device's
+ * real edits.
+ */
+export function restoredShowAnchors(
+  show: Pick<Podcast, 'subscribedAt' | 'updatedAt' | 'peerSubscribedAt'>,
+  nowMs = Date.now()
+): {
   remoteSubscribedAt: number | undefined;
+  remotePeerSubscribedAt: number | undefined;
   remoteUpdatedAt: number | undefined;
 } {
-  return { remoteSubscribedAt: show.subscribedAt || undefined, remoteUpdatedAt: show.updatedAt };
+  return {
+    remoteSubscribedAt: show.subscribedAt || undefined,
+    remotePeerSubscribedAt: restoredPeerSubscribedAt(
+      show.peerSubscribedAt,
+      show.subscribedAt || 0,
+      nowMs
+    ),
+    remoteUpdatedAt: show.updatedAt,
+  };
 }
 
 export function removeEpisodeFromPlaylists(
