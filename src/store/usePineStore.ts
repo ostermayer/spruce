@@ -135,6 +135,7 @@ import {
   resolveNextEpisode,
   sanitizeQueueEdits,
 } from '../engine/playback/queueSelection';
+import { normalizeSmartSpeedLevel } from '../engine/playback/smartSpeedProfiles';
 import { correctSkipIntroStart, resolveStartPositionMs } from '../engine/playback/startPosition';
 import {
   classifyExternalTransition,
@@ -7602,6 +7603,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ...prev,
         ...patch,
         smartSpeedSavedSeconds: nextSavedSec,
+        // A cloud restore passes its stored settings through here unchecked.
+        smartSpeedLevel: normalizeSmartSpeedLevel(patch.smartSpeedLevel ?? prev.smartSpeedLevel),
         cloudBackup: patch.cloudBackup
           ? {
               settings: {

@@ -57,11 +57,15 @@ import {
   volumeFromAdjustment,
 } from '../utils/formatters';
 import { parseShowNotes } from '../utils/showNotesDocument';
+import { computePcmRms } from '../playback/pcmLevel';
+import { METER_STALL_MS, SilenceSampleDecision, SilenceTrimmer } from '../playback/silenceTrimmer';
+import { AdaptiveThreshold } from '../playback/silenceThreshold';
 import {
-  computePcmRms,
   computeTrimBoostRate,
-  SilenceTrimmer,
-} from '../playback/silenceTrimmer';
+  normalizeSmartSpeedLevel,
+  SMART_SPEED_PROFILES,
+} from '../playback/smartSpeedProfiles';
+import { normalizeBackupSettings } from '../sync/backupValidation';
 import {
   applySoftLimiter,
   computeBidirectionalAgcTargetDb,
@@ -152,6 +156,7 @@ import {
   getEpisodePlayStatus,
   Playlist,
   Podcast,
+  SmartSpeedLevel,
 } from '../../models/types';
 
 const SAMPLE_RSS = `<?xml version="1.0" encoding="UTF-8"?>
@@ -1141,78 +1146,583 @@ describe('Formatters, Security Scopes, HTML Links & Strictly Validated Backup', 
     assert.equal(formatSpeedFraction(0.75), '¾X');
     assert.equal(formatSpeedFraction(2.0), '2X');
   });
+});
 
-  it('Smart Speed preserves natural pauses, soft speech, and stereo panned guests, ignores empty frames, gently accelerates long dead air, wakes in 1 frame, and obeys dwell cooldown', () => {
-    const trimmer = new SilenceTrimmer();
-    trimmer.setEnabled(true);
-    trimmer.setLevel('gentle');
-    trimmer.setBaseRate(1.0);
+// ── Smart Speed (silenceTrimmer) ────────────────────────────────────────────
 
-    // Empty / buffering PCM frames MUST return null (never falsely treated as 0.0 silence!)
+const SMART_SPEED_LEVELS: readonly SmartSpeedLevel[] = ['gentle', 'balanced', 'strong'];
+/** The iOS meter polls the tap every 50 ms. */
+const METER_FRAME_MS = 50;
+const NORMAL_SPEECH_DB = -20;
+const NORMAL_ROOM_TONE_DB = -60;
+const NO_OP_DECISION: SilenceSampleDecision = {
+  nextRate: null,
+  seekForwardSec: 0,
+  isTrimming: false,
+  savedDeltaMs: 0,
+};
+
+function dbToRms(db: number): number {
+  return Math.pow(10, db / 20);
+}
+
+/** Feeds RMS frames to an enabled trimmer at base rate 1.0 on its own clock. */
+class SmartSpeedFeed {
+  nowMs = 0;
+  readonly trimmer = new SilenceTrimmer();
+
+  constructor(level: SmartSpeedLevel = 'gentle') {
+    this.trimmer.setEnabled(true);
+    this.trimmer.setLevel(level);
+    this.trimmer.setBaseRate(1.0);
+  }
+
+  frame(db: number, stepMs = METER_FRAME_MS): SilenceSampleDecision {
+    const out = this.trimmer.processRms(dbToRms(db), this.nowMs);
+    this.nowMs += stepMs;
+    return out;
+  }
+
+  run(db: number, durationMs: number, stepMs = METER_FRAME_MS): SilenceSampleDecision[] {
+    const out: SilenceSampleDecision[] = [];
+    for (let t = 0; t < durationMs; t += stepMs) out.push(this.frame(db, stepMs));
+    return out;
+  }
+
+  threshold(): number {
+    return this.trimmer.debugState().thresholdDb;
+  }
+}
+
+function lastOf(decisions: SilenceSampleDecision[]): SilenceSampleDecision {
+  return decisions[decisions.length - 1];
+}
+
+describe('Smart Speed (silenceTrimmer)', () => {
+  it('measures the loudest channel, ignores empty buffers and boosts by preset', () => {
     assert.equal(computePcmRms([]), null);
     assert.equal(computePcmRms([{ frames: [] }]), null);
-
-    // Stereo panned guest (left channel completely silent, right channel talking) MUST NOT be silence
     const pannedStereoRms = computePcmRms([
       { frames: [0, 0, 0, 0, 0, 0, 0, 0] },
       { frames: [0.12, -0.12, 0.14, -0.14, 0.12, -0.12, 0.14, -0.14] },
     ]);
     assert.ok(pannedStereoRms !== null && pannedStereoRms > 0.1);
 
-    const deadAirRms = computePcmRms([{ frames: [0.001, -0.001, 0.001, -0.001] }])!; // ~ -60 dBFS
-    const softSpeechRms = 0.016; // ~ -35.9 dBFS (quiet speaker / trailing consonant)
-    const normalSpeechRms = 0.2; // ~ -14 dBFS
-
-    // Gentle boost is smooth 1.45x (balanced 1.6x, strong 1.75x)
     assert.equal(computeTrimBoostRate(1.0, 'gentle'), 1.45);
     assert.equal(computeTrimBoostRate(1.0, 'balanced'), 1.6);
     assert.equal(computeTrimBoostRate(1.0, 'strong'), 1.75);
+  });
 
-    // Normal speech and soft -36 dBFS speech NEVER trigger silence trimming
-    let out = trimmer.processRms(normalSpeechRms, 1000);
-    assert.equal(out.isTrimming, false);
-    assert.equal(out.nextRate, null);
-    assert.equal(out.seekForwardSec, 0);
+  it('trims a normal master (speech -20, room tone -60) on the same frames as the old fixed thresholds', () => {
+    for (const level of SMART_SPEED_LEVELS) {
+      const feed = new SmartSpeedFeed(level);
+      const { minSilenceHoldMs } = SMART_SPEED_PROFILES[level];
+      const boost = computeTrimBoostRate(1.0, level);
+      // The old rule trimmed on the first -60 frame at least the hold after the pause began.
+      const firstTrimIndex = Math.ceil(minSilenceHoldMs / METER_FRAME_MS);
+      for (let cycle = 0; cycle < 3; cycle++) {
+        const speech = feed.run(NORMAL_SPEECH_DB, 3000);
+        assert.ok(speech.every((d) => !d.isTrimming), `${level}: speech is never trimmed`);
+        assert.equal(speech[0].nextRate, cycle === 0 ? null : 1.0, `${level}: speech wakes at once`);
 
-    for (let t = 1100; t <= 2000; t += 100) {
-      out = trimmer.processRms(softSpeechRms, t);
-      assert.equal(out.isTrimming, false, `soft speech at -36 dBFS should never clip at t=${t}`);
-      assert.equal(out.nextRate, null);
+        const pause = feed.run(NORMAL_ROOM_TONE_DB, 2000);
+        pause.forEach((d, i) => {
+          assert.equal(d.isTrimming, i >= firstTrimIndex, `${level}: pause frame ${i}`);
+          assert.equal(d.nextRate, i === firstTrimIndex ? boost : null);
+          const expectedSavedMs = i > firstTrimIndex ? METER_FRAME_MS * (boost - 1) : 0;
+          assert.ok(Math.abs(d.savedDeltaMs - expectedSavedMs) < 1e-9);
+        });
+      }
+    }
+  });
+
+  it('wakes on the first frame above the threshold, even a soft onset 2 dB above it', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1500)).isTrimming, true);
+
+    assert.equal(feed.frame(feed.threshold()).isTrimming, true, 'a frame at the threshold is silence');
+    const thresholdDb = feed.threshold();
+    // The old rule woke only 6 dB above the enter level (-39 dBFS on Gentle).
+    assert.ok(thresholdDb + 2 < SMART_SPEED_PROFILES.gentle.enterDb + 6);
+    const onset = feed.frame(thresholdDb + 2);
+    assert.equal(onset.isTrimming, false);
+    assert.equal(onset.nextRate, 1.0);
+  });
+
+  it('moves the threshold with the room tone, within the preset ceiling (NAT-23)', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const { enterDb, floorMarginDb } = SMART_SPEED_PROFILES.gentle;
+    feed.run(-70, 10_000);
+    assert.ok(Math.abs(feed.threshold() - (-70 + floorMarginDb)) < 0.1, `got ${feed.threshold()}`);
+
+    const RAMP_MS = 40_000;
+    let previousDb = feed.threshold();
+    for (let t = 0; t < RAMP_MS; t += METER_FRAME_MS) {
+      feed.frame(-70 + (20 * t) / RAMP_MS);
+      const thresholdDb = feed.threshold();
+      assert.ok(thresholdDb >= previousDb - 1e-9, `threshold fell at ramp t=${t}`);
+      assert.ok(thresholdDb <= enterDb);
+      previousDb = thresholdDb;
+    }
+    feed.run(-50, 20_000);
+    assert.equal(feed.threshold(), enterDb);
+  });
+
+  it('on a quiet master (speech -32) a soft -50 dBFS fricative wakes the trimmer and -52 room tone is kept', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    for (let cycle = 0; cycle < 20; cycle++) {
+      feed.run(-32, 1500);
+      feed.run(-62, 1500);
+    }
+    assert.ok(feed.threshold() < -52, `got ${feed.threshold()}`);
+
+    feed.run(-32, 1000);
+    assert.equal(lastOf(feed.run(-62, 1000)).isTrimming, true);
+    const fricative = feed.run(-50, 120, 20);
+    assert.equal(fricative[0].isTrimming, false);
+    assert.equal(fricative[0].nextRate, 1.0);
+    assert.ok(fricative.every((d) => !d.isTrimming));
+
+    feed.run(-32, 1000);
+    const roomTone = feed.run(-52, 3000);
+    assert.ok(roomTone.every((d) => !d.isTrimming), 'room tone 20 dB under quiet speech is kept');
+  });
+
+  it('in a noisy room (floor -48) never trims -40 dBFS speech and keeps the threshold under the ceiling', () => {
+    for (const level of SMART_SPEED_LEVELS) {
+      const feed = new SmartSpeedFeed(level);
+      const { enterDb } = SMART_SPEED_PROFILES[level];
+      let trimmedNoise = false;
+      for (let cycle = 0; cycle < 15; cycle++) {
+        feed.run(NORMAL_SPEECH_DB, 1000);
+        for (const d of feed.run(-48, 2000)) {
+          trimmedNoise ||= d.isTrimming;
+          assert.ok(feed.threshold() <= enterDb, `${level}: threshold above ceiling`);
+        }
+        const softSpeech = feed.run(-40, 1000);
+        assert.ok(softSpeech.every((d) => !d.isTrimming), `${level}: -40 dBFS speech trimmed`);
+      }
+      assert.ok(trimmedNoise, `${level}: the noise between phrases is still trimmed`);
+    }
+  });
+
+  it('learns a room tone above its starting floor instead of locking out', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 1000);
+    const unknownTone = feed.run(-50, 3000);
+    assert.ok(unknownTone.every((d) => !d.isTrimming), 'unlearned -50 room tone is kept at first');
+
+    let learnedTone: SilenceSampleDecision[] = [];
+    for (let cycle = 0; cycle < 10; cycle++) {
+      feed.run(NORMAL_SPEECH_DB, 1000);
+      learnedTone = feed.run(-50, 3000);
+    }
+    assert.equal(feed.threshold(), SMART_SPEED_PROFILES.gentle.enterDb);
+    assert.equal(lastOf(learnedTone).isTrimming, true);
+  });
+
+  it('keeps a 300 ms breath inside speech at the base rate', () => {
+    for (const breathDb of [-45, -60]) {
+      const feed = new SmartSpeedFeed('gentle');
+      const decisions = [
+        ...feed.run(NORMAL_SPEECH_DB, 2000),
+        ...feed.run(breathDb, 300),
+        ...feed.run(NORMAL_SPEECH_DB, 1000),
+      ];
+      assert.ok(decisions.every((d) => !d.isTrimming && d.nextRate === null), `breath ${breathDb}`);
+    }
+  });
+
+  it('waits out the wake cooldown before it trims again', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const { wakeCooldownMs, minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+    const wakeAtMs = feed.nowMs;
+    assert.equal(feed.frame(NORMAL_SPEECH_DB).nextRate, 1.0);
+
+    let firstTrimAtMs: number | null = null;
+    while (firstTrimAtMs === null && feed.nowMs < wakeAtMs + 5000) {
+      const atMs = feed.nowMs;
+      if (feed.frame(NORMAL_ROOM_TONE_DB).isTrimming) firstTrimAtMs = atMs;
+    }
+    assert.equal(firstTrimAtMs, wakeAtMs + wakeCooldownMs + minSilenceHoldMs);
+  });
+
+  it('keeps learned levels through a pause and forgets them for a new episode', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const initial = feed.trimmer.debugState();
+    assert.deepEqual(initial, { floorDb: -60, speechDb: -20, thresholdDb: -54 });
+    for (let cycle = 0; cycle < 10; cycle++) {
+      feed.run(-30, 1000);
+      feed.run(-48, 2000);
+    }
+    feed.run(-30, 1000);
+    assert.equal(lastOf(feed.run(-70, 1000)).isTrimming, true);
+    const learned = feed.trimmer.debugState();
+    assert.notDeepEqual(learned, initial);
+
+    // Pause, seek and rate changes call reset(): end the boost, keep the levels.
+    assert.deepEqual(feed.trimmer.reset(), { restoreRate: 1.0 });
+    assert.equal(feed.trimmer.getIsTrimming(), false);
+    assert.deepEqual(feed.trimmer.debugState(), learned);
+    // The first frame after a pause has no elapsed time, so the paused gap teaches nothing.
+    feed.nowMs += 60_000;
+    feed.frame(-70);
+    assert.deepEqual(feed.trimmer.debugState(), learned);
+
+    assert.deepEqual(feed.trimmer.resetForNewEpisode(), { restoreRate: null });
+    assert.deepEqual(feed.trimmer.debugState(), initial);
+  });
+
+  it('returns the no-op decision when disabled or given no finite level', () => {
+    const disabled = new SilenceTrimmer();
+    assert.deepEqual(disabled.processRms(0.001, 0), NO_OP_DECISION);
+    assert.deepEqual(disabled.processRms(0.2, 100), NO_OP_DECISION);
+
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 500);
+    const before = feed.trimmer.debugState();
+    const invalid = [null, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+    for (const rms of invalid) {
+      assert.deepEqual(feed.trimmer.processRms(rms, feed.nowMs), NO_OP_DECISION);
+    }
+    assert.deepEqual(feed.trimmer.debugState(), before);
+  });
+
+  it('counts the boosted time of one trim, the wake frame included', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const { minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    const boost = computeTrimBoostRate(1.0, 'gentle');
+    const PAUSE_MS = 2000;
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    const pause = feed.run(NORMAL_ROOM_TONE_DB, PAUSE_MS);
+    const wake = feed.frame(NORMAL_SPEECH_DB);
+    assert.equal(wake.nextRate, 1.0);
+    assert.ok(Math.abs(wake.savedDeltaMs - METER_FRAME_MS * (boost - 1)) < 1e-9);
+
+    // Boosted from the first trimmed frame up to the wake frame.
+    const trimStartMs = Math.ceil(minSilenceHoldMs / METER_FRAME_MS) * METER_FRAME_MS;
+    const savedMs = [...pause, wake].reduce((sum, d) => sum + d.savedDeltaMs, 0);
+    assert.ok(Math.abs(savedMs - (PAUSE_MS - trimStartMs) * (boost - 1)) < 1e-9, `got ${savedMs}`);
+  });
+
+  it('learns nothing from digital silence but still trims it', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 3000);
+    feed.run(NORMAL_ROOM_TONE_DB, 2000);
+    feed.run(NORMAL_SPEECH_DB, 3000);
+    const learned = feed.trimmer.debugState();
+
+    const digitalSilence = feed.run(-Infinity, 3000); // RMS 0, as an inserted ad gap or a gate
+    assert.equal(lastOf(digitalSilence).isTrimming, true);
+    assert.deepEqual(feed.trimmer.debugState(), learned);
+
+    feed.run(NORMAL_SPEECH_DB, 3000);
+    const pause = feed.run(NORMAL_ROOM_TONE_DB, 2000);
+    assert.ok(Math.abs(feed.trimmer.debugState().floorDb - NORMAL_ROOM_TONE_DB) < 1);
+    assert.equal(lastOf(pause).isTrimming, true, 'trimming resumes in the first pause');
+  });
+
+  it('caps a boost at 4 s and starts none until speech, through seeks (broken meter)', () => {
+    const maxBoostMs = 4000; // MAX_BOOST_MS
+    const boost = computeTrimBoostRate(1.0, 'gentle');
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    // A broken meter sends hiss under the threshold while speech plays.
+    let boostAtMs: number | null = null;
+    let wake: SilenceSampleDecision | null = null;
+    let wakeAtMs: number | null = null;
+    while (wake === null && feed.nowMs < 20_000) {
+      const atMs = feed.nowMs;
+      const d = feed.frame(NORMAL_ROOM_TONE_DB);
+      if (d.isTrimming && boostAtMs === null) boostAtMs = atMs;
+      if (boostAtMs !== null && !d.isTrimming) [wake, wakeAtMs] = [d, atMs];
+    }
+    assert.ok(boostAtMs !== null && wakeAtMs !== null);
+    assert.equal(wakeAtMs, boostAtMs + maxBoostMs);
+    assert.equal(wake?.nextRate, 1.0);
+    assert.ok(Math.abs((wake?.savedDeltaMs ?? 0) - METER_FRAME_MS * (boost - 1)) < 1e-9);
+    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 10_000).every((d) => !d.isTrimming), 'no new boost');
+    for (const restart of [() => feed.trimmer.reset(), () => feed.trimmer.resetForSeek()]) {
+      restart();
+      assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 3000).every((d) => !d.isTrimming), 'still capped');
     }
 
-    // Normal 250–400ms inter-word breathing pauses stay completely untouched (onset is 550ms on Gentle)
-    out = trimmer.processRms(deadAirRms, 2100);
-    assert.equal(out.isTrimming, false);
-    out = trimmer.processRms(deadAirRms, 2350);
-    assert.equal(out.isTrimming, false);
-    out = trimmer.processRms(deadAirRms, 2500);
-    assert.equal(out.isTrimming, false);
+    // A level above the threshold proves the meter hears speech: pauses trim again.
+    feed.frame(NORMAL_SPEECH_DB);
+    assert.equal(lastOf(feed.run(-Infinity, 2000)).isTrimming, true, 'exact zeros are silence');
+    feed.run(NORMAL_ROOM_TONE_DB, 6000); // capped again
+    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 2000).every((d) => !d.isTrimming));
+    feed.trimmer.resetForNewEpisode(); // only a new episode clears the flag without speech
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+  });
 
-    // Genuine dead air (>= 550ms) activates gentle 1.45x boost with ZERO seek skips
-    out = trimmer.processRms(deadAirRms, 2700);
-    assert.equal(out.isTrimming, true);
-    assert.equal(out.nextRate, 1.45);
-    assert.equal(out.seekForwardSec, 0);
+  it('ends a lost boost at the 4 s cap even with fresh levels', () => {
+    const maxBoostMs = 4000; // MAX_BOOST_MS
+    const boost = computeTrimBoostRate(1.0, 'gentle');
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    let boostAtMs = -1;
+    while (boostAtMs < 0) {
+      const atMs = feed.nowMs;
+      if (feed.frame(NORMAL_ROOM_TONE_DB).isTrimming) boostAtMs = atMs;
+    }
+    // The meter stops one frame before the cap, and the player drops the boost.
+    while (feed.nowMs < boostAtMs + maxBoostMs) feed.frame(NORMAL_ROOM_TONE_DB);
+    assert.equal(feed.trimmer.getIsTrimming(), true);
+    assert.equal(feed.trimmer.wakeForLostBoost(boostAtMs + maxBoostMs - 1), null, 'fresh levels');
+    const wake = feed.trimmer.wakeForLostBoost(boostAtMs + maxBoostMs);
+    assert.equal(wake?.nextRate, 1.0);
+    assert.ok(Math.abs((wake?.savedDeltaMs ?? 0) - METER_FRAME_MS * (boost - 1)) < 1e-9);
+    assert.equal(feed.trimmer.getIsTrimming(), false);
+  });
 
-    // Continued dead air accumulates exact wall-clock time saved: dtMs * (appliedRate / baseRate - 1)
-    out = trimmer.processRms(deadAirRms, 2880);
-    assert.equal(out.isTrimming, true);
-    assert.equal(out.seekForwardSec, 0);
-    assert.ok(
-      Math.abs(out.savedDeltaMs - 180 * (1.45 / 1.0 - 1)) < 0.01,
-      `expected exact wall-clock saved time 81ms, got ${out.savedDeltaMs}`
-    );
+  it('on Android-like 8-bit frames learns the quantization noise, not the zeros, and stays trimmed', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const VISUALIZER_FRAME_MS = 100;
+    const QUANTIZATION_NOISE_DB = -66;
+    for (let cycle = 0; cycle < 5; cycle++) {
+      feed.run(NORMAL_SPEECH_DB, 3000, VISUALIZER_FRAME_MS);
+      const pause: SilenceSampleDecision[] = [];
+      for (let t = 0; t < 3000; t += 2 * VISUALIZER_FRAME_MS) {
+        pause.push(feed.frame(-Infinity, VISUALIZER_FRAME_MS));
+        pause.push(feed.frame(QUANTIZATION_NOISE_DB, VISUALIZER_FRAME_MS));
+      }
+      const firstTrim = pause.findIndex((d) => d.isTrimming);
+      assert.ok(firstTrim >= 0, `cycle ${cycle}: the pause trims`);
+      assert.ok(pause.slice(firstTrim).every((d) => d.isTrimming), `cycle ${cycle}: noise woke it`);
+    }
+    assert.ok(Math.abs(feed.trimmer.debugState().floorDb - QUANTIZATION_NOISE_DB) < 1);
+  });
 
-    // First speech frame snaps back to baseRate immediately (0ms lag)
-    out = trimmer.processRms(softSpeechRms, 2920);
-    assert.equal(out.isTrimming, false);
-    assert.equal(out.nextRate, 1.0);
+  it('ends a silent run on an empty buffer', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    // 500 ms of silence: one more quiet frame would complete Gentle's 550 ms hold.
+    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 550).every((d) => !d.isTrimming));
+    assert.deepEqual(feed.trimmer.processRms(null, feed.nowMs), NO_OP_DECISION);
+    feed.nowMs += METER_FRAME_MS;
+    assert.equal(feed.frame(NORMAL_ROOM_TONE_DB).isTrimming, false, 'the hold starts again');
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 550)).isTrimming, true);
+  });
 
-    // Post-wake 650ms dwell cooldown prevents AVPlayer rate chatter between words
-    out = trimmer.processRms(deadAirRms, 3000);
-    assert.equal(out.isTrimming, false);
-    out = trimmer.processRms(deadAirRms, 3500);
-    assert.equal(out.isTrimming, false);
+  it('ends a silent run on a gap over 500 ms, and counts a jittery gap as 200 ms of hold', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 300).every((d) => !d.isTrimming));
+    feed.nowMs += 2000; // meter outage: speech may have played unseen
+    assert.equal(feed.frame(NORMAL_ROOM_TONE_DB).isTrimming, false);
+    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 500).every((d) => !d.isTrimming), 'a full hold again');
+    assert.equal(feed.frame(NORMAL_ROOM_TONE_DB).isTrimming, true);
+
+    // Android Visualizer jitter: levels 300 ms apart still trim. Each gap adds only 200 ms,
+    // so Gentle's 550 ms hold is met on the fourth level (0, 200, 400, 600 ms).
+    const jittery = new SmartSpeedFeed('gentle');
+    jittery.run(NORMAL_SPEECH_DB, 2000);
+    jittery.nowMs += 300 - METER_FRAME_MS;
+    const levels = jittery.run(NORMAL_ROOM_TONE_DB, 1200, 300);
+    assert.deepEqual(levels.map((d) => d.isTrimming), [false, false, false, true]);
+  });
+
+  it('ends a boost when the meter stops sending levels, empty buffers included', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const boost = computeTrimBoostRate(1.0, 'gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+    const lastLevelAtMs = feed.nowMs - METER_FRAME_MS;
+    for (let t = 0; t < METER_STALL_MS; t += METER_FRAME_MS) {
+      feed.trimmer.processRms(null, feed.nowMs);
+      feed.nowMs += METER_FRAME_MS;
+    }
+
+    assert.equal(feed.trimmer.wakeForStall(lastLevelAtMs + METER_STALL_MS - 1), null);
+    assert.equal(feed.trimmer.wakeForStall(Number.NaN), null);
+    const stallWake = feed.trimmer.wakeForStall(lastLevelAtMs + METER_STALL_MS);
+    assert.equal(stallWake?.nextRate, 1.0);
+    assert.equal(stallWake?.isTrimming, false);
+    // The boosted second since the last level counts as time saved.
+    assert.ok(Math.abs((stallWake?.savedDeltaMs ?? 0) - METER_STALL_MS * (boost - 1)) < 1e-9);
+    assert.equal(feed.trimmer.getIsTrimming(), false);
+    assert.equal(feed.trimmer.wakeForStall(lastLevelAtMs + 5000), null, 'nothing left to end');
+  });
+
+  it('caps the time a stall wake counts as saved', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const boost = computeTrimBoostRate(1.0, 'gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+    const stallWake = feed.trimmer.wakeForStall(feed.nowMs + 60_000);
+    // One stall plus one 500 ms status interval at most.
+    assert.ok(Math.abs((stallWake?.savedDeltaMs ?? 0) - 1500 * (boost - 1)) < 1e-9);
+  });
+
+  it('ends a boost on a level after a gap over 500 ms, and a sparse meter never boosts', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const boost = computeTrimBoostRate(1.0, 'gentle');
+    const frameGapCapMs = 200; // MAX_FRAME_GAP_MS: the most one frame counts as saved
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+
+    // Android Visualizer jitter: levels 300 ms apart keep the boost, each counting 200 ms.
+    feed.nowMs += 300 - METER_FRAME_MS;
+    const jittery = feed.run(NORMAL_ROOM_TONE_DB, 3000, 300);
+    assert.ok(jittery.every((d) => d.isTrimming && d.nextRate === null));
+    assert.ok(jittery.every((d) => Math.abs(d.savedDeltaMs - frameGapCapMs * (boost - 1)) < 1e-9));
+
+    // One level a second: the first wakes the trimmer, with only the capped interval saved.
+    // Each later gap also ends the silent run, so the boost never comes back.
+    feed.nowMs += METER_STALL_MS - 300;
+    const wake = feed.frame(NORMAL_ROOM_TONE_DB, METER_STALL_MS);
+    assert.equal(wake.nextRate, 1.0);
+    assert.equal(wake.isTrimming, false);
+    assert.ok(Math.abs(wake.savedDeltaMs - frameGapCapMs * (boost - 1)) < 1e-9);
+    const sparse = feed.run(NORMAL_ROOM_TONE_DB, 20_000, METER_STALL_MS);
+    assert.ok(sparse.every((d) => !d.isTrimming && d.nextRate === null), 'never boosts again');
+
+    // Empty buffers between two levels do not hide the gap.
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+    for (let t = 0; t < 600; t += METER_FRAME_MS) {
+      feed.trimmer.processRms(null, feed.nowMs);
+      feed.nowMs += METER_FRAME_MS;
+    }
+    assert.equal(feed.frame(NORMAL_ROOM_TONE_DB).nextRate, 1.0);
+  });
+
+  it('ends a refused boost on a broken clock without blocking later trims', () => {
+    for (const badMs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const feed = new SmartSpeedFeed('gentle');
+      feed.run(NORMAL_SPEECH_DB, 2000);
+      assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+      feed.trimmer.boostFailed(badMs);
+      assert.equal(feed.trimmer.getIsTrimming(), false);
+      feed.frame(NORMAL_SPEECH_DB); // each boost needs speech heard since the previous one
+      // +Infinity as the wake time would hold the cooldown for good.
+      assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 2000)).isTrimming, true, String(badMs));
+    }
+  });
+
+  it('keeps the post-wake cooldown through reset() and clears it on resetForSeek()', () => {
+    const { wakeCooldownMs, minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    for (const seek of [false, true]) {
+      const feed = new SmartSpeedFeed('gentle');
+      feed.run(NORMAL_SPEECH_DB, 2000);
+      assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+      const wakeAtMs = feed.nowMs;
+      assert.equal(feed.frame(NORMAL_SPEECH_DB).nextRate, 1.0);
+      if (seek) feed.trimmer.resetForSeek();
+      else feed.trimmer.reset(); // a rebuffer or a position jump right after the wake
+      let trimAtMs: number | null = null;
+      while (trimAtMs === null && feed.nowMs < wakeAtMs + 5000) {
+        const atMs = feed.nowMs;
+        if (feed.frame(NORMAL_ROOM_TONE_DB).isTrimming) trimAtMs = atMs;
+      }
+      const expectedAtMs = seek
+        ? wakeAtMs + METER_FRAME_MS + minSilenceHoldMs
+        : wakeAtMs + wakeCooldownMs + minSilenceHoldMs;
+      assert.equal(trimAtMs, expectedAtMs, seek ? 'seek' : 'reset');
+    }
+  });
+
+  it('needs a level above the threshold between two boosts (a meter that hears no speech)', () => {
+    const wakes: [string, (feed: SmartSpeedFeed) => unknown][] = [
+      ['stall', (feed) => feed.trimmer.wakeForStall(feed.nowMs + METER_STALL_MS)],
+      ['stale levels', (feed) => feed.trimmer.wakeForLostBoost(feed.nowMs + 600)],
+      ['refused boost', (feed) => feed.trimmer.boostFailed(feed.nowMs)],
+    ];
+    for (const [name, wake] of wakes) {
+      const feed = new SmartSpeedFeed('gentle');
+      feed.run(NORMAL_SPEECH_DB, 2000);
+      assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+      wake(feed);
+      assert.equal(feed.trimmer.getIsTrimming(), false, name);
+      feed.nowMs += 1500; // the meter recovers, but hears only levels under the threshold
+      const after = feed.run(NORMAL_ROOM_TONE_DB, 10_000);
+      assert.ok(after.every((d) => !d.isTrimming), `${name}: no second boost`);
+    }
+
+    // A healthy meter hears speech between two pauses: both boost.
+    const feed = new SmartSpeedFeed('gentle');
+    let boosts = 0;
+    for (let i = 0; i < 2; i++) {
+      feed.run(NORMAL_SPEECH_DB, 2000);
+      if (lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming) boosts += 1;
+    }
+    assert.equal(boosts, 2);
+  });
+
+  it('undoes a boost the player refused, without saved time, then waits out the cooldown', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    const { wakeCooldownMs, minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    let boostAtMs: number | null = null;
+    while (boostAtMs === null && feed.nowMs < 5000) {
+      const atMs = feed.nowMs;
+      if (feed.frame(NORMAL_ROOM_TONE_DB).nextRate !== null) boostAtMs = atMs;
+    }
+    assert.ok(boostAtMs !== null);
+    feed.trimmer.boostFailed(boostAtMs); // what the controller does when setPlaybackRate throws
+    assert.equal(feed.trimmer.getIsTrimming(), false);
+    feed.trimmer.boostFailed(feed.nowMs); // nothing left to undo
+    feed.frame(NORMAL_SPEECH_DB); // speech within the cooldown allows the next boost
+
+    let retrimAtMs: number | null = null;
+    while (retrimAtMs === null && feed.nowMs < boostAtMs + 5000) {
+      const atMs = feed.nowMs;
+      const d = feed.frame(NORMAL_ROOM_TONE_DB);
+      if (d.isTrimming) retrimAtMs = atMs;
+      else assert.equal(d.savedDeltaMs, 0, 'no saved time without a boost');
+    }
+    assert.equal(retrimAtMs, boostAtMs + wakeCooldownMs + minSilenceHoldMs);
+  });
+
+  it('treats an unknown or prototype-key level as Gentle', () => {
+    assert.equal(normalizeSmartSpeedLevel('balanced'), 'balanced');
+    for (const bad of ['constructor', '__proto__', 'toString', 'loud', '', undefined, null, 42]) {
+      assert.equal(normalizeSmartSpeedLevel(bad), 'gentle', `level ${String(bad)}`);
+    }
+    assert.equal(computeTrimBoostRate(1.0, 'constructor' as SmartSpeedLevel), 1.45);
+    assert.equal(normalizeBackupSettings({ smartSpeedLevel: '__proto__' }).smartSpeedLevel, 'gentle');
+    assert.equal(normalizeBackupSettings({ smartSpeedLevel: 'strong' }).smartSpeedLevel, 'strong');
+
+    for (const bad of ['constructor', '__proto__']) {
+      const feed = new SmartSpeedFeed('strong');
+      feed.trimmer.setLevel(bad as SmartSpeedLevel);
+      assert.equal(feed.trimmer.getLevel(), 'gentle');
+      assert.equal(feed.threshold(), -54);
+      feed.run(NORMAL_SPEECH_DB, 2000);
+      assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+      assert.equal(feed.frame(NORMAL_SPEECH_DB).nextRate, 1.0, 'the boost still ends');
+    }
+  });
+
+  it('ignores a frame with a non-finite time', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    const before = feed.trimmer.debugState();
+    for (const badMs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const out = feed.trimmer.processRms(dbToRms(NORMAL_ROOM_TONE_DB), badMs);
+      assert.deepEqual(out, NO_OP_DECISION);
+    }
+    assert.deepEqual(feed.trimmer.debugState(), before);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+    assert.equal(feed.frame(NORMAL_SPEECH_DB).nextRate, 1.0);
+  });
+
+  it('keeps its levels when learn() gets a non-finite time or level', () => {
+    const limits = SMART_SPEED_PROFILES.gentle;
+    const threshold = new AdaptiveThreshold();
+    const initial = threshold.state(limits);
+    threshold.learn(-60, Number.NaN);
+    threshold.learn(-70, Number.POSITIVE_INFINITY);
+    threshold.learn(Number.NaN, METER_FRAME_MS);
+    threshold.learn(Number.POSITIVE_INFINITY, METER_FRAME_MS);
+    assert.deepEqual(threshold.state(limits), initial);
+
+    threshold.learn(-70, METER_FRAME_MS);
+    assert.ok(threshold.state(limits).floorDb < initial.floorDb, 'a usable frame still teaches');
   });
 });
 

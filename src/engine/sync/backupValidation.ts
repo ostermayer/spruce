@@ -14,6 +14,7 @@ import {
   Playlist,
   Podcast,
 } from '../../models/types';
+import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
 import { normalizeFeedUrl, stableId } from '../utils/formatters';
 
@@ -81,6 +82,7 @@ export function normalizeBackupSettings(incoming: unknown): GlobalSettings {
   return {
     ...normalized,
     defaultOpenScreen: normalizeDefaultOpenScreen(rawDefaultOpenScreen),
+    smartSpeedLevel: normalizeSmartSpeedLevel(normalized.smartSpeedLevel),
     showSkipButtonsOnPlayer:
       typeof normalized.showSkipButtonsOnPlayer === 'boolean'
         ? normalized.showSkipButtonsOnPlayer

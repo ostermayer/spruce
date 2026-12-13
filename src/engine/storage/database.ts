@@ -25,6 +25,7 @@ import {
   Podcast,
   SyncEpisodeAction,
 } from '../../models/types';
+import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
 import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
@@ -748,6 +749,7 @@ export const PineDatabase = {
       ...parsedSettings,
       defaultOpenScreen: normalizeDefaultOpenScreen(parsedSettings.defaultOpenScreen),
       smartSkipMode: normalizedSmartSkipMode,
+      smartSpeedLevel: normalizeSmartSpeedLevel(parsedSettings.smartSpeedLevel),
       cloudBackup: {
         settings: {
           ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.settings,
