@@ -930,9 +930,12 @@ function releaseGPodderMark(episodeId: string | null): void {
 /**
  * The app moves the live marker itself (a seek, a reset, a clip, a load): the hold ends, and
  * so does a gPodder mark hold of that episode. A load of another episode leaves it.
+ * `keepHolds`: the marker only takes the saved position after a refused replay, which played
+ * nothing (`stopForRefusedPlay`), so both holds stay.
  */
-function moveLiveMarker(positionMs: number): void {
+function moveLiveMarker(positionMs: number, keepHolds = false): void {
   latestPlaybackPosMs = positionMs;
+  if (keepHolds) return;
   savedEndHold = null;
   releaseGPodderMark(latestPlaybackEpisodeId);
 }
@@ -1183,10 +1186,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     episodeId: string | null,
     positionMs: number,
     durationMs: number,
-    smartSpeedTrimming?: boolean
+    smartSpeedTrimming?: boolean,
+    keepHolds = false
   ) => {
     latestPlaybackEpisodeId = episodeId;
-    moveLiveMarker(positionMs);
+    moveLiveMarker(positionMs, keepHolds);
     latestPlaybackDurationMs = durationMs;
     if (smartSpeedTrimming !== undefined) {
       latestSmartSpeedTrimming = smartSpeedTrimming;
@@ -2022,7 +2026,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (currentEpisodeId && activePlaybackGen !== 0) {
       commitCurrentPositionToEpisodesList(currentEpisodeId, live.positionMs, live.durationMs);
       positionMs = get().episodes.find((e) => e.id === currentEpisodeId)?.positionMs ?? positionMs;
-      syncLivePlaybackRef(currentEpisodeId, positionMs, live.durationMs);
+      // The refused replay played nothing: a gPodder mark and a saved end of it stay held.
+      syncLivePlaybackRef(currentEpisodeId, positionMs, live.durationMs, undefined, true);
       lastPersistedPosMs = positionMs;
     }
     audioController.stopAndClear();
@@ -2040,8 +2045,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const replay = () => {
       const { playback } = get();
       const seekedMs = deadArchiveSource?.gen === gen ? deadArchiveSource.resumeMs : undefined;
+      const startPositionMs = seekedMs ?? lastMs;
+      // A Notes clip on this episode (its seek landed on the dead source) still stops at its end.
+      const clipEndMs =
+        clipEpisodeId === ep.id ? resumeClipEndMs(playback.clipEndMs, startPositionMs) : null;
       return get().playEpisode(ep.id, {
-        startPositionMs: seekedMs ?? lastMs,
+        startPositionMs,
+        clipEndMs: clipEndMs ?? undefined,
         playlistId: playback.activePlaylistId,
         queueIds: playback.queueEpisodeIds,
         keepQueueEdits: true,
@@ -2226,11 +2236,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
    * Stops and forgets the current episode (deleted, dismissed, unsubscribed). The listener did
    * it, so a completion still running yields, and any load in flight is superseded: it must not
    * commit audio the store no longer tracks. A key change supersedes only a stream's own play
-   * (`clearArchiveProgress`), so it passes `supersedeLoads` false.
+   * (`clearArchiveProgress`), so it passes `supersedeLoads` false: no listener action either,
+   * or a library Next or Notes play in flight would fail its still-wanted check. The removed
+   * stream's own completion still yields, as it is no longer the current episode.
    */
   const clearCurrentEpisode = (supersedeLoads = true) => {
-    noteListenerAction();
-    if (supersedeLoads) playRequestCounter++;
+    if (supersedeLoads) {
+      noteListenerAction();
+      playRequestCounter++;
+    }
     clipOpSeq++;
     pendingLocalSwitchEpisodeId = null;
     syncLivePlaybackRef(null, 0, 0, false);
@@ -3722,6 +3736,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     heldEnd = heldEndAfterStatus(held, status, last, now, appSeekMs);
     lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
     if (held && !heldEnd) {
+      // The listener's seek ends a completion's saved end too, or this save would keep the end.
+      if (savedEndHold?.episodeId === ep.id) savedEndHold = null;
       lastPersistedPosMs = status.positionMs;
       lastPosDbWriteAt = now;
       commitCurrentPositionToEpisodesList(ep.id, status.positionMs, effectiveDuration);
@@ -7542,8 +7558,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (dropped()) return;
       // A restored copy without its file streams from its Archive copy, not the deleted file.
       let archiveLink: string | null = null;
+      let restored: ArchiveLinkResult | null = null;
       try {
-        const restored = isLocal || variant ? null : await fetchRestoredCopyLink(episode);
+        restored = isLocal || variant ? null : await fetchRestoredCopyLink(episode);
         if (dropped()) return;
         archiveLink = restored && requireArchiveLink(restored);
       } catch (err) {
@@ -7563,6 +7580,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (dropped()) return;
       // The network can change during the waits above: Wi-Fi Only is checked again.
       if (!isLocal && !(await streamAllowedNow(dropped))) return;
+      // Checked again with no wait before the load: a newer play, a load no longer wanted or a
+      // key change meanwhile ends it quietly. (`clearArchiveProgress` supersedes a stream's own
+      // play, a dead-source reload too; a restored copy's link is checked against the wallet.)
+      if (dropped()) return;
+      if (restored && currentArchiveLink(restored).kind === 'stale') return;
 
       // Load native controller FIRST to get the authoritative generation token!
       let loadRes: Awaited<ReturnType<typeof audioController.loadAndPlay>> | null = null;
@@ -7597,17 +7619,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           try {
             // A session-only archive stream whose link expired gets a fresh link here.
             // A stream or restored copy carries its own key; a library guess must be listed.
-            const link = currentArchiveLink(
-              await usePineNotesStore
-                .getState()
-                .getArchivedMediaUrl(archiveKeyOf(episode), { ownKey: hasOwnArchiveKey(episode) })
-            );
+            const answer = await usePineNotesStore
+              .getState()
+              .getArchivedMediaUrl(archiveKeyOf(episode), { ownKey: hasOwnArchiveKey(episode) });
+            const link = currentArchiveLink(answer);
             // A refusal for payment proves the server was reached: say to add credits.
             if (link.kind === 'payment_due') err = new ArchivePaymentDueError();
             const archivedUrl = link.kind === 'ok' ? link.url : null;
             // Blocked by Wi-Fi Only now: the original failure stands.
             const allowed = Boolean(archivedUrl) && (await streamAllowedNow(dropped));
-            if (archivedUrl && allowed && reqId === lastLoadStartReqId) {
+            // Still this wallet's link and still wanted, with no wait before the load (a key
+            // change, a newer play, a Pause meanwhile).
+            const fresh = currentArchiveLink(answer).kind === 'ok' && !dropped();
+            if (archivedUrl && allowed && fresh && reqId === lastLoadStartReqId) {
               // The Archive copy is the episode's own media, not the alternate variant.
               loadRes = await audioController.loadAndPlay({
                 ...playParams,
@@ -7976,9 +8000,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
     },
 
+    // Add to End on the current episode changes nothing either (the queue edit ignores it).
     addToQueueEnd: (episodeId) => {
-      editQueue({ kind: 'add_to_end', episodeId });
-      touchQueuedEpisode(episodeId);
+      if (episodeId !== get().playback.currentEpisodeId) {
+        editQueue({ kind: 'add_to_end', episodeId });
+        touchQueuedEpisode(episodeId);
+      }
     },
 
     // A refreshed playlist must not bring the removed episode back as the next one.

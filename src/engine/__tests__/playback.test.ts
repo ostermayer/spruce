@@ -1774,7 +1774,7 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
   };
 
   it('clears the player after a load that is no longer wanted (round 6 I12)', () => {
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 12000);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 12500);
     assert.ok(play.includes('if (unwanted) return clearDroppedLoad(reqId);'));
     const commit = "if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {";
     assert.ok(play.includes(commit));
@@ -1790,6 +1790,9 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
     const recheck = play.indexOf('!(await streamAllowedNow(dropped))', link);
     assert.ok(link !== -1 && recheck > link);
     assert.ok(recheck < play.indexOf('audioController.loadAndPlay(playParams)'));
+    // A newer play, a load no longer wanted or a key change during that check ends it too.
+    const dropped = play.indexOf('if (dropped()) return;', recheck);
+    assert.ok(dropped > recheck && dropped < play.indexOf('audioController.loadAndPlay(playParams)'));
   });
 
   it('counts marks, deletes, dismisses and sleep timers on the current episode', () => {
@@ -1797,8 +1800,9 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
     const marked = sliceFrom(storeSrc, markAt, 1000);
     assert.ok(marked.includes("const trigger = options?.trigger ?? 'manual';"));
     assert.ok(marked.includes("if (wasCurrent && trigger === 'manual') noteListenerAction();"));
-    const clear = sliceFrom(storeSrc, 'const clearCurrentEpisode = ', 160);
-    assert.ok(clear.includes('noteListenerAction();'));
+    const clear = sliceFrom(storeSrc, 'const clearCurrentEpisode = ', 200);
+    // Only when it supersedes loads: a key change must not cancel a library play (merge M2).
+    assert.ok(clear.includes('if (supersedeLoads) {\n      noteListenerAction();'));
     // It also supersedes a load in flight (round 6 I18).
     assert.ok(clear.includes('playRequestCounter++;'));
     assert.ok(sliceFrom(storeSrc, 'setSleepTimer: (mode) =>', 200).includes('noteListenerAction('));
@@ -1914,7 +1918,7 @@ describe('store wiring for round 6 (I13, I15, I17, I18)', () => {
   it('supersedes a load in flight when the current episode is cleared (I18)', () => {
     const clearAt = 'const clearCurrentEpisode = (supersedeLoads = true) =>';
     const clear = sliceFrom(storeSrc, clearAt, 400);
-    const superseded = clear.indexOf('if (supersedeLoads) playRequestCounter++;');
+    const superseded = clear.indexOf('if (supersedeLoads) {');
     assert.ok(superseded !== -1 && superseded < clear.indexOf('audioController.stopAndClear();'));
     // A recovery key change cancels only a stream's own play (`archiveStreamReqId`).
     assert.ok(storeSrc.includes('stopPlaybackOfRemovedEpisodes(streams, false);'));
@@ -2209,7 +2213,7 @@ describe('store wiring for round 8 (I24, I26, I27)', () => {
     assert.ok(seek.includes(`if (!usePineStore.getState().${resume}`));
     const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
     assert.ok(variant.includes('if (playerHoldsLiveItem(episode.id, false)) return null;'));
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 16000);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 16500);
     assert.ok(play.includes('const variant = clearedPlayerVariant(state, episode);'));
     assert.ok(play.includes('!state.silentStreamCacheById[episodeId] &&'));
     assert.ok(play.includes('overrideMediaUrl: archiveLink ?? variant?.url,'));
@@ -2738,7 +2742,7 @@ describe('a saved end holds for saving, not for the live marker (rounds 12, 13)'
       return storeSrc.slice(at, at + length);
     };
     // The live marker follows the player; only the hold decides what is saved.
-    const listener = from('savedEndHold = holdAfterStatus(savedEndHold, { ...status', 1600);
+    const listener = from('savedEndHold = holdAfterStatus(savedEndHold, { ...status', 1800);
     assert.ok(listener.includes('latestPlaybackPosMs = status.positionMs;'));
     assert.equal((storeSrc.match(/latestPlaybackPosMs = /g) ?? []).length, 3);
     const periodic = from('const periodic = positionForSave(ep.id, status.positionMs', 700);
@@ -2848,6 +2852,85 @@ describe('a saved end and an Archive held end compose (merge with heldEnd)', () 
   });
 });
 
+describe('merge review fixes (M1 to M6)', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+  const sliceFrom = (marker: string, length: number, from = 0) => {
+    const at = storeSrc.indexOf(marker, from);
+    assert.ok(at !== -1, `${marker} must exist`);
+    return storeSrc.slice(at, at + length);
+  };
+  const playAt = storeSrc.indexOf('playEpisode: async (episodeId, options) =>');
+
+  it('ends a saved end too when a listener seek ends a held end, before saving (M1)', () => {
+    const jump = sliceFrom('if (held && !heldEnd) {', 400);
+    const commit = jump.indexOf('commitCurrentPositionToEpisodesList(');
+    const released = jump.indexOf('if (savedEndHold?.episodeId === ep.id) savedEndHold = null;');
+    assert.ok(released !== -1 && released < commit);
+    // Not the live marker: the gPodder mark of a manual Mark Played stays held.
+    assert.equal(jump.slice(0, commit).includes('moveLiveMarker'), false);
+  });
+
+  it('lets a key change keep a library play; the removed stream cannot advance (M2)', () => {
+    const clear = sliceFrom('const clearCurrentEpisode = (supersedeLoads = true) =>', 200);
+    const both = 'if (supersedeLoads) {\n      noteListenerAction();\n      playRequestCounter++;';
+    assert.ok(clear.includes(both));
+    const marks = { generation: 2, playRequest: 4, listenerAction: 6 };
+    const ended = { episodeId: 'S', playLoadingAtEnd: false, atEnd: marks, now: marks };
+    assert.equal(completionMayAdvance({ ...ended, currentEpisodeId: null }), false);
+  });
+
+  it('checks a restored copy link again after the Wi-Fi wait, before the load (M3)', () => {
+    const play = sliceFrom('playEpisode: async (episodeId, options) =>', 12000);
+    const wifi = play.indexOf('if (!isLocal && !(await streamAllowedNow(dropped))) return;');
+    const stale = "if (restored && currentArchiveLink(restored).kind === 'stale') return;";
+    const recheck = play.indexOf(stale);
+    const load = play.indexOf('loadRes = await audioController.loadAndPlay(playParams);');
+    assert.ok(wifi !== -1 && wifi < recheck && recheck < load);
+    // No wait between the check and the load.
+    assert.equal(play.slice(recheck, load).includes('await '), false);
+  });
+
+  it('checks the fallback link again after the Wi-Fi wait, before the load (M3)', () => {
+    const fallback = sliceFrom('const answer = await usePineNotesStore', 1400, playAt);
+    const wifi = fallback.indexOf('(await streamAllowedNow(dropped))');
+    const fresh = fallback.indexOf(
+      "const fresh = currentArchiveLink(answer).kind === 'ok' && !dropped();"
+    );
+    const gate = fallback.indexOf('if (archivedUrl && allowed && fresh && reqId');
+    const load = fallback.indexOf('loadRes = await audioController.loadAndPlay({');
+    assert.ok(wifi !== -1 && wifi < fresh && fresh < gate && gate < load);
+    assert.equal(fallback.slice(fresh, load).includes('await '), false);
+  });
+
+  it('reloads a dead Archive source with its Notes clip end (M4)', () => {
+    const reload = sliceFrom('const loadDeadArchiveSourceAgain = async (ep: Episode)', 1000);
+    assert.ok(reload.includes('const startPositionMs = seekedMs ?? lastMs;'));
+    const kept = 'resumeClipEndMs(playback.clipEndMs, startPositionMs) : null;';
+    assert.ok(reload.includes(`clipEpisodeId === ep.id ? ${kept}`));
+    assert.ok(reload.includes('clipEndMs: clipEndMs ?? undefined,'));
+  });
+
+  it('keeps Add to End on the current episode from touching it (M5)', () => {
+    const add = sliceFrom('addToQueueEnd: (episodeId) => {', 250);
+    const guard = add.indexOf('if (episodeId !== get().playback.currentEpisodeId) {');
+    assert.ok(guard !== -1 && guard < add.indexOf('editQueue('));
+    assert.ok(guard < add.indexOf('touchQueuedEpisode('));
+  });
+
+  it('keeps the gPodder mark and the saved end through a refused replay (M6)', () => {
+    const marker = sliceFrom('function moveLiveMarker(positionMs: number, keepHolds = false)', 300);
+    const kept = marker.indexOf('if (keepHolds) return;');
+    assert.ok(kept !== -1 && kept < marker.indexOf('savedEndHold = null;'));
+    assert.ok(kept < marker.indexOf('releaseGPodderMark('));
+    const refused = sliceFrom('const stopForRefusedPlay = (message: string) =>', 900);
+    const sync = 'syncLivePlaybackRef(currentEpisodeId, positionMs, live.durationMs, undefined,';
+    assert.ok(refused.includes(`${sync} true);`));
+    // Only the refused replay keeps them: every other caller still moves the marker.
+    assert.equal(storeSrc.match(/syncLivePlaybackRef\([^;]*, true\);/g)?.length, 1);
+  });
+});
+
 describe('Skip Outro echoes keep the saved end (round 15 I42)', () => {
   const SEC = 1_000;
   // Skip Outro paused A at 9:00 under item 3; the completion then saved the end at 10:00.
@@ -2951,11 +3034,12 @@ describe('gPodder mark holds and Loop Lists wraps (round 16)', () => {
     // A live-marker move of that episode (a seek, a load of it) releases it, as do a start or
     // a resume, Mark Unplayed and Undo of a delete.
     const move = storeSrc.slice(storeSrc.indexOf('function moveLiveMarker('));
-    assert.ok(move.slice(0, 200).includes('releaseGPodderMark(latestPlaybackEpisodeId);'));
+    assert.ok(move.slice(0, 250).includes('releaseGPodderMark(latestPlaybackEpisodeId);'));
     const sync = storeSrc.slice(storeSrc.indexOf('const syncLivePlaybackRef = ('));
     const syncBody = sync.slice(0, 400);
     const setsEpisode = syncBody.indexOf('latestPlaybackEpisodeId = episodeId;');
-    assert.ok(setsEpisode > 0 && syncBody.indexOf('moveLiveMarker(positionMs);') > setsEpisode);
+    const moves = syncBody.indexOf('moveLiveMarker(positionMs, keepHolds);');
+    assert.ok(setsEpisode > 0 && moves > setsEpisode);
     assert.ok(storeSrc.includes('gpodderMarkHold.afterStatus(markStatus);'));
     assert.ok(storeSrc.includes('releaseGPodderMark(restored.id);'));
   });
