@@ -54,7 +54,9 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 
 ### Version 1.0.2 (Audio Engine, Smart Speed, and Playback)
 - **Fix Smart Speed choppiness and word clipping:** Smart Speed currently introduces noticeable choppiness and cuts off words too often. Overhaul the audio engine and Smart Speed DSP pipeline in 1.0.2 so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android.
-- [x] **Continuous Play review:** Done (ADR-038). From inside a show, Continuous Play and the Next button go to the show's next episode. When the show runs out, the queue becomes an Unplayed snapshot and its next episode plays, before Loop Lists wraps. The session stays in show context (`showContinuation.ts`). A new episode's show queue leaves out the untouched back catalogue (`showQueue.ts`).
+  - [x] Stage 1 (2026-12-12, ADR-039): wake on the first frame above the threshold, and an adaptive threshold from the learned room tone and speech level, capped at the old preset level (fixes NAT-23).
+  - [ ] Stage 2: native lookahead ([plan](plans/2026-12-12-smart-speed-native.md)), pending the iPhone measurement spike.
+- [x] **Continuous Play review:** Done (ADR-041). From inside a show, Continuous Play and the Next button go to the show's next episode. When the show runs out, the queue becomes an Unplayed snapshot and its next episode plays, before Loop Lists wraps. The session stays in show context (`showContinuation.ts`). A new episode's show queue leaves out the untouched back catalogue (`showQueue.ts`).
 
 ### Archive & Library
 - **"Archive All" for a podcast (direct server-side back-catalog archive with upfront cost quote):** Today, Archive Mode only archives episodes that enter the player and get downloaded after the user installs Spruce. "Archive All" lets a listener preserve a show's entire past catalog in perpetuity in one action — from the podcast screen or Archive view — **without downloading those back-catalog episodes to their phone or putting them into Downloads, Unplayed, or the player queue** to trigger archiving. Spruce archives the full feed catalog directly server-side into the user's cloud Archive.
@@ -102,6 +104,7 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 
 | Area | Item |
 |---|---|
+| Client | A stale gPodder removal unsubscribes a show the listener subscribed to again later, and writes a fresh Pear tombstone. The removal path predates ADR-040. |
 | Backend | Smart Skip sampled audio hashes can be poisoned through an attacker-owned feed (needs a full-file hash, v2). |
 | Backend | App Store refunds (handled since 2026-12-09, ADR-033, ordered by `signedDate`): the debit stops at the balance, so credit held by a running job can come back; a purchase refunded before any claim and later reversed is claimable, but the app already finished it. |
 | Backend | BTCPay invoice metadata matches the wallet by a 16-hex `walletHashPrefix`. A key ground to collide with a victim's prefix could claim that victim's invoice if its id leaked. Top-up markers now use a full owner tag; invoices do not. |
@@ -111,17 +114,20 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Backend | `/archive/store` has no per-wallet concurrency limit: one funded wallet can hold both upload slots with slow media (300 s download timeout) or all 8 feed-check slots with slow feeds (15 s each), so other listeners get `ARCHIVE_BUSY`. Add a per-wallet cap (1–2) for uploads and feed checks together. |
 | Backend | Two concurrent archive uploads can both pass the affordability check (wasted upload, no money lost). |
 | Backend | `text/plain` transcripts are not checked for a plausible length. Follower charge tokens are trimmed at 1000. Ad detection is not chunked past about 110k characters. |
-| Client | Queuing a backlog episode does not count as a touch ("Newest only"). |
-| Client | The iTunes-id "Added" match on the Add tab lasts only for the session (component state). |
-| Client | A Pear peer can move `subscribedAt` forward, which moves the backlog line. |
-| Client | Subscriptions added by gPodder and by a full JSON backup restore start their backlog at "now". |
-| Client | Session-only archive playback saves no progress across launches. |
-| Client | Retention cleanups shield only the current and the loading episode, not Up Next. A queued auto-downloaded episode can lose its file, and then streams, or fails under Wi-Fi Only (round 6 review, Hy4 F1, F2). Main does the same for any queue. |
-| Client | A lock-screen, CarPlay or headset pause during a load is dropped, and the loaded episode plays (round 6 review, DeepSeek F1). Main does the same. |
-| Client | **Privacy, high priority (separate fix).** The Notes last-resort fallback (`playOrRedownloadFromNote` in `notesService.ts`, episode aged off its feed) opens `note.mediaUrl` in an external app with no private-source check (`isPrivateSourceForSharing`), so a subscriber token in a private feed's media link can reach the browser (round 5 review, Hy4 F1). Main has it too. Fix: refuse the external open for a private source and say why. |
-| Client | A private note keyed locally by its audio path (no GUID, or no feed) whose audio link changes path keeps its old link, as a new path is another note: Retry and backfill fail until the listener deletes the note and captures the episode again (never a double charge). A note with a feed and GUID now takes such a link after a definite `/lookup` miss (ADR-034). Say in the failed note that deleting and capturing again helps. |
+| Client | Privacy, high priority, separate fix: a restored private copy puts the full archive key in its episode GUID (`buildRestoredEpisode` in `archiveRestore.ts`, via `restoredEpisodeGuid`), and the GUID reaches Pear sync, Cloud Backup and the gPodder play payload. |
+| Client | Mid-play archive recovery (the playback status listener in `usePineStore`) can resume a stream after the listener paused from the lock screen, CarPlay or a headset: those pauses reach the player, not the store, so a recovery started before them still loads and plays the archived copy. An in-app Pause cancels it. |
+| Client | CarPlay shows no message when an archive play is refused for payment. |
+| Client | A backup restore rechecks the local wallet's live balance just before it adopts the backup key. Today it checks once before the server check, so a purchase or top-up that credits the local key meanwhile is still replaced by a verified backup key. |
+| Client | The Archive show menu captures the wallet when it opens. Today an action chosen after a key change runs under the new key. |
+| Client | The cached Archive list (`NotesStorage.saveArchivedEpisodes`) goes into OS backups. |
+| Client | Two shows whose podcast ids collide after a feed move: a show keeps the id derived from the address it was first subscribed at, so a new show at that old address is refused (`isReusedFeedAddress`), and a restore skips it. The next cloud snapshot then no longer holds the skipped show. Restored playlists keep the id, which is right for a moved show and wrong for a different show at the old address. The real fix is an id migration for moved shows. |
+| Client | Same-feed directory rows: rows at one feed address (the loose key) are always merged, whatever their ids, as on main; the first row's values and payment recipients win, even when a later row names another show. A refresh of a show whose RSS has no value block drops its directory recipients when the lookup gets no authoritative answer, until one comes (as on main). A subscription should take payment recipients from its own RSS whenever the RSS has them. |
+| Client | Directory merges can depend on source order: when the kept row's own Apple id arrives only after a row at another feed joined it by GUID, rows merged in between were checked against the borrowed Apple id. Main merged by GUID with no Apple id check, so this is no regression. |
+| Client | Retention cleanups shield only the current and the loading episode, not Up Next. A queued auto-downloaded episode can lose its file, and then streams, or fails under Wi-Fi Only (round 6 review, Hy4 F1, F2). It predates Continuous Play, for any queue. |
+| Client | A lock-screen, CarPlay or headset pause during a load is dropped, and the loaded episode plays (round 6 review, DeepSeek F1). It predates Continuous Play. |
+| Client | **Privacy, high priority (separate fix).** The Notes last-resort fallback (`playOrRedownloadFromNote` in `notesService.ts`, episode aged off its feed) opens `note.mediaUrl` in an external app with no private-source check (`isPrivateSourceForSharing`), so a subscriber token in a private feed's media link can reach the browser (round 5 review, Hy4 F1). It predates Continuous Play. Fix: refuse the external open for a private source and say why. |
+| Client | A note keyed locally by its audio path (no GUID, or no feed) still cannot follow a changed audio path on its own: a new path is another note, so Retry and backfill keep the old link (never a double charge). The failed note now tells the listener to delete it and capture the episode again if Retry keeps failing (`failedNoteRecaptureHint`); Retry itself is unchanged. |
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |
-| Native | NAT-23: the Smart Speed "adaptive room-noise floor" can never change the threshold (dead code). |
 | Native | NAT-24: every play, pause or speed change rebuilds all CarPlay lists. Needs a head unit to see whether scroll position resets. |
 | Native | NAT-25: the Now Playing template can be pushed twice (native tap handler and JS `showNowPlaying`). Needs a head unit. |
 
@@ -137,7 +143,7 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Volume | Volume Adjustment offers -3 to 0 only; native output cannot go above 1.0. |
 | Android Voice Boost | Attaches only to the playing player's audio session. Without a known session, or after an attach failure, the JS leveler runs instead. |
 | CarPlay | iOS only. Not visible in the car until the entitlement is enabled. |
-| Priority levels | Update every device. Reordering shows on an older version resets their priority levels to Normal (ADR-039). |
+| Priority levels | Update every device. Reordering shows on an older version resets their priority levels to Normal (ADR-042). |
 | iPhone Duo | Layouts follow the window and its side insets (ADR-022) and were checked in the Duo simulator; the fold (reserved regions) is not handled, and nothing has run on a real iPhone Duo yet. |
 | Notes & Transcripts | Needs a reachable notes-server (`EXPO_PUBLIC_NOTES_API_URL`, default `https://spruceapp.fm/api/notes`). Without it there are no new notes, transcripts, ad timestamps or archive actions. Existing notes stay on the device. |
 | Discovery without a key | Podcast Index search and chart data go through the notes-server proxy. If the proxy is down, search uses Apple and fyyd, and Top Podcasts fills rows from iTunes Lookup and Apple's chart entries. When no source answers, the Add tab shows "Couldn't load charts" with Retry. |

@@ -60,10 +60,14 @@ export function archiveDeletePrompts(
 export interface SequentialRunResult<T> {
   succeeded: T[];
   failed: T[];
+  /** True when `shouldStop` ended the run early; the items after it were not tried. */
+  stopped: boolean;
 }
 
 export interface SequentialRunOptions {
   onProgress?: (done: number, total: number) => void;
+  /** Checked before each item: true ends the run (the wallet changed under a bulk delete). */
+  shouldStop?: () => boolean;
   /** Milliseconds to wait before retrying a failed item, or null to give up on it. */
   retryDelayMs?: (error: unknown, attempt: number) => number | null;
   wait?: (ms: number) => Promise<void>;
@@ -94,8 +98,12 @@ export async function runSequentially<T>(
   task: (item: T) => Promise<void>,
   options: SequentialRunOptions = {}
 ): Promise<SequentialRunResult<T>> {
-  const result: SequentialRunResult<T> = { succeeded: [], failed: [] };
+  const result: SequentialRunResult<T> = { succeeded: [], failed: [], stopped: false };
   for (const item of items) {
+    if (options.shouldStop?.()) {
+      result.stopped = true;
+      break;
+    }
     const ok = await runWithRetry(item, task, options);
     (ok ? result.succeeded : result.failed).push(item);
     options.onProgress?.(result.succeeded.length + result.failed.length, items.length);

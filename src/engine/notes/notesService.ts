@@ -127,6 +127,9 @@ import {
 } from './notesStorage';
 import { noteFileName, splitNotePath } from './noteFilePaths';
 import { renderPersonalOnlyMarkdown, withPersonalSection } from './personalNotes';
+import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
+import { walletEpoch } from './walletEpoch';
+import { archiveWalletTag, itemsForWallet } from './walletTag';
 
 export * from './notesModel';
 export {
@@ -1067,6 +1070,8 @@ export interface PineNotesStoreState {
   archiveMonthlyCostMicros: number;
   archiveInGraceCount: number;
   archiveEarliestGraceUntilMs: number | null;
+  /** The grace period the last Archive list gave; null until one gives it (see `selectArchiveGraceDays`). */
+  archiveGraceDays: number | null;
   archiveConfigured: boolean;
   isRefreshingArchive: boolean;
   isRefreshingBalance: boolean;
@@ -1084,6 +1089,14 @@ export interface PineNotesStoreState {
     balanceUsd?: number;
   }) => Promise<NotesWalletState>;
   restoreCreditKey: (rawKey: string) => Promise<NotesWalletState>;
+  /**
+   * A device backup's key: `restoreCreditKey`, or offline the key alone (cached balance kept),
+   * only while the wallet is as it was and `mayReplace(the key in use)` still holds.
+   */
+  adoptBackupCreditKey: (
+    rawKey: string,
+    mayReplace?: (localKey: string | null) => boolean
+  ) => Promise<BackupKeyOutcome>;
   disconnectCreditKey: () => Promise<void>;
   updatePreferences: (patch: Partial<NotesPreferences>) => Promise<void>;
   /**
@@ -1100,13 +1113,33 @@ export interface PineNotesStoreState {
   /** Turns archiving off for every listed feed (Select None). */
   setAllArchivePodcastsDisabled: (feedUrls: readonly string[]) => Promise<void>;
   refreshArchiveList: () => Promise<void>;
-  /** Explicit user action: archives an episode now. Throws NotesApiError for credit/network issues. */
-  archiveEpisodeNow: (input: EpisodeCaptureInput) => Promise<ArchivedEpisodeItem | null>;
+  /**
+   * Explicit user action: archives an episode now, for the wallet of `epoch` (default: now).
+   * Throws NotesApiError for credit/network issues. Null, quietly, when the recovery key
+   * changed before the request (nothing is sent, so the new key is never billed) or the answer.
+   */
+  archiveEpisodeNow: (input: EpisodeCaptureInput, epoch?: number) => Promise<ArchivedEpisodeItem | null>;
   /** Silent best-effort auto-archive; never throws and never blocks. */
   maybeAutoArchiveEpisode: (input: EpisodeCaptureInput) => Promise<void>;
-  removeArchivedEpisode: (episodeKey: string) => Promise<void>;
-  /** Presigned download URL for an archived episode, or `null` if unavailable. */
-  getArchivedMediaUrl: (episodeKey: string) => Promise<string | null>;
+  /**
+   * Deletes an archived copy for the wallet of `epoch` (default: now). False, with nothing
+   * changed here and no error, when the recovery key changed before or during the request:
+   * episode keys are the same in every Archive, so a delete never reaches another key's.
+   */
+  removeArchivedEpisode: (episodeKey: string, epoch?: number) => Promise<boolean>;
+  /**
+   * The recovery key was replaced or disconnected: the old key's Archive list (and its cache)
+   * goes, and the new key's is loaded. Called by the key-change subscriber below.
+   */
+  resetArchiveForNewKey: () => void;
+  /**
+   * Presigned download URL for an archived episode, or why there is none. Never throws.
+   * Without `ownKey` only a copy in the cached Archive list is asked for (a library episode's
+   * guess at its copy). `ownKey`: the caller holds the copy's own key (a restored copy, an
+   * archive stream), so the server is asked even when the cached list misses it.
+   * `stale` when the recovery key changed before the answer came.
+   */
+  getArchivedMediaUrl: (episodeKey: string, options?: { ownKey?: boolean }) => Promise<ArchiveLinkResult>;
 
   /**
    * Called automatically when a user listens to / finishes an episode.
@@ -1177,12 +1210,56 @@ let jobPollInFlight = false;
 let jobPollNoProgressStreak = 0;
 let reconcileTopupsInFlight = false;
 let ensureWalletInFlight: Promise<string> | null = null;
+/** Archive uploads in flight, by wallet epoch and episode key: an old key's never blocks a new key's. */
 const archiveInFlight = new Set<string>();
 const archiveFailureCooldown = new Map<string, number>();
 const ARCHIVE_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
 // Monotonic wallet mutation sequence: prevents stale in-flight balance/health fetches
 // from overwriting a newly restored, topped-up, created, or disconnected wallet!
 let walletMutationSeq = 0;
+/**
+ * A key restore saves the new key before it shows it. Meanwhile memory still holds the old
+ * wallet, so a save of that wallet would pass every key check and bring the old key back at
+ * the next launch: no other wallet save may land while this is set.
+ */
+let keySaveInFlight: Promise<void> | null = null;
+
+/** A restored recovery key could not be saved on this device: it was not put in use either. */
+export class WalletSaveError extends Error {
+  constructor(cause: unknown) {
+    super("Couldn't save the recovery key on this device. Please try again.");
+    this.name = 'WalletSaveError';
+    this.cause = cause;
+  }
+}
+
+/**
+ * What became of a device backup's recovery key: put in use after the server knew it
+ * (`verified`) or, offline, without that check (`unverified`); refused by the server
+ * (`unrecognized`); not saved, so the key in use stays (`not_saved`); or, offline, left
+ * alone because the wallet changed meanwhile (`superseded`: a key the listener restored, a
+ * top-up).
+ */
+export type BackupKeyOutcome = 'verified' | 'unverified' | 'unrecognized' | 'not_saved' | 'superseded';
+
+/** The wallet a server request was sent for, and the wallet change count when it was sent. */
+interface WalletRequest {
+  creditKey: string | null | undefined;
+  seq: number;
+}
+
+function walletRequest(creditKey: string | null | undefined): WalletRequest {
+  return { creditKey, seq: walletMutationSeq };
+}
+
+/**
+ * Whether a wallet save from an operation that began at `seq` may still write: no wallet
+ * change came after it began (a key restore counts as one before it saves), and no key
+ * restore is saving its key now.
+ */
+function mayStillSaveWallet(seq: number): boolean {
+  return walletMutationSeq === seq && keySaveInFlight === null;
+}
 const AD_LOOKUP_MISS_TTL_MS = 15 * 60_000;
 const MAX_AD_LOOKUP_MISS_ENTRIES = 500;
 const adLookupMissTimestampByKey = new Map<string, number>();
@@ -1210,6 +1287,13 @@ function recordAdLookupMiss(key: string): void {
     adLookupMissTimestampByKey.delete(oldestKey);
   }
 }
+
+/** How often a paid link for an item listed in grace may reload the Archive list. */
+const STALE_GRACE_REFRESH_MS = 60_000;
+
+/** The grace period to show: the Archive list's, else the server's pricing (else its default). */
+export const selectArchiveGraceDays = (s: PineNotesStoreState): number =>
+  s.archiveGraceDays ?? s.wallet.pricing.archiveGraceDays;
 
 export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   /**
@@ -1410,15 +1494,42 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     return saved;
   };
 
+  /**
+   * Puts a restored key in use, saved first: a failed save changes nothing and throws
+   * `WalletSaveError`, so the key-change hooks (the old Archive and progress cleared, the new
+   * list fetched and cached) never run for a key the next launch would not load. No save of
+   * the old wallet lands meanwhile (`keySaveInFlight`), and one that answers later is dropped.
+   */
+  const putRestoredWalletInUse = async (wallet: NotesWalletState): Promise<void> => {
+    walletMutationSeq += 1;
+    const saving = NotesStorage.saveWalletState(wallet);
+    keySaveInFlight = saving;
+    try {
+      await saving;
+    } catch (err) {
+      throw new WalletSaveError(err);
+    } finally {
+      if (keySaveInFlight === saving) keySaveInFlight = null;
+    }
+    set({ wallet, walletInvalid: false, lastError: null });
+    syncJobPollingTimer();
+    notifyWalletBackupChanged();
+  };
+
+  /**
+   * Shows a balance the server sent for `request`, and saves it unless another wallet change
+   * came after the request was sent (`mayStillSaveWallet`): the change saves its own state.
+   */
   const persistBalanceUpdate = async (
-    expectedCreditKey: string | null | undefined,
+    request: WalletRequest,
     balanceMicros?: number,
     balanceUsd?: number
   ): Promise<void> => {
-    if (balanceMicros === undefined || !expectedCreditKey) return;
+    if (balanceMicros === undefined || !request.creditKey) return;
     const current = get().wallet;
     // Discard stale responses from a previously active wallet after key restore/disconnect!
-    if (current.creditKey !== expectedCreditKey) return;
+    if (current.creditKey !== request.creditKey) return;
+    const save = mayStillSaveWallet(request.seq);
     walletMutationSeq += 1;
     const nextWallet: NotesWalletState = {
       ...current,
@@ -1431,12 +1542,62 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       wallet: nextWallet,
       ...(nextWallet.balanceMicros <= 0 ? { lastDepletedAt: Date.now() } : {}),
     });
-    await NotesStorage.saveWalletState(nextWallet).catch(() => {});
+    if (save) await NotesStorage.saveWalletState(nextWallet).catch(() => {});
+  };
+
+  /** The wallet epoch whose Archive list is being fetched, if any. */
+  let archiveRefreshEpoch: number | null = null;
+  /** A refresh was asked for while one ran: that one runs once more when it ends. */
+  let archiveRefreshAgain = false;
+  /**
+   * Counts the Archive changes this device made (a delete, a stored copy, a link). A list
+   * asked for before one is older than the change and is not applied.
+   */
+  let archiveChangeSeq = 0;
+
+  /**
+   * One request for the wallet's Archive list. Applied only while the wallet of `epoch` is
+   * current and nothing changed since it was asked; an outdated answer asks once more.
+   */
+  const fetchArchiveList = async (creditKey: string, epoch: number): Promise<void> => {
+    const askedAtChange = archiveChangeSeq;
+    try {
+      const res = await listArchivedEpisodesApi({ creditKey });
+      if (!walletEpoch.isCurrent(epoch)) return;
+      if (archiveChangeSeq !== askedAtChange) {
+        archiveRefreshAgain = true;
+        return;
+      }
+      applyArchiveSnapshot(keepLocalArchiveDetails(res.items, get().archivedEpisodes), {
+        totalBytes: res.totalBytes,
+        monthlyCostMicros: res.monthlyCostMicros,
+        inGraceCount: res.inGraceCount,
+        earliestGraceUntilMs: res.earliestGraceUntilMs,
+        configured: res.configured,
+        graceDays: res.graceDays,
+      });
+    } catch (err) {
+      if (!walletEpoch.isCurrent(epoch) || !(err instanceof NotesApiError)) return; // Offline: keep the cached list.
+      if (err.code === 'NOT_CONFIGURED') set({ archiveConfigured: false });
+      if (err.code === 'UNAUTHORIZED') set({ walletInvalid: true, lastError: WALLET_INVALID_MESSAGE });
+    }
+  };
+  let lastStaleGraceRefreshAt = 0;
+
+  /**
+   * A link came for an item the cached list shows in grace: credits were added (perhaps on
+   * another device), so reload the list and stop asking for them. At most once a minute.
+   */
+  const refreshStaleGraceList = () => {
+    const now = Date.now();
+    if (now - lastStaleGraceRefreshAt < STALE_GRACE_REFRESH_MS) return;
+    lastStaleGraceRefreshAt = now;
+    get().refreshArchiveList().catch(() => {});
   };
 
   const applyArchiveSnapshot = (
     items: ArchivedEpisodeItem[],
-    extras?: Partial<Pick<ArchiveListResponse, 'totalBytes' | 'monthlyCostMicros' | 'inGraceCount' | 'earliestGraceUntilMs' | 'configured'>>
+    extras?: Partial<Pick<ArchiveListResponse, 'totalBytes' | 'monthlyCostMicros' | 'inGraceCount' | 'earliestGraceUntilMs' | 'configured' | 'graceDays'>>
   ) => {
     const grace = items.filter((it) => it.status === 'grace');
     const graceTimes = grace
@@ -1454,8 +1615,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           ? extras.earliestGraceUntilMs
           : (graceTimes[0] ?? null),
       ...(extras?.configured !== undefined ? { archiveConfigured: extras.configured } : {}),
+      // A list without a grace period clears the last one: it may be another server's or key's.
+      ...(extras?.graceDays !== undefined ? { archiveGraceDays: extras.graceDays } : {}),
     });
-    NotesStorage.saveArchivedEpisodes(items).catch(() => {});
+    // Written only for a loaded key, tagged with its wallet: a relaunch under another key never
+    // shows this list. With no key (one that could not be read yet, as in an iOS launch before
+    // the first unlock, or a disconnect) the stored list stays as it is, private feeds and all.
+    const { creditKey } = get().wallet;
+    if (creditKey) NotesStorage.saveArchivedEpisodes(items, archiveWalletTag(creditKey)).catch(() => {});
   };
 
   const isPolledItemStillLive = (
@@ -1495,6 +1662,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     archiveMonthlyCostMicros: 0,
     archiveInGraceCount: 0,
     archiveEarliestGraceUntilMs: null,
+    archiveGraceDays: null,
     archiveConfigured: true,
     isRefreshingArchive: false,
     isRefreshingBalance: false,
@@ -1503,6 +1671,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     lastDepletedAt: null,
 
     async initializeNotes() {
+      watchNetworkRecovery();
       if (get().initialized) return;
       if (!initNotesPromise) {
         initNotesPromise = (async () => {
@@ -1512,7 +1681,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             wallet,
             storedPreferences,
             archivePreferences,
-            archivedCache,
+            storedArchive,
             cachedSplit,
           ] = await Promise.all([
             NotesStorage.loadAllNotes(),
@@ -1523,7 +1692,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               ...DEFAULT_ARCHIVE_PREFERENCES,
               excludedFeedUrls: [] as string[],
             })),
-            NotesStorage.loadArchivedEpisodes().catch(() => [] as ArchivedEpisodeItem[]),
+            NotesStorage.loadArchivedEpisodes().catch(() => ({ wallet: null, items: [] as ArchivedEpisodeItem[] })),
             NotesStorage.loadCachedAdTimestampsSplit().catch(() => ({
               byEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
@@ -1531,6 +1700,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
             })),
           ]);
+          // Another wallet's cached list (a key restore whose save failed) shows nothing.
+          const archivedCache = itemsForWallet(storedArchive, wallet.creditKey);
           const personalNotesLoadFailed = personalNotesList === null;
           const personalNotesByKey: Record<string, PersonalNote> = {};
           for (const pn of personalNotesList ?? []) {
@@ -1723,7 +1894,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         if (startKey) {
           const fresh = await getNotesWalletBalanceApi(startKey);
           // Discard stale response if wallet was restored, topped up, or disconnected mid-flight!
-          if (walletMutationSeq !== startSeq || get().wallet.creditKey !== startKey) {
+          if (!mayStillSaveWallet(startSeq) || get().wallet.creditKey !== startKey) {
             return get().wallet;
           }
           set({ wallet: fresh, walletInvalid: false });
@@ -1733,7 +1904,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         }
         // No wallet yet: still fetch live pricing from `/health` without creating an account
         const health = await checkNotesHealthApi();
-        if (walletMutationSeq !== startSeq || get().wallet.creditKey !== startKey) {
+        if (!mayStillSaveWallet(startSeq) || get().wallet.creditKey !== startKey) {
           return get().wallet;
         }
         const updated: NotesWalletState = {
@@ -1770,7 +1941,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (ensureWalletInFlight) return ensureWalletInFlight;
       ensureWalletInFlight = (async () => {
         const created = await createNotesWalletApi();
-        // A key may have been restored while we were creating; never overwrite it.
+        // A key may have been restored while we were creating; never overwrite it, also while
+        // the restore is still saving it (it shows the key only once saved).
+        while (keySaveInFlight) await keySaveInFlight.catch(() => {});
         const concurrentKey = get().wallet.creditKey;
         if (concurrentKey) return concurrentKey;
         // Persist BEFORE exposing/returning so a payment can never outlive its key.
@@ -1822,17 +1995,44 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       // Never switches keys under a store credit in progress (see appStoreService.ts).
       const verified = await appStoreCredits.afterCredits(async () => {
         const fresh = await getNotesWalletBalanceApi(valid);
-        walletMutationSeq += 1;
-        set({ wallet: fresh, walletInvalid: false, lastError: null });
-        await NotesStorage.saveWalletState(fresh);
-        syncJobPollingTimer();
-        notifyWalletBackupChanged();
+        await putRestoredWalletInUse(fresh);
         return fresh;
       });
       get()
         .refreshArchiveList()
         .catch(() => {});
       return verified;
+    },
+
+    async adoptBackupCreditKey(rawKey, mayReplace = () => true) {
+      // Loading sets the wallet and moves `walletMutationSeq`: an adoption begun before it ends
+      // would answer `superseded`, or be overwritten. Nothing is adopted over an unread wallet.
+      if (!get().initialized) await get().initializeNotes();
+      if (!get().initialized) return 'not_saved';
+      // The verification may wait out its timeout while the listener restores a key by hand.
+      const startSeq = walletMutationSeq;
+      try {
+        await get().restoreCreditKey(rawKey);
+        return 'verified';
+      } catch (err) {
+        if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') return 'unrecognized';
+        // The server knew the key, but this device could not save it: nothing changed.
+        if (err instanceof WalletSaveError) return 'not_saved';
+      }
+      // Offline (or the server failed): the key alone, the cached balance kept until a refresh.
+      const valid = normalizeCreditKey(rawKey);
+      if (!valid) return 'unrecognized';
+      try {
+        return await appStoreCredits.afterCredits(async () => {
+          // Any wallet change since the restore began wins over a key no server confirmed.
+          if (walletMutationSeq !== startSeq || !mayReplace(get().wallet.creditKey)) return 'superseded';
+          await putRestoredWalletInUse({ ...get().wallet, creditKey: valid });
+          return 'unverified';
+        });
+      } catch (err) {
+        if (err instanceof WalletSaveError) return 'not_saved';
+        throw err;
+      }
     },
 
     async disconnectCreditKey() {
@@ -1944,36 +2144,52 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async refreshArchiveList() {
-      const startKey = get().wallet.creditKey;
-      if (!startKey) return;
-      if (get().isRefreshingArchive) return;
+      const creditKey = get().wallet.creditKey;
+      if (!creditKey) return;
+      const epoch = walletEpoch.current();
+      // One refresh per epoch (an older key's must not hold back the new key's). Asks made
+      // while it runs become one more run after it: they may follow a change it predates.
+      if (get().isRefreshingArchive && archiveRefreshEpoch === epoch) {
+        archiveRefreshAgain = true;
+        return;
+      }
+      archiveRefreshEpoch = epoch;
       set({ isRefreshingArchive: true });
       try {
-        const res = await listArchivedEpisodesApi({ creditKey: startKey });
-        if (get().wallet.creditKey !== startKey) return;
-        applyArchiveSnapshot(keepLocalArchiveDetails(res.items, get().archivedEpisodes), {
-          totalBytes: res.totalBytes,
-          monthlyCostMicros: res.monthlyCostMicros,
-          inGraceCount: res.inGraceCount,
-          earliestGraceUntilMs: res.earliestGraceUntilMs,
-          configured: res.configured,
-        });
-      } catch (err) {
-        if (get().wallet.creditKey !== startKey) return;
-        if (err instanceof NotesApiError) {
-          if (err.code === 'NOT_CONFIGURED') set({ archiveConfigured: false });
-          if (err.code === 'UNAUTHORIZED') {
-            set({ walletInvalid: true, lastError: WALLET_INVALID_MESSAGE });
-          }
-        }
-        // Offline: keep the cached list.
+        do {
+          archiveRefreshAgain = false;
+          // An answer for an older epoch is dropped, even when the key is that one again.
+          await fetchArchiveList(creditKey, epoch);
+        } while (archiveRefreshAgain && walletEpoch.isCurrent(epoch));
       } finally {
-        set({ isRefreshingArchive: false });
+        if (archiveRefreshEpoch === epoch) {
+          archiveRefreshEpoch = null;
+          set({ isRefreshingArchive: false });
+        }
       }
     },
 
-    async archiveEpisodeNow(input) {
+    resetArchiveForNewKey() {
+      archiveRefreshEpoch = null;
+      archiveRefreshAgain = false;
+      // The old key's failures say nothing about the new key's Archive.
+      archiveFailureCooldown.clear();
+      applyArchiveSnapshot([], {
+        totalBytes: 0,
+        monthlyCostMicros: 0,
+        inGraceCount: 0,
+        earliestGraceUntilMs: null,
+        graceDays: null,
+      });
+      set({ isRefreshingArchive: false });
+      if (get().wallet.creditKey) get().refreshArchiveList().catch(() => {});
+    },
+
+    async archiveEpisodeNow(input, runEpoch) {
       if (!get().initialized) await get().initializeNotes();
+      // Asked for under a replaced key (a bulk run): never bill the new one.
+      if (runEpoch !== undefined && !walletEpoch.isCurrent(runEpoch)) return null;
+      const epoch = walletEpoch.current();
       const creditKey = get().wallet.creditKey;
       if (!creditKey || get().wallet.balanceMicros <= 0) {
         throw new NotesApiError('INSUFFICIENT_CREDITS', 'Add credits to continue.');
@@ -1997,14 +2213,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (already) return already;
       // A private feed sends no feed, guid or artwork: it is keyed by audio address and guid hash.
       const body = buildArchiveStoreInput({ ...input, mediaUrl });
-      const { episodeKey } = body;
-      if (archiveInFlight.has(episodeKey)) return null;
-      archiveInFlight.add(episodeKey);
+      const inFlightKey = `${epoch}:${body.episodeKey}`;
+      if (archiveInFlight.has(inFlightKey)) return null;
+      archiveInFlight.add(inFlightKey);
+      const sent = walletRequest(creditKey);
       try {
         const res = await archiveEpisodeApi({ creditKey, input: body });
-        if (get().wallet.creditKey === creditKey) {
-          await persistBalanceUpdate(creditKey, res.balanceMicros);
-        }
+        // The key changed meanwhile: the copy went to an Archive this device no longer shows.
+        if (!walletEpoch.isCurrent(epoch)) return null;
         const item: ArchivedEpisodeItem | null = res.item
           ? {
               ...res.item,
@@ -2019,6 +2235,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               durationSec: res.item.durationSec ?? (input.durationSec || undefined),
             }
           : null;
+        // List first, balance second: no wait may come between the epoch check and the list.
+        archiveChangeSeq += 1;
         if (item) {
           const rest = get().archivedEpisodes.filter((it) => it.episodeKey !== item.episodeKey);
           applyArchiveSnapshot([item, ...rest]);
@@ -2026,14 +2244,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         get()
           .refreshArchiveList()
           .catch(() => {});
+        await persistBalanceUpdate(sent, res.balanceMicros);
         return item;
       } catch (err) {
+        if (!walletEpoch.isCurrent(epoch)) return null;
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-          await persistBalanceUpdate(creditKey, 0);
+          await persistBalanceUpdate(sent, 0);
         }
         throw err;
       } finally {
-        archiveInFlight.delete(episodeKey);
+        archiveInFlight.delete(inFlightKey);
       }
     },
 
@@ -2075,28 +2295,50 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
     },
 
-    async removeArchivedEpisode(episodeKey) {
+    async removeArchivedEpisode(episodeKey, epoch = walletEpoch.current()) {
+      if (!walletEpoch.isCurrent(epoch)) return false;
       const creditKey = get().wallet.creditKey;
       if (!creditKey) {
         throw new NotesApiError('UNAUTHORIZED', "That recovery key wasn't recognized.");
       }
-      await removeArchivedEpisodeApi({ creditKey, episodeKey });
+      try {
+        await removeArchivedEpisodeApi({ creditKey, episodeKey });
+      } catch (err) {
+        if (!walletEpoch.isCurrent(epoch)) return false;
+        throw err;
+      }
+      if (!walletEpoch.isCurrent(epoch)) return false;
+      archiveChangeSeq += 1;
       applyArchiveSnapshot(get().archivedEpisodes.filter((it) => it.episodeKey !== episodeKey));
       get()
         .refreshArchiveList()
         .catch(() => {});
+      return true;
     },
 
-    async getArchivedMediaUrl(episodeKey) {
+    async getArchivedMediaUrl(episodeKey, options) {
       try {
         if (!get().initialized) await get().initializeNotes();
         const creditKey = get().wallet.creditKey;
-        if (!creditKey) return null;
-        if (!get().archivedEpisodes.some((it) => it.episodeKey === episodeKey)) return null;
-        const res = await getArchiveDownloadUrlApi({ creditKey, episodeKey });
-        return res.url;
+        if (!creditKey) return { kind: 'failed' };
+        const listed = get().archivedEpisodes.find((it) => it.episodeKey === episodeKey);
+        if (!listed && !options?.ownKey) return { kind: 'failed' };
+        const epoch = walletEpoch.current();
+        // Grace status and balance here may be stale (a top-up on another device): the server decides.
+        let url: string;
+        try {
+          ({ url } = await getArchiveDownloadUrlApi({ creditKey, episodeKey }));
+        } catch (err) {
+          // A refusal for a replaced key is not this wallet's to report.
+          return walletEpoch.isCurrent(epoch) ? archiveLinkFailure(err, epoch) : { kind: 'stale' };
+        }
+        if (!walletEpoch.isCurrent(epoch)) return { kind: 'stale' };
+        // The copy may have left grace: a list asked for before this link is out of date.
+        archiveChangeSeq += 1;
+        if (listed?.status === 'grace') refreshStaleGraceList();
+        return { kind: 'ok', url, epoch };
       } catch {
-        return null;
+        return { kind: 'failed' };
       }
     },
 
@@ -2481,6 +2723,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         kept && fallbackNoteMediaUrl(kept, { ...input, mediaUrl: input.fallbackMediaUrl ?? input.mediaUrl });
       // The note as sent, so a failure after a switch is saved with the new link.
       let sentNote = baseNote;
+      const sent = walletRequest(requestCreditKey);
 
       try {
         // `/lookup` sends only the episode key; `/queue` starts a paid job on a miss.
@@ -2500,7 +2743,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         if (result.via === 'aborted') return existing ?? baseNote;
         const { answer, note } = result;
         if (answer.status === 'ready') {
-          await persistBalanceUpdate(requestCreditKey, answer.balanceMicros, answer.balanceUsd);
+          await persistBalanceUpdate(sent, answer.balanceMicros, answer.balanceUsd);
         }
         // Re-check mid-flight exclusion / auto-capture toggle; a `/queue` job is paid, so kept.
         if (result.via === 'lookup' && isAutoCaptureAborted()) return existing ?? baseNote;
@@ -2509,7 +2752,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           : await saveInFlightNote(note, answer);
       } catch (err) {
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-          await persistBalanceUpdate(requestCreditKey, err.balanceMicros ?? 0, 0);
+          await persistBalanceUpdate(sent, err.balanceMicros ?? 0, 0);
           if (!options?.isAutoCapture) {
             await persistNoteUnlessDeleted(
               { ...sentNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
@@ -2584,6 +2827,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
             continue;
           }
+          const sent = walletRequest(creditKey);
           try {
             const poll = await pollNoteJobApi({
               jobId: expectedJobId,
@@ -2597,7 +2841,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               continue;
             }
             if (poll.status === 'ready' && poll.note) {
-              await persistBalanceUpdate(creditKey, poll.balanceMicros, poll.balanceUsd);
+              await persistBalanceUpdate(sent, poll.balanceMicros, poll.balanceUsd);
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 continue;
               }
@@ -2665,7 +2909,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             }
           } catch (err) {
             if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-              await persistBalanceUpdate(creditKey, err.balanceMicros ?? 0, 0);
+              await persistBalanceUpdate(sent, err.balanceMicros ?? 0, 0);
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 continue;
               }
@@ -2929,6 +3173,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     async searchNotes(query, options) {
       const state = get();
       const requestCreditKey = state.wallet.creditKey;
+      const sent = walletRequest(requestCreditKey);
       const readyNotes = state.notes.filter((n) => n.status === 'ready');
       const bookmarksByEpisodeKey = collectEpisodeBookmarksMap();
       const useAi =
@@ -2948,7 +3193,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
       if (res.updatedBalanceMicros !== undefined) {
         await persistBalanceUpdate(
-          requestCreditKey,
+          sent,
           res.updatedBalanceMicros,
           res.updatedBalanceUsd
         );
@@ -3050,19 +3295,47 @@ export function useAppStoreCredits<T>(selector: (state: AppStoreCreditsState) =>
   return useStore(appStoreCredits.state, selector);
 }
 
-// A key that appears (created, restored, loaded) gets the purchases waiting for one.
+// A key that appears (created, restored, loaded) gets the purchases waiting for one. A key
+// that is disconnected or replaced takes its Archive along: its grace period and its resume
+// points go too. This lives here, not in either store's initializer: the stores import each
+// other, so neither may touch the other while it is being created.
 usePineNotesStore.subscribe((next, prev) => {
-  if (next.wallet.creditKey !== prev.wallet.creditKey) appStoreCredits.onKeyChanged();
+  if (next.wallet.creditKey === prev.wallet.creditKey) return;
+  // First: every archive answer still on its way belongs to the old key now.
+  walletEpoch.advance();
+  appStoreCredits.onKeyChanged();
+  // Saved progress knows its wallet: another wallet's goes even when the old key was never read.
+  usePineStore.getState().setArchiveProgressWallet(next.wallet.creditKey);
+  if (!prev.wallet.creditKey) return;
+  usePineNotesStore.getState().resetArchiveForNewKey();
+  usePineStore.getState().clearArchiveProgress().catch(() => {});
 });
 
-// Network recovery: replay any unfinished App Store / Google Play purchases once back online.
-usePineStore.subscribe((next, prev) => {
-  if (
-    prev?.networkBlockKind === 'offline' &&
-    next?.networkBlockKind !== 'offline' &&
-    appStoreCredits.enabled &&
-    usePineNotesStore.getState().initialized
-  ) {
-    appStoreCredits.replay().catch(() => {});
-  }
+// A copy deleted this session and archived again (the list shows its key again) saves its
+// progress again. Lists of an older key are never applied, so this is always this wallet's.
+usePineNotesStore.subscribe((next, prev) => {
+  if (next.archivedEpisodes === prev.archivedEpisodes || next.archivedEpisodes.length === 0) return;
+  usePineStore.getState().archiveListChanged(next.archivedEpisodes.map((item) => item.episodeKey));
 });
+
+let networkRecoveryWatched = false;
+
+/**
+ * Network recovery: replay any unfinished App Store / Google Play purchases once back online.
+ * Wired by `initializeNotes`, not at import: when the playback store loads first, it is not
+ * built yet while this module runs. Replays need an initialized store anyway.
+ */
+function watchNetworkRecovery(): void {
+  if (networkRecoveryWatched) return;
+  networkRecoveryWatched = true;
+  usePineStore.subscribe((next, prev) => {
+    if (
+      prev?.networkBlockKind === 'offline' &&
+      next?.networkBlockKind !== 'offline' &&
+      appStoreCredits.enabled &&
+      usePineNotesStore.getState().initialized
+    ) {
+      appStoreCredits.replay().catch(() => {});
+    }
+  });
+}

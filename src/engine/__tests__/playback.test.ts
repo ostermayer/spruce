@@ -47,7 +47,7 @@ import {
   synthesizeSmartSpeedPreviewWav,
   trimmedPauseDurationMs,
 } from '../playback/smartSpeedPreview';
-import { SMART_SPEED_PROFILES } from '../playback/silenceTrimmer';
+import { SMART_SPEED_PROFILES } from '../playback/smartSpeedProfiles';
 import {
   planLibraryRetentionCleanup,
   retentionShieldIds,
@@ -98,6 +98,7 @@ import {
   resolveResumePositionMs,
   resolveStartPositionMs,
 } from '../playback/startPosition';
+import { positionToSave } from '../playback/heldEnd';
 import {
   GPodderMarkHold,
   gpodderPlaySeconds,
@@ -146,9 +147,14 @@ import {
   appendPodcastOnce,
   applyBulkPlayedState,
   captureDismissSnapshot,
+  isReusedFeedAddress,
+  isReusedFeedAddressError,
   removeEpisodeFromPlaylists,
   restoredShowAnchors,
   restoreDismissSnapshot,
+  REUSED_FEED_ADDRESS_MESSAGE,
+  reusedFeedAddressError,
+  skippedRestoreShowsNote,
   syncCarriesEpisodeStates,
   withEpisodesAddedDuringRefresh,
   withPlayedState,
@@ -1772,7 +1778,7 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
   };
 
   it('clears the player after a load that is no longer wanted (round 6 I12)', () => {
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 11000);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 12000);
     assert.ok(play.includes('if (unwanted) return clearDroppedLoad(reqId);'));
     const commit = "if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {";
     assert.ok(play.includes(commit));
@@ -1791,10 +1797,11 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
   });
 
   it('counts marks, deletes, dismisses and sleep timers on the current episode', () => {
-    const marked = sliceFrom(storeSrc, 'setEpisodePlayed: async (episodeId, played, options)', 800);
+    const markAt = 'setEpisodePlayed: async (episodeId, played, options)';
+    const marked = sliceFrom(storeSrc, markAt, 1000);
     assert.ok(marked.includes("const trigger = options?.trigger ?? 'manual';"));
     assert.ok(marked.includes("if (wasCurrent && trigger === 'manual') noteListenerAction();"));
-    const clear = sliceFrom(storeSrc, 'const clearCurrentEpisode = ', 120);
+    const clear = sliceFrom(storeSrc, 'const clearCurrentEpisode = ', 160);
     assert.ok(clear.includes('noteListenerAction();'));
     // It also supersedes a load in flight (round 6 I18).
     assert.ok(clear.includes('playRequestCounter++;'));
@@ -1902,16 +1909,19 @@ describe('store wiring for round 6 (I13, I15, I17, I18)', () => {
     const armed = seek.indexOf('store.armClipEnd(episodeId, mark)');
     assert.ok(armed !== -1 && seek.indexOf('await seek;') < armed);
     const clip = sliceFrom(storeSrc, 'playEpisodeClip: async', 1400);
-    const seeked = clip.indexOf('await audioController.seekToMs(safeStart);');
+    const seeked = clip.indexOf('await seekPlayer(safeStart);');
     assert.ok(seeked !== -1 && seeked < clip.indexOf('clipEndArmed = true;'));
     const commit = sliceFrom(storeSrc, 'clipEpisodeId = episodeId;\n      clipWindowSeq++;', 200);
     assert.ok(commit.includes('clipEndArmed = true;'));
   });
 
   it('supersedes a load in flight when the current episode is cleared (I18)', () => {
-    const clear = sliceFrom(storeSrc, 'const clearCurrentEpisode = () =>', 400);
-    const superseded = clear.indexOf('playRequestCounter++;');
+    const clearAt = 'const clearCurrentEpisode = (supersedeLoads = true) =>';
+    const clear = sliceFrom(storeSrc, clearAt, 400);
+    const superseded = clear.indexOf('if (supersedeLoads) playRequestCounter++;');
     assert.ok(superseded !== -1 && superseded < clear.indexOf('audioController.stopAndClear();'));
+    // A recovery key change cancels only a stream's own play (`archiveStreamReqId`).
+    assert.ok(storeSrc.includes('stopPlaybackOfRemovedEpisodes(streams, false);'));
   });
 });
 
@@ -2073,7 +2083,7 @@ describe('store wiring for round 7 (I19, I22, I23)', () => {
   });
 
   it('claims no request for an episode gone from the library (I23)', () => {
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 600);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 800);
     const missing = play.indexOf('if (!episode) return;');
     assert.ok(missing !== -1 && missing < play.indexOf('claimPlayRequest('));
     assert.ok(missing < play.indexOf('stickyPlaybackError = false;'));
@@ -2735,7 +2745,7 @@ describe('a saved end holds for saving, not for the live marker (rounds 12, 13)'
       return storeSrc.slice(at, at + length);
     };
     // The live marker follows the player; only the hold decides what is saved.
-    const listener = from('savedEndHold = holdAfterStatus(savedEndHold, { ...status', 600);
+    const listener = from('savedEndHold = holdAfterStatus(savedEndHold, { ...status', 1600);
     assert.ok(listener.includes('latestPlaybackPosMs = status.positionMs;'));
     assert.equal((storeSrc.match(/latestPlaybackPosMs = /g) ?? []).length, 3);
     const periodic = from('const periodic = positionForSave(ep.id, status.positionMs', 700);
@@ -2798,11 +2808,50 @@ describe('gPodder and cleared loads keep the saved end (round 14)', () => {
     assert.equal((storeSrc.match(/enqueueGPodderPlay\(/g) ?? []).length, 3);
     assert.ok(storeSrc.includes('enqueueGPodderPlay(outPod, outgoing, outLive.positionMs'));
     // The generation goes to 0 only through clearPlaybackGeneration, which carries the hold
-    // (the other match is the declaration).
+    // (the other match is the declaration). Five resets: round 14's three, a refused play
+    // (`stopForRefusedPlay`) and a load whose episode went.
     assert.equal((storeSrc.match(/activePlaybackGen = 0;/g) ?? []).length, 2);
-    assert.equal((storeSrc.match(/clearPlaybackGeneration\(\);/g) ?? []).length, 3);
+    assert.equal((storeSrc.match(/clearPlaybackGeneration\(\);/g) ?? []).length, 5);
     const clear = storeSrc.slice(storeSrc.indexOf('function clearPlaybackGeneration()'), undefined);
     assert.ok(clear.slice(0, 300).includes('holdForClearedLoad(savedEndHold, live)'));
+  });
+});
+
+describe('a saved end and an Archive held end compose (merge with heldEnd)', () => {
+  const HOUR = 3_600_000;
+  const savedEnd = { episodeId: 'e', generation: 3, positionMs: HOUR, durationMs: HOUR };
+  const write = { episodeId: 'e', generation: 3, positionMs: 50 * 60_000, durationMs: 58 * 60_000 };
+  const heldAt = (endMs: number, save: { positionMs: number; durationMs: number }) =>
+    positionToSave({ episodeId: 'e', endMs }, 'e', save.positionMs, save.durationMs);
+
+  it('never lets one end undo the other', () => {
+    const save = progressForSave(savedEnd, write);
+    assert.deepEqual(save, { positionMs: HOUR, durationMs: HOUR });
+    // A shorter held end keeps the saved end; a longer one wins.
+    assert.equal(heldAt(58 * 60_000, save), HOUR);
+    assert.equal(heldAt(61 * 60_000, save), 61 * 60_000);
+    // With the saved end released, the held end alone still saves the end.
+    assert.equal(heldAt(HOUR, progressForSave(null, write)), HOUR);
+  });
+
+  it('applies both holds in every save, the saved end first (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const at = storeSrc.indexOf('const commitCurrentPositionToEpisodesList = (');
+    const commit = storeSrc.slice(at, at + 1000);
+    const saved = commit.indexOf('positionForSave(episodeId, livePositionMs, known)');
+    const held = commit.indexOf('positionToSave(heldEnd, episodeId, save.positionMs');
+    assert.ok(saved !== -1 && saved < held);
+    const persistAt = storeSrc.indexOf('const persistEpisodePosition = (');
+    const persist = storeSrc.slice(persistAt, persistAt + 500);
+    assert.ok(persist.includes('positionToSave(heldEnd, ep.id, livePositionMs'));
+    // Every database position write goes through `persistEpisodePosition`.
+    const writes = storeSrc.match(/PineDatabase\.updateEpisodePlaybackPosition\(/g) ?? [];
+    assert.equal(writes.length, 1);
+    // A jump's immediate save sees the saved-end hold after this status.
+    const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
+    const savedHold = listener.indexOf('savedEndHold = holdAfterStatus(savedEndHold');
+    assert.ok(savedHold !== -1 && savedHold < listener.indexOf('heldEnd = heldEndAfterStatus('));
   });
 });
 
@@ -3055,7 +3104,7 @@ describe('gPodder marks use the best known duration and plays release them (roun
     const carplay = fs.readFileSync(path.join(root, 'src/engine/carplay/carplayBridge.ts'), 'utf8');
     assert.ok(carplay.includes('await live.togglePlayPause();'));
     const mark = storeSrc.slice(storeSrc.indexOf('setEpisodePlayed: async (episodeId'));
-    const body = mark.slice(0, 4000);
+    const body = mark.slice(0, 4600);
     const liveManual = "const liveManualMark = played && wasCurrent && trigger === 'manual';";
     assert.ok(body.includes(liveManual));
     assert.ok(body.includes('episode: { ...ep, durationMs: durations.recordDurationMs },'));
@@ -3137,7 +3186,7 @@ describe('a mark never guesses a duration or undoes a resume (round 18 I48)', ()
     const ticketAt = mark.indexOf('const markTicket = gpodderMarkHold.ticket(activePlaybackGen);');
     assert.ok(ticketAt > 0 && ticketAt < mark.indexOf('await '));
     const commit = 'gpodderMarkHold.commit(markTicket, { episodeId, generation: activePlaybackGen';
-    assert.ok(mark.slice(0, 5000).includes(commit));
+    assert.ok(mark.slice(0, 5600).includes(commit));
     const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
     const inUse = 'status.durationMs > 0 ? status.durationMs : ep.durationMs;';
     assert.ok(listener.slice(0, 1200).includes(inUse));
@@ -4288,15 +4337,54 @@ describe('edits apply onto the live record (round 4 E2, E3, E4)', () => {
   });
 
   it('a restored show keeps its subscribe time and settings revision', () => {
-    assert.deepEqual(restoredShowAnchors({ subscribedAt: NOW, updatedAt: NOW + 5 }), {
+    assert.deepEqual(restoredShowAnchors({ subscribedAt: NOW, updatedAt: NOW + 5 }, NOW), {
       remoteSubscribedAt: NOW,
+      remotePeerSubscribedAt: undefined,
       remoteUpdatedAt: NOW + 5,
     });
     // Untouched defaults keep revision 0, so they never beat another device's real edits.
-    assert.deepEqual(restoredShowAnchors({ subscribedAt: 0, updatedAt: 0 }), {
+    assert.deepEqual(restoredShowAnchors({ subscribedAt: 0, updatedAt: 0 }, NOW), {
       remoteSubscribedAt: undefined,
+      remotePeerSubscribedAt: undefined,
       remoteUpdatedAt: 0,
     });
+  });
+});
+
+describe('a new subscription never overwrites a moved show', () => {
+  const OLD_FEED = 'https://feeds.example.com/old.xml';
+  const NEW_FEED = 'https://new-host.example.com/show.xml';
+
+  it('refuses when the row saved under the new id belongs to a show at another address', () => {
+    // The moved show kept the id derived from OLD_FEED; its row now says NEW_FEED.
+    assert.equal(isReusedFeedAddress(NEW_FEED, OLD_FEED), true);
+  });
+
+  it('goes ahead when no row has the id, or the row is the same feed', () => {
+    assert.equal(isReusedFeedAddress(null, OLD_FEED), false);
+    assert.equal(isReusedFeedAddress(undefined, OLD_FEED), false);
+    assert.equal(isReusedFeedAddress('HTTPS://Feeds.Example.com/old.xml', OLD_FEED), false);
+    assert.equal(isReusedFeedAddress('https://listener:pw@feeds.example.com/old.xml', OLD_FEED), false);
+  });
+
+  it('a path that differs only by case or a trailing slash is another address', () => {
+    assert.equal(isReusedFeedAddress('https://feeds.example.com/Old.xml', OLD_FEED), true);
+    assert.equal(isReusedFeedAddress('https://feeds.example.com/show/', 'https://feeds.example.com/show'), true);
+  });
+
+  it('names the refusal so restores can skip and count the show', () => {
+    const error = reusedFeedAddressError('https://feeds.example.com/new.xml', 'pod_moved');
+    assert.equal(error.message, REUSED_FEED_ADDRESS_MESSAGE);
+    assert.equal(isReusedFeedAddressError(error), true);
+    assert.equal(error.movedShowFeedUrl, 'https://feeds.example.com/new.xml', 'the restore gives it the skipped states');
+    assert.equal(error.movedShowId, 'pod_moved', 'only when the backup record is that show');
+    assert.equal(reusedFeedAddressError().movedShowFeedUrl, undefined);
+    assert.equal(reusedFeedAddressError().movedShowId, undefined);
+    assert.equal(isReusedFeedAddressError(new Error(REUSED_FEED_ADDRESS_MESSAGE)), false);
+    assert.equal(isReusedFeedAddressError('ReusedFeedAddressError'), false);
+    assert.equal(skippedRestoreShowsNote(0), '');
+    assert.match(skippedRestoreShowsNote(1), /^ 1 show was skipped/);
+    assert.match(skippedRestoreShowsNote(3), /^ 3 shows were skipped/);
   });
 });
 

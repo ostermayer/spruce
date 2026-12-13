@@ -4,12 +4,13 @@
  *
  * The library stores only feed URLs. A subscription's GUID is therefore derived from its
  * feed URL by the Podcasting 2.0 rule, and its iTunes id is known only when the show was
- * added from a directory row (the caller passes those identities in).
+ * added from a directory row (the caller passes those identities in; what is saved of them,
+ * and how, lives in `savedShowIdentities.ts`).
  */
 
 import { DirectoryPodcast } from '../../models/types';
 import { normalizeFeedUrl } from '../utils/formatters';
-import { sha1HexOfBytes, utf8ToBytes } from './podcastIndexClient';
+import { itunesIdOf, podcastGuidOf, sha1HexOfBytes, utf8ToBytes } from './podcastIndexClient';
 
 /** The identity a directory source gives beyond the row's own feed URL. */
 export interface DirectoryShowIdentity {
@@ -19,7 +20,14 @@ export interface DirectoryShowIdentity {
   alternateFeedUrls?: string[];
 }
 
-export type IdentifiedDirectoryPodcast = DirectoryPodcast & DirectoryShowIdentity;
+/** The ids a directory row carried itself, before a merge filled any gap from a duplicate. */
+export type OwnShowIds = Pick<DirectoryShowIdentity, 'itunesId' | 'podcastGuid'>;
+
+export type IdentifiedDirectoryPodcast = DirectoryPodcast &
+  DirectoryShowIdentity & {
+    /** Set by a merge (`mergeDirectoryResults`): the ids the kept row carried itself. */
+    ownIds?: OwnShowIds;
+  };
 
 /** A library show: its id and the feed URL it was subscribed with. */
 export interface SubscribedShow {
@@ -77,60 +85,149 @@ export function directoryDedupKey(feedUrl: string): string {
 }
 
 /** One feed reached over http or https is the same subscription. */
-function subscriptionFeedKey(feedUrl: string): string {
+export function subscriptionFeedKey(feedUrl: string): string {
   return `feed:${directoryDedupKey(feedUrl).replace(URL_SCHEME_RE, '')}`;
 }
 
-function identityKeys(identity: DirectoryShowIdentity): string[] {
-  const keys: string[] = [];
-  if (identity.podcastGuid) keys.push(`guid:${identity.podcastGuid.trim().toLowerCase()}`);
-  if (identity.itunesId) keys.push(`itunes:${identity.itunesId.trim()}`);
-  for (const url of identity.alternateFeedUrls ?? []) keys.push(subscriptionFeedKey(url));
-  return keys;
-}
-
-/** Every key that names a directory row's show: its feeds, GUID and iTunes id. */
-export function directoryRowShowKeys(row: IdentifiedDirectoryPodcast): string[] {
-  return [subscriptionFeedKey(row.feedUrl), ...identityKeys(row)];
+/** The ids a row carried itself: those from before any merge, else its own. */
+export function ownIdsOf(row: IdentifiedDirectoryPodcast): OwnShowIds {
+  return row.ownIds ?? { itunesId: row.itunesId, podcastGuid: row.podcastGuid };
 }
 
 /**
- * Maps every known show key to its library podcast id: the feed URL, the GUID derived from
- * it, and any directory identity recorded when the show was added from a directory row.
+ * Whether two identities name two shows: both have Apple ids, and they differ. Only an
+ * Apple id can say so. Directories fill GUIDs in inconsistent ways (derived from one
+ * spelling of the feed, generated, or reused), so a GUID names a show and joins rows,
+ * but never keeps them apart. Row merging and library matching both decide by this.
+ */
+export function appleIdsConflict(a: DirectoryShowIdentity, b: DirectoryShowIdentity): boolean {
+  const itunesA = itunesIdOf(a.itunesId);
+  const itunesB = itunesIdOf(b.itunesId);
+  return Boolean(itunesA && itunesB && itunesA !== itunesB);
+}
+
+/** The keys of the ids that name one show: a real Podcasting 2.0 GUID and an iTunes id. */
+function strongIdKeys(identity: DirectoryShowIdentity): string[] {
+  const keys: string[] = [];
+  const guid = podcastGuidOf(identity.podcastGuid);
+  const itunesId = itunesIdOf(identity.itunesId);
+  if (guid) keys.push(`guid:${guid}`);
+  if (itunesId) keys.push(`itunes:${itunesId}`);
+  return keys;
+}
+
+/** A row's feed keys: its own feed, then the other feeds a merge listed for it. */
+function rowFeedKeys(row: IdentifiedDirectoryPodcast): string[] {
+  return [row.feedUrl, ...(row.alternateFeedUrls ?? [])].map(subscriptionFeedKey);
+}
+
+/** Whether two feed URLs are one subscription (http and https alike, as matching reads them). */
+export function sameSubscriptionFeed(a: string, b: string): boolean {
+  return subscriptionFeedKey(a) === subscriptionFeedKey(b);
+}
+
+/** The shows a key names; a key listing two or more is ambiguous and names none. */
+type ShowsByKey = ReadonlyMap<string, readonly string[]>;
+
+/** Every key the library shows are known by, kept apart by how surely each names a show. */
+export interface SubscribedShowIndex {
+  /** Each show's own feed (http or https, trailing slash and fragment alike): the subscription itself. */
+  feeds: ReadonlyMap<string, string>;
+  /** GUIDs (derived from the feed and each saved alias, and saved) and saved iTunes ids. */
+  strongIds: ShowsByKey;
+  /** The other feeds a show's saved identity lists. */
+  aliases: ShowsByKey;
+  /** Each show's saved identity, which every match but its own feed must agree with. */
+  saved: Readonly<Record<string, DirectoryShowIdentity>>;
+}
+
+function addShow(map: Map<string, string[]>, key: string, podcastId: string): void {
+  const shows = map.get(key);
+  if (!shows) map.set(key, [podcastId]);
+  else if (!shows.includes(podcastId)) shows.push(podcastId);
+}
+
+/** The one show a key names, or none when no show or several do: library order never decides. */
+function soleShow(map: ShowsByKey, key: string): string | undefined {
+  const shows = map.get(key);
+  return shows?.length === 1 ? shows[0] : undefined;
+}
+
+/**
+ * Indexes every known key of the library shows: the feed URL, the GUIDs derived from it and
+ * from each saved alias, and any directory identity recorded when the show was added from a
+ * directory row. A strong id
+ * or alias two shows share is kept with both, so matching can see it names neither.
  */
 export function buildSubscribedShowIndex(
   shows: readonly SubscribedShow[],
   directoryIdentities: Readonly<Record<string, DirectoryShowIdentity>> = {}
-): Map<string, string> {
-  const index = new Map<string, string>();
+): SubscribedShowIndex {
+  const feeds = new Map<string, string>();
+  const strongIds = new Map<string, string[]>();
+  const aliases = new Map<string, string[]>();
   for (const show of shows) {
-    const keys = [
-      subscriptionFeedKey(show.feedUrl),
-      `guid:${podcastGuidForFeedUrl(show.feedUrl)}`,
-      ...identityKeys(directoryIdentities[show.id] ?? {}),
-    ];
-    for (const key of keys) if (!index.has(key)) index.set(key, show.id);
+    const saved = directoryIdentities[show.id] ?? {};
+    const feedKey = subscriptionFeedKey(show.feedUrl);
+    if (!feeds.has(feedKey)) feeds.set(feedKey, show.id);
+    addShow(strongIds, `guid:${podcastGuidForFeedUrl(show.feedUrl)}`, show.id);
+    for (const key of strongIdKeys(saved)) addShow(strongIds, key, show.id);
+    for (const url of saved.alternateFeedUrls ?? []) {
+      addShow(aliases, subscriptionFeedKey(url), show.id);
+      // A row at an alias may carry only the GUID derived from that address.
+      addShow(strongIds, `guid:${podcastGuidForFeedUrl(url)}`, show.id);
+    }
   }
-  return index;
+  return { feeds, strongIds, aliases, saved: directoryIdentities };
 }
 
-/** The library podcast a directory row names, by feed URL, GUID or iTunes id. */
-export function findSubscribedPodcastId(
-  row: IdentifiedDirectoryPodcast,
-  index: ReadonlyMap<string, string>
-): string | undefined {
-  for (const key of directoryRowShowKeys(row)) {
-    const podcastId = index.get(key);
-    if (podcastId) return podcastId;
+/** Whether a row's Apple id does not conflict with the one saved for a show. */
+function agreesWithShow(row: IdentifiedDirectoryPodcast, podcastId: string, index: SubscribedShowIndex): boolean {
+  return !appleIdsConflict(row, index.saved[podcastId] ?? {});
+}
+
+/**
+ * Whether a row may match a show by one of its saved aliases: a feed is weak evidence, so a
+ * row with ids must share one with the show's saved identity. A row with no ids may match.
+ */
+function aliasHasEvidence(row: IdentifiedDirectoryPodcast, saved: DirectoryShowIdentity | undefined): boolean {
+  const rowKeys = strongIdKeys(row);
+  return rowKeys.length === 0 || strongIdKeys(saved ?? {}).some((key) => rowKeys.includes(key));
+}
+
+/** The show one of a row's feeds names, as its own feed or a saved alias, with the ids agreeing. */
+function findByFeed(row: IdentifiedDirectoryPodcast, index: SubscribedShowIndex): string | undefined {
+  for (const key of rowFeedKeys(row)) {
+    const own = index.feeds.get(key);
+    if (own && agreesWithShow(row, own, index)) return own;
+    const alias = soleShow(index.aliases, key);
+    if (alias && agreesWithShow(row, alias, index) && aliasHasEvidence(row, index.saved[alias])) return alias;
   }
   return undefined;
 }
 
-/** The identity to remember for a show just added from a directory row. */
-export function directoryIdentityOf(row: IdentifiedDirectoryPodcast): DirectoryShowIdentity {
-  return {
-    itunesId: row.itunesId,
-    podcastGuid: row.podcastGuid,
-    alternateFeedUrls: [row.feedUrl, ...(row.alternateFeedUrls ?? [])],
-  };
+/** The shows a row's GUID and iTunes id name, each id counted only when it names one show. */
+function showsNamedByIds(row: IdentifiedDirectoryPodcast, index: SubscribedShowIndex): string[] {
+  return Array.from(new Set(strongIdKeys(row).flatMap((key) => soleShow(index.strongIds, key) ?? [])));
+}
+
+/**
+ * The library podcast a directory row names. The row's own feed (another scheme, trailing
+ * slash or fragment alike) is the subscription itself, whatever ids a directory lists:
+ * an address serves one feed, and Add would subscribe that very feed again. Every other
+ * match needs an Apple id that agrees with the show's saved one: first the row's GUID and
+ * iTunes id, then another feed (a merged duplicate's, or one saved for a show), as a
+ * directory can list the wrong show at a feed, and a feed must not outvote an id.
+ */
+export function findSubscribedPodcastId(
+  row: IdentifiedDirectoryPodcast,
+  index: SubscribedShowIndex
+): string | undefined {
+  const own = index.feeds.get(subscriptionFeedKey(row.feedUrl));
+  if (own) return own;
+  const named = showsNamedByIds(row, index);
+  // Ids that point to two shows, before any agreement check, are conflicting evidence.
+  if (named.length > 1) return undefined;
+  if (named.length === 1 && agreesWithShow(row, named[0], index)) return named[0];
+  return findByFeed(row, index);
 }

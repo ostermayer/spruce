@@ -6,7 +6,7 @@
  */
 
 import { Episode } from '../../models/types';
-import { normalizeFeedUrl } from '../utils/formatters';
+import { isImportedMediaFeedUrl, normalizeFeedUrl } from '../utils/formatters';
 import { BackupEpisodeState, normalizeBackupEpisodeState } from './backupValidation';
 import {
   applyRemoteActions,
@@ -64,12 +64,16 @@ export function partitionEpisodeStates<S extends { podcastFeedUrl: string; guid:
   return { apply, pending };
 }
 
-/** Validates states read from a backup file; malformed entries are dropped. */
+/**
+ * Validates states read from a backup file; malformed entries are dropped. So are imported
+ * media, which an older backup may carry: they are local files, so the restore neither applies
+ * them nor keeps them pending.
+ */
 export function normalizeRestoredStates(raw: unknown[]): RestoredEpisodeState[] {
   const states: RestoredEpisodeState[] = [];
   for (const entry of raw) {
     const state = normalizeBackupEpisodeState(entry);
-    if (!state) continue;
+    if (!state || isImportedMediaFeedUrl(state.podcastFeedUrl)) continue;
     const updatedAt = (entry as { updatedAt?: unknown }).updatedAt;
     states.push(typeof updatedAt === 'number' ? { ...state, updatedAt } : state);
   }
@@ -112,6 +116,87 @@ export function pendingFromRestoreStates(
       restore: { ...state, podcastFeedUrl },
     };
   });
+}
+
+/**
+ * The restored states after a restore skipped shows whose address a moved show's id holds
+ * (`movedShowFeedBySkippedFeed`: the skipped show's normalized address, to the moved show's
+ * address, or none when it is unknown). Each state of a skipped show goes to the moved show.
+ * It is dropped when that address is unknown, or when the moved show already has a state
+ * for that episode (in this backup, or moved before it), as it cannot move safely. None waits
+ * under the old address, where another show subscribed later would take it.
+ */
+export function statesOfSkippedShows(
+  states: RestoredEpisodeState[],
+  movedShowFeedBySkippedFeed: ReadonlyMap<string, string | undefined>
+): RestoredEpisodeState[] {
+  if (movedShowFeedBySkippedFeed.size === 0) return states;
+  const taken = new Set(states.map((state) => episodeStateKey(state.podcastFeedUrl, state.guid)));
+  const kept: RestoredEpisodeState[] = [];
+  for (const state of states) {
+    const from = normalizeFeedUrl(state.podcastFeedUrl);
+    if (!movedShowFeedBySkippedFeed.has(from)) {
+      kept.push(state);
+      continue;
+    }
+    const to = movedShowFeedBySkippedFeed.get(from);
+    if (!to) continue;
+    const key = episodeStateKey(to, state.guid);
+    if (taken.has(key)) continue;
+    taken.add(key);
+    kept.push({ ...state, podcastFeedUrl: normalizeFeedUrl(to) });
+  }
+  return kept;
+}
+
+/** A backed-up show's normalized feed address; none for imported media or a malformed entry. */
+function restoredShowFeedUrl(podcast: unknown): string | undefined {
+  if (!podcast || typeof podcast !== 'object') return undefined;
+  const { feedUrl, isImportedMedia } = podcast as { feedUrl?: unknown; isImportedMedia?: unknown };
+  if (isImportedMedia || typeof feedUrl !== 'string' || !feedUrl.trim()) return undefined;
+  try {
+    return normalizeFeedUrl(feedUrl) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The normalized feed addresses of the shows a backup restores (imported media has none).
+ * A malformed entry is left out and never thrown on: the restore isolates each show, so one
+ * bad entry must not abort it.
+ */
+export function feedUrlsOfRestoredShows(podcasts: readonly unknown[]): Set<string> {
+  const urls = new Set<string>();
+  for (const podcast of podcasts) {
+    const url = restoredShowFeedUrl(podcast);
+    if (url) urls.add(url);
+  }
+  return urls;
+}
+
+/** The library show that holds a refused feed's id (`ReusedFeedAddressError`). */
+export interface MovedShowRef {
+  movedShowFeedUrl?: string;
+  movedShowId?: string;
+}
+
+/**
+ * Where a restore sends the states of a show it skipped for a reused address: to the moved
+ * show that holds its id, only when the backup record is that show from before its move
+ * (`backupPodcastId` is the moved show's id). Otherwise they are dropped (none:
+ * `statesOfSkippedShows`): a show that moved to the old address on its own device is
+ * another show. They are dropped too when the backup also lists a show at the moved show's
+ * address, as the skipped show then reused the old address.
+ */
+export function skippedShowStatesTarget(
+  backupPodcastId: string | undefined,
+  movedShow: MovedShowRef,
+  backupFeedUrls: ReadonlySet<string>
+): string | undefined {
+  const { movedShowFeedUrl, movedShowId } = movedShow;
+  if (!movedShowFeedUrl || !movedShowId || backupPodcastId !== movedShowId) return undefined;
+  return backupFeedUrls.has(normalizeFeedUrl(movedShowFeedUrl)) ? undefined : movedShowFeedUrl;
 }
 
 function gpodderPendingKey(action: GPodderRemoteEpisodeAction): string {
@@ -197,11 +282,17 @@ export function prunePendingStates(
   return [...fresh.filter((p) => p.source === 'restore'), ...gpodder];
 }
 
-/** Restored states still waiting for their episode, for backup snapshots. */
+/**
+ * Restored states still waiting for their episode, for backup snapshots (JSON and cloud). A
+ * state with no revision of its own keeps the one it was given, so a later restore of that
+ * backup does not stamp it newer than a peer's state.
+ */
 export function pendingRestoreStates(pending: PendingEpisodeState[]): RestoredEpisodeState[] {
-  return pending
-    .map((p) => p.restore)
-    .filter((st): st is RestoredEpisodeState => Boolean(st));
+  const states: RestoredEpisodeState[] = [];
+  for (const p of pending) {
+    if (p.restore) states.push({ ...p.restore, updatedAt: p.restore.updatedAt ?? p.revision });
+  }
+  return states;
 }
 
 function applyPendingRestores(

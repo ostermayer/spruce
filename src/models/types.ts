@@ -178,7 +178,17 @@ export interface Podcast {
   nextRefreshAt?: number; // Adaptive per-podcast background refresh schedule
   consecutiveErrors?: number; // Exponential backoff counter
   estimatedCadenceMs?: number; // Inferred release cadence (daily/weekly/dormant)
-  subscribedAt: number;
+  subscribedAt: number; // When the show was subscribed here: the "Newest only" backlog line
+  /**
+   * A membership time later than `subscribedAt`: a Pear peer's re-subscribe, or when a gPodder
+   * pull added a show whose backlog starts earlier. Membership only, never the backlog line.
+   */
+  peerSubscribedAt?: number;
+  /**
+   * Local only: the row was saved without its episodes (a subscribe before its episode write,
+   * an offline restore). The write that first stores episodes clears it.
+   */
+  awaitingFirstEpisodes?: boolean;
   updatedAt?: number;
   etag?: string;
   lastModified?: string;
@@ -228,6 +238,11 @@ export interface Episode {
   bookmarks: EpisodeBookmark[];
   isArchived?: boolean;
   updatedAt?: number;
+  /**
+   * When the listener last touched the episode in a way that is not synced (queuing it).
+   * Local only, never a sync revision: it must not beat a peer's played state.
+   */
+  listenerTouchedAt?: number;
   addedAt: number;
 }
 

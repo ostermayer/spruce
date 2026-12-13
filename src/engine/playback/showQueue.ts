@@ -1,7 +1,7 @@
 /**
  * The queue a show starts when the listener plays one of its episodes without a playlist.
  *
- * Product rule (ADR-038): "Newest only" leaves a new subscription's back catalogue out of
+ * Product rule (ADR-041): "Newest only" leaves a new subscription's back catalogue out of
  * Unplayed. Playback that starts on a new episode runs on into Unplayed, not into years of old
  * episodes (which could also start paid automatic Notes or Archive). The back catalogue joins
  * the queue only when the listener starts inside it, so a binge from episode 1 still works.

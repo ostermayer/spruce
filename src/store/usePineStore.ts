@@ -52,15 +52,25 @@ import {
   noteKeyForEpisode,
   withArchivePlaybackEpisode,
   withArchivePlaybackLink,
+  withLatePlayedState,
 } from '../engine/notes/archivePlayback';
+import { ArchiveProgressKeeper } from '../engine/notes/archiveProgressKeeper';
+import { archiveWalletTag } from '../engine/notes/walletTag';
+import {
+  ARCHIVE_PAYMENT_DUE_MESSAGE,
+  ArchiveKeyChangedError,
+  ArchiveLinkResult,
+  ArchivePaymentDueError,
+  currentArchiveLink,
+  requireArchiveLink,
+} from '../engine/notes/archiveLink';
+import { walletEpoch } from '../engine/notes/walletEpoch';
 import { restoredCopyArchiveKey } from '../engine/notes/archiveIdentity';
 import {
   buildCaptureInputFromStoreEpisode,
   loadPersistedCreditKey,
-  NotesApiError,
   normalizeCreditKey,
   registerNotesWalletBackupCallback,
-  savePersistedCreditKey,
   usePineNotesStore,
 } from '../engine/notes/notesService';
 import { PodcastIndexCredentials } from '../engine/discovery/podcastIndexClient';
@@ -73,6 +83,14 @@ import {
   upgradeArtworkResolution,
   V4V_NEGATIVE_CACHE_TTL_MS,
 } from '../engine/discovery/directoryService';
+import { DirectoryShowIdentity } from '../engine/discovery/showIdentity';
+import {
+  exceedsStoredIdentityLimit,
+  MAX_STORED_IDENTITIES,
+  mergeDirectoryIdentities,
+  parseStoredDirectoryIdentities,
+  identitiesAfterFeedMove,
+} from '../engine/discovery/savedShowIdentities';
 import {
   fetchAndParseFeed,
   fetchExternalChapters,
@@ -89,6 +107,7 @@ import {
   RetentionShield,
   retentionShieldIds,
   selectEpisodesForAutoDownload,
+  selectInitialSubscribeDownloads,
   selectSmartPlaylistAutoDownloadIds,
 } from '../engine/downloads/retentionRules';
 import {
@@ -136,6 +155,13 @@ import {
   replayQueueEdits,
   sanitizeQueueEdits,
 } from '../engine/playback/queueEdits';
+import { normalizeSmartSpeedLevel } from '../engine/playback/smartSpeedProfiles';
+import {
+  HeldEnd,
+  heldEndAfterStatus,
+  LastStatus,
+  positionToSave,
+} from '../engine/playback/heldEnd';
 import {
   compactRunIds,
   ContinuousNextSelection,
@@ -151,11 +177,15 @@ import {
   flushedProgress,
   holdAfterStatus,
   holdForClearedLoad,
+  PendingStart,
+  pendingStartAfterSeek,
+  pendingStartOf,
   playedMarkPosition,
   progressForSave,
   reachesSkipOutro,
   resolveStartPositionMs,
   SavedEndHold,
+  settleStartPosition,
 } from '../engine/playback/startPosition';
 import {
   GPodderMarkHold,
@@ -195,23 +225,36 @@ import {
 import {
   applyBulkPlayedState,
   appendPodcastOnce,
+  boundedLearnedTime,
   captureDismissSnapshot,
   DISMISS_UNDO_WINDOW_MS,
   DismissSnapshot,
+  isMembershipNotSaved,
+  isReusedFeedAddress,
+  isReusedFeedAddressError,
+  learnedMembershipTime,
+  raiseMembershipRowFirst,
+  refreshNewEpisodeEffects,
+  restoredArtworkPatch,
+  refreshValidators,
   removeEpisodeFromPlaylists,
   restoredShowAnchors,
+  reusedFeedAddressError,
   restoreDismissSnapshot,
   syncCarriesEpisodeStates,
   withEpisodesAddedDuringRefresh,
   withLiveShowSettings,
+  withPeerSubscribedAt,
   withPlaylistPatch,
   withPodcastSettingsPatch,
 } from '../engine/library/libraryEdits';
 import {
+  anchoredSubscribeTimes,
   countsAsUnplayed,
   getBacklogIndex,
   isBacklogEpisode,
   nextPlayedForToggle,
+  withQueueTouch,
 } from '../engine/library/backlog';
 import {
   DEFAULT_PRIORITY_VALUE,
@@ -263,11 +306,13 @@ import {
   buildPlayedStateActions,
   canonicalizeGPodderServerUrl,
   createSingleFlight,
+  gpodderAddSubscribedAt,
+  GPodderPendingAdd,
   GPodderRemoteEpisodeAction,
   GPodderSyncResult,
   parsePineBackup,
   performGPodderSync,
-  planRemoteAdds,
+  planAnchoredRemoteAdds,
   pruneAcknowledgedActions,
   RemoteActionContext,
   serializePineBackup,
@@ -277,6 +322,7 @@ import {
   buildLocalPearSnapshot,
   formatPearPairingLink,
   generatePearSyncKey,
+  membershipSubscribedAt,
   mergePearSnapshots,
   parsePearPairingInput,
   PearMergeResult,
@@ -305,18 +351,25 @@ import {
   pendingFromRestoreStates,
   pendingRestoreStates,
   prunePendingStates,
+  feedUrlsOfRestoredShows,
   resolvePendingStates,
+  skippedShowStatesTarget,
+  statesOfSkippedShows,
 } from '../engine/sync/pendingEpisodeStates';
 import { pearSyncClient, PearSwarmStatus } from '../engine/sync/pearSyncClient';
 import { registerHapticsEnabledGetter } from '../engine/utils/haptics';
 import {
   extractCredentialsFromUrl,
   generateUid,
+  IMPORTED_MEDIA_FEED_URL,
   normalizeFeedUrl,
   stableId,
 } from '../engine/utils/formatters';
 
 export const IMPORTED_MEDIA_PODCAST_ID = 'pod_imported_local_media';
+/** Names no feed: logs stay free of the listener's library. */
+const MEMBERSHIP_NOT_RESTORED_LOG =
+  'Could not save a restored show membership time. The show stays as it was; restore again to retry.';
 
 export interface PlaybackState {
   currentEpisodeId: string | null;
@@ -371,6 +424,11 @@ export interface PineStoreState {
     deletedBookmarks: Record<string, number>;
   };
   logs: DiagnosticLogEntry[];
+  /**
+   * iTunes ids, GUIDs and feeds of shows added from a directory row, by podcast id, so the
+   * Add tab still reads "Added" for a row under another feed URL. Device-only.
+   */
+  directoryIdentities: Record<string, DirectoryShowIdentity>;
 
   // Dedicated high-frequency progress maps so downloads NEVER clone the episodes array
   downloadProgressById: Record<string, number>;
@@ -399,8 +457,18 @@ export interface PineStoreState {
       fallbackArtworkUrl?: string;
       fallbackValueBlock?: ValueBlock;
       skipAutoDownload?: boolean;
-      /** Subscribe time a peer recorded; keeps the membership revision from moving forward. */
+      /**
+       * Subscribe time a peer or a backup recorded: the backlog line and membership start
+       * there. A show already here keeps its line; only its membership may rise.
+       */
       remoteSubscribedAt?: number;
+      /** A backup's membership time, later than `remoteSubscribedAt`; never the backlog line. */
+      remotePeerSubscribedAt?: number;
+      /**
+       * A gPodder add: the backlog line starts here when every episode is dated and one is at
+       * or before it (`anchoredSubscribeTimes`); membership stays at the subscribe time.
+       */
+      backlogAnchor?: number;
     }
   ) => Promise<Podcast>;
   unsubscribeFromPodcast: (
@@ -408,6 +476,13 @@ export interface PineStoreState {
     /** `remoteDeletedAt`: a peer's unsubscribe time, stored instead of the receipt time. */
     options?: { suppressSyncDelta?: boolean; remoteDeletedAt?: number }
   ) => Promise<void>;
+  /** Saves the directory identity of a show just added from a directory row. */
+  rememberDirectoryIdentity: (podcastId: string, identity: DirectoryShowIdentity) => Promise<void>;
+  /**
+   * Reads the saved directory identities if launch could not; true once they are read. The
+   * Add tab calls it before matching rows, so a failed read never offers a duplicate.
+   */
+  ensureDirectoryIdentitiesLoaded: () => Promise<boolean>;
   refreshPodcast: (
     podcastId: string,
     force?: boolean,
@@ -569,8 +644,28 @@ export interface PineStoreState {
   /** Arms the clip end once its seek has landed, while the listener started nothing since. */
   armClipEnd: (episodeId: string, intent: PlayIntentMark) => void;
   playPlaylist: (playlistId: string, startEpisodeId?: string) => Promise<boolean>;
-  /** Streams an archived copy that is not in the library; its progress lasts this session. */
+  /** Streams an archived copy that is not in the library; its progress is kept on this device. */
   playArchivedEpisode: (item: ArchivedEpisodeItem) => Promise<void>;
+  /** An Archive row plays this library episode: its recovery and link renewal use that row's copy. */
+  preferArchiveCopy: (episodeId: string, episodeKey: string) => void;
+  /**
+   * An archived copy deleted from the Archive in wallet `epoch`: its saved progress goes, for
+   * good this session, and an Archive row's choice of it too.
+   */
+  forgetArchiveProgress: (episodeKey: string, epoch: number) => void;
+  /**
+   * The recovery key was disconnected or replaced: its archive progress goes (written at once),
+   * and so do its session-only streams (playback stops if one plays, and a stream's play in
+   * flight is cancelled; a library play is not).
+   */
+  clearArchiveProgress: () => Promise<void>;
+  /**
+   * The recovery key now (null while none is known): saved archive progress of another
+   * wallet, or with no wallet, goes. Only a one-way tag of the key is kept with it.
+   */
+  setArchiveProgressWallet: (creditKey: string | null) => void;
+  /** The Archive lists these keys now: a copy deleted this session and archived again saves progress again. */
+  archiveListChanged: (episodeKeys: readonly string[]) => void;
   /** Recounts the icon badge; touching an older episode (star, download, play) can change it. */
   refreshAppIconBadge: () => void;
   playNextInQueue: (episodeId: string) => void;
@@ -613,11 +708,14 @@ export interface PineStoreState {
   }>;
   restoreFromCloudBackupSnapshot: () => Promise<{
     podcastsRestored: number;
+    /** Shows refused because a moved show in the library holds their id. */
+    podcastsSkipped: number;
     playlistsRestored: number;
     episodeStatesApplied: number;
   }>;
   restoreFromOsCloudBackup: () => Promise<{
     podcastsRestored: number;
+    podcastsSkipped: number;
     playlistsRestored: number;
     episodeStatesApplied: number;
   }>;
@@ -639,7 +737,7 @@ export interface PineStoreState {
   exportFullBackupJson: () => string;
   importFullBackupJson: (
     jsonText: string
-  ) => Promise<{ podcastsRestored: number; playlistsRestored: number }>;
+  ) => Promise<{ podcastsRestored: number; podcastsSkipped: number; playlistsRestored: number }>;
   syncWithGPodder: (
     options?: { allowManual?: boolean }
   ) => Promise<{ added: number; removed: number; actionsApplied: number }>;
@@ -660,6 +758,8 @@ let pendingDrainRequested = false;
 let playRequestCounter = 0;
 /** The request whose controller load started last. Pause bumps `playRequestCounter` only. */
 let lastLoadStartReqId = 0;
+/** The last play request for a session-only archive stream: a key change cancels it. */
+let archiveStreamReqId = 0;
 /** The play request still loading: completion yields to it, retention keeps its episode. */
 const pendingPlay = new PendingPlaySlot();
 /**
@@ -807,6 +907,8 @@ const POSITION_DB_PERSIST_INTERVAL_MS = 12_000;
 const SMART_SPEED_DB_PERSIST_INTERVAL_MS = 60_000;
 const CLOUD_BACKUP_PLAYBACK_THROTTLE_MS = 5 * 60_000;
 const SILENT_STREAM_CACHE_DELAY_MS = 45_000;
+/** A playback error asks the Archive again this long after an ask that got no answer. */
+const ARCHIVE_RECOVERY_RETRY_MS = 15_000;
 const STREAM_BLOCKED_MESSAGE = 'Streaming blocked by network settings.';
 const V4V_NEGATIVE_PRUNE_AGE_MS = 60 * 24 * 60 * 60 * 1000;
 let accumulatedSmartSpeedMs = 0;
@@ -902,11 +1004,62 @@ let archiveFallbackTriedForGen = 0;
 let usingArchivedMediaForGen = 0;
 /** When each session-only archive stream got its current signed link. */
 const archiveLinkFetchedAtById = new Map<string, number>();
+// Session-only archive streams have no episode row; their progress is kept on this device here.
+const archiveProgress = new ArchiveProgressKeeper({
+  load: () => PineDatabase.loadArchivePlaybackProgress(),
+  save: (map) => PineDatabase.saveArchivePlaybackProgress(map),
+  now: () => Date.now(),
+  isForeground: () => isAppForegroundActive(),
+  setTimer: (run, delayMs) => setTimeout(run, delayMs),
+  clearTimer: (handle) => clearTimeout(handle),
+  epoch: () => walletEpoch.current(),
+  onLatePlayed: (episodeKey, entry) =>
+    usePineStore.setState((s) => ({ episodes: withLatePlayedState(s.episodes, episodeKey, entry.playedAt) })),
+});
+/**
+ * A source whose archive link renewal was refused (or, for a stream, got no answer): status
+ * events of its generation show `message`, not the player's own error, and the next Play
+ * loads it again, at `resumeMs` when the listener seeked since.
+ */
+let deadArchiveSource: { gen: number; message: string; resumeMs?: number } | null = null;
+// A resumed load reports position 0 until its seek to the resume point lands; saving that 0
+// would erase the resume point. Set by every load (`beginLoadAt`); cleared once the seek
+// lands or on a user seek.
+let unappliedStart: PendingStart | null = null;
+// A stream marked played while loaded is saved at its end, however the player plays on and
+// also once the player was cleared (`heldEnd.ts`). Cleared by a listener seek (in the app, or
+// a jump a status shows), Mark Unplayed or a new play of that episode.
+let heldEnd: HeldEnd | null = null;
+/** Where the app itself last seeked: a status landing there is no listener seek. */
+let lastAppSeek: { gen: number; positionMs: number } | null = null;
+/** The last status of the loaded player, for telling a seek outside the app from playback. */
+let lastStatus: (LastStatus & { episodeId: string; gen: number }) | null = null;
+/** The newest player generation that has reported a loaded status. */
+let loadedGen = 0;
+/** An Archive row played this episode: recovery and renewal use that row's copy, not a twin. */
+let preferredArchiveCopy: { episodeId: string; episodeKey: string } | null = null;
 let pearPushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let pearPushPendingOnResume = false;
 let cloudBackupDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudBackupWriteChain: Promise<unknown> = Promise.resolve();
 let cloudBackupRestoreInFlight = false;
+/**
+ * A device backup's recovery key that should be in use but is not, with the wallet epoch
+ * then: its save failed (it was to replace the key in use, or there was none), or, with no key
+ * in use, a wallet change won or Notes could not load. Backup writes keep it, so a later
+ * restore can still adopt it, until the next key change.
+ */
+let unadoptedBackupKey: { key: string; epoch: number } | null = null;
+
+/**
+ * The recovery key a backup write keeps: a backup's key not adopted yet while no key change
+ * came since (the key in use is still the one it was to replace), else the key in use.
+ */
+function backupCreditKey(notes: { initialized: boolean; wallet: { creditKey: string | null } }) {
+  if (unadoptedBackupKey && walletEpoch.isCurrent(unadoptedBackupKey.epoch)) return unadoptedBackupKey.key;
+  // Undefined (notes not loaded yet): the writer reads the saved key itself.
+  return notes.initialized ? notes.wallet.creditKey : undefined;
+}
 let lastCloudBackupWriteAt = 0;
 let cloudBackupPlaybackDirty = false;
 let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -933,9 +1086,6 @@ function buildPodcastsMap(podcasts: Podcast[]): Record<string, Podcast> {
 
 export const usePineStore = create<PineStoreState>((set, get) => {
   registerHapticsEnabledGetter(() => get().settings.hapticFeedback);
-  registerNotesWalletBackupCallback(() => {
-    scheduleCloudBackupSnapshot(true);
-  });
 
   const recordLog = (
     level: DiagnosticLogEntry['level'],
@@ -981,6 +1131,57 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       };
     }
     return { positionMs: pb.positionMs, durationMs: pb.durationMs };
+  };
+
+  /** Where a reload of `ep` starts: the live position, a real 0 included, else the saved one. */
+  const livePositionOr = (ep: Episode): number => {
+    const live = getLivePlaybackPosition(get().playback).positionMs;
+    return Number.isFinite(live) ? live : ep.positionMs;
+  };
+
+  const isStartSeekPending = (gen: number): boolean => unappliedStart?.gen === gen;
+
+  /** Every load that commits a generation says where it starts, so its early 0 is never saved. */
+  const beginLoadAt = (gen: number, startMs: number) => {
+    unappliedStart = pendingStartOf(gen, startMs);
+  };
+
+  /**
+   * Every seek goes through here. A loaded player with nothing pending lands it at once.
+   * Before the player has loaded, or while a start has not landed yet, the seek target is
+   * the new start to protect (`pendingStartAfterSeek`).
+   */
+  const seekPlayer = (positionMs: number): Promise<void> => {
+    // A dead source can't seek; its reload starts there, even when it is already on its way.
+    if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
+    lastAppSeek = { gen: activePlaybackGen, positionMs };
+    unappliedStart = pendingStartAfterSeek(
+      unappliedStart,
+      activePlaybackGen,
+      loadedGen === activePlaybackGen,
+      positionMs
+    );
+    return audioController.seekToMs(positionMs);
+  };
+
+  /** A restored copy or an archive stream names its own copy; the cached list need not list it. */
+  const hasOwnArchiveKey = (ep: Episode): boolean =>
+    isArchivePlaybackEpisode(ep) || restoredCopyArchiveKey(ep) !== null;
+
+  /** The copy an Archive row chose for this episode, if one did. */
+  const preferredArchiveKey = (ep: Episode): string | null =>
+    preferredArchiveCopy?.episodeId === ep.id ? preferredArchiveCopy.episodeKey : null;
+
+  /**
+   * The position a status stands for: the resume point until the resume seek lands, and the
+   * last live position while the player has none (not loaded, or failed).
+   */
+  const settleStartSeek = (status: PlaybackStatusCallbackPayload): number => {
+    const lastPositionMs =
+      latestPlaybackEpisodeId === status.episodeId ? latestPlaybackPosMs : get().playback.positionMs;
+    const settled = settleStartPosition(unappliedStart, status, lastPositionMs);
+    unappliedStart = settled.pending;
+    return settled.positionMs;
   };
 
   const syncLivePlaybackRef = (
@@ -1129,7 +1330,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episodes: episodesWithLivePosition(),
         playlists: s.playlists,
         pendingEpisodeStates: pendingRestoreStates(pendingEpisodeStates),
-        notesCreditKey: notesState.initialized ? notesState.wallet.creditKey : undefined,
+        notesCreditKey: backupCreditKey(notesState),
       });
 
       if (result.written) {
@@ -1287,7 +1488,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         let patched = false;
         set((s) => {
           const live = s.podcasts.find((p) => p.id === podcastId);
-          if (!live || live.valueBlock) return s;
+          // A feed that moved while the lookup ran is not the feed these recipients are for.
+          if (!live || live.valueBlock || normalizeFeedUrl(live.feedUrl) !== normalizeFeedUrl(feedUrl)) return s;
           patched = true;
           return {
             podcasts: s.podcasts.map((p) =>
@@ -1386,7 +1588,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     lastPersistedPosMs = next.positionMs;
     moveLiveMarker(next.positionMs);
     set((s) => ({ playback: { ...s.playback, positionMs: next.positionMs } }));
-    audioController.seekToMs(next.positionMs).catch(() => {});
+    seekPlayer(next.positionMs).catch(() => {});
   };
 
   /** Writes user-state changes that came from sync, pending states or a restore. */
@@ -1465,13 +1667,32 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     await addPendingEpisodeStates(moved);
   };
 
-  /** Restored states apply now where the episode exists; the rest wait for a refresh. */
-  const applyRestoredEpisodeStates = async (rawStates: unknown[]): Promise<number> => {
+  /**
+   * The address of the library show that holds a new subscription's podcast id from another
+   * feed (a moved show), else none (`isReusedFeedAddress`). It reads both: memory is empty
+   * before launch loads the library, and a feed move updates memory before its database
+   * write leaves the queue, so memory, read last, is checked first.
+   */
+  const movedShowHoldingId = async (podcastId: string, feedUrl: string): Promise<string | undefined> => {
+    const savedFeedUrl = await PineDatabase.loadPodcastFeedUrl(podcastId);
+    const liveFeedUrl = get().podcasts.find((p) => p.id === podcastId)?.feedUrl;
+    return [liveFeedUrl, savedFeedUrl].find((url): url is string => isReusedFeedAddress(url, feedUrl));
+  };
+
+  /**
+   * Restored states apply now where the episode exists; the rest wait for a refresh. The
+   * states of a show the restore skipped for a reused address (`skippedShows`) go to the
+   * moved show, or are dropped (`statesOfSkippedShows`).
+   */
+  const applyRestoredEpisodeStates = async (
+    rawStates: unknown[],
+    skippedShows: ReadonlyMap<string, string | undefined>
+  ): Promise<number> => {
     const now = Date.now();
     const s = get();
     const feedUrlByPodcastId = new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)]));
     const { apply, pending } = partitionEpisodeStates(
-      normalizeRestoredStates(rawStates),
+      statesOfSkippedShows(normalizeRestoredStates(rawStates), skippedShows),
       s.episodes,
       feedUrlByPodcastId
     );
@@ -1479,6 +1700,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     await commitSyncedEpisodeStates(changed);
     await addPendingEpisodeStates(pendingFromRestoreStates(pending, now, now));
     return changed.length;
+  };
+
+  /**
+   * A new subscription's first downloads, as a fresh subscribe now: an anchored or restored line
+   * never widens this set. Picked from the store, so states that already applied are respected.
+   */
+  const startInitialSubscribeDownloads = (podcastId: string) => {
+    const s = get();
+    const podcast = s.podcasts.find((p) => p.id === podcastId);
+    if (!podcast) return;
+    const liveEpisodes = s.episodes.filter((e) => e.podcastId === podcastId);
+    for (const epId of selectInitialSubscribeDownloads(podcast, liveEpisodes, s.settings)) {
+      get()
+        .downloadEpisode(epId, { automatic: true })
+        .catch(() => {});
+    }
   };
 
   const gpodderIdentityKey = (g: GlobalSettings['gpodder']): string =>
@@ -1495,19 +1732,38 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const localRemoves = get()
       .subscriptionDeltas.filter((d) => d.op === 'remove')
       .map((d) => d.feedUrl);
-    const planned = planRemoteAdds(pendingAdds, res.addedFeedUrls, res.removedFeedUrls, localRemoves);
-    const failed: string[] = [];
+    // Read from the account before this sync saves its cursors; a retry keeps its first anchor.
+    const nowMs = Date.now();
+    const adds = planAnchoredRemoteAdds(
+      pendingAdds,
+      res.addedFeedUrls,
+      res.removedFeedUrls,
+      localRemoves,
+      gpodderAddSubscribedAt(account, nowMs)
+    );
+    const failed: GPodderPendingAdd[] = [];
     let added = 0;
-    for (const url of planned) {
-      if (get().podcasts.some((p) => normalizeFeedUrl(p.feedUrl) === url)) continue;
+    let refused = 0;
+    for (const { feedUrl, backlogAnchor } of adds) {
+      if (get().podcasts.some((p) => normalizeFeedUrl(p.feedUrl) === feedUrl)) continue;
       try {
-        await get().subscribeToFeed(url, undefined, { suppressSyncDelta: true });
+        await get().subscribeToFeed(feedUrl, undefined, { suppressSyncDelta: true, backlogAnchor });
         added++;
-      } catch {
-        failed.push(url);
+      } catch (error) {
+        // A moved show holds this address's id, so every retry would be refused too.
+        if (isReusedFeedAddressError(error)) refused++;
+        // An add tried without an anchor (an import) keeps this time, so a retry starts here.
+        else failed.push({ feedUrl, backlogAnchor: backlogAnchor ?? nowMs });
       }
     }
     await PineDatabase.saveGPodderPendingAdds(identity, failed);
+    if (refused > 0) {
+      recordLog(
+        'warn',
+        'Sync',
+        `gPodder: ${refused} show(s) not added, as a moved show in your library used their feed address.`
+      );
+    }
     return added;
   };
 
@@ -1664,6 +1920,28 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     PineDatabase.upsertStat(nextStat).catch(() => {});
   };
 
+  /**
+   * The one place playback progress is saved. A session-only archive stream has no episode
+   * row (an UPDATE would match nothing), so its progress goes to the on-device archive map,
+   * unless the recovery key changed since `epoch` (a save that waited). A held end wins over
+   * the player's position.
+   */
+  const persistEpisodePosition = (
+    ep: Episode,
+    livePositionMs: number,
+    durationMs: number,
+    isPlayed: boolean,
+    playedAt: number | undefined,
+    epoch = walletEpoch.current()
+  ): Promise<void> => {
+    const positionMs = positionToSave(heldEnd, ep.id, livePositionMs, durationMs || ep.durationMs);
+    if (isArchivePlaybackEpisode(ep)) {
+      archiveProgress.remember({ ...ep, positionMs, durationMs, isPlayed, playedAt }, epoch);
+      return Promise.resolve();
+    }
+    return PineDatabase.updateEpisodePlaybackPosition(ep.id, positionMs, durationMs, isPlayed, playedAt);
+  };
+
   const commitCurrentPositionToEpisodesList = (
     episodeId: string,
     livePositionMs: number,
@@ -1673,7 +1951,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (!ep) return;
     // The saved end holds, and never a position past its duration (the live one, else saved).
     const known = liveDurationMs > 0 ? liveDurationMs : ep.durationMs;
-    const { positionMs, durationMs: nextDur } = positionForSave(episodeId, livePositionMs, known);
+    const save = positionForSave(episodeId, livePositionMs, known);
+    // Then an Archive stream's held end, as `persistEpisodePosition` applies it on save.
+    const positionMs = positionToSave(heldEnd, episodeId, save.positionMs, save.durationMs);
+    const nextDur = save.durationMs;
     if (ep.positionMs === positionMs && ep.durationMs === nextDur) return;
     const updated: Episode = {
       ...ep,
@@ -1684,8 +1965,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     set((s) => ({
       episodes: s.episodes.map((e) => (e.id === episodeId ? updated : e)),
     }));
-    PineDatabase.updateEpisodePlaybackPosition(
-      episodeId,
+    persistEpisodePosition(
+      updated,
       positionMs,
       nextDur,
       updated.isPlayed,
@@ -1702,6 +1983,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     setAppBadgeCount(unplayed).catch(() => {});
   };
 
+  /**
+   * A recovery ask got no answer (offline, or a key change): the generation was not tried,
+   * so a later error may ask again, after a pause, so an error that repeats can't flood it.
+   */
+  const retryArchiveRecoveryLater = (gen: number) => {
+    setTimeout(() => {
+      if (archiveFallbackTriedForGen === gen) archiveFallbackTriedForGen = 0;
+    }, ARCHIVE_RECOVERY_RETRY_MS);
+  };
+
   /** A session-only archive stream keeps its newest signed link, and when it was fetched. */
   const rememberArchiveLink = (episodeId: string, mediaUrl: string) => {
     archiveLinkFetchedAtById.set(episodeId, Date.now());
@@ -1709,16 +2000,115 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   /**
+   * This generation's archive link was refused (or, for a stream, got no answer): say why,
+   * and let the next Play ask again. A seek already made on the dead source still counts.
+   */
+  const markDeadArchiveSource = (gen: number, link: Extract<ArchiveLinkResult, { kind: 'payment_due' | 'failed' }>) => {
+    const message =
+      link.kind === 'payment_due' ? ARCHIVE_PAYMENT_DUE_MESSAGE : ARCHIVE_LINK_UNAVAILABLE_MESSAGE;
+    const resumeMs = deadArchiveSource?.gen === gen ? deadArchiveSource.resumeMs : undefined;
+    deadArchiveSource = { gen, message, resumeMs };
+    // Stop the player too, so its own status can't report playing on a dead source.
+    audioController.pause();
+    set((s) => ({ playback: { ...s.playback, isPlaying: false, playbackError: message } }));
+  };
+
+  /**
+   * The newest play was refused before its load (an unpaid restored copy), for the current
+   * episode or with nothing loaded: the player says why. As after a refused load, the player is cleared, so no status
+   * of the old item replaces the message; the next Play loads the current episode again.
+   * Its position is saved first (through a held end), and the live position becomes the
+   * saved one, so later commits agree with it.
+   */
+  const stopForRefusedPlay = (message: string) => {
+    const { currentEpisodeId } = get().playback;
+    const live = getLivePlaybackPosition(get().playback);
+    let positionMs = live.positionMs;
+    if (currentEpisodeId && activePlaybackGen !== 0) {
+      commitCurrentPositionToEpisodesList(currentEpisodeId, live.positionMs, live.durationMs);
+      positionMs = get().episodes.find((e) => e.id === currentEpisodeId)?.positionMs ?? positionMs;
+      syncLivePlaybackRef(currentEpisodeId, positionMs, live.durationMs);
+      lastPersistedPosMs = positionMs;
+    }
+    audioController.stopAndClear();
+    clearPlaybackGeneration();
+    set((s) => ({
+      playback: { ...s.playback, positionMs, isPlaying: false, isBuffering: false, playbackError: message },
+    }));
+  };
+
+  /** The reload itself; `reloadDeadArchiveSource` decides what its refusals say. */
+  const loadDeadArchiveSourceAgain = async (ep: Episode): Promise<void> => {
+    const gen = activePlaybackGen;
+    const lastMs = livePositionOr(ep);
+    // The queue and a seek are read when the load starts, so changes made meanwhile stay.
+    const replay = () => {
+      const { playback } = get();
+      const seekedMs = deadArchiveSource?.gen === gen ? deadArchiveSource.resumeMs : undefined;
+      return get().playEpisode(ep.id, {
+        startPositionMs: seekedMs ?? lastMs,
+        playlistId: playback.activePlaylistId,
+        queueIds: playback.queueEpisodeIds,
+        keepQueueEdits: true,
+      });
+    };
+    const hasFile = ep.downloadStatus === 'downloaded' && localFileExists(ep.localFileUri);
+    if (!isArchivePlaybackEpisode(ep) || hasFile) return replay();
+    const reqId = ++playRequestCounter;
+    archiveStreamReqId = reqId;
+    const link = currentArchiveLink(
+      await usePineNotesStore.getState().getArchivedMediaUrl(archiveKeyOf(ep), { ownKey: true })
+    );
+    if (reqId !== playRequestCounter || activePlaybackGen !== gen || link.kind === 'stale') return;
+    if (link.kind !== 'ok') {
+      markDeadArchiveSource(gen, link);
+      requireArchiveLink(link);
+      return;
+    }
+    // The stream's episode carries the fresh link into the load: it is not asked for twice.
+    rememberArchiveLink(ep.id, link.url);
+    await replay();
+  };
+
+  /**
+   * Play after a dead archive source: load it again at the last position, or where the
+   * listener seeked since. A library episode goes through `playEpisode`, which tries its
+   * publisher first and keeps its own archive fallback. A session stream has only its Archive
+   * copy, so it asks first. A newer Play or a Pause meanwhile wins.
+   * An unpaid copy resolves with the credits message in the player: transport controls (mini
+   * player, CarPlay, gestures) drop errors, so a throw would say nothing there. Any other
+   * refusal throws, so a caller that shows errors says why.
+   */
+  const reloadDeadArchiveSource = async (ep: Episode): Promise<void> => {
+    try {
+      await loadDeadArchiveSourceAgain(ep);
+    } catch (err) {
+      if (!(err instanceof ArchivePaymentDueError)) throw err;
+    }
+  };
+
+  /** The archive key of an episode's copy: an Archive row's choice, a stream's own key, or the library's match. */
+  const archiveKeyOf = (ep: Episode): string => {
+    const preferred = preferredArchiveKey(ep);
+    if (preferred) return preferred;
+    const { podcasts } = get();
+    const podcast = podcasts.find((p) => p.id === ep.podcastId);
+    return archiveKeyForEpisode(ep, podcast, usePineNotesStore.getState().archivedEpisodes, podcasts);
+  };
+
+  /**
    * A fresh link to a restored copy's Archive copy: its feed no longer lists it, so once its
    * file is gone the Archive is its only source. Null for any other episode. Signed links
-   * expire, so every play and download asks again.
+   * expire, so every play and download asks again. The caller takes the link with
+   * `requireArchiveLink` right before it uses it, so a key change meanwhile still counts.
    */
-  const fetchRestoredCopyLink = async (episode: Episode): Promise<string | null> => {
-    const archiveKey = restoredCopyArchiveKey(episode);
-    if (!archiveKey) return null;
-    const link = await usePineNotesStore.getState().getArchivedMediaUrl(archiveKey);
-    if (!link) throw new Error(ARCHIVE_LINK_UNAVAILABLE_MESSAGE);
-    return link;
+  const fetchRestoredCopyLink = async (episode: Episode): Promise<ArchiveLinkResult | null> => {
+    const ownKey = restoredCopyArchiveKey(episode);
+    if (!ownKey) return null;
+    // An Archive row's choice wins over the copy the GUID names (a twin may be unpaid). Its
+    // own key names the copy, so a cached list that misses it does not stop the request.
+    const archiveKey = preferredArchiveKey(episode) ?? ownKey;
+    return usePineNotesStore.getState().getArchivedMediaUrl(archiveKey, { ownKey: true });
   };
 
   /**
@@ -1840,11 +2230,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   /**
    * Stops and forgets the current episode (deleted, dismissed, unsubscribed). The listener did
    * it, so a completion still running yields, and any load in flight is superseded: it must not
-   * commit audio the store no longer tracks.
+   * commit audio the store no longer tracks. A key change supersedes only a stream's own play
+   * (`clearArchiveProgress`), so it passes `supersedeLoads` false.
    */
-  const clearCurrentEpisode = () => {
+  const clearCurrentEpisode = (supersedeLoads = true) => {
     noteListenerAction();
-    playRequestCounter++;
+    if (supersedeLoads) playRequestCounter++;
     clipOpSeq++;
     pendingLocalSwitchEpisodeId = null;
     syncLivePlaybackRef(null, 0, 0, false);
@@ -1866,9 +2257,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }));
   };
 
-  const stopPlaybackOfRemovedEpisodes = (removed: Episode[]) => {
+  const stopPlaybackOfRemovedEpisodes = (removed: Episode[], supersedeLoads = true) => {
     const currentId = get().playback.currentEpisodeId;
-    if (currentId && removed.some((e) => e.id === currentId)) clearCurrentEpisode();
+    if (currentId && removed.some((e) => e.id === currentId)) clearCurrentEpisode(supersedeLoads);
   };
 
   /** Runs on the latest state with no await in between, so concurrent unsubscribes compose. */
@@ -1910,6 +2301,99 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (plan.tombstoned) await PineDatabase.saveSyncTombstones(get().tombstones);
     if (plan.delta && !resubscribed()) await PineDatabase.recordSubscriptionDelta(plan.delta);
     if (!resubscribed()) await dropPendingStatesForFeed(podcast.feedUrl);
+  };
+
+  // False until the saved identities were read. A map saved before that would hold only this
+  // session's entries and erase every saved one, so nothing is saved until a read succeeds.
+  let directoryIdentitiesLoaded = false;
+  // Edits made before that read, applied to the saved map once it succeeds: shows
+  // unsubscribed, and the old addresses of shows whose feed moved.
+  const pendingIdentityForgets = new Set<string>();
+  const pendingFeedMoves: { podcastId: string; oldFeedUrl: string }[] = [];
+  let identityLimitLogged = false;
+  let identityReadFailureLogged = false;
+
+  /** Logs the first failed read (a database error, or a damaged saved map) once a session. */
+  const noteIdentityReadFailure = () => {
+    if (identityReadFailureLogged) return;
+    identityReadFailureLogged = true;
+    recordLog('warn', 'Discovery', 'Saved show identities could not be read; they are kept and read again later.');
+  };
+
+  /** The library's podcast ids once `initialize` installed it; before, none is known to be gone. */
+  const installedPodcastIds = () =>
+    get().initialized ? new Set(get().podcasts.map((p) => p.id)) : undefined;
+
+  /**
+   * Installs the saved identities with the pending edits applied and this session's over
+   * them. When this session changed anything, the result is saved at once, so an edit made
+   * while the map was unreadable is never lost to a later failure.
+   */
+  const installSavedIdentities = (saved: unknown, podcastIds: ReadonlySet<string> | undefined) => {
+    if (!identityLimitLogged && exceedsStoredIdentityLimit(saved)) {
+      identityLimitLogged = true;
+      recordLog('warn', 'Discovery', `Saved show identities exceed ${MAX_STORED_IDENTITIES}; only the newest are read.`);
+    }
+    const sessionChanged =
+      pendingIdentityForgets.size > 0 ||
+      pendingFeedMoves.length > 0 ||
+      Object.keys(get().directoryIdentities).length > 0;
+    set((s) => {
+      const merged = mergeDirectoryIdentities(saved, s.directoryIdentities, {
+        podcastIds,
+        forgotten: pendingIdentityForgets,
+      });
+      const moved = pendingFeedMoves.reduce(
+        (ids, move) => identitiesAfterFeedMove(ids, move.podcastId, move.oldFeedUrl),
+        merged
+      );
+      return { directoryIdentities: moved };
+    });
+    pendingIdentityForgets.clear();
+    pendingFeedMoves.length = 0;
+    directoryIdentitiesLoaded = true;
+    if (sessionChanged) saveDirectoryIdentities().catch(() => {});
+  };
+
+  /**
+   * Reads the saved identities when launch could not. When the read fails again, this
+   * session's identities and forgets wait in memory, unsaved.
+   */
+  const ensureDirectoryIdentitiesLoaded = async (): Promise<boolean> => {
+    if (directoryIdentitiesLoaded) return true;
+    try {
+      const saved = await PineDatabase.loadDirectoryIdentities();
+      if (!directoryIdentitiesLoaded) installSavedIdentities(saved, installedPodcastIds());
+      return true;
+    } catch {
+      noteIdentityReadFailure();
+      return false;
+    }
+  };
+
+  /** Saves the identities as they are now: saves queue in call order, so the last is the newest. */
+  const saveDirectoryIdentities = () => PineDatabase.saveDirectoryIdentities(get().directoryIdentities);
+
+  /** Drops a removed show's directory identity, in the same tick as its removal. */
+  const forgetDirectoryIdentity = (podcastId: string) => {
+    // Unread, the saved map may still hold it: remember to drop it once the read succeeds.
+    if (!directoryIdentitiesLoaded) pendingIdentityForgets.add(podcastId);
+    const current = get().directoryIdentities;
+    if (!(podcastId in current)) return;
+    const next = { ...current };
+    delete next[podcastId];
+    set({ directoryIdentities: next });
+    if (directoryIdentitiesLoaded) saveDirectoryIdentities().catch(() => {});
+  };
+
+  /** A moved show's old address stops naming it, so a new show there reads "+ Add". */
+  const forgetOldFeedAddress = (podcastId: string, oldFeedUrl: string) => {
+    if (!directoryIdentitiesLoaded) pendingFeedMoves.push({ podcastId, oldFeedUrl });
+    const current = get().directoryIdentities;
+    const next = identitiesAfterFeedMove(current, podcastId, oldFeedUrl);
+    if (next === current) return;
+    set({ directoryIdentities: next });
+    if (directoryIdentitiesLoaded) saveDirectoryIdentities().catch(() => {});
   };
 
   /**
@@ -1991,6 +2475,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       ),
     }));
     await PineDatabase.patchPodcastFeedUrl(podcastId, newFeedUrl);
+    forgetOldFeedAddress(podcastId, podcast.feedUrl);
     await movePendingStates(podcast.feedUrl, newFeedUrl);
     await recordFeedMoveDeltas(podcast.feedUrl, newFeedUrl);
     recordLog('info', 'Refresh', `"${podcast.title}" moved to a new feed address.`);
@@ -2074,23 +2559,46 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     });
   };
 
+  /**
+   * A peer's later re-subscribe raises membership only; this device's backlog line stays.
+   * A raise is pushed, so a third peer holding an older tombstone learns the newer time.
+   */
   const raisePeerSubscribedAt = async (raises: PearMergeResult['subscribedAtToRaise']) => {
-    for (const { feedUrl, subscribedAt } of raises) {
-      const pod = findPodcastByFeedUrl(feedUrl);
-      if (!pod || pod.subscribedAt >= subscribedAt) continue;
-      set((s) => ({
-        podcasts: s.podcasts.map((p) => (p.id === pod.id ? { ...p, subscribedAt } : p)),
-      }));
-      await PineDatabase.patchPodcastSubscribedAt(pod.id, subscribedAt);
+    let raised = false;
+    try {
+      for (const { feedUrl, subscribedAt } of raises) {
+        const pod = findPodcastByFeedUrl(feedUrl);
+        if (pod && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;
+      }
+    } finally {
+      // A failed write stops the loop; the raises saved before it are still sent.
+      if (raised) schedulePearSnapshotPush();
     }
   };
+
+  /** Raises a show's membership, the row first (`raiseMembershipRowFirst`). */
+  const raisePeerMembership = (podcastId: string, learnedAt: number | undefined) =>
+    raiseMembershipRowFirst(
+      get().podcasts.find((p) => p.id === podcastId),
+      learnedAt,
+      Date.now(),
+      {
+        writeRow: (at) => PineDatabase.patchPodcastPeerSubscribedAt(podcastId, at),
+        applyLive: (at) =>
+          set((s) => ({
+            podcasts: s.podcasts.map((p) =>
+              p.id === podcastId ? withPeerSubscribedAt(p, at) : p
+            ),
+          })),
+      }
+    );
 
   const applyMergedSubscriptions = async (merged: PearMergeResult, local: PearSyncSnapshot) => {
     for (const sub of merged.feedsToSubscribe) await subscribeFromPeer(sub);
     for (const gone of merged.feedsToUnsubscribe) {
       const pod = findPodcastByFeedUrl(gone.feedUrl);
-      // Skip a show the user subscribed to again while the merge ran.
-      if (!pod || pod.isImportedMedia || pod.subscribedAt > gone.deletedAt) continue;
+      if (!pod || pod.isImportedMedia) continue;
+      // unsubscribeFromPodcast skips a show subscribed to again while the merge ran.
       await get().unsubscribeFromPodcast(pod.id, {
         suppressSyncDelta: true,
         remoteDeletedAt: gone.deletedAt,
@@ -2355,14 +2863,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const restoredCreditKey = rawSnapshotKey ? normalizeCreditKey(rawSnapshotKey) : null;
     if (!restoredCreditKey) return;
 
+    // This device's key is known only once Notes has loaded, and loading moves the wallet
+    // change count: an adoption begun before it ends would answer `superseded`.
+    await usePineNotesStore.getState().initializeNotes();
     const notesStore = usePineNotesStore.getState();
     const localKey = notesStore.wallet.creditKey;
-    if (localKey === restoredCreditKey) {
-      if (!notesStore.initialized) {
-        notesStore.initializeNotes().catch(() => {});
-      }
+    if (!notesStore.initialized) {
+      // Nothing is adopted over a wallet that could not be read; backups keep the key meanwhile.
+      if (!localKey) unadoptedBackupKey = { key: restoredCreditKey, epoch: walletEpoch.current() };
+      recordLog('warn', 'CloudBackup', 'Notes could not load; kept the device backup’s recovery key for later.');
       return;
     }
+    if (localKey === restoredCreditKey) return;
     // A cached 0 balance can be stale: only a live check may let the backup's key replace ours.
     const localLiveBalanceMicros = localKey ? await fetchLiveCreditBalance(localKey) : null;
     if (
@@ -2372,25 +2884,38 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       return;
     }
 
-    try {
-      await notesStore.restoreCreditKey(restoredCreditKey);
-    } catch (err) {
-      if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') {
-        recordLog(
-          'warn',
-          'CloudBackup',
-          'Skipped unrecognized recovery key from device backup.'
-        );
-        return;
-      }
-      // Transient offline / network failure: store the key without zeroing cached balance
-      await savePersistedCreditKey(restoredCreditKey).catch(() => {});
-      usePineNotesStore.setState((ns) => ({
-        wallet: {
-          ...ns.wallet,
-          creditKey: restoredCreditKey,
-        },
-      }));
+    // Offline, the key is put in use unverified (cached balance kept); either way only once
+    // saved, so the next launch loads the key the app shows. A key change meanwhile (the
+    // listener restored one by hand) or a new balance on the key checked here wins.
+    const startEpoch = walletEpoch.current();
+    const outcome = await notesStore
+      .adoptBackupCreditKey(restoredCreditKey, (nowKey) =>
+        shouldAdoptRestoredCreditKey({
+          restoredKey: restoredCreditKey,
+          localKey: nowKey,
+          localLiveBalanceMicros: nowKey === localKey ? localLiveBalanceMicros : null,
+        })
+      )
+      .catch(() => 'not_saved' as const);
+    // Kept for later backups only when nothing changed the key during the check: a key the
+    // listener removed or restored meanwhile must not be overruled. A key whose save failed was
+    // to replace the key in use (the rule above), so backups keep it over that key too.
+    const keyInUse = usePineNotesStore.getState().wallet.creditKey;
+    const keep =
+      walletEpoch.isCurrent(startEpoch) && (outcome === 'not_saved' || (outcome === 'superseded' && !keyInUse));
+    unadoptedBackupKey = keep ? { key: restoredCreditKey, epoch: startEpoch } : null;
+    if (outcome === 'unrecognized') {
+      recordLog('warn', 'CloudBackup', 'Skipped unrecognized recovery key from device backup.');
+    } else if (outcome === 'not_saved') {
+      recordLog(
+        'warn',
+        'CloudBackup',
+        keep
+          ? 'Could not save the recovery key from device backup; backups keep it until it can be saved on this device.'
+          : 'Could not save the recovery key from device backup; kept this device’s key.'
+      );
+    } else if (outcome === 'superseded') {
+      recordLog('info', 'CloudBackup', 'The recovery key changed while the device backup’s key was checked; kept it.');
     }
   };
 
@@ -2534,6 +3059,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       pendingLocalSwitchEpisodeId = null;
       activePlaybackGen = loadRes.generation;
       activeSourceLocalGen = loadRes.playingLocal ? loadRes.generation : 0;
+      beginLoadAt(loadRes.generation, targetPosMs);
       const effectiveDur = getLivePlaybackPosition(st.playback).durationMs || ep.durationMs;
       syncLivePlaybackRef(ep.id, targetPosMs, effectiveDur, false);
       lastPersistedPosMs = targetPosMs;
@@ -2618,8 +3144,23 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     unplayedOnlyIds: fallbackAppendedIds,
   });
 
+  /**
+   * Queuing a back-catalogue episode counts as a touch, so it stays in Unplayed after it
+   * leaves Up Next. On this device only: the sync revision is not stamped.
+   */
+  const touchQueuedEpisode = (episodeId: string) => {
+    const live = get().episodes.find((e) => e.id === episodeId);
+    const nowMs = Date.now();
+    if (!live || withQueueTouch(live, nowMs) === live) return;
+    set((s) => ({
+      episodes: s.episodes.map((e) => (e.id === episodeId ? withQueueTouch(e, nowMs) : e)),
+    }));
+    PineDatabase.markEpisodeListenerTouched(episodeId, nowMs).catch(() => {});
+    syncAppIconBadge();
+  };
+
   // Play Next and the user's queue order win; Priority Play only orders app-picked episodes.
-  // A show that runs out moves on to an Unplayed snapshot before Loop Lists repeats it (ADR-038).
+  // A show that runs out moves on to an Unplayed snapshot before Loop Lists repeats it (ADR-041).
   const resolveNextEpisodeSelection = (
     currentEpisodeId: string,
     curState: PineStoreState,
@@ -3117,7 +3658,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       trySwitchCurrentToLocalFile(target ?? status.positionMs, true).catch(() => {});
       return;
     }
-    if (target !== null) audioController.seekToMs(target).catch(() => {});
+    if (target !== null) seekPlayer(target).catch(() => {});
   };
 
   // Wire real-time Overcast Smart Speed dead-air trimming indicator & cumulative time-saved counter
@@ -3168,16 +3709,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   // Wire unified native audio + video playback status updates
-  audioController.setStatusListener((status) => {
+  audioController.setStatusListener((rawStatus) => {
     const state = get();
     // Strictly reject stale events from outgoing tracks!
     if (
-      status.generation !== activePlaybackGen ||
+      rawStatus.generation !== activePlaybackGen ||
       !state.playback.currentEpisodeId ||
-      status.episodeId !== state.playback.currentEpisodeId
+      rawStatus.episodeId !== state.playback.currentEpisodeId
     ) {
       return;
     }
+    if (rawStatus.isLoaded) loadedGen = rawStatus.generation;
+    // Every position below (saves, commits, pauses, sleep timer) is the resume point until
+    // the resume seek lands: the player's early 0 would erase it.
+    const status = { ...rawStatus, positionMs: settleStartSeek(rawStatus) };
+    // Thresholds wait for a real position: the resume point is not listening.
+    const startPending = isStartSeekPending(status.generation);
 
     const ep = state.episodes.find((e) => e.id === status.episodeId);
     if (!ep) return;
@@ -3188,17 +3735,33 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const now = Date.now();
     const isForeground = isAppForegroundActive();
 
-    // Always keep module-level live refs fresh so sleep timer, Smart Skip, skip-outro,
-    // clip-end, stats, auto-notes, and SQLite stay accurate even while screen-off!
-    latestPlaybackEpisodeId = ep.id;
     // Skip Outro's own pause still pending for this item: a playing status is its echo (I42).
     const selfPausePending = selfPauseGen !== 0 && selfPauseGen === status.generation;
     const selfPauseEcho = selfPausePending && status.isPlaying;
+    // Before a jump below saves the new place, so that save sees this status's saved-end hold.
     savedEndHold = holdAfterStatus(savedEndHold, { ...status, selfPauseEcho });
     // Read before this status updates it: a start or a resume plays a marked episode again.
     const wasPlaying = lastStatusPlayingGen === status.generation && lastStatusPlaying;
     const markStatus = { episodeId: ep.id, isPlaying: status.isPlaying, wasPlaying, selfPauseEcho };
     gpodderMarkHold.afterStatus(markStatus);
+
+    // A seek from the lock screen or CarPlay never passed `seekToMs`: a jump ends a held end,
+    // and the new place is saved at once (a rewind while paused gets no later save).
+    const held = heldEnd;
+    const appSeekMs = lastAppSeek?.gen === status.generation ? lastAppSeek.positionMs : null;
+    // A new load (a reload, a variant switch) starts its own comparison.
+    const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
+    heldEnd = heldEndAfterStatus(held, status, last, now, appSeekMs);
+    lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
+    if (held && !heldEnd) {
+      lastPersistedPosMs = status.positionMs;
+      lastPosDbWriteAt = now;
+      commitCurrentPositionToEpisodesList(ep.id, status.positionMs, effectiveDuration);
+    }
+
+    // Always keep module-level live refs fresh so sleep timer, Smart Skip, skip-outro,
+    // clip-end, stats, auto-notes, and SQLite stay accurate even while screen-off!
+    latestPlaybackEpisodeId = ep.id;
     latestPlaybackPosMs = status.positionMs;
     latestPlaybackDurationMs = effectiveDuration;
 
@@ -3291,7 +3854,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const correctedStartMs = correctSkipIntroStart(skipIntroCheckStartMs, status.durationMs);
       if (correctedStartMs !== null) {
         moveLiveMarker(correctedStartMs);
-        audioController.seekToMs(correctedStartMs).catch(() => {});
+        seekPlayer(correctedStartMs).catch(() => {});
         return;
       }
     }
@@ -3332,7 +3895,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       streamErrorMark = null;
     }
     const keptError = stickyPlaybackError ? state.playback.playbackError : null;
-    const statusError = status.error ? status.error : keptError;
+    // A refused archive link keeps its message; the player's own error would hide it.
+    const deadSourceError =
+      deadArchiveSource?.gen === status.generation ? deadArchiveSource.message : null;
+    const statusError = deadSourceError ?? (status.error ? status.error : keptError);
     const errorChanged = state.playback.playbackError !== statusError;
     const initialDurationResolved =
       state.playback.durationMs === 0 && effectiveDuration > 0;
@@ -3383,16 +3949,39 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           })
         : null;
     if (recoveryKey) {
+      // No second ask while this one is out; only a link or a 402 keeps the mark.
       archiveFallbackTriedForGen = status.generation;
       const fallbackGen = status.generation;
+      // Every play, pause and resume claims a new request. After one, a newer play still
+      // loading reports this generation: this answer must not pause it or replace it. The
+      // ask counts as not made, so a later error asks again.
+      const askedAtRequest = playRequestCounter;
+      const listenerMovedOn = () => {
+        if (playRequestCounter === askedAtRequest) return false;
+        if (archiveFallbackTriedForGen === fallbackGen) archiveFallbackTriedForGen = 0;
+        return true;
+      };
       const isSessionOnly = isArchivePlaybackEpisode(ep);
       usePineNotesStore
         .getState()
-        .getArchivedMediaUrl(recoveryKey)
-        .then(async (archivedUrl) => {
-          if (!archivedUrl || activePlaybackGen !== fallbackGen) return;
+        .getArchivedMediaUrl(preferredArchiveKey(ep) ?? recoveryKey, { ownKey: hasOwnArchiveKey(ep) })
+        .then(async (answer) => {
+          if (activePlaybackGen !== fallbackGen || listenerMovedOn()) return;
+          const link = currentArchiveLink(answer);
           const liveState = get();
           if (liveState.playback.currentEpisodeId !== ep.id) return;
+          // A refusal for payment says what to do, and the next Play asks again. So does a
+          // stream that got no answer: it can't play on without a link.
+          if (link.kind === 'payment_due' || (link.kind === 'failed' && isSessionOnly)) {
+            markDeadArchiveSource(fallbackGen, link);
+            return;
+          }
+          // No answer, or one for a replaced key: not tried. A later error may ask again.
+          if (link.kind !== 'ok') {
+            retryArchiveRecoveryLater(fallbackGen);
+            return;
+          }
+          const archivedUrl = link.url;
           if (isSessionOnly) rememberArchiveLink(ep.id, archivedUrl);
           const liveRules = resolveEffectivePlaybackRules(
             podcast,
@@ -3402,12 +3991,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const feedPassword = podcast?.settings.hasPassword
             ? await SecureSecrets.getPodcastPassword(podcast.id)
             : undefined;
-          const livePos = getLivePlaybackPosition(liveState.playback);
+          // Still this wallet's link and the listener's play, right before it is used.
+          if (currentArchiveLink(link).kind === 'stale' || listenerMovedOn()) return;
+          const resumeMs = livePositionOr(ep);
           const res = await audioController.loadAndPlay({
             episode: ep,
             podcast,
             feedPassword,
-            startPositionMs: livePos.positionMs || ep.positionMs,
+            startPositionMs: resumeMs,
             playbackRate: liveRules.playbackSpeed,
             skipForwardSeconds: liveRules.skipForwardSeconds,
             skipBackwardSeconds: liveRules.skipBackwardSeconds,
@@ -3423,6 +4014,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           if (!res.superseded) {
             activePlaybackGen = res.generation;
             activeSourceLocalGen = res.playingLocal ? res.generation : 0;
+            beginLoadAt(res.generation, resumeMs);
             // A library episode stays on its archived copy. A fresh session link can expire
             // again later, so its new generation keeps one refresh of its own.
             if (!isSessionOnly) {
@@ -3465,7 +4057,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       notesListenAccumulatedMs = 0;
       notesListenLastTickAt = 0;
     }
-    if (status.isPlaying && !status.isBuffering) {
+    if (status.isPlaying && !status.isBuffering && !startPending) {
       if (notesListenLastTickAt > 0) {
         const listenDelta = now - notesListenLastTickAt;
         if (listenDelta > 0 && listenDelta < 5000) {
@@ -3588,7 +4180,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               effectiveDuration > 0 ? Math.min(effectiveDuration, rawTargetMs) : rawTargetMs;
             moveLiveMarker(targetMs);
             lastPersistedPosMs = targetMs;
-            audioController.seekToMs(targetMs).catch(() => {});
+            seekPlayer(targetMs).catch(() => {});
             set((s) => ({
               playback: {
                 ...s.playback,
@@ -3691,6 +4283,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       status.isLoaded &&
       !status.isBuffering &&
       status.isPlaying &&
+      !startPending &&
       !clipStopEcho &&
       state.playback.clipEndMs === null &&
       reachesSkipOutro({
@@ -3715,6 +4308,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       effectiveDuration > 0 ? (status.positionMs / effectiveDuration) * 100 : 0;
     if (
       status.isLoaded &&
+      !startPending &&
       !ep.isPlayed &&
       effectiveDuration > 15_000 &&
       pct >= state.settings.markPlayedThresholdPercent &&
@@ -3730,17 +4324,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const periodic = positionForSave(ep.id, status.positionMs, effectiveDuration);
     if (
       status.isLoaded &&
+      !startPending &&
       Math.abs(periodic.positionMs - lastPersistedPosMs) >= 3500 &&
       now - lastPosDbWriteAt >= POSITION_DB_PERSIST_INTERVAL_MS
     ) {
       lastPersistedPosMs = periodic.positionMs;
       lastPosDbWriteAt = now;
-      PineDatabase.updateEpisodePlaybackPosition(
-        ep.id,
+      // The threshold above may have marked it played in this tick: save the store's state.
+      const latest = get().episodes.find((e) => e.id === ep.id) ?? ep;
+      persistEpisodePosition(
+        latest,
         periodic.positionMs,
         periodic.durationMs,
-        ep.isPlayed,
-        ep.playedAt
+        latest.isPlayed,
+        latest.playedAt
       ).catch(() => {});
     }
 
@@ -3781,6 +4378,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     subscriptionDeltas: [],
     tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} },
     logs: [],
+    directoryIdentities: {},
     downloadProgressById: {},
     downloadMetricsById: {},
     silentStreamCacheById: {},
@@ -3813,6 +4411,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     initialize: async (options) => {
       const headless = Boolean(options?.headless);
+      // Registered here, not while the store is built: when the notes service loads first,
+      // its module body runs after this store is built and would reset the callback.
+      registerNotesWalletBackupCallback(() => {
+        scheduleCloudBackupSnapshot(true);
+      });
 
       const ensureNetworkSubscription = () => {
         if (wifiUnsubscribe) return;
@@ -3965,6 +4568,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         try {
           const data = await PineDatabase.loadAll();
           await loadPendingEpisodeStates();
+          // A failed read is tried again before the first write (the keeper never writes unmerged).
+          await archiveProgress.load();
+          // A failed read never blocks launch; identities then wait unsaved until a read works.
+          const storedIdentities = await PineDatabase.loadDirectoryIdentities().then(
+            (saved) => ({ saved, loaded: true }),
+            () => {
+              noteIdentityReadFailure();
+              return { saved: undefined, loaded: false };
+            }
+          );
 
           // Hydrate persisted V4V feed/directory caches so ETag/304 & 30-day negative TTL survive restarts
           v4vFeedCheckedAt = { ...data.v4vCheckCache.feedCheckedAt };
@@ -4078,6 +4691,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               volume: audioController.getBaseVolume(),
             },
           });
+          // After the library, so identities of shows no longer in it are dropped, none other.
+          // Already read (the Add tab can ask first), they are only pruned, never read twice.
+          if (directoryIdentitiesLoaded || storedIdentities.loaded) {
+            installSavedIdentities(directoryIdentitiesLoaded ? {} : storedIdentities.saved, installedPodcastIds());
+          }
 
           syncAppIconBadge();
 
@@ -4153,11 +4771,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (ep) {
           const live = getLivePlaybackPosition(state.playback);
           const save = positionForSave(ep.id, live.positionMs, live.durationMs || ep.durationMs);
-          if (Math.abs(save.positionMs - lastPersistedPosMs) >= 500) {
+          if (
+            Math.abs(save.positionMs - lastPersistedPosMs) >= 500 &&
+            !isStartSeekPending(activePlaybackGen)
+          ) {
             lastPersistedPosMs = save.positionMs;
             lastPosDbWriteAt = Date.now();
-            PineDatabase.updateEpisodePlaybackPosition(
-              ep.id,
+            persistEpisodePosition(
+              ep,
               save.positionMs,
               save.durationMs,
               ep.isPlayed,
@@ -4167,6 +4788,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           flushListeningStats(ep.podcastId, true);
         }
       }
+      // 1b. The app may be killed in the background: write archive progress now, not later.
+      archiveProgress.flush().catch(() => {});
       // 2. Flush Smart Speed saved seconds to kv_store (never rewrites global_settings)
       flushSmartSpeedSaved(true);
       // 3. Flush dirty cloud backup at most once on background transition
@@ -4239,20 +4862,28 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             password
           );
         }
-        if (!existing.artworkUrl && options?.fallbackArtworkUrl?.trim()) {
-          const fallbackArt = upgradeArtworkResolution(options.fallbackArtworkUrl);
-          if (fallbackArt) {
-            const patched: Podcast = {
-              ...existing,
-              artworkUrl: fallbackArt,
-              artworkUpdatedAt: Date.now(),
-            };
-            await PineDatabase.upsertPodcast(patched);
-            set((s) => ({
-              podcasts: s.podcasts.map((p) => (p.id === existing.id ? patched : p)),
-              artworkCacheEpoch: s.artworkCacheEpoch + 1,
-            }));
-          }
+        const artwork = restoredArtworkPatch(
+          get().podcasts.find((p) => p.id === existing.id),
+          upgradeArtworkResolution(options?.fallbackArtworkUrl),
+          Date.now()
+        );
+        if (artwork) {
+          // Update-only, and only the artwork: a refresh or raise that ran meanwhile stays.
+          const { artworkUrl, artworkUpdatedAt } = artwork;
+          await PineDatabase.patchPodcastArtwork(existing.id, artworkUrl, artworkUpdatedAt);
+          set((s) => ({
+            podcasts: s.podcasts.map((p) => (p.id === existing.id ? { ...p, ...artwork } : p)),
+            artworkCacheEpoch: s.artworkCacheEpoch + 1,
+          }));
+        }
+        // A restore's or a peer's later membership; the backlog line stays.
+        const learnedAt = learnedMembershipTime(
+          options?.remoteSubscribedAt,
+          options?.remotePeerSubscribedAt,
+          Date.now()
+        );
+        if (await raisePeerMembership(existing.id, learnedAt)) {
+          schedulePearSnapshotPush();
         }
         await get().refreshPodcast(existing.id, true);
         return get().podcasts.find((p) => p.id === existing.id) ?? existing;
@@ -4262,12 +4893,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (inFlight) return inFlight;
 
       const work = (async () => {
+        // Refused before any request: a dead or offline old address would otherwise fail as a
+        // network error (and a restore write its fallback over the moved show), and a login
+        // would go to it. The id is the one the parse derives (`parsePodcastFeedXml`).
+        const expectedId = stableId('pod', normalizeFeedUrl(cleanUrl));
+        const heldBeforeFetch = await movedShowHoldingId(expectedId, cleanUrl);
+        if (heldBeforeFetch) throw reusedFeedAddressError(heldBeforeFetch, expectedId);
         const result = await fetchAndParseFeed(cleanUrl, { username, password });
         if (!result.parsed) {
           throw new Error('Could not parse podcast feed.');
         }
 
         const { podcast, episodes } = result.parsed;
+        // Again after the fetch: a refresh can move a show while the request runs.
+        const movedShowFeedUrl = await movedShowHoldingId(podcast.id, podcast.feedUrl);
+        if (movedShowFeedUrl) throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);
         if (!podcast.valueBlock && options?.fallbackValueBlock) {
           podcast.valueBlock = options.fallbackValueBlock;
         }
@@ -4287,7 +4927,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         podcast.nextRefreshAt = schedule.nextRefreshAt;
         podcast.estimatedCadenceMs = schedule.estimatedCadenceMs;
         podcast.consecutiveErrors = 0;
-        if (options?.remoteSubscribedAt) podcast.subscribedAt = options.remoteSubscribedAt;
+        const learnedAtNow = Date.now();
+        const remoteSubscribedAt = boundedLearnedTime(options?.remoteSubscribedAt, learnedAtNow);
+        if (remoteSubscribedAt > 0) podcast.subscribedAt = remoteSubscribedAt;
+        // Both times go into the insert below, so no moment holds the backlog line alone.
+        Object.assign(
+          podcast,
+          anchoredSubscribeTimes(podcast.subscribedAt, options?.backlogAnchor, episodes)
+        );
+        const restoredMembership = boundedLearnedTime(
+          options?.remotePeerSubscribedAt,
+          learnedAtNow
+        );
+        if (restoredMembership > membershipSubscribedAt(podcast)) {
+          podcast.peerSubscribedAt = restoredMembership;
+        }
         podcast.settings = {
           ...podcast.settings,
           priority: DEFAULT_PRIORITY_VALUE,
@@ -4299,8 +4953,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           await SecureSecrets.setPodcastPassword(podcast.id, password);
         }
 
-        await PineDatabase.upsertPodcast(podcast);
-        await PineDatabase.upsertEpisodesBatch(episodes);
+        // Marked until its episodes land: a write that fails or a kill leaves it for the refresh.
+        await PineDatabase.upsertPodcast({ ...podcast, awaitingFirstEpisodes: true });
+        if (podcast.peerSubscribedAt) {
+          // A row left by an earlier subscribe that failed keeps its times on upsert.
+          await PineDatabase.patchPodcastPeerSubscribedAt(podcast.id, podcast.peerSubscribedAt);
+        }
+        await PineDatabase.upsertEpisodesBatch(episodes, { firstStoreOf: podcast.id });
 
         let delta: PendingSubscriptionDelta | null = null;
         if (!options?.suppressSyncDelta) {
@@ -4342,20 +5001,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           `Subscribed to "${podcast.title}" (${episodes.length} episodes).`
         );
 
-        if (!options?.skipAutoDownload) {
-          const autoIds = selectEpisodesForAutoDownload(
-            podcast,
-            episodes,
-            get().settings,
-            undefined,
-            { isInitialSubscribe: true }
-          );
-          for (const epId of autoIds) {
-            get()
-              .downloadEpisode(epId, { automatic: true })
-              .catch(() => {});
-          }
-        }
+        if (!options?.skipAutoDownload) startInitialSubscribeDownloads(podcast.id);
 
         schedulePearSnapshotPush();
         scheduleCloudBackupSnapshot();
@@ -4389,6 +5035,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     unsubscribeFromPodcast: async (podcastId, options) => {
       const podcast = get().podcasts.find((p) => p.id === podcastId);
       if (!podcast) return;
+      // A peer's unsubscribe loses to a later membership, read live; no await comes between
+      // this check and the removal below.
+      const remoteDeletedAt = options?.remoteDeletedAt;
+      if (remoteDeletedAt !== undefined && membershipSubscribedAt(podcast) > remoteDeletedAt) {
+        return;
+      }
 
       // Invalidate any in-flight feed refresh for this podcast BEFORE deleting from SQLite/memory
       refreshGenByPodcast.set(podcastId, (refreshGenByPodcast.get(podcastId) ?? 0) + 1);
@@ -4412,6 +5064,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         deletedAt: options?.remoteDeletedAt ?? Date.now(),
         recordDelta: !options?.suppressSyncDelta,
       });
+      forgetDirectoryIdentity(podcastId);
       await persistUnsubscribe(podcast, plan);
 
       syncAppIconBadge();
@@ -4420,6 +5073,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       scheduleCloudBackupSnapshot(true);
       recordLog('info', 'Subscriptions', `Unsubscribed from "${podcast.title}".`);
     },
+
+    rememberDirectoryIdentity: async (podcastId, identity) => {
+      // Kept by the rule a launch loads with, so this session and the next agree; a show
+      // unsubscribed while its subscribe ran keeps nothing.
+      set((s) => ({
+        directoryIdentities: parseStoredDirectoryIdentities(
+          { ...s.directoryIdentities, [podcastId]: identity },
+          installedPodcastIds()
+        ),
+      }));
+      if (await ensureDirectoryIdentitiesLoaded()) await saveDirectoryIdentities();
+    },
+
+    ensureDirectoryIdentitiesLoaded,
 
     refreshPodcast: async (podcastId, force = false, options) => {
       const headless = Boolean(options?.headless);
@@ -4458,8 +5125,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const res = await fetchAndParseFeed(podcastAtStart.feedUrl, {
             username: podcastAtStart.settings.username,
             password,
-            etag: bypassConditionalCache ? undefined : podcastAtStart.etag,
-            lastModified: bypassConditionalCache ? undefined : podcastAtStart.lastModified,
+            ...refreshValidators(podcastAtStart, bypassConditionalCache),
             existingPodcastId: podcastId,
             guidByMediaUrl: new Map(
               get()
@@ -4538,6 +5204,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           }
           // Episodes added to the show after this point (an Archive download back) survive the commit.
           const idsAtMerge = new Set(latestById.keys());
+          // A row saved without its episodes (a subscribe cut short, an offline restore): this
+          // first store downloads and announces as a fresh subscribe would (ADR-040).
+          const isFirstEpisodeStore = latestPodcast.awaitingFirstEpisodes === true;
 
           const newEpisodeIds = new Set<string>();
           const newEpisodeTitles: string[] = [];
@@ -4597,6 +5266,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 bookmarks: existing.bookmarks,
                 isArchived: existing.isArchived,
                 updatedAt: existing.updatedAt,
+                listenerTouchedAt: existing.listenerTouchedAt,
                 addedAt: existing.addedAt,
               };
               upserts.push(merged);
@@ -4677,6 +5347,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             artworkUpdatedAt:
               force || artworkChanged ? now : commitPodcast.artworkUpdatedAt,
             subscribedAt: commitPodcast.subscribedAt,
+            peerSubscribedAt: commitPodcast.peerSubscribedAt,
+            // A successful fetch and parse ends the wait, also with no episodes; the episode
+            // write below clears the row in the same transaction.
+            awaitingFirstEpisodes: undefined,
             updatedAt: commitPodcast.updatedAt,
             settings: commitPodcast.settings,
             lastRefreshedAt: now,
@@ -4695,6 +5369,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           // Kept downloads keep their stored download state inside the same transaction.
           await PineDatabase.upsertRefreshedEpisodesBatch(upserts, {
             keepDownloadStateIds: downloadKeptIds,
+            firstStoreOf: isFirstEpisodeStore ? podcastId : undefined,
           });
           if (isStaleOrRemoved()) {
             await discardStaleRefreshWrite(podcastId);
@@ -4747,6 +5422,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 // The revision follows the live user state: a swipe-Delete Undo during the
                 // refresh puts back an older one, and the captured revision would undo that.
                 updatedAt: live.updatedAt,
+                // A queue made while the refresh ran keeps its touch.
+                listenerTouchedAt: live.listenerTouchedAt,
               };
             });
             return {
@@ -4779,22 +5456,36 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               `"${mergedPodcast.title}": ${newEpisodeIds.size} new episode(s).`
             );
 
-            if (mergedPodcast.settings.notificationsEnabled) {
+            const effects = refreshNewEpisodeEffects(
+              allShowEps.filter((e) => newEpisodeIds.has(e.id)),
+              isFirstEpisodeStore,
+              mergedPodcast.settings.notificationsEnabled
+            );
+            if (effects.notify) {
               notifyNewEpisodes(mergedPodcast.title, newEpisodeTitles).catch(() => {});
             }
 
             // Combine per-podcast Auto-Download + Smart Playlist `autoDownloadMatching` rules!
-            const perShowAuto = selectEpisodesForAutoDownload(
-              mergedPodcast,
-              allShowEps,
-              get().settings,
-              newEpisodeIds
-            );
-            const smartAuto = selectSmartPlaylistAutoDownloadIds(
-              get().playlists,
-              get().episodes,
-              buildPodcastsMap(get().podcasts)
-            ).filter((id) => newEpisodeIds.has(id));
+            // A first store picks from the store, after the pending states above applied.
+            const perShowAuto = isFirstEpisodeStore
+              ? selectInitialSubscribeDownloads(
+                  mergedPodcast,
+                  get().episodes.filter((e) => e.podcastId === podcastId),
+                  get().settings
+                )
+              : selectEpisodesForAutoDownload(
+                  mergedPodcast,
+                  allShowEps,
+                  get().settings,
+                  newEpisodeIds
+                );
+            const smartAuto = isFirstEpisodeStore
+              ? []
+              : selectSmartPlaylistAutoDownloadIds(
+                  get().playlists,
+                  get().episodes,
+                  buildPodcastsMap(get().podcasts)
+                ).filter((id) => newEpisodeIds.has(id));
 
             const downloadTargets = Array.from(new Set([...perShowAuto, ...smartAuto]));
             for (const epId of downloadTargets) {
@@ -4803,8 +5494,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 .catch(() => {});
             }
 
-            const newArchivable = allShowEps.filter((e) => newEpisodeIds.has(e.id));
-            for (const newEp of newArchivable) {
+            for (const newEp of effects.archive) {
               usePineNotesStore
                 .getState()
                 .maybeAutoArchiveEpisode(
@@ -5192,6 +5882,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       );
       if (changed.length === 0) return;
       const changedIds = new Set(changed.map((e) => e.id));
+      if (!played && heldEnd && changedIds.has(heldEnd.episodeId)) heldEnd = null;
 
       const curEpId = get().playback.currentEpisodeId;
       if (curEpId && changedIds.has(curEpId)) noteListenerAction();
@@ -5199,7 +5890,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         thresholdFiredForEpisodeId = null;
         lastPersistedPosMs = 0;
         moveLiveMarker(0);
-        await audioController.seekToMs(0);
+        await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       }
 
@@ -5241,6 +5932,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (changed.length === 0) return;
       const changedIds = new Set(changed.map((e) => e.id));
+      if (!played && heldEnd && changedIds.has(heldEnd.episodeId)) heldEnd = null;
 
       const currentId = get().playback.currentEpisodeId;
       if (currentId && changedIds.has(currentId)) noteListenerAction();
@@ -5248,7 +5940,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         thresholdFiredForEpisodeId = null;
         lastPersistedPosMs = 0;
         moveLiveMarker(0);
-        await audioController.seekToMs(0);
+        await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       }
 
@@ -5373,6 +6065,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     setEpisodePlayed: async (episodeId, played, options) => {
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep) return;
+      // A stream's state is saved after the seek below: not if the recovery key changed meanwhile.
+      const epoch = walletEpoch.current();
       const podcast = get().podcasts.find((p) => p.id === ep.podcastId);
       const now = Date.now();
       const wasCurrent = get().playback.currentEpisodeId === episodeId;
@@ -5384,10 +6078,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const live = wasCurrent
         ? getLivePlaybackPosition(get().playback)
         : { positionMs: ep.positionMs, durationMs: 0 };
+      // A stream takes the longest length known: the player's (a first play may know it only
+      // there), the episode's, or the one saved on this device (an error status reports none).
+      const isStream = isArchivePlaybackEpisode(ep);
+      const knownDurationMs = isStream
+        ? Math.max(ep.durationMs, live.durationMs, archiveProgress.knownDurationMs(ep.guid))
+        : ep.durationMs;
+      const known = { ...ep, durationMs: knownDurationMs };
       // A manual mark of the live episode knows the player's duration too (rounds 17, 18).
       const liveManualMark = played && wasCurrent && trigger === 'manual';
-      const feedOnly = { recordDurationMs: ep.durationMs, reportDurationMs: ep.durationMs };
-      const durations = liveManualMark ? liveMarkDurations(ep, live) : feedOnly;
+      const feedOnly = { recordDurationMs: knownDurationMs, reportDurationMs: knownDurationMs };
+      const durations = liveManualMark ? liveMarkDurations(known, live) : feedOnly;
       // A completion ends at the longest known duration, so a replay starts at 0.
       const mark = playedMarkPosition({
         episode: { ...ep, durationMs: durations.recordDurationMs },
@@ -5398,13 +6099,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       });
       const nextPosition = played ? mark.positionMs : 0;
 
+      // Unplayed is saved at 0, loaded or not: no held end keeps it at the end.
+      if (!played && heldEnd?.episodeId === episodeId) heldEnd = null;
       // If manually marking the currently loaded episode UNPLAYED, reset player to 0 so
       // the next status tick won't immediately re-mark it played!
       if (!played && get().playback.currentEpisodeId === episodeId) {
         thresholdFiredForEpisodeId = null;
         lastPersistedPosMs = 0;
         moveLiveMarker(0);
-        await audioController.seekToMs(0);
+        await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       } else if (
         played &&
@@ -5412,6 +6115,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         get().playback.currentEpisodeId === episodeId
       ) {
         thresholdFiredForEpisodeId = episodeId;
+      } else if (played && isStream && wasCurrent) {
+        // Saved at its end: later saves (a tick, a pause, the background) must not save the
+        // player's position over it (Skip Outro stops short; Mark Played may play on). With no
+        // length known yet, nothing is held until a status reports one.
+        heldEnd = { episodeId, endMs: knownDurationMs };
       }
 
       const updated: Episode = {
@@ -5419,19 +6127,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         isPlayed: played,
         playedAt: played ? now : undefined,
         positionMs: nextPosition,
-        durationMs: played ? mark.durationMs : ep.durationMs,
+        durationMs: played ? mark.durationMs : knownDurationMs,
         updatedAt: now,
       };
       set((s) => ({
         episodes: s.episodes.map((e) => (e.id === episodeId ? updated : e)),
       }));
       syncAppIconBadge();
-      await PineDatabase.updateEpisodePlaybackPosition(
-        episodeId,
+      // Marked on purpose: an archive stream opened before its save could be read saves this as is.
+      if (isArchivePlaybackEpisode(updated)) archiveProgress.confirm(updated.guid, epoch);
+      await persistEpisodePosition(
+        updated,
         updated.positionMs,
         updated.durationMs,
         updated.isPlayed,
-        updated.playedAt
+        updated.playedAt,
+        epoch
       );
 
       // A manual Mark Played never counts as listened, so it never spends Notes credits.
@@ -5862,9 +6573,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         let outcome: Awaited<ReturnType<typeof downloadEpisodeMedia>>;
         try {
           let lastProgressPush = 0;
-          const archiveLink = await fetchRestoredCopyLink(ep);
+          const restored = await fetchRestoredCopyLink(ep);
           if (activeDownloadTokens.get(episodeId) !== token) return;
-          const source = archiveLink ? { ...ep, mediaUrl: archiveLink } : ep;
+          const source = restored ? { ...ep, mediaUrl: requireArchiveLink(restored) } : ep;
           outcome = await downloadEpisodeMedia(source, podcast, password, {
             onProgress: (ratio, bytesWritten, totalBytes) => {
               if (activeDownloadTokens.get(episodeId) !== token) return;
@@ -5893,6 +6604,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           }, { useSlot: !bypassQueueLimit });
         } catch (err) {
           if (activeDownloadTokens.get(episodeId) !== token) return;
+          // The recovery key changed while its Archive link was asked for: a cancel, not a failure.
+          if (err instanceof ArchiveKeyChangedError) {
+            get().cancelDownload(episodeId);
+            return;
+          }
           const isStillSilent = Boolean(get().silentStreamCacheById[episodeId]);
           const message = err instanceof Error ? err.message : 'Download failed';
           set((s) => {
@@ -6469,7 +7185,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!container) {
         container = {
           id: IMPORTED_MEDIA_PODCAST_ID,
-          feedUrl: 'pine://imported-media',
+          feedUrl: IMPORTED_MEDIA_FEED_URL,
           title: 'Imported Media',
           author: 'Local Audio & Video Files',
           description:
@@ -6542,7 +7258,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!container) {
         container = {
           id: IMPORTED_MEDIA_PODCAST_ID,
-          feedUrl: 'pine://imported-media',
+          feedUrl: IMPORTED_MEDIA_FEED_URL,
           title: 'Imported Media',
           author: 'Local & Direct URL Media',
           description:
@@ -6739,6 +7455,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Gone from the library: no request is claimed, so nothing in flight is cancelled.
       if (!episode) return;
       const reqId = claimPlayRequest(options?.automatic ? 'automatic' : 'listener');
+      // An Archive row's choice of copy holds only while its episode plays.
+      if (preferredArchiveCopy?.episodeId !== episodeId) preferredArchiveCopy = null;
+      if (isArchivePlaybackEpisode(episode)) archiveStreamReqId = reqId;
       clipOpSeq++;
       stickyPlaybackError = false;
       // Superseded by a newer request, or a load (an advance, a Notes play) no longer wanted.
@@ -6832,7 +7551,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             }
           });
         // The show's unplayed list (plus this episode), so Loop Lists never loops one track;
-        // its untouched back catalogue only when this episode starts inside it (ADR-038).
+        // its untouched back catalogue only when this episode starts inside it (ADR-041).
         queueIds = buildShowQueueIds(
           sameShow,
           episodeId,
@@ -6849,13 +7568,25 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         : undefined;
       if (dropped()) return;
       // A restored copy without its file streams from its Archive copy, not the deleted file.
-      const archiveLink =
-        isLocal || variant
-          ? null
-          : await fetchRestoredCopyLink(episode).catch((err: unknown) => {
-              if (!dropped()) throw err;
-              return null;
-            });
+      let archiveLink: string | null = null;
+      try {
+        const restored = isLocal || variant ? null : await fetchRestoredCopyLink(episode);
+        if (dropped()) return;
+        archiveLink = restored && requireArchiveLink(restored);
+      } catch (err) {
+        // A newer play, a load no longer wanted, or a recovery key change ends this one quietly.
+        if (dropped() || err instanceof ArchiveKeyChangedError) return;
+        // A retry of the current episode, or a play with nothing loaded, says why in the
+        // player (callers that show errors only there, too). Another loaded episode, playing
+        // or paused, keeps its player as it was (its variant, its place): this play never
+        // reached the player. CarPlay could not say why it stopped; callers that alert still do.
+        if (err instanceof ArchivePaymentDueError) {
+          if (get().playback.currentEpisodeId === episodeId || activePlaybackGen === 0) {
+            stopForRefusedPlay(err.message);
+          }
+        }
+        throw err;
+      }
       if (dropped()) return;
       // The network can change during the waits above: Wi-Fi Only is checked again.
       if (!isLocal && !(await streamAllowedNow(dropped))) return;
@@ -6884,22 +7615,23 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       lastLoadStartReqId = reqId;
       try {
         loadRes = await audioController.loadAndPlay(playParams);
-      } catch (err) {
+      } catch (loadErr) {
+        let err = loadErr;
         // A newer load owns the player and its cleanup. A Pause does not: it only cancels
         // the archive fallback below, and the failed load must still be cleared.
         if (reqId !== lastLoadStartReqId) return;
         if (!isLocal && !podcast?.isImportedMedia && !dropped()) {
           try {
             // A session-only archive stream whose link expired gets a fresh link here.
-            const epKey = archiveKeyForEpisode(
-              episode,
-              podcast,
-              usePineNotesStore.getState().archivedEpisodes,
-              state.podcasts
+            // A stream or restored copy carries its own key; a library guess must be listed.
+            const link = currentArchiveLink(
+              await usePineNotesStore
+                .getState()
+                .getArchivedMediaUrl(archiveKeyOf(episode), { ownKey: hasOwnArchiveKey(episode) })
             );
-            const archivedUrl = await usePineNotesStore
-              .getState()
-              .getArchivedMediaUrl(epKey);
+            // A refusal for payment proves the server was reached: say to add credits.
+            if (link.kind === 'payment_due') err = new ArchivePaymentDueError();
+            const archivedUrl = link.kind === 'ok' ? link.url : null;
             // Blocked by Wi-Fi Only now: the original failure stands.
             const allowed = Boolean(archivedUrl) && (await streamAllowedNow(dropped));
             if (archivedUrl && allowed && reqId === lastLoadStartReqId) {
@@ -6956,12 +7688,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {
         return clearDroppedLoad(reqId);
       }
+      // The episode went while it loaded (a key change removes archive streams): drop the load.
+      if (!get().episodes.some((e) => e.id === episodeId)) {
+        audioController.stopAndClear();
+        clearPlaybackGeneration();
+        set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
+        return;
+      }
       const startPaused = loadOutcome === 'commit_paused';
       if (startPaused) audioController.pause();
       const { generation, effectiveRate } = loadRes;
 
       activePlaybackGen = generation;
       activeSourceLocalGen = loadRes.playingLocal ? generation : 0;
+      // A new play of a played stream is new listening: its saves follow the player again.
+      if (heldEnd?.episodeId === episodeId) heldEnd = null;
       pendingLocalSwitchEpisodeId = null;
       streamCacheEpisodeId = episodeId;
       streamCacheAccumulatedMs = 0;
@@ -6997,6 +7738,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       usingArchivedMediaForGen = onArchivedCopy ? generation : 0;
       lastPersistedPosMs = startPos;
       lastPosDbWriteAt = Date.now();
+      beginLoadAt(generation, startPos);
       pausedAtMs = startPaused ? Date.now() : null;
       thresholdFiredForEpisodeId = episode.isPlayed ? episode.id : null;
       smartSkipEpisodeId = episode.id;
@@ -7104,13 +7846,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (state.playback.currentEpisodeId === episodeId && activePlaybackGen > 0) {
         const myClipSeq = ++clipOpSeq;
         const myGen = activePlaybackGen;
+        if (heldEnd?.episodeId === episodeId) heldEnd = null;
         noteListenerAction();
         stickyPlaybackError = false;
         clipEpisodeId = episodeId;
         clipWindowSeq++;
         clipEndArmed = false;
         set((s) => ({ playback: { ...s.playback, clipEndMs: safeEnd } }));
-        await audioController.seekToMs(safeStart);
+        await seekPlayer(safeStart);
         if (
           clipOpSeq !== myClipSeq ||
           activePlaybackGen !== myGen ||
@@ -7192,16 +7935,64 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     playArchivedEpisode: async (item) => {
       // Reserve a request now: any play or pause while the link loads wins over this tap.
       const reqId = claimPlayRequest('listener');
+      archiveStreamReqId = reqId;
       // Play Next or Add to Queue tapped while the link loads must survive the new queue.
       const queueEditsSince = queueEditLog.lastSeq;
-      const mediaUrl = await usePineNotesStore.getState().getArchivedMediaUrl(item.episodeKey);
-      if (reqId !== playRequestCounter) return;
-      if (!mediaUrl) throw new Error(ARCHIVE_LINK_UNAVAILABLE_MESSAGE);
+      const link = await usePineNotesStore
+        .getState()
+        .getArchivedMediaUrl(item.episodeKey, { ownKey: true });
+      // A link for a replaced recovery key ends the tap quietly (checked again before use).
+      if (reqId !== playRequestCounter || currentArchiveLink(link).kind === 'stale') return;
+      const mediaUrl = requireArchiveLink(link);
       const episodeId = archivePlaybackEpisodeId(item.episodeKey);
       archiveLinkFetchedAtById.set(episodeId, Date.now());
-      set((s) => ({ episodes: withArchivePlaybackEpisode(s.episodes, item, mediaUrl, Date.now()) }));
+      // This session's progress wins; the first play after a launch resumes from the saved map.
+      const saved = await archiveProgress.saved(item.episodeKey);
+      if (reqId !== playRequestCounter || currentArchiveLink(link).kind === 'stale') return;
+      set((s) => ({
+        episodes: withArchivePlaybackEpisode(s.episodes, item, mediaUrl, Date.now(), saved),
+      }));
       await get().playEpisode(episodeId, { queueIds: [episodeId], queueEditsSince });
     },
+
+    forgetArchiveProgress: (episodeKey, epoch) => {
+      if (!walletEpoch.isCurrent(epoch)) return;
+      if (preferredArchiveCopy?.episodeKey === episodeKey) preferredArchiveCopy = null;
+      archiveProgress.forget(episodeKey, epoch);
+    },
+
+    preferArchiveCopy: (episodeId, episodeKey) => {
+      preferredArchiveCopy = { episodeId, episodeKey };
+    },
+
+    clearArchiveProgress: async () => {
+      // A stream's play in flight belongs to the old key; a library play does not. The
+      // archive answers of other plays are dropped by the wallet epoch.
+      if (archiveStreamReqId === playRequestCounter) playRequestCounter++;
+      preferredArchiveCopy = null;
+      heldEnd = null;
+      const streams = get().episodes.filter(isArchivePlaybackEpisode);
+      stopPlaybackOfRemovedEpisodes(streams, false);
+      deadArchiveSource = null;
+      archiveLinkFetchedAtById.clear();
+      if (streams.length > 0) {
+        const gone = new Set(streams.map((e) => e.id));
+        set((s) => ({
+          episodes: s.episodes.filter((e) => !gone.has(e.id)),
+          playback: {
+            ...s.playback,
+            queueEpisodeIds: s.playback.queueEpisodeIds.filter((id) => !gone.has(id)),
+          },
+        }));
+        scheduleSessionSave();
+      }
+      await archiveProgress.clear();
+    },
+
+    archiveListChanged: (episodeKeys) => archiveProgress.relist(episodeKeys),
+
+    setArchiveProgressWallet: (creditKey) =>
+      archiveProgress.setWallet(creditKey ? archiveWalletTag(creditKey) : null),
 
     refreshAppIconBadge: () => syncAppIconBadge(),
 
@@ -7210,10 +8001,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     playNextInQueue: (episodeId) => {
       if (episodeId !== get().playback.currentEpisodeId) {
         editQueue({ kind: 'play_next', episodeId });
+        touchQueuedEpisode(episodeId);
       }
     },
 
-    addToQueueEnd: (episodeId) => editQueue({ kind: 'add_to_end', episodeId }),
+    addToQueueEnd: (episodeId) => {
+      editQueue({ kind: 'add_to_end', episodeId });
+      touchQueuedEpisode(episodeId);
+    },
 
     // A refreshed playlist must not bring the removed episode back as the next one.
     removeFromQueue: (episodeId) => editQueue({ kind: 'remove', episodeId }),
@@ -7272,6 +8067,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         return;
       }
 
+      if (deadArchiveSource?.gen === activePlaybackGen) {
+        await reloadDeadArchiveSource(ep);
+        return;
+      }
+
       const livePos = getLivePlaybackPosition(state.playback);
       // Smart Resume-Back after pause (> 5s)
       const resumeBackMs = resolveResumeBackTargetMs({
@@ -7293,6 +8093,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       const resumeReqId = ++playRequestCounter;
+      if (isArchivePlaybackEpisode(ep)) archiveStreamReqId = resumeReqId;
       const resumeGen = activePlaybackGen;
 
       if (!isActiveSourceLocal()) {
@@ -7305,7 +8106,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (resumeBackMs !== null) {
         moveLiveMarker(resumeBackMs);
-        await audioController.seekToMs(resumeBackMs);
+        await seekPlayer(resumeBackMs);
         if (resumeReqId !== playRequestCounter || activePlaybackGen !== resumeGen) return;
         set((s) => ({ playback: { ...s.playback, positionMs: resumeBackMs } }));
       }
@@ -7370,6 +8171,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       noteListenerAction();
       const { playback, episodes, podcasts, settings } = get();
       if (!playback.currentEpisodeId) return;
+      // The listener chose a place: it is saved from now on, even in a played stream.
+      if (heldEnd?.episodeId === playback.currentEpisodeId) heldEnd = null;
       const livePos = getLivePlaybackPosition(playback);
       const prevPosMs = livePos.positionMs;
       const maxMs = livePos.durationMs > 0 ? livePos.durationMs : Number.MAX_SAFE_INTEGER;
@@ -7437,7 +8240,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         switchedToLocal = switchResult === 'switched';
       }
       if (!switchedToLocal) {
-        await audioController.seekToMs(clamped);
+        await seekPlayer(clamped);
       }
 
       if (playback.currentEpisodeId) {
@@ -7956,6 +8759,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       activePlaybackGen = loadRes.generation;
       activeSourceLocalGen = loadRes.playingLocal ? loadRes.generation : 0;
+      beginLoadAt(loadRes.generation, startPosMs);
       pendingLocalSwitchEpisodeId = null;
       latestSmartSpeedTrimming = false;
       stickyPlaybackError = false;
@@ -8018,7 +8822,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     restoreFromCloudBackupSnapshot: async () => {
       const snap = await readCloudBackupSnapshot();
       if (!snap) {
-        return { podcastsRestored: 0, playlistsRestored: 0, episodeStatesApplied: 0 };
+        return { podcastsRestored: 0, podcastsSkipped: 0, playlistsRestored: 0, episodeStatesApplied: 0 };
       }
 
       // Guard against intermediate debounced backup writes clobbering `pine_cloud_backup.json` mid-restore!
@@ -8032,8 +8836,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const now = Date.now();
         const prevSettings = get().settings;
         let podcastsRestored = 0;
+        let podcastsSkipped = 0;
+        // A skipped show's address, to the moved show's that holds its id.
+        const skippedShows = new Map<string, string | undefined>();
         let playlistsRestored = 0;
         let episodeStatesApplied = 0;
+        // Their first downloads wait until the restored episode states apply (step 4).
+        const newlySubscribedIds = new Set<string>();
 
         const restoredFlags = {
           settings: false,
@@ -8121,6 +8930,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         // 3. Podcasts (restore in parallel batches of 4, falling back to cached metadata if offline)
         if (snap.categories.podcasts?.included && Array.isArray(snap.podcasts)) {
           const targets = snap.podcasts.filter((p) => !p.isImportedMedia);
+          const backupFeedUrls = feedUrlsOfRestoredShows(targets);
           for (let i = 0; i < targets.length; i += 4) {
             const batch = targets.slice(i, i + 4);
             await Promise.allSettled(
@@ -8139,18 +8949,35 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   const subscribed = await get().subscribeToFeed(cleanUrl, undefined, {
                     suppressSyncDelta: true,
                     fallbackArtworkUrl: pod.artworkUrl,
+                    skipAutoDownload: true,
                     remoteSubscribedAt: anchors.remoteSubscribedAt,
+                    remotePeerSubscribedAt: anchors.remotePeerSubscribedAt,
                   });
+                  if (!existingPod) newlySubscribedIds.add(subscribed.id);
                   await get().updatePodcastSettings(subscribed.id, mergedSettings, undefined, {
                     fromRemote: true,
                     remoteUpdatedAt: anchors.remoteUpdatedAt,
                   });
                   podcastsRestored++;
-                } catch {
+                } catch (error) {
+                  if (isMembershipNotSaved(error)) {
+                    // The show is here already; it stays as it was, and is not counted.
+                    recordLog('warn', 'CloudBackup', MEMBERSHIP_NOT_RESTORED_LOG);
+                    return;
+                  }
+                  // Its saved record would overwrite the moved show too, so nothing is written.
+                  if (isReusedFeedAddressError(error)) {
+                    podcastsSkipped++;
+                    skippedShows.set(cleanUrl, skippedShowStatesTarget(pod.id, error, backupFeedUrls));
+                    return;
+                  }
                   const fallbackPod: Podcast = {
                     ...pod,
                     feedUrl: cleanUrl,
+                    // The cloud snapshot is not normalized: keep only a valid membership time.
+                    peerSubscribedAt: anchors.remotePeerSubscribedAt,
                     settings: mergedSettings,
+                    awaitingFirstEpisodes: true,
                   };
                   await PineDatabase.upsertPodcast(fallbackPod);
                   set((s) => ({
@@ -8169,9 +8996,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         // 4. Episodes (play progress, played state, stars & bookmarks). States whose
         // episode is not in the library yet wait and apply after the next refresh.
         if (snap.categories.episodes?.included && Array.isArray(snap.episodeStates)) {
-          episodeStatesApplied = await applyRestoredEpisodeStates(snap.episodeStates);
+          episodeStatesApplied = await applyRestoredEpisodeStates(snap.episodeStates, skippedShows);
           restoredFlags.episodes = episodeStatesApplied > 0;
         }
+        // A played episode is not downloaded, and one in progress counts as listened to.
+        for (const podcastId of newlySubscribedIds) startInitialSubscribeDownloads(podcastId);
 
         // Stamp lastRestoredAt on all restored categories
         const latestSettings = get().settings;
@@ -8214,9 +9043,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         recordLog(
           'info',
           'CloudBackup',
-          `Restored cloud backup (${podcastsRestored} shows, ${playlistsRestored} playlists, ${episodeStatesApplied} episodes).`
+          `Restored cloud backup (${podcastsRestored} shows, ${podcastsSkipped} skipped, ${playlistsRestored} playlists, ${episodeStatesApplied} episodes).`
         );
-        return { podcastsRestored, playlistsRestored, episodeStatesApplied };
+        return { podcastsRestored, podcastsSkipped, playlistsRestored, episodeStatesApplied };
       } finally {
         cloudBackupRestoreInFlight = false;
       }
@@ -8370,6 +9199,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ...prev,
         ...patch,
         smartSpeedSavedSeconds: nextSavedSec,
+        // A cloud restore passes its stored settings through here unchecked.
+        smartSpeedLevel: normalizeSmartSpeedLevel(patch.smartSpeedLevel ?? prev.smartSpeedLevel),
         cloudBackup: patch.cloudBackup
           ? {
               settings: {
@@ -8689,7 +9520,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         });
 
         let podcastsRestored = 0;
-        for (const pod of backup.podcasts) {
+        let podcastsSkipped = 0;
+        // A skipped show's address, to the moved show's that holds its id.
+        const skippedShows = new Map<string, string | undefined>();
+        const backupFeedUrls = feedUrlsOfRestoredShows(backup.podcasts);
+        for (const [index, pod] of backup.podcasts.entries()) {
           if (pod.isImportedMedia) continue;
           const cleanUrl = normalizeFeedUrl(pod.feedUrl);
           const existingPod = get().podcasts.find(
@@ -8707,17 +9542,32 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               fallbackArtworkUrl: pod.artworkUrl,
               skipAutoDownload: true,
               remoteSubscribedAt: anchors.remoteSubscribedAt,
+              remotePeerSubscribedAt: anchors.remotePeerSubscribedAt,
             });
             await get().updatePodcastSettings(subscribed.id, mergedSettings, undefined, {
               fromRemote: true,
               remoteUpdatedAt: anchors.remoteUpdatedAt,
             });
             podcastsRestored++;
-          } catch {
+          } catch (error) {
+            if (isMembershipNotSaved(error)) {
+              // The show is here already; it stays as it was, and is not counted.
+              recordLog('warn', 'Backup', MEMBERSHIP_NOT_RESTORED_LOG);
+              continue;
+            }
+            // Its saved record would overwrite the moved show too, so nothing is written.
+            if (isReusedFeedAddressError(error)) {
+              podcastsSkipped++;
+              // The id the file listed: a filled-in one names the show at this address now.
+              const listedId = backup.listedPodcastIds[index];
+              skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, error, backupFeedUrls));
+              continue;
+            }
             const fallbackPod: Podcast = {
               ...pod,
               feedUrl: cleanUrl,
               settings: mergedSettings,
+              awaitingFirstEpisodes: true,
             };
             await PineDatabase.upsertPodcast(fallbackPod);
             set((s) => ({
@@ -8730,7 +9580,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
 
         // States whose episode is not in the library yet wait and apply after a refresh.
-        const episodeStatesApplied = await applyRestoredEpisodeStates(backup.episodeStates);
+        const episodeStatesApplied = await applyRestoredEpisodeStates(backup.episodeStates, skippedShows);
 
         const restoredAt = Date.now();
         const latestSettings = get().settings;
@@ -8769,9 +9619,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         recordLog(
           'info',
           'Backup',
-          `Restored ${podcastsRestored} shows and ${playlistsRestored} playlists from backup.`
+          `Restored ${podcastsRestored} shows (${podcastsSkipped} skipped) and ${playlistsRestored} playlists from backup.`
         );
-        return { podcastsRestored, playlistsRestored };
+        return { podcastsRestored, podcastsSkipped, playlistsRestored };
       } finally {
         cloudBackupRestoreInFlight = false;
         scheduleCloudBackupSnapshot(true);

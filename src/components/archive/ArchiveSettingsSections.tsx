@@ -10,6 +10,7 @@ import {
   formatUsd,
   formatUsdFromMicros,
   hasUsableCredits,
+  selectArchiveGraceDays,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { ArchiveListSection } from './ArchiveListSection';
@@ -45,7 +46,8 @@ export function ArchiveSettingsSections({ theme, subscribedPodcasts, showCount, 
   const bulkDelete = useArchiveBulkDelete((s) => s.progress);
   const latest = useArchiveLatestUnplayed(subscribedPodcasts, onOpenCredits);
   const hasCredits = hasUsableCredits(wallet);
-  const { archiveGraceDays: graceDays, archiveUsdPerGbMonth: standardUsd } = wallet.pricing;
+  const graceDays = usePineNotesStore(selectArchiveGraceDays);
+  const standardUsd = wallet.pricing.archiveUsdPerGbMonth;
 
   const toggleArchive = useCallback(
     (on: boolean) => {

@@ -107,9 +107,11 @@ export default function TabsLayout() {
       : 0
   );
 
-  // Keep MiniPlayerBar mounted to avoid any 76pt layout jump during modal presentations or
-  // interactive iOS swipe-back, while freezing live tick selectors via `active={showTabMiniPlayer}`
-  // whenever a pushed detail screen (DetailStackMiniPlayer) or modal (/player) covers the tabs.
+  // Keep MiniPlayerBar mounted while the tabs are covered, so the tab screen keeps its geometry
+  // during modal presentations and comes back without a 76pt jump on pop or interactive iOS
+  // swipe-back. `active={showTabMiniPlayer}` freezes its live tick selectors (and hides it from
+  // assistive tech) whenever a pushed detail screen, which shows its own bar, or a modal
+  // (/player) covers the tabs.
   const rootSeg = (segments as string[])[0];
   const showTabMiniPlayer = !rootSeg || rootSeg === '(tabs)';
 

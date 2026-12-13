@@ -10,7 +10,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
@@ -44,6 +44,13 @@ import {
   episodeListSizeLabel,
 } from '../../engine/utils/uiLabels';
 import { horizontalSafePadding } from '../../components/layoutMath';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { DetailMiniPlayer } from '../../components/DetailMiniPlayer';
+
+// The toolbar's background spans the window; its buttons keep this side padding plus the insets.
+const TOOLBAR_SIDE_PADDING = 20;
+// Above the buttons, and below them when there is no bottom safe area.
+const TOOLBAR_VERTICAL_PADDING = 10;
 
 const extractEpisodeId = (ep: Episode) => ep.id;
 
@@ -165,6 +172,8 @@ export default function PlaylistDetailScreen() {
   const playlistId = safeDecodeParam(id);
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
+  const listSidePadding = useHorizontalSafeArea();
+  const isFocused = useIsFocused();
 
   const playlist = usePineStore((s) => s.playlists.find((p) => p.id === playlistId));
   const episodes = usePineStore((s) => s.episodes);
@@ -368,8 +377,11 @@ export default function PlaylistDetailScreen() {
 
   if (!playlist) {
     return (
-      <View style={[styles.center, { backgroundColor: theme.colors.background }]}>
-        <Text style={{ color: theme.colors.textSecondary }}>Playlist not found.</Text>
+      <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+        <View style={styles.center}>
+          <Text style={{ color: theme.colors.textSecondary }}>Playlist not found.</Text>
+        </View>
+        <DetailMiniPlayer active={isFocused} atBottomEdge />
       </View>
     );
   }
@@ -491,14 +503,9 @@ export default function PlaylistDetailScreen() {
   };
 
   return (
-    <View
-      style={[
-        styles.container,
-        { backgroundColor: theme.colors.background },
-        horizontalSafePadding(insets),
-      ]}
-    >
+    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
       <FlatList
+        contentContainerStyle={listSidePadding}
         data={matchedEpisodes}
         keyExtractor={extractEpisodeId}
         windowSize={7}
@@ -548,14 +555,18 @@ export default function PlaylistDetailScreen() {
         renderItem={renderPlaylistEpisodeItem}
       />
 
+      {/* The now-playing bar sits directly above the toolbar, as it does above the tab bar. */}
+      <DetailMiniPlayer active={isFocused} atBottomEdge={false} />
+
       {/* Exact Downcast Playlist Bottom Toolbar (Screenshots 0, 2, 3, 4) */}
       <View
         style={[
           styles.bottomToolbar,
+          horizontalSafePadding(insets, TOOLBAR_SIDE_PADDING),
           {
             backgroundColor: theme.colors.tabBarBackground,
             borderTopColor: theme.colors.separator,
-            paddingBottom: currentEpisodeId ? 10 : Math.max(insets.bottom, 10),
+            paddingBottom: Math.max(insets.bottom, TOOLBAR_VERTICAL_PADDING),
           },
         ]}
       >
@@ -703,8 +714,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 20,
-    paddingTop: 10,
+    paddingTop: TOOLBAR_VERTICAL_PADDING,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   toolbarBtn: {

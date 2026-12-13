@@ -3,7 +3,12 @@ import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-nativ
 import { Ionicons } from '@expo/vector-icons';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../DowncastUI';
-import { ArchivedEpisodeItem, daysUntil, usePineNotesStore } from '../../engine/notes/notesService';
+import {
+  ArchivedEpisodeItem,
+  daysUntil,
+  selectArchiveGraceDays,
+  usePineNotesStore,
+} from '../../engine/notes/notesService';
 import { useArchiveBulkDelete } from './archiveRowActions';
 
 function Banner({ icon, title, text, theme }: {
@@ -26,12 +31,22 @@ function Banner({ icon, title, text, theme }: {
   );
 }
 
+/** Episodes in grace wait for credits: their copies can't be streamed or downloaded, and are deleted after the grace period. */
+function graceBannerText(inGrace: number, graceDays: number): string {
+  const one = inGrace === 1;
+  return (
+    `${inGrace} episode${one ? ' is' : 's are'} waiting for credits. ` +
+    `Until you add credits, ${one ? 'its archived copy' : 'their archived copies'} can't be streamed or downloaded. ` +
+    `After the ${graceDays}-day grace period ${one ? 'it is' : 'they are'} deleted.`
+  );
+}
+
 /** Warnings that put archived episodes at risk, and a running bulk delete. */
 function ArchiveBanners({ theme }: { theme: PineTheme }) {
   const walletInvalid = usePineNotesStore((s) => s.walletInvalid);
   const inGrace = usePineNotesStore((s) => s.archiveInGraceCount);
   const earliestGraceMs = usePineNotesStore((s) => s.archiveEarliestGraceUntilMs);
-  const graceDays = usePineNotesStore((s) => s.wallet.pricing.archiveGraceDays);
+  const graceDays = usePineNotesStore(selectArchiveGraceDays);
   const bulkDelete = useArchiveBulkDelete((s) => s.progress);
   const daysLeft = earliestGraceMs !== null ? daysUntil(earliestGraceMs) : graceDays;
   return (
@@ -43,7 +58,7 @@ function ArchiveBanners({ theme }: { theme: PineTheme }) {
         <Banner
           icon="time-outline"
           title={`Add credits within ${daysLeft} day${daysLeft === 1 ? '' : 's'} to keep your archived episodes`}
-          text={`${inGrace} episode${inGrace === 1 ? ' is' : 's are'} waiting for credits. After the ${graceDays}-day grace period they are deleted.`}
+          text={graceBannerText(inGrace, graceDays)}
           theme={theme}
         />
       ) : null}

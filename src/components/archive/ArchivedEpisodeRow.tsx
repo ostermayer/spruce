@@ -15,14 +15,15 @@ const ARTWORK_SIZE = 34;
 const ICON_SIZE = 24;
 const PERCENT = 100;
 
+/** An archived copy in grace can't be streamed or downloaded until credits are added. */
+function graceStatus(item: ArchivedEpisodeItem): string {
+  if (!item.graceUntilMs) return 'Add credits to stream or download';
+  const graceDays = daysUntil(item.graceUntilMs);
+  return `Add credits to stream or download • Deleted in ${graceDays} day${graceDays === 1 ? '' : 's'} without them`;
+}
+
 function describeArchivedItem(item: ArchivedEpisodeItem, withShowTitle: boolean): string {
-  const graceDays = item.graceUntilMs ? daysUntil(item.graceUntilMs) : 0;
-  const status =
-    item.status === 'grace' && item.graceUntilMs
-      ? `Deleted in ${graceDays} day${graceDays === 1 ? '' : 's'} without credits`
-      : item.isShared
-        ? 'Half price'
-        : undefined;
+  const status = item.status === 'grace' ? graceStatus(item) : item.isShared ? 'Half price' : undefined;
   const lead = withShowTitle ? item.podcastTitle : `Archived ${formatRelativeDate(item.archivedAtMs)}`;
   return [lead, formatArchiveSize(item.bytes), status].filter(Boolean).join(' • ');
 }

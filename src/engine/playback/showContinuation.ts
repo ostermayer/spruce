@@ -7,7 +7,7 @@
  * out, the same step runs again on a fresh Unplayed evaluation, and the run ends when Unplayed
  * has nothing left.
  *
- * Product rule (ADR-038): the queue's own next episode (Play Next pins, then position) comes
+ * Product rule (ADR-041): the queue's own next episode (Play Next pins, then position) comes
  * first, then Unplayed, then Loop Lists (the next entry by position, played or not), then
  * stop. Unplayed comes before Loop Lists so a listener who finishes a show hears new episodes
  * before old ones repeat. A queue that has wrapped keeps looping until a new queue starts.

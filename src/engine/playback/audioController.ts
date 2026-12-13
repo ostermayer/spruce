@@ -49,7 +49,8 @@ import {
 } from '../utils/formatters';
 import { localFileExists } from '../downloads/downloadManager';
 import { resolveEpisodeArtwork } from '../utils/artwork';
-import { computePcmRms, SilenceTrimmer } from './silenceTrimmer';
+import { computePcmRms } from './pcmLevel';
+import { SilenceTrimmer } from './silenceTrimmer';
 import {
   acceptVideoEvent,
   AUDIO_UPDATE_INTERVAL_MS,
@@ -72,6 +73,26 @@ import { VoiceBoostLeveler } from './voiceBoost';
 
 /** iOS: stop waiting for expo-video's sourceChange after this long (an unexpected uri form). */
 const VIDEO_SWAP_FALLBACK_MS = 1500;
+
+/** Monotonic time for Smart Speed: a wall-clock step must not block its stall check or cooldown. */
+function smartSpeedNowMs(): number {
+  return performance.now();
+}
+
+/** A reported player rate this close to the expected one needs no correction. */
+const RATE_MATCH_TOLERANCE = 0.01;
+/** While a rate change stays refused, meter frames retry it at most this often. */
+const RATE_RETRY_INTERVAL_MS = 250;
+/** A status this far from the expected position means the native player was seeked directly. */
+const POSITION_JUMP_MS = 2000;
+
+/** Where the last loaded status put playback, and how fast it was moving then. */
+interface StatusPosition {
+  positionMs: number;
+  atMs: number;
+  /** 0 while paused or buffering. */
+  rate: number;
+}
 
 export interface PlaybackStatusCallbackPayload {
   generation: number;
@@ -112,6 +133,18 @@ class PinePlaybackController {
   private fallbackLevelerEngaged = false;
   /** iOS patched tap: Smart Speed levels arrive here instead of through audioSampleUpdate. */
   private smartSpeedMeterSub: { remove: () => void } | null = null;
+  /** The player refused a rate change, so its rate is unknown; play(), statuses and frames fix it. */
+  private pendingBaseRate = false;
+  private lastRateRetryAtMs = -Infinity;
+  /** A rebuffer pauses Smart Speed until a status shows playback again (loaded, not buffering). */
+  private smartSpeedAwaitsPlayback = false;
+  /**
+   * A rate was written, and no playing status has shown the expected rate since. iOS only caches
+   * a rate write while AVPlayer waits, and resumes at the old rate, so statuses check every
+   * write, with Smart Speed on or off.
+   */
+  private rateUnconfirmed = false;
+  private lastStatusPosition: StatusPosition | null = null;
   /** The player whose audio session Android Voice Boost is attached to. */
   private voiceBoostTarget: AudioPlayer | VideoPlayer | null = null;
 
@@ -427,7 +460,10 @@ class PinePlaybackController {
   }
 
   setSmartSpeedLevel(level: SmartSpeedLevel): void {
+    const previous = this.silenceTrimmer.getLevel();
     this.silenceTrimmer.setLevel(level);
+    // The old preset's boost must not outlive it. reset() keeps the learned levels.
+    if (this.silenceTrimmer.getLevel() !== previous) this.endSmartSpeedBoost();
   }
 
   setSmartSpeed(enabled: boolean): void {
@@ -436,13 +472,7 @@ class PinePlaybackController {
     this.syncNativeSmartSpeedSampling();
     if (!enabled) {
       this.syncNativeSampling();
-      if (prevTrimming && this.activeBackend === 'audio' && this.audioPlayer) {
-        try {
-          this.audioPlayer.setPlaybackRate(this.silenceTrimmer.getBaseRate(), 'medium');
-        } catch {
-          // ignore
-        }
-      }
+      if (prevTrimming && this.activeBackend === 'audio') this.applyExpectedAudioRate();
       this.onSmartSpeedCallback?.(0, false);
       return;
     }
@@ -535,21 +565,12 @@ class PinePlaybackController {
             this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
           }
           this.lastAudioPlaying = isEffectivelyPlaying;
-          if (!status.playing) {
-            const { restoreRate } = this.silenceTrimmer.reset();
-            if (restoreRate !== null && this.audioPlayer) {
-              try {
-                this.audioPlayer.setPlaybackRate(restoreRate, 'medium');
-              } catch {
-                // ignore
-              }
-              this.onSmartSpeedCallback?.(0, false);
-            }
-          }
+          this.syncSmartSpeedWithStatus(status, isEffectivelyPlaying);
 
           // Re-apply playback rate once per generation after native preparation completes
           // so AVPlayer / ExoPlayer never reset speed set before loading finished!
           // Uses 'medium' (AVAudioTimePitchAlgorithm.timeDomain on iOS) for natural spoken-voice clarity!
+          // The expected rate keeps a boost that started before this status.
           if (
             status.isLoaded &&
             this.appliedAudioRateForGen !== this.generation &&
@@ -558,10 +579,10 @@ class PinePlaybackController {
             this.appliedAudioRateForGen = this.generation;
             try {
               this.audioPlayer.shouldCorrectPitch = true;
-              this.audioPlayer.setPlaybackRate(this.silenceTrimmer.getBaseRate(), 'medium');
             } catch {
               // ignore
             }
+            this.applyExpectedAudioRate();
           }
 
           // Apply deferred seek once the stream is actually loaded
@@ -583,7 +604,7 @@ class PinePlaybackController {
                 if (shouldPlay) {
                   configureSpokenAudioSession();
                   this.idleSessionDeactivator.cancel();
-                  this.audioPlayer?.play();
+                  this.startAudioPlayback();
                   this.syncNativeSmartSpeedSampling(true);
                 }
               })
@@ -592,7 +613,7 @@ class PinePlaybackController {
                 if (shouldPlay) {
                   configureSpokenAudioSession();
                   this.idleSessionDeactivator.cancel();
-                  this.audioPlayer?.play();
+                  this.startAudioPlayback();
                   this.syncNativeSmartSpeedSampling(true);
                 }
               });
@@ -644,9 +665,7 @@ class PinePlaybackController {
     if (!runSmartSpeed && !runFallbackLeveler) return;
 
     const rms = computePcmRms(sample.channels);
-    if (rms === null) return;
-
-    if (runFallbackLeveler) {
+    if (runFallbackLeveler && rms !== null) {
       const { targetLinearGain } = this.voiceBoostLeveler.processRms(rms);
       const targetVol = fallbackLevelerVolume(this.baseVolume, targetLinearGain, this.fadeFactor);
       if (Math.abs(targetVol - this.lastVolume) >= 0.02) {
@@ -655,6 +674,7 @@ class PinePlaybackController {
         this.fallbackLevelerEngaged = true;
       }
     }
+    // An empty buffer still reaches Smart Speed: it ends a silent run.
     if (runSmartSpeed) this.applySmartSpeedRms(rms);
   }
 
@@ -670,20 +690,219 @@ class PinePlaybackController {
     this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
   }
 
-  /** Feeds one loudest-channel RMS level to Smart Speed, from either sample source. */
-  private applySmartSpeedRms(rms: number): void {
+  /** Feeds one loudest-channel RMS level (null: empty buffer) to Smart Speed, from either source. */
+  private applySmartSpeedRms(rms: number | null): void {
     if (!this.audioPlayer || !this.silenceTrimmer.isEnabled() || !this.isAudioPlaying()) return;
-    const decision = this.silenceTrimmer.processRms(rms);
-    if (decision.nextRate !== null) {
-      try {
-        this.audioPlayer.setPlaybackRate(decision.nextRate, 'medium');
-      } catch {
-        // ignore
+    // Frames during a rebuffer (zeros from a stalled Visualizer) must not build a silent run.
+    if (this.smartSpeedAwaitsPlayback) return;
+    const nowMs = smartSpeedNowMs();
+    this.retryRefusedRate(nowMs);
+    const { nextRate, isTrimming, savedDeltaMs } = this.silenceTrimmer.processRms(rms, nowMs);
+    // A refused boost ends the trim in applyExpectedAudioRate: none happened, so none is counted.
+    if (nextRate !== null && !this.applyExpectedAudioRate(nowMs) && isTrimming) return;
+    if (savedDeltaMs > 0 || nextRate !== null) {
+      this.onSmartSpeedCallback?.(savedDeltaMs, isTrimming);
+    }
+  }
+
+  /**
+   * Keeps Smart Speed in step with a player status. A paused, finished or failed item ends the
+   * boost and the silent run (the same predicate as the sampling). So does a rebuffer: Android
+   * reports `playing` while it buffers, and nothing plays then. Frames wait for real playback.
+   * So does a position jump: the audio after it has nothing to do with the silence before.
+   */
+  private syncSmartSpeedWithStatus(status: AudioStatus, isEffectivelyPlaying: boolean): void {
+    const isStalled = status.isBuffering || !status.isLoaded;
+    const isAdvancing = isEffectivelyPlaying && !isStalled;
+    const hasJumped = this.notePositionJump(status, isAdvancing);
+    const wasAwaitingPlayback = this.smartSpeedAwaitsPlayback;
+    if (isStalled) this.smartSpeedAwaitsPlayback = true;
+    else if (isEffectivelyPlaying) this.smartSpeedAwaitsPlayback = false;
+    if (!isAdvancing) {
+      this.endBoostForStatus();
+      return;
+    }
+    // One rate call at most: a restore that worked sets the expected rate.
+    if (hasJumped && this.endBoostForStatus()) return;
+    // With Smart Speed off, statuses leave the rate alone, as before Smart Speed: an external
+    // controller (Android Auto, a media key, Siri) may set it. A refused change still retries,
+    // and every rate write is checked until a playing status shows it.
+    const ownsRate =
+      this.silenceTrimmer.isEnabled() || this.pendingBaseRate || this.rateUnconfirmed;
+    if (wasAwaitingPlayback) {
+      // iOS writes the rate only while playing, and AVPlayer resumes at its requested rate,
+      // which can be an old boost. Once per rebuffer; the first loaded status re-applies below.
+      // Later statuses confirm the write.
+      const reappliesBelow = status.isLoaded && this.appliedAudioRateForGen !== this.generation;
+      if (ownsRate && !reappliesBelow) this.applyExpectedAudioRate();
+      return;
+    }
+    // First the stall check: a boost it ends must not be applied again by the reconcile.
+    this.wakeSmartSpeedIfMeterStalled();
+    if (ownsRate) this.reconcileAudioRate(status.playbackRate);
+  }
+
+  /** Ends any boost and the silent run; keeps the cooldown. True when it restored the rate. */
+  private endBoostForStatus(): boolean {
+    const { restoreRate } = this.silenceTrimmer.reset();
+    if (restoreRate === null) return false;
+    this.onSmartSpeedCallback?.(0, false);
+    return this.applyExpectedAudioRate();
+  }
+
+  /**
+   * Records this status's position and reports a jump: a loaded status more than
+   * `POSITION_JUMP_MS` from where the last one said playback would be. A lock-screen skip or
+   * scrub seeks the native player directly, without `seekToMs()`.
+   */
+  private notePositionJump(status: AudioStatus, isAdvancing: boolean): boolean {
+    const previous = this.lastStatusPosition;
+    const positionMs = status.currentTime * 1000;
+    if (!status.isLoaded || !Number.isFinite(positionMs)) {
+      this.lastStatusPosition = null;
+      return false;
+    }
+    const nowMs = smartSpeedNowMs();
+    const reportedRate = status.playbackRate;
+    const rate = Number.isFinite(reportedRate) && reportedRate > 0
+      ? reportedRate
+      : this.silenceTrimmer.getTargetRate();
+    this.lastStatusPosition = { positionMs, atMs: nowMs, rate: isAdvancing ? rate : 0 };
+    if (previous === null) return false;
+    const expectedMs = previous.positionMs + (nowMs - previous.atMs) * previous.rate;
+    return Math.abs(positionMs - expectedMs) > POSITION_JUMP_MS;
+  }
+
+  /**
+   * Ends a Smart Speed boost when levels stop while audio plays (iOS tap gone after a route
+   * change, Android Visualizer released). Runs on status updates: they keep arriving in the
+   * background, where JS timers do not run on Android.
+   */
+  private wakeSmartSpeedIfMeterStalled(): void {
+    const decision = this.silenceTrimmer.wakeForStall(smartSpeedNowMs());
+    if (decision === null) return;
+    if (decision.nextRate !== null) this.applyExpectedAudioRate();
+    this.onSmartSpeedCallback?.(decision.savedDeltaMs, false);
+  }
+
+  /**
+   * Ends any Smart Speed boost on the player. `seek` also clears the post-wake cooldown (a new
+   * position); `episode` also forgets the learned levels.
+   */
+  private endSmartSpeedBoost(scope: 'timing' | 'seek' | 'episode' = 'timing'): void {
+    const trimmer = this.silenceTrimmer;
+    const { restoreRate } =
+      scope === 'episode'
+        ? trimmer.resetForNewEpisode()
+        : scope === 'seek'
+          ? trimmer.resetForSeek()
+          : trimmer.reset();
+    if (restoreRate !== null) this.applyExpectedAudioRate();
+    this.onSmartSpeedCallback?.(0, false);
+  }
+
+  /**
+   * Sets the rate the audio player should have now: the boost while trimming, else the base
+   * rate. This is the only audio rate write (speed setting, preset, boost, restore, load), and
+   * the next playing status that shows the rate confirms it. A refused boost ends the trim.
+   * Any refusal is retried, or speech could stay fast.
+   */
+  private applyExpectedAudioRate(nowMs = smartSpeedNowMs()): boolean {
+    if (!this.audioPlayer) return false;
+    try {
+      this.audioPlayer.setPlaybackRate(this.silenceTrimmer.getTargetRate(), 'medium');
+      this.rateUnconfirmed = true;
+      this.pendingBaseRate = false;
+      return true;
+    } catch {
+      if (this.silenceTrimmer.getIsTrimming()) {
+        this.silenceTrimmer.boostFailed(nowMs);
+        this.onSmartSpeedCallback?.(0, false);
       }
+      this.pendingBaseRate = true;
+      return false;
     }
-    if (decision.savedDeltaMs > 0 || decision.nextRate !== null) {
-      this.onSmartSpeedCallback?.(decision.savedDeltaMs, decision.isTrimming);
+  }
+
+  /**
+   * Puts the expected rate back when a status shows another one: a refused change, a write
+   * that iOS cached while it waited, or an iOS media-services reset that restored an old boost.
+   * Without a reported rate, retries a refusal.
+   */
+  private reconcileAudioRate(reportedRate: number | undefined): void {
+    const isReported = typeof reportedRate === 'number' && Number.isFinite(reportedRate);
+    const isOff = isReported ? this.differsFromTargetRate(reportedRate) : this.pendingBaseRate;
+    if (isOff) this.correctAudioRate();
+    else if (isReported) this.confirmAudioRate();
+  }
+
+  /**
+   * A status at the expected rate settles a refusal and, once no boost runs, a write. It may have
+   * been queued before the write, so the live player decides: it must play at the expected rate.
+   * Read only here, while a flag is set: Android reads these properties on the main thread.
+   */
+  private confirmAudioRate(): void {
+    const confirmsWrite = this.rateUnconfirmed && !this.silenceTrimmer.getIsTrimming();
+    if (!this.pendingBaseRate && !confirmsWrite) return;
+    const liveRate = this.liveAudioRate();
+    if (liveRate === null) return; // waiting, paused or unreadable: a later status decides
+    if (this.differsFromTargetRate(liveRate)) {
+      this.correctAudioRate();
+      return;
     }
+    this.pendingBaseRate = false;
+    if (confirmsWrite) this.rateUnconfirmed = false;
+  }
+
+  /**
+   * The rate the audio player plays at now; null unless it plays. iOS `playing` is false while
+   * AVPlayer waits, and `playbackRate` is the real rate only while it plays.
+   */
+  private liveAudioRate(): number | null {
+    try {
+      if (!this.audioPlayer?.playing) return null;
+      const rate = this.audioPlayer.playbackRate;
+      return Number.isFinite(rate) ? rate : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private differsFromTargetRate(rate: number): boolean {
+    return Math.abs(rate - this.silenceTrimmer.getTargetRate()) > RATE_MATCH_TOLERANCE;
+  }
+
+  /** Applies the expected rate, unless the lost boost it would apply ends instead. */
+  private correctAudioRate(): void {
+    if (!this.endLostBoost()) this.applyExpectedAudioRate();
+  }
+
+  /**
+   * The player lost a boost (whatever rate it reports). Ends it, as a gap wake does, instead of
+   * applying it again, when no level came for `TRIM_LEVEL_GAP_MS` (the meter may have stopped
+   * on speech) or it reached `MAX_BOOST_MS`. True when it ended one.
+   */
+  private endLostBoost(): boolean {
+    const decision = this.silenceTrimmer.wakeForLostBoost(smartSpeedNowMs());
+    if (decision === null) return false;
+    if (decision.nextRate !== null) this.applyExpectedAudioRate();
+    this.onSmartSpeedCallback?.(decision.savedDeltaMs, false);
+    return true;
+  }
+
+  /** Retries a refused rate on the meter's clock, so a refused restore lasts about 250 ms. */
+  private retryRefusedRate(nowMs: number): void {
+    if (!this.pendingBaseRate || this.silenceTrimmer.getIsTrimming()) return;
+    if (nowMs - this.lastRateRetryAtMs < RATE_RETRY_INTERVAL_MS) return;
+    this.lastRateRetryAtMs = nowMs;
+    this.applyExpectedAudioRate(nowMs);
+  }
+
+  /** Every native audio play goes through here: a refused restore must not resume at a boost. */
+  private startAudioPlayback(): void {
+    if (!this.audioPlayer) return;
+    if (this.pendingBaseRate) this.applyExpectedAudioRate();
+    this.audioPlayer.play();
   }
 
   private ensureVideoPlayer(): VideoPlayer {
@@ -833,6 +1052,13 @@ class PinePlaybackController {
     }
     const effectiveAutoPlay = params.autoPlay && !this.seekCancelled;
     this.intendsToPlay = effectiveAutoPlay;
+    // Before the episode id changes, and before setEnabled(false) could swallow the restore.
+    // A reload of the same episode (download or stream-cache handoff, headless resume) keeps
+    // the learned levels.
+    this.endSmartSpeedBoost(this.activeEpisodeId !== params.episode.id ? 'episode' : 'seek');
+    this.lastStatusPosition = null;
+    this.smartSpeedAwaitsPlayback = false;
+    this.rateUnconfirmed = false;
     this.activeEpisodeId = params.episode.id;
     if (params.volumeAdjustment !== undefined) {
       this.baseVolume = volumeFromAdjustment(params.volumeAdjustment);
@@ -848,8 +1074,6 @@ class PinePlaybackController {
       this.voiceBoostLeveler.setEnabled(params.voiceBoost);
       setNativeVoiceBoostEnabled(params.voiceBoost);
     }
-    this.silenceTrimmer.reset();
-    this.onSmartSpeedCallback?.(0, false);
     this.voiceBoostLeveler.reset();
     this.pendingVideoPlaybackRate = null;
     this.lastVolume = this.baseVolume;
@@ -1063,7 +1287,7 @@ class PinePlaybackController {
       if (this.pendingAutoPlay) {
         this.pendingAutoPlay = false;
         this.idleSessionDeactivator.cancel();
-        player.play();
+        this.startAudioPlayback();
         this.syncNativeSampling({ isPlaying: true });
         this.syncNativeSmartSpeedSampling(true);
       } else {
@@ -1075,7 +1299,7 @@ class PinePlaybackController {
     } else if (this.pendingAutoPlay && this.pendingSeekMs === null) {
       this.pendingAutoPlay = false;
       this.idleSessionDeactivator.cancel();
-      player.play();
+      this.startAudioPlayback();
       this.syncNativeSampling({ isPlaying: true });
       this.syncNativeSmartSpeedSampling(true);
     } else {
@@ -1160,7 +1384,7 @@ class PinePlaybackController {
       this.audioPlayer.volume = targetVolume;
       this.lastVolume = targetVolume;
     }
-    this.audioPlayer.play();
+    this.startAudioPlayback();
     this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
     this.syncNativeSampling({ isPlaying: true });
     this.syncNativeSmartSpeedSampling(true);
@@ -1178,15 +1402,7 @@ class PinePlaybackController {
     this.syncNativeSmartSpeedSampling(false);
     this.syncNativeVoiceBoostActive(false);
     this.syncVideoTimeUpdateInterval(false);
-    const { restoreRate } = this.silenceTrimmer.reset();
-    this.onSmartSpeedCallback?.(0, false);
-    if (restoreRate !== null && this.audioPlayer) {
-      try {
-        this.audioPlayer.setPlaybackRate(restoreRate, 'medium');
-      } catch {
-        // ignore
-      }
-    }
+    this.endSmartSpeedBoost();
     if (this.activeBackend === 'video') {
       this.videoPlayer?.pause();
     } else {
@@ -1200,6 +1416,10 @@ class PinePlaybackController {
   }
 
   stopAndClear(): void {
+    // Before the episode is cleared: status updates without one skip every later recovery.
+    this.endSmartSpeedBoost();
+    this.smartSpeedAwaitsPlayback = false;
+    this.rateUnconfirmed = false;
     this.generation++;
     this.activeEpisodeId = null;
     this.pendingSeekMs = null;
@@ -1211,8 +1431,6 @@ class PinePlaybackController {
     this.syncNativeSampling();
     this.syncNativeSmartSpeedSampling(false);
     this.syncNativeVoiceBoostActive(false);
-    this.silenceTrimmer.reset();
-    this.onSmartSpeedCallback?.(0, false);
     this.voiceBoostLeveler.reset();
     this.audioPlayer?.pause();
     if (this.videoPlayer) {
@@ -1228,15 +1446,11 @@ class PinePlaybackController {
 
   async seekToMs(positionMs: number): Promise<void> {
     const clampedSec = Math.max(0, positionMs / 1000);
-    const { restoreRate } = this.silenceTrimmer.reset();
+    const { restoreRate } = this.silenceTrimmer.resetForSeek();
     this.onSmartSpeedCallback?.(0, false);
-    if (restoreRate !== null && this.activeBackend === 'audio' && this.audioPlayer) {
-      try {
-        this.audioPlayer.setPlaybackRate(restoreRate, 'medium');
-      } catch {
-        // ignore
-      }
-    }
+    if (restoreRate !== null && this.activeBackend === 'audio') this.applyExpectedAudioRate();
+    // A seek of our own is no jump to detect: the next status starts a new position baseline.
+    this.lastStatusPosition = null;
     if (this.activeBackend === 'video') {
       if (!this.videoPlayer) return;
       if (this.videoPlayer.status !== 'readyToPlay') {
@@ -1289,11 +1503,8 @@ class PinePlaybackController {
     this.onSmartSpeedCallback?.(0, false);
     if (this.audioPlayer) {
       this.audioPlayer.shouldCorrectPitch = true;
-      try {
-        this.audioPlayer.setPlaybackRate(clamped, 'medium');
-      } catch {
-        // ignore
-      }
+      // A refusal is retried on the next status, or a boost could stay on.
+      this.applyExpectedAudioRate();
     }
     return clamped;
   }

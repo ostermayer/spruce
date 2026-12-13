@@ -16,7 +16,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | Area | Files | Role | Module doc |
 |---|---|---|---|
 | Routes | `src/app/_layout.tsx`, `src/app/(tabs)/*`, `src/app/settings/*`, `src/app/player.tsx`, detail routes | Screens, deep links, app lifecycle hooks | this file |
-| Components | `src/components/*` | Shared UI (`EpisodeRow`, `MiniPlayerBar`, `SwipeToDeleteRow`, `DismissUndoHud`, `BoostZapModal`, `NotesPaywallModal`, `ArchivedEpisodesSection`, ...) and UI helpers (`downloadNow.ts`, `confirmNotesCapture.ts`, `backupRestoreFlow.ts`, `useArchivePlayback.ts`, `decorativeIcons.ts`) | this file |
+| Components | `src/components/*` | Shared UI (`EpisodeRow`, `MiniPlayerBar`, `DetailMiniPlayer`, `SwipeToDeleteRow`, `DismissUndoHud`, `BoostZapModal`, `NotesPaywallModal`, `ArchivedEpisodesSection`, ...) and UI helpers (`downloadNow.ts`, `confirmNotesCapture.ts`, `backupRestoreFlow.ts`, `useArchivePlayback.ts`, `decorativeIcons.ts`) | this file |
 | Store | `src/store/usePineStore.ts` | Central zustand store: library, playback, downloads, sync, backup | [modules/store.md](modules/store.md) |
 | Models | `src/models/types.ts` | Domain types and defaults (`Podcast`, `Episode`, `Playlist`, `GlobalSettings`, `DirectoryPodcast`) | [modules/store.md](modules/store.md) |
 | Library | `src/engine/library/*` | "Newest only" backlog rule, bulk played marks, swipe-Delete Undo, show priority levels | [modules/library.md](modules/library.md) |
@@ -109,7 +109,7 @@ screen ──> playEpisode(episodeId, options)            (usePineStore)
 
 A monotonic generation token (`audioController.getGeneration()`, `activePlaybackGen` in the store) drops events from superseded loads. When a stream fails, `archiveRecoveryKey()` (`archivePlayback.ts`) decides whether to retry once with a presigned Archive Mode URL from `usePineNotesStore.getState().getArchivedMediaUrl()`.
 
-Archive playback: a tap in the Archive view plays the library episode when it is still there. Otherwise `playArchivedEpisode()` adds a session-only episode under the pseudo show `archive-playback`. It has no database row, so it writes no position, stats or Notes, and it is never synced or listed. See [modules/notes.md](modules/notes.md).
+Archive playback: a tap in the Archive view plays the library episode when it is still there. Otherwise `playArchivedEpisode()` adds a session-only episode under the pseudo show `archive-playback`. It has no database row, so it writes no stats or Notes, and it is never synced or listed. Its position and played state go to a small map on this device (kv `archive_playback_progress_v1`, the newest 200), so a relaunch resumes it. See [modules/notes.md](modules/notes.md).
 
 ## Data flow: downloads
 
@@ -117,7 +117,7 @@ Archive playback: a tap in the Archive view plays the library episode when it is
 
 ## Data flow: discovery
 
-The Add tab (`src/app/(tabs)/add.tsx`) calls `searchPodcastsDirectory()` for search and `fetchTopPodcastsChart()` for "Top Podcasts" and the "Browse by Category" genre charts. Results are `DirectoryPodcast` rows, one per show (`mergeDirectoryResults` matches feed URL variants, Podcasting 2.0 GUIDs and iTunes ids). The Add tab marks a row "Added" with `findSubscribedPodcastId` (`showIdentity.ts`). Tapping Subscribe calls `subscribeToFeed(feedUrl)`. Without a build-time Podcast Index key, Podcast Index calls go through the notes-server proxy (`/api/notes/directory/*`). See [modules/discovery.md](modules/discovery.md).
+The Add tab (`src/app/(tabs)/add.tsx`) calls `searchPodcastsDirectory()` for search and `fetchTopPodcastsChart()` for "Top Podcasts" and the "Browse by Category" genre charts. Results are `DirectoryPodcast` rows, one per show (`mergeDirectoryResults` always joins rows at one feed address, and joins rows at other feeds by Podcasting 2.0 GUID or iTunes id unless their Apple ids differ). The Add tab marks a row "Added" with `findSubscribedPodcastId` (`showIdentity.ts`), using the identities saved for shows added from a directory (`savedShowIdentities.ts`). Tapping Subscribe calls `subscribeToFeed(feedUrl)`. Without a build-time Podcast Index key, Podcast Index calls go through the notes-server proxy (`/api/notes/directory/*`). See [modules/discovery.md](modules/discovery.md).
 
 ### Top Podcasts
 
@@ -225,7 +225,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Area | Modules | Main callers |
 |---|---|---|
 | Library | `backlog.ts`, `libraryEdits.ts`, `podcastPriority.ts` | Store mark and dismiss actions, `syncAppIconBadge`, `evaluatePlaylist`, auto-download, CarPlay snapshot, Podcasts tab, `EpisodeRow` |
-| Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
+| Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts`, `savedShowIdentities.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
 | Downloads | `transferPolicy.ts`, `downloadSlots.ts` | `downloadManager`, `downloadEpisode`, network listener in `initialize`, `refreshPodcast` |
 | Playback | `queueSelection.ts`, `queueEdits.ts`, `playlistQueue.ts`, `showContinuation.ts`, `showQueue.ts`, `pendingPlays.ts`, `startPosition.ts`, `gpodderMarkHold.ts`, `advanceTarget.ts`, `playbackTransitions.ts`, `clipWindow.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
 | Notes | `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts`, `storedNoteCapture.ts`, `captureServerStep.ts`, `notesSchema.ts`, `noteRows.ts`, `reportedFinishes.ts`, `archivePlayback.ts`, `notesLibrary.ts`, `noteFilePaths.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts` | `notesService`, Notes tab Stack (`src/app/(tabs)/notes/*`, `src/components/notes/*`), Archive view, stream error recovery, credits modal |
@@ -233,7 +233,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Utils | `shareUrls.ts`, `confirmationCopy.ts`, `playbackDisplay.ts`, `uiLabels.ts`, `showNotesDocument.ts`, `showNotesBuilder.ts`, `htmlTokenizer.ts` | Share sheets, confirm dialogs, player scrubber, transcript view, settings steppers, `ShowNotesView` (player and episode Notes) |
 | V4V | `zapProgress.ts` | `BoostZapModal` |
 | CarPlay | `carplayModel.ts`, `carplayLifecycle.ts` | `carplayBridge` |
-| Layout | `layoutMath.ts`, `swipeMath.ts` (`swipeDragLimits`) | Every screen through `safeLayout.ts`, the player, `SwipeToDeleteRow` |
+| Layout | `layoutMath.ts`, `swipeMath.ts` (`swipeDragLimits`), `miniPlayerPlacement.ts` | Every screen through `safeLayout.ts`, the player, `SwipeToDeleteRow`, the root Stack's `screenLayout` (`DetailMiniPlayer.tsx`) |
 
 ## Testing boundary
 

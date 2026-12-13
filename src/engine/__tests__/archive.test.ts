@@ -334,7 +334,7 @@ describe('Archive: deleting asks twice and runs one at a time', () => {
       { onProgress: (done, total) => progress.push(`${done}/${total}`) }
     );
     assert.deepEqual(order, [1, 2, 3]);
-    assert.deepEqual(result, { succeeded: [1, 3], failed: [2] });
+    assert.deepEqual(result, { succeeded: [1, 3], failed: [2], stopped: false });
     assert.deepEqual(progress, ['1/3', '2/3', '3/3']);
   });
 
@@ -355,6 +355,15 @@ describe('Archive: deleting asks twice and runs one at a time', () => {
     assert.equal(archiveDeleteRetryDelayMs(new NotesApiError('RATE_LIMITED', 'x'), 5), null);
     assert.equal(bulkDeleteFailureNotice(0, 4), null);
     assert.match(bulkDeleteFailureNotice(1, 4)!.message, /^Deleted 3 of 4 episodes\. 1 episode couldn't/);
+  });
+
+  it('stops before the next item once told to (the wallet changed)', async () => {
+    const done: number[] = [];
+    const result = await runSequentially([1, 2, 3], async (n) => void done.push(n), {
+      shouldStop: () => done.length === 1,
+    });
+    assert.deepEqual(done, [1]);
+    assert.deepEqual(result, { succeeded: [1], failed: [], stopped: true });
   });
 });
 

@@ -13,6 +13,8 @@ import {
 } from '../../engine/notes/notesService';
 import { findArchivedCopy } from '../../engine/notes/archiveIdentity';
 import { ArchiveLibrary, archiveLibrary } from '../../engine/notes/archiveLibrary';
+import { archiveEachInTurn } from '../../engine/notes/bulkArchive';
+import { confirmForWallet, walletEpoch } from '../../engine/notes/walletEpoch';
 import { hapticNotification } from '../../engine/utils/haptics';
 
 const MAX_BULK_ARCHIVE_EPISODES = 25;
@@ -54,24 +56,23 @@ export function useArchiveLatestUnplayed(subscribedPodcasts: readonly Podcast[],
   const [progress, setProgress] = useState<string | null>(null);
 
   const archiveAll = useCallback(
-    async (candidates: CaptureInput[]) => {
+    async (candidates: CaptureInput[], epoch: number) => {
       const archiveEpisodeNow = usePineNotesStore.getState().archiveEpisodeNow;
       setBusy(true);
-      let done = 0;
-      let outOfCredits = false;
-      for (const input of candidates) {
-        setProgress(`Archiving ${done + 1} of ${candidates.length}…`);
-        try {
-          if (await archiveEpisodeNow(input)) done += 1;
-        } catch (err) {
-          if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-            outOfCredits = true;
-            break;
-          }
+      // For the wallet confirmed: each request checks it before it is sent, too.
+      const { done, outOfCredits, stopped } = await archiveEachInTurn(
+        candidates,
+        (input) => archiveEpisodeNow(input, epoch),
+        {
+          isCurrent: () => walletEpoch.isCurrent(epoch),
+          isOutOfCredits: (err) => err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS',
+          onStart: (archived) => setProgress(`Archiving ${archived + 1} of ${candidates.length}…`),
         }
-      }
+      );
       setBusy(false);
       setProgress(null);
+      // The recovery key changed: this run was the old key's, so it says nothing.
+      if (stopped) return;
       hapticNotification(Haptics.NotificationFeedbackType.Success);
       if (outOfCredits) {
         Alert.alert(
@@ -108,15 +109,21 @@ export function useArchiveLatestUnplayed(subscribedPodcasts: readonly Podcast[],
       Alert.alert('Nothing New to Archive', 'Your latest unplayed episodes are already archived, or no podcasts are turned on.');
       return;
     }
-    Alert.alert(
-      'Archive Latest Unplayed Episodes?',
-      `This archives the newest unplayed episode from ${candidates.length} podcast${
-        candidates.length === 1 ? '' : 's'
-      }. Storage is billed monthly from your credits.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Archive', onPress: () => void archiveAll(candidates) },
-      ]
+    // The run bills the wallet the prompt opened under; a key change meanwhile ends it quietly.
+    confirmForWallet(
+      walletEpoch,
+      (onConfirm) =>
+        Alert.alert(
+          'Archive Latest Unplayed Episodes?',
+          `This archives the newest unplayed episode from ${candidates.length} podcast${
+            candidates.length === 1 ? '' : 's'
+          }. Storage is billed monthly from your credits.`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Archive', onPress: onConfirm },
+          ]
+        ),
+      (epoch) => void archiveAll(candidates, epoch)
     );
   }, [busy, openCredits, subscribedPodcasts, archiveAll]);
 

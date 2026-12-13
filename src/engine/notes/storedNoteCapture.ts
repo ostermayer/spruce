@@ -6,7 +6,7 @@
  */
 
 import type { Episode, Podcast } from '../../models/types';
-import { captureEpisodeKey } from './archiveIdentity';
+import { captureEpisodeKey, exactCaptureKey } from './archiveIdentity';
 import {
   CaptureAccess,
   FeedAccess,
@@ -90,6 +90,27 @@ export function fallbackNoteMediaUrl(note: KeyedNote, capture: FreshLinkCapture)
   if (!isSameFeedSubscription(note.feedUrl, capture.feedUrl)) return undefined;
   if (captureEpisodeKey({ ...note, mediaUrl: link }) !== captureEpisodeKey(note)) return undefined;
   return keepsNoteKeys(note, link, capture) ? undefined : link;
+}
+
+/**
+ * How a failed note keyed by its audio link recovers once that link moved (ADR-034). Retry
+ * comes first: it can still adopt a job running under the note's key or take a new signed
+ * query, and deleting first could leave a paid job behind and charge a second capture.
+ */
+export const FAILED_NOTE_RECAPTURE_HINT =
+  "If Retry keeps failing, this episode's audio link may have changed. Delete this note and capture the episode again.";
+
+/**
+ * The recovery hint a failed note shows, or none. A note without a feed and a GUID, and not a
+ * restored copy (`exactCaptureKey`), is keyed by its audio link, so a new path is another note:
+ * neither `refreshedNoteMediaUrl` nor `fallbackNoteMediaUrl` takes it, and Retry fails again on
+ * the old one. Only a fresh capture reaches the new link. A file on this device never moves.
+ */
+export function failedNoteRecaptureHint(
+  note: Pick<EpisodeNote, 'status' | 'feedUrl' | 'episodeGuid' | 'mediaUrl'>
+): string | undefined {
+  if (note.status !== 'failed' || !isWebUrl(note.mediaUrl)) return undefined;
+  return exactCaptureKey(note) === undefined ? FAILED_NOTE_RECAPTURE_HINT : undefined;
 }
 
 /** What a capture tells of its library episode: the note takes it only from its own subscription. */

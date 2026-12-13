@@ -4,7 +4,7 @@
  */
 
 import { SmartSpeedLevel } from '../../models/types';
-import { SMART_SPEED_PROFILES, SmartSpeedProfile } from './silenceTrimmer';
+import { SMART_SPEED_PROFILES, SmartSpeedProfile } from './smartSpeedProfiles';
 
 export type SmartSpeedPreviewMode = 'off' | SmartSpeedLevel;
 

@@ -14,6 +14,7 @@ import { Markdown, MarkdownManager } from '@tiptap/markdown';
 import { DEFAULT_PODCAST_SETTINGS, Podcast } from '../../models/types';
 import { EpisodeNote, PersonalNote } from '../notes/notesModel';
 import { resolveExportMarkdown } from '../notes/noteSharing';
+import { detailMiniPlayerPlacement } from '../navigation/miniPlayerPlacement';
 import { buildNotesLibrary, searchLibraryDocuments } from '../notes/notesLibrary';
 import {
   hasUnsupportedRichMarkdown,
@@ -340,7 +341,7 @@ describe('personalNotes', () => {
     }
   });
 
-  it('enforces RichNotesEditor, modal edit screen, and DetailStackMiniPlayer safety contracts', () => {
+  it('enforces RichNotesEditor, modal edit screen, and detail mini player safety contracts', () => {
     const repoRoot = path.resolve(__dirname, '..', '..', '..');
     const richEditorSrc = fs.readFileSync(
       path.join(repoRoot, 'src/components/notes/RichNotesEditor.tsx'),
@@ -374,7 +375,8 @@ describe('personalNotes', () => {
     assert.ok(editScreenSrc.includes('getLatestMarkdown={getLatestMarkdown}'));
     assert.ok(editScreenSrc.includes('await settleActiveEditor()'));
 
-    // _layout.tsx: DetailStackMiniPlayer hidden on note/[id]/edit modal
-    assert.ok(rootLayoutSrc.includes("rootSeg === 'note' && thirdSeg === 'edit'"));
+    // _layout.tsx: the root Stack's screenLayout decides the bar; the note/[id]/edit modal gets none
+    assert.ok(rootLayoutSrc.includes('screenLayout={renderDetailScreenLayout}'));
+    assert.equal(detailMiniPlayerPlacement('note/[id]/edit'), 'none');
   });
 });

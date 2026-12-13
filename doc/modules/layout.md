@@ -1,8 +1,8 @@
 # Module: layout (resizable windows, iPhone Duo)
 
-Files: `src/components/layoutMath.ts` (pure, compiled by `tsconfig.test.json`), `src/components/safeLayout.ts` (hooks), `swipeDragLimits` in `src/components/swipeMath.ts`.
+Files: `src/components/layoutMath.ts` (pure, compiled by `tsconfig.test.json`), `src/components/safeLayout.ts` (hooks), `swipeDragLimits` in `src/components/swipeMath.ts`, and for the now-playing bar `src/engine/navigation/miniPlayerPlacement.ts` (pure) and `src/components/DetailMiniPlayer.tsx`.
 Callers: every screen in `src/app/`, the tab bar, `MiniPlayerBar`, `DismissUndoHud`, the bottom sheets (`ActionSheetModal`, `ShowPreviewSheet`, `BoostZapModal`, the player's speed sheet, the Notes backfill dialog), the page-sheet modals (`NotesCreditsModal`, the podcast info sheet, the Notes capture picker) and `SwipeToDeleteRow`.
-Decision record: [ADR-022](../decisions.md).
+Decision records: [ADR-022](../decisions.md), [ADR-038](../decisions.md) (now-playing bar).
 
 ## Purpose
 
@@ -47,6 +47,7 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | Podcast info sheet | Side padding on the sheet, `READABLE_COLUMN` on its scroll content |
 | Show preview sheet | The sheet spans the window and is padded like the other bottom sheets; `READABLE_COLUMN` on the scrolling header and description only |
 | Tab bar, `MiniPlayerBar` | Background spans the window; the tab row and the mini player's content row are padded |
+| `podcast/[id]`, `playlist/[id]` | The list pads its content container; the bottom toolbar's background spans the window and its buttons are padded (`horizontalSafePadding(insets, 20)`), like the tab bar |
 | Tab headers | `renderTabHeader` in `(tabs)/_layout.tsx`: Expo Router's `Header` without the launch-time `layout` (rule 5) |
 | `DismissUndoHud` | `left` / `right` include the insets |
 | Bottom sheets | The sheet's background spans the window; its content is padded |
@@ -57,11 +58,29 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | `SwipeToDeleteRow` | Measures the row with `onLayout`; the window width stands in until the first layout |
 | CarPlay artwork | Rendered at the car display's scale, capped at 2x; cached per scale and URI |
 
+## Now-playing bar
+
+The bar of a pushed detail screen lives inside that screen, so it moves with the screen on push, pop and interactive swipe-back. There is no bar outside the root Stack.
+
+`detailMiniPlayerPlacement(routeName)` (`miniPlayerPlacement.ts`) decides per root-Stack route:
+
+| Placement | Routes | Who renders the bar |
+|---|---|---|
+| `none` | `index`, `(tabs)`, `player`, `playlist/editor`, `note/[id]/edit` | Nobody. The tabs keep their own bar above the tab bar; modals cover the screen. |
+| `screen` | `playlist/[id]`, `podcast/[id]` | The screen: `<DetailMiniPlayer atBottomEdge={false} />` directly above its bottom toolbar. The toolbar takes the bottom safe area (`Math.max(insets.bottom, 10)`). The "not found" state has no toolbar and puts the bar on the bottom edge. |
+| `wrapper` | Every other route: `podcast/[id]/settings`, `episode/[id]`, `note/[id]`, `storage`, `credits`, `settings/*`, and any new route | The root Stack's `screenLayout` (`renderDetailScreenLayout`): a column with the screen at `flex: 1` and `<DetailMiniPlayer atBottomEdge />` under it, which pads the bottom safe area. |
+
+- Expo Router 58 drops a `Stack.Screen`'s own `layout` prop (`useSortedScreens` forwards only `options`, `listeners`, `getId` and `activityEnabled`), so the navigator-wide `screenLayout` decides by route name.
+- `DetailMiniPlayer` shows nothing when `MiniPlayerBar` would show nothing (no current episode), so no empty safe-area strip appears.
+- `active` comes from the screen's `useIsFocused()`. A covered bar (a screen under a pushed screen or a modal, or the tabs' bar under a detail screen) freezes its tick selectors and is hidden from VoiceOver and TalkBack, so assistive tech finds one bar per screen.
+- `src/engine/__tests__/miniPlayerPlacement.test.ts` lists every route file under `src/app`, so a new route needs a placement, and checks that each screen with `styles.bottomToolbar` renders the bar above it.
+
 ## Adding a screen
 
 1. Give the root container its background and add `useHorizontalSafeArea()` (or `useReadableContentStyle()` for a text-heavy `ScrollView`).
 2. If that container already has side padding, pass it as the base: `useHorizontalSafeArea(18)`. A `paddingLeft` on top of `paddingHorizontal` would replace it, not add to it.
 3. Size anything else from `onLayout` or `useWindowDimensions()`.
+4. A pushed screen gets the now-playing bar from the root Stack. If it has its own bottom toolbar, add it to `ROUTES_WITH_BOTTOM_TOOLBAR` in `miniPlayerPlacement.ts` and render `<DetailMiniPlayer active={isFocused} atBottomEdge={false} />` directly above the toolbar. Either way, add the route to `EXPECTED_PLACEMENT` in `miniPlayerPlacement.test.ts`.
 
 ## Edge cases and limits
 

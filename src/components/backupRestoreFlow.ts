@@ -13,6 +13,7 @@ import {
   summarizePineBackup,
 } from '../engine/sync/gpodderSync';
 import { readTextFileFromUri, shareTextAsFile } from '../engine/downloads/downloadManager';
+import { skippedRestoreShowsNote } from '../engine/library/libraryEdits';
 import { usePineStore } from '../store/usePineStore';
 
 const PRE_RESTORE_FILENAME = 'spruce-before-restore.json';
@@ -64,12 +65,13 @@ async function savePreRestoreCopy(json: string): Promise<void> {
 }
 
 function showRestoreDone(
-  res: { podcastsRestored: number; playlistsRestored: number },
+  res: { podcastsRestored: number; podcastsSkipped: number; playlistsRestored: number },
   previousJson: string
 ): void {
   Alert.alert(
     'Backup restored',
-    `Restored ${res.podcastsRestored} shows and ${res.playlistsRestored} playlists. ` +
+    `Restored ${res.podcastsRestored} shows and ${res.playlistsRestored} playlists.` +
+      `${skippedRestoreShowsNote(res.podcastsSkipped)} ` +
       'To undo, save your previous library and restore it later.',
     [
       {
