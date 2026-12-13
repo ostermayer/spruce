@@ -5,6 +5,12 @@ All notable changes to **Spruce** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Smart Speed word clipping**: Smart Speed now returns to normal speed on the first sound louder than the pause, so soft word starts and quiet speakers are no longer sped up. The silence level now adapts to each episode's room tone and speech level, and never trims more than before. Speech also returns to normal speed if Smart Speed stops getting audio levels, the player refuses a speed change, the stream buffers, or playback stops.
+
 ## [1.0.1] - 2026-12-10
 
 ### Added

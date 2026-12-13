@@ -54,6 +54,8 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 
 ### Version 1.0.2 (Audio Engine, Smart Speed, and Playback)
 - **Fix Smart Speed choppiness and word clipping:** Smart Speed currently introduces noticeable choppiness and cuts off words too often. Overhaul the audio engine and Smart Speed DSP pipeline in 1.0.2 so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android.
+  - [x] Stage 1 (2026-12-12, ADR-038): wake on the first frame above the threshold, and an adaptive threshold from the learned room tone and speech level, capped at the old preset level (fixes NAT-23).
+  - [ ] Stage 2: native lookahead ([plan](plans/2026-12-12-smart-speed-native.md)), pending the iPhone measurement spike.
 - **Continuous Play review:** When playing a single episode from inside a podcast, continuous play should advance to the next episode in that show, or if no more episodes remain in that show, advance to the next unplayed episode from the Unplayed playlist.
 
 ### Archive & Library
@@ -118,7 +120,6 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Client | Session-only archive playback saves no progress across launches. |
 | Client | A private note keyed locally by its audio path (no GUID, or no feed) whose audio link changes path keeps its old link, as a new path is another note: Retry and backfill fail until the listener deletes the note and captures the episode again (never a double charge). A note with a feed and GUID now takes such a link after a definite `/lookup` miss (ADR-034). Say in the failed note that deleting and capturing again helps. |
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |
-| Native | NAT-23: the Smart Speed "adaptive room-noise floor" can never change the threshold (dead code). |
 | Native | NAT-24: every play, pause or speed change rebuilds all CarPlay lists. Needs a head unit to see whether scroll position resets. |
 | Native | NAT-25: the Now Playing template can be pushed twice (native tap handler and JS `showNowPlaying`). Needs a head unit. |
 

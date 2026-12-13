@@ -31,7 +31,7 @@ import {
   synthesizeSmartSpeedPreviewWav,
   trimmedPauseDurationMs,
 } from '../playback/smartSpeedPreview';
-import { SMART_SPEED_PROFILES } from '../playback/silenceTrimmer';
+import { SMART_SPEED_PROFILES } from '../playback/smartSpeedProfiles';
 import {
   planLibraryRetentionCleanup,
   selectEpisodesForRetentionCleanup,
