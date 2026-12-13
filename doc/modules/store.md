@@ -29,6 +29,7 @@ Rule decisions live in pure modules, and the store only applies them (see "Pure 
 | `playback: PlaybackState` | Current episode, queue, active playlist, media type, position, speed, volume, sleep timer, clip end, Smart Skip segment and notice, error |
 | `pearRuntime` | Pear swarm `status`, `peerCount`, `lastError` |
 | `pendingDismissUndo` | `{ episodeId, title, expiresAtMs }` while the swipe-Delete Undo is offered (see [library.md](library.md)) |
+| `directoryIdentities` | iTunes ids, GUIDs and feeds of shows added from a directory row, by podcast id; device-only (see [discovery.md](discovery.md)) |
 | `initialized`, `isRefreshingAll`, `refreshingPodcastIds`, `isRefreshingArtwork`, `isSyncingGPodder`, `artworkCacheEpoch`, `podcastIndexConfigured`, `logs` | UI flags and diagnostics |
 
 ## Actions (grouped as in `PineStoreState`)
@@ -36,7 +37,7 @@ Rule decisions live in pure modules, and the store only applies them (see "Pure 
 | Group | Actions |
 |---|---|
 | Lifecycle | `initialize`, `addLog`, `clearLogs` |
-| Subscriptions and refresh | `subscribeToFeed`, `unsubscribeFromPodcast`, `refreshPodcast`, `refreshDuePodcasts`, `refreshAllPodcasts`, `refreshPodcastArtwork`, `refreshAllArtwork`, `savePodcastIndexCredentials`, `clearPodcastIndexCredentials`, `getPodcastIndexCredentials`, `updatePodcastSettings`, `reorderPodcastPriorities`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed`, `batchSetEpisodesLocked`, `batchDeleteEpisodeDownloads`, `batchDownloadEpisodes`, `cycleEpisodeListSize` |
+| Subscriptions and refresh | `subscribeToFeed`, `unsubscribeFromPodcast`, `rememberDirectoryIdentity`, `ensureDirectoryIdentitiesLoaded`, `refreshPodcast`, `refreshDuePodcasts`, `refreshAllPodcasts`, `refreshPodcastArtwork`, `refreshAllArtwork`, `savePodcastIndexCredentials`, `clearPodcastIndexCredentials`, `getPodcastIndexCredentials`, `updatePodcastSettings`, `reorderPodcastPriorities`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed`, `batchSetEpisodesLocked`, `batchDeleteEpisodeDownloads`, `batchDownloadEpisodes`, `cycleEpisodeListSize` |
 | Episodes | `toggleEpisodePlayed`, `setEpisodePlayed` (with a `trigger`: `manual`, `threshold`, `finished`), `dismissEpisode`, `undoDismissEpisode`, `toggleEpisodeStarred`, `addBookmark`, `deleteBookmark`, `loadExternalChaptersForEpisode`, `refreshAppIconBadge` |
 | Downloads | `downloadEpisode`, `drainQueuedDownloads`, `toggleDownloadQueuePaused`, `cancelDownload`, `deleteDownload`, `deleteImportedEpisode`, `deleteAllPlayedDownloads`, `deleteAllDownloads`, `deleteDownloadsForPodcast`, `previewRetentionCleanup`, `runRetentionCleanupForPodcast`, `runRetentionCleanupAll`, `importLocalMediaFile`, `importMediaFromUrl` |
 | Playlists | `createPlaylist`, `updatePlaylist`, `deletePlaylist`, `reorderPlaylists`, `addEpisodeToManualPlaylist`, `removeEpisodeFromManualPlaylist`, `moveEpisodeInManualPlaylistById` |

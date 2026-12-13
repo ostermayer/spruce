@@ -87,9 +87,14 @@ import {
   appendPodcastOnce,
   applyBulkPlayedState,
   captureDismissSnapshot,
+  isReusedFeedAddress,
+  isReusedFeedAddressError,
   removeEpisodeFromPlaylists,
   restoredShowAnchors,
   restoreDismissSnapshot,
+  REUSED_FEED_ADDRESS_MESSAGE,
+  reusedFeedAddressError,
+  skippedRestoreShowsNote,
   syncCarriesEpisodeStates,
   withEpisodesAddedDuringRefresh,
   withPlayedState,
@@ -1086,6 +1091,43 @@ describe('edits apply onto the live record (round 4 E2, E3, E4)', () => {
       remotePeerSubscribedAt: undefined,
       remoteUpdatedAt: 0,
     });
+  });
+});
+
+describe('a new subscription never overwrites a moved show', () => {
+  const OLD_FEED = 'https://feeds.example.com/old.xml';
+  const NEW_FEED = 'https://new-host.example.com/show.xml';
+
+  it('refuses when the row saved under the new id belongs to a show at another address', () => {
+    // The moved show kept the id derived from OLD_FEED; its row now says NEW_FEED.
+    assert.equal(isReusedFeedAddress(NEW_FEED, OLD_FEED), true);
+  });
+
+  it('goes ahead when no row has the id, or the row is the same feed', () => {
+    assert.equal(isReusedFeedAddress(null, OLD_FEED), false);
+    assert.equal(isReusedFeedAddress(undefined, OLD_FEED), false);
+    assert.equal(isReusedFeedAddress('HTTPS://Feeds.Example.com/old.xml', OLD_FEED), false);
+    assert.equal(isReusedFeedAddress('https://listener:pw@feeds.example.com/old.xml', OLD_FEED), false);
+  });
+
+  it('a path that differs only by case or a trailing slash is another address', () => {
+    assert.equal(isReusedFeedAddress('https://feeds.example.com/Old.xml', OLD_FEED), true);
+    assert.equal(isReusedFeedAddress('https://feeds.example.com/show/', 'https://feeds.example.com/show'), true);
+  });
+
+  it('names the refusal so restores can skip and count the show', () => {
+    const error = reusedFeedAddressError('https://feeds.example.com/new.xml', 'pod_moved');
+    assert.equal(error.message, REUSED_FEED_ADDRESS_MESSAGE);
+    assert.equal(isReusedFeedAddressError(error), true);
+    assert.equal(error.movedShowFeedUrl, 'https://feeds.example.com/new.xml', 'the restore gives it the skipped states');
+    assert.equal(error.movedShowId, 'pod_moved', 'only when the backup record is that show');
+    assert.equal(reusedFeedAddressError().movedShowFeedUrl, undefined);
+    assert.equal(reusedFeedAddressError().movedShowId, undefined);
+    assert.equal(isReusedFeedAddressError(new Error(REUSED_FEED_ADDRESS_MESSAGE)), false);
+    assert.equal(isReusedFeedAddressError('ReusedFeedAddressError'), false);
+    assert.equal(skippedRestoreShowsNote(0), '');
+    assert.match(skippedRestoreShowsNote(1), /^ 1 show was skipped/);
+    assert.match(skippedRestoreShowsNote(3), /^ 3 shows were skipped/);
   });
 });
 

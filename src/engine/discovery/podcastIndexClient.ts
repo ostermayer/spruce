@@ -12,6 +12,8 @@
 import { DirectoryPodcast } from '../../models/types';
 import { parseValueBlockFromPodcastIndexJson } from '../v4v/value4value';
 import { UNTITLED_PODCAST_TITLE } from './appleDirectory';
+// Type only: `showIdentity` imports this module's hashing at run time.
+import type { IdentifiedDirectoryPodcast } from './showIdentity';
 
 export interface PodcastIndexCredentials {
   apiKey: string;
@@ -306,11 +308,51 @@ export function mapPodcastIndexFeed(raw: PodcastIndexFeedRaw): DirectoryPodcast 
   };
 }
 
-/** Maps a Podcast Index `feeds` array, dropping rows with no usable feed URL. */
-export function mapPodcastIndexFeeds(feeds: PodcastIndexFeedRaw[] | undefined): DirectoryPodcast[] {
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const NIL_UUID_RE = /^[0-]+$/;
+
+/**
+ * A Podcasting 2.0 GUID in lowercase, or none. Directories fill the field with placeholders
+ * ("unknown", the nil UUID), and one placeholder shared by many shows would tie them
+ * together, so only a real UUID counts.
+ */
+export function podcastGuidOf(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const guid = value.trim().toLowerCase();
+  return UUID_RE.test(guid) && !NIL_UUID_RE.test(guid) ? guid : undefined;
+}
+
+// Apple ids are positive integers; twelve digits leave ample room above today's ten.
+const ITUNES_ID_RE = /^[1-9]\d{0,11}$/;
+
+/** An iTunes id as a positive integer string, or none: junk such as `0` never names a show. */
+export function itunesIdOf(value: unknown): string | undefined {
+  const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
+  return ITUNES_ID_RE.test(text) ? text : undefined;
+}
+
+/** Maps a Podcast Index feed and keeps its GUID and iTunes id for cross-directory dedupe. */
+export function mapPodcastIndexFeedWithIdentity(
+  raw: PodcastIndexFeedRaw
+): IdentifiedDirectoryPodcast | null {
+  const mapped = mapPodcastIndexFeed(raw);
+  if (!mapped) return null;
+  const itunesId = itunesIdOf(raw.itunesId);
+  const podcastGuid = podcastGuidOf(raw.podcastGuid);
+  return {
+    ...mapped,
+    ...(itunesId ? { itunesId } : {}),
+    ...(podcastGuid ? { podcastGuid } : {}),
+  };
+}
+
+/** Maps a Podcast Index `feeds` array with each show's ids, dropping rows with no usable feed URL. */
+export function mapPodcastIndexFeeds(
+  feeds: PodcastIndexFeedRaw[] | undefined
+): IdentifiedDirectoryPodcast[] {
   return (feeds ?? [])
-    .map(mapPodcastIndexFeed)
-    .filter((item): item is DirectoryPodcast => item !== null);
+    .map(mapPodcastIndexFeedWithIdentity)
+    .filter((item): item is IdentifiedDirectoryPodcast => item !== null);
 }
 
 type PodcastIndexFeedsBody = { feeds?: PodcastIndexFeedRaw[] };
@@ -319,7 +361,7 @@ export async function searchPodcastIndex(
   query: string,
   creds: PodcastIndexCredentials,
   options?: { limit?: number; signal?: AbortSignal; similar?: boolean }
-): Promise<DirectoryPodcast[]> {
+): Promise<IdentifiedDirectoryPodcast[]> {
   const trimmed = query.trim();
   if (!trimmed) return [];
 
@@ -346,7 +388,7 @@ export async function searchPodcastIndex(
 export async function fetchPodcastIndexTrending(
   creds: PodcastIndexCredentials,
   options?: { max?: number; cat?: string; lang?: string; signal?: AbortSignal }
-): Promise<DirectoryPodcast[]> {
+): Promise<IdentifiedDirectoryPodcast[]> {
   const max = Math.max(1, Math.min(60, options?.max ?? 30));
   const params = new URLSearchParams({ max: String(max) });
   if (options?.cat) params.set('cat', options.cat);
@@ -379,7 +421,7 @@ async function fetchSinglePodcastIndexFeed(
   url: string,
   creds: PodcastIndexCredentials,
   signal?: AbortSignal
-): Promise<DirectoryPodcast | null> {
+): Promise<IdentifiedDirectoryPodcast | null> {
   const res = await fetchJsonWithTimeout<{ feed?: PodcastIndexFeedRaw | PodcastIndexFeedRaw[] }>(
     url,
     {
@@ -396,7 +438,8 @@ async function fetchSinglePodcastIndexFeed(
 
   const { feed } = res.data;
   const raw = Array.isArray(feed) ? feed[0] : feed;
-  return raw ? mapPodcastIndexFeed(raw) : null;
+  // With its ids, so a chart row built from it keeps the show's GUID.
+  return raw ? mapPodcastIndexFeedWithIdentity(raw) : null;
 }
 
 export async function lookupPodcastIndexByFeedUrl(
@@ -412,7 +455,7 @@ export async function lookupPodcastIndexByItunesId(
   itunesId: string,
   creds: PodcastIndexCredentials,
   signal?: AbortSignal
-): Promise<DirectoryPodcast | null> {
+): Promise<IdentifiedDirectoryPodcast | null> {
   const url = `${API_BASE}/podcasts/byitunesid?id=${encodeURIComponent(itunesId)}`;
   return fetchSinglePodcastIndexFeed(url, creds, signal);
 }

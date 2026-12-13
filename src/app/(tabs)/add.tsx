@@ -27,11 +27,10 @@ import {
 } from '../../engine/discovery/directoryService';
 import {
   buildSubscribedShowIndex,
-  directoryIdentityOf,
-  DirectoryShowIdentity,
   findSubscribedPodcastId,
   IdentifiedDirectoryPodcast,
 } from '../../engine/discovery/showIdentity';
+import { directoryIdentityOf } from '../../engine/discovery/savedShowIdentities';
 import { readTextFileFromUri } from '../../engine/downloads/downloadManager';
 import { normalizeFeedUrl } from '../../engine/utils/formatters';
 import { directoryRowLabel, subscribeButtonLabel } from '../../engine/utils/uiLabels';
@@ -124,6 +123,11 @@ export default function AddTabScreen() {
   const importLocalMediaFile = usePineStore((s) => s.importLocalMediaFile);
   const importMediaFromUrl = usePineStore((s) => s.importMediaFromUrl);
   const playEpisode = usePineStore((s) => s.playEpisode);
+  // The library keeps only feed URLs; shows added here also remember their iTunes id and
+  // GUID across launches, so a chart row under another feed URL still reads "Added".
+  const directoryIdentities = usePineStore((s) => s.directoryIdentities);
+  const rememberDirectoryIdentity = usePineStore((s) => s.rememberDirectoryIdentity);
+  const ensureDirectoryIdentitiesLoaded = usePineStore((s) => s.ensureDirectoryIdentitiesLoaded);
   const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
 
@@ -149,11 +153,6 @@ export default function AddTabScreen() {
   useEffect(() => {
     superSearchAvailableRef.current = superSearchAvailable;
   }, [superSearchAvailable]);
-  // The library keeps only feed URLs; shows added here also remember their iTunes id and
-  // GUID, so a chart row under another feed URL still reads "Added".
-  const [directoryIdentities, setDirectoryIdentities] = useState<
-    Record<string, DirectoryShowIdentity>
-  >({});
 
   // Manual RSS feed state
   const [manualUrl, setManualUrl] = useState('');
@@ -210,6 +209,12 @@ export default function AddTabScreen() {
     () => buildSubscribedShowIndex(podcasts, directoryIdentities),
     [podcasts, directoryIdentities]
   );
+
+  // After a failed read at launch, read the saved identities again when rows arrive, so a
+  // show already added is not offered twice. Once read, this returns at once.
+  useEffect(() => {
+    ensureDirectoryIdentitiesLoaded().catch(() => {});
+  }, [ensureDirectoryIdentitiesLoaded, results]);
 
   useLayoutEffect(() => {
     const title =
@@ -379,8 +384,13 @@ export default function AddTabScreen() {
   };
 
   const handleSubscribeDirectory = async (item: IdentifiedDirectoryPodcast) => {
-    const existingId = findSubscribedPodcastId(item, subscribedShowIndex);
+    // Match against the saved identities, read again first if launch could not read them.
+    await ensureDirectoryIdentitiesLoaded();
+    const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
+    const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(library, saved));
     if (existingId) {
+      // An added show opens its page; close the preview first so it never covers the page.
+      setPreviewShow(null);
       router.push(`/podcast/${encodeURIComponent(existingId)}`);
       return;
     }
@@ -392,7 +402,8 @@ export default function AddTabScreen() {
         fallbackArtworkUrl: item.artworkUrl,
         fallbackValueBlock: item.valueBlock,
       });
-      setDirectoryIdentities((ids) => ({ ...ids, [pod.id]: directoryIdentityOf(item) }));
+      // Only the "Added" match is lost if the save fails; the show is subscribed either way.
+      rememberDirectoryIdentity(pod.id, directoryIdentityOf(item)).catch(() => {});
       // The row's "Added ✓" confirms it on screen; VoiceOver keeps focus on the button,
       // so say it aloud too instead of a blocking alert.
       AccessibilityInfo.announceForAccessibility(subscribeButtonLabel(item.title, true));
@@ -411,10 +422,7 @@ export default function AddTabScreen() {
   };
 
   const handlePreviewAdd = () => {
-    if (!previewShow) return;
-    // An added show opens its page; close the preview first so it does not cover the page.
-    if (findSubscribedPodcastId(previewShow, subscribedShowIndex)) setPreviewShow(null);
-    handleSubscribeDirectory(previewShow).catch(() => {});
+    if (previewShow) handleSubscribeDirectory(previewShow).catch(() => {});
   };
 
   const handleSubscribeManual = async () => {

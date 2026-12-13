@@ -83,6 +83,14 @@ import {
   upgradeArtworkResolution,
   V4V_NEGATIVE_CACHE_TTL_MS,
 } from '../engine/discovery/directoryService';
+import { DirectoryShowIdentity } from '../engine/discovery/showIdentity';
+import {
+  exceedsStoredIdentityLimit,
+  MAX_STORED_IDENTITIES,
+  mergeDirectoryIdentities,
+  parseStoredDirectoryIdentities,
+  identitiesAfterFeedMove,
+} from '../engine/discovery/savedShowIdentities';
 import {
   fetchAndParseFeed,
   fetchExternalChapters,
@@ -173,6 +181,8 @@ import {
   DISMISS_UNDO_WINDOW_MS,
   DismissSnapshot,
   isMembershipNotSaved,
+  isReusedFeedAddress,
+  isReusedFeedAddressError,
   learnedMembershipTime,
   raiseMembershipRowFirst,
   refreshNewEpisodeEffects,
@@ -180,6 +190,7 @@ import {
   refreshValidators,
   removeEpisodeFromPlaylists,
   restoredShowAnchors,
+  reusedFeedAddressError,
   restoreDismissSnapshot,
   syncCarriesEpisodeStates,
   withEpisodesAddedDuringRefresh,
@@ -286,7 +297,10 @@ import {
   pendingFromRestoreStates,
   pendingRestoreStates,
   prunePendingStates,
+  feedUrlsOfRestoredShows,
   resolvePendingStates,
+  skippedShowStatesTarget,
+  statesOfSkippedShows,
 } from '../engine/sync/pendingEpisodeStates';
 import { pearSyncClient, PearSwarmStatus } from '../engine/sync/pearSyncClient';
 import { registerHapticsEnabledGetter } from '../engine/utils/haptics';
@@ -356,6 +370,11 @@ export interface PineStoreState {
     deletedBookmarks: Record<string, number>;
   };
   logs: DiagnosticLogEntry[];
+  /**
+   * iTunes ids, GUIDs and feeds of shows added from a directory row, by podcast id, so the
+   * Add tab still reads "Added" for a row under another feed URL. Device-only.
+   */
+  directoryIdentities: Record<string, DirectoryShowIdentity>;
 
   // Dedicated high-frequency progress maps so downloads NEVER clone the episodes array
   downloadProgressById: Record<string, number>;
@@ -403,6 +422,13 @@ export interface PineStoreState {
     /** `remoteDeletedAt`: a peer's unsubscribe time, stored instead of the receipt time. */
     options?: { suppressSyncDelta?: boolean; remoteDeletedAt?: number }
   ) => Promise<void>;
+  /** Saves the directory identity of a show just added from a directory row. */
+  rememberDirectoryIdentity: (podcastId: string, identity: DirectoryShowIdentity) => Promise<void>;
+  /**
+   * Reads the saved directory identities if launch could not; true once they are read. The
+   * Add tab calls it before matching rows, so a failed read never offers a duplicate.
+   */
+  ensureDirectoryIdentitiesLoaded: () => Promise<boolean>;
   refreshPodcast: (
     podcastId: string,
     force?: boolean,
@@ -611,11 +637,14 @@ export interface PineStoreState {
   }>;
   restoreFromCloudBackupSnapshot: () => Promise<{
     podcastsRestored: number;
+    /** Shows refused because a moved show in the library holds their id. */
+    podcastsSkipped: number;
     playlistsRestored: number;
     episodeStatesApplied: number;
   }>;
   restoreFromOsCloudBackup: () => Promise<{
     podcastsRestored: number;
+    podcastsSkipped: number;
     playlistsRestored: number;
     episodeStatesApplied: number;
   }>;
@@ -637,7 +666,7 @@ export interface PineStoreState {
   exportFullBackupJson: () => string;
   importFullBackupJson: (
     jsonText: string
-  ) => Promise<{ podcastsRestored: number; playlistsRestored: number }>;
+  ) => Promise<{ podcastsRestored: number; podcastsSkipped: number; playlistsRestored: number }>;
   syncWithGPodder: (
     options?: { allowManual?: boolean }
   ) => Promise<{ added: number; removed: number; actionsApplied: number }>;
@@ -1193,7 +1222,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         let patched = false;
         set((s) => {
           const live = s.podcasts.find((p) => p.id === podcastId);
-          if (!live || live.valueBlock) return s;
+          // A feed that moved while the lookup ran is not the feed these recipients are for.
+          if (!live || live.valueBlock || normalizeFeedUrl(live.feedUrl) !== normalizeFeedUrl(feedUrl)) return s;
           patched = true;
           return {
             podcasts: s.podcasts.map((p) =>
@@ -1349,13 +1379,32 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     await addPendingEpisodeStates(moved);
   };
 
-  /** Restored states apply now where the episode exists; the rest wait for a refresh. */
-  const applyRestoredEpisodeStates = async (rawStates: unknown[]): Promise<number> => {
+  /**
+   * The address of the library show that holds a new subscription's podcast id from another
+   * feed (a moved show), else none (`isReusedFeedAddress`). It reads both: memory is empty
+   * before launch loads the library, and a feed move updates memory before its database
+   * write leaves the queue, so memory, read last, is checked first.
+   */
+  const movedShowHoldingId = async (podcastId: string, feedUrl: string): Promise<string | undefined> => {
+    const savedFeedUrl = await PineDatabase.loadPodcastFeedUrl(podcastId);
+    const liveFeedUrl = get().podcasts.find((p) => p.id === podcastId)?.feedUrl;
+    return [liveFeedUrl, savedFeedUrl].find((url): url is string => isReusedFeedAddress(url, feedUrl));
+  };
+
+  /**
+   * Restored states apply now where the episode exists; the rest wait for a refresh. The
+   * states of a show the restore skipped for a reused address (`skippedShows`) go to the
+   * moved show, or are dropped (`statesOfSkippedShows`).
+   */
+  const applyRestoredEpisodeStates = async (
+    rawStates: unknown[],
+    skippedShows: ReadonlyMap<string, string | undefined>
+  ): Promise<number> => {
     const now = Date.now();
     const s = get();
     const feedUrlByPodcastId = new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)]));
     const { apply, pending } = partitionEpisodeStates(
-      normalizeRestoredStates(rawStates),
+      statesOfSkippedShows(normalizeRestoredStates(rawStates), skippedShows),
       s.episodes,
       feedUrlByPodcastId
     );
@@ -1406,17 +1455,27 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     );
     const failed: GPodderPendingAdd[] = [];
     let added = 0;
+    let refused = 0;
     for (const { feedUrl, backlogAnchor } of adds) {
       if (get().podcasts.some((p) => normalizeFeedUrl(p.feedUrl) === feedUrl)) continue;
       try {
         await get().subscribeToFeed(feedUrl, undefined, { suppressSyncDelta: true, backlogAnchor });
         added++;
-      } catch {
+      } catch (error) {
+        // A moved show holds this address's id, so every retry would be refused too.
+        if (isReusedFeedAddressError(error)) refused++;
         // An add tried without an anchor (an import) keeps this time, so a retry starts here.
-        failed.push({ feedUrl, backlogAnchor: backlogAnchor ?? nowMs });
+        else failed.push({ feedUrl, backlogAnchor: backlogAnchor ?? nowMs });
       }
     }
     await PineDatabase.saveGPodderPendingAdds(identity, failed);
+    if (refused > 0) {
+      recordLog(
+        'warn',
+        'Sync',
+        `gPodder: ${refused} show(s) not added, as a moved show in your library used their feed address.`
+      );
+    }
     return added;
   };
 
@@ -1937,6 +1996,99 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (!resubscribed()) await dropPendingStatesForFeed(podcast.feedUrl);
   };
 
+  // False until the saved identities were read. A map saved before that would hold only this
+  // session's entries and erase every saved one, so nothing is saved until a read succeeds.
+  let directoryIdentitiesLoaded = false;
+  // Edits made before that read, applied to the saved map once it succeeds: shows
+  // unsubscribed, and the old addresses of shows whose feed moved.
+  const pendingIdentityForgets = new Set<string>();
+  const pendingFeedMoves: { podcastId: string; oldFeedUrl: string }[] = [];
+  let identityLimitLogged = false;
+  let identityReadFailureLogged = false;
+
+  /** Logs the first failed read (a database error, or a damaged saved map) once a session. */
+  const noteIdentityReadFailure = () => {
+    if (identityReadFailureLogged) return;
+    identityReadFailureLogged = true;
+    recordLog('warn', 'Discovery', 'Saved show identities could not be read; they are kept and read again later.');
+  };
+
+  /** The library's podcast ids once `initialize` installed it; before, none is known to be gone. */
+  const installedPodcastIds = () =>
+    get().initialized ? new Set(get().podcasts.map((p) => p.id)) : undefined;
+
+  /**
+   * Installs the saved identities with the pending edits applied and this session's over
+   * them. When this session changed anything, the result is saved at once, so an edit made
+   * while the map was unreadable is never lost to a later failure.
+   */
+  const installSavedIdentities = (saved: unknown, podcastIds: ReadonlySet<string> | undefined) => {
+    if (!identityLimitLogged && exceedsStoredIdentityLimit(saved)) {
+      identityLimitLogged = true;
+      recordLog('warn', 'Discovery', `Saved show identities exceed ${MAX_STORED_IDENTITIES}; only the newest are read.`);
+    }
+    const sessionChanged =
+      pendingIdentityForgets.size > 0 ||
+      pendingFeedMoves.length > 0 ||
+      Object.keys(get().directoryIdentities).length > 0;
+    set((s) => {
+      const merged = mergeDirectoryIdentities(saved, s.directoryIdentities, {
+        podcastIds,
+        forgotten: pendingIdentityForgets,
+      });
+      const moved = pendingFeedMoves.reduce(
+        (ids, move) => identitiesAfterFeedMove(ids, move.podcastId, move.oldFeedUrl),
+        merged
+      );
+      return { directoryIdentities: moved };
+    });
+    pendingIdentityForgets.clear();
+    pendingFeedMoves.length = 0;
+    directoryIdentitiesLoaded = true;
+    if (sessionChanged) saveDirectoryIdentities().catch(() => {});
+  };
+
+  /**
+   * Reads the saved identities when launch could not. When the read fails again, this
+   * session's identities and forgets wait in memory, unsaved.
+   */
+  const ensureDirectoryIdentitiesLoaded = async (): Promise<boolean> => {
+    if (directoryIdentitiesLoaded) return true;
+    try {
+      const saved = await PineDatabase.loadDirectoryIdentities();
+      if (!directoryIdentitiesLoaded) installSavedIdentities(saved, installedPodcastIds());
+      return true;
+    } catch {
+      noteIdentityReadFailure();
+      return false;
+    }
+  };
+
+  /** Saves the identities as they are now: saves queue in call order, so the last is the newest. */
+  const saveDirectoryIdentities = () => PineDatabase.saveDirectoryIdentities(get().directoryIdentities);
+
+  /** Drops a removed show's directory identity, in the same tick as its removal. */
+  const forgetDirectoryIdentity = (podcastId: string) => {
+    // Unread, the saved map may still hold it: remember to drop it once the read succeeds.
+    if (!directoryIdentitiesLoaded) pendingIdentityForgets.add(podcastId);
+    const current = get().directoryIdentities;
+    if (!(podcastId in current)) return;
+    const next = { ...current };
+    delete next[podcastId];
+    set({ directoryIdentities: next });
+    if (directoryIdentitiesLoaded) saveDirectoryIdentities().catch(() => {});
+  };
+
+  /** A moved show's old address stops naming it, so a new show there reads "+ Add". */
+  const forgetOldFeedAddress = (podcastId: string, oldFeedUrl: string) => {
+    if (!directoryIdentitiesLoaded) pendingFeedMoves.push({ podcastId, oldFeedUrl });
+    const current = get().directoryIdentities;
+    const next = identitiesAfterFeedMove(current, podcastId, oldFeedUrl);
+    if (next === current) return;
+    set({ directoryIdentities: next });
+    if (directoryIdentitiesLoaded) saveDirectoryIdentities().catch(() => {});
+  };
+
   /**
    * A stale refresh may have written rows for a show that was removed meanwhile. Delete
    * them only if the show is still gone: a quick re-subscribe owns those rows now.
@@ -2016,6 +2168,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       ),
     }));
     await PineDatabase.patchPodcastFeedUrl(podcastId, newFeedUrl);
+    forgetOldFeedAddress(podcastId, podcast.feedUrl);
     await movePendingStates(podcast.feedUrl, newFeedUrl);
     await recordFeedMoveDeltas(podcast.feedUrl, newFeedUrl);
     recordLog('info', 'Refresh', `"${podcast.title}" moved to a new feed address.`);
@@ -3509,6 +3662,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     subscriptionDeltas: [],
     tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} },
     logs: [],
+    directoryIdentities: {},
     downloadProgressById: {},
     downloadMetricsById: {},
     silentStreamCacheById: {},
@@ -3700,6 +3854,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           await loadPendingEpisodeStates();
           // A failed read is tried again before the first write (the keeper never writes unmerged).
           await archiveProgress.load();
+          // A failed read never blocks launch; identities then wait unsaved until a read works.
+          const storedIdentities = await PineDatabase.loadDirectoryIdentities().then(
+            (saved) => ({ saved, loaded: true }),
+            () => {
+              noteIdentityReadFailure();
+              return { saved: undefined, loaded: false };
+            }
+          );
 
           // Hydrate persisted V4V feed/directory caches so ETag/304 & 30-day negative TTL survive restarts
           v4vFeedCheckedAt = { ...data.v4vCheckCache.feedCheckedAt };
@@ -3810,6 +3972,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               volume: audioController.getBaseVolume(),
             },
           });
+          // After the library, so identities of shows no longer in it are dropped, none other.
+          // Already read (the Add tab can ask first), they are only pruned, never read twice.
+          if (directoryIdentitiesLoaded || storedIdentities.loaded) {
+            installSavedIdentities(directoryIdentitiesLoaded ? {} : storedIdentities.saved, installedPodcastIds());
+          }
 
           syncAppIconBadge();
 
@@ -4006,12 +4173,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (inFlight) return inFlight;
 
       const work = (async () => {
+        // Refused before any request: a dead or offline old address would otherwise fail as a
+        // network error (and a restore write its fallback over the moved show), and a login
+        // would go to it. The id is the one the parse derives (`parsePodcastFeedXml`).
+        const expectedId = stableId('pod', normalizeFeedUrl(cleanUrl));
+        const heldBeforeFetch = await movedShowHoldingId(expectedId, cleanUrl);
+        if (heldBeforeFetch) throw reusedFeedAddressError(heldBeforeFetch, expectedId);
         const result = await fetchAndParseFeed(cleanUrl, { username, password });
         if (!result.parsed) {
           throw new Error('Could not parse podcast feed.');
         }
 
         const { podcast, episodes } = result.parsed;
+        // Again after the fetch: a refresh can move a show while the request runs.
+        const movedShowFeedUrl = await movedShowHoldingId(podcast.id, podcast.feedUrl);
+        if (movedShowFeedUrl) throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);
         if (!podcast.valueBlock && options?.fallbackValueBlock) {
           podcast.valueBlock = options.fallbackValueBlock;
         }
@@ -4168,6 +4344,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         deletedAt: options?.remoteDeletedAt ?? Date.now(),
         recordDelta: !options?.suppressSyncDelta,
       });
+      forgetDirectoryIdentity(podcastId);
       await persistUnsubscribe(podcast, plan);
 
       syncAppIconBadge();
@@ -4176,6 +4353,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       scheduleCloudBackupSnapshot(true);
       recordLog('info', 'Subscriptions', `Unsubscribed from "${podcast.title}".`);
     },
+
+    rememberDirectoryIdentity: async (podcastId, identity) => {
+      // Kept by the rule a launch loads with, so this session and the next agree; a show
+      // unsubscribed while its subscribe ran keeps nothing.
+      set((s) => ({
+        directoryIdentities: parseStoredDirectoryIdentities(
+          { ...s.directoryIdentities, [podcastId]: identity },
+          installedPodcastIds()
+        ),
+      }));
+      if (await ensureDirectoryIdentitiesLoaded()) await saveDirectoryIdentities();
+    },
+
+    ensureDirectoryIdentitiesLoaded,
 
     refreshPodcast: async (podcastId, force = false, options) => {
       const headless = Boolean(options?.headless);
@@ -7858,7 +8049,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     restoreFromCloudBackupSnapshot: async () => {
       const snap = await readCloudBackupSnapshot();
       if (!snap) {
-        return { podcastsRestored: 0, playlistsRestored: 0, episodeStatesApplied: 0 };
+        return { podcastsRestored: 0, podcastsSkipped: 0, playlistsRestored: 0, episodeStatesApplied: 0 };
       }
 
       // Guard against intermediate debounced backup writes clobbering `pine_cloud_backup.json` mid-restore!
@@ -7872,6 +8063,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const now = Date.now();
         const prevSettings = get().settings;
         let podcastsRestored = 0;
+        let podcastsSkipped = 0;
+        // A skipped show's address, to the moved show's that holds its id.
+        const skippedShows = new Map<string, string | undefined>();
         let playlistsRestored = 0;
         let episodeStatesApplied = 0;
         // Their first downloads wait until the restored episode states apply (step 4).
@@ -7963,6 +8157,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         // 3. Podcasts (restore in parallel batches of 4, falling back to cached metadata if offline)
         if (snap.categories.podcasts?.included && Array.isArray(snap.podcasts)) {
           const targets = snap.podcasts.filter((p) => !p.isImportedMedia);
+          const backupFeedUrls = feedUrlsOfRestoredShows(targets);
           for (let i = 0; i < targets.length; i += 4) {
             const batch = targets.slice(i, i + 4);
             await Promise.allSettled(
@@ -7997,6 +8192,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                     recordLog('warn', 'CloudBackup', MEMBERSHIP_NOT_RESTORED_LOG);
                     return;
                   }
+                  // Its saved record would overwrite the moved show too, so nothing is written.
+                  if (isReusedFeedAddressError(error)) {
+                    podcastsSkipped++;
+                    skippedShows.set(cleanUrl, skippedShowStatesTarget(pod.id, error, backupFeedUrls));
+                    return;
+                  }
                   const fallbackPod: Podcast = {
                     ...pod,
                     feedUrl: cleanUrl,
@@ -8022,7 +8223,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         // 4. Episodes (play progress, played state, stars & bookmarks). States whose
         // episode is not in the library yet wait and apply after the next refresh.
         if (snap.categories.episodes?.included && Array.isArray(snap.episodeStates)) {
-          episodeStatesApplied = await applyRestoredEpisodeStates(snap.episodeStates);
+          episodeStatesApplied = await applyRestoredEpisodeStates(snap.episodeStates, skippedShows);
           restoredFlags.episodes = episodeStatesApplied > 0;
         }
         // A played episode is not downloaded, and one in progress counts as listened to.
@@ -8069,9 +8270,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         recordLog(
           'info',
           'CloudBackup',
-          `Restored cloud backup (${podcastsRestored} shows, ${playlistsRestored} playlists, ${episodeStatesApplied} episodes).`
+          `Restored cloud backup (${podcastsRestored} shows, ${podcastsSkipped} skipped, ${playlistsRestored} playlists, ${episodeStatesApplied} episodes).`
         );
-        return { podcastsRestored, playlistsRestored, episodeStatesApplied };
+        return { podcastsRestored, podcastsSkipped, playlistsRestored, episodeStatesApplied };
       } finally {
         cloudBackupRestoreInFlight = false;
       }
@@ -8542,7 +8743,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         });
 
         let podcastsRestored = 0;
-        for (const pod of backup.podcasts) {
+        let podcastsSkipped = 0;
+        // A skipped show's address, to the moved show's that holds its id.
+        const skippedShows = new Map<string, string | undefined>();
+        const backupFeedUrls = feedUrlsOfRestoredShows(backup.podcasts);
+        for (const [index, pod] of backup.podcasts.entries()) {
           if (pod.isImportedMedia) continue;
           const cleanUrl = normalizeFeedUrl(pod.feedUrl);
           const existingPod = get().podcasts.find(
@@ -8573,6 +8778,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               recordLog('warn', 'Backup', MEMBERSHIP_NOT_RESTORED_LOG);
               continue;
             }
+            // Its saved record would overwrite the moved show too, so nothing is written.
+            if (isReusedFeedAddressError(error)) {
+              podcastsSkipped++;
+              // The id the file listed: a filled-in one names the show at this address now.
+              const listedId = backup.listedPodcastIds[index];
+              skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, error, backupFeedUrls));
+              continue;
+            }
             const fallbackPod: Podcast = {
               ...pod,
               feedUrl: cleanUrl,
@@ -8590,7 +8803,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
 
         // States whose episode is not in the library yet wait and apply after a refresh.
-        const episodeStatesApplied = await applyRestoredEpisodeStates(backup.episodeStates);
+        const episodeStatesApplied = await applyRestoredEpisodeStates(backup.episodeStates, skippedShows);
 
         const restoredAt = Date.now();
         const latestSettings = get().settings;
@@ -8629,9 +8842,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         recordLog(
           'info',
           'Backup',
-          `Restored ${podcastsRestored} shows and ${playlistsRestored} playlists from backup.`
+          `Restored ${podcastsRestored} shows (${podcastsSkipped} skipped) and ${playlistsRestored} playlists from backup.`
         );
-        return { podcastsRestored, playlistsRestored };
+        return { podcastsRestored, podcastsSkipped, playlistsRestored };
       } finally {
         cloudBackupRestoreInFlight = false;
         scheduleCloudBackupSnapshot(true);

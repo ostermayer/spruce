@@ -117,7 +117,7 @@ Archive playback: a tap in the Archive view plays the library episode when it is
 
 ## Data flow: discovery
 
-The Add tab (`src/app/(tabs)/add.tsx`) calls `searchPodcastsDirectory()` for search and `fetchTopPodcastsChart()` for "Top Podcasts" and the "Browse by Category" genre charts. Results are `DirectoryPodcast` rows, one per show (`mergeDirectoryResults` matches feed URL variants, Podcasting 2.0 GUIDs and iTunes ids). The Add tab marks a row "Added" with `findSubscribedPodcastId` (`showIdentity.ts`). Tapping Subscribe calls `subscribeToFeed(feedUrl)`. Without a build-time Podcast Index key, Podcast Index calls go through the notes-server proxy (`/api/notes/directory/*`). See [modules/discovery.md](modules/discovery.md).
+The Add tab (`src/app/(tabs)/add.tsx`) calls `searchPodcastsDirectory()` for search and `fetchTopPodcastsChart()` for "Top Podcasts" and the "Browse by Category" genre charts. Results are `DirectoryPodcast` rows, one per show (`mergeDirectoryResults` always joins rows at one feed address, and joins rows at other feeds by Podcasting 2.0 GUID or iTunes id unless their Apple ids differ). The Add tab marks a row "Added" with `findSubscribedPodcastId` (`showIdentity.ts`), using the identities saved for shows added from a directory (`savedShowIdentities.ts`). Tapping Subscribe calls `subscribeToFeed(feedUrl)`. Without a build-time Podcast Index key, Podcast Index calls go through the notes-server proxy (`/api/notes/directory/*`). See [modules/discovery.md](modules/discovery.md).
 
 ### Top Podcasts
 
@@ -225,7 +225,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Area | Modules | Main callers |
 |---|---|---|
 | Library | `backlog.ts`, `libraryEdits.ts` | Store mark and dismiss actions, `syncAppIconBadge`, `evaluatePlaylist`, auto-download, CarPlay snapshot, Podcasts tab, `EpisodeRow` |
-| Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
+| Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts`, `savedShowIdentities.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
 | Downloads | `transferPolicy.ts`, `downloadSlots.ts` | `downloadManager`, `downloadEpisode`, network listener in `initialize`, `refreshPodcast` |
 | Playback | `queueSelection.ts`, `startPosition.ts`, `playbackTransitions.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
 | Notes | `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts`, `storedNoteCapture.ts`, `captureServerStep.ts`, `notesSchema.ts`, `noteRows.ts`, `reportedFinishes.ts`, `archivePlayback.ts`, `notesLibrary.ts`, `noteFilePaths.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts` | `notesService`, Notes tab Stack (`src/app/(tabs)/notes/*`, `src/components/notes/*`), Archive view, stream error recovery, credits modal |

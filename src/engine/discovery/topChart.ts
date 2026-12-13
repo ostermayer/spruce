@@ -24,7 +24,9 @@ import {
   createDeadlineSignal,
   fetchJsonWithTimeout,
   lookupPodcastIndexByItunesId,
-  mapPodcastIndexFeed,
+  itunesIdOf,
+  mapPodcastIndexFeedWithIdentity,
+  podcastGuidOf,
   PodcastIndexCredentials,
   PodcastIndexFeedRaw,
 } from './podcastIndexClient';
@@ -204,13 +206,13 @@ async function fetchProxyFeedsByItunesIds(
 async function resolveViaProxy(
   ids: string[],
   signal?: AbortSignal
-): Promise<Map<string, DirectoryPodcast>> {
+): Promise<Map<string, IdentifiedDirectoryPodcast>> {
   const batches = await Promise.all(
     chunk(ids, ID_BATCH_SIZE).map((batch) => fetchProxyFeedsByItunesIds(batch, signal))
   );
-  const found = new Map<string, DirectoryPodcast>();
+  const found = new Map<string, IdentifiedDirectoryPodcast>();
   for (const raw of batches.flat()) {
-    const item = mapPodcastIndexFeed(raw);
+    const item = mapPodcastIndexFeedWithIdentity(raw);
     if (item && raw.itunesId != null) found.set(String(raw.itunesId), item);
   }
   return found;
@@ -221,8 +223,8 @@ async function resolveDirect(
   ids: string[],
   creds: PodcastIndexCredentials,
   signal?: AbortSignal
-): Promise<Map<string, DirectoryPodcast>> {
-  const found = new Map<string, DirectoryPodcast>();
+): Promise<Map<string, IdentifiedDirectoryPodcast>> {
+  const found = new Map<string, IdentifiedDirectoryPodcast>();
   const deadline = createDeadlineSignal(PODCAST_INDEX_DEADLINE_MS, signal);
   const lookUp = async (id: string) => {
     try {
@@ -248,7 +250,7 @@ async function resolveDirect(
 export async function resolvePodcastIndexByItunesIds(
   ids: string[],
   options: { creds?: PodcastIndexCredentials; signal?: AbortSignal }
-): Promise<Map<string, DirectoryPodcast>> {
+): Promise<Map<string, IdentifiedDirectoryPodcast>> {
   const validIds = uniqueValidIds(ids);
   if (validIds.length === 0) return new Map();
   return options.creds
@@ -312,23 +314,44 @@ function alternateChartFeeds(
 }
 
 /**
+ * The Podcast Index row for a chart entry, unless it names another Apple id: a lookup by
+ * one id can answer with a feed that carries another, and that feed is another show.
+ */
+function sameShowPodcastIndexRow(
+  itunesId: string | undefined,
+  pi: IdentifiedDirectoryPodcast | undefined
+): IdentifiedDirectoryPodcast | undefined {
+  const piItunesId = itunesIdOf(pi?.itunesId);
+  return piItunesId && piItunesId !== itunesId ? undefined : pi;
+}
+
+/**
  * One chart row, merged field by field: Podcast Index wins where it has a value, then the
  * iTunes Lookup row, then Apple's chart entry. Placeholders apply only when all three are
  * empty. The feed comes from the Podcast Index row when there is one; the row keeps
- * Apple's id and feed too, so a show added through either feed reads as added.
+ * Apple's id and feed too, so a show added through either feed reads as added. A Podcast
+ * Index row that names another Apple id is left out.
  */
 function mergeChartRow(
   entry: AppleChartEntry,
-  pi: DirectoryPodcast | undefined,
+  piFound: IdentifiedDirectoryPodcast | undefined,
   itunes: DirectoryPodcast | undefined
 ): IdentifiedDirectoryPodcast | null {
+  const itunesId = itunesIdOf(entry.itunesId);
+  const pi = sameShowPodcastIndexRow(itunesId, piFound);
   const base = pi ?? itunes;
   if (!base) return null;
   const entryGenres = entry.genre ? [entry.genre] : undefined;
   const alternateFeedUrls = alternateChartFeeds(base, itunes);
+  // The Podcast Index row was found by this iTunes id, so its GUID is the same show's.
+  const podcastGuid = podcastGuidOf(pi?.podcastGuid);
+  // Without its own Apple id, the Podcast Index feed carried only its GUID; the id is Apple's.
+  const ownIds = pi && !itunesIdOf(pi.itunesId) ? { podcastGuid } : undefined;
   return {
     ...base,
-    itunesId: entry.itunesId,
+    ...(itunesId ? { itunesId } : {}),
+    ...(podcastGuid ? { podcastGuid } : {}),
+    ...(ownIds ? { ownIds } : {}),
     ...(alternateFeedUrls.length > 0 ? { alternateFeedUrls } : {}),
     title: firstText(knownTitle(pi), knownTitle(itunes), entry.title) ?? UNTITLED_PODCAST_TITLE,
     author: firstText(pi?.author, itunes?.author, entry.author) ?? '',
@@ -348,7 +371,7 @@ function mergeChartRow(
  */
 export function buildRankedChart(
   ranking: AppleChartEntry[],
-  piById: Map<string, DirectoryPodcast>,
+  piById: Map<string, IdentifiedDirectoryPodcast>,
   itunesById: Map<string, DirectoryPodcast>,
   limit: number
 ): IdentifiedDirectoryPodcast[] {

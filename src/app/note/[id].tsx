@@ -43,6 +43,7 @@ import {
   stripAdSegmentsFromTranscript,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { failedNoteRecaptureHint } from '../../engine/notes/storedNoteCapture';
 import { openMyNotesForNote } from '../../components/notes/myNotesNavigation';
 import { READABLE_COLUMN } from '../../components/layoutMath';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
@@ -827,6 +828,7 @@ export default function NoteDetailScreen() {
   const isDownloading =
     libraryEpisode?.downloadStatus === 'downloading' ||
     libraryEpisode?.downloadStatus === 'queued';
+  const recaptureHint = failedNoteRecaptureHint(note);
   const renderDeleteButton = (alignSelf: 'flex-start' | 'center') => (
     <TouchableOpacity
       onPress={handleDeleteNote}
@@ -1091,6 +1093,11 @@ export default function NoteDetailScreen() {
                 ? note.errorMessage || 'An error occurred while transcribing this episode.'
                 : 'Queued while your credit balance was $0.00. Add credits to generate notes & transcripts whenever you are ready.'}
             </Text>
+            {recaptureHint ? (
+              <Text style={[styles.stateBody, { color: theme.colors.textSecondary }]}>
+                {recaptureHint}
+              </Text>
+            ) : null}
             <TouchableOpacity
               disabled={retrying}
               onPress={handleRetryOrGenerate}
