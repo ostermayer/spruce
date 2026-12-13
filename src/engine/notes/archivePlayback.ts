@@ -2,19 +2,22 @@
  * Playing episodes from the listener's Archive. An archived episode that is still in the
  * library plays as that library episode (the store falls back to the archived copy when the
  * original fails). One that is not (unsubscribed, new device) plays as a session-only
- * episode under a pseudo show that has no database row, so nothing about it is stored,
- * synced or listed; its resume position lasts until the app quits.
+ * episode under a pseudo show that has no database row, so it is not synced or listed.
+ * Its resume point and played state stay on this device only (`archiveProgress.ts`), so a
+ * relaunch resumes where the listener stopped.
  * Zero React Native / Expo imports so the rules stay unit-testable in Node.
  */
 
 import { Episode, Podcast } from '../../models/types';
 import { ArchivedEpisodeItem } from './notesModel';
+import type { ArchivePlaybackProgress } from './archiveProgress';
 import {
   findArchivedCopy,
   findLibraryEpisodeForArchive,
   libraryEpisodeKey,
   MatchedEpisode,
   MatchedShow,
+  restoredCopyArchiveKey,
 } from './archiveIdentity';
 import { archiveLibrary } from './archiveLibrary';
 
@@ -76,14 +79,17 @@ export function planArchivedEpisodePlayback(
 
 /**
  * A session-only episode for an archived copy. `isArchived` keeps it out of every list,
- * smart playlist, badge count and auto queue; a replay keeps the session's progress.
+ * smart playlist, badge count and auto queue. A replay keeps this session's progress;
+ * the first play after a launch resumes from the progress saved on this device.
  */
 export function buildArchivePlaybackEpisode(
   item: ArchivedEpisodeItem,
   mediaUrl: string,
   nowMs: number,
-  previous?: Episode
+  previous?: Episode,
+  saved?: ArchivePlaybackProgress
 ): Episode {
+  const progress = previous ?? saved;
   return {
     id: archivePlaybackEpisodeId(item.episodeKey),
     podcastId: ARCHIVE_PLAYBACK_PODCAST_ID,
@@ -91,15 +97,15 @@ export function buildArchivePlaybackEpisode(
     title: item.episodeTitle?.trim() || UNTITLED_ARCHIVED_EPISODE,
     description: '',
     pubDate: 0,
-    durationMs: previous?.durationMs ?? 0,
-    positionMs: previous?.positionMs ?? 0,
+    durationMs: progress?.durationMs ?? 0,
+    positionMs: progress?.positionMs ?? 0,
     mediaUrl,
     mediaType: 'audio',
     mimeType: 'audio/mpeg',
     fileSizeBytes: item.bytes,
     artworkUrl: item.artworkUrl,
-    isPlayed: previous?.isPlayed ?? false,
-    playedAt: previous?.playedAt,
+    isPlayed: progress?.isPlayed ?? false,
+    playedAt: progress?.playedAt,
     isStarred: false,
     downloadStatus: 'not_downloaded',
     downloadProgress: 0,
@@ -115,11 +121,12 @@ export function withArchivePlaybackEpisode(
   episodes: Episode[],
   item: ArchivedEpisodeItem,
   mediaUrl: string,
-  nowMs: number
+  nowMs: number,
+  saved?: ArchivePlaybackProgress
 ): Episode[] {
   const id = archivePlaybackEpisodeId(item.episodeKey);
   const previous = episodes.find((episode) => episode.id === id);
-  const next = buildArchivePlaybackEpisode(item, mediaUrl, nowMs, previous);
+  const next = buildArchivePlaybackEpisode(item, mediaUrl, nowMs, previous, saved);
   return previous
     ? episodes.map((episode) => (episode.id === id ? next : episode))
     : [...episodes, next];
@@ -161,7 +168,8 @@ export function archiveRecoveryKey(input: ArchiveRecoveryInput): string | null {
   if (!input.archivedEpisodes?.length) return libraryEpisodeKey(input.episode, input.podcast);
   const library = archiveLibrary(input.podcasts);
   const copy = findArchivedCopy(input.episode, input.podcast, input.archivedEpisodes, library);
-  return copy?.episodeKey ?? null;
+  // A restored copy names its own copy: a cached list that misses it does not stop renewal.
+  return copy?.episodeKey ?? restoredCopyArchiveKey(input.episode);
 }
 
 /** Points a session-only episode at a fresh archive link; library episodes never change. */
@@ -175,6 +183,20 @@ export function withArchivePlaybackLink(
       ? { ...episode, mediaUrl }
       : episode
   );
+}
+
+/**
+ * A played state read late (storage failed when the stream opened): the open session episode
+ * shows it too. The same list when there is nothing to change.
+ */
+export function withLatePlayedState(
+  episodes: Episode[],
+  episodeKey: string,
+  playedAt: number | undefined
+): Episode[] {
+  const id = archivePlaybackEpisodeId(episodeKey);
+  if (!episodes.some((e) => e.id === id && !e.isPlayed)) return episodes;
+  return episodes.map((e) => (e.id === id ? { ...e, isPlayed: true, playedAt } : e));
 }
 
 /** The show title the player shows for a session-only archived episode. */

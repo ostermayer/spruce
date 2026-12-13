@@ -5,6 +5,19 @@ All notable changes to **Spruce** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Shorter Archive grace period**: Unpaid archived episodes now wait 7 days for credits (was 30) before they are deleted. While they wait, their archived copies can't be streamed or downloaded, and the Archive says so on the banner and on each episode. The Archive now shows the grace period the server sends, and reloads each time you open it, so a top-up clears the warning.
+
+### Fixed
+
+- **Archive playback resumes after relaunch**: Episodes you play from the Archive that are no longer in your library now remember where you stopped and whether you finished them, even after the app quits. This progress stays on your device only, and is removed when you delete the episode from the Archive or disconnect your recovery key. Restoring a different recovery key never shows the previous key's progress, even when the previous key could not be read at launch. An episode you delete from the Archive and archive again saves its progress again.
+- **Switching recovery keys leaves the old Archive behind**: An answer from the server for the previous key (its list, a link, a refusal, or a delete) no longer changes what the Archive shows for the new key, and no longer shows an error. A delete confirmed for one key is never sent for another, and Archive Latest Unplayed stops, so the new key is never billed for the old key's run, also when the key changes while its prompt is open. Mark Unplayed on an archived episode now stays unplayed. If a restored key can't be saved, the app keeps the old key and its Archive, and never shows the other key's Archive list after a relaunch.
+- **Archive keeps your place**: An archived episode whose link expired no longer saves its position as 0, and a seek made before a resumed episode reached its place is kept if the player fails to get there. A deleted episode no longer comes back in the Archive list when an older refresh finishes after the delete. An archived episode you mark played while it keeps playing now stays finished, and no longer reopens mid-episode, also when you marked it before its length was known. It also stays finished when another episode fails to start, and when its link expired before the player knew its length. Dragging back or ahead from the lock screen or CarPlay after marking it played keeps your new place, also while paused. A resume point is no longer lost when the app could not read saved progress at the moment you opened the episode.
+- **Clear message for unpaid archived episodes**: Playing or downloading an archived episode that is waiting for credits now says "Add credits to play archived episodes." with an Add Credits button, instead of asking you to check your connection. Download asks before it offers to add the show back. If the link runs out mid-play and the server asks for credits, the player keeps that message, and Play tries again from where you stopped. If credits are still due, the player shows that message again instead of a "Playing" notice. Playing an unpaid archived copy with nothing loaded, or trying it again, now shows the same message; another episode that is playing or paused stays as it was. An old refusal no longer pauses the episode you just started, and a restored episode keeps playing past 15 minutes when the Archive list on this device is out of date.
+
 ## [1.0.1] - 2026-12-10
 
 ### Added

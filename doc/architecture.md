@@ -109,7 +109,7 @@ screen ──> playEpisode(episodeId, options)            (usePineStore)
 
 A monotonic generation token (`audioController.getGeneration()`, `activePlaybackGen` in the store) drops events from superseded loads. When a stream fails, `archiveRecoveryKey()` (`archivePlayback.ts`) decides whether to retry once with a presigned Archive Mode URL from `usePineNotesStore.getState().getArchivedMediaUrl()`.
 
-Archive playback: a tap in the Archive view plays the library episode when it is still there. Otherwise `playArchivedEpisode()` adds a session-only episode under the pseudo show `archive-playback`. It has no database row, so it writes no position, stats or Notes, and it is never synced or listed. See [modules/notes.md](modules/notes.md).
+Archive playback: a tap in the Archive view plays the library episode when it is still there. Otherwise `playArchivedEpisode()` adds a session-only episode under the pseudo show `archive-playback`. It has no database row, so it writes no stats or Notes, and it is never synced or listed. Its position and played state go to a small map on this device (kv `archive_playback_progress_v1`, the newest 200), so a relaunch resumes it. See [modules/notes.md](modules/notes.md).
 
 ## Data flow: downloads
 

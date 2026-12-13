@@ -225,7 +225,7 @@ export interface NotesPricingInfo {
 
 export const DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH = 30_000;
 export const DEFAULT_ARCHIVE_USD_PER_GB_MONTH = 0.03;
-export const DEFAULT_ARCHIVE_GRACE_DAYS = 30;
+export const DEFAULT_ARCHIVE_GRACE_DAYS = 7;
 
 export const DEFAULT_NOTES_PRICING: NotesPricingInfo = {
   estPerHourAudioUsd: 0.028,
@@ -5033,7 +5033,8 @@ export interface ArchiveListResponse {
   earliestGraceUntilMs: number | null;
   standardUsdPerGbMonth: number;
   sharedUsdPerGbMonth: number;
-  graceDays: number;
+  /** The server's grace period in days; null when it sent none (pricing's value applies). */
+  graceDays: number | null;
 }
 
 export interface ArchiveStoreInput {
@@ -5208,6 +5209,15 @@ export function normalizeArchivedEpisodeItem(
   };
 }
 
+/** The grace period the server sent with the list, in whole days, or null when it sent none. */
+function listGraceDays(raw: Record<string, unknown>): number | null {
+  const pricing = raw.pricing && typeof raw.pricing === 'object' ? (raw.pricing as Record<string, unknown>) : {};
+  for (const value of [raw.graceDays, raw.archiveGraceDays, pricing.archiveGraceDays]) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return null;
+}
+
 export function normalizeArchiveListResponse(raw: Record<string, unknown>): ArchiveListResponse {
   const pricing = normalizePricing(raw.pricing ?? raw);
   const rawItems = Array.isArray(raw.items) ? raw.items : Array.isArray(raw.episodes) ? raw.episodes : [];
@@ -5243,7 +5253,7 @@ export function normalizeArchiveListResponse(raw: Record<string, unknown>): Arch
     sharedUsdPerGbMonth:
       finiteNonNeg(raw.sharedUsdPerGbMonth, pricing.archiveUsdPerGbMonth / 2) ||
       DEFAULT_ARCHIVE_USD_PER_GB_MONTH / 2,
-    graceDays: pricing.archiveGraceDays,
+    graceDays: listGraceDays(raw),
   };
 }
 

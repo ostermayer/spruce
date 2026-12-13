@@ -1,6 +1,6 @@
 # Module: playback
 
-Files: `src/engine/playback/audioController.ts`, `silenceTrimmer.ts`, `voiceBoost.ts`, `smartSkip.ts`, `chapterNavigation.ts`, `playerGestures.ts`, and the pure rule modules `queueSelection.ts`, `startPosition.ts`, `playbackTransitions.ts`, `playbackGuards.ts`, `volumeAdjustment.ts`.
+Files: `src/engine/playback/audioController.ts`, `silenceTrimmer.ts`, `voiceBoost.ts`, `smartSkip.ts`, `chapterNavigation.ts`, `playerGestures.ts`, and the pure rule modules `queueSelection.ts`, `startPosition.ts`, `heldEnd.ts`, `playbackTransitions.ts`, `playbackGuards.ts`, `volumeAdjustment.ts`.
 Native parts: `scripts/patch-expo-audio-voice-boost.js` (iOS tap DSP and Smart Speed meter) and `modules/pine-system-volume/` (see [native-modules.md](native-modules.md)).
 Orchestration: playback actions in `src/store/usePineStore.ts` (`playEpisode`, `playArchivedEpisode`, `togglePlayPause`, `seekToMs`, `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `setSmartSkipMode`, `setSleepTimer`, ...).
 
@@ -56,6 +56,20 @@ Store use: `editQueue(action)` applies an edit to Up Next and records it; `recor
 | `FINISHED_TAIL_MS` (10 s), `resolveResumePositionMs(episode)` | A played episode keeps its position (the mark-played threshold, for example 95%, is not "the end"). It restarts from 0 only within 10 s of its end or with an unknown duration. |
 | `SKIP_INTRO_END_GUARD_MS` (5 s), `resolveStartPositionMs({ episode, explicitStartMs, skipIntroSeconds })` | Explicit start wins. Skip Intro applies only to a fresh start and only when it leaves at least 5 s. Returns `{ startMs, skipIntroApplied }`. |
 | `correctSkipIntroStart(startMs, actualDurationMs)` | When Skip Intro was applied with an unknown duration, the real duration can show the episode is too short; returns 0 then. |
+| `PendingStart`, `pendingStartOf(gen, startMs)`, `settleStartPosition(pending, status, lastPositionMs)` | A load that starts past 0 reports an early position (0 while it prepares) until its seek lands. Until then the store uses the start for every save and commit, so a resume point is never erased. Nothing is pending for a start at 0. A status with no real position (not loaded, or with an error: an expired archive link reports 0) keeps the last live position, so a failing player never saves 0 over the listener's place. |
+| `pendingStartAfterSeek(pending, gen, playerLoaded, targetMs)` | The start to protect after a seek: none when the player has loaded and nothing is pending; otherwise the seek target. A seek made before the resume seek landed (whose native seek may have failed) stays pending until a status reaches it. |
+| `START_SEEK_TOLERANCE_MS` (2 s), `START_SEEK_FAILED_PROGRESS_MS` (5 s), `hasStartSeekLanded(startMs, status)` | Landed only on a loaded status without an error: at or past the start less 2 s, or steady playback (loaded, playing, not buffering) at 5 s or more while still short of the start, which means the native seek failed and real progress wins. "Playing" alone never counts: a Pause and Play while the stream prepares reports playing at 0. |
+
+The store protects the start of every load that commits a generation (`beginLoadAt`). A seek before the player has loaded, or before its start has landed, makes its target the new start (`seekPlayer`, `pendingStartAfterSeek`); a seek on a loaded player with nothing pending clears it. While a start is pending, the played threshold, Skip Outro and the Notes listening count wait for a real position.
+
+## Held end (`heldEnd.ts`, pure)
+
+| Export | Behavior |
+|---|---|
+| `HeldEnd`, `positionToSave(held, episodeId, positionMs, durationMs)` | A session-only archive stream marked played while loaded (Mark Played, Skip Outro, its end) is saved at its end: every save of that episode (a tick, a pause, the background, the commit when another play is refused or fails to load, the next switch) gets the end, not the player's position, also once the player was cleared. The end is the longest length known: at the mark (`HeldEnd.endMs`: the player's, the episode's, or the one saved on this device, since an expired link's error status reports none), reported by a status of the held episode since (`heldEndAfterStatus` raises `endMs`; a status with no length never lowers it), or passed in (the player's, else the episode's). The position at the mark is never taken for the end: with no length known at all, the player's position is saved until a status reports one. |
+| `HELD_END_JUMP_MS` (5 s), `LastStatus`, `heldEndAfterStatus(held, status, last, nowMs, appSeekMs)` | A seek from the lock screen or CarPlay reaches the player, not the store. A status of the held episode ends the hold when it jumped either way: more than 5 s past the farthest the player could have gone since the last status of the same load (its position plus the time since at `AUDIO_MAX_SPEED`, 2×, since statuses report the base rate and Smart Speed plays faster), or more than 5 s behind the last position (playback never moves back, and a stall or a pause the app did not see stays put). A status that landed where the app itself last seeked (a resume-back rewind, Smart Skip) keeps it. |
+
+A pending start cannot do this: real progress releases it, so the next playing tick would save the live position over the played mark and the stream would reopen mid-episode. The store sets `heldEnd` in `setEpisodePlayed` and clears it only for its own episode: on a listener seek (`seekToMs`, a Notes clip, or a jump seen in a status; `seekPlayer` records the app's own seeks as `lastAppSeek`), Mark Unplayed (single or bulk), a new play of that episode (`playEpisode`, once its load commits) or a recovery key change (`clearArchiveProgress`). A reload of the same episode (a dead link, a variant switch) keeps it, and its first status starts a new comparison (`lastStatus` is per load). A jump seen in a status saves the new place at once (`commitCurrentPositionToEpisodesList`), so a scrub while paused is not lost. `persistEpisodePosition` and `commitCurrentPositionToEpisodesList` apply it, whatever the player generation.
 
 ## Playback transitions (`playbackTransitions.ts`, pure)
 
@@ -174,7 +188,7 @@ The status listener in `usePineStore.ts`:
 - Smart Speed and the JS leveler run only on the audio backend. Video has neither.
 - The iOS patch fails the install loudly when an anchor no longer matches an `expo-audio` update; it never ships a half-patched file. See [native-modules.md](native-modules.md).
 - `pause()` resets the silence trimmer and restores the base rate, so a Smart Speed boost never sticks. `stopAndClear()` also resets the Voice Boost leveler.
-- Session-only archive episodes (see [notes.md](notes.md)) play like library episodes but write no stats, no position and no Notes capture.
+- Session-only archive episodes (see [notes.md](notes.md)) play like library episodes but write no stats and no Notes capture. Their position goes to the on-device archive progress map, not the episodes table (`persistEpisodePosition` in the store).
 
 ## Tests
 

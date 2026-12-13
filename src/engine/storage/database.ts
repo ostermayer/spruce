@@ -25,6 +25,7 @@ import {
   Podcast,
   SyncEpisodeAction,
 } from '../../models/types';
+import { parseStoredArchiveProgress, StoredArchiveProgress } from '../notes/archiveProgress';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
 import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
@@ -39,6 +40,7 @@ const GPODDER_PENDING_ADDS_KEY = 'gpodder_pending_adds';
 const SMART_SPEED_SAVED_KEY = 'smart_speed_saved_seconds';
 const CLOUD_BACKUP_META_KEY = 'cloud_backup_meta';
 const V4V_CHECK_CACHE_KEY = 'v4v_check_cache';
+const ARCHIVE_PLAYBACK_PROGRESS_KEY = 'archive_playback_progress_v1';
 const LOG_PRUNE_BATCH_SIZE = 25;
 
 export interface V4vCheckCache {
@@ -1810,6 +1812,26 @@ export const PineDatabase = {
       await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
         GPODDER_PENDING_ADDS_KEY,
         JSON.stringify({ identity: identityKey, urls }),
+      ]);
+    });
+  },
+
+  /** Resume points of archive streams, which have no episode row, with their wallet's tag. On this device only. */
+  async loadArchivePlaybackProgress(): Promise<StoredArchiveProgress> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      [ARCHIVE_PLAYBACK_PROGRESS_KEY]
+    );
+    return parseStoredArchiveProgress(safeJsonParse<unknown>(row?.value, {}), Date.now());
+  },
+
+  async saveArchivePlaybackProgress(progress: StoredArchiveProgress): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        ARCHIVE_PLAYBACK_PROGRESS_KEY,
+        JSON.stringify(progress),
       ]);
     });
   },

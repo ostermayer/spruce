@@ -67,7 +67,7 @@ Current defaults (2026-12-04). This table is the only doc that lists them:
 | `POST /api/notes/archive/store` | Bearer | 60/10 min | Archive Mode: store one shared copy. Body: `episodeKey`, `mediaUrl`, `feedUrl` + `guid` (the app sends them only for a public feed; a private feed sends `sourceHash` and, when the episode has a GUID, `episodeIdHash` instead, and is keyed by them and its audio address; see Episode keys), `podcastTitle`, `episodeTitle`, and optional details `publishedAtMs`, `durationMs` (older apps: `durationSec`), `artworkUrl` (see Archive details) |
 | `GET /api/notes/archive/list` | Bearer | 120/min | Archived items and renewals. Each item: `episodeKey`, titles, `sizeBytes`, `contentType`, `archivedAt`, `paidThroughMs`, `graceUntilMs`, `inGrace`, `isShared`, `monthlyCostMicros`, `monthlyCostUsd`, and the kept details `feedUrl`, `guid`, `publishedAtMs`, `durationMs`, `artworkUrl` when present |
 | `POST /api/notes/archive/remove` | Bearer | 120/min | Remove an archived item |
-| `POST /api/notes/archive/download-url` | Bearer | 300/5 min | 15-minute presigned URL |
+| `POST /api/notes/archive/download-url` | Bearer | 300/5 min | 15-minute presigned URL. An item in grace (unpaid) is refused with `402 ARCHIVE_PAYMENT_DUE` (`message`, `graceUntilMs`, `balanceMicros`, `requiredMicros`); the app then asks the listener to add credits |
 | `GET /api/notes/directory/search?q=&max=` | None | 120/min | Podcast Index `/search/byterm` |
 | `GET /api/notes/directory/trending?max=&cat=&lang=` | None | 120/min | Podcast Index `/podcasts/trending` |
 | `GET /api/notes/directory/byfeedurl?url=` | None | 120/min | Podcast Index `/podcasts/byfeedurl` |

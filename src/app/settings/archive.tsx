@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { RefreshControl, SectionList, StyleSheet, View } from 'react-native';
-import { router, useNavigation } from 'expo-router';
+import { router, useFocusEffect, useNavigation } from 'expo-router';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { ActionSheetModal, ActionSheetItem } from '../../components/DowncastUI';
@@ -26,7 +26,10 @@ import {
 type ArchiveListRef = SectionList<ArchivedEpisodeItem, ArchiveSection>;
 const JUMP_RETRY_MS = 120;
 
-/** Loads the notes wallet, then the archive list whenever there is a recovery key. */
+/**
+ * Loads the notes wallet, then the archive list whenever there is a recovery key. The list
+ * reloads on every visit, so a top-up made elsewhere clears stale grace warnings.
+ */
 function useArchiveLoader() {
   const initialized = usePineNotesStore((s) => s.initialized);
   const creditKey = usePineNotesStore((s) => s.wallet.creditKey);
@@ -35,9 +38,11 @@ function useArchiveLoader() {
   useEffect(() => {
     if (!initialized) usePineNotesStore.getState().initializeNotes().catch(() => {});
   }, [initialized]);
-  useEffect(() => {
-    if (initialized && creditKey) refreshArchiveList().catch(() => {});
-  }, [initialized, creditKey, refreshArchiveList]);
+  useFocusEffect(
+    useCallback(() => {
+      if (initialized && creditKey) refreshArchiveList().catch(() => {});
+    }, [initialized, creditKey, refreshArchiveList])
+  );
   const pullToRefresh = useCallback(() => {
     setPullRefreshing(true);
     refreshArchiveList()
