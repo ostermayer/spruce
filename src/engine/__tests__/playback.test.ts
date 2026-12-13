@@ -54,6 +54,7 @@ import {
   selectEpisodesForRetentionCleanup,
 } from '../downloads/retentionRules';
 import { CARPLAY_UP_NEXT_SOURCE, isCarPlayUpNextTap } from '../carplay/carplayModel';
+import { playsAppPickedEntry } from '../playback/advanceTarget';
 import {
   appendQueueEditLog,
   appendQueueEpisode,
@@ -1186,6 +1187,8 @@ describe('one cleanup per completion, and a re-check before an advance (round 3 
     placedByListener: false,
     looped: false,
     loopLists: true,
+    playlist: undefined,
+    nowMs: NOW,
   };
 
   it('starts the next episode only while nothing says otherwise', () => {
@@ -1362,6 +1365,8 @@ describe('advances check again before they commit (round 4 H2)', () => {
     placedByListener: false,
     looped: false,
     loopLists: true,
+    playlist: undefined,
+    nowMs: NOW,
   };
 
   it('stops an auto-advance when a duration sleep timer passed its deadline', () => {
@@ -1744,6 +1749,8 @@ describe('Next with nothing current, and an end-of-episode timer (round 5 I3, I1
       placedByListener: false,
       looped: false,
       loopLists: false,
+      playlist: undefined,
+      nowMs: NOW,
     };
     assert.equal(advanceStillWanted(check), false);
     assert.equal(advanceStillWanted({ ...check, episodeEndTimerArmed: false }), true);
@@ -2011,6 +2018,8 @@ describe('Notes taps, manual history, completion ends, fallback targets (round 7
       placedByListener: true,
       looped: false,
       loopLists: false,
+      playlist: undefined,
+      nowMs: NOW,
     };
     assert.equal(advanceStillWanted(auto), false);
   });
@@ -2554,9 +2563,9 @@ describe('Add to End, and cleanup of a replaced episode (rounds 11, 12)', () => 
   it('plays a played Starred entry when its turn comes after Add to End (I37)', () => {
     const starred = createBuiltInPlaylists().find((pl) => pl.id === 'pl_starred')!;
     const episodes = abc.map((ep) => ({ ...ep, isStarred: true, isPlayed: ep.id === 'B' }));
-    // Without a placement, a played entry of a smart playlist is passed over.
+    // Without a placement too: Starred takes played episodes, so B plays in order (round 21).
     const untouched = { ...fromEdit(episodes, starred, 'B'), queueIds: ['A', 'B', 'C'] };
-    assert.equal(resolveNextEpisode({ ...untouched, queueEdits: EMPTY_QUEUE_EDITS }).nextId, 'C');
+    assert.equal(resolveNextEpisode({ ...untouched, queueEdits: EMPTY_QUEUE_EDITS }).nextId, 'B');
     for (const priorityPlay of [true, false]) {
       const input = { ...fromEdit(episodes, starred, 'B'), priorityPlay };
       assert.equal(resolveNextEpisode(input).nextId, 'C');
@@ -3198,6 +3207,386 @@ describe('a longer player duration and passed Play Next pins (round 19 I49)', ()
     assert.deepEqual(returnPassedPins(queue, 'Y', noPins, all), queue);
     // A current episode outside the queue has no history.
     assert.deepEqual(returnPassedPins(queue, 'Q', placements, all), queue);
+  });
+});
+
+describe('passed Add to Queue entries and fallback ids from the queue (Gemini I50, I51)', () => {
+  const show = makePodcast({ id: 'show' });
+  const other = makePodcast({ id: 'other' });
+  const unplayed = createBuiltInPlaylists().find((pl) => pl.id === UNPLAYED_PLAYLIST_ID)!;
+  const appendedZ = { ...EMPTY_QUEUE_EDITS, appendedIds: ['Z'] };
+  // Add to Queue Z, then W; the listener tapped W in Up Next (its placement is consumed), and
+  // W has just ended.
+  const neon: NextEpisodeInput = {
+    currentEpisodeId: 'W',
+    queueIds: ['A', 'B', 'Z', 'W'],
+    queueEdits: appendedZ,
+    activePlaylist: unplayed,
+    episodes: [
+      makeEpisode({ id: 'A', podcastId: 'show', pubDate: NOW - 4 * MIN, positionMs: MIN }),
+      makeEpisode({ id: 'B', podcastId: 'show', pubDate: NOW - 3 * MIN }),
+      makeEpisode({ id: 'Z', podcastId: 'show', pubDate: NOW - 2 * MIN }),
+      makeEpisode({ id: 'W', podcastId: 'show', pubDate: NOW - MIN, isPlayed: true }),
+    ],
+    podcastsById: { show },
+    priorityPlay: true,
+    allowLoop: false,
+    nowMs: NOW,
+  };
+  /** The queue after W ends, and the same refresh run again on it. */
+  const twice = (input: NextEpisodeInput) => {
+    const first = resolveNextEpisode(input);
+    const again = resolveNextEpisode({ ...input, queueIds: first.queueIds });
+    return { first, again };
+  };
+
+  it('plays a passed Add to Queue entry after the current one under Priority Play (I50)', () => {
+    const { first, again } = twice(neon);
+    assert.equal(first.nextId, 'Z');
+    assert.deepEqual(first.queueIds.slice(-2), ['W', 'Z']);
+    assert.deepEqual(again.queueIds, first.queueIds);
+  });
+
+  it('plays it in a plain show queue too (I50)', () => {
+    const plain = { ...neon, activePlaylist: undefined, priorityPlay: false };
+    const { first, again } = twice(plain);
+    assert.equal(first.nextId, 'Z');
+    assert.deepEqual(first.queueIds, ['A', 'B', 'W', 'Z']);
+    assert.deepEqual(again.queueIds, first.queueIds);
+  });
+
+  it('puts passed pins before the trailing Add to Queue block, passed ones last (I50)', () => {
+    const placements = { playNext: new Set(['X']), appended: new Set(['Z', 'V']) };
+    const queue = ['A', 'X', 'Z', 'Y', 'D', 'V'];
+    const returned = returnPassedPins(queue, 'Y', placements, () => true);
+    assert.deepEqual(returned, ['A', 'Y', 'D', 'X', 'V', 'Z']);
+    assert.deepEqual(returnPassedPins(returned, 'Y', placements, () => true), returned);
+    // The same through the plain queue: D is next, then X, V and Z.
+    const edits = { ...EMPTY_QUEUE_EDITS, pinnedIds: ['X'], appendedIds: ['Z', 'V'] };
+    const plain: NextEpisodeInput = {
+      ...neon,
+      currentEpisodeId: 'Y',
+      queueIds: queue,
+      queueEdits: edits,
+      activePlaylist: undefined,
+      priorityPlay: false,
+      episodes: ['A', 'X', 'Z', 'Y', 'D', 'V'].map((id) => makeEpisode({ id, podcastId: 'show' })),
+    };
+    const { first, again } = twice(plain);
+    assert.deepEqual([first.nextId, first.queueIds], ['D', returned]);
+    assert.deepEqual(again.queueIds, returned);
+  });
+
+  it('leaves a removed entry out (I50)', () => {
+    const removed = { ...neon, queueEdits: removeQueueEpisode(appendedZ, 'Z') };
+    const pick = resolveNextEpisode(removed);
+    assert.equal(pick.nextId, null);
+    assert.ok(!pick.queueIds.includes('Z'));
+    const placements = { playNext: new Set<string>(), appended: new Set(['Z']) };
+    const queue = ['A', 'Z', 'W'];
+    assert.deepEqual(returnPassedPins(queue, 'W', placements, (id) => id !== 'Z'), queue);
+  });
+
+  // A show sorted newest first: E2 and E1 unplayed, nothing else; the listener starts at E1.
+  const e1 = makeEpisode({ id: 'E1', podcastId: 'show', pubDate: NOW - MIN });
+  const e2 = makeEpisode({ id: 'E2', podcastId: 'show', pubDate: NOW });
+  const looping: NextEpisodeInput = {
+    currentEpisodeId: 'E1',
+    queueIds: ['E2', 'E1'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: undefined,
+    episodes: [e2, { ...e1, isPlayed: true }],
+    podcastsById: { show, other },
+    priorityPlay: false,
+    allowLoop: true,
+    loopLists: true,
+    nowMs: NOW,
+  };
+  const context = { playlists: createBuiltInPlaylists() };
+  const played = (ids: string[]) =>
+    looping.episodes.map((ep) => (ids.includes(ep.id) ? { ...ep, isPlayed: true } : ep));
+
+  it('keeps a show looping when the fallback picks an entry from its history (I51)', () => {
+    const afterE1 = resolveContinuousNext(looping, context);
+    assert.equal(afterE1.nextId, 'E2');
+    assert.equal(afterE1.source, 'unplayed_fallback');
+    assert.deepEqual(afterE1.appendedIds, []);
+    const run = { ...looping, queueIds: afterE1.queueIds, episodes: played(['E1', 'E2']) };
+    const unplayedOnlyIds = new Set(afterE1.appendedIds);
+    // E2 ends: Loop Lists wraps to E1.
+    const fromE2 = { ...run, currentEpisodeId: 'E2', unplayedOnlyIds };
+    const wrap = resolveContinuousNext(fromE2, context);
+    assert.deepEqual([wrap.nextId, wrap.looped], ['E1', true]);
+    // E1 ends in the wrapped queue: E2 plays again (before Gemini I51, playback stopped).
+    const wrapped = { ...run, wrapped: true, unplayedOnlyIds };
+    const again = resolveContinuousNext({ ...wrapped, currentEpisodeId: 'E1' }, context);
+    assert.equal(again.nextId, 'E2');
+    const next = resolveContinuousNext({ ...wrapped, currentEpisodeId: 'E2' }, context);
+    assert.equal(next.nextId, 'E1');
+  });
+
+  it('marks only the new ids of a mixed snapshot as appended (I51)', () => {
+    const o1 = makeEpisode({ id: 'O1', podcastId: 'other', pubDate: NOW - 2 * MIN });
+    const mixed = { ...looping, episodes: [...looping.episodes, o1] };
+    const pick = resolveContinuousNext(mixed, context);
+    assert.equal(pick.nextId, 'E2');
+    assert.deepEqual(pick.appendedIds, ['O1']);
+    assert.deepEqual(pick.queueIds, ['E1', 'E2', 'O1']);
+  });
+
+  it('never replays a fallback entry from another show in a loop (round 10 rule)', () => {
+    const o1 = makeEpisode({ id: 'O1', podcastId: 'other', pubDate: NOW - 2 * MIN });
+    const allPlayed = [...looping.episodes, o1].map((ep) => ({ ...ep, isPlayed: true }));
+    const run: NextEpisodeInput = {
+      ...looping,
+      queueIds: ['E1', 'E2', 'O1'],
+      episodes: allPlayed,
+      unplayedOnlyIds: new Set(['O1']),
+    };
+    const steps: (string | null)[] = [];
+    let current = 'O1';
+    let wrapped = false;
+    for (let i = 0; i < 4; i++) {
+      const pick = resolveContinuousNext({ ...run, currentEpisodeId: current, wrapped }, context);
+      steps.push(pick.nextId);
+      if (!pick.nextId) break;
+      wrapped = wrapped || pick.looped;
+      current = pick.nextId;
+    }
+    assert.deepEqual(steps, ['E1', 'E2', 'E1', 'E2']);
+  });
+});
+
+describe('played entries of smart lists, passed placements of manual lists (round 21)', () => {
+  const show = makePodcast({ id: 'show' });
+  const builtIn = (id: string) => createBuiltInPlaylists().find((pl) => pl.id === id)!;
+  const unplayedList = builtIn(UNPLAYED_PLAYLIST_ID);
+  const starred = builtIn('pl_starred');
+  const playedList: Playlist = {
+    ...unplayedList,
+    id: 'pl_played',
+    name: 'Played',
+    isBuiltIn: false,
+    rules: { ...DEFAULT_SMART_RULES, playStatus: 'played' },
+  };
+  // A, B, C newest first, all played.
+  const abc = ['A', 'B', 'C'].map((id, i) =>
+    makeEpisode({ id, podcastId: 'show', pubDate: NOW - i * MIN, isPlayed: true, isStarred: true })
+  );
+  const onList = (playlist: Playlist | undefined, episodes: Episode[]): NextEpisodeInput => ({
+    currentEpisodeId: 'A',
+    queueIds: ['A', 'B', 'C'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: playlist,
+    episodes,
+    podcastsById: { show },
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  });
+  /** The check while the advance to `next` loads, on `playlist`. */
+  const stillWanted = (next: Episode, playlist: Playlist | undefined) =>
+    advanceStillWanted({
+      next,
+      showSubscribed: true,
+      removed: false,
+      fromFallback: false,
+      listenerActed: false,
+      continuousPlay: true,
+      sleepTimerExpired: false,
+      episodeEndTimerArmed: false,
+      placedByListener: false,
+      looped: false,
+      loopLists: false,
+      playlist,
+      nowMs: NOW,
+    });
+
+  it('advances through a played smart list, and the load check agrees (I52)', () => {
+    for (const priorityPlay of [false, true]) {
+      const input = { ...onList(playedList, abc), priorityPlay };
+      assert.equal(resolveNextEpisode(input).nextId, 'B');
+      // Next from B plays the following one too.
+      assert.equal(resolveNextEpisode({ ...input, currentEpisodeId: 'B' }).nextId, 'C');
+    }
+    assert.equal(stillWanted(abc[1], playedList), true);
+  });
+
+  it('plays a played next entry of Starred (I52)', () => {
+    assert.equal(resolveNextEpisode(onList(starred, abc)).nextId, 'B');
+    assert.equal(stillWanted(abc[1], starred), true);
+  });
+
+  it('still passes a played entry of an unplayed list or a show queue (I52)', () => {
+    const mixed = abc.map((ep) => (ep.id === 'C' ? { ...ep, isPlayed: false } : ep));
+    assert.equal(resolveNextEpisode(onList(unplayedList, mixed)).nextId, 'C');
+    assert.equal(stillWanted(abc[1], unplayedList), false);
+    assert.equal(resolveNextEpisode(onList(undefined, mixed)).nextId, 'C');
+    assert.equal(stillWanted(abc[1], undefined), false);
+    // Nor does the fallback's entry or an archived one play, whatever the list.
+    const fromFallback = { playlist: starred, unplayedOnly: true, nowMs: NOW };
+    assert.equal(playsAppPickedEntry(abc[1], fromFallback), false);
+    const archived = { ...abc[1], isArchived: true };
+    const onStarred = { playlist: starred, unplayedOnly: false, nowMs: NOW };
+    assert.equal(playsAppPickedEntry(archived, onStarred), false);
+  });
+
+  it('shares one rule between selection and both load checks (store)', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
+    const store = read('src/store/usePineStore.ts');
+    const wantedNow = store.slice(store.indexOf('const advanceWantedNow = ('));
+    assert.ok(wantedNow.slice(0, 1200).includes('playlist: livePlaylist(state),'));
+    assert.ok(wantedNow.slice(0, 1300).includes('nowMs: Date.now(),'));
+    const selection = read('src/engine/playback/queueSelection.ts');
+    const list = '{ playlist: input.activePlaylist, unplayedOnly, nowMs: input.nowMs }';
+    assert.ok(selection.includes(list));
+    assert.ok(selection.includes('return playsAppPickedEntry(episode, list);'));
+    const transitions = read('src/engine/playback/playbackTransitions.ts');
+    const check = 'playsAppPickedEntry(next, { playlist, unplayedOnly: fromFallback, nowMs })';
+    assert.ok(transitions.includes(check));
+  });
+
+  // A manual playlist [A, W, V] with Priority Play; A plays.
+  const awv = ['A', 'W', 'V', 'Z', 'Q'].map((id) => makeEpisode({ id, podcastId: 'show' }));
+  const manual = makeManualPlaylist(['A', 'W', 'V']);
+  const addToEnd = (id: string): QueueEditAction => ({ kind: 'add_to_end', episodeId: id });
+  /** Add the external Z to the end, move W and V to the end, then tap W in Up Next. */
+  const codexCase = () => {
+    let queue = ['A', 'W', 'V'];
+    let edits = EMPTY_QUEUE_EDITS;
+    for (const id of ['Z', 'W', 'V']) {
+      const edited = applyQueueEdit(queue, 'A', edits, addToEnd(id));
+      queue = edited.queue;
+      edits = edited.edits;
+    }
+    assert.deepEqual(queue, ['A', 'Z', 'W', 'V']);
+    return { queue, edits: consumePinnedEpisode(edits, 'W') };
+  };
+  const ended = (played: string[]) =>
+    awv.map((ep) => (played.includes(ep.id) ? { ...ep, isPlayed: true } : ep));
+
+  it('brings back a passed external Add to Queue entry of a manual playlist (I53)', () => {
+    const { queue, edits } = codexCase();
+    const afterW: NextEpisodeInput = {
+      currentEpisodeId: 'W',
+      queueIds: queue,
+      queueEdits: edits,
+      activePlaylist: manual,
+      episodes: ended(['W']),
+      podcastsById: { show },
+      priorityPlay: true,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    const pickW = resolveNextEpisode(afterW);
+    assert.deepEqual([pickW.nextId, pickW.queueIds], ['V', ['A', 'W', 'V', 'Z']]);
+    // V ends: Z plays, also once the listener added Z to the playlist meanwhile.
+    const afterV = {
+      ...afterW,
+      currentEpisodeId: 'V',
+      queueIds: pickW.queueIds,
+      queueEdits: consumePinnedEpisode(edits, 'V'),
+      episodes: ended(['W', 'V']),
+    };
+    assert.equal(resolveNextEpisode(afterV).nextId, 'Z');
+    const withZ = { ...afterV, activePlaylist: makeManualPlaylist(['A', 'W', 'V', 'Z']) };
+    assert.equal(resolveNextEpisode(withZ).nextId, 'Z');
+  });
+
+  it('still drops an external entry with no placement from the history (I53)', () => {
+    const input: NextEpisodeInput = {
+      currentEpisodeId: 'W',
+      queueIds: ['A', 'Q', 'W', 'V'],
+      queueEdits: EMPTY_QUEUE_EDITS,
+      activePlaylist: manual,
+      episodes: ended(['W']),
+      podcastsById: { show },
+      priorityPlay: true,
+      allowLoop: false,
+      nowMs: NOW,
+    };
+    const pick = resolveNextEpisode(input);
+    assert.deepEqual([pick.nextId, pick.queueIds], ['V', ['A', 'W', 'V']]);
+  });
+});
+
+describe('a played entry plays only while it matches the whole smart list (round 22 I54)', () => {
+  const show = makePodcast({ id: 'show' });
+  const starred = createBuiltInPlaylists().find((pl) => pl.id === 'pl_starred')!;
+  const smartList = (rules: Partial<Playlist['rules']>): Playlist => ({
+    ...starred,
+    id: 'pl_custom',
+    isBuiltIn: false,
+    rules: { ...DEFAULT_SMART_RULES, ...rules },
+  });
+  // A, B, C newest first; A plays.
+  const abc = (overrides: Record<string, Partial<Episode>>) =>
+    ['A', 'B', 'C'].map((id, i) =>
+      makeEpisode({ id, podcastId: 'show', pubDate: NOW - i * MIN, ...overrides[id] })
+    );
+  const onList = (playlist: Playlist, episodes: Episode[]): NextEpisodeInput => ({
+    currentEpisodeId: 'A',
+    queueIds: ['A', 'B', 'C'],
+    queueEdits: EMPTY_QUEUE_EDITS,
+    activePlaylist: playlist,
+    episodes,
+    podcastsById: { show },
+    priorityPlay: false,
+    allowLoop: false,
+    nowMs: NOW,
+  });
+  const stillWanted = (next: Episode, playlist: Playlist) =>
+    advanceStillWanted({
+      next,
+      showSubscribed: true,
+      removed: false,
+      fromFallback: false,
+      listenerActed: false,
+      continuousPlay: true,
+      sleepTimerExpired: false,
+      episodeEndTimerArmed: false,
+      placedByListener: false,
+      looped: false,
+      loopLists: true,
+      playlist,
+      nowMs: NOW,
+    });
+
+  it('passes over a played entry unstarred while A plays (Priority Play, Loop Lists)', () => {
+    const episodes = abc({
+      A: { isStarred: true },
+      B: { isPlayed: true, isStarred: false },
+      C: { isStarred: true },
+    });
+    const input = { ...onList(starred, episodes), priorityPlay: true, loopLists: true };
+    // The refresh keeps B as a loop leaver, but it no longer matches Starred.
+    assert.ok(resolveNextEpisode(input).queueIds.includes('B'));
+    assert.equal(resolveNextEpisode(input).nextId, 'C');
+    assert.equal(resolveNextEpisode({ ...input, allowLoop: true }).nextId, 'C');
+    assert.equal(stillWanted(episodes[1], starred), false);
+    // Still starred, B plays (round 21).
+    const kept = episodes.map((ep) => (ep.id === 'B' ? { ...ep, isStarred: true } : ep));
+    assert.equal(resolveNextEpisode({ ...input, episodes: kept }).nextId, 'B');
+  });
+
+  it('passes over a played entry whose download was deleted on a played + downloaded list', () => {
+    const list = smartList({ playStatus: 'played', downloadStatus: 'downloaded' });
+    const downloaded = { isPlayed: true, downloadStatus: 'downloaded' as const };
+    const episodes = abc({ A: downloaded, B: { isPlayed: true }, C: downloaded });
+    assert.equal(resolveNextEpisode(onList(list, episodes)).nextId, 'C');
+    assert.equal(stillWanted(episodes[1], list), false);
+  });
+
+  it('plays a played, starred entry of an "unplayed OR starred" list', () => {
+    const list = smartList({ matchMode: 'any', playStatus: 'unplayed', starred: 'starred' });
+    const episodes = abc({ B: { isPlayed: true, isStarred: true }, C: { isPlayed: true } });
+    assert.equal(resolveNextEpisode(onList(list, episodes)).nextId, 'B');
+    assert.equal(stillWanted(episodes[1], list), true);
+    // A played entry without the star matches neither rule: it is passed over.
+    assert.equal(stillWanted(episodes[2], list), false);
+    const fromB = { ...onList(list, episodes), currentEpisodeId: 'B' };
+    assert.equal(resolveNextEpisode(fromB).nextId, null);
   });
 });
 

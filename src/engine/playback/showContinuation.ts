@@ -10,7 +10,7 @@
  * Product rule (ADR-038): the queue's own next episode (Play Next pins, then position) comes
  * first, then Unplayed, then Loop Lists (the next entry by position, played or not), then
  * stop. Unplayed comes before Loop Lists so a listener who finishes a show hears new episodes
- * before old ones repeat.
+ * before old ones repeat. A queue that has wrapped keeps looping until a new queue starts.
  * Zero React Native / Expo imports so the rule stays unit-testable in Node.
  */
 
@@ -21,7 +21,7 @@ import {
   sortByPriorityThenNewest,
   UNPLAYED_PLAYLIST_ID,
 } from '../playlists/smartPlaylistEngine';
-import { isFallbackTarget } from './playbackTransitions';
+import { isFallbackTarget } from './advanceTarget';
 import { NextEpisodeInput, NextEpisodeSelection, resolveNextEpisode } from './queueSelection';
 
 // Defined with the built-in playlists: smartPlaylistEngine importing it from here would be a cycle.
@@ -33,7 +33,7 @@ export const MAX_UNPLAYED_SNAPSHOT = 200;
 export interface ContinuousNextSelection extends NextEpisodeSelection {
   /** Set only when the episode comes from the Unplayed fallback, not from the queue. */
   source?: 'unplayed_fallback';
-  /** The snapshot the fallback appended, its pick first. */
+  /** The snapshot entries the fallback brought in; ids the queue already held are left out. */
   appendedIds?: string[];
 }
 
@@ -109,12 +109,15 @@ function resolveUnplayedFallback(
   // Appended after the history, so the next step by position follows the snapshot. A fresh
   // id still in the history (never reached) moves, so the queue holds each id once.
   const freshSet = new Set(fresh);
+  // An id the queue already held is the list's own entry, not the fallback's: it stays
+  // loopable (Gemini I51). The fallback's own pick is still checked at commit by its source.
+  const inQueue = new Set(queue);
   return {
     nextId: fresh[0],
     queueIds: [...queue.filter((id) => !freshSet.has(id)), ...fresh],
     looped: false,
     source: 'unplayed_fallback',
-    appendedIds: fresh,
+    appendedIds: fresh.filter((id) => !inQueue.has(id)),
   };
 }
 

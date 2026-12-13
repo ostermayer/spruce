@@ -6,7 +6,8 @@
  * Zero React Native / Expo imports so every rule stays unit-testable in Node.
  */
 
-import { DownloadStatus, Episode } from '../../models/types';
+import { DownloadStatus, Episode, Playlist } from '../../models/types';
+import { isFallbackTarget, playsAppPickedEntry } from './advanceTarget';
 
 /** A pause shorter than this resumes in place; a longer one rewinds by Resume-Back. */
 export const RESUME_BACK_MIN_PAUSE_MS = 5_000;
@@ -249,11 +250,6 @@ export interface AdvanceTarget {
   fromFallback: boolean;
 }
 
-/** The Unplayed fallback plays only episodes still unplayed and not archived. */
-export function isFallbackTarget(episode: Pick<Episode, 'isPlayed' | 'isArchived'>): boolean {
-  return !episode.isPlayed && !episode.isArchived;
-}
-
 /**
  * An explicit Next still loading goes on while its target is still there (in the library,
  * subscribed, not removed) and the listener has not paused or sought since. A target the
@@ -279,14 +275,16 @@ export interface AutoAdvanceCheck extends AdvanceTarget {
   /** The step wraps or replays the list under Loop Lists. */
   looped: boolean;
   loopLists: boolean;
+  playlist: Playlist | undefined;
+  nowMs: number;
 }
 
 /**
  * An auto-advance still loading starts only if nothing since the episode end says otherwise:
  * no reason that stops an explicit Next, Continuous Play still on, no sleep timer past its
  * deadline or set to stop at the episode end, and Loop Lists still on for a loop step. A
- * played or archived next episode plays only when the listener placed it; Loop Lists may
- * replay a played one, never an archived one.
+ * placement always plays; a loop step never an archived one; any other step as selection
+ * decided (`playsAppPickedEntry`, round 21).
  */
 export function advanceStillWanted(params: AutoAdvanceCheck): boolean {
   const { next } = params;
@@ -296,5 +294,7 @@ export function advanceStillWanted(params: AutoAdvanceCheck): boolean {
   }
   if (params.looped && !params.loopLists) return false;
   if (params.placedByListener) return true;
-  return !next.isArchived && (params.looped || !next.isPlayed);
+  if (params.looped) return !next.isArchived;
+  const { playlist, fromFallback, nowMs } = params;
+  return playsAppPickedEntry(next, { playlist, unplayedOnly: fromFallback, nowMs });
 }
