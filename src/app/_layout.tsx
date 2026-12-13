@@ -17,11 +17,11 @@ import { Stack, router, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { usePineStore } from '../store/usePineStore';
 import { usePineNotesStore } from '../engine/notes/notesService';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
-import { MiniPlayerBar } from '../components/MiniPlayerBar';
+import { renderDetailScreenLayout } from '../components/DetailMiniPlayer';
 import { safeDecodeParam } from '../engine/utils/formatters';
 import { countsAsUnplayed, getBacklogIndex } from '../engine/library/backlog';
 import {
@@ -284,43 +284,6 @@ function handleCustomSchemeLink(url: string) {
   } catch {
     // Ignore malformed URLs
   }
-}
-
-/**
- * Keeps Downcast's MiniPlayerBar visible even on pushed detail screens
- * (`podcast/[id]`, `playlist/[id]`, `episode/[id]`, `downloads`, `settings/*`).
- * Hidden on tab screens (which render MiniPlayerBar right above the tab bar) and modals.
- */
-function DetailStackMiniPlayer() {
-  const segments = useSegments();
-  const insets = useSafeAreaInsets();
-  const theme = usePineTheme(usePineStore((s) => s.settings.theme));
-  const hasEpisode = usePineStore((s) => Boolean(s.playback.currentEpisodeId));
-
-  if (!hasEpisode) return null;
-
-  const segList = segments as string[];
-  const rootSeg = segList[0];
-  const secondSeg = segList[1];
-  const thirdSeg = segList[2];
-  const isTabScreen = !rootSeg || rootSeg === 'index' || rootSeg === '(tabs)';
-  const isModalScreen =
-    rootSeg === 'player' ||
-    (rootSeg === 'playlist' && secondSeg === 'editor') ||
-    (rootSeg === 'note' && thirdSeg === 'edit');
-
-  if (isTabScreen || isModalScreen) return null;
-
-  return (
-    <View
-      style={{
-        backgroundColor: theme.colors.surfaceElevated,
-        paddingBottom: insets.bottom,
-      }}
-    >
-      <MiniPlayerBar />
-    </View>
-  );
 }
 
 export default function RootLayout() {
@@ -821,117 +784,115 @@ export default function RootLayout() {
       <SafeAreaProvider>
         <StatusBar style={theme.isDark ? 'light' : 'dark'} />
         <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
-          <View style={{ flex: 1 }}>
-            <Stack screenOptions={headerOpts}>
-              <Stack.Screen
-                name="index"
-                options={{ headerShown: false, animation: 'none' }}
-              />
-              <Stack.Screen
-                name="(tabs)"
-                options={{ headerShown: false, title: 'Back' }}
-              />
-              <Stack.Screen
-                name="player"
-                options={{
-                  headerShown: false,
-                  presentation: 'fullScreenModal',
-                  animation: launchRouteReady ? 'slide_from_bottom' : 'none',
-                  // On iOS a full-screen modal's own view controller sets the status bar, so
-                  // expo-status-bar (root controller) cannot lighten it over the dark player.
-                  // Dismissing the modal hands control back, restoring the previous style.
-                  statusBarStyle: 'light',
-                }}
-              />
-              <Stack.Screen
-                name="podcast/[id]"
-                options={{ title: 'Podcast', headerBackTitle: 'Podcasts' }}
-              />
-              <Stack.Screen
-                name="podcast/[id]/settings"
-                options={{ title: 'Podcast Settings', headerBackTitle: 'Podcast' }}
-              />
-              <Stack.Screen
-                name="episode/[id]"
-                options={{ title: 'Episode', headerBackTitle: 'Back' }}
-              />
-              <Stack.Screen
-                name="note/[id]"
-                options={{ title: 'Episode Note', headerBackTitle: 'Notes' }}
-              />
-              <Stack.Screen
-                name="note/[id]/edit"
-                options={{ title: 'My Notes', presentation: 'modal' }}
-              />
-              <Stack.Screen
-                name="playlist/[id]"
-                options={{
-                  title: 'Playlist',
-                  headerBackTitle: 'Playlists',
-                  animation: launchRouteReady ? 'default' : 'none',
-                }}
-              />
-              <Stack.Screen
-                name="playlist/editor"
-                options={{
-                  title: 'Edit Playlist',
-                  presentation: 'modal',
-                }}
-              />
-              <Stack.Screen
-                name="storage"
-                options={{ title: 'Offline Storage', headerBackTitle: 'Back' }}
-              />
-              <Stack.Screen
-                name="credits"
-                options={{ title: 'Credits & Spending', headerBackTitle: 'Back' }}
-              />
-              <Stack.Screen
-                name="settings/global"
-                options={{ title: 'Settings', headerBackTitle: 'More' }}
-              />
-              <Stack.Screen
-                name="settings/appearance"
-                options={{ title: 'Appearance & Style', headerBackTitle: 'More' }}
-              />
-              <Stack.Screen
-                name="settings/notes"
-                options={{ title: 'Notes & Transcripts', headerBackTitle: 'Back' }}
-              />
-              <Stack.Screen
-                name="settings/archive"
-                options={{ title: 'Archive', headerBackTitle: 'Back' }}
-              />
-              <Stack.Screen
-                name="settings/tools"
-                options={{ title: 'Tools', headerBackTitle: 'More' }}
-              />
-              <Stack.Screen
-                name="settings/backup"
-                options={{
-                  title: Platform.OS === 'ios' ? 'iCloud Backup' : 'Google Backup',
-                  headerBackTitle: 'More',
-                }}
-              />
-              <Stack.Screen
-                name="settings/sync"
-                options={{ title: 'Device Sync', headerBackTitle: 'More' }}
-              />
-              <Stack.Screen
-                name="settings/shortcuts"
-                options={{ title: SHORTCUTS_SCREEN_TITLE, headerBackTitle: 'More' }}
-              />
-              <Stack.Screen
-                name="settings/stats"
-                options={{ title: 'Listening Statistics', headerBackTitle: 'Tools' }}
-              />
-              <Stack.Screen
-                name="settings/about"
-                options={{ title: 'Help & Feedback', headerBackTitle: 'More' }}
-              />
-            </Stack>
-          </View>
-          <DetailStackMiniPlayer />
+          {/* A pushed detail screen renders its own now-playing bar, so the bar moves with it. */}
+          <Stack screenOptions={headerOpts} screenLayout={renderDetailScreenLayout}>
+            <Stack.Screen
+              name="index"
+              options={{ headerShown: false, animation: 'none' }}
+            />
+            <Stack.Screen
+              name="(tabs)"
+              options={{ headerShown: false, title: 'Back' }}
+            />
+            <Stack.Screen
+              name="player"
+              options={{
+                headerShown: false,
+                presentation: 'fullScreenModal',
+                animation: launchRouteReady ? 'slide_from_bottom' : 'none',
+                // On iOS a full-screen modal's own view controller sets the status bar, so
+                // expo-status-bar (root controller) cannot lighten it over the dark player.
+                // Dismissing the modal hands control back, restoring the previous style.
+                statusBarStyle: 'light',
+              }}
+            />
+            <Stack.Screen
+              name="podcast/[id]"
+              options={{ title: 'Podcast', headerBackTitle: 'Podcasts' }}
+            />
+            <Stack.Screen
+              name="podcast/[id]/settings"
+              options={{ title: 'Podcast Settings', headerBackTitle: 'Podcast' }}
+            />
+            <Stack.Screen
+              name="episode/[id]"
+              options={{ title: 'Episode', headerBackTitle: 'Back' }}
+            />
+            <Stack.Screen
+              name="note/[id]"
+              options={{ title: 'Episode Note', headerBackTitle: 'Notes' }}
+            />
+            <Stack.Screen
+              name="note/[id]/edit"
+              options={{ title: 'My Notes', presentation: 'modal' }}
+            />
+            <Stack.Screen
+              name="playlist/[id]"
+              options={{
+                title: 'Playlist',
+                headerBackTitle: 'Playlists',
+                animation: launchRouteReady ? 'default' : 'none',
+              }}
+            />
+            <Stack.Screen
+              name="playlist/editor"
+              options={{
+                title: 'Edit Playlist',
+                presentation: 'modal',
+              }}
+            />
+            <Stack.Screen
+              name="storage"
+              options={{ title: 'Offline Storage', headerBackTitle: 'Back' }}
+            />
+            <Stack.Screen
+              name="credits"
+              options={{ title: 'Credits & Spending', headerBackTitle: 'Back' }}
+            />
+            <Stack.Screen
+              name="settings/global"
+              options={{ title: 'Settings', headerBackTitle: 'More' }}
+            />
+            <Stack.Screen
+              name="settings/appearance"
+              options={{ title: 'Appearance & Style', headerBackTitle: 'More' }}
+            />
+            <Stack.Screen
+              name="settings/notes"
+              options={{ title: 'Notes & Transcripts', headerBackTitle: 'Back' }}
+            />
+            <Stack.Screen
+              name="settings/archive"
+              options={{ title: 'Archive', headerBackTitle: 'Back' }}
+            />
+            <Stack.Screen
+              name="settings/tools"
+              options={{ title: 'Tools', headerBackTitle: 'More' }}
+            />
+            <Stack.Screen
+              name="settings/backup"
+              options={{
+                title: Platform.OS === 'ios' ? 'iCloud Backup' : 'Google Backup',
+                headerBackTitle: 'More',
+              }}
+            />
+            <Stack.Screen
+              name="settings/sync"
+              options={{ title: 'Device Sync', headerBackTitle: 'More' }}
+            />
+            <Stack.Screen
+              name="settings/shortcuts"
+              options={{ title: SHORTCUTS_SCREEN_TITLE, headerBackTitle: 'More' }}
+            />
+            <Stack.Screen
+              name="settings/stats"
+              options={{ title: 'Listening Statistics', headerBackTitle: 'Tools' }}
+            />
+            <Stack.Screen
+              name="settings/about"
+              options={{ title: 'Help & Feedback', headerBackTitle: 'More' }}
+            />
+          </Stack>
           <DismissUndoHud />
         </View>
 

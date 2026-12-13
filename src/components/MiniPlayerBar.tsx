@@ -148,8 +148,9 @@ const MiniPlayerSubtitle = React.memo(function MiniPlayerSubtitle({
 });
 
 /**
- * Persistent Mini-Player docked directly above the bottom tab bar or detail stack bottom.
- * Pass `active={false}` when occluded (e.g. TabsLayout behind a pushed stack or `/player`)
+ * Persistent Mini-Player docked directly above the tab bar, or inside a pushed detail screen
+ * (see `DetailMiniPlayer`): on its bottom edge, or directly above its own bottom toolbar.
+ * Pass `active={false}` when occluded (e.g. TabsLayout behind a pushed screen or `/player`)
  * to freeze tick selectors while keeping geometry stable with zero layout jump.
  */
 export const MiniPlayerBar = React.memo(function MiniPlayerBar({
@@ -187,6 +188,10 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
 
   return (
     <View
+      // A covered bar stays mounted but hidden from VoiceOver and TalkBack, so assistive tech
+      // never finds two now-playing bars (the tabs' bar under a pushed screen's own bar).
+      accessibilityElementsHidden={!active}
+      importantForAccessibility={active ? 'auto' : 'no-hide-descendants'}
       style={[
         styles.wrapper,
         {

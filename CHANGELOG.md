@@ -5,6 +5,12 @@ All notable changes to **Spruce** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Now-playing bar**: The now-playing bar no longer shows twice when you go back from a playlist or show, and it now sits above a screen's bottom toolbar, as it does above the tab bar.
+
 ## [1.0.1] - 2026-12-10
 
 ### Added

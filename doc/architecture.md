@@ -16,7 +16,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | Area | Files | Role | Module doc |
 |---|---|---|---|
 | Routes | `src/app/_layout.tsx`, `src/app/(tabs)/*`, `src/app/settings/*`, `src/app/player.tsx`, detail routes | Screens, deep links, app lifecycle hooks | this file |
-| Components | `src/components/*` | Shared UI (`EpisodeRow`, `MiniPlayerBar`, `SwipeToDeleteRow`, `DismissUndoHud`, `BoostZapModal`, `NotesPaywallModal`, `ArchivedEpisodesSection`, ...) and UI helpers (`downloadNow.ts`, `confirmNotesCapture.ts`, `backupRestoreFlow.ts`, `useArchivePlayback.ts`, `decorativeIcons.ts`) | this file |
+| Components | `src/components/*` | Shared UI (`EpisodeRow`, `MiniPlayerBar`, `DetailMiniPlayer`, `SwipeToDeleteRow`, `DismissUndoHud`, `BoostZapModal`, `NotesPaywallModal`, `ArchivedEpisodesSection`, ...) and UI helpers (`downloadNow.ts`, `confirmNotesCapture.ts`, `backupRestoreFlow.ts`, `useArchivePlayback.ts`, `decorativeIcons.ts`) | this file |
 | Store | `src/store/usePineStore.ts` | Central zustand store: library, playback, downloads, sync, backup | [modules/store.md](modules/store.md) |
 | Models | `src/models/types.ts` | Domain types and defaults (`Podcast`, `Episode`, `Playlist`, `GlobalSettings`, `DirectoryPodcast`) | [modules/store.md](modules/store.md) |
 | Library | `src/engine/library/*` | "Newest only" backlog rule, bulk played marks, swipe-Delete Undo | [modules/library.md](modules/library.md) |
@@ -233,7 +233,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Utils | `shareUrls.ts`, `confirmationCopy.ts`, `playbackDisplay.ts`, `uiLabels.ts`, `showNotesDocument.ts`, `showNotesBuilder.ts`, `htmlTokenizer.ts` | Share sheets, confirm dialogs, player scrubber, transcript view, settings steppers, `ShowNotesView` (player and episode Notes) |
 | V4V | `zapProgress.ts` | `BoostZapModal` |
 | CarPlay | `carplayModel.ts`, `carplayLifecycle.ts` | `carplayBridge` |
-| Layout | `layoutMath.ts`, `swipeMath.ts` (`swipeDragLimits`) | Every screen through `safeLayout.ts`, the player, `SwipeToDeleteRow` |
+| Layout | `layoutMath.ts`, `swipeMath.ts` (`swipeDragLimits`), `miniPlayerPlacement.ts` | Every screen through `safeLayout.ts`, the player, `SwipeToDeleteRow`, the root Stack's `screenLayout` (`DetailMiniPlayer.tsx`) |
 
 ## Testing boundary
 

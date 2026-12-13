@@ -554,3 +554,20 @@ Date: 2026-12-11.
 - Google keeps its Play commission on Google Play credit packs; credited face value lands in the same anonymous hashed wallet as App Store and Lightning top-ups.
 - Production Play Billing requires creating the Google Cloud service account, granting `Financial data` and `Orders` access in Play Console, deploying the key and `NOTES_IAP_GOOGLE_RTDN_TOKEN` on `spruceapp.fm`, and connecting the Cloud Pub/Sub RTDN push subscription ([google-play-submission.md](google-play-submission.md)). Keep `NOTES_IAP_GOOGLE_ALLOW_TEST=1` enabled only during active review and license-tester windows.
 - `billing-ktx:7.1.1` merges `com.android.vending.BILLING` into the Android manifest automatically via Gradle; regenerating the native Android project requires `npx expo prebuild --clean`.
+
+## ADR-038: The now-playing bar lives inside each detail screen
+
+Date: 2026-12-12.
+
+**Context.** `DetailStackMiniPlayer` in `src/app/_layout.tsx` drew the bar for pushed detail screens under the root Stack, outside every screen. It followed `useSegments()`, which keeps naming the detail route until a pop ends, so on the way back from a playlist or show the screen showed two bars (the tabs' bar above the tab bar and the outside bar under it), and the stack area grew when the outside bar left. On `playlist/[id]` and `podcast/[id]` the outside bar also sat under the screen's bottom toolbar, the reverse of the tabs, where the bar sits above the tab bar.
+
+**Decision.**
+- Each pushed screen owns its bar, so the bar moves with the screen on push, pop and interactive swipe-back. The root Stack's `screenLayout` wraps screens without a bottom toolbar; screens with one render `DetailMiniPlayer` directly above the toolbar, which then takes the bottom safe area.
+- One pure rule, `detailMiniPlayerPlacement(routeName)`, decides `wrapper`, `screen` or `none`. Unknown routes get `wrapper`, as the old segment rule showed the bar on any non-tab, non-modal route.
+- Expo Router 58 drops a `Stack.Screen`'s own `layout` prop, so the per-route choice is made by name inside the navigator-wide `screenLayout`.
+- A bar is `active` only while its screen is focused; an inactive bar freezes its tick selectors and is hidden from assistive tech.
+
+**Consequences.**
+- During a pop or swipe-back two bars can be on screen for the length of the animation, each moving with its own screen. Neither stays behind when the animation ends.
+- A new pushed route with a bottom toolbar must opt in to `screen` placement; `miniPlayerPlacement.test.ts` fails until each route file has a placement and each `styles.bottomToolbar` screen renders the bar.
+- The toolbars on `podcast/[id]` and `playlist/[id]` now span the window with padded buttons, like the tab bar.

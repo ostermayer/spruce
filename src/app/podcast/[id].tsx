@@ -60,9 +60,16 @@ import {
   isBacklogEpisode,
 } from '../../engine/library/backlog';
 import { horizontalSafePadding, READABLE_COLUMN } from '../../components/layoutMath';
+import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { DetailMiniPlayer } from '../../components/DetailMiniPlayer';
 import { SuperSearchDivider } from '../../components/SuperSearchDivider';
 import { useSuperSearchTerms } from '../../components/useSuperSearch';
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
+
+// The toolbar's background spans the window; its buttons keep this side padding plus the insets.
+const TOOLBAR_SIDE_PADDING = 20;
+// Above the buttons, and below them when there is no bottom safe area.
+const TOOLBAR_VERTICAL_PADDING = 10;
 
 type EpisodeFilterTab = EpisodeListScope;
 
@@ -146,6 +153,7 @@ export default function PodcastDetailScreen() {
   const podcastId = safeDecodeParam(id);
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
+  const listSidePadding = useHorizontalSafeArea();
   const isFocused = useIsFocused();
   const appActive = useAppActive();
 
@@ -432,8 +440,11 @@ export default function PodcastDetailScreen() {
 
   if (!podcast) {
     return (
-      <View style={[styles.center, { backgroundColor: theme.colors.background }]}>
-        <Text style={{ color: theme.colors.textSecondary }}>Podcast not found.</Text>
+      <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+        <View style={styles.center}>
+          <Text style={{ color: theme.colors.textSecondary }}>Podcast not found.</Text>
+        </View>
+        <DetailMiniPlayer active={isFocused} atBottomEdge />
       </View>
     );
   }
@@ -518,14 +529,9 @@ export default function PodcastDetailScreen() {
   };
 
   return (
-    <View
-      style={[
-        styles.container,
-        { backgroundColor: theme.colors.background },
-        horizontalSafePadding(insets),
-      ]}
-    >
+    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
       <FlatList
+        contentContainerStyle={listSidePadding}
         data={listedEpisodes}
         keyExtractor={extractEpisodeId}
         windowSize={7}
@@ -708,14 +714,18 @@ export default function PodcastDetailScreen() {
         renderItem={renderEpisodeItem}
       />
 
+      {/* The now-playing bar sits directly above the toolbar, as it does above the tab bar. */}
+      <DetailMiniPlayer active={isFocused} atBottomEdge={false} />
+
       {/* Exact Downcast Bottom Toolbar on Podcast Detail too */}
       <View
         style={[
           styles.bottomToolbar,
+          horizontalSafePadding(insets, TOOLBAR_SIDE_PADDING),
           {
             backgroundColor: theme.colors.tabBarBackground,
             borderTopColor: theme.colors.separator,
-            paddingBottom: currentEpisodeId ? 10 : Math.max(insets.bottom, 10),
+            paddingBottom: Math.max(insets.bottom, TOOLBAR_VERTICAL_PADDING),
           },
         ]}
       >
@@ -1134,8 +1144,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 20,
-    paddingTop: 10,
+    paddingTop: TOOLBAR_VERTICAL_PADDING,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   toolbarBtn: {
