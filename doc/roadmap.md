@@ -54,7 +54,7 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 
 ### Version 1.0.2 (Audio Engine, Smart Speed, and Playback)
 - **Fix Smart Speed choppiness and word clipping:** Smart Speed currently introduces noticeable choppiness and cuts off words too often. Overhaul the audio engine and Smart Speed DSP pipeline in 1.0.2 so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android.
-- **Continuous Play review:** When playing a single episode from inside a podcast, continuous play should advance to the next episode in that show, or if no more episodes remain in that show, advance to the next unplayed episode from the Unplayed playlist.
+- [x] **Continuous Play review:** Done (ADR-038). From inside a show, Continuous Play and the Next button go to the show's next episode. When the show runs out, the queue becomes an Unplayed snapshot and its next episode plays, before Loop Lists wraps. The session stays in show context (`showContinuation.ts`). A new episode's show queue leaves out the untouched back catalogue (`showQueue.ts`).
 
 ### Archive & Library
 - **"Archive All" for a podcast (direct server-side back-catalog archive with upfront cost quote):** Today, Archive Mode only archives episodes that enter the player and get downloaded after the user installs Spruce. "Archive All" lets a listener preserve a show's entire past catalog in perpetuity in one action — from the podcast screen or Archive view — **without downloading those back-catalog episodes to their phone or putting them into Downloads, Unplayed, or the player queue** to trigger archiving. Spruce archives the full feed catalog directly server-side into the user's cloud Archive.
@@ -116,6 +116,9 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Client | A Pear peer can move `subscribedAt` forward, which moves the backlog line. |
 | Client | Subscriptions added by gPodder and by a full JSON backup restore start their backlog at "now". |
 | Client | Session-only archive playback saves no progress across launches. |
+| Client | Retention cleanups shield only the current and the loading episode, not Up Next. A queued auto-downloaded episode can lose its file, and then streams, or fails under Wi-Fi Only (round 6 review, Hy4 F1, F2). Main does the same for any queue. |
+| Client | A lock-screen, CarPlay or headset pause during a load is dropped, and the loaded episode plays (round 6 review, DeepSeek F1). Main does the same. |
+| Client | **Privacy, high priority (separate fix).** The Notes last-resort fallback (`playOrRedownloadFromNote` in `notesService.ts`, episode aged off its feed) opens `note.mediaUrl` in an external app with no private-source check (`isPrivateSourceForSharing`), so a subscriber token in a private feed's media link can reach the browser (round 5 review, Hy4 F1). Main has it too. Fix: refuse the external open for a private source and say why. |
 | Client | A private note keyed locally by its audio path (no GUID, or no feed) whose audio link changes path keeps its old link, as a new path is another note: Retry and backfill fail until the listener deletes the note and captures the episode again (never a double charge). A note with a feed and GUID now takes such a link after a definite `/lookup` miss (ADR-034). Say in the failed note that deleting and capturing again helps. |
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |
 | Native | NAT-23: the Smart Speed "adaptive room-noise floor" can never change the threshold (dead code). |

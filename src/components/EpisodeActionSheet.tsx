@@ -49,6 +49,9 @@ function EpisodeActionSheetBody({
     const ep = findEpisodeById(s.episodes, episodeId);
     return ep ? isBacklogEpisode(ep, getBacklogIndex(s.podcasts, s.episodes)) : false;
   });
+  // The episode playing now has no place to move to: Play Next and Add to End would only
+  // reorder the queue around it.
+  const isCurrent = usePineStore((s) => s.playback.currentEpisodeId === episodeId);
 
   if (!episode) return null;
 
@@ -74,16 +77,20 @@ function EpisodeActionSheetBody({
           );
       },
     },
-    {
-      label: 'Play Next',
-      icon: 'play-skip-forward-outline',
-      onPress: () => usePineStore.getState().playNextInQueue(episode.id),
-    },
-    {
-      label: 'Add to End of Queue',
-      icon: 'list-outline',
-      onPress: () => usePineStore.getState().addToQueueEnd(episode.id),
-    },
+    ...(isCurrent
+      ? []
+      : [
+          {
+            label: 'Play Next',
+            icon: 'play-skip-forward-outline' as const,
+            onPress: () => usePineStore.getState().playNextInQueue(episode.id),
+          },
+          {
+            label: 'Add to End of Queue',
+            icon: 'list-outline' as const,
+            onPress: () => usePineStore.getState().addToQueueEnd(episode.id),
+          },
+        ]),
     isImported
       ? {
           label: 'Delete Imported Media File',

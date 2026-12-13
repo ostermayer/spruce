@@ -40,7 +40,7 @@ Rule decisions live in pure modules, and the store only applies them (see "Pure 
 | Episodes | `toggleEpisodePlayed`, `setEpisodePlayed` (with a `trigger`: `manual`, `threshold`, `finished`), `dismissEpisode`, `undoDismissEpisode`, `toggleEpisodeStarred`, `addBookmark`, `deleteBookmark`, `loadExternalChaptersForEpisode`, `refreshAppIconBadge` |
 | Downloads | `downloadEpisode`, `drainQueuedDownloads`, `toggleDownloadQueuePaused`, `cancelDownload`, `deleteDownload`, `deleteImportedEpisode`, `deleteAllPlayedDownloads`, `deleteAllDownloads`, `deleteDownloadsForPodcast`, `previewRetentionCleanup`, `runRetentionCleanupForPodcast`, `runRetentionCleanupAll`, `importLocalMediaFile`, `importMediaFromUrl` |
 | Playlists | `createPlaylist`, `updatePlaylist`, `deletePlaylist`, `reorderPlaylists`, `addEpisodeToManualPlaylist`, `removeEpisodeFromManualPlaylist`, `moveEpisodeInManualPlaylistById` |
-| Playback | `playEpisode`, `playEpisodeClip`, `setActiveClipEndMs`, `playPlaylist`, `playArchivedEpisode`, `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `togglePlayPause`, `pausePlayback`, `seekToMs`, `skipForward`, `skipBackward`, `skipToNextChapter`, `skipToPreviousChapter`, `playNextEpisode`, `playPreviousEpisode`, `setPlaybackSpeed`, `clearCurrentPodcastSpeedOverride`, `cyclePlaybackSpeed`, `setSmartSpeedEnabled`, `setVoiceBoostEnabled`, `setSmartSkipMode`, `skipActiveAdSegment`, `undoLastSmartSkip`, `dismissSmartSkipNotice`, `setPlayerVolume`, `toggleContinuousPlayForActiveContext`, `setSleepTimer`, `extendSleepTimer`, `switchCurrentEpisodeMediaVariant` |
+| Playback | `playEpisode`, `playEpisodeClip`, `setActiveClipEndMs`, `clearClipEnd`, `armClipEnd`, `playPlaylist`, `playArchivedEpisode`, `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `togglePlayPause`, `pausePlayback`, `seekToMs`, `skipForward`, `skipBackward`, `skipToNextChapter`, `skipToPreviousChapter`, `playNextEpisode`, `playPreviousEpisode`, `setPlaybackSpeed`, `clearCurrentPodcastSpeedOverride`, `cyclePlaybackSpeed`, `setSmartSpeedEnabled`, `setVoiceBoostEnabled`, `setSmartSkipMode`, `skipActiveAdSegment`, `undoLastSmartSkip`, `dismissSmartSkipNotice`, `setPlayerVolume`, `toggleContinuousPlayForActiveContext`, `setSleepTimer`, `extendSleepTimer`, `switchCurrentEpisodeMediaVariant` |
 | Cloud backup | `setCloudBackupCategoryEnabled`, `runCloudBackupNow`, `restoreFromCloudBackupSnapshot`, `restoreFromOsCloudBackup` |
 | Pear sync | `createPearSyncGroup`, `joinPearSyncGroup`, `triggerPearSyncNow`, `leavePearSyncGroup`, `getPearSyncKeyForDisplay` |
 | Settings, OPML, backup, gPodder | `updateGlobalSettings`, `importOpmlXml`, `exportOpmlXml`, `exportFullBackupJson`, `importFullBackupJson`, `syncWithGPodder` |
@@ -56,6 +56,8 @@ Module-level variables coordinate async work outside React state:
 | `activeDownloadTokens`, `pendingDownloadClaims`, `drainingQueueInFlight`, `pendingDrainRequested` | Download queue ownership. |
 | `activePlaybackGen`, `playRequestCounter`, `clipOpSeq` | Drop superseded play requests and player events. |
 | `queueEdits` | Play Next pins and queue removals (`QueueEdits`), saved with the playback session. |
+| `passedEpisodeIds`, `fallbackAppendedIds` | The Continuous Play run: unplayed episodes passed with Next, and the ids the Unplayed fallback appended. Saved with the playback session (newest 500 each) and cleared by a new queue. |
+| `queueWrapped` | Loop Lists wrapped the current queue (set when a loop step commits, `playEpisode` option `wrapsQueue`): Next and the advance then replay played entries by position. Saved with the playback session and cleared by a new queue. |
 | `wifiBypassEpisodeIds` | "Download Anyway" downloads that survive later Wi-Fi-only network events. |
 | `pendingDismissTimer`, `pendingDismissSnapshot` | The swipe-Delete Undo window. |
 | `pendingEpisodeStates` | Restored and gPodder states waiting for their episode. |
@@ -78,8 +80,11 @@ Write pattern for most actions: compute the new row, `await PineDatabase.<narrow
 |---|---|
 | `library/backlog.ts` | `syncAppIconBadge`, `toggleEpisodePlayed`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed` (also used by `evaluatePlaylist` and auto-download) |
 | `library/libraryEdits.ts` | `setEpisodePlayed`, the bulk marks, `dismissEpisode`, `undoDismissEpisode`, playlist cleanup on delete, imported-media container creation |
-| `playback/queueSelection.ts` | `resolveNextEpisodeSelection`, `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `playEpisode`, `initialize` (restore queue edits) |
-| `playback/startPosition.ts` | `playEpisode` (`resolveStartPositionMs`), the status listener (`correctSkipIntroStart`) |
+| `playback/queueSelection.ts` | `resolveNextEpisodeSelection` |
+| `playback/queueEdits.ts` | `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `playEpisode`, `initialize` (restore queue edits) |
+| `playback/pendingPlays.ts` | `PendingPlaySlot`: the play request still loading, owned by its request (`trackPendingPlay` around `playEpisode`, `playArchivedEpisode`, `switchCurrentEpisodeMediaVariant`) |
+| `playback/startPosition.ts` | `playEpisode` (`resolveStartPositionMs`), the status listener (`correctSkipIntroStart`, `reachesSkipOutro`), position writes (`progressForSave`) |
+| `playback/gpodderMarkHold.ts` | `setEpisodePlayed` (mark durations, ticket and commit), `enqueueGPodderPlay`, the status listener, `togglePlayPause`, external resumes, `moveLiveMarker` |
 | `playback/playbackTransitions.ts` | `togglePlayPause` (clip end, Resume-Back), the status listener (outside pauses), load commit, `setEpisodePlayed` (`isListenedForNotes`) |
 | `downloads/transferPolicy.ts` | `initialize` (rebase paths, network listener), `pauseActiveDownloadsBackToQueue`, `downloadEpisode` (commit check), `refreshPodcast` (changed enclosures) |
 | `downloads/retentionRules.ts` | auto-download after refresh, `previewRetentionCleanup`, retention cleanup |
@@ -101,6 +106,7 @@ Per-podcast settings use `'global'` to inherit; `resolveEffectivePlaybackRules` 
 | `DEFAULT_SMART_RULES` | Default rule set for new smart playlists |
 | `createBuiltInPlaylists()` | Built-ins: Unplayed, Downloaded, In Progress, Recent (7 Days), Starred, Video Podcasts |
 | `episodeMatchesSmartRules(episode, rules, nowMs, backlog?)` | Podcast include/exclude scope, then `all`/`any` matching on play status, download, media type, starred, age, duration. With a backlog index, "unplayed" uses `countsAsUnplayed` ("Newest only"). |
+| `matchesSmartRulesApartFromPlayStatus(episode, rules, nowMs)` | The same rules with the play status check counted as met. Loop Lists replays a smart playlist's entry only while it holds (round 16). |
 | `evaluatePlaylist(playlist, episodes, podcastsById, nowMs)` | Manual playlists follow `manualEpisodeIds` when `sortOrder === 'manual'`, else they are sorted; smart playlists filter (skipping archived episodes), sort and apply `maxEpisodes`. Passes `getBacklogIndex` unless `playStatus` is `any`. |
 | `sortEpisodesForPlaylist`, `sortByPriorityThenNewest` | Sorting, including podcast priority |
 | `describeSmartRulesSummary(rules)` | One-line UI summary |

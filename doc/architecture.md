@@ -86,7 +86,7 @@ Triggers:
 
 ```
 screen ──> playEpisode(episodeId, options)            (usePineStore)
-             │ consumePinnedEpisode()                  (queueSelection)
+             │ consumePinnedEpisode()                  (queueEdits)
              │ resolveStartPositionMs()                (startPosition: resume, Skip Intro)
              │ resolveEffectivePlaybackRules()         (retentionRules)
              │ canStreamOnCurrentNetwork()             (downloadManager)
@@ -216,7 +216,7 @@ Store mutations call `scheduleCloudBackupSnapshot()` (1.5 s debounce). `writeClo
 | `DirectoryPodcast` | `src/models/types.ts` | Normalized directory result from any source |
 | `GlobalSettings` / `PodcastOverrideSettings` | `src/models/types.ts` | Global defaults and per-podcast overrides (`'global'` means inherit) |
 | `BacklogIndex` | `src/engine/library/backlog.ts` | Per-show newest-at-subscribe episode for the "Newest only" rule |
-| `QueueEdits` | `src/engine/playback/queueSelection.ts` | Play Next pins and queue removals, saved with the session |
+| `QueueEdits` | `src/engine/playback/queueEdits.ts` | Play Next and Add to Queue placements and queue removals, saved with the session |
 
 ## Pure rule modules
 
@@ -227,7 +227,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Library | `backlog.ts`, `libraryEdits.ts` | Store mark and dismiss actions, `syncAppIconBadge`, `evaluatePlaylist`, auto-download, CarPlay snapshot, Podcasts tab, `EpisodeRow` |
 | Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
 | Downloads | `transferPolicy.ts`, `downloadSlots.ts` | `downloadManager`, `downloadEpisode`, network listener in `initialize`, `refreshPodcast` |
-| Playback | `queueSelection.ts`, `startPosition.ts`, `playbackTransitions.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
+| Playback | `queueSelection.ts`, `queueEdits.ts`, `playlistQueue.ts`, `showContinuation.ts`, `showQueue.ts`, `pendingPlays.ts`, `startPosition.ts`, `gpodderMarkHold.ts`, `playbackTransitions.ts`, `clipWindow.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
 | Notes | `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts`, `storedNoteCapture.ts`, `captureServerStep.ts`, `notesSchema.ts`, `noteRows.ts`, `reportedFinishes.ts`, `archivePlayback.ts`, `notesLibrary.ts`, `noteFilePaths.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts` | `notesService`, Notes tab Stack (`src/app/(tabs)/notes/*`, `src/components/notes/*`), Archive view, stream error recovery, credits modal |
 | Sync | `pearApply.ts`, `libraryState.ts`, `pendingEpisodeStates.ts`, `gpodderCredentials.ts`, `backupValidation.ts` | `applyRemotePearSnapshot`, `unsubscribeFromPodcast`, refresh and subscribe, `syncWithGPodder`, backup restore |
 | Utils | `shareUrls.ts`, `confirmationCopy.ts`, `playbackDisplay.ts`, `uiLabels.ts`, `showNotesDocument.ts`, `showNotesBuilder.ts`, `htmlTokenizer.ts` | Share sheets, confirm dialogs, player scrubber, transcript view, settings steppers, `ShowNotesView` (player and episode Notes) |

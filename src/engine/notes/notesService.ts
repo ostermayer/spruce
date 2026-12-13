@@ -18,7 +18,17 @@ import { create, useStore } from 'zustand';
 import * as StoreKit from '../../../modules/spruce-storekit';
 import * as PlayBilling from '../../../modules/spruce-play-billing';
 import { Episode, EpisodeBookmark, Podcast } from '../../models/types';
-import { usePineStore } from '../../store/usePineStore';
+import {
+  beginListenerTap,
+  canSeekCurrentInPlace,
+  getPlaybackGeneration,
+  getPlayIntentMark,
+  isPlayIntentCurrent,
+  ListenerTap,
+  noListenerActionSince,
+  PlayIntentMark,
+  usePineStore,
+} from '../../store/usePineStore';
 import { isPrivateFeedUrl } from '../discovery/directoryService';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import {
@@ -290,9 +300,20 @@ export interface PlayOrRedownloadResult {
     | 'downloaded'
     | 'already_downloaded'
     | 'opened_stream_url'
-    | 'needs_resubscribe';
+    | 'needs_resubscribe'
+    /** The listener started something else while this waited: nothing was played. */
+    | 'superseded';
   episodeId?: string;
   message?: string;
+}
+
+interface NotePlayOptions {
+  mode: 'play' | 'download';
+  startPositionSec?: number;
+  /** A Notes clip's end, installed by the play request itself so it stays with its episode. */
+  clipEndMs?: number;
+  bypassWifiCheck?: boolean;
+  allowResubscribe?: boolean;
 }
 
 /**
@@ -302,14 +323,26 @@ export interface PlayOrRedownloadResult {
  */
 export async function playOrRedownloadFromNote(
   note: EpisodeNote,
-  options: {
-    mode: 'play' | 'download';
-    startPositionSec?: number;
-    bypassWifiCheck?: boolean;
-    allowResubscribe?: boolean;
+  options: NotePlayOptions
+): Promise<PlayOrRedownloadResult> {
+  // A play tap counts at once and holds the pending-play slot until its request starts, so
+  // a completion during the feed refresh, or one that starts before the request, yields.
+  const tap = options.mode === 'play' ? beginListenerTap() : null;
+  try {
+    return await findAndPlayNote(note, options, tap);
+  } finally {
+    tap?.release();
   }
+}
+
+async function findAndPlayNote(
+  note: EpisodeNote,
+  options: NotePlayOptions,
+  tap: ListenerTap | null
 ): Promise<PlayOrRedownloadResult> {
   const store = usePineStore.getState();
+  // Anything the listener starts while a feed refresh runs wins over this note's play.
+  const intent = tap?.intent ?? getPlayIntentMark();
   let { episode, podcast } = findLibraryEpisodeForNote(note);
 
   // If the show is subscribed but the episode isn't currently loaded, refresh feed once
@@ -357,18 +390,12 @@ export async function playOrRedownloadFromNote(
       return { action: 'downloaded', episodeId: episode.id };
     }
 
-    const currentId = usePineStore.getState().playback.currentEpisodeId;
-    if (currentId === episode.id && startMs !== undefined) {
-      await store.seekToMs(startMs);
-      if (!usePineStore.getState().playback.isPlaying) {
-        await store.togglePlayPause();
-      }
-    } else {
-      await store.playEpisode(episode.id, {
-        startPositionMs: startMs,
-      });
-    }
-    return { action: 'played', episodeId: episode.id };
+    if (!isPlayIntentCurrent(intent)) return { action: 'superseded', episodeId: episode.id };
+    const playing = playNoteEpisode(episode.id, startMs, options.clipEndMs, intent);
+    // Its request (or seek) has started: from here on the pending-play slot tracks it.
+    tap?.release();
+    const played = await playing;
+    return { action: played ? 'played' : 'superseded', episodeId: episode.id };
   }
 
   // Episode not in library (e.g., feed unsubscribed and allowResubscribe not yet confirmed)
@@ -381,6 +408,8 @@ export async function playOrRedownloadFromNote(
 
   // Last-resort fallback: episode aged off the RSS feed, open stored enclosure URL directly!
   if (note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl)) {
+    // Not over something the listener started while the feed refreshed.
+    if (!isPlayIntentCurrent(intent)) return { action: 'superseded' };
     await Linking.openURL(note.mediaUrl);
     return {
       action: 'opened_stream_url',
@@ -391,26 +420,88 @@ export async function playOrRedownloadFromNote(
   throw new Error('Original episode audio URL is unavailable.');
 }
 
-// Active JS clip-window stop watcher (used as seamless fallback if store lacks native `setActiveClipEndMs`)
-let activeClipUnsubscribe: (() => void) | null = null;
-
-export function clearActiveClipPlaybackWindow(): void {
-  if (activeClipUnsubscribe) {
-    activeClipUnsubscribe();
-    activeClipUnsubscribe = null;
+/**
+ * Plays a library episode from a note. The current episode, playing or paused, seeks there
+ * and plays on while the player holds it with nothing loading, so its media variant stays.
+ * Anything else loads the episode: a cold-restored current one, one whose player a dropped
+ * load cleared, or one an advance is replacing (its newer request drops that advance), so
+ * the clip end commits with the load itself. False when a newer play or
+ * listener action took over: a seek, pause or other action since the tap (`tapIntent`) drops
+ * the load too, like a dropped advance.
+ */
+async function playNoteEpisode(
+  episodeId: string,
+  startMs: number | undefined,
+  clipEndMs: number | undefined,
+  tapIntent: PlayIntentMark
+): Promise<boolean> {
+  const store = usePineStore.getState();
+  const live = store.playback;
+  const isCurrent = live.currentEpisodeId === episodeId;
+  if (isCurrent && startMs !== undefined && canSeekCurrentInPlace(episodeId)) {
+    return seekCurrentNoteEpisode(episodeId, startMs, clipEndMs);
   }
-  const storeAny = usePineStore.getState() as unknown as {
-    setActiveClipEndMs?: (endMs: number | null) => void;
+  // The current episode keeps its queue and the listener's queue edits.
+  const sameQueue = isCurrent
+    ? { playlistId: live.activePlaylistId, queueIds: live.queueEpisodeIds, keepQueueEdits: true }
+    : {};
+  const play = store.playEpisode(episodeId, {
+    startPositionMs: startMs,
+    clipEndMs,
+    ...sameQueue,
+    stillWanted: () => noListenerActionSince(tapIntent),
+  });
+  // Taken after the request counted itself, so only something newer counts.
+  const mark = getPlayIntentMark();
+  await play;
+  return (
+    isPlayIntentCurrent(mark) && usePineStore.getState().playback.currentEpisodeId === episodeId
+  );
+}
+
+/**
+ * Seeks the current episode to a note and plays on, as base does. The clip end is bound to
+ * this episode and item before any status from the new position is handled, so Skip Outro
+ * never fires inside a clip that ends in the outro. It arms once the seek has landed, so a
+ * status from before the seek cannot use it up. A seek that fails or is superseded leaves no
+ * clip window behind, unless a newer clip replaced it.
+ */
+async function seekCurrentNoteEpisode(
+  episodeId: string,
+  startMs: number,
+  clipEndMs: number | undefined
+): Promise<boolean> {
+  const store = usePineStore.getState();
+  const generation = getPlaybackGeneration();
+  // The seek clears any older clip end and counts itself before its first await.
+  const seek = store.seekToMs(startMs);
+  const mark = getPlayIntentMark();
+  const clip =
+    clipEndMs === undefined ? null : store.setActiveClipEndMs(episodeId, clipEndMs, generation);
+  const dropClip = () => {
+    if (clip !== null) store.clearClipEnd(clip);
   };
-  if (typeof storeAny.setActiveClipEndMs === 'function') {
-    storeAny.setActiveClipEndMs(null);
+  try {
+    await seek;
+    if (!isPlayIntentCurrent(mark)) {
+      dropClip();
+      return false;
+    }
+    // The seek landed: from now on any playing status at or past the clip end stops it.
+    if (clip !== null) store.armClipEnd(episodeId, mark);
+    if (!usePineStore.getState().playback.isPlaying) await store.togglePlayPause();
+    return true;
+  } catch (err) {
+    dropClip();
+    throw err;
   }
 }
 
 /**
- * Plays an exact audio clip window (`[startSec..endSec]`) inside Pine's player,
- * auto-pausing cleanly at `endSec` (using `usePineStore.setActiveClipEndMs` when wired
- * by `@app-core`, with a leak-proof position subscriber fallback!).
+ * Plays an exact audio clip window (`[startSec..endSec]`) inside Pine's player. The play
+ * request itself installs the clip end, bound to its episode, so playback pauses cleanly at
+ * `endSec`. The clip playing now keeps its own end until the new play commits: a cancelled
+ * resubscribe prompt changes nothing.
  */
 export async function playClipFromNote(
   note: EpisodeNote,
@@ -423,52 +514,12 @@ export async function playClipFromNote(
     throw new Error('Invalid audio clip timestamp range.');
   }
 
-  clearActiveClipPlaybackWindow();
-
-  const res = await playOrRedownloadFromNote(note, {
+  return playOrRedownloadFromNote(note, {
     mode: 'play',
     startPositionSec: win.startSec,
+    clipEndMs: win.endSec * 1000,
     allowResubscribe: options?.allowResubscribe,
   });
-
-  if (res.action === 'played' && res.episodeId) {
-    const startMs = win.startSec * 1000;
-    const endMs = win.endSec * 1000;
-    const targetEpisodeId = res.episodeId;
-    const storeAny = usePineStore.getState() as unknown as {
-      setActiveClipEndMs?: (clipEndMs: number | null) => void;
-    };
-
-    if (typeof storeAny.setActiveClipEndMs === 'function') {
-      storeAny.setActiveClipEndMs(endMs);
-    } else {
-      let seenPlaying = false;
-      activeClipUnsubscribe = usePineStore.subscribe((state) => {
-        const pb = state.playback;
-        if (pb.currentEpisodeId !== targetEpisodeId) {
-          clearActiveClipPlaybackWindow();
-          return;
-        }
-        if (pb.isPlaying) {
-          seenPlaying = true;
-        }
-        // If user manually scrubbed outside the clip window, stop constraining playback
-        if (
-          seenPlaying &&
-          (pb.positionMs < Math.max(0, startMs - 4000) || pb.positionMs > endMs + 4000)
-        ) {
-          clearActiveClipPlaybackWindow();
-          return;
-        }
-        if (seenPlaying && pb.positionMs >= endMs) {
-          clearActiveClipPlaybackWindow();
-          usePineStore.getState().pausePlayback();
-        }
-      });
-    }
-  }
-
-  return res;
 }
 
 function sanitizeClipFilename(note: EpisodeNote, clip: NoteAudioClip): string {

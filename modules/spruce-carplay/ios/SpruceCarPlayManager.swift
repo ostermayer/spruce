@@ -323,10 +323,12 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     refreshActiveDetailTemplateIfVisible()
   }
 
+  /// `source` marks the rows of the Up Next list ("up_next"), so a tap there keeps the queue.
   private func buildEpisodeListItems(
     episodeIds: [String],
     snapshot snap: CarPlayLibrarySnapshot,
-    playlistId: String?
+    playlistId: String?,
+    source: String? = nil
   ) -> [CPListItem] {
     let placeholder = UIImage(systemName: "waveform.circle.fill")
     let currentId = snap.nowPlaying.episodeId
@@ -366,10 +368,14 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
             "episodeId": ep.id,
           ])
         } else {
-          self.emitCommand([
+          var payload: [String: Any] = [
             "type": "play_episode",
             "episodeId": ep.id,
-          ])
+          ]
+          if let source = source {
+            payload["source"] = source
+          }
+          self.emitCommand(payload)
         }
         self.pushNowPlayingTemplateIfNeeded()
         completion()
@@ -470,7 +476,8 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
       let upNextItems = buildEpisodeListItems(
         episodeIds: Array(snap.nowPlaying.upNextEpisodeIds.prefix(caps.upNext)),
         snapshot: snap,
-        playlistId: nil
+        playlistId: nil,
+        source: "up_next"
       )
       if !upNextItems.isEmpty {
         sections.append(CPListSection(items: upNextItems, header: "Up Next", sectionIndexTitle: nil))

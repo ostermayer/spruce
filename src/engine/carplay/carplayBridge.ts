@@ -25,6 +25,7 @@ import {
   buildCarPlayLibrarySnapshot,
   buildCarPlayNowPlayingPayload,
   getNextCarPlaySpeed,
+  isCarPlayUpNextTap,
   shouldApplyChapterCommand,
 } from './carplayModel';
 import { createRefCountedLifecycle } from './carplayLifecycle';
@@ -150,6 +151,15 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
             if (!live.playback.isPlaying) {
               await live.togglePlayPause();
             }
+          } else if (
+            isCarPlayUpNextTap(live.playback, { episodeId: cmd.episodeId, source: cmd.source })
+          ) {
+            // An Up Next row: same queue, so the playlist, Play Next pins and removals hold.
+            await live.playEpisode(cmd.episodeId, {
+              playlistId: live.playback.activePlaylistId,
+              queueIds: live.playback.queueEpisodeIds,
+              keepQueueEdits: true,
+            });
           } else {
             await live.playEpisode(cmd.episodeId);
           }

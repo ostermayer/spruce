@@ -376,7 +376,12 @@ int main(void) {
     const source = path.join(dir, 'peak.c');
     const binary = path.join(dir, 'peak');
     fs.writeFileSync(source, peakHarness);
-    const build = spawnSync('xcrun', ['clang', '-Wall', '-Werror', '-o', binary, source], { encoding: 'utf8' });
+    // This harness calls only the peak follower; the DSP's other static helpers stay unused.
+    const build = spawnSync(
+      'xcrun',
+      ['clang', '-Wall', '-Werror', '-Wno-unused-function', '-o', binary, source],
+      { encoding: 'utf8' }
+    );
     assert.equal(build.status, 0, build.stderr);
     const result = spawnSync(binary, [], { encoding: 'utf8' });
     assert.equal(result.status, 0, `peak harness exit ${result.status}: ${result.stderr}`);

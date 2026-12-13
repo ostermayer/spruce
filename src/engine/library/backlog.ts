@@ -105,11 +105,16 @@ function hasListenerTouch(episode: Episode): boolean {
   );
 }
 
-export function isBacklogEpisode(episode: Episode, index: BacklogIndex): boolean {
-  if (episode.isPlayed || hasListenerTouch(episode)) return false;
+/** Older than the show's newest episode at subscribe time, whether touched or not. */
+export function isBackCatalogueEpisode(episode: Episode, index: BacklogIndex): boolean {
   const newest = index.newestAtSubscribeByPodcastId.get(episode.podcastId);
   if (!newest || episode.id === newest.episodeId) return false;
   return episodeListDate(episode) <= newest.listDate;
+}
+
+export function isBacklogEpisode(episode: Episode, index: BacklogIndex): boolean {
+  if (episode.isPlayed || hasListenerTouch(episode)) return false;
+  return isBackCatalogueEpisode(episode, index);
 }
 
 /** Unplayed for counts, the Unplayed playlist, the icon badge and auto-download. */

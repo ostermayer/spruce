@@ -15,6 +15,9 @@ import {
 } from '../../models/types';
 import { BacklogIndex, getBacklogIndex, isBacklogEpisode } from '../library/backlog';
 
+/** Built-in Unplayed playlist: the default open screen and the show → Unplayed fallback. */
+export const UNPLAYED_PLAYLIST_ID = 'pl_unplayed';
+
 export const DEFAULT_SMART_RULES: SmartPlaylistRules = {
   matchMode: 'all',
   podcastScope: 'all',
@@ -33,7 +36,7 @@ export function createBuiltInPlaylists(): Playlist[] {
   const now = Date.now();
   return [
     {
-      id: 'pl_unplayed',
+      id: UNPLAYED_PLAYLIST_ID,
       name: 'Unplayed',
       icon: 'ellipse',
       isSmart: true,
@@ -192,6 +195,37 @@ function matchesDuration(
   return true;
 }
 
+/** The podcast scope is a hard filter in every match mode (Downcast's Include/Exclude list). */
+function inPodcastScope(episode: Episode, rules: SmartPlaylistRules): boolean {
+  if (rules.podcastScope === 'include') return rules.podcastIds.includes(episode.podcastId);
+  if (rules.podcastScope === 'exclude') return !rules.podcastIds.includes(episode.podcastId);
+  return true;
+}
+
+/** The active checks of every rule but play status. */
+function checksApartFromPlayStatus(
+  episode: Episode,
+  rules: SmartPlaylistRules,
+  nowMs: number
+): boolean[] {
+  const checks: boolean[] = [];
+  if (rules.downloadStatus !== 'any') {
+    checks.push(matchesDownloadStatus(episode, rules.downloadStatus));
+  }
+  if (rules.mediaType !== 'any') checks.push(episode.mediaType === rules.mediaType);
+  if (rules.starred !== 'any') {
+    checks.push(rules.starred === 'starred' ? episode.isStarred : !episode.isStarred);
+  }
+  if (rules.age !== 'any') checks.push(matchesAge(episode, rules.age, nowMs));
+  if (rules.duration !== 'any') checks.push(matchesDuration(episode, rules.duration));
+  return checks;
+}
+
+function combineChecks(checks: boolean[], matchMode: SmartPlaylistRules['matchMode']): boolean {
+  if (checks.length === 0) return true;
+  return matchMode === 'all' ? checks.every(Boolean) : checks.some(Boolean);
+}
+
 /**
  * `backlog` leaves episodes older than their subscription out of every unplayed filter
  * ("Newest only"); they still match rules that ignore play status.
@@ -202,39 +236,29 @@ export function episodeMatchesSmartRules(
   nowMs = Date.now(),
   backlog?: BacklogIndex
 ): boolean {
-  // Podcast scope ALWAYS applies as a hard filter (matching Downcast's Include/Exclude list)
-  if (rules.podcastScope === 'include') {
-    if (!rules.podcastIds.includes(episode.podcastId)) return false;
-  } else if (rules.podcastScope === 'exclude') {
-    if (rules.podcastIds.includes(episode.podcastId)) return false;
-  }
-
-  const activeChecks: boolean[] = [];
-
+  if (!inPodcastScope(episode, rules)) return false;
+  const checks = checksApartFromPlayStatus(episode, rules, nowMs);
   if (rules.playStatus !== 'any') {
     const isBacklog = backlog !== undefined && isBacklogEpisode(episode, backlog);
-    activeChecks.push(!isBacklog && matchesPlayStatus(episode, rules.playStatus));
+    checks.push(!isBacklog && matchesPlayStatus(episode, rules.playStatus));
   }
-  if (rules.downloadStatus !== 'any') {
-    activeChecks.push(matchesDownloadStatus(episode, rules.downloadStatus));
-  }
-  if (rules.mediaType !== 'any') {
-    activeChecks.push(episode.mediaType === rules.mediaType);
-  }
-  if (rules.starred !== 'any') {
-    activeChecks.push(rules.starred === 'starred' ? episode.isStarred : !episode.isStarred);
-  }
-  if (rules.age !== 'any') {
-    activeChecks.push(matchesAge(episode, rules.age, nowMs));
-  }
-  if (rules.duration !== 'any') {
-    activeChecks.push(matchesDuration(episode, rules.duration));
-  }
+  return combineChecks(checks, rules.matchMode);
+}
 
-  if (activeChecks.length === 0) return true;
-  return rules.matchMode === 'all'
-    ? activeChecks.every(Boolean)
-    : activeChecks.some(Boolean);
+/**
+ * The same rules with the play status check counted as met: whether an episode could be in
+ * the playlist whatever its play status. Loop Lists replays a smart playlist's entry only while
+ * this holds, so one that left for another reason (a deleted download) stays out (round 16).
+ */
+export function matchesSmartRulesApartFromPlayStatus(
+  episode: Episode,
+  rules: SmartPlaylistRules,
+  nowMs = Date.now()
+): boolean {
+  if (!inPodcastScope(episode, rules)) return false;
+  const checks = checksApartFromPlayStatus(episode, rules, nowMs);
+  if (rules.playStatus !== 'any') checks.push(true);
+  return combineChecks(checks, rules.matchMode);
 }
 
 export function sortEpisodesForPlaylist(

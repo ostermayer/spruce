@@ -183,6 +183,32 @@ function cleanArtworkUrl(uri: string | undefined): string | null {
   return null;
 }
 
+type CarPlayQueueInput = Pick<CarPlayPlaybackInput, 'currentEpisodeId' | 'queueEpisodeIds'>;
+
+/** The queue after the current episode: what CarPlay's Up Next lists, before its cap. */
+function upcomingQueueIds(playback: CarPlayQueueInput): string[] {
+  const queue = Array.isArray(playback.queueEpisodeIds) ? playback.queueEpisodeIds : [];
+  const currentIdx = playback.currentEpisodeId ? queue.indexOf(playback.currentEpisodeId) : -1;
+  const tail = currentIdx >= 0 ? queue.slice(currentIdx + 1) : queue;
+  return tail.filter((id) => id !== playback.currentEpisodeId);
+}
+
+/** The `source` the native Up Next list puts on its `play_episode` rows. */
+export const CARPLAY_UP_NEXT_SOURCE = 'up_next';
+
+/**
+ * A `play_episode` tap that should keep the current queue, like the player's Up Next row: a
+ * row of the Up Next list (its `source`) for an episode still in the upcoming queue. A tap in
+ * a show list, Unplayed or Downloads starts that list's own queue, as on base.
+ */
+export function isCarPlayUpNextTap(
+  playback: CarPlayQueueInput,
+  tap: { episodeId: string; source?: string }
+): boolean {
+  if (tap.source !== CARPLAY_UP_NEXT_SOURCE) return false;
+  return upcomingQueueIds(playback).includes(tap.episodeId);
+}
+
 export function buildCarPlayNowPlayingPayload(params: {
   episodes: Episode[];
   podcastsById: Record<string, Podcast>;
@@ -213,22 +239,9 @@ export function buildCarPlayNowPlayingPayload(params: {
         })
     : [];
 
-  const upNextEpisodeIds: string[] = [];
-  if (Array.isArray(playback.queueEpisodeIds) && playback.queueEpisodeIds.length > 0) {
-    const currentIdx = playback.currentEpisodeId
-      ? playback.queueEpisodeIds.indexOf(playback.currentEpisodeId)
-      : -1;
-    const tail =
-      currentIdx >= 0
-        ? playback.queueEpisodeIds.slice(currentIdx + 1)
-        : playback.queueEpisodeIds;
-    for (const id of tail) {
-      if (id !== playback.currentEpisodeId && episodesById.has(id)) {
-        upNextEpisodeIds.push(id);
-        if (upNextEpisodeIds.length >= MAX_CARPLAY_UP_NEXT) break;
-      }
-    }
-  }
+  const upNextEpisodeIds = upcomingQueueIds(playback)
+    .filter((id) => episodesById.has(id))
+    .slice(0, MAX_CARPLAY_UP_NEXT);
 
   return {
     episodeId: currentEp?.id ?? null,

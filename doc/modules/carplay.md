@@ -23,6 +23,8 @@ Expo module `SpruceCarPlay` (`expo-module.config.json`: Apple only).
 
 Command types (`CarPlayCommandType`): `play_episode`, `play_playlist`, `toggle_play_pause`, `skip_forward`, `skip_backward`, `cycle_speed`, `add_bookmark`, `toggle_star`, `select_chapter`.
 
+`play_episode` rows of the Up Next list (the Now Playing queue) carry `source: 'up_next'`; no other row sets a source. When such a row's episode is in the queue after the current one (`isCarPlayUpNextTap` in `carplayModel.ts`), the bridge treats it as an Up Next tap, like the player's Up Next row: it keeps the session's playlist id and queue and passes `keepQueueEdits`. Any other tap, including a show list, Unplayed or Downloads row of an episode that is also upcoming in the queue, starts that list's own queue, as on base (round 9).
+
 Native rules:
 
 - **Main thread.** Connect, disconnect, snapshot and command handling run on the main queue, so template state has one owner.

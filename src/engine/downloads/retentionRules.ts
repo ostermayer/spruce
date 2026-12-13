@@ -292,3 +292,17 @@ export function planLibraryRetentionCleanup(params: {
   }
   return ids;
 }
+
+/** What a cleanup keeps: one episode, several, none (`null`), or the default (`undefined`). */
+export type RetentionShield = string | null | readonly string[] | undefined;
+
+/** The episode ids a cleanup must keep; `undefined` means the caller's playback default. */
+export function retentionShieldIds(
+  shield: RetentionShield,
+  playbackDefault: readonly (string | null | undefined)[]
+): string[] {
+  if (shield === null) return [];
+  const ids: readonly (string | null | undefined)[] =
+    typeof shield === 'string' ? [shield] : (shield ?? playbackDefault);
+  return Array.from(new Set(ids.filter((id): id is string => Boolean(id))));
+}

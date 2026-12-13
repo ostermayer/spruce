@@ -9,6 +9,7 @@ import {
   type Episode,
   type Podcast,
 } from '../../models/types';
+import { canSeekInPlace } from '../playback/pendingPlays';
 
 interface FakeAudioPlayer {
   options: Record<string, unknown>;
@@ -283,6 +284,8 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
       pause: (opts?: { deactivateImmediately?: boolean }) => void;
       stopAndClear: () => void;
       dispose: () => void;
+      getGeneration: () => number;
+      getActiveEpisodeId: () => string | null;
     };
   };
 
@@ -703,6 +706,40 @@ describe('audioController battery optimizations', () => {
     t.mock.timers.tick(5_000);
     assert.equal(h.getDeactivateCalls(), 2);
 
+    h.controller.dispose();
+  });
+});
+
+describe('a Notes tap while an advance loads (round 9 I28)', () => {
+  const load = (id: string) => ({
+    episode: makeEpisode({ id }),
+    podcast: makePodcast(),
+    startPositionMs: 0,
+    playbackRate: 1.0,
+    skipForwardSeconds: 30,
+    skipBackwardSeconds: 15,
+    autoPlay: true,
+  });
+
+  it('does not seek the store episode in place once the player loads another', async () => {
+    const h = createHarness('ios');
+    await h.controller.loadAndPlay(load('ep_a'));
+    const storeGeneration = h.controller.getGeneration();
+    const tapOnA = () =>
+      canSeekInPlace({
+        episodeId: 'ep_a',
+        storeGeneration,
+        playerGeneration: h.controller.getGeneration(),
+        playerEpisodeId: h.controller.getActiveEpisodeId(),
+        requestLoading: false,
+      });
+    assert.equal(tapOnA(), true);
+    // The advance's load starts; the store still shows A until the load commits.
+    const advance = h.controller.loadAndPlay(load('ep_b'));
+    assert.equal(tapOnA(), false);
+    await advance;
+    assert.equal(h.controller.getActiveEpisodeId(), 'ep_b');
+    assert.equal(tapOnA(), false);
     h.controller.dispose();
   });
 });

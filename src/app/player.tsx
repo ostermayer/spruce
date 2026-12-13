@@ -35,7 +35,12 @@ import {
   hasNativeSystemVolumeModule,
   setSystemVolume,
 } from '../../modules/pine-system-volume';
-import { selectPodcastsById, usePineStore } from '../store/usePineStore';
+import {
+  getPlayIntentMark,
+  isPlayIntentCurrent,
+  selectPodcastsById,
+  usePineStore,
+} from '../store/usePineStore';
 import { getAccentTintOption, usePineTheme } from '../theme/theme';
 import {
   resolveEpisodeArtwork,
@@ -2544,9 +2549,11 @@ export default function PlayerScreen() {
                 <TouchableOpacity
                   onPress={() => {
                     if (!isCur) {
+                      // Same queue, so the user's Play Next pins and removals still hold.
                       playEpisode(qId, {
                         playlistId: activePlaylistId,
                         queueIds: queueEpisodeIds,
+                        keepQueueEdits: true,
                       }).catch((err) =>
                         Alert.alert(
                           'Playback Error',
@@ -3291,7 +3298,13 @@ export default function PlayerScreen() {
             icon: 'checkmark-done-outline',
             onPress: async () => {
               try {
-                await setEpisodePlayed(episode.id, true);
+                const marked = setEpisodePlayed(episode.id, true);
+                // Taken after the mark counted itself as the listener's action.
+                const intent = getPlayIntentMark();
+                await marked;
+                // A play, pause or seek meanwhile, or an episode end that moved on, wins.
+                const live = usePineStore.getState().playback;
+                if (!isPlayIntentCurrent(intent) || live.currentEpisodeId !== episode.id) return;
                 await playNextEpisode();
               } catch (err) {
                 Alert.alert(

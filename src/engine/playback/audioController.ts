@@ -357,6 +357,11 @@ class PinePlaybackController {
     return this.generation;
   }
 
+  /** The episode the player holds now: a load in flight already owns it. */
+  getActiveEpisodeId(): string | null {
+    return this.activeEpisodeId;
+  }
+
   /**
    * Turns expo-audio's sample tap on or off from the live player state. The overrides carry a
    * state the native getters may not show yet (a play or pause that was just requested).
