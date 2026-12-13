@@ -14,6 +14,7 @@ import {
   SmartPlaylistRules,
 } from '../../models/types';
 import { BacklogIndex, getBacklogIndex, isBacklogEpisode } from '../library/backlog';
+import { priorityRank } from '../library/podcastPriority';
 
 /** Built-in Unplayed playlist: the default open screen and the show → Unplayed fallback. */
 export const UNPLAYED_PLAYLIST_ID = 'pl_unplayed';
@@ -261,52 +262,66 @@ export function matchesSmartRulesApartFromPlayStatus(
   return combineChecks(checks, rules.matchMode);
 }
 
+type EpisodeComparator = (a: Episode, b: Episode) => number;
+
+const episodeDate = (episode: Episode) => episode.pubDate || episode.addedAt;
+
+/**
+ * Last tie-break of every sort. Without it, episodes with equal keys keep the library's
+ * array order, which a refresh changes, so an episode limit could swap which one is in.
+ */
+const byEpisodeId: EpisodeComparator = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+const newestFirst: EpisodeComparator = (a, b) =>
+  episodeDate(b) - episodeDate(a) || byEpisodeId(a, b);
+const oldestFirst: EpisodeComparator = (a, b) =>
+  episodeDate(a) - episodeDate(b) || byEpisodeId(a, b);
+const shortestFirst: EpisodeComparator = (a, b) =>
+  (a.durationMs || Number.MAX_SAFE_INTEGER) - (b.durationMs || Number.MAX_SAFE_INTEGER) ||
+  newestFirst(a, b);
+const longestFirst: EpisodeComparator = (a, b) =>
+  b.durationMs - a.durationMs || newestFirst(a, b);
+
+/** Through `priorityRank`, so numbers stored by older versions sort as Normal. */
+function byPriority(podcastsById: Record<string, Podcast>): EpisodeComparator {
+  return (a, b) =>
+    priorityRank(podcastsById[a.podcastId]) - priorityRank(podcastsById[b.podcastId]);
+}
+
+/** The comparator for a sort order; `null` keeps the list as it is (manual order). */
+function playlistComparator(
+  sortOrder: PlaylistSortOrder,
+  podcastsById: Record<string, Podcast>
+): EpisodeComparator | null {
+  const rankDiff = byPriority(podcastsById);
+  const title = (e: Episode) => podcastsById[e.podcastId]?.title ?? '';
+  switch (sortOrder) {
+    case 'newest_first':
+      return newestFirst;
+    case 'oldest_first':
+      return oldestFirst;
+    case 'priority_then_newest':
+      return (a, b) => rankDiff(a, b) || newestFirst(a, b);
+    case 'priority_then_oldest':
+      return (a, b) => rankDiff(a, b) || oldestFirst(a, b);
+    case 'shortest_first':
+      return shortestFirst;
+    case 'longest_first':
+      return longestFirst;
+    case 'podcast_title':
+      return (a, b) => title(a).localeCompare(title(b)) || newestFirst(a, b);
+    case 'manual':
+    default:
+      return null;
+  }
+}
+
 export function sortEpisodesForPlaylist(
   episodes: Episode[],
   sortOrder: PlaylistSortOrder,
   podcastsById: Record<string, Podcast>
 ): Episode[] {
-  const list = [...episodes];
-
-  const getPriority = (podcastId: string) =>
-    podcastsById[podcastId]?.settings.priority ?? 100;
-  const getPodcastTitle = (podcastId: string) =>
-    podcastsById[podcastId]?.title ?? '';
-
-  switch (sortOrder) {
-    case 'newest_first':
-      return list.sort((a, b) => (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt));
-    case 'oldest_first':
-      return list.sort((a, b) => (a.pubDate || a.addedAt) - (b.pubDate || b.addedAt));
-    case 'priority_then_newest':
-      return list.sort((a, b) => {
-        const diff = getPriority(a.podcastId) - getPriority(b.podcastId);
-        return diff !== 0 ? diff : (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
-      });
-    case 'priority_then_oldest':
-      return list.sort((a, b) => {
-        const diff = getPriority(a.podcastId) - getPriority(b.podcastId);
-        return diff !== 0 ? diff : (a.pubDate || a.addedAt) - (b.pubDate || b.addedAt);
-      });
-    case 'shortest_first':
-      return list.sort((a, b) => {
-        const da = a.durationMs || Number.MAX_SAFE_INTEGER;
-        const db = b.durationMs || Number.MAX_SAFE_INTEGER;
-        return da - db || (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
-      });
-    case 'longest_first':
-      return list.sort(
-        (a, b) => b.durationMs - a.durationMs || (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt)
-      );
-    case 'podcast_title':
-      return list.sort((a, b) => {
-        const cmp = getPodcastTitle(a.podcastId).localeCompare(getPodcastTitle(b.podcastId));
-        return cmp !== 0 ? cmp : (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
-      });
-    case 'manual':
-    default:
-      return list;
-  }
+  const comparator = playlistComparator(sortOrder, podcastsById);
+  return comparator ? [...episodes].sort(comparator) : [...episodes];
 }
 
 export function sortByPriorityThenNewest(
@@ -314,6 +329,26 @@ export function sortByPriorityThenNewest(
   podcastsById: Record<string, Podcast>
 ): Episode[] {
   return sortEpisodesForPlaylist(episodes, 'priority_then_newest', podcastsById);
+}
+
+/**
+ * Priority Play's queue order: higher-priority shows first. A stable sort by level only, so
+ * within a level the list keeps its own order (the playlist's sort, such as Unplayed Order),
+ * and with every show at the same level Priority Play follows the list.
+ */
+export function sortByPriorityKeepingOrder(
+  episodes: readonly Episode[],
+  podcastsById: Record<string, Podcast>
+): Episode[] {
+  // The index tie-break keeps the order stable on every JS engine, not only spec-compliant ones.
+  return episodes
+    .map((episode, index) => ({
+      episode,
+      index,
+      rank: priorityRank(podcastsById[episode.podcastId]),
+    }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(({ episode }) => episode);
 }
 
 /**

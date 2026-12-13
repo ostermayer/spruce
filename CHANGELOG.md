@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Show priority levels**: Shows have a priority level: Top, High, Medium High, Medium, Normal, Low or Last (Normal by default). Set it in a show's settings, or raise and lower it in Podcasts → Edit with the Priority sort. Settings → Unplayed Order sorts Unplayed by Newest, Oldest, Alphabetical or Priority. Priority Play plays higher-priority shows first, and within a level it follows the list's order. When you tap an episode in a playlist, playback starts there, and unplayed episodes of higher-priority shows above it play next. Up Next, on your phone and in CarPlay, always shows the episode that plays next. Update Spruce on every device: reordering shows on an older version resets their levels to Normal.
+
 ### Changed
 
 - **Continuous Play from a show**: When you play an episode from inside a show and that show has no more episodes to play, Spruce now moves on to the next episode in your Unplayed playlist instead of stopping or starting the show over. New episodes play before Loop Lists repeats old ones. Your Continuous Play setting still decides whether playback goes on. Each Unplayed episode plays once, and playback stops when nothing new is left. Episodes you skipped with Next stay skipped after Spruce restarts, and an episode another device marks played is skipped too. Files you imported yourself never play on their own after a podcast, and the end of an imported file does not move on to your podcasts.

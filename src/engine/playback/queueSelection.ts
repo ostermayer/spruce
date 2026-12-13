@@ -142,22 +142,24 @@ function refreshedQueue(
   );
   if (refreshed.length === 0) return input.queueIds.slice();
   // Played entries leave a smart playlist through its unplayed rule; Loop Lists keeps them.
-  // An entry that left a manual playlist was taken out by the listener, history included.
+  // An entry that left a manual playlist was taken out by the listener, history included. The
+  // listener's Play Next and Add to Queue entries stay, in it or not, so a passed pin plays.
   const loopKeepsPlayed = Boolean(input.loopLists) && playlist.isSmart;
   const inPlaylist = new Set(refreshed);
   const rules: RefreshRules = {
     orderUpcoming: upcomingOrder(input, playlist, epById),
     keepsLeaver: (id) => loopKeepsPlayed && replaysOnLoop(epById.get(id)),
-    keepsPassed: (id) => playlist.isSmart || inPlaylist.has(id),
+    keepsPassed: (id) => playlist.isSmart || inPlaylist.has(id) || isPlaced(placements, id),
   };
   const current = input.currentEpisodeId;
   return mergeRefreshedQueue(input.queueIds, refreshed, current, placements, rules);
 }
 
 /**
- * A Play Next pin the listener passed by (they started a later Up Next entry) comes back at the
- * end of the upcoming part, after the app's picks and before the Add to Queue entries, as base's
- * `trailingPinned` did (round 19). Otherwise it never plays, and its pin is never consumed.
+ * A Play Next episode that ended up behind the current one (the listener started a later Up
+ * Next entry) plays right after the current one, after the Play Next entries already there.
+ * That is where the refresh merge puts every upcoming Play Next pin, so a queue refreshed twice
+ * stays the same (R2). Otherwise it never plays, and its pin is never consumed (round 19).
  */
 export function returnPassedPins(
   queue: readonly string[],
@@ -173,10 +175,38 @@ export function returnPassedPins(
   if (passedPins.length === 0) return queue.slice();
   const moved = new Set(passedPins);
   const rest = queue.filter((id) => !moved.has(id));
-  const start = rest.indexOf(currentId) + 1;
-  let end = rest.length;
-  while (end > start && placements.appended.has(rest[end - 1])) end--;
-  return [...rest.slice(0, end), ...passedPins, ...rest.slice(end)];
+  let insertAt = rest.indexOf(currentId) + 1;
+  while (insertAt < rest.length && placements.playNext.has(rest[insertAt])) insertAt++;
+  return [...rest.slice(0, insertAt), ...passedPins, ...rest.slice(insertAt)];
+}
+
+/**
+ * The queue Next and the advance pick from: under Priority Play, the playing playlist merged
+ * again with placements and removals. Up Next commits it after a change of the playlist's order
+ * and after Previous, so it shows what Next will play.
+ */
+export function refreshedUpcomingQueue(input: NextEpisodeInput): string[] {
+  const epById: EpisodeIndex = new Map(input.episodes.map((ep) => [ep.id, ep]));
+  return buildEffectiveQueue(input, placementsOf(input.queueEdits), epById);
+}
+
+/**
+ * The queue Up Next commits: the stored history as it is, the current episode, then the
+ * effective upcoming part (`refreshedUpcomingQueue`). Next ignores the history, so it plays
+ * the same; Previous, Up Next and the retention shield keep what the listener passed, even an
+ * entry the merge drops, such as a played Play Next episode from outside a manual playlist
+ * (R7). A returned pin moves out of the history into the upcoming part, so it shows once.
+ */
+export function upNextQueue(input: NextEpisodeInput): string[] {
+  const effective = refreshedUpcomingQueue(input);
+  const current = input.currentEpisodeId;
+  const at = input.queueIds.indexOf(current);
+  if (at === -1) return effective;
+  const upcoming = upcomingAfter(effective, current);
+  const ahead = new Set(upcoming);
+  const history = input.queueIds.slice(0, at).filter((id) => !ahead.has(id));
+  // A restored list can hold an id twice; the first one wins, as in the effective queue.
+  return Array.from(new Set([...history, current, ...upcoming]));
 }
 
 function buildEffectiveQueue(

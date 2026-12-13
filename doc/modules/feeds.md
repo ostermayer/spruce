@@ -39,7 +39,7 @@ Supported tags: RSS 2.0, Atom 1.0, `itunes:*`, Podcasting 2.0 (`podcast:chapters
 | `estimatePodcastCadenceMs(episodes)` | Median gap between the 6 newest dated episodes. |
 | `computeNextRefreshAtSuccess({ podcastEpisodes, baseIntervalMinutes, adaptiveEnabled, nowMs })` | Next refresh time. With adaptive mode: dormant shows wait 24 h, daily shows (cadence up to 36 h) use the base interval (at most 30 min when the base is 2 h or less), weekly shows use the base interval near the expected release and up to 2x (max 4 h) otherwise. |
 | `computeNextRefreshAtError(previousErrors, nowMs)` | Backoff steps 5 min, 15 min, 1 h, 4 h, 12 h (`ERROR_BACKOFF_STEPS_MS`). |
-| `selectDuePodcasts(podcasts, baseIntervalMinutes, nowMs)` | Due podcasts, sorted by `settings.priority` then oldest `lastRefreshedAt`. Returns `[]` when the interval is 0 (manual). |
+| `selectDuePodcasts(podcasts, baseIntervalMinutes, nowMs)` | Due podcasts, sorted by priority level (`priorityRank`) then oldest `lastRefreshedAt`. Returns `[]` when the interval is 0 (manual). |
 
 ### `backgroundTask.ts`
 

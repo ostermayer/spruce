@@ -10,6 +10,7 @@
  */
 
 import { Episode, Podcast } from '../../models/types';
+import { priorityRank } from '../library/podcastPriority';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
@@ -143,7 +144,7 @@ export function selectDuePodcasts(
       return dueAt <= nowMs;
     })
     .sort((a, b) => {
-      const pDiff = (a.settings.priority ?? 100) - (b.settings.priority ?? 100);
+      const pDiff = priorityRank(a) - priorityRank(b);
       if (pDiff !== 0) return pDiff;
       return (a.lastRefreshedAt || 0) - (b.lastRefreshedAt || 0);
     });

@@ -16,12 +16,9 @@
 
 import { Episode, Playlist } from '../../models/types';
 import { isArchivePlaybackEpisode } from '../notes/archivePlayback';
-import {
-  evaluatePlaylist,
-  sortByPriorityThenNewest,
-  UNPLAYED_PLAYLIST_ID,
-} from '../playlists/smartPlaylistEngine';
+import { evaluatePlaylist, UNPLAYED_PLAYLIST_ID } from '../playlists/smartPlaylistEngine';
 import { isFallbackTarget } from './playbackTransitions';
+import { orderPlaylistQueue } from './playlistQueue';
 import { NextEpisodeInput, NextEpisodeSelection, resolveNextEpisode } from './queueSelection';
 
 // Defined with the built-in playlists: smartPlaylistEngine importing it from here would be a cycle.
@@ -87,12 +84,11 @@ function orderSnapshot(
   unplayed: Playlist,
   candidates: Episode[]
 ): string[] {
-  // Priority Play reorders only app-picked lists; a manual Unplayed is the user's own order.
-  const ordered =
-    input.priorityPlay && unplayed.isSmart
-      ? sortByPriorityThenNewest(candidates, input.podcastsById)
-      : candidates;
-  return ordered.map((ep) => ep.id);
+  // The playlist queue's rule: Priority Play reorders only app-picked lists, and within a
+  // level Unplayed keeps its own order (Settings → Unplayed Order).
+  return orderPlaylistQueue(unplayed, candidates, input.podcastsById, input.priorityPlay).map(
+    (ep) => ep.id
+  );
 }
 
 function resolveUnplayedFallback(

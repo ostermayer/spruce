@@ -30,6 +30,10 @@ import {
 } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { safeDecodeParam } from '../../engine/utils/formatters';
+import {
+  PLAYLIST_SORT_LABELS,
+  playlistSortLabel,
+} from '../../engine/playlists/playlistSortOptions';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 
 // Each icon carries a spoken name, so VoiceOver can tell the choices apart.
@@ -102,16 +106,7 @@ const LABELS = {
     include: 'Only Selected Podcasts',
     exclude: 'All Except Selected',
   },
-  sortOrder: {
-    newest_first: 'Newest First',
-    oldest_first: 'Oldest First',
-    priority_then_newest: 'Podcast Priority, then Newest',
-    priority_then_oldest: 'Podcast Priority, then Oldest',
-    shortest_first: 'Shortest First',
-    longest_first: 'Longest First',
-    podcast_title: 'Podcast Title (A–Z)',
-    manual: 'Manual Order',
-  },
+  sortOrder: PLAYLIST_SORT_LABELS,
 } as const;
 
 /**
@@ -584,7 +579,7 @@ export default function PlaylistEditorScreen() {
         <SettingsRow
           icon="swap-vertical-outline"
           title="Sort Order"
-          value={LABELS.sortOrder[sortOrder]}
+          value={playlistSortLabel(sortOrder)}
           onPress={() => setPicker('sortOrder')}
           theme={theme}
         />

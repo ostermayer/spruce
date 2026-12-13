@@ -36,7 +36,7 @@ Rule decisions live in pure modules, and the store only applies them (see "Pure 
 | Group | Actions |
 |---|---|
 | Lifecycle | `initialize`, `addLog`, `clearLogs` |
-| Subscriptions and refresh | `subscribeToFeed`, `unsubscribeFromPodcast`, `refreshPodcast`, `refreshDuePodcasts`, `refreshAllPodcasts`, `refreshPodcastArtwork`, `refreshAllArtwork`, `savePodcastIndexCredentials`, `clearPodcastIndexCredentials`, `getPodcastIndexCredentials`, `updatePodcastSettings`, `reorderPodcastPriorities`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed`, `batchSetEpisodesLocked`, `batchDeleteEpisodeDownloads`, `batchDownloadEpisodes`, `cycleEpisodeListSize` |
+| Subscriptions and refresh | `subscribeToFeed`, `unsubscribeFromPodcast`, `refreshPodcast`, `refreshDuePodcasts`, `refreshAllPodcasts`, `refreshPodcastArtwork`, `refreshAllArtwork`, `savePodcastIndexCredentials`, `clearPodcastIndexCredentials`, `getPodcastIndexCredentials`, `updatePodcastSettings`, `setPodcastPriorityLevel`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed`, `batchSetEpisodesLocked`, `batchDeleteEpisodeDownloads`, `batchDownloadEpisodes`, `cycleEpisodeListSize` |
 | Episodes | `toggleEpisodePlayed`, `setEpisodePlayed` (with a `trigger`: `manual`, `threshold`, `finished`), `dismissEpisode`, `undoDismissEpisode`, `toggleEpisodeStarred`, `addBookmark`, `deleteBookmark`, `loadExternalChaptersForEpisode`, `refreshAppIconBadge` |
 | Downloads | `downloadEpisode`, `drainQueuedDownloads`, `toggleDownloadQueuePaused`, `cancelDownload`, `deleteDownload`, `deleteImportedEpisode`, `deleteAllPlayedDownloads`, `deleteAllDownloads`, `deleteDownloadsForPodcast`, `previewRetentionCleanup`, `runRetentionCleanupForPodcast`, `runRetentionCleanupAll`, `importLocalMediaFile`, `importMediaFromUrl` |
 | Playlists | `createPlaylist`, `updatePlaylist`, `deletePlaylist`, `reorderPlaylists`, `addEpisodeToManualPlaylist`, `removeEpisodeFromManualPlaylist`, `moveEpisodeInManualPlaylistById` |
@@ -108,8 +108,23 @@ Per-podcast settings use `'global'` to inherit; `resolveEffectivePlaybackRules` 
 | `episodeMatchesSmartRules(episode, rules, nowMs, backlog?)` | Podcast include/exclude scope, then `all`/`any` matching on play status, download, media type, starred, age, duration. With a backlog index, "unplayed" uses `countsAsUnplayed` ("Newest only"). |
 | `matchesSmartRulesApartFromPlayStatus(episode, rules, nowMs)` | The same rules with the play status check counted as met. Loop Lists replays a smart playlist's entry only while it holds (round 16). |
 | `evaluatePlaylist(playlist, episodes, podcastsById, nowMs)` | Manual playlists follow `manualEpisodeIds` when `sortOrder === 'manual'`, else they are sorted; smart playlists filter (skipping archived episodes), sort and apply `maxEpisodes`. Passes `getBacklogIndex` unless `playStatus` is `any`. |
-| `sortEpisodesForPlaylist`, `sortByPriorityThenNewest` | Sorting, including podcast priority |
+| `sortEpisodesForPlaylist`, `sortByPriorityThenNewest` | Sorting. Priority orders read each show through `priorityRank` (see [library.md](library.md)), so Top comes first and old stored numbers sort as Normal. `podcast_title` sorts by show name A–Z, newest first within a show. Every order except manual ends on the episode id, so equal keys sort the same way after a refresh reorders the library and an episode limit keeps the same episodes. |
+| `sortByPriorityKeepingOrder(episodes, podcastsById)` | Priority Play's order: a stable sort by `priorityRank` only. Higher-priority shows come first; within a level, the input keeps its own order (an index tie-break, so the result is the same on every JS engine). `orderPlaylistQueue` and `orderSnapshot` use it (see [playback.md](playback.md)). |
 | `describeSmartRulesSummary(rules)` | One-line UI summary |
+
+### Sort labels and Unplayed Order (`playlistSortOptions.ts`)
+
+Pure (no Expo or React Native imports), compiled by `tsconfig.test.json`.
+
+| Export | Behavior |
+|---|---|
+| `PLAYLIST_SORT_LABELS`, `PLAYLIST_SORT_OPTIONS` | One label per `PlaylistSortOrder`, shared by the playlist screen's sort sheet and the playlist editor. Priority orders read "Priority, then Newest" and "Priority, then Oldest". |
+| `UNPLAYED_ORDER_OPTIONS` | Settings → Unplayed Order (next to Priority Play): Newest (`newest_first`), Oldest (`oldest_first`), Alphabetical (`podcast_title`), Priority (`priority_then_newest`). |
+| `playlistSortLabel(sortOrder)` | The sort-sheet label of a stored order (the playlist editor's Sort row), looked up as an own key; an unknown value reads as Newest First (R6). |
+| `unplayedSortOrderFor(order)` | The `sortOrder` a choice stores. |
+| `unplayedOrderLabel(sortOrder)` | The Settings row value. An order chosen on the playlist screen that Settings does not offer shows its sort-sheet label; an unknown stored value (an inherited name like `'__proto__'` included) shows as Newest, so the row is never blank. |
+
+The setting has no field of its own: a choice writes `pl_unplayed`'s `sortOrder` through `updatePlaylist`, so the playlist's own sort sheet, Pear sync and backups see the same value (ADR-039). The row is hidden when `pl_unplayed` is missing.
 
 ## Edge cases
 
@@ -122,4 +137,4 @@ Per-podcast settings use `'global'` to inherit; `resolveEffectivePlaybackRules` 
 
 ## Tests
 
-The store imports Expo modules and has no automated tests. Its pure dependencies are tested: `engine.test.ts` ("Downcast Smart Playlist Engine": `createBuiltInPlaylists`, `DEFAULT_SMART_RULES`, `evaluatePlaylist`, `sortEpisodesForPlaylist`; `getEpisodePlayStatus`), `playback.test.ts`, `sync.test.ts`, `fixes-ui.test.ts` and `notes.test.ts` (see each module doc).
+The store imports Expo modules and has no automated tests. Its pure dependencies are tested: `engine.test.ts` ("Downcast Smart Playlist Engine": `createBuiltInPlaylists`, `DEFAULT_SMART_RULES`, `evaluatePlaylist`, `sortEpisodesForPlaylist`; `getEpisodePlayStatus`), `playback.test.ts`, `sync.test.ts`, `fixes-ui.test.ts`, `notes.test.ts`, `podcastPriority.test.ts` (levels, priority sorts, Unplayed Order mapping, the new-subscription default) and `priorityPlay.test.ts` (Priority Play order; see each module doc).

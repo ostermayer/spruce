@@ -12,6 +12,7 @@ import type {
   ValueRecipientType,
   ValueSplitAllocation,
 } from '../engine/v4v/value4value';
+import { DEFAULT_PRIORITY_VALUE } from '../engine/library/podcastPriority';
 
 export type {
   ValueBlock,
@@ -152,7 +153,9 @@ export interface PodcastOverrideSettings {
   skipForwardSeconds: number | null; // null = use global
   episodeSortOrder: EpisodeSortOrder;
   notificationsEnabled: boolean;
-  priority: number; // Lower number = higher priority in Downcast smart playlists
+  // Priority level 1 (Top) to 7 (Last); any other stored number reads as Normal (5).
+  // Read it through `priorityRank` / `priorityLevelOf` in engine/library/podcastPriority.
+  priority: number;
   customArtworkUrl?: string;
   username?: string;
   hasPassword?: boolean; // Password itself lives in expo-secure-store, never SQLite
@@ -460,7 +463,7 @@ export const DEFAULT_PODCAST_SETTINGS: PodcastOverrideSettings = {
   skipForwardSeconds: null,
   episodeSortOrder: 'newest_first',
   notificationsEnabled: false,
-  priority: 100,
+  priority: DEFAULT_PRIORITY_VALUE,
 };
 
 export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {

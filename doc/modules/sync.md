@@ -39,7 +39,7 @@ The merge runs before slow awaits (feed subscribes), so each write re-checks the
 | `shouldReseekLoadedPlayer(prev, next, playback)` | A synced position moves a loaded but paused player, so the next Play does not overwrite the synced position everywhere. |
 | `withLivePlaybackPosition(episodes, playback, nowMs)` | Position ticks write only to SQLite, so snapshot builders overlay the playing episode's live position and a fresh revision. |
 | `planUnsubscribe(slice, podcast, { deletedAt, recordDelta })` | Removes a show and everything that points at it (episodes, manual playlist entries, queue entries, download maps), adds a tombstone and a gPodder delta. Imported media gets neither. |
-| `withUnsubscribeTombstone`, `mergeSyncTombstones`, `pruneDownloadMaps`, `reorderPlaylistsByIds`, `reprioritizePodcasts` | Functional updates the store runs inside `set`, so it never writes arrays captured before an await. |
+| `withUnsubscribeTombstone`, `mergeSyncTombstones`, `pruneDownloadMaps`, `reorderPlaylistsByIds` | Functional updates the store runs inside `set`, so it never writes arrays captured before an await. |
 
 ### Client (`pearSyncClient.ts`)
 

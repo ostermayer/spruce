@@ -19,7 +19,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | Components | `src/components/*` | Shared UI (`EpisodeRow`, `MiniPlayerBar`, `SwipeToDeleteRow`, `DismissUndoHud`, `BoostZapModal`, `NotesPaywallModal`, `ArchivedEpisodesSection`, ...) and UI helpers (`downloadNow.ts`, `confirmNotesCapture.ts`, `backupRestoreFlow.ts`, `useArchivePlayback.ts`, `decorativeIcons.ts`) | this file |
 | Store | `src/store/usePineStore.ts` | Central zustand store: library, playback, downloads, sync, backup | [modules/store.md](modules/store.md) |
 | Models | `src/models/types.ts` | Domain types and defaults (`Podcast`, `Episode`, `Playlist`, `GlobalSettings`, `DirectoryPodcast`) | [modules/store.md](modules/store.md) |
-| Library | `src/engine/library/*` | "Newest only" backlog rule, bulk played marks, swipe-Delete Undo | [modules/library.md](modules/library.md) |
+| Library | `src/engine/library/*` | "Newest only" backlog rule, bulk played marks, swipe-Delete Undo, show priority levels | [modules/library.md](modules/library.md) |
 | Discovery | `src/engine/discovery/*` | Search, Top Podcasts chart, show identity, feed privacy, artwork and value-block lookup | [modules/discovery.md](modules/discovery.md) |
 | Feeds | `src/engine/parser/*`, `src/engine/refresh/*` | RSS/Atom parsing, OPML, refresh scheduling, background task | [modules/feeds.md](modules/feeds.md) |
 | Playback | `src/engine/playback/*` | `audioController`, next-episode rules, start position, transitions, player guards, Smart Speed, Smart Skip, Voice Boost, chapters, gestures | [modules/playback.md](modules/playback.md) |
@@ -224,7 +224,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 
 | Area | Modules | Main callers |
 |---|---|---|
-| Library | `backlog.ts`, `libraryEdits.ts` | Store mark and dismiss actions, `syncAppIconBadge`, `evaluatePlaylist`, auto-download, CarPlay snapshot, Podcasts tab, `EpisodeRow` |
+| Library | `backlog.ts`, `libraryEdits.ts`, `podcastPriority.ts` | Store mark and dismiss actions, `syncAppIconBadge`, `evaluatePlaylist`, auto-download, CarPlay snapshot, Podcasts tab, `EpisodeRow` |
 | Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
 | Downloads | `transferPolicy.ts`, `downloadSlots.ts` | `downloadManager`, `downloadEpisode`, network listener in `initialize`, `refreshPodcast` |
 | Playback | `queueSelection.ts`, `queueEdits.ts`, `playlistQueue.ts`, `showContinuation.ts`, `showQueue.ts`, `pendingPlays.ts`, `startPosition.ts`, `gpodderMarkHold.ts`, `playbackTransitions.ts`, `clipWindow.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
