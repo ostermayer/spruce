@@ -154,6 +154,7 @@ Date: 2026-12-04.
 
 **Consequences.**
 - Session-only episodes live under a pseudo show with no database row. They are never stored, synced, listed, downloaded or counted in stats, and their position lasts until the app quits.
+- Amended 2026-12-12 (owner-approved): their position and played state are now kept on this device only, for the newest 200 streams (kv `archive_playback_progress_v1`, `parseArchivePlaybackProgress`), so a relaunch resumes them. They are still never synced or backed up, and the mini player is not restored for them after a relaunch (that needs a fresh signed link). The map is never written unmerged after a failed read (`ArchiveProgressKeeper`). The client never decides Archive payment from its own wallet or list state; the server refuses unpaid links with `402`.
 - Guards for the pseudo show are needed wherever the store writes episode data.
 - A failed stream of an archived library episode switches to the archived copy once per player generation (`archiveRecoveryKey`).
 

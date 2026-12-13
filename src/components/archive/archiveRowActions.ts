@@ -5,7 +5,6 @@ import { usePineStore } from '../../store/usePineStore';
 import { confirmAction } from '../DowncastUI';
 import { ArchivedEpisodeItem, usePineNotesStore } from '../../engine/notes/notesService';
 import {
-  ARCHIVE_LINK_UNAVAILABLE_MESSAGE,
   archiveKeyForEpisode,
   archivePlaybackEpisodeId,
   planArchivedEpisodePlayback,
@@ -18,9 +17,56 @@ import {
   runSequentially,
 } from '../../engine/notes/archiveDeletion';
 import { hapticNotification } from '../../engine/utils/haptics';
+import { ARCHIVE_PAYMENT_DUE_MESSAGE, ArchivePaymentDueError } from '../../engine/notes/archiveLink';
+import { confirmForWallet, walletEpoch } from '../../engine/notes/walletEpoch';
+import { alertArchiveFailure } from './archiveFailureAlert';
 
 const DELETE_FAILED_TITLE = "Couldn't delete";
 const DELETE_FAILED_MESSAGE = 'Check your connection and try again.';
+
+const PLAY_FAILED_TITLE = "Couldn't play episode";
+/** Long enough for a dead stream to fail and its archived copy to be asked for. */
+const PAYMENT_REFUSAL_WATCH_MS = 30_000;
+
+/** The player stopped on this episode because its archived copy is unpaid. */
+function isPaymentRefused(episodeId: string): boolean {
+  const { playback } = usePineStore.getState();
+  return (
+    playback.currentEpisodeId === episodeId &&
+    !playback.isPlaying &&
+    playback.playbackError === ARCHIVE_PAYMENT_DUE_MESSAGE
+  );
+}
+
+/**
+ * A stream can start and only then fail (a dead publisher link): its archived copy is asked
+ * for afterwards, and a refusal for payment shows only in the player. Shortly after a Play
+ * from the Archive, say so here too.
+ */
+let stopLateRefusalWatch: (() => void) | null = null;
+
+function alertOnLatePaymentRefusal(episodeId: string): void {
+  stopLateRefusalWatch?.();
+  const store = usePineStore;
+  const isRefused = () => store.getState().playback.playbackError === ARCHIVE_PAYMENT_DUE_MESSAGE;
+  let wasRefused = isRefused();
+  const stop = () => {
+    unsubscribe();
+    clearTimeout(timer);
+    if (stopLateRefusalWatch === stop) stopLateRefusalWatch = null;
+  };
+  const unsubscribe = store.subscribe((s) => {
+    if (s.playback.currentEpisodeId !== episodeId) return stop();
+    const refused = isRefused();
+    if (refused && !wasRefused) {
+      stop();
+      alertArchiveFailure(PLAY_FAILED_TITLE, new ArchivePaymentDueError());
+    }
+    wasRefused = refused;
+  });
+  const timer = setTimeout(stop, PAYMENT_REFUSAL_WATCH_MS);
+  stopLateRefusalWatch = stop;
+}
 
 /** The library episode when it is still there, else a session-only stream of the copy. */
 async function startArchivedPlayback(item: ArchivedEpisodeItem): Promise<void> {
@@ -29,13 +75,18 @@ async function startArchivedPlayback(item: ArchivedEpisodeItem): Promise<void> {
   const plan = planArchivedEpisodePlayback(item, store.podcasts, store.episodes, archived);
   const targetId =
     plan.kind === 'library' ? plan.episodeId : archivePlaybackEpisodeId(item.episodeKey);
+  // This row's copy, not a twin (an http and an https copy may differ in what is paid).
+  if (plan.kind === 'library') store.preferArchiveCopy(plan.episodeId, item.episodeKey);
   if (store.playback.currentEpisodeId === targetId) {
     await store.togglePlayPause();
+    // An unpaid dead source resolves with the credits message in the player: the row says it too.
+    if (isPaymentRefused(targetId)) throw new ArchivePaymentDueError();
   } else if (plan.kind === 'library') {
     await store.playEpisode(plan.episodeId);
   } else {
     await store.playArchivedEpisode(item);
   }
+  if (usePineStore.getState().playback.currentEpisodeId === targetId) alertOnLatePaymentRefusal(targetId);
 }
 
 /** Starts playback with a per-row spinner; the latest tap owns the spinner. */
@@ -48,10 +99,7 @@ export function useArchivedEpisodePlayer() {
     try {
       await startArchivedPlayback(item);
     } catch (err) {
-      Alert.alert(
-        "Couldn't play episode",
-        err instanceof Error && err.message ? err.message : ARCHIVE_LINK_UNAVAILABLE_MESSAGE
-      );
+      alertArchiveFailure(PLAY_FAILED_TITLE, err);
     } finally {
       if (latestKeyRef.current === item.episodeKey) setLoadingKey(null);
     }
@@ -84,12 +132,23 @@ export function confirmArchiveDelete(scope: ArchiveDeleteScope, onConfirm: () =>
   confirmAction(first, () => confirmAction(second, onConfirm));
 }
 
+/**
+ * Deletes an archived copy, and its saved progress with it, for the wallet of `epoch` (taken
+ * when the first prompt opened): episode keys are the same in every Archive, so a delete
+ * never reaches another key's. After a key change it does nothing and says nothing.
+ */
+async function removeArchived(episodeKey: string, epoch: number): Promise<void> {
+  if (await usePineNotesStore.getState().removeArchivedEpisode(episodeKey, epoch)) {
+    usePineStore.getState().forgetArchiveProgress(episodeKey, epoch);
+  }
+}
+
 export function deleteArchivedEpisode(item: ArchivedEpisodeItem, title: string): void {
+  const epoch = walletEpoch.current();
   confirmArchiveDelete({ kind: 'episode', title }, () => {
-    usePineNotesStore
-      .getState()
-      .removeArchivedEpisode(item.episodeKey)
-      .catch(() => Alert.alert(DELETE_FAILED_TITLE, DELETE_FAILED_MESSAGE));
+    removeArchived(item.episodeKey, epoch).catch(() =>
+      Alert.alert(DELETE_FAILED_TITLE, DELETE_FAILED_MESSAGE)
+    );
   });
 }
 
@@ -113,14 +172,16 @@ async function refreshArchiveWhenIdle(): Promise<void> {
   await notes.getState().refreshArchiveList();
 }
 
-async function deleteSequentially(items: readonly ArchivedEpisodeItem[]): Promise<void> {
-  const remove = usePineNotesStore.getState().removeArchivedEpisode;
+async function deleteSequentially(items: readonly ArchivedEpisodeItem[], epoch: number): Promise<void> {
   useArchiveBulkDelete.setState({ progress: { done: 0, total: items.length } });
   try {
-    const result = await runSequentially(items, (it) => remove(it.episodeKey), {
+    const result = await runSequentially(items, (it) => removeArchived(it.episodeKey, epoch), {
       onProgress: (done, total) => useArchiveBulkDelete.setState({ progress: { done, total } }),
       retryDelayMs: archiveDeleteRetryDelayMs,
+      // Another key's Archive is not this delete's to touch.
+      shouldStop: () => !walletEpoch.isCurrent(epoch),
     });
+    if (result.stopped) return;
     const notice = bulkDeleteFailureNotice(result.failed.length, items.length);
     if (notice) Alert.alert(notice.title, notice.message);
     else hapticNotification();
@@ -140,8 +201,13 @@ export function deleteArchivedEpisodes(
     Alert.alert('Delete in progress', 'Wait for the current delete to finish.');
     return;
   }
-  confirmArchiveDelete(scope, () => {
-    if (useArchiveBulkDelete.getState().progress) return;
-    deleteSequentially(items).catch(() => {});
-  });
+  // For the wallet the first prompt opened under: a key change between the prompts stops it quietly.
+  confirmForWallet(
+    walletEpoch,
+    (onConfirm) => confirmArchiveDelete(scope, onConfirm),
+    (epoch) => {
+      if (useArchiveBulkDelete.getState().progress) return;
+      deleteSequentially(items, epoch).catch(() => {});
+    }
+  );
 }

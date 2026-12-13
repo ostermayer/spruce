@@ -130,6 +130,9 @@ import {
   refreshedNoteMediaUrl,
 } from '../notes/storedNoteCapture';
 import { captureEpisodeKey, restoredEpisodeGuid } from '../notes/archiveIdentity';
+import { confirmForWallet, createEpochCounter, EpochCounter } from '../notes/walletEpoch';
+import { archiveWalletTag } from '../notes/walletTag';
+import { archiveEachInTurn } from '../notes/bulkArchive';
 import { libraryNoteResolver, libraryResolverCache } from '../notes/noteLibraryMatch';
 import { buildClipQuoteShareMessage, resolveExportMarkdown } from '../notes/noteSharing';
 import {
@@ -1836,7 +1839,7 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
   it('exposes archive pricing defaults and tolerates servers omitting margin fields', async () => {
     assert.equal(DEFAULT_NOTES_PRICING.archiveMicrosPerGbMonth, 30_000);
     assert.equal(DEFAULT_NOTES_PRICING.archiveUsdPerGbMonth, 0.03);
-    assert.equal(DEFAULT_NOTES_PRICING.archiveGraceDays, 30);
+    assert.equal(DEFAULT_NOTES_PRICING.archiveGraceDays, 7);
     assert.equal('marginPct' in DEFAULT_NOTES_PRICING, false);
 
     const health = await checkNotesHealthApi(
@@ -1849,7 +1852,7 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
     assert.equal(health.configured, true);
     assert.equal(health.pricing.marginPct, undefined);
     assert.equal(health.pricing.archiveMicrosPerGbMonth, 30_000);
-    assert.equal(health.pricing.archiveGraceDays, 30);
+    assert.equal(health.pricing.archiveGraceDays, 7);
   });
 
   it('normalizeCreditKey strips whitespace, quotes, zero-width chars, lowercases and is strict', () => {
@@ -2000,7 +2003,7 @@ describe('Archive Mode client models & API', () => {
             monthlyCostMicros: 45_000,
             inGraceCount: 1,
             earliestGraceUntilMs: Date.UTC(2026, 7, 1),
-            graceDays: 30,
+            graceDays: 7,
           },
         };
       }
@@ -3786,13 +3789,20 @@ describe('/archive/store sends feed and guid by the rule /queue uses', () => {
 
 interface NotesRuntimeHarness {
   tmpRoot: string;
+  /** Writes a raw `notes_kv` row, as an earlier build stored it. */
+  writeKv: (key: string, value: string) => void;
+  /** A raw `notes_kv` value, null when there is no row. */
+  readKv: (key: string) => string | null;
+  /** The wallet epoch the harness's notes service advances. */
+  walletEpoch: EpochCounter;
   docsDir: string;
   secureStore: Map<string, string>;
   sharedFiles: string[];
   setBeforeMoveHook: (fn: ((srcPath: string, destPath: string) => void) | null) => void;
   execStatements: string[];
   appState: { currentState: string };
-  pineStoreState: { networkBlockKind: 'none' | 'offline' | 'wifi_only' };
+  /** The player store stub: network state, and how often archive progress was cleared. */
+  pineStoreState: { networkBlockKind: 'none' | 'offline' | 'wifi_only'; archiveProgressClears: number };
   notesStorage: {
     NotesStorage: {
       loadAllNotes: () => Promise<EpisodeNote[]>;
@@ -3813,6 +3823,8 @@ interface NotesRuntimeHarness {
       }) => Promise<unknown>;
       loadWalletState: () => Promise<NotesWalletState>;
       saveWalletState: (wallet: NotesWalletState, options?: { clearKey?: boolean }) => Promise<void>;
+      loadArchivedEpisodes: () => Promise<{ wallet: string | null; items: { episodeKey: string }[] }>;
+      saveArchivedEpisodes: (items: unknown[], wallet: string | null) => Promise<void>;
       loadExtraSpendingCharges: () => Promise<
         { id: string; title: string; showTitle: string; costMicros: number; at: number }[]
       >;
@@ -3840,6 +3852,15 @@ interface NotesRuntimeHarness {
         isPollingJobs: boolean;
         personalNotes: Record<string, { episodeKey: string; markdown: string }>;
         wallet: NotesWalletState;
+        archivedEpisodes: { episodeKey: string }[];
+        isRefreshingArchive: boolean;
+        refreshArchiveList: () => Promise<void>;
+        restoreCreditKey: (rawKey: string) => Promise<NotesWalletState>;
+        adoptBackupCreditKey: (rawKey: string, mayReplace?: (localKey: string | null) => boolean) => Promise<string>;
+        archiveEpisodeNow: (input: Record<string, unknown>) => Promise<unknown>;
+        getArchivedMediaUrl: (episodeKey: string, options?: { ownKey?: boolean }) => Promise<{ kind: string }>;
+        removeArchivedEpisode: (episodeKey: string, epoch?: number) => Promise<boolean>;
+        lastError: string | null;
         initializeNotes: () => Promise<void>;
         refreshWalletBalance: () => Promise<NotesWalletState>;
         ensureWalletCreated: () => Promise<string>;
@@ -3892,8 +3913,9 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
   const sqliteDb = new DatabaseSync(':memory:');
   const execStatements: string[] = [];
   const appState = { currentState: 'active' };
-  const pineStoreState: { networkBlockKind: 'none' | 'offline' | 'wifi_only' } = {
+  const pineStoreState: NotesRuntimeHarness['pineStoreState'] = {
     networkBlockKind: 'none',
+    archiveProgressClears: 0,
   };
   let beforeMoveHook: ((srcPath: string, destPath: string) => void) | null = null;
 
@@ -4080,6 +4102,11 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
               podcasts: [],
               playback: {},
               networkBlockKind: pineStoreState.networkBlockKind,
+              clearArchiveProgress: async () => {
+                pineStoreState.archiveProgressClears += 1;
+              },
+              setArchiveProgressWallet: () => {},
+              archiveListChanged: () => {},
             }),
             subscribe: () => () => {},
           },
@@ -4126,9 +4153,21 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
   const useNotesSearch = loadTsModule(
     path.join(repoRoot, 'src/components/notes/useNotesSearch.ts')
   ) as unknown as { mergePersonalSearchHits: NotesRuntimeHarness['mergePersonalSearchHits'] };
+  const { walletEpoch } = loadTsModule(
+    path.join(repoRoot, 'src/engine/notes/walletEpoch.ts')
+  ) as unknown as { walletEpoch: EpochCounter };
 
   return {
     tmpRoot,
+    writeKv: (key, value) => {
+      sqliteDb
+        .prepare('INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .run(key, value);
+    },
+    readKv: (key) =>
+      (sqliteDb.prepare('SELECT value FROM notes_kv WHERE key = ?').get(key) as { value: string } | undefined)?.value ??
+      null,
+    walletEpoch,
     docsDir,
     secureStore,
     sharedFiles,
@@ -4611,6 +4650,606 @@ describe('1.0.1 runtime regression fixes (wallet key safety, .md sync, clip spen
       for (const handle of activeTimers.keys()) origClearTimeout(handle);
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+});
+
+describe('The wallet epoch drops answers that outlive a key change', () => {
+  it('is current until the next key change, and never again', () => {
+    const counter = createEpochCounter();
+    const epoch = counter.current();
+    assert.equal(counter.isCurrent(epoch), true);
+    counter.advance();
+    assert.equal(counter.isCurrent(epoch), false);
+    assert.equal(counter.isCurrent(counter.current()), true);
+    counter.advance();
+    assert.equal(counter.isCurrent(epoch), false);
+  });
+
+  it('bills a confirmed prompt to the wallet it opened under, and drops it after a key change', () => {
+    const counter = createEpochCounter();
+    const runs: number[] = [];
+    let confirm: () => void = () => {};
+    const open = () =>
+      confirmForWallet(counter, (onConfirm) => (confirm = onConfirm), (epoch) => runs.push(epoch));
+
+    open();
+    const opened = counter.current();
+    confirm();
+    assert.deepEqual(runs, [opened]);
+
+    // The key changes while the prompt is open: Archive confirms nothing for the new wallet.
+    open();
+    counter.advance();
+    confirm();
+    assert.deepEqual(runs, [opened]);
+
+    // A prompt opened after the change runs for the new wallet.
+    open();
+    confirm();
+    assert.deepEqual(runs, [opened, counter.current()]);
+  });
+
+  it("stops a bulk archive run at a key change, so the new key is never billed for it", async () => {
+    const counter = createEpochCounter();
+    const epoch = counter.current();
+    const sent: number[] = [];
+    const result = await archiveEachInTurn(
+      [1, 2, 3],
+      async (episode) => {
+        sent.push(episode);
+        if (episode === 1) counter.advance();
+        return { episode };
+      },
+      { isCurrent: () => counter.isCurrent(epoch), isOutOfCredits: () => false }
+    );
+    assert.deepEqual(sent, [1]);
+    assert.deepEqual(result, { done: 1, outOfCredits: false, stopped: true });
+  });
+
+  it('stops a bulk archive run when credits run out, and skips other failures', async () => {
+    const outOfCredits = new Error('credits');
+    const sent: number[] = [];
+    const result = await archiveEachInTurn(
+      [1, 2, 3, 4],
+      async (episode) => {
+        sent.push(episode);
+        if (episode === 2) throw new Error('offline');
+        if (episode === 3) throw outOfCredits;
+        return episode === 1 ? { episode } : null;
+      },
+      { isCurrent: () => true, isOutOfCredits: (err) => err === outOfCredits }
+    );
+    assert.deepEqual(sent, [1, 2, 3]);
+    assert.deepEqual(result, { done: 1, outOfCredits: true, stopped: false });
+  });
+});
+
+describe('A recovery key change leaves nothing of the old Archive behind', () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+  const EP_A = 'c'.repeat(64);
+  const EP_B = 'd'.repeat(64);
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  const listOf = (episodeKey: string) => ({
+    configured: true,
+    items: [{ episodeKey, sizeBytes: 1_000, monthlyCostMicros: 1, inGrace: false }],
+  });
+  const settle = async (isBusy: () => boolean) => {
+    for (let i = 0; i < 100 && isBusy(); i += 1) await new Promise((r) => setTimeout(r, 5));
+  };
+
+  function withWallet(h: ReturnType<typeof createNotesRuntimeHarness>, creditKey: string) {
+    const store = h.notesService.usePineNotesStore;
+    store.setState({
+      initialized: true,
+      wallet: { ...EMPTY_NOTES_WALLET, pricing: DEFAULT_NOTES_PRICING, creditKey },
+    });
+    return {
+      store,
+      switchTo: (key: string) => store.setState({ wallet: { ...store.getState().wallet, creditKey: key } }),
+    };
+  }
+
+  it("opens a cached Archive list only under its own key, and tags an earlier build's list", async () => {
+    const row = { episodeKey: EP_A, bytes: 1_000, archivedAtMs: 1, monthlyCostMicros: 1, isShared: false, status: 'active' };
+    /** A launch under key A, with the Archive list cache a past session left. */
+    const launchWith = async (writeCache: (h: ReturnType<typeof createNotesRuntimeHarness>) => Promise<void>) => {
+      const h = createNotesRuntimeHarness();
+      await h.notesStorage.savePersistedCreditKey(KEY_A);
+      await h.notesStorage.NotesStorage.loadArchivedEpisodes();
+      await writeCache(h);
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      return h;
+    };
+    const origFetch = globalThis.fetch;
+    // The server is out of reach: the Archive shows the cached list alone.
+    globalThis.fetch = (async () => new Response('{}', { status: 503 })) as typeof fetch;
+    try {
+      const legacy = await launchWith(async (h) => h.writeKv('pine_notes_archive_cache_v1', JSON.stringify([row])));
+      // An earlier build's list (no tag) opens under the loaded key, and is saved tagged.
+      try {
+        assert.deepEqual(legacy.notesService.usePineNotesStore.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_A]);
+        await settle(() => legacy.notesService.usePineNotesStore.getState().isRefreshingArchive);
+        const stored = await legacy.notesStorage.NotesStorage.loadArchivedEpisodes();
+        assert.deepEqual([stored.wallet, stored.items.length], [archiveWalletTag(KEY_A), 1]);
+      } finally {
+        legacy.cleanup();
+      }
+      // A restore of B whose key save failed left B's list: the relaunch under A shows none.
+      const foreign = await launchWith((h) => h.notesStorage.NotesStorage.saveArchivedEpisodes([row], archiveWalletTag(KEY_B)));
+      try {
+        assert.deepEqual(foreign.notesService.usePineNotesStore.getState().archivedEpisodes, []);
+      } finally {
+        foreign.cleanup();
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("lands no save of the old wallet while a restored key is being saved", async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const storage = h.notesStorage.NotesStorage;
+    const origSave = storage.saveWalletState;
+    try {
+      const { store } = withWallet(h, KEY_A);
+      store.setState({ wallet: { ...store.getState().wallet, balanceMicros: 5_000_000, balanceUsd: 5 } });
+      const saves: (string | null)[] = [];
+      let finishSaveOfB: () => void = () => {};
+      storage.saveWalletState = async (wallet: NotesWalletState) => {
+        saves.push(wallet.creditKey);
+        if (wallet.creditKey === KEY_B) await new Promise<void>((resolve) => (finishSaveOfB = resolve));
+      };
+      let answerUpload: ((res: Response) => void) | null = null;
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).endsWith('/archive/store')) return new Promise<Response>((resolve) => (answerUpload = resolve));
+        if (String(url).endsWith('/wallet/balance')) {
+          return json({ balanceMicros: 9_000_000, balanceUsd: 9, pricing: DEFAULT_NOTES_PRICING });
+        }
+        return json(listOf(EP_B));
+      }) as typeof fetch;
+      // An Archive upload for A is on its way when B is restored.
+      const upload = store.getState().archiveEpisodeNow({
+        podcastTitle: 'Show',
+        episodeTitle: 'Episode',
+        feedUrl: 'https://feeds.example.com/show.xml',
+        episodeGuid: 'episode-1',
+        mediaUrl: 'https://cdn.example.com/episode-1.mp3',
+      });
+      await settle(() => answerUpload === null);
+      const restore = store.getState().restoreCreditKey(KEY_B);
+      await settle(() => !saves.includes(KEY_B));
+      // B is being saved, and memory still says A: the upload's balance and a balance
+      // refresh for A both arrive now. Neither may save A after B.
+      answerUpload!(json({ item: { sizeBytes: 1_000, monthlyCostMicros: 1, inGrace: false }, balanceMicros: 4_000_000 }));
+      await upload;
+      await store.getState().refreshWalletBalance();
+      finishSaveOfB();
+      await restore;
+      assert.deepEqual(saves, [KEY_B]);
+      assert.equal(store.getState().wallet.creditKey, KEY_B);
+      await settle(() => store.getState().isRefreshingArchive);
+    } finally {
+      storage.saveWalletState = origSave;
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('leaves the stored Archive list as it is while no key could be read at launch', async () => {
+    const CACHE = 'pine_notes_archive_cache_v1';
+    const row = { episodeKey: EP_A, bytes: 1_000, archivedAtMs: 1, monthlyCostMicros: 1, isShared: false, status: 'active' };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('{}', { status: 503 })) as typeof fetch;
+    const launch = async (key: string | null, cache: string) => {
+      const h = createNotesRuntimeHarness();
+      if (key) await h.notesStorage.savePersistedCreditKey(key);
+      await h.notesStorage.NotesStorage.loadArchivedEpisodes();
+      h.writeKv(CACHE, cache);
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await settle(() => h.notesService.usePineNotesStore.getState().isRefreshingArchive);
+      return h;
+    };
+    try {
+      // An iOS launch before the first unlock reads no key: the Archive shows nothing, and
+      // the list on disk (private feeds and all) is kept byte for byte.
+      for (const cache of [JSON.stringify({ wallet: archiveWalletTag(KEY_A), items: [row] }), JSON.stringify([row])]) {
+        const locked = await launch(null, cache);
+        let kept: string | null;
+        try {
+          assert.deepEqual(locked.notesService.usePineNotesStore.getState().archivedEpisodes, []);
+          kept = locked.readKv(CACHE);
+          assert.equal(kept, cache);
+        } finally {
+          locked.cleanup();
+        }
+        // The next launch reads the key, and the list is there.
+        const unlocked = await launch(KEY_A, kept!);
+        try {
+          assert.deepEqual(unlocked.notesService.usePineNotesStore.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_A]);
+        } finally {
+          unlocked.cleanup();
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("puts a device backup's key in use only once it is saved, also offline", async () => {
+    const balance = json({ balanceMicros: 5_000_000, balanceUsd: 5, pricing: DEFAULT_NOTES_PRICING });
+    const offline = async () => {
+      throw new TypeError('Network request failed');
+    };
+    const cases = [
+      { label: 'server knew it, save failed', fetch: async () => balance.clone(), saveFails: true, outcome: 'not_saved' },
+      { label: 'offline, save failed', fetch: offline, saveFails: true, outcome: 'not_saved' },
+      { label: 'offline, saved', fetch: offline, saveFails: false, outcome: 'unverified' },
+      { label: 'server knew it, saved', fetch: async () => balance.clone(), saveFails: false, outcome: 'verified' },
+    ];
+    for (const c of cases) {
+      const h = createNotesRuntimeHarness();
+      const origFetch = globalThis.fetch;
+      const storage = h.notesStorage.NotesStorage;
+      const origSave = storage.saveWalletState;
+      try {
+        const { store } = withWallet(h, KEY_A);
+        await h.notesStorage.savePersistedCreditKey(KEY_A);
+        const epoch = h.walletEpoch.current();
+        globalThis.fetch = c.fetch as unknown as typeof fetch;
+        if (c.saveFails) {
+          storage.saveWalletState = async () => {
+            throw new Error('disk full');
+          };
+        }
+        assert.equal(await store.getState().adoptBackupCreditKey(KEY_B), c.outcome, c.label);
+        const adopted = !c.saveFails;
+        // What memory shows is what the next launch loads; A's progress goes only with A.
+        assert.equal(store.getState().wallet.creditKey, adopted ? KEY_B : KEY_A, c.label);
+        assert.equal(await h.notesStorage.loadPersistedCreditKey(), adopted ? KEY_B : KEY_A, c.label);
+        assert.equal(h.walletEpoch.current() !== epoch, adopted, c.label);
+        assert.equal(h.pineStoreState.archiveProgressClears, adopted ? 1 : 0, c.label);
+        await settle(() => store.getState().isRefreshingArchive);
+      } finally {
+        storage.saveWalletState = origSave;
+        globalThis.fetch = origFetch;
+        h.cleanup();
+      }
+    }
+  });
+
+  it('adopts an offline backup key on a new device once Notes has loaded, not superseded by the load', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const store = h.notesService.usePineNotesStore;
+      let failB: (() => void) | null = null;
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith('/wallet/balance') && JSON.stringify(init?.headers ?? {}).includes(KEY_B)) {
+          return new Promise<Response>((_, reject) => (failB = () => reject(new TypeError('Network request failed'))));
+        }
+        throw new TypeError('Network request failed');
+      }) as typeof fetch;
+      // A new phone, offline: Notes is still loading when the backup restore starts.
+      const loading = store.getState().initializeNotes();
+      const adopt = store.getState().adoptBackupCreditKey(KEY_B);
+      await loading;
+      await settle(() => failB === null);
+      assert.equal(store.getState().initialized, true);
+      failB!();
+      assert.equal(await adopt, 'unverified');
+      assert.equal(store.getState().wallet.creditKey, KEY_B);
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), KEY_B);
+      await settle(() => store.getState().isRefreshingArchive);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it("never puts an offline backup key over one the listener restored while it waited", async () => {
+    const KEY_C = `pine_${'e'.repeat(64)}`;
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store } = withWallet(h, KEY_A);
+      await h.notesStorage.savePersistedCreditKey(KEY_A);
+      let failB: (() => void) | null = null;
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        const sentFor = JSON.stringify(init?.headers ?? {});
+        if (String(url).endsWith('/wallet/balance') && sentFor.includes(KEY_B)) {
+          // B's check stalls until its timeout: offline.
+          return new Promise<Response>((_, reject) => (failB = () => reject(new TypeError('Network request failed'))));
+        }
+        if (String(url).endsWith('/wallet/balance')) {
+          return json({ balanceMicros: 9_000_000, balanceUsd: 9, pricing: DEFAULT_NOTES_PRICING });
+        }
+        return json(listOf(EP_B));
+      }) as typeof fetch;
+      // The cloud restore may replace A (its live balance was 0), not any other key.
+      const adopt = store.getState().adoptBackupCreditKey(KEY_B, (nowKey) => nowKey === KEY_A);
+      await settle(() => failB === null);
+      // Meanwhile the listener restores funded key C by hand; it waits for B's check.
+      const restoreC = store.getState().restoreCreditKey(KEY_C);
+      failB!();
+      await restoreC;
+      assert.equal(await adopt, 'superseded');
+      assert.equal(store.getState().wallet.creditKey, KEY_C);
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), KEY_C);
+      // A's progress went with A, once; C's stays.
+      assert.equal(h.pineStoreState.archiveProgressClears, 1);
+      await settle(() => store.getState().isRefreshingArchive);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('keeps the old key, and its Archive, when the restored key cannot be saved', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const storage = h.notesStorage.NotesStorage;
+    const origSave = storage.saveWalletState;
+    try {
+      const { store } = withWallet(h, KEY_A);
+      const epoch = h.walletEpoch.current();
+      globalThis.fetch = (async () =>
+        json({ balanceMicros: 5_000_000, balanceUsd: 5, pricing: DEFAULT_NOTES_PRICING })) as typeof fetch;
+      storage.saveWalletState = async () => {
+        throw new Error('disk full');
+      };
+      await assert.rejects(store.getState().restoreCreditKey(KEY_B), {
+        name: 'WalletSaveError',
+        message: "Couldn't save the recovery key on this device. Please try again.",
+      });
+      // Nothing in memory moved to B: no key-change hooks ran, so the next launch (which loads
+      // A) finds A's Archive and progress where they were.
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+      assert.equal(h.walletEpoch.current(), epoch);
+    } finally {
+      storage.saveWalletState = origSave;
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('drops a link that arrives after the key was replaced', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store, switchTo } = withWallet(h, KEY_A);
+      store.setState({
+        archivedEpisodes: [
+          { episodeKey: EP_A, bytes: 1_000, archivedAtMs: 1, monthlyCostMicros: 1, isShared: false, status: 'active' },
+        ],
+      });
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).endsWith('/archive/download-url')) {
+          switchTo(KEY_B);
+          return json({ url: 'https://store.example.com/a?sig=1', expiresInSec: 900 });
+        }
+        return json(listOf(EP_B));
+      }) as typeof fetch;
+      assert.deepEqual(await store.getState().getArchivedMediaUrl(EP_A), { kind: 'stale' });
+      await settle(() => store.getState().isRefreshingArchive);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('drops a refusal for payment that arrives after the key was replaced', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store, switchTo } = withWallet(h, KEY_A);
+      store.setState({
+        archivedEpisodes: [
+          { episodeKey: EP_A, bytes: 1_000, archivedAtMs: 1, monthlyCostMicros: 1, isShared: false, status: 'grace' },
+        ],
+      });
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).endsWith('/archive/download-url')) {
+          switchTo(KEY_B);
+          return new Response(JSON.stringify({ error: 'ARCHIVE_PAYMENT_DUE' }), {
+            status: 402,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return json(listOf(EP_B));
+      }) as typeof fetch;
+      assert.deepEqual(await store.getState().getArchivedMediaUrl(EP_A), { kind: 'stale' });
+      await settle(() => store.getState().isRefreshingArchive);
+      assert.equal(store.getState().lastError, null);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it("never removes a copy from the new key's list, nor sends a delete asked for under the old key", async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store, switchTo } = withWallet(h, KEY_A);
+      const oldEpoch = h.walletEpoch.current();
+      const removes: string[] = [];
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith('/archive/remove')) {
+          removes.push(JSON.stringify(init?.headers ?? {}).includes(KEY_A) ? 'A' : 'B');
+          switchTo(KEY_B);
+          await settle(() => store.getState().isRefreshingArchive);
+          return json({ ok: true });
+        }
+        // Episode keys are the same in every Archive: B holds the same copy.
+        return json(listOf(EP_A));
+      }) as typeof fetch;
+      assert.equal(await store.getState().removeArchivedEpisode(EP_A), false);
+      assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_A]);
+      // A second delete confirmed under the old key is never sent to the new one.
+      assert.equal(await store.getState().removeArchivedEpisode(EP_A, oldEpoch), false);
+      assert.deepEqual(removes, ['A']);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it("never shows A's list under B, however A's answer and B's key change interleave", async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      for (let turns = 0; turns <= 24; turns += 1) {
+        const h = createNotesRuntimeHarness();
+        try {
+          const { store, switchTo } = withWallet(h, KEY_A);
+          let leaked = false;
+          const unsubscribe = store.subscribe(() => {
+            const s = store.getState();
+            if (s.wallet.creditKey === KEY_B && s.archivedEpisodes.some((it) => it.episodeKey === EP_A)) leaked = true;
+          });
+          globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+            if (!JSON.stringify(init?.headers ?? {}).includes(KEY_A)) return json(listOf(EP_B));
+            // B's key change lands `turns` microtasks after A's answer is ready.
+            let later = Promise.resolve();
+            for (let i = 0; i < turns; i += 1) later = later.then(() => {});
+            void later.then(() => switchTo(KEY_B));
+            return json(listOf(EP_A));
+          }) as typeof fetch;
+          await store.getState().refreshArchiveList();
+          // Until B is current and its own list has loaded: nothing of this run outlives it.
+          await settle(() => store.getState().wallet.creditKey !== KEY_B || store.getState().isRefreshingArchive);
+          unsubscribe();
+          assert.equal(leaked, false, `A's list shown under B (B's change ${turns} turns after A's answer)`);
+        } finally {
+          h.cleanup();
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('never lets a list asked for before a delete bring the copy back, and refreshes once more', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store } = withWallet(h, KEY_A);
+      const listOfKeys = (...keys: string[]) => ({
+        configured: true,
+        items: keys.map((episodeKey) => ({ episodeKey, sizeBytes: 1_000, monthlyCostMicros: 1, inGrace: false })),
+      });
+      let releaseFirst: (res: Response) => void = () => {};
+      let lists = 0;
+      globalThis.fetch = ((url: string) => {
+        if (!String(url).endsWith('/archive/list')) return Promise.resolve(json({ ok: true }));
+        lists += 1;
+        if (lists === 1) return new Promise<Response>((resolve) => (releaseFirst = resolve));
+        return Promise.resolve(json(listOfKeys(EP_B)));
+      }) as typeof fetch;
+      const first = store.getState().refreshArchiveList();
+      assert.equal(await store.getState().removeArchivedEpisode(EP_A), true);
+      let cameBack = false;
+      const unsubscribe = store.subscribe(() => {
+        if (store.getState().archivedEpisodes.some((it) => it.episodeKey === EP_A)) cameBack = true;
+      });
+      // More asks while the first runs: one follow-up for all of them.
+      void store.getState().refreshArchiveList();
+      void store.getState().refreshArchiveList();
+      releaseFirst(json(listOfKeys(EP_A, EP_B)));
+      await first;
+      unsubscribe();
+      assert.equal(cameBack, false);
+      assert.equal(lists, 2);
+      assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_B]);
+      assert.equal(store.getState().isRefreshingArchive, false);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('runs one more refresh for asks made while one ran', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store } = withWallet(h, KEY_A);
+      let releaseFirst: (res: Response) => void = () => {};
+      let lists = 0;
+      globalThis.fetch = ((url: string) => {
+        if (!String(url).endsWith('/archive/list')) return Promise.resolve(json({ ok: true }));
+        lists += 1;
+        if (lists === 1) return new Promise<Response>((resolve) => (releaseFirst = resolve));
+        return Promise.resolve(json(listOf(EP_B)));
+      }) as typeof fetch;
+      const first = store.getState().refreshArchiveList();
+      void store.getState().refreshArchiveList();
+      void store.getState().refreshArchiveList();
+      releaseFirst(json(listOf(EP_A)));
+      await first;
+      assert.equal(lists, 2);
+      assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_B]);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('drops an old answer even when the key it was for is back (A, B, A)', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store, switchTo } = withWallet(h, KEY_A);
+      let releaseFirst: (res: Response) => void = () => {};
+      let held = false;
+      globalThis.fetch = ((_url: string, init?: RequestInit) => {
+        const forA = JSON.stringify(init?.headers ?? {}).includes(KEY_A);
+        if (forA && !held) {
+          held = true;
+          return new Promise<Response>((resolve) => (releaseFirst = resolve));
+        }
+        return Promise.resolve(json(listOf(forA ? EP_A : EP_B)));
+      }) as typeof fetch;
+      const first = store.getState().refreshArchiveList();
+      switchTo(KEY_B);
+      switchTo(KEY_A);
+      await settle(() => store.getState().isRefreshingArchive);
+      assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_A]);
+      releaseFirst(json(listOf('f'.repeat(64))));
+      await first;
+      assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_A]);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it("clears the old list at once, never applies the old key's answer, and loads the new key's", async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    try {
+      const { store, switchTo } = withWallet(h, KEY_A);
+      const listedFor: string[] = [];
+      globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+        const auth = JSON.stringify(init?.headers ?? {});
+        if (auth.includes(KEY_A)) {
+          listedFor.push('A');
+          switchTo(KEY_B);
+          assert.deepEqual(store.getState().archivedEpisodes, []);
+          return json(listOf(EP_A));
+        }
+        listedFor.push('B');
+        return json(listOf(EP_B));
+      }) as typeof fetch;
+      await store.getState().refreshArchiveList();
+      await settle(() => store.getState().isRefreshingArchive);
+      assert.deepEqual(listedFor, ['A', 'B']);
+      assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_B]);
+    } finally {
       globalThis.fetch = origFetch;
       h.cleanup();
     }

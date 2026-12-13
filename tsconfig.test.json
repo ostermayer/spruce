@@ -106,6 +106,7 @@
     "src/engine/__tests__/appStorePurchases.test.ts",
     "src/engine/__tests__/archive.test.ts",
     "src/engine/__tests__/fixes-ui.test.ts",
+    "src/engine/__tests__/storeStartup.test.ts",
     "src/engine/__tests__/showNotes.test.ts",
     "src/engine/__tests__/discovery.test.ts",
     "src/engine/__tests__/native.test.ts",

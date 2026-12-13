@@ -49,6 +49,7 @@ import { createBuiltInPlaylists, evaluatePlaylist } from '../playlists/smartPlay
 import { selectEpisodesForAutoDownload } from '../downloads/retentionRules';
 import {
   ARCHIVE_LINK_MIN_AGE_MS,
+  ARCHIVE_LINK_UNAVAILABLE_MESSAGE,
   ARCHIVE_PLAYBACK_PODCAST_ID,
   archivePlaybackEpisodeId,
   archivePlaybackShowTitle,
@@ -56,9 +57,54 @@ import {
   planArchivedEpisodePlayback,
   withArchivePlaybackEpisode,
   withArchivePlaybackLink,
+  withLatePlayedState,
 } from '../notes/archivePlayback';
-import { libraryEpisodeKey } from '../notes/archiveIdentity';
-import { ArchivedEpisodeItem } from '../notes/notesModel';
+import {
+  ARCHIVE_PROGRESS_MAX_ENTRIES,
+  ArchivePlaybackProgress,
+  ArchivePlaybackProgressMap,
+  mergeArchivePlaybackProgress,
+  mergeUnreadArchiveProgress,
+  parseArchivePlaybackProgress,
+  parseStoredArchiveProgress,
+  withArchivePlaybackProgress,
+  withoutArchivePlaybackProgress,
+} from '../notes/archiveProgress';
+import {
+  ARCHIVE_PROGRESS_MAX_RETRIES,
+  ARCHIVE_PROGRESS_SAVE_DELAY_MS,
+  ArchiveProgressKeeper,
+} from '../notes/archiveProgressKeeper';
+import {
+  ARCHIVE_PAYMENT_DUE_MESSAGE,
+  ArchiveKeyChangedError,
+  archiveLinkFailure,
+  ArchivePaymentDueError,
+  currentArchiveLink,
+  isArchivePaymentDue,
+  requireArchiveLink,
+} from '../notes/archiveLink';
+import { walletEpoch } from '../notes/walletEpoch';
+import { libraryEpisodeKey, restoredEpisodeGuid } from '../notes/archiveIdentity';
+import { archiveWalletTag, itemsForWallet } from '../notes/walletTag';
+import {
+  ArchivedEpisodeItem,
+  getArchiveDownloadUrlApi,
+  normalizeArchiveListResponse,
+  NotesApiError,
+  NotesFetchLike,
+} from '../notes/notesModel';
+import {
+  FINISHED_TAIL_MS,
+  hasStartSeekLanded,
+  pendingStartAfterSeek,
+  pendingStartOf,
+  resolveStartPositionMs,
+  settleStartPosition,
+  START_SEEK_FAILED_PROGRESS_MS,
+  START_SEEK_TOLERANCE_MS,
+} from '../playback/startPosition';
+import { HELD_END_JUMP_MS, heldEndAfterStatus, positionToSave } from '../playback/heldEnd';
 import {
   directoryRowLabel,
   emptyPlaylistsToggleLabel,
@@ -652,6 +698,740 @@ describe('Archive view plays archived episodes', () => {
     assert.equal(archiveRecoveryKey({ ...failed, episode: inLibrary, podcast: show, playingArchivedCopy: true }), null);
     assert.equal(archiveRecoveryKey({ ...failed, episode: inLibrary, podcast: { ...show, isImportedMedia: true } }), null);
     assert.equal(archiveRecoveryKey({ ...failed, episode: inLibrary }), null);
+  });
+
+  it("renews a restored copy's link with its own key when the cached Archive lacks it", () => {
+    const ownKey = 'd'.repeat(64);
+    const restored = { ...inLibrary, guid: restoredEpisodeGuid(ownKey) };
+    const failed = { podcasts: [show], triedThisGeneration: false, playingArchivedCopy: false, linkAgeMs: 0 };
+    // A stale cache lists other copies only: the key its first play used.
+    const stale = [itemFor('e'.repeat(64))];
+    assert.equal(archiveRecoveryKey({ ...failed, episode: restored, podcast: show, archivedEpisodes: stale }), ownKey);
+    assert.equal(archiveRecoveryKey({ ...failed, episode: restored, podcast: show }), ownKey);
+    // An ordinary library episode with no listed copy still recovers nothing.
+    assert.equal(archiveRecoveryKey({ ...failed, episode: inLibrary, podcast: show, archivedEpisodes: stale }), null);
+  });
+});
+
+describe('Archive playback keeps progress across launches', () => {
+  const KEY_A = 'a'.repeat(64);
+  const KEY_B = 'b'.repeat(64);
+  const item: ArchivedEpisodeItem = {
+    episodeKey: KEY_A,
+    podcastTitle: 'Hard Fork',
+    episodeTitle: 'Archived title',
+    bytes: 1_000,
+    archivedAtMs: SUBSCRIBED_AT,
+    monthlyCostMicros: 1,
+    isShared: false,
+    status: 'active',
+  };
+  const progress = (savedAt: number, overrides: Partial<ArchivePlaybackProgress> = {}): ArchivePlaybackProgress => ({
+    positionMs: 60_000,
+    durationMs: 3_600_000,
+    isPlayed: false,
+    savedAt,
+    ...overrides,
+  });
+  const stream = () => withArchivePlaybackEpisode([], item, 'https://archive.example.com/1', 10)[0];
+  const NOW = 1_900_000_000_000;
+
+  it('drops malformed entries, keys and numbers when reading saved progress', () => {
+    const raw = {
+      [KEY_A]: progress(5, { playedAt: 4, isPlayed: true }),
+      [KEY_B]: { ...progress(5), positionMs: -1 },
+      ['c'.repeat(64)]: { ...progress(5), durationMs: 'long' },
+      ['d'.repeat(64)]: { positionMs: 1, durationMs: 2, savedAt: 3 },
+      ['e'.repeat(64)]: { ...progress(5), playedAt: 'yesterday' },
+      ['f'.repeat(64)]: { ...progress(5), playedAt: null },
+      'not-a-key': progress(5),
+    };
+    const parsed = parseArchivePlaybackProgress(JSON.parse(JSON.stringify(raw)), NOW);
+    assert.deepEqual(Object.keys(parsed).sort(), [KEY_A, 'f'.repeat(64)]);
+    assert.deepEqual(parsed[KEY_A], progress(5, { playedAt: 4, isPlayed: true }));
+    assert.equal('playedAt' in parsed['f'.repeat(64)], false);
+    const polluted = parseArchivePlaybackProgress(JSON.parse(`{"__proto__": ${JSON.stringify(progress(5))}}`), NOW);
+    assert.deepEqual(Object.keys(polluted), []);
+    assert.equal(Object.getPrototypeOf(polluted), Object.prototype);
+    for (const bad of [null, undefined, 'x', 42, [progress(1)]]) {
+      assert.deepEqual(parseArchivePlaybackProgress(bad, NOW), {});
+    }
+  });
+
+  it('clamps a future save time and a position past the end when reading', () => {
+    const keyFor = (i: number) => i.toString(16).padStart(64, '0');
+    const raw: ArchivePlaybackProgressMap = { [KEY_A]: progress(NOW * 2, { positionMs: 9_000_000 }) };
+    for (let i = 0; i < ARCHIVE_PROGRESS_MAX_ENTRIES; i += 1) raw[keyFor(i)] = progress(NOW - 1 - i);
+    const parsed = parseArchivePlaybackProgress(raw, NOW);
+    assert.equal(parsed[KEY_A].savedAt, NOW);
+    assert.equal(parsed[KEY_A].positionMs, 3_600_000);
+    assert.equal(parseArchivePlaybackProgress({ [KEY_B]: progress(1, { durationMs: 0, positionMs: 5 }) }, NOW)[KEY_B].positionMs, 5);
+    // Later saves outrank the clamped entry, so it is evicted in turn instead of staying pinned.
+    let later = parsed;
+    for (let i = 0; i < ARCHIVE_PROGRESS_MAX_ENTRIES; i += 1) {
+      later = withArchivePlaybackProgress(later, { ...stream(), guid: keyFor(500 + i), positionMs: 1 }, NOW + 1 + i);
+    }
+    assert.equal(later[KEY_A], undefined);
+  });
+
+  it('keeps only the newest entries, evicting the oldest', () => {
+    const keyFor = (i: number) => i.toString(16).padStart(64, '0');
+    const full: ArchivePlaybackProgressMap = {};
+    for (let i = 0; i < ARCHIVE_PROGRESS_MAX_ENTRIES + 5; i += 1) full[keyFor(i)] = progress(1_000 + i);
+    const parsed = parseArchivePlaybackProgress(full, NOW);
+    assert.equal(Object.keys(parsed).length, ARCHIVE_PROGRESS_MAX_ENTRIES);
+    assert.equal(parsed[keyFor(4)], undefined);
+    assert.ok(parsed[keyFor(5)]);
+
+    const next = withArchivePlaybackProgress(parsed, { ...stream(), positionMs: 90_000 }, 99_999);
+    assert.equal(Object.keys(next).length, ARCHIVE_PROGRESS_MAX_ENTRIES);
+    assert.equal(next[keyFor(5)], undefined);
+    assert.equal(next[KEY_A].positionMs, 90_000);
+  });
+
+  it('restores the saved position and played state after a relaunch', () => {
+    const saved = progress(5, { positionMs: 1_234_000, isPlayed: true, playedAt: 7 });
+    const [restored] = withArchivePlaybackEpisode([], item, 'https://archive.example.com/1', 10, saved);
+    assert.equal(restored.positionMs, 1_234_000);
+    assert.equal(restored.durationMs, 3_600_000);
+    assert.equal(restored.isPlayed, true);
+    assert.equal(restored.playedAt, 7);
+  });
+
+  it("lets this session's progress win over saved progress", () => {
+    const played = { ...stream(), positionMs: 90_000, durationMs: 1_800_000 };
+    const saved = progress(5, { positionMs: 10_000, isPlayed: true, playedAt: 7 });
+    const [refreshed] = withArchivePlaybackEpisode([played], item, 'https://archive.example.com/2', 20, saved);
+    assert.equal(refreshed.positionMs, 90_000);
+    assert.equal(refreshed.durationMs, 1_800_000);
+    assert.equal(refreshed.isPlayed, false);
+    assert.equal(refreshed.playedAt, undefined);
+    assert.equal(refreshed.mediaUrl, 'https://archive.example.com/2');
+  });
+
+  it('returns the same map when nothing changed, or for a library episode', () => {
+    const first = withArchivePlaybackProgress({}, { ...stream(), positionMs: 90_000.4 }, 100);
+    assert.deepEqual(first[KEY_A], { positionMs: 90_000, durationMs: 0, isPlayed: false, savedAt: 100 });
+    assert.equal(withArchivePlaybackProgress(first, { ...stream(), positionMs: 90_000 }, 200), first);
+    const library = episodeFixture('kept', 1, { positionMs: 5_000 });
+    assert.equal(withArchivePlaybackProgress(first, library, 300), first);
+    const played = withArchivePlaybackProgress(first, { ...stream(), positionMs: 90_000, isPlayed: true, playedAt: 250 }, 300);
+    assert.notEqual(played, first);
+    assert.deepEqual(played[KEY_A], { positionMs: 90_000, durationMs: 0, isPlayed: true, playedAt: 250, savedAt: 300 });
+  });
+
+  it('keeps a known duration when a save has none (Mark Played before the stream reported one)', () => {
+    const known = withArchivePlaybackProgress({}, { ...stream(), positionMs: 60_000, durationMs: 3_600_000 }, 100);
+    const marked = withArchivePlaybackProgress(known, { ...stream(), positionMs: 60_000, durationMs: 0, isPlayed: true, playedAt: 200 }, 200);
+    assert.equal(marked[KEY_A].durationMs, 3_600_000);
+    assert.equal(marked[KEY_A].isPlayed, true);
+  });
+
+  it('restarts a saved episode that was played to its end, by the library rule', () => {
+    const atEnd = progress(5, { positionMs: 3_600_000 - FINISHED_TAIL_MS, isPlayed: true });
+    const [finished] = withArchivePlaybackEpisode([], item, 'https://archive.example.com/1', 10, atEnd);
+    assert.equal(resolveStartPositionMs({ episode: finished, skipIntroSeconds: 0 }).startMs, 0);
+    const midway = progress(5, { positionMs: 3_000_000, isPlayed: true });
+    const [threshold] = withArchivePlaybackEpisode([], item, 'https://archive.example.com/1', 10, midway);
+    assert.equal(resolveStartPositionMs({ episode: threshold, skipIntroSeconds: 0 }).startMs, 3_000_000);
+  });
+
+  it('merges stored progress under this session and drops forgotten keys', () => {
+    const stored = { [KEY_A]: progress(1, { positionMs: 1 }), [KEY_B]: progress(1) };
+    const merged = mergeArchivePlaybackProgress(stored, { [KEY_A]: progress(2, { positionMs: 2 }) });
+    assert.equal(merged[KEY_A].positionMs, 2);
+    assert.ok(merged[KEY_B]);
+    assert.deepEqual(Object.keys(withoutArchivePlaybackProgress(merged, [KEY_B])), [KEY_A]);
+    assert.equal(withoutArchivePlaybackProgress(merged, ['c'.repeat(64), 'constructor']), merged);
+  });
+
+  it('never unplays an episode opened while its save could not be read', () => {
+    const saved = progress(5, { positionMs: 3_000_000, durationMs: 3_600_000, isPlayed: true, playedAt: 4 });
+    const untouched = progress(9, { positionMs: 0, durationMs: 0 });
+    assert.deepEqual(mergeUnreadArchiveProgress(saved, untouched), {
+      positionMs: 3_000_000,
+      durationMs: 3_600_000,
+      isPlayed: true,
+      playedAt: 4,
+      savedAt: 9,
+    });
+    const listened = mergeUnreadArchiveProgress(saved, progress(9, { positionMs: 60_000, isPlayed: true, playedAt: 8 }));
+    assert.equal(listened.positionMs, 3_000_000);
+    assert.equal(listened.playedAt, 8);
+    assert.equal('playedAt' in mergeUnreadArchiveProgress(progress(5, { positionMs: 70_000 }), untouched), false);
+  });
+
+  it('keeps the farther position when the session started at 0 only because the read failed', () => {
+    // A 45-minute resume point, unplayed; the session opened at 0 and played a minute.
+    const resumePoint = progress(5, { positionMs: 2_700_000, durationMs: 3_600_000 });
+    assert.equal(mergeUnreadArchiveProgress(resumePoint, progress(9, { positionMs: 60_000 })).positionMs, 2_700_000);
+    assert.equal(mergeUnreadArchiveProgress(resumePoint, progress(9, { positionMs: 0 })).positionMs, 2_700_000);
+    // The session went past it: the session's position.
+    assert.equal(mergeUnreadArchiveProgress(resumePoint, progress(9, { positionMs: 2_900_000 })).positionMs, 2_900_000);
+  });
+});
+
+describe('Archive progress keeper writes safely', () => {
+  const KEY = 'a'.repeat(64);
+  const EPOCH = 0;
+  const entry = (positionMs: number): ArchivePlaybackProgress => ({ positionMs, durationMs: 0, isPlayed: false, savedAt: 1 });
+  const episode = (positionMs: number) => ({
+    podcastId: ARCHIVE_PLAYBACK_PODCAST_ID,
+    guid: KEY,
+    positionMs,
+    durationMs: 0,
+    isPlayed: false,
+    playedAt: undefined,
+  });
+
+  function harness(options: { stored?: ArchivePlaybackProgressMap; foreground?: boolean } = {}) {
+    const timers: { run: () => void; delayMs: number; handle: number }[] = [];
+    let nextHandle = 0;
+    const io = {
+      stored: options.stored ?? {},
+      loadFails: false,
+      saveFails: false,
+      foreground: options.foreground ?? true,
+      saves: [] as ArchivePlaybackProgressMap[],
+      epoch: EPOCH,
+      latePlayed: [] as string[],
+    };
+    const keeper = new ArchiveProgressKeeper({
+      load: async () => {
+        if (io.loadFails) throw new Error('disk');
+        return { wallet: null, entries: io.stored };
+      },
+      save: async ({ entries }) => {
+        if (io.saveFails) throw new Error('disk');
+        io.saves.push(entries);
+        io.stored = entries;
+      },
+      now: () => 100,
+      isForeground: () => io.foreground,
+      setTimer: (run, delayMs) => {
+        const handle = (nextHandle += 1);
+        timers.push({ run, delayMs, handle });
+        return handle as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (handle) => {
+        const index = timers.findIndex((t) => t.handle === (handle as unknown as number));
+        if (index >= 0) timers.splice(index, 1);
+      },
+      epoch: () => io.epoch,
+      onLatePlayed: (key) => io.latePlayed.push(key),
+    });
+    const fireTimers = async () => {
+      for (const timer of timers.splice(0)) timer.run();
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    return { keeper, io, timers, fireTimers };
+  }
+
+  it('never writes an unmerged map after a failed load, and merges once a load works', async () => {
+    const other = 'b'.repeat(64);
+    const { keeper, io, fireTimers } = harness({ stored: { [other]: entry(5), [KEY]: entry(1) } });
+    io.loadFails = true;
+    assert.equal(await keeper.load(), false);
+    keeper.remember(episode(42_000), EPOCH);
+    await keeper.flush();
+    assert.equal(io.saves.length, 0);
+    io.loadFails = false;
+    await fireTimers();
+    assert.equal(io.saves.length, 1);
+    assert.equal(io.saves[0][KEY].positionMs, 42_000);
+    assert.equal(io.saves[0][other].positionMs, 5);
+  });
+
+  it('retries a failed write with longer waits, a bounded number of times', async () => {
+    const { keeper, io, timers, fireTimers } = harness();
+    await keeper.load();
+    io.saveFails = true;
+    keeper.remember(episode(1_000), EPOCH);
+    assert.equal(timers[0].delayMs, ARCHIVE_PROGRESS_SAVE_DELAY_MS);
+    const delays: number[] = [];
+    for (let i = 0; i <= ARCHIVE_PROGRESS_MAX_RETRIES + 1; i += 1) {
+      delays.push(...timers.map((t) => t.delayMs));
+      await fireTimers();
+    }
+    assert.equal(timers.length, 0);
+    assert.deepEqual(delays.slice(1), [4_000, 8_000, 16_000, 32_000]);
+    io.saveFails = false;
+    keeper.remember(episode(2_000), EPOCH);
+    await fireTimers();
+    assert.equal(io.saves.at(-1)?.[KEY].positionMs, 2_000);
+  });
+
+  it('writes at once in the background, where Android runs no JS timers', async () => {
+    const { keeper, io, timers } = harness({ foreground: false });
+    await keeper.load();
+    keeper.remember(episode(7_000), EPOCH);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(timers.length, 0);
+    assert.equal(io.saves.length, 1);
+  });
+
+  it('never saves a deleted item again this session, even while it plays', async () => {
+    const { keeper, io } = harness({ stored: { [KEY]: entry(1) }, foreground: false });
+    keeper.forget(KEY, EPOCH);
+    await keeper.flush();
+    keeper.remember(episode(99_000), EPOCH);
+    await keeper.flush();
+    assert.deepEqual(io.stored, {});
+  });
+
+  it('clears and writes at once, even in the foreground, and forgets the deleted keys', async () => {
+    const { keeper, io, timers } = harness({ stored: { [KEY]: entry(1) } });
+    keeper.forget(KEY, EPOCH);
+    await keeper.clear();
+    assert.equal(timers.length, 0);
+    assert.deepEqual(io.saves.at(-1), {});
+    keeper.remember(episode(5_000), EPOCH);
+    assert.equal(timers.length, 1);
+  });
+
+  it('merges an episode opened while storage failed with its stored entry, field by field', async () => {
+    const stored = { [KEY]: { positionMs: 3_000_000, durationMs: 3_600_000, isPlayed: true, playedAt: 4, savedAt: 1 } };
+    const { keeper, io, fireTimers } = harness({ stored });
+    io.loadFails = true;
+    assert.equal(await keeper.saved(KEY), undefined);
+    keeper.remember(episode(0), EPOCH);
+    io.loadFails = false;
+    await fireTimers();
+    assert.equal(io.stored[KEY].isPlayed, true);
+    assert.equal(io.stored[KEY].positionMs, 3_000_000);
+    // Later saves of the same stream still merge, until the listener marks it on purpose.
+    keeper.remember(episode(3_300_000), EPOCH);
+    await fireTimers();
+    assert.deepEqual([io.stored[KEY].isPlayed, io.stored[KEY].positionMs], [true, 3_300_000]);
+    keeper.confirm(KEY, EPOCH);
+    keeper.remember(episode(0), EPOCH);
+    await fireTimers();
+    assert.deepEqual([io.stored[KEY].isPlayed, io.stored[KEY].positionMs], [false, 0]);
+  });
+
+  it('tries a new change at once after the retries ran out, and replaces a long retry wait', async () => {
+    const { keeper, io, timers, fireTimers } = harness();
+    await keeper.load();
+    io.saveFails = true;
+    keeper.remember(episode(1_000), EPOCH);
+    await fireTimers();
+    assert.equal(timers[0].delayMs, 4_000);
+    keeper.remember(episode(2_000), EPOCH);
+    assert.deepEqual(timers.map((t) => t.delayMs), [ARCHIVE_PROGRESS_SAVE_DELAY_MS]);
+  });
+
+  it('forgets one entry or all, stored ones too', async () => {
+    const other = 'b'.repeat(64);
+    const { keeper, io } = harness({ stored: { [KEY]: entry(1), [other]: entry(2) }, foreground: false });
+    keeper.forget(KEY, EPOCH);
+    await keeper.flush();
+    assert.deepEqual(Object.keys(io.stored), [other]);
+    keeper.clear();
+    await keeper.flush();
+    assert.deepEqual(io.stored, {});
+    assert.equal(await keeper.saved(other), undefined);
+  });
+});
+
+describe('Archive progress follows the listener and the wallet', () => {
+  const KEY = 'a'.repeat(64);
+  const playedEntry = { positionMs: 3_000_000, durationMs: 3_600_000, isPlayed: true, playedAt: 4, savedAt: 1 };
+  const episode = (positionMs: number) => ({
+    podcastId: ARCHIVE_PLAYBACK_PODCAST_ID,
+    guid: KEY,
+    positionMs,
+    durationMs: 0,
+    isPlayed: false,
+    playedAt: undefined,
+  });
+
+  function keeperWith(stored: ArchivePlaybackProgressMap, wallet: string | null = null) {
+    const io = { stored, wallet, loadFails: false, epoch: 0, latePlayed: [] as string[] };
+    const keeper = new ArchiveProgressKeeper({
+      load: async () => {
+        if (io.loadFails) throw new Error('disk');
+        return { wallet: io.wallet, entries: io.stored };
+      },
+      save: async (saved) => {
+        io.stored = saved.entries;
+        io.wallet = saved.wallet;
+      },
+      now: () => 100,
+      isForeground: () => false,
+      setTimer: () => 0 as unknown as ReturnType<typeof setTimeout>,
+      clearTimer: () => {},
+      epoch: () => io.epoch,
+      onLatePlayed: (key) => io.latePlayed.push(key),
+    });
+    return { keeper, io };
+  }
+
+  it('keeps a Mark Unplayed made before storage could be read, through later saves', async () => {
+    const { keeper, io } = keeperWith({ [KEY]: playedEntry });
+    io.loadFails = true;
+    assert.equal(await keeper.saved(KEY), undefined);
+    keeper.confirm(KEY, io.epoch);
+    keeper.remember(episode(0), io.epoch);
+    keeper.remember(episode(12_000), io.epoch);
+    io.loadFails = false;
+    await keeper.flush();
+    assert.deepEqual([io.stored[KEY].isPlayed, io.stored[KEY].positionMs], [false, 12_000]);
+    assert.deepEqual(io.latePlayed, []);
+  });
+
+  it('ignores a save, a mark or a delete made before the recovery key changed', async () => {
+    const other = 'b'.repeat(64);
+    const { keeper, io } = keeperWith({});
+    await keeper.load();
+    const oldEpoch = io.epoch;
+    io.epoch += 1;
+    await keeper.clear();
+    keeper.remember(episode(42_000), oldEpoch);
+    keeper.confirm(KEY, oldEpoch);
+    keeper.forget(other, oldEpoch);
+    await keeper.flush();
+    assert.deepEqual(io.stored, {});
+    keeper.remember({ ...episode(1_000), guid: other }, io.epoch);
+    await keeper.flush();
+    assert.equal(io.stored[other].positionMs, 1_000);
+  });
+
+  it("drops another wallet's progress once the key is known, also after a launch that read no key", async () => {
+    const tagA = archiveWalletTag(`pine_${'a'.repeat(64)}`);
+    const tagB = archiveWalletTag(`pine_${'b'.repeat(64)}`);
+    // Both key reads failed at launch: the map loads with no key known, so it stays for now.
+    const { keeper, io } = keeperWith({ [KEY]: playedEntry }, tagA);
+    await keeper.load();
+    assert.ok(await keeper.saved(KEY));
+    // Wallet B is restored: A's progress goes, from storage too.
+    keeper.setWallet(tagB);
+    assert.equal(await keeper.saved(KEY), undefined);
+    await keeper.flush();
+    assert.deepEqual([io.stored, io.wallet], [{}, tagB]);
+  });
+
+  it('keeps the progress of the same wallet, and compares a late read too', async () => {
+    const tagA = archiveWalletTag(`pine_${'a'.repeat(64)}`);
+    const same = keeperWith({ [KEY]: playedEntry }, tagA);
+    await same.keeper.load();
+    same.keeper.setWallet(tagA);
+    assert.deepEqual(await same.keeper.saved(KEY), playedEntry);
+    // The key was known before storage could be read: the read is compared when it comes.
+    const other = keeperWith({ [KEY]: playedEntry }, tagA);
+    other.keeper.setWallet(archiveWalletTag(`pine_${'c'.repeat(64)}`));
+    assert.equal(await other.keeper.saved(KEY), undefined);
+    await other.keeper.flush();
+    assert.deepEqual(other.io.stored, {});
+  });
+
+  it('clears an untagged map from an earlier build at the first known key', async () => {
+    const { keeper, io } = keeperWith({ [KEY]: playedEntry });
+    await keeper.load();
+    keeper.setWallet(archiveWalletTag(`pine_${'a'.repeat(64)}`));
+    await keeper.flush();
+    assert.deepEqual(io.stored, {});
+  });
+
+  it('stores a short one-way wallet tag, never the key', () => {
+    const key = `pine_${'0123456789abcdef'.repeat(4)}`;
+    const tag = archiveWalletTag(key);
+    assert.match(tag, /^[0-9a-f]{16}$/);
+    assert.equal(archiveWalletTag(key), tag);
+    assert.notEqual(archiveWalletTag(`pine_${'1'.repeat(64)}`), tag);
+    assert.equal(key.includes(tag), false);
+    const entries = { [KEY]: playedEntry };
+    assert.deepEqual(parseStoredArchiveProgress({ wallet: tag, entries }, 100), { wallet: tag, entries });
+    // An earlier build stored the entries alone.
+    assert.deepEqual(parseStoredArchiveProgress(entries, 100), { wallet: null, entries });
+    assert.deepEqual(parseStoredArchiveProgress({ wallet: key, entries }, 100), { wallet: null, entries });
+  });
+
+  it('knows the longest length saved for a key, also one read late', async () => {
+    const { keeper, io } = keeperWith({ [KEY]: { ...playedEntry, durationMs: 3_600_000 } });
+    assert.equal(keeper.knownDurationMs(KEY), 0);
+    await keeper.load();
+    assert.equal(keeper.knownDurationMs(KEY), 3_600_000);
+    // This session's save without a length keeps the hour.
+    keeper.remember({ ...episode(10_000), durationMs: 0 }, io.epoch);
+    assert.equal(keeper.knownDurationMs(KEY), 3_600_000);
+    assert.equal(keeper.knownDurationMs('b'.repeat(64)), 0);
+  });
+
+  it('saves a copy deleted this session again once the Archive lists its key again', async () => {
+    const { keeper, io } = keeperWith({});
+    await keeper.load();
+    keeper.forget(KEY, io.epoch);
+    keeper.remember(episode(10_000), io.epoch);
+    await keeper.flush();
+    assert.equal(KEY in io.stored, false);
+    // A list without it changes nothing; one that lists it again (archived again) does.
+    keeper.relist(['b'.repeat(64)]);
+    keeper.remember(episode(20_000), io.epoch);
+    await keeper.flush();
+    assert.equal(KEY in io.stored, false);
+    keeper.relist(['b'.repeat(64), KEY]);
+    keeper.remember(episode(30_000), io.epoch);
+    await keeper.flush();
+    assert.equal(io.stored[KEY].positionMs, 30_000);
+  });
+
+  it("shows a cached Archive list only for the wallet it was saved for", () => {
+    const keyA = `pine_${'a'.repeat(64)}`;
+    const keyB = `pine_${'b'.repeat(64)}`;
+    const items = ['row'];
+    assert.deepEqual(itemsForWallet({ wallet: archiveWalletTag(keyA), items }, keyA), items);
+    // A key restore whose save failed: the relaunch loads A, and B's list shows nothing.
+    assert.deepEqual(itemsForWallet({ wallet: archiveWalletTag(keyB), items }, keyA), []);
+    // An earlier build's untagged list is taken for the loaded key once (saving tags it).
+    assert.deepEqual(itemsForWallet({ wallet: null, items }, keyA), items);
+    assert.deepEqual(itemsForWallet({ wallet: archiveWalletTag(keyA), items }, null), []);
+  });
+
+  it('shows a played state that a late read finds on the open episode', async () => {
+    const { keeper, io } = keeperWith({ [KEY]: playedEntry });
+    io.loadFails = true;
+    await keeper.saved(KEY);
+    io.loadFails = false;
+    await keeper.load();
+    assert.deepEqual(io.latePlayed, [KEY]);
+    const item: ArchivedEpisodeItem = {
+      episodeKey: KEY,
+      bytes: 1,
+      archivedAtMs: 1,
+      monthlyCostMicros: 1,
+      isShared: false,
+      status: 'active',
+    };
+    const episodes = withArchivePlaybackEpisode([], item, 'https://archive.example.com/1', 10);
+    const marked = withLatePlayedState(episodes, KEY, playedEntry.playedAt);
+    assert.deepEqual([marked[0].isPlayed, marked[0].playedAt], [true, 4]);
+    assert.equal(withLatePlayedState(marked, KEY, 9), marked);
+    assert.equal(withLatePlayedState(episodes, 'c'.repeat(64), 9), episodes);
+  });
+});
+
+describe('A resumed load keeps its resume point until the seek lands', () => {
+  const at = (positionMs: number, over: Partial<{ isLoaded: boolean; isBuffering: boolean; isPlaying: boolean }> = {}) => ({
+    isLoaded: true,
+    isBuffering: false,
+    isPlaying: false,
+    positionMs,
+    ...over,
+  });
+
+  it('stands in the resume point for every status of its load until the seek lands', () => {
+    const pending = pendingStartOf(7, 600_000);
+    assert.deepEqual(pending, { gen: 7, startMs: 600_000 });
+    assert.equal(pendingStartOf(7, 0), null);
+    const early = settleStartPosition(pending, { generation: 7, ...at(0) }, 0);
+    assert.deepEqual(early, { positionMs: 600_000, pending });
+    const landed = settleStartPosition(pending, { generation: 7, ...at(599_000) }, 0);
+    assert.deepEqual(landed, { positionMs: 599_000, pending: null });
+    const otherLoad = settleStartPosition(pending, { generation: 8, ...at(0) }, 0);
+    assert.deepEqual(otherLoad, { positionMs: 0, pending });
+    assert.deepEqual(settleStartPosition(null, { generation: 7, ...at(3) }, 0), { positionMs: 3, pending: null });
+  });
+
+  it('keeps the last position while the player has none, so a failing stream never saves 0', () => {
+    // An expired archive link: not loaded, an error, position 0. The saved 960 s stays.
+    const expired = { generation: 7, ...at(0, { isLoaded: false }), error: 'expired' };
+    assert.deepEqual(settleStartPosition(null, expired, 960_000), { positionMs: 960_000, pending: null });
+    assert.deepEqual(settleStartPosition(null, { generation: 7, ...at(0), error: 'network' }, 960_000), {
+      positionMs: 960_000,
+      pending: null,
+    });
+    assert.deepEqual(settleStartPosition(null, { generation: 7, ...at(0, { isLoaded: false }) }, 960_000), {
+      positionMs: 960_000,
+      pending: null,
+    });
+    assert.equal(hasStartSeekLanded(600_000, { ...at(600_000), error: 'failed' }), false);
+    assert.deepEqual(settleStartPosition(null, { generation: 7, ...at(961_000) }, 960_000), {
+      positionMs: 961_000,
+      pending: null,
+    });
+  });
+
+  it('makes a seek before the start landed the new start, until a status reaches it', () => {
+    const resume = pendingStartOf(7, 960_000);
+    // Loaded, but the resume seek has not landed: the listener seeks to 500 s.
+    const afterSeek = pendingStartAfterSeek(resume, 7, true, 500_000);
+    assert.deepEqual(afterSeek, { gen: 7, startMs: 500_000 });
+    // The native seek failed and the player still says 0: saves keep 500 s.
+    assert.deepEqual(settleStartPosition(afterSeek, { generation: 7, ...at(0) }, 0), {
+      positionMs: 500_000,
+      pending: afterSeek,
+    });
+    assert.deepEqual(settleStartPosition(afterSeek, { generation: 7, ...at(499_000) }, 0), {
+      positionMs: 499_000,
+      pending: null,
+    });
+    // A loaded player with nothing pending lands a seek at once; before loading it is the start.
+    assert.equal(pendingStartAfterSeek(null, 7, true, 500_000), null);
+    assert.equal(pendingStartAfterSeek(pendingStartOf(6, 960_000), 7, true, 500_000), null);
+    assert.deepEqual(pendingStartAfterSeek(null, 7, false, 500_000), { gen: 7, startMs: 500_000 });
+  });
+
+  it('counts the seek as landed only when a loaded position reaches the start', () => {
+    const startMs = 1_800_000;
+    assert.equal(hasStartSeekLanded(startMs, at(startMs - START_SEEK_TOLERANCE_MS)), true);
+    assert.equal(hasStartSeekLanded(startMs, at(startMs - START_SEEK_TOLERANCE_MS - 1)), false);
+    // Pause then Play while the stream prepares: "playing" at 0, not even loaded.
+    assert.equal(hasStartSeekLanded(startMs, at(0, { isLoaded: false, isPlaying: true })), false);
+    assert.equal(hasStartSeekLanded(startMs, at(0, { isPlaying: true })), false);
+    assert.equal(hasStartSeekLanded(startMs, at(startMs, { isLoaded: false })), false);
+  });
+
+  it('lets real progress win once the native seek has clearly failed', () => {
+    const startMs = 1_800_000;
+    const failed = START_SEEK_FAILED_PROGRESS_MS;
+    assert.equal(hasStartSeekLanded(startMs, at(failed, { isPlaying: true })), true);
+    assert.equal(hasStartSeekLanded(startMs, at(failed - 1, { isPlaying: true })), false);
+    assert.equal(hasStartSeekLanded(startMs, at(failed, { isPlaying: true, isBuffering: true })), false);
+    assert.equal(hasStartSeekLanded(startMs, at(failed)), false);
+  });
+
+  it('keeps a played stream at its end while it plays on, and after the player is cleared', () => {
+    const streamId = 'archive:' + 'a'.repeat(64);
+    const endMs = 3_600_000;
+    const held = { episodeId: streamId, endMs };
+    // Mark Played at 30 min, then the next playing tick. A pending start would let it win
+    // (real progress), so the end needs its own hold.
+    const tick = { generation: 7, ...at(1_805_000, { isPlaying: true }) };
+    assert.deepEqual(settleStartPosition(pendingStartOf(7, endMs), tick, endMs), {
+      positionMs: 1_805_000,
+      pending: null,
+    });
+    assert.equal(positionToSave(held, streamId, tick.positionMs, endMs), endMs);
+    // Skip Outro paused short of the end, or a failed load left the live 8:40: still the end.
+    assert.equal(positionToSave(held, streamId, endMs - 60_000, endMs), endMs);
+    assert.equal(positionToSave(held, streamId, 520_000, endMs), endMs);
+    // Another episode, or no hold (a seek, a jump, Mark Unplayed or a new play cleared it).
+    assert.equal(positionToSave(held, 'other', 1_805_000, endMs), 1_805_000);
+    assert.equal(positionToSave(null, streamId, 1_805_000, endMs), 1_805_000);
+  });
+
+  it('holds the longest length known, and no position while none is', () => {
+    const streamId = 'archive:' + 'a'.repeat(64);
+    // Marked played while this device knew one hour: an expired link's error status (no
+    // length) saves the hour, not the 14:35 it stopped at.
+    const known = { episodeId: streamId, endMs: 3_600_000 };
+    assert.equal(positionToSave(known, streamId, 875_000, 0), 3_600_000);
+    assert.equal(positionToSave(known, streamId, 875_000, 3_500_000), 3_600_000);
+    // Marked before any length was known: the player's place is saved until a status has one.
+    const unknown = { episodeId: streamId, endMs: 0 };
+    assert.equal(positionToSave(unknown, streamId, 75_000, 0), 75_000);
+    assert.equal(positionToSave(unknown, streamId, 75_000, 3_600_000), 3_600_000);
+  });
+
+  it('raises the held end to a longer length a status reports, and never lowers it', () => {
+    const streamId = 'archive:' + 'a'.repeat(64);
+    // Marked played at 15:00 before any length was known.
+    const marked = { episodeId: streamId, endMs: 0 };
+    const status = (positionMs: number, durationMs: number) => ({ episodeId: streamId, positionMs, durationMs });
+    const playing = { positionMs: 900_000, atMs: 0 };
+    const raised = heldEndAfterStatus(marked, status(900_500, 3_600_000), playing, 500, null);
+    assert.deepEqual(raised, { episodeId: streamId, endMs: 3_600_000 });
+    // The link expires: its error status reports no length, and the switch still saves the hour.
+    const afterError = heldEndAfterStatus(raised, status(930_000, 0), { positionMs: 929_500, atMs: 0 }, 500, null);
+    assert.equal(afterError, raised);
+    assert.equal(positionToSave(afterError, streamId, 930_000, 0), 3_600_000);
+    // No earlier status to compare with still takes the length; a shorter one changes nothing.
+    assert.deepEqual(heldEndAfterStatus(marked, status(0, 3_600_000), null, 0, null), raised);
+    assert.equal(heldEndAfterStatus(raised, status(930_500, 1_000_000), { positionMs: 930_000, atMs: 0 }, 500, null), raised);
+  });
+
+  it('ends the hold on a seek outside the app either way, not on playback, jitter or the app\'s own rewind', () => {
+    const streamId = 'archive:' + 'a'.repeat(64);
+    const held = { episodeId: streamId, endMs: 3_600_000 };
+    const statusAt = (positionMs: number) => ({ episodeId: streamId, positionMs, durationMs: 0 });
+    const last = (positionMs: number, atMs = 0) => ({ positionMs, atMs });
+    // 2 s on: the player went at most 4 s further (AUDIO_MAX_SPEED), plus jitter.
+    assert.equal(heldEndAfterStatus(held, statusAt(1_504_000 + HELD_END_JUMP_MS), last(1_500_000), 2_000, null), held);
+    assert.equal(heldEndAfterStatus(held, statusAt(1_500_000), last(1_500_000 + HELD_END_JUMP_MS), 2_000, null), held);
+    // A minute between statuses at a strong Smart Speed: two minutes on is still playback.
+    assert.equal(heldEndAfterStatus(held, statusAt(1_500_000 + 120_000), last(1_500_000), 60_000, null), held);
+    // A stall, or a pause the app did not see, over that gap stays put: no seek either.
+    assert.equal(heldEndAfterStatus(held, statusAt(1_500_000), last(1_500_000), 60_000, null), held);
+    // A lock-screen scrub forward (25:00 to 38:20) or back to 10 min: the hold ends.
+    assert.equal(heldEndAfterStatus(held, statusAt(2_300_000), last(1_500_000), 1_000, null), null);
+    assert.equal(heldEndAfterStatus(held, statusAt(1_500_000 + 126_000), last(1_500_000), 60_000, null), null);
+    assert.equal(heldEndAfterStatus(held, statusAt(600_000), last(1_500_000), 500, null), null);
+    // A resume-back rewind the app made lands where it seeked: still held.
+    assert.equal(heldEndAfterStatus(held, statusAt(1_470_000), last(1_500_000), 500, 1_470_000), held);
+    // Another episode, no earlier status, or no hold: nothing to end.
+    assert.equal(heldEndAfterStatus(held, { episodeId: 'other', positionMs: 0, durationMs: 0 }, last(1_500_000), 500, null), held);
+    assert.equal(heldEndAfterStatus(held, statusAt(600_000), null, 500, null), held);
+    assert.equal(heldEndAfterStatus(null, statusAt(600_000), last(1_500_000), 500, null), null);
+  });
+});
+
+describe('Unpaid archived episodes ask for credits', () => {
+  const CREDIT_KEY = `pine_${'0123456789abcdef'.repeat(4)}`;
+  const respond = (status: number, body: unknown): NotesFetchLike => async () => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+  const failureFor = async (status: number, body: unknown) => {
+    try {
+      await getArchiveDownloadUrlApi({ creditKey: CREDIT_KEY, episodeKey: 'a'.repeat(64), fetchImpl: respond(status, body) });
+      return null;
+    } catch (err) {
+      return archiveLinkFailure(err, 5);
+    }
+  };
+
+  it('maps a 402 ARCHIVE_PAYMENT_DUE answer to payment_due, other failures to failed', async () => {
+    const paymentDue = { error: 'ARCHIVE_PAYMENT_DUE', message: 'Payment due', graceUntilMs: 1, balanceMicros: 0, requiredMicros: 5 };
+    assert.deepEqual(await failureFor(402, paymentDue), { kind: 'payment_due', epoch: 5 });
+    assert.deepEqual(await failureFor(402, { error: 'INSUFFICIENT_CREDITS' }), { kind: 'payment_due', epoch: 5 });
+    assert.deepEqual(await failureFor(500, { error: 'boom' }), { kind: 'failed' });
+    assert.deepEqual(await failureFor(404, {}), { kind: 'failed' });
+    assert.equal(await failureFor(200, { url: 'https://store.example.com/x?sig=1' }), null);
+    assert.equal(isArchivePaymentDue(new Error('offline')), false);
+    // Only an HTTP 402 is a refusal for payment, whatever another status's body says.
+    assert.equal(isArchivePaymentDue(new NotesApiError('SERVER_ERROR', 'x', { serverCode: 'ARCHIVE_PAYMENT_DUE' })), false);
+    assert.equal(isArchivePaymentDue(new NotesApiError('INSUFFICIENT_CREDITS', 'x', { statusCode: 200 })), false);
+    assert.equal(isArchivePaymentDue(new NotesApiError('INSUFFICIENT_CREDITS', 'x')), false);
+    assert.equal(isArchivePaymentDue(new NotesApiError('INSUFFICIENT_CREDITS', 'x', { statusCode: 402 })), true);
+    assert.equal(
+      isArchivePaymentDue(new NotesApiError('SERVER_ERROR', 'x', { statusCode: 402, serverCode: 'ARCHIVE_PAYMENT_DUE' })),
+      true
+    );
+  });
+
+  it("keeps the server's grace period from the Archive list, or none", () => {
+    assert.equal(normalizeArchiveListResponse({ items: [], graceDays: 30 }).graceDays, 30);
+    assert.equal(normalizeArchiveListResponse({ items: [], pricing: { archiveGraceDays: 14 } }).graceDays, 14);
+    assert.equal(normalizeArchiveListResponse({ items: [] }).graceDays, null);
+    assert.equal(normalizeArchiveListResponse({ items: [], graceDays: -1 }).graceDays, null);
+  });
+
+  it('turns each result into the link or an error that says what to do', () => {
+    const epoch = walletEpoch.current();
+    assert.equal(requireArchiveLink({ kind: 'ok', url: 'https://x.test/a', epoch }), 'https://x.test/a');
+    assert.throws(
+      () => requireArchiveLink({ kind: 'payment_due', epoch }),
+      (err: unknown) => err instanceof ArchivePaymentDueError && err.message === ARCHIVE_PAYMENT_DUE_MESSAGE
+    );
+    assert.throws(
+      () => requireArchiveLink({ kind: 'failed' }),
+      (err: unknown) => !(err instanceof ArchivePaymentDueError) && (err as Error).message === ARCHIVE_LINK_UNAVAILABLE_MESSAGE
+    );
+  });
+
+  it('drops a link or a refusal at use once the recovery key changed since it was asked for', () => {
+    const askedIn = walletEpoch.current();
+    const link = { kind: 'ok' as const, url: 'https://x.test/a', epoch: askedIn };
+    const refusal = { kind: 'payment_due' as const, epoch: askedIn };
+    walletEpoch.advance();
+    assert.deepEqual(currentArchiveLink(link), { kind: 'stale' });
+    assert.deepEqual(currentArchiveLink(refusal), { kind: 'stale' });
+    assert.deepEqual(currentArchiveLink({ kind: 'failed' }), { kind: 'failed' });
+    assert.throws(() => requireArchiveLink(link), ArchiveKeyChangedError);
+    assert.throws(() => requireArchiveLink(refusal), ArchiveKeyChangedError);
   });
 });
 

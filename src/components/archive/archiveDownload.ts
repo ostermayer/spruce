@@ -8,7 +8,7 @@ import {
   downloadEpisodeMedia,
 } from '../../engine/downloads/downloadManager';
 import { ArchivedEpisodeItem, usePineNotesStore } from '../../engine/notes/notesService';
-import { ARCHIVE_LINK_UNAVAILABLE_MESSAGE } from '../../engine/notes/archivePlayback';
+import { requireArchiveLink } from '../../engine/notes/archiveLink';
 import { findLibraryEpisodeForArchive } from '../../engine/notes/archiveIdentity';
 import { ArchiveShow } from '../../engine/notes/archiveShows';
 import {
@@ -20,6 +20,7 @@ import {
 } from '../../engine/notes/archiveRestore';
 import { hapticNotification } from '../../engine/utils/haptics';
 import { commitRestore, RestoreTarget } from './archiveRestoreCommit';
+import { alertArchiveFailure } from './archiveFailureAlert';
 
 const ERROR_TITLE = "Couldn't download episode";
 const OFFLINE_MESSAGE = "You're offline. Connect to the internet and try again.";
@@ -129,9 +130,9 @@ async function transferArchivedFile(
   run: ArchiveRun
 ): Promise<RestoredFile | null> {
   for (let attempt = 0; ; attempt += 1) {
-    const link = await usePineNotesStore.getState().getArchivedMediaUrl(item.episodeKey);
+    const result = await usePineNotesStore.getState().getArchivedMediaUrl(item.episodeKey);
     if (run.stopped) return null;
-    if (!link) throw new Error(ARCHIVE_LINK_UNAVAILABLE_MESSAGE);
+    const link = requireArchiveLink(result);
     const fetchedAt = Date.now();
     run.transferId = base.id;
     try {
@@ -207,7 +208,7 @@ async function runArchiveDownload(
       );
     }
   } catch (err) {
-    Alert.alert(ERROR_TITLE, err instanceof Error && err.message ? err.message : ARCHIVE_LINK_UNAVAILABLE_MESSAGE);
+    alertArchiveFailure(ERROR_TITLE, err);
   } finally {
     unwatch();
     runsByKey.delete(key);
@@ -223,17 +224,29 @@ function libraryDownloadNotice(episode: Episode | undefined): string | null {
   return null;
 }
 
+/** Archive keys whose link is being checked before a prompt; another tap meanwhile does nothing. */
+const linkChecks = new Set<string>();
+
 /**
- * Download: the archived file comes back as an unplayed episode under its show, as if it had
- * just appeared in the feed. A show that left the library is offered back first.
+ * Asks the server for a link before any prompt, so an unpaid copy never offers to add its
+ * show back. False, after an alert, when there is no link; quietly when the recovery key
+ * changed meanwhile (the row was the old Archive's).
  */
-export function requestArchiveDownload(item: ArchivedEpisodeItem, show: ArchiveShow): void {
-  if (runsByKey.has(item.episodeKey)) return;
-  const plan = planFor(item, show);
-  if (plan.kind === 'update') {
-    const notice = libraryDownloadNotice(usePineStore.getState().episodes.find((e) => e.id === plan.episodeId));
-    if (notice) return Alert.alert('Download', notice);
+async function archiveLinkAvailable(item: ArchivedEpisodeItem): Promise<boolean> {
+  linkChecks.add(item.episodeKey);
+  try {
+    requireArchiveLink(await usePineNotesStore.getState().getArchivedMediaUrl(item.episodeKey));
+    return true;
+  } catch (err) {
+    alertArchiveFailure(ERROR_TITLE, err);
+    return false;
+  } finally {
+    linkChecks.delete(item.episodeKey);
   }
+}
+
+/** Offers a show that left the library back first, then downloads. */
+function offerArchiveDownload(item: ArchivedEpisodeItem, show: ArchiveShow, plan: ArchiveRestorePlan): void {
   const start = (chosen: ArchiveRestorePlan) => void runArchiveDownload(item, show, chosen);
   if (plan.kind === 'resubscribe') {
     return Alert.alert(`Add “${show.title}” back to your library?`, 'The episode is added to the show as unplayed. Or save just this episode to Imported Media.', [
@@ -249,6 +262,25 @@ export function requestArchiveDownload(item: ArchivedEpisodeItem, show: ArchiveS
     ]);
   }
   start(plan);
+}
+
+/**
+ * Download: the archived file comes back as an unplayed episode under its show, as if it had
+ * just appeared in the feed. A show that left the library is offered back first, once the
+ * server has given a link (an unpaid copy gets none).
+ */
+export function requestArchiveDownload(item: ArchivedEpisodeItem, show: ArchiveShow): void {
+  if (runsByKey.has(item.episodeKey) || linkChecks.has(item.episodeKey)) return;
+  const plan = planFor(item, show);
+  if (plan.kind === 'update') {
+    const notice = libraryDownloadNotice(usePineStore.getState().episodes.find((e) => e.id === plan.episodeId));
+    if (notice) return Alert.alert('Download', notice);
+  }
+  if (plan.kind === 'resubscribe' || plan.kind === 'imported') {
+    void archiveLinkAvailable(item).then((ok) => ok && offerArchiveDownload(item, show, plan));
+    return;
+  }
+  offerArchiveDownload(item, show, plan);
 }
 
 /** Stops a download at any step: while the link loads, the show is added, or bytes move. */

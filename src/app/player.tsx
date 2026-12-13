@@ -175,6 +175,28 @@ const DC = {
   hudText: '#111113',
 };
 
+/**
+ * Play/Pause from a gesture, with its HUD. While the player shows an error (a dead source,
+ * possibly unpaid Archive storage), "Playing" waits until playback really starts.
+ */
+function togglePlayPauseWithHud(
+  togglePlayPause: () => Promise<void>,
+  showHud: (msg: string) => void
+): void {
+  const { isPlaying, playbackError } = usePineStore.getState().playback;
+  const toggled = togglePlayPause();
+  if (isPlaying || !playbackError) {
+    toggled.catch(() => {});
+    showHud(isPlaying ? 'Paused' : 'Playing');
+    return;
+  }
+  toggled
+    .then(() => {
+      if (usePineStore.getState().playback.isPlaying) showHud('Playing');
+    })
+    .catch(() => {});
+}
+
 function formatSavedDuration(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   if (s < 60) return `${s}s`;
@@ -1849,9 +1871,7 @@ export default function PlayerScreen() {
             scheduleGuardedTapAction(() => {
               clearTapSeekCombo();
               hapticImpact();
-              const willPlay = !usePineStore.getState().playback.isPlaying;
-              togglePlayPause().catch(() => {});
-              showHud(willPlay ? 'Playing' : 'Paused');
+              togglePlayPauseWithHud(togglePlayPause, showHud);
             });
           } else {
             lastCenterTapAtRef.current = now;
@@ -1912,9 +1932,7 @@ export default function PlayerScreen() {
         markInteractivePress();
         clearTapSeekCombo();
         hapticImpact();
-        const willPlay = !usePineStore.getState().playback.isPlaying;
-        togglePlayPause().catch(() => {});
-        showHud(willPlay ? 'Playing' : 'Paused');
+        togglePlayPauseWithHud(togglePlayPause, showHud);
       });
 
     const swipeSkip = Gesture.Pan()

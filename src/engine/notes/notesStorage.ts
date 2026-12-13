@@ -57,6 +57,7 @@ import {
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
+import { parseWalletTag, WalletTagged } from './walletTag';
 import {
   deletePersonalNoteRow,
   safeJsonParse,
@@ -858,29 +859,33 @@ export const NotesStorage = {
     });
   },
 
-  /** Local cache of the last known archive list so the Archive screen opens instantly/offline. */
-  async loadArchivedEpisodes(): Promise<ArchivedEpisodeItem[]> {
+  /**
+   * Local cache of the last known archive list so the Archive screen opens instantly/offline,
+   * with its wallet's tag (`walletTag.ts`; an earlier build stored the list alone, untagged).
+   */
+  async loadArchivedEpisodes(): Promise<WalletTagged<ArchivedEpisodeItem>> {
     const db = await getNotesDb();
     const row = await db.getFirstAsync<{ value: string }>(
       'SELECT value FROM notes_kv WHERE key = ?',
       [NOTES_ARCHIVE_CACHE_KEY]
     );
-    const parsed = safeJsonParse<unknown[]>(row?.value, []);
-    if (!Array.isArray(parsed)) return [];
-    const out: ArchivedEpisodeItem[] = [];
-    for (const raw of parsed) {
+    const parsed = safeJsonParse<unknown>(row?.value, []);
+    const tagged = !Array.isArray(parsed) && parsed !== null && typeof parsed === 'object';
+    const rawItems = tagged ? (parsed as { items?: unknown }).items : parsed;
+    const items: ArchivedEpisodeItem[] = [];
+    for (const raw of Array.isArray(rawItems) ? rawItems : []) {
       const item = normalizeArchivedEpisodeItem(raw);
-      if (item) out.push(item);
+      if (item) items.push(item);
     }
-    return out;
+    return { wallet: tagged ? parseWalletTag((parsed as { wallet?: unknown }).wallet) : null, items };
   },
 
-  async saveArchivedEpisodes(items: ArchivedEpisodeItem[]): Promise<void> {
+  async saveArchivedEpisodes(items: ArchivedEpisodeItem[], wallet: string | null): Promise<void> {
     await runSerialized(async () => {
       const db = await getNotesDb();
       await db.runAsync(
         'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-        [NOTES_ARCHIVE_CACHE_KEY, JSON.stringify(items.slice(0, 5000))]
+        [NOTES_ARCHIVE_CACHE_KEY, JSON.stringify({ wallet, items: items.slice(0, 5000) })]
       );
     });
   },

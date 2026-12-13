@@ -115,8 +115,13 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Backend | Two concurrent archive uploads can both pass the affordability check (wasted upload, no money lost). |
 | Backend | `text/plain` transcripts are not checked for a plausible length. Follower charge tokens are trimmed at 1000. Ad detection is not chunked past about 110k characters. |
 | Client | The iTunes-id "Added" match on the Add tab lasts only for the session (component state). |
-| Client | Session-only archive playback saves no progress across launches. |
 | Client | A private note keyed locally by its audio path (no GUID, or no feed) whose audio link changes path keeps its old link, as a new path is another note: Retry and backfill fail until the listener deletes the note and captures the episode again (never a double charge). A note with a feed and GUID now takes such a link after a definite `/lookup` miss (ADR-034). Say in the failed note that deleting and capturing again helps. |
+| Client | Privacy, high priority, separate fix: a restored private copy puts the full archive key in its episode GUID (`buildRestoredEpisode` in `archiveRestore.ts`, via `restoredEpisodeGuid`), and the GUID reaches Pear sync, Cloud Backup and the gPodder play payload. |
+| Client | Mid-play archive recovery (the playback status listener in `usePineStore`) can resume a stream after the listener paused from the lock screen, CarPlay or a headset: those pauses reach the player, not the store, so a recovery started before them still loads and plays the archived copy. An in-app Pause cancels it. |
+| Client | CarPlay shows no message when an archive play is refused for payment. |
+| Client | A backup restore rechecks the local wallet's live balance just before it adopts the backup key. Today it checks once before the server check, so a purchase or top-up that credits the local key meanwhile is still replaced by a verified backup key. |
+| Client | The Archive show menu captures the wallet when it opens. Today an action chosen after a key change runs under the new key. |
+| Client | The cached Archive list (`NotesStorage.saveArchivedEpisodes`) goes into OS backups. |
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |
 | Native | NAT-24: every play, pause or speed change rebuilds all CarPlay lists. Needs a head unit to see whether scroll position resets. |
 | Native | NAT-25: the Now Playing template can be pushed twice (native tap handler and JS `showNowPlaying`). Needs a head unit. |
