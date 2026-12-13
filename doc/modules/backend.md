@@ -60,7 +60,7 @@ Current defaults (2026-12-04). This table is the only doc that lists them:
 | `POST /api/notes/queue` | Bearer | 60/min | Start transcription and notes job. A v1 feed key of a subscriber feed is `400 PRIVATE_FEED_NEEDS_UPDATE` (see Episode keys) |
 | `GET /api/notes/jobs/:jobId` | Bearer | 300/5 min | Job status and finished note |
 | `POST /api/notes/search-expand` | Bearer | 60/min | LLM query expansion |
-| `POST /api/notes/search/expand` | None | 30/min per network; 600 model calls/min server-wide | Super Search: `{q}` (at most 100 characters) to `{terms}` (at most 8). Free, RAM-only, never logged. `503` without a language model. See [search.md](search.md) |
+| `POST /api/notes/search/expand` | None | 30/min per network; server-wide 60 model calls/min and $2.00 a day by default | Super Search: `{q}` (at most 100 characters) to `{terms}` (at most 8). Free, RAM-only, never logged. `429 RATE_LIMITED` above the per-minute cap; `503` without a language model, or `503 SEARCH_UNAVAILABLE` once the daily budget is spent (cached answers are still served). See [search.md](search.md) |
 | `POST /api/notes/search-rerank` | Bearer | 60/min | LLM rerank of client-sent excerpts |
 | `POST /api/notes/clip` | Bearer | 20/10 min | MP3 clip (max 180 s) |
 | `POST /api/notes/ad-timestamps/lookup` | None | 120/min | Ad segments by `audioHash` or `episodeKey` |

@@ -310,13 +310,13 @@ Date: 2026-12-04.
 - One pure offline matcher (`src/engine/search/localSearch.ts`) for every search box: accent, case, quote and dash folding; every word must match; title over author/show over description; related matches always after direct ones.
 - Super Search: `POST /api/notes/search/expand {q}` returns up to 8 related terms. The app debounces (350 ms), aborts superseded requests, times out at 2.5 s, caches per query in memory, and treats every failure (offline, 404 from an older server, 429, 5xx) as "no related terms". Local results never wait.
 - The server (`notes-server/searchExpand.mjs`) calls a provider-neutral `complete({ system, user, maxTokens, json })`. Which hosted language model answers is server configuration: `NOTES_SEARCH_LLM_URL`, `NOTES_SEARCH_LLM_MODEL`, `NOTES_SEARCH_LLM_API_KEY` (optional `NOTES_SEARCH_LLM_EXTRA_PARAMS`) select a search model on its own, with the notes chain as failover; without them it uses the notes chain. It has its own circuit breaker, so its short timeouts never move paid notes onto a failover model.
-- Limits: 30 requests per minute per network (IPv6 /64), 600 model calls per minute server-wide (every upstream attempt counts, failover included; cache hits are free), 100-character queries, 1 KB bodies, terms of letters, numbers and spaces only (at most 40 characters).
+- Limits: 30 requests per minute per network (IPv6 /64); server-wide, 60 model calls per minute by default (`NOTES_SUPER_SEARCH_MODEL_CALLS_PER_MINUTE`, 1 to 600; above it `429 RATE_LIMITED`) and a daily model budget, $2.00 by default (`NOTES_SUPER_SEARCH_DAILY_BUDGET_USD`; when spent, `503 SEARCH_UNAVAILABLE` until the next UTC day). Every upstream attempt counts, failover included; cache hits are free. 100-character queries, 1 KB bodies, terms of letters, numbers and spaces only (at most 40 characters). (Until 2026-12-12 the only server-wide bound was 600 calls per minute.)
 - Settings → Search → Super Search, default on; older settings load as on.
 - The Notes list skips Super Search while the paid AI search can run, so one query never goes to two expansion services.
 
 **Consequences.**
 - The route needs a notes-server deploy. Until then the app gets 404, pauses Super Search for 10 minutes at a time, and shows local results only.
-- The free route costs money per uncached query; the server-wide cap bounds it (600 calls per minute).
+- The free route costs money per uncached query; the per-minute cap and the daily budget bound it (60 calls per minute and $2.00 a day by default). When the budget is spent, search stays local until the next UTC day.
 - The Add tab sends the top related term to the same public directories as the typed text.
 - Search text is not "collected" for the App Store privacy label (answered in real time, not stored, not linked); see the privacy section of [modules/search.md](modules/search.md).
 

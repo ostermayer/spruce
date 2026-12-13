@@ -130,6 +130,62 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |
 | Native | NAT-24: every play, pause or speed change rebuilds all CarPlay lists. Needs a head unit to see whether scroll position resets. |
 | Native | NAT-25: the Now Playing template can be pushed twice (native tap handler and JS `showNowPlaying`). Needs a head unit. |
+| Backend | Archive billing: shared-price accuracy under races. A new link racing a grace recovery, or a grace recovery rolled back by a failed wallet commit, can bill one period at the wrong rate. |
+| Backend | Archive billing: an ownerless catalog left after a failed first link (B28) is no longer cleaned up by an unlisted holder's removal. |
+| Backend | Archive billing: a playback link signed from a reconcile snapshot that bucket deletions have since made old. |
+| Backend | Archive billing: catalog loss and stray-owner cleanup need an operator check (see the "catalog damaged" and stray-owner logs). |
+| Backend | Archive billing: a d64c346 expiry interrupted between the catalog removal and the wallet write, followed by the upgrade and a top-up before the first sweep, can renew and charge for an episode whose audio was already deleted. |
+| Backend | Archive billing: a renewal that spends the balance during an upload, together with a one-off EIO in the cleanup catalog read, can leave the fresh upload in the bucket unowned (needs a persisted cleanup request). |
+| Backend | Archive billing: a bulk expiry does quadratic work on the event loop. |
+| Backend | Archive billing: items still in the old 30-day grace can renew a few hours past one full period once at migration; those hours are free. |
+| Backend | Archive billing: the price uses floating point, so some sizes round up by 1 micro (17 MB at 30,000 micros/GB gives 511, not 510). An exact integer formula needs BigInt at high rates. |
+| Backend | Archive billing: the store route's 1-micro credit gate answers 402 with requiredMicros 1 for an empty wallet, not the episode's real price (as before). |
+| Backend | Archive billing: the store route reconciles before its private-feed 400; the 402 ARCHIVE_PAYMENT_DUE body has no USD fields; a held item whose stored object key is another episode's gets 200. |
+| Backend | Archive billing: a full cache disk can leave an untracked upload, and a lost bucket PUT acknowledgment can leave an object no catalog takes. |
+| Backend | Notes: Super Search and Notes job hold estimates ignore transcript tokens and prompt-cache misses, so a hold can be low. |
+| Backend | Notes: a settlement error after the note is stored leaves the hold to its expiry. |
+| Client | gPodder and Pear subscription changes share no clock; a Pear re-subscription can leave an older queued gPodder removal. |
+| Client | Notes: a fallback note keyed by its audio link keeps the old `mediaUrl` when the link changes. |
+| Client | A video episode replaced in its feed does not resume at the old position. |
+| Client | The retention shield can delete an episode that Up Next or the Unplayed fallback will play next. |
+| Client | A lock-screen pause during a load can be lost. |
+| Client | A cloud restore that joins an in-flight subscribe of the same feed can queue a second initial download. |
+| Client | A second restore after an offline restore can trigger the first-refresh downloads before its own settings and played states apply. |
+| Client | A directory search cross-feed GUID merge can keep another feed in a row's alternate feeds when the kept feed's own Apple id arrives later. |
+| Client | A second feed move of a show during a restore can queue a skipped show's progress under the intermediate address. |
+| Client | A restore whose backup lists a different show at another spelling of the moved show's new address can still move the skipped show's states. |
+| Client | A restore skips show A because it moved to Y. If the listener then unsubscribes from A during the restore and later subscribes to a different show at Y, that show can receive A's states. |
+| Client | A failed feed URL patch can keep the old directory alias. Malformed saved aliases can slow the Add tab. |
+| Client | A feed move drops a saved GUID that equals the old address's derived UUID, even when it is the show's real Podcasting 2.0 GUID; a mirror-feed row can then read "+ Add". The cross-host identity guard ignores the port. |
+| Client | A transient failure of the second SQLite feed check after a successful fetch is treated as a fetch failure, so the restore installs the backup record (old Zap recipients, no episodes). |
+| Client | A backup with two records for the same old feed, one without an id and one with the moved show's id, decides by record order. |
+| Client | The pending-state key joins feed and GUID with "::", so a contrived feed URL ending "::x" plus a GUID can collide with another feed's key. |
+| Client | Continuous Play: A Notes clip covering a whole very short episode can have its final periodic progress write store the stale unplayed flag after the threshold mark, when the finish status lands on the 12 s save tick. |
+| Client | Continuous Play: An Unplayed fallback episode whose load fails (dead enclosure) is picked again by every Next; remember failed fallback targets so Next moves past them. |
+| Client | Continuous Play: A Notes clip that ends at the episode end: if the played threshold mark and the periodic progress write fall on the final statuses, the stale periodic write can save isPlayed=false. The clip-end branch skips the completion write that healed this on base. |
+| Client | Continuous Play: A Notes clip ending within 10 s of the episode end, plus one queued pre-pause playing status, can turn the clip's own pause into an external pause. The episode then completes (marked played, Notes capture, advance), as it always did on base. |
+| Client | Continuous Play: A completion write that is delayed until after a replay of the same episode can overwrite the replay's saved position. This needs a delayed write, Play Now on the same episode, then a switch. |
+| Client | Continuous Play: A Loop Lists wrap to an unplayed episode that is in progress starts it from 0 (`startPositionMs: 0` on every loop step). Same as before Continuous Play. |
+| Client | Continuous Play: After a Loop Lists wrap, the Unplayed fallback is not consulted again, so an episode that arrives during the loop waits until a new queue starts. Same as before Continuous Play. |
+| Client | Continuous Play: A Loop Lists wrap target sits before the current episode, so a dropped wrap advance (pause during its load) does not shield its file; under Auto-Delete Played = Immediately a played, downloaded wrap target loses its file. |
+| Client | Continuous Play: A seek gesture's 45 ms delay can span an advance's commit, so the seek lands on the next episode. Register the gesture's episode when it begins. |
+| Client | Continuous Play: An expired duration sleep timer meeting a Playable Downloads refusal shows a sticky error; a Notes clip ending at the episode end with End of Episode armed pauses without immediate audio-session deactivation. |
+| Client | Continuous Play: A recovery-key change that cancels an Archive stream request still loading leaves its pending-play slot held, so a library episode that finishes meanwhile yields to it and Continuous Play stops. |
+| Client | Continuous Play: A longer Archive length learned after Skip Outro is not written by the background flush (no position change seen). |
+| Client | Continuous Play: A dead Archive source reload that resolves after a newer Notes tap (feed refresh in flight) plays the stream and cancels the tap. |
+| Client | Continuous Play: A dead-source retry of a restored copy reads the Notes clip when it starts; a scrub during its link fetch clears the clip, but the retry still commits it. |
+| Client | Continuous Play: A refused replay made while a manual played mark's database write is still pending moves the saved end to generation 0, so the mark's hold commit no longer matches and a later switch sends the live point. |
+| Client | Continuous Play: A Notes clip tapped on an unpaid dead source is refused and clears the generation; Play after a top-up then loads without the clip end. |
+| Client | Continuous Play: `playEpisodeClip` paused mid-seek can leave a saved end after heldEnd is gone; a failed Archive play leaves a stale archiveStreamReqId that a later key change matches. |
+| Client | Priority levels: With Loop Lists replaying a fully played smart list, an order change during the loop does not reorder the kept entries (the empty evaluation skips the refresh). |
+| Client | Priority levels: After the upgrade, a saved session's queue keeps the old priority order until the first play commits the refreshed queue. |
+| Client | Priority levels: In a smart list that keeps played entries (Starred), an order change during play can show a played entry next; Next skips it, and Previous then goes to it. |
+| Client | Priority levels: Undo of a swipe-delete within 5 s after tapping a later row puts the episode back into the passed history, so it does not play in this pass. |
+| Client | Priority levels: When a smart list evaluates empty, the refresh keeps the stored queue; after an order change committed an episode whose download was then deleted, Continuous Play can stream it instead of stopping. |
+| Client | Priority levels: Loop Lists can keep a played, now-ineligible stream ahead of the next pick in the committed Up Next (display only; Next skips it). |
+| Client | Priority levels: An Unplayed Order or level change made while Continuous Play plays an appended Unplayed snapshot takes effect at the next run-out, not inside the current snapshot. |
+| Client | Priority levels: A backup restore during playback that changes Priority Play and show levels refreshes the queue with the old levels; Up Next and CarPlay show the old order until the next play commits it (Next plays the right episode). |
+| Client | Priority levels: With Loop Lists, Previous can show a played entry first in Up Next before the queue wraps (Next skips it). |
 
 ## Known limitations
 
