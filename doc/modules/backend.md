@@ -40,7 +40,7 @@ Current defaults (2026-12-04). This table is the only doc that lists them:
 
 | Slot | Legacy prefix | Speech-to-text | Language model |
 |---|---|---|---|
-| `primary` | `DEEPINFRA` | `openai/whisper-large-v3-turbo` at `api.deepinfra.com`; 3.33 µ$ per audio second | `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `api.deepinfra.com`; $0.098 in, $0.00294 cached in, $0.294 out per million tokens |
+| `primary` | `DEEPINFRA` | `openai/whisper-large-v3-turbo` at `api.deepinfra.com`; 3.33 µ$ per audio second | `deepseek-ai/DeepSeek-V4.1-Flash-1017` at `api.deepinfra.com`; $0.20 in, $0.006 cached in, $0.60 out per million tokens (list price since the promotion ended; checked 2026-12-13) |
 | `fallback` | `FIREWORKS` | `whisper-v3-turbo` at `audio-turbo.us-virginia-1.direct.fireworks.ai`; 6.67 µ$ per audio second | `accounts/fireworks/models/deepseek-v4p1-flash` at `api.fireworks.ai`; $0.30 in, $0.006 cached in, $1.20 out; sends `reasoning_effort: "none"` |
 | `backup` | `GROQ` | `whisper-large-v3-turbo` at `api.groq.com`; 11.11 µ$ per audio second, at least 10 s per request | None |
 
