@@ -129,7 +129,7 @@ Date: 2026-12-04.
 - No sync actions, no migration of stored play state. Turning the rule off would need no data change.
 - Shows without `subscribedAt` and imported media keep the old behavior.
 - Every place that counts unplayed episodes must use `countsAsUnplayed` with a `BacklogIndex` (see [modules/library.md](modules/library.md)).
-- Edge cases stay open: queuing a backlog episode is not a touch; a Pear peer can move `subscribedAt` forward; gPodder and JSON-backup subscriptions start their backlog at "now".
+- Edge cases stay open: queuing a backlog episode is not a touch; a Pear peer can move `subscribedAt` forward; gPodder subscriptions start their backlog at "now". (A show that a cloud or full JSON backup restore adds keeps the backup's `subscribedAt`, `restoredShowAnchors`; a show already subscribed keeps its own.)
 
 ## ADR-012: Automatic paid Notes are opt-in
 

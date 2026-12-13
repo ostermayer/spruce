@@ -2,7 +2,8 @@
  * Pure library edits used by the store: bulk played/unplayed marks, the undo snapshot for a
  * swipe Delete, removing a deleted episode from manual playlists, adding the Imported
  * Media container exactly once, show settings, refreshed episodes and playlist edits applied
- * to the live record, and the anchors a show restored from a backup keeps.
+ * to the live record, the anchors a show restored from a backup keeps, and the check that
+ * refuses a new subscription that would overwrite a moved show.
  * Zero React Native / Expo imports so the edits stay unit-testable in Node.
  */
 
@@ -13,6 +14,7 @@ import {
   Podcast,
   PodcastOverrideSettings,
 } from '../../models/types';
+import { normalizeFeedUrl } from '../utils/formatters';
 
 /** How long the swipe-Delete Undo stays on screen before the file is deleted. */
 export const DISMISS_UNDO_WINDOW_MS = 5_000;
@@ -220,4 +222,46 @@ export function removeEpisodeFromPlaylists(
 /** Two overlapping imports both create the container; only the first may be kept. */
 export function appendPodcastOnce(podcasts: Podcast[], podcast: Podcast): Podcast[] {
   return podcasts.some((p) => p.id === podcast.id) ? podcasts : [...podcasts, podcast];
+}
+
+/** Why a new subscription was refused; restores match on it to skip the show. */
+export const REUSED_FEED_ADDRESS_ERROR = 'ReusedFeedAddressError';
+export const REUSED_FEED_ADDRESS_MESSAGE =
+  "Spruce can't add this feed because another show in your library used this address before it moved.";
+
+/**
+ * Whether a new subscription would overwrite another show. A show keeps the id derived from
+ * the address it was first subscribed at when its feed moves, so the row saved under a new
+ * subscription's id (`savedFeedUrl`, read from the database) can belong to a show now at
+ * another address. Same feed: the same show, which the normal path updates.
+ */
+export function isReusedFeedAddress(savedFeedUrl: string | null | undefined, feedUrl: string): boolean {
+  return savedFeedUrl != null && normalizeFeedUrl(savedFeedUrl) !== normalizeFeedUrl(feedUrl);
+}
+
+/** A refused subscription (`isReusedFeedAddress`), naming the library show that holds its id. */
+export interface ReusedFeedAddressError extends Error {
+  /** The moved show's address now. */
+  movedShowFeedUrl?: string;
+  /** The moved show's podcast id: the id the refused feed would get. */
+  movedShowId?: string;
+}
+
+export function reusedFeedAddressError(movedShowFeedUrl?: string, movedShowId?: string): ReusedFeedAddressError {
+  const error: ReusedFeedAddressError = new Error(REUSED_FEED_ADDRESS_MESSAGE);
+  error.name = REUSED_FEED_ADDRESS_ERROR;
+  if (movedShowFeedUrl) error.movedShowFeedUrl = movedShowFeedUrl;
+  if (movedShowId) error.movedShowId = movedShowId;
+  return error;
+}
+
+export function isReusedFeedAddressError(error: unknown): error is ReusedFeedAddressError {
+  return error instanceof Error && error.name === REUSED_FEED_ADDRESS_ERROR;
+}
+
+/** The restore summary's note on shows skipped by `isReusedFeedAddress`; empty when none. */
+export function skippedRestoreShowsNote(skipped: number): string {
+  if (skipped <= 0) return '';
+  const shows = skipped === 1 ? '1 show was' : `${skipped} shows were`;
+  return ` ${shows} skipped: another show in your library used its feed address before it moved.`;
 }

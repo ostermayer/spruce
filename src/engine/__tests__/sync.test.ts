@@ -63,7 +63,11 @@ import {
   prunePendingStates,
   resolvePendingStates,
   MAX_PENDING_GPODDER_ROWS,
+  feedUrlsOfRestoredShows,
+  skippedShowStatesTarget,
+  statesOfSkippedShows,
 } from '../sync/pendingEpisodeStates';
+import { normalizeFeedUrl, stableId } from '../utils/formatters';
 import {
   buildCloudBackupSnapshot,
   CLOUD_BACKUP_READ_ORDER,
@@ -549,6 +553,120 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     const res = movePendingStatesToFeed([...older, ...newer], FEED, moved);
     assert.deepEqual(res.moved, []);
     assert.deepEqual(res.removedKeys, [older[0].key]);
+  });
+
+  it('a show a restore skipped for a reused address leaves no state waiting at its old address', () => {
+    const OLD = 'https://old.example.com/feed.xml';
+    const MOVED = 'https://new.example.com/feed.xml';
+    const OTHER = 'https://other.example/feed';
+    const state = { guid: 'g1', positionMs: 42_000, isPlayed: false, isStarred: false, bookmarks: [] };
+    const states = [
+      { ...state, podcastFeedUrl: 'HTTPS://Old.Example.com/feed.xml' },
+      { ...state, guid: 'g2', podcastFeedUrl: OLD },
+      { ...state, guid: 'g2', podcastFeedUrl: MOVED, positionMs: 7 },
+      { ...state, guid: 'z', podcastFeedUrl: OTHER },
+    ];
+    const toMoved = statesOfSkippedShows(states, new Map([[OLD, MOVED]]));
+    assert.deepEqual(
+      toMoved.map((s) => [s.podcastFeedUrl, s.guid, s.positionMs]),
+      [[MOVED, 'g1', 42_000], [MOVED, 'g2', 7], [OTHER, 'z', 42_000]],
+      'the moved show takes g1; its own g2 wins over the old address\'s'
+    );
+    // An unknown moved address cannot take them: the old address's states are dropped.
+    const dropped = statesOfSkippedShows(states, new Map([[OLD, undefined]]));
+    assert.deepEqual(dropped.map((s) => s.guid), ['g2', 'z']);
+    for (const kept of [toMoved, dropped]) {
+      const pending = pendingFromRestoreStates(kept, T0, T0);
+      assert.ok(pending.every((p) => p.podcastFeedUrl !== OLD), 'nothing waits under the old address');
+    }
+    assert.equal(statesOfSkippedShows(states, new Map()), states, 'no skipped show: unchanged');
+  });
+
+  it('a skipped show\'s states never go to a show the backup lists itself', () => {
+    const OLD = 'https://old.example.com/feed.xml';
+    const NEW = 'https://new.example.com/feed.xml';
+    const A_ID = stableId('pod', OLD);
+    const movedA = { movedShowFeedUrl: NEW, movedShowId: A_ID };
+    const state = { guid: 'g1', positionMs: 42_000, isPlayed: false, isStarred: false, bookmarks: [] };
+    // The backup lists A at NEW and B at OLD: B reused the old address, so it is another show.
+    const backupFeedUrls = feedUrlsOfRestoredShows([
+      { feedUrl: 'HTTPS://New.Example.com/feed.xml' },
+      { feedUrl: OLD },
+      { feedUrl: 'local://imported', isImportedMedia: true },
+    ]);
+    assert.deepEqual([...backupFeedUrls], [NEW, OLD]);
+    const target = skippedShowStatesTarget(A_ID, movedA, backupFeedUrls);
+    assert.equal(target, undefined, 'even with the moved show\'s id');
+    const states = [
+      { ...state, podcastFeedUrl: NEW, guid: 'a1' },
+      { ...state, podcastFeedUrl: OLD, guid: 'b1' },
+    ];
+    const kept = statesOfSkippedShows(states, new Map([[OLD, target]]));
+    assert.deepEqual(kept, [states[0]], 'B\'s states are dropped; A\'s are untouched');
+    // A backup without the moved show gives the skipped show's states to it.
+    assert.equal(skippedShowStatesTarget(A_ID, movedA, feedUrlsOfRestoredShows([{ feedUrl: OLD }])), NEW);
+    assert.equal(skippedShowStatesTarget(A_ID, {}, new Set()), undefined);
+  });
+
+  it('a skipped show\'s states move only when the backup record is the moved show itself', () => {
+    const X = 'https://x.example.com/feed.xml';
+    const Y = 'https://y.example.com/feed.xml';
+    const Z = 'https://z.example.com/feed.xml';
+    // A moved from X to Y here, so its id comes from X.
+    const movedA = { movedShowFeedUrl: Y, movedShowId: stableId('pod', X) };
+    const state = { guid: 'g1', positionMs: 42_000, isPlayed: false, isStarred: false, bookmarks: [] };
+    // The backup lists only B, which moved from Z to X on its own device: its id comes from Z.
+    const backupFeedUrls = feedUrlsOfRestoredShows([{ feedUrl: X }]);
+    const forB = skippedShowStatesTarget(stableId('pod', Z), movedA, backupFeedUrls);
+    assert.equal(forB, undefined, 'another show: its states are dropped');
+    const states = [
+      { ...state, podcastFeedUrl: Y },
+      { ...state, podcastFeedUrl: X, positionMs: 1 },
+    ];
+    assert.deepEqual(statesOfSkippedShows(states, new Map([[X, forB]])), [states[0]], 'A is untouched');
+    // The same show from before its move: its states go to A at Y.
+    const forA = skippedShowStatesTarget(stableId('pod', X), movedA, backupFeedUrls);
+    assert.equal(forA, Y);
+    const moved = statesOfSkippedShows([{ ...state, podcastFeedUrl: X, guid: 'g2' }], new Map([[X, forA]]));
+    assert.deepEqual(moved.map((s) => [s.podcastFeedUrl, s.guid]), [[Y, 'g2']]);
+    assert.equal(skippedShowStatesTarget(undefined, movedA, backupFeedUrls), undefined, 'no backup id: dropped');
+  });
+
+  it('a JSON backup record without an id never moves its states to the moved show', () => {
+    const X = 'https://x.example.com/feed.xml';
+    const Y = 'https://y.example.com/feed.xml';
+    const A_ID = stableId('pod', X);
+    const movedA = { movedShowFeedUrl: Y, movedShowId: A_ID };
+    const state = { podcastFeedUrl: X, guid: 'g1', positionMs: 5, isPlayed: false, isStarred: false, bookmarks: [] };
+    const backupWith = (podcast: Record<string, unknown>) =>
+      parsePineBackup(
+        JSON.stringify({ schemaVersion: 1, settings: {}, podcasts: [podcast], playlists: [], episodeStates: [state] })
+      );
+    // B at X lists no id: SQLite gets the filled one, but it names no library show.
+    const idless = backupWith({ feedUrl: X, title: 'B' });
+    assert.equal(idless.podcasts[0].id, A_ID, 'the filled id equals the moved show\'s');
+    assert.deepEqual(idless.listedPodcastIds, [undefined]);
+    const forB = skippedShowStatesTarget(idless.listedPodcastIds[0], movedA, feedUrlsOfRestoredShows(idless.podcasts));
+    assert.equal(forB, undefined);
+    const yState = { ...state, podcastFeedUrl: Y, positionMs: 99 };
+    assert.deepEqual(statesOfSkippedShows([...idless.episodeStates, yState], new Map([[X, forB]])), [yState], 'A is untouched');
+    // A record whose own id is A's is A from before its move: its states go to A at Y.
+    const listed = backupWith({ id: A_ID, feedUrl: X, title: 'A' });
+    assert.deepEqual(listed.listedPodcastIds, [A_ID]);
+    const forA = skippedShowStatesTarget(listed.listedPodcastIds[0], movedA, feedUrlsOfRestoredShows(listed.podcasts));
+    assert.equal(forA, Y);
+    assert.deepEqual(statesOfSkippedShows(listed.episodeStates, new Map([[X, forA]])).map((st) => st.podcastFeedUrl), [Y]);
+    assert.deepEqual(backupWith({ id: '', feedUrl: X, title: 'B' }).listedPodcastIds, [undefined], 'an empty id is none');
+  });
+
+  it('a malformed backup show is left out of the restored feeds, and never aborts the restore', () => {
+    const VALID = 'https://feeds.example.com/valid.xml';
+    const podcasts = [{ feedUrl: VALID }, { title: 'No feed' }, { feedUrl: 42 }, { feedUrl: '' }, { feedUrl: '   ' }, null, 'junk'];
+    let urls: Set<string> | undefined;
+    assert.doesNotThrow(() => {
+      urls = feedUrlsOfRestoredShows(podcasts);
+    });
+    assert.deepEqual([...(urls ?? [])], [VALID]);
   });
 
   it('E12/E15: bulk marks build one action per episode; new has no play fields', () => {
@@ -1544,5 +1662,92 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
     } finally {
       globalThis.setTimeout = origSetTimeout;
     }
+  });
+});
+
+describe('Store wiring: moved shows and saved show identities', () => {
+  const repoRoot = path.resolve(__dirname, '../../..');
+  const storeSrc = fs.readFileSync(path.join(repoRoot, 'src/store/usePineStore.ts'), 'utf8');
+  const sliceFrom = (marker: string, length: number) => {
+    const start = storeSrc.indexOf(marker);
+    assert.ok(start !== -1, `${marker} must exist in usePineStore.ts`);
+    return storeSrc.slice(start, start + length);
+  };
+
+  it('subscribeToFeed reads the database and memory, and refuses before it writes a new show', () => {
+    const helper = sliceFrom('const movedShowHoldingId = async', 500);
+    assert.ok(helper.includes('await PineDatabase.loadPodcastFeedUrl(podcastId)'), 'it reads SQLite by the id');
+    // A feed move updates memory before its queued database write runs, so memory comes first.
+    assert.ok(helper.includes('[liveFeedUrl, savedFeedUrl].find('));
+    assert.ok(helper.includes('isReusedFeedAddress(url, feedUrl)'));
+    const work = sliceFrom('subscribeToFeed: async', 6500);
+    const fetch = work.indexOf('await fetchAndParseFeed(cleanUrl');
+    // The id the parse will derive, so the refusal names the moved show's id too.
+    assert.ok(work.includes("const expectedId = stableId('pod', normalizeFeedUrl(cleanUrl));"));
+    const before = work.indexOf('const heldBeforeFetch = await movedShowHoldingId(expectedId, cleanUrl);');
+    assert.ok(before !== -1 && before < fetch, 'a dead or offline old address is refused before any request');
+    const refuse = work.indexOf('if (heldBeforeFetch) throw reusedFeedAddressError(heldBeforeFetch, expectedId);');
+    assert.ok(refuse > before && refuse < fetch);
+    const after = work.indexOf('const movedShowFeedUrl = await movedShowHoldingId(podcast.id, podcast.feedUrl);');
+    assert.ok(after > fetch, 'checked again: a refresh can move a show while the request runs');
+    assert.ok(work.indexOf('if (movedShowFeedUrl) throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);') > after);
+    for (const write of ['SecureSecrets.setPodcastPassword(podcast.id', 'PineDatabase.upsertPodcast(podcast)']) {
+      assert.ok(work.indexOf(write) > after, `${write} comes after the check`);
+    }
+    assert.ok(!work.includes('existingPodcastId'), 'a new subscription keeps the derived id');
+  });
+
+  it('the id checked before the fetch is the one the parse derives', () => {
+    const xml = `<?xml version="1.0"?><rss version="2.0"><channel><title>Show</title>
+      <item><guid>1</guid><title>One</title><enclosure url="https://cdn.example.com/1.mp3" type="audio/mpeg" /></item>
+      </channel></rss>`;
+    for (const url of ['https://feeds.example.com/old.xml', 'HTTPS://Feeds.Example.com/Old.xml/', 'http://feeds.example.com/a?b=1']) {
+      assert.equal(parsePodcastFeedXml(xml, url).podcast.id, stableId('pod', normalizeFeedUrl(url)), url);
+    }
+  });
+
+  it('both restores skip a refused show without writing its record, and count it', () => {
+    for (const marker of ['restoreFromCloudBackupSnapshot: async', 'importFullBackupJson: async']) {
+      const restore = sliceFrom(marker, 12000);
+      const skip = restore.indexOf('if (isReusedFeedAddressError(error)) {');
+      assert.ok(skip !== -1, `${marker} matches the refusal`);
+      assert.ok(skip < restore.indexOf('const fallbackPod: Podcast'), 'before the offline fallback');
+      assert.ok(restore.slice(skip, skip + 200).includes('podcastsSkipped++;'));
+      // The JSON restore passes the id the file listed, never one normalization filled in.
+      const backupId = marker.startsWith('import') ? 'listedId' : 'pod.id';
+      const target = `skippedShows.set(cleanUrl, skippedShowStatesTarget(${backupId}, error, backupFeedUrls));`;
+      assert.ok(restore.slice(skip, skip + 400).includes(target), `${marker} picks the moved show by ${backupId}`);
+      if (backupId === 'listedId') assert.ok(restore.includes('const listedId = backup.listedPodcastIds[index];'));
+      const read = restore.indexOf('const backupFeedUrls = feedUrlsOfRestoredShows(');
+      assert.ok(read !== -1 && read < skip, `${marker} reads the backup's feeds once`);
+      assert.ok(restore.includes('podcastsSkipped, playlistsRestored'), 'the summary returns the count');
+      // Its episode states go to the moved show, or are dropped.
+      assert.ok(/applyRestoredEpisodeStates\([^)]*, skippedShows\)/.test(restore), `${marker} passes the skipped shows`);
+    }
+    const apply = sliceFrom('const applyRestoredEpisodeStates = async', 900);
+    assert.ok(apply.includes('statesOfSkippedShows(normalizeRestoredStates(rawStates), skippedShows)'));
+  });
+
+  it('a gPodder add refused for a reused address is dropped, not retried, and logged without its URL', () => {
+    const adds = sliceFrom('const applyGPodderRemoteAdds = async', 2200);
+    const refusal = adds.indexOf('if (isReusedFeedAddressError(error)) refused++;');
+    assert.ok(refusal !== -1);
+    assert.ok(adds.slice(refusal, refusal + 120).includes('else failed.push(url);'), 'only other failures stay pending');
+    const log = adds.slice(adds.indexOf('if (refused > 0)'), adds.indexOf('return added;'));
+    assert.ok(log.includes('recordLog('));
+    assert.ok(!log.includes('url'), 'the log names no feed');
+  });
+
+  it('a recovered identity read saves the merged map when this session changed it', () => {
+    const install = sliceFrom('const installSavedIdentities = ', 1400);
+    assert.ok(install.includes('forgotten: pendingIdentityForgets'));
+    assert.ok(install.includes('identitiesAfterFeedMove(ids, move.podcastId, move.oldFeedUrl)'));
+    assert.ok(install.includes('if (sessionChanged) saveDirectoryIdentities()'));
+    assert.ok(install.includes('exceedsStoredIdentityLimit(saved)'), 'an oversized map is logged');
+  });
+
+  it('a followed feed move drops the old address from the show\'s saved aliases', () => {
+    const adopt = sliceFrom('const adoptMovedFeedUrl = async', 1200);
+    assert.ok(adopt.indexOf('forgetOldFeedAddress(podcastId, podcast.feedUrl);') > adopt.indexOf('patchPodcastFeedUrl'));
   });
 });

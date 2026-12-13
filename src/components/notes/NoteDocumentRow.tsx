@@ -11,6 +11,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { EpisodeNote } from '../../engine/notes/notesModel';
 import { LibraryDocument } from '../../engine/notes/notesLibrary';
+import { failedNoteRecaptureHint } from '../../engine/notes/storedNoteCapture';
 import { formatDurationCompact } from '../../engine/utils/formatters';
 import { spokenDuration } from '../../engine/utils/uiLabels';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
@@ -86,7 +87,9 @@ export function NoteDocumentRow({
   const durationStr = durationSec > 0 ? formatDurationCompact(durationSec * 1000) : '';
   const spokenTime = durationSec > 0 ? spokenDuration(durationSec * 1000) : '';
   const statusSpeech = note ? statusSpeechSuffix(note) : 'My Notes';
-  const rowLabel = [dateStr, doc.episodeTitle, spokenTime, statusSpeech]
+  // The visible row cuts the error to two lines, so the recovery hint is spoken only.
+  const recaptureHint = note ? failedNoteRecaptureHint(note) : undefined;
+  const rowLabel = [dateStr, doc.episodeTitle, spokenTime, statusSpeech, recaptureHint]
     .filter(Boolean)
     .join(', ');
 

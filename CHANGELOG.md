@@ -5,6 +5,16 @@ All notable changes to **Spruce** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **"Added" in charts after a relaunch**: The Add tab now remembers the Apple and Podcasting 2.0 ids of shows you add from search or charts, so a chart row listed under another feed address still reads Added after you restart the app, instead of offering to subscribe to the same show twice. The ids stay on your device, and feed logins are never saved with them. Podcast Index search results and chart rows now keep their Apple and Podcasting 2.0 ids too.
+- **Two shows that share an id stay two shows**: Search no longer joins two different shows into one row when directories give them the same Podcasting 2.0 id but different Apple ids, so a Zap can never go to the other show's recipients. One feed address is always one row, and a row only takes Zap recipients from a copy of its own feed. A row whose ids point to two different shows you follow no longer reads as Added.
+- **Subscribing at a reused feed address**: When a show you follow has moved to a new feed address, subscribing to its old address no longer overwrites the show you follow. Spruce says it can't add that feed, and a restore skips it and says how many shows it skipped. The skipped show's play progress, stars and bookmarks go to the show that moved only when the backup holds that same show from before its move; otherwise they are not restored. gPodder sync stops retrying such a feed. A show's old address also stops reading as Added once the show moves.
+- **"Added" needs a matching Apple id**: A row at the feed address you follow (over http or https, with or without a trailing slash) always reads Added, so you never subscribe to one feed twice. Any other search or chart row no longer reads Added, or opens a show you follow, when its Apple id disagrees with that show's, when its id is shared by two shows you follow, or when only an old feed address links them. A Podcasting 2.0 id links rows to a show but never splits them, as directories fill it in inconsistent ways. Chart rows never mix in a Podcast Index feed listed under another Apple id, and Zap recipients are only taken for the feed they were listed for. Podcast Index recipients are found for a feed listed there over another scheme or with a trailing slash.
+- **Failed notes explain how to recover**: When a note fails for an episode that Spruce knows only by its audio link, the note now says what to do if Retry keeps failing: the episode's audio link may have changed, so delete the note and capture the episode again. VoiceOver reads the same hint in the Notes list.
+
 ## [1.0.1] - 2026-12-10
 
 ### Added

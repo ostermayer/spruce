@@ -23,6 +23,7 @@ import {
   isAnyCloudBackupEnabled,
 } from '../../engine/storage/cloudBackup';
 import { shareTextAsFile } from '../../engine/downloads/downloadManager';
+import { skippedRestoreShowsNote } from '../../engine/library/libraryEdits';
 import { runBackupRestoreFlow } from '../../components/backupRestoreFlow';
 import { useReadableContentStyle } from '../../components/safeLayout';
 
@@ -301,7 +302,8 @@ export default function CloudBackupScreen() {
                         const res = await restoreFromOsCloudBackup();
                         Alert.alert(
                           'Backup Restored',
-                          `Restored ${res.podcastsRestored} podcast(s), ${res.playlistsRestored} playlist(s), and ${res.episodeStatesApplied} episode state(s).`
+                          `Restored ${res.podcastsRestored} podcast(s), ${res.playlistsRestored} playlist(s), and ${res.episodeStatesApplied} episode state(s).` +
+                            skippedRestoreShowsNote(res.podcastsSkipped)
                         );
                       } catch (err) {
                         Alert.alert(

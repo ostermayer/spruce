@@ -671,11 +671,26 @@ export function serializePineBackup(
   return JSON.stringify(payload, null, 2);
 }
 
+/** A parsed backup file, with the podcast ids as the file listed them. */
+export interface ParsedPineBackup extends PineBackupPayload {
+  /**
+   * Each podcast's id as its record listed it (a non-empty string), else undefined. `podcasts`
+   * fills a missing id from the feed, which names the show at that address now, not the
+   * backed-up show itself: only a listed id may say the record is a library show.
+   */
+  listedPodcastIds: (string | undefined)[];
+}
+
+function listedPodcastId(raw: unknown): string | undefined {
+  const id = (raw as { id?: unknown }).id;
+  return typeof id === 'string' && id.length > 0 ? id : undefined;
+}
+
 /**
  * Validates every required top-level and nested structure before restore begins
  * so truncated or malformed backup files NEVER partially mutate the database.
  */
-export function parsePineBackup(jsonText: string): PineBackupPayload {
+export function parsePineBackup(jsonText: string): ParsedPineBackup {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
@@ -725,6 +740,7 @@ export function parsePineBackup(jsonText: string): PineBackupPayload {
     podcasts,
     playlists,
     episodeStates,
+    listedPodcastIds: obj.podcasts.map(listedPodcastId),
   };
 }
 

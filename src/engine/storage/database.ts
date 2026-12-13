@@ -25,6 +25,8 @@ import {
   Podcast,
   SyncEpisodeAction,
 } from '../../models/types';
+import type { DirectoryShowIdentity } from '../discovery/showIdentity';
+import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
 import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
@@ -39,6 +41,7 @@ const GPODDER_PENDING_ADDS_KEY = 'gpodder_pending_adds';
 const SMART_SPEED_SAVED_KEY = 'smart_speed_saved_seconds';
 const CLOUD_BACKUP_META_KEY = 'cloud_backup_meta';
 const V4V_CHECK_CACHE_KEY = 'v4v_check_cache';
+const DIRECTORY_IDENTITIES_KEY = 'directory_show_identities_v1';
 const LOG_PRUNE_BATCH_SIZE = 25;
 
 export interface V4vCheckCache {
@@ -1701,6 +1704,16 @@ export const PineDatabase = {
     });
   },
 
+  /** The feed URL saved for a podcast id, or null when no row has that id. */
+  async loadPodcastFeedUrl(podcastId: string): Promise<string | null> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ feed_url: string }>(
+      'SELECT feed_url FROM podcasts WHERE id = ?',
+      [podcastId]
+    );
+    return row?.feed_url ?? null;
+  },
+
   /** Update-only: the publisher moved the feed; the old address's HTTP cache no longer applies. */
   async patchPodcastFeedUrl(podcastId: string, feedUrl: string): Promise<void> {
     await runSerialized(async () => {
@@ -1810,6 +1823,32 @@ export const PineDatabase = {
       await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
         GPODDER_PENDING_ADDS_KEY,
         JSON.stringify({ identity: identityKey, urls }),
+      ]);
+    });
+  },
+
+  /**
+   * The iTunes ids, GUIDs and feeds of shows added from the Add tab, by podcast id. Kept on
+   * this device only (never synced or backed up); read raw, as the caller validates it
+   * (`parseStoredDirectoryIdentities`). Damaged JSON throws, as a failed read.
+   */
+  async loadDirectoryIdentities(): Promise<unknown> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      [DIRECTORY_IDENTITIES_KEY]
+    );
+    return readSavedIdentitiesJson(row?.value);
+  },
+
+  async saveDirectoryIdentities(
+    identities: Readonly<Record<string, DirectoryShowIdentity>>
+  ): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        DIRECTORY_IDENTITIES_KEY,
+        JSON.stringify(identities),
       ]);
     });
   },

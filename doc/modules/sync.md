@@ -91,7 +91,7 @@ The store keeps an outbox in SQLite (`sync_actions`, `subscription_deltas`) and 
 
 States that arrive before their episode exists locally: restored backup states for feeds that failed or no longer list the episode, and gPodder actions for episodes not fetched yet. They are stored in the `pending_episode_states` table (schema v5) and applied when a refresh or subscribe inserts the episode. Cloud backup snapshots keep them, so a rewrite never drops them.
 
-`episodeStateKey`, `partitionEpisodeStates`, `normalizeRestoredStates`, `applyRestoredState`, `pendingFromRestoreStates`, `pendingFromGPodderActions`, `movePendingStatesToFeed` (a feed URL change keeps them), `prunePendingStates`, `pendingRestoreStates`, `resolvePendingStates`. Limits: restore states 180 days (`PENDING_RESTORE_MAX_AGE_MS`), gPodder states 30 days and 2000 rows (`PENDING_GPODDER_MAX_AGE_MS`, `MAX_PENDING_GPODDER_ROWS`).
+`episodeStateKey`, `partitionEpisodeStates`, `normalizeRestoredStates`, `applyRestoredState`, `pendingFromRestoreStates`, `pendingFromGPodderActions`, `movePendingStatesToFeed` (a feed URL change keeps them), `statesOfSkippedShows` (a restore's states of shows skipped for a reused address go to the moved show, or are dropped), `feedUrlsOfRestoredShows` and `skippedShowStatesTarget` (where those states go; a malformed backup show is left out, never thrown on), `prunePendingStates`, `pendingRestoreStates`, `resolvePendingStates`. Limits: restore states 180 days (`PENDING_RESTORE_MAX_AGE_MS`), gPodder states 30 days and 2000 rows (`PENDING_GPODDER_MAX_AGE_MS`, `MAX_PENDING_GPODDER_ROWS`).
 
 ## Full JSON backup
 
@@ -104,8 +104,9 @@ States that arrive before their episode exists locally: restored backup states f
 - Episodes are matched across devices by normalized feed URL plus GUID, not by local ids.
 - More than 2500 touched episode records: only the newest revisions sync.
 - A Pear peer can raise `subscribedAt`, which moves the "Newest only" backlog line forward (see [library.md](library.md)).
-- Subscriptions added by gPodder and by a full JSON backup restore start their backlog at "now".
+- Subscriptions added by gPodder start their backlog at "now". A show that a full JSON backup restore adds keeps the backup's subscribe time when it has one (`restoredShowAnchors`); a show already subscribed keeps its own.
 - Restore is an authoritative replace and stamps restored states as newest, so they spread to Pear peers (E17, open decision).
+- A restore skips a show whose feed address a moved show in the library still holds the id of (`isReusedFeedAddressError`): it writes neither the fetched show nor the backup record, and the summary counts it (`podcastsSkipped`). Its episode states go to the moved show (the refusal's `movedShowFeedUrl`) only when the backup record is that show from before its move (the id the record lists is the refusal's `movedShowId`; a JSON record without an id lists none, `listedPodcastIds`, as the parser's filled-in id names the show at that address now), and the backup lists no show at the moved show's address (`feedUrlsOfRestoredShows`, `skippedShowStatesTarget`). Otherwise the skipped show is another show (one that moved to the old address on its own device, or reused it), and its states are dropped; a state the backup also lists for that episode at the moved show's address wins, and with no known address they are dropped, so none waits under the old address (`statesOfSkippedShows`). Restored playlists keep the id (see the roadmap). A gPodder remote add refused the same way is dropped, not retried.
 - `leavePearSyncGroup` deletes the local Corestore data; peers keep theirs.
 
 ## Tests

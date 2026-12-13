@@ -24,6 +24,7 @@ import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
 import { MiniPlayerBar } from '../components/MiniPlayerBar';
 import { safeDecodeParam } from '../engine/utils/formatters';
 import { countsAsUnplayed, getBacklogIndex } from '../engine/library/backlog';
+import { skippedRestoreShowsNote } from '../engine/library/libraryEdits';
 import {
   deleteLocalMediaFile,
   readTextFileFromUri,
@@ -574,7 +575,8 @@ export default function RootLayout() {
                 router.navigate('/(tabs)/podcasts');
                 Alert.alert(
                   'Backup Restored',
-                  `Restored ${res.podcastsRestored} podcast(s) and ${res.playlistsRestored} playlist(s).`
+                  `Restored ${res.podcastsRestored} podcast(s) and ${res.playlistsRestored} playlist(s).` +
+                    skippedRestoreShowsNote(res.podcastsSkipped)
                 );
               } catch (err) {
                 Alert.alert(

@@ -24,14 +24,25 @@ import { storefrontLanguageFilter } from '../discovery/storefrontLanguages';
 import { getNotesApiUrl } from '../notes/notesModel';
 import {
   buildSubscribedShowIndex,
-  directoryIdentityOf,
   findSubscribedPodcastId,
+  IdentifiedDirectoryPodcast,
   podcastGuidForFeedUrl,
 } from '../discovery/showIdentity';
+import {
+  directoryIdentityOf,
+  exceedsStoredIdentityLimit,
+  identitiesAfterFeedMove,
+  MAX_STORED_FEED_URLS,
+  MAX_STORED_IDENTITIES,
+  mergeDirectoryIdentities,
+  parseStoredDirectoryIdentities,
+  readSavedIdentitiesJson,
+} from '../discovery/savedShowIdentities';
 import { skipTrimValueLabel, stepperButtonLabels } from '../utils/uiLabels';
 import { classifyFeedPrivacy } from '../discovery/feedPrivacy';
 import {
   DISCOVERY_TIMEOUT_MS,
+  itunesIdOf,
   mapPodcastIndexFeed,
   PodcastIndexFeedRaw,
   searchPodcastIndex,
@@ -737,6 +748,586 @@ describe('X12 follow-up: "Added" matches a subscription by show, not only feed U
     assert.deepEqual(row.alternateFeedUrls, [APPLE_FEED]);
     const index = buildSubscribedShowIndex([{ id: 'pod_apple', feedUrl: APPLE_FEED }]);
     assert.equal(findSubscribedPodcastId(row, index), 'pod_apple');
+  });
+
+  it('still matches by iTunes id after the saved identities come back on the next launch', () => {
+    const library = [{ id: 'pod_pi', feedUrl: PI_FEED }];
+    assert.equal(findSubscribedPodcastId(appleRow, buildSubscribedShowIndex(library)), undefined);
+    const saved = JSON.stringify({ pod_pi: directoryIdentityOf(piRow) });
+    const loaded = parseStoredDirectoryIdentities(JSON.parse(saved), new Set(['pod_pi']));
+    assert.deepEqual(loaded, { pod_pi: directoryIdentityOf(piRow) });
+    assert.equal(findSubscribedPodcastId(appleRow, buildSubscribedShowIndex(library, loaded)), 'pod_pi');
+  });
+
+  it('drops saved identities of shows no longer in the library, and malformed fields', () => {
+    const raw = {
+      pod_gone: { itunesId: '1528594034' },
+      pod_kept: {
+        itunesId: 1528594034,
+        podcastGuid: '  ',
+        alternateFeedUrls: ['javascript:alert(1)', 'file:///feed.xml', 7, ' https://feeds.example.com/a.xml '],
+      },
+      pod_empty: { itunesId: '', alternateFeedUrls: 'https://feeds.example.com/b.xml' },
+      pod_list: ['https://feeds.example.com/c.xml'],
+    };
+    const ids = new Set(['pod_kept', 'pod_empty', 'pod_list']);
+    assert.deepEqual(parseStoredDirectoryIdentities(raw, ids), {
+      pod_kept: { alternateFeedUrls: ['https://feeds.example.com/a.xml'] },
+    });
+    for (const garbage of [undefined, null, 'x', 42, [raw]]) {
+      assert.deepEqual(parseStoredDirectoryIdentities(garbage, ids), {});
+    }
+  });
+
+  it('caps the feed URLs a saved identity keeps', () => {
+    const feeds = Array.from({ length: MAX_STORED_FEED_URLS + 5 }, (_, i) => `https://feeds.example.com/${i}.xml`);
+    const loaded = parseStoredDirectoryIdentities({ pod_pi: { alternateFeedUrls: feeds } }, new Set(['pod_pi']));
+    assert.deepEqual(loaded.pod_pi.alternateFeedUrls, feeds.slice(0, MAX_STORED_FEED_URLS));
+  });
+
+  it('filters junk feeds before the cap, so they never push a valid feed out', () => {
+    const junk = ['http://', 'https://', 'ftp://feeds.example.com/x.xml', 'not a url', 'mailto:feeds@example.com'];
+    const padded = Array.from({ length: MAX_STORED_FEED_URLS }, (_, i) => junk[i % junk.length]);
+    const valid = 'https://feeds.example.com/valid.xml';
+    const loaded = parseStoredDirectoryIdentities({ pod_pi: { alternateFeedUrls: [...padded, valid] } }, new Set(['pod_pi']));
+    assert.deepEqual(loaded.pod_pi.alternateFeedUrls, [valid]);
+  });
+
+  it('keeps a podcast GUID only when it is a UUID', () => {
+    const ids = new Set(['pod_pi']);
+    for (const placeholder of ['unknown', 'none', '00000000-0000-0000-0000-000000000000', 'guid-1']) {
+      const row = { ...piRow, podcastGuid: placeholder };
+      assert.equal(directoryIdentityOf(row).podcastGuid, undefined, placeholder);
+      const loaded = parseStoredDirectoryIdentities({ pod_pi: { itunesId: '1', podcastGuid: placeholder } }, ids);
+      assert.deepEqual(loaded, { pod_pi: { itunesId: '1' } }, placeholder);
+    }
+    const upper = '03667B69-8F08-5C0A-924E-5E28E2782CCA';
+    assert.equal(directoryIdentityOf({ ...piRow, podcastGuid: upper }).podcastGuid, upper.toLowerCase());
+  });
+
+  it('never saves a feed login, and cleans one already saved', () => {
+    const credentialed = 'https://listener:hunter2@feeds.example.com/members.xml';
+    const clean = 'https://feeds.example.com/members.xml';
+    const identity = directoryIdentityOf({ ...appleRow, feedUrl: credentialed });
+    assert.deepEqual(identity.alternateFeedUrls, [clean]);
+    assert.ok(!JSON.stringify(identity).includes('hunter2'));
+    const loaded = parseStoredDirectoryIdentities({ pod_m: { alternateFeedUrls: [credentialed] } }, new Set(['pod_m']));
+    assert.deepEqual(loaded, { pod_m: { alternateFeedUrls: [clean] } });
+    // Matching ignores the login, so the cleaned alias still names the show.
+    const index = buildSubscribedShowIndex([{ id: 'pod_m', feedUrl: 'https://feeds.example.com/other.xml' }], loaded);
+    assert.equal(findSubscribedPodcastId({ ...appleRow, itunesId: undefined, feedUrl: credentialed }, index), 'pod_m');
+  });
+
+  it('never lets a saved feed alias outvote a conflicting iTunes id or an unshared GUID', () => {
+    const alias = 'https://feeds.example.com/shared.xml';
+    const showA = { id: 'pod_a', feedUrl: 'https://feeds.example.com/a.xml' };
+    const showB = { id: 'pod_b', feedUrl: 'https://feeds.example.com/b.xml' };
+    const saved = { pod_a: { itunesId: '101', alternateFeedUrls: [alias] }, pod_b: { itunesId: '202' } };
+    const index = buildSubscribedShowIndex([showA, showB], saved);
+    const rowAt = (itunesId: string | undefined, podcastGuid?: string) =>
+      ({ ...appleRow, feedUrl: alias, itunesId, podcastGuid });
+    assert.equal(findSubscribedPodcastId(rowAt('202'), index), 'pod_b', 'the id wins over the alias');
+    assert.equal(findSubscribedPodcastId(rowAt('303'), index), undefined, 'a conflicting id is another show');
+    assert.equal(findSubscribedPodcastId(rowAt(undefined), index), 'pod_a', 'no id: the alias still matches');
+    assert.equal(findSubscribedPodcastId(rowAt('101'), index), 'pod_a');
+    const guidIndex = buildSubscribedShowIndex([showA], { pod_a: { podcastGuid: piRow.podcastGuid, alternateFeedUrls: [alias] } });
+    const otherGuid = '917393e3-1b1e-5cef-ace4-edaa54e1f810';
+    assert.equal(findSubscribedPodcastId(rowAt(undefined, otherGuid), guidIndex), undefined);
+    // The show's own feed is the subscription itself, whatever a directory says about it.
+    assert.equal(findSubscribedPodcastId({ ...rowAt('303'), feedUrl: showA.feedUrl }, index), 'pod_a');
+  });
+
+  it('saves only the subscribed feed when a merge joined feeds on different hosts', () => {
+    const crossHost = { ...piRow, alternateFeedUrls: ['https://other-host.example.net/feed.xml', APPLE_FEED] };
+    assert.deepEqual(directoryIdentityOf(crossHost).alternateFeedUrls, [PI_FEED]);
+    const sameHost = { ...piRow, alternateFeedUrls: [APPLE_FEED] };
+    assert.deepEqual(directoryIdentityOf(sameHost).alternateFeedUrls, [PI_FEED, APPLE_FEED]);
+  });
+
+  it('merges the saved identities under this session\'s after a failed read at launch', () => {
+    const ids = new Set(['pod_old', 'pod_new']);
+    const saved = { pod_old: { itunesId: '1' }, pod_new: { itunesId: '2' }, pod_gone: { itunesId: '3' } };
+    const session = { pod_new: { itunesId: '22' } };
+    assert.deepEqual(mergeDirectoryIdentities(saved, session, { podcastIds: ids }), {
+      pod_old: { itunesId: '1' },
+      pod_new: { itunesId: '22' },
+    });
+    assert.deepEqual(mergeDirectoryIdentities(undefined, session, { podcastIds: ids }), session);
+  });
+});
+
+describe('Ids keep two shows apart: merges, matches and saved identities', () => {
+  const GUID_A = '03667b69-8f08-5c0a-924e-5e28e2782cca';
+  const GUID_B = '917393e3-1b1e-5cef-ace4-edaa54e1f810';
+  const FEED_A = 'https://feeds.example.com/a.xml';
+  const FEED_B = 'https://feeds.example.com/b.xml';
+  const row = (feedUrl: string, extra: Partial<IdentifiedDirectoryPodcast> = {}): IdentifiedDirectoryPodcast => ({
+    id: feedUrl,
+    title: 'Show',
+    author: '',
+    artworkUrl: '',
+    feedUrl,
+    genres: [],
+    ...extra,
+  });
+  const zapTo = (address: string): DirectoryPodcast['valueBlock'] => ({
+    type: 'lightning',
+    method: 'keysend',
+    recipients: [{ name: 'Host', type: 'node', address, split: 100 }],
+  });
+
+  it('rows at other feeds never merge when their Apple ids differ; one feed is one row', () => {
+    const reusedGuid = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', podcastGuid: GUID_A })],
+      [row(FEED_B, { itunesId: '202', podcastGuid: GUID_A })]
+    );
+    assert.deepEqual(reusedGuid.map((r) => r.feedUrl), [FEED_A, FEED_B]);
+    const sharedFeed = mergeDirectoryResults(
+      [row(FEED_A, { podcastGuid: GUID_A, itunesId: '101' })],
+      [row('http://feeds.example.com/a.xml/', { podcastGuid: GUID_B, itunesId: '202' })]
+    );
+    assert.equal(sharedFeed.length, 1, 'one address is one row, whatever ids a directory lists');
+    assert.equal(sharedFeed[0].podcastGuid, GUID_A, 'the first row\'s ids win');
+    assert.equal(sharedFeed[0].itunesId, '101');
+    // A row with one matching id and no conflicting one still merges.
+    const oneShow = mergeDirectoryResults([row(FEED_A, { podcastGuid: GUID_A })], [row(FEED_B, { podcastGuid: GUID_A, itunesId: '101' })]);
+    assert.equal(oneShow.length, 1);
+    assert.equal(oneShow[0].itunesId, '101');
+  });
+
+  it('a third row joins the shown row its ids agree with, not the first key match', () => {
+    const merged = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', podcastGuid: GUID_A }), row(FEED_B, { itunesId: '202', podcastGuid: GUID_A })],
+      [row('https://feeds.example.com/c.xml', { itunesId: '202', podcastGuid: GUID_A, author: 'From C' })]
+    );
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].author, '');
+    assert.equal(merged[1].author, 'From C');
+  });
+
+  it('copies a Zap recipient only from a duplicate of the same feed', () => {
+    const otherFeed = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101' })],
+      [row(FEED_B, { itunesId: '101', valueBlock: zapTo('other-show-node') })]
+    );
+    assert.equal(otherFeed.length, 1);
+    assert.equal(otherFeed[0].valueBlock, undefined, 'another feed may be another show');
+    const sameFeed = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101' })],
+      [row('HTTPS://Feeds.Example.com/a.xml', { valueBlock: zapTo('same-show-node') })]
+    );
+    assert.equal(sameFeed[0].valueBlock?.recipients[0].address, 'same-show-node');
+    // One address by the loose key (a trailing slash, another scheme) is the same feed.
+    const slash = mergeDirectoryResults(
+      [row('https://feeds.example.com/show')],
+      [row('http://feeds.example.com/show/', { valueBlock: zapTo('slash-show-node') })]
+    );
+    assert.equal(slash.length, 1);
+    assert.equal(slash[0].valueBlock?.recipients[0].address, 'slash-show-node');
+    const own = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', valueBlock: zapTo('own-node') })],
+      [row(FEED_A, { valueBlock: zapTo('dup-node') })]
+    );
+    assert.equal(own[0].valueBlock?.recipients[0].address, 'own-node', 'the kept row\'s own wins');
+  });
+
+  it('a row whose GUID names one show and iTunes id another matches neither', () => {
+    const library = [
+      { id: 'pod_a', feedUrl: FEED_A },
+      { id: 'pod_b', feedUrl: FEED_B },
+    ];
+    const index = buildSubscribedShowIndex(library, { pod_a: { podcastGuid: GUID_A }, pod_b: { itunesId: '202' } });
+    const mixed = row('https://feeds.example.com/c.xml', { podcastGuid: GUID_A, itunesId: '202' });
+    assert.equal(findSubscribedPodcastId(mixed, index), undefined);
+    assert.equal(findSubscribedPodcastId({ ...mixed, itunesId: undefined }, index), 'pod_a');
+    assert.equal(findSubscribedPodcastId({ ...mixed, podcastGuid: undefined }, index), 'pod_b');
+    // Its own feed still names the subscription.
+    assert.equal(findSubscribedPodcastId({ ...mixed, feedUrl: FEED_B }, index), 'pod_b');
+  });
+
+  it('a cross-host merge saves only the ids the subscribed row carried itself', () => {
+    const subscribed = row(FEED_A, { itunesId: '101' });
+    const [merged] = mergeDirectoryResults(
+      [subscribed],
+      [row('https://other-host.example.net/feed.xml', { itunesId: '101', podcastGuid: GUID_B })]
+    );
+    assert.equal(merged.podcastGuid, GUID_B, 'the row on screen shows the merged GUID');
+    assert.deepEqual(directoryIdentityOf(merged), { itunesId: '101', alternateFeedUrls: [FEED_A] });
+    // One host: the merged ids are kept.
+    const [sameHost] = mergeDirectoryResults([subscribed], [row(FEED_B, { itunesId: '101', podcastGuid: GUID_B })]);
+    assert.deepEqual(directoryIdentityOf(sameHost), {
+      itunesId: '101',
+      podcastGuid: GUID_B,
+      alternateFeedUrls: [FEED_A, FEED_B],
+    });
+  });
+
+  it('accepts only positive integer iTunes ids, when mapping, saving, reading and matching', () => {
+    for (const junk of ['0', '01', 'abc', '42.5', '-7', '', '1234567890123', 0, -1, 4.2, null]) {
+      assert.equal(itunesIdOf(junk), undefined, String(junk));
+    }
+    assert.equal(itunesIdOf(' 1528594034 '), '1528594034');
+    assert.equal(itunesIdOf(1528594034), '1528594034');
+    assert.equal(mapPodcastIndexFeedWithIdentity({ id: 1, url: FEED_A, itunesId: 0 })?.itunesId, undefined);
+    assert.equal(mapITunesSearchItemWithIdentity({ collectionId: 0, feedUrl: FEED_A })?.itunesId, undefined);
+    assert.deepEqual(directoryIdentityOf(row(FEED_A, { itunesId: '0' })), { alternateFeedUrls: [FEED_A] });
+    assert.deepEqual(parseStoredDirectoryIdentities({ pod_a: { itunesId: '01', podcastGuid: GUID_A } }), {
+      pod_a: { podcastGuid: GUID_A },
+    });
+    // Two shows with junk ids are not one show.
+    const index = buildSubscribedShowIndex([{ id: 'pod_a', feedUrl: FEED_A }], { pod_a: { itunesId: '0' } });
+    assert.equal(findSubscribedPodcastId(row(FEED_B, { itunesId: '0' }), index), undefined);
+    assert.equal(mergeDirectoryResults([row(FEED_A, { itunesId: '0' })], [row(FEED_B, { itunesId: '0' })]).length, 2);
+  });
+
+  it('chart rows keep the Podcast Index GUID', () => {
+    const pi = mapPodcastIndexFeedWithIdentity({ id: 7, itunesId: 500, url: FEED_A, podcastGuid: GUID_A });
+    assert.ok(pi);
+    const [row500] = buildRankedChart([{ itunesId: '500' }], new Map([['500', pi]]), new Map(), 10);
+    assert.equal(row500.podcastGuid, GUID_A);
+    assert.equal(row500.itunesId, '500');
+    const index = buildSubscribedShowIndex([{ id: 'pod_a', feedUrl: 'https://moved.example.com/a.xml' }], {
+      pod_a: { podcastGuid: GUID_A },
+    });
+    assert.equal(findSubscribedPodcastId(row500, index), 'pod_a');
+  });
+
+  it('reads a long saved feed list only up to its bound', () => {
+    const junk = Array.from({ length: 200 }, () => 'not a url');
+    const loaded = parseStoredDirectoryIdentities({ pod_a: { itunesId: '1', alternateFeedUrls: [...junk, FEED_A] } });
+    assert.deepEqual(loaded, { pod_a: { itunesId: '1' } }, 'a feed past the bound is never read');
+  });
+
+  it('keeps every saved identity until the library is installed, and drops forgotten shows', () => {
+    const saved = { pod_a: { itunesId: '1' }, pod_b: { itunesId: '2' } };
+    assert.deepEqual(parseStoredDirectoryIdentities(saved), saved, 'no library yet: nothing is pruned');
+    assert.deepEqual(parseStoredDirectoryIdentities(saved, new Set(['pod_b'])), { pod_b: { itunesId: '2' } });
+    const merged = mergeDirectoryIdentities(saved, { pod_c: { itunesId: '3' } }, { forgotten: new Set(['pod_a']) });
+    assert.deepEqual(merged, { pod_b: { itunesId: '2' }, pod_c: { itunesId: '3' } });
+    // A show forgotten then added again keeps this session's identity.
+    const readded = mergeDirectoryIdentities(saved, { pod_a: { itunesId: '9' } }, { forgotten: new Set(['pod_a']) });
+    assert.equal(readded.pod_a.itunesId, '9');
+  });
+  it('a shared GUID never marks a show with another Apple id as added', () => {
+    const library = [{ id: 'pod_a', feedUrl: FEED_A }];
+    const index = buildSubscribedShowIndex(library, { pod_a: { itunesId: '101', podcastGuid: GUID_A } });
+    const showB = row(FEED_B, { itunesId: '202', podcastGuid: GUID_A });
+    assert.equal(findSubscribedPodcastId(showB, index), undefined);
+    const showAElsewhere = row('https://mirror.example.com/a.xml', { itunesId: '101', podcastGuid: GUID_A });
+    assert.equal(findSubscribedPodcastId(showAElsewhere, index), 'pod_a');
+  });
+
+  it('a shared Apple id marks a show as added, whatever GUIDs directories list', () => {
+    const index = buildSubscribedShowIndex([{ id: 'pod_a', feedUrl: FEED_A }], {
+      pod_a: { itunesId: '101', podcastGuid: GUID_A },
+    });
+    assert.equal(findSubscribedPodcastId(row(FEED_B, { itunesId: '101', podcastGuid: GUID_B }), index), 'pod_a');
+  });
+
+  it('an id two shows share names neither, whatever the library order', () => {
+    const shows = [
+      { id: 'pod_a', feedUrl: FEED_A },
+      { id: 'pod_b', feedUrl: FEED_B },
+    ];
+    const saved = { pod_a: { itunesId: '101' }, pod_b: { itunesId: '101' } };
+    const probe = row('https://feeds.example.com/c.xml', { itunesId: '101' });
+    for (const library of [shows, [...shows].reverse()]) {
+      const index = buildSubscribedShowIndex(library, saved);
+      assert.equal(index.strongIds.get('itunes:101')?.length, 2, 'the collision is recorded');
+      assert.equal(findSubscribedPodcastId(probe, index), undefined);
+    }
+    // Its own feed still names the subscription.
+    assert.equal(findSubscribedPodcastId({ ...probe, feedUrl: FEED_B }, buildSubscribedShowIndex(shows, saved)), 'pod_b');
+  });
+
+  it('an alias matches only a row with no ids, or one that shares an id with the show', () => {
+    const alias = 'https://feeds.example.com/alias.xml';
+    const guidOnly = buildSubscribedShowIndex([{ id: 'pod_a', feedUrl: FEED_A }], {
+      pod_a: { podcastGuid: GUID_A, alternateFeedUrls: [alias] },
+    });
+    assert.equal(findSubscribedPodcastId(row(alias, { itunesId: '101' }), guidOnly), undefined, 'Apple id vs GUID');
+    assert.equal(findSubscribedPodcastId(row(alias), guidOnly), 'pod_a', 'no ids: the alias still matches');
+    const both = buildSubscribedShowIndex([{ id: 'pod_a', feedUrl: FEED_A }], {
+      pod_a: { itunesId: '101', alternateFeedUrls: [alias] },
+    });
+    assert.equal(findSubscribedPodcastId(row(alias, { podcastGuid: GUID_B }), both), undefined);
+    assert.equal(findSubscribedPodcastId(row(alias, { itunesId: '101', podcastGuid: GUID_B }), both), 'pod_a');
+    // An alias two shows saved names neither.
+    const shared = buildSubscribedShowIndex(
+      [
+        { id: 'pod_a', feedUrl: FEED_A },
+        { id: 'pod_b', feedUrl: FEED_B },
+      ],
+      { pod_a: { alternateFeedUrls: [alias] }, pod_b: { alternateFeedUrls: [alias] } }
+    );
+    assert.equal(findSubscribedPodcastId(row(alias), shared), undefined);
+  });
+
+  it('a moved show\'s old address stops being its alias', () => {
+    const OLD = 'http://feeds.example.com/old.xml';
+    const identities = { pod_a: { itunesId: '101', alternateFeedUrls: ['https://feeds.example.com/old.xml', FEED_B] } };
+    const moved = identitiesAfterFeedMove(identities, 'pod_a', OLD);
+    assert.deepEqual(moved, { pod_a: { itunesId: '101', alternateFeedUrls: [FEED_B] } });
+    assert.deepEqual(identitiesAfterFeedMove({ pod_a: { alternateFeedUrls: [OLD] } }, 'pod_a', OLD), { pod_a: {} });
+    assert.equal(identitiesAfterFeedMove(identities, 'pod_a', FEED_A), identities, 'no such alias: unchanged');
+    assert.equal(identitiesAfterFeedMove(identities, 'pod_x', OLD), identities);
+    // A new show at the old address then reads "+ Add".
+    const library = [{ id: 'pod_a', feedUrl: 'https://new-host.example.com/a.xml' }];
+    const newShow = row('https://feeds.example.com/old.xml');
+    assert.equal(findSubscribedPodcastId(newShow, buildSubscribedShowIndex(library, identities)), 'pod_a');
+    assert.equal(findSubscribedPodcastId(newShow, buildSubscribedShowIndex(library, moved)), undefined);
+  });
+
+  it('a chart row never takes a Podcast Index feed that names another Apple id', () => {
+    const wrong = mapPodcastIndexFeedWithIdentity({ id: 7, itunesId: 202, url: FEED_A, podcastGuid: GUID_A });
+    const apple = mapITunesSearchItem({ collectionId: 101, collectionName: 'Apple Show', feedUrl: FEED_B });
+    assert.ok(wrong && apple);
+    const [chartRow] = buildRankedChart([{ itunesId: '101' }], new Map([['101', wrong]]), new Map([['101', apple]]), 10);
+    assert.equal(chartRow.feedUrl, FEED_B, 'the plain chart row');
+    assert.equal(chartRow.itunesId, '101');
+    assert.equal(chartRow.podcastGuid, undefined);
+    assert.equal(chartRow.title, 'Apple Show');
+    assert.deepEqual(buildRankedChart([{ itunesId: '101' }], new Map([['101', wrong]]), new Map(), 10), []);
+  });
+
+  it('a chart row records the ids each source carried when Podcast Index has no Apple id', () => {
+    const pi = mapPodcastIndexFeedWithIdentity({ id: 7, url: FEED_A, podcastGuid: GUID_A });
+    const apple = mapITunesSearchItem({ collectionId: 101, feedUrl: 'https://other-host.example.net/feed.xml' });
+    assert.ok(pi && apple);
+    const [chartRow] = buildRankedChart([{ itunesId: '101' }], new Map([['101', pi]]), new Map([['101', apple]]), 10);
+    assert.equal(chartRow.itunesId, '101');
+    assert.deepEqual(chartRow.ownIds, { podcastGuid: GUID_A });
+    // Across hosts only what the subscribed feed carried itself is saved.
+    assert.deepEqual(directoryIdentityOf(chartRow), { podcastGuid: GUID_A, alternateFeedUrls: [FEED_A] });
+  });
+
+  it('reads at most the newest saved identities', () => {
+    const raw = Object.fromEntries(
+      Array.from({ length: MAX_STORED_IDENTITIES + 2 }, (_, i) => [`pod_${i}`, { itunesId: String(i + 1) }])
+    );
+    assert.equal(exceedsStoredIdentityLimit(raw), true);
+    const loaded = parseStoredDirectoryIdentities(raw);
+    assert.equal(Object.keys(loaded).length, MAX_STORED_IDENTITIES);
+    assert.equal(loaded.pod_0, undefined, 'the oldest entries go');
+    assert.ok(loaded[`pod_${MAX_STORED_IDENTITIES + 1}`]);
+    assert.equal(exceedsStoredIdentityLimit({ pod_a: {} }), false);
+    assert.equal(exceedsStoredIdentityLimit('not a map'), false);
+  });
+  it('ids that point to two shows match neither, before any agreement check', () => {
+    const library = [
+      { id: 'pod_a', feedUrl: FEED_A },
+      { id: 'pod_b', feedUrl: FEED_B },
+    ];
+    // A's saved Apple id disagrees with the row, so A alone would be filtered out and B win.
+    const index = buildSubscribedShowIndex(library, {
+      pod_a: { podcastGuid: GUID_A, itunesId: '101' },
+      pod_b: { itunesId: '202' },
+    });
+    const conflicting = row('https://feeds.example.com/c.xml', { podcastGuid: GUID_A, itunesId: '202' });
+    assert.equal(findSubscribedPodcastId(conflicting, index), undefined);
+  });
+
+  it('the row\'s own feed is the subscription, whatever ids a directory lists', () => {
+    const index = buildSubscribedShowIndex([{ id: 'pod_show', feedUrl: 'https://feeds.example.com/show' }], {
+      pod_show: { itunesId: '101', podcastGuid: GUID_A },
+    });
+    const variants = [
+      'https://feeds.example.com/show',
+      'http://feeds.example.com/show',
+      'https://feeds.example.com/show/',
+      'https://feeds.example.com/show#latest',
+      'HTTP://Feeds.Example.com/show/',
+    ];
+    for (const feedUrl of variants) {
+      const stale = row(feedUrl, { itunesId: '202', podcastGuid: GUID_B });
+      assert.equal(findSubscribedPodcastId(stale, index), 'pod_show', `${feedUrl}: Add would subscribe it again`);
+    }
+    // Every other path still needs agreeing ids.
+    const elsewhere = row('https://feeds.example.com/other', { itunesId: '202', podcastGuid: GUID_A });
+    assert.equal(findSubscribedPodcastId(elsewhere, index), undefined);
+  });
+
+  it('only Apple ids say two shows differ; a GUID only matches', () => {
+    const OTHER_HOST = 'https://cdn.example.net/a.xml';
+    // A generated GUID and a real one with the same Apple id: one show.
+    const generated = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', podcastGuid: GUID_A })],
+      [row(OTHER_HOST, { itunesId: '101', podcastGuid: GUID_B })]
+    );
+    assert.equal(generated.length, 1);
+    assert.deepEqual(generated[0].alternateFeedUrls, [OTHER_HOST]);
+    // A GUID derived from another spelling of the feed (host case) is no conflict.
+    const library = [{ id: 'pod_a', feedUrl: FEED_A }];
+    const index = buildSubscribedShowIndex(library, {
+      pod_a: { itunesId: '101', podcastGuid: podcastGuidForFeedUrl(FEED_A), alternateFeedUrls: [FEED_A] },
+    });
+    const spelled = row(OTHER_HOST, { itunesId: '101', podcastGuid: podcastGuidForFeedUrl('https://Feeds.Example.com/a.xml') });
+    assert.equal(findSubscribedPodcastId(spelled, index), 'pod_a');
+    // A shared GUID with different Apple ids still names two shows.
+    const reused = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', podcastGuid: GUID_A })],
+      [row(OTHER_HOST, { itunesId: '202', podcastGuid: GUID_A })]
+    );
+    assert.equal(reused.length, 2);
+  });
+
+  it('a row at a saved alias that carries only that address\'s derived GUID reads as Added', () => {
+    const ALIAS = 'https://cdn.example.net/a.xml';
+    const index = buildSubscribedShowIndex([{ id: 'pod_a', feedUrl: FEED_A }], {
+      pod_a: { itunesId: '101', alternateFeedUrls: [FEED_A, ALIAS] },
+    });
+    assert.equal(findSubscribedPodcastId(row(ALIAS, { podcastGuid: podcastGuidForFeedUrl(ALIAS) }), index), 'pod_a');
+  });
+
+  it('a row\'s own Apple id, confirmed later at its feed, beats one borrowed from another feed', () => {
+    const OTHER_HOST = 'https://cdn.example.net/a.xml';
+    const merged = mergeDirectoryResults(
+      [row(FEED_A, { podcastGuid: GUID_A })],
+      [row(OTHER_HOST, { podcastGuid: GUID_A, itunesId: '202' }), row('http://feeds.example.com/a.xml', { itunesId: '101' })]
+    );
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].itunesId, '101');
+    assert.deepEqual(merged[0].ownIds, { itunesId: '101', podcastGuid: GUID_A });
+    assert.equal(directoryIdentityOf(merged[0]).itunesId, '101', 'the saved identity names the show by its own id');
+    // A listing that carries 101 at another address then reads as Added.
+    const index = buildSubscribedShowIndex([{ id: 'pod_a', feedUrl: FEED_A }], { pod_a: directoryIdentityOf(merged[0]) });
+    assert.equal(findSubscribedPodcastId(row('https://mirror.example.org/a.xml', { itunesId: '101' }), index), 'pod_a');
+  });
+
+  it('a merged row\'s other feeds join a list merged again with a third directory', () => {
+    const OTHER_HOST = 'https://cdn.example.net/a.xml';
+    const podcastIndex = [row(FEED_A, { itunesId: '101', podcastGuid: GUID_A })];
+    const apple = [row(OTHER_HOST, { itunesId: '101' })];
+    const fyyd = [row(OTHER_HOST, { author: 'From fyyd' })];
+    const once = mergeDirectoryResults(podcastIndex, apple);
+    const twice = mergeDirectoryResults(once, fyyd);
+    assert.equal(twice.length, 1, 'no second row for one show');
+    assert.equal(twice[0].feedUrl, FEED_A);
+    assert.equal(twice[0].author, 'From fyyd');
+  });
+
+  it('a duplicate at the kept row\'s own feed adds its ids to the row\'s own', () => {
+    const OTHER_HOST = 'https://cdn.example.net/a.xml';
+    const merged = mergeDirectoryResults(
+      [row(FEED_A, { podcastGuid: GUID_A })],
+      [row('https://feeds.example.com/a.xml/', { itunesId: '101' }), row(OTHER_HOST, { itunesId: '101' })]
+    );
+    assert.equal(merged.length, 1);
+    assert.deepEqual(merged[0].ownIds, { itunesId: '101', podcastGuid: GUID_A });
+    // The cross-host identity keeps the Apple id the subscribed feed confirmed.
+    assert.deepEqual(directoryIdentityOf(merged[0]), { itunesId: '101', podcastGuid: GUID_A, alternateFeedUrls: [FEED_A] });
+    // A duplicate at another feed fills gaps, but its ids are not the row's own.
+    const crossHost = mergeDirectoryResults(
+      [row(FEED_A, { podcastGuid: GUID_A })],
+      [row(OTHER_HOST, { itunesId: '101', podcastGuid: GUID_A })]
+    );
+    assert.equal(crossHost.length, 1);
+    assert.equal(crossHost[0].itunesId, '101');
+    assert.deepEqual(crossHost[0].ownIds, { itunesId: undefined, podcastGuid: GUID_A });
+  });
+
+  it('a feed move also drops a GUID derived from the old address, and keeps a real one', () => {
+    const OLD = 'https://feeds.example.com/old.xml';
+    const derived = podcastGuidForFeedUrl(OLD);
+    const withDerived = { pod_a: { podcastGuid: derived, itunesId: '101', alternateFeedUrls: [OLD] } };
+    assert.deepEqual(identitiesAfterFeedMove(withDerived, 'pod_a', OLD), { pod_a: { itunesId: '101' } });
+    const withReal = { pod_a: { podcastGuid: GUID_A, alternateFeedUrls: [OLD, FEED_B] } };
+    assert.deepEqual(identitiesAfterFeedMove(withReal, 'pod_a', OLD), {
+      pod_a: { podcastGuid: GUID_A, alternateFeedUrls: [FEED_B] },
+    });
+    // A new show at the old address, carrying that derived GUID, then reads "+ Add".
+    const library = [{ id: 'pod_a', feedUrl: 'https://new-host.example.com/a.xml' }];
+    const newShow = row(OLD, { podcastGuid: derived });
+    assert.equal(findSubscribedPodcastId(newShow, buildSubscribedShowIndex(library, withDerived)), 'pod_a');
+    const moved = identitiesAfterFeedMove(withDerived, 'pod_a', OLD);
+    assert.equal(findSubscribedPodcastId(newShow, buildSubscribedShowIndex(library, moved)), undefined);
+  });
+
+  it('rows at one feed address always merge, and the first row\'s recipients win', () => {
+    const OTHER = 'https://feeds.example.com/other.xml';
+    const sameFeed = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', valueBlock: zapTo('x-node') })],
+      [row(FEED_A, { itunesId: '202', valueBlock: zapTo('y-node') })]
+    );
+    assert.equal(sameFeed.length, 1);
+    assert.equal(sameFeed[0].valueBlock?.recipients[0].address, 'x-node');
+    // An alternate feed counts as the row's feed too.
+    const viaAlternate = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', valueBlock: zapTo('x-node') })],
+      [row(OTHER, { itunesId: '101', valueBlock: zapTo('x-node') }), row(OTHER, { itunesId: '202', valueBlock: zapTo('y-node') })]
+    );
+    assert.equal(viaAlternate.length, 1);
+    assert.equal(viaAlternate[0].valueBlock?.recipients[0].address, 'x-node');
+    // The Video filter keeps the merged row, and with it the first row's recipient.
+    const video = mergeDirectoryResults(
+      [row(FEED_A, { itunesId: '101', valueBlock: zapTo('x-node') })],
+      [row(FEED_A, { itunesId: '202', hasVideo: true, valueBlock: zapTo('y-node') })]
+    ).filter((r) => r.hasVideo);
+    assert.equal(video.length, 1);
+    assert.equal(video[0].valueBlock?.recipients[0].address, 'x-node');
+  });
+
+  it('a value block lookup answered with another feed is not taken, and not cached as a miss', async () => {
+    clearV4vLookupCache();
+    const asked = 'https://feeds.example.com/asked.xml';
+    const NODE = '037d284d2d7e6cec7623adbe600450a73b42fb90800989f05a862464b05408df39';
+    const t0 = 1_700_000_000_000;
+    const value = {
+      model: { type: 'lightning', method: 'keysend' },
+      destinations: [{ name: 'Host', type: 'node', address: NODE, split: 100 }],
+    };
+    let calls = 0;
+    const answerWith = (url: string) =>
+      (async () => {
+        calls += 1;
+        return json({ available: true, feed: { id: 9, title: 'Show', url, value } });
+      }) as typeof fetch;
+    await withFetch(answerWith('https://feeds.example.com/other.xml'), async () => {
+      const res = await lookupPodcastIndexValueBlockDetailed(asked, { nowMs: t0 });
+      assert.equal(res.valueBlock, undefined);
+      assert.equal(res.authoritative, false, 'no definitive answer for this feed');
+      assert.equal(isV4vLookupNegativelyCached(asked, t0 + 1_000), false);
+      const again = await lookupPodcastIndexValueBlockDetailed(asked, { nowMs: t0 + 1_000 });
+      assert.equal(again.fromCache, false);
+      assert.equal(calls, 2, 'the next lookup asks again');
+    });
+    for (const sameFeed of ['HTTPS://Feeds.Example.com/asked.xml', 'http://feeds.example.com/asked.xml/']) {
+      clearV4vLookupCache();
+      await withFetch(answerWith(sameFeed), async () => {
+        const res = await lookupPodcastIndexValueBlockDetailed(asked, { nowMs: t0 });
+        assert.equal(res.valueBlock?.recipients[0].address, NODE, `${sameFeed}: the same feed by the subscription rule`);
+        assert.equal(res.authoritative, true);
+      });
+    }
+    clearV4vLookupCache();
+  });
+
+  it('a damaged saved map is a failed read, never an empty one', () => {
+    assert.equal(readSavedIdentitiesJson(undefined), undefined, 'nothing saved yet');
+    assert.equal(readSavedIdentitiesJson(null), undefined);
+    assert.deepEqual(readSavedIdentitiesJson('{"pod_a":{"itunesId":"101"}}'), { pod_a: { itunesId: '101' } });
+    for (const damaged of ['{"pod_a":{"itunesId":"101"},"pod_b":', '', 'not json']) {
+      assert.throws(() => readSavedIdentitiesJson(damaged), SyntaxError, JSON.stringify(damaged));
+    }
+  });
+});
+
+describe('Podcast Index direct search keeps each show\'s ids', () => {
+  it('maps the iTunes id and a real GUID, and drops a placeholder GUID', async () => {
+    const answer = {
+      feeds: [
+        { id: 1026613, title: 'Hard Fork', url: 'https://feeds.simplecast.com/l2i9YnTd', itunesId: 1528594034, podcastGuid: '03667B69-8F08-5C0A-924E-5E28E2782CCA' },
+        { id: 7, title: 'Placeholder', url: 'https://feeds.example.com/p.xml', itunesId: null, podcastGuid: 'unknown' },
+      ],
+    };
+    const stub = (async () => new Response(JSON.stringify(answer), { status: 200 })) as typeof fetch;
+    await withFetch(stub, async () => {
+      const [hardFork, placeholder] = await searchPodcastIndex('hard fork', CREDS);
+      assert.equal(hardFork.itunesId, '1528594034');
+      assert.equal(hardFork.podcastGuid, '03667b69-8f08-5c0a-924e-5e28e2782cca');
+      assert.equal(placeholder.itunesId, undefined);
+      assert.equal(placeholder.podcastGuid, undefined);
+    });
   });
 });
 

@@ -124,6 +124,8 @@ import { buildArchiveStoreInput, buildQueueNotePayload, queueNoteKeys, withPriva
 import {
   backfillEstimateInput,
   captureInputForStoredNote,
+  FAILED_NOTE_RECAPTURE_HINT,
+  failedNoteRecaptureHint,
   fallbackNoteMediaUrl,
   LibraryEpisodeLink,
   recapturedNote,
@@ -3517,6 +3519,45 @@ describe('A capture of a stored note keeps it by one rule (recapturedNote)', () 
     assert.equal(recapturedNote(memberNote, { ...memberCapture, mediaUrl: fresh }).mediaUrl, fresh);
     const respelled = { ...memberCapture, feedUrl: MEMBER_FEED.replace('https:', 'http:'), mediaUrl: fresh };
     assert.equal(recapturedNote(memberNote, respelled).mediaUrl, fresh);
+  });
+});
+
+describe('A failed note keyed by its audio link tells the listener to capture it again', () => {
+  const AUDIO_LINK = 'https://cdn.example.com/members/ep1.mp3?sig=m';
+  const failedAt = (overrides: Partial<EpisodeNote>) =>
+    makeSampleNote({ status: 'failed', mediaUrl: AUDIO_LINK, ...overrides });
+
+  it('hints when the note has no GUID or no feed', () => {
+    const noGuid = failedAt({ episodeGuid: '' });
+    assert.equal(failedNoteRecaptureHint(noGuid), FAILED_NOTE_RECAPTURE_HINT);
+    assert.equal(failedNoteRecaptureHint(failedAt({ feedUrl: '' })), FAILED_NOTE_RECAPTURE_HINT);
+    // Why: a new path is another note, so Retry never takes it.
+    const moved = refreshedNoteMediaUrl(noGuid, 'https://cdn.example.com/members/v2/ep1.mp3', {});
+    assert.equal(moved, AUDIO_LINK);
+    // A new signed query keeps the note's key, so Retry can take it: the hint never says otherwise.
+    const resigned = refreshedNoteMediaUrl(noGuid, AUDIO_LINK.replace('sig=m', 'sig=n'), {});
+    assert.notEqual(resigned, AUDIO_LINK);
+  });
+
+  it('sends the listener to Retry first, then to delete and capture again', () => {
+    assert.match(FAILED_NOTE_RECAPTURE_HINT, /^If Retry keeps failing, /);
+    assert.ok(
+      FAILED_NOTE_RECAPTURE_HINT.indexOf('Retry') < FAILED_NOTE_RECAPTURE_HINT.indexOf('Delete'),
+      'Retry can still adopt a running job; deleting first could charge twice'
+    );
+    assert.doesNotMatch(FAILED_NOTE_RECAPTURE_HINT, /keeps using the old/);
+  });
+
+  it('gives no hint to a note keyed by its feed and GUID, or to a restored copy', () => {
+    assert.equal(failedNoteRecaptureHint(failedAt({ episodeGuid: 'guid-1' })), undefined);
+    const restored = failedAt({ feedUrl: '', episodeGuid: restoredEpisodeGuid('a'.repeat(64)) });
+    assert.equal(failedNoteRecaptureHint(restored), undefined);
+  });
+
+  it('gives no hint to a note that has not failed, or whose audio is a file on this device', () => {
+    assert.equal(failedNoteRecaptureHint({ ...failedAt({ episodeGuid: '' }), status: 'queued' }), undefined);
+    const local = failedAt({ episodeGuid: '', mediaUrl: 'file:///var/mobile/ep1.mp3' });
+    assert.equal(failedNoteRecaptureHint(local), undefined);
   });
 });
 

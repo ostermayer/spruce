@@ -24,16 +24,26 @@ import {
   upgradeArtworkResolution,
 } from './appleDirectory';
 import { classifyFeedPrivacy } from './feedPrivacy';
-import { directoryDedupKey, IdentifiedDirectoryPodcast } from './showIdentity';
+import {
+  appleIdsConflict,
+  IdentifiedDirectoryPodcast,
+  OwnShowIds,
+  ownIdsOf,
+  sameSubscriptionFeed,
+  subscriptionFeedKey,
+} from './showIdentity';
 import { storefrontLanguageFilter } from './storefrontLanguages';
 import {
   createDeadlineSignal,
   fetchJsonWithTimeout,
   fetchPodcastIndexTrending,
+  itunesIdOf,
   lookupPodcastIndexByFeedUrl,
   mapPodcastIndexFeed,
+  mapPodcastIndexFeedWithIdentity,
   PodcastIndexCredentials,
   PodcastIndexFeedRaw,
+  podcastGuidOf,
   searchPodcastIndex,
 } from './podcastIndexClient';
 import {
@@ -230,15 +240,22 @@ export function getEnvPodcastIndexCredentials(): PodcastIndexCredentials | undef
   return undefined;
 }
 
+/** A row's feeds by the loose subscription key; a merged row's other feeds are its feeds too. */
+function directoryFeedKeys(item: IdentifiedDirectoryPodcast): string[] {
+  return Array.from(new Set([item.feedUrl, ...(item.alternateFeedUrls ?? [])].map(subscriptionFeedKey)));
+}
+
 /**
- * Every key that names this row's show: its feed URL, then its GUID and iTunes id if known.
- * Feed URLs alone miss one show listed under two feeds: Podcast Index lists Hard Fork at one
- * simplecast feed and Apple at another, and both carry iTunes id 1528594034.
+ * The ids that name this row's show: its GUID and iTunes id if known. Feed URLs alone miss
+ * one show listed under two feeds: Podcast Index lists Hard Fork at one simplecast feed and
+ * Apple at another, and both carry iTunes id 1528594034.
  */
-function directoryIdentityKeys(item: IdentifiedDirectoryPodcast): string[] {
-  const keys = [`feed:${directoryDedupKey(item.feedUrl)}`];
-  if (item.podcastGuid) keys.push(`guid:${item.podcastGuid.toLowerCase()}`);
-  if (item.itunesId) keys.push(`itunes:${item.itunesId}`);
+function directoryIdKeys(item: IdentifiedDirectoryPodcast): string[] {
+  const keys: string[] = [];
+  const podcastGuid = podcastGuidOf(item.podcastGuid);
+  const itunesId = itunesIdOf(item.itunesId);
+  if (podcastGuid) keys.push(`guid:${podcastGuid}`);
+  if (itunesId) keys.push(`itunes:${itunesId}`);
   return keys;
 }
 
@@ -247,30 +264,19 @@ export function mapITunesSearchItemWithIdentity(
   item: ITunesSearchItem
 ): IdentifiedDirectoryPodcast | null {
   const mapped = mapITunesSearchItem(item);
-  const itunesId = item.collectionId ?? item.trackId;
-  return mapped && itunesId ? { ...mapped, itunesId: String(itunesId) } : mapped;
+  const itunesId = itunesIdOf(item.collectionId ?? item.trackId);
+  return mapped && itunesId ? { ...mapped, itunesId } : mapped;
 }
 
-/** Maps a Podcast Index feed and keeps its GUID and iTunes id for cross-directory dedupe. */
-export function mapPodcastIndexFeedWithIdentity(
-  raw: PodcastIndexFeedRaw
-): IdentifiedDirectoryPodcast | null {
-  const mapped = mapPodcastIndexFeed(raw);
-  if (!mapped) return null;
-  const podcastGuid = raw.podcastGuid?.trim();
-  return {
-    ...mapped,
-    ...(raw.itunesId ? { itunesId: String(raw.itunesId) } : {}),
-    ...(podcastGuid ? { podcastGuid } : {}),
-  };
-}
+// Lives with the Podcast Index client, so its direct results keep their ids too.
+export { mapPodcastIndexFeedWithIdentity };
 
 /** Every feed URL listed for the show except the kept row's own, each once. */
 function mergedAlternateFeedUrls(
   existing: IdentifiedDirectoryPodcast,
   item: IdentifiedDirectoryPodcast
 ): string[] {
-  const keptKey = directoryDedupKey(existing.feedUrl);
+  const keptKey = subscriptionFeedKey(existing.feedUrl);
   const byKey = new Map<string, string>();
   const candidates = [
     ...(existing.alternateFeedUrls ?? []),
@@ -278,29 +284,51 @@ function mergedAlternateFeedUrls(
     ...(item.alternateFeedUrls ?? []),
   ];
   for (const url of candidates) {
-    const key = directoryDedupKey(url);
+    const key = subscriptionFeedKey(url);
     if (key !== keptKey && !byKey.has(key)) byKey.set(key, url);
   }
   return Array.from(byKey.values());
 }
 
-/** Fills gaps in the kept row from a duplicate; the kept row's own values win. */
+/**
+ * The ids the kept row carried itself. A duplicate listed at the same feed (loose key)
+ * names that feed too, so its own ids join them: a cross-host merge then keeps an Apple id
+ * that the subscribed feed itself confirmed.
+ */
+function mergedOwnIds(existing: IdentifiedDirectoryPodcast, item: IdentifiedDirectoryPodcast): OwnShowIds {
+  const own = ownIdsOf(existing);
+  if (!sameSubscriptionFeed(existing.feedUrl, item.feedUrl)) return own;
+  const itemOwn = ownIdsOf(item);
+  return { itunesId: own.itunesId ?? itemOwn.itunesId, podcastGuid: own.podcastGuid ?? itemOwn.podcastGuid };
+}
+
+/**
+ * Fills gaps in the kept row from a duplicate; the kept row's own values win. The ids the
+ * kept row carried itself stay on it (`ownIds`, `mergedOwnIds`), apart from the ones a
+ * duplicate at another feed filled in, and beat an id borrowed earlier from such a
+ * duplicate: a later source at the row's own feed can confirm it. A value block names who a Zap pays and belongs to one
+ * feed, so it fills a gap only from a duplicate at the kept row's own feed: a show listed
+ * under another feed may be another show.
+ */
 function combineDirectoryRows(
   existing: IdentifiedDirectoryPodcast,
   item: IdentifiedDirectoryPodcast
 ): IdentifiedDirectoryPodcast {
-  const itunesId = existing.itunesId ?? item.itunesId;
-  const podcastGuid = existing.podcastGuid ?? item.podcastGuid;
+  const ownIds = mergedOwnIds(existing, item);
+  const itunesId = ownIds.itunesId ?? existing.itunesId ?? item.itunesId;
+  const podcastGuid = ownIds.podcastGuid ?? existing.podcastGuid ?? item.podcastGuid;
   const alternateFeedUrls = mergedAlternateFeedUrls(existing, item);
+  const sameFeed = sameSubscriptionFeed(existing.feedUrl, item.feedUrl);
   return {
     ...existing,
+    ownIds,
     artworkUrl: existing.artworkUrl || upgradeArtworkResolution(item.artworkUrl),
     author: existing.author || item.author,
     description: existing.description || item.description,
     episodeCount: existing.episodeCount ?? item.episodeCount,
     genres: existing.genres.length > 0 ? existing.genres : item.genres,
     hasVideo: Boolean(existing.hasVideo || item.hasVideo),
-    valueBlock: existing.valueBlock ?? item.valueBlock,
+    valueBlock: existing.valueBlock ?? (sameFeed ? item.valueBlock : undefined),
     newestItemPublishTime: Math.max(
       existing.newestItemPublishTime ?? 0,
       item.newestItemPublishTime ?? 0
@@ -311,10 +339,19 @@ function combineDirectoryRows(
   };
 }
 
+function addRowForKey(rowsByKey: Map<string, number[]>, key: string, row: number): void {
+  const rows = rowsByKey.get(key);
+  if (!rows) rowsByKey.set(key, [row]);
+  else if (!rows.includes(row)) rows.push(row);
+}
+
 /**
- * Merges directory results into one row per show. Rows match on the feed URL display key,
- * the podcast GUID or the iTunes id; the first row (higher-priority source) is kept and
- * fills its gaps, such as missing high-res artwork, from later duplicates.
+ * Merges directory results into one row per show; the first row (higher-priority source) is
+ * kept and fills its gaps, such as missing high-res artwork, from later duplicates. Rows at
+ * one feed address (the loose subscription key, alternates included) always merge, whatever
+ * ids a directory lists there: one address is one row. Rows at other feeds merge on the
+ * podcast GUID or the iTunes id, unless their Apple ids differ (`appleIdsConflict`): a
+ * reused GUID then names two shows.
  */
 export function mergeDirectoryResults(
   primary: IdentifiedDirectoryPodcast[],
@@ -322,19 +359,22 @@ export function mergeDirectoryResults(
   limit = 35
 ): IdentifiedDirectoryPodcast[] {
   const merged: IdentifiedDirectoryPodcast[] = [];
-  const rowByKey = new Map<string, number>();
+  const rowsByKey = new Map<string, number[]>();
+  const rowsAt = (key: string) => rowsByKey.get(key) ?? [];
+  const keysOf = (item: IdentifiedDirectoryPodcast) => [...directoryFeedKeys(item), ...directoryIdKeys(item)];
 
   const upsert = (item: IdentifiedDirectoryPodcast) => {
     if (!item.feedUrl || !/^https?:\/\//i.test(item.feedUrl)) return;
-    const keys = directoryIdentityKeys(item);
-    const matchedRow = keys.map((key) => rowByKey.get(key)).find((row) => row !== undefined);
+    const sameFeed = directoryFeedKeys(item).flatMap(rowsAt)[0];
+    const matchedRow =
+      sameFeed ?? directoryIdKeys(item).flatMap(rowsAt).find((row) => !appleIdsConflict(merged[row], item));
     const row = matchedRow ?? merged.length;
     merged[row] =
       matchedRow === undefined
         ? { ...item, artworkUrl: upgradeArtworkResolution(item.artworkUrl) }
         : combineDirectoryRows(merged[row], item);
     // A third copy may share only the duplicate's feed URL, so register both rows' keys.
-    for (const key of [...keys, ...directoryIdentityKeys(merged[row])]) rowByKey.set(key, row);
+    for (const key of [...keysOf(item), ...keysOf(merged[row])]) addRowForKey(rowsByKey, key, row);
   };
 
   for (const item of primary) upsert(item);
@@ -901,6 +941,34 @@ export interface V4vLookupResult {
   fromCache: boolean;
 }
 
+const UNANSWERED_V4V_LOOKUP: V4vLookupResult = Object.freeze({
+  valueBlock: undefined,
+  authoritative: false,
+  fromCache: false,
+});
+
+/**
+ * The lookup result for a directory answer about the feed `norm`. The answer is for this
+ * feed when it is the same subscription (`sameSubscriptionFeed`: another scheme, trailing
+ * slash or fragment alike). An answer for another feed says nothing about this one: its
+ * recipients may pay another show, and it is no definitive miss either, so it is not
+ * cached and the next lookup asks again, as after a failed one. Only a miss for this very
+ * feed is cached for 30 days.
+ */
+function v4vResultOfAnswer(
+  found: DirectoryPodcast | null | undefined,
+  norm: string,
+  nowMs: number
+): V4vLookupResult {
+  if (found && !sameSubscriptionFeed(found.feedUrl, norm)) return UNANSWERED_V4V_LOOKUP;
+  if (found?.valueBlock) {
+    v4vNegativeCacheByFeedUrl.delete(norm);
+    return { valueBlock: found.valueBlock, authoritative: true, fromCache: false };
+  }
+  v4vNegativeCacheByFeedUrl.set(norm, nowMs);
+  return { valueBlock: undefined, authoritative: true, fromCache: false };
+}
+
 /**
  * Detailed Podcast Index API fallback for Podcasting 2.0 Value-for-Value (`feed.value`).
  * Caches definitive negative misses for 30 days so shows without `<podcast:value>` never
@@ -928,26 +996,12 @@ export async function lookupPodcastIndexValueBlockDetailed(
   const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
   if (!creds) {
     const res = await lookupProxyByFeedUrlDetailed(feedUrl, options?.signal);
-    if (!res.ok) {
-      return { valueBlock: undefined, authoritative: false, fromCache: false };
-    }
-    if (res.feed?.valueBlock) {
-      v4vNegativeCacheByFeedUrl.delete(norm);
-      return { valueBlock: res.feed.valueBlock, authoritative: true, fromCache: false };
-    }
-    v4vNegativeCacheByFeedUrl.set(norm, nowMs);
-    return { valueBlock: undefined, authoritative: true, fromCache: false };
+    return res.ok ? v4vResultOfAnswer(res.feed, norm, nowMs) : UNANSWERED_V4V_LOOKUP;
   }
   try {
-    const pi = await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal);
-    if (pi?.valueBlock) {
-      v4vNegativeCacheByFeedUrl.delete(norm);
-      return { valueBlock: pi.valueBlock, authoritative: true, fromCache: false };
-    }
-    v4vNegativeCacheByFeedUrl.set(norm, nowMs);
-    return { valueBlock: undefined, authoritative: true, fromCache: false };
+    return v4vResultOfAnswer(await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal), norm, nowMs);
   } catch {
-    return { valueBlock: undefined, authoritative: false, fromCache: false };
+    return UNANSWERED_V4V_LOOKUP;
   }
 }
 

@@ -63,6 +63,7 @@
     "src/engine/discovery/podcastIndexClient.ts",
     "src/engine/discovery/directoryService.ts",
     "src/engine/discovery/showIdentity.ts",
+    "src/engine/discovery/savedShowIdentities.ts",
     "src/engine/storage/cloudBackupModel.ts",
     "src/engine/playback/silenceTrimmer.ts",
     "src/engine/playback/voiceBoost.ts",
