@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ARCHIVE_PAYMENT_DUE_MESSAGE } from '../notes/archiveLink';
+import { DEFAULT_PODCAST_SETTINGS } from '../../models/types';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SRC = path.join(ROOT, 'src');
@@ -129,7 +130,12 @@ function playbackRuntime() {
     player,
     calls,
     epoch: () => (epochModule.walletEpoch as { current: () => number }).current(),
+    /** A recovery-key change, as the notes service counts it. */
+    advanceEpoch: () => (epochModule.walletEpoch as { advance: () => void }).advance(),
     database: databaseModule.PineDatabase as Record<string, unknown>,
+    downloads: downloadsModule,
+    intentMark: storeModule.getPlayIntentMark as () => unknown,
+    noActionSince: storeModule.noListenerActionSince as (mark: unknown) => boolean,
   };
 }
 
@@ -157,6 +163,23 @@ function episodeFixture(id: string, over: Record<string, unknown> = {}): Record<
     bookmarks: [],
     addedAt: 1,
     ...over,
+  };
+}
+
+function podcastFixture(id: string): Record<string, unknown> {
+  return {
+    id,
+    feedUrl: `https://feeds.example.com/${id}.xml`,
+    title: id,
+    author: '',
+    description: '',
+    artworkUrl: '',
+    categories: [],
+    explicit: false,
+    lastRefreshedAt: 0,
+    subscribedAt: 0,
+    updatedAt: 1,
+    settings: { ...DEFAULT_PODCAST_SETTINGS },
   };
 }
 
@@ -789,5 +812,215 @@ describe('A refused archive play says why, and only for the newest play', () => 
     await secondPlay;
     const playback = store.getState().playback as Record<string, unknown>;
     assert.deepEqual([playback.currentEpisodeId, playback.isPlaying], [second.id, true]);
+  });
+});
+
+describe('Merge review fixes in the running store (M1 to M6)', () => {
+  const HOUR = 3_600_000;
+  const STREAM_KEY = 'a'.repeat(64);
+  const STREAM_ID = `archive:${STREAM_KEY}`;
+  const RESTORED_GUID = `archived-copy:${KEY_HEX}`;
+  const loadedAt = (generation: number) => ({
+    generation,
+    effectiveRate: 1,
+    superseded: false,
+    playingLocal: false,
+  });
+  const settle = async () => {
+    for (let i = 0; i < 20; i += 1) await flush();
+  };
+  const statusOf = (episodeId: string, positionMs: number, over: Record<string, unknown> = {}) => ({
+    generation: 1,
+    episodeId,
+    mediaType: 'audio',
+    positionMs,
+    durationMs: HOUR,
+    isPlaying: true,
+    isBuffering: false,
+    isLoaded: true,
+    didJustFinish: false,
+    effectivePlaybackRate: 1,
+    error: null,
+    ...over,
+  });
+  const streamFixture = () =>
+    episodeFixture(STREAM_ID, { podcastId: 'archive-playback', guid: STREAM_KEY });
+
+  /** Wi-Fi Only checks that pass; the `waiting`th one waits until it is opened. */
+  function wifiGate(downloads: Record<string, unknown>, waiting: number) {
+    let calls = 0;
+    let open: () => void = () => {};
+    let arrive: () => void = () => {};
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    const reached = new Promise<void>((resolve) => (arrive = resolve));
+    downloads.canStreamOnCurrentNetwork = async () => {
+      calls += 1;
+      if (calls === waiting) {
+        arrive();
+        await opened;
+      }
+      return { allowed: true };
+    };
+    return { reached, open };
+  }
+
+  type ProgressMap = { entries: Record<string, { positionMs: number }> };
+  type Call<A extends unknown[]> = (...args: A) => Promise<void>;
+
+  /** A runtime whose Archive progress reads nothing and records every write. */
+  function recordingRuntime() {
+    const runtime = playbackRuntime();
+    const writes: ProgressMap['entries'][] = [];
+    runtime.database.loadArchivePlaybackProgress = async () => ({ wallet: null, entries: {} });
+    runtime.database.saveArchivePlaybackProgress = async (map: ProgressMap) => {
+      writes.push(map.entries);
+    };
+    const state = () => runtime.store.getState();
+    const action = <A extends unknown[]>(name: string) => state()[name] as Call<A>;
+    const playEpisode = (id: string, options?: Record<string, unknown>) =>
+      action<[string, Record<string, unknown>?]>('playEpisode')(id, options);
+    const episodes = () => state().episodes as Record<string, unknown>[];
+    const saved = (id: string) => episodes().find((e) => e.id === id);
+    /** Every Archive link request answers with this link, in the wallet of now. */
+    const linkIs = (url: string) =>
+      runtime.notes.setState({
+        getArchivedMediaUrl: async () => ({ kind: 'ok', url, epoch: runtime.epoch() }),
+      });
+    return { ...runtime, writes, state, action, playEpisode, saved, linkIs };
+  }
+
+  it('saves a paused lock-screen seek after an Archive stream completed (M1)', async () => {
+    const { store, player, writes, state, playEpisode, saved } = recordingRuntime();
+    store.setState({ episodes: [streamFixture()] });
+    player.loadAndPlay = async () => loadedAt(1);
+    await playEpisode(STREAM_ID);
+    player.onStatusCallback?.(statusOf(STREAM_ID, HOUR - 10_000));
+    player.onStatusCallback?.(statusOf(STREAM_ID, HOUR, { isPlaying: false, didJustFinish: true }));
+    await settle();
+    assert.deepEqual([saved(STREAM_ID)?.positionMs, saved(STREAM_ID)?.isPlayed], [HOUR, true]);
+    // Paused at the end, the listener scrubs back to 10:00 on the lock screen.
+    player.onStatusCallback?.(statusOf(STREAM_ID, 600_000, { isPlaying: false }));
+    assert.equal(saved(STREAM_ID)?.positionMs, 600_000);
+    (state().handleAppBackground as () => void)();
+    await settle();
+    assert.equal(writes.at(-1)?.[STREAM_KEY]?.positionMs, 600_000);
+  });
+
+  it('keeps a library play waiting for the network through a key change (M2)', async () => {
+    const runtime = recordingRuntime();
+    const { store, player, downloads, state, action, playEpisode } = runtime;
+    store.setState({ episodes: [streamFixture(), episodeFixture('lib')] });
+    player.loadAndPlay = async () => loadedAt(1);
+    await playEpisode(STREAM_ID);
+    // A Notes play of a library episode, still in its Wi-Fi Only check when the key changes.
+    const gate = wifiGate(downloads, 1);
+    player.loadAndPlay = async () => loadedAt(2);
+    const mark = runtime.intentMark();
+    const play = playEpisode('lib', { stillWanted: () => runtime.noActionSince(mark) });
+    await gate.reached;
+    await action<[]>('clearArchiveProgress')();
+    gate.open();
+    await play;
+    const playback = state().playback as Record<string, unknown>;
+    assert.deepEqual([playback.currentEpisodeId, playback.isPlaying], ['lib', true]);
+    assert.equal(runtime.saved(STREAM_ID), undefined);
+  });
+
+  it("never loads a restored copy's link from before a key change (M3)", async () => {
+    const { store, player, advanceEpoch, downloads, state, playEpisode, linkIs } =
+      recordingRuntime();
+    store.setState({ episodes: [episodeFixture('restored', { guid: RESTORED_GUID })] });
+    linkIs('https://store.example.com/old');
+    const loads: unknown[] = [];
+    player.loadAndPlay = async (params: { overrideMediaUrl?: string }) => {
+      loads.push(params.overrideMediaUrl);
+      return loadedAt(1);
+    };
+    // The key changes during the second network check, the one after the link came.
+    const gate = wifiGate(downloads, 2);
+    const play = playEpisode('restored');
+    await gate.reached;
+    advanceEpoch();
+    gate.open();
+    await play;
+    assert.deepEqual(loads, []);
+    assert.equal((state().playback as Record<string, unknown>).playbackError ?? null, null);
+  });
+
+  it('never falls back to an Archive link from before a key change (M3)', async () => {
+    const { store, player, advanceEpoch, downloads, playEpisode, linkIs } = recordingRuntime();
+    store.setState({ episodes: [episodeFixture('lib')] });
+    linkIs('https://store.example.com/old');
+    const loads: unknown[] = [];
+    player.loadAndPlay = async (params: { overrideMediaUrl?: string }) => {
+      loads.push(params.overrideMediaUrl ?? null);
+      throw new Error('feed gone');
+    };
+    // Two checks before the first load; the third is the fallback's.
+    const gate = wifiGate(downloads, 3);
+    const play = playEpisode('lib');
+    await gate.reached;
+    advanceEpoch();
+    gate.open();
+    await assert.rejects(play, /feed gone/);
+    assert.deepEqual(loads, [null]);
+  });
+
+  it('reloads a dead Archive stream with its Notes clip end (M4)', async () => {
+    const { store, notes, player, state, action, linkIs } = recordingRuntime();
+    store.setState({ episodes: [streamFixture()] });
+    const starts: unknown[] = [];
+    player.loadAndPlay = async (params: { startPositionMs?: number }) => {
+      starts.push(params.startPositionMs);
+      return loadedAt(starts.length);
+    };
+    // A Notes clip from 10:00 to 12:00, playing at 10:50.
+    await action<[string, number, number]>('playEpisodeClip')(STREAM_ID, 600_000, 720_000);
+    player.onStatusCallback?.(statusOf(STREAM_ID, 600_500));
+    player.onStatusCallback?.(statusOf(STREAM_ID, 650_000));
+    // Its link expires and no new one comes: the source is dead.
+    notes.setState({ getArchivedMediaUrl: async () => ({ kind: 'failed' }) });
+    const expired = { isPlaying: false, isLoaded: false, error: 'expired' };
+    player.onStatusCallback?.(statusOf(STREAM_ID, 650_000, expired));
+    await settle();
+    // Play gets a fresh link, and the clip still stops at 12:00.
+    linkIs('https://store.example.com/new');
+    await action<[]>('togglePlayPause')();
+    const playback = state().playback as Record<string, unknown>;
+    assert.deepEqual([starts, playback.clipEndMs], [[600_000, 650_000], 720_000]);
+  });
+
+  it('leaves the current episode untouched by Add to End (M5)', () => {
+    const { store, state } = recordingRuntime();
+    const playback = { ...(state().playback as object), currentEpisodeId: 'current' };
+    store.setState({ episodes: [episodeFixture('current')], playback });
+    const before = state().episodes;
+    (state().addToQueueEnd as (id: string) => void)('current');
+    assert.equal(state().episodes, before);
+  });
+
+  it("keeps a manual played mark's gPodder report through a refused replay (M6)", async () => {
+    const { store, notes, player, epoch, state, action, playEpisode, linkIs } = recordingRuntime();
+    const settings = state().settings as { gpodder: object };
+    store.setState({
+      settings: { ...settings, gpodder: { ...settings.gpodder, enabled: true } },
+      podcasts: [podcastFixture('show')],
+      episodes: [episodeFixture('restored', { guid: RESTORED_GUID }), episodeFixture('next')],
+    });
+    linkIs('https://store.example.com/r');
+    let generation = 0;
+    player.loadAndPlay = async () => loadedAt(++generation);
+    await playEpisode('restored');
+    player.onStatusCallback?.(statusOf('restored', 600_000));
+    // Marked played by hand at 10:00, then paused: gPodder hears the end, not 10:00.
+    await action<[string, boolean]>('setEpisodePlayed')('restored', true);
+    (state().pausePlayback as () => void)();
+    // Play again is refused for payment, then another episode plays.
+    notes.setState({ getArchivedMediaUrl: async () => ({ kind: 'payment_due', epoch: epoch() }) });
+    await assert.rejects(playEpisode('restored'), { name: 'ArchivePaymentDueError' });
+    await playEpisode('next');
+    const actions = state().syncActions as Record<string, unknown>[];
+    const report = actions.find((a) => a.id === 'sync_play_restored');
+    assert.deepEqual([report?.position, report?.total], [3_600, 3_600]);
   });
 });
