@@ -172,25 +172,6 @@ export function reorderPlaylistsByIds(
   return { playlists: next, changed };
 }
 
-/** Sets priorities from an ordered id list; only shows whose priority changed get a revision. */
-export function reprioritizePodcasts(
-  podcasts: Podcast[],
-  orderedIds: string[],
-  priorityStep: number,
-  nowMs: number
-): { podcasts: Podcast[]; changed: Podcast[] } {
-  const priorityById = new Map(orderedIds.map((id, idx) => [id, (idx + 1) * priorityStep]));
-  const changed: Podcast[] = [];
-  const next = podcasts.map((p) => {
-    const priority = priorityById.get(p.id);
-    if (priority === undefined || p.settings.priority === priority) return p;
-    const updated = { ...p, updatedAt: nowMs, settings: { ...p.settings, priority } };
-    changed.push(updated);
-    return updated;
-  });
-  return { podcasts: next, changed };
-}
-
 /**
  * Position ticks write only to SQLite, so the in-memory list lags during playback.
  * Snapshot builders overlay the live player position (and its fresh revision) here.

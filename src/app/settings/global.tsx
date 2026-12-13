@@ -53,6 +53,11 @@ import {
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { useReadableContentStyle } from '../../components/safeLayout';
+import { UNPLAYED_PLAYLIST_ID } from '../../engine/navigation/launchRoute';
+import {
+  UNPLAYED_ORDER_OPTIONS,
+  unplayedOrderLabel,
+} from '../../engine/playlists/playlistSortOptions';
 
 type SettingsPicker =
   | null
@@ -69,7 +74,8 @@ type SettingsPicker =
   | 'localSort'
   | 'density'
   | 'badge'
-  | 'region';
+  | 'region'
+  | 'unplayedOrder';
 
 const REFRESH_OPTIONS = [
   { mins: 0, label: 'Manual Only' },
@@ -201,6 +207,7 @@ export default function GlobalSettingsScreen() {
   const podcasts = usePineStore((s) => s.podcasts);
   const playlists = usePineStore((s) => s.playlists);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
+  const updatePlaylist = usePineStore((s) => s.updatePlaylist);
   const previewRetentionCleanup = usePineStore((s) => s.previewRetentionCleanup);
   const notesWallet = usePineNotesStore((s) => s.wallet);
   const notesExcludedFeedUrls = usePineNotesStore(
@@ -235,6 +242,9 @@ export default function GlobalSettingsScreen() {
     () => [...playlists].sort((a, b) => a.displayOrder - b.displayOrder),
     [playlists]
   );
+
+  // Unplayed's default order lives on the playlist itself, so its sort sheet shows it too.
+  const unplayedPlaylist = playlists.find((pl) => pl.id === UNPLAYED_PLAYLIST_ID);
 
   const defaultOpenScreen = settings.defaultOpenScreen ?? DEFAULT_OPEN_SCREEN;
   const effectiveSelectedPlaylistId = useMemo(() => {
@@ -526,6 +536,17 @@ export default function GlobalSettingsScreen() {
             onPress: () => updateGlobalSettings({ discoveryRegion: r.code }),
           })),
         };
+      case 'unplayedOrder':
+        return {
+          title: 'Unplayed Order',
+          items: UNPLAYED_ORDER_OPTIONS.map((o) => ({
+            label: o.label,
+            selected: unplayedPlaylist?.sortOrder === o.sortOrder,
+            onPress: () => {
+              updatePlaylist(UNPLAYED_PLAYLIST_ID, { sortOrder: o.sortOrder }).catch(() => {});
+            },
+          })),
+        };
       default:
         return { title: '', items: [] };
     }
@@ -709,6 +730,14 @@ export default function GlobalSettingsScreen() {
           onSwitchChange={(v) => updateGlobalSettings({ priorityPlay: v })}
           theme={theme}
         />
+        {unplayedPlaylist ? (
+          <SettingsRow
+            title="Unplayed Order"
+            value={unplayedOrderLabel(unplayedPlaylist.sortOrder)}
+            onPress={() => setPicker('unplayedOrder')}
+            theme={theme}
+          />
+        ) : null}
         <SettingsRow
           title="Playback Speed"
           value={formatSpeedLabel(settings.defaultPlaybackSpeed)}

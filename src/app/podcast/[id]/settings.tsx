@@ -37,6 +37,11 @@ import {
   usePineNotesStore,
 } from '../../../engine/notes/notesService';
 import { useReadableContentStyle } from '../../../components/safeLayout';
+import {
+  PRIORITY_LEVELS,
+  priorityLabelOf,
+  priorityLevelOf,
+} from '../../../engine/library/podcastPriority';
 
 const AUTO_DOWNLOAD_LABELS: Record<AutoDownloadMode, string> = {
   global: 'Use Global Default',
@@ -67,15 +72,6 @@ const DELETE_PLAYED_LABELS: Record<AutoDeletePlayedMode, string> = {
   after_7d: 'After 7 Days',
   after_30d: 'After 30 Days',
 };
-
-const PRIORITY_OPTIONS: { val: number; label: string }[] = [
-  { val: 1, label: '1 — Highest Priority' },
-  { val: 10, label: '10 — High' },
-  { val: 25, label: '25 — Above Normal' },
-  { val: 50, label: '50 — Normal' },
-  { val: 100, label: '100 — Default' },
-  { val: 200, label: '200 — Lowest Priority' },
-];
 
 const SKIP_INTERVAL_OPTIONS: (number | null)[] = [null, 5, 10, 15, 30, 45, 60, 90];
 
@@ -117,6 +113,7 @@ export default function PodcastSettingsScreen() {
   );
   const settings = usePineStore((s) => s.settings);
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
+  const setPodcastPriorityLevel = usePineStore((s) => s.setPodcastPriorityLevel);
   const previewRetentionCleanup = usePineStore((s) => s.previewRetentionCleanup);
   const refreshPodcast = usePineStore((s) => s.refreshPodcast);
   const runRetentionCleanupForPodcast = usePineStore(
@@ -167,6 +164,7 @@ export default function PodcastSettingsScreen() {
   }
 
   const ps = podcast.settings;
+  const priorityLevel = priorityLevelOf(ps.priority);
 
   /** A retention value deletes downloads as soon as it is saved, so say how many first. */
   const saveRetentionSetting = (
@@ -281,11 +279,13 @@ export default function PodcastSettingsScreen() {
       }
       case 'priority':
         return {
-          title: 'Smart Playlist Priority Rank',
-          items: PRIORITY_OPTIONS.map((opt) => ({
-            label: opt.label,
-            selected: ps.priority === opt.val,
-            onPress: () => updatePodcastSettings(podcastId, { priority: opt.val }),
+          title: 'Priority',
+          items: PRIORITY_LEVELS.map(({ level, label }) => ({
+            label,
+            selected: priorityLevel === level,
+            onPress: () => {
+              setPodcastPriorityLevel(podcastId, level).catch(() => {});
+            },
           })),
         };
       case 'skipIntro':
@@ -590,9 +590,9 @@ export default function PodcastSettingsScreen() {
         ) : null}
         <SettingsRow
           icon="podium-outline"
-          title="Smart Playlist Priority Rank"
-          subtitle="Lower numbers sort higher in priority-ordered smart playlists"
-          value={String(ps.priority)}
+          title="Priority"
+          subtitle="Higher priority shows come first in priority-ordered lists"
+          value={priorityLabelOf(priorityLevel)}
           onPress={() => setPicker('priority')}
           isLast
           theme={theme}

@@ -171,6 +171,7 @@ import {
 } from '../engine/playback/showContinuation';
 import { buildShowQueueIds } from '../engine/playback/showQueue';
 import { planPlaylistStart } from '../engine/playback/playlistQueue';
+import { NextEpisodeInput, upNextQueue } from '../engine/playback/queueSelection';
 import {
   correctSkipIntroStart,
   flushedProgress,
@@ -256,6 +257,12 @@ import {
   withQueueTouch,
 } from '../engine/library/backlog';
 import {
+  DEFAULT_PRIORITY_VALUE,
+  isPriorityOnlyPatch,
+  PodcastPriorityLevel,
+  priorityValueOf,
+} from '../engine/library/podcastPriority';
+import {
   getNetworkDownloadBlockKind,
   isHlsStreamUrl,
   isNetworkDefinitelyCellular,
@@ -331,7 +338,6 @@ import {
   mergeSyncTombstones,
   planUnsubscribe,
   reorderPlaylistsByIds,
-  reprioritizePodcasts,
   UnsubscribePlan,
   withLivePlaybackPosition,
 } from '../engine/sync/libraryState';
@@ -499,7 +505,7 @@ export interface PineStoreState {
     newPassword?: string | null,
     options?: { fromRemote?: boolean; remoteUpdatedAt?: number }
   ) => Promise<void>;
-  reorderPodcastPriorities: (orderedPodcastIds: string[]) => Promise<void>;
+  setPodcastPriorityLevel: (podcastId: string, level: PodcastPriorityLevel) => Promise<void>;
   markAllEpisodesPlayed: (podcastId: string, played: boolean) => Promise<void>;
   batchMarkEpisodesPlayed: (episodeIds: string[], played: boolean) => Promise<void>;
   batchSetEpisodesLocked: (episodeIds: string[], locked: boolean) => Promise<void>;
@@ -897,7 +903,6 @@ let pendingEpisodeStates: PendingEpisodeState[] = [];
 type GPodderSyncSummary = { added: number; removed: number; actionsApplied: number };
 type GPodderCredential = { config: GlobalSettings['gpodder']; password: string };
 const gpodderSyncFlight = createSingleFlight<GPodderSyncSummary>();
-const PODCAST_PRIORITY_STEP = 10;
 const POSITION_DB_PERSIST_INTERVAL_MS = 12_000;
 const SMART_SPEED_DB_PERSIST_INTERVAL_MS = 60_000;
 const CLOUD_BACKUP_PLAYBACK_THROTTLE_MS = 5 * 60_000;
@@ -3129,6 +3134,30 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     scheduleSessionSave();
   };
 
+  const activePlaylistOf = (curState: PineStoreState) =>
+    curState.playback.activePlaylistId
+      ? curState.playlists.find((pl) => pl.id === curState.playback.activePlaylistId)
+      : undefined;
+
+  /** The session as the next-episode rules see it: queue, edits, playlist and run state. */
+  const sessionNextInput = (
+    currentEpisodeId: string,
+    curState: PineStoreState,
+    options: { allowLoop: boolean; queueIds?: string[] }
+  ): NextEpisodeInput => ({
+    currentEpisodeId,
+    queueIds: options.queueIds ?? curState.playback.queueEpisodeIds,
+    queueEdits,
+    activePlaylist: activePlaylistOf(curState),
+    episodes: curState.episodes,
+    podcastsById: buildPodcastsMap(curState.podcasts),
+    priorityPlay: curState.settings.priorityPlay,
+    allowLoop: options.allowLoop && curState.settings.loopLists,
+    loopLists: curState.settings.loopLists,
+    wrapped: queueWrapped && curState.settings.loopLists,
+    unplayedOnlyIds: fallbackAppendedIds,
+  });
+
   /**
    * Queuing a back-catalogue episode counts as a touch, so it stays in Unplayed after it
    * leaves Up Next. On this device only: the sync revision is not stamped.
@@ -3150,26 +3179,29 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     currentEpisodeId: string,
     curState: PineStoreState,
     options: { allowLoop: boolean; queueIds?: string[] }
-  ): ContinuousNextSelection => {
-    const activePlaylist = curState.playback.activePlaylistId
-      ? curState.playlists.find((pl) => pl.id === curState.playback.activePlaylistId)
-      : undefined;
-    return resolveContinuousNext(
-      {
-        currentEpisodeId,
-        queueIds: options.queueIds ?? curState.playback.queueEpisodeIds,
-        queueEdits,
-        activePlaylist,
-        episodes: curState.episodes,
-        podcastsById: buildPodcastsMap(curState.podcasts),
-        priorityPlay: curState.settings.priorityPlay,
-        allowLoop: options.allowLoop && curState.settings.loopLists,
-        loopLists: curState.settings.loopLists,
-        wrapped: queueWrapped && curState.settings.loopLists,
-        unplayedOnlyIds: fallbackAppendedIds,
-      },
-      { playlists: curState.playlists, passedIds: [...passedEpisodeIds] }
-    );
+  ): ContinuousNextSelection =>
+    resolveContinuousNext(sessionNextInput(currentEpisodeId, curState, options), {
+      playlists: curState.playlists,
+      passedIds: [...passedEpisodeIds],
+    });
+
+  /**
+   * Up Next shows what Next will play: the effective upcoming part. With Priority Play, Next
+   * merges the playing playlist again; in every queue, a passed Play Next pin plays right after
+   * the current episode and removed entries go. So whenever the current episode or an input of
+   * that queue changes, Up Next takes it. The stored history stays as it is (`upNextQueue`).
+   * It only sets the queue and saves the session; it never starts or stops playback.
+   */
+  const commitRefreshedQueue = () => {
+    const state = get();
+    const currentId = state.playback.currentEpisodeId;
+    if (!currentId) return;
+    const input = sessionNextInput(currentId, state, { allowLoop: false });
+    const queueIds = upNextQueue(input);
+    const shown = state.playback.queueEpisodeIds;
+    if (queueIds.length === shown.length && queueIds.every((id, i) => id === shown[i])) return;
+    set((s) => ({ playback: { ...s.playback, queueEpisodeIds: queueIds } }));
+    scheduleSessionSave();
   };
 
   /** Marks a play request as loading until it settles, so completion and retention yield. */
@@ -4928,7 +4960,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
         podcast.settings = {
           ...podcast.settings,
-          priority: (get().podcasts.length + 1) * PODCAST_PRIORITY_STEP,
+          priority: DEFAULT_PRIORITY_VALUE,
           username,
           hasPassword: Boolean(password),
         };
@@ -5787,7 +5819,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const currentEp = get().episodes.find(
         (e) => e.id === get().playback.currentEpisodeId
       );
-      if (currentEp && currentEp.podcastId === podcastId) {
+      // A priority step changes no playback rule; reapplying would drop a session speed.
+      if (currentEp && currentEp.podcastId === podcastId && !isPriorityOnlyPatch(patch)) {
         const rules = resolveEffectivePlaybackRules(
           updated,
           get().settings,
@@ -5844,21 +5877,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
     },
 
-    reorderPodcastPriorities: async (orderedPodcastIds) => {
-      // Only shows whose priority changed get a new sync revision.
-      const { podcasts, changed } = reprioritizePodcasts(
-        get().podcasts,
-        orderedPodcastIds,
-        PODCAST_PRIORITY_STEP,
-        Date.now()
-      );
-      if (changed.length === 0) return;
-      set({ podcasts });
-      for (const p of changed) {
-        await PineDatabase.upsertPodcast(p);
-      }
-      schedulePearSnapshotPush();
-      scheduleCloudBackupSnapshot();
+    // A settings edit like any other, so Pear sync and backups carry it.
+    setPodcastPriorityLevel: async (podcastId, level) => {
+      await get().updatePodcastSettings(podcastId, { priority: priorityValueOf(level) });
+      // A new level can reorder the playing list: Up Next follows Next at once (R1).
+      commitRefreshedQueue();
     },
 
     markAllEpisodesPlayed: async (podcastId, played) => {
@@ -7189,7 +7212,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           isImportedMedia: true,
           lastRefreshedAt: now,
           subscribedAt: now,
-          settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'off', priority: 999 },
+          settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'off' },
         };
         await PineDatabase.upsertPodcast(container);
         // Two overlapping imports both reach this point; only the first container is kept.
@@ -7262,7 +7285,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           isImportedMedia: true,
           lastRefreshedAt: now,
           subscribedAt: now,
-          settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'off', priority: 999 },
+          settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'off' },
         };
         await PineDatabase.upsertPodcast(container);
         set((s) => ({
@@ -7352,6 +7375,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         // Not saved: the record it replaced comes back, unless a newer edit replaced it.
         set((s) => ({ playlists: s.playlists.map((p) => (p === updated ? live : p)) }));
         throw err;
+      }
+      // A new order of the playing playlist, such as Unplayed Order, shows in Up Next now (Q2).
+      if (updated.sortOrder !== live.sortOrder && playlistId === get().playback.activePlaylistId) {
+        commitRefreshedQueue();
       }
       if (
         updated.isSmart &&
@@ -7792,6 +7819,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           playbackError: null,
         },
       }));
+      // Up Next shows what Next plays, after any start, tap, Previous, advance or wrap (R1).
+      commitRefreshedQueue();
 
       scheduleSessionSave();
       // Only now, after the commit: the new current episode and its queue are in the shield.
@@ -9233,6 +9262,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           : {}),
       });
       await PineDatabase.saveSettings(next);
+      // Priority Play on or off changes the queue Next plays from: Up Next follows (R5).
+      if (patch.priorityPlay !== undefined && patch.priorityPlay !== prev.priorityPlay) {
+        commitRefreshedQueue();
+      }
       if (patch.smartSpeedSavedSeconds !== undefined) {
         smartSpeedSavedDirty = false;
         lastSmartSpeedDbWriteAt = Date.now();

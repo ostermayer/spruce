@@ -36,6 +36,13 @@ import {
   deleteImportedMediaConfirmation,
   unsubscribePodcastConfirmation,
 } from '../../engine/utils/confirmationCopy';
+import {
+  comparePodcastsByPriority,
+  PodcastPriorityLevel,
+  priorityLabelOf,
+  priorityLevelOf,
+} from '../../engine/library/podcastPriority';
+import { PriorityStepControls } from '../../components/PriorityStepControls';
 
 const searchLibraryShows = createSearcher((p: Podcast) => ({ title: p.title, author: p.author }));
 
@@ -64,7 +71,7 @@ const SORT_LABELS: Record<PodcastSortOrder, string> = {
   recent_desc: 'Most Recent Episode',
   title_asc: 'Title (A–Z)',
   unplayed_desc: 'Most Unplayed',
-  priority_asc: 'Playlist Priority',
+  priority_asc: 'Priority',
 };
 
 function formatRefreshedSubtitle(lastMs: number, isRefreshing: boolean): string {
@@ -100,7 +107,7 @@ export default function PodcastsTabScreen() {
   const refreshAllPodcasts = usePineStore((s) => s.refreshAllPodcasts);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const unsubscribeFromPodcast = usePineStore((s) => s.unsubscribeFromPodcast);
-  const reorderPodcastPriorities = usePineStore((s) => s.reorderPodcastPriorities);
+  const setPodcastPriorityLevel = usePineStore((s) => s.setPodcastPriorityLevel);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
@@ -117,6 +124,8 @@ export default function PodcastsTabScreen() {
   if (podcasts.length === 0 && editMode) {
     setEditMode(false);
   }
+  // Edit with the Priority sort: each row steps its show's level up or down.
+  const editingPriority = editMode && sortOrder === 'priority_asc';
 
   const lastRefreshedMs = useMemo(
     () =>
@@ -204,11 +213,6 @@ export default function PodcastsTabScreen() {
     const list = matches.direct.map(toListItem);
 
     const sortList = (items: PodcastListItem[]) => {
-      if (editMode && sortOrder === 'priority_asc') {
-        return [...items].sort(
-          (a, b) => a.podcast.settings.priority - b.podcast.settings.priority
-        );
-      }
       switch (sortOrder) {
         case 'title_asc':
           return [...items].sort((a, b) =>
@@ -223,9 +227,7 @@ export default function PodcastsTabScreen() {
               b.latestEpisodeDate - a.latestEpisodeDate
           );
         case 'priority_asc':
-          return [...items].sort(
-            (a, b) => a.podcast.settings.priority - b.podcast.settings.priority
-          );
+          return [...items].sort((a, b) => comparePodcastsByPriority(a.podcast, b.podcast));
         case 'recent_desc':
         default:
           return [...items].sort((a, b) => b.latestEpisodeDate - a.latestEpisodeDate);
@@ -264,7 +266,7 @@ export default function PodcastsTabScreen() {
       });
     }
     return out;
-  }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder, editMode]);
+  }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder]);
 
   const refreshSpinnerAnimating = isRefreshingAll && isFocused && appActive;
 
@@ -375,25 +377,8 @@ export default function PodcastsTabScreen() {
     }
   };
 
-  const handleMovePriority = (
-    sectionItems: PodcastListItem[],
-    index: number,
-    delta: number
-  ) => {
-    const nextIdx = index + delta;
-    if (nextIdx < 0 || nextIdx >= sectionItems.length) return;
-    const ids = podcasts
-      .slice()
-      .sort((a, b) => a.settings.priority - b.settings.priority)
-      .map((p) => p.id);
-    const aId = sectionItems[index].podcast.id;
-    const bId = sectionItems[nextIdx].podcast.id;
-    const posA = ids.indexOf(aId);
-    const posB = ids.indexOf(bId);
-    if (posA === -1 || posB === -1) return;
-    ids.splice(posA, 1);
-    ids.splice(posB, 0, aId);
-    reorderPodcastPriorities(ids).catch(() => {});
+  const handleStepPriority = (podcast: Podcast, level: PodcastPriorityLevel) => {
+    setPodcastPriorityLevel(podcast.id, level).catch(() => {});
   };
 
   const handleAddStarterPodcasts = async () => {
@@ -594,10 +579,11 @@ export default function PodcastsTabScreen() {
             </View>
           )
         }
-        renderItem={({ item, index, section }) => {
+        renderItem={({ item, section }) => {
           const { podcast } = item;
           const artUri = resolvePodcastArtwork(podcast);
           const muted = section.isPlayedSection;
+          const priorityLevel = priorityLevelOf(podcast.settings.priority);
           const swipeLabel = podcast.isImportedMedia ? 'Delete All' : 'Unsubscribe';
 
           return (
@@ -685,47 +671,19 @@ export default function PodcastsTabScreen() {
                     },
                   ]}
                 >
-                  {formatShowSubline(item)}
+                  {editingPriority
+                    ? `Priority: ${priorityLabelOf(priorityLevel)}`
+                    : formatShowSubline(item)}
                 </Text>
               </View>
 
-              {editMode && sortOrder === 'priority_asc' ? (
-                <View style={styles.priorityControls}>
-                  <TouchableOpacity
-                    onPress={() => handleMovePriority(section.data, index, -1)}
-                    disabled={index === 0}
-                    style={styles.priorityBtn}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Move ${podcast.title} up in priority`}
-                    accessibilityState={{ disabled: index === 0 }}
-                  >
-                    <Ionicons
-                      name="chevron-up"
-                      size={19}
-                      color={
-                        index === 0 ? theme.colors.textTertiary : theme.colors.accent
-                      }
-                    />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() => handleMovePriority(section.data, index, 1)}
-                    disabled={index === section.data.length - 1}
-                    style={styles.priorityBtn}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Move ${podcast.title} down in priority`}
-                    accessibilityState={{ disabled: index === section.data.length - 1 }}
-                  >
-                    <Ionicons
-                      name="chevron-down"
-                      size={19}
-                      color={
-                        index === section.data.length - 1
-                          ? theme.colors.textTertiary
-                          : theme.colors.accent
-                      }
-                    />
-                  </TouchableOpacity>
-                </View>
+              {editingPriority ? (
+                <PriorityStepControls
+                  title={podcast.title}
+                  level={priorityLevel}
+                  onStep={(next) => handleStepPriority(podcast, next)}
+                  theme={theme}
+                />
               ) : null}
               </TouchableOpacity>
             </SwipeToDeleteRow>
@@ -811,11 +769,6 @@ const styles = StyleSheet.create({
     marginTop: 5,
     fontVariant: ['tabular-nums'],
   },
-  priorityControls: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  priorityBtn: { padding: 6 },
   emptyContainer: {
     flex: 1,
     alignItems: 'center',

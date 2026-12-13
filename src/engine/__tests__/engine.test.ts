@@ -9,6 +9,7 @@ import {
   parseTranscript,
 } from '../parser/feedParser';
 import { exportOpml, parseOpml } from '../parser/opml';
+import { priorityValueOf } from '../library/podcastPriority';
 import {
   createBuiltInPlaylists,
   DEFAULT_SMART_RULES,
@@ -408,13 +409,13 @@ describe('Downcast Smart Playlist Engine', () => {
     id: 'p_high',
     feedUrl: 'https://a.example/feed',
     title: 'News Daily',
-    settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 10 },
+    settings: { ...DEFAULT_PODCAST_SETTINGS, priority: priorityValueOf('high') },
   });
   const podLow = makePodcast({
     id: 'p_low',
     feedUrl: 'https://b.example/feed',
     title: 'Long History',
-    settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 50 },
+    settings: { ...DEFAULT_PODCAST_SETTINGS, priority: priorityValueOf('low') },
   });
   const podcastsById = { [podHigh.id]: podHigh, [podLow.id]: podLow };
 
@@ -826,12 +827,12 @@ describe('Adaptive Battery-Friendly Background Refresh Scheduler', () => {
     const dueHigh = makePodcast({
       id: 'p_high',
       nextRefreshAt: now - 1000,
-      settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 1 },
+      settings: { ...DEFAULT_PODCAST_SETTINGS, priority: priorityValueOf('top') },
     });
     const dueLow = makePodcast({
       id: 'p_low',
       nextRefreshAt: now - 5000,
-      settings: { ...DEFAULT_PODCAST_SETTINGS, priority: 20 },
+      settings: { ...DEFAULT_PODCAST_SETTINGS, priority: priorityValueOf('low') },
     });
     const fresh = makePodcast({
       id: 'p_fresh',

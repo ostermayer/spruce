@@ -143,6 +143,7 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 | Volume | Volume Adjustment offers -3 to 0 only; native output cannot go above 1.0. |
 | Android Voice Boost | Attaches only to the playing player's audio session. Without a known session, or after an attach failure, the JS leveler runs instead. |
 | CarPlay | iOS only. Not visible in the car until the entitlement is enabled. |
+| Priority levels | Update every device. Reordering shows on an older version resets their priority levels to Normal (ADR-042). |
 | iPhone Duo | Layouts follow the window and its side insets (ADR-022) and were checked in the Duo simulator; the fold (reserved regions) is not handled, and nothing has run on a real iPhone Duo yet. |
 | Notes & Transcripts | Needs a reachable notes-server (`EXPO_PUBLIC_NOTES_API_URL`, default `https://spruceapp.fm/api/notes`). Without it there are no new notes, transcripts, ad timestamps or archive actions. Existing notes stay on the device. |
 | Discovery without a key | Podcast Index search and chart data go through the notes-server proxy. If the proxy is down, search uses Apple and fyyd, and Top Podcasts fills rows from iTunes Lookup and Apple's chart entries. When no source answers, the Add tab shows "Couldn't load charts" with Retry. |

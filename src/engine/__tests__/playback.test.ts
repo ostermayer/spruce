@@ -163,6 +163,7 @@ import {
   withPodcastSettingsPatch,
 } from '../library/libraryEdits';
 import { buildBacklogIndex, isBacklogEpisode } from '../library/backlog';
+import { priorityValueOf } from '../library/podcastPriority';
 import { applyPearEpisodeStates } from '../sync/pearApply';
 import { PearEpisodeStateRecord } from '../sync/pearSyncModel';
 import { getEpisodeSwipeActionConfig } from '../../components/swipeMath';
@@ -476,7 +477,9 @@ describe('next episode: Play Next and queue order win (E45, UI-13)', () => {
   const episodes = [
     makeEpisode({ id: 'A', podcastId: 'low' }),
     makeEpisode({ id: 'X', podcastId: 'low' }),
-    makeEpisode({ id: 'B', podcastId: 'low' }),
+    // Older, so newest first lists A, C, X (equal dates go by id), then B: the playlist's own
+    // order then differs from the old queue's, where B comes first.
+    makeEpisode({ id: 'B', podcastId: 'low', pubDate: NOW - MIN }),
     makeEpisode({ id: 'C', podcastId: 'top' }),
   ];
   const smartPlaylist: Playlist = {
@@ -767,10 +770,10 @@ describe('traversal never ping-pongs or replays (round 2 E1)', () => {
   const withPriority = (id: string, priority: number) =>
     makePodcast({ id, settings: { ...DEFAULT_PODCAST_SETTINGS, priority } });
   const podcastsById = {
-    show: withPriority('show', 90),
-    high: withPriority('high', 1),
-    mid: withPriority('mid', 20),
-    low: withPriority('low', 50),
+    show: withPriority('show', priorityValueOf('last')),
+    high: withPriority('high', priorityValueOf('top')),
+    mid: withPriority('mid', priorityValueOf('medium')),
+    low: withPriority('low', priorityValueOf('low')),
   };
   // Newest first, as Unplayed sorts: C, B, A, then the show's own S.
   const episodes = [
@@ -1006,9 +1009,9 @@ describe('a smart queue keeps its order around the current one (round 3 G5)', ()
   const withPriority = (id: string, priority: number) =>
     makePodcast({ id, settings: { ...DEFAULT_PODCAST_SETTINGS, priority } });
   const podcastsById = {
-    high: withPriority('high', 1),
-    mid: withPriority('mid', 20),
-    low: withPriority('low', 50),
+    high: withPriority('high', priorityValueOf('top')),
+    mid: withPriority('mid', priorityValueOf('medium')),
+    low: withPriority('low', priorityValueOf('low')),
   };
   const episodes = [
     makeEpisode({ id: 'L2', podcastId: 'low', pubDate: NOW - 1 * MIN }),
@@ -1052,7 +1055,7 @@ describe('a smart queue keeps its order around the current one (round 3 G5)', ()
     assert.equal(result.nextId, 'L2');
   });
 
-  it('starts a tapped row first and keeps every other entry ahead of it', () => {
+  it('starts a tapped row at its place; higher levels before it play right after it (P8)', () => {
     const plan = planPlaylistStart({
       playlist: unplayed,
       list: episodes,
@@ -1061,7 +1064,8 @@ describe('a smart queue keeps its order around the current one (round 3 G5)', ()
       startEpisodeId: 'L1',
       inLibrary: () => true,
     });
-    assert.deepEqual(plan, { startId: 'L1', queueIds: ['L1', 'H1', 'M1', 'L2'] });
+    // Priority order is H1, M1, L2, L1: L2 shares L1's level, so it counts as passed.
+    assert.deepEqual(plan, { startId: 'L1', queueIds: ['L2', 'L1', 'H1', 'M1'] });
     const fromTapped = { ...smart, currentEpisodeId: 'L1', queueIds: plan!.queueIds };
     assert.equal(resolveNextEpisode(fromTapped).nextId, 'H1');
   });
@@ -2503,9 +2507,12 @@ describe('store wiring for round 10 (I34)', () => {
   };
 
   it('marks the queue wrapped when a loop step commits, until a new queue', () => {
-    const select = sliceFrom('const resolveNextEpisodeSelection = (', 1100);
+    // The next-episode input is built in one place, for Next and for Up Next commits (Q2).
+    const select = sliceFrom('const sessionNextInput = (', 1100);
     assert.ok(select.includes('wrapped: queueWrapped && curState.settings.loopLists,'));
     assert.ok(select.includes('unplayedOnlyIds: fallbackAppendedIds,'));
+    const resolve = sliceFrom('const resolveNextEpisodeSelection = (', 500);
+    assert.ok(resolve.includes('resolveContinuousNext(sessionNextInput(currentEpisodeId,'));
     assert.ok(sliceFrom('const startAdvance = (', 900).includes('wrapsQueue: selection.looped,'));
     const newQueue = '      if (!options?.keepQueueEdits) {\n        passedEpisodeIds';
     const commit = sliceFrom(newQueue, 300);
@@ -3297,7 +3304,7 @@ describe('a longer player duration and passed Play Next pins (round 19 I49)', ()
   const unplayed = createBuiltInPlaylists().find((pl) => pl.id === UNPLAYED_PLAYLIST_ID)!;
   const pinX = { ...EMPTY_QUEUE_EDITS, pinnedIds: ['X'] };
 
-  it('plays a passed Play Next pin after the app-picked entries (b)', () => {
+  it('plays a passed Play Next pin right after the current one (b, R2)', () => {
     // Priority Play on [A, X, B, Y]: Play Next X, then the Up Next row Y. Y ends; C is new.
     const episodes = [
       makeEpisode({ id: 'A', podcastId: 'show', pubDate: NOW - 4 * MIN, positionMs: MIN }),
@@ -3317,21 +3324,33 @@ describe('a longer player duration and passed Play Next pins (round 19 I49)', ()
       allowLoop: false,
       nowMs: NOW,
     };
+    // X goes where the refresh merge puts every Play Next pin, so a second refresh agrees (R2).
     const afterY = resolveNextEpisode(yEnded);
-    assert.equal(afterY.nextId, 'C');
-    assert.deepEqual(afterY.queueIds.slice(-2), ['C', 'X']);
-    // C ends: X's turn.
-    const cPlayed = episodes.map((ep) => (ep.id === 'C' ? { ...ep, isPlayed: true } : ep));
-    const cEnded = { ...yEnded, currentEpisodeId: 'C', queueIds: afterY.queueIds };
-    assert.equal(resolveNextEpisode({ ...cEnded, episodes: cPlayed }).nextId, 'X');
+    assert.equal(afterY.nextId, 'X');
+    assert.deepEqual(afterY.queueIds, ['A', 'B', 'Y', 'X', 'C']);
+    assert.deepEqual(resolveNextEpisode({ ...yEnded, queueIds: afterY.queueIds }), afterY);
+    // X ends (its pin consumed): C's turn.
+    const xPlayed = episodes.map((ep) => (ep.id === 'X' ? { ...ep, isPlayed: true } : ep));
+    const xEnded = { ...yEnded, currentEpisodeId: 'X', queueIds: afterY.queueIds };
+    const unpinned = { ...xEnded, episodes: xPlayed, queueEdits: EMPTY_QUEUE_EDITS };
+    assert.equal(resolveNextEpisode(unpinned).nextId, 'C');
     // Before round 19 X stayed behind Y: after Y nothing but C, after C nothing.
   });
 
-  it('returns a passed pin in a plain queue too, before the Add to Queue entries (b)', () => {
+  it('returns a passed pin in a plain queue too, right after the current one (b, R2)', () => {
     const placements = { playNext: new Set(['X']), appended: new Set(['Z']) };
     const queue = ['A', 'X', 'B', 'Y', 'D', 'Z'];
     const all = () => true;
-    assert.deepEqual(returnPassedPins(queue, 'Y', placements, all), ['A', 'B', 'Y', 'D', 'X', 'Z']);
+    assert.deepEqual(returnPassedPins(queue, 'Y', placements, all), ['A', 'B', 'Y', 'X', 'D', 'Z']);
+    // After the Play Next entries already ahead, so the listener's Play Next order holds.
+    const twoPins = { playNext: new Set(['X', 'P']), appended: new Set<string>() };
+    assert.deepEqual(returnPassedPins(['A', 'X', 'Y', 'P', 'D'], 'Y', twoPins, all), [
+      'A',
+      'Y',
+      'P',
+      'X',
+      'D',
+    ]);
     // A removed or deleted pin, an unpinned entry and a pin still ahead stay where they are.
     assert.deepEqual(returnPassedPins(queue, 'Y', placements, () => false), queue);
     const ahead = ['A', 'X', 'Y', 'X'];
@@ -3388,13 +3407,13 @@ describe('passed Add to Queue entries and fallback ids from the queue (Gemini I5
     assert.deepEqual(again.queueIds, first.queueIds);
   });
 
-  it('puts passed pins before the trailing Add to Queue block, passed ones last (I50)', () => {
+  it('puts passed pins right after the current one, passed Add to Queue ones last (R2, I50)', () => {
     const placements = { playNext: new Set(['X']), appended: new Set(['Z', 'V']) };
     const queue = ['A', 'X', 'Z', 'Y', 'D', 'V'];
     const returned = returnPassedPins(queue, 'Y', placements, () => true);
-    assert.deepEqual(returned, ['A', 'Y', 'D', 'X', 'V', 'Z']);
+    assert.deepEqual(returned, ['A', 'Y', 'X', 'D', 'V', 'Z']);
     assert.deepEqual(returnPassedPins(returned, 'Y', placements, () => true), returned);
-    // The same through the plain queue: D is next, then X, V and Z.
+    // The same through the plain queue: X is next, then D, V and Z.
     const edits = { ...EMPTY_QUEUE_EDITS, pinnedIds: ['X'], appendedIds: ['Z', 'V'] };
     const plain: NextEpisodeInput = {
       ...neon,
@@ -3406,7 +3425,7 @@ describe('passed Add to Queue entries and fallback ids from the queue (Gemini I5
       episodes: ['A', 'X', 'Z', 'Y', 'D', 'V'].map((id) => makeEpisode({ id, podcastId: 'show' })),
     };
     const { first, again } = twice(plain);
-    assert.deepEqual([first.nextId, first.queueIds], ['D', returned]);
+    assert.deepEqual([first.nextId, first.queueIds], ['X', returned]);
     assert.deepEqual(again.queueIds, returned);
   });
 

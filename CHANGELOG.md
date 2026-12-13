@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Show priority levels**: Shows have a priority level: Top, High, Medium High, Medium, Normal, Low or Last (Normal by default). Set it in a show's settings, or raise and lower it in Podcasts → Edit with the Priority sort. Settings → Unplayed Order sorts Unplayed by Newest, Oldest, Alphabetical or Priority. Priority Play plays higher-priority shows first, and within a level it follows the list's order. When you tap an episode in a playlist, playback starts there, and unplayed episodes of higher-priority shows above it play next. Up Next, on your phone and in CarPlay, always shows the episode that plays next. Update Spruce on every device: reordering shows on an older version resets their levels to Normal.
+
 ### Changed
 
 - **Shorter Archive grace period**: Unpaid archived episodes now wait 7 days for credits (was 30) before they are deleted. While they wait, their archived copies can't be streamed or downloaded, and the Archive says so on the banner and on each episode. The Archive now shows the grace period the server sends, and reloads each time you open it, so a top-up clears the warning.

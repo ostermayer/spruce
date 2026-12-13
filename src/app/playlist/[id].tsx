@@ -18,11 +18,11 @@ import { PineTheme, usePineTheme } from '../../theme/theme';
 import {
   Episode,
   EpisodeListSize,
-  PlaylistSortOrder,
   Podcast,
   RowDensity,
 } from '../../models/types';
 import { evaluatePlaylist } from '../../engine/playlists/smartPlaylistEngine';
+import { PLAYLIST_SORT_OPTIONS } from '../../engine/playlists/playlistSortOptions';
 import { getBacklogIndex, isBacklogEpisode } from '../../engine/library/backlog';
 import { EpisodeRow } from '../../components/EpisodeRow';
 import { EpisodeActionSheet } from '../../components/EpisodeActionSheet';
@@ -51,17 +51,6 @@ import { DetailMiniPlayer } from '../../components/DetailMiniPlayer';
 const TOOLBAR_SIDE_PADDING = 20;
 // Above the buttons, and below them when there is no bottom safe area.
 const TOOLBAR_VERTICAL_PADDING = 10;
-
-const SORT_OPTIONS: { value: PlaylistSortOrder; label: string }[] = [
-  { value: 'newest_first', label: 'Newest First' },
-  { value: 'oldest_first', label: 'Oldest First' },
-  { value: 'priority_then_newest', label: 'Podcast Priority, then Newest' },
-  { value: 'priority_then_oldest', label: 'Podcast Priority, then Oldest' },
-  { value: 'shortest_first', label: 'Shortest First' },
-  { value: 'longest_first', label: 'Longest First' },
-  { value: 'podcast_title', label: 'Podcast Title (A–Z)' },
-  { value: 'manual', label: 'Manual Order' },
-];
 
 const extractEpisodeId = (ep: Episode) => ep.id;
 
@@ -690,7 +679,7 @@ export default function PlaylistDetailScreen() {
       <ActionSheetModal
         visible={sortSheetVisible}
         title="Sort Playlist Episodes"
-        items={SORT_OPTIONS.filter(
+        items={PLAYLIST_SORT_OPTIONS.filter(
           (opt) => !playlist.isSmart || opt.value !== 'manual'
         ).map((opt) => ({
           label: opt.label,
