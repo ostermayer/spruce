@@ -5,7 +5,8 @@
  * expo-file-system's overwrite deletes the destination first, so a kill between its two
  * steps would leave the temp file the only copy. At every step the main file, else the one
  * set aside (`.prev`), holds the last copy whose write completed, or the new one once it is
- * in place. The temp file is never read.
+ * in place. The temp file is never read. A main file that is not whole is part of a copy:
+ * Android's move falls back to copy then delete, and a kill can cut the copy.
  */
 
 import { File, Paths } from 'expo-file-system';
@@ -62,11 +63,25 @@ async function readText(name: string): Promise<string | null> {
   }
 }
 
-/** The last whole copy's text: the main file, else the one set aside, moved back (best effort). */
-async function readAside(name: string): Promise<string | null> {
-  if (exists(name)) return readText(name);
-  const aside = await readText(name + ASIDE_SUFFIX);
-  if (aside !== null) await moveTo(name + ASIDE_SUFFIX, name).catch(() => {});
+/** What a whole copy holds, or null for a file that is not one. */
+type Parse<T> = (text: string) => T | null;
+
+async function readWhole<T>(name: string, parse: Parse<T>): Promise<T | null> {
+  const text = await readText(name);
+  return text === null ? null : parse(text);
+}
+
+/**
+ * The last whole copy: the main file, else the one set aside, which then goes back in place
+ * (best effort) over a main file that is only part of a copy.
+ */
+async function readAside<T>(name: string, parse: Parse<T>): Promise<T | null> {
+  const main = await readWhole(name, parse);
+  if (main !== null) return main;
+  const aside = await readWhole(name + ASIDE_SUFFIX, parse);
+  if (aside === null) return null;
+  deleteQuietly(name);
+  await moveTo(name + ASIDE_SUFFIX, name).catch(() => {});
   return aside;
 }
 
@@ -81,9 +96,8 @@ async function writeTemp(name: string, text: string): Promise<void> {
  * Replaces `name` with `text`: written to the temp file, the old file moved aside, the temp
  * file moved into place, then the one aside deleted. A failed step puts the old file back.
  */
-async function replaceAside(name: string, text: string): Promise<void> {
-  // A main file and one aside: an earlier replace finished, but was cut before its cleanup.
-  if (exists(name)) deleteQuietly(name + ASIDE_SUFFIX);
+async function replaceAside<T>(name: string, text: string, parse: Parse<T>): Promise<void> {
+  await dropLeftover(name, parse);
   let movingIntoPlace = false;
   try {
     await writeTemp(name, text);
@@ -98,29 +112,53 @@ async function replaceAside(name: string, text: string): Promise<void> {
 }
 
 /**
+ * Before a replace, a main file and one set aside: only one is the last whole copy. A whole
+ * main file is (an earlier replace finished, but was cut before its cleanup): the one aside
+ * goes. Otherwise the main file is part of a copy a cut move left, and goes instead.
+ */
+async function dropLeftover<T>(name: string, parse: Parse<T>): Promise<void> {
+  if (!exists(name) || !exists(name + ASIDE_SUFFIX)) return;
+  const mainIsWhole = (await readWhole(name, parse)) !== null;
+  deleteQuietly(mainIsWhole ? name + ASIDE_SUFFIX : name);
+}
+
+/**
  * Puts the old file back after a failed replace. Once the old file was aside (or there was
  * none), a main file is the new one: a move into place that copied but could not delete its
  * source (Android's fallback) leaves it there, and it goes first.
  */
 async function undoReplace(name: string, movingIntoPlace: boolean): Promise<void> {
-  if (movingIntoPlace) deleteQuietly(name);
+  if (movingIntoPlace) await takeOutNewCopy(name);
   if (!exists(name) && exists(name + ASIDE_SUFFIX)) await moveTo(name + ASIDE_SUFFIX, name).catch(() => {});
   deleteQuietly(name + TEMP_SUFFIX);
 }
 
-function keyOfText(text: string | null): string | null {
-  if (!text) return null;
+/**
+ * Takes a refused new copy out of place. One that can't be deleted gets the old copy's text
+ * written over it (none: empty), so the key the caller was refused never stays readable.
+ */
+async function takeOutNewCopy(name: string): Promise<void> {
+  deleteQuietly(name);
+  if (!exists(name)) return;
+  try {
+    await documentsFile(name)?.write((await readText(name + ASIDE_SUFFIX)) ?? '');
+  } catch {
+    // Nothing more to try: the caller is told the replace failed.
+  }
+}
+
+function keyOfText(text: string): string | null {
   return normalizeCreditKey(safeJsonParse<{ creditKey?: string }>(text, {}).creditKey ?? text);
 }
 
 /** The key the Documents copy holds, or null when there is none. */
-export async function readKeyCopy(): Promise<string | null> {
-  return keyOfText(await readAside(KEY_COPY_NAME));
+export function readKeyCopy(): Promise<string | null> {
+  return readAside(KEY_COPY_NAME, keyOfText);
 }
 
 /** Replaces the Documents copy with `key`; throws, with the old copy back, when it could not. */
 export function writeKeyCopy(key: string): Promise<void> {
-  return replaceAside(KEY_COPY_NAME, JSON.stringify({ creditKey: key }));
+  return replaceAside(KEY_COPY_NAME, JSON.stringify({ creditKey: key }), keyOfText);
 }
 
 const KEY_COPY_FILES = [KEY_COPY_NAME, KEY_COPY_NAME + ASIDE_SUFFIX, KEY_COPY_NAME + TEMP_SUFFIX];
@@ -130,19 +168,29 @@ export function hasKeyCopyFile(): boolean {
   return KEY_COPY_FILES.some(exists);
 }
 
-/** Deletes the copy, the one set aside, and a temp file; throws when one stays. */
+/**
+ * Deletes the copy, the one set aside, and a temp file; throws when one stays. The main file
+ * goes last: a removal cut before it leaves the key being removed, never an older one set aside.
+ */
 export function removeKeyCopy(): void {
-  KEY_COPY_FILES.forEach(deleteQuietly);
+  deleteQuietly(KEY_COPY_NAME + ASIDE_SUFFIX);
+  deleteQuietly(KEY_COPY_NAME + TEMP_SUFFIX);
+  if (exists(KEY_COPY_NAME + ASIDE_SUFFIX)) throw new Error('Could not remove fallback recovery key file.');
+  deleteQuietly(KEY_COPY_NAME);
   if (hasKeyCopyFile()) throw new Error('Could not remove fallback recovery key file.');
+}
+
+function conflictKeysOfText(text: string): string[] | null {
+  const parsed = safeJsonParse<{ creditKeys?: unknown } | null>(text, null);
+  if (!parsed || !Array.isArray(parsed.creditKeys)) return null;
+  return parsed.creditKeys.map((k) => normalizeCreditKey(typeof k === 'string' ? k : null)).filter((k) => k !== null);
 }
 
 /** The keys the conflict file keeps, newest first; null when it is there but can't be read. */
 async function conflictKeys(): Promise<string[] | null> {
-  const text = await readAside(CONFLICT_COPY_NAME);
-  if (text === null) return exists(CONFLICT_COPY_NAME) || exists(CONFLICT_COPY_NAME + ASIDE_SUFFIX) ? null : [];
-  const parsed = safeJsonParse<{ creditKeys?: unknown } | null>(text, null);
-  if (!parsed || !Array.isArray(parsed.creditKeys)) return null;
-  return parsed.creditKeys.map((k) => normalizeCreditKey(typeof k === 'string' ? k : null)).filter((k) => k !== null);
+  const keys = await readAside(CONFLICT_COPY_NAME, conflictKeysOfText);
+  if (keys !== null) return keys;
+  return exists(CONFLICT_COPY_NAME) || exists(CONFLICT_COPY_NAME + ASIDE_SUFFIX) ? null : [];
 }
 
 /**
@@ -155,7 +203,7 @@ export async function keepConflictingKey(key: string): Promise<boolean> {
   if (older === null) return false;
   const keys = [key, ...older.filter((k) => k !== key)].slice(0, MAX_CONFLICT_KEYS);
   try {
-    await replaceAside(CONFLICT_COPY_NAME, JSON.stringify({ creditKeys: keys }));
+    await replaceAside(CONFLICT_COPY_NAME, JSON.stringify({ creditKeys: keys }), conflictKeysOfText);
     return true;
   } catch {
     return false;

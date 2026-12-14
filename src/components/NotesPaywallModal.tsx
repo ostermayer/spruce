@@ -32,6 +32,7 @@ import {
 import {
   checkNotesHealthApi,
   createTopupInvoiceApi,
+  dropUnpaidTopup,
   formatUsd,
   formatUsdFromMicros,
   normalizeCreditKey,
@@ -60,8 +61,10 @@ import {
 import {
   creditsOnOtherKeyMessage,
   invoiceOnKeyChange,
+  invoiceStillShown,
   keyReplacementRisk,
   KeyReplacementRisk,
+  paidKeyBackInUse,
 } from '../engine/notes/creditsDisplay';
 
 const HERO_CARD_BG = '#1C1C1E';
@@ -235,6 +238,8 @@ function NotesCreditsModalBody({
   const [showInvoiceDetails, setShowInvoiceDetails] = useState<boolean>(false);
   const [checkingNow, setCheckingNow] = useState<boolean>(false);
   const [lastSettledAmountUsd, setLastSettledAmountUsd] = useState<number>(0);
+  /** The key a payment shown as gone to another key credited (`other_wallet`). */
+  const [paidKey, setPaidKey] = useState<string | null>(null);
 
   const [showKeyPanel, setShowKeyPanel] = useState<boolean>(false);
   const [restoreKeyInput, setRestoreKeyInput] = useState<string>('');
@@ -276,10 +281,17 @@ function NotesCreditsModalBody({
   if (keyChange !== 'keep') {
     const showOtherKey = keyChange === 'show_other_key';
     setInvoice(null);
+    setPaidKey(showOtherKey ? (invoice?.creditKey ?? null) : null);
     setErrorMessage(showOtherKey ? creditsOnOtherKeyMessage(wallet.creditKey !== null) : null);
     setWalletHint(null);
     setCheckingNow(false);
     setPhase(showOtherKey ? 'other_wallet' : 'select_pack');
+  }
+  // That key restored: its balance shows the credits, and the note about them goes.
+  if (phase === 'other_wallet' && paidKeyBackInUse(paidKey, wallet.creditKey)) {
+    setPaidKey(null);
+    setErrorMessage(null);
+    setPhase('select_pack');
   }
   const wasVisibleRef = useRef(false);
   const invoiceRef = useRef<TopupInvoice | null>(null);
@@ -457,9 +469,11 @@ function NotesCreditsModalBody({
     setInvoice(null);
     setInvoiceStatus('New');
 
+    // This quote is still the one the open sheet waits for.
+    const stillWanted = () => mountedRef.current && visibleRef.current && loadSeqRef.current === reqSeq;
     try {
       const health = await checkNotesHealthApi();
-      if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+      if (!stillWanted()) return;
       if (!health.configured) {
         setPhase('not_configured');
         return;
@@ -468,16 +482,17 @@ function NotesCreditsModalBody({
       // Create + persist the private recovery key BEFORE any payment exists, so credits can
       // never be paid for without a saved key to receive them.
       const walletKey = await usePineNotesStore.getState().ensureWalletCreated();
-      if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+      if (!stillWanted()) return;
+      // The key was removed or replaced while the quote loaded: paying it would credit that key.
+      const keyLeftUse = () => usePineNotesStore.getState().wallet.creditKey !== walletKey;
 
       const createdRaw = await createTopupInvoiceApi({
         creditKey: walletKey,
         amountUsd: amount,
         pricing: usePineNotesStore.getState().wallet.pricing,
       });
-      if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
-      // The key was removed or replaced while the quote loaded: paying it would credit that key.
-      if (usePineNotesStore.getState().wallet.creditKey !== walletKey) {
+      if (!stillWanted()) return;
+      if (keyLeftUse()) {
         setPhase('select_pack');
         return;
       }
@@ -496,11 +511,19 @@ function NotesCreditsModalBody({
           createdAt: Date.now(),
         });
       } catch {
-        if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+        if (!stillWanted()) return;
         setErrorMessage(
           "We couldn't safely save this payment on your device, so nothing was charged. Please try again."
         );
         setPhase('error');
+        return;
+      }
+      // Closed or superseded meanwhile: the saved invoice stays, shown again at an open while payable.
+      if (!stillWanted()) return;
+      if (keyLeftUse()) {
+        // Never shown, so never paid: its record goes too.
+        NotesStorage.removePendingTopup(created.invoiceId).catch(() => {});
+        setPhase('select_pack');
         return;
       }
 
@@ -510,7 +533,7 @@ function NotesCreditsModalBody({
       setRemainingMs(Math.max(0, created.expiresAtMs - Date.now()));
       setPhase('invoice_ready');
     } catch (err) {
-      if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+      if (!stillWanted()) return;
       if (err instanceof NotesApiError && err.code === 'NOT_CONFIGURED') {
         setPhase('not_configured');
         return;
@@ -527,20 +550,23 @@ function NotesCreditsModalBody({
   const checkInvoiceStatus = useCallback(
     async (manual = false, expireIfUnsettled = false) => {
       const activeInv = invoiceRef.current;
-      if (!canUseLightningTopups || !activeInv || !visibleRef.current || pollInFlightRef.current) return;
+      if (!canUseLightningTopups || !activeInv || pollInFlightRef.current) return;
 
-      const isStillSameInvoice = () =>
+      // Checked after every await: a key change or a new quote takes the invoice off the sheet,
+      // and an answer for it then changes nothing (the sheet's own reset says why). A close
+      // stops new answers, but one that settled finishes: the credits are reported.
+      const isStillCurrent = () =>
         mountedRef.current &&
-        visibleRef.current &&
-        invoiceRef.current?.invoiceId === activeInv.invoiceId;
+        invoiceStillShown(activeInv, invoiceRef.current?.invoiceId, usePineNotesStore.getState().wallet.creditKey);
+      const isStillSameInvoice = () => visibleRef.current && isStillCurrent();
+      if (!isStillSameInvoice()) return;
 
       pollInFlightRef.current = true;
       if (manual && mountedRef.current) setCheckingNow(true);
 
       try {
-        const currentKey = usePineNotesStore.getState().wallet.creditKey ?? null;
-        // ALWAYS poll with the key this invoice was created for, never a different wallet.
-        const invoiceKey = activeInv.creditKey ?? currentKey;
+        // ALWAYS polled with the key this invoice was created for: the key in use, as checked.
+        const invoiceKey = activeInv.creditKey;
         const res = await pollTopupInvoiceStatusApi({
           invoiceId: activeInv.invoiceId,
           creditKey: invoiceKey,
@@ -553,11 +579,13 @@ function NotesCreditsModalBody({
         if (res.settled || res.credited) {
           // Credited, logged and its record dropped only on the key in use (`settleTopupInvoice`).
           const outcome = await settleTopupInvoice(
-            { invoiceId: activeInv.invoiceId, creditKey: invoiceKey ?? undefined, amountUsd: activeInv.amountUsd },
+            { invoiceId: activeInv.invoiceId, creditKey: invoiceKey, amountUsd: activeInv.amountUsd },
             res
           );
+          if (!isStillCurrent()) return;
           if (!outcome.applied) {
             // The server keeps them on that key: restoring it brings them back.
+            setPaidKey(invoiceKey ?? null);
             setErrorMessage(creditsOnOtherKeyMessage(outcome.wallet.creditKey !== null));
             setPhase('other_wallet');
             return;
@@ -577,8 +605,10 @@ function NotesCreditsModalBody({
         }
 
         if (res.status === 'Expired' || res.status === 'Invalid') {
-          // Final whatever its key: nothing can be paid on it any more.
-          await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
+          // Its record goes by the launch check's rule: kept through Expired's settle grace, as
+          // a payment sent just before expiry may still settle, and only a poll credits it.
+          await dropUnpaidTopup(activeInv, res.status).catch(() => false);
+          if (!isStillCurrent()) return;
           setInvoiceStatus(res.status);
           setPhase('invoice_expired');
           return;

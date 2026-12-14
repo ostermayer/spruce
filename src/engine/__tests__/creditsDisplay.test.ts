@@ -3,8 +3,10 @@ import { describe, it } from 'node:test';
 import {
   creditsOnOtherKeyMessage,
   invoiceOnKeyChange,
+  invoiceStillShown,
   keyReplacementRisk,
   LOW_CREDITS_MICROS,
+  paidKeyBackInUse,
   shouldShowCreditsBar,
 } from '../notes/creditsDisplay';
 
@@ -67,6 +69,8 @@ describe('the credits sheet drops an invoice whose key left use (1.0.2 review ro
 
   it('a removed key: an unpaid invoice goes back to the pack choice, a paid one says where its credits went', () => {
     assert.equal(invoiceOnKeyChange(payable, null), 'back_to_packs');
+    // Its poll saw it paid, and the key went while the sheet credited it (round 4: Neon F4).
+    assert.equal(invoiceOnKeyChange({ ...payable, status: 'Settled' }, null), 'show_other_key');
     assert.equal(invoiceOnKeyChange({ ...payable, phase: 'invoice_expired', status: 'Expired' }, null), 'back_to_packs');
     assert.equal(invoiceOnKeyChange(paying, null), 'show_other_key');
     assert.equal(invoiceOnKeyChange(settled, null), 'show_other_key');
@@ -81,5 +85,45 @@ describe('the credits sheet drops an invoice whose key left use (1.0.2 review ro
 
   it('an invoice that names no key is never taken for the key in use', () => {
     assert.equal(invoiceOnKeyChange({ ...payable, invoiceKey: undefined }, KEY_B), 'back_to_packs');
+  });
+});
+
+describe('a poll or quote answer acts only for the invoice on the sheet, of the key in use (1.0.2 review round 4: Neon F4)', () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+  const invoice = { invoiceId: 'inv_a', creditKey: KEY_A };
+
+  it('the invoice on the sheet, its key in use', () => {
+    assert.equal(invoiceStillShown(invoice, 'inv_a', KEY_A), true);
+  });
+
+  it('not once its key was removed or replaced, before the sheet has drawn again', () => {
+    assert.equal(invoiceStillShown(invoice, 'inv_a', null), false);
+    assert.equal(invoiceStillShown(invoice, 'inv_a', KEY_B), false);
+  });
+
+  it('not once another invoice, or none, is on the sheet', () => {
+    assert.equal(invoiceStillShown(invoice, 'inv_b', KEY_A), false);
+    assert.equal(invoiceStillShown(invoice, null, KEY_A), false);
+  });
+
+  it('never for an invoice that names no key', () => {
+    assert.equal(invoiceStillShown({ invoiceId: 'inv_a' }, 'inv_a', KEY_A), false);
+  });
+});
+
+describe('the other-key message goes once that key is in use again (1.0.2 review round 4: Carbon F7)', () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+
+  it('a restore of the paid key brings its credits back on screen', () => {
+    assert.equal(paidKeyBackInUse(KEY_A, KEY_A), true);
+  });
+
+  it('stays while no key, or another key, is in use', () => {
+    assert.equal(paidKeyBackInUse(KEY_A, null), false);
+    assert.equal(paidKeyBackInUse(KEY_A, KEY_B), false);
+    assert.equal(paidKeyBackInUse(null, null), false);
+    assert.equal(paidKeyBackInUse(null, KEY_A), false);
   });
 });

@@ -1335,10 +1335,10 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
     };
     // The store's own, for a test that needs them; the others mark and badge nothing.
     const real = {
-      setEpisodePlayed: store.getState().setEpisodePlayed as (id: string, played: boolean) => Promise<void>,
+      setEpisodePlayed: store.getState().setEpisodePlayed as (id: string, played: boolean) => Promise<unknown>,
       refreshAppIconBadge: store.getState().refreshAppIconBadge as () => void,
     };
-    store.setState({ setEpisodePlayed: async () => {}, refreshAppIconBadge: () => {} });
+    store.setState({ setEpisodePlayed: async () => [], refreshAppIconBadge: () => {} });
     notes.setState({
       archivedEpisodes: [item],
       getArchivedMediaUrl: async () => ({ kind: 'ok', url: LINK, epoch: walletEpoch.current() }),
@@ -1538,11 +1538,12 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
     assert.deepEqual(positionWrites.at(-1), ['copy', 1_800_000, 3_600_000, true, 5]);
   });
 
-  it('a rollback takes back the unplayed reset it queued for gPodder, and the badge counts as before (round 3: Carbon F5, Astra F8, GLM F2, DeepSeek F4)', async () => {
-    const runtime = archiveRuntime();
-    const copy = withLibraryCopy(runtime);
+  /**
+   * gPodder on, the sync queue as SQLite keeps it, the store's own badge, and the store's own
+   * mark, during which `meanwhile` runs, and then the recovery key changes.
+   */
+  function withSyncQueue(runtime: ReturnType<typeof archiveRuntime>, episodes: unknown[], meanwhile = async () => {}) {
     runtime.database.updateEpisodePlaybackPosition = async () => {};
-    // The sync queue as SQLite keeps it.
     const savedQueue = new Map<string, { action: string }>();
     runtime.database.enqueueSyncAction = async (a: { id: string; action: string }) => {
       savedQueue.set(a.id, a);
@@ -1553,24 +1554,54 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
     const settings = runtime.store.getState().settings as Record<string, unknown>;
     runtime.store.setState({
       settings: { ...settings, showTabBadges: true, gpodder: { ...(settings.gpodder as object), enabled: true } },
-      episodes: [{ ...copy, isPlayed: true, playedAt: 5, positionMs: 1_800_000 }, episodeFixture('other', { updatedAt: 1 })],
-      // The store's own mark, and the recovery key changes while it runs.
+      episodes,
       setEpisodePlayed: async (id: string, played: boolean) => {
-        await runtime.real.setEpisodePlayed(id, played);
+        const other = meanwhile();
+        const queued = await runtime.real.setEpisodePlayed(id, played);
+        await other;
         runtime.walletEpoch.advance();
+        return queued;
       },
       refreshAppIconBadge: runtime.real.refreshAppIconBadge,
     });
+    const resets = () => ({
+      inStore: (runtime.store.getState().syncActions as { action: string }[]).filter((a) => a.action === 'new'),
+      saved: [...savedQueue.values()].filter((a) => a.action === 'new'),
+    });
+    return { resets };
+  }
+
+  const playedCopy = (copy: Record<string, unknown>) => ({ ...copy, isPlayed: true, playedAt: 5, positionMs: 1_800_000 });
+
+  it('a rollback takes back the unplayed reset it queued for gPodder, and the badge counts as before (round 3: Carbon F5, Astra F8, GLM F2, DeepSeek F4)', async () => {
+    const runtime = archiveRuntime();
+    const copy = withLibraryCopy(runtime);
+    const { resets } = withSyncQueue(runtime, [playedCopy(copy), episodeFixture('other', { updatedAt: 1 })]);
     runtime.real.refreshAppIconBadge();
     const badgeBefore = runtime.badges.at(-1);
     runtime.download({ podcastId: 'show' });
     await settle();
     const episode = runtime.episode('copy');
     assert.deepEqual([episode?.isPlayed, episode?.positionMs], [true, 1_800_000], 'rolled back');
-    const queued = (runtime.store.getState().syncActions as { action: string }[]).map((a) => a.action);
-    assert.deepEqual(queued.filter((a) => a === 'new'), []);
-    assert.deepEqual([...savedQueue.values()].filter((a) => a.action === 'new'), []);
+    assert.deepEqual(resets(), { inStore: [], saved: [] });
     assert.equal(runtime.badges.at(-1), badgeBefore);
+  });
+
+  it('a rollback takes back only its own reset, never one another mark of the same audio queued meanwhile (round 4: Neon F7, Carbon F8)', async () => {
+    const runtime = archiveRuntime();
+    const copy = withLibraryCopy(runtime);
+    // The same audio in another show (a cross-post): the listener marks it unplayed meanwhile.
+    const twin = episodeFixture('twin', { mediaUrl: copy.mediaUrl, isPlayed: true, playedAt: 5 });
+    const markTwin = async () => {
+      await runtime.real.setEpisodePlayed('twin', false);
+    };
+    const { resets } = withSyncQueue(runtime, [playedCopy(copy), twin], markTwin);
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    assert.equal(runtime.episode('copy')?.isPlayed, true, 'rolled back');
+    assert.equal(runtime.episode('twin')?.isPlayed, false);
+    const { inStore, saved } = resets();
+    assert.deepEqual([inStore.length, saved.length], [1, 1], "the listener's own reset stays queued");
   });
 });
 

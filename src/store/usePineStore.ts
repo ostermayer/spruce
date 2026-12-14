@@ -533,7 +533,7 @@ export interface PineStoreState {
       /** Completion runs one cleanup itself, once it knows the next episode. */
       skipRetention?: boolean;
     }
-  ) => Promise<void>;
+  ) => Promise<SyncEpisodeAction[]>;
   /**
    * Downcast-style Delete on an episode list (Unplayed, Smart Playlists, Podcast Detail):
    * stops playback if current, marks played without triggering paid Notes transcription so
@@ -1529,6 +1529,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       .catch(() => {});
   };
 
+  /** Queues one gPodder action for `episode`, and returns it (none while gPodder is off). */
   const enqueueGPodderAction = (
     podcast: Podcast | undefined,
     episode: Episode,
@@ -1536,27 +1537,27 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     startedSec?: number,
     positionSec?: number,
     totalSec?: number
-  ) => {
+  ): SyncEpisodeAction | null => {
     const { settings } = get();
-    if (!settings.gpodder.enabled || !podcast || podcast.isImportedMedia) return;
+    if (!settings.gpodder.enabled || !podcast || podcast.isImportedMedia) return null;
     // A total that falls short of the position grows to it, as in a position flush.
     const total =
       totalSec !== undefined && positionSec !== undefined
         ? flushedProgress(positionSec, totalSec).durationMs
         : totalSec;
-    queueGPodderActions([
-      buildGPodderStateAction({
-        podcast,
-        episode,
-        action,
-        // Coalesce repeated play actions for the same episode
-        id: action === 'play' ? `sync_play_${episode.id}` : generateUid('sync'),
-        nowMs: Date.now(),
-        startedSec,
-        positionSec,
-        totalSec: total,
-      }),
-    ]);
+    const queued = buildGPodderStateAction({
+      podcast,
+      episode,
+      action,
+      // Coalesce repeated play actions for the same episode
+      id: action === 'play' ? `sync_play_${episode.id}` : generateUid('sync'),
+      nowMs: Date.now(),
+      startedSec,
+      positionSec,
+      totalSec: total,
+    });
+    queueGPodderActions([queued]);
+    return queued;
   };
 
   /**
@@ -6168,7 +6169,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     setEpisodePlayed: async (episodeId, played, options) => {
       const ep = get().episodes.find((e) => e.id === episodeId);
-      if (!ep) return;
+      if (!ep) return [];
       // A stream's state is saved after the seek below: not if the recovery key changed meanwhile.
       const epoch = walletEpoch.current();
       const podcast = get().podcasts.find((p) => p.id === ep.podcastId);
@@ -6261,7 +6262,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ? Math.round(nextPosition / 1000)
           : totalSec
         : 0;
-      enqueueGPodderAction(
+      const queued = enqueueGPodderAction(
         podcast,
         updated,
         played ? 'play' : 'new',
@@ -6288,6 +6289,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
+      return queued ? [queued] : [];
     },
 
     dismissEpisode: async (episodeId) => {

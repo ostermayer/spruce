@@ -48,6 +48,13 @@ export type InvoiceOnKeyChange = 'keep' | 'show_other_key' | 'back_to_packs';
 
 /** Sheet phases whose invoice was paid: the receipt, or the note that it went to another key. */
 const PAID_INVOICE_PHASES: ReadonlySet<string> = new Set(['settled', 'other_wallet']);
+/** Invoice statuses a poll reports once the invoice is paid, or being paid. */
+const PAID_INVOICE_STATUSES: ReadonlySet<string> = new Set(['Processing', 'Settled']);
+
+/** Whether `invoiceKey` is the key in use: an invoice that names no key never is. */
+function isKeyInUse(invoiceKey: string | null | undefined, keyInUse: string | null): boolean {
+  return !!invoiceKey && invoiceKey === keyInUse;
+}
 
 /**
  * The credits sheet's invoice while the key in use is not the invoice's own (the key was
@@ -59,6 +66,27 @@ export function invoiceOnKeyChange(
   view: { invoiceKey: string | null | undefined; phase: string; status: string },
   keyInUse: string | null
 ): InvoiceOnKeyChange {
-  if (view.invoiceKey && view.invoiceKey === keyInUse) return 'keep';
-  return PAID_INVOICE_PHASES.has(view.phase) || view.status === 'Processing' ? 'show_other_key' : 'back_to_packs';
+  if (isKeyInUse(view.invoiceKey, keyInUse)) return 'keep';
+  return PAID_INVOICE_PHASES.has(view.phase) || PAID_INVOICE_STATUSES.has(view.status) ? 'show_other_key' : 'back_to_packs';
+}
+
+/**
+ * Whether a poll or quote answer may still act for `invoice`: it is the invoice on the sheet,
+ * and its key is in use. A key change takes the invoice off the sheet at its next render
+ * (`invoiceOnKeyChange`); this says so at once, so an answer that lands first changes nothing.
+ */
+export function invoiceStillShown(
+  invoice: { invoiceId: string; creditKey?: string | null },
+  shownInvoiceId: string | null | undefined,
+  keyInUse: string | null
+): boolean {
+  return invoice.invoiceId === shownInvoiceId && isKeyInUse(invoice.creditKey, keyInUse);
+}
+
+/**
+ * Whether the note that a payment went to another key may go: that key (`paidKey`) is in use
+ * again, restored, and its balance shows the credits.
+ */
+export function paidKeyBackInUse(paidKey: string | null, keyInUse: string | null): boolean {
+  return isKeyInUse(paidKey, keyInUse);
 }

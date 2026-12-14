@@ -3960,6 +3960,7 @@ interface NotesRuntimeHarness {
       note: EpisodeNote,
       clip: { title: string; startSec: number; endSec: number; quote?: string }
     ) => Promise<{ method: string; filename?: string; reason?: string }>;
+    dropUnpaidTopup: (record: { invoiceId: string; expiresAtMs: number }, status: string) => Promise<boolean>;
   };
   mergePersonalSearchHits: (
     primaryHits: readonly { note: EpisodeNote; score: number; matchReason: string; source: 'local' | 'ai_rerank' }[],
@@ -5770,8 +5771,9 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
   const flushAll = async () => {
     for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
   };
-  const pendingIds = async (h: Harness) =>
-    ((await h.notesStorage.NotesStorage.loadPendingTopups()) as { invoiceId: string }[]).map((r) => r.invoiceId);
+  type PendingRecord = Record<string, unknown> & { invoiceId: string; expiresAtMs: number };
+  const pendingRecords = async (h: Harness) => (await h.notesStorage.NotesStorage.loadPendingTopups()) as PendingRecord[];
+  const pendingIds = async (h: Harness) => (await pendingRecords(h)).map((r) => r.invoiceId);
 
   /** A launch with key A in use, offline, and then a top-up for A waiting to be paid. */
   async function launchWithPendingTopup(h: Harness) {
@@ -6029,6 +6031,126 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       assert.deepEqual((await h.notesStorage.NotesStorage.loadTopups()).map((t) => t.id), [`ln:${INVOICE}`]);
       assert.deepEqual(await pendingIds(h), []);
     }));
+
+  it("the credits sheet keeps a just-expired invoice's record through its settle grace, as the launch check does (round 4: Neon F3, Carbon F1)", () =>
+    withServer((h) =>
+      withClock(async (clock) => {
+        await launchWithPendingTopup(h);
+        const [record] = await pendingRecords(h);
+        const { dropUnpaidTopup } = h.notesService;
+        assert.equal(await dropUnpaidTopup(record, 'New'), false);
+        // Paid a moment before it expired: the payment may still settle, and only a poll credits it.
+        clock.ms += 600_000 + 1_000;
+        assert.equal(await dropUnpaidTopup(record, 'Expired'), false);
+        assert.deepEqual(await pendingIds(h), [INVOICE]);
+        clock.ms += 5 * 60_000;
+        assert.equal(await dropUnpaidTopup(record, 'Expired'), true);
+        assert.deepEqual(await pendingIds(h), []);
+        await h.notesStorage.NotesStorage.upsertPendingTopup({ ...record, expiresAtMs: Date.now() + 600_000 });
+        assert.equal(await dropUnpaidTopup(record, 'Invalid'), true);
+        assert.deepEqual(await pendingIds(h), []);
+      })
+    ));
+
+  it('a settlement without a server balance is not applied when its key leaves use during the balance refresh (round 4: Neon F5, Carbon F4)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      const balance = gate();
+      globalThis.fetch = (async (url: string) => {
+        if (!String(url).endsWith('/wallet/balance')) throw new TypeError('Network request failed');
+        await balance.opened;
+        return json({ balanceMicros: 8_500_000, balanceUsd: 8.5, pricing: DEFAULT_NOTES_PRICING });
+      }) as unknown as typeof fetch;
+      const unbalanced = { status: 'Settled', settled: true, credited: true };
+      const settling = store.getState().settleTopupInvoice({ invoiceId: INVOICE, creditKey: KEY_A, amountUsd: 5 }, unbalanced);
+      await flushAll();
+      await store.getState().disconnectCreditKey();
+      balance.open();
+      const outcome = await settling;
+      assert.equal(outcome.applied, false);
+      assert.equal(outcome.wallet.creditKey, null);
+    }));
+
+  it('a restore waits for a reconcile that began before it, and answers with what that credited (round 4: Neon F6, Carbon F5)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      await store.getState().disconnectCreditKey();
+      const poll = gate();
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).includes('/topup/status/')) {
+          await poll.opened;
+          return json(SETTLED);
+        }
+        if (String(url).endsWith('/wallet/balance')) {
+          return json({ balanceMicros: 2_000_000, balanceUsd: 2, pricing: DEFAULT_NOTES_PRICING });
+        }
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+      // The sheet opened while the key was away: its reconcile polls A's invoice, slowly.
+      const earlier = store.getState().reconcilePendingTopups();
+      await flushAll();
+      const restore = store.getState().restoreCreditKey(KEY_A);
+      await flushAll();
+      poll.open();
+      const restored = await restore;
+      await earlier;
+      assert.equal(restored.balanceMicros, 7_000_000);
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
+    }));
+
+  it('a restore reads the balance again when its top-up settled while the restore ran (round 4: Neon F6, Carbon F5)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      await store.getState().disconnectCreditKey();
+      let serverBalance = 2_000_000;
+      const poll = gate();
+      const balance = gate();
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).includes('/topup/status/')) {
+          await poll.opened;
+          serverBalance = 7_000_000;
+          return json(SETTLED);
+        }
+        if (String(url).endsWith('/wallet/balance')) {
+          // Read when asked, answered later.
+          const balanceMicros = serverBalance;
+          await balance.opened;
+          return json({ balanceMicros, balanceUsd: balanceMicros / 1_000_000, pricing: DEFAULT_NOTES_PRICING });
+        }
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+      const earlier = store.getState().reconcilePendingTopups();
+      await flushAll();
+      const restore = store.getState().restoreCreditKey(KEY_A);
+      await flushAll();
+      // The server credits A after it read A's balance for the restore, and before A is in use.
+      poll.open();
+      await earlier;
+      balance.open();
+      const restored = await restore;
+      assert.equal(restored.balanceMicros, 7_000_000);
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
+    }));
+
+  for (const keyInUse of [true, false]) {
+    const label = keyInUse ? 'with a key in use' : 'with no key in use';
+    it(`a record that names no key goes once its expiry and the grace have passed, ${label} (round 4: Carbon F6)`, () =>
+      withServer((h) =>
+        withClock(async (clock) => {
+          const store = await launchWithPendingTopup(h);
+          if (!keyInUse) await store.getState().disconnectCreditKey();
+          const LEGACY = 'inv_legacy_keyless';
+          const [record] = await pendingRecords(h);
+          await h.notesStorage.NotesStorage.upsertPendingTopup({ ...record, invoiceId: LEGACY, creditKey: undefined });
+          clock.ms += 600_000 + PENDING_TOPUP_EXPIRY_GRACE_MS - 60_000;
+          await store.getState().reconcilePendingTopups();
+          assert.ok((await pendingIds(h)).includes(LEGACY), 'kept inside the grace');
+          clock.ms += 120_000;
+          await store.getState().reconcilePendingTopups();
+          assert.ok(!(await pendingIds(h)).includes(LEGACY), 'never polled forever');
+        })
+      ));
+  }
 });
 
 describe('1.0.2 review round 2: every copy of the recovery key stays whole', { timeout: 10_000 }, () => {
@@ -6350,5 +6472,121 @@ describe("1.0.2 review round 3: the key's Documents copy moves the old one aside
       assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
       assert.equal(keyInFile(h, KEY_FILE), KEY_A);
       assert.equal(fs.existsSync(fileIn(h, CONFLICT_FILE)), false);
+    }));
+
+  /** What Android's fallback move leaves when it is cut while copying: part of the new copy. */
+  const PART_COPIES = ['', `{"creditKey":"${KEY_B.slice(0, 20)}`];
+
+  it('a removal cut between its deletes never brings back the key a replace set aside (round 4: Neon F2)', async () => {
+    const setUp = async (h: Harness) => {
+      await h.notesStorage.savePersistedCreditKey(KEY_B);
+      // A replace of A finished, but was cut before it deleted A, set aside.
+      writeKeyFile(h, PREV_FILE, KEY_A);
+    };
+    const removeKey = (h: Harness) =>
+      h.notesStorage.NotesStorage.saveWalletState({ ...EMPTY_NOTES_WALLET, pricing: DEFAULT_NOTES_PRICING }, { clearKey: true });
+    for (let killAt = 0; killAt <= KEY_FILES.length; killAt += 1) {
+      await withHarness(async (h) => {
+        await setUp(h);
+        let step = 0;
+        let leftOnDisk: Map<string, string> | null = null;
+        watchFileOps(h, (op) => {
+          if (!KEY_FILES.includes(op.from) || step++ !== killAt) return;
+          leftOnDisk = snapshotKeyFiles(h);
+          throw new Error('killed');
+        });
+        await removeKey(h).catch(() => {});
+        stopWatching(h);
+        if (leftOnDisk) putBackKeyFiles(h, leftOnDisk);
+        const loaded = await h.relaunch().notesStorage.loadPersistedCreditKey();
+        assert.notEqual(loaded, KEY_A, `killed at delete ${killAt}`);
+        if (!leftOnDisk) assert.equal(loaded, null);
+      });
+    }
+  });
+
+  for (const part of PART_COPIES) {
+    const label = part ? 'a truncated' : 'an empty';
+    /** A Documents-only device saved A, then a replace with B was cut while B was copied into place. */
+    const cutWhileCopying = async (h: Harness) => {
+      await savedA(h, false);
+      let leftOnDisk: Map<string, string> | null = null;
+      watchFileOps(h, (op) => {
+        if (op.kind !== 'move' || op.from !== TEMP_FILE || op.to !== KEY_FILE) return;
+        fs.writeFileSync(fileIn(h, KEY_FILE), part);
+        leftOnDisk = snapshotKeyFiles(h);
+        throw new Error('killed');
+      });
+      await h.notesStorage.savePersistedCreditKey(KEY_B).catch(() => {});
+      stopWatching(h);
+      assert.ok(leftOnDisk, 'cut while copying');
+      putBackKeyFiles(h, leftOnDisk);
+    };
+
+    it(`${label} part copy left in place by a cut move is passed over for the key set aside (round 4: Neon F1, Carbon F2)`, () =>
+      withHarness(async (h) => {
+        await cutWhileCopying(h);
+        assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+        assert.equal(keyInFile(h, KEY_FILE), KEY_A, 'back in place');
+      }));
+
+    it(`a launch keeps the key set aside behind ${label} part copy in the conflict file (round 4: Neon F1, Carbon F2)`, () =>
+      withHarness(async (h) => {
+        const working = { ...h.secureStoreApi };
+        await cutWhileCopying(h);
+        // SecureStore works again, and holds another key.
+        Object.assign(h.secureStoreApi, working);
+        h.secureStore.set('pine_notes_credit_key_v1', KEY_Z);
+        assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_Z);
+        assert.equal(keyInFile(h, KEY_FILE), KEY_Z);
+        assert.deepEqual(conflictKeys(h), [KEY_A]);
+      }));
+  }
+
+  it('a failed write over a part copy keeps the key set aside, also when the part copy cannot be deleted (round 4: Neon F1, Carbon F2)', () =>
+    withHarness(async (h) => {
+      lockSecureStore(h);
+      await h.notesStorage.NotesStorage.loadStoredPreferences();
+      fs.writeFileSync(fileIn(h, KEY_FILE), PART_COPIES[1]);
+      writeKeyFile(h, PREV_FILE, KEY_A);
+      h.setBeforeDeleteHook((p) => {
+        if (path.basename(p) === KEY_FILE) throw new Error('delete refused');
+      });
+      h.setBeforeWriteHook((p) => {
+        if (path.basename(p) === TEMP_FILE) throw new Error('disk full');
+      });
+      await assert.rejects(h.notesStorage.savePersistedCreditKey(KEY_B));
+      stopWatching(h);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+    }));
+
+  it('a conflict file cut while copying keeps the keys set aside, and takes the new one (round 4: Neon F1)', () =>
+    withHarness(async (h) => {
+      fs.writeFileSync(fileIn(h, CONFLICT_FILE), '{"creditKeys":["pine_');
+      fs.writeFileSync(fileIn(h, `${CONFLICT_FILE}.prev`), JSON.stringify({ creditKeys: [KEY_B] }));
+      h.secureStore.set('pine_notes_credit_key_v1', KEY_A);
+      writeKeyFile(h, KEY_FILE, KEY_Z);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+      assert.equal(keyInFile(h, KEY_FILE), KEY_A, 'repaired');
+      assert.deepEqual(conflictKeys(h), [KEY_Z, KEY_B]);
+    }));
+
+  it('a refused replace whose new copy cannot be deleted leaves the old key in its place (round 4: Carbon F3)', () =>
+    withHarness(async (h) => {
+      await savedA(h, false);
+      // Android's fallback move copies B into place, then cannot delete the temp file.
+      h.setBeforeMoveHook((src, dest) => {
+        if (path.basename(src) !== TEMP_FILE) return;
+        fs.copyFileSync(src, dest);
+        throw new Error('Failed to delete source after move');
+      });
+      // And the rollback cannot delete B either.
+      h.setBeforeDeleteHook((p) => {
+        if (path.basename(p) === KEY_FILE) throw new Error('delete refused');
+      });
+      await assert.rejects(h.notesStorage.savePersistedCreditKey(KEY_B));
+      stopWatching(h);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+      assert.ok(KEY_FILES.every((n) => keyInFile(h, n) !== KEY_B), 'B left on disk');
     }));
 });

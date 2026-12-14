@@ -28,6 +28,20 @@ export function isFinalUnpaidTopup(status: string, expiresAtMs: number, nowMs: n
 }
 
 /**
+ * Whether a record the server did not answer for may go. The key in use's own record stays: its
+ * credits land only when polled. One of a key not in use, or one that names no key (from before
+ * records named their key), goes once its expiry and the grace have passed: none is polled forever.
+ */
+export function mayStopPolling(
+  record: Pick<PendingTopupLike, 'expiresAtMs'> & { creditKey?: string },
+  keyInUse: string | null,
+  nowMs: number
+): boolean {
+  const ownKeyInUse = record.creditKey !== undefined && record.creditKey === keyInUse;
+  return !ownKeyInUse && isPastGrace(record, nowMs);
+}
+
+/**
  * Inserts or replaces `record` (newest first). Over the soft cap, evicts the oldest
  * records past expiry plus grace; unresolved records inside the grace window stay.
  */
