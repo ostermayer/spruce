@@ -2398,7 +2398,7 @@ function openPineDatabase(sqlite: DatabaseSync): PineDatabaseUnderTest {
   return mod.PineDatabase;
 }
 
-/** The v5 layout: rows are written, then the columns v6 and v7 add are taken away again. */
+/** The v5 layout: rows are written, then the columns v6, v7 and v8 add are taken away again. */
 async function createV5Database(
   sqlite: DatabaseSync,
   seed: (db: PineDatabaseUnderTest) => Promise<void>
@@ -2408,6 +2408,7 @@ async function createV5Database(
   await seed(db);
   sqlite.exec(`
     ALTER TABLE episodes DROP COLUMN listener_touched_at;
+    ALTER TABLE episodes DROP COLUMN content_links_json;
     ALTER TABLE podcasts DROP COLUMN peer_subscribed_at;
     ALTER TABLE podcasts DROP COLUMN awaiting_first_episodes;
     PRAGMA user_version = 5;
@@ -2417,7 +2418,7 @@ async function createV5Database(
 const userVersion = (sqlite: DatabaseSync) =>
   Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 
-describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
+describe('Schema v6, v7 and v8: local queue touch, peer subscribe time and content links', () => {
   it('a v5 database upgrades in place, keeping every row', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
@@ -2426,7 +2427,7 @@ describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 7);
+      assert.equal(userVersion(sqlite), 8);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
       // A row from an older build is not marked, so it refreshes normally.
@@ -2434,6 +2435,7 @@ describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
       assert.equal(loaded.episodes[0].isStarred, true);
       assert.equal(loaded.episodes[0].updatedAt, T0 + 5);
       assert.equal(loaded.episodes[0].listenerTouchedAt, undefined);
+      assert.equal(loaded.episodes[0].contentLinks, undefined);
     } finally {
       sqlite.close();
     }
@@ -2445,7 +2447,7 @@ describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 7);
+      assert.equal(userVersion(sqlite), 8);
     } finally {
       sqlite.close();
     }

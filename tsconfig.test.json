@@ -135,6 +135,10 @@
     "src/engine/__tests__/search.test.ts",
     "src/engine/__tests__/captureServerStep.test.ts",
     "src/engine/__tests__/notesSchema.test.ts",
-    "src/engine/__tests__/shareClipLink.test.ts"
+    "src/engine/__tests__/shareClipLink.test.ts",
+    "src/engine/playback/videoSources.ts",
+    "src/engine/playback/videoTimeMap.ts",
+    "src/engine/playback/videoAlignClient.ts",
+    "src/engine/__tests__/watchVideo.test.ts"
   ]
 }

@@ -39,6 +39,7 @@ This page covers what the app can see: the API, what the app sends, prices and r
 | `GET /api/notes/jobs/:jobId` | Bearer | 300/5 min | Job status and finished note |
 | `POST /api/notes/search-expand` | Bearer | 60/min | LLM query expansion |
 | `POST /api/notes/search/expand` | None | 30/min | Super Search: `{q}` (at most 100 characters) to `{terms}` (at most 8). Free, RAM-only, never logged. `429 RATE_LIMITED` above the server-wide per-minute cap; `503` without a language model, or `503 SEARCH_UNAVAILABLE` once the server's daily budget is spent (cached answers are still served). See [search.md](search.md) |
+| `POST /api/notes/video/align` | None | Rate-limited per network | Watch Video chapter alignment for public episodes with a YouTube link: `{ episodeKey, videoId }` -> `{ available: true, offsets: [{ audioStartSec, videoStartSec }], youtubeChapters? }` or `{ available: false, youtubeChapters? }`. Free; never called for private, authenticated, or imported episodes |
 | `POST /api/notes/search-rerank` | Bearer | 60/min | LLM rerank of client-sent excerpts |
 | `POST /api/notes/clip` | Bearer | 20/10 min | MP3 clip (max 180 s) |
 | `POST /api/notes/ad-timestamps/lookup` | None | 120/min | Ad segments by `audioHash` or `episodeKey` |

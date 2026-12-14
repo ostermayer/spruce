@@ -63,6 +63,10 @@ import {
   resumeCaptureAfterSheetClosed,
 } from '../components/confirmNotesCapture';
 import { VideoPodcastStage } from '../components/VideoPodcastStage';
+import {
+  useWatchVideoAction,
+  VideoSyncNudgeBar,
+} from '../components/WatchVideoControl';
 import { BoostZapModal } from '../components/BoostZapModal';
 import { NotesCreditsModal } from '../components/NotesPaywallModal';
 import {
@@ -1679,6 +1683,14 @@ export default function PlayerScreen() {
     setSwitchingVariant,
   ]);
 
+  const watchVideo = useWatchVideoAction({
+    episode,
+    podcast,
+    isVideo,
+    onSwitchRssVideo: handleSwitchMediaVariant,
+    showHud,
+  });
+
   /** A control whose change didn't save says so, instead of looking like the tap did nothing. */
   const alertControlNotChanged = (title: string) => () => Alert.alert(title, 'Try again.');
 
@@ -2838,6 +2850,17 @@ export default function PlayerScreen() {
         </View>
       ) : null}
 
+      <VideoSyncNudgeBar
+        visible={watchVideo.nudgeVisible}
+        offsetSec={watchVideo.showOffsetSec}
+        accentColor={playerAccent}
+        onNudge={watchVideo.nudgeOffset}
+        onReopen={() => {
+          watchVideo.reopenWithOffset().catch(() => {});
+        }}
+        onDismiss={watchVideo.dismissNudge}
+      />
+
       {/* 6. Bottom Dock: Isolated Scrubber + Transport + Volume + Utilities */}
       <View style={[styles.bottomDock, { backgroundColor: DC.chromeBg }]}>
         <PlayerScrubberDock
@@ -3261,6 +3284,20 @@ export default function PlayerScreen() {
         visible={moreSheetVisible}
         title={episode.title}
         items={[
+          ...(watchVideo.primarySource
+            ? [
+                {
+                  label: 'Watch Video',
+                  subtitle: watchVideo.menuSubtitle,
+                  icon: 'videocam-outline' as const,
+                  onPress: () => {
+                    setTimeout(() => {
+                      watchVideo.launchWatchVideo().catch(() => {});
+                    }, 60);
+                  },
+                },
+              ]
+            : []),
           ...(effectiveValueBlock
             ? [
                 {
