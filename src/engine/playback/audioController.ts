@@ -150,6 +150,7 @@ class PinePlaybackController {
 
   private activeBackend: MediaType = 'audio';
   private activeEpisodeId: string | null = null;
+  private loadingEpisodeId: string | null = null;
   private generation = 0;
   private pendingSeekMs: number | null = null;
   private pendingSeekGen = 0;
@@ -393,6 +394,11 @@ class PinePlaybackController {
   /** The episode the player holds now: a load in flight already owns it. */
   getActiveEpisodeId(): string | null {
     return this.activeEpisodeId;
+  }
+
+  /** Returns the episode currently loading or actively owned by this controller. */
+  getCurrentOrLoadingEpisodeId(): string | null {
+    return this.loadingEpisodeId ?? this.activeEpisodeId;
   }
 
   /**
@@ -1039,9 +1045,15 @@ class PinePlaybackController {
     overrideMediaType?: MediaType;
   }): Promise<LoadResult> {
     const gen = ++this.generation;
+    this.loadingEpisodeId = params.episode.id;
     this.seekCancelled = false;
     this.idleSessionDeactivator.cancel();
-    await this.ensureAudioMode();
+    try {
+      await this.ensureAudioMode();
+    } catch (err) {
+      if (this.generation === gen) this.loadingEpisodeId = null;
+      throw err;
+    }
     if (this.generation !== gen) {
       return {
         generation: gen,
@@ -1060,6 +1072,7 @@ class PinePlaybackController {
     this.smartSpeedAwaitsPlayback = false;
     this.rateUnconfirmed = false;
     this.activeEpisodeId = params.episode.id;
+    this.loadingEpisodeId = null;
     if (params.volumeAdjustment !== undefined) {
       this.baseVolume = volumeFromAdjustment(params.volumeAdjustment);
     }
@@ -1329,6 +1342,7 @@ class PinePlaybackController {
     if (this.generation !== gen) return;
     this.generation++;
     this.activeEpisodeId = null;
+    this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
@@ -1422,6 +1436,7 @@ class PinePlaybackController {
     this.rateUnconfirmed = false;
     this.generation++;
     this.activeEpisodeId = null;
+    this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;

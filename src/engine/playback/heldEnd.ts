@@ -15,6 +15,40 @@ import { AUDIO_MAX_SPEED } from '../../models/types';
 
 /** A status this far from where the last one led is a seek, not the player's jitter. */
 export const HELD_END_JUMP_MS = 5_000;
+/**
+ * Maximum window for an app-initiated seek status to land before expiring.
+ * Prevents a seek that never landed (or occurred much earlier in the same playback generation)
+ * from later masking a genuine lock-screen or CarPlay seek back to the same position.
+ */
+export const APP_SEEK_WINDOW_MS = 10_000;
+
+export interface AppSeekMarker {
+  readonly gen: number;
+  readonly positionMs: number;
+  readonly atMs: number;
+}
+
+/**
+ * Evaluates a pending app-initiated seek marker against an incoming status:
+ * - Drops the marker if the generation changed or `APP_SEEK_WINDOW_MS` elapsed.
+ * - Returns `positionMs` to exempt the matching jump from releasing a held end, and consumes
+ *   the marker (`next: null`) as soon as a status lands within `HELD_END_JUMP_MS` of the target.
+ */
+export function consumeAppSeekForStatus(
+  marker: AppSeekMarker | null,
+  status: { generation: number; positionMs: number },
+  nowMs: number
+): { appSeekMs: number | null; next: AppSeekMarker | null } {
+  if (!marker) return { appSeekMs: null, next: null };
+  if (marker.gen !== status.generation || nowMs - marker.atMs > APP_SEEK_WINDOW_MS) {
+    return { appSeekMs: null, next: null };
+  }
+  const landed = Math.abs(status.positionMs - marker.positionMs) <= HELD_END_JUMP_MS;
+  return {
+    appSeekMs: marker.positionMs,
+    next: landed ? null : marker,
+  };
+}
 
 export interface HeldEnd {
   readonly episodeId: string;

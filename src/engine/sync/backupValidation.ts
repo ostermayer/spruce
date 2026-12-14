@@ -140,7 +140,10 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
   const subscribedAt = numberOr(raw.subscribedAt, 0);
   return {
     ...(raw as unknown as Podcast),
-    id: stringOr(raw.id, stableId('pod', normalizeFeedUrl(feedUrl))),
+    id:
+      typeof raw.id === 'string' && raw.id.trim().length > 0
+        ? raw.id.trim()
+        : stableId('pod', normalizeFeedUrl(feedUrl)),
     feedUrl,
     title: raw.title,
     author: stringOr(raw.author, ''),

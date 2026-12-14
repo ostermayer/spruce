@@ -784,7 +784,9 @@ function NotesCreditsModalBody({
               Alert.alert(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
               return;
             }
-            disconnectCreditKey().catch(() => {});
+            disconnectCreditKey().catch(() => {
+              Alert.alert("Couldn't Remove Recovery Key", 'Please try again.');
+            });
           },
         },
       ]

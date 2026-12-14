@@ -3838,6 +3838,12 @@ interface NotesRuntimeHarness {
   walletEpoch: EpochCounter;
   docsDir: string;
   secureStore: Map<string, string>;
+  secureStoreApi: {
+    getItemAsync: (key: string) => Promise<string | null>;
+    setItemAsync: (key: string, value: string) => Promise<void>;
+    deleteItemAsync: (key: string) => Promise<void>;
+  };
+  setDbRunError: (err: Error | null) => void;
   sharedFiles: string[];
   setBeforeMoveHook: (fn: ((srcPath: string, destPath: string) => void) | null) => void;
   execStatements: string[];
@@ -4029,32 +4035,38 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     }
   }
 
+  let dbRunError: Error | null = null;
   const fakeDb = {
     execAsync: async (source: string) => {
       execStatements.push(source);
       sqliteDb.exec(source);
     },
-    runAsync: async (source: string, params: (string | number | null)[] = []) => ({
-      changes: Number(sqliteDb.prepare(source).run(...params).changes),
-    }),
+    runAsync: async (source: string, params: (string | number | null)[] = []) => {
+      if (dbRunError) throw dbRunError;
+      return {
+        changes: Number(sqliteDb.prepare(source).run(...params).changes),
+      };
+    },
     getFirstAsync: async <T>(source: string, params: (string | number | null)[] = []) =>
       (sqliteDb.prepare(source).get(...params) as T | undefined) ?? null,
     getAllAsync: async <T>(source: string, params: (string | number | null)[] = []) =>
       sqliteDb.prepare(source).all(...params) as T[],
   };
 
+  const secureStoreApi = {
+    AFTER_FIRST_UNLOCK: 'AFTER_FIRST_UNLOCK',
+    getItemAsync: async (key: string) => secureStore.get(key) ?? null,
+    setItemAsync: async (key: string, value: string) => {
+      secureStore.set(key, value);
+    },
+    deleteItemAsync: async (key: string) => {
+      secureStore.delete(key);
+    },
+  };
+
   const stubs: Record<string, unknown> = {
     'expo-sqlite': { openDatabaseAsync: async () => fakeDb },
-    'expo-secure-store': {
-      AFTER_FIRST_UNLOCK: 'AFTER_FIRST_UNLOCK',
-      getItemAsync: async (key: string) => secureStore.get(key) ?? null,
-      setItemAsync: async (key: string, value: string) => {
-        secureStore.set(key, value);
-      },
-      deleteItemAsync: async (key: string) => {
-        secureStore.delete(key);
-      },
-    },
+    'expo-secure-store': secureStoreApi,
     'expo-file-system': {
       Directory: MockDirectory,
       File: MockFile,
@@ -4211,6 +4223,10 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     walletEpoch,
     docsDir,
     secureStore,
+    secureStoreApi,
+    setDbRunError: (err) => {
+      dbRunError = err;
+    },
     sharedFiles,
     setBeforeMoveHook: (fn) => {
       beforeMoveHook = fn;
@@ -5292,6 +5308,140 @@ describe('A recovery key change leaves nothing of the old Archive behind', () =>
       assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_B]);
     } finally {
       globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+});
+
+describe('wallet persistence atomicity and disconnect safety (vc7 review fixes)', () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+
+  it('SQLite failure during saveWalletState leaves the previous persisted key untouched', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      await h.notesStorage.NotesStorage.saveWalletState({
+        ...EMPTY_NOTES_WALLET,
+        creditKey: KEY_A,
+        balanceMicros: 5_000_000,
+        balanceUsd: 5,
+        lastSyncedAt: 1_700_000_000_000,
+      });
+
+      h.setDbRunError(new Error('SQLITE_FULL'));
+      await assert.rejects(
+        h.notesStorage.NotesStorage.saveWalletState({
+          ...EMPTY_NOTES_WALLET,
+          creditKey: KEY_B,
+          balanceMicros: 2_000_000,
+          balanceUsd: 2,
+          lastSyncedAt: 1_700_000_001_000,
+        }),
+        /SQLITE_FULL/
+      );
+      h.setDbRunError(null);
+
+      // Restarting must still load KEY_A with KEY_A's cached balance, never KEY_B.
+      const loaded = await h.notesStorage.NotesStorage.loadWalletState();
+      assert.equal(loaded.creditKey, KEY_A);
+      assert.equal(loaded.balanceMicros, 5_000_000);
+    } finally {
+      h.setDbRunError(null);
+      h.cleanup();
+    }
+  });
+
+  it('SecureStore write failure rejects and rolls back fallback when SecureStore still holds the old key, and zeroes mismatched cached balance', async () => {
+    const h = createNotesRuntimeHarness();
+    const origSet = h.secureStoreApi.setItemAsync;
+    const origDelete = h.secureStoreApi.deleteItemAsync;
+    try {
+      await h.notesStorage.NotesStorage.saveWalletState({
+        ...EMPTY_NOTES_WALLET,
+        creditKey: KEY_A,
+        balanceMicros: 5_000_000,
+        balanceUsd: 5,
+        lastSyncedAt: 1_700_000_000_000,
+      });
+
+      // Both setItemAsync and deleteItemAsync fail while SecureStore still retains KEY_A.
+      h.secureStoreApi.setItemAsync = async () => {
+        throw new Error('Keystore locked');
+      };
+      h.secureStoreApi.deleteItemAsync = async () => {
+        throw new Error('Keystore locked');
+      };
+
+      await assert.rejects(
+        h.notesStorage.NotesStorage.saveWalletState({
+          ...EMPTY_NOTES_WALLET,
+          creditKey: KEY_B,
+          balanceMicros: 2_000_000,
+          balanceUsd: 2,
+          lastSyncedAt: 1_700_000_001_000,
+        }),
+        /Keystore locked/
+      );
+
+      // Startup loads KEY_A (never KEY_B) and clears mismatched KEY_B balance metadata.
+      const loadedAfterFail = await h.notesStorage.NotesStorage.loadWalletState();
+      assert.equal(loadedAfterFail.creditKey, KEY_A);
+      assert.equal(loadedAfterFail.balanceMicros, 0);
+      assert.equal(loadedAfterFail.lastSyncedAt, null);
+
+      // When deleteItemAsync works, fallback becomes authoritative and startup loads KEY_B cleanly.
+      h.secureStoreApi.deleteItemAsync = origDelete;
+      await h.notesStorage.NotesStorage.saveWalletState({
+        ...EMPTY_NOTES_WALLET,
+        creditKey: KEY_B,
+        balanceMicros: 2_000_000,
+        balanceUsd: 2,
+        lastSyncedAt: 1_700_000_002_000,
+      });
+      const loadedFallback = await h.notesStorage.NotesStorage.loadWalletState();
+      assert.equal(loadedFallback.creditKey, KEY_B);
+      assert.equal(loadedFallback.balanceMicros, 2_000_000);
+    } finally {
+      h.secureStoreApi.setItemAsync = origSet;
+      h.secureStoreApi.deleteItemAsync = origDelete;
+      h.cleanup();
+    }
+  });
+
+  it('disconnectCreditKey throws without wiping active wallet or archive progress if key deletion fails', async () => {
+    const h = createNotesRuntimeHarness();
+    const origDelete = h.secureStoreApi.deleteItemAsync;
+    try {
+      await h.notesStorage.NotesStorage.saveWalletState({
+        ...EMPTY_NOTES_WALLET,
+        creditKey: KEY_A,
+        balanceMicros: 3_000_000,
+        balanceUsd: 3,
+        lastSyncedAt: 1_700_000_000_000,
+      });
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().initializeNotes();
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+      const clearsBefore = h.pineStoreState.archiveProgressClears;
+
+      h.secureStoreApi.deleteItemAsync = async () => {
+        throw new Error('Keystore delete failed');
+      };
+      await assert.rejects(store.getState().disconnectCreditKey(), /Keystore delete failed/);
+
+      // Active wallet stayed intact and archive progress was NOT wiped.
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+      assert.equal(h.pineStoreState.archiveProgressClears, clearsBefore);
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), KEY_A);
+
+      // Once delete succeeds, disconnect clears disk and store cleanly.
+      h.secureStoreApi.deleteItemAsync = origDelete;
+      await store.getState().disconnectCreditKey();
+      assert.equal(store.getState().wallet.creditKey, null);
+      assert.equal(await h.notesStorage.loadPersistedCreditKey(), null);
+      assert.ok(h.pineStoreState.archiveProgressClears > clearsBefore);
+    } finally {
+      h.secureStoreApi.deleteItemAsync = origDelete;
       h.cleanup();
     }
   });

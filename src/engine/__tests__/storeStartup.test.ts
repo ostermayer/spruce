@@ -1024,3 +1024,136 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     assert.deepEqual([report?.position, report?.total], [3_600, 3_600]);
   });
 });
+
+describe('Android vc7 adversarial review regression fixes', () => {
+  it('clearArchiveProgress does not stopAndClear when audioController is already loading an unrelated library episode', async () => {
+    const { store, player, calls } = playbackRuntime();
+    const streamId = `archive:${'b'.repeat(64)}`;
+    const stream = episodeFixture(streamId, { podcastId: 'archive-playback', guid: 'b'.repeat(64) });
+    const libEp = episodeFixture('lib-video', { mediaType: 'video' });
+    store.setState({
+      episodes: [stream, libEp],
+      playback: { ...(store.getState().playback as object), currentEpisodeId: streamId, isPlaying: true },
+    });
+
+    // Simulate library video already claiming audioController while store still holds streamId.
+    player.getCurrentOrLoadingEpisodeId = () => 'lib-video';
+    calls.length = 0;
+    await (store.getState().clearArchiveProgress as () => Promise<void>)();
+    assert.ok(!calls.includes('stopAndClear'), 'must not kill unrelated library load in flight');
+    assert.equal((store.getState().playback as Record<string, unknown>).currentEpisodeId, null);
+
+    // Conversely, when the controller still owns the Archive stream, clearArchiveProgress stops it.
+    store.setState({
+      episodes: [stream, libEp],
+      playback: { ...(store.getState().playback as object), currentEpisodeId: streamId, isPlaying: true },
+    });
+    player.getCurrentOrLoadingEpisodeId = () => streamId;
+    calls.length = 0;
+    await (store.getState().clearArchiveProgress as () => Promise<void>)();
+    assert.ok(calls.includes('stopAndClear'), 'must stop controller when it owns the removed Archive stream');
+  });
+
+  it('offline importFullBackupJson updates an existing show in place and skips a colliding moved-show id without overwriting SQLite', async () => {
+    const { store, database, downloads } = playbackRuntime();
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true, offline: false });
+    const upserted: Record<string, unknown>[] = [];
+    const existingShowB = {
+      id: 'pod_OLD',
+      feedUrl: 'https://old.example.com/feed.xml',
+      title: 'Show B at Old URL',
+      author: 'Host B',
+      description: '',
+      artworkUrl: '',
+      categories: [],
+      explicit: false,
+      lastRefreshedAt: 1,
+      subscribedAt: 1000,
+      updatedAt: 1000,
+      settings: { speed: 1, skipIntroSeconds: 0, skipOutroSeconds: 0, autoDownload: false, hasPassword: false },
+    };
+    const existingShowNew = {
+      ...existingShowB,
+      id: 'pod_NEW',
+      feedUrl: 'https://new.example.com/feed.xml',
+      title: 'Show A already at New URL',
+    };
+
+    database.upsertPodcast = async (p: Record<string, unknown>) => {
+      upserted.push(p);
+    };
+    database.loadPodcastFeedUrl = async (id: string) =>
+      id === 'pod_OLD' ? 'https://old.example.com/feed.xml' : id === 'pod_NEW' ? 'https://new.example.com/feed.xml' : null;
+    database.upsertPlaylist = async () => {};
+    database.saveGlobalSettings = async () => {};
+    database.updatePodcastSettings = async () => {};
+
+    // Case 1 (Path A): Library already has Show A at new.example (id pod_NEW), backup has moved Show A (id pod_OLD, feedUrl new.example).
+    store.setState({ podcasts: [existingShowNew], episodes: [], playlists: [] });
+    const origSubscribe = store.getState().subscribeToFeed;
+    store.setState({
+      subscribeToFeed: async () => {
+        throw new Error('offline');
+      },
+    });
+    const backupPathA = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      app: 'Spruce',
+      settings: store.getState().settings,
+      podcasts: [{ ...existingShowNew, id: 'pod_OLD', feedUrl: 'https://new.example.com/feed.xml', settings: { speed: 1.5 } }],
+      playlists: [],
+      episodeStates: [],
+    });
+    const resA = await (store.getState().importFullBackupJson as (j: string) => Promise<{ podcastsRestored: number; podcastsSkipped: number }>)(backupPathA);
+    assert.equal(resA.podcastsRestored, 1);
+    assert.equal(resA.podcastsSkipped, 0);
+    assert.ok(
+      upserted.some((p) => p.id === 'pod_NEW' && p.feedUrl === 'https://new.example.com/feed.xml') &&
+        upserted.every((p) => p.id !== 'pod_OLD'),
+      'must update existing pod_NEW in place rather than upserting pod_OLD'
+    );
+
+    // Case 2 (Path B): Library has Show B at old.example (id pod_OLD); backup has moved Show A (id pod_OLD, feedUrl moved.example).
+    upserted.length = 0;
+    store.setState({ podcasts: [existingShowB], episodes: [], playlists: [] });
+    const backupPathB = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      app: 'Spruce',
+      settings: store.getState().settings,
+      podcasts: [{ ...existingShowB, id: 'pod_OLD', feedUrl: 'https://moved.example.com/feed.xml', title: 'Moved Show A' }],
+      playlists: [],
+      episodeStates: [],
+    });
+    const resB = await (store.getState().importFullBackupJson as (j: string) => Promise<{ podcastsRestored: number; podcastsSkipped: number }>)(backupPathB);
+    assert.equal(resB.podcastsRestored, 0);
+    assert.equal(resB.podcastsSkipped, 1);
+    assert.ok(
+      upserted.every((p) => p.feedUrl !== 'https://moved.example.com/feed.xml' && p.title !== 'Moved Show A'),
+      'must skip moved-show collision instead of overwriting pod_OLD in SQLite'
+    );
+    const liveShowB = (store.getState().podcasts as Record<string, unknown>[]).find((p) => p.id === 'pod_OLD');
+    assert.equal(liveShowB?.feedUrl, 'https://old.example.com/feed.xml');
+    assert.equal(liveShowB?.title, 'Show B at Old URL');
+    store.setState({ subscribeToFeed: origSubscribe });
+  });
+
+  it('wires commitRefreshedQueue after Pear merge and guards archiveDownload/archiveRestoreCommit with walletEpoch', () => {
+    const storeSrc = fs.readFileSync(path.join(ROOT, 'src/store/usePineStore.ts'), 'utf8');
+    const pearAt = storeSrc.indexOf('const applyRemotePearSnapshot = async');
+    assert.ok(pearAt !== -1);
+    const pearBody = storeSrc.slice(pearAt, pearAt + 1400);
+    const statesAt = pearBody.indexOf('await applyMergedEpisodeStates(merged);');
+    const refreshAt = pearBody.indexOf('commitRefreshedQueue();');
+    assert.ok(statesAt !== -1 && refreshAt > statesAt, 'applyRemotePearSnapshot must refresh committed Up Next queue');
+
+    const dlSrc = fs.readFileSync(path.join(ROOT, 'src/components/archive/archiveDownload.ts'), 'utf8');
+    assert.ok(dlSrc.includes('stopOnWalletChange(run, epoch)'));
+    assert.ok(dlSrc.includes('getArchivedMediaUrl(item.episodeKey, { ownKey: true })'));
+    assert.ok(dlSrc.includes('await commitRestore(item, show, target, file, epoch);'));
+
+    const commitSrc = fs.readFileSync(path.join(ROOT, 'src/components/archive/archiveRestoreCommit.ts'), 'utf8');
+    assert.ok(commitSrc.includes('if (!walletEpoch.isCurrent(epoch))'));
+  });
+});

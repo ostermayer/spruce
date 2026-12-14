@@ -57,7 +57,7 @@ import {
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
-import { parseWalletTag, WalletTagged } from './walletTag';
+import { archiveWalletTag, parseWalletTag, WalletTagged } from './walletTag';
 import {
   deletePersonalNoteRow,
   safeJsonParse,
@@ -524,11 +524,17 @@ function getFallbackCreditKeyFile(): File | null {
   }
 }
 
+let secureStoreHadKey = false;
+
 export async function loadPersistedCreditKey(): Promise<string | null> {
   try {
     const fromSecure = await SecureStore.getItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY);
     const valid = normalizeCreditKey(fromSecure);
-    if (valid) return valid;
+    if (valid) {
+      secureStoreHadKey = true;
+      return valid;
+    }
+    secureStoreHadKey = false;
   } catch {
     // Fall through to Documents fallback
   }
@@ -547,49 +553,161 @@ export async function loadPersistedCreditKey(): Promise<string | null> {
   return null;
 }
 
+function writeFallbackCreditKeyFile(file: File, rawText: string): Promise<void> {
+  file.create({ overwrite: true });
+  return Promise.resolve(file.write(rawText));
+}
+
+async function restoreFallbackCreditKeyFile(file: File, previousRaw: string | null): Promise<void> {
+  try {
+    if (previousRaw !== null) {
+      await writeFallbackCreditKeyFile(file, previousRaw);
+    } else if (file.exists) {
+      file.delete();
+    }
+  } catch {
+    // Best-effort rollback
+  }
+}
+
 export async function savePersistedCreditKey(creditKey: string): Promise<void> {
   const valid = normalizeCreditKey(creditKey);
   if (!valid) {
     throw new Error('Cannot save an invalid recovery key.');
   }
 
-  let savedSecure = false;
+  let secureErr: unknown = null;
   try {
     await SecureStore.setItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY, valid, {
       keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
     });
-    savedSecure = true;
-  } catch {
-    // Fall through to Documents file backup
+    secureStoreHadKey = true;
+    try {
+      const file = getFallbackCreditKeyFile();
+      if (file) {
+        await writeFallbackCreditKeyFile(file, JSON.stringify({ creditKey: valid }));
+      }
+    } catch {
+      // SecureStore holds the authoritative key; remove any stale fallback copy best-effort.
+      try {
+        const file = getFallbackCreditKeyFile();
+        if (file && file.exists) file.delete();
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  } catch (err) {
+    secureErr = err;
   }
 
+  // SecureStore write failed: only succeed via the Documents fallback if we can write it AND
+  // confirm SecureStore will not shadow it with an older key on the next launch.
+  const file = getFallbackCreditKeyFile();
+  if (!file) {
+    throw secureErr instanceof Error ? secureErr : new Error('Could not persist recovery key.');
+  }
+
+  let previousRaw: string | null = null;
   try {
-    const file = getFallbackCreditKeyFile();
-    if (file) {
-      file.create({ overwrite: true });
-      await file.write(JSON.stringify({ creditKey: valid }));
+    if (file.exists) {
+      previousRaw = await file.text();
+    }
+  } catch {
+    previousRaw = null;
+  }
+
+  await writeFallbackCreditKeyFile(file, JSON.stringify({ creditKey: valid }));
+
+  try {
+    await SecureStore.deleteItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY);
+    secureStoreHadKey = false;
+    return;
+  } catch {
+    // Delete failed too — inspect whether SecureStore still shadows the fallback file.
+  }
+
+  let remaining: string | null | undefined;
+  let readFailed = false;
+  try {
+    remaining = normalizeCreditKey(await SecureStore.getItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY));
+  } catch {
+    readFailed = true;
+  }
+
+  if (!readFailed) {
+    if (remaining === valid) {
+      secureStoreHadKey = true;
       return;
     }
-  } catch (err) {
-    if (!savedSecure) {
-      throw err;
+    if (remaining === null) {
+      secureStoreHadKey = false;
+      return;
     }
+    // SecureStore still returns a different key that loadPersistedCreditKey() would prefer.
+    await restoreFallbackCreditKeyFile(file, previousRaw);
+    throw secureErr instanceof Error
+      ? secureErr
+      : new Error('Could not overwrite recovery key in SecureStore.');
   }
+
+  if (secureStoreHadKey) {
+    await restoreFallbackCreditKeyFile(file, previousRaw);
+    throw secureErr instanceof Error
+      ? secureErr
+      : new Error('Could not confirm SecureStore key removal.');
+  }
+  // SecureStore has never been available in this runtime; the fallback file is authoritative.
 }
 
 export async function clearPersistedCreditKey(): Promise<void> {
+  let secureErr: unknown = null;
+  let secureCleared = false;
   try {
     await SecureStore.deleteItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY);
-  } catch {
-    // ignore
+    secureStoreHadKey = false;
+    secureCleared = true;
+  } catch (err) {
+    secureErr = err;
   }
+
+  let fileErr: unknown = null;
   try {
     const file = getFallbackCreditKeyFile();
     if (file && file.exists) {
       file.delete();
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    fileErr = err;
+  }
+
+  if (!secureCleared) {
+    let remaining: string | null | undefined;
+    let readFailed = false;
+    try {
+      remaining = normalizeCreditKey(await SecureStore.getItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY));
+    } catch {
+      readFailed = true;
+    }
+    if (!readFailed) {
+      if (remaining) {
+        throw secureErr instanceof Error
+          ? secureErr
+          : new Error('Could not remove recovery key from SecureStore.');
+      }
+      secureStoreHadKey = false;
+    } else if (secureStoreHadKey) {
+      throw secureErr instanceof Error
+        ? secureErr
+        : new Error('Could not confirm SecureStore key removal.');
+    }
+  }
+
+  const file = getFallbackCreditKeyFile();
+  if (file && file.exists) {
+    throw fileErr instanceof Error
+      ? fileErr
+      : new Error('Could not remove fallback recovery key file.');
   }
 }
 
@@ -750,6 +868,7 @@ export const NotesStorage = {
       [NOTES_WALLET_META_KEY]
     );
     const meta = safeJsonParse<{
+      walletTag?: string | null;
       balanceMicros?: number;
       balanceUsd?: number;
       pricing?: Partial<NotesPricingInfo>;
@@ -766,22 +885,30 @@ export const NotesStorage = {
       };
     }
 
+    // Bind cached balance metadata to the recovery key that produced it so a failed key swap
+    // can never display another wallet's balance on restart.
+    const loadedTag = archiveWalletTag(creditKey);
+    const metaMatchesWallet =
+      typeof meta.walletTag !== 'string' ||
+      meta.walletTag.length === 0 ||
+      meta.walletTag === loadedTag;
+
     const balanceMicros =
-      typeof meta.balanceMicros === 'number' && Number.isFinite(meta.balanceMicros)
+      metaMatchesWallet && typeof meta.balanceMicros === 'number' && Number.isFinite(meta.balanceMicros)
         ? Math.max(0, Math.round(meta.balanceMicros))
         : 0;
     return {
       creditKey,
       balanceMicros,
       balanceUsd:
-        typeof meta.balanceUsd === 'number' && Number.isFinite(meta.balanceUsd)
+        metaMatchesWallet && typeof meta.balanceUsd === 'number' && Number.isFinite(meta.balanceUsd)
           ? Math.max(0, meta.balanceUsd)
           : microsToUsd(balanceMicros),
       pricing: {
         ...DEFAULT_NOTES_PRICING,
         ...(meta.pricing ?? {}),
       },
-      lastSyncedAt: meta.lastSyncedAt ?? null,
+      lastSyncedAt: metaMatchesWallet ? (meta.lastSyncedAt ?? null) : null,
     };
   },
 
@@ -789,19 +916,17 @@ export const NotesStorage = {
     wallet: NotesWalletState,
     options?: { clearKey?: boolean }
   ): Promise<void> {
-    if (wallet.creditKey) {
-      await savePersistedCreditKey(wallet.creditKey);
-    } else if (options?.clearKey === true) {
-      await clearPersistedCreditKey();
-    }
-
     const meta = {
+      walletTag: wallet.creditKey ? archiveWalletTag(wallet.creditKey) : null,
       balanceMicros: Math.max(0, Math.round(wallet.balanceMicros)),
       balanceUsd: Math.max(0, wallet.balanceUsd),
       pricing: wallet.pricing,
       lastSyncedAt: wallet.lastSyncedAt,
     };
 
+    // Write wallet-tagged SQLite metadata BEFORE changing the persisted recovery key: if SQLite
+    // fails, the old key remains untouched on disk; if key persistence fails afterwards, startup
+    // sees the mismatched walletTag and clears the stale cached balance cleanly.
     await runSerialized(async () => {
       const db = await getNotesDb();
       await db.runAsync(
@@ -809,6 +934,12 @@ export const NotesStorage = {
         [NOTES_WALLET_META_KEY, JSON.stringify(meta)]
       );
     });
+
+    if (wallet.creditKey) {
+      await savePersistedCreditKey(wallet.creditKey);
+    } else if (options?.clearKey === true) {
+      await clearPersistedCreditKey();
+    }
   },
 
   /** The preferences as stored, or null on an install that never saved any. */

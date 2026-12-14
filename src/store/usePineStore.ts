@@ -157,6 +157,8 @@ import {
 } from '../engine/playback/queueEdits';
 import { normalizeSmartSpeedLevel } from '../engine/playback/smartSpeedProfiles';
 import {
+  AppSeekMarker,
+  consumeAppSeekForStatus,
   HeldEnd,
   heldEndAfterStatus,
   LastStatus,
@@ -1034,7 +1036,7 @@ let unappliedStart: PendingStart | null = null;
 // a jump a status shows), Mark Unplayed or a new play of that episode.
 let heldEnd: HeldEnd | null = null;
 /** Where the app itself last seeked: a status landing there is no listener seek. */
-let lastAppSeek: { gen: number; positionMs: number } | null = null;
+let lastAppSeek: AppSeekMarker | null = null;
 /** The last status of the loaded player, for telling a seek outside the app from playback. */
 let lastStatus: (LastStatus & { episodeId: string; gen: number }) | null = null;
 /** The newest player generation that has reported a loaded status. */
@@ -1157,7 +1159,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const seekPlayer = (positionMs: number): Promise<void> => {
     // A dead source can't seek; its reload starts there, even when it is already on its way.
     if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
-    lastAppSeek = { gen: activePlaybackGen, positionMs };
+    lastAppSeek = { gen: activePlaybackGen, positionMs, atMs: Date.now() };
     unappliedStart = pendingStartAfterSeek(
       unappliedStart,
       activePlaybackGen,
@@ -1681,6 +1683,49 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const savedFeedUrl = await PineDatabase.loadPodcastFeedUrl(podcastId);
     const liveFeedUrl = get().podcasts.find((p) => p.id === podcastId)?.feedUrl;
     return [liveFeedUrl, savedFeedUrl].find((url): url is string => isReusedFeedAddress(url, feedUrl));
+  };
+
+  /**
+   * Guards an offline/failed-fetch backup restore fallback before upserting a cached podcast:
+   * - Updates settings in place if a show already exists at `cleanUrl` (avoids UNIQUE(feed_url)).
+   * - Skips if `fallbackId` belongs to a different subscribed show (avoids overwriting it via ON CONFLICT(id)).
+   */
+  const checkOfflineRestoreFallback = async (params: {
+    pod: Podcast;
+    cleanUrl: string;
+    existingPod: Podcast | undefined;
+    mergedSettings: PodcastOverrideSettings;
+    remoteUpdatedAt: number | undefined;
+    claimedFallbackIds?: Map<string, string>;
+    claimedFallbackFeeds?: Set<string>;
+  }): Promise<
+    | { kind: 'updated_existing' }
+    | { kind: 'skip_duplicate' }
+    | { kind: 'reused'; error: ReturnType<typeof reusedFeedAddressError> }
+    | { kind: 'upsert'; fallbackId: string }
+  > => {
+    const { pod, cleanUrl, existingPod, mergedSettings, remoteUpdatedAt, claimedFallbackIds, claimedFallbackFeeds } = params;
+    const currentExisting =
+      get().podcasts.find((p) => normalizeFeedUrl(p.feedUrl) === cleanUrl) ?? existingPod;
+    if (currentExisting) {
+      await get().updatePodcastSettings(currentExisting.id, mergedSettings, undefined, {
+        fromRemote: true,
+        remoteUpdatedAt,
+      });
+      return { kind: 'updated_existing' };
+    }
+    const fallbackId =
+      typeof pod.id === 'string' && pod.id.trim().length > 0
+        ? pod.id.trim()
+        : stableId('pod', cleanUrl);
+    const heldFromStore = await movedShowHoldingId(fallbackId, cleanUrl);
+    const claimedFeed = claimedFallbackIds?.get(fallbackId);
+    const heldBy = heldFromStore ?? (claimedFeed && claimedFeed !== cleanUrl ? claimedFeed : undefined);
+    if (heldBy) return { kind: 'reused', error: reusedFeedAddressError(heldBy, fallbackId) };
+    if (claimedFallbackFeeds?.has(cleanUrl)) return { kind: 'skip_duplicate' };
+    claimedFallbackIds?.set(fallbackId, cleanUrl);
+    claimedFallbackFeeds?.add(cleanUrl);
+    return { kind: 'upsert', fallbackId };
   };
 
   /**
@@ -2245,15 +2290,24 @@ export const usePineStore = create<PineStoreState>((set, get) => {
    * or a library Next or Notes play in flight would fail its still-wanted check. The removed
    * stream's own completion still yields, as it is no longer the current episode.
    */
+  const shouldStopControllerForClear = (supersedeLoads: boolean) => {
+    if (supersedeLoads) return true;
+    const activeEp =
+      audioController.getCurrentOrLoadingEpisodeId?.() ?? audioController.getActiveEpisodeId?.() ?? null;
+    return !activeEp || activeEp === get().playback.currentEpisodeId || activeEp.startsWith('archive:');
+  };
+
   const clearCurrentEpisode = (supersedeLoads = true) => {
     if (supersedeLoads) {
       noteListenerAction();
       playRequestCounter++;
     }
-    clipOpSeq++;
-    pendingLocalSwitchEpisodeId = null;
-    syncLivePlaybackRef(null, 0, 0, false);
-    audioController.stopAndClear();
+    if (shouldStopControllerForClear(supersedeLoads)) {
+      clipOpSeq++;
+      pendingLocalSwitchEpisodeId = null;
+      syncLivePlaybackRef(null, 0, 0, false);
+      audioController.stopAndClear();
+    }
     set((s) => ({
       playback: {
         ...s.playback,
@@ -2659,6 +2713,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await applyMergedPlaylists(merged, local);
       await applyMergedSubscriptions(merged, local);
       await applyMergedEpisodeStates(merged);
+      commitRefreshedQueue();
 
       await get().updateGlobalSettings({
         pearSync: { ...get().settings.pearSync, lastSyncedAt: Date.now() },
@@ -3762,7 +3817,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // A seek from the lock screen or CarPlay never passed `seekToMs`: a jump ends a held end,
     // and the new place is saved at once (a rewind while paused gets no later save).
     const held = heldEnd;
-    const appSeekMs = lastAppSeek?.gen === status.generation ? lastAppSeek.positionMs : null;
+    const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now);
+    lastAppSeek = seekCheck.next;
+    const appSeekMs = seekCheck.appSeekMs;
     // A new load (a reload, a variant switch) starts its own comparison.
     const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
     heldEnd = heldEndAfterStatus(held, status, last, now, appSeekMs);
@@ -8958,11 +9015,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (snap.categories.podcasts?.included && Array.isArray(snap.podcasts)) {
           const targets = snap.podcasts.filter((p) => !p.isImportedMedia);
           const backupFeedUrls = feedUrlsOfRestoredShows(targets);
+          const claimedFallbackIds = new Map<string, string>();
+          const claimedFallbackFeeds = new Set<string>();
           for (let i = 0; i < targets.length; i += 4) {
             const batch = targets.slice(i, i + 4);
             await Promise.allSettled(
               batch.map(async (pod) => {
                 const cleanUrl = normalizeFeedUrl(pod.feedUrl);
+                if (!cleanUrl) return;
                 const existingPod = get().podcasts.find(
                   (p) => normalizeFeedUrl(p.feedUrl) === cleanUrl
                 );
@@ -8998,17 +9058,35 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                     skippedShows.set(cleanUrl, skippedShowStatesTarget(pod.id, error, backupFeedUrls));
                     return;
                   }
+                  const fb = await checkOfflineRestoreFallback({
+                    pod,
+                    cleanUrl,
+                    existingPod,
+                    mergedSettings,
+                    remoteUpdatedAt: anchors.remoteUpdatedAt,
+                    claimedFallbackIds,
+                    claimedFallbackFeeds,
+                  });
+                  if (fb.kind === 'updated_existing') { podcastsRestored++; return; }
+                  if (fb.kind === 'skip_duplicate') return;
+                  if (fb.kind === 'reused') {
+                    podcastsSkipped++;
+                    skippedShows.set(cleanUrl, skippedShowStatesTarget(pod.id, fb.error, backupFeedUrls));
+                    return;
+                  }
                   const fallbackPod: Podcast = {
                     ...pod,
+                    id: fb.fallbackId,
                     feedUrl: cleanUrl,
-                    // The cloud snapshot is not normalized: keep only a valid membership time.
                     peerSubscribedAt: anchors.remotePeerSubscribedAt,
                     settings: mergedSettings,
                     awaitingFirstEpisodes: true,
                   };
                   await PineDatabase.upsertPodcast(fallbackPod);
                   set((s) => ({
-                    podcasts: s.podcasts.some((p) => p.id === fallbackPod.id)
+                    podcasts: s.podcasts.some(
+                      (p) => p.id === fallbackPod.id || normalizeFeedUrl(p.feedUrl) === cleanUrl
+                    )
                       ? s.podcasts
                       : [...s.podcasts, fallbackPod],
                   }));
@@ -9026,6 +9104,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           episodeStatesApplied = await applyRestoredEpisodeStates(snap.episodeStates, skippedShows);
           restoredFlags.episodes = episodeStatesApplied > 0;
         }
+        commitRefreshedQueue();
         // A played episode is not downloaded, and one in progress counts as listened to.
         for (const podcastId of newlySubscribedIds) startInitialSubscribeDownloads(podcastId);
 
@@ -9590,15 +9669,33 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, error, backupFeedUrls));
               continue;
             }
+            const fb = await checkOfflineRestoreFallback({
+              pod,
+              cleanUrl,
+              existingPod,
+              mergedSettings,
+              remoteUpdatedAt: anchors.remoteUpdatedAt,
+            });
+            if (fb.kind === 'updated_existing') { podcastsRestored++; continue; }
+            if (fb.kind === 'skip_duplicate') continue;
+            if (fb.kind === 'reused') {
+              podcastsSkipped++;
+              const listedId = backup.listedPodcastIds[index];
+              skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, fb.error, backupFeedUrls));
+              continue;
+            }
             const fallbackPod: Podcast = {
               ...pod,
+              id: fb.fallbackId,
               feedUrl: cleanUrl,
               settings: mergedSettings,
               awaitingFirstEpisodes: true,
             };
             await PineDatabase.upsertPodcast(fallbackPod);
             set((s) => ({
-              podcasts: s.podcasts.some((p) => p.id === fallbackPod.id)
+              podcasts: s.podcasts.some(
+                (p) => p.id === fallbackPod.id || normalizeFeedUrl(p.feedUrl) === cleanUrl
+              )
                 ? s.podcasts
                 : [...s.podcasts, fallbackPod],
             }));
@@ -9608,6 +9705,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
         // States whose episode is not in the library yet wait and apply after a refresh.
         const episodeStatesApplied = await applyRestoredEpisodeStates(backup.episodeStates, skippedShows);
+        commitRefreshedQueue();
 
         const restoredAt = Date.now();
         const latestSettings = get().settings;

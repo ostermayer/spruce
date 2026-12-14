@@ -116,7 +116,6 @@ import {
   validateClipWindow,
 } from './notesModel';
 import {
-  clearPersistedCreditKey,
   computeLocalFileAudioHash,
   ensureNoteMarkdownFile,
   moveLegacyNoteFiles,
@@ -2043,9 +2042,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           ...EMPTY_NOTES_WALLET,
           pricing: get().wallet.pricing,
         };
+        const saving = NotesStorage.saveWalletState(nextWallet, { clearKey: true });
+        keySaveInFlight = saving;
+        try {
+          await saving;
+        } finally {
+          if (keySaveInFlight === saving) keySaveInFlight = null;
+        }
         set({ wallet: nextWallet, walletInvalid: false, lastError: null });
-        await clearPersistedCreditKey();
-        await NotesStorage.saveWalletState(nextWallet);
         syncJobPollingTimer();
         notifyWalletBackupChanged();
       });

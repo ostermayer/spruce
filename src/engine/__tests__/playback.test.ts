@@ -98,7 +98,12 @@ import {
   resolveResumePositionMs,
   resolveStartPositionMs,
 } from '../playback/startPosition';
-import { positionToSave } from '../playback/heldEnd';
+import {
+  APP_SEEK_WINDOW_MS,
+  consumeAppSeekForStatus,
+  heldEndAfterStatus,
+  positionToSave,
+} from '../playback/heldEnd';
 import {
   GPodderMarkHold,
   gpodderPlaySeconds,
@@ -4576,5 +4581,50 @@ describe('Smart Speed preview model & WAV generator', () => {
     assert.equal(wavStrong.byteLength, expectedPreviewWavBytes('strong'));
     assert.ok(wavOff.byteLength > wavGentle.byteLength);
     assert.ok(wavGentle.byteLength > wavStrong.byteLength);
+  });
+});
+
+describe('consumeAppSeekForStatus (vc7 review fix)', () => {
+  it('consumes an in-app seek once its status lands so a later lock-screen seek to the same spot releases heldEnd', () => {
+    const t0 = 1_000_000;
+    const marker = { gen: 2, positionMs: 600_000, atMs: t0 };
+
+    // Pre-landing status keeps the marker active while exempting nothing yet.
+    const pending = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 120_000 }, t0 + 300);
+    assert.equal(pending.appSeekMs, 600_000);
+    assert.deepEqual(pending.next, marker);
+
+    // Status landing at 10:00 exempts the app seek AND consumes the marker.
+    const landed = consumeAppSeekForStatus(pending.next, { generation: 2, positionMs: 600_200 }, t0 + 600);
+    assert.equal(landed.appSeekMs, 600_000);
+    assert.equal(landed.next, null);
+
+    // Much later, episode ends and heldEnd is set; lock-screen scrub back to 10:00 MUST release heldEnd.
+    const later = consumeAppSeekForStatus(landed.next, { generation: 2, positionMs: 600_000 }, t0 + 3_000_000);
+    assert.equal(later.appSeekMs, null);
+    const held = { episodeId: 'arch-1', endMs: 3_600_000 };
+    const afterRewind = heldEndAfterStatus(
+      held,
+      { episodeId: 'arch-1', positionMs: 600_000, durationMs: 3_600_000 },
+      { positionMs: 3_600_000, atMs: t0 + 2_999_000 },
+      t0 + 3_000_000,
+      later.appSeekMs
+    );
+    assert.equal(afterRewind, null);
+  });
+
+  it('expires an unlanded app seek after APP_SEEK_WINDOW_MS and on generation mismatch', () => {
+    const t0 = 1_000_000;
+    const marker = { gen: 2, positionMs: 600_000, atMs: t0 };
+
+    const wrongGen = consumeAppSeekForStatus(marker, { generation: 3, positionMs: 600_000 }, t0 + 200);
+    assert.deepEqual(wrongGen, { appSeekMs: null, next: null });
+
+    const expired = consumeAppSeekForStatus(
+      marker,
+      { generation: 2, positionMs: 600_000 },
+      t0 + APP_SEEK_WINDOW_MS + 1
+    );
+    assert.deepEqual(expired, { appSeekMs: null, next: null });
   });
 });

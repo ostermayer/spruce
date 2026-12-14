@@ -16,7 +16,7 @@ import {
   Playlist,
   Podcast,
 } from '../../models/types';
-import { backupPodcastRecord } from '../sync/backupValidation';
+import { backupPodcastRecord, normalizeBackupPodcast } from '../sync/backupValidation';
 import { hasUserEpisodeState } from '../sync/pearSyncModel';
 import { isImportedMediaFeedUrl, normalizeFeedUrl } from '../utils/formatters';
 
@@ -275,6 +275,14 @@ export function parseCloudBackupSnapshot(jsonText: string): CloudBackupSnapshot 
   }
 
   const parsed = obj as unknown as CloudBackupSnapshot;
+  if (Array.isArray(obj.podcasts)) {
+    const normalizedPodcasts: Podcast[] = [];
+    for (const entry of obj.podcasts) {
+      const normalized = normalizeBackupPodcast(entry);
+      if (normalized) normalizedPodcasts.push(normalized);
+    }
+    parsed.podcasts = normalizedPodcasts;
+  }
   parsed.notesCreditKey = sanitizeNotesCreditKey(parsed.notesCreditKey);
   return parsed;
 }

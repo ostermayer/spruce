@@ -3,6 +3,8 @@ import { usePineStore } from '../../store/usePineStore';
 import { PineDatabase } from '../../engine/storage/database';
 import { deleteLocalMediaFile } from '../../engine/downloads/downloadManager';
 import { ArchivedEpisodeItem } from '../../engine/notes/notesService';
+import { ArchiveKeyChangedError } from '../../engine/notes/archiveLink';
+import { walletEpoch } from '../../engine/notes/walletEpoch';
 import { restoredEpisodeGuid } from '../../engine/notes/archiveIdentity';
 import { ArchiveShow } from '../../engine/notes/archiveShows';
 import {
@@ -45,8 +47,13 @@ async function persistOrDiscard(file: RestoredFile, write: () => Promise<void>):
 }
 
 /** The library episode gets the file, then is marked unplayed from the start. Saved before shown. */
-async function commitUpdate(episodeId: string, file: RestoredFile): Promise<void> {
-  if (!libraryHasEpisode(episodeId)) {
+async function commitUpdate(episodeId: string, file: RestoredFile, epoch: number): Promise<void> {
+  if (!walletEpoch.isCurrent(epoch)) {
+    deleteLocalMediaFile(file.localFileUri);
+    throw new ArchiveKeyChangedError();
+  }
+  const prev = usePineStore.getState().episodes.find((e) => e.id === episodeId);
+  if (!prev) {
     deleteLocalMediaFile(file.localFileUri);
     throw new Error(EPISODE_LEFT_MESSAGE);
   }
@@ -62,6 +69,19 @@ async function commitUpdate(episodeId: string, file: RestoredFile): Promise<void
       downloadedAutomatically: false,
     })
   );
+  if (!walletEpoch.isCurrent(epoch)) {
+    deleteLocalMediaFile(file.localFileUri);
+    await PineDatabase.updateEpisodeDownloadState({
+      episodeId,
+      downloadStatus: prev.downloadStatus,
+      downloadProgress: prev.downloadProgress,
+      localFileUri: prev.localFileUri,
+      fileSizeBytes: prev.fileSizeBytes,
+      downloadedAt: prev.downloadedAt,
+      downloadedAutomatically: prev.downloadedAutomatically,
+    }).catch(() => {});
+    throw new ArchiveKeyChangedError();
+  }
   if (!libraryHasEpisode(episodeId)) {
     deleteLocalMediaFile(file.localFileUri);
     throw new Error(EPISODE_LEFT_MESSAGE);
@@ -75,7 +95,16 @@ async function commitUpdate(episodeId: string, file: RestoredFile): Promise<void
   store.refreshAppIconBadge();
 }
 
-async function commitInsert(item: ArchivedEpisodeItem, podcastId: string, file: RestoredFile): Promise<void> {
+async function commitInsert(
+  item: ArchivedEpisodeItem,
+  podcastId: string,
+  file: RestoredFile,
+  epoch: number
+): Promise<void> {
+  if (!walletEpoch.isCurrent(epoch)) {
+    deleteLocalMediaFile(file.localFileUri);
+    throw new ArchiveKeyChangedError();
+  }
   if (!libraryHasShow(podcastId)) {
     deleteLocalMediaFile(file.localFileUri);
     throw new Error(SHOW_LEFT_MESSAGE);
@@ -88,7 +117,12 @@ async function commitInsert(item: ArchivedEpisodeItem, podcastId: string, file: 
     nowMs: Date.now(),
   });
   await persistOrDiscard(file, () => PineDatabase.upsertEpisode(restored));
-  // Unsubscribing during the write removes the show's episodes; this one must not come back.
+  // Unsubscribing or switching recovery keys during the write: this episode must not remain.
+  if (!walletEpoch.isCurrent(epoch)) {
+    await PineDatabase.deleteEpisode(restored.id).catch(() => {});
+    deleteLocalMediaFile(file.localFileUri);
+    throw new ArchiveKeyChangedError();
+  }
   if (!libraryHasShow(podcastId)) {
     await PineDatabase.deleteEpisode(restored.id).catch(() => {});
     deleteLocalMediaFile(file.localFileUri);
@@ -101,7 +135,16 @@ async function commitInsert(item: ArchivedEpisodeItem, podcastId: string, file: 
 }
 
 /** Imported Media keeps the original date and names the show in the description. */
-async function commitImported(item: ArchivedEpisodeItem, show: ArchiveShow, file: RestoredFile): Promise<void> {
+async function commitImported(
+  item: ArchivedEpisodeItem,
+  show: ArchiveShow,
+  file: RestoredFile,
+  epoch: number
+): Promise<void> {
+  if (!walletEpoch.isCurrent(epoch)) {
+    deleteLocalMediaFile(file.localFileUri);
+    throw new ArchiveKeyChangedError();
+  }
   const extension = file.localFileUri.match(FILE_EXTENSION)?.[0] ?? '.mp3';
   let imported: Episode;
   try {
@@ -114,6 +157,14 @@ async function commitImported(item: ArchivedEpisodeItem, show: ArchiveShow, file
   } finally {
     // Imported Media keeps its own copy; the download is only the source.
     deleteLocalMediaFile(file.localFileUri);
+  }
+  if (!walletEpoch.isCurrent(epoch)) {
+    if (imported.localFileUri) deleteLocalMediaFile(imported.localFileUri);
+    await PineDatabase.deleteEpisode(imported.id).catch(() => {});
+    usePineStore.setState((s) => ({
+      episodes: s.episodes.filter((e) => e.id !== imported.id),
+    }));
+    throw new ArchiveKeyChangedError();
   }
   const restored: Episode = {
     ...imported,
@@ -135,6 +186,10 @@ async function commitImported(item: ArchivedEpisodeItem, show: ArchiveShow, file
     await usePineStore.getState().deleteImportedEpisode(imported.id).catch(() => {});
     throw err;
   }
+  if (!walletEpoch.isCurrent(epoch)) {
+    await usePineStore.getState().deleteImportedEpisode(imported.id).catch(() => {});
+    throw new ArchiveKeyChangedError();
+  }
   usePineStore.setState((s) => ({
     episodes: s.episodes.map((e) => (e.id === restored.id ? restored : e)),
   }));
@@ -145,9 +200,10 @@ export async function commitRestore(
   item: ArchivedEpisodeItem,
   show: ArchiveShow,
   target: RestoreTarget,
-  file: RestoredFile
+  file: RestoredFile,
+  epoch: number
 ): Promise<void> {
-  if (target.kind === 'update') return commitUpdate(target.episode.id, file);
-  if (target.kind === 'insert') return commitInsert(item, target.podcastId, file);
-  return commitImported(item, show, file);
+  if (target.kind === 'update') return commitUpdate(target.episode.id, file, epoch);
+  if (target.kind === 'insert') return commitInsert(item, target.podcastId, file, epoch);
+  return commitImported(item, show, file, epoch);
 }

@@ -5,10 +5,12 @@ import { usePineStore } from '../../store/usePineStore';
 import {
   canDownloadOnCurrentNetwork,
   cancelEpisodeDownload,
+  deleteLocalMediaFile,
   downloadEpisodeMedia,
 } from '../../engine/downloads/downloadManager';
 import { ArchivedEpisodeItem, usePineNotesStore } from '../../engine/notes/notesService';
-import { requireArchiveLink } from '../../engine/notes/archiveLink';
+import { currentArchiveLink, requireArchiveLink } from '../../engine/notes/archiveLink';
+import { confirmForWallet, walletEpoch } from '../../engine/notes/walletEpoch';
 import { findLibraryEpisodeForArchive } from '../../engine/notes/archiveIdentity';
 import { ArchiveShow } from '../../engine/notes/archiveShows';
 import {
@@ -34,7 +36,7 @@ const PROGRESS_STEP = 0.01;
 export const useArchiveDownloads = create<{ progressByKey: Record<string, number> }>(() => ({
   progressByKey: {},
 }));
-type StopReason = 'cancelled' | 'cellular';
+type StopReason = 'cancelled' | 'cellular' | 'wallet_changed';
 
 /** One archive download, from the first tap until its file is in the library. */
 interface ArchiveRun {
@@ -56,6 +58,18 @@ function stopOnCellular(run: ArchiveRun): () => void {
   return usePineStore.subscribe((state, previous) => {
     if (state.networkBlockKind === 'wifi_only' && previous.networkBlockKind !== 'wifi_only') {
       stopRun(run, 'cellular');
+    }
+  });
+}
+
+/** Stops an active archive transfer as soon as the recovery key changes or disconnects. */
+function stopOnWalletChange(run: ArchiveRun, epoch: number): () => void {
+  return usePineNotesStore.subscribe((state, previous) => {
+    if (
+      state.wallet.creditKey !== previous.wallet.creditKey ||
+      !walletEpoch.isCurrent(epoch)
+    ) {
+      stopRun(run, 'wallet_changed');
     }
   });
 }
@@ -127,23 +141,33 @@ function transferBase(item: ArchivedEpisodeItem, target: RestoreTarget): Episode
 async function transferArchivedFile(
   item: ArchivedEpisodeItem,
   base: Episode,
-  run: ArchiveRun
+  run: ArchiveRun,
+  epoch: number
 ): Promise<RestoredFile | null> {
   for (let attempt = 0; ; attempt += 1) {
-    const result = await usePineNotesStore.getState().getArchivedMediaUrl(item.episodeKey);
-    if (run.stopped) return null;
-    const link = requireArchiveLink(result);
+    if (run.stopped || !walletEpoch.isCurrent(epoch)) return null;
+    const result = await usePineNotesStore
+      .getState()
+      .getArchivedMediaUrl(item.episodeKey, { ownKey: true });
+    if (run.stopped || !walletEpoch.isCurrent(epoch)) return null;
+    const link = requireArchiveLink(currentArchiveLink(result));
     const fetchedAt = Date.now();
     run.transferId = base.id;
     try {
       const outcome = await downloadEpisodeMedia({ ...base, mediaUrl: link }, undefined, undefined, {
-        onProgress: (ratio) => setProgress(item.episodeKey, ratio),
+        onProgress: (ratio) => {
+          if (walletEpoch.isCurrent(epoch)) setProgress(item.episodeKey, ratio);
+        },
       });
       if (outcome.paused) cancelEpisodeDownload(base.id);
+      if (run.stopped === 'wallet_changed' || !walletEpoch.isCurrent(epoch)) {
+        if (outcome.localFileUri) deleteLocalMediaFile(outcome.localFileUri);
+        return null;
+      }
       if (outcome.cancelled || !outcome.localFileUri) return null;
       return { localFileUri: outcome.localFileUri, fileSizeBytes: outcome.fileSizeBytes ?? 0 };
     } catch (err) {
-      if (run.stopped) return null;
+      if (run.stopped || !walletEpoch.isCurrent(epoch)) return null;
       if (!shouldRetryWithFreshLink(attempt, Date.now() - fetchedAt)) throw err;
     } finally {
       run.transferId = null;
@@ -152,26 +176,41 @@ async function transferArchivedFile(
 }
 
 /** False when the network blocks the download; offers "Download Anyway" over cellular. */
-async function networkAllows(bypassWifi: boolean, retryAnyway: () => void): Promise<boolean> {
-  if (bypassWifi) return true;
+async function networkAllows(
+  bypassWifi: boolean,
+  retryAnyway: () => void,
+  epoch: number
+): Promise<boolean> {
+  if (bypassWifi) return walletEpoch.isCurrent(epoch);
   const net = await canDownloadOnCurrentNetwork(usePineStore.getState().settings.wifiOnlyDownloads);
+  if (!walletEpoch.isCurrent(epoch)) return false;
   if (net.allowed) return true;
   if (net.offline) {
     Alert.alert(ERROR_TITLE, OFFLINE_MESSAGE);
   } else {
     Alert.alert('Wi-Fi Only Downloads', CELLULAR_MESSAGE, [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Download Anyway', onPress: retryAnyway },
+      {
+        text: 'Download Anyway',
+        onPress: () => {
+          if (walletEpoch.isCurrent(epoch)) retryAnyway();
+        },
+      },
     ]);
   }
   return false;
 }
 
-function reportStop(run: ArchiveRun, downloadAnyway: () => void): void {
-  if (run.stopped !== 'cellular') return;
+function reportStop(run: ArchiveRun, downloadAnyway: () => void, epoch: number): void {
+  if (run.stopped !== 'cellular' || !walletEpoch.isCurrent(epoch)) return;
   Alert.alert('Download stopped', SWITCHED_TO_CELLULAR_MESSAGE, [
     { text: 'Cancel', style: 'cancel' },
-    { text: 'Download Anyway', onPress: downloadAnyway },
+    {
+      text: 'Download Anyway',
+      onPress: () => {
+        if (walletEpoch.isCurrent(epoch)) downloadAnyway();
+      },
+    },
   ]);
 }
 
@@ -179,27 +218,37 @@ async function runArchiveDownload(
   item: ArchivedEpisodeItem,
   show: ArchiveShow,
   plan: ArchiveRestorePlan,
+  epoch: number,
   bypassWifi = false
 ): Promise<void> {
+  if (!walletEpoch.isCurrent(epoch)) return;
   const key = item.episodeKey;
   if (runsByKey.has(key)) return;
   // Claimed before any wait, so a second tap cannot start a second transfer.
   const run: ArchiveRun = { transferId: null, stopped: null };
   runsByKey.set(key, run);
-  let unwatch = () => {};
-  const downloadAnyway = () => void runArchiveDownload(item, show, plan, true);
+  let unwatchCellular = () => {};
+  let unwatchWallet = () => {};
+  const downloadAnyway = () => void runArchiveDownload(item, show, plan, epoch, true);
   try {
-    // Watching starts before the check, so a move to cellular during it is not missed.
-    if (!bypassWifi) unwatch = stopOnCellular(run);
-    if (!(await networkAllows(bypassWifi, downloadAnyway))) return;
-    if (run.stopped) return reportStop(run, downloadAnyway);
+    // Watching starts before the check, so a move to cellular or key change during it is not missed.
+    if (!bypassWifi) unwatchCellular = stopOnCellular(run);
+    unwatchWallet = stopOnWalletChange(run, epoch);
+    if (!(await networkAllows(bypassWifi, downloadAnyway, epoch))) return;
+    if (run.stopped || !walletEpoch.isCurrent(epoch)) return reportStop(run, downloadAnyway, epoch);
     setProgress(key, 0);
     const target = await resolveTarget(item, plan);
-    const file = run.stopped ? null : await transferArchivedFile(item, transferBase(item, target), run);
-    if (!file) return reportStop(run, downloadAnyway);
-    // The file is here: a late Cancel no longer throws it away.
-    unwatch();
-    await commitRestore(item, show, target, file);
+    if (run.stopped || !walletEpoch.isCurrent(epoch)) return reportStop(run, downloadAnyway, epoch);
+    const file = await transferArchivedFile(item, transferBase(item, target), run, epoch);
+    if (!file) return reportStop(run, downloadAnyway, epoch);
+    // The file is here: a late cellular switch no longer throws it away, but a key change still does.
+    unwatchCellular();
+    if (!walletEpoch.isCurrent(epoch)) {
+      deleteLocalMediaFile(file.localFileUri);
+      return;
+    }
+    await commitRestore(item, show, target, file, epoch);
+    if (!walletEpoch.isCurrent(epoch)) return;
     hapticNotification();
     if (target.kind === 'imported' && target.feedFailed) {
       Alert.alert(
@@ -208,9 +257,10 @@ async function runArchiveDownload(
       );
     }
   } catch (err) {
-    alertArchiveFailure(ERROR_TITLE, err);
+    if (walletEpoch.isCurrent(epoch)) alertArchiveFailure(ERROR_TITLE, err);
   } finally {
-    unwatch();
+    unwatchCellular();
+    unwatchWallet();
     runsByKey.delete(key);
     setProgress(key, null);
   }
@@ -232,13 +282,17 @@ const linkChecks = new Set<string>();
  * show back. False, after an alert, when there is no link; quietly when the recovery key
  * changed meanwhile (the row was the old Archive's).
  */
-async function archiveLinkAvailable(item: ArchivedEpisodeItem): Promise<boolean> {
+async function archiveLinkAvailable(item: ArchivedEpisodeItem, epoch: number): Promise<boolean> {
   linkChecks.add(item.episodeKey);
   try {
-    requireArchiveLink(await usePineNotesStore.getState().getArchivedMediaUrl(item.episodeKey));
+    const result = await usePineNotesStore
+      .getState()
+      .getArchivedMediaUrl(item.episodeKey, { ownKey: true });
+    if (!walletEpoch.isCurrent(epoch)) return false;
+    requireArchiveLink(currentArchiveLink(result));
     return true;
   } catch (err) {
-    alertArchiveFailure(ERROR_TITLE, err);
+    if (walletEpoch.isCurrent(epoch)) alertArchiveFailure(ERROR_TITLE, err);
     return false;
   } finally {
     linkChecks.delete(item.episodeKey);
@@ -246,20 +300,49 @@ async function archiveLinkAvailable(item: ArchivedEpisodeItem): Promise<boolean>
 }
 
 /** Offers a show that left the library back first, then downloads. */
-function offerArchiveDownload(item: ArchivedEpisodeItem, show: ArchiveShow, plan: ArchiveRestorePlan): void {
-  const start = (chosen: ArchiveRestorePlan) => void runArchiveDownload(item, show, chosen);
+function offerArchiveDownload(
+  item: ArchivedEpisodeItem,
+  show: ArchiveShow,
+  plan: ArchiveRestorePlan,
+  epoch: number
+): void {
+  if (!walletEpoch.isCurrent(epoch)) return;
+  const start = (chosen: ArchiveRestorePlan) => {
+    if (walletEpoch.isCurrent(epoch)) void runArchiveDownload(item, show, chosen, epoch);
+  };
   if (plan.kind === 'resubscribe') {
-    return Alert.alert(`Add “${show.title}” back to your library?`, 'The episode is added to the show as unplayed. Or save just this episode to Imported Media.', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Imported Media Only', onPress: () => start({ kind: 'imported' }) },
-      { text: 'Add Show', onPress: () => start(plan) },
-    ]);
+    return confirmForWallet(
+      walletEpoch,
+      (onConfirm) =>
+        Alert.alert(
+          `Add “${show.title}” back to your library?`,
+          'The episode is added to the show as unplayed. Or save just this episode to Imported Media.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Imported Media Only',
+              onPress: () => start({ kind: 'imported' }),
+            },
+            { text: 'Add Show', onPress: onConfirm },
+          ]
+        ),
+      () => start(plan)
+    );
   }
   if (plan.kind === 'imported') {
-    return Alert.alert('Save to Imported Media?', `“${show.title}” is not in your library, so this episode is saved to Imported Media.`, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Save', onPress: () => start(plan) },
-    ]);
+    return confirmForWallet(
+      walletEpoch,
+      (onConfirm) =>
+        Alert.alert(
+          'Save to Imported Media?',
+          `“${show.title}” is not in your library, so this episode is saved to Imported Media.`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Save', onPress: onConfirm },
+          ]
+        ),
+      () => start(plan)
+    );
   }
   start(plan);
 }
@@ -271,16 +354,17 @@ function offerArchiveDownload(item: ArchivedEpisodeItem, show: ArchiveShow, plan
  */
 export function requestArchiveDownload(item: ArchivedEpisodeItem, show: ArchiveShow): void {
   if (runsByKey.has(item.episodeKey) || linkChecks.has(item.episodeKey)) return;
+  const epoch = walletEpoch.current();
   const plan = planFor(item, show);
   if (plan.kind === 'update') {
     const notice = libraryDownloadNotice(usePineStore.getState().episodes.find((e) => e.id === plan.episodeId));
     if (notice) return Alert.alert('Download', notice);
   }
   if (plan.kind === 'resubscribe' || plan.kind === 'imported') {
-    void archiveLinkAvailable(item).then((ok) => ok && offerArchiveDownload(item, show, plan));
+    void archiveLinkAvailable(item, epoch).then((ok) => ok && offerArchiveDownload(item, show, plan, epoch));
     return;
   }
-  offerArchiveDownload(item, show, plan);
+  offerArchiveDownload(item, show, plan, epoch);
 }
 
 /** Stops a download at any step: while the link loads, the show is added, or bytes move. */

@@ -2380,6 +2380,21 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       assert.equal(shouldAutoRestoreCloudBackup({ snapshot: legacy, ...freshPhone }), true);
     }
 
+    // parseCloudBackupSnapshot normalizes podcasts, fills blank/missing IDs, and drops malformed entries.
+    const normalizedSnap = parseCloudBackupSnapshot(
+      JSON.stringify({
+        ...expected,
+        podcasts: [
+          { id: '   ', feedUrl: 'https://example.com/feed.xml', title: 'Valid Show' },
+          { id: 'broken-no-url', title: 'Missing URL' },
+        ],
+      })
+    );
+    assert.equal(normalizedSnap.podcasts?.length, 1);
+    assert.ok((normalizedSnap.podcasts?.[0].id ?? '').length > 0);
+    assert.notEqual(normalizedSnap.podcasts?.[0].id.trim(), '');
+    assert.deepEqual(normalizedSnap.podcasts?.[0].categories, []);
+
     // A receipt was the only content: nothing is left to restore.
     const receiptOnly = parseCloudBackupSnapshot(
       JSON.stringify({
