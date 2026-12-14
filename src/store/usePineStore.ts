@@ -1007,6 +1007,11 @@ const dismissedSmartSkipKeys = new Set<string>();
 let dismissedSmartSkipRanges: SmartSkipDismissedRange[] = [];
 /** Ads of this episode the listener rewound into: auto-skip passes over them, the button stays. */
 let rewoundSmartSkipRanges: SmartSkipDismissedRange[] = [];
+/**
+ * Ads of this episode auto-skip took: never taken again, yet, unlike a dismissed ad (the
+ * listener's Skip Ad or Undo), one the listener rewinds into offers its Skip Ad button.
+ */
+let autoSkippedSmartSkipRanges: SmartSkipDismissedRange[] = [];
 let smartSkipCacheKey = '';
 let smartSkipLastExactAdRef: unknown = null;
 let smartSkipLastExactPossibleAdRef: unknown = null;
@@ -3000,11 +3005,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (seg) rewoundSmartSkipRanges.push({ startSec: seg.startSec, endSec: seg.endSec });
   };
 
-  /** What auto-skip passes over: dismissed ads, and ads the listener rewound into. */
-  const autoSkipPassedRanges = (): readonly SmartSkipDismissedRange[] =>
-    rewoundSmartSkipRanges.length === 0
-      ? dismissedSmartSkipRanges
-      : [...dismissedSmartSkipRanges, ...rewoundSmartSkipRanges];
+  /** What auto-skip passes over: dismissed ads, ads it took already, and ads the listener rewound into. */
+  const autoSkipPassedRanges = (): readonly SmartSkipDismissedRange[] => [
+    ...dismissedSmartSkipRanges,
+    ...autoSkippedSmartSkipRanges,
+    ...rewoundSmartSkipRanges,
+  ];
 
   /**
    * The ad for the possible-ad Skip Ad button: a possible ad, or in auto mode an automatic one
@@ -3050,6 +3056,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const maxMs = seekLimitMs(playback.currentEpisodeId, livePos.durationMs, pastFeedEnd);
     const clamped = Math.max(0, Math.min(maxMs, Math.round(positionMs)));
     moveLiveMarker(clamped);
+    // A rewind from the lock screen after this seek (paused, no status between) counts from here.
+    if (lastStatus?.episodeId === playback.currentEpisodeId) {
+      lastStatus = { ...lastStatus, positionMs: clamped, atMs: Date.now() };
+    }
     lastPersistedPosMs = clamped;
     lastPosDbWriteAt = Date.now();
 
@@ -4425,6 +4435,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       dismissedSmartSkipKeys.clear();
       dismissedSmartSkipRanges = [];
       rewoundSmartSkipRanges = [];
+      autoSkippedSmartSkipRanges = [];
     }
 
     const posSec = status.positionMs / 1000;
@@ -4451,11 +4462,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             autoSkipPassedRanges()
           );
           if (target) {
-            dismissedSmartSkipKeys.add(target.key);
-            dismissedSmartSkipRanges.push({
-              startSec: target.startSec,
-              endSec: target.endSec,
-            });
+            autoSkippedSmartSkipRanges.push({ startSec: target.startSec, endSec: target.endSec });
             const targetMs = adSkipTargetMs(ep.id, target.endSec);
             moveLiveMarker(targetMs);
             lastPersistedPosMs = targetMs;
@@ -8037,6 +8044,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       dismissedSmartSkipKeys.clear();
       dismissedSmartSkipRanges = [];
       rewoundSmartSkipRanges = [];
+      autoSkippedSmartSkipRanges = [];
       smartSkipCacheKey = '';
       smartSkipLastExactAdRef = null;
       smartSkipLastExactPossibleAdRef = null;
@@ -8787,7 +8795,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           lastSmartSkipNotice: null,
         },
       }));
-      await get().seekToMs(Math.round(notice.startSec * 1000));
+      // Back to the ad's start, which may lie past the feed's length, as its skip did.
+      await seekCurrentTo(Math.round(notice.startSec * 1000), true);
     },
 
     dismissSmartSkipNotice: () => {

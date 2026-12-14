@@ -18,6 +18,13 @@ import { AUDIO_MAX_SPEED } from '../../models/types';
 export const HELD_END_JUMP_MS = 5_000;
 
 /**
+ * A status this far from where playback should be means the native player was seeked directly
+ * (the audio controller's jump check, and Smart Skip's rewind check). Below a 5 s remote skip
+ * back, less what 2x plays between two statuses; above the player's jitter.
+ */
+export const POSITION_JUMP_MS = 2_000;
+
+/**
  * How long an app seek may take to land. A rewind on a weak stream can take many seconds (one
  * took 11 s); one that has not landed in a minute never will (its native seek failed quietly).
  */
@@ -109,14 +116,14 @@ export function heldEndAfterStatus(
 }
 
 /**
- * A status more than `HELD_END_JUMP_MS` behind the last one, and not where the app itself last
- * seeked: the listener rewound outside the app (lock screen, CarPlay, headphones). Playback
- * never moves back on its own.
+ * A status more than `POSITION_JUMP_MS` behind the last one (or the app's last seek, which
+ * moves that baseline), and not where the app itself last seeked: the listener rewound outside
+ * the app (lock screen, CarPlay, headphones). Playback never moves back on its own.
  */
 export function rewoundOutsideApp(positionMs: number, last: LastStatus | null, appSeekMs: number | null): boolean {
   if (last === null) return false;
   const atAppSeek = appSeekMs !== null && Math.abs(positionMs - appSeekMs) <= HELD_END_JUMP_MS;
-  return last.positionMs - positionMs > HELD_END_JUMP_MS && !atAppSeek;
+  return last.positionMs - positionMs > POSITION_JUMP_MS && !atAppSeek;
 }
 
 function jumped(positionMs: number, last: LastStatus, nowMs: number, appSeekMs: number | null): boolean {
