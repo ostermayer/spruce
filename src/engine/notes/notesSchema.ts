@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 7;
+export const NOTES_SCHEMA_VERSION = 9;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -54,7 +54,10 @@ const EPISODE_NOTES_TABLE_SQL = `
     is_private_feed INTEGER,
     private_source_hash TEXT,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    measured_duration_sec REAL,
+    ad_timeline_updated_at INTEGER,
+    possible_ad_segments_json TEXT NOT NULL DEFAULT '[]'
   );
 
   CREATE INDEX IF NOT EXISTS idx_episode_notes_status
@@ -77,7 +80,9 @@ const AD_TIMESTAMPS_CACHE_TABLE_SQL = `
     key_type TEXT NOT NULL,
     ad_segments_json TEXT NOT NULL DEFAULT '[]',
     possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
-    updated_at INTEGER NOT NULL
+    duration_sec REAL,
+    updated_at INTEGER NOT NULL,
+    duration_updated_at INTEGER
   );
 `;
 
@@ -109,15 +114,14 @@ const CREDIT_TOPUPS_TABLE_SQL = `
 
 const setVersionSql = (version: number) => `PRAGMA user_version = ${version};`;
 
-/** A new database: every table at the current schema at once. */
-async function createNotesSchema(db: NotesDatabase): Promise<void> {
+/** Every table at the current schema; a table already there keeps its shape. */
+async function createNotesTables(db: NotesDatabase): Promise<void> {
   await db.execAsync(
     EPISODE_NOTES_TABLE_SQL +
       NOTES_KV_TABLE_SQL +
       AD_TIMESTAMPS_CACHE_TABLE_SQL +
       PERSONAL_NOTES_TABLE_SQL +
-      CREDIT_TOPUPS_TABLE_SQL +
-      setVersionSql(NOTES_SCHEMA_VERSION)
+      CREDIT_TOPUPS_TABLE_SQL
   );
 }
 
@@ -169,6 +173,23 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
       await addColumnIfMissing(db, 'ad_timestamps_cache', 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
     },
   },
+  // NULL: cached episode-level timestamps saved before server cut durationSec was recorded.
+  // As the first 1.0.3 build shipped it: a database at 8 may have this column only.
+  { version: 8, migrate: (db) => addColumnIfMissing(db, 'ad_timestamps_cache', 'duration_sec', 'REAL') },
+  // The server-measured length of the cut ad times came from (NULL when unknown), and a note's
+  // possible ads, in the note's own row so one write saves them with it. Each counts only while
+  // its stamp equals the row's `updated_at`: an older app rewriting the row after a downgrade
+  // moves `updated_at` but cannot see them, so they then no longer count.
+  {
+    version: 9,
+    migrate: async (db) => {
+      await addColumnIfMissing(db, 'ad_timestamps_cache', 'duration_sec', 'REAL');
+      await addColumnIfMissing(db, 'ad_timestamps_cache', 'duration_updated_at', 'INTEGER');
+      await addNoteColumnIfMissing(db, 'measured_duration_sec', 'REAL');
+      await addNoteColumnIfMissing(db, 'ad_timeline_updated_at', 'INTEGER');
+      await addNoteColumnIfMissing(db, 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
+    },
+  },
 ];
 
 /** The database's schema version (`PRAGMA user_version`); 0 for a new database. */
@@ -183,10 +204,9 @@ export async function notesSchemaVersion(db: NotesDatabase): Promise<number> {
  */
 export async function migrateNotesDatabase(db: NotesDatabase): Promise<void> {
   const version = await notesSchemaVersion(db);
-  if (version < 1) {
-    await createNotesSchema(db);
-    return;
-  }
+  // Version 0 is a new database, or a first launch that stopped before writing its version and
+  // left tables of an older shape. Creating keeps those as they are, so every step runs too.
+  if (version < 1) await createNotesTables(db);
   for (const step of MIGRATION_STEPS) {
     if (version < step.version) await step.migrate(db);
   }

@@ -165,7 +165,7 @@ describe('credit_topups schema step 7', () => {
     await migrateNotesDatabase(db);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 7);
+    assert.ok(NOTES_SCHEMA_VERSION >= 7);
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
     assert.ok(tables.includes('credit_topups'));
   });

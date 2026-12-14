@@ -9,18 +9,34 @@
  */
 import { DEFAULT_NOTES_PRICING, isRefundedTopupError, NotesApiError } from './notesModel';
 
+/** Store credit packs offered for new purchases in 1.0.3+ (v2, net of assumed 30% store cut). */
 export const APP_STORE_CREDIT_PRODUCT_IDS = [
+  'com.spruceapp.player.credits.v2.small',
+  'com.spruceapp.player.credits.v2.medium',
+  'com.spruceapp.player.credits.v2.large',
+] as const;
+
+/**
+ * Retired v1 credit packs kept only for unfinished/restored transactions from 1.0.0–1.0.2,
+ * which continue to credit at their original face value forever.
+ */
+export const LEGACY_APP_STORE_CREDIT_PRODUCT_IDS = [
   'com.spruceapp.player.credits.small',
   'com.spruceapp.player.credits.medium',
   'com.spruceapp.player.credits.large',
 ] as const;
 
+const OFFERED_PRODUCT_IDS: ReadonlySet<string> = new Set(APP_STORE_CREDIT_PRODUCT_IDS);
+
 /**
- * Credit per pack in USD, as the server maps the product ids. The app sends it only because
- * `exchangeIapTopupApi` takes an amount (the server ignores it) and turns it into hours of
- * notes for the pack card. Never shown as money: App Review guideline 1.1.6.
+ * Credit per pack in USD, matching the server's `APPLE_IAP_PRODUCTS` and
+ * `GOOGLE_PLAY_IAP_PRODUCTS` maps. v2 packs credit price x 0.70 rounded down to 5 cents
+ * ($3.45 / $6.95 / $17.45); retired v1 packs keep their original face value forever.
  */
 const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
+  'com.spruceapp.player.credits.v2.small': 3.45,
+  'com.spruceapp.player.credits.v2.medium': 6.95,
+  'com.spruceapp.player.credits.v2.large': 17.45,
   'com.spruceapp.player.credits.small': 5,
   'com.spruceapp.player.credits.medium': 10,
   'com.spruceapp.player.credits.large': 25,
@@ -29,12 +45,17 @@ const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
 /**
  * Permanent rejections from `/topup/iap`:
  * - 409: `TOPUP_REFUNDED` (store refunded/canceled) or `TOPUP_ALREADY_CLAIMED` (another key holds it).
- * - 400 `IAP_VERIFICATION_FAILED`: store permanently rejected the receipt/token (e.g. expired test purchase).
- * None of these will ever credit this wallet, so the transaction must be finished/consumed.
+ * - 400 `IAP_VERIFICATION_FAILED`: the receipt can never be credited (invalid, a refused test or
+ *   sandbox purchase). Finishing it frees the store's queue and, on Google Play, the pack.
+ * None of these will ever credit this wallet, so the transaction is finished/consumed.
+ *
+ * 400 `IAP_UNKNOWN_PRODUCT` is not one: a trusted purchase of a pack the server does not sell
+ * yet. It stays unfinished, so the store delivers it again until a server credits it.
  */
 const CONFLICT_STATUS = 409;
 const BAD_REQUEST_STATUS = 400;
 const IAP_VERIFICATION_FAILED_CODE = 'IAP_VERIFICATION_FAILED';
+const IAP_UNKNOWN_PRODUCT_CODE = 'IAP_UNKNOWN_PRODUCT';
 
 export interface AppStoreProduct {
   id: string;
@@ -66,8 +87,10 @@ export type AppStoreCreditOutcome =
   | { action: 'finish'; result: 'claimed_elsewhere' }
   /** The store refunded or canceled this purchase: finish, crediting nothing. */
   | { action: 'finish'; result: 'refunded' }
-  /** The server permanently rejected the receipt/token (`400 IAP_VERIFICATION_FAILED`): finish. */
+  /** The server permanently rejected the receipt (`400 IAP_VERIFICATION_FAILED`): finish. */
   | { action: 'finish'; result: 'rejected' }
+  /** The server does not sell this pack yet (`400 IAP_UNKNOWN_PRODUCT`): keep, never finish. */
+  | { action: 'keep'; result: 'unknown_product' }
   /** Not credited yet (offline, server error, not configured): keep, store replays it. */
   | { action: 'keep'; result: 'retry_later' }
   /** The device has no Recovery Key: keep, until the user restores one or adds a new one. */
@@ -103,6 +126,10 @@ export const APP_STORE_COPY = {
     text: "Apple couldn't verify this purchase, so no credits were added.",
   },
   failed: { tone: 'warning', text: "The purchase didn't go through. Please try again." },
+  notCreditedYet: {
+    tone: 'warning',
+    text: "Spruce couldn't add credits for this purchase yet. Your purchase is saved, and Spruce will try again later.",
+  },
   offline: {
     tone: 'warning',
     text: "Couldn't connect right now. Check your connection and try again.",
@@ -192,8 +219,14 @@ export function shouldShowLightningTopups({
   return true;
 }
 
+/** True for any Spruce credit pack (v2 and legacy v1), so pending v1 purchases still finish. */
 export function isAppStoreCreditProduct(productId: string): boolean {
   return Object.prototype.hasOwnProperty.call(NOMINAL_CREDIT_USD, productId);
+}
+
+/** True only for currently offered v2 packs shown on the Add Credits sheet. */
+export function isOfferedAppStoreCreditProduct(productId: string): boolean {
+  return OFFERED_PRODUCT_IDS.has(productId);
 }
 
 export function nominalCreditUsd(productId: string): number {
@@ -201,7 +234,18 @@ export function nominalCreditUsd(productId: string): number {
 }
 
 /**
- * What a pack buys, the way the Lightning packs estimate it: "About 178 hours of notes".
+ * The wallet credit a store pack adds ("US$3.45 credit"), shown beside the store's localized
+ * price. Credits are US dollars; a bare "$" next to a price in another currency (Canadian,
+ * Australian, Mexican dollars) would read as that currency.
+ */
+export function appStorePackCreditLabel(productId: string): string | null {
+  const creditUsd = nominalCreditUsd(productId);
+  if (creditUsd <= 0) return null;
+  return `US$${creditUsd.toFixed(2)} credit`;
+}
+
+/**
+ * What a pack buys, the way the Lightning packs estimate it: "About 43 hours of notes".
  * Hours only, never money (guideline 1.1.6). Null for a product Spruce does not sell.
  */
 export function appStorePackEstimate(productId: string, perHourUsd: number): string | null {
@@ -212,13 +256,13 @@ export function appStorePackEstimate(productId: string, perHourUsd: number): str
   return `About ${hours} ${hours === 1 ? 'hour' : 'hours'} of notes`;
 }
 
-/** Spruce's packs only, once each, cheapest first; equal prices keep the catalog order. */
+/** Currently offered v2 packs only, once each, cheapest first; equal prices keep catalog order. */
 export function orderAppStoreProducts(products: readonly AppStoreProduct[]): AppStoreProduct[] {
   const catalogRank = (id: string) =>
     (APP_STORE_CREDIT_PRODUCT_IDS as readonly string[]).indexOf(id);
   const unique = new Map<string, AppStoreProduct>();
   for (const product of products) {
-    if (isAppStoreCreditProduct(product.id) && !unique.has(product.id)) {
+    if (isOfferedAppStoreCreditProduct(product.id) && !unique.has(product.id)) {
       unique.set(product.id, product);
     }
   }
@@ -233,20 +277,19 @@ export function orderAppStoreProducts(products: readonly AppStoreProduct[]): App
  * - 409 `TOPUP_REFUNDED` -> `refunded`
  * - 409 (other conflict) -> `claimed_elsewhere`
  * - 400 `IAP_VERIFICATION_FAILED` -> `rejected`
- * Every transient / outage / server error (503, 5xx, 429, 501, network) keeps the transaction so
- * the store replays it later.
+ * Every other answer keeps the transaction so the store replays it later: 400
+ * `IAP_UNKNOWN_PRODUCT` as `unknown_product` (not credited yet), and transient errors (503,
+ * 5xx, 429, 501, network) as `retry_later`.
  */
 export function outcomeForCreditError(err: unknown): AppStoreCreditOutcome {
   if (isRefundedTopupError(err)) return { action: 'finish', result: 'refunded' };
-  if (err instanceof NotesApiError && err.statusCode === CONFLICT_STATUS) {
-    return { action: 'finish', result: 'claimed_elsewhere' };
-  }
-  if (
-    err instanceof NotesApiError &&
-    err.statusCode === BAD_REQUEST_STATUS &&
-    err.serverCode === IAP_VERIFICATION_FAILED_CODE
-  ) {
+  if (!(err instanceof NotesApiError)) return { action: 'keep', result: 'retry_later' };
+  if (err.statusCode === CONFLICT_STATUS) return { action: 'finish', result: 'claimed_elsewhere' };
+  if (err.statusCode === BAD_REQUEST_STATUS && err.serverCode === IAP_VERIFICATION_FAILED_CODE) {
     return { action: 'finish', result: 'rejected' };
+  }
+  if (err.statusCode === BAD_REQUEST_STATUS && err.serverCode === IAP_UNKNOWN_PRODUCT_CODE) {
+    return { action: 'keep', result: 'unknown_product' };
   }
   return { action: 'keep', result: 'retry_later' };
 }
@@ -263,6 +306,7 @@ export function noticeForCreditOutcome(
   if (outcome.result === 'claimed_elsewhere') return copy.claimedElsewhere;
   if (outcome.result === 'refunded') return copy.refunded;
   if (outcome.result === 'rejected') return copy.unverified;
+  if (outcome.result === 'unknown_product') return copy.notCreditedYet;
   return copy.retryLater;
 }
 

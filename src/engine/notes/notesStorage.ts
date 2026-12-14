@@ -46,6 +46,7 @@ import {
   normalizeExcludedFeedUrls,
   NOTES_CREDIT_KEY_STORAGE_KEY,
   NOTES_PREFS_KEY,
+  NOTES_PRICING_VERSION,
   NOTES_WALLET_META_KEY,
   NoteAdSegment,
   NotesPreferences,
@@ -57,6 +58,7 @@ import {
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
+import { CachedAdTimestamps, selectCachedAdTimestamps, upsertAdTimestampsRow } from './adTimestampRows';
 import { archiveWalletTag, parseWalletTag, WalletTagged } from './walletTag';
 import { hasKeyCopyFile, keepConflictingKey, readKeyCopy, removeKeyCopy, writeKeyCopy } from './creditKeyFiles';
 import {
@@ -804,6 +806,15 @@ async function clearSecureKey(): Promise<void> {
   if (!empty) throw asError(deleteErr, 'Could not remove recovery key from SecureStore.');
 }
 
+/** The stored price list over the fallback, only when it was saved against the current schedule. */
+function storedPricing(meta: {
+  pricing?: Partial<NotesPricingInfo>;
+  pricingVersion?: number;
+}): NotesPricingInfo {
+  const current = meta.pricingVersion === NOTES_PRICING_VERSION;
+  return { ...DEFAULT_NOTES_PRICING, ...(current ? (meta.pricing ?? {}) : {}) };
+}
+
 async function readWalletMeta(): Promise<string | null> {
   const db = await getNotesDb();
   const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
@@ -999,18 +1010,12 @@ export const NotesStorage = {
       balanceMicros?: number;
       balanceUsd?: number;
       pricing?: Partial<NotesPricingInfo>;
+      pricingVersion?: number;
       lastSyncedAt?: number | null;
     }>(metaValue ?? undefined, {});
+    const pricing = storedPricing(meta);
 
-    if (!creditKey) {
-      return {
-        ...EMPTY_NOTES_WALLET,
-        pricing: {
-          ...DEFAULT_NOTES_PRICING,
-          ...(meta.pricing ?? {}),
-        },
-      };
-    }
+    if (!creditKey) return { ...EMPTY_NOTES_WALLET, pricing };
 
     // Bind cached balance metadata to the recovery key that produced it so a failed key swap
     // can never display another wallet's balance on restart.
@@ -1030,10 +1035,7 @@ export const NotesStorage = {
         metaMatchesWallet && typeof meta.balanceUsd === 'number' && Number.isFinite(meta.balanceUsd)
           ? Math.max(0, meta.balanceUsd)
           : microsToUsd(balanceMicros),
-      pricing: {
-        ...DEFAULT_NOTES_PRICING,
-        ...(meta.pricing ?? {}),
-      },
+      pricing,
       lastSyncedAt: metaMatchesWallet ? (meta.lastSyncedAt ?? null) : null,
     };
   },
@@ -1051,6 +1053,7 @@ export const NotesStorage = {
       balanceMicros: Math.max(0, Math.round(wallet.balanceMicros)),
       balanceUsd: Math.max(0, wallet.balanceUsd),
       pricing: wallet.pricing,
+      pricingVersion: NOTES_PRICING_VERSION,
       lastSyncedAt: wallet.lastSyncedAt,
     });
     return runWalletSerialized(async () => {
@@ -1235,38 +1238,8 @@ export const NotesStorage = {
     return { ...split.byEpisodeKey, ...split.byAudioHash };
   },
 
-  async loadCachedAdTimestampsSplit(): Promise<{
-    byEpisodeKey: Record<string, NoteAdSegment[]>;
-    byAudioHash: Record<string, NoteAdSegment[]>;
-    possibleByEpisodeKey: Record<string, NoteAdSegment[]>;
-    possibleByAudioHash: Record<string, NoteAdSegment[]>;
-  }> {
-    const db = await getNotesDb();
-    const rows = await db.getAllAsync<{
-      cache_key: string;
-      key_type: string;
-      ad_segments_json: string;
-      possible_ad_segments_json?: string;
-    }>('SELECT cache_key, key_type, ad_segments_json, possible_ad_segments_json FROM ad_timestamps_cache');
-    const byEpisodeKey: Record<string, NoteAdSegment[]> = {};
-    const byAudioHash: Record<string, NoteAdSegment[]> = {};
-    const possibleByEpisodeKey: Record<string, NoteAdSegment[]> = {};
-    const possibleByAudioHash: Record<string, NoteAdSegment[]> = {};
-    for (const row of rows) {
-      const parsed = normalizeAdSegments(safeJsonParse<unknown>(row.ad_segments_json, []));
-      const parsedPossible = normalizeAdSegments(
-        safeJsonParse<unknown>(row.possible_ad_segments_json, [])
-      );
-      if (row.key_type === 'audioHash' && isValidAudioHash(row.cache_key)) {
-        // Key presence (EVEN for `[]`) marks a verified exact-audio server match!
-        byAudioHash[row.cache_key] = parsed;
-        possibleByAudioHash[row.cache_key] = parsedPossible;
-      } else if (row.key_type === 'episodeKey' && isValidEpisodeKey(row.cache_key)) {
-        if (parsed.length > 0) byEpisodeKey[row.cache_key] = parsed;
-        if (parsedPossible.length > 0) possibleByEpisodeKey[row.cache_key] = parsedPossible;
-      }
-    }
-    return { byEpisodeKey, byAudioHash, possibleByEpisodeKey, possibleByAudioHash };
+  async loadCachedAdTimestampsSplit(): Promise<CachedAdTimestamps> {
+    return selectCachedAdTimestamps(await getNotesDb());
   },
 
   async saveCachedAdSegments(params: {
@@ -1275,6 +1248,7 @@ export const NotesStorage = {
     matchType?: 'audioHash' | 'episodeKey';
     adSegments: NoteAdSegment[];
     possibleAdSegments?: NoteAdSegment[];
+    durationSec?: number;
     updatedAt?: number;
   }): Promise<void> {
     const normalized = normalizeAdSegments(params.adSegments);
@@ -1296,22 +1270,23 @@ export const NotesStorage = {
     if (entries.length === 0) return;
 
     const now = params.updatedAt ?? Date.now();
-    const serialized = JSON.stringify(normalized);
-    const serializedPossible = JSON.stringify(normalizedPossible);
+    const durationSec =
+      typeof params.durationSec === 'number' &&
+      Number.isFinite(params.durationSec) &&
+      params.durationSec > 0
+        ? params.durationSec
+        : null;
 
     await runSerialized(async () => {
       const db = await getNotesDb();
       for (const entry of entries) {
-        await db.runAsync(
-          `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(cache_key) DO UPDATE SET
-             key_type = excluded.key_type,
-             ad_segments_json = excluded.ad_segments_json,
-             possible_ad_segments_json = excluded.possible_ad_segments_json,
-             updated_at = excluded.updated_at`,
-          [entry.key, entry.type, serialized, serializedPossible, now]
-        );
+        await upsertAdTimestampsRow(db, {
+          ...entry,
+          adSegments: normalized,
+          possibleAdSegments: normalizedPossible,
+          durationSec,
+          updatedAt: now,
+        });
       }
     });
   },

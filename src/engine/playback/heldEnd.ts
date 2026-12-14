@@ -7,7 +7,8 @@
  * also after the player was cleared (a refused play, a failed load). Unlike a pending start,
  * playing on never releases it: only a listener seek, Mark Unplayed or a new play of that
  * episode does. A seek from the lock screen or CarPlay reaches the player, not the store, so a
- * status that jumped from where the last one led counts as one (`heldEndAfterStatus`).
+ * status that jumped from where the last one led counts as one (`heldEndAfterStatus`); Smart
+ * Skip reads such a jump back as the listener's rewind (`rewoundOutsideApp`).
  * Zero React Native / Expo imports so the rule stays unit-testable in Node.
  */
 
@@ -15,6 +16,13 @@ import { AUDIO_MAX_SPEED } from '../../models/types';
 
 /** A status this far from where the last one led is a seek, not the player's jitter. */
 export const HELD_END_JUMP_MS = 5_000;
+
+/**
+ * A status this far from where playback should be means the native player was seeked directly
+ * (the audio controller's jump check, and Smart Skip's rewind check). Below a 5 s remote skip
+ * back, less what 2x plays between two statuses; above the player's jitter.
+ */
+export const POSITION_JUMP_MS = 2_000;
 
 /**
  * How long an app seek may take to land. A rewind on a weak stream can take many seconds (one
@@ -105,6 +113,17 @@ export function heldEndAfterStatus(
   if (held === null || held.episodeId !== status.episodeId) return held;
   if (last !== null && jumped(status.positionMs, last, nowMs, appSeekMs)) return null;
   return status.durationMs > held.endMs ? { ...held, endMs: status.durationMs } : held;
+}
+
+/**
+ * A status more than `POSITION_JUMP_MS` behind the last one (or the app's last seek, which
+ * moves that baseline), and not where the app itself last seeked: the listener rewound outside
+ * the app (lock screen, CarPlay, headphones). Playback never moves back on its own.
+ */
+export function rewoundOutsideApp(positionMs: number, last: LastStatus | null, appSeekMs: number | null): boolean {
+  if (last === null) return false;
+  const atAppSeek = appSeekMs !== null && Math.abs(positionMs - appSeekMs) <= HELD_END_JUMP_MS;
+  return last.positionMs - positionMs > POSITION_JUMP_MS && !atAppSeek;
 }
 
 function jumped(positionMs: number, last: LastStatus, nowMs: number, appSeekMs: number | null): boolean {

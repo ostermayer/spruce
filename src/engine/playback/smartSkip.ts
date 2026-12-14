@@ -447,9 +447,13 @@ export function resolveEpisodeAdSegments(params: {
   possibleAiSegments?: SmartSkipRawSegment[];
   chapters?: Chapter[];
   transcript?: SmartSkipTranscriptCue[];
+  /** Bound for AI and transcript ad times; 0 when unknown (unbounded). */
   durationSec: number;
+  /** Where an open last sponsor chapter ends; defaults to `durationSec`. */
+  chapterEndSec?: number;
 }): ResolvedEpisodeAdSegments {
   const { aiSegments, possibleAiSegments, chapters, transcript, durationSec } = params;
+  const chapterEndSec = params.chapterEndSec ?? durationSec;
   const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec);
   const candidates: SmartSkipSegment[] = [];
 
@@ -472,7 +476,7 @@ export function resolveEpisodeAdSegments(params: {
   }
 
   if (Array.isArray(chapters) && chapters.length > 0) {
-    candidates.push(...detectSponsorChapters(chapters, durationSec));
+    candidates.push(...detectSponsorChapters(chapters, chapterEndSec));
   }
 
   // Run on-device transcript scanner as fallback (or to catch segments missed when no AI segments exist)
@@ -568,9 +572,28 @@ export function findSmartSkipTarget(
   return null;
 }
 
+const NO_KEYS: ReadonlySet<string> = new Set();
+
 /**
- * Finds any ad segment containing `positionSec` (used when a user manually seeks backward
- * into an ad so we mark it dismissed and never loop-skip them out of a promo code).
+ * An ad auto-skip would take at `positionSec` that the listener rewound into: auto-skip leaves
+ * it to them, so auto mode offers its Skip Ad button, until they skip or dismiss it.
+ */
+export function findRewoundAdSegment(
+  positionSec: number,
+  segments: SmartSkipSegment[],
+  rewoundRanges: readonly SmartSkipDismissedRange[],
+  dismissedKeys: ReadonlySet<string>,
+  dismissedRanges: readonly SmartSkipDismissedRange[]
+): SmartSkipSegment | null {
+  if (rewoundRanges.length === 0) return null;
+  const seg = findActiveManualAdSegment(positionSec, segments);
+  if (!seg || !isSmartSkipSegmentDismissed(seg, NO_KEYS, rewoundRanges)) return null;
+  return isSmartSkipSegmentDismissed(seg, dismissedKeys, dismissedRanges) ? null : seg;
+}
+
+/**
+ * Finds any ad segment containing `positionSec` (used when a user seeks backward into an ad,
+ * so auto-skip never loop-skips them out of a promo code).
  */
 export function findContainingAdSegment(
   positionSec: number,
@@ -624,4 +647,126 @@ export function resolveExactAudioHash(params: {
 }): string | undefined {
   if (!params.playingLocalFile) return undefined;
   return params.hashByEpisodeId || params.hashByEpisodeKey;
+}
+
+/** Max duration difference (seconds) for episode-level fallback ad times to auto-skip. */
+export const EPISODE_AD_DURATION_TOLERANCE_SEC = 2;
+
+/**
+ * Episode-level (fallback) ad timestamps were detected on one cut of an episode. Auto-skip
+ * may use them only when the playing file's measured length is known and within 2 s of that
+ * cut's `durationSec`. Unknown stream/file length or unknown source length counts as not
+ * matching so those segments appear only as the manual "Skip Ad" button.
+ */
+export function doesEpisodeAdDurationMatch(
+  playingDurationSec: number | undefined | null,
+  sourceDurationSec: number | undefined | null,
+  toleranceSec = EPISODE_AD_DURATION_TOLERANCE_SEC
+): boolean {
+  if (
+    typeof playingDurationSec !== 'number' ||
+    !Number.isFinite(playingDurationSec) ||
+    playingDurationSec <= 0
+  ) {
+    return false;
+  }
+  if (
+    typeof sourceDurationSec !== 'number' ||
+    !Number.isFinite(sourceDurationSec) ||
+    sourceDurationSec <= 0
+  ) {
+    return false;
+  }
+  return Math.abs(playingDurationSec - sourceDurationSec) <= toleranceSec;
+}
+
+export interface EpisodeFallbackAdInput {
+  /** Measured length of the playing file/stream in seconds; omit/0 when unknown. */
+  playingDurationSec?: number | null;
+  /**
+   * Bound for AI and transcript ad times: the playing file's measured length, 0 when unknown
+   * (unbounded). Never the feed's: the server already bounded them by the length of its cut.
+   */
+  clampDurationSec: number;
+  /**
+   * Where an open last sponsor chapter ends. Chapters are the feed's own times, so this may be
+   * the feed's length. Defaults to `clampDurationSec`.
+   */
+  chapterEndSec?: number;
+  cachedAdSegments?: SmartSkipRawSegment[];
+  cachedPossibleAdSegments?: SmartSkipRawSegment[];
+  /** Server-measured length of the cut `cachedAdSegments` came from. */
+  cachedDurationSec?: number | null;
+  noteAdSegments?: SmartSkipRawSegment[];
+  notePossibleAdSegments?: SmartSkipRawSegment[];
+  /** Server-measured length of the cut `noteAdSegments` and `transcript` came from. */
+  noteDurationSec?: number | null;
+  chapters?: Chapter[];
+  transcript?: SmartSkipTranscriptCue[];
+}
+
+function isConfirmedAiSegment(seg: SmartSkipRawSegment): boolean {
+  const conf = typeof seg.confidence === 'number' ? seg.confidence : 0.9;
+  return Number.isFinite(conf) && conf >= MIN_AI_CONFIDENCE;
+}
+
+interface FallbackSplit {
+  autoAi: SmartSkipRawSegment[];
+  manualPossible: SmartSkipRawSegment[];
+}
+
+/** One source's ad times: auto-skip on a matching length, else its confirmed ones on the button. */
+function splitByLengthMatch(
+  segments: SmartSkipRawSegment[] | undefined,
+  possibleSegments: SmartSkipRawSegment[] | undefined,
+  matches: boolean,
+  out: FallbackSplit
+): void {
+  if (Array.isArray(segments) && segments.length > 0) {
+    if (matches) out.autoAi.push(...segments);
+    else out.manualPossible.push(...segments.filter(isConfirmedAiSegment));
+  }
+  if (Array.isArray(possibleSegments)) out.manualPossible.push(...possibleSegments);
+}
+
+/**
+ * Sponsor reads in the note's transcript, for the manual button when its length does not match.
+ * Scanned as before 1.0.3: only when no AI ad and no sponsor chapter was found.
+ */
+function transcriptReadsForButton(params: EpisodeFallbackAdInput): SmartSkipSegment[] {
+  const { transcript, chapters, clampDurationSec } = params;
+  if (!Array.isArray(transcript) || transcript.length === 0) return [];
+  const aiAds = [...(params.cachedAdSegments ?? []), ...(params.noteAdSegments ?? [])];
+  if (aiAds.some(isConfirmedAiSegment)) return [];
+  const chapterEndSec = params.chapterEndSec ?? clampDurationSec;
+  if (detectSponsorChapters(chapters ?? [], chapterEndSec).length > 0) return [];
+  return detectSponsorTranscriptSegments(transcript, clampDurationSec);
+}
+
+/**
+ * Resolves ad segments when no exact `audioHash` match exists. Episode-level AI segments
+ * stay in `autoSkip` only when their source `durationSec` matches `playingDurationSec` within
+ * 2 s; otherwise they move to `possible` (manual "Skip Ad" button only). Chapters belong to
+ * the episode itself and resolve normally.
+ */
+export function resolveFallbackEpisodeAdSegments(
+  params: EpisodeFallbackAdInput
+): ResolvedEpisodeAdSegments {
+  const out: FallbackSplit = { autoAi: [], manualPossible: [] };
+  const { playingDurationSec } = params;
+  const cachedMatches = doesEpisodeAdDurationMatch(playingDurationSec, params.cachedDurationSec);
+  splitByLengthMatch(params.cachedAdSegments, params.cachedPossibleAdSegments, cachedMatches, out);
+  const noteMatches = doesEpisodeAdDurationMatch(playingDurationSec, params.noteDurationSec);
+  splitByLengthMatch(params.noteAdSegments, params.notePossibleAdSegments, noteMatches, out);
+  // Transcript cues share the note's cut: scanned for auto-skip only on its length.
+  if (!noteMatches) out.manualPossible.push(...transcriptReadsForButton(params));
+
+  return resolveEpisodeAdSegments({
+    aiSegments: out.autoAi.length > 0 ? out.autoAi : undefined,
+    possibleAiSegments: out.manualPossible.length > 0 ? out.manualPossible : undefined,
+    chapters: params.chapters,
+    transcript: noteMatches ? params.transcript : undefined,
+    durationSec: params.clampDurationSec,
+    chapterEndSec: params.chapterEndSec,
+  });
 }

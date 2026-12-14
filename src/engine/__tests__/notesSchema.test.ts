@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
+import { selectCachedAdTimestamps, upsertAdTimestampsRow } from '../notes/adTimestampRows';
 import { EpisodeNote } from '../notes/notesModel';
 import {
   deletePersonalNoteRow,
@@ -133,8 +134,10 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 7);
+    assert.equal(NOTES_SCHEMA_VERSION, 9);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
+    const adCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
+    assert.ok(adCols.includes('duration_sec'));
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
     assert.deepEqual(tables.sort(), ['ad_timestamps_cache', 'credit_topups', 'episode_notes', 'notes_kv', 'personal_notes']);
   });
@@ -243,6 +246,7 @@ describe('Notes database: schema and migrations', () => {
     assert.ok(personalCols.includes('is_private_feed'));
     const adCacheCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
     assert.ok(adCacheCols.includes('possible_ad_segments_json'));
+    assert.ok(adCacheCols.includes('duration_sec'));
 
     await upsertPersonalNoteRow(db, {
       episodeKey: KEY(2),
@@ -300,6 +304,7 @@ function fullNote(overrides: Partial<EpisodeNote> = {}): EpisodeNote {
     tags: ['tag'],
     transcript: [{ startSec: 0, endSec: 4, speaker: 'Host', text: 'Hi' }],
     adSegments: [{ startSec: 60, endSec: 120, sponsor: 'Sponsor', confidence: 0.9, source: 'ai' }],
+    measuredDurationSec: 3645.25,
     notesMarkdown: '# Notes',
     localMdFilename: 'episode-9.md',
     costMicros: 25_000,
@@ -402,6 +407,57 @@ describe('Notes database: rows', () => {
     assert.equal(loaded.updatedAt, 2_000_000_000_000, 'updated_at stays monotonically non-decreasing');
   });
 
+  it('schema step 8 adds nullable duration_sec to ad_timestamps_cache from v7 without losing rows', async () => {
+    const raw = legacyDatabase(5);
+    insertLegacyRows(raw, 5);
+    raw.exec(`
+      CREATE TABLE personal_notes (
+        episode_key TEXT PRIMARY KEY NOT NULL,
+        markdown TEXT NOT NULL,
+        podcast_title TEXT NOT NULL,
+        episode_title TEXT NOT NULL,
+        feed_url TEXT,
+        artwork_url TEXT,
+        published_at INTEGER NOT NULL DEFAULT 0,
+        episode_id TEXT,
+        podcast_id TEXT,
+        is_private_feed INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE credit_topups (
+        id TEXT PRIMARY KEY NOT NULL,
+        amount_micros INTEGER NOT NULL,
+        method TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      ALTER TABLE ad_timestamps_cache ADD COLUMN possible_ad_segments_json TEXT NOT NULL DEFAULT '[]';
+      INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
+      VALUES ('${KEY(3)}', 'episodeKey', '[{"startSec":60,"endSec":100,"confidence":0.9}]', '[]', 1700000000000);
+      PRAGMA user_version = 7;
+    `);
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
+
+    const row = raw
+      .prepare('SELECT cache_key, duration_sec FROM ad_timestamps_cache WHERE cache_key = ?')
+      .get(KEY(3)) as { cache_key: string; duration_sec: number | null };
+    assert.equal(row.cache_key, KEY(3));
+    assert.equal(row.duration_sec, null);
+
+    raw
+      .prepare(
+        `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, duration_sec, updated_at)
+         VALUES (?, 'episodeKey', '[]', '[]', ?, ?)`
+      )
+      .run(KEY(4), 3612.5, 1_700_000_000_001);
+    const saved = raw
+      .prepare('SELECT duration_sec FROM ad_timestamps_cache WHERE cache_key = ?')
+      .get(KEY(4)) as { duration_sec: number };
+    assert.equal(saved.duration_sec, 3612.5);
+  });
+
   it('throws if personal_notes upsert modifies zero rows', async () => {
     const fakeDb: NotesDatabase = {
       execAsync: async () => {},
@@ -421,5 +477,139 @@ describe('Notes database: rows', () => {
       }),
       /Failed to persist personal note/
     );
+  });
+});
+
+/** A schema-7 database as 1.0.2 left it: every table, no ad-time lengths. */
+function v7Database(): DatabaseSync {
+  const raw = legacyDatabase(5);
+  insertLegacyRows(raw, 5);
+  raw.exec(`
+    CREATE TABLE personal_notes (
+      episode_key TEXT PRIMARY KEY NOT NULL, markdown TEXT NOT NULL, podcast_title TEXT NOT NULL,
+      episode_title TEXT NOT NULL, feed_url TEXT, artwork_url TEXT, published_at INTEGER NOT NULL DEFAULT 0,
+      episode_id TEXT, podcast_id TEXT, is_private_feed INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE credit_topups (
+      id TEXT PRIMARY KEY NOT NULL, amount_micros INTEGER NOT NULL, method TEXT NOT NULL, created_at INTEGER NOT NULL
+    );
+    ALTER TABLE ad_timestamps_cache ADD COLUMN possible_ad_segments_json TEXT NOT NULL DEFAULT '[]';
+    PRAGMA user_version = 7;
+  `);
+  return raw;
+}
+
+/** 1.0.2's ad-time write: it knows no length, and leaves the one stored. */
+function legacyAdTimesWrite(raw: DatabaseSync, key: string, segmentsJson: string, updatedAt: number): void {
+  raw
+    .prepare(
+      `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
+       VALUES (?, 'episodeKey', ?, '[]', ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         key_type = excluded.key_type,
+         ad_segments_json = excluded.ad_segments_json,
+         possible_ad_segments_json = excluded.possible_ad_segments_json,
+         updated_at = excluded.updated_at`
+    )
+    .run(key, segmentsJson, updatedAt);
+}
+
+const LATER_CUT_ADS = '[{"startSec":300,"endSec":345,"confidence":0.95}]';
+
+describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F13)', () => {
+  it('a first launch stopped before its version was written gets every column on the next launch (F13)', async () => {
+    const raw = v7Database();
+    raw.exec('PRAGMA user_version = 0;');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
+    const fresh = new DatabaseSync(':memory:');
+    await migrateNotesDatabase(nodeNotesDatabase(fresh));
+    assert.deepEqual(columnsOf(raw), columnsOf(fresh));
+    const adCols = (table: DatabaseSync) =>
+      (table.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name).sort();
+    assert.deepEqual(adCols(raw), adCols(fresh));
+    assert.equal((await selectAllNotes(db)).length, 4);
+  });
+
+  it('a schema-8 database from the first 1.0.3 build gets the later columns, keeping its rows (round 2: Astra F1, DeepSeek F1)', async () => {
+    const raw = v7Database();
+    raw.exec(`
+      ALTER TABLE ad_timestamps_cache ADD COLUMN duration_sec REAL;
+      INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, duration_sec, updated_at)
+      VALUES ('${KEY(6)}', 'episodeKey', '[{"startSec":60,"endSec":100,"confidence":0.9}]', '[]', 3600, 1700000000000);
+      PRAGMA user_version = 8;
+    `);
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
+    const fresh = new DatabaseSync(':memory:');
+    await migrateNotesDatabase(nodeNotesDatabase(fresh));
+    assert.deepEqual(columnsOf(raw), columnsOf(fresh));
+    const adCols = (table: DatabaseSync) =>
+      (table.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name).sort();
+    assert.deepEqual(adCols(raw), adCols(fresh));
+
+    assert.equal((await selectAllNotes(db)).length, 4);
+    await upsertNoteRow(db, fullNote());
+    assert.equal((await selectNote(db, KEY(9)))?.measuredDurationSec, 3645.25);
+    const cached = await selectCachedAdTimestamps(db);
+    assert.equal(cached.byEpisodeKey[KEY(6)]?.length, 1);
+    // That build stamped no length: unknown, so its ads stay manual.
+    assert.equal(cached.durationSecByEpisodeKey[KEY(6)], undefined);
+  });
+
+  it('a length 1.0.2 cannot see is dropped when 1.0.2 replaces the ad times (F12)', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    const ad = { startSec: 120, endSec: 165, confidence: 0.95, source: 'ai' as const };
+    await upsertAdTimestampsRow(db, {
+      key: KEY(5),
+      type: 'episodeKey',
+      adSegments: [ad],
+      possibleAdSegments: [],
+      durationSec: 3600,
+      updatedAt: 1_700_000_000_000,
+    });
+    assert.equal((await selectCachedAdTimestamps(db)).durationSecByEpisodeKey[KEY(5)], 3600);
+
+    legacyAdTimesWrite(raw, KEY(5), LATER_CUT_ADS, 1_700_000_500_000);
+    const cached = await selectCachedAdTimestamps(db);
+    assert.equal(cached.byEpisodeKey[KEY(5)]?.[0].startSec, 300);
+    assert.equal(cached.durationSecByEpisodeKey[KEY(5)], undefined);
+  });
+
+  it("a note's measured length is dropped when 1.0.2 rewrites the note (F12)", async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    await upsertNoteRow(db, fullNote());
+    assert.equal((await selectNote(db, KEY(9)))?.measuredDurationSec, 3645.25);
+
+    raw
+      .prepare('UPDATE episode_notes SET ad_segments_json = ?, updated_at = ? WHERE id = ?')
+      .run(LATER_CUT_ADS, 1_700_000_900_000, KEY(9));
+    const note = await selectNote(db, KEY(9));
+    assert.equal(note?.adSegments?.[0].startSec, 300);
+    assert.equal(note?.measuredDurationSec, undefined);
+  });
+
+  it("a note keeps its possible ads in its own row, until 1.0.2 rewrites the note (round 2: Astra F3)", async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    const possible = { startSec: 195, endSec: 255, confidence: 0.6 };
+    await upsertNoteRow(db, fullNote({ possibleAdSegments: [possible] }));
+    assert.deepEqual((await selectNote(db, KEY(9)))?.possibleAdSegments, [possible]);
+    // A note without a measured length keeps its possible ads too.
+    await upsertNoteRow(db, fullNote({ measuredDurationSec: undefined, possibleAdSegments: [possible] }));
+    assert.deepEqual((await selectNote(db, KEY(9)))?.possibleAdSegments, [possible]);
+
+    raw
+      .prepare('UPDATE episode_notes SET ad_segments_json = ?, updated_at = ? WHERE id = ?')
+      .run(LATER_CUT_ADS, 1_700_000_900_000, KEY(9));
+    assert.equal((await selectNote(db, KEY(9)))?.possibleAdSegments, undefined);
   });
 });

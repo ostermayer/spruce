@@ -164,6 +164,7 @@ import {
   heldEndAfterStatus,
   LastStatus,
   positionToSave,
+  rewoundOutsideApp,
 } from '../engine/playback/heldEnd';
 import {
   compactRunIds,
@@ -280,15 +281,17 @@ import {
   PlaybackStatusCallbackPayload,
 } from '../engine/playback/audioController';
 import {
+  doesEpisodeAdDurationMatch,
   findActiveManualAdSegment,
   findContainingAdSegment,
+  findRewoundAdSegment,
   findSmartSkipTarget,
   isSmartSkipSegmentDismissed,
   resolveEpisodeAdSegments,
   resolveExactAudioHash,
+  resolveFallbackEpisodeAdSegments,
   SmartSkipDismissedRange,
   SmartSkipNotice,
-  SmartSkipRawSegment,
   SmartSkipSegment,
 } from '../engine/playback/smartSkip';
 import {
@@ -1002,6 +1005,13 @@ let notesListenLastTickAt = 0;
 let smartSkipEpisodeId: string | null = null;
 const dismissedSmartSkipKeys = new Set<string>();
 let dismissedSmartSkipRanges: SmartSkipDismissedRange[] = [];
+/** Ads of this episode the listener rewound into: auto-skip passes over them, the button stays. */
+let rewoundSmartSkipRanges: SmartSkipDismissedRange[] = [];
+/**
+ * Ads of this episode auto-skip took: never taken again, yet, unlike a dismissed ad (the
+ * listener's Skip Ad or Undo), one the listener rewinds into offers its Skip Ad button.
+ */
+let autoSkippedSmartSkipRanges: SmartSkipDismissedRange[] = [];
 let smartSkipCacheKey = '';
 let smartSkipLastExactAdRef: unknown = null;
 let smartSkipLastExactPossibleAdRef: unknown = null;
@@ -1083,6 +1093,8 @@ let queueEditLog: QueueEditLog = EMPTY_QUEUE_EDIT_LOG;
 const wifiBypassEpisodeIds = new Set<string>();
 let lastListenerBlock: NetworkBlockKind | null = null;
 let activeSourceLocalGen = 0;
+let activeMeasuredDurationGen = 0;
+let activeMeasuredDurationMs = 0;
 let skipIntroCheckGen = 0;
 let skipIntroCheckStartMs = 0;
 let lastStatusPlaying = false;
@@ -2826,10 +2838,45 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
   };
 
+  /**
+   * The playing file's own length, as this status measured it. A status without one (a stream
+   * that lost it, an error) makes it unknown again: fallback ads then wait for the next measure.
+   */
+  const recordMeasuredDuration = (status: {
+    generation: number;
+    isLoaded: boolean;
+    error?: unknown;
+    durationMs: number;
+  }) => {
+    const measured = status.isLoaded && !status.error && Number.isFinite(status.durationMs);
+    activeMeasuredDurationGen = status.generation;
+    activeMeasuredDurationMs = measured && status.durationMs > 0 ? status.durationMs : 0;
+  };
+
+  /**
+   * The length the player measured for `episodeId`'s file playing now; 0 when unknown. Ad times
+   * and the seeks past them are bounded by it alone: never by the feed's length, which may be
+   * shorter than the server's cut the ad times came from.
+   */
+  const playerMeasuredDurationMs = (episodeId: string): number =>
+    get().playback.currentEpisodeId === episodeId &&
+    activeMeasuredDurationGen !== 0 &&
+    activeMeasuredDurationGen === activePlaybackGen
+      ? activeMeasuredDurationMs
+      : 0;
+
+  /** A Smart Skip seek target: an ad's end, bounded only by the measured length. */
+  const adSkipTargetMs = (episodeId: string, endSec: number): number => {
+    const rawTargetMs = Math.round(endSec * 1000);
+    const measuredMs = playerMeasuredDurationMs(episodeId);
+    return measuredMs > 0 ? Math.min(measuredMs, rawTargetMs) : rawTargetMs;
+  };
+
+  /** `chapterEndMs`: the player's length or the feed's; it ends an open last sponsor chapter only. */
   const getSmartSkipSegmentsForEpisode = (
     episode: Episode,
     podcast: Podcast | undefined,
-    effectiveDurationMs: number
+    chapterEndMs: number
   ): SmartSkipSegment[] => {
     const notesState = usePineNotesStore.getState();
     // Hashed once per episode; an Archive copy finds its note under its archive key.
@@ -2858,13 +2905,25 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       : undefined;
     const cachedAdSegs = notesState.adSegmentsByKey[epKey];
     const cachedPossibleAdSegs = notesState.possibleAdSegmentsByKey[epKey];
+    const cachedDurationSec = notesState.adDurationSecByKey[epKey];
     const matchingNote =
       notesState.notesByKey[epKey] ??
       notesState.notes.find((n) => n.episodeId && n.episodeId === episode.id);
     const noteAdSegs = matchingNote?.adSegments;
     const notePossibleAdSegs = matchingNote?.possibleAdSegments;
-    const durationSec = Math.round(effectiveDurationMs / 1000);
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${durationSec}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    // The server's measurement of the note's cut; the feed's `durationSec` never authorizes skips.
+    const noteDurationSec = matchingNote?.measuredDurationSec;
+    // Measured length of the playing audio only (RSS metadata never authorizes fallback auto-skip).
+    const measuredDurationMs = playerMeasuredDurationMs(episode.id);
+    const playingDurationSec = measuredDurationMs > 0 ? measuredDurationMs / 1000 : undefined;
+    // 0 is unbounded: the server bounded the ad times by its own cut's length when saved.
+    const adBoundSec = measuredDurationMs / 1000;
+    const chapterEndSec = Math.round(chapterEndMs / 1000);
+    // The match decisions, from unrounded lengths: a rounded length could keep a stale match.
+    const lengthMatches = [cachedDurationSec, noteDurationSec]
+      .map((source) => (doesEpisodeAdDurationMatch(playingDurationSec, source) ? 1 : 0))
+      .join('');
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
       exactAdSegs === smartSkipLastExactAdRef &&
@@ -2886,7 +2945,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const resolved = resolveEpisodeAdSegments({
           aiSegments: hasExactAuto ? exactAdSegs : undefined,
           possibleAiSegments: hasExactPossible ? exactPossibleAdSegs : undefined,
-          durationSec: effectiveDurationMs / 1000,
+          durationSec: adBoundSec,
         });
         smartSkipCachedSegments = resolved.autoSkip;
         smartSkipCachedPossibleSegments = resolved.possible;
@@ -2895,28 +2954,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         smartSkipCachedPossibleSegments = [];
       }
     } else {
-      const aiSegments: SmartSkipRawSegment[] = [];
-      if (Array.isArray(cachedAdSegs) && cachedAdSegs.length > 0) {
-        aiSegments.push(...cachedAdSegs);
-      }
-      if (Array.isArray(noteAdSegs) && noteAdSegs.length > 0) {
-        aiSegments.push(...noteAdSegs);
-      }
-
-      const possibleAiSegments: SmartSkipRawSegment[] = [];
-      if (Array.isArray(cachedPossibleAdSegs) && cachedPossibleAdSegs.length > 0) {
-        possibleAiSegments.push(...cachedPossibleAdSegs);
-      }
-      if (Array.isArray(notePossibleAdSegs) && notePossibleAdSegs.length > 0) {
-        possibleAiSegments.push(...notePossibleAdSegs);
-      }
-
-      const resolved = resolveEpisodeAdSegments({
-        aiSegments: aiSegments.length > 0 ? aiSegments : undefined,
-        possibleAiSegments: possibleAiSegments.length > 0 ? possibleAiSegments : undefined,
+      const resolved = resolveFallbackEpisodeAdSegments({
+        playingDurationSec,
+        clampDurationSec: adBoundSec,
+        chapterEndSec: chapterEndMs / 1000,
+        cachedAdSegments: cachedAdSegs,
+        cachedPossibleAdSegments: cachedPossibleAdSegs,
+        cachedDurationSec,
+        noteAdSegments: noteAdSegs,
+        notePossibleAdSegments: notePossibleAdSegs,
+        noteDurationSec,
         chapters: episode.chapters,
         transcript: matchingNote?.transcript,
-        durationSec: effectiveDurationMs / 1000,
       });
       smartSkipCachedSegments = resolved.autoSkip;
       smartSkipCachedPossibleSegments = resolved.possible;
@@ -2942,6 +2991,142 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       return null;
     }
     return seg;
+  };
+
+  /**
+   * A rewind that landed in an ad, from any source: the listener went back to hear it. Auto-skip
+   * passes over that ad from now on, also once a later length makes it automatic; its Skip Ad
+   * button stays.
+   */
+  const markRewoundAd = (posSec: number, segments: SmartSkipSegment[]) => {
+    const seg =
+      findContainingAdSegment(posSec, segments) ??
+      findContainingAdSegment(posSec, smartSkipCachedPossibleSegments);
+    if (seg) rewoundSmartSkipRanges.push({ startSec: seg.startSec, endSec: seg.endSec });
+  };
+
+  /** What auto-skip passes over: dismissed ads, ads it took already, and ads the listener rewound into. */
+  const autoSkipPassedRanges = (): readonly SmartSkipDismissedRange[] => [
+    ...dismissedSmartSkipRanges,
+    ...autoSkippedSmartSkipRanges,
+    ...rewoundSmartSkipRanges,
+  ];
+
+  /**
+   * The ad for the possible-ad Skip Ad button: a possible ad, or in auto mode an automatic one
+   * the listener rewound into (manual mode's own button already offers every automatic ad).
+   */
+  const findPossibleButtonAd = (
+    posSec: number,
+    segments: SmartSkipSegment[],
+    mode: SmartSkipMode
+  ): SmartSkipSegment | null =>
+    findActivePossibleAdSegment(posSec, smartSkipCachedPossibleSegments) ??
+    (mode === 'auto'
+      ? findRewoundAdSegment(
+          posSec,
+          segments,
+          rewoundSmartSkipRanges,
+          dismissedSmartSkipKeys,
+          dismissedSmartSkipRanges
+        )
+      : null);
+
+  /**
+   * How far a seek may go: the length the player measured; else the feed's (or the one a status
+   * gave earlier). A Smart Skip seek past an ad passes the feed's: the server's cut the ad came
+   * from may be longer than the feed says.
+   */
+  const seekLimitMs = (episodeId: string, knownDurationMs: number, pastFeedEnd: boolean): number => {
+    const measuredMs = playerMeasuredDurationMs(episodeId);
+    if (measuredMs > 0) return measuredMs;
+    return !pastFeedEnd && knownDurationMs > 0 ? knownDurationMs : Number.MAX_SAFE_INTEGER;
+  };
+
+  /** `seekToMs`; `pastFeedEnd` for a Smart Skip seek to an ad's end (`seekLimitMs`). */
+  const seekCurrentTo = async (positionMs: number, pastFeedEnd: boolean): Promise<void> => {
+    clipOpSeq++;
+    noteListenerAction();
+    const { playback, episodes, podcasts, settings } = get();
+    if (!playback.currentEpisodeId) return;
+    // The listener chose a place: it is saved from now on, even in a played stream.
+    if (heldEnd?.episodeId === playback.currentEpisodeId) heldEnd = null;
+    const livePos = getLivePlaybackPosition(playback);
+    const prevPosMs = livePos.positionMs;
+    const maxMs = seekLimitMs(playback.currentEpisodeId, livePos.durationMs, pastFeedEnd);
+    const clamped = Math.max(0, Math.min(maxMs, Math.round(positionMs)));
+    moveLiveMarker(clamped);
+    // A rewind from the lock screen after this seek (paused, no status between) counts from here.
+    if (lastStatus?.episodeId === playback.currentEpisodeId) {
+      lastStatus = { ...lastStatus, positionMs: clamped, atMs: Date.now() };
+    }
+    lastPersistedPosMs = clamped;
+    lastPosDbWriteAt = Date.now();
+
+    let nextActiveAdSegment: SmartSkipSegment | null = null;
+    let nextActivePossibleAdSegment: SmartSkipSegment | null = null;
+    if (playback.currentEpisodeId) {
+      const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
+      if (curEp) {
+        const curPod = podcasts.find((p) => p.id === curEp.podcastId);
+        const effectiveDur = livePos.durationMs || curEp.durationMs;
+        const segments = getSmartSkipSegmentsForEpisode(curEp, curPod, effectiveDur);
+        if (clamped < prevPosMs) markRewoundAd(clamped / 1000, segments);
+        const rules = resolveEffectivePlaybackRules(
+          curPod,
+          settings,
+          playback.activeMediaType
+        );
+        if (rules.smartSkipMode === 'manual') {
+          nextActiveAdSegment = findActiveManualAdSegment(clamped / 1000, segments);
+        }
+        if (rules.smartSkipMode !== 'off') {
+          nextActivePossibleAdSegment = findPossibleButtonAd(clamped / 1000, segments, rules.smartSkipMode);
+        }
+      }
+    }
+
+    set((s) => ({
+      playback: {
+        ...s.playback,
+        positionMs: clamped,
+        durationMs: livePos.durationMs,
+        clipEndMs: null,
+        activeAdSegment: nextActiveAdSegment,
+        activePossibleAdSegment: nextActivePossibleAdSegment,
+        ...(clamped < prevPosMs ? { lastSmartSkipNotice: null } : {}),
+      },
+    }));
+
+    // If silent stream-cache completed while streaming, switch cleanly to the local file on seek!
+    let switchedToLocal = false;
+    if (
+      pendingLocalSwitchEpisodeId === playback.currentEpisodeId &&
+      !isActiveSourceLocal() &&
+      !playback.usingAlternateMedia
+    ) {
+      const switchResult = await trySwitchCurrentToLocalFile(clamped, playback.isPlaying);
+      if (switchResult === 'superseded') return;
+      switchedToLocal = switchResult === 'switched';
+    }
+    if (!switchedToLocal) {
+      await seekPlayer(clamped);
+    }
+
+    if (playback.currentEpisodeId) {
+      const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
+      if (curEp && curEp.chapters.length > 0) {
+        const chIdx = getActiveChapterIndex(curEp.chapters, clamped);
+        lastChapterIdxForSleep = chIdx;
+        lastLiveChapterEpisodeId = curEp.id;
+        lastLiveChapterIdx = chIdx;
+      }
+      commitCurrentPositionToEpisodesList(
+        playback.currentEpisodeId,
+        clamped,
+        livePos.durationMs
+      );
+    }
   };
 
   /** Live balance of a credit key, or null when it cannot be checked right now. */
@@ -3044,10 +3229,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         rules.smartSkipMode === 'manual'
           ? findActiveManualAdSegment(posSec, segments)
           : null;
-      const activePossible = findActivePossibleAdSegment(
-        posSec,
-        smartSkipCachedPossibleSegments
-      );
+      const activePossible = findPossibleButtonAd(posSec, segments, rules.smartSkipMode);
       set((s) => ({
         playback: {
           ...s.playback,
@@ -3827,6 +4009,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
     const effectiveDuration =
       status.durationMs > 0 ? status.durationMs : ep.durationMs;
+    recordMeasuredDuration(rawStatus);
 
     const now = Date.now();
     const isForeground = isAppForegroundActive();
@@ -3844,6 +4027,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // A seek from the lock screen or CarPlay never passed `seekToMs`: a jump ends a held end,
     // and the new place is saved at once (a rewind while paused gets no later save).
     const held = heldEnd;
+    let rewoundOutside = false;
     // Only a position the player measured lands an app seek or moves the hold: a status with
     // none (not loaded, failed, short of a pending start) stands in the seek target for it.
     if (rawStatus.isLoaded && !rawStatus.error && status.positionMs === rawStatus.positionMs) {
@@ -3851,6 +4035,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
       const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now, last);
       lastAppSeek = seekCheck.next;
+      rewoundOutside = rewoundOutsideApp(status.positionMs, last, seekCheck.appSeekMs);
       heldEnd = heldEndAfterStatus(held, status, last, now, seekCheck.appSeekMs);
       lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
     }
@@ -4249,9 +4434,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       smartSkipEpisodeId = ep.id;
       dismissedSmartSkipKeys.clear();
       dismissedSmartSkipRanges = [];
+      rewoundSmartSkipRanges = [];
+      autoSkippedSmartSkipRanges = [];
     }
 
     const posSec = status.positionMs / 1000;
+    // A rewind in the app passes `seekToMs`; one from the lock screen or CarPlay only shows here.
+    if (rewoundOutside) markRewoundAd(posSec, getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDuration));
     if (effectiveRules.smartSkipMode === 'auto') {
       if (state.playback.activeAdSegment !== null) {
         set((s) => ({
@@ -4270,17 +4459,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             posSec,
             segments,
             dismissedSmartSkipKeys,
-            dismissedSmartSkipRanges
+            autoSkipPassedRanges()
           );
           if (target) {
-            dismissedSmartSkipKeys.add(target.key);
-            dismissedSmartSkipRanges.push({
-              startSec: target.startSec,
-              endSec: target.endSec,
-            });
-            const rawTargetMs = Math.round(target.endSec * 1000);
-            const targetMs =
-              effectiveDuration > 0 ? Math.min(effectiveDuration, rawTargetMs) : rawTargetMs;
+            autoSkippedSmartSkipRanges.push({ startSec: target.startSec, endSec: target.endSec });
+            const targetMs = adSkipTargetMs(ep.id, target.endSec);
             moveLiveMarker(targetMs);
             lastPersistedPosMs = targetMs;
             seekPlayer(targetMs).catch(() => {});
@@ -4309,10 +4492,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             return;
           }
         }
-        const possibleActive = findActivePossibleAdSegment(
-          posSec,
-          smartSkipCachedPossibleSegments
-        );
+        const possibleActive = findPossibleButtonAd(posSec, segments, 'auto');
         if (
           (state.playback.activePossibleAdSegment?.key ?? null) !==
           (possibleActive?.key ?? null)
@@ -7863,6 +8043,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       smartSkipEpisodeId = episode.id;
       dismissedSmartSkipKeys.clear();
       dismissedSmartSkipRanges = [];
+      rewoundSmartSkipRanges = [];
+      autoSkippedSmartSkipRanges = [];
       smartSkipCacheKey = '';
       smartSkipLastExactAdRef = null;
       smartSkipLastExactPossibleAdRef = null;
@@ -8291,98 +8473,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     },
 
-    seekToMs: async (positionMs) => {
-      clipOpSeq++;
-      noteListenerAction();
-      const { playback, episodes, podcasts, settings } = get();
-      if (!playback.currentEpisodeId) return;
-      // The listener chose a place: it is saved from now on, even in a played stream.
-      if (heldEnd?.episodeId === playback.currentEpisodeId) heldEnd = null;
-      const livePos = getLivePlaybackPosition(playback);
-      const prevPosMs = livePos.positionMs;
-      const maxMs = livePos.durationMs > 0 ? livePos.durationMs : Number.MAX_SAFE_INTEGER;
-      const clamped = Math.max(0, Math.min(maxMs, Math.round(positionMs)));
-      moveLiveMarker(clamped);
-      lastPersistedPosMs = clamped;
-      lastPosDbWriteAt = Date.now();
-
-      let nextActiveAdSegment: SmartSkipSegment | null = null;
-      let nextActivePossibleAdSegment: SmartSkipSegment | null = null;
-      if (playback.currentEpisodeId) {
-        const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
-        if (curEp) {
-          const curPod = podcasts.find((p) => p.id === curEp.podcastId);
-          const effectiveDur = livePos.durationMs || curEp.durationMs;
-          const segments = getSmartSkipSegmentsForEpisode(curEp, curPod, effectiveDur);
-          if (clamped < prevPosMs) {
-            const containing = findContainingAdSegment(clamped / 1000, segments);
-            if (containing) {
-              dismissedSmartSkipKeys.add(containing.key);
-              dismissedSmartSkipRanges.push({
-                startSec: containing.startSec,
-                endSec: containing.endSec,
-              });
-            }
-          }
-          const rules = resolveEffectivePlaybackRules(
-            curPod,
-            settings,
-            playback.activeMediaType
-          );
-          if (rules.smartSkipMode === 'manual') {
-            nextActiveAdSegment = findActiveManualAdSegment(clamped / 1000, segments);
-          }
-          if (rules.smartSkipMode !== 'off') {
-            nextActivePossibleAdSegment = findActivePossibleAdSegment(
-              clamped / 1000,
-              smartSkipCachedPossibleSegments
-            );
-          }
-        }
-      }
-
-      set((s) => ({
-        playback: {
-          ...s.playback,
-          positionMs: clamped,
-          durationMs: livePos.durationMs,
-          clipEndMs: null,
-          activeAdSegment: nextActiveAdSegment,
-          activePossibleAdSegment: nextActivePossibleAdSegment,
-          ...(clamped < prevPosMs ? { lastSmartSkipNotice: null } : {}),
-        },
-      }));
-
-      // If silent stream-cache completed while streaming, switch cleanly to the local file on seek!
-      let switchedToLocal = false;
-      if (
-        pendingLocalSwitchEpisodeId === playback.currentEpisodeId &&
-        !isActiveSourceLocal() &&
-        !playback.usingAlternateMedia
-      ) {
-        const switchResult = await trySwitchCurrentToLocalFile(clamped, playback.isPlaying);
-        if (switchResult === 'superseded') return;
-        switchedToLocal = switchResult === 'switched';
-      }
-      if (!switchedToLocal) {
-        await seekPlayer(clamped);
-      }
-
-      if (playback.currentEpisodeId) {
-        const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
-        if (curEp && curEp.chapters.length > 0) {
-          const chIdx = getActiveChapterIndex(curEp.chapters, clamped);
-          lastChapterIdxForSleep = chIdx;
-          lastLiveChapterEpisodeId = curEp.id;
-          lastLiveChapterIdx = chIdx;
-        }
-        commitCurrentPositionToEpisodesList(
-          playback.currentEpisodeId,
-          clamped,
-          livePos.durationMs
-        );
-      }
-    },
+    seekToMs: (positionMs) => seekCurrentTo(positionMs, false),
 
     skipForward: async () => {
       const state = get();
@@ -8619,9 +8710,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         startSec: target.startSec,
         endSec: target.endSec,
       });
-      const rawTargetMs = Math.round(target.endSec * 1000);
-      const targetMs =
-        effectiveDur > 0 ? Math.min(effectiveDur, rawTargetMs) : rawTargetMs;
+      const targetMs = adSkipTargetMs(ep.id, target.endSec);
       const savedSec = Math.max(1, Math.round(target.endSec - posSec));
 
       set((s) => ({
@@ -8638,7 +8727,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           },
         },
       }));
-      await get().seekToMs(targetMs);
+      await seekCurrentTo(targetMs, true);
       recordLog(
         'info',
         'SmartSkip',
@@ -8654,12 +8743,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const livePos = getLivePlaybackPosition(state.playback);
       const effectiveDur = livePos.durationMs || ep.durationMs;
       const posSec = livePos.positionMs / 1000;
-      getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDur);
+      const segments = getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDur);
+      const mode = resolveEffectivePlaybackRules(podcast, state.settings, state.playback.activeMediaType).smartSkipMode;
       const currentActive = state.playback.activePossibleAdSegment;
       const target =
         (currentActive &&
-          smartSkipCachedPossibleSegments.find((s) => s.key === currentActive.key)) ??
-        findActivePossibleAdSegment(posSec, smartSkipCachedPossibleSegments);
+          [...smartSkipCachedPossibleSegments, ...segments].find((s) => s.key === currentActive.key)) ??
+        findPossibleButtonAd(posSec, segments, mode);
       if (!target) return;
 
       dismissedSmartSkipKeys.add(target.key);
@@ -8667,9 +8757,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         startSec: target.startSec,
         endSec: target.endSec,
       });
-      const rawTargetMs = Math.round(target.endSec * 1000);
-      const targetMs =
-        effectiveDur > 0 ? Math.min(effectiveDur, rawTargetMs) : rawTargetMs;
+      const targetMs = adSkipTargetMs(ep.id, target.endSec);
       const savedSec = Math.max(1, Math.round(target.endSec - posSec));
 
       set((s) => ({
@@ -8685,7 +8773,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           },
         },
       }));
-      await get().seekToMs(targetMs);
+      await seekCurrentTo(targetMs, true);
       recordLog(
         'info',
         'SmartSkip',
@@ -8707,7 +8795,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           lastSmartSkipNotice: null,
         },
       }));
-      await get().seekToMs(Math.round(notice.startSec * 1000));
+      // Back to the ad's start, which may lie past the feed's length, as its skip did.
+      await seekCurrentTo(Math.round(notice.startSec * 1000), true);
     },
 
     dismissSmartSkipNotice: () => {

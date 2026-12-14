@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  doesEpisodeAdDurationMatch,
+  EPISODE_AD_DURATION_TOLERANCE_SEC,
   findSmartSkipTarget,
   resolveEpisodeAdSegments,
+  resolveFallbackEpisodeAdSegments,
   SmartSkipTranscriptCue,
 } from '../playback/smartSkip';
 import {
@@ -220,7 +223,6 @@ describe('smartSkip possible ads', () => {
     const lookupRes = await lookupAdTimestampsApi({
       audioHash: SAMPLE_AUDIO_HASH,
       episodeKey: SAMPLE_EPISODE_KEY,
-      durationSec: 1800,
       fetchImpl: mockFetch,
     });
     assert.equal(lookupRes.hit, true);
@@ -229,5 +231,222 @@ describe('smartSkip possible ads', () => {
     assert.equal(lookupRes.possibleAdSegments?.[0].startSec, 500);
     assert.equal(lookupRes.possibleAdSegments?.[0].endSec, 540);
     assert.equal(lookupRes.possibleAdSegments?.[0].source, 'ai');
+  });
+});
+
+describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
+  it('matches only when both durations are positive and within 2 seconds', () => {
+    assert.equal(EPISODE_AD_DURATION_TOLERANCE_SEC, 2);
+    assert.equal(doesEpisodeAdDurationMatch(3600, 3600), true);
+    assert.equal(doesEpisodeAdDurationMatch(3602, 3600), true);
+    assert.equal(doesEpisodeAdDurationMatch(3598, 3600), true);
+    assert.equal(doesEpisodeAdDurationMatch(3601.9, 3600), true);
+    assert.equal(doesEpisodeAdDurationMatch(3602.1, 3600), false);
+    assert.equal(doesEpisodeAdDurationMatch(3555, 3600), false);
+    assert.equal(doesEpisodeAdDurationMatch(0, 3600), false);
+    assert.equal(doesEpisodeAdDurationMatch(undefined, 3600), false);
+    assert.equal(doesEpisodeAdDurationMatch(null, 3600), false);
+    assert.equal(doesEpisodeAdDurationMatch(Number.NaN, 3600), false);
+    assert.equal(doesEpisodeAdDurationMatch(3600, 0), false);
+    assert.equal(doesEpisodeAdDurationMatch(3600, undefined), false);
+  });
+
+  it('auto-skips episode-level fallback ads when playing length matches within 2 s', () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3601.5,
+      clampDurationSec: 3601.5,
+      cachedAdSegments: [{ startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 }],
+      cachedDurationSec: 3600,
+    });
+
+    assert.equal(resolved.autoSkip.length, 1);
+    assert.equal(resolved.autoSkip[0].startSec, 120);
+    assert.equal(resolved.autoSkip[0].endSec, 165);
+    assert.deepEqual(resolved.possible, []);
+    assert.ok(findSmartSkipTarget(130, resolved.autoSkip, new Set()));
+  });
+
+  it('demotes episode-level fallback ads to manual-only when playing length differs by > 2 s', () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3645,
+      clampDurationSec: 3645,
+      cachedAdSegments: [
+        { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 },
+        { startSec: 400, endSec: 430, sponsor: 'LowConfIgnored', confidence: 0.4 },
+      ],
+      cachedDurationSec: 3600,
+    });
+
+    assert.deepEqual(resolved.autoSkip, []);
+    assert.equal(resolved.possible.length, 1);
+    assert.equal(resolved.possible[0].startSec, 120);
+    assert.equal(resolved.possible[0].endSec, 165);
+    assert.equal(findSmartSkipTarget(130, resolved.autoSkip, new Set()), null);
+  });
+
+  it('treats a stream with no known file length as not matching even when feed metadata exists', () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: undefined,
+      clampDurationSec: 3600, // RSS metadata fallback does not authorize auto-skip
+      cachedAdSegments: [{ startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 }],
+      cachedDurationSec: 3600,
+    });
+
+    assert.deepEqual(resolved.autoSkip, []);
+    assert.equal(resolved.possible.length, 1);
+    assert.equal(resolved.possible[0].startSec, 120);
+    assert.equal(resolved.possible[0].endSec, 165);
+
+    const unknownClamp = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 0,
+      clampDurationSec: 0,
+      cachedAdSegments: [{ startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 }],
+      cachedDurationSec: 3600,
+    });
+    assert.deepEqual(unknownClamp.autoSkip, []);
+    assert.equal(unknownClamp.possible.length, 1);
+  });
+
+  it('demotes cached fallback ads when cachedDurationSec is missing, while preserving episode chapters', () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3600,
+      clampDurationSec: 3600,
+      cachedAdSegments: [{ startSec: 600, endSec: 650, sponsor: 'CachedAd', confidence: 0.9 }],
+      cachedDurationSec: undefined,
+      chapters: [
+        { id: 'c1', startMs: 0, title: 'Intro' },
+        { id: 'c2', startMs: 120_000, title: 'Sponsor: ChapterCo' },
+        { id: 'c3', startMs: 180_000, title: 'Main Topic' },
+      ],
+    });
+
+    assert.equal(resolved.autoSkip.length, 1);
+    assert.equal(resolved.autoSkip[0].source, 'chapter');
+    assert.equal(resolved.autoSkip[0].startSec, 120);
+    assert.equal(resolved.possible.length, 1);
+    assert.equal(resolved.possible[0].startSec, 600);
+    assert.equal(resolved.possible[0].endSec, 650);
+  });
+
+  it("ends an open last sponsor chapter at the feed's length, which never bounds the ad times (1.0.3 review round 2: Neon F2, Carbon F1)", () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 0,
+      clampDurationSec: 0,
+      chapterEndSec: 3500,
+      cachedAdSegments: [{ startSec: 3495, endSec: 3540, confidence: 0.95 }],
+      cachedDurationSec: 3600,
+      chapters: [
+        { id: 'c1', startMs: 0, title: 'Intro' },
+        { id: 'c2', startMs: 3_300_000, title: 'Sponsor: ChapterCo' },
+      ],
+    });
+    assert.deepEqual(resolved.autoSkip.map((seg) => [seg.source, seg.startSec, seg.endSec]), [['chapter', 3300, 3500]]);
+    assert.deepEqual(resolved.possible.map((seg) => [seg.startSec, seg.endSec]), [[3500, 3540]]);
+  });
+
+  it('gates transcript auto-scan on noteDurationSec matching playing length, and keeps the read for the manual button (1.0.3 review: Astra F9)', () => {
+    const transcript: SmartSkipTranscriptCue[] = [
+      { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
+      { startSec: 212, endSec: 235, text: 'Use promo code SPRUCE for 20% off your first month.' },
+      { startSec: 246, endSec: 254, text: 'And now back to the show!' },
+    ];
+
+    const mismatched = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1845,
+      clampDurationSec: 1845,
+      noteDurationSec: 1800,
+      transcript,
+    });
+    assert.deepEqual(mismatched.autoSkip, []);
+    assert.deepEqual(
+      mismatched.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [[200, 246, 'transcript']]
+    );
+
+    const unmeasured = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1845,
+      clampDurationSec: 1845,
+      transcript,
+    });
+    assert.deepEqual(unmeasured.autoSkip, []);
+    assert.equal(unmeasured.possible.length, 1);
+
+    // As before 1.0.3, an AI ad the note found takes the place of the transcript scan.
+    const withAiAd = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1845,
+      clampDurationSec: 1845,
+      noteDurationSec: 1800,
+      noteAdSegments: [{ startSec: 900, endSec: 960, confidence: 0.95 }],
+      transcript,
+    });
+    assert.deepEqual(withAiAd.possible.map((seg) => seg.startSec), [900]);
+
+    const matched = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1801,
+      clampDurationSec: 1801,
+      noteDurationSec: 1800,
+      transcript,
+    });
+    assert.equal(matched.autoSkip.length, 1);
+    assert.equal(matched.autoSkip[0].startSec, 200);
+  });
+
+  it('parses durationSec returned by /api/notes/ad-timestamps/lookup', async () => {
+    const fetchWithDuration: NotesFetchLike = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          hit: true,
+          matchType: 'episodeKey',
+          durationSec: 3612,
+          adSegments: [{ startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 }],
+        }),
+    });
+    const res = await lookupAdTimestampsApi({
+      episodeKey: SAMPLE_EPISODE_KEY,
+      fetchImpl: fetchWithDuration,
+    });
+    assert.equal(res.hit, true);
+    assert.equal(res.matchType, 'episodeKey');
+    assert.equal(res.durationSec, 3612);
+
+    const fetchWithoutDuration: NotesFetchLike = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          hit: true,
+          matchType: 'episodeKey',
+          durationSec: 0,
+          adSegments: [{ startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.92 }],
+        }),
+    });
+    const noDur = await lookupAdTimestampsApi({
+      episodeKey: SAMPLE_EPISODE_KEY,
+      fetchImpl: fetchWithoutDuration,
+    });
+    assert.equal(noDur.durationSec, undefined);
+  });
+
+  it("bounds lookup ads by the server's own cut, never by feed metadata (1.0.3 review: Astra F8, Carbon F2)", async () => {
+    const answer = (durationSec?: number): NotesFetchLike => async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          hit: true,
+          matchType: 'episodeKey',
+          ...(durationSec ? { durationSec } : {}),
+          adSegments: [
+            { startSec: 3520, endSec: 3550, confidence: 0.95 },
+            { startSec: 3590, endSec: 3700, confidence: 0.95 },
+          ],
+        }),
+    });
+    const bounded = await lookupAdTimestampsApi({ episodeKey: SAMPLE_EPISODE_KEY, fetchImpl: answer(3600) });
+    assert.deepEqual(bounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3600]]);
+    const unbounded = await lookupAdTimestampsApi({ episodeKey: SAMPLE_EPISODE_KEY, fetchImpl: answer() });
+    assert.deepEqual(unbounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3700]]);
   });
 });

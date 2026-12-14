@@ -65,6 +65,7 @@ import {
   PAUSE_IDLE_DEACTIVATE_MS,
   videoVoiceBoostActive,
 } from './playbackGuards';
+import { POSITION_JUMP_MS } from './heldEnd';
 import {
   isLocalPlaybackSource,
   shouldPromptForSmartSpeedPermission,
@@ -83,8 +84,6 @@ function smartSpeedNowMs(): number {
 const RATE_MATCH_TOLERANCE = 0.01;
 /** While a rate change stays refused, meter frames retry it at most this often. */
 const RATE_RETRY_INTERVAL_MS = 250;
-/** A status this far from the expected position means the native player was seeked directly. */
-const POSITION_JUMP_MS = 2000;
 
 /** Where the last loaded status put playback, and how fast it was moving then. */
 interface StatusPosition {
