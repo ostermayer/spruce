@@ -1459,7 +1459,13 @@ class PinePlaybackController {
     this.idleSessionDeactivator.deactivateNow();
   }
 
-  async seekToMs(positionMs: number): Promise<void> {
+  /**
+   * Seeks the player. True once the player took the seek, or keeps it for when it has loaded;
+   * false when there is no player or the native seek failed. A failed native seek answers
+   * false rather than rejecting, so a caller that only seeks needs no catch, and one that
+   * tracks its seek (`seekPlayer`) reads the answer.
+   */
+  async seekToMs(positionMs: number): Promise<boolean> {
     const clampedSec = Math.max(0, positionMs / 1000);
     const { restoreRate } = this.silenceTrimmer.resetForSeek();
     this.onSmartSpeedCallback?.(0, false);
@@ -1467,35 +1473,39 @@ class PinePlaybackController {
     // A seek of our own is no jump to detect: the next status starts a new position baseline.
     this.lastStatusPosition = null;
     if (this.activeBackend === 'video') {
-      if (!this.videoPlayer) return;
+      if (!this.videoPlayer) return false;
       if (this.videoPlayer.status !== 'readyToPlay') {
         // expo-video reports 'loading' while rebuffering: keep playing after the deferred seek.
-        this.pendingSeekMs = Math.max(0, positionMs);
-        this.pendingSeekGen = this.generation;
-        this.pendingAutoPlay ||= this.intendsToPlay && !this.seekCancelled;
-        return;
+        this.deferSeek(positionMs);
+        return true;
       }
       this.pendingSeekMs = null;
       try {
         this.videoPlayer.currentTime = clampedSec;
+        return true;
       } catch {
-        // ignore
+        return false;
       }
-      return;
     }
-    if (!this.audioPlayer) return;
+    if (!this.audioPlayer) return false;
     if (!this.audioPlayer.isLoaded) {
-      this.pendingSeekMs = Math.max(0, positionMs);
-      this.pendingSeekGen = this.generation;
-      this.pendingAutoPlay ||= this.intendsToPlay && !this.seekCancelled;
-      return;
+      this.deferSeek(positionMs);
+      return true;
     }
     this.pendingSeekMs = null;
     try {
       await this.audioPlayer.seekTo(clampedSec);
+      return true;
     } catch {
-      // ignore transient seek errors
+      return false;
     }
+  }
+
+  /** Keeps a seek for when the player has loaded, and plays on after it if it was playing. */
+  private deferSeek(positionMs: number): void {
+    this.pendingSeekMs = Math.max(0, positionMs);
+    this.pendingSeekGen = this.generation;
+    this.pendingAutoPlay ||= this.intendsToPlay && !this.seekCancelled;
   }
 
   applyPlaybackRate(rate: number): number {

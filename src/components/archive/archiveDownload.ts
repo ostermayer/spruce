@@ -8,6 +8,7 @@ import {
   deleteLocalMediaFile,
   downloadEpisodeMedia,
 } from '../../engine/downloads/downloadManager';
+import { ARCHIVE_TRANSFER_ID_PREFIX } from '../../engine/downloads/transferPolicy';
 import { ArchivedEpisodeItem, usePineNotesStore } from '../../engine/notes/notesService';
 import { currentArchiveLink, requireArchiveLink } from '../../engine/notes/archiveLink';
 import { confirmForWallet, walletEpoch } from '../../engine/notes/walletEpoch';
@@ -21,7 +22,7 @@ import {
   shouldRetryWithFreshLink,
 } from '../../engine/notes/archiveRestore';
 import { hapticNotification } from '../../engine/utils/haptics';
-import { commitRestore, RestoreTarget } from './archiveRestoreCommit';
+import { commitRestore, libraryDownloadNotice, RestoreTarget } from './archiveRestoreCommit';
 import { alertArchiveFailure } from './archiveFailureAlert';
 
 const ERROR_TITLE = "Couldn't download episode";
@@ -31,6 +32,18 @@ const CELLULAR_MESSAGE =
 const SWITCHED_TO_CELLULAR_MESSAGE =
   'Wi-Fi Only Downloads is on and you switched to cellular. Download it again on Wi-Fi, or download it over cellular now.';
 const PROGRESS_STEP = 0.01;
+const EPISODE_GONE_MESSAGE = 'This episode is no longer in your library. Try again.';
+
+/**
+ * Archive transfers download under their own ID, one per restore: their file is never the
+ * library download's, nor one an earlier restore of the same copy left with a library
+ * episode. A rollback deletes only the Archive's own file; a launch sweeps any a killed
+ * restore left (`sweepOrphanArchiveTransfers`).
+ */
+function newTransferId(episodeKey: string): string {
+  const attempt = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  return `${ARCHIVE_TRANSFER_ID_PREFIX}${episodeKey}:${attempt}`;
+}
 
 /** Archive downloads in progress: 0..1 by archive key. */
 export const useArchiveDownloads = create<{ progressByKey: Record<string, number> }>(() => ({
@@ -127,20 +140,55 @@ async function resolveTarget(item: ArchivedEpisodeItem, plan: ArchiveRestorePlan
   if (plan.kind === 'insert') return { kind: 'insert', podcastId: plan.podcastId };
   if (plan.kind === 'imported') return { kind: 'imported' };
   const episode = usePineStore.getState().episodes.find((e) => e.id === plan.episodeId);
-  if (!episode) throw new Error('This episode is no longer in your library. Try again.');
+  if (!episode) throw new Error(EPISODE_GONE_MESSAGE);
   return { kind: 'update', episode };
 }
 
-function transferBase(item: ArchivedEpisodeItem, target: RestoreTarget): Episode {
-  if (target.kind === 'update') return target.episode;
-  const placeholder = { localFileUri: '', fileSizeBytes: 0 };
-  return buildRestoredEpisode({ item, podcastId: '', file: placeholder, description: '', nowMs: 0 });
+/**
+ * What the transfer downloads as, under this restore's own transfer ID: the library episode
+ * (its type names the file), checked right before bytes move, else a placeholder. A library
+ * download that started or finished meanwhile wins, and this one stops.
+ */
+function transferBase(item: ArchivedEpisodeItem, plan: ArchiveRestorePlan, transferId: string): Episode {
+  let base: Episode;
+  if (plan.kind === 'update') {
+    const episode = usePineStore.getState().episodes.find((e) => e.id === plan.episodeId);
+    if (!episode) throw new Error(EPISODE_GONE_MESSAGE);
+    const notice = libraryDownloadNotice(episode);
+    if (notice) throw new Error(notice);
+    base = episode;
+  } else {
+    const placeholder = { localFileUri: '', fileSizeBytes: 0 };
+    base = buildRestoredEpisode({ item, podcastId: '', file: placeholder, description: '', nowMs: 0 });
+  }
+  return { ...base, id: transferId };
+}
+
+/**
+ * Where the downloaded file goes, decided only once it is here: a show is added back after
+ * the transfer, under the wallet still in use. The file goes when it has nowhere to go.
+ */
+async function targetForFile(
+  item: ArchivedEpisodeItem,
+  plan: ArchiveRestorePlan,
+  file: RestoredFile,
+  stillWanted: () => boolean
+): Promise<RestoreTarget | null> {
+  try {
+    const target = stillWanted() ? await resolveTarget(item, plan) : null;
+    if (target && stillWanted()) return target;
+  } catch (err) {
+    deleteLocalMediaFile(file.localFileUri);
+    throw err;
+  }
+  deleteLocalMediaFile(file.localFileUri);
+  return null;
 }
 
 /** Downloads the archived file, with one fresh link if the first may have expired. Null if stopped. */
 async function transferArchivedFile(
   item: ArchivedEpisodeItem,
-  base: Episode,
+  baseNow: () => Episode,
   run: ArchiveRun,
   epoch: number
 ): Promise<RestoredFile | null> {
@@ -151,6 +199,7 @@ async function transferArchivedFile(
       .getArchivedMediaUrl(item.episodeKey, { ownKey: true });
     if (run.stopped || !walletEpoch.isCurrent(epoch)) return null;
     const link = requireArchiveLink(currentArchiveLink(result));
+    const base = baseNow();
     const fetchedAt = Date.now();
     run.transferId = base.id;
     try {
@@ -237,16 +286,14 @@ async function runArchiveDownload(
     if (!(await networkAllows(bypassWifi, downloadAnyway, epoch))) return;
     if (run.stopped || !walletEpoch.isCurrent(epoch)) return reportStop(run, downloadAnyway, epoch);
     setProgress(key, 0);
-    const target = await resolveTarget(item, plan);
-    if (run.stopped || !walletEpoch.isCurrent(epoch)) return reportStop(run, downloadAnyway, epoch);
-    const file = await transferArchivedFile(item, transferBase(item, target), run, epoch);
+    const transferId = newTransferId(key);
+    const file = await transferArchivedFile(item, () => transferBase(item, plan, transferId), run, epoch);
     if (!file) return reportStop(run, downloadAnyway, epoch);
     // The file is here: a late cellular switch no longer throws it away, but a key change still does.
     unwatchCellular();
-    if (!walletEpoch.isCurrent(epoch)) {
-      deleteLocalMediaFile(file.localFileUri);
-      return;
-    }
+    const stillWanted = () => run.stopped !== 'cancelled' && walletEpoch.isCurrent(epoch);
+    const target = await targetForFile(item, plan, file, stillWanted);
+    if (!target) return;
     await commitRestore(item, show, target, file, epoch);
     if (!walletEpoch.isCurrent(epoch)) return;
     hapticNotification();
@@ -264,14 +311,6 @@ async function runArchiveDownload(
     runsByKey.delete(key);
     setProgress(key, null);
   }
-}
-
-function libraryDownloadNotice(episode: Episode | undefined): string | null {
-  if (episode?.downloadStatus === 'downloaded') return 'This episode is already downloaded.';
-  if (episode?.downloadStatus === 'downloading' || episode?.downloadStatus === 'queued') {
-    return 'This episode is already downloading.';
-  }
-  return null;
 }
 
 /** Archive keys whose link is being checked before a prompt; another tap meanwhile does nothing. */

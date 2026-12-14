@@ -16,7 +16,7 @@ import {
   Playlist,
   Podcast,
 } from '../../models/types';
-import { backupPodcastRecord, normalizeBackupPodcast } from '../sync/backupValidation';
+import { backupPodcastRecord, listedPodcastId, normalizeBackupPodcast } from '../sync/backupValidation';
 import { hasUserEpisodeState } from '../sync/pearSyncModel';
 import { isImportedMediaFeedUrl, normalizeFeedUrl } from '../utils/formatters';
 
@@ -57,6 +57,13 @@ export interface CloudBackupSnapshot {
   podcasts?: Podcast[];
   playlists?: Playlist[];
   episodeStates?: CloudBackupEpisodeState[];
+  /**
+   * Read only, never written: each kept podcast's id as its record listed it (trimmed, else
+   * undefined), aligned with `podcasts`. Parsing fills a missing id from the feed, which names
+   * the show at that address now, not the backed-up show: only a listed id may say a record
+   * is a library show (`skippedShowStatesTarget`).
+   */
+  listedPodcastIds?: (string | undefined)[];
   notesCreditKey?: string;
 }
 
@@ -275,13 +282,19 @@ export function parseCloudBackupSnapshot(jsonText: string): CloudBackupSnapshot 
   }
 
   const parsed = obj as unknown as CloudBackupSnapshot;
+  // Never taken from the file: only parsing says which ids the records listed.
+  delete parsed.listedPodcastIds;
   if (Array.isArray(obj.podcasts)) {
     const normalizedPodcasts: Podcast[] = [];
+    const listedPodcastIds: (string | undefined)[] = [];
     for (const entry of obj.podcasts) {
       const normalized = normalizeBackupPodcast(entry);
-      if (normalized) normalizedPodcasts.push(normalized);
+      if (!normalized) continue;
+      normalizedPodcasts.push(normalized);
+      listedPodcastIds.push(listedPodcastId(entry));
     }
     parsed.podcasts = normalizedPodcasts;
+    parsed.listedPodcastIds = listedPodcastIds;
   }
   parsed.notesCreditKey = sanitizeNotesCreditKey(parsed.notesCreditKey);
   return parsed;

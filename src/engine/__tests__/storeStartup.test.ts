@@ -12,6 +12,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ARCHIVE_PAYMENT_DUE_MESSAGE } from '../notes/archiveLink';
 import { DEFAULT_PODCAST_SETTINGS } from '../../models/types';
+import { parseCloudBackupSnapshot } from '../storage/cloudBackupModel';
+import { normalizeFeedUrl, stableId } from '../utils/formatters';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SRC = path.join(ROOT, 'src');
@@ -69,7 +71,7 @@ function resolveRelative(fromFile: string, spec: string): string {
 type ModuleExports = Record<string, unknown>;
 
 /** Loads `entries` in order into a fresh module registry, as Metro would on a cold start. */
-function loadInOrder(entries: string[]): ModuleExports[] {
+function loadInOrder(entries: string[], packages: Record<string, unknown> = {}): ModuleExports[] {
   const registry = new Map<string, { exports: ModuleExports }>();
   const load = (file: string): ModuleExports => {
     const cached = registry.get(file);
@@ -82,6 +84,7 @@ function loadInOrder(entries: string[]): ModuleExports[] {
     }
     const requireFn = (spec: string): unknown => {
       if (spec.startsWith('.')) return load(resolveRelative(file, spec));
+      if (spec in packages) return packages[spec];
       return REAL_PACKAGES.test(spec) ? requireFromRoot(spec) : stub();
     };
     const run = new Function('require', 'module', 'exports', compile(file));
@@ -123,7 +126,7 @@ function playbackRuntime() {
   player.pause = () => calls.push('pause');
   player.play = () => calls.push('play');
   player.stopAndClear = () => calls.push('stopAndClear');
-  player.seekToMs = async () => {};
+  player.seekToMs = async () => true;
   return {
     store: storeModule.usePineStore as StoreLike,
     notes: notesModule.usePineNotesStore as StoreLike,
@@ -1156,4 +1159,613 @@ describe('Android vc7 adversarial review regression fixes', () => {
     const commitSrc = fs.readFileSync(path.join(ROOT, 'src/components/archive/archiveRestoreCommit.ts'), 'utf8');
     assert.ok(commitSrc.includes('if (!walletEpoch.isCurrent(epoch))'));
   });
+});
+
+describe('1.0.2 review: a restore moves backup states only onto the show they belong to', () => {
+  const X = 'https://x.example.com/feed.xml';
+  const Y = 'https://y.example.com/feed.xml';
+  const X_ID = stableId('pod', normalizeFeedUrl(X));
+  const LIB_EP = 'lib-1';
+  const stateAt = (podcastFeedUrl: string) => ({
+    podcastFeedUrl,
+    guid: '1',
+    positionMs: 99_000,
+    isPlayed: true,
+    isStarred: false,
+    bookmarks: [],
+    updatedAt: Date.now(),
+  });
+
+  /** A library holding one show with id `id` at `feedUrl`, whose episode `1` is starred and unplayed. */
+  function restoreRuntime(id: string, feedUrl: string) {
+    const [cloudBackup, storeModule, , databaseModule, downloads] = loadInOrder([
+      'engine/storage/cloudBackup.ts',
+      STORE,
+      NOTES,
+      'engine/storage/database.ts',
+      'engine/downloads/downloadManager.ts',
+    ]);
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true, offline: false });
+    const store = storeModule.usePineStore as StoreLike;
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    const upserted: Record<string, unknown>[] = [];
+    database.loadPodcastFeedUrl = async (asked: string) => (asked === id ? feedUrl : null);
+    database.upsertPodcast = async (p: Record<string, unknown>) => {
+      upserted.push(p);
+    };
+    database.upsertPlaylist = async () => {};
+    database.saveGlobalSettings = async () => {};
+    database.updatePodcastSettings = async () => {};
+    const show = { ...podcastFixture('lib'), id, feedUrl };
+    store.setState({
+      podcasts: [show],
+      episodes: [episodeFixture(LIB_EP, { podcastId: id, guid: '1', isStarred: true })],
+      playlists: [],
+    });
+    const libraryEpisode = () =>
+      (store.getState().episodes as Record<string, unknown>[]).find((e) => e.id === LIB_EP);
+    const offline = () =>
+      store.setState({
+        subscribeToFeed: async () => {
+          throw new Error('offline');
+        },
+      });
+    const restoreCloud = async (raw: Record<string, unknown>) => {
+      cloudBackup.readCloudBackupSnapshot = async () =>
+        parseCloudBackupSnapshot(
+          JSON.stringify({
+            schemaVersion: 1,
+            app: 'Spruce',
+            updatedAt: 1,
+            deviceId: 'other-phone',
+            categories: { podcasts: { included: true, backedUpAt: 1 }, episodes: { included: true, backedUpAt: 1 } },
+            ...raw,
+          })
+        );
+      return (store.getState().restoreFromCloudBackupSnapshot as () => Promise<Record<string, number>>)();
+    };
+    const importJson = (raw: Record<string, unknown>) =>
+      (store.getState().importFullBackupJson as (j: string) => Promise<Record<string, number>>)(
+        JSON.stringify({ schemaVersion: 1, app: 'Spruce', settings: store.getState().settings, playlists: [], ...raw })
+      );
+    return { store, upserted, libraryEpisode, offline, restoreCloud, importJson };
+  }
+
+  const untouched = (episode: Record<string, unknown> | undefined) =>
+    assert.deepEqual([episode?.positionMs, episode?.isPlayed, episode?.isStarred], [0, false, true]);
+
+  it('a cloud record with no id never moves its states onto the moved show at its old address (Astra F7, Neon F1, Carbon F1)', async () => {
+    // Show A moved from X to Y and keeps X's id; the backup lists another show B at X, with no id.
+    const runtime = restoreRuntime(X_ID, Y);
+    const result = await runtime.restoreCloud({ podcasts: [{ feedUrl: X, title: 'B' }], episodeStates: [stateAt(X)] });
+    assert.equal(result.podcastsSkipped, 1);
+    untouched(runtime.libraryEpisode());
+  });
+
+  it("an offline fallback's id collision never moves a skipped show's states onto an unrelated show (Astra F6)", async () => {
+    // The backup's A moved from X to Y and keeps X's id; this library has another show B at X.
+    const backedUpA = { id: X_ID, feedUrl: Y, title: 'A' };
+    for (const via of ['json', 'cloud'] as const) {
+      const runtime = restoreRuntime(X_ID, X);
+      runtime.offline();
+      const result =
+        via === 'json'
+          ? await runtime.importJson({ podcasts: [backedUpA], episodeStates: [stateAt(Y)] })
+          : await runtime.restoreCloud({ podcasts: [backedUpA], episodeStates: [stateAt(Y)] });
+      assert.equal(result.podcastsSkipped, 1, via);
+      untouched(runtime.libraryEpisode());
+    }
+  });
+
+  it('a JSON record with a blank feed address never writes a show without one (Carbon F7)', async () => {
+    const runtime = restoreRuntime('pod_other', 'https://other.example.com/feed.xml');
+    runtime.offline();
+    await runtime.importJson({ podcasts: [{ id: 'blank', feedUrl: '   ', title: 'Blank' }], episodeStates: [] }).catch(() => {});
+    assert.deepEqual(runtime.upserted.filter((p) => String(p.feedUrl).trim() === ''), []);
+  });
+
+  it('a JSON backup with a blank-feed record still restores its other shows (round 2: DeepSeek F1)', async () => {
+    const runtime = restoreRuntime('pod_other', 'https://other.example.com/feed.xml');
+    runtime.offline();
+    const good = { id: 'good', feedUrl: X, title: 'Good' };
+    await runtime.importJson({ podcasts: [{ id: 'blank', feedUrl: '', title: 'Blank' }, good], episodeStates: [] });
+    const feeds = runtime.upserted.map((p) => String(p.feedUrl));
+    assert.ok(feeds.includes(X), 'the good show is restored');
+    assert.deepEqual(feeds.filter((f) => f.trim() === ''), []);
+  });
+});
+
+describe('1.0.2 review: an Archive download never takes the library\'s file, or an old wallet\'s show', () => {
+  const KEY = 'c'.repeat(64);
+  const LINK = 'https://store.example.com/archived.mp3';
+  const item = { episodeKey: KEY, bytes: 10, archivedAtMs: 1, monthlyCostMicros: 1, isShared: false, status: 'active' };
+  const fileOf = (episodeId: string) => `file:///docs/pine_media/${episodeId.replace(/[^a-zA-Z0-9_-]/g, '_')}.mp3`;
+  type Button = { text: string; onPress?: () => void };
+  const settle = async () => {
+    for (let i = 0; i < 30; i += 1) await flush();
+  };
+
+  /** The Archive screen's download, with the downloads, database and prompts it uses. */
+  function archiveRuntime() {
+    const alerts: { title: string; buttons: Button[] }[] = [];
+    const reactNative = new Proxy(
+      {},
+      {
+        get: (_target, prop) =>
+          prop === 'Alert'
+            ? { alert: (title: string, _message?: string, buttons: Button[] = []) => alerts.push({ title, buttons }) }
+            : prop === '__esModule'
+              ? true
+              : stub(),
+      }
+    );
+    const [archive, storeModule, notesModule, epochModule, downloads, databaseModule, background] = loadInOrder(
+      [
+        'components/archive/archiveDownload.ts',
+        STORE,
+        NOTES,
+        'engine/notes/walletEpoch.ts',
+        'engine/downloads/downloadManager.ts',
+        'engine/storage/database.ts',
+        'engine/refresh/backgroundTask.ts',
+      ],
+      { 'react-native': reactNative }
+    );
+    const store = storeModule.usePineStore as StoreLike;
+    const notes = notesModule.usePineNotesStore as StoreLike;
+    const walletEpoch = epochModule.walletEpoch as { current: () => number; advance: () => void };
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    const deleted: string[] = [];
+    const transfers: string[] = [];
+    const dbWrites: Record<string, unknown>[] = [];
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true });
+    downloads.cancelEpisodeDownload = () => {};
+    downloads.deleteLocalMediaFile = (uri: string) => deleted.push(uri);
+    downloads.downloadEpisodeMedia = async (episode: { id: string }) => {
+      transfers.push(episode.id);
+      return { cancelled: false, localFileUri: fileOf(episode.id), fileSizeBytes: 10 };
+    };
+    database.updateEpisodeDownloadState = async (state: Record<string, unknown>) => {
+      dbWrites.push(state);
+    };
+    /** Each count the app icon badge was set to. */
+    const badges: number[] = [];
+    background.setAppBadgeCount = async (count: number) => {
+      badges.push(count);
+    };
+    // The store's own, for a test that needs them; the others mark and badge nothing.
+    const real = {
+      setEpisodePlayed: store.getState().setEpisodePlayed as (id: string, played: boolean) => Promise<unknown>,
+      refreshAppIconBadge: store.getState().refreshAppIconBadge as () => void,
+    };
+    store.setState({ setEpisodePlayed: async () => [], refreshAppIconBadge: () => {} });
+    notes.setState({
+      archivedEpisodes: [item],
+      getArchivedMediaUrl: async () => ({ kind: 'ok', url: LINK, epoch: walletEpoch.current() }),
+    });
+    const download = (show: Record<string, unknown>) =>
+      (archive.requestArchiveDownload as (i: unknown, s: unknown) => void)(item, {
+        key: 'show',
+        title: 'Show',
+        episodes: [item],
+        totalBytes: 10,
+        newestArchivedAtMs: 1,
+        ...show,
+      });
+    const episode = (id: string) => (store.getState().episodes as Record<string, unknown>[]).find((e) => e.id === id);
+    return { store, notes, walletEpoch, downloads, database, deleted, transfers, dbWrites, alerts, download, episode, badges, real };
+  }
+
+  /** A restored copy of the archived episode, in the library and not downloaded. */
+  function withLibraryCopy(runtime: ReturnType<typeof archiveRuntime>) {
+    const copy = episodeFixture('copy', { guid: `archived-copy:${KEY}`, downloadStatus: 'none' });
+    runtime.store.setState({ podcasts: [podcastFixture('show')], episodes: [copy] });
+    return copy;
+  }
+
+  const libraryDownloaded = { downloadStatus: 'downloaded', downloadProgress: 1, localFileUri: fileOf('copy') };
+
+  it('never deletes the library download that finished while the Archive waited for its link (Astra F8)', async () => {
+    const runtime = archiveRuntime();
+    withLibraryCopy(runtime);
+    let sendLink: () => void = () => {};
+    runtime.notes.setState({
+      getArchivedMediaUrl: async () => {
+        await new Promise<void>((resolve) => (sendLink = resolve));
+        return { kind: 'ok', url: LINK, epoch: runtime.walletEpoch.current() };
+      },
+    });
+    // Its database update is where the recovery key changes.
+    runtime.database.updateEpisodeDownloadState = async (state: Record<string, unknown>) => {
+      runtime.dbWrites.push(state);
+      runtime.walletEpoch.advance();
+    };
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    runtime.store.setState({ episodes: [{ ...runtime.episode('copy'), ...libraryDownloaded }] });
+    sendLink();
+    await settle();
+    assert.ok(!runtime.deleted.includes(fileOf('copy')), 'the library file stays');
+    assert.equal(runtime.episode('copy')?.downloadStatus, 'downloaded');
+    assert.deepEqual(runtime.dbWrites, []);
+  });
+
+  it('leaves a library download that finished during the transfer as it is, and drops only its own file (Carbon F5)', async () => {
+    const runtime = archiveRuntime();
+    withLibraryCopy(runtime);
+    runtime.downloads.downloadEpisodeMedia = async (episode: { id: string }) => {
+      runtime.transfers.push(episode.id);
+      runtime.store.setState({ episodes: [{ ...runtime.episode('copy'), ...libraryDownloaded }] });
+      return { cancelled: false, localFileUri: fileOf(episode.id), fileSizeBytes: 10 };
+    };
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    assert.equal(runtime.transfers.length, 1);
+    assert.notEqual(runtime.transfers[0], 'copy', 'the Archive transfer has its own file');
+    assert.deepEqual(runtime.deleted, [fileOf(runtime.transfers[0])]);
+    assert.deepEqual(runtime.dbWrites, []);
+    assert.equal(runtime.episode('copy')?.localFileUri, fileOf('copy'));
+  });
+
+  it('takes the file back when the key changes while the episode is marked unplayed (DeepSeek F5)', async () => {
+    const runtime = archiveRuntime();
+    withLibraryCopy(runtime);
+    runtime.store.setState({
+      setEpisodePlayed: async () => {
+        runtime.walletEpoch.advance();
+      },
+    });
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    const own = fileOf(runtime.transfers[0]);
+    assert.ok(runtime.deleted.includes(own), 'the Archive file goes');
+    assert.equal(runtime.episode('copy')?.downloadStatus, 'none');
+    assert.equal(runtime.dbWrites.at(-1)?.downloadStatus, 'none');
+  });
+
+  it("never adds an old wallet's show back when the key changes during the transfer (Carbon F4)", async () => {
+    const runtime = archiveRuntime();
+    runtime.store.setState({ podcasts: [], episodes: [] });
+    const subscribed: string[] = [];
+    runtime.store.setState({
+      subscribeToFeed: async (feedUrl: string) => {
+        subscribed.push(feedUrl);
+        return podcastFixture('gone');
+      },
+    });
+    runtime.downloads.downloadEpisodeMedia = async (episode: { id: string }) => {
+      runtime.transfers.push(episode.id);
+      runtime.walletEpoch.advance();
+      return { cancelled: false, localFileUri: fileOf(episode.id), fileSizeBytes: 10 };
+    };
+    runtime.download({ title: 'Gone', feedUrl: 'https://feeds.example.com/gone.xml' });
+    await settle();
+    const prompt = runtime.alerts.find((a) => a.title.startsWith('Add'));
+    prompt?.buttons.find((b) => b.text === 'Add Show')?.onPress?.();
+    await settle();
+    assert.deepEqual(subscribed, []);
+    assert.deepEqual(runtime.deleted, runtime.transfers.map(fileOf));
+  });
+
+  it('never reuses or deletes the file an earlier restore of the same copy gave a library episode (round 2: Astra F8, Carbon F5)', async () => {
+    const runtime = archiveRuntime();
+    // An earlier restore gave this episode the copy's transfer file; the show has moved feeds since.
+    const earlier = fileOf(`archive-transfer:${KEY}`);
+    const kept = episodeFixture('kept', { podcastId: 'moved', downloadStatus: 'downloaded', localFileUri: earlier });
+    runtime.store.setState({
+      podcasts: [],
+      episodes: [kept],
+      importLocalMediaFile: async () =>
+        episodeFixture('imported', { podcastId: 'imported-media', localFileUri: 'file:///docs/pine_media/imported.mp3' }),
+    });
+    runtime.database.deleteEpisode = async () => {};
+    runtime.database.upsertEpisode = async () => {};
+    runtime.download({ title: 'Moved' });
+    await settle();
+    runtime.alerts.find((a) => a.title.startsWith('Save to Imported'))?.buttons.find((b) => b.text === 'Save')?.onPress?.();
+    await settle();
+    assert.equal(runtime.transfers.length, 1);
+    assert.notEqual(fileOf(runtime.transfers[0]), earlier, 'a new file for each restore');
+    assert.ok(!runtime.deleted.includes(earlier), "the library episode's file stays");
+    assert.equal(runtime.episode('kept')?.localFileUri, earlier);
+  });
+
+  it('gives each restore of the same copy its own file', async () => {
+    const files = new Set<string>();
+    for (let i = 0; i < 2; i += 1) {
+      const runtime = archiveRuntime();
+      withLibraryCopy(runtime);
+      runtime.download({ podcastId: 'show' });
+      await settle();
+      files.add(fileOf(runtime.transfers[0]));
+    }
+    assert.equal(files.size, 2);
+  });
+
+  it('keeps a library download that started or finished during the Archive database write (round 2: Astra F9, Neon F4)', async () => {
+    const libraryStates: Record<string, unknown>[] = [
+      { downloadStatus: 'downloading', downloadProgress: 0 },
+      { downloadStatus: 'downloaded', downloadProgress: 1, localFileUri: fileOf('copy'), fileSizeBytes: 10 },
+    ];
+    for (const library of libraryStates) {
+      const runtime = archiveRuntime();
+      withLibraryCopy(runtime);
+      runtime.database.updateEpisodeDownloadState = async (state: Record<string, unknown>) => {
+        runtime.dbWrites.push(state);
+        // The listener's own download of the episode gets there while the Archive's write runs.
+        if (runtime.dbWrites.length === 1) {
+          runtime.store.setState({ episodes: [{ ...runtime.episode('copy'), ...library }] });
+        }
+      };
+      runtime.download({ podcastId: 'show' });
+      await settle();
+      const own = fileOf(runtime.transfers[0]);
+      const label = String(library.downloadStatus);
+      assert.equal(runtime.episode('copy')?.downloadStatus, library.downloadStatus, label);
+      assert.equal(runtime.episode('copy')?.localFileUri, library.localFileUri, label);
+      assert.deepEqual(runtime.deleted, [own], label);
+      // The database is the library's again: a download in progress saves as queued, so it resumes.
+      const saved = runtime.dbWrites.at(-1);
+      assert.equal(saved?.localFileUri, library.localFileUri, label);
+      assert.equal(saved?.downloadStatus, library.downloadStatus === 'downloading' ? 'queued' : 'downloaded', label);
+    }
+  });
+
+  it('a rollback puts back the played state and position the restore cleared (round 2: Astra F10, Carbon F6)', async () => {
+    const runtime = archiveRuntime();
+    const copy = withLibraryCopy(runtime);
+    runtime.store.setState({ episodes: [{ ...copy, isPlayed: true, playedAt: 5, positionMs: 1_800_000 }] });
+    const positionWrites: unknown[][] = [];
+    runtime.database.updateEpisodePlaybackPosition = async (...args: unknown[]) => {
+      positionWrites.push(args);
+    };
+    runtime.store.setState({
+      // As the store marks it unplayed from the start; the recovery key changes meanwhile.
+      setEpisodePlayed: async (id: string) => {
+        runtime.store.setState({
+          episodes: (runtime.store.getState().episodes as Record<string, unknown>[]).map((e) =>
+            e.id === id ? { ...e, isPlayed: false, playedAt: undefined, positionMs: 0 } : e
+          ),
+        });
+        runtime.walletEpoch.advance();
+      },
+    });
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    const episode = runtime.episode('copy');
+    assert.deepEqual([episode?.isPlayed, episode?.playedAt, episode?.positionMs], [true, 5, 1_800_000]);
+    assert.equal(episode?.downloadStatus, 'none');
+    assert.deepEqual(positionWrites.at(-1), ['copy', 1_800_000, 3_600_000, true, 5]);
+  });
+
+  /**
+   * gPodder on, the sync queue as SQLite keeps it, the store's own badge, and the store's own
+   * mark, during which `meanwhile` runs, and then the recovery key changes.
+   */
+  function withSyncQueue(runtime: ReturnType<typeof archiveRuntime>, episodes: unknown[], meanwhile = async () => {}) {
+    runtime.database.updateEpisodePlaybackPosition = async () => {};
+    const savedQueue = new Map<string, { action: string }>();
+    runtime.database.enqueueSyncAction = async (a: { id: string; action: string }) => {
+      savedQueue.set(a.id, a);
+    };
+    runtime.database.markSyncActionsSynced = async (actions: { id: string }[]) => {
+      for (const a of actions) savedQueue.delete(a.id);
+    };
+    const settings = runtime.store.getState().settings as Record<string, unknown>;
+    runtime.store.setState({
+      settings: { ...settings, showTabBadges: true, gpodder: { ...(settings.gpodder as object), enabled: true } },
+      episodes,
+      setEpisodePlayed: async (id: string, played: boolean) => {
+        const other = meanwhile();
+        const queued = await runtime.real.setEpisodePlayed(id, played);
+        await other;
+        runtime.walletEpoch.advance();
+        return queued;
+      },
+      refreshAppIconBadge: runtime.real.refreshAppIconBadge,
+    });
+    const resets = () => ({
+      inStore: (runtime.store.getState().syncActions as { action: string }[]).filter((a) => a.action === 'new'),
+      saved: [...savedQueue.values()].filter((a) => a.action === 'new'),
+    });
+    return { resets };
+  }
+
+  const playedCopy = (copy: Record<string, unknown>) => ({ ...copy, isPlayed: true, playedAt: 5, positionMs: 1_800_000 });
+
+  it('a rollback takes back the unplayed reset it queued for gPodder, and the badge counts as before (round 3: Carbon F5, Astra F8, GLM F2, DeepSeek F4)', async () => {
+    const runtime = archiveRuntime();
+    const copy = withLibraryCopy(runtime);
+    const { resets } = withSyncQueue(runtime, [playedCopy(copy), episodeFixture('other', { updatedAt: 1 })]);
+    runtime.real.refreshAppIconBadge();
+    const badgeBefore = runtime.badges.at(-1);
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    const episode = runtime.episode('copy');
+    assert.deepEqual([episode?.isPlayed, episode?.positionMs], [true, 1_800_000], 'rolled back');
+    assert.deepEqual(resets(), { inStore: [], saved: [] });
+    assert.equal(runtime.badges.at(-1), badgeBefore);
+  });
+
+  it('a rollback takes back only its own reset, never one another mark of the same audio queued meanwhile (round 4: Neon F7, Carbon F8)', async () => {
+    const runtime = archiveRuntime();
+    const copy = withLibraryCopy(runtime);
+    // The same audio in another show (a cross-post): the listener marks it unplayed meanwhile.
+    const twin = episodeFixture('twin', { mediaUrl: copy.mediaUrl, isPlayed: true, playedAt: 5 });
+    const markTwin = async () => {
+      await runtime.real.setEpisodePlayed('twin', false);
+    };
+    const { resets } = withSyncQueue(runtime, [playedCopy(copy), twin], markTwin);
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    assert.equal(runtime.episode('copy')?.isPlayed, true, 'rolled back');
+    assert.equal(runtime.episode('twin')?.isPlayed, false);
+    const { inStore, saved } = resets();
+    assert.deepEqual([inStore.length, saved.length], [1, 1], "the listener's own reset stays queued");
+  });
+});
+
+describe('1.0.2 review: a play never keeps an Archive link from before a key change (Carbon F6)', () => {
+  const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
+
+  function linkRuntime() {
+    const runtime = playbackRuntime();
+    runtime.database.loadArchivePlaybackProgress = async () => ({ wallet: null, entries: {} });
+    runtime.database.saveArchivePlaybackProgress = async () => {};
+    runtime.notes.setState({
+      getArchivedMediaUrl: async () => ({ kind: 'ok', url: 'https://store.example.com/old', epoch: runtime.epoch() }),
+    });
+    const play = (id: string) =>
+      (runtime.store.getState().playEpisode as (id: string) => Promise<void>)(id).catch(() => {});
+    const playback = () => runtime.store.getState().playback as Record<string, unknown>;
+    return { ...runtime, play, playback };
+  }
+
+  it("drops a restored copy's load when the key changes while it loads", async () => {
+    const runtime = linkRuntime();
+    runtime.store.setState({ episodes: [episodeFixture('restored', { guid: `archived-copy:${KEY_HEX}` })] });
+    runtime.player.loadAndPlay = async () => {
+      runtime.advanceEpoch();
+      return loadedAt(1);
+    };
+    await runtime.play('restored');
+    assert.ok(runtime.calls.includes('stopAndClear'));
+    assert.equal(runtime.playback().isPlaying, false);
+  });
+
+  it('drops an Archive fallback load when the key changes while it loads', async () => {
+    const runtime = linkRuntime();
+    runtime.store.setState({ episodes: [episodeFixture('lib')] });
+    let loads = 0;
+    runtime.player.loadAndPlay = async () => {
+      loads += 1;
+      if (loads === 1) throw new Error('feed gone');
+      runtime.advanceEpoch();
+      return loadedAt(2);
+    };
+    await runtime.play('lib');
+    assert.equal(loads, 2);
+    assert.ok(runtime.calls.includes('stopAndClear'));
+    assert.equal(runtime.playback().isPlaying, false);
+  });
+});
+
+describe('1.0.2 review round 2: an app seek that never lands never hides a listener seek', () => {
+  const HOUR = 3_600_000;
+  const STREAM_KEY = 'a'.repeat(64);
+  const STREAM_ID = `archive:${STREAM_KEY}`;
+  /** Played at 10:00; the resume after a long pause rewinds 30 s, to 9:30. */
+  const PLAYED_AT = 600_000;
+  const REWIND_TO = 570_000;
+  const statusOf = (positionMs: number, over: Record<string, unknown> = {}) => ({
+    generation: 1,
+    episodeId: STREAM_ID,
+    mediaType: 'audio',
+    positionMs,
+    durationMs: HOUR,
+    isPlaying: true,
+    isBuffering: false,
+    isLoaded: true,
+    didJustFinish: false,
+    effectivePlaybackRate: 1,
+    error: null,
+    ...over,
+  });
+
+  /** A session-only Archive stream, marked played at 10:00 by hand and paused, on a clock the test moves. */
+  async function playedStream() {
+    const runtime = playbackRuntime();
+    runtime.database.loadArchivePlaybackProgress = async () => ({ wallet: null, entries: {} });
+    runtime.database.saveArchivePlaybackProgress = async () => {};
+    const settings = runtime.store.getState().settings as Record<string, unknown>;
+    runtime.store.setState({
+      settings: { ...settings, resumeBackSeconds: 30 },
+      episodes: [episodeFixture(STREAM_ID, { podcastId: 'archive-playback', guid: STREAM_KEY })],
+    });
+    runtime.notes.setState({
+      getArchivedMediaUrl: async () => ({ kind: 'ok', url: 'https://store.example.com/s', epoch: runtime.epoch() }),
+    });
+    runtime.player.loadAndPlay = async () => ({ generation: 1, effectiveRate: 1, superseded: false, playingLocal: false });
+    const action = (name: string) => runtime.store.getState()[name] as (...args: unknown[]) => Promise<void>;
+    await action('playEpisode')(STREAM_ID);
+    runtime.player.onStatusCallback?.(statusOf(PLAYED_AT));
+    await action('setEpisodePlayed')(STREAM_ID, true);
+    (runtime.store.getState().pausePlayback as () => void)();
+    const status = (positionMs: number, over?: Record<string, unknown>) =>
+      runtime.player.onStatusCallback?.(statusOf(positionMs, over));
+    const savedPosition = () =>
+      (runtime.store.getState().episodes as Record<string, unknown>[]).find((e) => e.id === STREAM_ID)?.positionMs;
+    return { ...runtime, action, status, savedPosition };
+  }
+
+  /** Runs `run` with `Date.now` moved forward by `clock.ms`. */
+  async function withClock(run: (clock: { ms: number }) => Promise<void>): Promise<void> {
+    const realNow = Date.now;
+    const clock = { ms: 0 };
+    Date.now = () => realNow() + clock.ms;
+    try {
+      await run(clock);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  it('drops the marker of a rewind whose seek failed (Astra F13, Neon F5, DeepSeek F2)', () =>
+    withClock(async (clock) => {
+      const runtime = await playedStream();
+      assert.equal(runtime.savedPosition(), HOUR);
+      runtime.player.seekToMs = async () => {
+        throw new Error('seek failed');
+      };
+      clock.ms += 60_000;
+      await assert.rejects(runtime.action('togglePlayPause')(), /seek failed/);
+      // Still paused at 10:00, the listener scrubs back to 9:30 on the lock screen.
+      clock.ms += 1_000;
+      runtime.status(PLAYED_AT, { isPlaying: false });
+      runtime.status(REWIND_TO, { isPlaying: false });
+      assert.equal(runtime.savedPosition(), REWIND_TO);
+    }));
+
+  it('drops the marker of a rewind the player could not seek, though the seek reported no error (round 3: Neon F3, Astra F7, DeepSeek F3)', () =>
+    withClock(async (clock) => {
+      const runtime = await playedStream();
+      // As the controller answers when the native seek rejected.
+      runtime.player.seekToMs = async () => false;
+      clock.ms += 60_000;
+      await runtime.action('togglePlayPause')();
+      // Still at 10:00, the listener scrubs back to 9:30 on the lock screen.
+      clock.ms += 1_000;
+      runtime.status(PLAYED_AT, { isPlaying: false });
+      runtime.status(REWIND_TO, { isPlaying: false });
+      assert.equal(runtime.savedPosition(), REWIND_TO);
+    }));
+
+  it('drops the marker of a rewind that has not landed after a minute (Carbon F8, GLM F3)', () =>
+    withClock(async (clock) => {
+      const runtime = await playedStream();
+      clock.ms += 60_000;
+      // The native seek fails quietly: the player plays on from 10:00.
+      await runtime.action('togglePlayPause')();
+      for (let s = 0; s <= 61; s += 1) {
+        runtime.status(PLAYED_AT + s * 1_000);
+        if (s < 61) clock.ms += 1_000;
+      }
+      runtime.status(REWIND_TO);
+      assert.equal(runtime.savedPosition(), REWIND_TO);
+    }));
+
+  it('a status with no real position never lands the rewind, and the rewind still keeps the end (Carbon F7)', () =>
+    withClock(async (clock) => {
+      const runtime = await playedStream();
+      clock.ms += 60_000;
+      await runtime.action('togglePlayPause')();
+      // While the slow seek runs, the player reports no position: not loaded, then failed.
+      runtime.status(0, { isLoaded: false, isPlaying: false });
+      runtime.status(0, { error: 'range request failed' });
+      // One more status from before the seek, then the seek lands.
+      runtime.status(PLAYED_AT);
+      assert.equal(runtime.savedPosition(), HOUR);
+      runtime.status(REWIND_TO);
+      assert.equal(runtime.savedPosition(), HOUR);
+    }));
 });

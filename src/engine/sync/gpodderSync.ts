@@ -27,6 +27,8 @@ import {
 } from '../utils/formatters';
 import {
   backupPodcastRecord,
+  hasBlankFeedAddress,
+  listedPodcastId,
   MAX_TIME_AHEAD_MS,
   normalizeBackupEpisodeState,
   normalizeBackupPlaylist,
@@ -768,16 +770,11 @@ export function serializePineBackup(
 /** A parsed backup file, with the podcast ids as the file listed them. */
 export interface ParsedPineBackup extends PineBackupPayload {
   /**
-   * Each podcast's id as its record listed it (a non-empty string), else undefined. `podcasts`
+   * Each podcast's id as its record listed it (`listedPodcastId`), else undefined. `podcasts`
    * fills a missing id from the feed, which names the show at that address now, not the
    * backed-up show itself: only a listed id may say the record is a library show.
    */
   listedPodcastIds: (string | undefined)[];
-}
-
-function listedPodcastId(raw: unknown): string | undefined {
-  const id = (raw as { id?: unknown }).id;
-  return typeof id === 'string' && id.length > 0 ? id : undefined;
 }
 
 /**
@@ -810,7 +807,9 @@ export function parsePineBackup(jsonText: string, nowMs = Date.now()): ParsedPin
     throw new Error('Backup is missing episodeStates list.');
   }
 
-  const podcasts = obj.podcasts.map((p) => {
+  // A blank feed address is no show: left out, as the cloud restore leaves it, not the whole file.
+  const podcastRecords = obj.podcasts.filter((p) => !hasBlankFeedAddress(p));
+  const podcasts = podcastRecords.map((p) => {
     const normalized = normalizeBackupPodcast(p, nowMs);
     if (!normalized) throw new Error('Backup contains an invalid podcast entry.');
     return normalized;
@@ -838,7 +837,7 @@ export function parsePineBackup(jsonText: string, nowMs = Date.now()): ParsedPin
     podcasts,
     playlists,
     episodeStates,
-    listedPodcastIds: obj.podcasts.map(listedPodcastId),
+    listedPodcastIds: podcastRecords.map(listedPodcastId),
   };
 }
 

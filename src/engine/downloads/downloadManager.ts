@@ -45,6 +45,7 @@ import {
   mediaFileBaseName,
   partFileName,
   resumeStateFileName,
+  selectOrphanArchiveTransfers,
   selectStalePartFiles,
   shouldSniffDownloadForHtml,
   validateDownloadedPayload,
@@ -562,6 +563,30 @@ export function sweepStalePartFiles(resumableEpisodeIds: Iterable<string>): numb
       .filter((file) => !activeImportPartNames.has(file.name));
     const stale = new Set(selectStalePartFiles(files.map((f) => f.name), keep));
     const doomed = files.filter((file) => stale.has(file.name));
+    doomed.forEach(safeDeleteFile);
+    return doomed.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Deletes Archive restore files no episode references (`selectOrphanArchiveTransfers`). Run
+ * at launch, before any restore can be between its transfer and its commit; a running
+ * transfer's files are kept all the same.
+ */
+export function sweepOrphanArchiveTransfers(referencedUris: Iterable<string | undefined>): number {
+  try {
+    const referenced = new Set<string>();
+    for (const uri of referencedUris) if (uri) referenced.add(uri.slice(uri.lastIndexOf('/') + 1));
+    const running = [...transfers.keys()].map(mediaFileBaseName);
+    const files = getMediaDirectory()
+      .list()
+      .filter((entry): entry is File => entry instanceof File);
+    const orphans = new Set(selectOrphanArchiveTransfers(files.map((f) => f.name), referenced));
+    const doomed = files.filter(
+      (file) => orphans.has(file.name) && !running.some((base) => file.name.startsWith(base))
+    );
     doomed.forEach(safeDeleteFile);
     return doomed.length;
   } catch {

@@ -6,13 +6,13 @@
       "spruce",
       "pine"
     ],
-    "version": "1.0.1",
+    "version": "1.0.2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "ios": {
       "bundleIdentifier": "com.spruceapp.player",
-      "buildNumber": "2",
+      "buildNumber": "1",
       "supportsTablet": true,
       "infoPlist": {
         "UIBackgroundModes": [
@@ -135,7 +135,7 @@
     },
     "android": {
       "package": "com.spruceapp.player",
-      "versionCode": 7,
+      "versionCode": 8,
       "adaptiveIcon": {
         "backgroundColor": "#0D2B1D",
         "foregroundImage": "./assets/android-icon-foreground.png",

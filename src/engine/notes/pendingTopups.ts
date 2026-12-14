@@ -1,13 +1,15 @@
 /**
  * Retention rules for locally persisted Lightning top-ups. The server credits a paid
  * invoice only when a client polls it, so dropping an unresolved record can strand
- * money. Settled records are removed when they are applied; this policy only ever
- * evicts records that expired long ago, and only when the list grows past its cap.
+ * money. A record goes once its invoice is final (paid, refunded, or past paying); this
+ * policy otherwise only evicts records that expired long ago, past the list's cap.
  */
 
 export const PENDING_TOPUP_SOFT_CAP = 10;
 /** A payment can land just before expiry while the phone is offline for weeks. */
 export const PENDING_TOPUP_EXPIRY_GRACE_MS = 30 * 24 * 60 * 60_000;
+/** An invoice reported expired can still settle for a few minutes: a payment already on its way. */
+export const EXPIRED_TOPUP_SETTLE_GRACE_MS = 5 * 60_000;
 
 export interface PendingTopupLike {
   invoiceId: string;
@@ -15,8 +17,28 @@ export interface PendingTopupLike {
   createdAt: number;
 }
 
-function isPastGrace(record: PendingTopupLike, nowMs: number): boolean {
+/** Expired so long ago that a payment made just before expiry would have been polled by now. */
+export function isPastGrace(record: Pick<PendingTopupLike, 'expiresAtMs'>, nowMs: number): boolean {
   return nowMs > record.expiresAtMs + PENDING_TOPUP_EXPIRY_GRACE_MS;
+}
+
+/** An unpaid invoice that can no longer be paid: unknown to the server, or expired past its settle grace. */
+export function isFinalUnpaidTopup(status: string, expiresAtMs: number, nowMs: number): boolean {
+  return status === 'Invalid' || (status === 'Expired' && nowMs > expiresAtMs + EXPIRED_TOPUP_SETTLE_GRACE_MS);
+}
+
+/**
+ * Whether a record the server did not answer for may go. The key in use's own record stays: its
+ * credits land only when polled. One of a key not in use, or one that names no key (from before
+ * records named their key), goes once its expiry and the grace have passed: none is polled forever.
+ */
+export function mayStopPolling(
+  record: Pick<PendingTopupLike, 'expiresAtMs'> & { creditKey?: string },
+  keyInUse: string | null,
+  nowMs: number
+): boolean {
+  const ownKeyInUse = record.creditKey !== undefined && record.creditKey === keyInUse;
+  return !ownKeyInUse && isPastGrace(record, nowMs);
 }
 
 /**
@@ -43,4 +65,18 @@ export function mergePendingTopup<T extends PendingTopupLike>(
     excess -= 1;
   }
   return merged.filter((r) => !evicted.has(r.invoiceId));
+}
+
+/**
+ * The invoice the credits sheet shows again when it opens: the first one still payable for the
+ * key in use. Never one of a key removed or replaced, nor a record from before records named
+ * their key (it may be a removed key's): paying it would credit a key this device no longer uses.
+ */
+export function pendingTopupToResume<T extends PendingTopupLike & { creditKey?: string }>(
+  pending: readonly T[],
+  activeKey: string | null,
+  nowMs: number
+): T | undefined {
+  if (!activeKey) return undefined;
+  return pending.find((r) => r.expiresAtMs > nowMs && r.creditKey === activeKey);
 }

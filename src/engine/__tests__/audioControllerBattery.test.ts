@@ -377,7 +377,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
       dispose: () => void;
       setSmartSpeedListener: (cb: (savedDeltaMs: number, isTrimming: boolean) => void) => void;
       applyPlaybackRate: (rate: number) => number;
-      seekToMs: (positionMs: number) => Promise<void>;
+      seekToMs: (positionMs: number) => Promise<boolean>;
       getGeneration: () => number;
       getActiveEpisodeId: () => string | null;
     };
@@ -1463,6 +1463,45 @@ describe('a Notes tap while an advance loads (round 9 I28)', () => {
     await advance;
     assert.equal(h.controller.getActiveEpisodeId(), 'ep_b');
     assert.equal(tapOnA(), false);
+    h.controller.dispose();
+  });
+});
+
+describe('a native seek that fails is reported to the caller (1.0.2 review round 3: Neon F3, Astra F7, DeepSeek F3)', () => {
+  const load = {
+    episode: makeEpisode(),
+    podcast: makePodcast(),
+    startPositionMs: 0,
+    playbackRate: 1.0,
+    skipForwardSeconds: 30,
+    skipBackwardSeconds: 15,
+    autoPlay: true,
+  };
+
+  it('answers true once the player took the seek, false when the native seek rejected', async () => {
+    const h = createHarness('ios');
+    await h.controller.loadAndPlay(load);
+    const ap = h.getAudioPlayer()!;
+    assert.equal(await h.controller.seekToMs(120_000), true);
+    assert.equal(ap.currentTime, 120);
+    ap.seekTo = async () => {
+      throw new Error('seek refused');
+    };
+    assert.equal(await h.controller.seekToMs(60_000), false);
+    h.controller.dispose();
+  });
+
+  it('answers true for a seek kept for when the player has loaded', async () => {
+    const h = createHarness('ios');
+    await h.controller.loadAndPlay(load);
+    h.getAudioPlayer()!.isLoaded = false;
+    assert.equal(await h.controller.seekToMs(90_000), true);
+    h.controller.dispose();
+  });
+
+  it('answers false with no player to seek', async () => {
+    const h = createHarness('ios');
+    assert.equal(await h.controller.seekToMs(90_000), false);
     h.controller.dispose();
   });
 });

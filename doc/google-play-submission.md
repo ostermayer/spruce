@@ -1,6 +1,6 @@
-# Google Play Store submission checklist (Android 1.0.1, `versionCode` 3)
+# Google Play Store submission checklist (Android 1.0.2, `versionCode` 8)
 
-The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.1`, `android.versionCode` `3` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and `website/privacy/index.html`. Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
+The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.2`, `android.versionCode` `8` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and `website/privacy/index.html`. Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
 
 ---
 
@@ -187,6 +187,17 @@ YOUR DATA, EVERYWHERE
 100% free and open source (GPL-3.0). Learn more at https://spruceapp.fm
 ```
 
+#### Release notes — 1.0.2 / `versionCode` 8 *(466 / 500 characters)*
+
+```text
+• Show priority levels (Top to Last) and Unplayed Order in Settings.
+• Smoother Smart Speed with adaptive silence levels so soft word starts stay clear.
+• Continuous Play moves from a show into Unplayed, with better Priority Play, Loop Lists, and Up Next.
+• Fixed duplicate now-playing bars and toolbar layout.
+• Archive episodes resume across relaunches, with a 7-day unpaid grace period.
+• Improved discovery matching, sync, restores, and Google Play credit packs.
+```
+
 ### 4.2 Graphic Assets (Pre-Generated & Verified)
 
 All Google Play graphics are pre-rendered in authentic Apple San Francisco (`SF Pro`) typography and meet Play Console dimension, aspect-ratio (`<= 2:1`), color-depth, and file-size requirements:
@@ -359,7 +370,7 @@ Use this text if Play Console prompts for reviewer instructions (no AI vendor na
 
 ### 8.1 Android App Bundle (`.aab`) & Play App Signing
 
-1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `3`, `version` `"1.0.1"`).
+1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `8`, `version` `"1.0.2"`).
 2. Enroll in **Play App Signing** when creating the app in Play Console and keep your upload keystore backed up safely offline (never commit keystores or passwords to git).
 3. Regenerate the clean Android project and verify zero TypeScript, lint, or test failures before building:
    ```bash

@@ -234,6 +234,28 @@ export function selectStalePartFiles(
   );
 }
 
+/** An Archive restore's transfer ID starts so: `archive-transfer:<key>:<attempt>`. */
+export const ARCHIVE_TRANSFER_ID_PREFIX = 'archive-transfer:';
+
+/**
+ * Archive restore files no episode uses: a restore killed or stopped between its transfer and
+ * its commit leaves its file behind, under a name no later restore reuses. A file an episode
+ * references is never one of them; partial files are `selectStalePartFiles`'s.
+ */
+export function selectOrphanArchiveTransfers(
+  fileNames: readonly string[],
+  referencedNames: Iterable<string>
+): string[] {
+  const prefix = mediaFileBaseName(ARCHIVE_TRANSFER_ID_PREFIX);
+  const referenced = new Set(referencedNames);
+  return fileNames.filter(
+    (name) =>
+      name.startsWith(prefix) &&
+      !referenced.has(name) &&
+      !PARTIAL_FILE_SUFFIXES.some((suffix) => name.endsWith(suffix))
+  );
+}
+
 /** Captive portals and login pages answer 200 with a small HTML body. */
 export const HTML_SNIFF_MAX_BYTES = 512 * 1024;
 
