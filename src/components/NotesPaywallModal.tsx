@@ -50,13 +50,14 @@ import {
   usePineNotesStore,
 } from '../engine/notes/notesService';
 import { formatTopupLimitUsd, parseCustomTopupUsd } from '../engine/notes/topupAmount';
+import { pendingTopupToResume } from '../engine/notes/pendingTopups';
 import {
   appStorePackEstimate,
   AppStoreNoticeTone,
   StoreLabels,
   storeLabelsFor,
 } from '../engine/notes/appStorePurchases';
-import { keyReplacementRisk, KeyReplacementRisk } from '../engine/notes/creditsDisplay';
+import { creditsOnOtherKeyMessage, keyReplacementRisk, KeyReplacementRisk } from '../engine/notes/creditsDisplay';
 
 const HERO_CARD_BG = '#1C1C1E';
 const HERO_CARD_BORDER = '#2C2C30';
@@ -205,7 +206,7 @@ function NotesCreditsModalBody({
   const wallet = usePineNotesStore((s) => s.wallet);
   const isRefreshingBalance = usePineNotesStore((s) => s.isRefreshingBalance);
   const refreshWalletBalance = usePineNotesStore((s) => s.refreshWalletBalance);
-  const applyTopupResult = usePineNotesStore((s) => s.applyTopupResult);
+  const settleTopupInvoice = usePineNotesStore((s) => s.settleTopupInvoice);
   const restoreCreditKey = usePineNotesStore((s) => s.restoreCreditKey);
   const disconnectCreditKey = usePineNotesStore((s) => s.disconnectCreditKey);
   const walletInvalid = usePineNotesStore((s) => s.walletInvalid);
@@ -317,7 +318,11 @@ function NotesCreditsModalBody({
           if (!invoiceRef.current) {
             const pending = await NotesStorage.loadPendingTopups().catch(() => []);
             if (!mountedRef.current || !visibleRef.current || invoiceRef.current) return;
-            const activePending = pending.find((p) => p.expiresAtMs > Date.now());
+            const activePending = pendingTopupToResume(
+              pending,
+              usePineNotesStore.getState().wallet.creditKey,
+              Date.now()
+            );
             if (activePending) {
               const restoredInv: TopupInvoice = {
                 invoiceId: activePending.invoiceId,
@@ -522,38 +527,26 @@ function NotesCreditsModalBody({
         }
 
         const liveKey = usePineNotesStore.getState().wallet.creditKey ?? null;
-        const belongsToActiveWallet = !liveKey || !invoiceKey || invoiceKey === liveKey;
+        const belongsToKeyInUse = liveKey !== null && invoiceKey === liveKey;
 
         setInvoiceStatus(res.status);
         if (res.settled || res.credited) {
-          if (!belongsToActiveWallet) {
-            // Keep the pending record: those credits live under the earlier recovery key.
-            setErrorMessage(
-              'This payment went to a different recovery key than the one on this device. Restore that key to use these credits.'
-            );
+          // Credited, logged and its record dropped only on the key in use (`settleTopupInvoice`).
+          const outcome = await settleTopupInvoice(
+            { invoiceId: activeInv.invoiceId, creditKey: invoiceKey ?? undefined, amountUsd: activeInv.amountUsd },
+            res
+          );
+          if (!outcome.applied) {
+            // Its record stays: restoring that key brings the credits back.
+            setErrorMessage(creditsOnOtherKeyMessage(outcome.wallet.creditKey !== null));
             setPhase('other_wallet');
             return;
           }
-          await NotesStorage.recordTopup({
-            id: `ln:${activeInv.invoiceId}`,
-            amountMicros: Math.round((res.amountUsd ?? activeInv.amountUsd) * 1_000_000),
-            method: 'lightning',
-            createdAt: Date.now(),
-          }).catch(() => {});
-          await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
-          const updatedWallet = await applyTopupResult({
-            creditKey: invoiceKey ?? undefined,
-            balanceMicros:
-              res.balanceMicros ??
-              usePineNotesStore.getState().wallet.balanceMicros +
-                Math.round((res.amountUsd ?? activeInv.amountUsd) * 1_000_000),
-            balanceUsd: res.balanceUsd,
-          });
           setLastSettledAmountUsd(res.amountUsd ?? activeInv.amountUsd);
           setPhase('settled');
           setWalletHint(null);
           hapticNotification(Haptics.NotificationFeedbackType.Success);
-          onTopupCompletedRef.current?.(updatedWallet);
+          onTopupCompletedRef.current?.(outcome.wallet);
           return;
         }
 
@@ -564,7 +557,7 @@ function NotesCreditsModalBody({
         }
 
         if (res.status === 'Expired' || res.status === 'Invalid') {
-          if (belongsToActiveWallet) {
+          if (belongsToKeyInUse) {
             await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
           }
           setInvoiceStatus(res.status);
@@ -595,7 +588,7 @@ function NotesCreditsModalBody({
         }
       }
     },
-    [applyTopupResult, canUseLightningTopups]
+    [settleTopupInvoice, canUseLightningTopups]
   );
 
   useEffect(() => {

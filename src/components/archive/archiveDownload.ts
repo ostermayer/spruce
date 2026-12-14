@@ -8,6 +8,7 @@ import {
   deleteLocalMediaFile,
   downloadEpisodeMedia,
 } from '../../engine/downloads/downloadManager';
+import { ARCHIVE_TRANSFER_ID_PREFIX } from '../../engine/downloads/transferPolicy';
 import { ArchivedEpisodeItem, usePineNotesStore } from '../../engine/notes/notesService';
 import { currentArchiveLink, requireArchiveLink } from '../../engine/notes/archiveLink';
 import { confirmForWallet, walletEpoch } from '../../engine/notes/walletEpoch';
@@ -32,11 +33,17 @@ const SWITCHED_TO_CELLULAR_MESSAGE =
   'Wi-Fi Only Downloads is on and you switched to cellular. Download it again on Wi-Fi, or download it over cellular now.';
 const PROGRESS_STEP = 0.01;
 const EPISODE_GONE_MESSAGE = 'This episode is no longer in your library. Try again.';
+
 /**
- * Archive transfers download under their own ID, so their file is never the library
- * download's: a rollback deletes only the Archive's own file.
+ * Archive transfers download under their own ID, one per restore: their file is never the
+ * library download's, nor one an earlier restore of the same copy left with a library
+ * episode. A rollback deletes only the Archive's own file; a launch sweeps any a killed
+ * restore left (`sweepOrphanArchiveTransfers`).
  */
-const ARCHIVE_TRANSFER_PREFIX = 'archive-transfer:';
+function newTransferId(episodeKey: string): string {
+  const attempt = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  return `${ARCHIVE_TRANSFER_ID_PREFIX}${episodeKey}:${attempt}`;
+}
 
 /** Archive downloads in progress: 0..1 by archive key. */
 export const useArchiveDownloads = create<{ progressByKey: Record<string, number> }>(() => ({
@@ -138,11 +145,11 @@ async function resolveTarget(item: ArchivedEpisodeItem, plan: ArchiveRestorePlan
 }
 
 /**
- * What the transfer downloads as, under the Archive's own transfer ID: the library episode
+ * What the transfer downloads as, under this restore's own transfer ID: the library episode
  * (its type names the file), checked right before bytes move, else a placeholder. A library
  * download that started or finished meanwhile wins, and this one stops.
  */
-function transferBase(item: ArchivedEpisodeItem, plan: ArchiveRestorePlan): Episode {
+function transferBase(item: ArchivedEpisodeItem, plan: ArchiveRestorePlan, transferId: string): Episode {
   let base: Episode;
   if (plan.kind === 'update') {
     const episode = usePineStore.getState().episodes.find((e) => e.id === plan.episodeId);
@@ -154,7 +161,7 @@ function transferBase(item: ArchivedEpisodeItem, plan: ArchiveRestorePlan): Epis
     const placeholder = { localFileUri: '', fileSizeBytes: 0 };
     base = buildRestoredEpisode({ item, podcastId: '', file: placeholder, description: '', nowMs: 0 });
   }
-  return { ...base, id: `${ARCHIVE_TRANSFER_PREFIX}${item.episodeKey}` };
+  return { ...base, id: transferId };
 }
 
 /**
@@ -279,7 +286,8 @@ async function runArchiveDownload(
     if (!(await networkAllows(bypassWifi, downloadAnyway, epoch))) return;
     if (run.stopped || !walletEpoch.isCurrent(epoch)) return reportStop(run, downloadAnyway, epoch);
     setProgress(key, 0);
-    const file = await transferArchivedFile(item, () => transferBase(item, plan), run, epoch);
+    const transferId = newTransferId(key);
+    const file = await transferArchivedFile(item, () => transferBase(item, plan, transferId), run, epoch);
     if (!file) return reportStop(run, downloadAnyway, epoch);
     // The file is here: a late cellular switch no longer throws it away, but a key change still does.
     unwatchCellular();

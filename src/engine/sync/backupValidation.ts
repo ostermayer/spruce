@@ -141,6 +141,11 @@ export function listedPodcastId(raw: unknown): string | undefined {
   return typeof id === 'string' && id.trim().length > 0 ? id.trim() : undefined;
 }
 
+/** A record whose feed address is blank: no show (it could never refresh), so a restore leaves it out. */
+export function hasBlankFeedAddress(raw: unknown): boolean {
+  return isRecord(raw) && typeof raw.feedUrl === 'string' && !normalizeFeedUrl(raw.feedUrl);
+}
+
 /**
  * Fills every NOT NULL podcast column; returns null when the title is missing, or the feed
  * URL (a blank one too: a show without an address could never refresh).

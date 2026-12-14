@@ -44,3 +44,17 @@ export function mergePendingTopup<T extends PendingTopupLike>(
   }
   return merged.filter((r) => !evicted.has(r.invoiceId));
 }
+
+/**
+ * The invoice the credits sheet shows again when it opens: the first one still payable for the
+ * key in use (a record without a key is for it too). Never one of a key removed or replaced:
+ * paying it would credit a key this device no longer uses.
+ */
+export function pendingTopupToResume<T extends PendingTopupLike & { creditKey?: string }>(
+  pending: readonly T[],
+  activeKey: string | null,
+  nowMs: number
+): T | undefined {
+  if (!activeKey) return undefined;
+  return pending.find((r) => r.expiresAtMs > nowMs && (r.creditKey ?? activeKey) === activeKey);
+}

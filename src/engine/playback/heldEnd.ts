@@ -16,18 +16,25 @@ import { AUDIO_MAX_SPEED } from '../../models/types';
 /** A status this far from where the last one led is a seek, not the player's jitter. */
 export const HELD_END_JUMP_MS = 5_000;
 
-/** Where the app itself last seeked (a resume-back rewind, Smart Skip), in which generation. */
+/**
+ * How long an app seek may take to land. A rewind on a weak stream can take many seconds (one
+ * took 11 s); one that has not landed in a minute never will (its native seek failed quietly).
+ */
+export const APP_SEEK_LANDING_LIMIT_MS = 60_000;
+
+/** Where the app itself last seeked (a resume-back rewind, Smart Skip), in which generation, and when. */
 export interface AppSeekMarker {
   readonly gen: number;
   readonly positionMs: number;
+  readonly atMs: number;
 }
 
 /**
  * Decides the app's last seek against a status. The status that lands within
  * `HELD_END_JUMP_MS` of its target is exempt (`appSeekMs`), and the marker goes with it, so a
  * later lock-screen or CarPlay seek to the same spot still counts as the listener's. Until it
- * lands it stays, however long that takes (a rewind on a weak stream can take many seconds):
- * only a newer app seek (which replaces it), a new generation, or a jump elsewhere ends it
+ * lands it stays, for up to `APP_SEEK_LANDING_LIMIT_MS`: only a newer app seek (which replaces
+ * it), a failed one (`seekPlayer` drops it), a new generation, or a jump elsewhere ends it
  * sooner. Such a jump is a seek from outside the app that took over, so this one never lands.
  */
 export function consumeAppSeekForStatus(
@@ -36,7 +43,9 @@ export function consumeAppSeekForStatus(
   nowMs: number,
   last: LastStatus | null
 ): { appSeekMs: number | null; next: AppSeekMarker | null } {
-  if (!marker || marker.gen !== status.generation) return { appSeekMs: null, next: null };
+  if (!marker || marker.gen !== status.generation || nowMs - marker.atMs > APP_SEEK_LANDING_LIMIT_MS) {
+    return { appSeekMs: null, next: null };
+  }
   if (Math.abs(status.positionMs - marker.positionMs) <= HELD_END_JUMP_MS) {
     return { appSeekMs: marker.positionMs, next: null };
   }

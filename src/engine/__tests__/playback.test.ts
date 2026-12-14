@@ -14,6 +14,7 @@ import {
   planRefreshedDownload,
   rebaseMediaUri,
   refreshedDownloadFields,
+  selectOrphanArchiveTransfers,
   selectStalePartFiles,
   selectTransfersToStop,
   shouldCommitDownload,
@@ -99,6 +100,7 @@ import {
   resolveStartPositionMs,
 } from '../playback/startPosition';
 import {
+  APP_SEEK_LANDING_LIMIT_MS,
   consumeAppSeekForStatus,
   heldEndAfterStatus,
   positionToSave,
@@ -357,6 +359,21 @@ describe('transfers: partial files, container moves, payload checks (E29, E33, E
   it('sweeps stale partial files but keeps those of queued episodes', () => {
     const files = ['ep_a.part', 'ep_a.resume.json', 'ep_b.part', 'ep_b.resume.json', 'ep_c.mp3'];
     assert.deepEqual(selectStalePartFiles(files, ['ep_a']), ['ep_b.part', 'ep_b.resume.json']);
+  });
+
+  it('sweeps Archive restore files no episode uses, never one an episode uses (1.0.2 review round 2: DeepSeek F5)', () => {
+    const files = [
+      'archive-transfer_k_1.mp3',
+      'archive-transfer_k_2.mp3',
+      'archive-transfer_k_3.part',
+      'archive-transfer_k_3.resume.json',
+      'ep_a.mp3',
+    ];
+    assert.deepEqual(selectOrphanArchiveTransfers(files, ['archive-transfer_k_1.mp3', 'ep_a.mp3']), [
+      'archive-transfer_k_2.mp3',
+    ]);
+    const storeSrc = fs.readFileSync(path.resolve(__dirname, '../../../src/store/usePineStore.ts'), 'utf8');
+    assert.ok(storeSrc.includes('sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));'));
   });
 
   it('rebases a stored media path onto the current app container', () => {
@@ -2753,7 +2770,7 @@ describe('a saved end holds for saving, not for the live marker (rounds 12, 13)'
       return storeSrc.slice(at, at + length);
     };
     // The live marker follows the player; only the hold decides what is saved.
-    const listener = from('savedEndHold = holdAfterStatus(savedEndHold, { ...status', 1800);
+    const listener = from('savedEndHold = holdAfterStatus(savedEndHold, { ...status', 2200);
     assert.ok(listener.includes('latestPlaybackPosMs = status.positionMs;'));
     assert.equal((storeSrc.match(/latestPlaybackPosMs = /g) ?? []).length, 3);
     const periodic = from('const periodic = positionForSave(ep.id, status.positionMs', 700);
@@ -4614,7 +4631,7 @@ describe('consumeAppSeekForStatus (vc7 review fix)', () => {
 
   it('drops an unlanded app seek on generation mismatch and when another seek takes the player elsewhere', () => {
     const t0 = 1_000_000;
-    const marker = { gen: 2, positionMs: 600_000 };
+    const marker = { gen: 2, positionMs: 600_000, atMs: t0 };
 
     const wrongGen = consumeAppSeekForStatus(marker, { generation: 3, positionMs: 600_000 }, t0 + 200, null);
     assert.deepEqual(wrongGen, { appSeekMs: null, next: null });
@@ -4637,12 +4654,25 @@ describe('a slow app seek keeps its exemption (1.0.2 review: Astra F9, GLM F1)',
   it('keeps a played stream\'s held end when an automatic rewind lands 11 s later', () => {
     const t0 = 1_000_000;
     // Marked played at 10:00 and paused; the resume rewinds 10 s, and the weak stream takes 11 s to land.
-    const marker = { gen: 2, positionMs: 590_000 };
+    const marker = { gen: 2, positionMs: 590_000, atMs: t0 };
     const last = { positionMs: 600_000, atMs: t0 };
     const landedAt = t0 + 11_000;
     const check = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 590_000 }, landedAt, last);
     assert.equal(check.appSeekMs, 590_000);
     assert.equal(check.next, null);
     assert.equal(heldEndAfterStatus(held, statusAt(590_000), last, landedAt, check.appSeekMs), held);
+  });
+
+  it('drops an app seek that has not landed within APP_SEEK_LANDING_LIMIT_MS (round 2: Carbon F8, GLM F3)', () => {
+    const t0 = 1_000_000;
+    const marker = { gen: 2, positionMs: 590_000, atMs: t0 };
+    // Its native seek failed quietly: the player played on from 10:00, and now the listener seeks there.
+    const deadline = t0 + APP_SEEK_LANDING_LIMIT_MS;
+    const last = { positionMs: 660_000, atMs: deadline };
+    const inTime = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 590_000 }, deadline, last);
+    assert.equal(inTime.appSeekMs, 590_000);
+    const late = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 590_000 }, deadline + 1, last);
+    assert.deepEqual(late, { appSeekMs: null, next: null });
+    assert.equal(heldEndAfterStatus(held, statusAt(590_000), last, deadline + 1, late.appSeekMs), null);
   });
 });

@@ -1353,6 +1353,26 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     }
   });
 
+  it('a JSON backup leaves out a blank-feed record and keeps the rest, ids aligned (round 2: DeepSeek F1)', () => {
+    const X = 'https://x.example.com/feed.xml';
+    const backup = parsePineBackup(
+      JSON.stringify({
+        schemaVersion: 1,
+        settings: {},
+        podcasts: [{ id: 'blank', feedUrl: '  ', title: 'Blank' }, { id: 'good', feedUrl: X, title: 'Good' }],
+        playlists: [],
+        episodeStates: [],
+      })
+    );
+    assert.deepEqual(backup.podcasts.map((p) => p.feedUrl), [X]);
+    assert.deepEqual(backup.listedPodcastIds, ['good']);
+    // A record that is broken in any other way still refuses the whole file.
+    assert.throws(
+      () => parsePineBackup(JSON.stringify({ schemaVersion: 1, settings: {}, podcasts: [{ feedUrl: X }], playlists: [], episodeStates: [] })),
+      /invalid podcast entry/
+    );
+  });
+
   it('a malformed backup show is left out of the restored feeds, and never aborts the restore', () => {
     const VALID = 'https://feeds.example.com/valid.xml';
     const podcasts = [{ feedUrl: VALID }, { title: 'No feed' }, { feedUrl: 42 }, { feedUrl: '' }, { feedUrl: '   ' }, null, 'junk'];

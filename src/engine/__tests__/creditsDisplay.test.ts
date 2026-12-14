@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { keyReplacementRisk, LOW_CREDITS_MICROS, shouldShowCreditsBar } from '../notes/creditsDisplay';
+import {
+  creditsOnOtherKeyMessage,
+  keyReplacementRisk,
+  LOW_CREDITS_MICROS,
+  shouldShowCreditsBar,
+} from '../notes/creditsDisplay';
 
 describe('creditsDisplay', () => {
   it('hidden at 1.01 dollars', () => {
@@ -34,5 +39,16 @@ describe('restoring a different key asks first (1.0.2 review: Astra F5)', () => 
 
   it('switches at once when the key in use was checked and holds nothing', () => {
     assert.equal(keyReplacementRisk({ balanceMicros: 0, lastSyncedAt: synced }, false), null);
+  });
+});
+
+describe('a top-up paid to a key not in use says where its credits went (1.0.2 review round 2)', () => {
+  it('names the removed key, or a different key, and how to get the credits back', () => {
+    assert.match(creditsOnOtherKeyMessage(false), /recovery key that was removed/);
+    assert.match(creditsOnOtherKeyMessage(false), /Restore that key to get them back/);
+    assert.match(creditsOnOtherKeyMessage(true), /different recovery key/);
+    for (const keyInUse of [false, true]) {
+      assert.doesNotMatch(creditsOnOtherKeyMessage(keyInUse), /lightning|bitcoin|sats|invoice/i);
+    }
   });
 });

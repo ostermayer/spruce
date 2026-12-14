@@ -31,3 +31,14 @@ export function keyReplacementRisk(
   if (wallet.lastSyncedAt === null) return 'unknown_balance';
   return null;
 }
+
+/**
+ * What the credits sheet says when a paid top-up's key is not the key in use: the credits
+ * went to the key that was removed from this device, or to a different key than the one it
+ * uses now. Restoring that key brings them back either way.
+ */
+export function creditsOnOtherKeyMessage(keyInUse: boolean): string {
+  return keyInUse
+    ? 'This payment went to a different recovery key than the one on this device. Restore that key to use these credits.'
+    : 'These credits went to the recovery key that was removed from this device. Restore that key to get them back.';
+}

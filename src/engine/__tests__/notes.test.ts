@@ -103,16 +103,19 @@ import {
   NOTES_FETCH_TIMEOUT_MS,
   NOTES_JOB_POLL_BACKOFF_MS,
   NOTES_SEARCH_TIMEOUT_MS,
+  NOTES_WALLET_META_KEY,
   nextNotesJobPollDelayMs,
   resolveTopupBounds,
   searchExpandApi,
 } from '../notes/notesModel';
+import { keyReplacementRisk } from '../notes/creditsDisplay';
 import { HybridSearchScheduler, SchedulerClock } from '../notes/hybridSearchScheduler';
 import { formatTopupLimitUsd, parseCustomTopupUsd } from '../notes/topupAmount';
 import {
   mergePendingTopup,
   PENDING_TOPUP_EXPIRY_GRACE_MS,
   PENDING_TOPUP_SOFT_CAP,
+  pendingTopupToResume,
 } from '../notes/pendingTopups';
 import {
   countNotesByStatus,
@@ -3858,6 +3861,8 @@ interface NotesRuntimeHarness {
     NotesStorage: {
       loadAllNotes: () => Promise<EpisodeNote[]>;
       loadPendingTopups: () => Promise<unknown[]>;
+      loadTopups: () => Promise<{ id: string; amountMicros: number }[]>;
+      loadStoredPreferences: () => Promise<unknown>;
       hasPendingTopupsHint: () => boolean | null;
       upsertPendingTopup: (rec: Record<string, unknown>) => Promise<void>;
       removePendingTopup: (invoiceId: string) => Promise<void>;
@@ -3916,7 +3921,17 @@ interface NotesRuntimeHarness {
         refreshWalletBalance: () => Promise<NotesWalletState>;
         ensureWalletCreated: () => Promise<string>;
         disconnectCreditKey: () => Promise<void>;
-        applyTopupResult: (params: { creditKey?: string; balanceMicros: number; balanceUsd?: number }) => Promise<NotesWalletState>;
+        applyTopupResult: (params: {
+          creditKey?: string;
+          balanceMicros: number;
+          balanceUsd?: number;
+          creditedMicros?: number;
+        }) => Promise<{ applied: boolean; wallet: NotesWalletState }>;
+        reconcilePendingTopups: () => Promise<{ settledCount: number }>;
+        settleTopupInvoice: (
+          invoice: { invoiceId: string; creditKey?: string; amountUsd: number },
+          status: { status: string; settled: boolean; credited: boolean; balanceMicros?: number; balanceUsd?: number }
+        ) => Promise<{ applied: boolean; wallet: NotesWalletState }>;
         pollPendingJobs: (options?: {
           silent?: boolean;
           reconcileTopups?: boolean;
@@ -5708,4 +5723,348 @@ describe('1.0.2 review: the recovery key survives every save, and goes only when
       h.cleanup();
     }
   });
+});
+
+describe('1.0.2 review round 2: credits reach only the key in use, and a removed key stays removed', { timeout: 10_000 }, () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+  const INVOICE = 'inv_round2_topup';
+  const SETTLED = { status: 'Settled', settled: true, credited: true, balanceMicros: 7_000_000, balanceUsd: 7 };
+  type Harness = ReturnType<typeof createNotesRuntimeHarness>;
+  const walletOf = (creditKey: string | null, balanceMicros = 3_000_000): NotesWalletState => ({
+    ...EMPTY_NOTES_WALLET,
+    pricing: DEFAULT_NOTES_PRICING,
+    creditKey,
+    balanceMicros,
+    balanceUsd: balanceMicros / 1_000_000,
+    lastSyncedAt: creditKey ? 1_700_000_000_000 : null,
+  });
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  const offline = (async () => {
+    throw new TypeError('Network request failed');
+  }) as unknown as typeof fetch;
+  /** The server: every top-up invoice is paid, every key holds `balanceMicros`; nothing else answers. */
+  const paidServer = (balanceMicros = 2_000_000) =>
+    (async (url: string) => {
+      if (String(url).includes('/topup/status/')) return json(SETTLED);
+      if (String(url).endsWith('/wallet/balance')) {
+        return json({ balanceMicros, balanceUsd: balanceMicros / 1_000_000, pricing: DEFAULT_NOTES_PRICING });
+      }
+      throw new TypeError('Network request failed');
+    }) as unknown as typeof fetch;
+  const gate = () => {
+    let open: () => void = () => {};
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    return { opened, open };
+  };
+  const flushAll = async () => {
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const pendingIds = async (h: Harness) =>
+    ((await h.notesStorage.NotesStorage.loadPendingTopups()) as { invoiceId: string }[]).map((r) => r.invoiceId);
+
+  /** A launch with key A in use, offline, and then a top-up for A waiting to be paid. */
+  async function launchWithPendingTopup(h: Harness) {
+    await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A));
+    const store = h.notesService.usePineNotesStore;
+    await store.getState().initializeNotes();
+    await flushAll();
+    await h.notesStorage.NotesStorage.upsertPendingTopup({
+      invoiceId: INVOICE,
+      creditKey: KEY_A,
+      amountUsd: 5,
+      amountSats: 5000,
+      bolt11: 'lnbc1test',
+      checkoutLink: null,
+      expiresAtMs: Date.now() + 600_000,
+      createdAt: Date.now(),
+    });
+    return store;
+  }
+
+  async function withServer(run: (h: Harness) => Promise<void>): Promise<void> {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = offline;
+    try {
+      await run(h);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  }
+
+  it('a top-up that settles after its key was removed never brings the key back, and stays pending (Astra F4, Carbon F1, GLM F1, DeepSeek F3)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      await store.getState().disconnectCreditKey();
+      globalThis.fetch = paidServer();
+      await store.getState().reconcilePendingTopups();
+      assert.equal(store.getState().wallet.creditKey, null);
+      assert.deepEqual(await pendingIds(h), [INVOICE]);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), null);
+    }));
+
+  it('the paywall\'s result for a removed key credits nothing and keeps the invoice (Carbon F1, Neon F2)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      await store.getState().disconnectCreditKey();
+      // What the paywall passes on when the invoice it shows is paid.
+      const outcome = await store.getState().applyTopupResult({ creditKey: KEY_A, balanceMicros: 7_000_000 });
+      assert.equal(store.getState().wallet.creditKey, null);
+      assert.equal(outcome.applied, false);
+      const settled = await store.getState().settleTopupInvoice({ invoiceId: INVOICE, creditKey: KEY_A, amountUsd: 5 }, SETTLED);
+      assert.equal(settled.applied, false);
+      assert.deepEqual(await pendingIds(h), [INVOICE]);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), null);
+    }));
+
+  it('restoring the removed key later credits its pending top-up', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      await store.getState().disconnectCreditKey();
+      globalThis.fetch = paidServer();
+      await store.getState().reconcilePendingTopups();
+      await store.getState().restoreCreditKey(KEY_A);
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 1 });
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
+      assert.deepEqual(await pendingIds(h), []);
+      assert.deepEqual((await h.notesStorage.NotesStorage.loadTopups()).map((t) => t.id), [`ln:${INVOICE}`]);
+    }));
+
+  it('a settlement that lands while a removal saves credits nothing and keeps the invoice (Astra F5)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      globalThis.fetch = paidServer();
+      const removal = gate();
+      const origDelete = h.secureStoreApi.deleteItemAsync;
+      h.secureStoreApi.deleteItemAsync = async (key: string) => {
+        await removal.opened;
+        await origDelete(key);
+      };
+      const disconnect = store.getState().disconnectCreditKey();
+      await flushAll();
+      const reconcile = store.getState().reconcilePendingTopups();
+      await flushAll();
+      removal.open();
+      await disconnect;
+      assert.deepEqual(await reconcile, { settledCount: 0 });
+      assert.equal(store.getState().wallet.creditKey, null);
+      assert.deepEqual(await pendingIds(h), [INVOICE]);
+    }));
+
+  it('a settlement that lands while a restore of another key saves credits nothing and keeps the invoice (Astra F5)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      globalThis.fetch = paidServer();
+      const slowSave = gate();
+      const origSet = h.secureStoreApi.setItemAsync;
+      h.secureStoreApi.setItemAsync = async (key: string, value: string) => {
+        if (value === KEY_B) await slowSave.opened;
+        await origSet(key, value);
+      };
+      const restore = store.getState().restoreCreditKey(KEY_B);
+      await flushAll();
+      const reconcile = store.getState().reconcilePendingTopups();
+      await flushAll();
+      slowSave.open();
+      await restore;
+      assert.deepEqual(await reconcile, { settledCount: 0 });
+      const wallet = store.getState().wallet;
+      assert.deepEqual([wallet.creditKey, wallet.balanceMicros], [KEY_B, 2_000_000]);
+      assert.deepEqual(await pendingIds(h), [INVOICE]);
+    }));
+
+  it('a paid top-up and a store purchase still credit the key in use', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      globalThis.fetch = paidServer();
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 1 });
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
+      assert.deepEqual(await pendingIds(h), []);
+      // A store purchase arrives as `appStoreCredits` passes it on: its key, and the balance.
+      const purchase = await store
+        .getState()
+        .applyTopupResult({ creditKey: KEY_A, balanceMicros: 9_000_000, balanceUsd: 9, creditedMicros: 2_000_000 });
+      assert.equal(purchase.applied, true);
+      const loaded = await h.relaunch().notesStorage.NotesStorage.loadWalletState();
+      assert.deepEqual([loaded.creditKey, loaded.balanceMicros], [KEY_A, 9_000_000]);
+    }));
+
+  it("an offline backup key starts unchecked at zero, never with the old key's balance (Astra F6, Neon F3, Carbon F3)", () =>
+    withServer(async (h) => {
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A, 5_000_000));
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().initializeNotes();
+      await flushAll();
+      assert.equal(await store.getState().adoptBackupCreditKey(KEY_B), 'unverified');
+      const wallet = store.getState().wallet;
+      assert.deepEqual(
+        [wallet.creditKey, wallet.balanceMicros, wallet.balanceUsd, wallet.lastSyncedAt],
+        [KEY_B, 0, 0, null]
+      );
+      assert.deepEqual(wallet.pricing, DEFAULT_NOTES_PRICING);
+      assert.equal(keyReplacementRisk(wallet, false), 'unknown_balance');
+      const loaded = await h.relaunch().notesStorage.NotesStorage.loadWalletState();
+      assert.deepEqual([loaded.creditKey, loaded.balanceMicros, loaded.lastSyncedAt], [KEY_B, 0, null]);
+    }));
+
+  it('the paywall resumes only an invoice of the key in use', () => {
+    const now = 1_700_000_000_000;
+    const invoice = (invoiceId: string, creditKey?: string) => ({
+      invoiceId,
+      creditKey,
+      expiresAtMs: now + 60_000,
+      createdAt: now,
+    });
+    const pending = [invoice('inv_removed', KEY_A), invoice('inv_legacy'), invoice('inv_live', KEY_B)];
+    assert.equal(pendingTopupToResume(pending, KEY_B, now)?.invoiceId, 'inv_legacy');
+    assert.equal(pendingTopupToResume([pending[0], pending[2]], KEY_B, now)?.invoiceId, 'inv_live');
+    assert.equal(pendingTopupToResume(pending, null, now), undefined, 'no key in use: no invoice of a removed key');
+    assert.equal(pendingTopupToResume([pending[2]], KEY_B, now + 60_001), undefined, 'expired');
+  });
+});
+
+describe('1.0.2 review round 2: every copy of the recovery key stays whole', { timeout: 10_000 }, () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+  const SECURE_ITEM = 'pine_notes_credit_key_v1';
+  const KEY_FILE = 'pine_notes_credit_key_v1.json';
+  const TEMP_FILE = `${KEY_FILE}.tmp`;
+  const SYNCED_AT = 1_700_000_000_000;
+  type Harness = ReturnType<typeof createNotesRuntimeHarness>;
+  const walletOf = (creditKey: string | null, balanceMicros = 3_000_000): NotesWalletState => ({
+    ...EMPTY_NOTES_WALLET,
+    pricing: DEFAULT_NOTES_PRICING,
+    creditKey,
+    balanceMicros,
+    balanceUsd: balanceMicros / 1_000_000,
+    lastSyncedAt: creditKey ? SYNCED_AT : null,
+  });
+  const locked = async () => {
+    throw new Error('Keychain locked');
+  };
+  /** SecureStore refuses everything until the returned function unlocks it. */
+  const lockSecureStore = (h: Harness): (() => void) => {
+    const { getItemAsync, setItemAsync, deleteItemAsync } = h.secureStoreApi;
+    h.secureStoreApi.getItemAsync = locked;
+    h.secureStoreApi.setItemAsync = locked;
+    h.secureStoreApi.deleteItemAsync = locked;
+    return () => Object.assign(h.secureStoreApi, { getItemAsync, setItemAsync, deleteItemAsync });
+  };
+  const fileIn = (h: Harness, name: string) => path.join(h.docsDir, name);
+  /** The key a Documents file holds, or null when there is none. */
+  const keyInFile = (h: Harness, name = KEY_FILE): string | null => {
+    if (!fs.existsSync(fileIn(h, name))) return null;
+    const raw = fs.readFileSync(fileIn(h, name), 'utf8');
+    return raw ? ((JSON.parse(raw) as { creditKey?: string }).creditKey ?? null) : null;
+  };
+  const writeKeyFile = (h: Harness, key: string, name = KEY_FILE) =>
+    fs.writeFileSync(fileIn(h, name), JSON.stringify({ creditKey: key }));
+  const withHarness = async (run: (h: Harness) => Promise<void>): Promise<void> => {
+    const h = createNotesRuntimeHarness();
+    try {
+      await run(h);
+    } finally {
+      h.cleanup();
+    }
+  };
+
+  it('an install upgraded from 1.0.1 never removes or replaces its key while SecureStore is unreadable (Astra F1, Neon F1, Carbon F2, GLM F2, DeepSeek F4)', () =>
+    withHarness(async (h) => {
+      // 1.0.1 kept A in SecureStore and in Documents, and wrote no mark.
+      h.secureStore.set(SECURE_ITEM, KEY_A);
+      writeKeyFile(h, KEY_A);
+      const next = h.relaunch();
+      const unlock = lockSecureStore(h);
+      assert.equal(await next.notesStorage.loadPersistedCreditKey(), KEY_A);
+      await assert.rejects(next.notesStorage.NotesStorage.saveWalletState(walletOf(null), { clearKey: true }));
+      await assert.rejects(next.notesStorage.savePersistedCreditKey(KEY_B));
+      unlock();
+      assert.equal(keyInFile(h), KEY_A);
+      assert.equal(await next.notesStorage.loadPersistedCreditKey(), KEY_A);
+    }));
+
+  it("an upgraded install whose only trace is the key's cached balance still counts SecureStore as holding it", () =>
+    withHarness(async (h) => {
+      h.secureStore.set(SECURE_ITEM, KEY_A);
+      await h.notesStorage.NotesStorage.loadStoredPreferences();
+      // A 1.0.0 balance row: no walletTag field at all.
+      h.writeKv(NOTES_WALLET_META_KEY, JSON.stringify({ balanceMicros: 3_000_000, balanceUsd: 3, lastSyncedAt: SYNCED_AT }));
+      const next = h.relaunch();
+      lockSecureStore(h);
+      await assert.rejects(next.notesStorage.savePersistedCreditKey(KEY_B));
+      assert.equal(keyInFile(h), null);
+    }));
+
+  it('a fresh install whose SecureStore never worked saves its first key in Documents, also after a keyless pricing save', () =>
+    withHarness(async (h) => {
+      lockSecureStore(h);
+      await h.notesStorage.NotesStorage.saveWalletState({ ...walletOf(null), lastSyncedAt: SYNCED_AT });
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A));
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+    }));
+
+  it('a Documents copy replaced halfway is read from its temp file, never lost (Astra F2)', () =>
+    withHarness(async (h) => {
+      // SecureStore never works here: the Documents copy is the only one.
+      lockSecureStore(h);
+      await h.notesStorage.savePersistedCreditKey(KEY_A);
+      // The native move deletes the old copy first, and the app dies before the temp file moves in.
+      h.setBeforeMoveHook((_src, dest) => {
+        if (fs.existsSync(dest)) fs.unlinkSync(dest);
+        throw new Error('killed');
+      });
+      await assert.rejects(h.notesStorage.savePersistedCreditKey(KEY_B));
+      h.setBeforeMoveHook(null);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_B);
+      assert.equal(keyInFile(h), KEY_B, 'moved into place');
+    }));
+
+  it('removing the key also removes a temp copy an interrupted write left (Astra F14)', () =>
+    withHarness(async (h) => {
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A));
+      writeKeyFile(h, KEY_A, TEMP_FILE);
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(null), { clearKey: true });
+      assert.equal(fs.existsSync(fileIn(h, TEMP_FILE)), false);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), null);
+    }));
+
+  it('a Documents copy that failed is written at the next wallet save (Astra F3)', () =>
+    withHarness(async (h) => {
+      h.setBeforeWriteHook((filePath) => {
+        if (filePath.endsWith('.tmp')) throw new Error('disk full');
+      });
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A));
+      h.setBeforeWriteHook(null);
+      assert.equal(keyInFile(h), null);
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A, 2_000_000));
+      assert.equal(keyInFile(h), KEY_A);
+    }));
+
+  it('a launch that reads the key from SecureStore writes a missing or stale Documents copy again (Astra F3, Carbon F4)', () =>
+    withHarness(async (h) => {
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A));
+      fs.unlinkSync(fileIn(h, KEY_FILE));
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+      assert.equal(keyInFile(h), KEY_A);
+      writeKeyFile(h, KEY_B);
+      assert.equal((await h.relaunch().notesStorage.NotesStorage.loadWalletState()).creditKey, KEY_A);
+      assert.equal(keyInFile(h), KEY_A);
+    }));
+
+  it("a balance saved with no key in use is never the loaded key's (Carbon F4)", () =>
+    withHarness(async (h) => {
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A));
+      // A launch that could not read the key refreshed pricing with no key in use.
+      await h.notesStorage.NotesStorage.saveWalletState({ ...walletOf(null, 0), lastSyncedAt: SYNCED_AT + 1 });
+      const loaded = await h.relaunch().notesStorage.NotesStorage.loadWalletState();
+      assert.deepEqual([loaded.creditKey, loaded.balanceMicros, loaded.lastSyncedAt], [KEY_A, 0, null]);
+      assert.equal(keyReplacementRisk(loaded, false), 'unknown_balance');
+      // A 1.0.0 row has no walletTag field: it is the key's.
+      h.writeKv(NOTES_WALLET_META_KEY, JSON.stringify({ balanceMicros: 4_000_000, balanceUsd: 4, lastSyncedAt: SYNCED_AT }));
+      const legacy = await h.relaunch().notesStorage.NotesStorage.loadWalletState();
+      assert.deepEqual([legacy.balanceMicros, legacy.lastSyncedAt], [4_000_000, SYNCED_AT]);
+    }));
 });

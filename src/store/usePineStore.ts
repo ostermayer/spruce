@@ -124,6 +124,7 @@ import {
   pauseEpisodeDownload,
   setMaxConcurrentDownloads,
   subscribeToNetworkState,
+  sweepOrphanArchiveTransfers,
   sweepStalePartFiles,
 } from '../engine/downloads/downloadManager';
 import {
@@ -1160,14 +1161,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const seekPlayer = (positionMs: number): Promise<void> => {
     // A dead source can't seek; its reload starts there, even when it is already on its way.
     if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
-    lastAppSeek = { gen: activePlaybackGen, positionMs };
+    const marker: AppSeekMarker = { gen: activePlaybackGen, positionMs, atMs: Date.now() };
+    lastAppSeek = marker;
     unappliedStart = pendingStartAfterSeek(
       unappliedStart,
       activePlaybackGen,
       loadedGen === activePlaybackGen,
       positionMs
     );
-    return audioController.seekToMs(positionMs);
+    // A seek that failed never lands: its marker would take a listener's later seek there for the app's.
+    return audioController.seekToMs(positionMs).catch((err: unknown) => {
+      if (lastAppSeek === marker) lastAppSeek = null;
+      throw err;
+    });
   };
 
   /** A restored copy or an archive stream names its own copy; the cached list need not list it. */
@@ -3824,12 +3830,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // A seek from the lock screen or CarPlay never passed `seekToMs`: a jump ends a held end,
     // and the new place is saved at once (a rewind while paused gets no later save).
     const held = heldEnd;
-    // A new load (a reload, a variant switch) starts its own comparison.
-    const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
-    const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now, last);
-    lastAppSeek = seekCheck.next;
-    heldEnd = heldEndAfterStatus(held, status, last, now, seekCheck.appSeekMs);
-    lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
+    // Only a position the player measured lands an app seek or moves the hold: a status with
+    // none (not loaded, failed, short of a pending start) stands in the seek target for it.
+    if (rawStatus.isLoaded && !rawStatus.error && status.positionMs === rawStatus.positionMs) {
+      // A new load (a reload, a variant switch) starts its own comparison.
+      const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
+      const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now, last);
+      lastAppSeek = seekCheck.next;
+      heldEnd = heldEndAfterStatus(held, status, last, now, seekCheck.appSeekMs);
+      lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
+    }
     if (held && !heldEnd) {
       // The listener's seek ends a completion's saved end too, or this save would keep the end.
       if (savedEndHold?.episodeId === ep.id) savedEndHold = null;
@@ -4617,6 +4627,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               .episodes.filter((e) => e.downloadStatus === 'queued')
               .map((e) => e.id)
           );
+          // Archive restore files a killed restore left; a file any episode uses always stays.
+          sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));
           get().drainQueuedDownloads().catch(() => {});
           if (get().settings.autoRefreshIntervalMinutes > 0) {
             get().refreshDuePodcasts().catch(() => {});

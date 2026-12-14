@@ -27,6 +27,7 @@ import {
 } from '../utils/formatters';
 import {
   backupPodcastRecord,
+  hasBlankFeedAddress,
   listedPodcastId,
   MAX_TIME_AHEAD_MS,
   normalizeBackupEpisodeState,
@@ -806,7 +807,9 @@ export function parsePineBackup(jsonText: string, nowMs = Date.now()): ParsedPin
     throw new Error('Backup is missing episodeStates list.');
   }
 
-  const podcasts = obj.podcasts.map((p) => {
+  // A blank feed address is no show: left out, as the cloud restore leaves it, not the whole file.
+  const podcastRecords = obj.podcasts.filter((p) => !hasBlankFeedAddress(p));
+  const podcasts = podcastRecords.map((p) => {
     const normalized = normalizeBackupPodcast(p, nowMs);
     if (!normalized) throw new Error('Backup contains an invalid podcast entry.');
     return normalized;
@@ -834,7 +837,7 @@ export function parsePineBackup(jsonText: string, nowMs = Date.now()): ParsedPin
     podcasts,
     playlists,
     episodeStates,
-    listedPodcastIds: obj.podcasts.map(listedPodcastId),
+    listedPodcastIds: podcastRecords.map(listedPodcastId),
   };
 }
 
