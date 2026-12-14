@@ -354,6 +354,7 @@ import {
   pendingRestoreStates,
   prunePendingStates,
   feedUrlsOfRestoredShows,
+  MovedShowRef,
   resolvePendingStates,
   skippedShowStatesTarget,
   statesOfSkippedShows,
@@ -1159,7 +1160,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const seekPlayer = (positionMs: number): Promise<void> => {
     // A dead source can't seek; its reload starts there, even when it is already on its way.
     if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
-    lastAppSeek = { gen: activePlaybackGen, positionMs, atMs: Date.now() };
+    lastAppSeek = { gen: activePlaybackGen, positionMs };
     unappliedStart = pendingStartAfterSeek(
       unappliedStart,
       activePlaybackGen,
@@ -1689,6 +1690,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
    * Guards an offline/failed-fetch backup restore fallback before upserting a cached podcast:
    * - Updates settings in place if a show already exists at `cleanUrl` (avoids UNIQUE(feed_url)).
    * - Skips if `fallbackId` belongs to a different subscribed show (avoids overwriting it via ON CONFLICT(id)).
+   *   Only a library show holding the id this address derives moved away from it, as
+   *   `subscribeToFeed` checks; that one is named (`movedShow`), so the skipped record's states
+   *   may follow it. Any other collision proves nothing about which show the record is.
    */
   const checkOfflineRestoreFallback = async (params: {
     pod: Podcast;
@@ -1701,7 +1705,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   }): Promise<
     | { kind: 'updated_existing' }
     | { kind: 'skip_duplicate' }
-    | { kind: 'reused'; error: ReturnType<typeof reusedFeedAddressError> }
+    | { kind: 'reused'; movedShow: MovedShowRef }
     | { kind: 'upsert'; fallbackId: string }
   > => {
     const { pod, cleanUrl, existingPod, mergedSettings, remoteUpdatedAt, claimedFallbackIds, claimedFallbackFeeds } = params;
@@ -1721,7 +1725,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const heldFromStore = await movedShowHoldingId(fallbackId, cleanUrl);
     const claimedFeed = claimedFallbackIds?.get(fallbackId);
     const heldBy = heldFromStore ?? (claimedFeed && claimedFeed !== cleanUrl ? claimedFeed : undefined);
-    if (heldBy) return { kind: 'reused', error: reusedFeedAddressError(heldBy, fallbackId) };
+    if (heldBy) {
+      const movedAway = heldFromStore !== undefined && fallbackId === stableId('pod', cleanUrl);
+      return { kind: 'reused', movedShow: movedAway ? { movedShowFeedUrl: heldBy, movedShowId: fallbackId } : {} };
+    }
     if (claimedFallbackFeeds?.has(cleanUrl)) return { kind: 'skip_duplicate' };
     claimedFallbackIds?.set(fallbackId, cleanUrl);
     claimedFallbackFeeds?.add(cleanUrl);
@@ -3817,12 +3824,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // A seek from the lock screen or CarPlay never passed `seekToMs`: a jump ends a held end,
     // and the new place is saved at once (a rewind while paused gets no later save).
     const held = heldEnd;
-    const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now);
-    lastAppSeek = seekCheck.next;
-    const appSeekMs = seekCheck.appSeekMs;
     // A new load (a reload, a variant switch) starts its own comparison.
     const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
-    heldEnd = heldEndAfterStatus(held, status, last, now, appSeekMs);
+    const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now, last);
+    lastAppSeek = seekCheck.next;
+    heldEnd = heldEndAfterStatus(held, status, last, now, seekCheck.appSeekMs);
     lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
     if (held && !heldEnd) {
       // The listener's seek ends a completion's saved end too, or this save would keep the end.
@@ -7673,6 +7679,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Load native controller FIRST to get the authoritative generation token!
       let loadRes: Awaited<ReturnType<typeof audioController.loadAndPlay>> | null = null;
       let usedArchivedFallback = false;
+      // The answer whose Archive link the player loaded: it belongs to the wallet it was asked in.
+      let loadedLinkAnswer: ArchiveLinkResult | null = archiveLink ? restored : null;
       const playParams = {
         episode,
         podcast,
@@ -7723,6 +7731,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 overrideMediaType: undefined,
               });
               usedArchivedFallback = true;
+              loadedLinkAnswer = answer;
               if (isArchivePlaybackEpisode(episode)) rememberArchiveLink(episode.id, archivedUrl);
             }
           } catch {
@@ -7769,6 +7778,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {
         return clearDroppedLoad(reqId);
       }
+      // A recovery-key change during the load: the Archive link it plays is the old wallet's.
+      if (loadedLinkAnswer && currentArchiveLink(loadedLinkAnswer).kind === 'stale') return clearDroppedLoad(reqId);
       // The episode went while it loaded (a key change removes archive streams): drop the load.
       if (!get().episodes.some((e) => e.id === episodeId)) {
         audioController.stopAndClear();
@@ -9013,14 +9024,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
         // 3. Podcasts (restore in parallel batches of 4, falling back to cached metadata if offline)
         if (snap.categories.podcasts?.included && Array.isArray(snap.podcasts)) {
-          const targets = snap.podcasts.filter((p) => !p.isImportedMedia);
-          const backupFeedUrls = feedUrlsOfRestoredShows(targets);
+          // Each record with the id it listed: a filled-in one names the show at its address now.
+          const targets = snap.podcasts
+            .map((pod, index) => ({ pod, listedId: snap.listedPodcastIds?.[index] }))
+            .filter(({ pod }) => !pod.isImportedMedia);
+          const backupFeedUrls = feedUrlsOfRestoredShows(targets.map(({ pod }) => pod));
           const claimedFallbackIds = new Map<string, string>();
           const claimedFallbackFeeds = new Set<string>();
           for (let i = 0; i < targets.length; i += 4) {
             const batch = targets.slice(i, i + 4);
             await Promise.allSettled(
-              batch.map(async (pod) => {
+              batch.map(async ({ pod, listedId }) => {
                 const cleanUrl = normalizeFeedUrl(pod.feedUrl);
                 if (!cleanUrl) return;
                 const existingPod = get().podcasts.find(
@@ -9055,7 +9069,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   // Its saved record would overwrite the moved show too, so nothing is written.
                   if (isReusedFeedAddressError(error)) {
                     podcastsSkipped++;
-                    skippedShows.set(cleanUrl, skippedShowStatesTarget(pod.id, error, backupFeedUrls));
+                    skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, error, backupFeedUrls));
                     return;
                   }
                   const fb = await checkOfflineRestoreFallback({
@@ -9071,7 +9085,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   if (fb.kind === 'skip_duplicate') return;
                   if (fb.kind === 'reused') {
                     podcastsSkipped++;
-                    skippedShows.set(cleanUrl, skippedShowStatesTarget(pod.id, fb.error, backupFeedUrls));
+                    skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, fb.movedShow, backupFeedUrls));
                     return;
                   }
                   const fallbackPod: Podcast = {
@@ -9633,6 +9647,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         for (const [index, pod] of backup.podcasts.entries()) {
           if (pod.isImportedMedia) continue;
           const cleanUrl = normalizeFeedUrl(pod.feedUrl);
+          if (!cleanUrl) continue;
           const existingPod = get().podcasts.find(
             (p) => normalizeFeedUrl(p.feedUrl) === cleanUrl
           );
@@ -9681,7 +9696,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             if (fb.kind === 'reused') {
               podcastsSkipped++;
               const listedId = backup.listedPodcastIds[index];
-              skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, fb.error, backupFeedUrls));
+              skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, fb.movedShow, backupFeedUrls));
               continue;
             }
             const fallbackPod: Podcast = {

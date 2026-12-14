@@ -131,19 +131,30 @@ export function restoredPeerSubscribedAt(
   return value >= subscribedAt && value <= nowMs + MAX_TIME_AHEAD_MS ? value : undefined;
 }
 
-/** Fills every NOT NULL podcast column; returns null when the feed URL or title is missing. */
+/**
+ * A backup record's podcast id as the record listed it (trimmed, non-blank), else undefined.
+ * `normalizeBackupPodcast` fills a missing one from the feed, which names the show at that
+ * address now, not the backed-up show: only a listed id may say a record is a library show.
+ */
+export function listedPodcastId(raw: unknown): string | undefined {
+  const id = isRecord(raw) ? raw.id : undefined;
+  return typeof id === 'string' && id.trim().length > 0 ? id.trim() : undefined;
+}
+
+/**
+ * Fills every NOT NULL podcast column; returns null when the title is missing, or the feed
+ * URL (a blank one too: a show without an address could never refresh).
+ */
 export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcast | null {
   if (!isRecord(raw) || typeof raw.feedUrl !== 'string' || typeof raw.title !== 'string') {
     return null;
   }
   const feedUrl = raw.feedUrl;
+  if (!normalizeFeedUrl(feedUrl)) return null;
   const subscribedAt = numberOr(raw.subscribedAt, 0);
   return {
     ...(raw as unknown as Podcast),
-    id:
-      typeof raw.id === 'string' && raw.id.trim().length > 0
-        ? raw.id.trim()
-        : stableId('pod', normalizeFeedUrl(feedUrl)),
+    id: listedPodcastId(raw) ?? stableId('pod', normalizeFeedUrl(feedUrl)),
     feedUrl,
     title: raw.title,
     author: stringOr(raw.author, ''),

@@ -12,6 +12,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ARCHIVE_PAYMENT_DUE_MESSAGE } from '../notes/archiveLink';
 import { DEFAULT_PODCAST_SETTINGS } from '../../models/types';
+import { parseCloudBackupSnapshot } from '../storage/cloudBackupModel';
+import { normalizeFeedUrl, stableId } from '../utils/formatters';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SRC = path.join(ROOT, 'src');
@@ -69,7 +71,7 @@ function resolveRelative(fromFile: string, spec: string): string {
 type ModuleExports = Record<string, unknown>;
 
 /** Loads `entries` in order into a fresh module registry, as Metro would on a cold start. */
-function loadInOrder(entries: string[]): ModuleExports[] {
+function loadInOrder(entries: string[], packages: Record<string, unknown> = {}): ModuleExports[] {
   const registry = new Map<string, { exports: ModuleExports }>();
   const load = (file: string): ModuleExports => {
     const cached = registry.get(file);
@@ -82,6 +84,7 @@ function loadInOrder(entries: string[]): ModuleExports[] {
     }
     const requireFn = (spec: string): unknown => {
       if (spec.startsWith('.')) return load(resolveRelative(file, spec));
+      if (spec in packages) return packages[spec];
       return REAL_PACKAGES.test(spec) ? requireFromRoot(spec) : stub();
     };
     const run = new Function('require', 'module', 'exports', compile(file));
@@ -1155,5 +1158,316 @@ describe('Android vc7 adversarial review regression fixes', () => {
 
     const commitSrc = fs.readFileSync(path.join(ROOT, 'src/components/archive/archiveRestoreCommit.ts'), 'utf8');
     assert.ok(commitSrc.includes('if (!walletEpoch.isCurrent(epoch))'));
+  });
+});
+
+describe('1.0.2 review: a restore moves backup states only onto the show they belong to', () => {
+  const X = 'https://x.example.com/feed.xml';
+  const Y = 'https://y.example.com/feed.xml';
+  const X_ID = stableId('pod', normalizeFeedUrl(X));
+  const LIB_EP = 'lib-1';
+  const stateAt = (podcastFeedUrl: string) => ({
+    podcastFeedUrl,
+    guid: '1',
+    positionMs: 99_000,
+    isPlayed: true,
+    isStarred: false,
+    bookmarks: [],
+    updatedAt: Date.now(),
+  });
+
+  /** A library holding one show with id `id` at `feedUrl`, whose episode `1` is starred and unplayed. */
+  function restoreRuntime(id: string, feedUrl: string) {
+    const [cloudBackup, storeModule, , databaseModule, downloads] = loadInOrder([
+      'engine/storage/cloudBackup.ts',
+      STORE,
+      NOTES,
+      'engine/storage/database.ts',
+      'engine/downloads/downloadManager.ts',
+    ]);
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true, offline: false });
+    const store = storeModule.usePineStore as StoreLike;
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    const upserted: Record<string, unknown>[] = [];
+    database.loadPodcastFeedUrl = async (asked: string) => (asked === id ? feedUrl : null);
+    database.upsertPodcast = async (p: Record<string, unknown>) => {
+      upserted.push(p);
+    };
+    database.upsertPlaylist = async () => {};
+    database.saveGlobalSettings = async () => {};
+    database.updatePodcastSettings = async () => {};
+    const show = { ...podcastFixture('lib'), id, feedUrl };
+    store.setState({
+      podcasts: [show],
+      episodes: [episodeFixture(LIB_EP, { podcastId: id, guid: '1', isStarred: true })],
+      playlists: [],
+    });
+    const libraryEpisode = () =>
+      (store.getState().episodes as Record<string, unknown>[]).find((e) => e.id === LIB_EP);
+    const offline = () =>
+      store.setState({
+        subscribeToFeed: async () => {
+          throw new Error('offline');
+        },
+      });
+    const restoreCloud = async (raw: Record<string, unknown>) => {
+      cloudBackup.readCloudBackupSnapshot = async () =>
+        parseCloudBackupSnapshot(
+          JSON.stringify({
+            schemaVersion: 1,
+            app: 'Spruce',
+            updatedAt: 1,
+            deviceId: 'other-phone',
+            categories: { podcasts: { included: true, backedUpAt: 1 }, episodes: { included: true, backedUpAt: 1 } },
+            ...raw,
+          })
+        );
+      return (store.getState().restoreFromCloudBackupSnapshot as () => Promise<Record<string, number>>)();
+    };
+    const importJson = (raw: Record<string, unknown>) =>
+      (store.getState().importFullBackupJson as (j: string) => Promise<Record<string, number>>)(
+        JSON.stringify({ schemaVersion: 1, app: 'Spruce', settings: store.getState().settings, playlists: [], ...raw })
+      );
+    return { store, upserted, libraryEpisode, offline, restoreCloud, importJson };
+  }
+
+  const untouched = (episode: Record<string, unknown> | undefined) =>
+    assert.deepEqual([episode?.positionMs, episode?.isPlayed, episode?.isStarred], [0, false, true]);
+
+  it('a cloud record with no id never moves its states onto the moved show at its old address (Astra F7, Neon F1, Carbon F1)', async () => {
+    // Show A moved from X to Y and keeps X's id; the backup lists another show B at X, with no id.
+    const runtime = restoreRuntime(X_ID, Y);
+    const result = await runtime.restoreCloud({ podcasts: [{ feedUrl: X, title: 'B' }], episodeStates: [stateAt(X)] });
+    assert.equal(result.podcastsSkipped, 1);
+    untouched(runtime.libraryEpisode());
+  });
+
+  it("an offline fallback's id collision never moves a skipped show's states onto an unrelated show (Astra F6)", async () => {
+    // The backup's A moved from X to Y and keeps X's id; this library has another show B at X.
+    const backedUpA = { id: X_ID, feedUrl: Y, title: 'A' };
+    for (const via of ['json', 'cloud'] as const) {
+      const runtime = restoreRuntime(X_ID, X);
+      runtime.offline();
+      const result =
+        via === 'json'
+          ? await runtime.importJson({ podcasts: [backedUpA], episodeStates: [stateAt(Y)] })
+          : await runtime.restoreCloud({ podcasts: [backedUpA], episodeStates: [stateAt(Y)] });
+      assert.equal(result.podcastsSkipped, 1, via);
+      untouched(runtime.libraryEpisode());
+    }
+  });
+
+  it('a JSON record with a blank feed address never writes a show without one (Carbon F7)', async () => {
+    const runtime = restoreRuntime('pod_other', 'https://other.example.com/feed.xml');
+    runtime.offline();
+    await runtime.importJson({ podcasts: [{ id: 'blank', feedUrl: '   ', title: 'Blank' }], episodeStates: [] }).catch(() => {});
+    assert.deepEqual(runtime.upserted.filter((p) => String(p.feedUrl).trim() === ''), []);
+  });
+});
+
+describe('1.0.2 review: an Archive download never takes the library\'s file, or an old wallet\'s show', () => {
+  const KEY = 'c'.repeat(64);
+  const LINK = 'https://store.example.com/archived.mp3';
+  const item = { episodeKey: KEY, bytes: 10, archivedAtMs: 1, monthlyCostMicros: 1, isShared: false, status: 'active' };
+  const fileOf = (episodeId: string) => `file:///docs/pine_media/${episodeId.replace(/[^a-zA-Z0-9_-]/g, '_')}.mp3`;
+  type Button = { text: string; onPress?: () => void };
+  const settle = async () => {
+    for (let i = 0; i < 30; i += 1) await flush();
+  };
+
+  /** The Archive screen's download, with the downloads, database and prompts it uses. */
+  function archiveRuntime() {
+    const alerts: { title: string; buttons: Button[] }[] = [];
+    const reactNative = new Proxy(
+      {},
+      {
+        get: (_target, prop) =>
+          prop === 'Alert'
+            ? { alert: (title: string, _message?: string, buttons: Button[] = []) => alerts.push({ title, buttons }) }
+            : prop === '__esModule'
+              ? true
+              : stub(),
+      }
+    );
+    const [archive, storeModule, notesModule, epochModule, downloads, databaseModule] = loadInOrder(
+      [
+        'components/archive/archiveDownload.ts',
+        STORE,
+        NOTES,
+        'engine/notes/walletEpoch.ts',
+        'engine/downloads/downloadManager.ts',
+        'engine/storage/database.ts',
+      ],
+      { 'react-native': reactNative }
+    );
+    const store = storeModule.usePineStore as StoreLike;
+    const notes = notesModule.usePineNotesStore as StoreLike;
+    const walletEpoch = epochModule.walletEpoch as { current: () => number; advance: () => void };
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    const deleted: string[] = [];
+    const transfers: string[] = [];
+    const dbWrites: Record<string, unknown>[] = [];
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true });
+    downloads.cancelEpisodeDownload = () => {};
+    downloads.deleteLocalMediaFile = (uri: string) => deleted.push(uri);
+    downloads.downloadEpisodeMedia = async (episode: { id: string }) => {
+      transfers.push(episode.id);
+      return { cancelled: false, localFileUri: fileOf(episode.id), fileSizeBytes: 10 };
+    };
+    database.updateEpisodeDownloadState = async (state: Record<string, unknown>) => {
+      dbWrites.push(state);
+    };
+    store.setState({ setEpisodePlayed: async () => {}, refreshAppIconBadge: () => {} });
+    notes.setState({
+      archivedEpisodes: [item],
+      getArchivedMediaUrl: async () => ({ kind: 'ok', url: LINK, epoch: walletEpoch.current() }),
+    });
+    const download = (show: Record<string, unknown>) =>
+      (archive.requestArchiveDownload as (i: unknown, s: unknown) => void)(item, {
+        key: 'show',
+        title: 'Show',
+        episodes: [item],
+        totalBytes: 10,
+        newestArchivedAtMs: 1,
+        ...show,
+      });
+    const episode = (id: string) => (store.getState().episodes as Record<string, unknown>[]).find((e) => e.id === id);
+    return { store, notes, walletEpoch, downloads, database, deleted, transfers, dbWrites, alerts, download, episode };
+  }
+
+  /** A restored copy of the archived episode, in the library and not downloaded. */
+  function withLibraryCopy(runtime: ReturnType<typeof archiveRuntime>) {
+    const copy = episodeFixture('copy', { guid: `archived-copy:${KEY}`, downloadStatus: 'none' });
+    runtime.store.setState({ podcasts: [podcastFixture('show')], episodes: [copy] });
+    return copy;
+  }
+
+  const libraryDownloaded = { downloadStatus: 'downloaded', downloadProgress: 1, localFileUri: fileOf('copy') };
+
+  it('never deletes the library download that finished while the Archive waited for its link (Astra F8)', async () => {
+    const runtime = archiveRuntime();
+    withLibraryCopy(runtime);
+    let sendLink: () => void = () => {};
+    runtime.notes.setState({
+      getArchivedMediaUrl: async () => {
+        await new Promise<void>((resolve) => (sendLink = resolve));
+        return { kind: 'ok', url: LINK, epoch: runtime.walletEpoch.current() };
+      },
+    });
+    // Its database update is where the recovery key changes.
+    runtime.database.updateEpisodeDownloadState = async (state: Record<string, unknown>) => {
+      runtime.dbWrites.push(state);
+      runtime.walletEpoch.advance();
+    };
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    runtime.store.setState({ episodes: [{ ...runtime.episode('copy'), ...libraryDownloaded }] });
+    sendLink();
+    await settle();
+    assert.ok(!runtime.deleted.includes(fileOf('copy')), 'the library file stays');
+    assert.equal(runtime.episode('copy')?.downloadStatus, 'downloaded');
+    assert.deepEqual(runtime.dbWrites, []);
+  });
+
+  it('leaves a library download that finished during the transfer as it is, and drops only its own file (Carbon F5)', async () => {
+    const runtime = archiveRuntime();
+    withLibraryCopy(runtime);
+    runtime.downloads.downloadEpisodeMedia = async (episode: { id: string }) => {
+      runtime.transfers.push(episode.id);
+      runtime.store.setState({ episodes: [{ ...runtime.episode('copy'), ...libraryDownloaded }] });
+      return { cancelled: false, localFileUri: fileOf(episode.id), fileSizeBytes: 10 };
+    };
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    assert.equal(runtime.transfers.length, 1);
+    assert.notEqual(runtime.transfers[0], 'copy', 'the Archive transfer has its own file');
+    assert.deepEqual(runtime.deleted, [fileOf(runtime.transfers[0])]);
+    assert.deepEqual(runtime.dbWrites, []);
+    assert.equal(runtime.episode('copy')?.localFileUri, fileOf('copy'));
+  });
+
+  it('takes the file back when the key changes while the episode is marked unplayed (DeepSeek F5)', async () => {
+    const runtime = archiveRuntime();
+    withLibraryCopy(runtime);
+    runtime.store.setState({
+      setEpisodePlayed: async () => {
+        runtime.walletEpoch.advance();
+      },
+    });
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    const own = fileOf(runtime.transfers[0]);
+    assert.ok(runtime.deleted.includes(own), 'the Archive file goes');
+    assert.equal(runtime.episode('copy')?.downloadStatus, 'none');
+    assert.equal(runtime.dbWrites.at(-1)?.downloadStatus, 'none');
+  });
+
+  it("never adds an old wallet's show back when the key changes during the transfer (Carbon F4)", async () => {
+    const runtime = archiveRuntime();
+    runtime.store.setState({ podcasts: [], episodes: [] });
+    const subscribed: string[] = [];
+    runtime.store.setState({
+      subscribeToFeed: async (feedUrl: string) => {
+        subscribed.push(feedUrl);
+        return podcastFixture('gone');
+      },
+    });
+    runtime.downloads.downloadEpisodeMedia = async (episode: { id: string }) => {
+      runtime.transfers.push(episode.id);
+      runtime.walletEpoch.advance();
+      return { cancelled: false, localFileUri: fileOf(episode.id), fileSizeBytes: 10 };
+    };
+    runtime.download({ title: 'Gone', feedUrl: 'https://feeds.example.com/gone.xml' });
+    await settle();
+    const prompt = runtime.alerts.find((a) => a.title.startsWith('Add'));
+    prompt?.buttons.find((b) => b.text === 'Add Show')?.onPress?.();
+    await settle();
+    assert.deepEqual(subscribed, []);
+    assert.deepEqual(runtime.deleted, runtime.transfers.map(fileOf));
+  });
+});
+
+describe('1.0.2 review: a play never keeps an Archive link from before a key change (Carbon F6)', () => {
+  const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
+
+  function linkRuntime() {
+    const runtime = playbackRuntime();
+    runtime.database.loadArchivePlaybackProgress = async () => ({ wallet: null, entries: {} });
+    runtime.database.saveArchivePlaybackProgress = async () => {};
+    runtime.notes.setState({
+      getArchivedMediaUrl: async () => ({ kind: 'ok', url: 'https://store.example.com/old', epoch: runtime.epoch() }),
+    });
+    const play = (id: string) =>
+      (runtime.store.getState().playEpisode as (id: string) => Promise<void>)(id).catch(() => {});
+    const playback = () => runtime.store.getState().playback as Record<string, unknown>;
+    return { ...runtime, play, playback };
+  }
+
+  it("drops a restored copy's load when the key changes while it loads", async () => {
+    const runtime = linkRuntime();
+    runtime.store.setState({ episodes: [episodeFixture('restored', { guid: `archived-copy:${KEY_HEX}` })] });
+    runtime.player.loadAndPlay = async () => {
+      runtime.advanceEpoch();
+      return loadedAt(1);
+    };
+    await runtime.play('restored');
+    assert.ok(runtime.calls.includes('stopAndClear'));
+    assert.equal(runtime.playback().isPlaying, false);
+  });
+
+  it('drops an Archive fallback load when the key changes while it loads', async () => {
+    const runtime = linkRuntime();
+    runtime.store.setState({ episodes: [episodeFixture('lib')] });
+    let loads = 0;
+    runtime.player.loadAndPlay = async () => {
+      loads += 1;
+      if (loads === 1) throw new Error('feed gone');
+      runtime.advanceEpoch();
+      return loadedAt(2);
+    };
+    await runtime.play('lib');
+    assert.equal(loads, 2);
+    assert.ok(runtime.calls.includes('stopAndClear'));
+    assert.equal(runtime.playback().isPlaying, false);
   });
 });

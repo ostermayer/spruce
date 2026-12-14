@@ -56,6 +56,7 @@ import {
   StoreLabels,
   storeLabelsFor,
 } from '../engine/notes/appStorePurchases';
+import { keyReplacementRisk, KeyReplacementRisk } from '../engine/notes/creditsDisplay';
 
 const HERO_CARD_BG = '#1C1C1E';
 const HERO_CARD_BORDER = '#2C2C30';
@@ -90,6 +91,20 @@ type TopupPhase =
   | 'error';
 
 /** Only a live invoice survives closing the sheet; every other phase reopens on the pack picker. */
+const COPY_KEY_FIRST = 'Copy your current key first so nothing is lost.';
+
+/** The warning before a restore replaces the key in use (`keyReplacementRisk`). */
+function keyReplacementMessage(risk: KeyReplacementRisk, balanceMicros: number): string {
+  switch (risk) {
+    case 'balance':
+      return `This device already has ${formatUsdFromMicros(balanceMicros)} in credits. Restoring a different key switches to that key, and you can only get these credits back by restoring this key again.\n\n${COPY_KEY_FIRST}`;
+    case 'pending_topup':
+      return `This device has a top-up that is still being confirmed. Restoring a different key switches to that key, and you can only get those credits back by restoring the current key again.\n\n${COPY_KEY_FIRST}`;
+    case 'unknown_balance':
+      return `This device hasn't checked the credits on its current key yet. Restoring a different key switches to that key, and you can only get any credits it holds back by restoring the current key again.\n\n${COPY_KEY_FIRST}`;
+  }
+}
+
 const PHASES_KEPT_ON_CLOSE: ReadonlySet<TopupPhase> = new Set(['select_pack', 'invoice_ready']);
 
 interface SheetPresentation {
@@ -725,13 +740,12 @@ function NotesCreditsModalBody({
         ? await NotesStorage.loadPendingTopups().catch(() => [])
         : [];
       const hasPendingForCurrent = pending.some((p) => p.creditKey === current.creditKey);
-      if (current.balanceMicros > 0 || hasPendingForCurrent) {
+      const risk = keyReplacementRisk(current, hasPendingForCurrent);
+      if (risk) {
         const currentKey = current.creditKey;
         Alert.alert(
           'Replace Your Current Credits?',
-          current.balanceMicros > 0
-            ? `This device already has ${formatUsdFromMicros(current.balanceMicros)} in credits. Restoring a different key switches to that key, and you can only get these credits back by restoring this key again.\n\nCopy your current key first so nothing is lost.`
-            : 'This device has a top-up that is still being confirmed. Restoring a different key switches to that key, and you can only get those credits back by restoring the current key again.\n\nCopy your current key first so nothing is lost.',
+          keyReplacementMessage(risk, current.balanceMicros),
           [
             { text: 'Cancel', style: 'cancel' },
             {

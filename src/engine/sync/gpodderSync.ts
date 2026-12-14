@@ -27,6 +27,7 @@ import {
 } from '../utils/formatters';
 import {
   backupPodcastRecord,
+  listedPodcastId,
   MAX_TIME_AHEAD_MS,
   normalizeBackupEpisodeState,
   normalizeBackupPlaylist,
@@ -768,16 +769,11 @@ export function serializePineBackup(
 /** A parsed backup file, with the podcast ids as the file listed them. */
 export interface ParsedPineBackup extends PineBackupPayload {
   /**
-   * Each podcast's id as its record listed it (a non-empty string), else undefined. `podcasts`
+   * Each podcast's id as its record listed it (`listedPodcastId`), else undefined. `podcasts`
    * fills a missing id from the feed, which names the show at that address now, not the
    * backed-up show itself: only a listed id may say the record is a library show.
    */
   listedPodcastIds: (string | undefined)[];
-}
-
-function listedPodcastId(raw: unknown): string | undefined {
-  const id = (raw as { id?: unknown }).id;
-  return typeof id === 'string' && id.length > 0 ? id : undefined;
 }
 
 /**

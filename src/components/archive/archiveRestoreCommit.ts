@@ -46,17 +46,58 @@ async function persistOrDiscard(file: RestoredFile, write: () => Promise<void>):
   }
 }
 
-/** The library episode gets the file, then is marked unplayed from the start. Saved before shown. */
-async function commitUpdate(episodeId: string, file: RestoredFile, epoch: number): Promise<void> {
-  if (!walletEpoch.isCurrent(epoch)) {
-    deleteLocalMediaFile(file.localFileUri);
-    throw new ArchiveKeyChangedError();
+/** Why the library's own download of an episode stops an Archive download of it, if it does. */
+export function libraryDownloadNotice(episode: Episode | undefined): string | null {
+  if (episode?.downloadStatus === 'downloaded') return 'This episode is already downloaded.';
+  if (episode?.downloadStatus === 'downloading' || episode?.downloadStatus === 'queued') {
+    return 'This episode is already downloading.';
   }
+  return null;
+}
+
+/** The download fields an Archive restore sets, as they were before it. */
+function downloadStateOf(episode: Episode) {
+  return {
+    downloadStatus: episode.downloadStatus,
+    downloadProgress: episode.downloadProgress,
+    localFileUri: episode.localFileUri,
+    fileSizeBytes: episode.fileSizeBytes,
+    downloadedAt: episode.downloadedAt,
+    downloadedAutomatically: episode.downloadedAutomatically,
+    downloadError: episode.downloadError,
+  };
+}
+
+/**
+ * Takes a restore back after a recovery-key change: the episode's download as it was, in the
+ * database and on screen, and only the Archive's own file deleted.
+ */
+async function undoUpdate(prev: Episode, file: RestoredFile): Promise<never> {
+  deleteLocalMediaFile(file.localFileUri);
+  const before = downloadStateOf(prev);
+  await PineDatabase.updateEpisodeDownloadState({ episodeId: prev.id, ...before }).catch(() => {});
+  usePineStore.setState((s) => ({
+    episodes: s.episodes.map((e) => (e.id === prev.id ? { ...e, ...before } : e)),
+  }));
+  throw new ArchiveKeyChangedError();
+}
+
+/** The episode as it is right before the restore writes: still there, and not downloaded by the library meanwhile. */
+function episodeToUpdate(episodeId: string, file: RestoredFile, epoch: number): Episode {
   const prev = usePineStore.getState().episodes.find((e) => e.id === episodeId);
-  if (!prev) {
-    deleteLocalMediaFile(file.localFileUri);
-    throw new Error(EPISODE_LEFT_MESSAGE);
-  }
+  const notice = libraryDownloadNotice(prev);
+  if (walletEpoch.isCurrent(epoch) && prev && !notice) return prev;
+  deleteLocalMediaFile(file.localFileUri);
+  if (!walletEpoch.isCurrent(epoch)) throw new ArchiveKeyChangedError();
+  throw new Error(notice ?? EPISODE_LEFT_MESSAGE);
+}
+
+/**
+ * The library episode gets the file, then is marked unplayed from the start. Saved before
+ * shown, and taken back if the recovery key changes before the last step is done.
+ */
+async function commitUpdate(episodeId: string, file: RestoredFile, epoch: number): Promise<void> {
+  const prev = episodeToUpdate(episodeId, file, epoch);
   const now = Date.now();
   await persistOrDiscard(file, () =>
     PineDatabase.updateEpisodeDownloadState({
@@ -69,19 +110,7 @@ async function commitUpdate(episodeId: string, file: RestoredFile, epoch: number
       downloadedAutomatically: false,
     })
   );
-  if (!walletEpoch.isCurrent(epoch)) {
-    deleteLocalMediaFile(file.localFileUri);
-    await PineDatabase.updateEpisodeDownloadState({
-      episodeId,
-      downloadStatus: prev.downloadStatus,
-      downloadProgress: prev.downloadProgress,
-      localFileUri: prev.localFileUri,
-      fileSizeBytes: prev.fileSizeBytes,
-      downloadedAt: prev.downloadedAt,
-      downloadedAutomatically: prev.downloadedAutomatically,
-    }).catch(() => {});
-    throw new ArchiveKeyChangedError();
-  }
+  if (!walletEpoch.isCurrent(epoch)) return undoUpdate(prev, file);
   if (!libraryHasEpisode(episodeId)) {
     deleteLocalMediaFile(file.localFileUri);
     throw new Error(EPISODE_LEFT_MESSAGE);
@@ -92,6 +121,7 @@ async function commitUpdate(episodeId: string, file: RestoredFile, epoch: number
   const store = usePineStore.getState();
   // Never jump the player back to the start of the episode it is playing.
   if (store.playback.currentEpisodeId !== episodeId) await store.setEpisodePlayed(episodeId, false);
+  if (!walletEpoch.isCurrent(epoch)) return undoUpdate(prev, file);
   store.refreshAppIconBadge();
 }
 

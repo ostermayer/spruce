@@ -516,6 +516,37 @@ export async function computeLocalFileAudioHash(
 // Anonymous Credit Key Resilient Persistence
 // ---------------------------------------------------------------------------
 
+/**
+ * Set while SecureStore may hold a recovery key: marked before a key is written there, and
+ * cleared once SecureStore reads empty or a removal succeeds. It outlives the app, so a launch
+ * that can't read SecureStore (iOS before the first unlock) still knows an older key may sit
+ * there, which would shadow the Documents copy at the next launch.
+ */
+const SECURE_KEY_MARK_KEY = 'pine_notes_secure_key_held_v1';
+const SECURE_KEY_MARK_VALUE = '1';
+const CREDIT_KEY_FALLBACK_TEMP_FILENAME = `${CREDIT_KEY_FALLBACK_FILENAME}.tmp`;
+
+/** Every wallet write (its metadata and its key) and every key read, in call order. */
+let walletChain: Promise<unknown> = Promise.resolve();
+/**
+ * The key this device loads now, as the last key read or write left it; undefined before
+ * one ran and after one failed. A wallet save writes the key only when it differs.
+ */
+let persistedCreditKey: string | null | undefined;
+
+function runWalletSerialized<T>(fn: () => Promise<T>): Promise<T> {
+  const next = walletChain.then(fn, fn);
+  walletChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function asError(err: unknown, message: string): Error {
+  return err instanceof Error ? err : new Error(message);
+}
+
 function getFallbackCreditKeyFile(): File | null {
   try {
     return new File(Paths.document, CREDIT_KEY_FALLBACK_FILENAME);
@@ -524,28 +555,68 @@ function getFallbackCreditKeyFile(): File | null {
   }
 }
 
-let secureStoreHadKey = false;
-
-export async function loadPersistedCreditKey(): Promise<string | null> {
+function deleteFileQuietly(file: File): void {
   try {
-    const fromSecure = await SecureStore.getItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY);
-    const valid = normalizeCreditKey(fromSecure);
-    if (valid) {
-      secureStoreHadKey = true;
-      return valid;
-    }
-    secureStoreHadKey = false;
+    if (file.exists) file.delete();
   } catch {
-    // Fall through to Documents fallback
+    // ignore
   }
+}
 
+type SecureKeyRead = { readable: true; key: string | null } | { readable: false };
+
+async function readSecureKey(): Promise<SecureKeyRead> {
+  try {
+    return { readable: true, key: normalizeCreditKey(await SecureStore.getItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY)) };
+  } catch {
+    return { readable: false };
+  }
+}
+
+/** Whether SecureStore may hold a key; a mark that can't be read counts as set (fail closed). */
+async function secureKeyMarked(): Promise<boolean> {
+  try {
+    const db = await getNotesDb();
+    const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
+      SECURE_KEY_MARK_KEY,
+    ]);
+    return row?.value === SECURE_KEY_MARK_VALUE;
+  } catch {
+    return true;
+  }
+}
+
+async function setSecureKeyMark(held: boolean): Promise<void> {
+  const db = await getNotesDb();
+  await runSerialized(() =>
+    held
+      ? db.runAsync(UPSERT_KV_SQL, [SECURE_KEY_MARK_KEY, SECURE_KEY_MARK_VALUE])
+      : db.runAsync('DELETE FROM notes_kv WHERE key = ?', [SECURE_KEY_MARK_KEY])
+  );
+}
+
+/** Keeps the mark in step with what SecureStore read; best effort, a read never fails for it. */
+async function noteSecureKeyRead(held: boolean): Promise<void> {
+  try {
+    if ((await secureKeyMarked()) !== held) await setSecureKeyMark(held);
+  } catch {
+    // The mark only makes a later save or removal stricter.
+  }
+}
+
+/** Deletes the SecureStore key, and its mark once it is gone. Throws when the delete fails. */
+async function deleteSecureKey(): Promise<void> {
+  await SecureStore.deleteItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY);
+  await setSecureKeyMark(false).catch(() => {});
+}
+
+async function readFallbackCreditKey(): Promise<string | null> {
   try {
     const file = getFallbackCreditKeyFile();
     if (file && file.exists) {
       const raw = await file.text();
       const parsed = safeJsonParse<{ creditKey?: string }>(raw, {});
-      const valid = normalizeCreditKey(parsed.creditKey ?? raw);
-      if (valid) return valid;
+      return normalizeCreditKey(parsed.creditKey ?? raw);
     }
   } catch {
     // Ignore fallback read failure
@@ -553,9 +624,34 @@ export async function loadPersistedCreditKey(): Promise<string | null> {
   return null;
 }
 
-function writeFallbackCreditKeyFile(file: File, rawText: string): Promise<void> {
-  file.create({ overwrite: true });
-  return Promise.resolve(file.write(rawText));
+export function loadPersistedCreditKey(): Promise<string | null> {
+  return runWalletSerialized(readCreditKey);
+}
+
+/** SecureStore first, then the Documents copy. */
+async function readCreditKey(): Promise<string | null> {
+  const secure = await readSecureKey();
+  if (secure.readable) await noteSecureKeyRead(secure.key !== null);
+  const key = (secure.readable ? secure.key : null) ?? (await readFallbackCreditKey());
+  persistedCreditKey = key;
+  return key;
+}
+
+function keyFileText(creditKey: string): string {
+  return JSON.stringify({ creditKey });
+}
+
+/** Written beside the old copy, then moved over it: a failed write keeps the previous key. */
+async function writeFallbackCreditKeyFile(file: File, rawText: string): Promise<void> {
+  try {
+    const temp = new File(Paths.document, CREDIT_KEY_FALLBACK_TEMP_FILENAME);
+    temp.create({ overwrite: true });
+    await temp.write(rawText);
+    await temp.move(file, { overwrite: true });
+  } catch (err) {
+    deleteFileQuietly(new File(Paths.document, CREDIT_KEY_FALLBACK_TEMP_FILENAME));
+    throw err;
+  }
 }
 
 async function restoreFallbackCreditKeyFile(file: File, previousRaw: string | null): Promise<void> {
@@ -570,144 +666,155 @@ async function restoreFallbackCreditKeyFile(file: File, previousRaw: string | nu
   }
 }
 
-export async function savePersistedCreditKey(creditKey: string): Promise<void> {
+export function savePersistedCreditKey(creditKey: string): Promise<void> {
+  return runWalletSerialized(() => writeCreditKey(creditKey));
+}
+
+async function writeCreditKey(creditKey: string): Promise<void> {
   const valid = normalizeCreditKey(creditKey);
   if (!valid) {
     throw new Error('Cannot save an invalid recovery key.');
   }
+  persistedCreditKey = undefined;
+  if (await writeSecureKey(valid)) await writeFallbackCopy(valid);
+  persistedCreditKey = valid;
+}
 
-  let secureErr: unknown = null;
+/**
+ * True once SecureStore holds `valid`; false once the Documents copy alone holds it, safely
+ * (`writeFallbackOnlyKey`). Throws when neither could be done.
+ */
+async function writeSecureKey(valid: string): Promise<boolean> {
+  const marked = await secureKeyMarked();
+  // Marked before the write, so a kill right after it still leaves the mark.
+  if (!marked) await setSecureKeyMark(true);
   try {
     await SecureStore.setItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY, valid, {
       keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
     });
-    secureStoreHadKey = true;
-    try {
-      const file = getFallbackCreditKeyFile();
-      if (file) {
-        await writeFallbackCreditKeyFile(file, JSON.stringify({ creditKey: valid }));
-      }
-    } catch {
-      // SecureStore holds the authoritative key; remove any stale fallback copy best-effort.
-      try {
-        const file = getFallbackCreditKeyFile();
-        if (file && file.exists) file.delete();
-      } catch {
-        // ignore
-      }
-    }
-    return;
-  } catch (err) {
-    secureErr = err;
+    return true;
+  } catch (secureErr) {
+    // A refused write leaves SecureStore as it was: empty, when it was never marked.
+    if (!marked) await setSecureKeyMark(false).catch(() => {});
+    await writeFallbackOnlyKey(valid, secureErr);
+    return false;
   }
+}
 
-  // SecureStore write failed: only succeed via the Documents fallback if we can write it AND
-  // confirm SecureStore will not shadow it with an older key on the next launch.
+/** SecureStore holds the key: the Documents copy beside it is best effort. */
+async function writeFallbackCopy(valid: string): Promise<void> {
   const file = getFallbackCreditKeyFile();
-  if (!file) {
-    throw secureErr instanceof Error ? secureErr : new Error('Could not persist recovery key.');
+  if (!file) return;
+  try {
+    await writeFallbackCreditKeyFile(file, keyFileText(valid));
+  } catch {
+    // Another key's copy would load at a launch that can't read SecureStore; this key's stays.
+    if ((await readFallbackCreditKey()) !== valid) deleteFileQuietly(file);
   }
+}
 
+/**
+ * SecureStore refused the write. The Documents copy alone then holds the key, but only where
+ * SecureStore can't shadow it at the next launch; otherwise it is put back and this throws.
+ */
+async function writeFallbackOnlyKey(valid: string, secureErr: unknown): Promise<void> {
+  const file = getFallbackCreditKeyFile();
+  if (!file) throw asError(secureErr, 'Could not persist recovery key.');
   let previousRaw: string | null = null;
   try {
-    if (file.exists) {
-      previousRaw = await file.text();
-    }
+    if (file.exists) previousRaw = await file.text();
   } catch {
     previousRaw = null;
   }
-
-  await writeFallbackCreditKeyFile(file, JSON.stringify({ creditKey: valid }));
-
-  try {
-    await SecureStore.deleteItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY);
-    secureStoreHadKey = false;
-    return;
-  } catch {
-    // Delete failed too — inspect whether SecureStore still shadows the fallback file.
-  }
-
-  let remaining: string | null | undefined;
-  let readFailed = false;
-  try {
-    remaining = normalizeCreditKey(await SecureStore.getItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY));
-  } catch {
-    readFailed = true;
-  }
-
-  if (!readFailed) {
-    if (remaining === valid) {
-      secureStoreHadKey = true;
-      return;
-    }
-    if (remaining === null) {
-      secureStoreHadKey = false;
-      return;
-    }
-    // SecureStore still returns a different key that loadPersistedCreditKey() would prefer.
-    await restoreFallbackCreditKeyFile(file, previousRaw);
-    throw secureErr instanceof Error
-      ? secureErr
-      : new Error('Could not overwrite recovery key in SecureStore.');
-  }
-
-  if (secureStoreHadKey) {
-    await restoreFallbackCreditKeyFile(file, previousRaw);
-    throw secureErr instanceof Error
-      ? secureErr
-      : new Error('Could not confirm SecureStore key removal.');
-  }
-  // SecureStore has never been available in this runtime; the fallback file is authoritative.
+  await writeFallbackCreditKeyFile(file, keyFileText(valid));
+  if (await secureStoreCannotShadow(valid)) return;
+  await restoreFallbackCreditKeyFile(file, previousRaw);
+  throw asError(secureErr, 'Could not overwrite recovery key in SecureStore.');
 }
 
-export async function clearPersistedCreditKey(): Promise<void> {
-  let secureErr: unknown = null;
-  let secureCleared = false;
-  try {
-    await SecureStore.deleteItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY);
-    secureStoreHadKey = false;
-    secureCleared = true;
-  } catch (err) {
-    secureErr = err;
-  }
+/**
+ * True when SecureStore can't shadow `valid` at the next launch: it holds `valid` (kept: it
+ * may be the only other copy), holds nothing, or can't be read and never held a key. A
+ * different key, or an unreadable store that held one, must be deleted first.
+ */
+async function secureStoreCannotShadow(valid: string): Promise<boolean> {
+  const secure = await readSecureKey();
+  if (secure.readable) await noteSecureKeyRead(secure.key !== null);
+  if (secure.readable && (secure.key === null || secure.key === valid)) return true;
+  if (!secure.readable && !(await secureKeyMarked())) return true;
+  return deleteSecureKey().then(
+    () => true,
+    () => false
+  );
+}
 
+export function clearPersistedCreditKey(): Promise<void> {
+  return runWalletSerialized(removeCreditKey);
+}
+
+/**
+ * Removes the key: from SecureStore first, and from Documents only once SecureStore is known
+ * not to hold one, so a failed removal leaves both copies as they were.
+ */
+async function removeCreditKey(): Promise<void> {
+  persistedCreditKey = undefined;
+  await clearSecureKey();
+  const file = getFallbackCreditKeyFile();
   let fileErr: unknown = null;
   try {
-    const file = getFallbackCreditKeyFile();
-    if (file && file.exists) {
-      file.delete();
-    }
+    if (file && file.exists) file.delete();
   } catch (err) {
     fileErr = err;
   }
+  if (file && file.exists) throw asError(fileErr, 'Could not remove fallback recovery key file.');
+  persistedCreditKey = null;
+}
 
-  if (!secureCleared) {
-    let remaining: string | null | undefined;
-    let readFailed = false;
-    try {
-      remaining = normalizeCreditKey(await SecureStore.getItemAsync(NOTES_CREDIT_KEY_STORAGE_KEY));
-    } catch {
-      readFailed = true;
-    }
-    if (!readFailed) {
-      if (remaining) {
-        throw secureErr instanceof Error
-          ? secureErr
-          : new Error('Could not remove recovery key from SecureStore.');
-      }
-      secureStoreHadKey = false;
-    } else if (secureStoreHadKey) {
-      throw secureErr instanceof Error
-        ? secureErr
-        : new Error('Could not confirm SecureStore key removal.');
-    }
+/** Empties SecureStore: deleted, read empty, or unreadable and never held a key. Throws otherwise. */
+async function clearSecureKey(): Promise<void> {
+  let deleteErr: unknown;
+  try {
+    return await deleteSecureKey();
+  } catch (err) {
+    deleteErr = err;
   }
+  const secure = await readSecureKey();
+  if (secure.readable) await noteSecureKeyRead(secure.key !== null);
+  const empty = secure.readable ? secure.key === null : !(await secureKeyMarked());
+  if (!empty) throw asError(deleteErr, 'Could not remove recovery key from SecureStore.');
+}
 
-  const file = getFallbackCreditKeyFile();
-  if (file && file.exists) {
-    throw fileErr instanceof Error
-      ? fileErr
-      : new Error('Could not remove fallback recovery key file.');
+async function readWalletMeta(): Promise<string | null> {
+  const db = await getNotesDb();
+  const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
+    NOTES_WALLET_META_KEY,
+  ]);
+  return row?.value ?? null;
+}
+
+/** Writes the wallet metadata as given; null deletes it. */
+async function writeWalletMeta(value: string | null): Promise<void> {
+  const db = await getNotesDb();
+  await runSerialized(() =>
+    value === null
+      ? db.runAsync('DELETE FROM notes_kv WHERE key = ?', [NOTES_WALLET_META_KEY])
+      : db.runAsync(UPSERT_KV_SQL, [NOTES_WALLET_META_KEY, value])
+  );
+}
+
+/**
+ * A new key's tagged metadata goes first: a failed metadata write leaves the old key on disk.
+ * A failed key write then puts the old metadata back, so the key still in use keeps its
+ * cached balance.
+ */
+async function saveWalletWithNewKey(meta: string, creditKey: string): Promise<void> {
+  const previousMeta = await readWalletMeta();
+  await writeWalletMeta(meta);
+  try {
+    await writeCreditKey(creditKey);
+  } catch (err) {
+    await writeWalletMeta(previousMeta).catch(() => {});
+    throw err;
   }
 }
 
@@ -861,19 +968,18 @@ export const NotesStorage = {
   },
 
   async loadWalletState(): Promise<NotesWalletState> {
-    const creditKey = await loadPersistedCreditKey();
-    const db = await getNotesDb();
-    const row = await db.getFirstAsync<{ value: string }>(
-      'SELECT value FROM notes_kv WHERE key = ?',
-      [NOTES_WALLET_META_KEY]
-    );
+    // Read together, in the wallet queue: never halfway through a save.
+    const { creditKey, metaValue } = await runWalletSerialized(async () => ({
+      creditKey: await readCreditKey(),
+      metaValue: await readWalletMeta(),
+    }));
     const meta = safeJsonParse<{
       walletTag?: string | null;
       balanceMicros?: number;
       balanceUsd?: number;
       pricing?: Partial<NotesPricingInfo>;
       lastSyncedAt?: number | null;
-    }>(row?.value, {});
+    }>(metaValue ?? undefined, {});
 
     if (!creditKey) {
       return {
@@ -912,34 +1018,31 @@ export const NotesStorage = {
     };
   },
 
-  async saveWalletState(
-    wallet: NotesWalletState,
-    options?: { clearKey?: boolean }
-  ): Promise<void> {
-    const meta = {
+  /**
+   * Saves the wallet, in the wallet queue, so a save never lands after a later one. The key is
+   * written only when it changed; a balance update writes the metadata alone. A wallet without
+   * a key removes the saved one only with `clearKey`, and then removes it first: a failed
+   * removal leaves the key and its cached balance as they were.
+   */
+  saveWalletState(wallet: NotesWalletState, options?: { clearKey?: boolean }): Promise<void> {
+    const meta = JSON.stringify({
       walletTag: wallet.creditKey ? archiveWalletTag(wallet.creditKey) : null,
       balanceMicros: Math.max(0, Math.round(wallet.balanceMicros)),
       balanceUsd: Math.max(0, wallet.balanceUsd),
       pricing: wallet.pricing,
       lastSyncedAt: wallet.lastSyncedAt,
-    };
-
-    // Write wallet-tagged SQLite metadata BEFORE changing the persisted recovery key: if SQLite
-    // fails, the old key remains untouched on disk; if key persistence fails afterwards, startup
-    // sees the mismatched walletTag and clears the stale cached balance cleanly.
-    await runSerialized(async () => {
-      const db = await getNotesDb();
-      await db.runAsync(
-        'INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-        [NOTES_WALLET_META_KEY, JSON.stringify(meta)]
-      );
     });
-
-    if (wallet.creditKey) {
-      await savePersistedCreditKey(wallet.creditKey);
-    } else if (options?.clearKey === true) {
-      await clearPersistedCreditKey();
-    }
+    return runWalletSerialized(async () => {
+      if (wallet.creditKey && wallet.creditKey !== persistedCreditKey) {
+        return saveWalletWithNewKey(meta, wallet.creditKey);
+      }
+      if (!wallet.creditKey && options?.clearKey === true) {
+        await removeCreditKey();
+        // Without a key the cached balance is never read: a failed write here loses nothing.
+        return writeWalletMeta(meta).catch(() => {});
+      }
+      await writeWalletMeta(meta);
+    });
   },
 
   /** The preferences as stored, or null on an install that never saved any. */

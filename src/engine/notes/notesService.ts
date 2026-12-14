@@ -627,6 +627,8 @@ export async function exportAudioClipMp3(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), NOTES_CLIP_TIMEOUT_MS);
+  // Its balance answer is applied only while this wallet is in use and unchanged since.
+  const sent = walletRequest(state.wallet.creditKey);
 
   try {
     const base = getNotesApiUrl();
@@ -674,16 +676,10 @@ export async function exportAudioClipMp3(
         actualBalanceMicros = 0;
       }
 
-      if (usePineNotesStore.getState().wallet.creditKey === state.wallet.creditKey) {
-        await usePineNotesStore
-          .getState()
-          .applyTopupResult({
-            creditKey: state.wallet.creditKey,
-            balanceMicros: actualBalanceMicros,
-            balanceUsd: microsToUsd(actualBalanceMicros),
-          })
-          .catch(() => {});
-      }
+      await usePineNotesStore
+        .getState()
+        .applyRequestBalance(sent, actualBalanceMicros, microsToUsd(actualBalanceMicros))
+        .catch(() => {});
       throw new NotesApiError(
         'INSUFFICIENT_CREDITS',
         'Out of Notes & Transcripts credits to trim MP3 clips. Top up credits or share the timestamped quote instead.',
@@ -735,10 +731,7 @@ export async function exportAudioClipMp3(
         }
         usePineNotesStore
           .getState()
-          .applyTopupResult({
-            creditKey: state.wallet.creditKey,
-            balanceMicros: nextMicros,
-          })
+          .applyRequestBalance(sent, nextMicros)
           .catch(() => {});
       }
     } else {
@@ -1087,6 +1080,11 @@ export interface PineNotesStoreState {
     balanceMicros: number;
     balanceUsd?: number;
   }) => Promise<NotesWalletState>;
+  /**
+   * A balance the server sent in answer to `request` (`walletRequest`): shown while its wallet
+   * is the one in use, and saved only if no wallet change came since it was sent.
+   */
+  applyRequestBalance: (request: WalletRequest, balanceMicros: number, balanceUsd?: number) => Promise<void>;
   restoreCreditKey: (rawKey: string) => Promise<NotesWalletState>;
   /**
    * A device backup's key: `restoreCreditKey`, or offline the key alone (cached balance kept),
@@ -1242,7 +1240,7 @@ export class WalletSaveError extends Error {
 export type BackupKeyOutcome = 'verified' | 'unverified' | 'unrecognized' | 'not_saved' | 'superseded';
 
 /** The wallet a server request was sent for, and the wallet change count when it was sent. */
-interface WalletRequest {
+export interface WalletRequest {
   creditKey: string | null | undefined;
   seq: number;
 }
@@ -1960,6 +1958,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async applyTopupResult(params) {
+      const resultKey = (params.creditKey && normalizeCreditKey(params.creditKey)) || get().wallet.creditKey;
+      // A key change saving now came after this top-up began, and memory still shows the old
+      // wallet: once it is saved, a result for a key no longer in use is dropped, or its save
+      // would bring that key back at the next launch.
+      if (keySaveInFlight) {
+        while (keySaveInFlight) await keySaveInFlight.catch(() => {});
+        if (get().wallet.creditKey !== resultKey) return get().wallet;
+      }
       walletMutationSeq += 1;
       const prev = get().wallet;
       const nextKey = params.creditKey
@@ -1982,6 +1988,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (nextWallet.creditKey !== prev.creditKey) notifyWalletBackupChanged();
       return nextWallet;
     },
+
+    applyRequestBalance: (request, balanceMicros, balanceUsd) =>
+      persistBalanceUpdate(request, balanceMicros, balanceUsd),
 
     async restoreCreditKey(rawKey) {
       const valid = normalizeCreditKey(rawKey);

@@ -54,7 +54,7 @@ import {
   buildBacklogIndex,
   countsAsUnplayed,
 } from '../library/backlog';
-import { MAX_TIME_AHEAD_MS, restoredPeerSubscribedAt } from '../sync/backupValidation';
+import { MAX_TIME_AHEAD_MS, normalizeBackupPodcast, restoredPeerSubscribedAt } from '../sync/backupValidation';
 import {
   boundedLearnedTime,
   isMembershipNotSaved,
@@ -98,6 +98,7 @@ import { IMPORTED_MEDIA_FEED_URL, normalizeFeedUrl, stableId } from '../utils/fo
 import {
   buildCloudBackupSnapshot,
   CLOUD_BACKUP_READ_ORDER,
+  parseCloudBackupSnapshot,
   pickFirstValidSnapshot,
   serializeCloudBackupSnapshot,
   shouldAdoptRestoredCreditKey,
@@ -1309,6 +1310,47 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     assert.equal(forA, Y);
     assert.deepEqual(statesOfSkippedShows(listed.episodeStates, new Map([[X, forA]])).map((st) => st.podcastFeedUrl), [Y]);
     assert.deepEqual(backupWith({ id: '', feedUrl: X, title: 'B' }).listedPodcastIds, [undefined], 'an empty id is none');
+  });
+
+  it('a cloud backup record keeps the id it listed, never one normalization filled in (1.0.2 review: Astra F7, Neon F1, Carbon F1)', () => {
+    const X = 'https://x.example.com/feed.xml';
+    const Y = 'https://y.example.com/feed.xml';
+    const A_ID = stableId('pod', X);
+    const movedA = { movedShowFeedUrl: Y, movedShowId: A_ID };
+    const snapshotWith = (podcasts: Record<string, unknown>[]) =>
+      parseCloudBackupSnapshot(
+        JSON.stringify({ schemaVersion: 1, app: 'Spruce', updatedAt: 1, deviceId: 'd', categories: {}, podcasts })
+      );
+    // B at X lists no id (or a blank one): the filled id equals A's, but names no library show.
+    for (const id of [undefined, '', '   ']) {
+      const snap = snapshotWith([{ id, feedUrl: X, title: 'B' }]);
+      assert.equal(snap.podcasts?.[0].id, A_ID);
+      assert.deepEqual(snap.listedPodcastIds, [undefined]);
+      assert.equal(skippedShowStatesTarget(snap.listedPodcastIds?.[0], movedA, feedUrlsOfRestoredShows(snap.podcasts ?? [])), undefined);
+    }
+    // A record that lists A's own id, with spaces around it, is A from before its move.
+    const listed = snapshotWith([{ title: 'Gone' }, { id: ` ${A_ID} `, feedUrl: X, title: 'A' }]);
+    assert.deepEqual(listed.listedPodcastIds, [A_ID], 'aligned with the records kept');
+    assert.equal(skippedShowStatesTarget(listed.listedPodcastIds?.[0], movedA, feedUrlsOfRestoredShows(listed.podcasts ?? [])), Y);
+  });
+
+  it('a JSON backup record whose listed id has spaces around it is still that show (1.0.2 review: Carbon F1)', () => {
+    const X = 'https://x.example.com/feed.xml';
+    const A_ID = stableId('pod', X);
+    const backup = parsePineBackup(
+      JSON.stringify({ schemaVersion: 1, settings: {}, podcasts: [{ id: ` ${A_ID} `, feedUrl: X, title: 'A' }], playlists: [], episodeStates: [] })
+    );
+    assert.deepEqual(backup.listedPodcastIds, [A_ID]);
+  });
+
+  it('a backup record with a blank feed address is no show (1.0.2 review: Carbon F7)', () => {
+    for (const feedUrl of ['', '   ']) {
+      assert.equal(normalizeBackupPodcast({ feedUrl, title: 'Blank' }), null);
+      const snap = parseCloudBackupSnapshot(
+        JSON.stringify({ schemaVersion: 1, app: 'Spruce', updatedAt: 1, deviceId: 'd', categories: {}, podcasts: [{ feedUrl, title: 'Blank' }] })
+      );
+      assert.deepEqual(snap.podcasts, []);
+    }
   });
 
   it('a malformed backup show is left out of the restored feeds, and never aborts the restore', () => {
@@ -2792,11 +2834,13 @@ describe('Store wiring: moved shows and saved show identities', () => {
       assert.ok(skip !== -1, `${marker} matches the refusal`);
       assert.ok(skip < restore.indexOf('const fallbackPod: Podcast'), 'before the offline fallback');
       assert.ok(restore.slice(skip, skip + 200).includes('podcastsSkipped++;'));
-      // The JSON restore passes the id the file listed, never one normalization filled in.
-      const backupId = marker.startsWith('import') ? 'listedId' : 'pod.id';
-      const target = `skippedShows.set(cleanUrl, skippedShowStatesTarget(${backupId}, error, backupFeedUrls));`;
-      assert.ok(restore.slice(skip, skip + 400).includes(target), `${marker} picks the moved show by ${backupId}`);
-      if (backupId === 'listedId') assert.ok(restore.includes('const listedId = backup.listedPodcastIds[index];'));
+      // Both restores pass the id the backup listed, never one normalization filled in.
+      const target = 'skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, error, backupFeedUrls));';
+      assert.ok(restore.slice(skip, skip + 400).includes(target), `${marker} picks the moved show by its listed id`);
+      const listed = marker.startsWith('import')
+        ? 'const listedId = backup.listedPodcastIds[index];'
+        : '({ pod, listedId: snap.listedPodcastIds?.[index] })';
+      assert.ok(restore.includes(listed), `${marker} reads the listed id`);
       const read = restore.indexOf('const backupFeedUrls = feedUrlsOfRestoredShows(');
       assert.ok(read !== -1 && read < skip, `${marker} reads the backup's feeds once`);
       assert.ok(restore.includes('podcastsSkipped, playlistsRestored'), 'the summary returns the count');

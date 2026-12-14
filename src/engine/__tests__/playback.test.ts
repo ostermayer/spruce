@@ -99,7 +99,6 @@ import {
   resolveStartPositionMs,
 } from '../playback/startPosition';
 import {
-  APP_SEEK_WINDOW_MS,
   consumeAppSeekForStatus,
   heldEndAfterStatus,
   positionToSave,
@@ -2222,7 +2221,7 @@ describe('store wiring for round 8 (I24, I26, I27)', () => {
     assert.ok(seek.includes(`if (!usePineStore.getState().${resume}`));
     const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
     assert.ok(variant.includes('if (playerHoldsLiveItem(episode.id, false)) return null;'));
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 16500);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 17000);
     assert.ok(play.includes('const variant = clearedPlayerVariant(state, episode);'));
     assert.ok(play.includes('!state.silentStreamCacheById[episodeId] &&'));
     assert.ok(play.includes('overrideMediaUrl: archiveLink ?? variant?.url,'));
@@ -4590,17 +4589,17 @@ describe('consumeAppSeekForStatus (vc7 review fix)', () => {
     const marker = { gen: 2, positionMs: 600_000, atMs: t0 };
 
     // Pre-landing status keeps the marker active while exempting nothing yet.
-    const pending = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 120_000 }, t0 + 300);
+    const pending = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 120_000 }, t0 + 300, null);
     assert.equal(pending.appSeekMs, 600_000);
     assert.deepEqual(pending.next, marker);
 
     // Status landing at 10:00 exempts the app seek AND consumes the marker.
-    const landed = consumeAppSeekForStatus(pending.next, { generation: 2, positionMs: 600_200 }, t0 + 600);
+    const landed = consumeAppSeekForStatus(pending.next, { generation: 2, positionMs: 600_200 }, t0 + 600, null);
     assert.equal(landed.appSeekMs, 600_000);
     assert.equal(landed.next, null);
 
     // Much later, episode ends and heldEnd is set; lock-screen scrub back to 10:00 MUST release heldEnd.
-    const later = consumeAppSeekForStatus(landed.next, { generation: 2, positionMs: 600_000 }, t0 + 3_000_000);
+    const later = consumeAppSeekForStatus(landed.next, { generation: 2, positionMs: 600_000 }, t0 + 3_000_000, null);
     assert.equal(later.appSeekMs, null);
     const held = { episodeId: 'arch-1', endMs: 3_600_000 };
     const afterRewind = heldEndAfterStatus(
@@ -4613,18 +4612,37 @@ describe('consumeAppSeekForStatus (vc7 review fix)', () => {
     assert.equal(afterRewind, null);
   });
 
-  it('expires an unlanded app seek after APP_SEEK_WINDOW_MS and on generation mismatch', () => {
+  it('drops an unlanded app seek on generation mismatch and when another seek takes the player elsewhere', () => {
     const t0 = 1_000_000;
-    const marker = { gen: 2, positionMs: 600_000, atMs: t0 };
+    const marker = { gen: 2, positionMs: 600_000 };
 
-    const wrongGen = consumeAppSeekForStatus(marker, { generation: 3, positionMs: 600_000 }, t0 + 200);
+    const wrongGen = consumeAppSeekForStatus(marker, { generation: 3, positionMs: 600_000 }, t0 + 200, null);
     assert.deepEqual(wrongGen, { appSeekMs: null, next: null });
 
-    const expired = consumeAppSeekForStatus(
-      marker,
-      { generation: 2, positionMs: 600_000 },
-      t0 + APP_SEEK_WINDOW_MS + 1
-    );
-    assert.deepEqual(expired, { appSeekMs: null, next: null });
+    // Before it lands, a lock-screen scrub takes the player from 2:00 to 30:00: this seek will not land.
+    const last = { positionMs: 120_000, atMs: t0 };
+    const superseded = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 1_800_000 }, t0 + 500, last);
+    assert.deepEqual(superseded, { appSeekMs: null, next: null });
+    // Plain playback before it lands keeps it.
+    const playing = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 120_500 }, t0 + 500, last);
+    assert.deepEqual(playing, { appSeekMs: 600_000, next: marker });
+  });
+});
+
+describe('a slow app seek keeps its exemption (1.0.2 review: Astra F9, GLM F1)', () => {
+  const HOUR = 3_600_000;
+  const held = { episodeId: 'arch-1', endMs: HOUR };
+  const statusAt = (positionMs: number) => ({ episodeId: 'arch-1', positionMs, durationMs: HOUR });
+
+  it('keeps a played stream\'s held end when an automatic rewind lands 11 s later', () => {
+    const t0 = 1_000_000;
+    // Marked played at 10:00 and paused; the resume rewinds 10 s, and the weak stream takes 11 s to land.
+    const marker = { gen: 2, positionMs: 590_000 };
+    const last = { positionMs: 600_000, atMs: t0 };
+    const landedAt = t0 + 11_000;
+    const check = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 590_000 }, landedAt, last);
+    assert.equal(check.appSeekMs, 590_000);
+    assert.equal(check.next, null);
+    assert.equal(heldEndAfterStatus(held, statusAt(590_000), last, landedAt, check.appSeekMs), held);
   });
 });
