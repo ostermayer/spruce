@@ -1054,6 +1054,11 @@ export interface PineNotesStoreState {
   adSegmentsByKey: Record<string, NoteAdSegment[]>;
   /** O(1) cache of episode-level (`episodeKey`) possible ad segments (manual Skip Ad only). */
   possibleAdSegmentsByKey: Record<string, NoteAdSegment[]>;
+  /**
+   * For each `adSegmentsByKey` entry: the length the server measured on the cut those ad times
+   * came from, saved with them. Absent when unknown; such ads are never skipped automatically.
+   */
+  adDurationSecByKey: Record<string, number>;
   wallet: NotesWalletState;
   /** True when the server rejected the stored recovery key (401). The key is never auto-deleted. */
   walletInvalid: boolean;
@@ -1425,6 +1430,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     matchType: 'audioHash' | 'episodeKey';
     adSegments?: NoteAdSegment[];
     possibleAdSegments?: NoteAdSegment[];
+    durationSec?: number;
     updatedAt?: number;
   }): Promise<NoteAdSegment[]> => {
     const normalized = normalizeAdSegments(params.adSegments);
@@ -1462,30 +1468,38 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       return [];
     }
     const epKey = params.episodeKey;
-    set((s) => ({
-      ...(normalized.length > 0
-        ? {
-            adSegmentsByKey: {
-              ...s.adSegmentsByKey,
-              [epKey]: normalized,
-            },
-          }
-        : {}),
-      ...(normalizedPossible.length > 0
-        ? {
-            possibleAdSegmentsByKey: {
-              ...s.possibleAdSegmentsByKey,
-              [epKey]: normalizedPossible,
-            },
-          }
-        : {}),
-    }));
+    const validDurationSec =
+      typeof params.durationSec === 'number' &&
+      Number.isFinite(params.durationSec) &&
+      params.durationSec > 0
+        ? params.durationSec
+        : undefined;
+    set((s) => {
+      const nextAds = { ...s.adSegmentsByKey };
+      if (normalized.length > 0) nextAds[epKey] = normalized;
+      else delete nextAds[epKey];
+
+      const nextPossible = { ...s.possibleAdSegmentsByKey };
+      if (normalizedPossible.length > 0) nextPossible[epKey] = normalizedPossible;
+      else delete nextPossible[epKey];
+
+      const nextDurations = { ...s.adDurationSecByKey };
+      if (validDurationSec !== undefined) nextDurations[epKey] = validDurationSec;
+      else delete nextDurations[epKey];
+
+      return {
+        adSegmentsByKey: nextAds,
+        possibleAdSegmentsByKey: nextPossible,
+        adDurationSecByKey: nextDurations,
+      };
+    });
     if (normalized.length > 0 || normalizedPossible.length > 0) {
       await NotesStorage.saveCachedAdSegments({
         episodeKey: epKey,
         matchType: 'episodeKey',
         adSegments: normalized,
         possibleAdSegments: normalizedPossible,
+        durationSec: validDurationSec,
         updatedAt: params.updatedAt,
       }).catch(() => {});
     }
@@ -1533,12 +1547,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       (saved.adSegments && saved.adSegments.length > 0) ||
       (saved.possibleAdSegments && saved.possibleAdSegments.length > 0)
     ) {
-      // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!)
+      // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!),
+      // with the length the server measured on their cut: never the feed's.
       await persistCachedAdSegments({
         episodeKey: saved.episodeKey,
         matchType: 'episodeKey',
         adSegments: saved.adSegments,
         possibleAdSegments: saved.possibleAdSegments,
+        durationSec: saved.measuredDurationSec,
       });
     }
     return saved;
@@ -1784,6 +1800,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     episodeAudioHashByKey: {},
     adSegmentsByKey: {},
     possibleAdSegmentsByKey: {},
+    adDurationSecByKey: {},
     wallet: { ...EMPTY_NOTES_WALLET },
     walletInvalid: false,
     preferences: { ...DEFAULT_NOTES_PREFERENCES },
@@ -1829,6 +1846,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
               possibleByEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
+              durationSecByEpisodeKey: {} as Record<string, number>,
             })),
           ]);
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
@@ -1839,24 +1857,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             personalNotesByKey[pn.episodeKey] = pn;
           }
           const sorted = sortNotesList(notes);
-          const mergedEpisodeAds: Record<string, NoteAdSegment[]> = {
-            ...cachedSplit.byEpisodeKey,
-          };
-          const mergedEpisodePossibleAds: Record<string, NoteAdSegment[]> = {
-            ...cachedSplit.possibleByEpisodeKey,
-          };
-          for (const n of sorted) {
-            if (n.adSegments && n.adSegments.length > 0 && !mergedEpisodeAds[n.episodeKey]) {
-              mergedEpisodeAds[n.episodeKey] = n.adSegments;
-            }
-            if (
-              n.possibleAdSegments &&
-              n.possibleAdSegments.length > 0 &&
-              !mergedEpisodePossibleAds[n.episodeKey]
-            ) {
-              mergedEpisodePossibleAds[n.episodeKey] = n.possibleAdSegments;
-            }
-          }
           // Notes on disk, not the key alone: an iOS reinstall finds the key in the keychain.
           const preferences = resolveStoredNotesPreferences(
             storedPreferences,
@@ -1877,8 +1877,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             personalNotesLoadFailed,
             exactAdSegmentsByAudioHash: cachedSplit.byAudioHash,
             exactPossibleAdSegmentsByAudioHash: cachedSplit.possibleByAudioHash,
-            adSegmentsByKey: mergedEpisodeAds,
-            possibleAdSegmentsByKey: mergedEpisodePossibleAds,
+            // Each cached row's ad times with its own length. A note's ad times stay on the
+            // note, with the note's length: playback resolves the two apart, never one cut's
+            // times with another cut's length.
+            adSegmentsByKey: cachedSplit.byEpisodeKey,
+            possibleAdSegmentsByKey: cachedSplit.possibleByEpisodeKey,
+            adDurationSecByKey: cachedSplit.durationSecByEpisodeKey,
             wallet,
             preferences,
             archivePreferences,
@@ -2505,7 +2509,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         const res = await lookupAdTimestampsApi({
           audioHash: resolvedAudioHash,
           episodeKey,
-          durationSec: input.durationSec,
         });
         if (res.hit && res.matchType === 'audioHash' && resolvedAudioHash) {
           adLookupMissTimestampByKey.delete(attemptKey);
@@ -2529,6 +2532,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             matchType: 'episodeKey',
             adSegments: res.adSegments,
             possibleAdSegments: res.possibleAdSegments,
+            durationSec: res.durationSec,
             updatedAt: res.updatedAt,
           });
         }
@@ -2596,7 +2600,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             const lookup = await lookupAdTimestampsApi({
               audioHash: resolvedAudioHash,
               episodeKey,
-              durationSec: input.durationSec,
             });
             if (lookup.hit && lookup.matchType === 'audioHash' && resolvedAudioHash) {
               adLookupMissTimestampByKey.delete(attemptKey);
@@ -2620,6 +2623,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 matchType: 'episodeKey',
                 adSegments: lookup.adSegments,
                 possibleAdSegments: lookup.possibleAdSegments,
+                durationSec: lookup.durationSec,
                 updatedAt: lookup.updatedAt,
               });
             } else {
@@ -2970,6 +2974,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                   matchType: 'episodeKey',
                   adSegments: saved.adSegments,
                   possibleAdSegments: saved.possibleAdSegments,
+                  durationSec: saved.measuredDurationSec,
                 });
               }
               completed++;

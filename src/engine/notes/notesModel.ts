@@ -172,6 +172,11 @@ export interface EpisodeNote {
   transcript: NoteTranscriptSegment[];
   adSegments?: NoteAdSegment[];
   possibleAdSegments?: NoteAdSegment[];
+  /**
+   * The length the server measured on the cut its ad times and transcript came from. Smart Skip
+   * auto-skips this note's ads only on a file of this length; never the feed's `durationSec`.
+   */
+  measuredDurationSec?: number;
   /** Optional 64-char hex O(1) audio fingerprint hash for exact DAI ad-timestamp matching. */
   audioHash?: string;
   notesMarkdown: string;
@@ -209,11 +214,11 @@ export interface NotesPricingInfo {
   estPerHourAudioUsd: number;
   /** Estimated USD per 1 hour when Podcasting 2.0 `<podcast:transcript>` skips STT. */
   estPerHourWithTranscriptUsd: number;
-  /** Minimal fee when an episode is already prepared (default $0.001 = 1,000 micros). */
+  /** Estimated USD per 1 hour when an episode is already prepared (half fresh price). */
   cacheHitUsd: number;
-  /** Estimated USD per 2-stage AI semantic search query (default ~$0.0006). */
+  /** Estimated USD per 2-stage AI semantic search query (default ~$0.002982). */
   searchUsd: number;
-  /** Podcast archive storage price in micros per GB per month (default 30,000 = $0.03). */
+  /** Podcast archive storage price in micros per GB per month (default 120,000 = $0.12). */
   archiveMicrosPerGbMonth: number;
   archiveUsdPerGbMonth: number;
   /** Days an archived episode is kept after credits reach $0 before deletion. */
@@ -223,15 +228,24 @@ export interface NotesPricingInfo {
   maxTopupUsd: number;
 }
 
-export const DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH = 30_000;
-export const DEFAULT_ARCHIVE_USD_PER_GB_MONTH = 0.03;
+export const DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH = 120_000;
+export const DEFAULT_ARCHIVE_USD_PER_GB_MONTH = 0.12;
+export const DEFAULT_ARCHIVE_SHARED_MICROS_PER_GB_MONTH = 60_000;
+export const DEFAULT_ARCHIVE_SHARED_USD_PER_GB_MONTH = 0.06;
 export const DEFAULT_ARCHIVE_GRACE_DAYS = 7;
 
+/**
+ * The fallback price schedule `DEFAULT_NOTES_PRICING` belongs to. A price list stored against an
+ * older schedule (1.0.0-1.0.2 saved one without a version) is dropped on load, so a stale cached
+ * copy never outranks the current fallback before the server answers. Bump it with the defaults.
+ */
+export const NOTES_PRICING_VERSION = 2;
+
 export const DEFAULT_NOTES_PRICING: NotesPricingInfo = {
-  estPerHourAudioUsd: 0.028,
-  estPerHourWithTranscriptUsd: 0.004,
-  cacheHitUsd: 0.001,
-  searchUsd: 0.0006,
+  estPerHourAudioUsd: 0.08074,
+  estPerHourWithTranscriptUsd: 0.03034,
+  cacheHitUsd: 0.04037,
+  searchUsd: 0.002982,
   archiveMicrosPerGbMonth: DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH,
   archiveUsdPerGbMonth: DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
   archiveGraceDays: DEFAULT_ARCHIVE_GRACE_DAYS,
@@ -447,6 +461,8 @@ export interface AdTimestampsLookupResult {
   matchType?: 'audioHash' | 'episodeKey';
   adSegments: NoteAdSegment[];
   possibleAdSegments?: NoteAdSegment[];
+  /** The length the server measured on the cut these times came from; absent when unmeasured. */
+  durationSec?: number;
   updatedAt?: number;
 }
 
@@ -456,6 +472,8 @@ export interface ServerNoteContent {
   episodeTitle?: string;
   publishedAt?: number;
   durationSec?: number;
+  /** The length the server measured on its cut; absent when it could not measure one. */
+  measuredDurationSec?: number;
   summary: string;
   highlights: NoteHighlight[];
   booksAndTools: string[];
@@ -3165,13 +3183,13 @@ function normalizePricing(raw: unknown): NotesPricingInfo {
       DEFAULT_NOTES_PRICING.estPerHourAudioUsd
     ),
     estPerHourWithTranscriptUsd: microsOrUsd(
-      o.estPerHourWithTranscriptUsd,
+      o.estPerHourWithTranscriptUsd ?? o.estTranscriptOnlyUsd,
       o.estTranscriptOnlyMicros,
       DEFAULT_NOTES_PRICING.estPerHourWithTranscriptUsd
     ),
     cacheHitUsd: microsOrUsd(
-      o.cacheHitUsd,
-      o.cacheHitMicros,
+      o.cacheHitUsd ?? o.estCachedPerHourUsd,
+      o.cacheHitMicros ?? o.estCachedPerHourMicros,
       DEFAULT_NOTES_PRICING.cacheHitUsd
     ),
     searchUsd: microsOrUsd(
@@ -3471,6 +3489,11 @@ function formatProviderLabel(raw: unknown): string | undefined {
   return undefined;
 }
 
+/** A positive, finite number of seconds, else undefined. */
+function positiveSecondsOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 /**
  * Normalizes a server note response (supporting both nested `{ note: {...} }` and flat formats).
  */
@@ -3521,17 +3544,20 @@ export function normalizeServerNotePayload(
     typeof src.durationSec === 'number' && Number.isFinite(src.durationSec)
       ? src.durationSec
       : undefined;
+  const measuredDurationSec = positiveSecondsOrUndefined(src.measuredDurationSec);
+  // The server's own lengths bound its ad times: the measured cut, else its reported length.
+  const serverBoundSec = measuredDurationSec ?? durationSec;
 
   const adSegments = normalizeAdSegments(
     src.adSegments ?? src.ad_segments,
-    durationSec,
+    serverBoundSec,
     'ai'
   );
   const rawPossibleAdSegments =
     src.possibleAdSegments ?? src.possible_ad_segments;
   const possibleAdSegments =
     rawPossibleAdSegments !== undefined
-      ? normalizeAdSegments(rawPossibleAdSegments, durationSec, 'ai')
+      ? normalizeAdSegments(rawPossibleAdSegments, serverBoundSec, 'ai')
       : undefined;
   const cleanTranscript = stripAdSegmentsFromTranscript(
     normalizeTranscriptSegments(src.transcript),
@@ -3547,6 +3573,7 @@ export function normalizeServerNotePayload(
     episodeTitle: typeof src.episodeTitle === 'string' ? src.episodeTitle : undefined,
     publishedAt,
     durationSec,
+    ...(measuredDurationSec !== undefined ? { measuredDurationSec } : {}),
     summary: typeof src.summary === 'string' ? src.summary.trim() : '',
     highlights: normalizeHighlights(src.highlights),
     booksAndTools,
@@ -4233,7 +4260,6 @@ async function estimateBackfillBatchApi(params: BackfillEstimateParams): Promise
 export async function lookupAdTimestampsApi(params: {
   audioHash?: string;
   episodeKey?: string;
-  durationSec?: number;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
 }): Promise<AdTimestampsLookupResult> {
@@ -4269,16 +4295,15 @@ export async function lookupAdTimestampsApi(params: {
   }
 
   const j = res.json;
-  const adSegments = normalizeAdSegments(
-    j.adSegments ?? j.ad_segments,
-    params.durationSec,
-    'ai'
-  );
+  // The length the server measured on the cut these times came from bounds them; the feed's
+  // length may be shorter, and the playing file's own bound applies at playback.
+  const durationSec = positiveSecondsOrUndefined(j.durationSec ?? j.duration_sec);
+  const adSegments = normalizeAdSegments(j.adSegments ?? j.ad_segments, durationSec, 'ai');
   const rawPossibleAdSegments =
     j.possibleAdSegments ?? j.possible_ad_segments;
   const possibleAdSegments =
     rawPossibleAdSegments !== undefined
-      ? normalizeAdSegments(rawPossibleAdSegments, params.durationSec, 'ai')
+      ? normalizeAdSegments(rawPossibleAdSegments, durationSec, 'ai')
       : undefined;
   const matchType =
     j.matchType === 'audioHash' || j.matchType === 'episodeKey' ? j.matchType : undefined;
@@ -4294,6 +4319,7 @@ export async function lookupAdTimestampsApi(params: {
     matchType,
     adSegments,
     ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
+    ...(durationSec !== undefined ? { durationSec } : {}),
     updatedAt,
   };
 }
@@ -4930,21 +4956,15 @@ export function applyServerNoteToLocal(
 ): EpisodeNote {
   const now = Date.now();
   const resolvedDuration = existing.durationSec || server.durationSec || 0;
+  // Ad times belong to the server's cut: only its lengths bound them, never the feed's.
+  const serverBoundSec = server.measuredDurationSec ?? server.durationSec;
   const mergedAdSegments =
     server.adSegments !== undefined
-      ? normalizeAdSegments(
-          server.adSegments,
-          resolvedDuration || undefined,
-          'ai'
-        )
+      ? normalizeAdSegments(server.adSegments, serverBoundSec, 'ai')
       : existing.adSegments;
   const mergedPossibleAdSegments =
     server.possibleAdSegments !== undefined
-      ? normalizeAdSegments(
-          server.possibleAdSegments,
-          resolvedDuration || undefined,
-          'ai'
-        )
+      ? normalizeAdSegments(server.possibleAdSegments, serverBoundSec, 'ai')
       : existing.possibleAdSegments;
   const cleanTranscript = stripAdSegmentsFromTranscript(
     server.transcript,
@@ -4974,6 +4994,8 @@ export function applyServerNoteToLocal(
     ...(mergedPossibleAdSegments !== undefined
       ? { possibleAdSegments: mergedPossibleAdSegments }
       : {}),
+    // The server's measurement of the cut these ad times came from, or none: never the feed's.
+    measuredDurationSec: server.measuredDurationSec,
     costMicros: server.costMicros ?? existing.costMicros,
     cachedHit: server.cachedHit ?? existing.cachedHit,
     updatedAt: now,
@@ -5054,26 +5076,33 @@ export interface ArchiveStoreInput {
   artworkUrl?: string;
 }
 
-const BYTES_PER_GB = 1024 * 1024 * 1024;
+/** Decimal units, as the server bills Archive storage (`BYTES_PER_DECIMAL_GB` in its cacheStore.mjs). */
+const BYTES_PER_MB = 1_000_000;
+const BYTES_PER_GB = 1_000_000_000;
+const BYTES_PER_TB = 1_000_000_000_000;
+/** A copy two or more wallets hold costs each of them half (the server's shared discount). */
+const ARCHIVE_SHARED_MULTIPLIER = 0.5;
 
-/** Monthly storage cost in micros for `bytes` at `microsPerGbMonth` (minimum 1 micro if non-empty). */
+/**
+ * Monthly storage cost in micros for `bytes` at `microsPerGbMonth` (minimum 1 micro if non-empty),
+ * rounded in the server's order: bytes x rate, divided and rounded up, then the shared half.
+ */
 export function estimateArchiveMonthlyMicros(
   bytes: number,
   microsPerGbMonth: number = DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH,
   shared = false
 ): number {
   if (!Number.isFinite(bytes) || bytes <= 0) return 0;
-  const base = (bytes / BYTES_PER_GB) * microsPerGbMonth;
-  const rate = shared ? base * 0.5 : base;
-  return Math.max(1, Math.ceil(rate));
+  const base = Math.max(1, Math.ceil((bytes * microsPerGbMonth) / BYTES_PER_GB));
+  return shared ? Math.max(1, Math.ceil(base * ARCHIVE_SHARED_MULTIPLIER)) : base;
 }
 
-/** Formats bytes as KB / MB / GB / TB (e.g. `0 MB`, `1.42 GB`, `1.25 TB`). */
+/** Formats bytes as decimal MB / GB / TB (e.g. `0 MB`, `1.42 GB`, `1.25 TB`), the units Archive bills. */
 export function formatArchiveSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
-  const MB = 1024 * 1024;
-  const GB = MB * 1024;
-  const TB = GB * 1024;
+  const MB = BYTES_PER_MB;
+  const GB = BYTES_PER_GB;
+  const TB = BYTES_PER_TB;
   if (bytes >= TB) return `${(bytes / TB).toFixed(2)} TB`;
   if (bytes >= GB) return `${(bytes / GB).toFixed(2)} GB`;
   if (bytes >= MB) return `${(bytes / MB).toFixed(bytes >= 100 * MB ? 0 : 1)} MB`;
@@ -5252,7 +5281,7 @@ export function normalizeArchiveListResponse(raw: Record<string, unknown>): Arch
     standardUsdPerGbMonth: finiteNonNeg(raw.standardUsdPerGbMonth, pricing.archiveUsdPerGbMonth) || DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
     sharedUsdPerGbMonth:
       finiteNonNeg(raw.sharedUsdPerGbMonth, pricing.archiveUsdPerGbMonth / 2) ||
-      DEFAULT_ARCHIVE_USD_PER_GB_MONTH / 2,
+      DEFAULT_ARCHIVE_SHARED_USD_PER_GB_MONTH,
     graceDays: listGraceDays(raw),
   };
 }

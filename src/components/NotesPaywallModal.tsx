@@ -30,6 +30,7 @@ import {
   formatSatsAmount,
 } from '../engine/v4v/lightningPayment';
 import {
+  DEFAULT_NOTES_PRICING,
   checkNotesHealthApi,
   createTopupInvoiceApi,
   dropUnpaidTopup,
@@ -53,6 +54,7 @@ import {
 import { formatTopupLimitUsd, parseCustomTopupUsd } from '../engine/notes/topupAmount';
 import { pendingTopupToResume } from '../engine/notes/pendingTopups';
 import {
+  appStorePackCreditLabel,
   appStorePackEstimate,
   AppStoreNoticeTone,
   StoreLabels,
@@ -859,7 +861,7 @@ function NotesCreditsModalBody({
   }, []);
 
   const estHoursForPack = useMemo(() => {
-    const rate = wallet.pricing.estPerHourAudioUsd || 0.028;
+    const rate = wallet.pricing.estPerHourAudioUsd || DEFAULT_NOTES_PRICING.estPerHourAudioUsd;
     return Math.max(1, Math.floor(effectiveAmountUsd / rate));
   }, [effectiveAmountUsd, wallet.pricing.estPerHourAudioUsd]);
 
@@ -1135,7 +1137,14 @@ function NotesCreditsModalBody({
                       <Text
                         style={[styles.packChipHint, { color: theme.colors.textSecondary }]}
                       >
-                        ~{Math.max(1, Math.floor(amt / (wallet.pricing.estPerHourAudioUsd || 0.028)))}h
+                        ~{Math.max(
+                          1,
+                          Math.floor(
+                            amt /
+                              (wallet.pricing.estPerHourAudioUsd ||
+                                DEFAULT_NOTES_PRICING.estPerHourAudioUsd)
+                          )
+                        )}h
                       </Text>
                     </TouchableOpacity>
                   );
@@ -1694,8 +1703,8 @@ function noticeColor(tone: AppStoreNoticeTone, theme: PineTheme): string {
 }
 
 /**
- * Native store credit packs (App Store on iOS, Google Play on Android). Each card shows the
- * store's own name and localized price; no pack is named after an amount (guideline 1.1.6).
+ * Native store credit packs (App Store on iOS, Google Play on Android). Each card is titled with
+ * the store's own name and shows its localized price beside the US-dollar credit it adds.
  */
 function AppStoreCreditsSection({
   theme,
@@ -1764,6 +1773,7 @@ function AppStoreCreditsSection({
             key={product.id}
             theme={theme}
             displayName={product.displayName}
+            creditLabel={appStorePackCreditLabel(product.id)}
             displayPrice={product.displayPrice}
             estimate={appStorePackEstimate(product.id, perHourUsd)}
             purchaseSheetHint={storeLabels.purchaseSheetHint}
@@ -1839,6 +1849,7 @@ function AppStoreAwaitingKeyNotice({
 function AppStorePackCard({
   theme,
   displayName,
+  creditLabel,
   displayPrice,
   estimate,
   purchaseSheetHint,
@@ -1848,8 +1859,8 @@ function AppStorePackCard({
 }: {
   theme: PineTheme;
   displayName: string;
+  creditLabel: string | null;
   displayPrice: string;
-  /** Hours of notes the pack buys; never an amount of money (guideline 1.1.6). */
   estimate: string | null;
   purchaseSheetHint: string;
   busy: boolean;
@@ -1865,9 +1876,14 @@ function AppStorePackCard({
     >
       <View style={styles.storeCardText}>
         <Text style={[styles.storeCardTitle, { color: theme.colors.text }]}>{displayName}</Text>
-        <Text style={[styles.storeCardPrice, { color: theme.colors.textSecondary }]}>
-          {displayPrice}
-        </Text>
+        <View style={styles.storeCardAmounts}>
+          <Text style={[styles.storeCardPrice, { color: theme.colors.textSecondary }]}>
+            {displayPrice}
+          </Text>
+          {creditLabel ? (
+            <Text style={[styles.storeCardCredit, { color: theme.colors.text }]}>{creditLabel}</Text>
+          ) : null}
+        </View>
         {estimate ? (
           <Text style={[styles.storeCardEstimate, { color: theme.colors.textSecondary }]}>
             {estimate}
@@ -1884,7 +1900,7 @@ function AppStorePackCard({
         disabled={disabled}
         activeOpacity={0.85}
         accessibilityRole="button"
-        accessibilityLabel={[`Add Credit, ${displayName}`, displayPrice, estimate]
+        accessibilityLabel={[`Add Credit, ${displayName}`, displayPrice, creditLabel, estimate]
           .filter(Boolean)
           .join(', ')}
         accessibilityHint={purchaseSheetHint}
@@ -2243,9 +2259,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
   },
   storeCardText: { flex: 1 },
+  storeCardAmounts: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'baseline',
+    columnGap: 8,
+    rowGap: 2,
+  },
   storeAwaitingCard: { flexDirection: 'column', alignItems: 'stretch' },
-  storeCardTitle: { ...PINE_TYPOGRAPHY.rowTitle },
-  storeCardPrice: { fontSize: 15, marginTop: 2, ...PINE_TYPOGRAPHY.tabular },
+  storeCardTitle: { ...PINE_TYPOGRAPHY.rowTitle, ...PINE_TYPOGRAPHY.tabular },
+  storeCardPrice: { fontSize: 15, ...PINE_TYPOGRAPHY.tabular },
+  storeCardCredit: { fontSize: 15, fontWeight: '600', ...PINE_TYPOGRAPHY.tabular },
   storeCardEstimate: { fontSize: 13, marginTop: 2, ...PINE_TYPOGRAPHY.tabular },
   storeBuyBtn: {
     minHeight: 44,

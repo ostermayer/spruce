@@ -104,7 +104,7 @@ import {
   START_SEEK_FAILED_PROGRESS_MS,
   START_SEEK_TOLERANCE_MS,
 } from '../playback/startPosition';
-import { HELD_END_JUMP_MS, heldEndAfterStatus, positionToSave } from '../playback/heldEnd';
+import { HELD_END_JUMP_MS, heldEndAfterStatus, POSITION_JUMP_MS, positionToSave, rewoundOutsideApp } from '../playback/heldEnd';
 import {
   directoryRowLabel,
   emptyPlaylistsToggleLabel,
@@ -1363,6 +1363,20 @@ describe('A resumed load keeps its resume point until the seek lands', () => {
     assert.equal(heldEndAfterStatus(held, statusAt(600_000), null, 500, null), held);
     assert.equal(heldEndAfterStatus(null, statusAt(600_000), last(1_500_000), 500, null), null);
   });
+
+  it("reads a jump back as the listener's rewind, never the player's jitter or the app's own seek (1.0.3 review rounds 2, 3: Astra F4, Neon F1)", () => {
+    const last = { positionMs: 190_000, atMs: 0 };
+    // The lock screen's rewind from 3:10 to 2:05, and its shortest skip back, 5 s.
+    assert.equal(rewoundOutsideApp(125_000, last, null), true);
+    assert.equal(rewoundOutsideApp(185_000, last, null), true);
+    assert.equal(rewoundOutsideApp(190_000 - POSITION_JUMP_MS - 1, last, null), true);
+    // Jitter, playing on, or a first status: no rewind.
+    assert.equal(rewoundOutsideApp(190_000 - POSITION_JUMP_MS, last, null), false);
+    assert.equal(rewoundOutsideApp(191_000, last, null), false);
+    assert.equal(rewoundOutsideApp(125_000, null, null), false);
+    // A resume-back rewind the app made lands where it seeked: the app's, not the listener's.
+    assert.equal(rewoundOutsideApp(125_000, last, 125_000), false);
+  });
 });
 
 describe('Unpaid archived episodes ask for credits', () => {
@@ -2000,5 +2014,54 @@ describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor 
     assert.ok(editSrc.includes("navigation.addListener('transitionStart'"));
     assert.ok(editSrc.includes("BackHandler.addEventListener('hardwareBackPress'"));
     assert.ok(editSrc.includes('dismissingOrBlurredRef.current || unmountedRef.current'));
+  });
+
+  it('hides navigation chevrons on Archive settings action rows while keeping them on navigation rows', () => {
+    const archiveSections = fs.readFileSync(
+      path.join(repoRoot, 'src/components/archive/ArchiveSettingsSections.tsx'),
+      'utf8'
+    );
+    for (const title of ['Archive Latest Unplayed Episodes', 'Delete Entire Archive']) {
+      const idx = archiveSections.indexOf(`title="${title}"`);
+      assert.ok(idx > 0, `Expected SettingsRow for ${title}`);
+      const rowEnd = archiveSections.indexOf('theme={theme}', idx);
+      assert.ok(rowEnd > idx, `Expected closing theme prop for ${title}`);
+      const rowBlock = archiveSections.slice(idx, rowEnd);
+      assert.ok(
+        rowBlock.includes('showChevron={false}'),
+        `Expected ${title} action row to pass showChevron={false}`
+      );
+    }
+
+    const notesSettings = fs.readFileSync(
+      path.join(repoRoot, 'src/app/settings/notes.tsx'),
+      'utf8'
+    );
+    const navIdx = notesSettings.indexOf("router.push('/settings/archive')");
+    assert.ok(navIdx > 0);
+    const navRow = notesSettings.slice(Math.max(0, navIdx - 220), navIdx + 120);
+    assert.equal(navRow.includes('showChevron={false}'), false);
+  });
+
+  it('titles each store pack with its store name and shows the US-dollar credit beside the price (1.0.3 review: Neon F2, Carbon F4)', () => {
+    const paywall = fs.readFileSync(
+      path.join(repoRoot, 'src/components/NotesPaywallModal.tsx'),
+      'utf8'
+    );
+    const start = paywall.indexOf('function AppStorePackCard(');
+    assert.ok(start > 0);
+    const card = paywall.slice(start, paywall.indexOf('\nfunction ', start + 10));
+    assert.equal(card.includes('creditLabel ?? displayName'), false, 'the credit never replaces the store name');
+    assert.match(card, /styles\.storeCardTitle[^>]*>\{displayName\}</);
+    assert.match(card, /styles\.storeCardCredit[^>]*>\{creditLabel\}</);
+  });
+
+  it('uses DEFAULT_NOTES_PRICING instead of stale hardcoded 0.028 fallback in NotesPaywallModal', () => {
+    const paywall = fs.readFileSync(
+      path.join(repoRoot, 'src/components/NotesPaywallModal.tsx'),
+      'utf8'
+    );
+    assert.equal(paywall.includes('0.028'), false);
+    assert.ok(paywall.includes('DEFAULT_NOTES_PRICING.estPerHourAudioUsd'));
   });
 });

@@ -118,8 +118,10 @@ function playbackRuntime() {
     'engine/notes/walletEpoch.ts',
     'engine/downloads/downloadManager.ts',
     'engine/storage/database.ts',
+    'engine/notes/archivePlayback.ts',
   ]);
-  const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule] = loaded;
+  const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule, archivePlayback] =
+    loaded;
   downloadsModule.canStreamOnCurrentNetwork = async () => ({ allowed: true });
   const player = playerModule.audioController as Player;
   const calls: string[] = [];
@@ -137,6 +139,8 @@ function playbackRuntime() {
     advanceEpoch: () => (epochModule.walletEpoch as { advance: () => void }).advance(),
     database: databaseModule.PineDatabase as Record<string, unknown>,
     downloads: downloadsModule,
+    /** The key the notes store files an episode's ad times under. */
+    noteKey: archivePlayback.noteKeyForEpisode as (episode: unknown, podcast: unknown) => string,
     intentMark: storeModule.getPlayIntentMark as () => unknown,
     noActionSince: storeModule.noListenerActionSince as (mark: unknown) => boolean,
   };
@@ -1768,4 +1772,265 @@ describe('1.0.2 review round 2: an app seek that never lands never hides a liste
       runtime.status(REWIND_TO);
       assert.equal(runtime.savedPosition(), HOUR);
     }));
+});
+
+describe('1.0.3 review: Smart Skip trusts only the measured length of the file playing now', () => {
+  const EP = 'dai-episode';
+  const AD = { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.95, source: 'ai' };
+  const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
+  const status = (positionMs: number, durationMs: number, isPlaying = true) => ({
+    generation: 1,
+    episodeId: EP,
+    mediaType: 'audio',
+    positionMs,
+    durationMs,
+    isPlaying,
+    isBuffering: false,
+    isLoaded: true,
+    didJustFinish: false,
+    effectivePlaybackRate: 1,
+    error: null,
+  });
+
+  /** A stream of `EP` playing, with `notesState` as the notes store; every seek is recorded. */
+  async function streaming(
+    notesState: (key: string) => Record<string, unknown>,
+    episodeOver: Record<string, unknown> = {}
+  ) {
+    const runtime = playbackRuntime();
+    const { store, notes, player } = runtime;
+    const episode = episodeFixture(EP, episodeOver);
+    const podcast = podcastFixture('show');
+    store.setState({ episodes: [episode], podcasts: [podcast] });
+    const key = runtime.noteKey(episode, podcast);
+    notes.setState({ initialized: true, ensureAdTimestampsForEpisode: async () => [], ...notesState(key) });
+    const seeks: number[] = [];
+    player.seekToMs = async (ms: number) => {
+      seeks.push(ms);
+      return true;
+    };
+    player.loadAndPlay = async () => loadedAt(1);
+    await (store.getState().playEpisode as (id: string) => Promise<void>)(EP);
+    seeks.length = 0;
+    const tick = (pos: number, dur: number, playing = true) => player.onStatusCallback?.(status(pos, dur, playing));
+    return { ...runtime, key, seeks, tick };
+  }
+
+  const lookupCut = (durationSec: number) => (key: string) => ({
+    adSegmentsByKey: { [key]: [AD] },
+    adDurationSecByKey: { [key]: durationSec },
+  });
+
+  it('skips a fallback ad when the measured length matches the cut its times came from', async () => {
+    const { seeks, tick } = await streaming(lookupCut(3600));
+    tick(119_000, 3_600_000);
+    tick(125_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000]);
+  });
+
+  it('stops skipping when the stream no longer reports a length (Astra F5)', async () => {
+    const { seeks, tick } = await streaming(lookupCut(3600));
+    tick(119_000, 3_600_000);
+    tick(125_000, 0);
+    assert.deepEqual(seeks, []);
+  });
+
+  it('compares unrounded lengths: 2.01 s off is no match, even after a 1.99 s match (Astra F6)', async () => {
+    const { seeks, tick } = await streaming(lookupCut(3600));
+    tick(119_000, 3_601_990);
+    tick(125_000, 3_602_010);
+    assert.deepEqual(seeks, []);
+  });
+
+  it('keeps a rewind into a possible ad when the length becomes known (Astra F7)', async () => {
+    const { store, seeks, tick } = await streaming(lookupCut(3600));
+    tick(190_000, 0);
+    await (store.getState().seekToMs as (ms: number) => Promise<void>)(125_000);
+    tick(126_000, 3_600_000);
+    assert.deepEqual(seeks, [125_000]);
+  });
+
+  type Store = { getState: () => Record<string, unknown> };
+  const lookupAds = (durationSec: number, startSec: number, endSec: number) => (key: string) => ({
+    adSegmentsByKey: { [key]: [{ ...AD, startSec, endSec }] },
+    adDurationSecByKey: { [key]: durationSec },
+  });
+  const buttonSpan = (store: Store) => {
+    const seg = (store.getState().playback as { activePossibleAdSegment: { startSec: number; endSec: number } | null })
+      .activePossibleAdSegment;
+    return seg ? [seg.startSec, seg.endSec] : null;
+  };
+  const pressSkipAd = (store: Store) => (store.getState().skipActivePossibleAdSegment as () => Promise<void>)();
+  const seekTo = (store: Store, ms: number) => (store.getState().seekToMs as (ms: number) => Promise<void>)(ms);
+
+  it("keeps an ad past the feed's length on the Skip Ad button, and skips to its end (round 2: Astra F5)", async () => {
+    // The feed says 3,600 s, the server measured 3,700 s, and the stream reports no length.
+    const late = await streaming(lookupAds(3700, 3610, 3640));
+    late.tick(3_615_000, 0);
+    assert.deepEqual(buttonSpan(late.store), [3610, 3640]);
+    await pressSkipAd(late.store);
+    assert.deepEqual(late.seeks, [3_640_000]);
+
+    const straddling = await streaming(lookupAds(3700, 3580, 3620));
+    straddling.tick(3_590_000, 0);
+    assert.deepEqual(buttonSpan(straddling.store), [3580, 3620]);
+    await pressSkipAd(straddling.store);
+    assert.deepEqual(straddling.seeks, [3_620_000]);
+
+    // An ordinary seek still stops at the end the feed gives, while the player knows none.
+    const scrub = await streaming(lookupAds(3700, 3610, 3640));
+    scrub.tick(3_500_000, 0);
+    await seekTo(scrub.store, 3_650_000);
+    assert.deepEqual(scrub.seeks, [3_600_000]);
+  });
+
+  it("keeps a late ad on a 3,500 s feed, and never undoes a rewind into it once the length is known (round 2: Neon F2, Carbon F1)", async () => {
+    const feed3500 = { durationMs: 3_500_000 };
+    const carbon = await streaming(lookupAds(3600, 3520, 3550), feed3500);
+    carbon.tick(3_525_000, 0);
+    assert.deepEqual(buttonSpan(carbon.store), [3520, 3550]);
+    await pressSkipAd(carbon.store);
+    assert.deepEqual(carbon.seeks, [3_550_000]);
+
+    const neon = await streaming(lookupAds(3600, 3495, 3540), feed3500);
+    neon.tick(3_560_000, 0);
+    await seekTo(neon.store, 3_496_000);
+    assert.deepEqual(buttonSpan(neon.store), [3495, 3540]);
+    neon.tick(3_497_000, 3_600_000);
+    assert.deepEqual(neon.seeks, [3_496_000]);
+  });
+
+  const twoAds = (key: string) => ({
+    adSegmentsByKey: { [key]: [AD, { ...AD, startSec: 300, endSec: 345 }] },
+    adDurationSecByKey: { [key]: 3600 },
+  });
+
+  it('a rewind from the lock screen into an ad turns off auto-skip for that ad only, and keeps its Skip Ad button (round 2: Astra F4)', async () => {
+    const { store, seeks, tick } = await streaming(twoAds);
+    tick(190_000, 0);
+    // The lock screen's rewind reaches the player only: the store sees the next status.
+    tick(125_000, 0);
+    tick(126_000, 3_600_000);
+    assert.deepEqual(seeks, []);
+    assert.deepEqual(buttonSpan(store), [120, 165]);
+    await pressSkipAd(store);
+    assert.deepEqual(seeks, [165_000]);
+
+    tick(301_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000, 345_000]);
+  });
+
+  it('a rewind in the app into a possible ad keeps its Skip Ad button, also once the ad turns automatic (round 2: GLM F1)', async () => {
+    const { store, seeks, tick } = await streaming(twoAds);
+    tick(190_000, 0);
+    await seekTo(store, 125_000);
+    assert.deepEqual(buttonSpan(store), [120, 165]);
+    tick(126_000, 3_600_000);
+    assert.deepEqual(seeks, [125_000]);
+    assert.deepEqual(buttonSpan(store), [120, 165]);
+    await pressSkipAd(store);
+    assert.deepEqual(seeks, [125_000, 165_000]);
+  });
+
+  it('a skip of the app itself, or playing on, is no rewind (round 2)', async () => {
+    const { seeks, tick } = await streaming(twoAds);
+    tick(119_000, 3_600_000);
+    tick(121_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000]);
+    tick(165_500, 3_600_000);
+    tick(301_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000, 345_000]);
+  });
+
+  const undo = (store: Store) => (store.getState().undoLastSmartSkip as () => Promise<void>)();
+  const PAUSED = false;
+
+  it('a rewind into an ad auto-skip took offers its Skip Ad button; Undo still dismisses it (round 3: Carbon F1)', async () => {
+    const inApp = await streaming(twoAds);
+    inApp.tick(119_000, 3_600_000);
+    inApp.tick(121_000, 3_600_000);
+    inApp.tick(165_500, 3_600_000);
+    assert.deepEqual(inApp.seeks, [165_000]);
+    await seekTo(inApp.store, 130_000);
+    inApp.tick(130_500, 3_600_000);
+    assert.deepEqual(inApp.seeks, [165_000, 130_000]);
+    assert.deepEqual(buttonSpan(inApp.store), [120, 165]);
+    await pressSkipAd(inApp.store);
+    assert.deepEqual(inApp.seeks, [165_000, 130_000, 165_000]);
+
+    const lockScreen = await streaming(twoAds);
+    lockScreen.tick(119_000, 3_600_000);
+    lockScreen.tick(121_000, 3_600_000);
+    lockScreen.tick(165_500, 3_600_000);
+    lockScreen.tick(190_000, 3_600_000);
+    lockScreen.tick(130_000, 3_600_000);
+    assert.deepEqual(lockScreen.seeks, [165_000]);
+    assert.deepEqual(buttonSpan(lockScreen.store), [120, 165]);
+
+    const undone = await streaming(twoAds);
+    undone.tick(119_000, 3_600_000);
+    undone.tick(121_000, 3_600_000);
+    undone.tick(165_500, 3_600_000);
+    await undo(undone.store);
+    undone.tick(120_500, 3_600_000);
+    assert.deepEqual(undone.seeks, [165_000, 120_000]);
+    assert.equal(buttonSpan(undone.store), null);
+  });
+
+  it('a 5 s rewind from the lock screen into an ad counts, paused or playing at 2x (round 3: Neon F1, Carbon F3)', async () => {
+    const paused = await streaming(twoAds);
+    paused.tick(145_000, 0, PAUSED);
+    paused.tick(140_000, 0, PAUSED);
+    paused.tick(141_000, 3_600_000);
+    assert.deepEqual(paused.seeks, []);
+
+    // Statuses every 0.5 s at 2x: the next one lands 4 s back.
+    const fast = await streaming(twoAds);
+    fast.tick(150_000, 0);
+    fast.tick(151_000, 0);
+    fast.tick(147_000, 0);
+    fast.tick(148_000, 3_600_000);
+    assert.deepEqual(fast.seeks, []);
+  });
+
+  it('a lock-screen rewind after a paused seek in the app is measured from that seek (round 3: Carbon F3)', async () => {
+    const { store, seeks, tick } = await streaming(twoAds);
+    tick(50_000, 0, PAUSED);
+    await seekTo(store, 180_000);
+    // No status while paused; then the lock screen rewinds into the ad.
+    tick(135_000, 0, PAUSED);
+    tick(136_000, 3_600_000);
+    assert.deepEqual(seeks, [180_000]);
+  });
+
+  it('jitter under 2 s is no rewind: the ad is still skipped once its length is known (round 3)', async () => {
+    const { seeks, tick } = await streaming(twoAds);
+    tick(150_000, 0);
+    tick(148_500, 0);
+    tick(149_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000]);
+  });
+
+  it("Undo returns to an ad's start past the feed's length (round 3: Neon F2, Carbon F4)", async () => {
+    // The feed says 3,600 s, the server measured 3,700 s, and the stream reports no length.
+    const { store, seeks, tick } = await streaming(lookupAds(3700, 3610, 3640));
+    tick(3_615_000, 0);
+    await pressSkipAd(store);
+    await undo(store);
+    assert.deepEqual(seeks, [3_640_000, 3_610_000]);
+  });
+
+  it("never skips a note's ads on the feed's length; only the server-measured length counts (Astra F2, Neon F1, Carbon F1)", async () => {
+    const note = (key: string, over: Record<string, unknown>) => {
+      const n = { id: key, episodeKey: key, episodeId: EP, status: 'ready', durationSec: 3600, adSegments: [AD], updatedAt: 1, ...over };
+      return { notes: [n], notesByKey: { [key]: n } };
+    };
+    const feedOnly = await streaming((key) => note(key, {}));
+    feedOnly.tick(125_000, 3_600_000);
+    assert.deepEqual(feedOnly.seeks, []);
+
+    const measured = await streaming((key) => note(key, { measuredDurationSec: 3600.4 }));
+    measured.tick(125_000, 3_600_000);
+    assert.deepEqual(measured.seeks, [165_000]);
+  });
 });

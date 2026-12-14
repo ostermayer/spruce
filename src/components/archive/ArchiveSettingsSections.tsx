@@ -20,12 +20,18 @@ import { deleteArchivedEpisodes, useArchiveBulkDelete } from './archiveRowAction
 const EXAMPLE_ARCHIVE_GB = 4.5; // ~100 hours of audio
 const CLOUD_BACKUP_NAME = Platform.OS === 'ios' ? 'iCloud' : 'Google Backup';
 
+function formatRatePerGb(usd: number): string {
+  const safe = Number.isFinite(usd) && usd > 0 ? usd : 0;
+  const roundedCents = Math.round(safe * 100) / 100;
+  return Math.abs(safe - roundedCents) < 1e-6 ? `$${safe.toFixed(2)}` : `$${safe.toFixed(3)}`;
+}
+
 function archiveFooter(configured: boolean, standardUsd: number): string {
   const intro = `We store every podcast episode you’ve ever downloaded from all your shows on your Archive List—unlike ${CLOUD_BACKUP_NAME}, which only keeps the podcasts currently in your player.`;
   if (!configured) return `${intro} Archiving is almost ready.`;
   return `${intro} Even after you delete downloads or a show goes offline, your archived episodes stay playable.\n\n$${standardUsd.toFixed(
     2
-  )} per GB per month — half off ($${(standardUsd / 2).toFixed(3)}/GB/month) when other listeners also archive the same episode.`;
+  )} per GB per month — half off (${formatRatePerGb(standardUsd / 2)}/GB/month) when other listeners also archive the same episode.`;
 }
 
 interface ArchiveSettingsSectionsProps {
@@ -114,6 +120,7 @@ export function ArchiveSettingsSections({ theme, subscribedPodcasts, showCount, 
           title="Archive Latest Unplayed Episodes"
           onPress={latest.start}
           rightElement={latest.busy ? <ActivityIndicator size="small" /> : undefined}
+          showChevron={false}
           isLast
           theme={theme}
         />
@@ -134,6 +141,7 @@ export function ArchiveSettingsSections({ theme, subscribedPodcasts, showCount, 
             destructive
             onPress={bulkDelete ? undefined : deleteEverything}
             rightElement={bulkDelete ? <ActivityIndicator size="small" /> : undefined}
+            showChevron={false}
             isLast
             theme={theme}
           />
