@@ -20,7 +20,7 @@ import {
 } from 'react-native';
 import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar, useVerticalBarEdgeIOS } from 'expo-status-bar';
-import { router, useFocusEffect } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import Slider from '@react-native-community/slider';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -1426,6 +1426,12 @@ export default function PlayerScreen() {
   const [moreSheetVisible, setMoreSheetVisible] = useState(false);
   const [episodeActionsVisible, setEpisodeActionsVisible] = useState(false);
   const [zapModalVisible, setZapModalVisible] = useState(false);
+  const {
+    zap: zapParam,
+    zapEpisodeId,
+    zapReq,
+  } = useLocalSearchParams<{ zap?: string; zapEpisodeId?: string; zapReq?: string }>();
+  const handledZapReqRef = useRef<string | null>(null);
   const [notesCreditsVisible, setNotesCreditsVisible] = useState(false);
   const [capturingNote, setCapturingNote] = useState(false);
   // The capture that opened the credits sheet. A slow payment can outlast the episode, so
@@ -1487,6 +1493,16 @@ export default function PlayerScreen() {
     () => resolveEffectiveValueBlock(episode?.valueBlock, podcast?.valueBlock),
     [episode?.valueBlock, podcast?.valueBlock]
   );
+
+  // Open BoostZapModal when launched via `spruce://open-episode?...&zap=1`.
+  useEffect(() => {
+    if (zapParam !== '1' || !episode?.id || !effectiveValueBlock) return;
+    if (zapEpisodeId && episode.id !== zapEpisodeId) return;
+    const key = `${zapReq ?? '1'}:${episode.id}`;
+    if (handledZapReqRef.current === key) return;
+    handledZapReqRef.current = key;
+    setZapModalVisible(true);
+  }, [zapParam, zapEpisodeId, zapReq, episode?.id, effectiveValueBlock]);
 
   // The key Notes use; an Archive copy keeps its original note's key.
   const episodeNoteKey = useMemo(

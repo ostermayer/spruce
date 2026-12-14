@@ -68,6 +68,7 @@
     "src/engine/notes/archiveBrowseState.ts",
     "src/engine/notes/archiveDeletion.ts",
     "src/engine/notes/archiveRestore.ts",
+    "src/engine/notes/shareClipLink.ts",
     "src/engine/discovery/podcastIndexClient.ts",
     "src/engine/discovery/directoryService.ts",
     "src/engine/discovery/showIdentity.ts",
@@ -83,6 +84,7 @@
     "src/engine/playback/playerGestures.ts",
     "src/engine/playback/tapSeek.ts",
     "src/engine/navigation/launchRoute.ts",
+    "src/engine/navigation/openEpisodeLink.ts",
     "src/engine/navigation/miniPlayerPlacement.ts",
     "src/engine/refresh/adaptiveScheduler.ts",
     "src/engine/sync/gpodderSync.ts",
@@ -132,6 +134,7 @@
     "src/engine/__tests__/priorityPlay.test.ts",
     "src/engine/__tests__/search.test.ts",
     "src/engine/__tests__/captureServerStep.test.ts",
-    "src/engine/__tests__/notesSchema.test.ts"
+    "src/engine/__tests__/notesSchema.test.ts",
+    "src/engine/__tests__/shareClipLink.test.ts"
   ]
 }

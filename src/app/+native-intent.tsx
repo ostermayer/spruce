@@ -15,6 +15,7 @@ const CUSTOM_ACTION_HOSTS = new Set([
   'play-playlist',
   'play-podcast',
   'subscribe',
+  'open-episode',
   'pair',
 ]);
 
