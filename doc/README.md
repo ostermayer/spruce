@@ -25,7 +25,7 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
 | [modules/carplay.md](modules/carplay.md) | Apple CarPlay Audio module, bridge and plugin |
 | [modules/layout.md](modules/layout.md) | Resizable windows and iPhone Duo: side safe-area insets, readable width, reactive sizes |
 | [modules/native-modules.md](modules/native-modules.md) | `modules/`, config plugins, postinstall patches |
-| [modules/backend.md](modules/backend.md) | notes-server, website and deployment |
+| [modules/backend.md](modules/backend.md) | The private server: what it does for the app, its API, prices and retention |
 | [roadmap.md](roadmap.md) | Current state, known limitations, unused code, tech debt |
 | [decisions.md](decisions.md) | Architecture Decision Records |
 | [setup.md](setup.md) | Install, build, test, environment variables, release |

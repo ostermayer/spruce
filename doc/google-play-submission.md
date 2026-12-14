@@ -26,8 +26,8 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 |---|---|
 | Privacy policy URL | `https://spruceapp.fm/privacy/` |
 
-- The policy lives in the sibling server repo (`website/privacy/index.html`, deployed alongside `website/support/index.html`).
-- Deploy the updated website (`website/deploy.sh dan@spruceapp.fm`) so Google Play billing & refund disclosures are live at `https://spruceapp.fm/privacy/` and `https://spruceapp.fm/support/` before submitting. Verify both URLs return HTTP `200`.
+- The policy lives in the private server repo (`website/privacy/index.html`, deployed alongside `website/support/index.html`).
+- Server step: deploy the updated website so Google Play billing & refund disclosures are live at `https://spruceapp.fm/privacy/` and `https://spruceapp.fm/support/` before submitting; see the private server repo's `doc/app-release-ops.md`, section 1. Verify both URLs return HTTP `200`.
 
 ### 2.2 App Access
 
@@ -76,7 +76,7 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 
 ### 2.7 Data Safety Questionnaire
 
-These answers match [app-store-submission.md](app-store-submission.md) §5 and `website/privacy/index.html` identically. Update both checklists and `website/privacy/index.html` together if server data flows ever change.
+These answers match [app-store-submission.md](app-store-submission.md) §5 and `website/privacy/index.html` identically. Update both checklists and `website/privacy/index.html` together if server data flows ever change. The server-side evidence (file and code names) is in the private server repo's `doc/app-release-ops.md`, section 7.
 
 #### Overview Questions
 
@@ -93,7 +93,7 @@ Select **Collected = Yes**, **Shared = No**, **Processed ephemerally = No**, **D
 
 | Google Play Data Safety Category | Collected | Shared | Optional | Purpose | Evidence (matches `app-store-submission.md` §5) |
 |---|---|---|---|---|---|
-| **Personal info → User IDs** | **Yes** | No | Yes *(only if user buys credits)* | App functionality | Server stores a SHA-256 hash of the anonymous recovery key (`wallets/<hh>/<hash>.json`) while the wallet holds credit or archived episodes. Keys that never held credit are pruned after 7 days. |
+| **Personal info → User IDs** | **Yes** | No | Yes *(only if user buys credits)* | App functionality | Server stores a SHA-256 hash of the anonymous recovery key while the wallet holds credit or archived episodes. Keys that never held credit are pruned after 7 days. |
 | **Financial info → Purchase history** | **Yes** | No | Yes *(only if user buys credits)* | App functionality | Server verifies Google Play purchases via Android Publisher v3 and stores a one-way hash of `iap:android:<transactionId>`, amount, date, and refund/voided state on the wallet and top-up marker so no purchase credits twice and refunds deduct accurately. Google Play handles payment cards; Spruce never sees name, email, card, or bank data. |
 | **App activity → App interactions** | **Yes** | No | Yes *(only if user uses Notes or Archive)* | App functionality | Archive Mode stores per-wallet archived episode metadata (titles, dates, size, and — for public feeds only — feed URL, GUID, and artwork). Notes job records link a wallet-hash prefix to an episode key for ~24 hours before automatic deletion. |
 | **App activity → In-app search history** | **Yes** *(conservative)* | No *(service-provider processing only)* | Yes *(Super Search toggleable in Settings → Search)* | App functionality | The Podcast Index directory proxy caches search URLs in RAM (reused up to 10 min, never written to disk, lost on restart). Super Search sends only the typed words (no ID, no library) to suggest related terms and keeps an HMAC + related terms in RAM only. |
@@ -102,7 +102,7 @@ Select **Collected = Yes**, **Shared = No**, **Processed ephemerally = No**, **D
 
 | Google Play Data Safety Category | Why not collected |
 |---|---|
-| **Location** (Approximate or Precise) | Never requested. Caddy web access logs and error request logs are disabled (`output discard` + excluded error loggers), and `notes-server` never logs IP addresses (rate limits use an in-RAM per-boot HMAC). |
+| **Location** (Approximate or Precise) | Never requested. The web server's access logs and error request logs are off, and `notes-server` never logs IP addresses (rate limits use an in-RAM per-boot HMAC). |
 | **Personal info → Name, Email address, Address, Phone number, Race/ethnicity, Political/religious beliefs, Sexual orientation, Other info** | No Spruce account or in-app contact form. Support emails to `hi@spruceapp.fm` happen outside the app. |
 | **Financial info → User payment info, Credit score, Other financial info** | Google Play handles billing and payment instruments; Spruce never receives card or bank details. |
 | **Health and fitness, Messages, Photos and videos, Files and docs, Calendar, Contacts, Web browsing** | Not accessed or collected. (OPML/JSON/Markdown imports & exports stay strictly local or wherever the user shares them.) |
@@ -235,7 +235,7 @@ Go to **Monetize with Play → Products → In-app products → Create product**
 
 - **Zero currency symbols or amounts** in the Name or Description fields.
 - **Leave "Multi-quantity" unchecked** for all three products (each pack is purchased as a single consumable unit).
-- Product IDs must match `GOOGLE_PLAY_IAP_PRODUCTS` in `notes-server/googlePlayIap.mjs` exactly; the server always determines credited value from its own table, never from client input.
+- Product IDs must match the server's product table exactly; the server always determines credited value from its own table, never from client input.
 - All three packs are consumable: `SprucePlayBillingModule.finishTransaction` calls `consumePurchase` only after the server confirms credit, and replays unconsumed purchases automatically on launch, foreground resume, and recovery key changes.
 
 ---
@@ -266,51 +266,9 @@ Follow these steps in order before testing or submitting Google Play purchases.
 5. Click **Apply** → **Invite user** → **Send invite**.
    - *Note:* Google Play API permission propagation can occasionally take up to 24 hours. If verification returns `403` right after inviting, wait briefly or trigger a metadata refresh by saving a minor edit on an in-app product description.
 
-### 6.3 Install Service Account Key & Configure `/etc/pine-notes.env` on `spruceapp.fm`
+### 6.3 Install the Service Account Key on the Server
 
-1. Copy the downloaded JSON key onto `spruceapp.fm` and install it at `/etc/spruce-google-play.json` with strict `0600` permissions:
-   ```bash
-   scp /path/to/downloaded-key.json dan@spruceapp.fm:/tmp/spruce-google-play.json
-   ssh dan@spruceapp.fm '
-     sudo install -o root -g root -m 0600 /tmp/spruce-google-play.json /etc/spruce-google-play.json &&
-     rm -f /tmp/spruce-google-play.json
-   '
-   ```
-2. **Important (`DynamicUser=yes` in `pine-notes.service`):** `pine-notes.service` runs with `DynamicUser=yes` and `ProtectSystem=strict`, so the ephemeral Node UID cannot directly open a `root:root 0600` file under `/etc/`. Expose `/etc/spruce-google-play.json` cleanly via a systemd `LoadCredential=` drop-in so the file stays `root:root 0600` on disk:
-   ```bash
-   ssh dan@spruceapp.fm '
-     sudo mkdir -p /etc/systemd/system/pine-notes.service.d &&
-     printf "[Service]\nLoadCredential=spruce-google-play.json:/etc/spruce-google-play.json\n" | \
-       sudo tee /etc/systemd/system/pine-notes.service.d/google-play.conf >/dev/null &&
-     sudo chmod 644 /etc/systemd/system/pine-notes.service.d/google-play.conf
-   '
-   ```
-   *(Alternative if not using `LoadCredential=`: store the compact single-line JSON string directly in `NOTES_IAP_GOOGLE_SERVICE_ACCOUNT_JSON` inside `/etc/pine-notes.env`, which systemd reads as root before dropping privileges.)*
-3. Generate a strong random RTDN shared secret:
-   ```bash
-   openssl rand -hex 32
-   ```
-4. Add the Google Play Billing configuration to `/etc/pine-notes.env` (`root:root 0600`):
-   ```env
-   # Google Play Billing (Android Publisher v3 verifier + RTDN refund webhook)
-   NOTES_IAP_GOOGLE_SERVICE_ACCOUNT_PATH=/run/credentials/pine-notes.service/spruce-google-play.json
-   NOTES_IAP_GOOGLE_RTDN_TOKEN=<paste-64-hex-token-here>
-   # Enable ONLY during license-tester / closed testing / Play Review testing!
-   # Remove or set to 0 before opening Production so test purchases cannot mint real credits.
-   NOTES_IAP_GOOGLE_ALLOW_TEST=1
-   ```
-5. Deploy the updated `notes-server` (`website/deploy.sh --notes-server dan@spruceapp.fm` from the server repo), reload systemd, and verify:
-   ```bash
-   ssh dan@spruceapp.fm '
-     sudo systemctl daemon-reload &&
-     sudo systemctl restart pine-notes &&
-     sudo journalctl -u pine-notes -n 10 --no-pager &&
-     curl -fsS http://127.0.0.1:3848/api/notes/health && echo ""
-   '
-   ```
-   Confirm:
-   - `journalctl -u pine-notes` startup banner shows `googleIap=true googleIapTest=true`.
-   - `/api/notes/health` returns `"iap":{"apple":true,"google":true}`.
+Server step: install the downloaded JSON key on the server, generate the RTDN token, turn on the test-purchase switch, deploy and verify. See the private server repo's `doc/app-release-ops.md`, section 4. The RTDN token from that step goes into the push endpoint in 6.4.
 
 ### 6.4 Configure Real-Time Developer Notifications (Pub/Sub RTDN for Refunds)
 
@@ -323,25 +281,23 @@ Follow these steps in order before testing or submitting Google Play purchases.
    - Delivery type: **Push**
    - Endpoint URL:
      ```text
-     https://spruceapp.fm/api/notes/iap/google/notifications?token=<NOTES_IAP_GOOGLE_RTDN_TOKEN>
+     https://spruceapp.fm/api/notes/iap/google/notifications?token=<RTDN token>
      ```
-   - **Enable authentication:** leave **unchecked** when authenticating via `?token=<NOTES_IAP_GOOGLE_RTDN_TOKEN>` (note: `notes-server` checks both `Authorization: Bearer` and `?token=` in constant time without short-circuiting, so even if Pub/Sub OIDC authentication is enabled alongside `?token=`, valid pushes are still accepted cleanly).
+   - **Enable authentication:** leave **unchecked** when authenticating via `?token=<RTDN token>` (valid pushes are also accepted if Pub/Sub OIDC authentication is enabled alongside `?token=`; see the private server repo's `doc/app-release-ops.md`, section 5).
    - Acknowledgement deadline: `20` seconds.
    - Retry policy: **Retry after exponential backoff delay** (min `10s`, max `600s`).
-   - *Log hygiene:* `website/Caddyfile` discards access logs and excludes error request logs (`http.log.error`, `http.handlers.reverse_proxy`, `http.stdlib`), so the `?token=` query string is never written to journald. `notes-server` validates the token using constant-time comparison (`crypto.timingSafeEqual`) and also accepts `Authorization: Bearer <token>`.
+   - *Log hygiene:* the server never writes the `?token=` query string to its logs (the private server repo's `doc/app-release-ops.md`, section 5).
 4. In **Google Play Console → Monetize with Play → Monetization setup**:
    - Under **Google Play Billing → Real-time developer notifications**, tick **Enable real-time notifications**.
    - Paste `projects/<project-id>/topics/spruce-play-rtdn` into **Topic name**.
-   - Click **Send test notification** and verify Play Console reports success (and `journalctl -u pine-notes` logs no error; `notes-server` ACKs `testNotification` with `200 OK`).
+   - Click **Send test notification** and verify Play Console reports success. Server step: check that the server logged no error (the private server repo's `doc/app-release-ops.md`, section 5).
    - Click **Save changes**.
 
 ### 6.5 Post-Review Production Hardening
 
-As soon as Play Review and internal license-tester purchase verification are complete:
-1. Remove `NOTES_IAP_GOOGLE_ALLOW_TEST=1` from `/etc/pine-notes.env`.
-2. Run `sudo systemctl restart pine-notes`.
-3. Verify `journalctl -u pine-notes -n 5` shows `googleIap=true googleIapTest=false`.
-   - While `NOTES_IAP_GOOGLE_ALLOW_TEST=1` is enabled, any Play Console license tester can mint real credits without paying. Keep this window as short as possible, and re-enable it only during future reviews that test purchases.
+As soon as Play Review and internal license-tester purchase verification are complete, turn the server's test-purchase switch off. Server step: see the private server repo's `doc/app-release-ops.md`, section 6.
+
+While the switch is on, any Play Console license tester can mint real credits without paying. Keep this window as short as possible, and re-enable it only during future reviews that test purchases.
 
 ---
 
@@ -386,7 +342,7 @@ Use this text if Play Console prompts for reviewer instructions (no AI vendor na
 
 1. Upload the signed `.aab` to **Testing → Internal testing** and add yourself as an internal tester.
 2. Add your Google account under **Play Console → Setup → License testing** (with response `RESPOND_NORMALLY`).
-3. Confirm `NOTES_IAP_GOOGLE_ALLOW_TEST=1` is temporarily enabled on `spruceapp.fm`.
+3. Server step: confirm the server's test-purchase switch is temporarily on (the private server repo's `doc/app-release-ops.md`, section 6).
 4. Install Spruce **via the Google Play Internal Testing opt-in link** (so `installingPackageName === "com.android.vending"`):
    - Open **More → Notes & Transcripts → Add Credits**.
    - Verify the Google Play credit packs (`Small Credit Pack`, `Medium Credit Pack`, `Large Credit Pack`) load with localized Play prices, and confirm no alternative top-up section is displayed.
@@ -404,4 +360,4 @@ For personal Google Play developer accounts (created after November 13, 2023), G
 - [ ] Share the Play Console **Join on Android / Join on the web** opt-in link and verify at least **12 testers actively opt in and stay opted in for 14 consecutive days**.
 - [ ] Collect real feedback from testers (playback, downloads, Smart Speed, Smart Skip, Notes, sync) and ship at least one small polish update if needed during the 14-day window — Play Console asks what feedback you gathered and what changes you made when applying for Production.
 - [ ] After Day 14, click **Apply for production** in Play Console and answer the closed-testing questionnaire concisely and truthfully.
-- [ ] Once Production access is approved, disable `NOTES_IAP_GOOGLE_ALLOW_TEST` on `spruceapp.fm` (`googleIapTest=false`), roll out the verified release to **Production**, and publish the matching version on the iOS App Store, GitHub Releases APK, and Zapstore on the same day (ADR-036).
+- [ ] Once Production access is approved, turn the server's test-purchase switch off (server step: the private server repo's `doc/app-release-ops.md`, section 6), roll out the verified release to **Production**, and publish the matching version on the iOS App Store, GitHub Releases APK, and Zapstore on the same day (ADR-036).
