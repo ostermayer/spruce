@@ -20,11 +20,12 @@ website: https://spruceapp.fm
 tags: [podcasts, audio, media]
 
 icon: ./assets/icon.png
+# JPEG copies of the Google Play screenshots: Zapstore's media server refuses images of about 0.8 MB.
 images:
-  - ./assets/google-play/screenshots/01-library.png
-  - ./assets/google-play/screenshots/02-player.png
-  - ./assets/google-play/screenshots/03-top.png
-  - ./assets/google-play/screenshots/04-playlists.png
-  - ./assets/google-play/screenshots/05-show.png
+  - ./assets/zapstore/screenshots/01-library.jpg
+  - ./assets/zapstore/screenshots/02-player.jpg
+  - ./assets/zapstore/screenshots/03-top.jpg
+  - ./assets/zapstore/screenshots/04-playlists.jpg
+  - ./assets/zapstore/screenshots/05-show.jpg
 release_notes: ./CHANGELOG.md
 metadata_sources: [github]
