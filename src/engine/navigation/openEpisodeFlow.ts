@@ -1,8 +1,8 @@
 /**
- * Handles `spruce://open-episode?feed=...&guid=...&t=...[&zap=1]` from a shared clip page:
- * plays the episode at the shared time (subscribing first, after the listener agrees) and,
- * for `zap=1`, arms the player's Zap sheet. A play the listener replaced while the feed
- * loaded is dropped, and nothing is armed for it.
+ * Handles `spruce://open-episode?feed=...&guid=...&t=...` from a shared clip page: plays the
+ * episode at the shared time (subscribing first, after the listener agrees) and opens the
+ * player. The link never opens a payment; the listener Zaps from the player. A play the
+ * listener replaced while the feed loaded is dropped, and the player is not opened for it.
  */
 
 import { Alert } from 'react-native';
@@ -21,7 +21,6 @@ import {
   parseOpenEpisodeUrl,
   resolveLinkStartMs,
 } from './openEpisodeLink';
-import { armOpenZapRequest } from './openZapRequest';
 
 async function findLinkedEpisode(podcastId: string, guid: string, allowRefresh: boolean) {
   const store = usePineStore.getState();
@@ -29,15 +28,6 @@ async function findLinkedEpisode(podcastId: string, guid: string, allowRefresh: 
   if (episode || !allowRefresh) return episode;
   await store.refreshPodcast(podcastId, true).catch(() => {});
   return findEpisodeByGuid(usePineStore.getState().episodes, podcastId, guid);
-}
-
-function showPlayer(episodeId: string, openZap: boolean): void {
-  if (!openZap) {
-    router.navigate('/player');
-    return;
-  }
-  const zapReq = armOpenZapRequest(episodeId);
-  router.navigate({ pathname: '/player', params: { zap: '1', zapReq } });
 }
 
 /** Plays the linked episode for `tap`; the tap's hold on the play slot ends once it started. */
@@ -58,7 +48,7 @@ async function playLinkedEpisode(
   tap.release();
   const played = await playing;
   if (!played) return;
-  showPlayer(episode.id, target.openZap);
+  router.navigate('/player');
 }
 
 async function playAsTap(

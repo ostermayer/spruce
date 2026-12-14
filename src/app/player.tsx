@@ -20,7 +20,7 @@ import {
 } from 'react-native';
 import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar, useVerticalBarEdgeIOS } from 'expo-status-bar';
-import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import Slider from '@react-native-community/slider';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -66,7 +66,6 @@ import { VideoPodcastStage } from '../components/VideoPodcastStage';
 import { VideoSyncNudgeBar } from '../components/WatchVideoControl';
 import { useWatchVideoAction } from '../components/useWatchVideoAction';
 import { BoostZapModal } from '../components/BoostZapModal';
-import { takeOpenZapRequest } from '../engine/navigation/openZapRequest';
 import { NotesCreditsModal } from '../components/NotesPaywallModal';
 import {
   ActionSheetModal,
@@ -1431,9 +1430,6 @@ export default function PlayerScreen() {
   const [moreSheetVisible, setMoreSheetVisible] = useState(false);
   const [episodeActionsVisible, setEpisodeActionsVisible] = useState(false);
   const [zapModalVisible, setZapModalVisible] = useState(false);
-  const { zap: zapParam, zapReq } = useLocalSearchParams<{ zap?: string; zapReq?: string }>();
-  // A new Zap request remounts the sheet with its own episode; a menu open keeps the key.
-  const [zapSheetKey, setZapSheetKey] = useState('menu');
   const [notesCreditsVisible, setNotesCreditsVisible] = useState(false);
   const [capturingNote, setCapturingNote] = useState(false);
   // The capture that opened the credits sheet. A slow payment can outlast the episode, so
@@ -1495,17 +1491,6 @@ export default function PlayerScreen() {
     () => resolveEffectiveValueBlock(episode?.valueBlock, podcast?.valueBlock),
     [episode?.valueBlock, podcast?.valueBlock]
   );
-
-  // Open BoostZapModal for `spruce://open-episode?...&zap=1`: only for the request the link
-  // armed in memory (a crafted `/player?zap=1` route opens nothing), once, for its episode.
-  useEffect(() => {
-    if (zapParam !== '1' || !zapReq || !episode?.id || !effectiveValueBlock) return;
-    // Taking the request uses it up (an external, one-shot store), so it runs once, here.
-    if (!takeOpenZapRequest(zapReq, episode.id)) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- opens once per request taken from the one-shot store above
-    setZapSheetKey(zapReq);
-    setZapModalVisible(true);
-  }, [zapParam, zapReq, episode?.id, effectiveValueBlock]);
 
   // An episode without recipients unmounts the sheet; it must not reopen on a later one.
   // Adjusted while rendering (React's pattern for state that follows props), not in an effect.
@@ -3402,7 +3387,6 @@ export default function PlayerScreen() {
 
       {effectiveValueBlock ? (
         <BoostZapModal
-          key={zapSheetKey}
           visible={zapModalVisible}
           onClose={() => setZapModalVisible(false)}
           valueBlock={effectiveValueBlock}

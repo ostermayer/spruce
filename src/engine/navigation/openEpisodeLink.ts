@@ -1,6 +1,7 @@
 /**
  * Pure parser and lookup helpers for `spruce://open-episode?feed=...&guid=...&t=...`
  * (and legacy `pine://open-episode?...`) deep links emitted by the shared clip page.
+ * The link opens the episode only: a `zap` parameter from older pages is ignored.
  * Zero React Native / Expo imports so every edge case stays unit-testable in Node.
  */
 
@@ -18,7 +19,6 @@ export interface OpenEpisodeLinkParams {
   feedUrl: string;
   guid: string;
   startSec: number;
-  openZap: boolean;
 }
 
 function parseWebFeedUrl(raw: string | null): string | null {
@@ -67,9 +67,7 @@ export function parseOpenEpisodeUrl(rawUrl: string): OpenEpisodeLinkParams | nul
   const startSec = parseStartSeconds(parsed.searchParams.get('t'));
   if (startSec === null) return null;
 
-  const openZap = parsed.searchParams.get('zap') === '1';
-
-  return { feedUrl, guid, startSec, openZap };
+  return { feedUrl, guid, startSec };
 }
 
 /**

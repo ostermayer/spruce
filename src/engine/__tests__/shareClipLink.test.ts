@@ -17,11 +17,6 @@ import {
   parseOpenEpisodeUrl,
   resolveLinkStartMs,
 } from '../navigation/openEpisodeLink';
-import {
-  armOpenZapRequest,
-  OPEN_ZAP_REQUEST_TTL_MS,
-  takeOpenZapRequest,
-} from '../navigation/openZapRequest';
 import { restoredEpisodeGuid } from '../notes/archiveIdentity';
 import { isPublicHostname } from '../utils/publicHost';
 import { SHARED_PUBLIC_HOST_CASES } from './fixtures/publicHostCases';
@@ -271,7 +266,7 @@ describe('shareClipLink builder and privacy rules', () => {
 });
 
 describe('openEpisodeLink URL parsing and library matching', () => {
-  it('parses valid spruce:// and pine:// open-episode deep links including zap=1', () => {
+  it('parses valid spruce:// and pine:// open-episode deep links', () => {
     const res = parseOpenEpisodeUrl(
       'spruce://open-episode?feed=https%3A%2F%2Ffeeds.example.com%2Frss.xml&guid=ep-42&t=754.9'
     );
@@ -279,17 +274,6 @@ describe('openEpisodeLink URL parsing and library matching', () => {
       feedUrl: 'https://feeds.example.com/rss.xml',
       guid: 'ep-42',
       startSec: 754,
-      openZap: false,
-    });
-
-    const withZap = parseOpenEpisodeUrl(
-      'spruce://open-episode?feed=https%3A%2F%2Ffeeds.example.com%2Frss.xml&guid=ep-42&t=754&zap=1'
-    );
-    assert.deepEqual(withZap, {
-      feedUrl: 'https://feeds.example.com/rss.xml',
-      guid: 'ep-42',
-      startSec: 754,
-      openZap: true,
     });
 
     const legacy = parseOpenEpisodeUrl(
@@ -299,7 +283,6 @@ describe('openEpisodeLink URL parsing and library matching', () => {
       feedUrl: 'https://feeds.example.com/rss.xml',
       guid: 'ep-42',
       startSec: 0,
-      openZap: false,
     });
   });
 
@@ -487,33 +470,47 @@ describe('open-episode links: review fixes', () => {
   });
 });
 
-describe('open-episode Zap request', () => {
-  it('opens the Zap sheet once, only for the episode the link armed, and only while fresh', () => {
-    const now = Date.UTC(2026, 11, 14);
-    const id = armOpenZapRequest('ep-1', now);
-    assert.equal(takeOpenZapRequest(undefined, 'ep-1', now), false);
-    assert.equal(takeOpenZapRequest('1', 'ep-1', now), false, 'a guessed id from a crafted URL');
-    assert.equal(takeOpenZapRequest(id, 'ep-2', now), false);
-    assert.equal(takeOpenZapRequest(id, 'ep-1', now + 1), true);
-    assert.equal(takeOpenZapRequest(id, 'ep-1', now + 2), false, 'used once');
-    const late = armOpenZapRequest('ep-1', now);
-    assert.equal(takeOpenZapRequest(late, 'ep-1', now + OPEN_ZAP_REQUEST_TTL_MS + 1), false);
+/** Source text without its comments, so a rule about code is not tripped by prose. */
+function withoutComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+}
+
+describe('open-episode links open the episode only', () => {
+  it('reads a zap=1 link as the same episode link, with nothing that asks for the Zap sheet', () => {
+    const base = 'spruce://open-episode?feed=https%3A%2F%2Ffeeds.example.com%2Frss.xml&guid=ep-42&t=754';
+    assert.deepEqual(parseOpenEpisodeUrl(`${base}&zap=1`), parseOpenEpisodeUrl(base));
+    assert.deepEqual(parseOpenEpisodeUrl(`${base}&zap=1`), {
+      feedUrl: 'https://feeds.example.com/rss.xml',
+      guid: 'ep-42',
+      startSec: 754,
+    });
   });
 
-  it('wires the player and the link flow to the one-shot request', () => {
+  it('opens the player without a Zap request, and the player never opens the Zap sheet from a route', () => {
     const root = path.resolve(__dirname, '../../..');
-    const player = fs.readFileSync(path.join(root, 'src/app/player.tsx'), 'utf8');
-    assert.match(player, /takeOpenZapRequest\(zapReq, episode\.id\)/);
-    assert.match(player, /<BoostZapModal\s+key=\{zapSheetKey\}/);
-    assert.match(player, /if \(!effectiveValueBlock && zapModalVisible\) setZapModalVisible\(false\)/);
-    assert.doesNotMatch(player, /zapEpisodeId/);
-    const flow = fs.readFileSync(path.join(root, 'src/engine/navigation/openEpisodeFlow.ts'), 'utf8');
-    const showPlayer = flow.slice(flow.indexOf('function showPlayer('), flow.indexOf('async function playLinkedEpisode('));
-    assert.match(showPlayer, /armOpenZapRequest\(episodeId\)/);
+    const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
+    assert.equal(fs.existsSync(path.join(root, 'src/engine/navigation/openZapRequest.ts')), false);
+    const flow = read('src/engine/navigation/openEpisodeFlow.ts');
+    assert.doesNotMatch(withoutComments(flow), /zap/i);
     const play = flow.slice(flow.indexOf('async function playLinkedEpisode('));
+    const navigate = play.indexOf("router.navigate('/player')");
+    assert.ok(navigate > 0, 'the link opens the player with no params');
     assert.ok(play.indexOf('if (!isPlayIntentCurrent(tap.intent)) return') < play.indexOf('playLibraryEpisodeAt('));
     const dropped = play.indexOf('if (!played) return');
-    assert.ok(dropped > play.indexOf('await playing'), 'a dropped play arms nothing');
-    assert.ok(dropped < play.indexOf('showPlayer('));
+    assert.ok(dropped > play.indexOf('await playing'), 'a dropped play opens nothing');
+    assert.ok(dropped < navigate);
+
+    const player = read('src/app/player.tsx');
+    assert.doesNotMatch(player, /useLocalSearchParams<\{[^}]*zap/);
+    assert.doesNotMatch(player, /zapReq|OpenZapRequest|zapSheetKey/);
+    assert.match(player, /if \(!effectiveValueBlock && zapModalVisible\) setZapModalVisible\(false\)/);
+  });
+
+  it('asks only to subscribe and play, with no Zap in the question', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const flow = fs.readFileSync(path.join(root, 'src/engine/navigation/openEpisodeFlow.ts'), 'utf8');
+    const confirm = withoutComments(flow.slice(flow.indexOf('function confirmSubscribeAndPlay(')));
+    assert.match(confirm, /Subscribe & Play/);
+    assert.doesNotMatch(confirm, /zap/i);
   });
 });
