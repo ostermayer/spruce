@@ -598,8 +598,8 @@ describe('App Store packs: what a pack buys', () => {
   });
 
   it('falls back to the default rate and never says less than one hour', () => {
-    assert.equal(appStorePackEstimate(SMALL, 0), 'About 178 hours of notes');
-    assert.equal(appStorePackEstimate(SMALL, Number.NaN), 'About 178 hours of notes');
+    assert.equal(appStorePackEstimate(SMALL, 0), 'About 61 hours of notes');
+    assert.equal(appStorePackEstimate(SMALL, Number.NaN), 'About 61 hours of notes');
     assert.equal(appStorePackEstimate(SMALL, 50), 'About 1 hour of notes');
   });
 

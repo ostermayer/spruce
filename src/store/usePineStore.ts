@@ -286,9 +286,9 @@ import {
   isSmartSkipSegmentDismissed,
   resolveEpisodeAdSegments,
   resolveExactAudioHash,
+  resolveFallbackEpisodeAdSegments,
   SmartSkipDismissedRange,
   SmartSkipNotice,
-  SmartSkipRawSegment,
   SmartSkipSegment,
 } from '../engine/playback/smartSkip';
 import {
@@ -1078,6 +1078,8 @@ let queueEditLog: QueueEditLog = EMPTY_QUEUE_EDIT_LOG;
 const wifiBypassEpisodeIds = new Set<string>();
 let lastListenerBlock: NetworkBlockKind | null = null;
 let activeSourceLocalGen = 0;
+let activeMeasuredDurationGen = 0;
+let activeMeasuredDurationMs = 0;
 let skipIntroCheckGen = 0;
 let skipIntroCheckStartMs = 0;
 let lastStatusPlaying = false;
@@ -2844,13 +2846,24 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       : undefined;
     const cachedAdSegs = notesState.adSegmentsByKey[epKey];
     const cachedPossibleAdSegs = notesState.possibleAdSegmentsByKey[epKey];
+    const cachedDurationSec = notesState.adDurationSecByKey[epKey];
     const matchingNote =
       notesState.notesByKey[epKey] ??
       notesState.notes.find((n) => n.episodeId && n.episodeId === episode.id);
     const noteAdSegs = matchingNote?.adSegments;
     const notePossibleAdSegs = matchingNote?.possibleAdSegments;
+    const noteDurationSec = matchingNote?.durationSec;
+    // Measured length of the playing audio only (RSS metadata never authorizes fallback auto-skip).
+    const measuredDurationMs =
+      get().playback.currentEpisodeId === episode.id &&
+      activeMeasuredDurationGen !== 0 &&
+      activeMeasuredDurationGen === activePlaybackGen
+        ? activeMeasuredDurationMs
+        : 0;
+    const playingDurationSec = measuredDurationMs > 0 ? measuredDurationMs / 1000 : undefined;
     const durationSec = Math.round(effectiveDurationMs / 1000);
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${durationSec}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    const measuredKey = playingDurationSec !== undefined ? Math.round(playingDurationSec * 10) : -1;
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${durationSec}|${measuredKey}|${cachedDurationSec ?? 0}|${noteDurationSec ?? 0}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
       exactAdSegs === smartSkipLastExactAdRef &&
@@ -2881,28 +2894,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         smartSkipCachedPossibleSegments = [];
       }
     } else {
-      const aiSegments: SmartSkipRawSegment[] = [];
-      if (Array.isArray(cachedAdSegs) && cachedAdSegs.length > 0) {
-        aiSegments.push(...cachedAdSegs);
-      }
-      if (Array.isArray(noteAdSegs) && noteAdSegs.length > 0) {
-        aiSegments.push(...noteAdSegs);
-      }
-
-      const possibleAiSegments: SmartSkipRawSegment[] = [];
-      if (Array.isArray(cachedPossibleAdSegs) && cachedPossibleAdSegs.length > 0) {
-        possibleAiSegments.push(...cachedPossibleAdSegs);
-      }
-      if (Array.isArray(notePossibleAdSegs) && notePossibleAdSegs.length > 0) {
-        possibleAiSegments.push(...notePossibleAdSegs);
-      }
-
-      const resolved = resolveEpisodeAdSegments({
-        aiSegments: aiSegments.length > 0 ? aiSegments : undefined,
-        possibleAiSegments: possibleAiSegments.length > 0 ? possibleAiSegments : undefined,
+      const resolved = resolveFallbackEpisodeAdSegments({
+        playingDurationSec,
+        clampDurationSec: effectiveDurationMs / 1000,
+        cachedAdSegments: cachedAdSegs,
+        cachedPossibleAdSegments: cachedPossibleAdSegs,
+        cachedDurationSec,
+        noteAdSegments: noteAdSegs,
+        notePossibleAdSegments: notePossibleAdSegs,
+        noteDurationSec,
         chapters: episode.chapters,
         transcript: matchingNote?.transcript,
-        durationSec: effectiveDurationMs / 1000,
       });
       smartSkipCachedSegments = resolved.autoSkip;
       smartSkipCachedPossibleSegments = resolved.possible;
@@ -3813,6 +3815,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
     const effectiveDuration =
       status.durationMs > 0 ? status.durationMs : ep.durationMs;
+    if (rawStatus.isLoaded && !rawStatus.error && rawStatus.durationMs > 0) {
+      activeMeasuredDurationGen = rawStatus.generation;
+      activeMeasuredDurationMs = rawStatus.durationMs;
+    }
 
     const now = Date.now();
     const isForeground = isAppForegroundActive();

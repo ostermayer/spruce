@@ -133,8 +133,10 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 7);
+    assert.equal(NOTES_SCHEMA_VERSION, 8);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
+    const adCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
+    assert.ok(adCols.includes('duration_sec'));
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
     assert.deepEqual(tables.sort(), ['ad_timestamps_cache', 'credit_topups', 'episode_notes', 'notes_kv', 'personal_notes']);
   });
@@ -243,6 +245,7 @@ describe('Notes database: schema and migrations', () => {
     assert.ok(personalCols.includes('is_private_feed'));
     const adCacheCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
     assert.ok(adCacheCols.includes('possible_ad_segments_json'));
+    assert.ok(adCacheCols.includes('duration_sec'));
 
     await upsertPersonalNoteRow(db, {
       episodeKey: KEY(2),
@@ -400,6 +403,57 @@ describe('Notes database: rows', () => {
     assert.ok(loaded);
     assert.equal(loaded.markdown, 'Edited after backward clock skew');
     assert.equal(loaded.updatedAt, 2_000_000_000_000, 'updated_at stays monotonically non-decreasing');
+  });
+
+  it('schema step 8 adds nullable duration_sec to ad_timestamps_cache from v7 without losing rows', async () => {
+    const raw = legacyDatabase(5);
+    insertLegacyRows(raw, 5);
+    raw.exec(`
+      CREATE TABLE personal_notes (
+        episode_key TEXT PRIMARY KEY NOT NULL,
+        markdown TEXT NOT NULL,
+        podcast_title TEXT NOT NULL,
+        episode_title TEXT NOT NULL,
+        feed_url TEXT,
+        artwork_url TEXT,
+        published_at INTEGER NOT NULL DEFAULT 0,
+        episode_id TEXT,
+        podcast_id TEXT,
+        is_private_feed INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE credit_topups (
+        id TEXT PRIMARY KEY NOT NULL,
+        amount_micros INTEGER NOT NULL,
+        method TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      ALTER TABLE ad_timestamps_cache ADD COLUMN possible_ad_segments_json TEXT NOT NULL DEFAULT '[]';
+      INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
+      VALUES ('${KEY(3)}', 'episodeKey', '[{"startSec":60,"endSec":100,"confidence":0.9}]', '[]', 1700000000000);
+      PRAGMA user_version = 7;
+    `);
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), 8);
+
+    const row = raw
+      .prepare('SELECT cache_key, duration_sec FROM ad_timestamps_cache WHERE cache_key = ?')
+      .get(KEY(3)) as { cache_key: string; duration_sec: number | null };
+    assert.equal(row.cache_key, KEY(3));
+    assert.equal(row.duration_sec, null);
+
+    raw
+      .prepare(
+        `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, duration_sec, updated_at)
+         VALUES (?, 'episodeKey', '[]', '[]', ?, ?)`
+      )
+      .run(KEY(4), 3612.5, 1_700_000_000_001);
+    const saved = raw
+      .prepare('SELECT duration_sec FROM ad_timestamps_cache WHERE cache_key = ?')
+      .get(KEY(4)) as { duration_sec: number };
+    assert.equal(saved.duration_sec, 3612.5);
   });
 
   it('throws if personal_notes upsert modifies zero rows', async () => {

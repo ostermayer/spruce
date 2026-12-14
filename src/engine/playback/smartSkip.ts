@@ -625,3 +625,104 @@ export function resolveExactAudioHash(params: {
   if (!params.playingLocalFile) return undefined;
   return params.hashByEpisodeId || params.hashByEpisodeKey;
 }
+
+/** Max duration difference (seconds) for episode-level fallback ad times to auto-skip. */
+export const EPISODE_AD_DURATION_TOLERANCE_SEC = 2;
+
+/**
+ * Episode-level (fallback) ad timestamps were detected on one cut of an episode. Auto-skip
+ * may use them only when the playing file's measured length is known and within 2 s of that
+ * cut's `durationSec`. Unknown stream/file length or unknown source length counts as not
+ * matching so those segments appear only as the manual "Skip Ad" button.
+ */
+export function doesEpisodeAdDurationMatch(
+  playingDurationSec: number | undefined | null,
+  sourceDurationSec: number | undefined | null,
+  toleranceSec = EPISODE_AD_DURATION_TOLERANCE_SEC
+): boolean {
+  if (
+    typeof playingDurationSec !== 'number' ||
+    !Number.isFinite(playingDurationSec) ||
+    playingDurationSec <= 0
+  ) {
+    return false;
+  }
+  if (
+    typeof sourceDurationSec !== 'number' ||
+    !Number.isFinite(sourceDurationSec) ||
+    sourceDurationSec <= 0
+  ) {
+    return false;
+  }
+  return Math.abs(playingDurationSec - sourceDurationSec) <= toleranceSec;
+}
+
+export interface EpisodeFallbackAdInput {
+  /** Measured length of the playing file/stream in seconds; omit/0 when unknown. */
+  playingDurationSec?: number | null;
+  /** Duration bound used to clamp segment bounds (may fall back to feed metadata). */
+  clampDurationSec: number;
+  cachedAdSegments?: SmartSkipRawSegment[];
+  cachedPossibleAdSegments?: SmartSkipRawSegment[];
+  /** Server-reported cut duration for `cachedAdSegments`. */
+  cachedDurationSec?: number | null;
+  noteAdSegments?: SmartSkipRawSegment[];
+  notePossibleAdSegments?: SmartSkipRawSegment[];
+  /** Cut duration for `noteAdSegments` and `transcript`. */
+  noteDurationSec?: number | null;
+  chapters?: Chapter[];
+  transcript?: SmartSkipTranscriptCue[];
+}
+
+function isConfirmedAiSegment(seg: SmartSkipRawSegment): boolean {
+  const conf = typeof seg.confidence === 'number' ? seg.confidence : 0.9;
+  return Number.isFinite(conf) && conf >= MIN_AI_CONFIDENCE;
+}
+
+/**
+ * Resolves ad segments when no exact `audioHash` match exists. Episode-level AI segments
+ * stay in `autoSkip` only when their source `durationSec` matches `playingDurationSec` within
+ * 2 s; otherwise they move to `possible` (manual "Skip Ad" button only). Chapters belong to
+ * the episode itself and resolve normally.
+ */
+export function resolveFallbackEpisodeAdSegments(
+  params: EpisodeFallbackAdInput
+): ResolvedEpisodeAdSegments {
+  const autoAi: SmartSkipRawSegment[] = [];
+  const manualPossible: SmartSkipRawSegment[] = [];
+
+  const cachedMatches = doesEpisodeAdDurationMatch(
+    params.playingDurationSec,
+    params.cachedDurationSec
+  );
+  if (Array.isArray(params.cachedAdSegments) && params.cachedAdSegments.length > 0) {
+    if (cachedMatches) autoAi.push(...params.cachedAdSegments);
+    else manualPossible.push(...params.cachedAdSegments.filter(isConfirmedAiSegment));
+  }
+  if (Array.isArray(params.cachedPossibleAdSegments) && params.cachedPossibleAdSegments.length > 0) {
+    manualPossible.push(...params.cachedPossibleAdSegments);
+  }
+
+  const noteMatches = doesEpisodeAdDurationMatch(
+    params.playingDurationSec,
+    params.noteDurationSec
+  );
+  if (Array.isArray(params.noteAdSegments) && params.noteAdSegments.length > 0) {
+    if (noteMatches) autoAi.push(...params.noteAdSegments);
+    else manualPossible.push(...params.noteAdSegments.filter(isConfirmedAiSegment));
+  }
+  if (Array.isArray(params.notePossibleAdSegments) && params.notePossibleAdSegments.length > 0) {
+    manualPossible.push(...params.notePossibleAdSegments);
+  }
+
+  // On-device transcript cues also share the note's cut timeline; gate auto-scan on the same match.
+  const transcriptForAuto = noteMatches ? params.transcript : undefined;
+
+  return resolveEpisodeAdSegments({
+    aiSegments: autoAi.length > 0 ? autoAi : undefined,
+    possibleAiSegments: manualPossible.length > 0 ? manualPossible : undefined,
+    chapters: params.chapters,
+    transcript: transcriptForAuto,
+    durationSec: params.clampDurationSec,
+  });
+}
