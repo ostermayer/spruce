@@ -20,4 +20,11 @@ website: https://spruceapp.fm
 tags: [podcasts, audio, media]
 
 icon: ./assets/icon.png
+images:
+  - ./assets/google-play/screenshots/01-library.png
+  - ./assets/google-play/screenshots/02-player.png
+  - ./assets/google-play/screenshots/03-top.png
+  - ./assets/google-play/screenshots/04-playlists.png
+  - ./assets/google-play/screenshots/05-show.png
 release_notes: ./CHANGELOG.md
+metadata_sources: [github]
