@@ -2001,4 +2001,40 @@ describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor 
     assert.ok(editSrc.includes("BackHandler.addEventListener('hardwareBackPress'"));
     assert.ok(editSrc.includes('dismissingOrBlurredRef.current || unmountedRef.current'));
   });
+
+  it('hides navigation chevrons on Archive settings action rows while keeping them on navigation rows', () => {
+    const archiveSections = fs.readFileSync(
+      path.join(repoRoot, 'src/components/archive/ArchiveSettingsSections.tsx'),
+      'utf8'
+    );
+    for (const title of ['Archive Latest Unplayed Episodes', 'Delete Entire Archive']) {
+      const idx = archiveSections.indexOf(`title="${title}"`);
+      assert.ok(idx > 0, `Expected SettingsRow for ${title}`);
+      const rowEnd = archiveSections.indexOf('theme={theme}', idx);
+      assert.ok(rowEnd > idx, `Expected closing theme prop for ${title}`);
+      const rowBlock = archiveSections.slice(idx, rowEnd);
+      assert.ok(
+        rowBlock.includes('showChevron={false}'),
+        `Expected ${title} action row to pass showChevron={false}`
+      );
+    }
+
+    const notesSettings = fs.readFileSync(
+      path.join(repoRoot, 'src/app/settings/notes.tsx'),
+      'utf8'
+    );
+    const navIdx = notesSettings.indexOf("router.push('/settings/archive')");
+    assert.ok(navIdx > 0);
+    const navRow = notesSettings.slice(Math.max(0, navIdx - 220), navIdx + 120);
+    assert.equal(navRow.includes('showChevron={false}'), false);
+  });
+
+  it('uses DEFAULT_NOTES_PRICING instead of stale hardcoded 0.028 fallback in NotesPaywallModal', () => {
+    const paywall = fs.readFileSync(
+      path.join(repoRoot, 'src/components/NotesPaywallModal.tsx'),
+      'utf8'
+    );
+    assert.equal(paywall.includes('0.028'), false);
+    assert.ok(paywall.includes('DEFAULT_NOTES_PRICING.estPerHourAudioUsd'));
+  });
 });

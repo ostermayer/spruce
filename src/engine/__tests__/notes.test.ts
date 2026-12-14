@@ -86,7 +86,11 @@ import {
 import {
   archiveEpisodeApi,
   daysUntil,
+  DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH,
   DEFAULT_ARCHIVE_PREFERENCES,
+  DEFAULT_ARCHIVE_SHARED_MICROS_PER_GB_MONTH,
+  DEFAULT_ARCHIVE_SHARED_USD_PER_GB_MONTH,
+  DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
   estimateArchiveMonthlyMicros,
   estimateEpisodeCostMicros,
   formatArchiveMonthlyCost,
@@ -1841,9 +1845,17 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
     assert.equal(estimateEpisodeCostMicros(3600, true, true), Math.ceil(freshTranscript * 0.5));
   });
 
-  it('exposes archive pricing defaults and tolerates servers omitting margin fields', async () => {
-    assert.equal(DEFAULT_NOTES_PRICING.archiveMicrosPerGbMonth, 30_000);
-    assert.equal(DEFAULT_NOTES_PRICING.archiveUsdPerGbMonth, 0.03);
+  it('pins fallback pricing to live 4.2x server rates and tolerates servers omitting margin fields', async () => {
+    assert.equal(DEFAULT_NOTES_PRICING.estPerHourAudioUsd, 0.08074);
+    assert.equal(DEFAULT_NOTES_PRICING.estPerHourWithTranscriptUsd, 0.03034);
+    assert.equal(DEFAULT_NOTES_PRICING.cacheHitUsd, 0.04037);
+    assert.equal(DEFAULT_NOTES_PRICING.searchUsd, 0.002982);
+    assert.equal(DEFAULT_NOTES_PRICING.archiveMicrosPerGbMonth, 120_000);
+    assert.equal(DEFAULT_NOTES_PRICING.archiveUsdPerGbMonth, 0.12);
+    assert.equal(DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH, 120_000);
+    assert.equal(DEFAULT_ARCHIVE_USD_PER_GB_MONTH, 0.12);
+    assert.equal(DEFAULT_ARCHIVE_SHARED_MICROS_PER_GB_MONTH, 60_000);
+    assert.equal(DEFAULT_ARCHIVE_SHARED_USD_PER_GB_MONTH, 0.06);
     assert.equal(DEFAULT_NOTES_PRICING.archiveGraceDays, 7);
     assert.equal('marginPct' in DEFAULT_NOTES_PRICING, false);
 
@@ -1851,12 +1863,26 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
       undefined,
       makeMockFetch(() => ({
         status: 200,
-        body: { ok: true, ready: true, pricing: { estPerHourAudioUsd: 0.03, archiveUsdPerGbMonth: 0.03 } },
+        body: {
+          ok: true,
+          ready: true,
+          pricing: {
+            estPerHourAudioUsd: 0.08074,
+            estTranscriptOnlyUsd: 0.03034,
+            estCachedPerHourUsd: 0.04037,
+            searchUsd: 0.002982,
+            archiveUsdPerGbMonth: 0.12,
+          },
+        },
       }))
     );
     assert.equal(health.configured, true);
     assert.equal(health.pricing.marginPct, undefined);
-    assert.equal(health.pricing.archiveMicrosPerGbMonth, 30_000);
+    assert.equal(health.pricing.estPerHourAudioUsd, 0.08074);
+    assert.equal(health.pricing.estPerHourWithTranscriptUsd, 0.03034);
+    assert.equal(health.pricing.cacheHitUsd, 0.04037);
+    assert.equal(health.pricing.searchUsd, 0.002982);
+    assert.equal(health.pricing.archiveMicrosPerGbMonth, 120_000);
     assert.equal(health.pricing.archiveGraceDays, 7);
   });
 
@@ -1957,11 +1983,12 @@ describe('Archive Mode client models & API', () => {
     assert.equal(formatArchiveSize(0), '0 MB');
     assert.equal(formatArchiveSize(1.42 * GB), '1.42 GB');
     assert.equal(formatArchiveSize(1.25 * 1024 * GB), '1.25 TB');
-    assert.equal(estimateArchiveMonthlyMicros(GB), 30_000);
-    assert.equal(estimateArchiveMonthlyMicros(GB, 30_000, true), 15_000);
+    assert.equal(estimateArchiveMonthlyMicros(GB), 120_000);
+    assert.equal(estimateArchiveMonthlyMicros(GB, 120_000, true), 60_000);
     assert.equal(estimateArchiveMonthlyMicros(0), 0);
     assert.equal(formatArchiveMonthlyCost(0), '$0.00/mo');
-    assert.equal(formatArchiveMonthlyCost(30_000), '$0.03/mo');
+    assert.equal(formatArchiveMonthlyCost(120_000), '$0.12/mo');
+    assert.equal(formatArchiveMonthlyCost(60_000), '$0.06/mo');
     assert.equal(formatArchiveMonthlyCost(4), '<$0.01/mo');
     assert.equal(daysUntil(Date.UTC(2026, 0, 31), Date.UTC(2026, 0, 1)), 30);
     assert.equal(daysUntil(0, 10), 0);

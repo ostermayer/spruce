@@ -1054,6 +1054,8 @@ export interface PineNotesStoreState {
   adSegmentsByKey: Record<string, NoteAdSegment[]>;
   /** O(1) cache of episode-level (`episodeKey`) possible ad segments (manual Skip Ad only). */
   possibleAdSegmentsByKey: Record<string, NoteAdSegment[]>;
+  /** O(1) cache of server-reported audio length (seconds) for episode-level (`episodeKey`) ads. */
+  adDurationSecByKey: Record<string, number>;
   wallet: NotesWalletState;
   /** True when the server rejected the stored recovery key (401). The key is never auto-deleted. */
   walletInvalid: boolean;
@@ -1425,6 +1427,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     matchType: 'audioHash' | 'episodeKey';
     adSegments?: NoteAdSegment[];
     possibleAdSegments?: NoteAdSegment[];
+    durationSec?: number;
     updatedAt?: number;
   }): Promise<NoteAdSegment[]> => {
     const normalized = normalizeAdSegments(params.adSegments);
@@ -1462,30 +1465,38 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       return [];
     }
     const epKey = params.episodeKey;
-    set((s) => ({
-      ...(normalized.length > 0
-        ? {
-            adSegmentsByKey: {
-              ...s.adSegmentsByKey,
-              [epKey]: normalized,
-            },
-          }
-        : {}),
-      ...(normalizedPossible.length > 0
-        ? {
-            possibleAdSegmentsByKey: {
-              ...s.possibleAdSegmentsByKey,
-              [epKey]: normalizedPossible,
-            },
-          }
-        : {}),
-    }));
+    const validDurationSec =
+      typeof params.durationSec === 'number' &&
+      Number.isFinite(params.durationSec) &&
+      params.durationSec > 0
+        ? params.durationSec
+        : undefined;
+    set((s) => {
+      const nextAds = { ...s.adSegmentsByKey };
+      if (normalized.length > 0) nextAds[epKey] = normalized;
+      else delete nextAds[epKey];
+
+      const nextPossible = { ...s.possibleAdSegmentsByKey };
+      if (normalizedPossible.length > 0) nextPossible[epKey] = normalizedPossible;
+      else delete nextPossible[epKey];
+
+      const nextDurations = { ...s.adDurationSecByKey };
+      if (validDurationSec !== undefined) nextDurations[epKey] = validDurationSec;
+      else delete nextDurations[epKey];
+
+      return {
+        adSegmentsByKey: nextAds,
+        possibleAdSegmentsByKey: nextPossible,
+        adDurationSecByKey: nextDurations,
+      };
+    });
     if (normalized.length > 0 || normalizedPossible.length > 0) {
       await NotesStorage.saveCachedAdSegments({
         episodeKey: epKey,
         matchType: 'episodeKey',
         adSegments: normalized,
         possibleAdSegments: normalizedPossible,
+        durationSec: validDurationSec,
         updatedAt: params.updatedAt,
       }).catch(() => {});
     }
@@ -1539,6 +1550,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         matchType: 'episodeKey',
         adSegments: saved.adSegments,
         possibleAdSegments: saved.possibleAdSegments,
+        durationSec: saved.durationSec > 0 ? saved.durationSec : undefined,
       });
     }
     return saved;
@@ -1784,6 +1796,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     episodeAudioHashByKey: {},
     adSegmentsByKey: {},
     possibleAdSegmentsByKey: {},
+    adDurationSecByKey: {},
     wallet: { ...EMPTY_NOTES_WALLET },
     walletInvalid: false,
     preferences: { ...DEFAULT_NOTES_PREFERENCES },
@@ -1829,6 +1842,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               byAudioHash: {} as Record<string, NoteAdSegment[]>,
               possibleByEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
+              durationSecByEpisodeKey: {} as Record<string, number>,
             })),
           ]);
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
@@ -1845,9 +1859,20 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           const mergedEpisodePossibleAds: Record<string, NoteAdSegment[]> = {
             ...cachedSplit.possibleByEpisodeKey,
           };
+          const mergedAdDurations: Record<string, number> = {
+            ...cachedSplit.durationSecByEpisodeKey,
+          };
           for (const n of sorted) {
             if (n.adSegments && n.adSegments.length > 0 && !mergedEpisodeAds[n.episodeKey]) {
               mergedEpisodeAds[n.episodeKey] = n.adSegments;
+              if (
+                typeof n.durationSec === 'number' &&
+                Number.isFinite(n.durationSec) &&
+                n.durationSec > 0 &&
+                !mergedAdDurations[n.episodeKey]
+              ) {
+                mergedAdDurations[n.episodeKey] = n.durationSec;
+              }
             }
             if (
               n.possibleAdSegments &&
@@ -1879,6 +1904,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             exactPossibleAdSegmentsByAudioHash: cachedSplit.possibleByAudioHash,
             adSegmentsByKey: mergedEpisodeAds,
             possibleAdSegmentsByKey: mergedEpisodePossibleAds,
+            adDurationSecByKey: mergedAdDurations,
             wallet,
             preferences,
             archivePreferences,
@@ -2529,6 +2555,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             matchType: 'episodeKey',
             adSegments: res.adSegments,
             possibleAdSegments: res.possibleAdSegments,
+            durationSec: res.durationSec,
             updatedAt: res.updatedAt,
           });
         }
@@ -2620,6 +2647,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 matchType: 'episodeKey',
                 adSegments: lookup.adSegments,
                 possibleAdSegments: lookup.possibleAdSegments,
+                durationSec: lookup.durationSec,
                 updatedAt: lookup.updatedAt,
               });
             } else {
@@ -2970,6 +2998,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                   matchType: 'episodeKey',
                   adSegments: saved.adSegments,
                   possibleAdSegments: saved.possibleAdSegments,
+                  durationSec: saved.durationSec > 0 ? saved.durationSec : undefined,
                 });
               }
               completed++;

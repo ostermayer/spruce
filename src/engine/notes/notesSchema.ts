@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 7;
+export const NOTES_SCHEMA_VERSION = 8;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -77,6 +77,7 @@ const AD_TIMESTAMPS_CACHE_TABLE_SQL = `
     key_type TEXT NOT NULL,
     ad_segments_json TEXT NOT NULL DEFAULT '[]',
     possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    duration_sec REAL,
     updated_at INTEGER NOT NULL
   );
 `;
@@ -168,6 +169,11 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
       await addColumnIfMissing(db, 'personal_notes', 'is_private_feed', 'INTEGER NOT NULL DEFAULT 0');
       await addColumnIfMissing(db, 'ad_timestamps_cache', 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
     },
+  },
+  // NULL: cached episode-level timestamps saved before server cut durationSec was recorded.
+  {
+    version: 8,
+    migrate: (db) => addColumnIfMissing(db, 'ad_timestamps_cache', 'duration_sec', 'REAL'),
   },
 ];
 

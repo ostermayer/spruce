@@ -209,11 +209,11 @@ export interface NotesPricingInfo {
   estPerHourAudioUsd: number;
   /** Estimated USD per 1 hour when Podcasting 2.0 `<podcast:transcript>` skips STT. */
   estPerHourWithTranscriptUsd: number;
-  /** Minimal fee when an episode is already prepared (default $0.001 = 1,000 micros). */
+  /** Estimated USD per 1 hour when an episode is already prepared (half fresh price). */
   cacheHitUsd: number;
-  /** Estimated USD per 2-stage AI semantic search query (default ~$0.0006). */
+  /** Estimated USD per 2-stage AI semantic search query (default ~$0.002982). */
   searchUsd: number;
-  /** Podcast archive storage price in micros per GB per month (default 30,000 = $0.03). */
+  /** Podcast archive storage price in micros per GB per month (default 120,000 = $0.12). */
   archiveMicrosPerGbMonth: number;
   archiveUsdPerGbMonth: number;
   /** Days an archived episode is kept after credits reach $0 before deletion. */
@@ -223,15 +223,17 @@ export interface NotesPricingInfo {
   maxTopupUsd: number;
 }
 
-export const DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH = 30_000;
-export const DEFAULT_ARCHIVE_USD_PER_GB_MONTH = 0.03;
+export const DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH = 120_000;
+export const DEFAULT_ARCHIVE_USD_PER_GB_MONTH = 0.12;
+export const DEFAULT_ARCHIVE_SHARED_MICROS_PER_GB_MONTH = 60_000;
+export const DEFAULT_ARCHIVE_SHARED_USD_PER_GB_MONTH = 0.06;
 export const DEFAULT_ARCHIVE_GRACE_DAYS = 7;
 
 export const DEFAULT_NOTES_PRICING: NotesPricingInfo = {
-  estPerHourAudioUsd: 0.028,
-  estPerHourWithTranscriptUsd: 0.004,
-  cacheHitUsd: 0.001,
-  searchUsd: 0.0006,
+  estPerHourAudioUsd: 0.08074,
+  estPerHourWithTranscriptUsd: 0.03034,
+  cacheHitUsd: 0.04037,
+  searchUsd: 0.002982,
   archiveMicrosPerGbMonth: DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH,
   archiveUsdPerGbMonth: DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
   archiveGraceDays: DEFAULT_ARCHIVE_GRACE_DAYS,
@@ -447,6 +449,8 @@ export interface AdTimestampsLookupResult {
   matchType?: 'audioHash' | 'episodeKey';
   adSegments: NoteAdSegment[];
   possibleAdSegments?: NoteAdSegment[];
+  /** Length (in seconds) of the audio cut the server detected these timestamps on. */
+  durationSec?: number;
   updatedAt?: number;
 }
 
@@ -3165,13 +3169,13 @@ function normalizePricing(raw: unknown): NotesPricingInfo {
       DEFAULT_NOTES_PRICING.estPerHourAudioUsd
     ),
     estPerHourWithTranscriptUsd: microsOrUsd(
-      o.estPerHourWithTranscriptUsd,
+      o.estPerHourWithTranscriptUsd ?? o.estTranscriptOnlyUsd,
       o.estTranscriptOnlyMicros,
       DEFAULT_NOTES_PRICING.estPerHourWithTranscriptUsd
     ),
     cacheHitUsd: microsOrUsd(
-      o.cacheHitUsd,
-      o.cacheHitMicros,
+      o.cacheHitUsd ?? o.estCachedPerHourUsd,
+      o.cacheHitMicros ?? o.estCachedPerHourMicros,
       DEFAULT_NOTES_PRICING.cacheHitUsd
     ),
     searchUsd: microsOrUsd(
@@ -4282,6 +4286,11 @@ export async function lookupAdTimestampsApi(params: {
       : undefined;
   const matchType =
     j.matchType === 'audioHash' || j.matchType === 'episodeKey' ? j.matchType : undefined;
+  const rawDurationSec = j.durationSec ?? j.duration_sec;
+  const durationSec =
+    typeof rawDurationSec === 'number' && Number.isFinite(rawDurationSec) && rawDurationSec > 0
+      ? rawDurationSec
+      : undefined;
   const updatedAt =
     typeof j.updatedAt === 'number' && Number.isFinite(j.updatedAt)
       ? j.updatedAt
@@ -4294,6 +4303,7 @@ export async function lookupAdTimestampsApi(params: {
     matchType,
     adSegments,
     ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
+    ...(durationSec !== undefined ? { durationSec } : {}),
     updatedAt,
   };
 }
@@ -5252,7 +5262,7 @@ export function normalizeArchiveListResponse(raw: Record<string, unknown>): Arch
     standardUsdPerGbMonth: finiteNonNeg(raw.standardUsdPerGbMonth, pricing.archiveUsdPerGbMonth) || DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
     sharedUsdPerGbMonth:
       finiteNonNeg(raw.sharedUsdPerGbMonth, pricing.archiveUsdPerGbMonth / 2) ||
-      DEFAULT_ARCHIVE_USD_PER_GB_MONTH / 2,
+      DEFAULT_ARCHIVE_SHARED_USD_PER_GB_MONTH,
     graceDays: listGraceDays(raw),
   };
 }

@@ -1240,6 +1240,7 @@ export const NotesStorage = {
     byAudioHash: Record<string, NoteAdSegment[]>;
     possibleByEpisodeKey: Record<string, NoteAdSegment[]>;
     possibleByAudioHash: Record<string, NoteAdSegment[]>;
+    durationSecByEpisodeKey: Record<string, number>;
   }> {
     const db = await getNotesDb();
     const rows = await db.getAllAsync<{
@@ -1247,11 +1248,15 @@ export const NotesStorage = {
       key_type: string;
       ad_segments_json: string;
       possible_ad_segments_json?: string;
-    }>('SELECT cache_key, key_type, ad_segments_json, possible_ad_segments_json FROM ad_timestamps_cache');
+      duration_sec?: number | null;
+    }>(
+      'SELECT cache_key, key_type, ad_segments_json, possible_ad_segments_json, duration_sec FROM ad_timestamps_cache'
+    );
     const byEpisodeKey: Record<string, NoteAdSegment[]> = {};
     const byAudioHash: Record<string, NoteAdSegment[]> = {};
     const possibleByEpisodeKey: Record<string, NoteAdSegment[]> = {};
     const possibleByAudioHash: Record<string, NoteAdSegment[]> = {};
+    const durationSecByEpisodeKey: Record<string, number> = {};
     for (const row of rows) {
       const parsed = normalizeAdSegments(safeJsonParse<unknown>(row.ad_segments_json, []));
       const parsedPossible = normalizeAdSegments(
@@ -1264,9 +1269,22 @@ export const NotesStorage = {
       } else if (row.key_type === 'episodeKey' && isValidEpisodeKey(row.cache_key)) {
         if (parsed.length > 0) byEpisodeKey[row.cache_key] = parsed;
         if (parsedPossible.length > 0) possibleByEpisodeKey[row.cache_key] = parsedPossible;
+        if (
+          typeof row.duration_sec === 'number' &&
+          Number.isFinite(row.duration_sec) &&
+          row.duration_sec > 0
+        ) {
+          durationSecByEpisodeKey[row.cache_key] = row.duration_sec;
+        }
       }
     }
-    return { byEpisodeKey, byAudioHash, possibleByEpisodeKey, possibleByAudioHash };
+    return {
+      byEpisodeKey,
+      byAudioHash,
+      possibleByEpisodeKey,
+      possibleByAudioHash,
+      durationSecByEpisodeKey,
+    };
   },
 
   async saveCachedAdSegments(params: {
@@ -1275,6 +1293,7 @@ export const NotesStorage = {
     matchType?: 'audioHash' | 'episodeKey';
     adSegments: NoteAdSegment[];
     possibleAdSegments?: NoteAdSegment[];
+    durationSec?: number;
     updatedAt?: number;
   }): Promise<void> {
     const normalized = normalizeAdSegments(params.adSegments);
@@ -1298,19 +1317,26 @@ export const NotesStorage = {
     const now = params.updatedAt ?? Date.now();
     const serialized = JSON.stringify(normalized);
     const serializedPossible = JSON.stringify(normalizedPossible);
+    const durationSec =
+      typeof params.durationSec === 'number' &&
+      Number.isFinite(params.durationSec) &&
+      params.durationSec > 0
+        ? params.durationSec
+        : null;
 
     await runSerialized(async () => {
       const db = await getNotesDb();
       for (const entry of entries) {
         await db.runAsync(
-          `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
-           VALUES (?, ?, ?, ?, ?)
+          `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, duration_sec, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(cache_key) DO UPDATE SET
              key_type = excluded.key_type,
              ad_segments_json = excluded.ad_segments_json,
              possible_ad_segments_json = excluded.possible_ad_segments_json,
+             duration_sec = excluded.duration_sec,
              updated_at = excluded.updated_at`,
-          [entry.key, entry.type, serialized, serializedPossible, now]
+          [entry.key, entry.type, serialized, serializedPossible, durationSec, now]
         );
       }
     });

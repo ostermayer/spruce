@@ -30,6 +30,7 @@ import {
   formatSatsAmount,
 } from '../engine/v4v/lightningPayment';
 import {
+  DEFAULT_NOTES_PRICING,
   checkNotesHealthApi,
   createTopupInvoiceApi,
   dropUnpaidTopup,
@@ -860,7 +861,7 @@ function NotesCreditsModalBody({
   }, []);
 
   const estHoursForPack = useMemo(() => {
-    const rate = wallet.pricing.estPerHourAudioUsd || 0.028;
+    const rate = wallet.pricing.estPerHourAudioUsd || DEFAULT_NOTES_PRICING.estPerHourAudioUsd;
     return Math.max(1, Math.floor(effectiveAmountUsd / rate));
   }, [effectiveAmountUsd, wallet.pricing.estPerHourAudioUsd]);
 
@@ -1136,7 +1137,14 @@ function NotesCreditsModalBody({
                       <Text
                         style={[styles.packChipHint, { color: theme.colors.textSecondary }]}
                       >
-                        ~{Math.max(1, Math.floor(amt / (wallet.pricing.estPerHourAudioUsd || 0.028)))}h
+                        ~{Math.max(
+                          1,
+                          Math.floor(
+                            amt /
+                              (wallet.pricing.estPerHourAudioUsd ||
+                                DEFAULT_NOTES_PRICING.estPerHourAudioUsd)
+                          )
+                        )}h
                       </Text>
                     </TouchableOpacity>
                   );
