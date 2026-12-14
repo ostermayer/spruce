@@ -1,10 +1,11 @@
 import { useCallback, useState } from 'react';
-import { Alert } from 'react-native';
+import { Alert, Share } from 'react-native';
 import { router } from 'expo-router';
 import {
   EpisodeNote,
   exportAllNotesMarkdown,
   exportAudioClipMp3,
+  findLibraryEpisodeForNote,
   NoteAudioClip,
   NotesApiError,
   PersonalNote,
@@ -14,6 +15,7 @@ import {
   sharePersonalNoteMarkdownFile,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { buildShareClipMessage } from '../../engine/notes/shareClipLink';
 import { LibraryDocument } from '../../engine/notes/notesLibrary';
 import { hapticImpact, hapticNotification } from '../../engine/utils/haptics';
 import { confirmNotesCaptureCost } from '../confirmNotesCapture';
@@ -333,6 +335,26 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
     [onNeedCredits]
   );
 
+  const shareClipLink = useCallback(async (note: EpisodeNote, clip: NoteAudioClip) => {
+    const { episode, podcast } = findLibraryEpisodeForNote(note);
+    const archivedEpisodes = usePineNotesStore.getState().archivedEpisodes;
+    const isArchivedCopy = archivedEpisodes.some((item) => item.episodeKey === note.episodeKey);
+    const message = buildShareClipMessage({ note, clip, podcast, episode, isArchivedCopy });
+    if (!message) {
+      Alert.alert('Share Link Unavailable', 'This clip cannot be shared as a public web link.');
+      return;
+    }
+    try {
+      await Share.share({ title: clip.title || note.episodeTitle, message });
+      hapticNotification();
+    } catch (err) {
+      Alert.alert(
+        'Share Error',
+        err instanceof Error ? err.message : 'Could not open the share sheet.'
+      );
+    }
+  }, []);
+
   return {
     openNote,
     openDocument,
@@ -345,6 +367,7 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
     playOrRedownload,
     playClip,
     shareClipMp3,
+    shareClipLink,
     exportingAll,
     exportingClipKey,
   };

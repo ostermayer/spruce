@@ -292,6 +292,7 @@ export default function NotesLibraryScreen() {
           onPlayOrRedownload={actions.playOrRedownload}
           onPlayClip={actions.playClip}
           onShareClipMp3={actions.shareClipMp3}
+          onShareClipLink={actions.shareClipLink}
         />
       ) : libraryView === 'tree' ? (
         <NotesTree
