@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   buildShareClipMessage,
@@ -13,8 +15,16 @@ import {
   findEpisodeByGuid,
   findPodcastByFeedUrl,
   parseOpenEpisodeUrl,
+  resolveLinkStartMs,
 } from '../navigation/openEpisodeLink';
+import {
+  armOpenZapRequest,
+  OPEN_ZAP_REQUEST_TTL_MS,
+  takeOpenZapRequest,
+} from '../navigation/openZapRequest';
 import { restoredEpisodeGuid } from '../notes/archiveIdentity';
+import { isPublicHostname } from '../utils/publicHost';
+import { SHARED_PUBLIC_HOST_CASES } from './fixtures/publicHostCases';
 import { ARCHIVE_PLAYBACK_PODCAST_ID } from '../notes/archivePlayback';
 
 function decodeFragmentJson(url: string): Record<string, unknown> {
@@ -330,5 +340,180 @@ describe('openEpisodeLink URL parsing and library matching', () => {
     assert.equal(findEpisodeByGuid(episodes, 'p1', 'guid-1')?.id, 'e1');
     assert.equal(findEpisodeByGuid(episodes, 'p1', 'e1')?.id, 'e1');
     assert.equal(findEpisodeByGuid(episodes, 'p1', 'missing'), undefined);
+  });
+});
+
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const LN_VALUE_BLOCK = {
+  type: 'lightning' as const,
+  method: 'keysend' as const,
+  recipients: [{ name: 'Host', type: 'lnaddress' as const, address: 'host@example.com', split: 100 }],
+};
+
+describe('shareClipLink review fixes', () => {
+  it('truncates a long title on a whole character, never inside an emoji', () => {
+    const base = makePublicInput();
+    const title = `${'a'.repeat(238)}🌲Z and more words after the cut`;
+    const url = buildShareClipUrl({ ...base, note: { ...base.note, episodeTitle: title } });
+    const t = String(decodeFragmentJson(url!).t);
+    assert.equal(LONE_SURROGATE_RE.test(t), false);
+    assert.ok(t.endsWith('…'));
+  });
+
+  it('keeps whole characters when the fragment cap forces the shorter titles', () => {
+    const base = makePublicInput();
+    const audio = `https://cdn.example.com/audio/${'x'.repeat(600)}.mp3`;
+    const input: ShareClipEligibilityInput = {
+      ...base,
+      note: {
+        ...base.note,
+        episodeTitle: `${'a'.repeat(78)}🌲${'界'.repeat(150)}`,
+        podcastTitle: '界'.repeat(170),
+        mediaUrl: audio,
+      },
+      episode: { ...base.episode!, mediaUrl: audio },
+    };
+    const decoded = decodeFragmentJson(buildShareClipUrl(input)!);
+    assert.equal(decoded.i, undefined, 'artwork goes first');
+    assert.ok(String(decoded.t).length <= 80);
+    assert.equal(LONE_SURROGATE_RE.test(String(decoded.t)), false);
+    assert.equal(LONE_SURROGATE_RE.test(String(decoded.p)), false);
+  });
+
+  it('takes feed and zap hint only from the note\'s own subscription', () => {
+    const base = makePublicInput();
+    const otherShow = buildShareClipUrl({
+      ...base,
+      podcast: {
+        feedUrl: 'https://feeds.other.example/syndicated.xml',
+        isImportedMedia: false,
+        settings: {},
+        valueBlock: LN_VALUE_BLOCK,
+      },
+      episode: { ...base.episode!, podcastId: 'pod_other', guid: '1', valueBlock: LN_VALUE_BLOCK },
+    });
+    const decoded = decodeFragmentJson(otherShow!);
+    assert.equal(decoded.f, base.note.feedUrl);
+    assert.equal(decoded.g, base.note.episodeGuid);
+    assert.equal(decoded.z, undefined);
+  });
+
+  it('gives no zap hint for an episode whose feed has no guid', () => {
+    const base = makePublicInput();
+    const madeUpGuid = 'guid_0abc12d0xyz789';
+    const url = buildShareClipUrl({
+      ...base,
+      note: { ...base.note, episodeGuid: madeUpGuid },
+      podcast: { ...base.podcast!, valueBlock: LN_VALUE_BLOCK },
+      episode: { ...base.episode!, guid: madeUpGuid },
+    });
+    assert.ok(url, 'the clip itself still shares');
+    assert.equal(decodeFragmentJson(url!).z, undefined);
+  });
+
+  it('refuses trailing-dot, local, encoded-private and token media or feed addresses', () => {
+    const base = makePublicInput();
+    const badMedia = [
+      'https://patreon.com./audio/ep.mp3',
+      'https://localhost./ep.mp3',
+      'https://192.168.1.10./ep.mp3',
+      'https://cdn.example.com/p%72ivate/ep.mp3',
+      'https://spruceapp.fm/api/notes%2Farchive/ep.mp3',
+      'https://cdn.example.com/ep.mp3?jwt=eyJhbGciOi',
+    ];
+    for (const mediaUrl of badMedia) {
+      const input = { ...base, note: { ...base.note, mediaUrl }, episode: { ...base.episode!, mediaUrl } };
+      assert.equal(canShareClipLink(input), false, mediaUrl);
+    }
+    for (const feedUrl of ['https://intranet./feed.xml', 'https://nas.local./feed.xml']) {
+      const input = { ...base, note: { ...base.note, feedUrl }, podcast: { ...base.podcast!, feedUrl } };
+      assert.equal(canShareClipLink(input), false, feedUrl);
+    }
+  });
+});
+
+describe('one public-hostname rule with the server and the clip page', () => {
+  it('decides every shared hostname case as the server does', () => {
+    for (const [host, expected] of SHARED_PUBLIC_HOST_CASES) {
+      assert.equal(isPublicHostname(host), expected, host);
+    }
+  });
+
+  it('shares a clip from a Punycode feed and refuses malformed or trailing-dot hosts', () => {
+    const base = makePublicInput();
+    const withFeed = (feedUrl: string) => ({
+      ...base,
+      note: { ...base.note, feedUrl },
+      podcast: { ...base.podcast!, feedUrl },
+    });
+    assert.equal(canShareClipLink(withFeed('https://xn--e1afmkfd.xn--p1ai/feed.xml')), true);
+    assert.equal(canShareClipLink(withFeed('https://пример.рф/feed.xml')), true);
+    for (const feedUrl of [
+      'https://my_host.example.com/feed.xml',
+      'https://feeds.example.com./feed.xml',
+      'https://app.localhost/feed.xml',
+      'https://nas.home.arpa/feed.xml',
+    ]) {
+      assert.equal(canShareClipLink(withFeed(feedUrl)), false, feedUrl);
+    }
+  });
+});
+
+describe('open-episode links: review fixes', () => {
+  it('accepts only public https feeds', () => {
+    const bad = [
+      'spruce://open-episode?feed=http%3A%2F%2Ffeeds.example.com%2Frss.xml&guid=1',
+      'spruce://open-episode?feed=https%3A%2F%2F192.168.1.5%2Ffeed.xml&guid=1',
+      'spruce://open-episode?feed=https%3A%2F%2Flocalhost%2Ffeed.xml&guid=1',
+      'spruce://open-episode?feed=https%3A%2F%2Fnas.local.%2Ffeed.xml&guid=1',
+    ];
+    for (const url of bad) assert.equal(parseOpenEpisodeUrl(url), null, url);
+  });
+
+  it('prefers the subscription at the exact feed address', () => {
+    const podcasts = [
+      { id: 'slash', feedUrl: 'https://feeds.example.com/show/' },
+      { id: 'exact', feedUrl: 'https://feeds.example.com/show' },
+    ];
+    assert.equal(findPodcastByFeedUrl(podcasts, 'https://feeds.example.com/show')?.id, 'exact');
+    assert.equal(findPodcastByFeedUrl(podcasts, 'https://feeds.example.com/show/')?.id, 'slash');
+  });
+
+  it('ignores a shared time at or past the episode end', () => {
+    assert.equal(resolveLinkStartMs(754, 3_600_000), 754_000);
+    assert.equal(resolveLinkStartMs(86_399, 2_400_000), undefined);
+    assert.equal(resolveLinkStartMs(2_400, 2_400_000), undefined);
+    assert.equal(resolveLinkStartMs(754, 0), 754_000, 'an unknown length keeps the time');
+  });
+});
+
+describe('open-episode Zap request', () => {
+  it('opens the Zap sheet once, only for the episode the link armed, and only while fresh', () => {
+    const now = Date.UTC(2026, 11, 14);
+    const id = armOpenZapRequest('ep-1', now);
+    assert.equal(takeOpenZapRequest(undefined, 'ep-1', now), false);
+    assert.equal(takeOpenZapRequest('1', 'ep-1', now), false, 'a guessed id from a crafted URL');
+    assert.equal(takeOpenZapRequest(id, 'ep-2', now), false);
+    assert.equal(takeOpenZapRequest(id, 'ep-1', now + 1), true);
+    assert.equal(takeOpenZapRequest(id, 'ep-1', now + 2), false, 'used once');
+    const late = armOpenZapRequest('ep-1', now);
+    assert.equal(takeOpenZapRequest(late, 'ep-1', now + OPEN_ZAP_REQUEST_TTL_MS + 1), false);
+  });
+
+  it('wires the player and the link flow to the one-shot request', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const player = fs.readFileSync(path.join(root, 'src/app/player.tsx'), 'utf8');
+    assert.match(player, /takeOpenZapRequest\(zapReq, episode\.id\)/);
+    assert.match(player, /<BoostZapModal\s+key=\{zapSheetKey\}/);
+    assert.match(player, /if \(!effectiveValueBlock && zapModalVisible\) setZapModalVisible\(false\)/);
+    assert.doesNotMatch(player, /zapEpisodeId/);
+    const flow = fs.readFileSync(path.join(root, 'src/engine/navigation/openEpisodeFlow.ts'), 'utf8');
+    const showPlayer = flow.slice(flow.indexOf('function showPlayer('), flow.indexOf('async function playLinkedEpisode('));
+    assert.match(showPlayer, /armOpenZapRequest\(episodeId\)/);
+    const play = flow.slice(flow.indexOf('async function playLinkedEpisode('));
+    assert.ok(play.indexOf('if (!isPlayIntentCurrent(tap.intent)) return') < play.indexOf('playLibraryEpisodeAt('));
+    const dropped = play.indexOf('if (!played) return');
+    assert.ok(dropped > play.indexOf('await playing'), 'a dropped play arms nothing');
+    assert.ok(dropped < play.indexOf('showPlayer('));
   });
 });

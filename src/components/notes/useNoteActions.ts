@@ -5,7 +5,7 @@ import {
   EpisodeNote,
   exportAllNotesMarkdown,
   exportAudioClipMp3,
-  findLibraryEpisodeForNote,
+  findOwnLibraryEpisodeForNote,
   NoteAudioClip,
   NotesApiError,
   PersonalNote,
@@ -336,7 +336,7 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
   );
 
   const shareClipLink = useCallback(async (note: EpisodeNote, clip: NoteAudioClip) => {
-    const { episode, podcast } = findLibraryEpisodeForNote(note);
+    const { episode, podcast } = findOwnLibraryEpisodeForNote(note);
     const archivedEpisodes = usePineNotesStore.getState().archivedEpisodes;
     const isArchivedCopy = archivedEpisodes.some((item) => item.episodeKey === note.episodeKey);
     const message = buildShareClipMessage({ note, clip, podcast, episode, isArchivedCopy });

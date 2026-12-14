@@ -8,6 +8,8 @@ export const VIDEO_START_LEAD_SEC = 3;
 export const VIDEO_NUDGE_STEP_SEC = 10;
 export const MAX_SHOW_VIDEO_OFFSET_SEC = 3_600;
 export const MAX_NEIGHBOR_OFFSET_JUMP_SEC = 180;
+/** No episode or video runs past a day: a later timestamp is corrupt, never a real time. */
+export const MAX_VIDEO_TIMESTAMP_SEC = 86_400;
 const MIN_CHAPTER_TITLE_SIMILARITY = 0.55;
 
 export interface VideoChapterOffset {
@@ -45,14 +47,29 @@ export function clampShowVideoOffsetSec(offsetSec: number): number {
 }
 
 /**
- * Maps current audio playhead (seconds) to target video seconds:
- * uses chapter offsets around the playhead when available, otherwise the show's
- * remembered offset, minus a 3 s lead (clamped >= 0).
+ * The chapter delta (video minus audio) around the playhead, or 0 without chapters. Before
+ * the first matched chapter the first delta applies: extra audio there is most often a
+ * pre-roll the video does not have.
+ */
+function chapterDeltaSec(offsets: readonly VideoChapterOffset[], audioPos: number): number {
+  if (offsets.length === 0) return 0;
+  const sorted = [...offsets].sort((a, b) => a.audioStartSec - b.audioStartSec);
+  let active = sorted[0];
+  for (const entry of sorted) {
+    if (entry.audioStartSec <= audioPos) active = entry;
+    else break;
+  }
+  return active.videoStartSec - active.audioStartSec;
+}
+
+/**
+ * Maps the audio playhead (seconds) to the video second to open: the chapter delta around
+ * the playhead (if any), plus the listener's nudge, minus a 3 s lead (clamped >= 0).
  */
 export function mapAudioToVideoSec(params: {
   audioPositionSec: number;
   chapterOffsets?: readonly VideoChapterOffset[] | null;
-  showOffsetSec?: number;
+  nudgeSec?: number;
   leadSec?: number;
 }): number {
   const audioPos = Number.isFinite(params.audioPositionSec)
@@ -62,19 +79,38 @@ export function mapAudioToVideoSec(params: {
     params.leadSec !== undefined && Number.isFinite(params.leadSec)
       ? Math.max(0, params.leadSec)
       : VIDEO_START_LEAD_SEC;
-  const offsets = params.chapterOffsets ?? [];
-
-  let deltaSec = clampShowVideoOffsetSec(params.showOffsetSec ?? 0);
-  if (offsets.length > 0) {
-    const sorted = [...offsets].sort((a, b) => a.audioStartSec - b.audioStartSec);
-    let active = sorted[0];
-    for (const entry of sorted) {
-      if (entry.audioStartSec <= audioPos) active = entry;
-      else break;
-    }
-    deltaSec = active.videoStartSec - active.audioStartSec;
-  }
+  const deltaSec =
+    chapterDeltaSec(params.chapterOffsets ?? [], audioPos) +
+    clampShowVideoOffsetSec(params.nudgeSec ?? 0);
   return Math.max(0, Math.floor(audioPos + deltaSec - lead));
+}
+
+/**
+ * How one Watch Video launch maps time. With chapter offsets the chapters already correct
+ * the show's offset, so the nudge starts at 0 and stays with this launch; without them the
+ * nudge is the show's remembered offset, and a change is saved for the show.
+ */
+export interface VideoLaunchTiming {
+  chapterOffsets: VideoChapterOffset[];
+  nudgeSec: number;
+  savesShowOffset: boolean;
+}
+
+export function startVideoLaunchTiming(
+  chapterOffsets: readonly VideoChapterOffset[],
+  showOffsetSec: number
+): VideoLaunchTiming {
+  return chapterOffsets.length > 0
+    ? { chapterOffsets: [...chapterOffsets], nudgeSec: 0, savesShowOffset: false }
+    : { chapterOffsets: [], nudgeSec: clampShowVideoOffsetSec(showOffsetSec), savesShowOffset: true };
+}
+
+/** The launch moved by one nudge, relative to the time it opened. */
+export function nudgeVideoLaunchTiming(
+  timing: VideoLaunchTiming,
+  direction: VideoNudgeDirection
+): VideoLaunchTiming {
+  return { ...timing, nudgeSec: applyVideoNudgeOffset(timing.nudgeSec, direction) };
 }
 
 /**
@@ -131,6 +167,10 @@ function chapterTitleSimilarity(aRaw: string, bRaw: string): number {
   return (2 * shared) / (toksA.size + toksB.size);
 }
 
+function isVideoTimestamp(sec: number): boolean {
+  return Number.isFinite(sec) && sec >= 0 && sec <= MAX_VIDEO_TIMESTAMP_SEC;
+}
+
 /** Validates candidate offsets: ascending audio & video timestamps and bounded neighbor jumps. */
 export function validateVideoChapterOffsets(
   rawOffsets: readonly VideoChapterOffset[],
@@ -141,7 +181,7 @@ export function validateVideoChapterOffsets(
   for (const item of rawOffsets) {
     const audio = Math.round(item.audioStartSec);
     const video = Math.round(item.videoStartSec);
-    if (!Number.isFinite(audio) || !Number.isFinite(video) || audio < 0 || video < 0) continue;
+    if (!isVideoTimestamp(audio) || !isVideoTimestamp(video)) continue;
     if (seenVideo.has(video)) continue;
     seenVideo.add(video);
     cleaned.push({ audioStartSec: audio, videoStartSec: video });
@@ -167,9 +207,14 @@ export function matchLocalChaptersToYoutube(
     .filter((c) => Number.isFinite(c.startMs) && c.startMs >= 0 && c.title.trim())
     .sort((a, b) => a.startMs - b.startMs);
 
+  // The match walks both lists forward in time, so both must be in time order.
+  const sortedYt = ytChapters
+    .filter((c) => isVideoTimestamp(c.startSec) && c.title.trim())
+    .sort((a, b) => a.startSec - b.startSec);
+
   const candidates: VideoChapterOffset[] = [];
   let minRssIdx = 0;
-  for (const yt of ytChapters) {
+  for (const yt of sortedYt) {
     let bestIdx = -1;
     let bestScore = 0;
     for (let i = minRssIdx; i < sortedRss.length; i += 1) {
@@ -187,6 +232,6 @@ export function matchLocalChaptersToYoutube(
       minRssIdx = bestIdx + 1;
     }
   }
-  const minRequired = Math.max(2, Math.ceil(ytChapters.length / 2));
+  const minRequired = Math.max(2, Math.ceil(sortedYt.length / 2));
   return validateVideoChapterOffsets(candidates, minRequired);
 }

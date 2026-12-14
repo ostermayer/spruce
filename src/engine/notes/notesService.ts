@@ -270,6 +270,20 @@ export function findLibraryEpisodeForNote(
 }
 
 /**
+ * The note's own subscription and that show's episode of the note, never a show that only
+ * shares its audio address: what a Share Link may take a feed, guid or recipients from.
+ */
+export function findOwnLibraryEpisodeForNote(
+  note: EpisodeNote,
+  resolve: LibraryNoteResolver = currentLibraryResolver()
+): {
+  episode?: Episode;
+  podcast?: Podcast;
+} {
+  return resolve.ownSubscription(note);
+}
+
+/**
  * Returns the user's saved on-device bookmarks for an `EpisodeNote` (strictly local!).
  */
 export function getBookmarksForNote(note: EpisodeNote): EpisodeBookmark[] {
@@ -461,6 +475,19 @@ async function playNoteEpisode(
   return (
     isPlayIntentCurrent(mark) && usePineStore.getState().playback.currentEpisodeId === episodeId
   );
+}
+
+/**
+ * Plays a library episode at `startMs` for a listener tap that waited on a slow step (a
+ * shared clip link's feed refresh): the current episode seeks in place and keeps its queue,
+ * as a Notes tap does. False when a newer play or listener action took over.
+ */
+export function playLibraryEpisodeAt(
+  episodeId: string,
+  startMs: number | undefined,
+  tapIntent: PlayIntentMark
+): Promise<boolean> {
+  return playNoteEpisode(episodeId, startMs, undefined, tapIntent);
 }
 
 /**

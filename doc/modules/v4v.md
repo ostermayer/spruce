@@ -18,9 +18,9 @@ Product rule (ADR-019): a hand-off to a wallet is never taken as payment. A reci
 | `BOOSTAGRAM_TLV_KEY` | `7629169`, the Podcasting 2.0 boostagram TLV record |
 | `DEFAULT_ZAP_PRESET_SATS` | `[100, 500, 1000, 2500, 5000, 10000]` |
 | `LIGHTNING_WALLETS` | Default (`lightning:`), Phoenix, Zeus, Alby Go, Primal, Breez, Wallet of Satoshi, Strike, BlueWallet |
-| `isValidLnAddress`, `isValidNodeAddress`, `isValidBolt11` | Input checks |
+| `isValidLnAddress`, `isValidNodeAddress`, `isValidBolt11` | Input checks. A Lightning address host and every LNURL URL host must pass `isPublicHostname` (`utils/publicHost.ts`), the rule the server and the clip page share (Punycode TLDs accepted; IP literals, a trailing dot, `localhost`, `.local`, `.internal`, `home.arpa` refused) |
 | `decodeBolt11AmountMsat(bolt11)`, `decodeBolt11ExpiresAtMs(bolt11)` | Read the invoice amount (with `BigInt`) and expiry, so the app can check the invoice and know when it can no longer be paid |
-| `parseValueBlockFromNode(node)` | Parses `<podcast:value type="lightning">` and `<podcast:valueRecipient>` from parsed XML |
+| `parseValueBlockFromNode(node)` | Parses `<podcast:value type="lightning">` and `<podcast:valueRecipient>` from parsed XML. A recipient record on the Boostagram key `7629169` is dropped: the Boostagram wins (also in `buildKeysendFallbackInfo`, for blocks stored before) |
 | `parseValueBlockFromPodcastIndexJson(value)` | Parses the Podcast Index `value` object |
 | `resolveEffectiveValueBlock(episodeValue, podcastValue)` | The episode block wins when it has recipients |
 | `calculateValueSplits(valueBlock, totalSats)` | Fee recipients first, then the rest by split, rounded with the largest-remainder method so the parts add up to `totalSats` |

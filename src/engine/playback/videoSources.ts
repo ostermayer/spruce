@@ -6,6 +6,7 @@
  */
 
 import { Episode, EpisodeContentLink } from '../../models/types';
+import { stableId } from '../utils/formatters';
 
 export type VideoSourceKind = 'rss_video' | 'youtube' | 'spotify';
 
@@ -47,7 +48,13 @@ const TRAILING_PUNCT_RE = /[.,;:!?]+$/;
 const MAX_SHOW_NOTES_SCAN_CHARS = 65_536;
 const MAX_MEMO_ENTRIES = 32;
 
-const showNotesMemo = new Map<string, EpisodeVideoSource[]>();
+interface ShowNotesMemoEntry {
+  html: string;
+  plain: string;
+  sources: EpisodeVideoSource[];
+}
+
+const showNotesMemo = new Map<string, ShowNotesMemoEntry>();
 
 export function isValidYoutubeVideoId(id: string | undefined | null): id is string {
   return typeof id === 'string' && YOUTUBE_VIDEO_ID_RE.test(id);
@@ -167,9 +174,11 @@ export function extractVideoLinksFromShowNotes(
   const html = descriptionHtml ?? '';
   const plain = description ?? '';
   if (!html && !plain) return [];
-  const memoKey = `${html.length}:${plain.length}:${html.slice(0, 64)}:${plain.slice(0, 64)}:${html.slice(-64)}:${plain.slice(-64)}`;
+  // Keyed by a hash of the whole text, and a hit counts only for the same text: templated
+  // notes that differ only in the middle (each episode's own video) never share links.
+  const memoKey = stableId('notes', `${html}\u0000${plain}`);
   const cached = showNotesMemo.get(memoKey);
-  if (cached) return cached;
+  if (cached && cached.html === html && cached.plain === plain) return cached.sources;
 
   const rawUrls = [...collectRawUrls(html), ...collectRawUrls(plain)];
   const yt: EpisodeVideoSource[] = [];
@@ -184,7 +193,7 @@ export function extractVideoLinksFromShowNotes(
     const oldest = showNotesMemo.keys().next().value;
     if (oldest !== undefined) showNotesMemo.delete(oldest);
   }
-  showNotesMemo.set(memoKey, result);
+  showNotesMemo.set(memoKey, { html, plain, sources: result });
   return result;
 }
 
@@ -225,22 +234,34 @@ export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): Episo
   return dedupeSources(out);
 }
 
-/** Picks the best video source to open from the player's Watch Video action, or null. */
+/**
+ * Picks the video source the player's Watch Video action opens, or null: the RSS stream
+ * (unless it is playing), else the first external link in `findEpisodeVideoSources` order.
+ * That order keeps the feed's own content links above show-notes links, so an old interview
+ * mentioned in the notes never wins over the episode's declared video on another platform.
+ */
 export function pickPrimaryVideoSource(
   episode: EpisodeVideoSourceInput,
   currentlyPlayingVideo = false
 ): EpisodeVideoSource | null {
-  const sources = findEpisodeVideoSources(episode);
-  if (sources.length === 0) return null;
+  return pickPrimaryFromSources(findEpisodeVideoSources(episode), currentlyPlayingVideo);
+}
+
+/** `pickPrimaryVideoSource` over sources already found (`findEpisodeVideoSources` order). */
+export function pickPrimaryFromSources(
+  sources: readonly EpisodeVideoSource[],
+  currentlyPlayingVideo = false
+): EpisodeVideoSource | null {
   if (!currentlyPlayingVideo) {
     const rss = sources.find((s) => s.kind === 'rss_video');
     if (rss) return rss;
   }
-  return (
-    sources.find((s) => s.kind === 'youtube') ??
-    sources.find((s) => s.kind === 'spotify') ??
-    null
-  );
+  return sources.find((s) => s.kind !== 'rss_video') ?? null;
+}
+
+/** The canonical source for a YouTube video id (one the server found), or null if invalid. */
+export function youtubeVideoSource(videoId: string): EpisodeVideoSource | null {
+  return classifyExternalVideoUrl(`https://youtu.be/${videoId}`);
 }
 
 /** Builds a timestamped YouTube (`youtu.be/<id>?t=<sec>`) or Spotify episode URL. */

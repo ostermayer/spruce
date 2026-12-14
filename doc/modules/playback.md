@@ -316,6 +316,14 @@ The status listener in `usePineStore.ts`:
 - detects pauses and resumes made outside the app (`classifyExternalTransition`) and applies Resume-Back;
 - on a stream error, asks `archiveRecoveryKey` (see [notes.md](notes.md)) whether to retry once with an Archive Mode link.
 
+## Watch Video (`videoSources.ts`, `videoTimeMap.ts`, `videoAlignClient.ts`, `videoLookup.ts`, pure; `components/useWatchVideoAction.ts`)
+
+- `findEpisodeVideoSources` reads RSS video alternates and YouTube / Spotify links (content links before show notes, YouTube before Spotify within a tier). The show-notes memo is keyed by a hash of the notes and hit only for identical text.
+- `planWatchVideo`: RSS video switches the stream in Spruce; a local YouTube link opens with server alignment; with no YouTube link and a public episode the server finds the video (`discover`), else a Spotify link opens as is.
+- `canRequestVideoAlignment` sends `{ episodeKey, feedUrl, guid }` only for public https feeds on a public host, with no media tokens, not private, imported, restored or Archive, and with a feed GUID (`isFeedEpisodeGuid`). `createVideoLookup` keeps found alignments, keeps a miss one day (`NEGATIVE_ALIGN_TTL_MS`), and never keeps a pending or failed answer. After a fresh miss the menu hides a `discover`-only item.
+- Timing: `startVideoLaunchTiming` uses chapter offsets when they align, else the show's saved offset. The nudge bar moves the video relative to the opened time and reopens with the same offsets; only a show without aligned chapters saves the nudge as its offset. Offsets past a day are refused (`MAX_VIDEO_TIMESTAMP_SEC`).
+- A tap claims a launch (`beginLaunch`) before any wait; it opens only while no newer tap or episode change replaced it and the same episode still plays.
+
 ## Edge cases
 
 - `AUDIO_MAX_SPEED` is 2.0 and `VIDEO_MAX_SPEED` is 3.0 (`src/models/types.ts`). `clampSpeedForMediaType` applies the cap. A video speed above 2x also changes the audio default to 2.0 (E56, open decision).

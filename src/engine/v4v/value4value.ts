@@ -15,6 +15,7 @@
  *  - Keysend node fallback URI + copyable Boostagram TLV payload
  */
 
+import { isPublicHostname } from '../utils/publicHost';
 import lightningWalletsConfig from './lightningWallets.json';
 
 export type ValueRecipientType = 'node' | 'lnaddress';
@@ -108,6 +109,18 @@ export interface KeysendFallbackInfo {
 
 export const BOOSTAGRAM_TLV_KEY = 7629169 as const;
 
+/**
+ * A recipient's custom record, unless it sits on the Boostagram key: there the Boostagram
+ * wins and the record is dropped (a feed must not replace the listener's message and amount).
+ */
+function recipientCustomRecord(customKey?: string, customValue?: string): Pick<ValueRecipient, 'customKey' | 'customValue'> {
+  if (customKey?.trim() === String(BOOSTAGRAM_TLV_KEY)) return {};
+  return {
+    ...(customKey ? { customKey } : {}),
+    ...(customValue ? { customValue } : {}),
+  };
+}
+
 export const DEFAULT_ZAP_PRESET_SATS = [100, 500, 1000, 2500, 5000, 10000] as const;
 
 const rawWalletEntries = lightningWalletsConfig.wallets as readonly WalletConfigEntry[];
@@ -160,7 +173,6 @@ const MAX_LNURL_RESPONSE_BYTES = 512 * 1024; // 512 KB guard
 
 const LN_ADDRESS_BASIC_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const LN_USER_SAFE_RE = /^[a-zA-Z0-9._+-]{1,128}$/;
-const PUBLIC_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const NODE_PUBKEY_HEX_RE = /^[0-9a-fA-F]{66}$/;
 const BECH32_LNURL_RE = /^lnurl1[02-9ac-hj-np-z]{6,}$/i;
 // Strict BOLT #11 HRP + Bech32 data charset (excludes 1, b, i, o in data part)
@@ -272,8 +284,10 @@ function normalizeRecipient(fields: {
 
   const rawName = parseOptionalStringField(fields.name);
   const name = rawName || (recipientTypeRaw === 'lnaddress' ? address : 'Creator');
-  const customKey = parseOptionalStringField(fields.customKey);
-  const customValue = parseOptionalStringField(fields.customValue);
+  const record = recipientCustomRecord(
+    parseOptionalStringField(fields.customKey),
+    parseOptionalStringField(fields.customValue)
+  );
   const fee = parseFeeFlag(fields.fee) ? true : undefined;
 
   return {
@@ -281,28 +295,9 @@ function normalizeRecipient(fields: {
     type: recipientTypeRaw,
     address,
     split,
-    ...(customKey ? { customKey } : {}),
-    ...(customValue ? { customValue } : {}),
+    ...record,
     ...(fee ? { fee } : {}),
   };
-}
-
-function isDisallowedHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower.endsWith('.home.arpa')
-  ) {
-    return true;
-  }
-  // Disallow raw IPv4 / IPv6 literals for clearnet HTTPS LNURL endpoints
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lower) || lower.includes(':')) {
-    return true;
-  }
-  return !PUBLIC_HOSTNAME_RE.test(lower);
 }
 
 function isSafePublicHttpsUrl(rawUrl: string): boolean {
@@ -310,7 +305,7 @@ function isSafePublicHttpsUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    if (isDisallowedHostname(parsed.hostname)) return false;
+    if (!isPublicHostname(parsed.hostname)) return false;
     return true;
   } catch {
     return false;
@@ -328,7 +323,7 @@ export function isValidLnAddress(address: string): boolean {
   const [user, host] = parts;
   if (!user || !host) return false;
   if (user === '.' || user === '..' || !LN_USER_SAFE_RE.test(user)) return false;
-  if (isDisallowedHostname(host)) return false;
+  if (!isPublicHostname(host)) return false;
   return true;
 }
 
@@ -1085,16 +1080,18 @@ export function buildKeysendFallbackInfo(
     zeusDeepLinkUrl = `zeusln:lightning:${pubkey}`;
   }
 
+  // A block stored before feeds dropped such records may still carry one on the Boostagram key.
+  const record = recipientCustomRecord(recipient.customKey, recipient.customValue);
   const lines: string[] = [
     `Recipient: ${recipient.name}`,
     `Amount: ${formatSats(cleanSats)} sats`,
     isBech32Lnurl ? `LNURL: ${address}` : `Node Pubkey: ${pubkey}`,
   ];
-  if (recipient.customKey) {
-    lines.push(`Custom Key: ${recipient.customKey}`);
+  if (record.customKey) {
+    lines.push(`Custom Key: ${record.customKey}`);
   }
-  if (recipient.customValue) {
-    lines.push(`Custom Value: ${recipient.customValue}`);
+  if (record.customValue) {
+    lines.push(`Custom Value: ${record.customValue}`);
   }
   lines.push(`Boostagram TLV (${BOOSTAGRAM_TLV_KEY}): ${boostagramJson}`);
 
@@ -1103,8 +1100,7 @@ export function buildKeysendFallbackInfo(
     zeusDeepLinkUrl,
     pubkey,
     sats: cleanSats,
-    ...(recipient.customKey ? { customKey: recipient.customKey } : {}),
-    ...(recipient.customValue ? { customValue: recipient.customValue } : {}),
+    ...record,
     boostagramTlvKey: BOOSTAGRAM_TLV_KEY,
     boostagramJson,
     copyText: lines.join('\n'),

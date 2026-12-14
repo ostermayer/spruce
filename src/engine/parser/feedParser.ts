@@ -25,6 +25,9 @@ import {
   stripHtmlToText,
 } from '../utils/formatters';
 import { parseValueBlockFromNode } from '../v4v/value4value';
+import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
+
+export { deriveFallbackGuid } from './episodeGuid';
 
 export interface ParsedFeedResult {
   podcast: Podcast;
@@ -387,17 +390,27 @@ function collectMediaCandidates(
 
 const MAX_CONTENT_LINKS_PER_EPISODE = 10;
 
+const MP4_PRIORITY = 3;
+const HLS_PRIORITY = 2;
+const OTHER_VIDEO_PRIORITY = 1;
+const HLS_MIME_TYPES = new Set(['application/x-mpegurl', 'application/vnd.apple.mpegurl']);
+const MP4_EXTENSIONS = new Set(['mp4', 'm4v']);
+const OTHER_VIDEO_EXTENSIONS = new Set(['webm', 'mkv', 'mov', 'avi', 'ogv']);
+const VIDEO_URL_EXTENSION_RE = /\.([a-z0-9]{2,5})(?:[?#]|$)/i;
+
+/**
+ * Ranks an alternate video: MP4, then HLS, then anything else. A recognized file extension
+ * wins over the type, since an untyped candidate's type is only a guess (`collectMediaCandidates`
+ * calls any untyped video `video/mp4`, a WebM file included).
+ */
 function videoFormatPriority(candidate: MediaCandidate): number {
-  const mime = candidate.mimeType.toLowerCase();
-  if (mime === 'video/mp4' || /\.mp4(\?|$)/i.test(candidate.url)) return 3;
-  if (
-    mime === 'application/x-mpegurl' ||
-    mime === 'application/vnd.apple.mpegurl' ||
-    /\.m3u8(\?|$)/i.test(candidate.url)
-  ) {
-    return 2;
-  }
-  return 1;
+  const extension = VIDEO_URL_EXTENSION_RE.exec(candidate.url)?.[1]?.toLowerCase();
+  if (extension && MP4_EXTENSIONS.has(extension)) return MP4_PRIORITY;
+  if (extension === 'm3u8') return HLS_PRIORITY;
+  if (extension && OTHER_VIDEO_EXTENSIONS.has(extension)) return OTHER_VIDEO_PRIORITY;
+  const mime = candidate.mimeType.split(';')[0].trim().toLowerCase();
+  if (mime === 'video/mp4') return MP4_PRIORITY;
+  return HLS_MIME_TYPES.has(mime) ? HLS_PRIORITY : OTHER_VIDEO_PRIORITY;
 }
 
 /**
@@ -801,14 +814,6 @@ function countItemLinks(items: unknown[]): Map<string, number> {
   return counts;
 }
 
-function stripFragment(url: string): string {
-  return url.split('#')[0];
-}
-
-function stripQueryAndFragment(url: string): string {
-  return stripFragment(url).split('?')[0];
-}
-
 function countMediaPaths(mediaUrls: string[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const url of mediaUrls) {
@@ -816,29 +821,6 @@ function countMediaPaths(mediaUrls: string[]): Map<string, number> {
     if (mediaPath) counts.set(mediaPath, (counts.get(mediaPath) ?? 0) + 1);
   }
   return counts;
-}
-
-/**
- * GUID for an item that has none. A GUID already stored for the same media URL always
- * wins. Media URLs often carry rotating tokens, so they come last and without the query,
- * unless other items share that path (`download.php?id=1`): then the query tells the
- * episodes apart. A link counts only when it is unique.
- */
-export function deriveFallbackGuid(params: {
-  link: string;
-  title: string;
-  pubDate: number;
-  mediaUrl: string;
-  mediaPathIsShared?: boolean;
-  guidByMediaUrl?: ReadonlyMap<string, string>;
-}): string {
-  const stored = params.guidByMediaUrl?.get(params.mediaUrl);
-  if (stored) return stored;
-  if (params.link) return params.link;
-  if (params.pubDate > 0) return stableId('guid', `${params.title}|${params.pubDate}`);
-  return params.mediaPathIsShared
-    ? stripFragment(params.mediaUrl)
-    : stripQueryAndFragment(params.mediaUrl);
 }
 
 function readNewFeedUrl(channel: Record<string, unknown>, feedUrl: string): string | undefined {

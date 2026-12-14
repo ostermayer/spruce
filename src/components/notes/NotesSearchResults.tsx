@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import {
   EpisodeNote,
   findLibraryEpisodeForNote,
+  findOwnLibraryEpisodeForNote,
   formatTimestampSec,
   HybridSearchResult,
   NoteAudioClip,
@@ -150,8 +151,9 @@ export function NotesSearchResults({
         const storedSpruce = notesByKey[note.episodeKey];
         const hasTranscript = Boolean(storedSpruce && storedSpruce.transcript.length > 0);
         const hasMediaUrl = Boolean(note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl.trim()));
-        const libraryMatch = findLibraryEpisodeForNote(note);
-        const hasLibraryEpisode = Boolean(libraryMatch.episode);
+        const hasLibraryEpisode = Boolean(findLibraryEpisodeForNote(note).episode);
+        // Share Link reads only the note's own subscription, never a show sharing its audio.
+        const ownLibrary = findOwnLibraryEpisodeForNote(note);
         const isArchivedCopy = archivedKeys.has(note.episodeKey);
         const canPlayOrDownload = hasMediaUrl || hasLibraryEpisode;
         return (
@@ -276,8 +278,8 @@ export function NotesSearchResults({
                         canShareClipLink({
                           note,
                           clip,
-                          podcast: libraryMatch.podcast,
-                          episode: libraryMatch.episode,
+                          podcast: ownLibrary.podcast,
+                          episode: ownLibrary.episode,
                           isArchivedCopy,
                         }) ? (
                           <TouchableOpacity

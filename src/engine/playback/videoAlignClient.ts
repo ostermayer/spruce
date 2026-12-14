@@ -1,17 +1,22 @@
 /**
  * Privacy-gated client and on-device cache helpers for `POST /api/notes/video/align`.
- * Pure and dependency-free (zero React Native / Expo imports) so every privacy boundary
- * and fallback path stays unit-testable in Node.
+ * The server finds an episode's video itself from its public feed, so a request names the
+ * episode by `feedUrl` + `guid` (they must hash to `episodeKey`) and may propose the video
+ * a local link names. Pure and dependency-free (zero React Native / Expo imports) so every
+ * privacy boundary and fallback path stays unit-testable in Node.
  */
 
 import { Episode, Podcast } from '../../models/types';
-import { classifyFeedPrivacy, FeedAuthSettings } from '../discovery/feedPrivacy';
+import { FeedAuthSettings } from '../discovery/feedPrivacy';
 import { isRestoredCopy } from '../notes/archiveIdentity';
 import { isArchivePlaybackEpisode } from '../notes/archivePlayback';
-import { computeEpisodeKey, getNotesApiUrl } from '../notes/notesModel';
+import { computeEpisodeKey, getNotesApiUrl, isPrivateEpisodeForNotes } from '../notes/notesModel';
+import { isFeedEpisodeGuid } from '../parser/episodeGuid';
+import { isPublicHostname } from '../utils/publicHost';
 import { isValidYoutubeVideoId } from './videoSources';
 import {
   clampShowVideoOffsetSec,
+  MAX_VIDEO_TIMESTAMP_SEC,
   validateVideoChapterOffsets,
   VideoChapterOffset,
   YoutubeChapterLike,
@@ -19,16 +24,39 @@ import {
 
 export const VIDEO_ALIGN_TIMEOUT_MS = 3_500;
 export const MAX_CACHED_ALIGN_ENTRIES = 200;
+/**
+ * How long the device keeps a miss (no video found, or no alignment yet) before asking
+ * again: the server may find the video, or align it once a transcript exists, later.
+ */
+export const NEGATIVE_ALIGN_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SERVER_ITEMS = 80;
+const MAX_CHAPTER_TITLE_CHARS = 160;
+const EPISODE_KEY_RE = /^[a-f0-9]{64}$/;
+// The server refuses a feed or guid it cannot read as the episode's: no point retrying.
+const BAD_REQUEST_STATUS = 400;
+
+/** What names the episode to the server; `videoId` only when a local link proposes one. */
+export interface VideoAlignRequest {
+  episodeKey: string;
+  feedUrl: string;
+  guid: string;
+  videoId?: string;
+}
 
 export interface VideoAlignmentResult {
   available: boolean;
+  /** The video the server found (or confirmed), when it found one. */
+  videoId?: string;
   offsets: VideoChapterOffset[];
   youtubeChapters: YoutubeChapterLike[];
+  /** The server is still working: ask again later, and never cache this answer. */
+  pending?: boolean;
   transientFailure?: boolean;
 }
 
 export interface CachedVideoAlignmentEntry {
   available: boolean;
+  videoId?: string;
   offsets: VideoChapterOffset[];
   youtubeChapters: YoutubeChapterLike[];
   cachedAt: number;
@@ -38,49 +66,76 @@ export type VideoAlignCacheMap = Record<string, CachedVideoAlignmentEntry>;
 export type ShowVideoOffsetsMap = Record<string, number>;
 
 export interface VideoAlignEligibilityInput {
-  episode?: Pick<Episode, 'id' | 'podcastId' | 'guid' | 'mediaUrl'> | null;
+  episode?:
+    | (Pick<Episode, 'id' | 'podcastId' | 'guid' | 'mediaUrl'> & Partial<Pick<Episode, 'pubDate'>>)
+    | null;
   podcast?: (Pick<Podcast, 'feedUrl' | 'isImportedMedia'> & { settings?: FeedAuthSettings }) | null;
+  /** A local link's video; when given it must be a valid YouTube id. */
   videoId?: string | null;
 }
 
 export type VideoAlignEligibility =
-  | { allowed: true; episodeKey: string; videoId: string }
+  | ({ allowed: true } & VideoAlignRequest)
   | { allowed: false };
 
-/**
- * Strict privacy gate for `POST /api/notes/video/align`:
- * only public, non-imported, non-archived-copy podcast episodes with a valid YouTube ID
- * may query the server. Private/authenticated feeds and local files never leave the device.
- */
-export function canRequestVideoAlignment(
-  input: VideoAlignEligibilityInput
-): VideoAlignEligibility {
-  const { episode, podcast, videoId } = input;
-  if (!episode || !podcast || podcast.isImportedMedia) return { allowed: false };
-  if (isRestoredCopy(episode) || isArchivePlaybackEpisode(episode)) return { allowed: false };
-  if (classifyFeedPrivacy(podcast.feedUrl, podcast.settings) !== null) return { allowed: false };
-  if (!isValidYoutubeVideoId(videoId)) return { allowed: false };
-  const episodeKey = computeEpisodeKey({
-    feedUrl: podcast.feedUrl,
-    guid: episode.guid || episode.id,
-    mediaUrl: episode.mediaUrl,
-  });
-  return { allowed: true, episodeKey, videoId };
+function hasPublicFeedHost(feedUrl: string): boolean {
+  try {
+    return isPublicHostname(new URL(feedUrl).hostname);
+  } catch {
+    return false;
+  }
 }
 
-export function videoAlignCacheKey(episodeKey: string, videoId: string): string {
-  return `${episodeKey}:${videoId}`;
+/** True when the episode's data must stay on the device (the Notes privacy rules, and more). */
+function isPrivateForAlignment(
+  episode: NonNullable<VideoAlignEligibilityInput['episode']>,
+  podcast: NonNullable<VideoAlignEligibilityInput['podcast']>
+): boolean {
+  if (podcast.isImportedMedia || isRestoredCopy(episode) || isArchivePlaybackEpisode(episode)) {
+    return true;
+  }
+  const feedUrl = podcast.feedUrl.trim();
+  if (!hasPublicFeedHost(feedUrl)) return true;
+  return isPrivateEpisodeForNotes({
+    feedUrl,
+    mediaUrl: episode.mediaUrl,
+    username: podcast.settings?.username,
+    hasPassword: podcast.settings?.hasPassword,
+    isImportedMedia: podcast.isImportedMedia,
+  });
+}
+
+/**
+ * Strict privacy gate for `POST /api/notes/video/align`: only a public episode of a public
+ * feed on the internet, with its feed's own guid (the server finds the item by it), may
+ * query the server. Private, authenticated, local-network and imported episodes, Archive
+ * copies and token-carrying audio never leave the device.
+ */
+export function canRequestVideoAlignment(input: VideoAlignEligibilityInput): VideoAlignEligibility {
+  const { episode, podcast, videoId } = input;
+  if (!episode || !podcast || isPrivateForAlignment(episode, podcast)) return { allowed: false };
+  if (!isFeedEpisodeGuid(episode)) return { allowed: false };
+  if (videoId != null && !isValidYoutubeVideoId(videoId)) return { allowed: false };
+  const feedUrl = podcast.feedUrl.trim();
+  const guid = episode.guid.trim();
+  const episodeKey = computeEpisodeKey({ feedUrl, guid });
+  return { allowed: true, episodeKey, feedUrl, guid, ...(videoId ? { videoId } : {}) };
+}
+
+/** The device cache's key: the episode and the proposed video, or `auto` for the server's pick. */
+export function videoAlignCacheKey(episodeKey: string, videoId?: string): string {
+  return `${episodeKey}:${videoId ?? 'auto'}`;
 }
 
 function sanitizeYoutubeChapters(raw: unknown): YoutubeChapterLike[] {
   if (!Array.isArray(raw)) return [];
   const out: YoutubeChapterLike[] = [];
-  for (const item of raw.slice(0, 80)) {
+  for (const item of raw.slice(0, MAX_SERVER_ITEMS)) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     const startSec = Math.round(Number(obj.startSec));
-    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, 160) : '';
-    if (Number.isFinite(startSec) && startSec >= 0 && startSec <= 86_400 && title) {
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, MAX_CHAPTER_TITLE_CHARS) : '';
+    if (Number.isFinite(startSec) && startSec >= 0 && startSec <= MAX_VIDEO_TIMESTAMP_SEC && title) {
       out.push({ startSec, title });
     }
   }
@@ -90,7 +145,7 @@ function sanitizeYoutubeChapters(raw: unknown): YoutubeChapterLike[] {
 function sanitizeServerOffsets(raw: unknown): VideoChapterOffset[] {
   if (!Array.isArray(raw)) return [];
   const parsed: VideoChapterOffset[] = [];
-  for (const item of raw.slice(0, 80)) {
+  for (const item of raw.slice(0, MAX_SERVER_ITEMS)) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     parsed.push({
@@ -101,43 +156,67 @@ function sanitizeServerOffsets(raw: unknown): VideoChapterOffset[] {
   return validateVideoChapterOffsets(parsed, 2);
 }
 
+function validVideoIdOrUndefined(raw: unknown): string | undefined {
+  return typeof raw === 'string' && isValidYoutubeVideoId(raw) ? raw : undefined;
+}
+
+const NO_ALIGNMENT: VideoAlignmentResult = { available: false, offsets: [], youtubeChapters: [] };
+
+/** The server's answer, checked: offsets count only for the video the request proposed. */
+function readAlignmentAnswer(body: Record<string, unknown>, proposedVideoId?: string): VideoAlignmentResult {
+  const videoId = validVideoIdOrUndefined(body.videoId);
+  if (proposedVideoId && videoId && videoId !== proposedVideoId) return NO_ALIGNMENT;
+  const offsets = body.available === true ? sanitizeServerOffsets(body.offsets) : [];
+  return {
+    available: offsets.length >= 2,
+    ...(videoId ? { videoId } : {}),
+    offsets,
+    youtubeChapters: sanitizeYoutubeChapters(body.youtubeChapters),
+    ...(body.pending === true ? { pending: true } : {}),
+  };
+}
+
+function isValidAlignRequest(request: VideoAlignRequest): boolean {
+  if (!EPISODE_KEY_RE.test(request.episodeKey) || !request.feedUrl || !request.guid) return false;
+  return request.videoId === undefined || isValidYoutubeVideoId(request.videoId);
+}
+
 /** Calls `POST /api/notes/video/align` with a short deadline and silent fallback on any failure. */
-export async function fetchVideoAlignment(params: {
-  episodeKey: string;
-  videoId: string;
-  apiBaseUrl?: string;
-  fetchImpl?: typeof fetch;
-  timeoutMs?: number;
-}): Promise<VideoAlignmentResult> {
-  if (!isValidYoutubeVideoId(params.videoId) || !/^[a-f0-9]{64}$/.test(params.episodeKey)) {
-    return { available: false, offsets: [], youtubeChapters: [] };
-  }
+export async function fetchVideoAlignment(
+  params: VideoAlignRequest & { apiBaseUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number }
+): Promise<VideoAlignmentResult> {
+  const { episodeKey, feedUrl, guid, videoId } = params;
+  if (!isValidAlignRequest(params)) return NO_ALIGNMENT;
   const doFetch = params.fetchImpl ?? fetch;
-  const base = getNotesApiUrl(params.apiBaseUrl);
   const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(),
-    params.timeoutMs ?? VIDEO_ALIGN_TIMEOUT_MS
-  );
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? VIDEO_ALIGN_TIMEOUT_MS);
   try {
-    const res = await doFetch(`${base}/video/align`, {
+    const res = await doFetch(`${getNotesApiUrl(params.apiBaseUrl)}/video/align`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ episodeKey: params.episodeKey, videoId: params.videoId }),
+      body: JSON.stringify({ episodeKey, feedUrl, guid, ...(videoId ? { videoId } : {}) }),
       signal: controller.signal,
     });
-    if (!res.ok) {
-      return { available: false, offsets: [], youtubeChapters: [], transientFailure: true };
-    }
-    const body = (await res.json()) as Record<string, unknown>;
-    const youtubeChapters = sanitizeYoutubeChapters(body.youtubeChapters);
-    const offsets = body.available === true ? sanitizeServerOffsets(body.offsets) : [];
-    return { available: offsets.length >= 2, offsets, youtubeChapters };
+    if (res.status === BAD_REQUEST_STATUS) return NO_ALIGNMENT;
+    if (!res.ok) return { ...NO_ALIGNMENT, transientFailure: true };
+    return readAlignmentAnswer((await res.json()) as Record<string, unknown>, videoId);
   } catch {
-    return { available: false, offsets: [], youtubeChapters: [], transientFailure: true };
+    return { ...NO_ALIGNMENT, transientFailure: true };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** A pending or failed answer is asked again next time; anything else is kept. */
+export function isCacheableAlignment(result: VideoAlignmentResult): boolean {
+  return !result.pending && !result.transientFailure;
+}
+
+/** An alignment is kept; a miss only for `NEGATIVE_ALIGN_TTL_MS` (and never from the future). */
+export function isFreshAlignEntry(entry: CachedVideoAlignmentEntry, now: number): boolean {
+  if (entry.available) return true;
+  const age = now - entry.cachedAt;
+  return age >= 0 && age < NEGATIVE_ALIGN_TTL_MS;
 }
 
 export function parseStoredShowVideoOffsets(raw: unknown): ShowVideoOffsetsMap {
@@ -152,16 +231,24 @@ export function parseStoredShowVideoOffsets(raw: unknown): ShowVideoOffsetsMap {
   return out;
 }
 
+function parseStoredEntry(obj: Record<string, unknown>): CachedVideoAlignmentEntry {
+  const offsets = sanitizeServerOffsets(obj.offsets);
+  const videoId = validVideoIdOrUndefined(obj.videoId);
+  return {
+    available: obj.available === true && offsets.length >= 2,
+    ...(videoId ? { videoId } : {}),
+    offsets,
+    youtubeChapters: sanitizeYoutubeChapters(obj.youtubeChapters),
+    cachedAt: typeof obj.cachedAt === 'number' && Number.isFinite(obj.cachedAt) ? obj.cachedAt : 0,
+  };
+}
+
 export function parseStoredVideoAlignCache(raw: unknown): VideoAlignCacheMap {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: VideoAlignCacheMap = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
-    const obj = val as Record<string, unknown>;
-    const offsets = sanitizeServerOffsets(obj.offsets);
-    const youtubeChapters = sanitizeYoutubeChapters(obj.youtubeChapters);
-    const cachedAt = typeof obj.cachedAt === 'number' && Number.isFinite(obj.cachedAt) ? obj.cachedAt : 0;
-    out[key] = { available: obj.available === true && offsets.length >= 2, offsets, youtubeChapters, cachedAt };
+    out[key] = parseStoredEntry(val as Record<string, unknown>);
   }
   return pruneVideoAlignCache(out);
 }

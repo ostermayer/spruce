@@ -16,6 +16,7 @@ import {
   formatSats,
   isLnurlVerifySettled,
   isValidBolt11,
+  isValidLnAddress,
   parseValueBlockFromNode,
   parseValueBlockFromPodcastIndexJson,
   requestLnurlPayInvoice,
@@ -47,6 +48,7 @@ import {
   formatCountdown,
   formatSatsAmount,
 } from '../v4v/lightningPayment';
+import { SHARED_PUBLIC_HOST_CASES } from './fixtures/publicHostCases';
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -1137,6 +1139,45 @@ describe('V4V zap progress: settlement polling (UI-02)', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe('V4V review fixes: one hostname rule and the Boostagram record', () => {
+  it('checks Lightning address hosts with the server and clip page rule', () => {
+    for (const [host, expected] of SHARED_PUBLIC_HOST_CASES) {
+      assert.equal(isValidLnAddress(`alice@${host}`), expected, host);
+    }
+  });
+
+  it('drops a recipient record on the Boostagram key when parsing a feed', () => {
+    const xml = `
+      <rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+        <channel>
+          <podcast:value type="lightning" method="keysend">
+            <podcast:valueRecipient name="Host" type="node" address="${VALID_PUBKEY_A}" customKey="7629169" customValue="hijack" split="100" />
+          </podcast:value>
+        </channel>
+      </rss>`;
+    const parsed = xmlParser.parse(xml) as { rss: { channel: Record<string, unknown> } };
+    const recipient = parseValueBlockFromNode(parsed.rss.channel)?.recipients[0];
+    assert.ok(recipient);
+    assert.equal(recipient.customKey, undefined);
+    assert.equal(recipient.customValue, undefined);
+  });
+
+  it('keeps the Boostagram over a stored recipient record on its key in the keysend details', () => {
+    const boostJson = JSON.stringify(
+      buildBoostagramPayload({ podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
+    );
+    const info = buildKeysendFallbackInfo(
+      { name: 'Host', type: 'node', address: VALID_PUBKEY_A, customKey: '7629169', customValue: 'hijack', split: 100 },
+      100,
+      boostJson
+    );
+    assert.equal(info.customKey, undefined);
+    assert.equal(info.customValue, undefined);
+    assert.doesNotMatch(info.copyText, /hijack|Custom Key/);
+    assert.match(info.copyText, /Boostagram TLV \(7629169\): \{/);
   });
 });
 

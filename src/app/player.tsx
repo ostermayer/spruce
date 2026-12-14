@@ -63,11 +63,10 @@ import {
   resumeCaptureAfterSheetClosed,
 } from '../components/confirmNotesCapture';
 import { VideoPodcastStage } from '../components/VideoPodcastStage';
-import {
-  useWatchVideoAction,
-  VideoSyncNudgeBar,
-} from '../components/WatchVideoControl';
+import { VideoSyncNudgeBar } from '../components/WatchVideoControl';
+import { useWatchVideoAction } from '../components/useWatchVideoAction';
 import { BoostZapModal } from '../components/BoostZapModal';
+import { takeOpenZapRequest } from '../engine/navigation/openZapRequest';
 import { NotesCreditsModal } from '../components/NotesPaywallModal';
 import {
   ActionSheetModal,
@@ -1432,12 +1431,9 @@ export default function PlayerScreen() {
   const [moreSheetVisible, setMoreSheetVisible] = useState(false);
   const [episodeActionsVisible, setEpisodeActionsVisible] = useState(false);
   const [zapModalVisible, setZapModalVisible] = useState(false);
-  const {
-    zap: zapParam,
-    zapEpisodeId,
-    zapReq,
-  } = useLocalSearchParams<{ zap?: string; zapEpisodeId?: string; zapReq?: string }>();
-  const handledZapReqRef = useRef<string | null>(null);
+  const { zap: zapParam, zapReq } = useLocalSearchParams<{ zap?: string; zapReq?: string }>();
+  // A new Zap request remounts the sheet with its own episode; a menu open keeps the key.
+  const [zapSheetKey, setZapSheetKey] = useState('menu');
   const [notesCreditsVisible, setNotesCreditsVisible] = useState(false);
   const [capturingNote, setCapturingNote] = useState(false);
   // The capture that opened the credits sheet. A slow payment can outlast the episode, so
@@ -1500,15 +1496,20 @@ export default function PlayerScreen() {
     [episode?.valueBlock, podcast?.valueBlock]
   );
 
-  // Open BoostZapModal when launched via `spruce://open-episode?...&zap=1`.
+  // Open BoostZapModal for `spruce://open-episode?...&zap=1`: only for the request the link
+  // armed in memory (a crafted `/player?zap=1` route opens nothing), once, for its episode.
   useEffect(() => {
-    if (zapParam !== '1' || !episode?.id || !effectiveValueBlock) return;
-    if (zapEpisodeId && episode.id !== zapEpisodeId) return;
-    const key = `${zapReq ?? '1'}:${episode.id}`;
-    if (handledZapReqRef.current === key) return;
-    handledZapReqRef.current = key;
+    if (zapParam !== '1' || !zapReq || !episode?.id || !effectiveValueBlock) return;
+    // Taking the request uses it up (an external, one-shot store), so it runs once, here.
+    if (!takeOpenZapRequest(zapReq, episode.id)) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- opens once per request taken from the one-shot store above
+    setZapSheetKey(zapReq);
     setZapModalVisible(true);
-  }, [zapParam, zapEpisodeId, zapReq, episode?.id, effectiveValueBlock]);
+  }, [zapParam, zapReq, episode?.id, effectiveValueBlock]);
+
+  // An episode without recipients unmounts the sheet; it must not reopen on a later one.
+  // Adjusted while rendering (React's pattern for state that follows props), not in an effect.
+  if (!effectiveValueBlock && zapModalVisible) setZapModalVisible(false);
 
   // The key Notes use; an Archive copy keeps its original note's key.
   const episodeNoteKey = useMemo(
@@ -2852,7 +2853,7 @@ export default function PlayerScreen() {
 
       <VideoSyncNudgeBar
         visible={watchVideo.nudgeVisible}
-        offsetSec={watchVideo.showOffsetSec}
+        offsetSec={watchVideo.syncOffsetSec}
         accentColor={playerAccent}
         onNudge={watchVideo.nudgeOffset}
         onReopen={() => {
@@ -3284,7 +3285,7 @@ export default function PlayerScreen() {
         visible={moreSheetVisible}
         title={episode.title}
         items={[
-          ...(watchVideo.primarySource
+          ...(watchVideo.menuVisible
             ? [
                 {
                   label: 'Watch Video',
@@ -3401,6 +3402,7 @@ export default function PlayerScreen() {
 
       {effectiveValueBlock ? (
         <BoostZapModal
+          key={zapSheetKey}
           visible={zapModalVisible}
           onClose={() => setZapModalVisible(false)}
           valueBlock={effectiveValueBlock}

@@ -6,6 +6,8 @@
 
 import { Episode, Podcast } from '../../models/types';
 import { classifyFeedPrivacy, FeedAuthSettings } from '../discovery/feedPrivacy';
+import { isFeedEpisodeGuid } from '../parser/episodeGuid';
+import { isPublicHostname } from '../utils/publicHost';
 import {
   isValidLnAddress,
   isValidNodeAddress,
@@ -17,6 +19,7 @@ import {
   EpisodeNote,
   formatTimestampSec,
   isPrivateNoteSource,
+  isSameFeedSubscription,
   NoteAudioClip,
   validateClipWindow,
 } from './notesModel';
@@ -36,11 +39,21 @@ const MIN_TRIMMED_TITLE_CHARS = 24;
 
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
-const IPV4_LITERAL_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$/;
 const PRIVATE_MEDIA_HOSTS = ['patreon.com', 'memberful.com', 'supercast.com', 'supportingcast.fm'];
-const PRIVATE_MEDIA_QUERY_RE =
-  /(?:^|[?&])(token|auth|secret|key|pass|password|apikey|api_key|sig|signature|hmac|expires|access_token|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|policy|key-pair-id)=/i;
+/** Query keys that carry a subscriber's access (signed CDN links, tokens), read decoded. */
+const PRIVATE_MEDIA_QUERY_KEYS = new Set([
+  'token', 'auth', 'secret', 'key', 'pass', 'password', 'apikey', 'api_key', 'sig',
+  'signature', 'hmac', 'hash', 'expires', 'access_token', 'jwt', 'session', 'credential',
+  'x-amz-signature', 'x-amz-credential', 'x-amz-security-token', 'x-goog-signature',
+  'x-goog-credential', 'policy', 'key-pair-id',
+]);
+const PRIVATE_PATH_SEGMENT = 'private';
+const SPRUCE_HOST = 'spruceapp.fm';
+/** Spruce's own Notes and Archive addresses (an Archive copy's audio) never go in a link. */
+const SPRUCE_NOTES_API_PATH = '/api/notes/';
 const ARCHIVE_ID_PREFIX = 'archive:';
+const HIGH_SURROGATE_MIN = 0xd800;
+const HIGH_SURROGATE_MAX = 0xdbff;
 
 export interface ShareClipPayload {
   v: number;
@@ -78,7 +91,8 @@ export interface ShareClipEligibilityInput {
   podcast?: Pick<Podcast, 'feedUrl' | 'isImportedMedia' | 'valueBlock'> & {
     settings?: FeedAuthSettings;
   };
-  episode?: Pick<Episode, 'id' | 'podcastId' | 'guid' | 'mediaUrl' | 'durationMs' | 'valueBlock'>;
+  episode?: Pick<Episode, 'id' | 'podcastId' | 'guid' | 'mediaUrl' | 'durationMs' | 'valueBlock'> &
+    Partial<Pick<Episode, 'pubDate'>>;
   /** True when the episode is in the listener's Archive (to catch copies aged off their feed). */
   isArchivedCopy?: boolean;
 }
@@ -128,16 +142,28 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return out;
 }
 
-function isPublicHostname(host: string): boolean {
-  const lower = host.toLowerCase();
-  if (!lower || !lower.includes('.')) return false;
-  if (lower.startsWith('[') || IPV4_LITERAL_PATTERN.test(lower)) return false;
-  return !lower.endsWith('.local') && !lower.endsWith('.internal');
+const isOnDomain = (host: string, domain: string): boolean =>
+  host === domain || host.endsWith(`.${domain}`);
+
+/** The path as a server reads it (`%72` is `r`, `%2F` a slash), lowercased. */
+function decodedLowerPath(pathname: string): string {
+  try {
+    return decodeURIComponent(pathname).toLowerCase();
+  } catch {
+    return pathname.toLowerCase();
+  }
 }
 
-function isPrivateMediaHost(host: string): boolean {
-  const lower = host.toLowerCase();
-  return PRIVATE_MEDIA_HOSTS.some((d) => lower === d || lower.endsWith(`.${d}`));
+/** True when the address names a membership host, a private path, Spruce's own API, or a token. */
+function revealsMediaAccess(parsed: URL): boolean {
+  // The shared rule refuses a trailing dot, so `patreon.com.` never passes as another host.
+  if (!isPublicHostname(parsed.hostname)) return true;
+  const host = parsed.hostname.toLowerCase();
+  if (PRIVATE_MEDIA_HOSTS.some((d) => isOnDomain(host, d))) return true;
+  const path = decodedLowerPath(parsed.pathname);
+  if (path.split('/').includes(PRIVATE_PATH_SEGMENT)) return true;
+  if (isOnDomain(host, SPRUCE_HOST) && path.startsWith(SPRUCE_NOTES_API_PATH)) return true;
+  return [...parsed.searchParams.keys()].some((k) => PRIVATE_MEDIA_QUERY_KEYS.has(k.toLowerCase()));
 }
 
 function isPublicHttpsMediaUrl(raw: string | undefined, maxLen: number): boolean {
@@ -146,16 +172,8 @@ function isPublicHttpsMediaUrl(raw: string | undefined, maxLen: number): boolean
   if (!trimmed || trimmed.length > maxLen || CONTROL_CHAR_PATTERN.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:') return false;
-    if (parsed.username || parsed.password) return false;
-    if (!isPublicHostname(parsed.hostname) || isPrivateMediaHost(parsed.hostname)) return false;
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    if (segments.some((seg) => seg.toLowerCase() === 'private')) return false;
-    if (parsed.hostname.toLowerCase() === 'spruceapp.fm' && parsed.pathname.startsWith('/api/notes/')) {
-      return false;
-    }
-    if (PRIVATE_MEDIA_QUERY_RE.test(parsed.search)) return false;
-    return true;
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    return !revealsMediaAccess(parsed);
   } catch {
     return false;
   }
@@ -180,11 +198,41 @@ function isPublicHttpsFeedUrl(
   }
 }
 
+/**
+ * `text` cut to at most `maxLen` UTF-16 units (the website's limit) with an ellipsis,
+ * never between the two halves of an emoji, which would decode as a broken character.
+ */
+function truncateLabel(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  let end = maxLen - 1;
+  const lastKept = text.charCodeAt(end - 1);
+  if (lastKept >= HIGH_SURROGATE_MIN && lastKept <= HIGH_SURROGATE_MAX) end -= 1;
+  return `${text.slice(0, end).trimEnd()}…`;
+}
+
 function sanitizeLabel(raw: string | undefined, maxLen: number): string | null {
   if (!raw) return null;
   const cleaned = raw.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!cleaned) return null;
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trimEnd()}…` : cleaned;
+  return truncateLabel(cleaned, maxLen);
+}
+
+/**
+ * The library show and episode only when they are the note's own subscription and episode:
+ * the library also matches a note by its audio address, which a syndicating show can share,
+ * and that show's feed, guid or recipients must never go into this clip's link.
+ */
+function ownLibraryContext(input: ShareClipEligibilityInput): ShareClipEligibilityInput {
+  const { note, podcast, episode } = input;
+  if (!podcast || !isSameFeedSubscription(podcast.feedUrl, note.feedUrl)) {
+    return { ...input, podcast: undefined, episode: undefined };
+  }
+  const guid = note.episodeGuid.trim();
+  const isOwnEpisode =
+    episode !== undefined &&
+    ((note.episodeId !== undefined && episode.id === note.episodeId) ||
+      (episode.guid || episode.id).trim() === guid);
+  return { ...input, episode: isOwnEpisode ? episode : undefined };
 }
 
 function isArchiveOnlyNote(input: ShareClipEligibilityInput): boolean {
@@ -211,10 +259,12 @@ function hasValidClipValueBlock(
   });
 }
 
-function resolveSharePayload(input: ShareClipEligibilityInput): ShareClipPayload | null {
+function resolveSharePayload(rawInput: ShareClipEligibilityInput): ShareClipPayload | null {
+  const input = ownLibraryContext(rawInput);
   const { note, clip, podcast, episode } = input;
   if (note.authenticatedFeed || note.isPrivateFeed || isPrivateNoteSource(note)) return null;
-  if (podcast?.isImportedMedia || isArchiveOnlyNote(input)) return null;
+  // The raw match still counts here: a restored Archive copy is found by its archive key.
+  if (podcast?.isImportedMedia || isArchiveOnlyNote(input) || isArchiveOnlyNote(rawInput)) return null;
   if (podcast && !isPublicHttpsFeedUrl(podcast.feedUrl, podcast.settings)) return null;
 
   const feedUrl = (podcast?.feedUrl || note.feedUrl).trim();
@@ -246,8 +296,19 @@ function resolveSharePayload(input: ShareClipEligibilityInput): ShareClipPayload
     payload.i = note.artworkUrl.trim();
   }
   if (durationSec !== undefined) payload.d = durationSec;
-  if (hasValidClipValueBlock(episode, podcast)) payload.z = 1;
+  if (canServerFindItem(guid, episode, audioUrl) && hasValidClipValueBlock(episode, podcast)) {
+    payload.z = 1;
+  }
   return payload;
+}
+
+/** The Zap page finds recipients by the feed's own guid; a GUID Spruce made up finds nothing. */
+function canServerFindItem(
+  guid: string,
+  episode: ShareClipEligibilityInput['episode'],
+  audioUrl: string
+): boolean {
+  return isFeedEpisodeGuid({ guid, id: episode?.id, mediaUrl: audioUrl, pubDate: episode?.pubDate });
 }
 
 function resolveDurationSec(noteDurSec: number, episodeDurMs?: number): number | undefined {
@@ -277,8 +338,8 @@ function encodeWithinCap(payload: ShareClipPayload): string | null {
 
   const trimmed: ShareClipPayload = {
     ...withoutArt,
-    t: sanitizeLabel(withoutArt.t, 80) ?? withoutArt.t.slice(0, MIN_TRIMMED_TITLE_CHARS),
-    p: sanitizeLabel(withoutArt.p, 60) ?? withoutArt.p.slice(0, MIN_TRIMMED_TITLE_CHARS),
+    t: sanitizeLabel(withoutArt.t, 80) ?? truncateLabel(withoutArt.t, MIN_TRIMMED_TITLE_CHARS),
+    p: sanitizeLabel(withoutArt.p, 60) ?? truncateLabel(withoutArt.p, MIN_TRIMMED_TITLE_CHARS),
   };
   return tryEncode(trimmed);
 }

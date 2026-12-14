@@ -6,6 +6,7 @@
 
 import { Episode, Podcast } from '../../models/types';
 import { isSameFeedSubscription } from '../notes/notesModel';
+import { isPublicHostname } from '../utils/publicHost';
 
 const MAX_FEED_URL_CHARS = 500;
 const MAX_GUID_CHARS = 256;
@@ -28,8 +29,10 @@ function parseWebFeedUrl(raw: string | null): string | null {
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    if (!parsed.hostname || parsed.username || parsed.password) return null;
+    // A shared clip names only public https feeds; anything else is a crafted link, and
+    // cleartext or a local-network feed would let someone on the path supply its recipients.
+    if (parsed.protocol !== 'https:' || !isPublicHostname(parsed.hostname)) return null;
+    if (parsed.username || parsed.password) return null;
     return trimmed;
   } catch {
     return null;
@@ -69,12 +72,30 @@ export function parseOpenEpisodeUrl(rawUrl: string): OpenEpisodeLinkParams | nul
   return { feedUrl, guid, startSec, openZap };
 }
 
-/** Finds an already-subscribed podcast matching `feedUrl` (ignoring scheme/trailing-slash diffs). */
+/**
+ * Finds an already-subscribed podcast at `feedUrl`: the one at that exact address first,
+ * else one that differs only in scheme or trailing slash.
+ */
 export function findPodcastByFeedUrl<T extends Pick<Podcast, 'feedUrl'>>(
   podcasts: readonly T[],
   feedUrl: string
 ): T | undefined {
-  return podcasts.find((p) => isSameFeedSubscription(p.feedUrl, feedUrl));
+  const wanted = feedUrl.trim();
+  return (
+    podcasts.find((p) => p.feedUrl.trim() === wanted) ??
+    podcasts.find((p) => isSameFeedSubscription(p.feedUrl, feedUrl))
+  );
+}
+
+/**
+ * Where a shared time starts the episode, in ms: undefined (the episode's own start or
+ * saved place) when it is at or past the episode's known end, as a crafted or stale link's
+ * time would finish the episode at once and move on to the next one.
+ */
+export function resolveLinkStartMs(startSec: number, durationMs: number): number | undefined {
+  const startMs = Math.max(0, Math.floor(startSec)) * 1000;
+  if (Number.isFinite(durationMs) && durationMs > 0 && startMs >= durationMs) return undefined;
+  return startMs;
 }
 
 /** Finds an episode inside `podcastId` by its RSS `guid` (or episode ID fallback). */

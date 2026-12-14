@@ -41,11 +41,7 @@ import {
   markInitialLaunchRouteCompleted,
   resolveInitialLaunchRoutes,
 } from '../engine/navigation/launchRoute';
-import {
-  findEpisodeByGuid,
-  findPodcastByFeedUrl,
-  parseOpenEpisodeUrl,
-} from '../engine/navigation/openEpisodeLink';
+import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
 import { audioController } from '../engine/playback/audioController';
 import { pearSyncClient } from '../engine/sync/pearSyncClient';
 import { removeLegacyUnlockReceipt } from '../engine/storage/legacyUnlockCleanup';
@@ -90,83 +86,6 @@ const SHORTCUTS_SCREEN_TITLE = Platform.OS === 'ios' ? 'Siri Shortcuts' : 'Short
 // Shortcuts run without any screen to show progress, so a failure must surface here.
 function alertShortcutFailure(err: unknown): void {
   Alert.alert('Shortcut failed', err instanceof Error ? err.message : String(err));
-}
-
-let nextOpenZapRequestSeq = 0;
-
-async function openEpisodeInSubscribedPodcast(
-  podcastId: string,
-  guid: string,
-  startSec: number,
-  allowRefresh: boolean,
-  openZap: boolean
-): Promise<void> {
-  const store = usePineStore.getState();
-  let episode = findEpisodeByGuid(store.episodes, podcastId, guid);
-  if (!episode && allowRefresh) {
-    await store.refreshPodcast(podcastId, true).catch(() => {});
-    episode = findEpisodeByGuid(usePineStore.getState().episodes, podcastId, guid);
-  }
-  if (!episode) {
-    Alert.alert('Episode Not Found', 'This episode is no longer listed in the podcast feed.');
-    return;
-  }
-  await usePineStore.getState().playEpisode(episode.id, { startPositionMs: startSec * 1000 });
-  if (openZap) {
-    nextOpenZapRequestSeq += 1;
-    router.navigate({
-      pathname: '/player',
-      params: { zap: '1', zapEpisodeId: episode.id, zapReq: String(nextOpenZapRequestSeq) },
-    });
-  } else {
-    router.navigate('/player');
-  }
-}
-
-function handleOpenEpisodeLink(url: string): void {
-  const target = parseOpenEpisodeUrl(url);
-  if (!target) return;
-  const store = usePineStore.getState();
-  const existing = findPodcastByFeedUrl(store.podcasts, target.feedUrl);
-  if (existing) {
-    openEpisodeInSubscribedPodcast(
-      existing.id,
-      target.guid,
-      target.startSec,
-      !existing.isImportedMedia,
-      target.openZap
-    ).catch(alertShortcutFailure);
-    return;
-  }
-  Alert.alert(
-    'Open Shared Clip in Spruce?',
-    `Subscribe to this podcast and play from the shared timestamp?\n\n${target.feedUrl}`,
-    [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Subscribe & Play',
-        onPress: () => {
-          store
-            .subscribeToFeed(target.feedUrl, undefined, { skipAutoDownload: true })
-            .then((podcast) =>
-              openEpisodeInSubscribedPodcast(
-                podcast.id,
-                target.guid,
-                target.startSec,
-                false,
-                target.openZap
-              )
-            )
-            .catch((err) =>
-              Alert.alert(
-                'Could Not Open Episode',
-                err instanceof Error ? err.message : String(err)
-              )
-            );
-        },
-      },
-    ]
-  );
 }
 
 function handleCustomSchemeLink(url: string) {

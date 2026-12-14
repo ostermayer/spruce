@@ -2453,6 +2453,28 @@ describe('Schema v6, v7 and v8: local queue touch, peer subscribe time and conte
     }
   });
 
+  it('content links survive every episode write and a feed refresh can change them', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    const links = [{ href: 'https://youtu.be/dQw4w9WgXcQ', label: 'Watch on YouTube 🌲' }];
+    const stored = async (db: PineDatabaseUnderTest) => (await db.loadAll()).episodes[0].contentLinks;
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([makeEpisode({ contentLinks: links })]);
+      assert.deepEqual(await stored(db), links);
+      await db.updateEpisodeUserStatesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 30 })]);
+      assert.deepEqual(await stored(db), links);
+      const moved = [{ href: 'https://open.spotify.com/episode/4rOoJ6Egrf8K2IrywzwOMk' }];
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ contentLinks: moved })]);
+      assert.deepEqual(await stored(db), moved);
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ contentLinks: undefined })]);
+      assert.equal(await stored(db), undefined);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it('no upsert or user-state write clears the queue touch or the peer subscribe time', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {

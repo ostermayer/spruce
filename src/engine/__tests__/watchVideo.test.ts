@@ -14,6 +14,8 @@ import {
   formatVideoOffsetLabel,
   mapAudioToVideoSec,
   matchLocalChaptersToYoutube,
+  nudgeVideoLaunchTiming,
+  startVideoLaunchTiming,
   validateVideoChapterOffsets,
 } from '../playback/videoTimeMap';
 import {
@@ -145,23 +147,20 @@ describe('videoSources extraction and strict URL validation', () => {
 });
 
 describe('videoTimeMap timestamp mapping, nudges, and local chapter matching', () => {
-  it('maps audio time using chapter offsets when present, else show offset, minus 3s lead', () => {
+  it('maps audio time using chapter offsets when present, plus the nudge, minus 3s lead', () => {
     const offsets = [
       { audioStartSec: 0, videoStartSec: 0 },
       { audioStartSec: 345, videoStartSec: 300 },
       { audioStartSec: 1260, videoStartSec: 1200 },
     ];
     // Inside chapter 2 (audio 400s -> delta -45s -> 355s - 3s lead = 352s)
-    assert.equal(
-      mapAudioToVideoSec({ audioPositionSec: 400, chapterOffsets: offsets, showOffsetSec: 999 }),
-      352
-    );
+    assert.equal(mapAudioToVideoSec({ audioPositionSec: 400, chapterOffsets: offsets }), 352);
     // Inside chapter 3 (audio 1300s -> delta -60s -> 1240s - 3s lead = 1237s)
     assert.equal(mapAudioToVideoSec({ audioPositionSec: 1300, chapterOffsets: offsets }), 1237);
-    // Fallback without chapters: show offset -30s, minus 3s lead
-    assert.equal(mapAudioToVideoSec({ audioPositionSec: 200, showOffsetSec: -30 }), 167);
+    // Without chapters: the nudge (the show offset) -30s, minus 3s lead
+    assert.equal(mapAudioToVideoSec({ audioPositionSec: 200, nudgeSec: -30 }), 167);
     // Clamped at 0
-    assert.equal(mapAudioToVideoSec({ audioPositionSec: 2, showOffsetSec: 0 }), 0);
+    assert.equal(mapAudioToVideoSec({ audioPositionSec: 2, nudgeSec: 0 }), 0);
   });
 
   it('nudges per-show offset in the right direction for video_ahead vs video_behind', () => {
@@ -252,8 +251,10 @@ describe('videoAlignClient privacy gate, fetch fallback, and storage sanitizatio
 
   it('fetches and validates server alignment and falls back silently on network/500 errors', async () => {
     const key = 'a'.repeat(64);
+    const named = { feedUrl: publicPod.feedUrl, guid: publicEp.guid };
     const ok = await fetchVideoAlignment({
       episodeKey: key,
+      ...named,
       videoId: YT_ID,
       apiBaseUrl: 'https://spruceapp.fm/api/notes',
       fetchImpl: (async () =>
@@ -280,6 +281,7 @@ describe('videoAlignClient privacy gate, fetch fallback, and storage sanitizatio
 
     const errRes = await fetchVideoAlignment({
       episodeKey: key,
+      ...named,
       videoId: YT_ID,
       fetchImpl: (async () => {
         throw new Error('offline');
@@ -303,5 +305,101 @@ describe('videoAlignClient privacy gate, fetch fallback, and storage sanitizatio
     assert.ok(pruned.k249);
     assert.equal(pruned.k0, undefined);
     assert.deepEqual(parseStoredVideoAlignCache('bad'), {});
+  });
+});
+
+describe('Watch Video review fixes: sources, formats, chapters and offsets', () => {
+  it('never returns another episode\'s links for look-alike show notes', () => {
+    const head = `<p>${'Shared intro for every episode of the show. '.repeat(3)}</p>`;
+    const tail = `<p>${'Shared footer with sponsor links and credits. '.repeat(3)}</p>`;
+    const notesA = `${head} Episode 101 https://youtu.be/${YT_ID} ${tail}`;
+    const notesB = `${head} Episode 102 https://youtu.be/${YT_ID_2} ${tail}`;
+    assert.equal(notesA.length, notesB.length);
+    assert.equal(extractVideoLinksFromShowNotes(notesA, notesA)[0]?.youtubeVideoId, YT_ID);
+    assert.equal(extractVideoLinksFromShowNotes(notesB, notesB)[0]?.youtubeVideoId, YT_ID_2);
+  });
+
+  it('lets an explicit content link outrank a show-notes link of another platform', () => {
+    const ep = {
+      mediaType: 'audio' as const,
+      contentLinks: [{ href: `https://open.spotify.com/episode/${SP_ID}`, label: 'Watch' }],
+      descriptionHtml: `<p>Our old interview: <a href="https://youtu.be/${YT_ID}">YouTube</a></p>`,
+      description: '',
+    };
+    assert.equal(pickPrimaryVideoSource(ep, false)?.kind, 'spotify');
+    const notesOnly = { ...ep, contentLinks: undefined };
+    assert.equal(pickPrimaryVideoSource(notesOnly, false)?.youtubeVideoId, YT_ID);
+  });
+
+  it('ranks an untyped WebM or HLS stream by its real format, below a typed MP4', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Video Show</title>
+    <item>
+      <guid>webm-vs-hls</guid>
+      <title>WebM next to HLS</title>
+      <enclosure url="https://cdn.example.com/a1.mp3" type="audio/mpeg" length="1" />
+      <media:content url="https://cdn.example.com/a1.webm" medium="video" bitrate="8000000" />
+      <podcast:alternateEnclosure type="application/x-mpegurl" bitrate="1000000">
+        <podcast:source uri="https://cdn.example.com/a1/master.m3u8" />
+      </podcast:alternateEnclosure>
+    </item>
+    <item>
+      <guid>untyped-hls-vs-mp4</guid>
+      <title>Untyped HLS next to MP4</title>
+      <enclosure url="https://cdn.example.com/a2.mp3" type="audio/mpeg" length="1" />
+      <media:content url="https://cdn.example.com/a2/master.m3u8" medium="video" bitrate="9000000" />
+      <podcast:alternateEnclosure type="video/mp4; codecs=avc1" bitrate="1000000">
+        <podcast:source uri="https://cdn.example.com/a2-720p.mp4" />
+      </podcast:alternateEnclosure>
+    </item>
+  </channel>
+</rss>`;
+    const parsed = parsePodcastFeedXml(xml, 'https://feeds.example.com/show.xml');
+    assert.equal(parsed.episodes[0].alternateMediaUrl, 'https://cdn.example.com/a1/master.m3u8');
+    assert.equal(parsed.episodes[1].alternateMediaUrl, 'https://cdn.example.com/a2-720p.mp4');
+  });
+
+  it('matches local chapters when the YouTube chapters arrive out of order', () => {
+    const rss = [
+      { startMs: 0, title: 'Intro' },
+      { startMs: 340_000, title: 'Building Calm Software' },
+      { startMs: 1_250_000, title: 'Mobile Audio Engine' },
+    ];
+    const yt = [
+      { startSec: 1200, title: 'Mobile Audio Engine' },
+      { startSec: 0, title: 'Intro' },
+      { startSec: 300, title: 'Building Calm Software' },
+    ];
+    assert.equal(matchLocalChaptersToYoutube(rss, yt).length, 3);
+  });
+
+  it('rejects offsets past a day, so no video opens far beyond its end', () => {
+    assert.deepEqual(
+      validateVideoChapterOffsets([
+        { audioStartSec: 0, videoStartSec: 9_999_999 },
+        { audioStartSec: 100, videoStartSec: 10_000_099 },
+      ]),
+      []
+    );
+  });
+
+  it('moves a chapter-aligned video by the nudge, relative to the aligned time', () => {
+    const offsets = [
+      { audioStartSec: 0, videoStartSec: 0 },
+      { audioStartSec: 345, videoStartSec: 300 },
+    ];
+    // Aligned: 400 - 45 - 3 = 352. "Video ahead" (-10 s) reopens 10 s earlier, not 35 s later.
+    const launch = startVideoLaunchTiming(offsets, 30);
+    assert.equal(mapAudioToVideoSec({ audioPositionSec: 400, ...launch }), 352);
+    const nudged = nudgeVideoLaunchTiming(launch, 'video_ahead');
+    assert.equal(mapAudioToVideoSec({ audioPositionSec: 400, ...nudged }), 342);
+    assert.equal(nudged.savesShowOffset, false);
+    // Without chapters the show's remembered offset applies and the nudge is saved for the show.
+    const plain = startVideoLaunchTiming([], 30);
+    assert.equal(mapAudioToVideoSec({ audioPositionSec: 400, ...plain }), 427);
+    assert.equal(nudgeVideoLaunchTiming(plain, 'video_behind').nudgeSec, 40);
+    assert.equal(plain.savesShowOffset, true);
   });
 });

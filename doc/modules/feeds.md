@@ -15,7 +15,8 @@ Fetch and parse podcast feeds into `Podcast` and `Episode` rows, decide when eac
 |---|---|
 | `fetchAndParseFeed(feedUrl, options)` | HTTP GET with `If-None-Match` / `If-Modified-Since`. Returns `{ notModified: true }` on 304, else `{ parsed, etag, lastModified }`. Default timeout 20 s (`DEFAULT_TIMEOUT_MS`), for headers and body together. Relative URLs resolve against the URL that served the feed after redirects. |
 | `parsePodcastFeedXml(xml, feedUrl, existingPodcastId?, options?)` | Pure parse of RSS 2.0 or Atom into `ParsedFeedResult` (`{ podcast, episodes, newFeedUrl? }`). `ParseFeedOptions`: `baseUrl` for relative URLs, `guidByMediaUrl` (stored GUIDs). Titles, author and categories are entity-decoded. |
-| `deriveFallbackGuid(params)` | GUID for an item without one. A GUID already stored for the same media URL wins. Then a link that is unique in the feed. The media URL comes last and without its query (tokens rotate), unless other items share that path. |
+| `deriveFallbackGuid(params)` | GUID for an item without one (`episodeGuid.ts`, re-exported here). A GUID already stored for the same media URL wins. Then a link that is unique in the feed. Then `stableId('guid', title + pubDate)` for a dated item. The media URL comes last and without its query (tokens rotate), unless other items share that path. |
+| `isFeedEpisodeGuid(episode)` (`episodeGuid.ts`) | False for a GUID the parser made up (the episode id, a `guid_` hash, or the media URL of an undated item): the server reads only the feed's own `<guid>`, so Watch Video asks nothing and Share Link sets no `z` for these. A unique-link fallback looks like a feed GUID and is still sent. |
 | `fetchTextWithDeadline(url, init, { timeoutMs, maxBytes, signal })`, `readBodyTextWithLimit(response, maxBytes)` | One deadline for headers and body, and a byte cap checked on the declared length and while the body streams. Used for feeds, chapters and transcripts. |
 | `extractChaptersFromShowNotes(plainText, maxDurationMs?)` | Builds chapters from timestamps in show-notes text. |
 | `parsePodcasting20JsonChapters(json)` | Parses Podcasting 2.0 JSON chapters. |
@@ -23,6 +24,8 @@ Fetch and parse podcast feeds into `Podcast` and `Episode` rows, decide when eac
 | `fetchExternalChapters(url, signal)` | Fetches a `podcast:chapters` JSON file (12 s timeout, 2 MB cap). |
 | `fetchTranscriptCues(url, mimeType, signal)` | Fetches and parses a transcript (15 s timeout, 5 MB cap). |
 | Types | `ParsedFeedResult`, `ParseFeedOptions`, `FetchFeedOptions`, `FetchFeedResult` |
+
+Video alternates (`podcast:alternateEnclosure`, `media:content`) rank by the real format: the URL's extension first, then the MIME type without parameters: MP4/M4V, then HLS, then other video (WebM, MKV, MOV).
 
 Supported tags: RSS 2.0, Atom 1.0, `itunes:*`, Podcasting 2.0 (`podcast:chapters`, `podcast:transcript`, `podcast:funding`, `podcast:alternateEnclosure`, `podcast:value` through `parseValueBlockFromNode`), Podlove `psc:chapters`, and `media:content` / `media:group` / `media:thumbnail` for video feeds.
 
