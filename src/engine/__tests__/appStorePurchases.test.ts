@@ -7,12 +7,16 @@ import {
   APP_STORE_PRIVACY_TEXT,
   APP_STORE_UNAVAILABLE_TEXT,
   APP_STORE_KEY_CHANGE_WAIT_TEXT,
+  appStorePackCreditLabel,
   appStorePackEstimate,
   AppStoreCreditorDeps,
   AppStoreProduct,
   AppStorePurchaseResult,
   AppStoreTransaction,
   createAppStoreCreditor,
+  isAppStoreCreditProduct,
+  isOfferedAppStoreCreditProduct,
+  LEGACY_APP_STORE_CREDIT_PRODUCT_IDS,
   nominalCreditUsd,
   noticeForCreditOutcome,
   noticeForPurchaseStatus,
@@ -115,16 +119,33 @@ function serverExchange(fetchImpl: NotesFetchLike): AppStoreCreditorDeps['exchan
 }
 
 describe('App Store packs: catalog', () => {
-  it('uses the fixed product ids the server maps', () => {
+  it('offers v2 product ids while keeping legacy v1 credit values for pending transactions', () => {
     assert.deepEqual(APP_STORE_CREDIT_PRODUCT_IDS, [
+      'com.spruceapp.player.credits.v2.small',
+      'com.spruceapp.player.credits.v2.medium',
+      'com.spruceapp.player.credits.v2.large',
+    ]);
+    assert.deepEqual(LEGACY_APP_STORE_CREDIT_PRODUCT_IDS, [
       'com.spruceapp.player.credits.small',
       'com.spruceapp.player.credits.medium',
       'com.spruceapp.player.credits.large',
     ]);
-    assert.equal(nominalCreditUsd(SMALL), 5);
-    assert.equal(nominalCreditUsd(MEDIUM), 10);
-    assert.equal(nominalCreditUsd(LARGE), 25);
+    assert.equal(nominalCreditUsd(SMALL), 3.45);
+    assert.equal(nominalCreditUsd(MEDIUM), 6.95);
+    assert.equal(nominalCreditUsd(LARGE), 17.45);
+    assert.equal(nominalCreditUsd('com.spruceapp.player.credits.small'), 5);
+    assert.equal(nominalCreditUsd('com.spruceapp.player.credits.medium'), 10);
+    assert.equal(nominalCreditUsd('com.spruceapp.player.credits.large'), 25);
     assert.equal(nominalCreditUsd('com.example.other'), 0);
+
+    for (const id of APP_STORE_CREDIT_PRODUCT_IDS) {
+      assert.equal(isOfferedAppStoreCreditProduct(id), true);
+      assert.equal(isAppStoreCreditProduct(id), true);
+    }
+    for (const id of LEGACY_APP_STORE_CREDIT_PRODUCT_IDS) {
+      assert.equal(isOfferedAppStoreCreditProduct(id), false);
+      assert.equal(isAppStoreCreditProduct(id), true);
+    }
   });
 
   it('orders packs cheapest first, whatever order StoreKit returns', () => {
@@ -147,26 +168,39 @@ describe('App Store packs: catalog', () => {
     );
   });
 
-  it('drops unknown products and duplicates', () => {
+  it('drops unknown products, retired v1 products, and duplicates', () => {
     const ordered = orderAppStoreProducts([
       product('com.example.coins', 0.99),
+      product('com.spruceapp.player.credits.small', 4.99, 'Legacy Small'),
       product(MEDIUM, 9.99, 'Medium Credit Pack'),
       product(MEDIUM, 9.99, 'Duplicate'),
     ]);
+    assert.deepEqual(
+      ordered.map((p) => p.id),
+      [MEDIUM]
+    );
     assert.deepEqual(
       ordered.map((p) => p.displayName),
       ['Medium Credit Pack']
     );
   });
 
-  it('never names an amount of money in its own copy (guideline 1.1.6)', () => {
+  it('never names an amount of money or mentions store cuts, margins, or fees in its own copy', () => {
+    const labels = [
+      ...Object.values(storeLabelsFor('app_store')),
+      ...Object.values(storeLabelsFor('google_play')),
+    ];
     const texts = [
       ...Object.values(APP_STORE_COPY).map((n) => n.text),
+      ...Object.values(storeCopyFor('google_play')).map((n) => n.text),
       APP_STORE_PRIVACY_TEXT,
       APP_STORE_UNAVAILABLE_TEXT,
       APP_STORE_KEY_CHANGE_WAIT_TEXT,
     ];
     for (const text of texts) assert.doesNotMatch(text, /[$€£¥]|\d/);
+    for (const text of [...texts, ...labels]) {
+      assert.doesNotMatch(text, /\b(cut|commission|margin|fee|fees|30%|percent)\b/i);
+    }
   });
 });
 
@@ -238,7 +272,7 @@ describe('App Store packs: crediting against the server', () => {
       platform: 'ios',
       productId: LARGE,
       receipt: 'jws-42',
-      amountUsd: 25,
+      amountUsd: 17.45,
     });
   });
 
@@ -592,14 +626,21 @@ describe('App Store packs: credits and key changes run in order', () => {
 });
 
 describe('App Store packs: what a pack buys', () => {
-  it('estimates hours of notes the way the Lightning packs do', () => {
-    assert.equal(appStorePackEstimate(SMALL, 0.028), 'About 178 hours of notes');
-    assert.equal(appStorePackEstimate(LARGE, 0.028), 'About 892 hours of notes');
+  it('formats the exact v2 credit amount shown on each store pack card', () => {
+    assert.equal(appStorePackCreditLabel(SMALL), '$3.45 credit');
+    assert.equal(appStorePackCreditLabel(MEDIUM), '$6.95 credit');
+    assert.equal(appStorePackCreditLabel(LARGE), '$17.45 credit');
+    assert.equal(appStorePackCreditLabel('com.example.coins'), null);
+  });
+
+  it('estimates hours of notes from the v2 credit amount', () => {
+    assert.equal(appStorePackEstimate(SMALL, 0.028), 'About 123 hours of notes');
+    assert.equal(appStorePackEstimate(LARGE, 0.028), 'About 623 hours of notes');
   });
 
   it('falls back to the default rate and never says less than one hour', () => {
-    assert.equal(appStorePackEstimate(SMALL, 0), 'About 178 hours of notes');
-    assert.equal(appStorePackEstimate(SMALL, Number.NaN), 'About 178 hours of notes');
+    assert.equal(appStorePackEstimate(SMALL, 0), 'About 123 hours of notes');
+    assert.equal(appStorePackEstimate(SMALL, Number.NaN), 'About 123 hours of notes');
     assert.equal(appStorePackEstimate(SMALL, 50), 'About 1 hour of notes');
   });
 
@@ -1545,7 +1586,7 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
       platform: 'android',
       productId: SMALL,
       receipt: 'gp-purchase-token-small-1',
-      amountUsd: 5,
+      amountUsd: 3.45,
     });
     assert.deepEqual(applied, [{ key: KEY_A, micros: 5_000_000 }]);
     assert.deepEqual(consumed, ['GPA.3311-2233-4455-66778']);
@@ -1694,5 +1735,34 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
     service.onKeyChanged();
     close();
     assert.equal(calls, 0);
+  });
+
+  it('offers only v2 packs in the catalog while still crediting and finishing an unfinished v1 purchase', async () => {
+    const h = serviceHarness(KEY_A);
+    h.loadProducts = async () => [
+      product('com.spruceapp.player.credits.small', 4.99, 'Legacy Small'),
+      product(SMALL, 4.99, 'Small Credit Pack'),
+      product(MEDIUM, 9.99, 'Medium Credit Pack'),
+      product(LARGE, 24.99, 'Large Credit Pack'),
+    ];
+    h.unfinished = [
+      {
+        transactionId: 'legacy-v1-tx-1',
+        productId: 'com.spruceapp.player.credits.small',
+        jws: 'legacy-jws',
+      },
+    ];
+
+    const close = h.service.open();
+    await drain();
+
+    assert.deepEqual(
+      h.service.state.getState().products.map((p) => p.id),
+      [SMALL, MEDIUM, LARGE]
+    );
+    assert.deepEqual(h.exchanges, [{ key: KEY_A, id: 'legacy-v1-tx-1' }]);
+    assert.deepEqual(h.finished, ['legacy-v1-tx-1']);
+    assert.equal(h.service.state.getState().creditedCount, 1);
+    close();
   });
 });

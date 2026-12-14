@@ -9,18 +9,34 @@
  */
 import { DEFAULT_NOTES_PRICING, isRefundedTopupError, NotesApiError } from './notesModel';
 
+/** Store credit packs offered for new purchases in 1.0.3+ (v2, net of assumed 30% store cut). */
 export const APP_STORE_CREDIT_PRODUCT_IDS = [
+  'com.spruceapp.player.credits.v2.small',
+  'com.spruceapp.player.credits.v2.medium',
+  'com.spruceapp.player.credits.v2.large',
+] as const;
+
+/**
+ * Retired v1 credit packs kept only for unfinished/restored transactions from 1.0.0–1.0.2,
+ * which continue to credit at their original face value forever.
+ */
+export const LEGACY_APP_STORE_CREDIT_PRODUCT_IDS = [
   'com.spruceapp.player.credits.small',
   'com.spruceapp.player.credits.medium',
   'com.spruceapp.player.credits.large',
 ] as const;
 
+const OFFERED_PRODUCT_IDS: ReadonlySet<string> = new Set(APP_STORE_CREDIT_PRODUCT_IDS);
+
 /**
- * Credit per pack in USD, as the server maps the product ids. The app sends it only because
- * `exchangeIapTopupApi` takes an amount (the server ignores it) and turns it into hours of
- * notes for the pack card. Never shown as money: App Review guideline 1.1.6.
+ * Credit per pack in USD, matching the server's `APPLE_IAP_PRODUCTS` and
+ * `GOOGLE_PLAY_IAP_PRODUCTS` maps. v2 packs credit price x 0.70 rounded down to 5 cents
+ * ($3.45 / $6.95 / $17.45); retired v1 packs keep their original face value forever.
  */
 const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
+  'com.spruceapp.player.credits.v2.small': 3.45,
+  'com.spruceapp.player.credits.v2.medium': 6.95,
+  'com.spruceapp.player.credits.v2.large': 17.45,
   'com.spruceapp.player.credits.small': 5,
   'com.spruceapp.player.credits.medium': 10,
   'com.spruceapp.player.credits.large': 25,
@@ -192,8 +208,14 @@ export function shouldShowLightningTopups({
   return true;
 }
 
+/** True for any Spruce credit pack (v2 and legacy v1), so pending v1 purchases still finish. */
 export function isAppStoreCreditProduct(productId: string): boolean {
   return Object.prototype.hasOwnProperty.call(NOMINAL_CREDIT_USD, productId);
+}
+
+/** True only for currently offered v2 packs shown on the Add Credits sheet. */
+export function isOfferedAppStoreCreditProduct(productId: string): boolean {
+  return OFFERED_PRODUCT_IDS.has(productId);
 }
 
 export function nominalCreditUsd(productId: string): number {
@@ -201,7 +223,17 @@ export function nominalCreditUsd(productId: string): number {
 }
 
 /**
- * What a pack buys, the way the Lightning packs estimate it: "About 178 hours of notes".
+ * Credit amount label shown on each store pack card beside the store's localized price
+ * (e.g. "$3.45 credit"), reflecting what the listener actually receives in their wallet.
+ */
+export function appStorePackCreditLabel(productId: string): string | null {
+  const creditUsd = nominalCreditUsd(productId);
+  if (creditUsd <= 0) return null;
+  return `$${creditUsd.toFixed(2)} credit`;
+}
+
+/**
+ * What a pack buys, the way the Lightning packs estimate it: "About 43 hours of notes".
  * Hours only, never money (guideline 1.1.6). Null for a product Spruce does not sell.
  */
 export function appStorePackEstimate(productId: string, perHourUsd: number): string | null {
@@ -212,13 +244,13 @@ export function appStorePackEstimate(productId: string, perHourUsd: number): str
   return `About ${hours} ${hours === 1 ? 'hour' : 'hours'} of notes`;
 }
 
-/** Spruce's packs only, once each, cheapest first; equal prices keep the catalog order. */
+/** Currently offered v2 packs only, once each, cheapest first; equal prices keep catalog order. */
 export function orderAppStoreProducts(products: readonly AppStoreProduct[]): AppStoreProduct[] {
   const catalogRank = (id: string) =>
     (APP_STORE_CREDIT_PRODUCT_IDS as readonly string[]).indexOf(id);
   const unique = new Map<string, AppStoreProduct>();
   for (const product of products) {
-    if (isAppStoreCreditProduct(product.id) && !unique.has(product.id)) {
+    if (isOfferedAppStoreCreditProduct(product.id) && !unique.has(product.id)) {
       unique.set(product.id, product);
     }
   }
