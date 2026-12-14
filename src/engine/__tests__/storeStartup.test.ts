@@ -118,8 +118,10 @@ function playbackRuntime() {
     'engine/notes/walletEpoch.ts',
     'engine/downloads/downloadManager.ts',
     'engine/storage/database.ts',
+    'engine/notes/archivePlayback.ts',
   ]);
-  const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule] = loaded;
+  const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule, archivePlayback] =
+    loaded;
   downloadsModule.canStreamOnCurrentNetwork = async () => ({ allowed: true });
   const player = playerModule.audioController as Player;
   const calls: string[] = [];
@@ -137,6 +139,8 @@ function playbackRuntime() {
     advanceEpoch: () => (epochModule.walletEpoch as { advance: () => void }).advance(),
     database: databaseModule.PineDatabase as Record<string, unknown>,
     downloads: downloadsModule,
+    /** The key the notes store files an episode's ad times under. */
+    noteKey: archivePlayback.noteKeyForEpisode as (episode: unknown, podcast: unknown) => string,
     intentMark: storeModule.getPlayIntentMark as () => unknown,
     noActionSince: storeModule.noListenerActionSince as (mark: unknown) => boolean,
   };
@@ -1768,4 +1772,91 @@ describe('1.0.2 review round 2: an app seek that never lands never hides a liste
       runtime.status(REWIND_TO);
       assert.equal(runtime.savedPosition(), HOUR);
     }));
+});
+
+describe('1.0.3 review: Smart Skip trusts only the measured length of the file playing now', () => {
+  const EP = 'dai-episode';
+  const AD = { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.95, source: 'ai' };
+  const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
+  const status = (positionMs: number, durationMs: number) => ({
+    generation: 1,
+    episodeId: EP,
+    mediaType: 'audio',
+    positionMs,
+    durationMs,
+    isPlaying: true,
+    isBuffering: false,
+    isLoaded: true,
+    didJustFinish: false,
+    effectivePlaybackRate: 1,
+    error: null,
+  });
+
+  /** A stream of `EP` playing, with `notesState` as the notes store; every seek is recorded. */
+  async function streaming(notesState: (key: string) => Record<string, unknown>) {
+    const runtime = playbackRuntime();
+    const { store, notes, player } = runtime;
+    const episode = episodeFixture(EP);
+    const podcast = podcastFixture('show');
+    store.setState({ episodes: [episode], podcasts: [podcast] });
+    const key = runtime.noteKey(episode, podcast);
+    notes.setState({ initialized: true, ensureAdTimestampsForEpisode: async () => [], ...notesState(key) });
+    const seeks: number[] = [];
+    player.seekToMs = async (ms: number) => {
+      seeks.push(ms);
+      return true;
+    };
+    player.loadAndPlay = async () => loadedAt(1);
+    await (store.getState().playEpisode as (id: string) => Promise<void>)(EP);
+    seeks.length = 0;
+    return { ...runtime, key, seeks, tick: (pos: number, dur: number) => player.onStatusCallback?.(status(pos, dur)) };
+  }
+
+  const lookupCut = (durationSec: number) => (key: string) => ({
+    adSegmentsByKey: { [key]: [AD] },
+    adDurationSecByKey: { [key]: durationSec },
+  });
+
+  it('skips a fallback ad when the measured length matches the cut its times came from', async () => {
+    const { seeks, tick } = await streaming(lookupCut(3600));
+    tick(119_000, 3_600_000);
+    tick(125_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000]);
+  });
+
+  it('stops skipping when the stream no longer reports a length (Astra F5)', async () => {
+    const { seeks, tick } = await streaming(lookupCut(3600));
+    tick(119_000, 3_600_000);
+    tick(125_000, 0);
+    assert.deepEqual(seeks, []);
+  });
+
+  it('compares unrounded lengths: 2.01 s off is no match, even after a 1.99 s match (Astra F6)', async () => {
+    const { seeks, tick } = await streaming(lookupCut(3600));
+    tick(119_000, 3_601_990);
+    tick(125_000, 3_602_010);
+    assert.deepEqual(seeks, []);
+  });
+
+  it('keeps a rewind into a possible ad when the length becomes known (Astra F7)', async () => {
+    const { store, seeks, tick } = await streaming(lookupCut(3600));
+    tick(190_000, 0);
+    await (store.getState().seekToMs as (ms: number) => Promise<void>)(125_000);
+    tick(126_000, 3_600_000);
+    assert.deepEqual(seeks, [125_000]);
+  });
+
+  it("never skips a note's ads on the feed's length; only the server-measured length counts (Astra F2, Neon F1, Carbon F1)", async () => {
+    const note = (key: string, over: Record<string, unknown>) => {
+      const n = { id: key, episodeKey: key, episodeId: EP, status: 'ready', durationSec: 3600, adSegments: [AD], updatedAt: 1, ...over };
+      return { notes: [n], notesByKey: { [key]: n } };
+    };
+    const feedOnly = await streaming((key) => note(key, {}));
+    feedOnly.tick(125_000, 3_600_000);
+    assert.deepEqual(feedOnly.seeks, []);
+
+    const measured = await streaming((key) => note(key, { measuredDurationSec: 3600.4 }));
+    measured.tick(125_000, 3_600_000);
+    assert.deepEqual(measured.seeks, [165_000]);
+  });
 });

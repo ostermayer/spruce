@@ -2029,6 +2029,19 @@ describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor 
     assert.equal(navRow.includes('showChevron={false}'), false);
   });
 
+  it('titles each store pack with its store name and shows the US-dollar credit beside the price (1.0.3 review: Neon F2, Carbon F4)', () => {
+    const paywall = fs.readFileSync(
+      path.join(repoRoot, 'src/components/NotesPaywallModal.tsx'),
+      'utf8'
+    );
+    const start = paywall.indexOf('function AppStorePackCard(');
+    assert.ok(start > 0);
+    const card = paywall.slice(start, paywall.indexOf('\nfunction ', start + 10));
+    assert.equal(card.includes('creditLabel ?? displayName'), false, 'the credit never replaces the store name');
+    assert.match(card, /styles\.storeCardTitle[^>]*>\{displayName\}</);
+    assert.match(card, /styles\.storeCardCredit[^>]*>\{creditLabel\}</);
+  });
+
   it('uses DEFAULT_NOTES_PRICING instead of stale hardcoded 0.028 fallback in NotesPaywallModal', () => {
     const paywall = fs.readFileSync(
       path.join(repoRoot, 'src/components/NotesPaywallModal.tsx'),

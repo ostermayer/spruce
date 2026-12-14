@@ -223,7 +223,6 @@ describe('smartSkip possible ads', () => {
     const lookupRes = await lookupAdTimestampsApi({
       audioHash: SAMPLE_AUDIO_HASH,
       episodeKey: SAMPLE_EPISODE_KEY,
-      durationSec: 1800,
       fetchImpl: mockFetch,
     });
     assert.equal(lookupRes.hit, true);
@@ -329,7 +328,7 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
     assert.equal(resolved.possible[0].endSec, 650);
   });
 
-  it('gates transcript auto-scan on noteDurationSec matching playing length', () => {
+  it('gates transcript auto-scan on noteDurationSec matching playing length, and keeps the read for the manual button (1.0.3 review: Astra F9)', () => {
     const transcript: SmartSkipTranscriptCue[] = [
       { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
       { startSec: 212, endSec: 235, text: 'Use promo code SPRUCE for 20% off your first month.' },
@@ -343,6 +342,28 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
       transcript,
     });
     assert.deepEqual(mismatched.autoSkip, []);
+    assert.deepEqual(
+      mismatched.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [[200, 246, 'transcript']]
+    );
+
+    const unmeasured = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1845,
+      clampDurationSec: 1845,
+      transcript,
+    });
+    assert.deepEqual(unmeasured.autoSkip, []);
+    assert.equal(unmeasured.possible.length, 1);
+
+    // As before 1.0.3, an AI ad the note found takes the place of the transcript scan.
+    const withAiAd = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1845,
+      clampDurationSec: 1845,
+      noteDurationSec: 1800,
+      noteAdSegments: [{ startSec: 900, endSec: 960, confidence: 0.95 }],
+      transcript,
+    });
+    assert.deepEqual(withAiAd.possible.map((seg) => seg.startSec), [900]);
 
     const matched = resolveFallbackEpisodeAdSegments({
       playingDurationSec: 1801,
@@ -368,7 +389,6 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
     });
     const res = await lookupAdTimestampsApi({
       episodeKey: SAMPLE_EPISODE_KEY,
-      durationSec: 3612,
       fetchImpl: fetchWithDuration,
     });
     assert.equal(res.hit, true);
@@ -391,5 +411,26 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
       fetchImpl: fetchWithoutDuration,
     });
     assert.equal(noDur.durationSec, undefined);
+  });
+
+  it("bounds lookup ads by the server's own cut, never by feed metadata (1.0.3 review: Astra F8, Carbon F2)", async () => {
+    const answer = (durationSec?: number): NotesFetchLike => async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          hit: true,
+          matchType: 'episodeKey',
+          ...(durationSec ? { durationSec } : {}),
+          adSegments: [
+            { startSec: 3520, endSec: 3550, confidence: 0.95 },
+            { startSec: 3590, endSec: 3700, confidence: 0.95 },
+          ],
+        }),
+    });
+    const bounded = await lookupAdTimestampsApi({ episodeKey: SAMPLE_EPISODE_KEY, fetchImpl: answer(3600) });
+    assert.deepEqual(bounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3600]]);
+    const unbounded = await lookupAdTimestampsApi({ episodeKey: SAMPLE_EPISODE_KEY, fetchImpl: answer() });
+    assert.deepEqual(unbounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3700]]);
   });
 });

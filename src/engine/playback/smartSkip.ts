@@ -664,11 +664,11 @@ export interface EpisodeFallbackAdInput {
   clampDurationSec: number;
   cachedAdSegments?: SmartSkipRawSegment[];
   cachedPossibleAdSegments?: SmartSkipRawSegment[];
-  /** Server-reported cut duration for `cachedAdSegments`. */
+  /** Server-measured length of the cut `cachedAdSegments` came from. */
   cachedDurationSec?: number | null;
   noteAdSegments?: SmartSkipRawSegment[];
   notePossibleAdSegments?: SmartSkipRawSegment[];
-  /** Cut duration for `noteAdSegments` and `transcript`. */
+  /** Server-measured length of the cut `noteAdSegments` and `transcript` came from. */
   noteDurationSec?: number | null;
   chapters?: Chapter[];
   transcript?: SmartSkipTranscriptCue[];
@@ -677,6 +677,38 @@ export interface EpisodeFallbackAdInput {
 function isConfirmedAiSegment(seg: SmartSkipRawSegment): boolean {
   const conf = typeof seg.confidence === 'number' ? seg.confidence : 0.9;
   return Number.isFinite(conf) && conf >= MIN_AI_CONFIDENCE;
+}
+
+interface FallbackSplit {
+  autoAi: SmartSkipRawSegment[];
+  manualPossible: SmartSkipRawSegment[];
+}
+
+/** One source's ad times: auto-skip on a matching length, else its confirmed ones on the button. */
+function splitByLengthMatch(
+  segments: SmartSkipRawSegment[] | undefined,
+  possibleSegments: SmartSkipRawSegment[] | undefined,
+  matches: boolean,
+  out: FallbackSplit
+): void {
+  if (Array.isArray(segments) && segments.length > 0) {
+    if (matches) out.autoAi.push(...segments);
+    else out.manualPossible.push(...segments.filter(isConfirmedAiSegment));
+  }
+  if (Array.isArray(possibleSegments)) out.manualPossible.push(...possibleSegments);
+}
+
+/**
+ * Sponsor reads in the note's transcript, for the manual button when its length does not match.
+ * Scanned as before 1.0.3: only when no AI ad and no sponsor chapter was found.
+ */
+function transcriptReadsForButton(params: EpisodeFallbackAdInput): SmartSkipSegment[] {
+  const { transcript, chapters, clampDurationSec } = params;
+  if (!Array.isArray(transcript) || transcript.length === 0) return [];
+  const aiAds = [...(params.cachedAdSegments ?? []), ...(params.noteAdSegments ?? [])];
+  if (aiAds.some(isConfirmedAiSegment)) return [];
+  if (detectSponsorChapters(chapters ?? [], clampDurationSec).length > 0) return [];
+  return detectSponsorTranscriptSegments(transcript, clampDurationSec);
 }
 
 /**
@@ -688,41 +720,20 @@ function isConfirmedAiSegment(seg: SmartSkipRawSegment): boolean {
 export function resolveFallbackEpisodeAdSegments(
   params: EpisodeFallbackAdInput
 ): ResolvedEpisodeAdSegments {
-  const autoAi: SmartSkipRawSegment[] = [];
-  const manualPossible: SmartSkipRawSegment[] = [];
-
-  const cachedMatches = doesEpisodeAdDurationMatch(
-    params.playingDurationSec,
-    params.cachedDurationSec
-  );
-  if (Array.isArray(params.cachedAdSegments) && params.cachedAdSegments.length > 0) {
-    if (cachedMatches) autoAi.push(...params.cachedAdSegments);
-    else manualPossible.push(...params.cachedAdSegments.filter(isConfirmedAiSegment));
-  }
-  if (Array.isArray(params.cachedPossibleAdSegments) && params.cachedPossibleAdSegments.length > 0) {
-    manualPossible.push(...params.cachedPossibleAdSegments);
-  }
-
-  const noteMatches = doesEpisodeAdDurationMatch(
-    params.playingDurationSec,
-    params.noteDurationSec
-  );
-  if (Array.isArray(params.noteAdSegments) && params.noteAdSegments.length > 0) {
-    if (noteMatches) autoAi.push(...params.noteAdSegments);
-    else manualPossible.push(...params.noteAdSegments.filter(isConfirmedAiSegment));
-  }
-  if (Array.isArray(params.notePossibleAdSegments) && params.notePossibleAdSegments.length > 0) {
-    manualPossible.push(...params.notePossibleAdSegments);
-  }
-
-  // On-device transcript cues also share the note's cut timeline; gate auto-scan on the same match.
-  const transcriptForAuto = noteMatches ? params.transcript : undefined;
+  const out: FallbackSplit = { autoAi: [], manualPossible: [] };
+  const { playingDurationSec } = params;
+  const cachedMatches = doesEpisodeAdDurationMatch(playingDurationSec, params.cachedDurationSec);
+  splitByLengthMatch(params.cachedAdSegments, params.cachedPossibleAdSegments, cachedMatches, out);
+  const noteMatches = doesEpisodeAdDurationMatch(playingDurationSec, params.noteDurationSec);
+  splitByLengthMatch(params.noteAdSegments, params.notePossibleAdSegments, noteMatches, out);
+  // Transcript cues share the note's cut: scanned for auto-skip only on its length.
+  if (!noteMatches) out.manualPossible.push(...transcriptReadsForButton(params));
 
   return resolveEpisodeAdSegments({
-    aiSegments: autoAi.length > 0 ? autoAi : undefined,
-    possibleAiSegments: manualPossible.length > 0 ? manualPossible : undefined,
+    aiSegments: out.autoAi.length > 0 ? out.autoAi : undefined,
+    possibleAiSegments: out.manualPossible.length > 0 ? out.manualPossible : undefined,
     chapters: params.chapters,
-    transcript: transcriptForAuto,
+    transcript: noteMatches ? params.transcript : undefined,
     durationSec: params.clampDurationSec,
   });
 }

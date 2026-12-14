@@ -1703,8 +1703,8 @@ function noticeColor(tone: AppStoreNoticeTone, theme: PineTheme): string {
 }
 
 /**
- * Native store credit packs (App Store on iOS, Google Play on Android). Each card shows the
- * store's own name and localized price; no pack is named after an amount (guideline 1.1.6).
+ * Native store credit packs (App Store on iOS, Google Play on Android). Each card is titled with
+ * the store's own name and shows its localized price beside the US-dollar credit it adds.
  */
 function AppStoreCreditsSection({
   theme,
@@ -1867,7 +1867,6 @@ function AppStorePackCard({
   disabled: boolean;
   onBuy: () => void;
 }) {
-  const titleText = creditLabel ?? displayName;
   return (
     <View
       style={[
@@ -1876,11 +1875,14 @@ function AppStorePackCard({
       ]}
     >
       <View style={styles.storeCardText}>
+        <Text style={[styles.storeCardTitle, { color: theme.colors.text }]}>{displayName}</Text>
         <View style={styles.storeCardAmounts}>
-          <Text style={[styles.storeCardTitle, { color: theme.colors.text }]}>{titleText}</Text>
           <Text style={[styles.storeCardPrice, { color: theme.colors.textSecondary }]}>
             {displayPrice}
           </Text>
+          {creditLabel ? (
+            <Text style={[styles.storeCardCredit, { color: theme.colors.text }]}>{creditLabel}</Text>
+          ) : null}
         </View>
         {estimate ? (
           <Text style={[styles.storeCardEstimate, { color: theme.colors.textSecondary }]}>
@@ -1898,7 +1900,7 @@ function AppStorePackCard({
         disabled={disabled}
         activeOpacity={0.85}
         accessibilityRole="button"
-        accessibilityLabel={[`Add Credit, ${titleText}`, displayPrice, estimate]
+        accessibilityLabel={[`Add Credit, ${displayName}`, displayPrice, creditLabel, estimate]
           .filter(Boolean)
           .join(', ')}
         accessibilityHint={purchaseSheetHint}
@@ -2267,6 +2269,7 @@ const styles = StyleSheet.create({
   storeAwaitingCard: { flexDirection: 'column', alignItems: 'stretch' },
   storeCardTitle: { ...PINE_TYPOGRAPHY.rowTitle, ...PINE_TYPOGRAPHY.tabular },
   storeCardPrice: { fontSize: 15, ...PINE_TYPOGRAPHY.tabular },
+  storeCardCredit: { fontSize: 15, fontWeight: '600', ...PINE_TYPOGRAPHY.tabular },
   storeCardEstimate: { fontSize: 13, marginTop: 2, ...PINE_TYPOGRAPHY.tabular },
   storeBuyBtn: {
     minHeight: 44,

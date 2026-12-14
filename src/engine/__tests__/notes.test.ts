@@ -108,6 +108,7 @@ import {
   NOTES_JOB_POLL_BACKOFF_MS,
   NOTES_SEARCH_TIMEOUT_MS,
   NOTES_WALLET_META_KEY,
+  NoteAdSegment,
   nextNotesJobPollDelayMs,
   resolveTopupBounds,
   searchExpandApi,
@@ -1694,7 +1695,6 @@ describe('Smart Skip Ad Segments, DAI Audio Fingerprint & Ad-Free Transcripts (#
     const lookupRes = await lookupAdTimestampsApi({
       audioHash,
       episodeKey,
-      durationSec: 2400,
       fetchImpl: mockFetch,
     });
     assert.equal(sawLookupAuthHeader, undefined);
@@ -1859,6 +1859,8 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
     assert.equal(DEFAULT_NOTES_PRICING.archiveGraceDays, 7);
     assert.equal('marginPct' in DEFAULT_NOTES_PRICING, false);
 
+    // Prices unlike any default, so a field read from the wrong name falls back and fails
+    // (1.0.3 review: Astra F14).
     const health = await checkNotesHealthApi(
       undefined,
       makeMockFetch(() => ({
@@ -1867,23 +1869,48 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
           ok: true,
           ready: true,
           pricing: {
-            estPerHourAudioUsd: 0.08074,
-            estTranscriptOnlyUsd: 0.03034,
-            estCachedPerHourUsd: 0.04037,
-            searchUsd: 0.002982,
-            archiveUsdPerGbMonth: 0.12,
+            estPerHourAudioUsd: 0.09111,
+            estTranscriptOnlyUsd: 0.03222,
+            estCachedPerHourUsd: 0.04555,
+            searchUsd: 0.003333,
+            archiveUsdPerGbMonth: 0.13,
           },
         },
       }))
     );
     assert.equal(health.configured, true);
     assert.equal(health.pricing.marginPct, undefined);
-    assert.equal(health.pricing.estPerHourAudioUsd, 0.08074);
-    assert.equal(health.pricing.estPerHourWithTranscriptUsd, 0.03034);
-    assert.equal(health.pricing.cacheHitUsd, 0.04037);
-    assert.equal(health.pricing.searchUsd, 0.002982);
-    assert.equal(health.pricing.archiveMicrosPerGbMonth, 120_000);
+    assert.equal(health.pricing.estPerHourAudioUsd, 0.09111);
+    assert.equal(health.pricing.estPerHourWithTranscriptUsd, 0.03222);
+    assert.equal(health.pricing.cacheHitUsd, 0.04555);
+    assert.equal(health.pricing.searchUsd, 0.003333);
+    assert.equal(health.pricing.archiveMicrosPerGbMonth, 130_000);
     assert.equal(health.pricing.archiveGraceDays, 7);
+  });
+
+  it('reads a micros-only price list under the server field names (1.0.3 review: Astra F14)', async () => {
+    const health = await checkNotesHealthApi(
+      undefined,
+      makeMockFetch(() => ({
+        status: 200,
+        body: {
+          ok: true,
+          ready: true,
+          pricing: {
+            estPerHourAudioMicros: 91_110,
+            estTranscriptOnlyMicros: 32_220,
+            estCachedPerHourMicros: 45_550,
+            estSearchMicros: 3_333,
+            archiveMicrosPerGbMonth: 130_000,
+          },
+        },
+      }))
+    );
+    assert.equal(health.pricing.estPerHourAudioUsd, 0.09111);
+    assert.equal(health.pricing.estPerHourWithTranscriptUsd, 0.03222);
+    assert.equal(health.pricing.cacheHitUsd, 0.04555);
+    assert.equal(health.pricing.searchUsd, 0.003333);
+    assert.equal(health.pricing.archiveMicrosPerGbMonth, 130_000);
   });
 
   it('normalizeCreditKey strips whitespace, quotes, zero-width chars, lowercases and is strict', () => {
@@ -1962,7 +1989,9 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
 
 describe('Archive Mode client models & API', () => {
   const EP_KEY = 'a'.repeat(64);
-  const GB = 1024 * 1024 * 1024;
+  /** The server bills decimal gigabytes (`BYTES_PER_DECIMAL_GB` in the server's cacheStore.mjs). */
+  const GB = 1_000_000_000;
+  const GIB = 1024 * 1024 * 1024;
 
   it('has safe archive preference defaults and normalization', () => {
     assert.deepEqual(DEFAULT_ARCHIVE_PREFERENCES, { enabled: false, excludedFeedUrls: [] });
@@ -1982,9 +2011,13 @@ describe('Archive Mode client models & API', () => {
   it('formats size, monthly cost and grace days', () => {
     assert.equal(formatArchiveSize(0), '0 MB');
     assert.equal(formatArchiveSize(1.42 * GB), '1.42 GB');
-    assert.equal(formatArchiveSize(1.25 * 1024 * GB), '1.25 TB');
+    assert.equal(formatArchiveSize(1.25 * 1000 * GB), '1.25 TB');
     assert.equal(estimateArchiveMonthlyMicros(GB), 120_000);
     assert.equal(estimateArchiveMonthlyMicros(GB, 120_000, true), 60_000);
+    // The server's charge for one binary gibibyte (1.0.3 review: Astra F11).
+    assert.equal(formatArchiveSize(GIB), '1.07 GB');
+    assert.equal(estimateArchiveMonthlyMicros(GIB), 128_850);
+    assert.equal(estimateArchiveMonthlyMicros(GIB, 120_000, true), 64_425);
     assert.equal(estimateArchiveMonthlyMicros(0), 0);
     assert.equal(formatArchiveMonthlyCost(0), '$0.00/mo');
     assert.equal(formatArchiveMonthlyCost(120_000), '$0.12/mo');
@@ -5377,6 +5410,176 @@ describe('A recovery key change leaves nothing of the old Archive behind', () =>
       assert.deepEqual(store.getState().archivedEpisodes.map((it) => it.episodeKey), [EP_B]);
     } finally {
       globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+});
+
+describe('1.0.3 review: Smart Skip ad times keep the server-measured length of their own cut (Astra F2, F4, F8; Neon F1; Carbon F1, F2; GLM F1; DeepSeek F1)', () => {
+  const AD = { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.95 };
+  type AdState = {
+    notesByKey: Record<string, EpisodeNote>;
+    adSegmentsByKey: Record<string, NoteAdSegment[]>;
+    adDurationSecByKey: Record<string, number>;
+    ensureAdTimestampsForEpisode: (input: Record<string, unknown>) => Promise<NoteAdSegment[]>;
+  };
+  const adState = (h: NotesRuntimeHarness) =>
+    h.notesService.usePineNotesStore.getState() as unknown as AdState;
+
+  /** `fetch` answering every request with `body`, as JSON. */
+  function answering(body: (url: string) => unknown): () => void {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      return new Response(JSON.stringify(body(url)), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    return () => {
+      globalThis.fetch = origFetch;
+    };
+  }
+
+  /** A note whose job the server finishes on a cut of `serverNote`'s length; the feed says 3,600 s. */
+  async function finishJob(h: NotesRuntimeHarness, serverNote: Record<string, unknown>): Promise<string> {
+    const note = makeSampleNote({ status: 'processing', jobId: 'job_len', durationSec: 3600, adSegments: [] });
+    const restore = answering(() => ({
+      jobId: 'job_len',
+      episodeKey: note.episodeKey,
+      status: 'ready',
+      note: { episodeKey: note.episodeKey, summary: 'S', transcript: [], adSegments: [AD], ...serverNote },
+    }));
+    try {
+      const store = h.notesService.usePineNotesStore;
+      store.setState({
+        initialized: true,
+        notes: [note],
+        notesByKey: { [note.episodeKey]: note },
+        wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 500_000, balanceUsd: 0.5 },
+      });
+      await store.getState().pollPendingJobs();
+      store.getState().pauseJobPolling();
+    } finally {
+      restore();
+    }
+    return note.episodeKey;
+  }
+
+  it("keeps the server's measured length with a finished note's ad times, never the feed's, across a restart", async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const key = await finishJob(h, { durationSec: 3646, measuredDurationSec: 3645.2 });
+      assert.equal(adState(h).notesByKey[key]?.measuredDurationSec, 3645.2);
+      assert.equal(adState(h).adDurationSecByKey[key], 3645.2);
+
+      const next = h.relaunch();
+      await next.notesService.usePineNotesStore.getState().initializeNotes();
+      const after = next.notesService.usePineNotesStore.getState() as unknown as AdState;
+      assert.equal(after.notesByKey[key]?.measuredDurationSec, 3645.2);
+      assert.equal(after.adDurationSecByKey[key], 3645.2);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('keeps no length for a note the server did not measure, so its ads stay manual', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const key = await finishJob(h, { durationSec: 3646 });
+      assert.equal(adState(h).notesByKey[key]?.measuredDurationSec, undefined);
+      assert.equal(adState(h).adDurationSecByKey[key], undefined);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("never pairs a saved note's ad times with another cut's length at startup (F4)", async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const note = makeSampleNote({ durationSec: 3540, adSegments: [{ ...AD, source: 'ai' }] });
+      await h.notesStorage.NotesStorage.upsertNote(note);
+      const storage = h.notesStorage.NotesStorage as unknown as {
+        saveCachedAdSegments: (params: Record<string, unknown>) => Promise<void>;
+      };
+      await storage.saveCachedAdSegments({
+        episodeKey: note.episodeKey,
+        matchType: 'episodeKey',
+        adSegments: [],
+        possibleAdSegments: [{ startSec: 400, endSec: 445, confidence: 0.6 }],
+        durationSec: 3600,
+      });
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      assert.equal(adState(h).adSegmentsByKey[note.episodeKey], undefined);
+      assert.equal(adState(h).adDurationSecByKey[note.episodeKey], 3600);
+      assert.equal(adState(h).notesByKey[note.episodeKey]?.adSegments?.length, 1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("keeps a late ad of the server's cut that the feed's shorter length would cut off (F8)", async () => {
+    const h = createNotesRuntimeHarness();
+    const restore = answering(() => ({
+      hit: true,
+      matchType: 'episodeKey',
+      durationSec: 3600,
+      adSegments: [{ startSec: 3520, endSec: 3550, confidence: 0.95 }],
+    }));
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      const sample = makeSampleNote();
+      const found = await adState(h).ensureAdTimestampsForEpisode({
+        podcastTitle: sample.podcastTitle,
+        episodeTitle: sample.episodeTitle,
+        feedUrl: sample.feedUrl,
+        episodeGuid: sample.episodeGuid,
+        mediaUrl: sample.mediaUrl,
+        durationSec: 3500,
+      });
+      assert.deepEqual(found.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550]]);
+    } finally {
+      restore();
+      h.cleanup();
+    }
+  });
+});
+
+describe('1.0.3 review: stored prices never outlive their fallback schedule (Astra F10, Carbon F3)', () => {
+  it('drops a price list saved by 1.0.0-1.0.2 for the current fallback prices', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      await h.notesStorage.NotesStorage.loadStoredPreferences();
+      h.writeKv(
+        NOTES_WALLET_META_KEY,
+        JSON.stringify({
+          walletTag: null,
+          balanceMicros: 0,
+          balanceUsd: 0,
+          pricing: {
+            estPerHourAudioUsd: 0.028,
+            estPerHourWithTranscriptUsd: 0.004,
+            cacheHitUsd: 0.001,
+            searchUsd: 0.0006,
+            archiveMicrosPerGbMonth: 30_000,
+            archiveUsdPerGbMonth: 0.03,
+          },
+          lastSyncedAt: null,
+        })
+      );
+      const loaded = await h.notesStorage.NotesStorage.loadWalletState();
+      assert.deepEqual(loaded.pricing, DEFAULT_NOTES_PRICING);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('keeps a live price list this version saved', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const live = { ...DEFAULT_NOTES_PRICING, estPerHourAudioUsd: 0.09111, archiveUsdPerGbMonth: 0.13 };
+      await h.notesStorage.NotesStorage.saveWalletState({ ...EMPTY_NOTES_WALLET, pricing: live });
+      const loaded = await h.notesStorage.NotesStorage.loadWalletState();
+      assert.equal(loaded.pricing.estPerHourAudioUsd, 0.09111);
+      assert.equal(loaded.pricing.archiveUsdPerGbMonth, 0.13);
+    } finally {
       h.cleanup();
     }
   });

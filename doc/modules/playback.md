@@ -268,10 +268,11 @@ Pure module. Modes are `auto`, `manual`, `off` (`SmartSkipMode`), set globally o
 | `findSmartSkipTarget`, `findContainingAdSegment`, `findActiveManualAdSegment` | Lookups used on each status tick. |
 | `isSmartSkipSegmentDismissed`, `makeSmartSkipSegmentKey` | Undo and rewind handling. A dismissed segment is not skipped again. |
 | `resolveExactAudioHash({ hashByEpisodeId, hashByEpisodeKey, playingLocalFile })` | Exact audio-hash segments describe one file, so they apply only while the local file plays; a stream can carry different inserted ads. |
+| `doesEpisodeAdDurationMatch`, `resolveFallbackEpisodeAdSegments` (1.0.3) | Without an exact audio-hash match, episode-level ad times (a lookup's, or a note's) were found on another cut. They auto-skip only when the playing file's measured length is within 2 s (`EPISODE_AD_DURATION_TOLERANCE_SEC`, unrounded) of the length the server measured on their own cut; otherwise, or when either length is unknown, they only offer the Skip Ad button. A note's transcript is scanned for auto-skip only on a match; on a mismatch its sponsor reads go to the button, under the old rule (no AI ad, no sponsor chapter). |
 | `formatAdDurationShort` | UI label. |
 | Types | `SmartSkipSource`, `SmartSkipRawSegment`, `SmartSkipSegment`, `SmartSkipNotice`, `SmartSkipDismissedRange`, `SmartSkipTranscriptCue` |
 
-AI segments and exact audio-hash matches come from the notes store (`exactAdSegmentsByAudioHash`, `adSegmentsByKey`), filled by `/api/notes/ad-timestamps/lookup`. In `auto` mode the store seeks past the segment and sets `lastSmartSkipNotice` (the "Skipped Ad · Undo" pill). In `manual` mode it sets `activeAdSegment` for the "Skip Ad" button.
+AI segments and exact audio-hash matches come from the notes store (`exactAdSegmentsByAudioHash`, `adSegmentsByKey` with `adDurationSecByKey`), filled by `/api/notes/ad-timestamps/lookup`, and from the note (`adSegments` with `measuredDurationSec`). The feed's duration never counts as a source length. The store takes the playing length from each player status (`recordMeasuredDuration`): a status without a length makes it unknown again. A rewind into an automatic or a possible ad dismisses it, so a length that becomes known later does not skip it. In `auto` mode the store seeks past the segment and sets `lastSmartSkipNotice` (the "Skipped Ad · Undo" pill). In `manual` mode it sets `activeAdSegment` for the "Skip Ad" button.
 
 ## Chapters and gestures
 

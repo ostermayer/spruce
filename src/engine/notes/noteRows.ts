@@ -54,6 +54,8 @@ export interface EpisodeNoteRow {
   private_source_hash?: string | null;
   created_at: number;
   updated_at: number;
+  measured_duration_sec?: number | null;
+  ad_timeline_updated_at?: number | null;
 }
 
 export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -85,11 +87,21 @@ function noteContentFromRow(row: EpisodeNoteRow): Pick<
     figuresAndQuotes: safeJsonParse<NoteQuote[]>(row.figures_and_quotes_json, []),
     tags: safeJsonParse<string[]>(row.tags_json, []),
     transcript: safeJsonParse<NoteTranscriptSegment[]>(row.transcript_json, []),
-    adSegments: normalizeAdSegments(
-      safeJsonParse<NoteAdSegment[]>(row.ad_segments_json, []),
-      row.duration_sec || undefined
-    ),
+    // Bounded by the server's cut when saved; the feed's length (`duration_sec`) may be shorter.
+    adSegments: normalizeAdSegments(safeJsonParse<NoteAdSegment[]>(row.ad_segments_json, [])),
   };
+}
+
+/**
+ * The server-measured length of the note's cut, while it still belongs to the row's ad times:
+ * 1.0.2 (after a downgrade) rewrites the row and its `updated_at` without seeing the length.
+ */
+function measuredLengthFromRow(row: EpisodeNoteRow): Pick<EpisodeNote, 'measuredDurationSec'> {
+  const length = row.measured_duration_sec;
+  const ownLength = row.ad_timeline_updated_at === row.updated_at;
+  return ownLength && typeof length === 'number' && Number.isFinite(length) && length > 0
+    ? { measuredDurationSec: length }
+    : {};
 }
 
 export function noteFromRow(row: EpisodeNoteRow): EpisodeNote {
@@ -115,6 +127,7 @@ export function noteFromRow(row: EpisodeNoteRow): EpisodeNote {
     errorMessage: row.error_message ?? undefined,
     summary: row.summary || '',
     ...noteContentFromRow(row),
+    ...measuredLengthFromRow(row),
     notesMarkdown: row.notes_markdown || '',
     localMdFilename: row.local_md_filename ?? undefined,
     costMicros: row.cost_micros ?? undefined,
@@ -139,8 +152,9 @@ const UPSERT_NOTE_SQL = `INSERT INTO episode_notes (
   eta_seconds, error_message, summary, highlights_json, books_and_tools_json,
   people_and_orgs_json, links_json, figures_and_quotes_json, tags_json,
   transcript_json, ad_segments_json, notes_markdown, local_md_filename, cost_micros,
-  cached_hit, is_private_feed, private_source_hash, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  cached_hit, is_private_feed, private_source_hash, created_at, updated_at,
+  measured_duration_sec, ad_timeline_updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   episode_id = COALESCE(excluded.episode_id, episode_notes.episode_id),
   podcast_id = COALESCE(excluded.podcast_id, episode_notes.podcast_id),
@@ -174,7 +188,9 @@ ON CONFLICT(id) DO UPDATE SET
   cached_hit = excluded.cached_hit,
   is_private_feed = COALESCE(excluded.is_private_feed, episode_notes.is_private_feed),
   private_source_hash = COALESCE(episode_notes.private_source_hash, excluded.private_source_hash),
-  updated_at = excluded.updated_at`;
+  updated_at = excluded.updated_at,
+  measured_duration_sec = excluded.measured_duration_sec,
+  ad_timeline_updated_at = excluded.ad_timeline_updated_at`;
 
 /** The note's server content as its JSON columns, in `UPSERT_NOTE_SQL` order. */
 function noteContentParams(note: EpisodeNote): string[] {
@@ -205,7 +221,16 @@ function noteRowParams(note: EpisodeNote): NotesBindValue[] {
     note.isPrivateFeed === undefined ? null : Number(note.isPrivateFeed),
     note.privateSourceHash ?? null,
     note.createdAt, note.updatedAt,
+    ...measuredLengthParams(note),
   ];
+}
+
+/** The measured length, stamped with the row's `updated_at` it belongs to (`measuredLengthFromRow`). */
+function measuredLengthParams(note: EpisodeNote): [number | null, number | null] {
+  const length = note.measuredDurationSec;
+  return typeof length === 'number' && Number.isFinite(length) && length > 0
+    ? [length, note.updatedAt]
+    : [null, null];
 }
 
 export async function upsertNoteRow(db: NotesDatabase, note: EpisodeNote): Promise<void> {

@@ -286,19 +286,37 @@ describe('App Store packs: crediting against the server', () => {
     assert.deepEqual(rec.finished, ['43']);
   });
 
-  it('400 IAP_VERIFICATION_FAILED: finishes as rejected without touching this wallet', async () => {
+  it('400 IAP_VERIFICATION_FAILED: keeps the paid transaction unfinished and says so (1.0.3 review: Astra F1, GLM F2)', async () => {
     const rec = recorder({
       exchange: serverExchange(fetchAnswering(400, { error: 'IAP_VERIFICATION_FAILED' })),
     });
     const outcome = await createAppStoreCreditor(rec.deps).credit(transaction('43b'));
-    assert.deepEqual(outcome, { action: 'finish', result: 'rejected' });
+    assert.deepEqual(outcome, { action: 'keep', result: 'rejected' });
     assert.deepEqual(rec.applied, []);
-    assert.deepEqual(rec.finished, ['43b']);
-    assert.deepEqual(noticeForCreditOutcome(outcome, 'app_store'), APP_STORE_COPY.unverified);
+    assert.deepEqual(rec.finished, []);
+    assert.deepEqual(noticeForCreditOutcome(outcome, 'app_store'), APP_STORE_COPY.notCreditedYet);
     assert.deepEqual(
       noticeForCreditOutcome(outcome, 'google_play'),
-      storeCopyFor('google_play').unverified
+      storeCopyFor('google_play').notCreditedYet
     );
+    assert.match(APP_STORE_COPY.notCreditedYet.text, /saved/);
+  });
+
+  it('a v2 pack an older server does not know stays unfinished until a server credits it (1.0.3 review: Astra F1, GLM F2)', async () => {
+    let answer = { status: 400, body: { error: 'IAP_VERIFICATION_FAILED' } as unknown };
+    const rec = recorder({
+      exchange: (creditKey, tx) =>
+        serverExchange(fetchAnswering(answer.status, answer.body))(creditKey, tx),
+    });
+    const creditor = createAppStoreCreditor(rec.deps);
+    const tx = transaction('v2-rollback', SMALL);
+    assert.deepEqual(await creditor.credit(tx), { action: 'keep', result: 'rejected' });
+    assert.deepEqual(rec.finished, []);
+
+    answer = { status: 200, body: { credited: true, balanceMicros: 3_450_000, amountMicros: 3_450_000 } };
+    assert.deepEqual(await creditor.credit(tx), { action: 'finish', result: 'credited' });
+    assert.deepEqual(rec.finished, ['v2-rollback']);
+    assert.deepEqual(rec.applied, [{ creditKey: KEY_A, balanceMicros: 3_450_000 }]);
   });
 
   for (const [status, error] of [
@@ -626,10 +644,10 @@ describe('App Store packs: credits and key changes run in order', () => {
 });
 
 describe('App Store packs: what a pack buys', () => {
-  it('formats the exact v2 credit amount shown on each store pack card', () => {
-    assert.equal(appStorePackCreditLabel(SMALL), '$3.45 credit');
-    assert.equal(appStorePackCreditLabel(MEDIUM), '$6.95 credit');
-    assert.equal(appStorePackCreditLabel(LARGE), '$17.45 credit');
+  it('names the credit in US dollars, unmistakable beside a local store price (1.0.3 review: Neon F2, Carbon F4)', () => {
+    assert.equal(appStorePackCreditLabel(SMALL), 'US$3.45 credit');
+    assert.equal(appStorePackCreditLabel(MEDIUM), 'US$6.95 credit');
+    assert.equal(appStorePackCreditLabel(LARGE), 'US$17.45 credit');
     assert.equal(appStorePackCreditLabel('com.example.coins'), null);
   });
 
@@ -1488,9 +1506,17 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
     const listenerRef: { current: ((tx: AppStoreTransaction) => void) | null } = { current: null };
     let nextPurchaseResult: AppStorePurchaseResult = { status: 'cancelled' };
     const seenRequests: { url: string; init?: unknown }[] = [];
+    // The production `/topup/iap` answer: the pack's own credit (`amountMicros`) on top of an
+    // earlier $1 balance, so the credited amount and the balance differ (1.0.3 review: Astra F15).
     let serverResponder: () => { status: number; body: unknown } = () => ({
       status: 200,
-      body: { credited: true, balanceMicros: 5_000_000, balanceUsd: 5, creditedMicros: 5_000_000 },
+      body: {
+        credited: true,
+        amountUsd: 3.45,
+        amountMicros: 3_450_000,
+        balanceMicros: 4_450_000,
+        balanceUsd: 4.45,
+      },
     });
     const applied: { key: string; micros: number }[] = [];
     const consumed: string[] = [];
@@ -1588,9 +1614,9 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
       receipt: 'gp-purchase-token-small-1',
       amountUsd: 3.45,
     });
-    assert.deepEqual(applied, [{ key: KEY_A, micros: 5_000_000 }]);
+    assert.deepEqual(applied, [{ key: KEY_A, micros: 4_450_000 }]);
     assert.deepEqual(consumed, ['GPA.3311-2233-4455-66778']);
-    assert.deepEqual(creditedLog, [{ id: 'GPA.3311-2233-4455-66778', creditedMicros: 5_000_000 }]);
+    assert.deepEqual(creditedLog, [{ id: 'GPA.3311-2233-4455-66778', creditedMicros: 3_450_000 }]);
     assert.equal(service.state.getState().creditedCount, 1);
     assert.equal(service.state.getState().notice?.text, 'Credits added.');
 
@@ -1662,7 +1688,8 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
       'This purchase was already added to another Recovery Key. Restore that key to use these credits.'
     );
 
-    // 7. Permanent rejection (400 IAP_VERIFICATION_FAILED) consumes and shows Google Play unverified notice
+    // 7. A receipt the server did not credit (400 IAP_VERIFICATION_FAILED) is never consumed:
+    //    an older server answers this for a pack it does not know yet (1.0.3 review: Astra F1).
     const rejectedTx: AppStoreTransaction = {
       transactionId: 'GPA.3311-0000-0000-00003',
       productId: SMALL,
@@ -1671,11 +1698,11 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
     unfinished = [rejectedTx];
     serverResponder = () => ({ status: 400, body: { error: 'IAP_VERIFICATION_FAILED' } });
     await service.replay();
-    assert.equal(consumed.includes(rejectedTx.transactionId), true);
+    assert.equal(consumed.includes(rejectedTx.transactionId), false);
     assert.equal(service.state.getState().creditedCount, 3);
     assert.equal(
       service.state.getState().notice?.text,
-      "Google Play couldn't verify this purchase, so no credits were added."
+      storeCopyFor('google_play').notCreditedYet.text
     );
 
     for (const msg of announced) {

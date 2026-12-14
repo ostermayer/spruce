@@ -45,8 +45,11 @@ const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
 /**
  * Permanent rejections from `/topup/iap`:
  * - 409: `TOPUP_REFUNDED` (store refunded/canceled) or `TOPUP_ALREADY_CLAIMED` (another key holds it).
- * - 400 `IAP_VERIFICATION_FAILED`: store permanently rejected the receipt/token (e.g. expired test purchase).
- * None of these will ever credit this wallet, so the transaction must be finished/consumed.
+ * Neither will ever credit this wallet, so the transaction is finished/consumed.
+ *
+ * 400 `IAP_VERIFICATION_FAILED` is not one: a server without this build's product IDs answers it
+ * for a paid pack it does not know yet. That transaction stays unfinished, so the store delivers
+ * it again until a server credits it.
  */
 const CONFLICT_STATUS = 409;
 const BAD_REQUEST_STATUS = 400;
@@ -82,8 +85,8 @@ export type AppStoreCreditOutcome =
   | { action: 'finish'; result: 'claimed_elsewhere' }
   /** The store refunded or canceled this purchase: finish, crediting nothing. */
   | { action: 'finish'; result: 'refunded' }
-  /** The server permanently rejected the receipt/token (`400 IAP_VERIFICATION_FAILED`): finish. */
-  | { action: 'finish'; result: 'rejected' }
+  /** The server did not credit the receipt (`400 IAP_VERIFICATION_FAILED`): keep, never finish. */
+  | { action: 'keep'; result: 'rejected' }
   /** Not credited yet (offline, server error, not configured): keep, store replays it. */
   | { action: 'keep'; result: 'retry_later' }
   /** The device has no Recovery Key: keep, until the user restores one or adds a new one. */
@@ -119,6 +122,10 @@ export const APP_STORE_COPY = {
     text: "Apple couldn't verify this purchase, so no credits were added.",
   },
   failed: { tone: 'warning', text: "The purchase didn't go through. Please try again." },
+  notCreditedYet: {
+    tone: 'warning',
+    text: "Spruce couldn't add credits for this purchase yet. Your purchase is saved, and Spruce will try again later.",
+  },
   offline: {
     tone: 'warning',
     text: "Couldn't connect right now. Check your connection and try again.",
@@ -223,13 +230,14 @@ export function nominalCreditUsd(productId: string): number {
 }
 
 /**
- * Credit amount label shown on each store pack card beside the store's localized price
- * (e.g. "$3.45 credit"), reflecting what the listener actually receives in their wallet.
+ * The wallet credit a store pack adds ("US$3.45 credit"), shown beside the store's localized
+ * price. Credits are US dollars; a bare "$" next to a price in another currency (Canadian,
+ * Australian, Mexican dollars) would read as that currency.
  */
 export function appStorePackCreditLabel(productId: string): string | null {
   const creditUsd = nominalCreditUsd(productId);
   if (creditUsd <= 0) return null;
-  return `$${creditUsd.toFixed(2)} credit`;
+  return `US$${creditUsd.toFixed(2)} credit`;
 }
 
 /**
@@ -264,9 +272,9 @@ export function orderAppStoreProducts(products: readonly AppStoreProduct[]): App
  * Finishes only on permanent rejections:
  * - 409 `TOPUP_REFUNDED` -> `refunded`
  * - 409 (other conflict) -> `claimed_elsewhere`
- * - 400 `IAP_VERIFICATION_FAILED` -> `rejected`
- * Every transient / outage / server error (503, 5xx, 429, 501, network) keeps the transaction so
- * the store replays it later.
+ * Every other answer keeps the transaction so the store replays it later: transient errors
+ * (503, 5xx, 429, 501, network) as `retry_later`, and 400 `IAP_VERIFICATION_FAILED` as
+ * `rejected`, which the listener sees as not credited yet.
  */
 export function outcomeForCreditError(err: unknown): AppStoreCreditOutcome {
   if (isRefundedTopupError(err)) return { action: 'finish', result: 'refunded' };
@@ -278,7 +286,7 @@ export function outcomeForCreditError(err: unknown): AppStoreCreditOutcome {
     err.statusCode === BAD_REQUEST_STATUS &&
     err.serverCode === IAP_VERIFICATION_FAILED_CODE
   ) {
-    return { action: 'finish', result: 'rejected' };
+    return { action: 'keep', result: 'rejected' };
   }
   return { action: 'keep', result: 'retry_later' };
 }
@@ -294,7 +302,7 @@ export function noticeForCreditOutcome(
   if (outcome.result === 'credited_other_key') return copy.creditedOtherKey;
   if (outcome.result === 'claimed_elsewhere') return copy.claimedElsewhere;
   if (outcome.result === 'refunded') return copy.refunded;
-  if (outcome.result === 'rejected') return copy.unverified;
+  if (outcome.result === 'rejected') return copy.notCreditedYet;
   return copy.retryLater;
 }
 

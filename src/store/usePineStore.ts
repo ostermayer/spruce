@@ -280,6 +280,7 @@ import {
   PlaybackStatusCallbackPayload,
 } from '../engine/playback/audioController';
 import {
+  doesEpisodeAdDurationMatch,
   findActiveManualAdSegment,
   findContainingAdSegment,
   findSmartSkipTarget,
@@ -2828,6 +2829,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
   };
 
+  /**
+   * The playing file's own length, as this status measured it. A status without one (a stream
+   * that lost it, an error) makes it unknown again: fallback ads then wait for the next measure.
+   */
+  const recordMeasuredDuration = (status: {
+    generation: number;
+    isLoaded: boolean;
+    error?: unknown;
+    durationMs: number;
+  }) => {
+    const measured = status.isLoaded && !status.error && Number.isFinite(status.durationMs);
+    activeMeasuredDurationGen = status.generation;
+    activeMeasuredDurationMs = measured && status.durationMs > 0 ? status.durationMs : 0;
+  };
+
   const getSmartSkipSegmentsForEpisode = (
     episode: Episode,
     podcast: Podcast | undefined,
@@ -2866,7 +2882,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       notesState.notes.find((n) => n.episodeId && n.episodeId === episode.id);
     const noteAdSegs = matchingNote?.adSegments;
     const notePossibleAdSegs = matchingNote?.possibleAdSegments;
-    const noteDurationSec = matchingNote?.durationSec;
+    // The server's measurement of the note's cut; the feed's `durationSec` never authorizes skips.
+    const noteDurationSec = matchingNote?.measuredDurationSec;
     // Measured length of the playing audio only (RSS metadata never authorizes fallback auto-skip).
     const measuredDurationMs =
       get().playback.currentEpisodeId === episode.id &&
@@ -2876,8 +2893,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         : 0;
     const playingDurationSec = measuredDurationMs > 0 ? measuredDurationMs / 1000 : undefined;
     const durationSec = Math.round(effectiveDurationMs / 1000);
-    const measuredKey = playingDurationSec !== undefined ? Math.round(playingDurationSec * 10) : -1;
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${durationSec}|${measuredKey}|${cachedDurationSec ?? 0}|${noteDurationSec ?? 0}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    // The match decisions, from unrounded lengths: a rounded length could keep a stale match.
+    const lengthMatches = [cachedDurationSec, noteDurationSec]
+      .map((source) => (doesEpisodeAdDurationMatch(playingDurationSec, source) ? 1 : 0))
+      .join('');
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${durationSec}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
       exactAdSegs === smartSkipLastExactAdRef &&
@@ -3829,10 +3849,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
     const effectiveDuration =
       status.durationMs > 0 ? status.durationMs : ep.durationMs;
-    if (rawStatus.isLoaded && !rawStatus.error && rawStatus.durationMs > 0) {
-      activeMeasuredDurationGen = rawStatus.generation;
-      activeMeasuredDurationMs = rawStatus.durationMs;
-    }
+    recordMeasuredDuration(rawStatus);
 
     const now = Date.now();
     const isForeground = isAppForegroundActive();
@@ -8321,7 +8338,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const effectiveDur = livePos.durationMs || curEp.durationMs;
           const segments = getSmartSkipSegmentsForEpisode(curEp, curPod, effectiveDur);
           if (clamped < prevPosMs) {
-            const containing = findContainingAdSegment(clamped / 1000, segments);
+            // A possible ad too: it may turn automatic once the file's length is known.
+            const containing =
+              findContainingAdSegment(clamped / 1000, segments) ??
+              findContainingAdSegment(clamped / 1000, smartSkipCachedPossibleSegments);
             if (containing) {
               dismissedSmartSkipKeys.add(containing.key);
               dismissedSmartSkipRanges.push({

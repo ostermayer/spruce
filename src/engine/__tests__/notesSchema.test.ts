@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
+import { selectCachedAdTimestamps, upsertAdTimestampsRow } from '../notes/adTimestampRows';
 import { EpisodeNote } from '../notes/notesModel';
 import {
   deletePersonalNoteRow,
@@ -303,6 +304,7 @@ function fullNote(overrides: Partial<EpisodeNote> = {}): EpisodeNote {
     tags: ['tag'],
     transcript: [{ startSec: 0, endSec: 4, speaker: 'Host', text: 'Hi' }],
     adSegments: [{ startSec: 60, endSec: 120, sponsor: 'Sponsor', confidence: 0.9, source: 'ai' }],
+    measuredDurationSec: 3645.25,
     notesMarkdown: '# Notes',
     localMdFilename: 'episode-9.md',
     costMicros: 25_000,
@@ -475,5 +477,95 @@ describe('Notes database: rows', () => {
       }),
       /Failed to persist personal note/
     );
+  });
+});
+
+/** A schema-7 database as 1.0.2 left it: every table, no ad-time lengths. */
+function v7Database(): DatabaseSync {
+  const raw = legacyDatabase(5);
+  insertLegacyRows(raw, 5);
+  raw.exec(`
+    CREATE TABLE personal_notes (
+      episode_key TEXT PRIMARY KEY NOT NULL, markdown TEXT NOT NULL, podcast_title TEXT NOT NULL,
+      episode_title TEXT NOT NULL, feed_url TEXT, artwork_url TEXT, published_at INTEGER NOT NULL DEFAULT 0,
+      episode_id TEXT, podcast_id TEXT, is_private_feed INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE credit_topups (
+      id TEXT PRIMARY KEY NOT NULL, amount_micros INTEGER NOT NULL, method TEXT NOT NULL, created_at INTEGER NOT NULL
+    );
+    ALTER TABLE ad_timestamps_cache ADD COLUMN possible_ad_segments_json TEXT NOT NULL DEFAULT '[]';
+    PRAGMA user_version = 7;
+  `);
+  return raw;
+}
+
+/** 1.0.2's ad-time write: it knows no length, and leaves the one stored. */
+function legacyAdTimesWrite(raw: DatabaseSync, key: string, segmentsJson: string, updatedAt: number): void {
+  raw
+    .prepare(
+      `INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, updated_at)
+       VALUES (?, 'episodeKey', ?, '[]', ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         key_type = excluded.key_type,
+         ad_segments_json = excluded.ad_segments_json,
+         possible_ad_segments_json = excluded.possible_ad_segments_json,
+         updated_at = excluded.updated_at`
+    )
+    .run(key, segmentsJson, updatedAt);
+}
+
+const LATER_CUT_ADS = '[{"startSec":300,"endSec":345,"confidence":0.95}]';
+
+describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F13)', () => {
+  it('a first launch stopped before its version was written gets every column on the next launch (F13)', async () => {
+    const raw = v7Database();
+    raw.exec('PRAGMA user_version = 0;');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
+    const fresh = new DatabaseSync(':memory:');
+    await migrateNotesDatabase(nodeNotesDatabase(fresh));
+    assert.deepEqual(columnsOf(raw), columnsOf(fresh));
+    const adCols = (table: DatabaseSync) =>
+      (table.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name).sort();
+    assert.deepEqual(adCols(raw), adCols(fresh));
+    assert.equal((await selectAllNotes(db)).length, 4);
+  });
+
+  it('a length 1.0.2 cannot see is dropped when 1.0.2 replaces the ad times (F12)', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    const ad = { startSec: 120, endSec: 165, confidence: 0.95, source: 'ai' as const };
+    await upsertAdTimestampsRow(db, {
+      key: KEY(5),
+      type: 'episodeKey',
+      adSegments: [ad],
+      possibleAdSegments: [],
+      durationSec: 3600,
+      updatedAt: 1_700_000_000_000,
+    });
+    assert.equal((await selectCachedAdTimestamps(db)).durationSecByEpisodeKey[KEY(5)], 3600);
+
+    legacyAdTimesWrite(raw, KEY(5), LATER_CUT_ADS, 1_700_000_500_000);
+    const cached = await selectCachedAdTimestamps(db);
+    assert.equal(cached.byEpisodeKey[KEY(5)]?.[0].startSec, 300);
+    assert.equal(cached.durationSecByEpisodeKey[KEY(5)], undefined);
+  });
+
+  it("a note's measured length is dropped when 1.0.2 rewrites the note (F12)", async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    await upsertNoteRow(db, fullNote());
+    assert.equal((await selectNote(db, KEY(9)))?.measuredDurationSec, 3645.25);
+
+    raw
+      .prepare('UPDATE episode_notes SET ad_segments_json = ?, updated_at = ? WHERE id = ?')
+      .run(LATER_CUT_ADS, 1_700_000_900_000, KEY(9));
+    const note = await selectNote(db, KEY(9));
+    assert.equal(note?.adSegments?.[0].startSec, 300);
+    assert.equal(note?.measuredDurationSec, undefined);
   });
 });
