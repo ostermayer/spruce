@@ -63,7 +63,7 @@ internal class PlayBillingException(
 ) : CodedException(code, message, cause)
 
 /**
- * Google Play Billing Library v7 consumable purchases for Spruce Notes credits.
+ * Google Play Billing Library v8 consumable purchases for Spruce Notes credits.
  *
  * JavaScript consumes (`finishTransaction`) a purchase only after the notes server has verified
  * and credited it (or confirmed it was refunded / claimed elsewhere), so a paid purchase whose

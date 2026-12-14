@@ -2,7 +2,7 @@
 
 ## Current state
 
-- Version 1.0.1 (`app.json` `version`, iOS build `1`, Android `versionCode` `2`, `CHANGELOG.md` entry dated 2026-12-10). Bundle id and package `com.spruceapp.player`.
+- Version 1.0.2 (`app.json` `version`, iOS build `1`, Android `versionCode` `8`, `CHANGELOG.md` entry dated 2026-12-14). Bundle id and package `com.spruceapp.player`.
 - Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
 - Shipped features: subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip (with manual Skip Ad for possible ads), custom 0.05x playback speeds, chapters, smart and manual playlists, downloads with retention rules, swipe-to-unsubscribe, discovery (search, Top Podcasts, Browse by Category), Notes Library (Folders and Tree views), free My Notes editor, Notes & Transcripts with Credits & Spending history, Archive Mode with an Archive view, Value-for-Value zaps with unified Lightning wallet links and keysend amount confirmation, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio, appearance themes.
 - **Pricing.** The app is free on every store. Only Notes & Transcripts credits and Archive Mode charge. The one-time Zapstore unlock was removed (ADR-021).
@@ -104,6 +104,9 @@ Current `NOTES_MARGIN_MULTIPLIER = 2.0` yields only 50% gross margin on Lightnin
 
 | Area | Item |
 |---|---|
+| Client | Google Play gating is decided at run time from the installer (ADR-037). A build installed without the Play installer (a pre-launch test device, `adb`, `bundletool`) shows Lightning top-ups and hides Google Play Billing, and `isInstalledFromPlayStore()` returns `false` if `reactContext` is not ready when `notesService.ts` loads. Fix: a build-time distribution flag for the Play `.aab`, and no memoized `false` before the context exists. (1.0.2 audit F2.) |
+| Client | `normalizeCreditTopupMethod` (`spending.ts`) maps an unknown stored method to `'lightning'`, so Credits & Spending can label a top-up "Lightning" on iOS or a Google Play install. Fix: a neutral label for unknown methods. (1.0.2 audit F7.) |
+| Tooling | `package-lock.json` is out of step with `package.json` (`npm ci` refuses it: missing `react-native-reanimated`, `react-native-worklets`, `@react-native/*` 0.89 entries). Release builds use the installed `node_modules`. Fix: regenerate the lock file with `npm install`, rebuild, and test before the next release. |
 | Client | A stale gPodder removal unsubscribes a show the listener subscribed to again later, and writes a fresh Pear tombstone. The removal path predates ADR-040. |
 | Backend | Smart Skip sampled audio hashes can be poisoned through an attacker-owned feed (needs a full-file hash, v2). |
 | Backend | App Store refunds (handled since 2026-12-09, ADR-033, ordered by `signedDate`): the debit stops at the balance, so credit held by a running job can come back; a purchase refunded before any claim and later reversed is claimable, but the app already finished it. |

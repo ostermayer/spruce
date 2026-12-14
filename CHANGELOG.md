@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-14
+
 ### Added
 
+- **Google Play credit packs on Android**: Installs from Google Play now buy Notes and Archive credits through Google Play Billing and list them in Credits & Spending, while direct APK and Zapstore installs keep Lightning top-ups.
 - **Show priority levels**: Shows have a priority level: Top, High, Medium High, Medium, Normal, Low or Last (Normal by default). Set it in a show's settings, or raise and lower it in Podcasts → Edit with the Priority sort. Settings → Unplayed Order sorts Unplayed by Newest, Oldest, Alphabetical or Priority. Priority Play plays higher-priority shows first, and within a level it follows the list's order. When you tap an episode in a playlist, playback starts there, and unplayed episodes of higher-priority shows above it play next. Up Next, on your phone and in CarPlay, always shows the episode that plays next. Update Spruce on every device: reordering shows on an older version resets their levels to Normal.
 
 ### Changed
@@ -113,5 +116,7 @@ Spruce is free on every store, with no account, no ads and no tracking. The only
   - Send Lightning zaps and boostagrams to Podcasting 2.0 creators with any Lightning wallet on your phone.
 - Layouts follow the window, so Spruce fits iPad and resizable displays.
 
+[Unreleased]: https://github.com/ostermayer/spruce/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/ostermayer/spruce/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/ostermayer/spruce/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/ostermayer/spruce/releases/tag/v1.0.0
