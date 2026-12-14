@@ -139,6 +139,8 @@ const VOLUME_A11Y_STEP = 0.1;
 const PLAYER_SAFE_AREA_EDGES: Edge[] = ['bottom', 'left', 'right'];
 const SPEED_SHEET_PADDING = 16;
 const SLEEP_TIMER_MINUTES = [5, 10, 15, 30, 45, 60];
+/** Room between the status bar and the header row, now that the header is the top of the player. */
+const META_HEADER_TOP_GAP = 6;
 
 // Native hardware system volume and AirPlay views (iOS MPVolumeView, AVRoutePickerView).
 // Resolved once, so the views keep their identity across renders.
@@ -2073,45 +2075,24 @@ export default function PlayerScreen() {
     >
       <StatusBar style="light" />
 
-      {/* 1. Clean Top Navigation Bar: Close on left, optional Episode Actions on right */}
+      {/* 1. Header: Close beside the titles (no separate top bar), optional Episode Actions and
+          the artwork on the right. It starts under the status bar, so the notes get the room. */}
       <View
         style={[
-          styles.topSkipBar,
-          {
-            paddingTop: topSafePad,
-            backgroundColor: DC.chromeBg,
-            borderBottomColor: DC.divider,
-          },
+          styles.metaHeader,
+          { backgroundColor: DC.headerBg, paddingTop: topSafePad + META_HEADER_TOP_GAP },
         ]}
       >
         <TouchableOpacity
           accessibilityRole="button"
           onPress={dismissPlayer}
           hitSlop={10}
-          style={styles.backChevronBtn}
+          style={styles.metaBackBtn}
           accessibilityLabel="Close Player"
         >
           <Ionicons name="chevron-back" size={28} color={DC.text} />
         </TouchableOpacity>
 
-        {settings.showActionsButton ? (
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => {
-              haptic();
-              setEpisodeActionsVisible(true);
-            }}
-            hitSlop={8}
-            style={styles.topActionBtn}
-            accessibilityLabel="Episode Actions"
-          >
-            <EpisodeActionsCircleIcon size={21} color={DC.text} />
-          </TouchableOpacity>
-        ) : null}
-      </View>
-
-      {/* 2. Downcast Compact Metadata Header with Artwork Thumbnail on Right */}
-      <View style={[styles.metaHeader, { backgroundColor: DC.headerBg }]}>
         <TouchableOpacity
           accessibilityRole="button"
           activeOpacity={0.75}
@@ -2131,6 +2112,21 @@ export default function PlayerScreen() {
           </Text>
         </TouchableOpacity>
 
+        {settings.showActionsButton ? (
+          <TouchableOpacity
+            accessibilityRole="button"
+            onPress={() => {
+              haptic();
+              setEpisodeActionsVisible(true);
+            }}
+            hitSlop={8}
+            style={styles.metaActionBtn}
+            accessibilityLabel="Episode Actions"
+          >
+            <EpisodeActionsCircleIcon size={21} color={DC.text} />
+          </TouchableOpacity>
+        ) : null}
+
         <TouchableOpacity
           accessibilityRole="button"
           activeOpacity={0.8}
@@ -2139,6 +2135,7 @@ export default function PlayerScreen() {
             setViewTab((prev) => (prev === 'artwork' ? 'notes' : 'artwork'));
           }}
           accessibilityLabel="Toggle Artwork or Video View"
+          style={styles.metaArtworkBtn}
         >
           <PodcastArtwork
             uri={artworkUri}
@@ -3474,15 +3471,38 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
   },
+  // Each item fills the row's height and centres its own content. iOS screen readers order by
+  // position, so equal tops make them read left to right: Close Player first, even when a
+  // two-line title or a large text size makes the titles the tallest item.
   metaHeader: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'stretch',
     paddingHorizontal: 14,
     paddingVertical: 10,
     gap: 12,
   },
+  // The chevron's glyph sits flush with the screen edge and close to the titles; its touch
+  // target stays 44 pt.
+  metaBackBtn: {
+    width: 44,
+    minHeight: 44,
+    marginLeft: -12,
+    marginRight: -8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   metaTextCol: {
     flex: 1,
+    justifyContent: 'center',
+  },
+  metaActionBtn: {
+    width: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  metaArtworkBtn: {
+    justifyContent: 'center',
   },
   metaPodcastTitle: {
     color: DC.textMuted,
