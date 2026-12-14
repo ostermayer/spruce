@@ -2783,7 +2783,8 @@ describe('a saved end holds for saving, not for the live marker (rounds 12, 13)'
     const dropped = from('const clearDroppedLoad = (reqId: number) => {', 700);
     const flushed = dropped.indexOf('commitCurrentPositionToEpisodesList(');
     assert.ok(flushed !== -1 && flushed < dropped.indexOf('clearPlaybackGeneration();'));
-    assert.ok(from('    seekToMs: async', 900).includes('moveLiveMarker(clamped);'));
+    assert.ok(from('  const seekCurrentTo = async', 900).includes('moveLiveMarker(clamped);'));
+    assert.ok(storeSrc.includes('seekToMs: (positionMs) => seekCurrentTo(positionMs, false),'));
   });
 });
 

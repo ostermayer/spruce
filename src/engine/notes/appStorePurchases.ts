@@ -45,15 +45,17 @@ const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
 /**
  * Permanent rejections from `/topup/iap`:
  * - 409: `TOPUP_REFUNDED` (store refunded/canceled) or `TOPUP_ALREADY_CLAIMED` (another key holds it).
- * Neither will ever credit this wallet, so the transaction is finished/consumed.
+ * - 400 `IAP_VERIFICATION_FAILED`: the receipt can never be credited (invalid, a refused test or
+ *   sandbox purchase). Finishing it frees the store's queue and, on Google Play, the pack.
+ * None of these will ever credit this wallet, so the transaction is finished/consumed.
  *
- * 400 `IAP_VERIFICATION_FAILED` is not one: a server without this build's product IDs answers it
- * for a paid pack it does not know yet. That transaction stays unfinished, so the store delivers
- * it again until a server credits it.
+ * 400 `IAP_UNKNOWN_PRODUCT` is not one: a trusted purchase of a pack the server does not sell
+ * yet. It stays unfinished, so the store delivers it again until a server credits it.
  */
 const CONFLICT_STATUS = 409;
 const BAD_REQUEST_STATUS = 400;
 const IAP_VERIFICATION_FAILED_CODE = 'IAP_VERIFICATION_FAILED';
+const IAP_UNKNOWN_PRODUCT_CODE = 'IAP_UNKNOWN_PRODUCT';
 
 export interface AppStoreProduct {
   id: string;
@@ -85,8 +87,10 @@ export type AppStoreCreditOutcome =
   | { action: 'finish'; result: 'claimed_elsewhere' }
   /** The store refunded or canceled this purchase: finish, crediting nothing. */
   | { action: 'finish'; result: 'refunded' }
-  /** The server did not credit the receipt (`400 IAP_VERIFICATION_FAILED`): keep, never finish. */
-  | { action: 'keep'; result: 'rejected' }
+  /** The server permanently rejected the receipt (`400 IAP_VERIFICATION_FAILED`): finish. */
+  | { action: 'finish'; result: 'rejected' }
+  /** The server does not sell this pack yet (`400 IAP_UNKNOWN_PRODUCT`): keep, never finish. */
+  | { action: 'keep'; result: 'unknown_product' }
   /** Not credited yet (offline, server error, not configured): keep, store replays it. */
   | { action: 'keep'; result: 'retry_later' }
   /** The device has no Recovery Key: keep, until the user restores one or adds a new one. */
@@ -272,21 +276,20 @@ export function orderAppStoreProducts(products: readonly AppStoreProduct[]): App
  * Finishes only on permanent rejections:
  * - 409 `TOPUP_REFUNDED` -> `refunded`
  * - 409 (other conflict) -> `claimed_elsewhere`
- * Every other answer keeps the transaction so the store replays it later: transient errors
- * (503, 5xx, 429, 501, network) as `retry_later`, and 400 `IAP_VERIFICATION_FAILED` as
- * `rejected`, which the listener sees as not credited yet.
+ * - 400 `IAP_VERIFICATION_FAILED` -> `rejected`
+ * Every other answer keeps the transaction so the store replays it later: 400
+ * `IAP_UNKNOWN_PRODUCT` as `unknown_product` (not credited yet), and transient errors (503,
+ * 5xx, 429, 501, network) as `retry_later`.
  */
 export function outcomeForCreditError(err: unknown): AppStoreCreditOutcome {
   if (isRefundedTopupError(err)) return { action: 'finish', result: 'refunded' };
-  if (err instanceof NotesApiError && err.statusCode === CONFLICT_STATUS) {
-    return { action: 'finish', result: 'claimed_elsewhere' };
+  if (!(err instanceof NotesApiError)) return { action: 'keep', result: 'retry_later' };
+  if (err.statusCode === CONFLICT_STATUS) return { action: 'finish', result: 'claimed_elsewhere' };
+  if (err.statusCode === BAD_REQUEST_STATUS && err.serverCode === IAP_VERIFICATION_FAILED_CODE) {
+    return { action: 'finish', result: 'rejected' };
   }
-  if (
-    err instanceof NotesApiError &&
-    err.statusCode === BAD_REQUEST_STATUS &&
-    err.serverCode === IAP_VERIFICATION_FAILED_CODE
-  ) {
-    return { action: 'keep', result: 'rejected' };
+  if (err.statusCode === BAD_REQUEST_STATUS && err.serverCode === IAP_UNKNOWN_PRODUCT_CODE) {
+    return { action: 'keep', result: 'unknown_product' };
   }
   return { action: 'keep', result: 'retry_later' };
 }
@@ -302,7 +305,8 @@ export function noticeForCreditOutcome(
   if (outcome.result === 'credited_other_key') return copy.creditedOtherKey;
   if (outcome.result === 'claimed_elsewhere') return copy.claimedElsewhere;
   if (outcome.result === 'refunded') return copy.refunded;
-  if (outcome.result === 'rejected') return copy.notCreditedYet;
+  if (outcome.result === 'rejected') return copy.unverified;
+  if (outcome.result === 'unknown_product') return copy.notCreditedYet;
   return copy.retryLater;
 }
 

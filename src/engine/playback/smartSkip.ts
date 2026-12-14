@@ -447,9 +447,13 @@ export function resolveEpisodeAdSegments(params: {
   possibleAiSegments?: SmartSkipRawSegment[];
   chapters?: Chapter[];
   transcript?: SmartSkipTranscriptCue[];
+  /** Bound for AI and transcript ad times; 0 when unknown (unbounded). */
   durationSec: number;
+  /** Where an open last sponsor chapter ends; defaults to `durationSec`. */
+  chapterEndSec?: number;
 }): ResolvedEpisodeAdSegments {
   const { aiSegments, possibleAiSegments, chapters, transcript, durationSec } = params;
+  const chapterEndSec = params.chapterEndSec ?? durationSec;
   const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec);
   const candidates: SmartSkipSegment[] = [];
 
@@ -472,7 +476,7 @@ export function resolveEpisodeAdSegments(params: {
   }
 
   if (Array.isArray(chapters) && chapters.length > 0) {
-    candidates.push(...detectSponsorChapters(chapters, durationSec));
+    candidates.push(...detectSponsorChapters(chapters, chapterEndSec));
   }
 
   // Run on-device transcript scanner as fallback (or to catch segments missed when no AI segments exist)
@@ -568,9 +572,28 @@ export function findSmartSkipTarget(
   return null;
 }
 
+const NO_KEYS: ReadonlySet<string> = new Set();
+
 /**
- * Finds any ad segment containing `positionSec` (used when a user manually seeks backward
- * into an ad so we mark it dismissed and never loop-skip them out of a promo code).
+ * An ad auto-skip would take at `positionSec` that the listener rewound into: auto-skip leaves
+ * it to them, so auto mode offers its Skip Ad button, until they skip or dismiss it.
+ */
+export function findRewoundAdSegment(
+  positionSec: number,
+  segments: SmartSkipSegment[],
+  rewoundRanges: readonly SmartSkipDismissedRange[],
+  dismissedKeys: ReadonlySet<string>,
+  dismissedRanges: readonly SmartSkipDismissedRange[]
+): SmartSkipSegment | null {
+  if (rewoundRanges.length === 0) return null;
+  const seg = findActiveManualAdSegment(positionSec, segments);
+  if (!seg || !isSmartSkipSegmentDismissed(seg, NO_KEYS, rewoundRanges)) return null;
+  return isSmartSkipSegmentDismissed(seg, dismissedKeys, dismissedRanges) ? null : seg;
+}
+
+/**
+ * Finds any ad segment containing `positionSec` (used when a user seeks backward into an ad,
+ * so auto-skip never loop-skips them out of a promo code).
  */
 export function findContainingAdSegment(
   positionSec: number,
@@ -660,8 +683,16 @@ export function doesEpisodeAdDurationMatch(
 export interface EpisodeFallbackAdInput {
   /** Measured length of the playing file/stream in seconds; omit/0 when unknown. */
   playingDurationSec?: number | null;
-  /** Duration bound used to clamp segment bounds (may fall back to feed metadata). */
+  /**
+   * Bound for AI and transcript ad times: the playing file's measured length, 0 when unknown
+   * (unbounded). Never the feed's: the server already bounded them by the length of its cut.
+   */
   clampDurationSec: number;
+  /**
+   * Where an open last sponsor chapter ends. Chapters are the feed's own times, so this may be
+   * the feed's length. Defaults to `clampDurationSec`.
+   */
+  chapterEndSec?: number;
   cachedAdSegments?: SmartSkipRawSegment[];
   cachedPossibleAdSegments?: SmartSkipRawSegment[];
   /** Server-measured length of the cut `cachedAdSegments` came from. */
@@ -707,7 +738,8 @@ function transcriptReadsForButton(params: EpisodeFallbackAdInput): SmartSkipSegm
   if (!Array.isArray(transcript) || transcript.length === 0) return [];
   const aiAds = [...(params.cachedAdSegments ?? []), ...(params.noteAdSegments ?? [])];
   if (aiAds.some(isConfirmedAiSegment)) return [];
-  if (detectSponsorChapters(chapters ?? [], clampDurationSec).length > 0) return [];
+  const chapterEndSec = params.chapterEndSec ?? clampDurationSec;
+  if (detectSponsorChapters(chapters ?? [], chapterEndSec).length > 0) return [];
   return detectSponsorTranscriptSegments(transcript, clampDurationSec);
 }
 
@@ -735,5 +767,6 @@ export function resolveFallbackEpisodeAdSegments(
     chapters: params.chapters,
     transcript: noteMatches ? params.transcript : undefined,
     durationSec: params.clampDurationSec,
+    chapterEndSec: params.chapterEndSec,
   });
 }

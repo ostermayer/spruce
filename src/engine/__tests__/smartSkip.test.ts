@@ -328,6 +328,22 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
     assert.equal(resolved.possible[0].endSec, 650);
   });
 
+  it("ends an open last sponsor chapter at the feed's length, which never bounds the ad times (1.0.3 review round 2: Neon F2, Carbon F1)", () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 0,
+      clampDurationSec: 0,
+      chapterEndSec: 3500,
+      cachedAdSegments: [{ startSec: 3495, endSec: 3540, confidence: 0.95 }],
+      cachedDurationSec: 3600,
+      chapters: [
+        { id: 'c1', startMs: 0, title: 'Intro' },
+        { id: 'c2', startMs: 3_300_000, title: 'Sponsor: ChapterCo' },
+      ],
+    });
+    assert.deepEqual(resolved.autoSkip.map((seg) => [seg.source, seg.startSec, seg.endSec]), [['chapter', 3300, 3500]]);
+    assert.deepEqual(resolved.possible.map((seg) => [seg.startSec, seg.endSec]), [[3500, 3540]]);
+  });
+
   it('gates transcript auto-scan on noteDurationSec matching playing length, and keeps the read for the manual button (1.0.3 review: Astra F9)', () => {
     const transcript: SmartSkipTranscriptCue[] = [
       { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },

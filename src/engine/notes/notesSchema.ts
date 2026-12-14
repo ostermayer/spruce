@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 8;
+export const NOTES_SCHEMA_VERSION = 9;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -56,7 +56,8 @@ const EPISODE_NOTES_TABLE_SQL = `
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     measured_duration_sec REAL,
-    ad_timeline_updated_at INTEGER
+    ad_timeline_updated_at INTEGER,
+    possible_ad_segments_json TEXT NOT NULL DEFAULT '[]'
   );
 
   CREATE INDEX IF NOT EXISTS idx_episode_notes_status
@@ -172,16 +173,21 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
       await addColumnIfMissing(db, 'ad_timestamps_cache', 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
     },
   },
-  // The server-measured length of the cut ad times came from; NULL when unknown. A length
-  // counts only while its stamp equals the row's `updated_at`: an older app rewriting the row
-  // after a downgrade moves `updated_at` but cannot see the length, which then no longer counts.
+  // NULL: cached episode-level timestamps saved before server cut durationSec was recorded.
+  // As the first 1.0.3 build shipped it: a database at 8 may have this column only.
+  { version: 8, migrate: (db) => addColumnIfMissing(db, 'ad_timestamps_cache', 'duration_sec', 'REAL') },
+  // The server-measured length of the cut ad times came from (NULL when unknown), and a note's
+  // possible ads, in the note's own row so one write saves them with it. Each counts only while
+  // its stamp equals the row's `updated_at`: an older app rewriting the row after a downgrade
+  // moves `updated_at` but cannot see them, so they then no longer count.
   {
-    version: 8,
+    version: 9,
     migrate: async (db) => {
       await addColumnIfMissing(db, 'ad_timestamps_cache', 'duration_sec', 'REAL');
       await addColumnIfMissing(db, 'ad_timestamps_cache', 'duration_updated_at', 'INTEGER');
       await addNoteColumnIfMissing(db, 'measured_duration_sec', 'REAL');
       await addNoteColumnIfMissing(db, 'ad_timeline_updated_at', 'INTEGER');
+      await addNoteColumnIfMissing(db, 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
     },
   },
 ];

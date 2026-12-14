@@ -83,6 +83,7 @@ import {
   toggleExcludedFeedUrl,
   validateClipWindow,
 } from '../notes/notesModel';
+import { resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
 import {
   archiveEpisodeApi,
   daysUntil,
@@ -3897,6 +3898,8 @@ interface NotesRuntimeHarness {
   writeKv: (key: string, value: string) => void;
   /** A raw `notes_kv` value, null when there is no row. */
   readKv: (key: string) => string | null;
+  /** Runs raw SQL on the notes database, as an interrupted or older build left it. */
+  runSql: (sql: string) => void;
   /** The wallet epoch the harness's notes service advances. */
   walletEpoch: EpochCounter;
   docsDir: string;
@@ -4312,6 +4315,9 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     readKv: (key) =>
       (sqliteDb.prepare('SELECT value FROM notes_kv WHERE key = ?').get(key) as { value: string } | undefined)?.value ??
       null,
+    runSql: (sql) => {
+      sqliteDb.exec(sql);
+    },
     walletEpoch,
     docsDir,
     secureStore,
@@ -5510,6 +5516,48 @@ describe('1.0.3 review: Smart Skip ad times keep the server-measured length of t
       assert.equal(adState(h).adSegmentsByKey[note.episodeKey], undefined);
       assert.equal(adState(h).adDurationSecByKey[note.episodeKey], 3600);
       assert.equal(adState(h).notesByKey[note.episodeKey]?.adSegments?.length, 1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('keeps a possible ad with its note when the app stops before the ad cache is saved (round 2: Astra F3)', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const sponsorRead = [
+        { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
+        { startSec: 212, endSec: 240, text: 'Use code SPRUCE for 20 percent off at checkout.' },
+        { startSec: 246, endSec: 260, text: 'Now back to the show.' },
+      ];
+      const key = await finishJob(h, {
+        measuredDurationSec: 3600,
+        adSegments: [],
+        possibleAdSegments: [{ startSec: 195, endSec: 255, confidence: 0.6 }],
+        transcript: sponsorRead,
+      });
+      // The note was saved; the separate ad-cache write never happened.
+      h.runSql('DELETE FROM ad_timestamps_cache');
+
+      const next = h.relaunch();
+      await next.notesService.usePineNotesStore.getState().initializeNotes();
+      const after = next.notesService.usePineNotesStore.getState() as unknown as AdState & {
+        possibleAdSegmentsByKey: Record<string, NoteAdSegment[]>;
+      };
+      assert.equal(after.possibleAdSegmentsByKey[key], undefined);
+      const note = after.notesByKey[key];
+      assert.deepEqual(note?.possibleAdSegments?.map((seg) => [seg.startSec, seg.endSec]), [[195, 255]]);
+
+      // What playback resolves for this note on a file of its measured length.
+      const resolved = resolveFallbackEpisodeAdSegments({
+        playingDurationSec: 3600,
+        clampDurationSec: 3600,
+        noteAdSegments: note?.adSegments,
+        notePossibleAdSegments: note?.possibleAdSegments,
+        noteDurationSec: note?.measuredDurationSec,
+        transcript: note?.transcript,
+      });
+      assert.deepEqual(resolved.autoSkip, []);
+      assert.deepEqual(resolved.possible.map((seg) => [seg.startSec, seg.endSec]), [[195, 255]]);
     } finally {
       h.cleanup();
     }

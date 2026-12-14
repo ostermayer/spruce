@@ -104,7 +104,7 @@ import {
   START_SEEK_FAILED_PROGRESS_MS,
   START_SEEK_TOLERANCE_MS,
 } from '../playback/startPosition';
-import { HELD_END_JUMP_MS, heldEndAfterStatus, positionToSave } from '../playback/heldEnd';
+import { HELD_END_JUMP_MS, heldEndAfterStatus, positionToSave, rewoundOutsideApp } from '../playback/heldEnd';
 import {
   directoryRowLabel,
   emptyPlaylistsToggleLabel,
@@ -1362,6 +1362,19 @@ describe('A resumed load keeps its resume point until the seek lands', () => {
     assert.equal(heldEndAfterStatus(held, { episodeId: 'other', positionMs: 0, durationMs: 0 }, last(1_500_000), 500, null), held);
     assert.equal(heldEndAfterStatus(held, statusAt(600_000), null, 500, null), held);
     assert.equal(heldEndAfterStatus(null, statusAt(600_000), last(1_500_000), 500, null), null);
+  });
+
+  it("reads a jump back as the listener's rewind, never the player's jitter or the app's own seek (1.0.3 review round 2: Astra F4)", () => {
+    const last = { positionMs: 190_000, atMs: 0 };
+    // The lock screen's rewind from 3:10 to 2:05.
+    assert.equal(rewoundOutsideApp(125_000, last, null), true);
+    assert.equal(rewoundOutsideApp(190_000 - HELD_END_JUMP_MS - 1, last, null), true);
+    // Jitter, playing on, or a first status: no rewind.
+    assert.equal(rewoundOutsideApp(190_000 - HELD_END_JUMP_MS, last, null), false);
+    assert.equal(rewoundOutsideApp(191_000, last, null), false);
+    assert.equal(rewoundOutsideApp(125_000, null, null), false);
+    // A resume-back rewind the app made lands where it seeked: the app's, not the listener's.
+    assert.equal(rewoundOutsideApp(125_000, last, 125_000), false);
   });
 });
 

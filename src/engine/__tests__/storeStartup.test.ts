@@ -1793,10 +1793,13 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
   });
 
   /** A stream of `EP` playing, with `notesState` as the notes store; every seek is recorded. */
-  async function streaming(notesState: (key: string) => Record<string, unknown>) {
+  async function streaming(
+    notesState: (key: string) => Record<string, unknown>,
+    episodeOver: Record<string, unknown> = {}
+  ) {
     const runtime = playbackRuntime();
     const { store, notes, player } = runtime;
-    const episode = episodeFixture(EP);
+    const episode = episodeFixture(EP, episodeOver);
     const podcast = podcastFixture('show');
     store.setState({ episodes: [episode], podcasts: [podcast] });
     const key = runtime.noteKey(episode, podcast);
@@ -1844,6 +1847,98 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     await (store.getState().seekToMs as (ms: number) => Promise<void>)(125_000);
     tick(126_000, 3_600_000);
     assert.deepEqual(seeks, [125_000]);
+  });
+
+  type Store = { getState: () => Record<string, unknown> };
+  const lookupAds = (durationSec: number, startSec: number, endSec: number) => (key: string) => ({
+    adSegmentsByKey: { [key]: [{ ...AD, startSec, endSec }] },
+    adDurationSecByKey: { [key]: durationSec },
+  });
+  const buttonSpan = (store: Store) => {
+    const seg = (store.getState().playback as { activePossibleAdSegment: { startSec: number; endSec: number } | null })
+      .activePossibleAdSegment;
+    return seg ? [seg.startSec, seg.endSec] : null;
+  };
+  const pressSkipAd = (store: Store) => (store.getState().skipActivePossibleAdSegment as () => Promise<void>)();
+  const seekTo = (store: Store, ms: number) => (store.getState().seekToMs as (ms: number) => Promise<void>)(ms);
+
+  it("keeps an ad past the feed's length on the Skip Ad button, and skips to its end (round 2: Astra F5)", async () => {
+    // The feed says 3,600 s, the server measured 3,700 s, and the stream reports no length.
+    const late = await streaming(lookupAds(3700, 3610, 3640));
+    late.tick(3_615_000, 0);
+    assert.deepEqual(buttonSpan(late.store), [3610, 3640]);
+    await pressSkipAd(late.store);
+    assert.deepEqual(late.seeks, [3_640_000]);
+
+    const straddling = await streaming(lookupAds(3700, 3580, 3620));
+    straddling.tick(3_590_000, 0);
+    assert.deepEqual(buttonSpan(straddling.store), [3580, 3620]);
+    await pressSkipAd(straddling.store);
+    assert.deepEqual(straddling.seeks, [3_620_000]);
+
+    // An ordinary seek still stops at the end the feed gives, while the player knows none.
+    const scrub = await streaming(lookupAds(3700, 3610, 3640));
+    scrub.tick(3_500_000, 0);
+    await seekTo(scrub.store, 3_650_000);
+    assert.deepEqual(scrub.seeks, [3_600_000]);
+  });
+
+  it("keeps a late ad on a 3,500 s feed, and never undoes a rewind into it once the length is known (round 2: Neon F2, Carbon F1)", async () => {
+    const feed3500 = { durationMs: 3_500_000 };
+    const carbon = await streaming(lookupAds(3600, 3520, 3550), feed3500);
+    carbon.tick(3_525_000, 0);
+    assert.deepEqual(buttonSpan(carbon.store), [3520, 3550]);
+    await pressSkipAd(carbon.store);
+    assert.deepEqual(carbon.seeks, [3_550_000]);
+
+    const neon = await streaming(lookupAds(3600, 3495, 3540), feed3500);
+    neon.tick(3_560_000, 0);
+    await seekTo(neon.store, 3_496_000);
+    assert.deepEqual(buttonSpan(neon.store), [3495, 3540]);
+    neon.tick(3_497_000, 3_600_000);
+    assert.deepEqual(neon.seeks, [3_496_000]);
+  });
+
+  const twoAds = (key: string) => ({
+    adSegmentsByKey: { [key]: [AD, { ...AD, startSec: 300, endSec: 345 }] },
+    adDurationSecByKey: { [key]: 3600 },
+  });
+
+  it('a rewind from the lock screen into an ad turns off auto-skip for that ad only, and keeps its Skip Ad button (round 2: Astra F4)', async () => {
+    const { store, seeks, tick } = await streaming(twoAds);
+    tick(190_000, 0);
+    // The lock screen's rewind reaches the player only: the store sees the next status.
+    tick(125_000, 0);
+    tick(126_000, 3_600_000);
+    assert.deepEqual(seeks, []);
+    assert.deepEqual(buttonSpan(store), [120, 165]);
+    await pressSkipAd(store);
+    assert.deepEqual(seeks, [165_000]);
+
+    tick(301_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000, 345_000]);
+  });
+
+  it('a rewind in the app into a possible ad keeps its Skip Ad button, also once the ad turns automatic (round 2: GLM F1)', async () => {
+    const { store, seeks, tick } = await streaming(twoAds);
+    tick(190_000, 0);
+    await seekTo(store, 125_000);
+    assert.deepEqual(buttonSpan(store), [120, 165]);
+    tick(126_000, 3_600_000);
+    assert.deepEqual(seeks, [125_000]);
+    assert.deepEqual(buttonSpan(store), [120, 165]);
+    await pressSkipAd(store);
+    assert.deepEqual(seeks, [125_000, 165_000]);
+  });
+
+  it('a skip of the app itself, or playing on, is no rewind (round 2)', async () => {
+    const { seeks, tick } = await streaming(twoAds);
+    tick(119_000, 3_600_000);
+    tick(121_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000]);
+    tick(165_500, 3_600_000);
+    tick(301_000, 3_600_000);
+    assert.deepEqual(seeks, [165_000, 345_000]);
   });
 
   it("never skips a note's ads on the feed's length; only the server-measured length counts (Astra F2, Neon F1, Carbon F1)", async () => {

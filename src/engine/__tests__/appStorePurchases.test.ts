@@ -286,12 +286,27 @@ describe('App Store packs: crediting against the server', () => {
     assert.deepEqual(rec.finished, ['43']);
   });
 
-  it('400 IAP_VERIFICATION_FAILED: keeps the paid transaction unfinished and says so (1.0.3 review: Astra F1, GLM F2)', async () => {
+  it('400 IAP_VERIFICATION_FAILED: finishes as rejected without touching this wallet (1.0.3 review round 2: Neon F1, DeepSeek F2, Astra F2, GLM F2)', async () => {
     const rec = recorder({
       exchange: serverExchange(fetchAnswering(400, { error: 'IAP_VERIFICATION_FAILED' })),
     });
     const outcome = await createAppStoreCreditor(rec.deps).credit(transaction('43b'));
-    assert.deepEqual(outcome, { action: 'keep', result: 'rejected' });
+    assert.deepEqual(outcome, { action: 'finish', result: 'rejected' });
+    assert.deepEqual(rec.applied, []);
+    assert.deepEqual(rec.finished, ['43b']);
+    assert.deepEqual(noticeForCreditOutcome(outcome, 'app_store'), APP_STORE_COPY.unverified);
+    assert.deepEqual(
+      noticeForCreditOutcome(outcome, 'google_play'),
+      storeCopyFor('google_play').unverified
+    );
+  });
+
+  it('400 IAP_UNKNOWN_PRODUCT: keeps the paid transaction unfinished and says so (1.0.3 review: Astra F1, GLM F2)', async () => {
+    const rec = recorder({
+      exchange: serverExchange(fetchAnswering(400, { error: 'IAP_UNKNOWN_PRODUCT' })),
+    });
+    const outcome = await createAppStoreCreditor(rec.deps).credit(transaction('43c'));
+    assert.deepEqual(outcome, { action: 'keep', result: 'unknown_product' });
     assert.deepEqual(rec.applied, []);
     assert.deepEqual(rec.finished, []);
     assert.deepEqual(noticeForCreditOutcome(outcome, 'app_store'), APP_STORE_COPY.notCreditedYet);
@@ -302,15 +317,15 @@ describe('App Store packs: crediting against the server', () => {
     assert.match(APP_STORE_COPY.notCreditedYet.text, /saved/);
   });
 
-  it('a v2 pack an older server does not know stays unfinished until a server credits it (1.0.3 review: Astra F1, GLM F2)', async () => {
-    let answer = { status: 400, body: { error: 'IAP_VERIFICATION_FAILED' } as unknown };
+  it('a pack a server does not sell yet stays unfinished until a server credits it (1.0.3 review: Astra F1, GLM F2)', async () => {
+    let answer = { status: 400, body: { error: 'IAP_UNKNOWN_PRODUCT' } as unknown };
     const rec = recorder({
       exchange: (creditKey, tx) =>
         serverExchange(fetchAnswering(answer.status, answer.body))(creditKey, tx),
     });
     const creditor = createAppStoreCreditor(rec.deps);
     const tx = transaction('v2-rollback', SMALL);
-    assert.deepEqual(await creditor.credit(tx), { action: 'keep', result: 'rejected' });
+    assert.deepEqual(await creditor.credit(tx), { action: 'keep', result: 'unknown_product' });
     assert.deepEqual(rec.finished, []);
 
     answer = { status: 200, body: { credited: true, balanceMicros: 3_450_000, amountMicros: 3_450_000 } };
@@ -1688,8 +1703,7 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
       'This purchase was already added to another Recovery Key. Restore that key to use these credits.'
     );
 
-    // 7. A receipt the server did not credit (400 IAP_VERIFICATION_FAILED) is never consumed:
-    //    an older server answers this for a pack it does not know yet (1.0.3 review: Astra F1).
+    // 7. Permanent rejection (400 IAP_VERIFICATION_FAILED) consumes and shows Google Play unverified notice
     const rejectedTx: AppStoreTransaction = {
       transactionId: 'GPA.3311-0000-0000-00003',
       productId: SMALL,
@@ -1698,7 +1712,24 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
     unfinished = [rejectedTx];
     serverResponder = () => ({ status: 400, body: { error: 'IAP_VERIFICATION_FAILED' } });
     await service.replay();
-    assert.equal(consumed.includes(rejectedTx.transactionId), false);
+    assert.equal(consumed.includes(rejectedTx.transactionId), true);
+    assert.equal(service.state.getState().creditedCount, 3);
+    assert.equal(
+      service.state.getState().notice?.text,
+      "Google Play couldn't verify this purchase, so no credits were added."
+    );
+
+    // 8. A pack the server does not sell yet (400 IAP_UNKNOWN_PRODUCT) is never consumed
+    //    (1.0.3 review: Astra F1).
+    const unsoldTx: AppStoreTransaction = {
+      transactionId: 'GPA.3311-0000-0000-00004',
+      productId: SMALL,
+      jws: 'gp-purchase-token-unsold-pack',
+    };
+    unfinished = [unsoldTx];
+    serverResponder = () => ({ status: 400, body: { error: 'IAP_UNKNOWN_PRODUCT' } });
+    await service.replay();
+    assert.equal(consumed.includes(unsoldTx.transactionId), false);
     assert.equal(service.state.getState().creditedCount, 3);
     assert.equal(
       service.state.getState().notice?.text,

@@ -7,7 +7,8 @@
  * also after the player was cleared (a refused play, a failed load). Unlike a pending start,
  * playing on never releases it: only a listener seek, Mark Unplayed or a new play of that
  * episode does. A seek from the lock screen or CarPlay reaches the player, not the store, so a
- * status that jumped from where the last one led counts as one (`heldEndAfterStatus`).
+ * status that jumped from where the last one led counts as one (`heldEndAfterStatus`); Smart
+ * Skip reads such a jump back as the listener's rewind (`rewoundOutsideApp`).
  * Zero React Native / Expo imports so the rule stays unit-testable in Node.
  */
 
@@ -105,6 +106,17 @@ export function heldEndAfterStatus(
   if (held === null || held.episodeId !== status.episodeId) return held;
   if (last !== null && jumped(status.positionMs, last, nowMs, appSeekMs)) return null;
   return status.durationMs > held.endMs ? { ...held, endMs: status.durationMs } : held;
+}
+
+/**
+ * A status more than `HELD_END_JUMP_MS` behind the last one, and not where the app itself last
+ * seeked: the listener rewound outside the app (lock screen, CarPlay, headphones). Playback
+ * never moves back on its own.
+ */
+export function rewoundOutsideApp(positionMs: number, last: LastStatus | null, appSeekMs: number | null): boolean {
+  if (last === null) return false;
+  const atAppSeek = appSeekMs !== null && Math.abs(positionMs - appSeekMs) <= HELD_END_JUMP_MS;
+  return last.positionMs - positionMs > HELD_END_JUMP_MS && !atAppSeek;
 }
 
 function jumped(positionMs: number, last: LastStatus, nowMs: number, appSeekMs: number | null): boolean {

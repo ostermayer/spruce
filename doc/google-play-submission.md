@@ -233,7 +233,7 @@ Go to **Monetize with Play → Products → In-app products → Create product**
 | `com.spruceapp.player.credits.medium` | `Medium Credit Pack` | `Credits for Notes, Transcripts and Archive` | `9.99` | `10` |
 | `com.spruceapp.player.credits.large` | `Large Credit Pack` | `Credits for Notes, Transcripts and Archive` | `24.99` | `25` |
 
-- **Deploy the server before the app.** Before you release an app build that sells new product IDs (1.0.3: the three `com.spruceapp.player.credits.v2.*` packs), deploy a notes server whose product table has them. An older server cannot credit a pack it does not know: the app keeps that purchase unfinished and tries again later, but the listener gets no credits until the server is deployed.
+- **Deploy the server before the app.** Before you release an app build that sells new product IDs (1.0.3: the three `com.spruceapp.player.credits.v2.*` packs), deploy a notes server whose product table has them. A server from 1.0.3 on answers a pack it does not sell with `IAP_UNKNOWN_PRODUCT`, and the app keeps that purchase to try again later. An older server answers `IAP_VERIFICATION_FAILED`, and the app then finishes the purchase without credits.
 
 - **Zero currency symbols or amounts** in the Name or Description fields.
 - **Leave "Multi-quantity" unchecked** for all three products (each pack is purchased as a single consumable unit).

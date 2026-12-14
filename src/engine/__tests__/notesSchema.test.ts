@@ -134,7 +134,7 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 8);
+    assert.equal(NOTES_SCHEMA_VERSION, 9);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
     const adCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
     assert.ok(adCols.includes('duration_sec'));
@@ -438,7 +438,7 @@ describe('Notes database: rows', () => {
     `);
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 8);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
 
     const row = raw
       .prepare('SELECT cache_key, duration_sec FROM ad_timestamps_cache WHERE cache_key = ?')
@@ -533,6 +533,33 @@ describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F1
     assert.equal((await selectAllNotes(db)).length, 4);
   });
 
+  it('a schema-8 database from the first 1.0.3 build gets the later columns, keeping its rows (round 2: Astra F1, DeepSeek F1)', async () => {
+    const raw = v7Database();
+    raw.exec(`
+      ALTER TABLE ad_timestamps_cache ADD COLUMN duration_sec REAL;
+      INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, possible_ad_segments_json, duration_sec, updated_at)
+      VALUES ('${KEY(6)}', 'episodeKey', '[{"startSec":60,"endSec":100,"confidence":0.9}]', '[]', 3600, 1700000000000);
+      PRAGMA user_version = 8;
+    `);
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
+    const fresh = new DatabaseSync(':memory:');
+    await migrateNotesDatabase(nodeNotesDatabase(fresh));
+    assert.deepEqual(columnsOf(raw), columnsOf(fresh));
+    const adCols = (table: DatabaseSync) =>
+      (table.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name).sort();
+    assert.deepEqual(adCols(raw), adCols(fresh));
+
+    assert.equal((await selectAllNotes(db)).length, 4);
+    await upsertNoteRow(db, fullNote());
+    assert.equal((await selectNote(db, KEY(9)))?.measuredDurationSec, 3645.25);
+    const cached = await selectCachedAdTimestamps(db);
+    assert.equal(cached.byEpisodeKey[KEY(6)]?.length, 1);
+    // That build stamped no length: unknown, so its ads stay manual.
+    assert.equal(cached.durationSecByEpisodeKey[KEY(6)], undefined);
+  });
+
   it('a length 1.0.2 cannot see is dropped when 1.0.2 replaces the ad times (F12)', async () => {
     const raw = new DatabaseSync(':memory:');
     const db = nodeNotesDatabase(raw);
@@ -567,5 +594,22 @@ describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F1
     const note = await selectNote(db, KEY(9));
     assert.equal(note?.adSegments?.[0].startSec, 300);
     assert.equal(note?.measuredDurationSec, undefined);
+  });
+
+  it("a note keeps its possible ads in its own row, until 1.0.2 rewrites the note (round 2: Astra F3)", async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    const possible = { startSec: 195, endSec: 255, confidence: 0.6 };
+    await upsertNoteRow(db, fullNote({ possibleAdSegments: [possible] }));
+    assert.deepEqual((await selectNote(db, KEY(9)))?.possibleAdSegments, [possible]);
+    // A note without a measured length keeps its possible ads too.
+    await upsertNoteRow(db, fullNote({ measuredDurationSec: undefined, possibleAdSegments: [possible] }));
+    assert.deepEqual((await selectNote(db, KEY(9)))?.possibleAdSegments, [possible]);
+
+    raw
+      .prepare('UPDATE episode_notes SET ad_segments_json = ?, updated_at = ? WHERE id = ?')
+      .run(LATER_CUT_ADS, 1_700_000_900_000, KEY(9));
+    assert.equal((await selectNote(db, KEY(9)))?.possibleAdSegments, undefined);
   });
 });

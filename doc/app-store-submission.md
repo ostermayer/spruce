@@ -54,7 +54,7 @@ In **Business**, the Paid Apps Agreement must be **Active**, with the tax forms 
 
 - Never put a currency symbol or amount in a display name or description. Apple rejected the developer's other app for that under guideline 1.1.6.
 - The product IDs must match exactly. The server sets the credit from its own product table, never from the client.
-- **Deploy the server before the app.** Before you release an app build that sells new product IDs (1.0.3: the three `com.spruceapp.player.credits.v2.*` packs), deploy a notes server whose product table has them. An older server cannot credit a pack it does not know: the app keeps that purchase unfinished and tries again later, but the listener gets no credits until the server is deployed.
+- **Deploy the server before the app.** Before you release an app build that sells new product IDs (1.0.3: the three `com.spruceapp.player.credits.v2.*` packs), deploy a notes server whose product table has them. A server from 1.0.3 on answers a pack it does not sell with `IAP_UNKNOWN_PRODUCT`, and the app keeps that purchase to try again later. An older server answers `IAP_VERIFICATION_FAILED`, and the app then finishes the purchase without credits.
 - **Review screenshot:** each purchase needs one. Use a screenshot of the in-app credits sheet that shows the three packs (More → Notes & Transcripts → Add Credits). One screenshot can serve all three.
 - Availability: the same countries as the app (France stays off, see section 6).
 - When all three show **Ready to Submit**, open the 1.0.0 version page and select them under **In-App Purchases and Subscriptions**. The first purchases must go out with an app version.
