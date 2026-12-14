@@ -1,4 +1,4 @@
-import { Episode } from '../../models/types';
+import { Episode, SyncEpisodeAction } from '../../models/types';
 import { usePineStore } from '../../store/usePineStore';
 import { PineDatabase } from '../../engine/storage/database';
 import { deleteLocalMediaFile } from '../../engine/downloads/downloadManager';
@@ -80,6 +80,12 @@ function playbackStateOf(episode: Episode): PlaybackFields {
   };
 }
 
+/** What marking the episode unplayed changed: its playback state from before, and the gPodder reset it queued. */
+interface UnplayedMark {
+  before: PlaybackFields;
+  queuedReset: SyncEpisodeAction[];
+}
+
 /**
  * The library's own download of the episode, when one started or finished while the restore
  * awaited: the episode holds another file than the Archive's, and is downloading or downloaded.
@@ -101,20 +107,26 @@ async function keepLibraryDownload(live: Episode, file: RestoredFile): Promise<v
   await PineDatabase.updateEpisodeDownloadState({ episodeId: live.id, ...state, downloadStatus }).catch(() => {});
 }
 
-async function restorePlayback(episodeId: string, played: PlaybackFields): Promise<void> {
-  const { positionMs, durationMs, isPlayed, playedAt } = played;
+/**
+ * Takes the unplayed mark back: the played state and position, the unplayed reset it queued
+ * for gPodder (sent, it would reset the episode on every device), and the badge it raised.
+ */
+async function undoUnplayedMark(episodeId: string, mark: UnplayedMark): Promise<void> {
+  const { positionMs, durationMs, isPlayed, playedAt } = mark.before;
   await PineDatabase.updateEpisodePlaybackPosition(episodeId, positionMs, durationMs, isPlayed, playedAt).catch(() => {});
   usePineStore.setState((s) => ({
-    episodes: s.episodes.map((e) => (e.id === episodeId ? { ...e, ...played } : e)),
+    episodes: s.episodes.map((e) => (e.id === episodeId ? { ...e, ...mark.before } : e)),
   }));
+  await usePineStore.getState().withdrawSyncActions(mark.queuedReset).catch(() => {});
+  usePineStore.getState().refreshAppIconBadge();
 }
 
 /**
  * Takes a restore back after a recovery-key change: the episode's download as it was, in the
  * database and on screen (or the library's, if one came meanwhile), only the Archive's own
- * file deleted, and the played state and position it cleared (`played`) put back.
+ * file deleted, and its unplayed mark (`unplayed`) taken back.
  */
-async function undoUpdate(prev: Episode, file: RestoredFile, played: PlaybackFields | null = null): Promise<never> {
+async function undoUpdate(prev: Episode, file: RestoredFile, unplayed: UnplayedMark | null = null): Promise<never> {
   const claimed = libraryClaim(prev.id, file);
   if (claimed) {
     await keepLibraryDownload(claimed, file);
@@ -126,7 +138,7 @@ async function undoUpdate(prev: Episode, file: RestoredFile, played: PlaybackFie
       episodes: s.episodes.map((e) => (e.id === prev.id ? { ...e, ...before } : e)),
     }));
   }
-  if (played) await restorePlayback(prev.id, played);
+  if (unplayed) await undoUnplayedMark(prev.id, unplayed);
   throw new ArchiveKeyChangedError();
 }
 
@@ -155,15 +167,19 @@ function saveRestoredDownload(episodeId: string, file: RestoredFile, now: number
 }
 
 /**
- * Marks the episode unplayed from the start, and returns its playback state from before, for
- * a rollback. Never the episode the player is on: it would jump back to the start.
+ * Marks the episode unplayed from the start, and returns what that changed, for a rollback.
+ * Never the episode the player is on: it would jump back to the start.
  */
-async function markUnplayed(episodeId: string): Promise<PlaybackFields | null> {
+async function markUnplayed(episodeId: string): Promise<UnplayedMark | null> {
   const store = usePineStore.getState();
   const before = store.episodes.find((e) => e.id === episodeId);
   if (!before || store.playback.currentEpisodeId === episodeId) return null;
+  const queuedEarlier = new Set(store.syncActions.map((a) => a.id));
   await store.setEpisodePlayed(episodeId, false);
-  return playbackStateOf(before);
+  const queuedReset = usePineStore
+    .getState()
+    .syncActions.filter((a) => !queuedEarlier.has(a.id) && a.action === 'new' && a.episodeUrl === before.mediaUrl);
+  return { before: playbackStateOf(before), queuedReset };
 }
 
 /**
@@ -188,8 +204,8 @@ async function commitUpdate(episodeId: string, file: RestoredFile, epoch: number
   usePineStore.setState((s) => ({
     episodes: s.episodes.map((e) => (e.id === episodeId ? withRestoredDownload(e, file, now) : e)),
   }));
-  const played = await markUnplayed(episodeId);
-  if (!walletEpoch.isCurrent(epoch)) return undoUpdate(prev, file, played);
+  const unplayed = await markUnplayed(episodeId);
+  if (!walletEpoch.isCurrent(epoch)) return undoUpdate(prev, file, unplayed);
   usePineStore.getState().refreshAppIconBadge();
 }
 

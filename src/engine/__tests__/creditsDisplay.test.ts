@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   creditsOnOtherKeyMessage,
+  invoiceOnKeyChange,
   keyReplacementRisk,
   LOW_CREDITS_MICROS,
   shouldShowCreditsBar,
@@ -50,5 +51,35 @@ describe('a top-up paid to a key not in use says where its credits went (1.0.2 r
     for (const keyInUse of [false, true]) {
       assert.doesNotMatch(creditsOnOtherKeyMessage(keyInUse), /lightning|bitcoin|sats|invoice/i);
     }
+  });
+});
+
+describe('the credits sheet drops an invoice whose key left use (1.0.2 review round 3: Carbon F1, Astra F3)', () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+  const payable = { invoiceKey: KEY_A, phase: 'invoice_ready', status: 'New' };
+  const paying = { ...payable, status: 'Processing' };
+  const settled = { invoiceKey: KEY_A, phase: 'settled', status: 'Settled' };
+
+  it('keeps the invoice while its key is in use', () => {
+    for (const view of [payable, paying, settled]) assert.equal(invoiceOnKeyChange(view, KEY_A), 'keep');
+  });
+
+  it('a removed key: an unpaid invoice goes back to the pack choice, a paid one says where its credits went', () => {
+    assert.equal(invoiceOnKeyChange(payable, null), 'back_to_packs');
+    assert.equal(invoiceOnKeyChange({ ...payable, phase: 'invoice_expired', status: 'Expired' }, null), 'back_to_packs');
+    assert.equal(invoiceOnKeyChange(paying, null), 'show_other_key');
+    assert.equal(invoiceOnKeyChange(settled, null), 'show_other_key');
+  });
+
+  it('a key replaced by a restore: the same', () => {
+    assert.equal(invoiceOnKeyChange(payable, KEY_B), 'back_to_packs');
+    assert.equal(invoiceOnKeyChange(paying, KEY_B), 'show_other_key');
+    assert.equal(invoiceOnKeyChange(settled, KEY_B), 'show_other_key');
+    assert.equal(invoiceOnKeyChange({ ...settled, phase: 'other_wallet' }, KEY_B), 'show_other_key');
+  });
+
+  it('an invoice that names no key is never taken for the key in use', () => {
+    assert.equal(invoiceOnKeyChange({ ...payable, invoiceKey: undefined }, KEY_B), 'back_to_packs');
   });
 });

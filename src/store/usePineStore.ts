@@ -672,6 +672,11 @@ export interface PineStoreState {
   archiveListChanged: (episodeKeys: readonly string[]) => void;
   /** Recounts the icon badge; touching an older episode (star, download, play) can change it. */
   refreshAppIconBadge: () => void;
+  /**
+   * Takes queued gPodder actions back before they are sent, when the change they report was
+   * undone. One already sent is gone from the queue: nothing to take back.
+   */
+  withdrawSyncActions: (actions: readonly SyncEpisodeAction[]) => Promise<void>;
   playNextInQueue: (episodeId: string) => void;
   addToQueueEnd: (episodeId: string) => void;
   removeFromQueue: (episodeId: string) => void;
@@ -1170,10 +1175,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       positionMs
     );
     // A seek that failed never lands: its marker would take a listener's later seek there for the app's.
-    return audioController.seekToMs(positionMs).catch((err: unknown) => {
+    const dropMarker = () => {
       if (lastAppSeek === marker) lastAppSeek = null;
-      throw err;
-    });
+    };
+    return audioController.seekToMs(positionMs).then(
+      (accepted) => {
+        if (!accepted) dropMarker();
+      },
+      (err: unknown) => {
+        dropMarker();
+        throw err;
+      }
+    );
   };
 
   /** A restored copy or an archive stream names its own copy; the cached list need not list it. */
@@ -8099,6 +8112,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       archiveProgress.setWallet(creditKey ? archiveWalletTag(creditKey) : null),
 
     refreshAppIconBadge: () => syncAppIconBadge(),
+
+    // Removed as an upload's acknowledgement removes them: exactly these rows, never a newer one.
+    withdrawSyncActions: (actions) => acknowledgeGPodderUploads([...actions]),
 
     // An explicit placement always plays before any Priority Play pick.
     // The current episode stays where it is: Play Next on it changes nothing.

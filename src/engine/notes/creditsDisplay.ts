@@ -42,3 +42,23 @@ export function creditsOnOtherKeyMessage(keyInUse: boolean): string {
     ? 'This payment went to a different recovery key than the one on this device. Restore that key to use these credits.'
     : 'These credits went to the recovery key that was removed from this device. Restore that key to get them back.';
 }
+
+/** What the credits sheet does with the invoice it shows once the key in use changes. */
+export type InvoiceOnKeyChange = 'keep' | 'show_other_key' | 'back_to_packs';
+
+/** Sheet phases whose invoice was paid: the receipt, or the note that it went to another key. */
+const PAID_INVOICE_PHASES: ReadonlySet<string> = new Set(['settled', 'other_wallet']);
+
+/**
+ * The credits sheet's invoice while the key in use is not the invoice's own (the key was
+ * removed, or a restore replaced it): it leaves the sheet, its poll and countdown with it, as
+ * paying it would credit a key this device no longer uses. A paid one (settled, or seen paying)
+ * says where its credits went; any other goes back to the pack choice.
+ */
+export function invoiceOnKeyChange(
+  view: { invoiceKey: string | null | undefined; phase: string; status: string },
+  keyInUse: string | null
+): InvoiceOnKeyChange {
+  if (view.invoiceKey && view.invoiceKey === keyInUse) return 'keep';
+  return PAID_INVOICE_PHASES.has(view.phase) || view.status === 'Processing' ? 'show_other_key' : 'back_to_packs';
+}

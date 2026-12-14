@@ -57,7 +57,12 @@ import {
   StoreLabels,
   storeLabelsFor,
 } from '../engine/notes/appStorePurchases';
-import { creditsOnOtherKeyMessage, keyReplacementRisk, KeyReplacementRisk } from '../engine/notes/creditsDisplay';
+import {
+  creditsOnOtherKeyMessage,
+  invoiceOnKeyChange,
+  keyReplacementRisk,
+  KeyReplacementRisk,
+} from '../engine/notes/creditsDisplay';
 
 const HERO_CARD_BG = '#1C1C1E';
 const HERO_CARD_BORDER = '#2C2C30';
@@ -263,6 +268,19 @@ function NotesCreditsModalBody({
       setPhase('select_pack');
     }
   }
+  // A key removed or replaced takes its invoice off the sheet (`invoiceOnKeyChange`): its poll
+  // and countdown stop with it, and a poll answer still on its way finds another invoice.
+  const keyChange = invoice
+    ? invoiceOnKeyChange({ invoiceKey: invoice.creditKey, phase, status: invoiceStatus }, wallet.creditKey)
+    : 'keep';
+  if (keyChange !== 'keep') {
+    const showOtherKey = keyChange === 'show_other_key';
+    setInvoice(null);
+    setErrorMessage(showOtherKey ? creditsOnOtherKeyMessage(wallet.creditKey !== null) : null);
+    setWalletHint(null);
+    setCheckingNow(false);
+    setPhase(showOtherKey ? 'other_wallet' : 'select_pack');
+  }
   const wasVisibleRef = useRef(false);
   const invoiceRef = useRef<TopupInvoice | null>(null);
   const pollInFlightRef = useRef(false);
@@ -458,6 +476,11 @@ function NotesCreditsModalBody({
         pricing: usePineNotesStore.getState().wallet.pricing,
       });
       if (!mountedRef.current || !visibleRef.current || loadSeqRef.current !== reqSeq) return;
+      // The key was removed or replaced while the quote loaded: paying it would credit that key.
+      if (usePineNotesStore.getState().wallet.creditKey !== walletKey) {
+        setPhase('select_pack');
+        return;
+      }
       const created: TopupInvoice = { ...createdRaw, creditKey: walletKey };
 
       // Persist the pending top-up so closing/restarting the app after paying never strands credits.
@@ -526,9 +549,6 @@ function NotesCreditsModalBody({
           return;
         }
 
-        const liveKey = usePineNotesStore.getState().wallet.creditKey ?? null;
-        const belongsToKeyInUse = liveKey !== null && invoiceKey === liveKey;
-
         setInvoiceStatus(res.status);
         if (res.settled || res.credited) {
           // Credited, logged and its record dropped only on the key in use (`settleTopupInvoice`).
@@ -537,7 +557,7 @@ function NotesCreditsModalBody({
             res
           );
           if (!outcome.applied) {
-            // Its record stays: restoring that key brings the credits back.
+            // The server keeps them on that key: restoring it brings them back.
             setErrorMessage(creditsOnOtherKeyMessage(outcome.wallet.creditKey !== null));
             setPhase('other_wallet');
             return;
@@ -557,9 +577,8 @@ function NotesCreditsModalBody({
         }
 
         if (res.status === 'Expired' || res.status === 'Invalid') {
-          if (belongsToKeyInUse) {
-            await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
-          }
+          // Final whatever its key: nothing can be paid on it any more.
+          await NotesStorage.removePendingTopup(activeInv.invoiceId).catch(() => {});
           setInvoiceStatus(res.status);
           setPhase('invoice_expired');
           return;

@@ -126,7 +126,7 @@ function playbackRuntime() {
   player.pause = () => calls.push('pause');
   player.play = () => calls.push('play');
   player.stopAndClear = () => calls.push('stopAndClear');
-  player.seekToMs = async () => {};
+  player.seekToMs = async () => true;
   return {
     store: storeModule.usePineStore as StoreLike,
     notes: notesModule.usePineNotesStore as StoreLike,
@@ -1299,7 +1299,7 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
               : stub(),
       }
     );
-    const [archive, storeModule, notesModule, epochModule, downloads, databaseModule] = loadInOrder(
+    const [archive, storeModule, notesModule, epochModule, downloads, databaseModule, background] = loadInOrder(
       [
         'components/archive/archiveDownload.ts',
         STORE,
@@ -1307,6 +1307,7 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
         'engine/notes/walletEpoch.ts',
         'engine/downloads/downloadManager.ts',
         'engine/storage/database.ts',
+        'engine/refresh/backgroundTask.ts',
       ],
       { 'react-native': reactNative }
     );
@@ -1327,6 +1328,16 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
     database.updateEpisodeDownloadState = async (state: Record<string, unknown>) => {
       dbWrites.push(state);
     };
+    /** Each count the app icon badge was set to. */
+    const badges: number[] = [];
+    background.setAppBadgeCount = async (count: number) => {
+      badges.push(count);
+    };
+    // The store's own, for a test that needs them; the others mark and badge nothing.
+    const real = {
+      setEpisodePlayed: store.getState().setEpisodePlayed as (id: string, played: boolean) => Promise<void>,
+      refreshAppIconBadge: store.getState().refreshAppIconBadge as () => void,
+    };
     store.setState({ setEpisodePlayed: async () => {}, refreshAppIconBadge: () => {} });
     notes.setState({
       archivedEpisodes: [item],
@@ -1342,7 +1353,7 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
         ...show,
       });
     const episode = (id: string) => (store.getState().episodes as Record<string, unknown>[]).find((e) => e.id === id);
-    return { store, notes, walletEpoch, downloads, database, deleted, transfers, dbWrites, alerts, download, episode };
+    return { store, notes, walletEpoch, downloads, database, deleted, transfers, dbWrites, alerts, download, episode, badges, real };
   }
 
   /** A restored copy of the archived episode, in the library and not downloaded. */
@@ -1526,6 +1537,41 @@ describe('1.0.2 review: an Archive download never takes the library\'s file, or 
     assert.equal(episode?.downloadStatus, 'none');
     assert.deepEqual(positionWrites.at(-1), ['copy', 1_800_000, 3_600_000, true, 5]);
   });
+
+  it('a rollback takes back the unplayed reset it queued for gPodder, and the badge counts as before (round 3: Carbon F5, Astra F8, GLM F2, DeepSeek F4)', async () => {
+    const runtime = archiveRuntime();
+    const copy = withLibraryCopy(runtime);
+    runtime.database.updateEpisodePlaybackPosition = async () => {};
+    // The sync queue as SQLite keeps it.
+    const savedQueue = new Map<string, { action: string }>();
+    runtime.database.enqueueSyncAction = async (a: { id: string; action: string }) => {
+      savedQueue.set(a.id, a);
+    };
+    runtime.database.markSyncActionsSynced = async (actions: { id: string }[]) => {
+      for (const a of actions) savedQueue.delete(a.id);
+    };
+    const settings = runtime.store.getState().settings as Record<string, unknown>;
+    runtime.store.setState({
+      settings: { ...settings, showTabBadges: true, gpodder: { ...(settings.gpodder as object), enabled: true } },
+      episodes: [{ ...copy, isPlayed: true, playedAt: 5, positionMs: 1_800_000 }, episodeFixture('other', { updatedAt: 1 })],
+      // The store's own mark, and the recovery key changes while it runs.
+      setEpisodePlayed: async (id: string, played: boolean) => {
+        await runtime.real.setEpisodePlayed(id, played);
+        runtime.walletEpoch.advance();
+      },
+      refreshAppIconBadge: runtime.real.refreshAppIconBadge,
+    });
+    runtime.real.refreshAppIconBadge();
+    const badgeBefore = runtime.badges.at(-1);
+    runtime.download({ podcastId: 'show' });
+    await settle();
+    const episode = runtime.episode('copy');
+    assert.deepEqual([episode?.isPlayed, episode?.positionMs], [true, 1_800_000], 'rolled back');
+    const queued = (runtime.store.getState().syncActions as { action: string }[]).map((a) => a.action);
+    assert.deepEqual(queued.filter((a) => a === 'new'), []);
+    assert.deepEqual([...savedQueue.values()].filter((a) => a.action === 'new'), []);
+    assert.equal(runtime.badges.at(-1), badgeBefore);
+  });
 });
 
 describe('1.0.2 review: a play never keeps an Archive link from before a key change (Carbon F6)', () => {
@@ -1643,6 +1689,20 @@ describe('1.0.2 review round 2: an app seek that never lands never hides a liste
       clock.ms += 60_000;
       await assert.rejects(runtime.action('togglePlayPause')(), /seek failed/);
       // Still paused at 10:00, the listener scrubs back to 9:30 on the lock screen.
+      clock.ms += 1_000;
+      runtime.status(PLAYED_AT, { isPlaying: false });
+      runtime.status(REWIND_TO, { isPlaying: false });
+      assert.equal(runtime.savedPosition(), REWIND_TO);
+    }));
+
+  it('drops the marker of a rewind the player could not seek, though the seek reported no error (round 3: Neon F3, Astra F7, DeepSeek F3)', () =>
+    withClock(async (clock) => {
+      const runtime = await playedStream();
+      // As the controller answers when the native seek rejected.
+      runtime.player.seekToMs = async () => false;
+      clock.ms += 60_000;
+      await runtime.action('togglePlayPause')();
+      // Still at 10:00, the listener scrubs back to 9:30 on the lock screen.
       clock.ms += 1_000;
       runtime.status(PLAYED_AT, { isPlaying: false });
       runtime.status(REWIND_TO, { isPlaying: false });

@@ -15,7 +15,7 @@ Play audio and video episodes through one controller, pick the next episode, cho
 | Method | Behavior |
 |---|---|
 | `loadAndPlay(params)` | Loads an episode into `expo-audio` (audio) or a singleton `expo-video` player from `createVideoPlayer` (video). Returns `{ generation, effectiveRate, superseded }`. `overrideMediaUrl` / `overrideMediaType` play an alternate enclosure or an Archive Mode URL. |
-| `play()`, `pause()`, `stopAndClear()`, `seekToMs(ms)` | Transport. A seek requested before `isLoaded` is applied once the item loads. `pause()` cancels a pending auto-play. |
+| `play()`, `pause()`, `stopAndClear()`, `seekToMs(ms)` | Transport. A seek requested before `isLoaded` is applied once the item loads. `seekToMs` answers `true` when the player took the seek (or keeps it for the load), `false` with no player or a failed native seek; `seekPlayer` then drops its app-seek marker. `pause()` cancels a pending auto-play. |
 | `applyPlaybackRate(rate)` | Sets the base rate. Smart Speed boosts on top of it. |
 | `setSmartSpeed(enabled)`, `setSmartSpeedLevel(level)`, `requestSmartSpeedPermission()` | Turns sampling on or off. On Android, `RECORD_AUDIO` is asked at most once per app run and only while the app is on screen (`shouldPromptForSmartSpeedPermission`); `initialize()` and the headless task never prompt. |
 | `setVoiceBoost(enabled)` | Drives native Voice Boost, or the JS fallback leveler when native boost is not available. |

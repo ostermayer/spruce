@@ -58,6 +58,7 @@ import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
 import { archiveWalletTag, parseWalletTag, WalletTagged } from './walletTag';
+import { hasKeyCopyFile, keepConflictingKey, readKeyCopy, removeKeyCopy, writeKeyCopy } from './creditKeyFiles';
 import {
   deletePersonalNoteRow,
   safeJsonParse,
@@ -78,7 +79,6 @@ import {
 
 const NOTES_DB_NAME = 'pine_notes.db';
 export const PINE_NOTES_DIR_NAME = 'pine_notes';
-const CREDIT_KEY_FALLBACK_FILENAME = `${NOTES_CREDIT_KEY_STORAGE_KEY}.json`;
 const NOTES_PENDING_TOPUPS_KEY = 'pine_notes_pending_topups_v1';
 const NOTES_ARCHIVE_PREFS_KEY = 'pine_notes_archive_prefs_v1';
 const NOTES_ARCHIVE_CACHE_KEY = 'pine_notes_archive_cache_v1';
@@ -526,7 +526,6 @@ export async function computeLocalFileAudioHash(
 const SECURE_KEY_MARK_KEY = 'pine_notes_secure_key_held_v1';
 const SECURE_KEY_HELD = '1';
 const SECURE_KEY_EMPTY = '0';
-const CREDIT_KEY_FALLBACK_TEMP_FILENAME = `${CREDIT_KEY_FALLBACK_FILENAME}.tmp`;
 
 /** Every wallet write (its metadata and its key) and every key read, in call order. */
 let walletChain: Promise<unknown> = Promise.resolve();
@@ -554,39 +553,6 @@ function runWalletSerialized<T>(fn: () => Promise<T>): Promise<T> {
 
 function asError(err: unknown, message: string): Error {
   return err instanceof Error ? err : new Error(message);
-}
-
-function documentsFile(name: string): File | null {
-  try {
-    return new File(Paths.document, name);
-  } catch {
-    return null;
-  }
-}
-
-function getFallbackCreditKeyFile(): File | null {
-  return documentsFile(CREDIT_KEY_FALLBACK_FILENAME);
-}
-
-/** Where a new Documents copy is written before it is moved over the old one. */
-function getFallbackTempFile(): File | null {
-  return documentsFile(CREDIT_KEY_FALLBACK_TEMP_FILENAME);
-}
-
-function fileExists(file: File | null): boolean {
-  try {
-    return file?.exists === true;
-  } catch {
-    return false;
-  }
-}
-
-function deleteFileQuietly(file: File | null): void {
-  try {
-    if (file?.exists) file.delete();
-  } catch {
-    // ignore
-  }
 }
 
 type SecureKeyRead = { readable: true; key: string | null } | { readable: false };
@@ -628,7 +594,7 @@ async function secureKeyMayBeHeld(): Promise<boolean> {
  * null was saved with no key in use, as a fresh install's pricing is: no trace.
  */
 async function hasEarlierKeyTrace(): Promise<boolean> {
-  if (fileExists(getFallbackCreditKeyFile()) || fileExists(getFallbackTempFile())) return true;
+  if (hasKeyCopyFile()) return true;
   const metaValue = await readWalletMeta();
   if (metaValue === null) return false;
   const tag = safeJsonParse<{ walletTag?: unknown } | null>(metaValue, {})?.walletTag;
@@ -674,41 +640,6 @@ async function deleteSecureKey(): Promise<void> {
   await setSecureKeyMark(false).catch(() => {});
 }
 
-/** The key a Documents file holds, or null when it is missing or holds none. */
-async function readKeyFile(file: File | null): Promise<string | null> {
-  try {
-    if (!file?.exists) return null;
-    const raw = await file.text();
-    const parsed = safeJsonParse<{ creditKey?: string }>(raw, {});
-    return normalizeCreditKey(parsed.creditKey ?? raw);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The Documents copy: the main file, else the temp file a replacement left when it was cut
- * off after the native move deleted the old copy (expo-file-system's overwrite deletes, then
- * moves). Found there, it is moved into place, best effort.
- */
-async function readFallbackCreditKey(): Promise<string | null> {
-  const main = await readKeyFile(getFallbackCreditKeyFile());
-  if (main) return main;
-  const temp = getFallbackTempFile();
-  const fromTemp = await readKeyFile(temp);
-  if (fromTemp && temp) await promoteTempKeyFile(temp);
-  return fromTemp;
-}
-
-async function promoteTempKeyFile(temp: File): Promise<void> {
-  try {
-    const file = getFallbackCreditKeyFile();
-    if (file) await temp.move(file, { overwrite: true });
-  } catch {
-    // The temp file stays, and is read again next time.
-  }
-}
-
 export function loadPersistedCreditKey(): Promise<string | null> {
   return runWalletSerialized(readCreditKey);
 }
@@ -720,54 +651,27 @@ async function readCreditKey(): Promise<string | null> {
   else await settleSecureKeyMark();
   const secureKey = secure.readable ? secure.key : null;
   if (secureKey) await repairFallbackCopy(secureKey);
-  const key = secureKey ?? (await readFallbackCreditKey());
+  const key = secureKey ?? (await readKeyCopy());
   if (!secureKey) fallbackCopyKey = key;
   persistedCreditKey = key;
   return key;
 }
 
 /**
- * SecureStore holds `key`: a Documents copy that is missing or holds another key is written
- * again, best effort (a reinstall keeps the Keychain but not Documents; a write may have failed).
+ * SecureStore holds `key`: a Documents copy that is missing or unreadable is written again,
+ * best effort (a reinstall keeps the Keychain but not Documents; a write may have failed). A
+ * copy of another key is kept in the conflict file first, and stays put if it can't be: it may
+ * be newer than SecureStore's (an earlier build saved it where SecureStore refused the write).
  */
 async function repairFallbackCopy(key: string): Promise<void> {
   if (fallbackCopyKey === key) return;
-  if ((await readKeyFile(getFallbackCreditKeyFile())) === key) {
+  const copy = await readKeyCopy();
+  if (copy === key) {
     fallbackCopyKey = key;
     return;
   }
+  if (copy && !(await keepConflictingKey(copy))) return;
   await writeFallbackCopy(key);
-}
-
-function keyFileText(creditKey: string): string {
-  return JSON.stringify({ creditKey });
-}
-
-/** Written beside the old copy, then moved over it: a failed write keeps the previous key. */
-async function writeFallbackCreditKeyFile(file: File, rawText: string): Promise<void> {
-  const hadCopy = fileExists(file);
-  try {
-    const temp = new File(Paths.document, CREDIT_KEY_FALLBACK_TEMP_FILENAME);
-    temp.create({ overwrite: true });
-    await temp.write(rawText);
-    await temp.move(file, { overwrite: true });
-  } catch (err) {
-    // A move cut off after it deleted the old copy leaves the temp file the only copy: it stays.
-    if (fileExists(file) || !hadCopy) deleteFileQuietly(getFallbackTempFile());
-    throw err;
-  }
-}
-
-async function restoreFallbackCreditKeyFile(file: File, previousRaw: string | null): Promise<void> {
-  try {
-    if (previousRaw !== null) {
-      await writeFallbackCreditKeyFile(file, previousRaw);
-    } else if (file.exists) {
-      file.delete();
-    }
-  } catch {
-    // Best-effort rollback
-  }
 }
 
 export function savePersistedCreditKey(creditKey: string): Promise<void> {
@@ -810,35 +714,45 @@ async function writeSecureKey(valid: string): Promise<boolean> {
 
 /** SecureStore holds the key: the Documents copy beside it is best effort, retried at the next save. */
 async function writeFallbackCopy(valid: string): Promise<void> {
-  const file = getFallbackCreditKeyFile();
-  if (!file) return;
   try {
-    await writeFallbackCreditKeyFile(file, keyFileText(valid));
+    await writeKeyCopy(valid);
     fallbackCopyKey = valid;
   } catch {
     fallbackCopyKey = undefined;
     // Another key's copy would load at a launch that can't read SecureStore; this key's stays.
-    if ((await readFallbackCreditKey()) !== valid) deleteFileQuietly(file);
+    if ((await readKeyCopy()) !== valid) removeKeyCopyQuietly();
+  }
+}
+
+function removeKeyCopyQuietly(): void {
+  try {
+    removeKeyCopy();
+  } catch {
+    // A copy left behind is written again at the next save.
   }
 }
 
 /**
  * SecureStore refused the write. The Documents copy alone then holds the key, but only where
- * SecureStore can't shadow it at the next launch; otherwise it is put back and this throws.
+ * SecureStore can't shadow it at the next launch; otherwise the copy before it (read as a
+ * launch reads it, so also one a cut replace left aside) is put back and this throws.
  */
 async function writeFallbackOnlyKey(valid: string, secureErr: unknown): Promise<void> {
-  const file = getFallbackCreditKeyFile();
-  if (!file) throw asError(secureErr, 'Could not persist recovery key.');
-  let previousRaw: string | null = null;
-  try {
-    if (file.exists) previousRaw = await file.text();
-  } catch {
-    previousRaw = null;
-  }
-  await writeFallbackCreditKeyFile(file, keyFileText(valid));
+  const previous = await readKeyCopy();
+  await writeKeyCopy(valid);
   if (await secureStoreCannotShadow(valid)) return;
-  await restoreFallbackCreditKeyFile(file, previousRaw);
+  await restoreKeyCopy(previous);
   throw asError(secureErr, 'Could not overwrite recovery key in SecureStore.');
+}
+
+/** Puts back the Documents copy a refused save replaced (`previous`, or none); best effort. */
+async function restoreKeyCopy(previous: string | null): Promise<void> {
+  try {
+    if (previous) await writeKeyCopy(previous);
+    else removeKeyCopy();
+  } catch {
+    // Best-effort rollback
+  }
 }
 
 /**
@@ -863,17 +777,15 @@ export function clearPersistedCreditKey(): Promise<void> {
 
 /**
  * Removes the key: from SecureStore first, and from Documents only once SecureStore is known
- * not to hold one, so a failed removal leaves both copies as they were. The temp file goes
- * too: an interrupted write may have left a whole key there, which a later read would use.
+ * not to hold one, so a failed removal leaves both copies as they were. The copy a cut replace
+ * left aside goes too, or a later read would use it, and any temp file with it.
  */
 async function removeCreditKey(): Promise<void> {
   persistedCreditKey = undefined;
   fallbackCopyKey = undefined;
   await settleSecureKeyMark();
   await clearSecureKey();
-  const files = [getFallbackCreditKeyFile(), getFallbackTempFile()];
-  files.forEach(deleteFileQuietly);
-  if (files.some(fileExists)) throw new Error('Could not remove fallback recovery key file.');
+  removeKeyCopy();
   persistedCreditKey = null;
   fallbackCopyKey = null;
 }
@@ -1152,7 +1064,7 @@ export const NotesStorage = {
       }
       await writeWalletMeta(meta);
       // A Documents copy that failed is written again; with both copies whole, no key IO.
-      if (wallet.creditKey && fallbackCopyKey !== wallet.creditKey) await writeFallbackCopy(wallet.creditKey);
+      if (wallet.creditKey && fallbackCopyKey !== wallet.creditKey) await repairFallbackCopy(wallet.creditKey);
     });
   },
 
