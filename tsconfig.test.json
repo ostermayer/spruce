@@ -82,6 +82,9 @@
     "src/engine/playback/chapterNavigation.ts",
     "src/engine/playback/playerGestures.ts",
     "src/engine/playback/tapSeek.ts",
+    "src/engine/playback/videoSources.ts",
+    "src/engine/playback/videoTimeMap.ts",
+    "src/engine/playback/videoAlignClient.ts",
     "src/engine/navigation/launchRoute.ts",
     "src/engine/navigation/miniPlayerPlacement.ts",
     "src/engine/refresh/adaptiveScheduler.ts",
@@ -132,6 +135,7 @@
     "src/engine/__tests__/priorityPlay.test.ts",
     "src/engine/__tests__/search.test.ts",
     "src/engine/__tests__/captureServerStep.test.ts",
-    "src/engine/__tests__/notesSchema.test.ts"
+    "src/engine/__tests__/notesSchema.test.ts",
+    "src/engine/__tests__/watchVideo.test.ts"
   ]
 }

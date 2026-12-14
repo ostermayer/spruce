@@ -1,0 +1,259 @@
+/**
+ * Pure episode video source discovery and URL validation for Watch Video.
+ * Supports RSS `podcast:alternateEnclosure` video streams, `podcast:contentLink`,
+ * and memoized extraction of YouTube & Spotify episode links from show notes.
+ * Zero React Native / Expo imports so every rule stays unit-testable in Node.
+ */
+
+import { Episode, EpisodeContentLink } from '../../models/types';
+
+export type VideoSourceKind = 'rss_video' | 'youtube' | 'spotify';
+
+export interface EpisodeVideoSource {
+  kind: VideoSourceKind;
+  url: string;
+  youtubeVideoId?: string;
+  spotifyEpisodeId?: string;
+  mimeType?: string;
+  label?: string;
+}
+
+export type EpisodeVideoSourceInput = Pick<
+  Episode,
+  | 'mediaType'
+  | 'alternateMediaUrl'
+  | 'alternateMediaType'
+  | 'alternateMimeType'
+  | 'contentLinks'
+  | 'descriptionHtml'
+  | 'description'
+>;
+
+export const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+export const SPOTIFY_EPISODE_ID_RE = /^[A-Za-z0-9]{22}$/;
+
+const YOUTUBE_MAIN_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+]);
+const YOUTUBE_SHORT_HOSTS = new Set(['youtu.be', 'www.youtu.be']);
+const SPOTIFY_OPEN_HOST = 'open.spotify.com';
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const HREF_ATTR_RE = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+const PLAIN_URL_RE = /\bhttps?:\/\/[^\s<>"'`)\]}]+/gi;
+const TRAILING_PUNCT_RE = /[.,;:!?]+$/;
+const MAX_SHOW_NOTES_SCAN_CHARS = 65_536;
+const MAX_MEMO_ENTRIES = 32;
+
+const showNotesMemo = new Map<string, EpisodeVideoSource[]>();
+
+export function isValidYoutubeVideoId(id: string | undefined | null): id is string {
+  return typeof id === 'string' && YOUTUBE_VIDEO_ID_RE.test(id);
+}
+
+export function isValidSpotifyEpisodeId(id: string | undefined | null): id is string {
+  return typeof id === 'string' && SPOTIFY_EPISODE_ID_RE.test(id);
+}
+
+function parseSafeWebUrl(raw: string): URL | null {
+  if (!raw || CONTROL_CHAR_RE.test(raw)) return null;
+  const cleaned = raw.trim().replace(/&amp;/gi, '&').replace(TRAILING_PUNCT_RE, '');
+  if (!cleaned || !/^https?:\/\//i.test(cleaned)) return null;
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts and strictly validates an 11-char YouTube video ID from official YouTube URLs:
+ * `youtube.com/watch?v=`, `youtu.be/`, `youtube.com/live/`, `m.youtube.com`, `music.youtube.com`.
+ * Intentionally ignores `/shorts/` promo clips and channel/playlist links without a video ID.
+ */
+export function extractYoutubeVideoId(rawUrl: string): string | null {
+  const parsed = parseSafeWebUrl(rawUrl);
+  if (!parsed) return null;
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split('/').filter(Boolean);
+
+  if (YOUTUBE_SHORT_HOSTS.has(host)) {
+    const id = segments[0] ?? '';
+    return isValidYoutubeVideoId(id) ? id : null;
+  }
+  if (!YOUTUBE_MAIN_HOSTS.has(host)) return null;
+
+  if (segments[0] === 'watch') {
+    const id = parsed.searchParams.get('v') ?? '';
+    return isValidYoutubeVideoId(id) ? id : null;
+  }
+  if ((segments[0] === 'live' || segments[0] === 'embed') && segments[1]) {
+    return isValidYoutubeVideoId(segments[1]) ? segments[1] : null;
+  }
+  return null;
+}
+
+/** Extracts and strictly validates a 22-char Spotify episode ID from `open.spotify.com/episode/<id>`. */
+export function extractSpotifyEpisodeId(rawUrl: string): string | null {
+  const parsed = parseSafeWebUrl(rawUrl);
+  if (!parsed || parsed.hostname.toLowerCase() !== SPOTIFY_OPEN_HOST) return null;
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  const idx = segments[0]?.startsWith('intl-') ? 1 : 0;
+  if (segments[idx] !== 'episode') return null;
+  const id = segments[idx + 1] ?? '';
+  return isValidSpotifyEpisodeId(id) ? id : null;
+}
+
+function classifyExternalVideoUrl(rawUrl: string, label?: string): EpisodeVideoSource | null {
+  const ytId = extractYoutubeVideoId(rawUrl);
+  if (ytId) {
+    return { kind: 'youtube', url: `https://youtu.be/${ytId}`, youtubeVideoId: ytId, label };
+  }
+  const spId = extractSpotifyEpisodeId(rawUrl);
+  if (spId) {
+    return {
+      kind: 'spotify',
+      url: `https://open.spotify.com/episode/${spId}`,
+      spotifyEpisodeId: spId,
+      label,
+    };
+  }
+  return null;
+}
+
+function collectRawUrls(text: string): string[] {
+  const urls: string[] = [];
+  const bounded = text.slice(0, MAX_SHOW_NOTES_SCAN_CHARS);
+  let m: RegExpExecArray | null;
+  HREF_ATTR_RE.lastIndex = 0;
+  while ((m = HREF_ATTR_RE.exec(bounded)) !== null) {
+    const candidate = m[1] || m[2];
+    if (candidate) urls.push(candidate);
+  }
+  PLAIN_URL_RE.lastIndex = 0;
+  while ((m = PLAIN_URL_RE.exec(bounded)) !== null) {
+    urls.push(m[0]);
+  }
+  return urls;
+}
+
+function dedupeSources(sources: readonly EpisodeVideoSource[]): EpisodeVideoSource[] {
+  const seen = new Set<string>();
+  const out: EpisodeVideoSource[] = [];
+  for (const src of sources) {
+    const key =
+      src.kind === 'youtube'
+        ? `yt:${src.youtubeVideoId}`
+        : src.kind === 'spotify'
+          ? `sp:${src.spotifyEpisodeId}`
+          : `rss:${src.url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(src);
+  }
+  return out;
+}
+
+/** Memoized show-notes scanner returning YouTube sources first, then Spotify episode sources. */
+export function extractVideoLinksFromShowNotes(
+  descriptionHtml?: string,
+  description?: string
+): EpisodeVideoSource[] {
+  const html = descriptionHtml ?? '';
+  const plain = description ?? '';
+  if (!html && !plain) return [];
+  const memoKey = `${html.length}:${plain.length}:${html.slice(0, 64)}:${plain.slice(0, 64)}:${html.slice(-64)}:${plain.slice(-64)}`;
+  const cached = showNotesMemo.get(memoKey);
+  if (cached) return cached;
+
+  const rawUrls = [...collectRawUrls(html), ...collectRawUrls(plain)];
+  const yt: EpisodeVideoSource[] = [];
+  const sp: EpisodeVideoSource[] = [];
+  for (const url of rawUrls) {
+    const src = classifyExternalVideoUrl(url);
+    if (src?.kind === 'youtube') yt.push(src);
+    else if (src?.kind === 'spotify') sp.push(src);
+  }
+  const result = dedupeSources([...yt, ...sp]);
+  if (showNotesMemo.size >= MAX_MEMO_ENTRIES) {
+    const oldest = showNotesMemo.keys().next().value;
+    if (oldest !== undefined) showNotesMemo.delete(oldest);
+  }
+  showNotesMemo.set(memoKey, result);
+  return result;
+}
+
+function extractFromContentLinks(links?: readonly EpisodeContentLink[]): EpisodeVideoSource[] {
+  if (!Array.isArray(links) || links.length === 0) return [];
+  const yt: EpisodeVideoSource[] = [];
+  const sp: EpisodeVideoSource[] = [];
+  for (const item of links) {
+    const src = classifyExternalVideoUrl(item.href, item.label);
+    if (src?.kind === 'youtube') yt.push(src);
+    else if (src?.kind === 'spotify') sp.push(src);
+  }
+  return [...yt, ...sp];
+}
+
+/**
+ * Finds all video sources for an episode in priority order:
+ * 1. RSS alternate video enclosure (`podcast:alternateEnclosure`)
+ * 2. `podcast:contentLink` YouTube / Spotify links
+ * 3. Show notes YouTube / Spotify links
+ */
+export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
+  const out: EpisodeVideoSource[] = [];
+  if (
+    episode.mediaType !== 'video' &&
+    episode.alternateMediaType === 'video' &&
+    episode.alternateMediaUrl &&
+    parseSafeWebUrl(episode.alternateMediaUrl)
+  ) {
+    out.push({
+      kind: 'rss_video',
+      url: episode.alternateMediaUrl.trim(),
+      mimeType: episode.alternateMimeType,
+    });
+  }
+  out.push(...extractFromContentLinks(episode.contentLinks));
+  out.push(...extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description));
+  return dedupeSources(out);
+}
+
+/** Picks the best video source to open from the player's Watch Video action, or null. */
+export function pickPrimaryVideoSource(
+  episode: EpisodeVideoSourceInput,
+  currentlyPlayingVideo = false
+): EpisodeVideoSource | null {
+  const sources = findEpisodeVideoSources(episode);
+  if (sources.length === 0) return null;
+  if (!currentlyPlayingVideo) {
+    const rss = sources.find((s) => s.kind === 'rss_video');
+    if (rss) return rss;
+  }
+  return (
+    sources.find((s) => s.kind === 'youtube') ??
+    sources.find((s) => s.kind === 'spotify') ??
+    null
+  );
+}
+
+/** Builds a timestamped YouTube (`youtu.be/<id>?t=<sec>`) or Spotify episode URL. */
+export function buildExternalVideoUrl(
+  source: EpisodeVideoSource,
+  targetSec: number
+): string | null {
+  const sec = Math.max(0, Math.floor(Number.isFinite(targetSec) ? targetSec : 0));
+  if (source.kind === 'youtube' && isValidYoutubeVideoId(source.youtubeVideoId)) {
+    return `https://youtu.be/${source.youtubeVideoId}?t=${sec}`;
+  }
+  if (source.kind === 'spotify' && isValidSpotifyEpisodeId(source.spotifyEpisodeId)) {
+    return `https://open.spotify.com/episode/${source.spotifyEpisodeId}?t=${sec}`;
+  }
+  return null;
+}

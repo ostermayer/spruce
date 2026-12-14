@@ -10,6 +10,7 @@ import {
   Chapter,
   DEFAULT_PODCAST_SETTINGS,
   Episode,
+  EpisodeContentLink,
   MediaType,
   Podcast,
   TranscriptCue,
@@ -384,6 +385,62 @@ function collectMediaCandidates(
   return candidates;
 }
 
+const MAX_CONTENT_LINKS_PER_EPISODE = 10;
+
+function videoFormatPriority(candidate: MediaCandidate): number {
+  const mime = candidate.mimeType.toLowerCase();
+  if (mime === 'video/mp4' || /\.mp4(\?|$)/i.test(candidate.url)) return 3;
+  if (
+    mime === 'application/x-mpegurl' ||
+    mime === 'application/vnd.apple.mpegurl' ||
+    /\.m3u8(\?|$)/i.test(candidate.url)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Picks the best opposite-type media candidate (`podcast:alternateEnclosure` / `media:content`).
+ * For alternate video, prefers MP4 first, then HLS (`.m3u8`), tie-breaking by bitrate.
+ */
+function selectPreferredAlternate(
+  candidates: MediaCandidate[],
+  primaryMediaType: MediaType
+): MediaCandidate | undefined {
+  const oppositeType: MediaType = primaryMediaType === 'audio' ? 'video' : 'audio';
+  const matching = candidates.filter((c) => c.mediaType === oppositeType);
+  if (matching.length === 0) return undefined;
+  return matching.sort((a, b) => {
+    if (oppositeType === 'video') {
+      const rankDiff = videoFormatPriority(b) - videoFormatPriority(a);
+      if (rankDiff !== 0) return rankDiff;
+    }
+    return (b.bitrate ?? 0) - (a.bitrate ?? 0);
+  })[0];
+}
+
+function extractContentLinks(
+  node: Record<string, unknown>,
+  baseFeedUrl: string
+): EpisodeContentLink[] | undefined {
+  const rawNodes = asArray(node['podcast:contentLink']);
+  if (rawNodes.length === 0) return undefined;
+  const seen = new Set<string>();
+  const links: EpisodeContentLink[] = [];
+  for (const entry of rawNodes) {
+    const rawHref = getAttr(entry, 'href');
+    if (!rawHref) continue;
+    const href = resolveFeedRelativeUrl(rawHref, baseFeedUrl);
+    if (!href || !/^https?:\/\//i.test(href) || seen.has(href)) continue;
+    seen.add(href);
+    const label = getPlainText(entry) || undefined;
+    links.push(label ? { href, label } : { href });
+    if (links.length >= MAX_CONTENT_LINKS_PER_EPISODE) break;
+  }
+  return links.length > 0 ? links : undefined;
+}
+
 function parsePodloveChapters(item: Record<string, unknown>): Chapter[] {
   const container = item['psc:chapters'] as Record<string, unknown> | undefined;
   if (!container) return [];
@@ -629,13 +686,9 @@ function parseRssFeed(
 
     // Primary enclosure is first candidate (standard RSS <enclosure> wins, or highest-quality media:content)
     const primary = candidates[0];
-    // If feed also supplies an alternate media type (e.g., Video alongside Audio via Podcasting 2.0 alternateEnclosure),
-    // capture the highest-bitrate alternate variant so the player can seamlessly toggle Video <-> Audio!
-    const oppositeType: MediaType = primary.mediaType === 'audio' ? 'video' : 'audio';
-    const alternateCandidates = candidates
-      .filter((c) => c.mediaType === oppositeType)
-      .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
-    const alternate = alternateCandidates[0];
+    // Prefer MP4 then HLS for alternate video streams, tie-breaking by bitrate.
+    const alternate = selectPreferredAlternate(candidates, primary.mediaType);
+    const contentLinks = extractContentLinks(item, baseUrl);
 
     const mediaUrl = primary.url;
     const mimeType = primary.mimeType;
@@ -714,6 +767,7 @@ function parseRssFeed(
       alternateMediaUrl: alternate?.url,
       alternateMediaType: alternate?.mediaType,
       alternateMimeType: alternate?.mimeType,
+      contentLinks,
       artworkUrl: epArtwork,
       link: epLink,
       season: Number.isFinite(seasonNum) ? seasonNum : undefined,
@@ -871,6 +925,12 @@ function parseAtomFeed(
     const chapters = extractChaptersFromShowNotes(plainDescription, durationMs);
     const { url: atomTranscriptUrl, type: atomTranscriptType } =
       selectPreferredTranscript(asArray(entry['podcast:transcript']), baseUrl);
+    const atomMediaType = detectMediaType(mimeType, mediaUrl);
+    const atomAlternate = selectPreferredAlternate(
+      collectMediaCandidates(entry, baseUrl),
+      atomMediaType
+    );
+    const atomContentLinks = extractContentLinks(entry, baseUrl);
 
     episodes.push({
       id: stableId('ep', `${podcastId}::${guid}`),
@@ -883,9 +943,13 @@ function parseAtomFeed(
       durationMs,
       positionMs: 0,
       mediaUrl,
-      mediaType: detectMediaType(mimeType, mediaUrl),
+      mediaType: atomMediaType,
       mimeType,
       fileSizeBytes,
+      alternateMediaUrl: atomAlternate?.url,
+      alternateMediaType: atomAlternate?.mediaType,
+      alternateMimeType: atomAlternate?.mimeType,
+      contentLinks: atomContentLinks,
       artworkUrl: extractImageUrl(entry, baseUrl) || undefined,
       isPlayed: false,
       isStarred: false,

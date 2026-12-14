@@ -37,10 +37,17 @@ import {
   serializeGPodderPendingAdds,
 } from '../sync/gpodderSync';
 import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
+import {
+  parseStoredShowVideoOffsets,
+  parseStoredVideoAlignCache,
+  pruneVideoAlignCache,
+  ShowVideoOffsetsMap,
+  VideoAlignCacheMap,
+} from '../playback/videoAlignClient';
 import { generateUid } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -53,6 +60,8 @@ const CLOUD_BACKUP_META_KEY = 'cloud_backup_meta';
 const V4V_CHECK_CACHE_KEY = 'v4v_check_cache';
 const ARCHIVE_PLAYBACK_PROGRESS_KEY = 'archive_playback_progress_v1';
 const DIRECTORY_IDENTITIES_KEY = 'directory_show_identities_v1';
+const SHOW_VIDEO_OFFSETS_KEY = 'video_show_offsets_v1';
+const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
 const LOG_PRUNE_BATCH_SIZE = 25;
 
 export interface V4vCheckCache {
@@ -134,6 +143,7 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
         alternate_media_url TEXT,
         alternate_media_type TEXT,
         alternate_mime_type TEXT,
+        content_links_json TEXT,
         artwork_url TEXT,
         link TEXT,
         season INTEGER,
@@ -304,6 +314,13 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 7;
   }
 
+  if (version < 8) {
+    // v8: Podcasting 2.0 <podcast:contentLink> URLs for Watch Video.
+    await tryAlter('ALTER TABLE episodes ADD COLUMN content_links_json TEXT');
+    await db.execAsync('PRAGMA user_version = 8;');
+    version = 8;
+  }
+
   if (version < SCHEMA_VERSION) {
     await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
@@ -421,6 +438,7 @@ interface RefreshedEpisodeSnapshotRow extends DownloadStateRow {
   alternate_media_url: string | null;
   alternate_media_type: string | null;
   alternate_mime_type: string | null;
+  content_links_json: string | null;
   artwork_url: string | null;
   link: string | null;
   season: number | null;
@@ -437,8 +455,8 @@ interface RefreshedEpisodeSnapshotRow extends DownloadStateRow {
 const REFRESHED_EPISODE_COMPARE_COLUMNS =
   `id, title, description, description_html, pub_date, duration_ms, media_url, media_type,
    mime_type, file_size_bytes, alternate_media_url, alternate_media_type, alternate_mime_type,
-   artwork_url, link, season, episode_number, episode_type, explicit, chapters_url, chapters_json,
-   transcript_url, transcript_type, value_json, ${DOWNLOAD_STATE_COLUMNS}`;
+   content_links_json, artwork_url, link, season, episode_number, episode_type, explicit,
+   chapters_url, chapters_json, transcript_url, transcript_type, value_json, ${DOWNLOAD_STATE_COLUMNS}`;
 
 /**
  * Returns true if any feed-owned column on `existing` would change under
@@ -458,6 +476,8 @@ export function hasRefreshedEpisodeMetadataChanged(
   const nextAltUrl = ep.alternateMediaUrl ?? existing.alternate_media_url;
   const nextAltType = ep.alternateMediaType ?? existing.alternate_media_type;
   const nextAltMime = ep.alternateMimeType ?? existing.alternate_mime_type;
+  const nextContentLinksJson =
+    ep.contentLinks && ep.contentLinks.length > 0 ? JSON.stringify(ep.contentLinks) : null;
   const nextArtwork =
     ep.artworkUrl && ep.artworkUrl.length > 0 ? ep.artworkUrl : existing.artwork_url;
   const nextChaptersJson = chaptersJson !== '[]' ? chaptersJson : existing.chapters_json;
@@ -473,6 +493,7 @@ export function hasRefreshedEpisodeMetadataChanged(
     existing.alternate_media_url !== nextAltUrl ||
     existing.alternate_media_type !== nextAltType ||
     existing.alternate_mime_type !== nextAltMime ||
+    existing.content_links_json !== nextContentLinksJson ||
     existing.artwork_url !== nextArtwork ||
     existing.link !== (ep.link ?? null) ||
     existing.season !== (ep.season ?? null) ||
@@ -522,6 +543,7 @@ interface EpisodeRow {
   alternate_media_url: string | null;
   alternate_media_type: string | null;
   alternate_mime_type: string | null;
+  content_links_json: string | null;
   artwork_url: string | null;
   link: string | null;
   season: number | null;
@@ -630,6 +652,9 @@ function mapEpisodeRow(row: EpisodeRow): Episode {
           ? 'audio'
           : undefined,
     alternateMimeType: row.alternate_mime_type ?? undefined,
+    contentLinks: row.content_links_json
+      ? safeJsonParse<Episode['contentLinks']>(row.content_links_json, undefined)
+      : undefined,
     artworkUrl: row.artwork_url ?? undefined,
     link: row.link ?? undefined,
     season: row.season ?? undefined,
@@ -1058,13 +1083,13 @@ export const PineDatabase = {
         `INSERT INTO episodes (
           id, podcast_id, guid, title, description, description_html, pub_date,
           duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
-          alternate_media_url, alternate_media_type, alternate_mime_type,
+          alternate_media_url, alternate_media_type, alternate_mime_type, content_links_json,
           artwork_url, link, season, episode_number, episode_type, explicit,
           is_played, played_at, is_starred, download_status, download_progress,
           downloaded_automatically, local_file_uri, downloaded_at, download_error,
           chapters_url, chapters_json, transcript_url, transcript_type, value_json,
           bookmarks_json, is_archived, updated_at, added_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           description = excluded.description,
@@ -1079,6 +1104,7 @@ export const PineDatabase = {
           alternate_media_url = excluded.alternate_media_url,
           alternate_media_type = excluded.alternate_media_type,
           alternate_mime_type = excluded.alternate_mime_type,
+          content_links_json = excluded.content_links_json,
           artwork_url = excluded.artwork_url,
           link = excluded.link,
           season = excluded.season,
@@ -1119,6 +1145,7 @@ export const PineDatabase = {
           ep.alternateMediaUrl ?? null,
           ep.alternateMediaType ?? null,
           ep.alternateMimeType ?? null,
+          ep.contentLinks && ep.contentLinks.length > 0 ? JSON.stringify(ep.contentLinks) : null,
           ep.artworkUrl ?? null,
           ep.link ?? null,
           ep.season ?? null,
@@ -1213,13 +1240,13 @@ export const PineDatabase = {
             `INSERT INTO episodes (
               id, podcast_id, guid, title, description, description_html, pub_date,
               duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
-              alternate_media_url, alternate_media_type, alternate_mime_type,
+              alternate_media_url, alternate_media_type, alternate_mime_type, content_links_json,
               artwork_url, link, season, episode_number, episode_type, explicit,
               is_played, played_at, is_starred, download_status, download_progress,
               downloaded_automatically, local_file_uri, downloaded_at, download_error,
               chapters_url, chapters_json, transcript_url, transcript_type, value_json,
               bookmarks_json, is_archived, updated_at, added_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
               description = excluded.description,
@@ -1237,6 +1264,7 @@ export const PineDatabase = {
               alternate_media_url = COALESCE(excluded.alternate_media_url, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_media_url ELSE NULL END),
               alternate_media_type = COALESCE(excluded.alternate_media_type, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_media_type ELSE NULL END),
               alternate_mime_type = COALESCE(excluded.alternate_mime_type, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_mime_type ELSE NULL END),
+              content_links_json = excluded.content_links_json,
               artwork_url = COALESCE(NULLIF(excluded.artwork_url, ''), episodes.artwork_url),
               link = excluded.link,
               season = excluded.season,
@@ -1271,6 +1299,9 @@ export const PineDatabase = {
               ep.alternateMediaUrl ?? null,
               ep.alternateMediaType ?? null,
               ep.alternateMimeType ?? null,
+              ep.contentLinks && ep.contentLinks.length > 0
+                ? JSON.stringify(ep.contentLinks)
+                : null,
               ep.artworkUrl ?? null,
               ep.link ?? null,
               ep.season ?? null,
@@ -1337,13 +1368,13 @@ export const PineDatabase = {
             `INSERT INTO episodes (
               id, podcast_id, guid, title, description, description_html, pub_date,
               duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
-              alternate_media_url, alternate_media_type, alternate_mime_type,
+              alternate_media_url, alternate_media_type, alternate_mime_type, content_links_json,
               artwork_url, link, season, episode_number, episode_type, explicit,
               is_played, played_at, is_starred, download_status, download_progress,
               downloaded_automatically, local_file_uri, downloaded_at, download_error,
               chapters_url, chapters_json, transcript_url, transcript_type, value_json,
               bookmarks_json, is_archived, updated_at, added_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
               description = excluded.description,
@@ -1358,6 +1389,7 @@ export const PineDatabase = {
               alternate_media_url = excluded.alternate_media_url,
               alternate_media_type = excluded.alternate_media_type,
               alternate_mime_type = excluded.alternate_mime_type,
+              content_links_json = excluded.content_links_json,
               artwork_url = excluded.artwork_url,
               link = excluded.link,
               season = excluded.season,
@@ -1398,6 +1430,9 @@ export const PineDatabase = {
               ep.alternateMediaUrl ?? null,
               ep.alternateMediaType ?? null,
               ep.alternateMimeType ?? null,
+              ep.contentLinks && ep.contentLinks.length > 0
+                ? JSON.stringify(ep.contentLinks)
+                : null,
               ep.artworkUrl ?? null,
               ep.link ?? null,
               ep.season ?? null,
@@ -1958,6 +1993,46 @@ export const PineDatabase = {
       await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
         DIRECTORY_IDENTITIES_KEY,
         JSON.stringify(identities),
+      ]);
+    });
+  },
+
+  /** Per-show Watch Video manual sync offsets (seconds), stored on device only. */
+  async loadShowVideoOffsets(): Promise<ShowVideoOffsetsMap> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      [SHOW_VIDEO_OFFSETS_KEY]
+    );
+    return parseStoredShowVideoOffsets(safeJsonParse<unknown>(row?.value, {}));
+  },
+
+  async saveShowVideoOffsets(offsets: ShowVideoOffsetsMap): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        SHOW_VIDEO_OFFSETS_KEY,
+        JSON.stringify(parseStoredShowVideoOffsets(offsets)),
+      ]);
+    });
+  },
+
+  /** On-device cache of public video chapter alignments per (episodeKey, videoId). */
+  async loadVideoAlignCache(): Promise<VideoAlignCacheMap> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      [VIDEO_ALIGN_CACHE_KEY]
+    );
+    return parseStoredVideoAlignCache(safeJsonParse<unknown>(row?.value, {}));
+  },
+
+  async saveVideoAlignCache(cache: VideoAlignCacheMap): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        VIDEO_ALIGN_CACHE_KEY,
+        JSON.stringify(pruneVideoAlignCache(cache)),
       ]);
     });
   },
