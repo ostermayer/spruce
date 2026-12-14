@@ -6,7 +6,7 @@ Files:
 - `src/engine/search/superSearchNotes.ts`, `superSearchArchive.ts`, `directorySearch.ts`: per-screen helpers (pure).
 - `src/components/useSuperSearch.ts`: React hooks (`useSuperSearchTerms`, `useSuperSearchAvailable`, `useDeviceOffline`, `loadSuperSearchTerms`).
 - `src/components/SuperSearchDivider.tsx`: the "Super Search" header above related results.
-- Server: `notes-server/searchExpand.mjs` (route `POST /api/notes/search/expand`, see [backend.md](backend.md)).
+- Server: route `POST /api/notes/search/expand` on the private notes server (see [backend.md](backend.md)).
 
 Decision record: [ADR-024](../decisions.md).
 
@@ -70,7 +70,7 @@ Settings → Search → **Super Search** (`GlobalSettings.superSearch`, default 
 
 ## Tests
 
-`src/engine/__tests__/search.test.ts`: normalization, matching and ranking, related tiering, markup and length limits, per-item caching, `appendRelated`; Super Search request rules, answer validation, the request body (only `q`), 404/429/5xx/network/timeout outcomes, cache LRU and pauses, debounce and abort; Add tab offline results and merge; notes related hits and accent folding; Archive tiering. Server: `notes-server/searchExpand.test.mjs`.
+`src/engine/__tests__/search.test.ts`: normalization, matching and ranking, related tiering, markup and length limits, per-item caching, `appendRelated`; Super Search request rules, answer validation, the request body (only `q`), 404/429/5xx/network/timeout outcomes, cache LRU and pauses, debounce and abort; Add tab offline results and merge; notes related hits and accent folding; Archive tiering. The server route is tested in the private server repo.
 
 ## Limits
 

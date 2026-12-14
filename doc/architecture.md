@@ -33,7 +33,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | CarPlay | `src/engine/carplay/*`, `modules/spruce-carplay/` | Apple CarPlay Audio bridge | [modules/carplay.md](modules/carplay.md) |
 | Native | `modules/`, `plugins/`, `scripts/patch-*`, `scripts/lib/anchoredPatch.js` | Native modules, config plugins, anchored postinstall patches | [modules/native-modules.md](modules/native-modules.md) |
 | Theme | `src/theme/theme.ts`, `src/theme/themeModel.ts` | Colors, style combos, `PINE_TYPOGRAPHY` | [decisions.md](decisions.md) |
-| Backend | `notes-server/`, `website/` in the private `spruce-server` repo | Private infrastructure, not in this repo | [modules/backend.md](modules/backend.md) |
+| Backend | `notes-server/`, `website/` in the private `spruce-server` repo | Closed-source server and website, not in this repo; the doc covers the API the app calls | [modules/backend.md](modules/backend.md) |
 
 ## App startup
 
@@ -129,7 +129,7 @@ fetchTopPodcastsChart(genre)                         one 12 s deadline (TOP_CHAR
 resolvePodcastIndexByItunesIds()   ‖   lookupITunesFeedsById()
    │  PI direct (6 in flight) or proxy batches of 50,      iTunes Lookup batches of 50
    │  one 6 s budget (PODCAST_INDEX_DEADLINE_MS)
-   │  server: answers within 4.5 s (DIRECTORY_BATCH_DEADLINE_MS), 8 upstream in flight
+   │  server: answers within 4.5 s
    ▼
 buildRankedChart()  ── Apple order; each field from Podcast Index, else iTunes, else Apple's entry
    ▼
@@ -237,4 +237,4 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 
 ## Testing boundary
 
-`npm test` compiles the files in `tsconfig.test.json` to `.test-dist/` and runs the TypeScript suites listed in `package.json` plus plain JavaScript suites (the postinstall patches, the `withCarPlay` and `withCloudBackup` plugins, and the P2P sync worker in `workers/__tests__/pear-sync.test.mjs`) with `node --test`: 817 tests on 2026-12-10. Only pure modules are compiled. Files that import Expo or React Native (`usePineStore`, `audioController`, `downloadManager`, `database`, `notesService`, `notesStorage`, `carplayBridge`) and the Swift and Kotlin code have no automated tests. The notes-server has its own 275 tests (2026-12-09). See [setup.md](setup.md).
+`npm test` compiles the files in `tsconfig.test.json` to `.test-dist/` and runs the TypeScript suites listed in `package.json` plus plain JavaScript suites (the postinstall patches, the `withCarPlay` and `withCloudBackup` plugins, and the P2P sync worker in `workers/__tests__/pear-sync.test.mjs`) with `node --test`: 817 tests on 2026-12-10. Only pure modules are compiled. Files that import Expo or React Native (`usePineStore`, `audioController`, `downloadManager`, `database`, `notesService`, `notesStorage`, `carplayBridge`) and the Swift and Kotlin code have no automated tests. The server's tests live in the private server repo. See [setup.md](setup.md).

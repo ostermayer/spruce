@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Node.js 22.13 or later (the `engines` field of `expo`, `react-native` and `metro`); notes-server targets Node 20/22.
+- Node.js 22.13 or later (the `engines` field of `expo`, `react-native` and `metro`).
 - Xcode 26.2 or later for iOS (`scripts/patch-expo-jsi-swift62.js` exists for its Swift 6.2 compiler). Android Studio and an Android SDK for Android.
 - A physical device or simulator. Expo Go does not work: the app uses local native modules, `expo-bare-kit` and patched `expo-audio`.
 
@@ -29,13 +29,7 @@ npx expo-doctor     # dependency and config check
 
 To add a TypeScript suite, add the source file to `tsconfig.test.json` `include` and the compiled path to the `test` script in `package.json`. Only pure modules (no Expo or React Native imports) can be tested this way.
 
-notes-server tests live in the private `spruce-server` repo (a sibling folder, `spruce podcast server`). From that repo's root:
-
-```bash
-node --test notes-server/*.test.mjs
-```
-
-On 2026-12-10: 270 tests, all passing, in about 20 s. The StoreKit tests need the `openssl` CLI.
+Server tests live in the private server repo (a sibling folder, `spruce podcast server`), with the server. A public clone cannot run them.
 
 Lint baseline: `npx expo lint` reports 0 errors and 56 warnings on 2026-12-07 (mostly `@typescript-eslint/array-type` and `react-hooks/exhaustive-deps`). Check that a change adds no new ones.
 
@@ -62,7 +56,7 @@ App variables are read at build time; Metro inlines `EXPO_PUBLIC_*` values. The 
 | `EXPO_PUBLIC_PODCAST_INDEX_KEY`, `EXPO_PUBLIC_PODCAST_INDEX_SECRET` | `directoryService.ts` `getEnvPodcastIndexCredentials` | unset | Direct Podcast Index calls instead of the proxy. Anything set here is public in the app bundle. |
 | `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT` | `plugins/withCarPlay.js` (prebuild) | unset | `1` adds the CarPlay Audio entitlement. |
 
-Server variables: `notes-server/.env.example` (installed as `/etc/pine-notes.env`). Notable notes-server keys: `HOST`, `PORT` (3848), `NOTES_PRIMARY_API_KEY` and `NOTES_FALLBACK_API_KEY` (the hosted speech-to-text and language model; every `NOTES_<SLOT>_*` name, the legacy names still accepted, and the current defaults are in [modules/backend.md](modules/backend.md)), `BTCPAY_URL`, `BTCPAY_STORE_ID`, `BTCPAY_API_KEY`, `NOTES_MARGIN_MULTIPLIER`, `NOTES_S3_*`, `NOTES_LOCAL_EPISODE_CACHE_MAX`, `NOTES_LOCAL_AD_TIMESTAMPS_CACHE_MAX`, `ARCHIVE_S3_*`, `PODCAST_INDEX_KEY`, `PODCAST_INDEX_SECRET`, and the optional Super Search model `NOTES_SEARCH_LLM_URL`, `NOTES_SEARCH_LLM_MODEL`, `NOTES_SEARCH_LLM_API_KEY`, `NOTES_SEARCH_LLM_EXTRA_PARAMS`. Never commit real values.
+Server settings live in the private server repo. The app needs none of them; `EXPO_PUBLIC_NOTES_API_URL` (above) picks the server.
 
 ## Release
 
@@ -70,7 +64,7 @@ Before a release:
 
 1. Bump `expo.version`, `expo.ios.buildNumber` and `expo.android.versionCode` in `app.json`.
 2. Add a `CHANGELOG.md` entry (Keep a Changelog format).
-3. Run `npm run typecheck`, `npm test`, `npx expo lint` (no new problems over the baseline), and the notes-server tests if server code changed.
+3. Run `npm run typecheck`, `npm test`, `npx expo lint` (no new problems over the baseline), and the server tests in the private server repo if server code changed.
 4. Update the docs in `doc/` (see `/Users/Dan/AGENTS.md`, "Documentation (/doc)").
 
 ### EAS (App Store and Google Play)
@@ -117,14 +111,7 @@ Unfold and fold with `axe hinge`, not `simctl io … screenConfig … power`: sw
 
 ### Server and website
 
-`website/deploy.sh` deploys the static site and, with flags, the Caddyfile and notes-server:
-
-```bash
-SPRUCE_HOST=user@spruceapp.fm website/deploy.sh                       # static site only
-website/deploy.sh --caddy --notes-server user@spruceapp.fm             # plus Caddyfile and notes-server
-```
-
-It refuses `root@` hosts and validates the Caddyfile before installing it. A notes-server deploy keeps the running version and restores it when the install, restart or health check fails. A new server is prepared with `website/bootstrap-server.sh --phase1` (as root), then, after a non-root SSH login works, `sudo /usr/local/sbin/spruce-lockdown-ssh.sh --lockdown-ssh`. See [modules/backend.md](modules/backend.md).
+The server and the website are deployed from the private server repo. See its `README.md` and `doc/backend.md`. What the app needs from the server: [modules/backend.md](modules/backend.md).
 
 ## Contributing
 
