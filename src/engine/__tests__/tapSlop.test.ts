@@ -235,7 +235,9 @@ describe('swipe row tap slop: wiring (a source check, because the row imports na
   const repoRoot = path.resolve(__dirname, '..', '..', '..');
   /** The file without its comments, so a commented-out guard does not count. */
   const read = (file: string) =>
-    fs.readFileSync(path.join(repoRoot, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    fs.readFileSync(path.join(repoRoot, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+      // Whole-line comments too, so a guard commented out with // never counts.
+      .replace(/^\s*\/\/.*$/gm, '');
 
   /** For each place the text occurs, whether it sits inside a `<TapSlopGuard>` element. */
   function guardedAt(src: string, text: string): boolean[] {

@@ -584,7 +584,9 @@ export default function OfflineStorageScreen() {
         maxToRenderPerBatch={8}
         initialNumToRender={10}
         removeClippedSubviews={Platform.OS === 'android'}
-        ListHeaderComponent={renderHeader}
+        // An element, not a component: a new function each render would remount the header on
+        // every progress update, dropping a touch in flight on its rows (ADR-044).
+        ListHeaderComponent={renderHeader()}
         ListEmptyComponent={
           <View
             style={[
