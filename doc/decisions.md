@@ -682,3 +682,19 @@ Date: 2026-12-12.
 - A peer on an older version ranks 1–7 above its own default 100 and its automatic 10, 20, 30…, so its priority order can differ until it updates.
 - Settings shows an Unplayed order chosen on the playlist screen by that order's sort-sheet name, even when Settings does not offer it (Shortest First, say).
 - `sortByPriorityThenNewest` (a shortcut for the `priority_then_newest` playlist sort) stays exported, but no code calls it any more.
+
+## ADR-044: A touch that travels on a swipe row is never a tap
+
+Date: 2026-12-15.
+
+**Context.** Every episode row is a `TouchableOpacity` whose `onPress` plays the episode, inside the RNGH pan of `SwipeToDeleteRow` (`activeOffsetX` −10, `failOffsetX` 10 while closed, `failOffsetY` ±18). A clean swipe is safe: RNGH cancels the JS responder when the pan activates. When the pan fails (the finger first moves about 12 pt right, or drifts past the vertical limit while the list does not scroll), RNGH lets go, and React Native's `Pressability` still fires `onPress` on release, because a move that stays inside the row does not cancel a press. A thumb that wobbles right and then swipes left to delete B, while A plays, stopped A and started B (5 of 5 on the simulator with the 1.0.1 build; 1.0.2 and later have the same row code).
+
+**Decision.**
+- `SwipeToDeleteRow` wraps its content in `TapSlopGuard`. Once any finger travels more than `TAP_SLOP` (10 pt, the distance after which React Native already cancels a long press) from where it landed, the guard takes the JS responder in the capture phase (`onMoveShouldSetResponderCapture`). The pressable inside gets `onResponderTerminate`, so its `onPress` never fires.
+- The guard only ends presses. It never claims a touch as it starts, so taps, long presses and VoiceOver activation work as before. It has no `onResponderGrant`, so it never blocks native gestures, and it allows termination, so the list's scroll and RNGH still take over.
+- The rule lives in the pure `src/components/tapSlop.ts`: each finger is measured from where it landed, a new gesture starts afresh, and the drag state latches until the next gesture.
+- The swipe thresholds do not change. The open row's close overlay and the red action button sit outside the guard, so they behave as before.
+
+**Consequences.**
+- Buttons nested in a swipe row (download, menu, cancel and the like) also ignore a press whose finger travelled more than 10 pt. A tap with a wobble below 10 pt still counts.
+- A release far from the landing point with no move event in between would still count as a tap. Real touches always send moves.

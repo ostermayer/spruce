@@ -19,6 +19,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../store/usePineStore';
 import { clampSwipeTranslation, resolveSwipeOutcome, swipeDragLimits } from './swipeMath';
+import { TapSlopGuard } from './TapSlopGuard';
 
 const IOS_DESTRUCTIVE_RED = '#FF3B30';
 
@@ -324,10 +325,12 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
         </TouchableOpacity>
       </Animated.View>
 
-      {/* Foreground swipeable content */}
+      {/* Foreground swipeable content. The guard ends the press inside once the finger
+          travels, so a swipe whose pan failed never counts as a tap. The close overlay
+          stays outside the guard: any touch on an open row may close it. */}
       <GestureDetector gesture={panGesture}>
         <Animated.View style={{ transform: [{ translateX }] }}>
-          {children}
+          <TapSlopGuard>{children}</TapSlopGuard>
           {isOpen ? (
             <Pressable
               onPress={() => closeRow()}
