@@ -349,7 +349,9 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
   ...rest
 }: SwipeToDeleteRowProps) {
   if (!enabled) {
-    return <>{rest.children}</>;
+    // No pan here, so a horizontal drag fails no gesture and nothing cancels the press:
+    // the guard is all that stops a long drag across the row from counting as a tap.
+    return <TapSlopGuard>{rest.children}</TapSlopGuard>;
   }
   return <SwipeableRowInner {...rest} />;
 });

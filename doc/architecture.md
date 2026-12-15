@@ -233,7 +233,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Utils | `shareUrls.ts`, `confirmationCopy.ts`, `playbackDisplay.ts`, `uiLabels.ts`, `showNotesDocument.ts`, `showNotesBuilder.ts`, `htmlTokenizer.ts` | Share sheets, confirm dialogs, player scrubber, transcript view, settings steppers, `ShowNotesView` (player and episode Notes) |
 | V4V | `zapProgress.ts` | `BoostZapModal` |
 | CarPlay | `carplayModel.ts`, `carplayLifecycle.ts` | `carplayBridge` |
-| Layout | `layoutMath.ts`, `swipeMath.ts` (`swipeDragLimits`), `tapSlop.ts`, `miniPlayerPlacement.ts` | Every screen through `safeLayout.ts`, the player, `SwipeToDeleteRow` and its `TapSlopGuard` (ADR-043), the root Stack's `screenLayout` (`DetailMiniPlayer.tsx`) |
+| Layout | `layoutMath.ts`, `swipeMath.ts` (`swipeDragLimits`), `tapSlop.ts`, `miniPlayerPlacement.ts` | Every screen through `safeLayout.ts`, the player, `SwipeToDeleteRow` and its `TapSlopGuard` (ADR-044), the root Stack's `screenLayout` (`DetailMiniPlayer.tsx`) |
 
 ## Testing boundary
 

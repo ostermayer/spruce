@@ -15,59 +15,135 @@ export interface TouchPoint {
   readonly identifier: number;
   readonly pageX: number;
   readonly pageY: number;
+  /** The view the finger landed on. React Native keeps it for the finger's whole life. */
+  readonly target?: number;
 }
 
 /** The parts of a React Native touch event this reads. */
 export interface TouchSnapshot {
-  /** Every finger on the screen. */
+  /** Every finger on the screen. On an end, without the fingers that just lifted. */
   readonly touches: readonly TouchPoint[];
   /** The fingers this event is about: on a start, the ones that just landed. */
   readonly changedTouches: readonly TouchPoint[];
 }
 
 export interface TapSlopState {
-  /** Where each finger of the current gesture landed, by touch identifier. */
+  /** Where each of the row's own fingers landed, by touch identifier. */
   readonly origins: ReadonlyMap<number, TouchPoint>;
-  /** Set once any finger leaves its slop. Only a new gesture clears it. */
+  /** Set once one of the row's fingers leaves its slop. Cleared when the gesture ends. */
   readonly isDrag: boolean;
 }
 
 export const NO_TOUCH: TapSlopState = { origins: new Map(), isDrag: false };
 
 /**
- * Fingers landed. When they are the only fingers down, a new gesture starts afresh;
- * otherwise each new finger gets its own origin and the others keep theirs.
+ * Fingers landed on the row. The gesture's earlier fingers that are still down keep their
+ * origins and its drag state. When none is left, this is a new gesture: an end event can be
+ * lost (its view unmounted), so a stale drag must never outlive the fingers that made it.
  */
 export function touchStarted(state: TapSlopState, event: TouchSnapshot): TapSlopState {
-  const isNewGesture = event.touches.length <= event.changedTouches.length;
-  const base = isNewGesture ? NO_TOUCH : state;
-  const origins = new Map(base.origins);
+  const origins = originsStillDown(state.origins, event);
+  const isDrag = origins.size > 0 && state.isDrag;
   for (const touch of event.changedTouches) {
     origins.set(touch.identifier, pointOf(touch));
   }
-  return { origins, isDrag: base.isDrag };
+  return { origins, isDrag };
 }
 
-/** Fingers moved. The gesture becomes a drag, for good, once any finger leaves its slop. */
+/**
+ * Fingers moved. The gesture becomes a drag once one of the row's own fingers leaves its
+ * slop. A finger the row never saw land belongs to another view and is not measured.
+ */
 export function touchMoved(state: TapSlopState, event: TouchSnapshot): TapSlopState {
   if (state.isDrag) return state;
-  const next = withFirstSightings(state, event.touches);
   const isDrag = event.touches.some((touch) => {
-    const origin = next.origins.get(touch.identifier);
+    const origin = originOf(state.origins, touch);
     return origin !== undefined && isBeyondSlop(origin, touch);
   });
-  return isDrag ? { ...next, isDrag } : next;
+  return isDrag ? { ...state, isDrag } : state;
 }
 
-/** A finger whose landing was missed is measured from where it is first seen. */
-function withFirstSightings(state: TapSlopState, touches: readonly TouchPoint[]): TapSlopState {
-  const unseen = touches.filter((touch) => !state.origins.has(touch.identifier));
-  if (unseen.length === 0) return state;
+/** Fingers lifted or were cancelled. When the last of the row's fingers is gone, the gesture ends. */
+export function touchEnded(state: TapSlopState, event: TouchSnapshot): TapSlopState {
   const origins = new Map(state.origins);
-  for (const touch of unseen) {
-    origins.set(touch.identifier, pointOf(touch));
+  for (const touch of event.changedTouches) {
+    origins.delete(touch.identifier);
   }
-  return { ...state, origins };
+  if (origins.size === state.origins.size) return state;
+  return origins.size === 0 ? NO_TOUCH : { origins, isDrag: state.isDrag };
+}
+
+/** The touch event fields the handlers read, so they bind to a React Native view as they are. */
+export interface TouchEventLike {
+  readonly nativeEvent: TouchSnapshot;
+}
+
+/** The touch and responder props `TapSlopGuard` puts on its view. */
+export interface TapSlopHandlers {
+  readonly onTouchStartCapture: (event: TouchEventLike) => void;
+  readonly onTouchEndCapture: (event: TouchEventLike) => void;
+  readonly onTouchCancelCapture: (event: TouchEventLike) => void;
+  readonly onMoveShouldSetResponderCapture: (event: TouchEventLike) => boolean;
+  readonly onResponderTerminationRequest: () => boolean;
+}
+
+/**
+ * One row's handlers over its own touch state.
+ *
+ * Landings and lifts come from the touch events, which React Native sends up the touched
+ * view's own ancestors whoever holds the responder. The responder negotiation reaches the
+ * row only when no view holds the responder or the holder is inside the row, so it would
+ * miss a finger that lands on the row while another row holds a press.
+ *
+ * The only claim is on a move, once the touch is a drag: taps, long presses and VoiceOver
+ * reach the pressable as before. There is no `onResponderGrant`, so native gestures are
+ * never blocked, and the guard gives the touch up to the list's scroll and RNGH's pan.
+ */
+export function createTapSlopHandlers(): TapSlopHandlers {
+  let state = NO_TOUCH;
+  const forgetLifted = ({ nativeEvent }: TouchEventLike) => {
+    state = touchEnded(state, nativeEvent);
+  };
+  return {
+    onTouchStartCapture: ({ nativeEvent }) => {
+      state = touchStarted(state, nativeEvent);
+    },
+    onTouchEndCapture: forgetLifted,
+    onTouchCancelCapture: forgetLifted,
+    onMoveShouldSetResponderCapture: ({ nativeEvent }) => {
+      state = touchMoved(state, nativeEvent);
+      return state.isDrag;
+    },
+    onResponderTerminationRequest: () => true,
+  };
+}
+
+/** Origins of fingers still down that did not just land: a landing finger is new, whatever its identifier. */
+function originsStillDown(
+  origins: ReadonlyMap<number, TouchPoint>,
+  event: TouchSnapshot
+): Map<number, TouchPoint> {
+  const landed = new Set(event.changedTouches.map((touch) => touch.identifier));
+  const stillDown = new Map<number, TouchPoint>();
+  for (const touch of event.touches) {
+    const origin = originOf(origins, touch);
+    if (origin !== undefined && !landed.has(touch.identifier)) {
+      stillDown.set(touch.identifier, origin);
+    }
+  }
+  return stillDown;
+}
+
+/**
+ * The row's origin for this finger. A lost end lets a later finger elsewhere reuse the
+ * identifier; it landed on another view, so it is not the finger the origin belongs to.
+ */
+function originOf(
+  origins: ReadonlyMap<number, TouchPoint>,
+  touch: TouchPoint
+): TouchPoint | undefined {
+  const origin = origins.get(touch.identifier);
+  return origin?.target === touch.target ? origin : undefined;
 }
 
 function isBeyondSlop(origin: TouchPoint, touch: TouchPoint): boolean {
@@ -76,5 +152,10 @@ function isBeyondSlop(origin: TouchPoint, touch: TouchPoint): boolean {
 
 /** Copies the fields, so a reused native event object cannot move a stored origin. */
 function pointOf(touch: TouchPoint): TouchPoint {
-  return { identifier: touch.identifier, pageX: touch.pageX, pageY: touch.pageY };
+  return {
+    identifier: touch.identifier,
+    pageX: touch.pageX,
+    pageY: touch.pageY,
+    target: touch.target,
+  };
 }
