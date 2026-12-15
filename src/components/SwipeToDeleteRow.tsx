@@ -299,30 +299,34 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
 
   return (
     <View style={styles.container} onLayout={handleRowLayout}>
-      {/* Underlay red destructive action strip (hidden cleanly at rest to prevent subpixel bleed) */}
+      {/* Underlay red destructive action strip (hidden cleanly at rest to prevent subpixel bleed).
+          No pan covers it, so its own guard ends the press when the finger travels: a right
+          drag that starts on the action, to close the row, never deletes. */}
       <Animated.View
         style={[styles.underlay, { opacity: underlayOpacity }]}
         pointerEvents={isOpen ? 'box-none' : 'none'}
       >
-        <TouchableOpacity
-          activeOpacity={0.82}
-          onPress={() => triggerAction(true)}
-          accessibilityRole="button"
-          accessibilityLabel={accessibilityLabel || actionLabel.replace(/\n/g, ' ')}
-          style={[styles.actionBtn, { width: safeAction }]}
-        >
-          <Animated.View
-            style={[
-              styles.actionInner,
-              { opacity: actionOpacity, transform: [{ scale: actionScale }] },
-            ]}
+        <TapSlopGuard style={styles.actionGuard}>
+          <TouchableOpacity
+            activeOpacity={0.82}
+            onPress={() => triggerAction(true)}
+            accessibilityRole="button"
+            accessibilityLabel={accessibilityLabel || actionLabel.replace(/\n/g, ' ')}
+            style={[styles.actionBtn, { width: safeAction }]}
           >
-            <Ionicons name={actionIcon} size={20} color="#FFFFFF" />
-            <Text style={styles.actionText} numberOfLines={2}>
-              {actionLabel}
-            </Text>
-          </Animated.View>
-        </TouchableOpacity>
+            <Animated.View
+              style={[
+                styles.actionInner,
+                { opacity: actionOpacity, transform: [{ scale: actionScale }] },
+              ]}
+            >
+              <Ionicons name={actionIcon} size={20} color="#FFFFFF" />
+              <Text style={styles.actionText} numberOfLines={2}>
+                {actionLabel}
+              </Text>
+            </Animated.View>
+          </TouchableOpacity>
+        </TapSlopGuard>
       </Animated.View>
 
       {/* Foreground swipeable content. The guard ends the press inside once the finger
@@ -371,6 +375,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'flex-end',
     alignItems: 'stretch',
+  },
+  // Lays the button out as the underlay row does, so it still spans the row's full height.
+  actionGuard: {
+    flexDirection: 'row',
   },
   actionBtn: {
     backgroundColor: IOS_DESTRUCTIVE_RED,

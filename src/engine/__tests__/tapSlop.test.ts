@@ -164,6 +164,15 @@ describe('swipe row tap slop: a touch that travels is never a tap', () => {
     assert.equal(travel(screen, 1, [375, 520]), true);
   });
 
+  it('measures the first finger from its own landing across a second finger’s landing', () => {
+    const screen = createScreen();
+    screen.land(finger(0, 100, 500));
+    assert.equal(travel(screen, 0, [108, 500]), false);
+    screen.land(finger(1, 360, 520, ROW_BUTTON));
+    // 12 pt from where it landed, though only 4 pt from where it was when the second landed.
+    assert.equal(travel(screen, 0, [112, 500]), true);
+  });
+
   it('keeps a drag a drag when another finger lands while the dragging finger is still down', () => {
     const screen = createScreen();
     screen.land(finger(0, 100, 500));
@@ -224,20 +233,36 @@ describe('swipe row tap slop: state', () => {
 
 describe('swipe row tap slop: wiring (a source check, because the row imports native modules)', () => {
   const repoRoot = path.resolve(__dirname, '..', '..', '..');
-  const read = (file: string) => fs.readFileSync(path.join(repoRoot, file), 'utf8');
+  /** The file without its comments, so a commented-out guard does not count. */
+  const read = (file: string) =>
+    fs.readFileSync(path.join(repoRoot, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
-  it('guards the content of swipeable and non-swipeable rows alike', () => {
+  /** For each place the text occurs, whether it sits inside a `<TapSlopGuard>` element. */
+  function guardedAt(src: string, text: string): boolean[] {
+    const guarded: boolean[] = [];
+    for (let at = src.indexOf(text); at >= 0; at = src.indexOf(text, at + text.length)) {
+      const open = src.lastIndexOf('<TapSlopGuard', at);
+      guarded.push(open >= 0 && src.indexOf('</TapSlopGuard>', open) > at);
+    }
+    return guarded;
+  }
+
+  it('renders the content of swipeable and non-swipeable rows only inside the guard', () => {
     const src = read('src/components/SwipeToDeleteRow.tsx');
-    assert.ok(src.includes('<TapSlopGuard>{children}</TapSlopGuard>'));
-    assert.ok(src.includes('return <TapSlopGuard>{rest.children}</TapSlopGuard>;'));
+    assert.deepEqual(guardedAt(src, '{children}'), [true]);
+    assert.deepEqual(guardedAt(src, '{rest.children}'), [true]);
     // An open row's close overlay stays outside the guard, so any touch may close the row.
-    const overlay = src.indexOf('accessibilityLabel="Close swipe actions"');
-    assert.ok(src.indexOf('<TapSlopGuard>{children}</TapSlopGuard>') < overlay);
+    assert.deepEqual(guardedAt(src, 'accessibilityLabel="Close swipe actions"'), [false]);
+  });
+
+  it('guards the red action, so a touch that lands on it and travels never deletes', () => {
+    const src = read('src/components/SwipeToDeleteRow.tsx');
+    assert.deepEqual(guardedAt(src, 'onPress={() => triggerAction(true)}'), [true]);
   });
 
   it('binds the tested handlers to the guard view', () => {
     const src = read('src/components/TapSlopGuard.tsx');
     assert.ok(src.includes('useState(createTapSlopHandlers)'));
-    assert.ok(src.includes('<View {...handlers}>{children}</View>'));
+    assert.ok(src.includes('<View style={style} {...handlers}>{children}</View>'));
   });
 });
