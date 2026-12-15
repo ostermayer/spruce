@@ -19,6 +19,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../store/usePineStore';
 import { clampSwipeTranslation, resolveSwipeOutcome, swipeDragLimits } from './swipeMath';
+import { TapSlopGuard } from './TapSlopGuard';
 
 const IOS_DESTRUCTIVE_RED = '#FF3B30';
 
@@ -298,36 +299,42 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
 
   return (
     <View style={styles.container} onLayout={handleRowLayout}>
-      {/* Underlay red destructive action strip (hidden cleanly at rest to prevent subpixel bleed) */}
+      {/* Underlay red destructive action strip (hidden cleanly at rest to prevent subpixel bleed).
+          No pan covers it, so its own guard ends the press when the finger travels: a right
+          drag that starts on the action, to close the row, never deletes. */}
       <Animated.View
         style={[styles.underlay, { opacity: underlayOpacity }]}
         pointerEvents={isOpen ? 'box-none' : 'none'}
       >
-        <TouchableOpacity
-          activeOpacity={0.82}
-          onPress={() => triggerAction(true)}
-          accessibilityRole="button"
-          accessibilityLabel={accessibilityLabel || actionLabel.replace(/\n/g, ' ')}
-          style={[styles.actionBtn, { width: safeAction }]}
-        >
-          <Animated.View
-            style={[
-              styles.actionInner,
-              { opacity: actionOpacity, transform: [{ scale: actionScale }] },
-            ]}
+        <TapSlopGuard style={styles.actionGuard}>
+          <TouchableOpacity
+            activeOpacity={0.82}
+            onPress={() => triggerAction(true)}
+            accessibilityRole="button"
+            accessibilityLabel={accessibilityLabel || actionLabel.replace(/\n/g, ' ')}
+            style={[styles.actionBtn, { width: safeAction }]}
           >
-            <Ionicons name={actionIcon} size={20} color="#FFFFFF" />
-            <Text style={styles.actionText} numberOfLines={2}>
-              {actionLabel}
-            </Text>
-          </Animated.View>
-        </TouchableOpacity>
+            <Animated.View
+              style={[
+                styles.actionInner,
+                { opacity: actionOpacity, transform: [{ scale: actionScale }] },
+              ]}
+            >
+              <Ionicons name={actionIcon} size={20} color="#FFFFFF" />
+              <Text style={styles.actionText} numberOfLines={2}>
+                {actionLabel}
+              </Text>
+            </Animated.View>
+          </TouchableOpacity>
+        </TapSlopGuard>
       </Animated.View>
 
-      {/* Foreground swipeable content */}
+      {/* Foreground swipeable content. The guard ends the press inside once the finger
+          travels, so a swipe whose pan failed never counts as a tap. The close overlay
+          stays outside the guard: any touch on an open row may close it. */}
       <GestureDetector gesture={panGesture}>
         <Animated.View style={{ transform: [{ translateX }] }}>
-          {children}
+          <TapSlopGuard>{children}</TapSlopGuard>
           {isOpen ? (
             <Pressable
               onPress={() => closeRow()}
@@ -346,7 +353,9 @@ export const SwipeToDeleteRow = React.memo(function SwipeToDeleteRow({
   ...rest
 }: SwipeToDeleteRowProps) {
   if (!enabled) {
-    return <>{rest.children}</>;
+    // No pan here, so a horizontal drag fails no gesture and nothing cancels the press:
+    // the guard is all that stops a long drag across the row from counting as a tap.
+    return <TapSlopGuard>{rest.children}</TapSlopGuard>;
   }
   return <SwipeableRowInner {...rest} />;
 });
@@ -366,6 +375,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'flex-end',
     alignItems: 'stretch',
+  },
+  // Lays the button out as the underlay row does, so it still spans the row's full height.
+  actionGuard: {
+    flexDirection: 'row',
   },
   actionBtn: {
     backgroundColor: IOS_DESTRUCTIVE_RED,
