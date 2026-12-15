@@ -57,7 +57,9 @@ export interface WatchVideoActionState {
 function subtitleForPlan(plan: WatchVideoPlan): string | undefined {
   if (plan.kind === 'rss_video') return 'Switch to video stream in Spruce';
   if (plan.kind === 'youtube') return 'Open on YouTube at current time';
-  if (plan.kind === 'open') return 'Open on Spotify at current time';
+  if (plan.kind === 'open') {
+    return plan.source.kind === 'youtube' ? 'Open on YouTube at current time' : 'Open on Spotify at current time';
+  }
   if (plan.kind === 'discover') return plan.fallback ? 'Open the video at current time' : 'Find a video of this episode';
   return undefined;
 }

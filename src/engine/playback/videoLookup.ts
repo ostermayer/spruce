@@ -34,7 +34,10 @@ export type WatchVideoPlan =
   | { kind: 'rss_video' }
   /** Open a local YouTube link, aligned through the server when the episode may ask. */
   | { kind: 'youtube'; source: EpisodeVideoSource }
-  /** Open a link as it is (a Spotify link that outranks any YouTube link). */
+  /**
+   * Open a link as it is: a Spotify link that outranks any YouTube link, or the feed's own link
+   * while Spruce plays the episode's video.
+   */
   | { kind: 'open'; source: EpisodeVideoSource }
   /** No local YouTube link: ask the server for the episode's video, else open `fallback`. */
   | { kind: 'discover'; fallback: EpisodeVideoSource | null };
@@ -48,7 +51,9 @@ export function planWatchVideo(input: {
 }): WatchVideoPlan {
   const { sources, primary, canAskServer, playingVideo = false } = input;
   if (primary?.kind === 'rss_video') return { kind: 'rss_video' };
-  if (primary?.kind === 'youtube') return { kind: 'youtube', source: primary };
+  // While the video plays, no lookup at all (the round 2 rule): its offsets map the audio's
+  // timeline, and the feed's video need not share it, so the link opens at the playhead.
+  if (primary?.kind === 'youtube' && !playingVideo) return { kind: 'youtube', source: primary };
   // The server reads the same feed item, so with a YouTube link here (below the primary
   // Spotify link) it would only find that link again: open the primary as it is.
   const hasLocalYoutube = sources.some((source) => source.kind === 'youtube');

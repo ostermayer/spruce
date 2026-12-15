@@ -1016,6 +1016,22 @@ export async function requestLnurlPayInvoice(
 }
 
 /**
+ * A live invoice for one split recipient. A recipient an invoice cannot pay (`canPayByInvoice`)
+ * is refused before any request, so its share never reaches the account without its record.
+ */
+export async function requestRecipientInvoice(
+  recipient: ValueRecipient,
+  sats: number,
+  comment?: string,
+  signal?: AbortSignal
+): Promise<LnurlPayInvoiceResult> {
+  if (!canPayByInvoice(recipient)) {
+    throw new Error("Spruce can't pay this share with a Lightning invoice.");
+  }
+  return requestLnurlPayInvoice(recipient.address, sats, comment, signal);
+}
+
+/**
  * Reads an LNURL verify (LUD-21) response. Only a literal `settled: true`
  * proves payment; an error, a pending invoice or any other shape does not.
  */
@@ -1072,6 +1088,27 @@ export function buildWalletDeepLink(scheme: string, bolt11: string): string {
 export function canOneTapKeysend(recipient: ValueRecipient): boolean {
   const record = zapCustomRecord(recipient);
   return recipient.type === 'node' && !record.customKey && !record.customValue;
+}
+
+type ZapRouteFields = Pick<ValueRecipient, 'type' | 'customKey' | 'customValue'>;
+
+/**
+ * True when Spruce may pay this recipient with a plain LNURL invoice: a Lightning address with
+ * no custom record. An invoice cannot carry the record a share is routed by (a guest on a shared
+ * account), so the account would get the sats without it. The share page applies the same rule
+ * (`pagePaysByInvoice`, website/clip/clip-zap-math.js in the server repo).
+ */
+export function canPayByInvoice(recipient: ZapRouteFields): boolean {
+  const record = zapCustomRecord(recipient);
+  return recipient.type === 'lnaddress' && !record.customKey && !record.customValue;
+}
+
+/**
+ * True when Spruce can pay this recipient at all: by invoice, or by keysend for a node (a node
+ * with a record gets the copy flow). A Lightning address with a record has no such path.
+ */
+export function canZapRecipient(recipient: ZapRouteFields): boolean {
+  return recipient.type === 'node' || canPayByInvoice(recipient);
 }
 
 /**

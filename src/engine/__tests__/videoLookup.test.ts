@@ -290,10 +290,10 @@ describe('Watch Video plan', () => {
       kind: 'open',
       source: spotify,
     });
-    assert.equal(
-      planWatchVideo({ sources: [rss, youtube], primary: youtube, canAskServer: true, playingVideo: true }).kind,
-      'youtube'
-    );
+    assert.deepEqual(planWatchVideo({ sources: [rss, youtube], primary: youtube, canAskServer: true, playingVideo: true }), {
+      kind: 'open',
+      source: youtube,
+    });
   });
 
   it('opens an explicit Spotify link as is when a lower-tier YouTube link exists', () => {

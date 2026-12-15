@@ -31,6 +31,8 @@ Product rule (ADR-019): a hand-off to a wallet is never taken as payment. A reci
 | `isLnurlVerifySettled(body)`, `checkLnurlPaymentSettled(verifyUrl, signal)` | LUD-21 check, 8 s timeout. Only a literal `settled: true` without an error status counts. |
 | `buildWalletDeepLink(scheme, bolt11)` | Wallet URL for the chosen app |
 | `canOneTapKeysend(recipient)` | True only for a `node` recipient without a `zapCustomRecord`. A deep link cannot carry TLV records, so on a shared node the node owner would get the sats. |
+| `canPayByInvoice(recipient)`, `canZapRecipient(recipient)` | An invoice pays only an `lnaddress` recipient without a `zapCustomRecord`, the share page's `pagePaysByInvoice` rule: an invoice cannot carry the record a guest on a shared account is routed by. Spruce has no other path for such an address, so it can pay any `node` and only those addresses. |
+| `requestRecipientInvoice(recipient, sats, comment, signal)` | `requestLnurlPayInvoice` for one split recipient; refuses one `canPayByInvoice` rejects before any request. The Zap sheet gets every invoice through it. |
 | `buildKeysendFallbackInfo(...)` | Node pubkey, amount and boostagram TLV for manual keysend |
 | `formatSats(sats)` | Display helper |
 
@@ -43,6 +45,7 @@ Product rule (ADR-019): a hand-off to a wallet is never taken as payment. A reci
 | `ZapRecipientProgress` | `opened` (handed to a wallet), `verifying` (polling LUD-21), `unconfirmed` (no proof; the user must confirm), `paid` (`via: 'verified' \| 'confirmed'`) |
 | `zapSessionReducer`, `createZapSessionStore`, `EMPTY_ZAP_SESSION` | Progress per zap target (feed + episode + amount, `buildZapTargetKey`) and per recipient (`buildZapRecipientKeys`). Closing the sheet or moving to another episode never loses or redirects a part-paid split. |
 | `reusableZapInvoice(progress, nowMs)` | A retry reuses the handed-off invoice while it can still be paid (with `ZAP_INVOICE_CLOCK_SKEW_MS`, 60 s), so a wallet refuses a second payment. An unknown expiry keeps the invoice. |
+| `nextZapEntry(entries, progress)`, `allPayableZapEntriesPaid(entries, progress)` | The Zap sheet's next row and its Done state. A share Spruce cannot pay (`canZapRecipient`) is skipped and never Done: it stays listed with its own sats, never moved to anyone else. |
 | `isZapRecipientPaid`, `needsZapConfirmation`, `countPaidRecipients`, `selectTargetProgress`, `listZapVerifyJobs`, `nextZapHandoffId` | Helpers |
 
 ## Public API: `lightningPayment.ts`
@@ -59,9 +62,10 @@ Display helpers for a Lightning invoice the user pays from a wallet. The Notes c
 
 1. Resolve the value block for the episode or podcast and compute splits with `calculateValueSplits`.
 2. Probe installed wallets with `Linking.canOpenURL(wallet.probeUrl)`.
-3. The user pays one recipient at a time. For an `lnaddress` recipient the modal gets an invoice with `requestLnurlPayInvoice` and opens it with `buildWalletDeepLink`. If the chosen wallet cannot open it, it falls back to `lightning:`. The recipient moves to `opened`.
+3. The user pays one recipient at a time, in feed order (`nextZapEntry`). For an `lnaddress` recipient the modal gets an invoice with `requestRecipientInvoice` and opens it with `buildWalletDeepLink`. If the chosen wallet cannot open it, it falls back to `lightning:`. The recipient moves to `opened`.
 4. When the app returns from the wallet, a recipient with a verify URL moves to `verifying` and is polled with `pollUntilSettled`. Without a verify URL, or when polling ends unsettled, it moves to `unconfirmed`, and the user confirms or retries.
 5. For `node` recipients, offer a one-tap keysend link only when `canOneTapKeysend` is true; otherwise show `buildKeysendFallbackInfo` and copy buttons.
+6. An `lnaddress` recipient with a custom record (`canPayByInvoice` false) stays in the list with its share, its record and a note, and no pay or copy action. When every share is such a one, the main button reads "Can't Pay From Spruce" and is disabled.
 
 ## Edge cases
 

@@ -182,8 +182,10 @@ export interface StartCheck {
 
 /**
  * What a load checks once the real duration loads: Skip Intro chosen without a known duration,
- * or an explicit time (a shared link's, a note's) on an episode whose feed gives no duration,
- * which could start past the end and finish the episode at once. Null when nothing is unknown.
+ * or an explicit time (a shared link's, a note's), which could start past the end and finish
+ * the episode at once. A feed's duration is only an estimate: a stream assembled per listener
+ * (inserted ads) can be shorter, so an explicit time is checked against the measured one too.
+ * Null when nothing is left to check.
  */
 export function startCheckFor(params: {
   start: StartPosition;
@@ -194,7 +196,7 @@ export function startCheckFor(params: {
   if (start.skipIntroApplied) {
     return { startMs: start.startMs, fallbackMs: 0, endGuardMs: SKIP_INTRO_END_GUARD_MS };
   }
-  if (params.explicitStartMs === undefined || episode.durationMs > 0 || start.startMs <= 0) return null;
+  if (params.explicitStartMs === undefined || start.startMs <= 0) return null;
   return { startMs: start.startMs, fallbackMs: resolveResumePositionMs(episode), endGuardMs: 0 };
 }
 
@@ -207,6 +209,30 @@ export function correctLoadedStart(check: StartCheck, actualDurationMs: number):
   const lastStartMs = actualDurationMs - check.endGuardMs;
   if (check.startMs < lastStartMs) return null;
   return check.fallbackMs < lastStartMs ? check.fallbackMs : 0;
+}
+
+/** The live load's start check (`startCheckFor`), as the store keeps it until a status settles it. */
+export interface PendingStartCheck {
+  gen: number;
+  check: StartCheck;
+  /** The listener's seek, pause and clip count when the load committed. */
+  actionSeq: number;
+}
+
+/**
+ * What a player status does with the live load's start check: the corrected start once the
+ * player knows the real duration (null when the start fits), and the check still waiting.
+ * A seek, pause or clip since the load ends the check: the listener chose the place since.
+ */
+export function settleStartCheck(
+  pending: PendingStartCheck | null,
+  status: { generation: number; durationMs: number },
+  actionSeq: number
+): { pending: PendingStartCheck | null; correctedStartMs: number | null } {
+  if (pending === null || pending.gen !== status.generation) return { pending, correctedStartMs: null };
+  if (pending.actionSeq !== actionSeq) return { pending: null, correctedStartMs: null };
+  if (status.durationMs <= 0) return { pending, correctedStartMs: null };
+  return { pending: null, correctedStartMs: correctLoadedStart(pending.check, status.durationMs) };
 }
 
 /** A loaded position this close to the start counts as landed: streams seek to the nearest frame. */

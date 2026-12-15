@@ -11,6 +11,8 @@ import {
   buildWalletDeepLink,
   calculateValueSplits,
   canOneTapKeysend,
+  canPayByInvoice,
+  canZapRecipient,
   checkLnurlPaymentSettled,
   decodeBolt11AmountMsat,
   decodeBolt11ExpiresAtMs,
@@ -22,12 +24,14 @@ import {
   parseValueBlockFromNode,
   parseValueBlockFromPodcastIndexJson,
   requestLnurlPayInvoice,
+  requestRecipientInvoice,
   resolveEffectiveValueBlock,
   resolveLnAddressToLnurlpUrl,
   ValueBlock,
   zapCustomRecord,
 } from '../v4v/value4value';
 import {
+  allPayableZapEntriesPaid,
   buildZapRecipientKeys,
   buildZapTargetKey,
   countPaidRecipients,
@@ -36,6 +40,7 @@ import {
   listZapVerifyJobs,
   MAX_ZAP_SATS,
   needsZapConfirmation,
+  nextZapEntry,
   parseZapAmountInput,
   pollUntilSettled,
   reusableZapInvoice,
@@ -1371,5 +1376,87 @@ describe('Lightning payment display helpers (Notes top-up)', () => {
     assert.equal(formatCountdown(500), '0:01');
     assert.equal(formatCountdown(900_000), '15:00');
     assert.equal(formatCountdown(-5000), '0:00');
+  });
+});
+
+describe('V4V final check: a Lightning address routed by a custom record (F4)', () => {
+  // The share page's fixture: a guest on a shared account, told apart by key 696969.
+  const guest = {
+    name: 'Guest',
+    type: 'lnaddress' as const,
+    address: 'guest@example.com',
+    split: 50,
+    customKey: '696969',
+    customValue: 'guest',
+  };
+  const host = { name: 'Host', type: 'lnaddress' as const, address: 'alice@example.com', split: 40 };
+  const taggedNode = { name: 'Node', type: 'node' as const, address: VALID_PUBKEY_A, split: 10, customKey: '696969', customValue: '42' };
+
+  function stubInvoiceFetch(calls: string[]): typeof fetch {
+    return (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      if (url.includes('/.well-known/lnurlp/')) {
+        return new Response(
+          JSON.stringify({ tag: 'payRequest', callback: 'https://example.com/lnurlp/cb', minSendable: 1000, maxSendable: 10_000_000 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ pr: SAMPLE_BOLT11 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+  }
+
+  it('pays by invoice only a Lightning address with no custom record, as the share page does', () => {
+    assert.equal(canPayByInvoice(host), true);
+    assert.equal(canPayByInvoice(guest), false);
+    assert.equal(canPayByInvoice({ ...host, customKey: '696969' }), false, 'a key alone routes the share');
+    assert.equal(canPayByInvoice({ ...host, customValue: 'guest' }), false, 'a value alone routes the share');
+    assert.equal(canPayByInvoice(taggedNode), false, 'a node never takes an invoice');
+    for (const customKey of ['7629169', '07629169', '0x746971']) {
+      assert.equal(canPayByInvoice({ ...host, customKey, customValue: 'x' }), true, `Boostagram key ${customKey} is no record`);
+    }
+  });
+
+  it('keeps a node with a record payable (keysend details) and the routed address unpayable', () => {
+    assert.equal(canZapRecipient(taggedNode), true);
+    assert.equal(canZapRecipient(host), true);
+    assert.equal(canZapRecipient(guest), false);
+  });
+
+  it('never asks a routed address for an invoice', async () => {
+    const calls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = stubInvoiceFetch(calls);
+    try {
+      await assert.rejects(() => requestRecipientInvoice(guest, 500, 'Hi'));
+      assert.deepEqual(calls, [], 'no LNURL request for the routed share');
+      const invoice = await requestRecipientInvoice(host, 1000, 'Hi');
+      assert.equal(invoice.bolt11, SAMPLE_BOLT11);
+      assert.equal(calls.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('skips the routed share in the pay order and keeps its sats with it', () => {
+    const allocations = calculateValueSplits({ type: 'lightning', method: 'keysend', recipients: [guest, host, taggedNode] }, 1000);
+    const keys = buildZapRecipientKeys(allocations);
+    const entries = allocations.map((alloc, index) => ({ alloc, key: keys[index] }));
+    assert.equal(entries[0].alloc.sats, 500, 'the guest share stays with the guest');
+    const paid = (...rows: number[]) =>
+      Object.fromEntries(rows.map((row) => [keys[row], { phase: 'paid' as const, via: 'confirmed' as const }]));
+
+    assert.equal(nextZapEntry(entries, {}), entries[1], 'the host comes first');
+    assert.equal(nextZapEntry(entries, paid(1)), entries[2]);
+    assert.equal(nextZapEntry(entries, paid(1, 2)), null);
+    assert.equal(allPayableZapEntriesPaid(entries, paid(1)), false);
+    assert.equal(allPayableZapEntriesPaid(entries, paid(1, 2)), true, 'done once every payable share is paid');
+
+    const onlyGuest = entries.slice(0, 1);
+    assert.equal(nextZapEntry(onlyGuest, {}), null, 'nothing to pay');
+    assert.equal(allPayableZapEntriesPaid(onlyGuest, {}), false, 'and never Done');
   });
 });

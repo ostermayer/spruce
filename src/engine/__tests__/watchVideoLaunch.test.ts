@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { VideoAlignRequest } from '../playback/videoAlignClient';
-import { VideoLookupAnswer, WatchVideoPlan } from '../playback/videoLookup';
-import { youtubeVideoSource } from '../playback/videoSources';
+import { planWatchVideo, VideoLookupAnswer, WatchVideoPlan } from '../playback/videoLookup';
+import { EpisodeVideoSource, youtubeVideoSource } from '../playback/videoSources';
 import { nudgeVideoLaunchTiming } from '../playback/videoTimeMap';
 import {
   createLaunchClaims,
@@ -248,5 +248,53 @@ describe('Watch Video hook wiring', () => {
     assert.match(hookSrc, /openExternalVideo\(/);
     assert.match(hookSrc, /createLaunchClaims\(/);
     assert.match(hookSrc, /holds: \(\) => claims\.holds\(ticket\)/);
+  });
+});
+
+describe('Watch Video final check: the feed video already plays (F16)', () => {
+  const rssVideo: EpisodeVideoSource = { kind: 'rss_video', url: 'https://cdn.example.com/v.mp4' };
+  // Audio-to-video offsets the server would answer: applied to a video position, they misplace it.
+  const aligned: VideoLookupAnswer = {
+    videoId: YT_ID,
+    offsets: [
+      { audioStartSec: 0, videoStartSec: 0 },
+      { audioStartSec: 300, videoStartSec: 200 },
+    ],
+    youtubeChapters: [],
+    retryLater: false,
+  };
+
+  it('opens the feed\'s YouTube link at the video\'s own time and asks the server nothing', async () => {
+    const h = harness();
+    const lookups: VideoAlignRequest[] = [];
+    const deps: WatchVideoLaunchDeps = {
+      ...h.depsFor('A'),
+      lookup: async (lookupRequest) => {
+        lookups.push(lookupRequest);
+        return aligned;
+      },
+    };
+    const plan = planWatchVideo({ sources: [rssVideo, youtube], primary: youtube, canAskServer: true, playingVideo: true });
+    await runWatchVideoTap({ plan, request, episodeId: 'A', podcastId: 'pod', chapters: [] }, deps);
+    assert.equal(lookups.length, 0, 'no alignment request while the video plays');
+    assert.equal(h.calls.paused, 1);
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID}?t=397`]);
+  });
+
+  it('still aligns the same link while the audio plays', async () => {
+    const h = harness();
+    let lookups = 0;
+    const deps: WatchVideoLaunchDeps = {
+      ...h.depsFor('A'),
+      lookup: async () => {
+        lookups += 1;
+        return aligned;
+      },
+    };
+    const plan = planWatchVideo({ sources: [youtube], primary: youtube, canAskServer: true, playingVideo: false });
+    await runWatchVideoTap({ plan, request, episodeId: 'A', podcastId: 'pod', chapters: [] }, deps);
+    assert.equal(lookups, 1);
+    assert.equal(h.calls.opened.length, 1);
+    assert.notEqual(h.calls.opened[0], `https://youtu.be/${YT_ID}?t=397`, 'the audio time maps through the offsets');
   });
 });

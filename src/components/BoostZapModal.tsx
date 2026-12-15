@@ -40,6 +40,8 @@ import {
   buildWalletDeepLink,
   calculateValueSplits,
   canOneTapKeysend,
+  canPayByInvoice,
+  canZapRecipient,
   zapCustomRecord,
   checkLnurlPaymentSettled,
   DEFAULT_ZAP_PRESET_SATS,
@@ -47,13 +49,14 @@ import {
   formatSats,
   LIGHTNING_WALLETS,
   LnurlPayInvoiceResult,
-  requestLnurlPayInvoice,
+  requestRecipientInvoice,
   ValueBlock,
   ValueRecipient,
   ValueSplitAllocation,
   WalletAppDescriptor,
 } from '../engine/v4v/value4value';
 import {
+  allPayableZapEntriesPaid,
   buildZapRecipientKeys,
   buildZapTargetKey,
   countPaidRecipients,
@@ -63,6 +66,7 @@ import {
   MAX_ZAP_SATS,
   MAX_ZAP_SATS_DIGITS,
   needsZapConfirmation,
+  nextZapEntry,
   nextZapHandoffId,
   parseZapAmountInput,
   pollUntilSettled,
@@ -88,6 +92,8 @@ export interface BoostZapModalProps {
 
 const DEFAULT_ZAP_SATS = 1000;
 const COPIED_TOAST_MS = 2400;
+/** Every share needs a record an invoice cannot carry: nothing here for Spruce to pay. */
+const NOTHING_PAYABLE_LABEL = "Can't Pay From Spruce";
 
 // One store for the app session: zap progress outlives closing the sheet,
 // leaving the screen, and the player moving on to another episode.
@@ -351,8 +357,9 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     return allocations.map((alloc, index) => ({ alloc, index, key: keys[index] }));
   }, [allocations]);
 
-  const lnAddressAllocations = useMemo(
-    () => allEntries.filter((entry) => entry.alloc.recipient.type === 'lnaddress'),
+  // An address with a custom record is not here: it stays listed, and Spruce never pays it.
+  const invoiceEntries = useMemo(
+    () => allEntries.filter((entry) => canPayByInvoice(entry.alloc.recipient)),
     [allEntries]
   );
 
@@ -609,8 +616,8 @@ function BoostZapModalContent(props: BoostZapModalProps) {
       setActiveKey(entry.key);
       setResolvingKey(entry.key);
       try {
-        const invoice = await requestLnurlPayInvoice(
-          entry.alloc.recipient.address,
+        const invoice = await requestRecipientInvoice(
+          entry.alloc.recipient,
           entry.alloc.sats,
           lnurlComment,
           controller.signal
@@ -844,7 +851,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
   );
 
   const nextUnpaidEntry = useMemo(
-    () => allEntries.find((e) => !isZapRecipientPaid(progress[e.key])) ?? null,
+    () => nextZapEntry(allEntries, progress),
     [allEntries, progress]
   );
   const nextEntryProgress = nextUnpaidEntry ? progress[nextUnpaidEntry.key] : undefined;
@@ -859,8 +866,8 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     progress,
     allEntries.map((entry) => entry.key)
   );
-  const allRecipientsPaid =
-    totalRecipientsCount > 0 && paidRecipientsCount === totalRecipientsCount;
+  const allRecipientsPaid = allPayableZapEntriesPaid(allEntries, progress);
+  const nothingPayable = allEntries.length > 0 && !allEntries.some((e) => canZapRecipient(e.alloc.recipient));
 
   const handlePrimaryAction = useCallback(async () => {
     if (effectiveSats <= 0 || allocations.length === 0) return;
@@ -886,12 +893,13 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     if (allRecipientsPaid) return 'Done';
     if (effectiveSats <= 0 || allocations.length === 0) return 'Enter Sat Amount';
     if (nextIsVerifying) return 'Checking Payment…';
+    if (nothingPayable) return NOTHING_PAYABLE_LABEL;
 
-    if (lnAddressAllocations.length === 1 && nodeAllocations.length === 0) {
+    if (totalRecipientsCount === 1 && invoiceEntries.length === 1) {
       return `Zap ${formatSats(effectiveSats)} sats`;
     }
 
-    if (nodeAllocations.length === 1 && lnAddressAllocations.length === 0) {
+    if (totalRecipientsCount === 1 && nodeAllocations.length === 1) {
       if (nextIsCopyOnlyNode) return `Copy Keysend Details (${formatSats(effectiveSats)} sats)`;
       return keysendOpensZeus
         ? `Open in Zeus (${formatSats(effectiveSats)} sats)`
@@ -901,7 +909,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     if (nextUnpaidEntry) {
       const { recipient, sats } = nextUnpaidEntry.alloc;
       if (recipient.type === 'lnaddress') {
-        if (paidRecipientsCount === 0 && nodeAllocations.length === 0) {
+        if (paidRecipientsCount === 0 && invoiceEntries.length === totalRecipientsCount) {
           return `Zap ${formatSats(effectiveSats)} sats (1 of ${totalRecipientsCount})`;
         }
         if (paidRecipientsCount > 0) {
@@ -920,12 +928,13 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     allRecipientsPaid,
     allocations.length,
     effectiveSats,
+    invoiceEntries.length,
     keysendOpensZeus,
-    lnAddressAllocations.length,
     nextIsCopyOnlyNode,
     nextIsVerifying,
     nextUnpaidEntry,
     nodeAllocations.length,
+    nothingPayable,
     paidRecipientsCount,
     resolvingKey,
     totalRecipientsCount,
@@ -938,7 +947,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
 
   const isBusy = resolvingKey !== null;
   const primaryDisabled =
-    isBusy || nextIsVerifying || effectiveSats <= 0 || allocations.length === 0;
+    isBusy || nextIsVerifying || effectiveSats <= 0 || allocations.length === 0 || nothingPayable;
 
   return (
     <Modal
@@ -1352,6 +1361,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                     const isResolving = resolvingKey === key;
                     const isNode = alloc.recipient.type === 'node';
                     const needsCustomRecord = isNode && !canOneTapKeysend(alloc.recipient);
+                    const cannotPay = !canZapRecipient(alloc.recipient);
                     const isLast = entry.index === allEntries.length - 1;
 
                     return (
@@ -1508,8 +1518,21 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                           </Text>
                         ) : null}
 
+                        {cannotPay ? (
+                          <Text
+                            style={[
+                              styles.customRecordNote,
+                              { color: theme.colors.text },
+                            ]}
+                          >
+                            Spruce can&apos;t pay this share: a Lightning invoice can&apos;t
+                            carry its custom record {formatCustomRecord(alloc.recipient)}.
+                            Without it, the address owner gets the sats, not {recipientName}.
+                          </Text>
+                        ) : null}
+
                         {/* Per-recipient action chips for multi-recipient or node recipients */}
-                        {(totalRecipientsCount > 1 || isNode || recipientProgress) ? (
+                        {!cannotPay && (totalRecipientsCount > 1 || isNode || recipientProgress) ? (
                           <View style={styles.recipientActionsRow}>
                             {awaitingConfirmation ? (
                               <>
@@ -1761,7 +1784,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                       { color: theme.colors.textSecondary },
                     ]}
                   >
-                    {keysendInfoText(lnAddressAllocations.length > 0, hasCopyOnlyNodes)}
+                    {keysendInfoText(invoiceEntries.length > 0, hasCopyOnlyNodes)}
                   </Text>
                 </View>
               ) : null}
@@ -1863,7 +1886,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                       styles.primaryBtn,
                       {
                         backgroundColor:
-                          effectiveSats <= 0 || allocations.length === 0
+                          effectiveSats <= 0 || allocations.length === 0 || nothingPayable
                             ? theme.colors.border
                             : theme.colors.accent,
                         opacity: isBusy || nextIsVerifying ? 0.78 : 1,

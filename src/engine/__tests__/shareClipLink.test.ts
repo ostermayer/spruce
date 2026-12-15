@@ -732,8 +732,8 @@ describe('open-episode links round 2', () => {
       play,
       /startCheckFor\(\{\s*start: startPosition,\s*explicitStartMs: options\?\.startPositionMs,\s*episode,?\s*\}\)/
     );
-    const status = storeSrc.indexOf('loadStartCheck?.gen === status.generation && status.durationMs > 0');
-    assert.ok(status !== -1);
-    assert.ok(storeSrc.indexOf('correctLoadedStart(', status) !== -1);
+    // The load keeps the listener's action count; every status settles the check (`settleStartCheck`).
+    assert.match(play, /loadStartCheck = startCheck \? \{ gen: generation, check: startCheck, actionSeq: clipOpSeq \} : null;/);
+    assert.match(storeSrc, /const startSettled = settleStartCheck\(loadStartCheck, status, clipOpSeq\);\s*loadStartCheck = startSettled\.pending;/);
   });
 });

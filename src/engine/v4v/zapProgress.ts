@@ -12,7 +12,7 @@
  * or redirects a split that is part-way paid.
  */
 
-import { decodeBolt11ExpiresAtMs, type ValueSplitAllocation } from './value4value';
+import { canZapRecipient, decodeBolt11ExpiresAtMs, type ValueSplitAllocation } from './value4value';
 
 /** Largest single zap, in sats. */
 export const MAX_ZAP_SATS = 10_000_000;
@@ -158,6 +158,36 @@ export function countPaidRecipients(
   recipientKeys: readonly string[]
 ): number {
   return recipientKeys.filter((key) => isZapRecipientPaid(progress[key])).length;
+}
+
+/** One split row of the Zap sheet: who it pays, and its key in the session store. */
+export interface ZapSheetEntry {
+  alloc: ValueSplitAllocation;
+  key: string;
+}
+
+function payableEntries<T extends ZapSheetEntry>(entries: readonly T[]): T[] {
+  return entries.filter((entry) => canZapRecipient(entry.alloc.recipient));
+}
+
+/**
+ * The next row to pay, in feed order. A share Spruce cannot pay (`canZapRecipient`) is
+ * skipped: it stays listed with its own sats and never moves to anyone else.
+ */
+export function nextZapEntry<T extends ZapSheetEntry>(
+  entries: readonly T[],
+  progress: ZapTargetProgress
+): T | null {
+  return payableEntries(entries).find((entry) => !isZapRecipientPaid(progress[entry.key])) ?? null;
+}
+
+/** True once every share Spruce can pay is paid; never with nothing payable. */
+export function allPayableZapEntriesPaid(
+  entries: readonly ZapSheetEntry[],
+  progress: ZapTargetProgress
+): boolean {
+  const payable = payableEntries(entries);
+  return payable.length > 0 && payable.every((entry) => isZapRecipientPaid(progress[entry.key]));
 }
 
 /**

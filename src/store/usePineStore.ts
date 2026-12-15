@@ -178,11 +178,11 @@ import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
 import { planPlaylistStart } from '../engine/playback/playlistQueue';
 import { NextEpisodeInput, upNextQueue } from '../engine/playback/queueSelection';
 import {
-  correctLoadedStart,
   flushedProgress,
   holdAfterStatus,
   holdForClearedLoad,
   PendingStart,
+  PendingStartCheck,
   pendingStartAfterSeek,
   pendingStartOf,
   playedMarkPosition,
@@ -190,8 +190,8 @@ import {
   reachesSkipOutro,
   resolveStartPositionMs,
   SavedEndHold,
+  settleStartCheck,
   settleStartPosition,
-  StartCheck,
   startCheckFor,
 } from '../engine/playback/startPosition';
 import {
@@ -1107,7 +1107,7 @@ let activeSourceLocalGen = 0;
 let activeMeasuredDurationGen = 0;
 let activeMeasuredDurationMs = 0;
 /** A start the live load checks once the player knows the real duration (`startCheckFor`). */
-let loadStartCheck: { gen: number; check: StartCheck } | null = null;
+let loadStartCheck: PendingStartCheck | null = null;
 let lastStatusPlaying = false;
 let lastStatusPlayingGen = 0;
 let pendingDismissTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4149,16 +4149,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
 
     // 2b. A start chosen before the real duration was known (Skip Intro, or a shared link's or
-    // note's time on a feed with no duration) can start past the end: it moves back once.
-    if (loadStartCheck?.gen === status.generation && status.durationMs > 0) {
-      const { check } = loadStartCheck;
-      loadStartCheck = null;
-      const correctedStartMs = correctLoadedStart(check, status.durationMs);
-      if (correctedStartMs !== null) {
-        moveLiveMarker(correctedStartMs);
-        seekPlayer(correctedStartMs).catch(() => {});
-        return;
-      }
+    // note's time, which a feed's duration only estimates) can start past the end: it moves
+    // back once, unless the listener seeked, paused or played a clip since the load.
+    const startSettled = settleStartCheck(loadStartCheck, status, clipOpSeq);
+    loadStartCheck = startSettled.pending;
+    if (startSettled.correctedStartMs !== null) {
+      moveLiveMarker(startSettled.correctedStartMs);
+      seekPlayer(startSettled.correctedStartMs).catch(() => {});
+      return;
     }
 
     // 2c. Lock screen, CarPlay and headset play/pause reach the player, not the store.
@@ -8032,7 +8030,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         explicitStartMs: options?.startPositionMs,
         episode,
       });
-      loadStartCheck = startCheck ? { gen: generation, check: startCheck } : null;
+      loadStartCheck = startCheck ? { gen: generation, check: startCheck, actionSeq: clipOpSeq } : null;
       const editsDuringLoad = queueEditActionsAfter(queueEditLog, queueEditMark);
       const replayed = replayQueueEdits(queueIds!, episodeId, editsDuringLoad);
       // A new queue drops older edits, but not the ones made while it loaded.

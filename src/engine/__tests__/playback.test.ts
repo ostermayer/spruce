@@ -100,6 +100,7 @@ import {
   reachesSkipOutro,
   resolveResumePositionMs,
   resolveStartPositionMs,
+  settleStartCheck,
   startCheckFor,
 } from '../playback/startPosition';
 import {
@@ -3968,15 +3969,47 @@ describe('start position (E46, E58)', () => {
     const savedPastEnd = startCheckFor({ start, explicitStartMs: linkAt, episode: { ...undated, positionMs: 40 * MIN } });
     assert.equal(correctLoadedStart(savedPastEnd!, 30 * MIN), 0);
     const known = { ...undated, durationMs: 30 * MIN };
-    assert.equal(
-      startCheckFor({ start: { startMs: 600_000, skipIntroApplied: false }, explicitStartMs: 600_000, episode: known }),
-      null,
-      'a known duration was checked before the load'
-    );
+    const knownCheck = startCheckFor({
+      start: { startMs: 600_000, skipIntroApplied: false },
+      explicitStartMs: 600_000,
+      episode: known,
+    });
+    assert.equal(correctLoadedStart(knownCheck!, 30 * MIN), null, 'a time inside the measured end stays');
     const intro = resolveStartPositionMs({ episode: { ...undated, positionMs: 0 }, skipIntroSeconds: 30 });
     const introCheck = startCheckFor({ start: intro, episode: undated });
     assert.equal(correctLoadedStart(introCheck!, 20_000), 0, 'Skip Intro keeps its own rule');
     assert.equal(correctLoadedStart(introCheck!, 10 * MIN), null);
+  });
+
+  it('checks a shared time against the measured end when the feed overstates it (final check F19)', () => {
+    // The feed says 60 min; this listener's assembled stream lasts 55 min; the link is at 56:40.
+    const feedSays = { isPlayed: false, positionMs: 90_000, durationMs: 60 * MIN };
+    const linkAt = 3_400_000;
+    const start = resolveStartPositionMs({ episode: feedSays, explicitStartMs: linkAt, skipIntroSeconds: 0 });
+    const check = startCheckFor({ start, explicitStartMs: linkAt, episode: feedSays });
+    assert.ok(check, 'a feed estimate does not settle the start');
+    assert.equal(correctLoadedStart(check!, 55 * MIN), 90_000, 'past the measured end: the saved place');
+    assert.equal(correctLoadedStart(check!, 60 * MIN), null, 'inside the measured end: the shared time');
+    assert.equal(
+      startCheckFor({ start: resolveStartPositionMs({ episode: feedSays, skipIntroSeconds: 0 }), episode: feedSays }),
+      null,
+      'a resume (no explicit time) is not checked'
+    );
+  });
+
+  it('settles a start check once, and a listener seek since the load cancels it (final check F19)', () => {
+    const check = { startMs: 3_400_000, fallbackMs: 90_000, endGuardMs: 0 };
+    const pending = { gen: 7, check, actionSeq: 3 };
+    const measured = { generation: 7, durationMs: 55 * MIN };
+    assert.deepEqual(settleStartCheck(pending, measured, 3), { pending: null, correctedStartMs: 90_000 });
+    assert.deepEqual(settleStartCheck(pending, { generation: 7, durationMs: 0 }, 3), { pending, correctedStartMs: null });
+    assert.deepEqual(settleStartCheck(pending, { generation: 8, durationMs: 55 * MIN }, 3), { pending, correctedStartMs: null });
+    assert.deepEqual(
+      settleStartCheck(pending, measured, 4),
+      { pending: null, correctedStartMs: null },
+      'the listener moved since the load: their place stays'
+    );
+    assert.deepEqual(settleStartCheck(null, measured, 3), { pending: null, correctedStartMs: null });
   });
 
   it('keeps the queue when a note or link plays an episode that is already in it', () => {
