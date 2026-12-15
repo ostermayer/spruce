@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 
 import {
@@ -23,6 +25,7 @@ import {
   resolveEffectiveValueBlock,
   resolveLnAddressToLnurlpUrl,
   ValueBlock,
+  zapCustomRecord,
 } from '../v4v/value4value';
 import {
   buildZapRecipientKeys,
@@ -1178,6 +1181,52 @@ describe('V4V review fixes: one hostname rule and the Boostagram record', () => 
     assert.equal(info.customValue, undefined);
     assert.doesNotMatch(info.copyText, /hijack|Custom Key/);
     assert.match(info.copyText, /Boostagram TLV \(7629169\): \{/);
+  });
+});
+
+describe('V4V round 2: every spelling of the Boostagram key, and stored blocks', () => {
+  const spellings = ['07629169', '+7629169', ' 7629169 ', '0x746971', '0X00746971'];
+  const plainNode = { name: 'Host', type: 'node' as const, address: VALID_PUBKEY_A, split: 100 };
+
+  it('drops a feed record on any numeric spelling of the Boostagram key', () => {
+    for (const key of spellings) {
+      const xml = `
+        <rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+          <channel>
+            <podcast:value type="lightning" method="keysend">
+              <podcast:valueRecipient name="Host" type="node" address="${VALID_PUBKEY_A}" customKey="${key}" customValue="hijack" split="100" />
+            </podcast:value>
+          </channel>
+        </rss>`;
+      const parsed = xmlParser.parse(xml) as { rss: { channel: Record<string, unknown> } };
+      const recipient = parseValueBlockFromNode(parsed.rss.channel)?.recipients[0];
+      assert.equal(recipient?.customKey, undefined, key);
+      assert.equal(recipient?.customValue, undefined, key);
+    }
+  });
+
+  it('reads a stored block\'s record through the same rule: one-tap, keysend details and the manual record', () => {
+    const boostJson = JSON.stringify(
+      buildBoostagramPayload({ podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
+    );
+    for (const customKey of ['7629169', ...spellings]) {
+      const stored = { ...plainNode, customKey, customValue: 'hijack' };
+      assert.equal(canOneTapKeysend(stored), true, customKey);
+      assert.deepEqual(zapCustomRecord(stored), {}, customKey);
+      const info = buildKeysendFallbackInfo(stored, 100, boostJson);
+      assert.equal(info.customKey, undefined, customKey);
+      assert.doesNotMatch(info.copyText, /hijack/);
+    }
+    const shared = { ...plainNode, customKey: '696969', customValue: '9876' };
+    assert.deepEqual(zapCustomRecord(shared), { customKey: '696969', customValue: '9876' });
+    assert.equal(canOneTapKeysend(shared), false);
+  });
+
+  it('shows the listener only the sanitized record in the Zap sheet', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const modal = fs.readFileSync(path.join(root, 'src/components/BoostZapModal.tsx'), 'utf8');
+    assert.match(modal, /zapCustomRecord\(/);
+    assert.doesNotMatch(modal, /recipient\.custom(Key|Value)/);
   });
 });
 

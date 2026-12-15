@@ -40,6 +40,7 @@ import {
   buildWalletDeepLink,
   calculateValueSplits,
   canOneTapKeysend,
+  zapCustomRecord,
   checkLnurlPaymentSettled,
   DEFAULT_ZAP_PRESET_SATS,
   formatBoostagramComment,
@@ -117,8 +118,17 @@ function recipientRefKey(targetKey: string, recipientKey: string): string {
   return JSON.stringify([targetKey, recipientKey]);
 }
 
+/** The record the listener adds by hand: the sanitized one, never a record on the Boostagram key. */
 function formatCustomRecord(recipient: ValueRecipient): string {
-  return [recipient.customKey, recipient.customValue].filter(Boolean).join('=');
+  const { customKey, customValue } = zapCustomRecord(recipient);
+  return [customKey, customValue].filter(Boolean).join('=');
+}
+
+/** ` • TLV key:value` after a node's address, when its payment carries a record. */
+function formatTlvSuffix(recipient: ValueRecipient): string {
+  const { customKey, customValue } = zapCustomRecord(recipient);
+  if (!customKey) return '';
+  return ` • TLV ${customKey}${customValue ? `:${customValue}` : ''}`;
 }
 
 function keysendInfoText(hasLnAddresses: boolean, hasCopyOnlyNodes: boolean): string {
@@ -1449,13 +1459,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                             ]}
                           >
                             {truncateAddress(alloc.recipient.address)}
-                            {alloc.recipient.customKey
-                              ? ` • TLV ${alloc.recipient.customKey}${
-                                  alloc.recipient.customValue
-                                    ? `:${alloc.recipient.customValue}`
-                                    : ''
-                                }`
-                              : ''}
+                            {formatTlvSuffix(alloc.recipient)}
                           </Text>
 
                           {isPaid ? (

@@ -25,6 +25,7 @@ import {
   stripHtmlToText,
 } from '../utils/formatters';
 import { parseValueBlockFromNode } from '../v4v/value4value';
+import { isVideoWatchPageUrl } from '../playback/videoSources';
 import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
 
 export { deriveFallbackGuid } from './episodeGuid';
@@ -422,7 +423,10 @@ function selectPreferredAlternate(
   primaryMediaType: MediaType
 ): MediaCandidate | undefined {
   const oppositeType: MediaType = primaryMediaType === 'audio' ? 'video' : 'audio';
-  const matching = candidates.filter((c) => c.mediaType === oppositeType);
+  // A YouTube or Spotify page is no stream: it becomes a content link (`withWatchPageLinks`).
+  const matching = candidates.filter(
+    (c) => c.mediaType === oppositeType && !isVideoWatchPageUrl(c.url)
+  );
   if (matching.length === 0) return undefined;
   return matching.sort((a, b) => {
     if (oppositeType === 'video') {
@@ -431,6 +435,23 @@ function selectPreferredAlternate(
     }
     return (b.bitrate ?? 0) - (a.bitrate ?? 0);
   })[0];
+}
+
+/**
+ * The content links plus any YouTube or Spotify page a feed gave as an alternate media source:
+ * Watch Video opens it in that app at the current time, and the player never loads it.
+ */
+function withWatchPageLinks(
+  links: EpisodeContentLink[] | undefined,
+  candidates: readonly MediaCandidate[]
+): EpisodeContentLink[] | undefined {
+  const known = new Set((links ?? []).map((link) => link.href));
+  const pages = candidates
+    .map((c) => c.url)
+    .filter((url) => isVideoWatchPageUrl(url) && !known.has(url));
+  if (pages.length === 0) return links;
+  const merged = [...(links ?? []), ...[...new Set(pages)].map((href) => ({ href }))];
+  return merged.slice(0, MAX_CONTENT_LINKS_PER_EPISODE);
 }
 
 function extractContentLinks(
@@ -701,7 +722,7 @@ function parseRssFeed(
     const primary = candidates[0];
     // Prefer MP4 then HLS for alternate video streams, tie-breaking by bitrate.
     const alternate = selectPreferredAlternate(candidates, primary.mediaType);
-    const contentLinks = extractContentLinks(item, baseUrl);
+    const contentLinks = withWatchPageLinks(extractContentLinks(item, baseUrl), candidates);
 
     const mediaUrl = primary.url;
     const mimeType = primary.mimeType;
@@ -908,11 +929,12 @@ function parseAtomFeed(
     const { url: atomTranscriptUrl, type: atomTranscriptType } =
       selectPreferredTranscript(asArray(entry['podcast:transcript']), baseUrl);
     const atomMediaType = detectMediaType(mimeType, mediaUrl);
-    const atomAlternate = selectPreferredAlternate(
-      collectMediaCandidates(entry, baseUrl),
-      atomMediaType
+    const atomCandidates = collectMediaCandidates(entry, baseUrl);
+    const atomAlternate = selectPreferredAlternate(atomCandidates, atomMediaType);
+    const atomContentLinks = withWatchPageLinks(
+      extractContentLinks(entry, baseUrl),
+      atomCandidates
     );
-    const atomContentLinks = extractContentLinks(entry, baseUrl);
 
     episodes.push({
       id: stableId('ep', `${podcastId}::${guid}`),

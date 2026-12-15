@@ -19,16 +19,8 @@ import {
   findPodcastByFeedUrl,
   OpenEpisodeLinkParams,
   parseOpenEpisodeUrl,
-  resolveLinkStartMs,
+  runLinkedEpisodePlay,
 } from './openEpisodeLink';
-
-async function findLinkedEpisode(podcastId: string, guid: string, allowRefresh: boolean) {
-  const store = usePineStore.getState();
-  const episode = findEpisodeByGuid(store.episodes, podcastId, guid);
-  if (episode || !allowRefresh) return episode;
-  await store.refreshPodcast(podcastId, true).catch(() => {});
-  return findEpisodeByGuid(usePineStore.getState().episodes, podcastId, guid);
-}
 
 /** Plays the linked episode for `tap`; the tap's hold on the play slot ends once it started. */
 async function playLinkedEpisode(
@@ -37,18 +29,23 @@ async function playLinkedEpisode(
   allowRefresh: boolean,
   tap: ListenerTap
 ): Promise<void> {
-  const episode = await findLinkedEpisode(podcastId, target.guid, allowRefresh);
-  if (!isPlayIntentCurrent(tap.intent)) return;
-  if (!episode) {
-    Alert.alert('Episode Not Found', 'This episode is no longer listed in the podcast feed.');
-    return;
-  }
-  const startMs = resolveLinkStartMs(target.startSec, episode.durationMs);
-  const playing = playLibraryEpisodeAt(episode.id, startMs, tap.intent);
-  tap.release();
-  const played = await playing;
-  if (!played) return;
-  router.navigate('/player');
+  const store = () => usePineStore.getState();
+  await runLinkedEpisodePlay(target, allowRefresh, {
+    findEpisode: () => findEpisodeByGuid(store().episodes, podcastId, target.guid),
+    refreshFeed: async () => {
+      await store().refreshPodcast(podcastId, true).catch(() => {});
+    },
+    tapIsCurrent: () => isPlayIntentCurrent(tap.intent),
+    liveDurationMs: (episodeId) => {
+      const { playback } = store();
+      return playback.currentEpisodeId === episodeId ? playback.durationMs : 0;
+    },
+    play: (episodeId, startMs) => playLibraryEpisodeAt(episodeId, startMs, tap.intent),
+    releaseTap: tap.release,
+    alertNotFound: () =>
+      Alert.alert('Episode Not Found', 'This episode is no longer listed in the podcast feed.'),
+    openPlayer: () => router.navigate('/player'),
+  });
 }
 
 async function playAsTap(

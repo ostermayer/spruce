@@ -84,7 +84,7 @@ Write pattern for most actions: compute the new row, `await PineDatabase.<narrow
 | `playback/queueSelection.ts` | `resolveNextEpisodeSelection` |
 | `playback/queueEdits.ts` | `playNextInQueue`, `addToQueueEnd`, `removeFromQueue`, `playEpisode`, `initialize` (restore queue edits) |
 | `playback/pendingPlays.ts` | `PendingPlaySlot`: the play request still loading, owned by its request (`trackPendingPlay` around `playEpisode`, `playArchivedEpisode`, `switchCurrentEpisodeMediaVariant`) |
-| `playback/startPosition.ts` | `playEpisode` (`resolveStartPositionMs`), the status listener (`correctSkipIntroStart`, `reachesSkipOutro`, `settleStartPosition`), loads and seeks (`pendingStartOf`, `pendingStartAfterSeek`), position writes (`progressForSave`) |
+| `playback/startPosition.ts` | `playEpisode` (`resolveStartPositionMs`, `startCheckFor`), the status listener (`correctLoadedStart`, `reachesSkipOutro`, `settleStartPosition`), loads and seeks (`pendingStartOf`, `pendingStartAfterSeek`), position writes (`progressForSave`) |
 | `playback/heldEnd.ts` | `persistEpisodePosition` and `commitCurrentPositionToEpisodesList` (`positionToSave`, after `progressForSave`), the status listener (`heldEndAfterStatus`) |
 | `playback/advanceTarget.ts` | `advanceWantedNow` (via `advanceStillWanted`), selection (`isAdvanceTarget`), the Unplayed fallback (`isFallbackTarget`) |
 | `playback/gpodderMarkHold.ts` | `setEpisodePlayed` (mark durations, ticket and commit), `enqueueGPodderPlay`, the status listener, `togglePlayPause`, external resumes, `moveLiveMarker` |

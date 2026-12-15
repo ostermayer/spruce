@@ -171,6 +171,44 @@ export function correctSkipIntroStart(
   return skipIntroFits(startMs, actualDurationMs) ? null : 0;
 }
 
+/** A start a load checks once the player knows the real duration. */
+export interface StartCheck {
+  startMs: number;
+  /** Where the episode starts instead when `startMs` does not fit the real duration. */
+  fallbackMs: number;
+  /** Audio that must stay after the start: Skip Intro's guard; none for an explicit time. */
+  endGuardMs: number;
+}
+
+/**
+ * What a load checks once the real duration loads: Skip Intro chosen without a known duration,
+ * or an explicit time (a shared link's, a note's) on an episode whose feed gives no duration,
+ * which could start past the end and finish the episode at once. Null when nothing is unknown.
+ */
+export function startCheckFor(params: {
+  start: StartPosition;
+  explicitStartMs?: number;
+  episode: ResumeFields;
+}): StartCheck | null {
+  const { start, episode } = params;
+  if (start.skipIntroApplied) {
+    return { startMs: start.startMs, fallbackMs: 0, endGuardMs: SKIP_INTRO_END_GUARD_MS };
+  }
+  if (params.explicitStartMs === undefined || episode.durationMs > 0 || start.startMs <= 0) return null;
+  return { startMs: start.startMs, fallbackMs: resolveResumePositionMs(episode), endGuardMs: 0 };
+}
+
+/**
+ * The corrected start once the real duration is known, or null when the start fits. A time
+ * past the end starts at the saved place instead, or at 0 when that does not fit either.
+ */
+export function correctLoadedStart(check: StartCheck, actualDurationMs: number): number | null {
+  if (actualDurationMs <= 0) return null;
+  const lastStartMs = actualDurationMs - check.endGuardMs;
+  if (check.startMs < lastStartMs) return null;
+  return check.fallbackMs < lastStartMs ? check.fallbackMs : 0;
+}
+
 /** A loaded position this close to the start counts as landed: streams seek to the nearest frame. */
 export const START_SEEK_TOLERANCE_MS = 2_000;
 /** Real playback this far in, still short of the start, means the native seek failed. */

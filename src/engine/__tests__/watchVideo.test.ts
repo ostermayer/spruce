@@ -7,6 +7,7 @@ import {
   extractVideoLinksFromShowNotes,
   extractYoutubeVideoId,
   findEpisodeVideoSources,
+  hasNativeAlternateMedia,
   pickPrimaryVideoSource,
 } from '../playback/videoSources';
 import {
@@ -401,5 +402,62 @@ describe('Watch Video review fixes: sources, formats, chapters and offsets', () 
     assert.equal(mapAudioToVideoSec({ audioPositionSec: 400, ...plain }), 427);
     assert.equal(nudgeVideoLaunchTiming(plain, 'video_behind').nudgeSec, 40);
     assert.equal(plain.savesShowOffset, true);
+  });
+});
+
+describe('Watch Video round 2: watch pages and dual-format episodes', () => {
+  it('never takes a YouTube watch page as the alternate stream, and offers it as an external video', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>Audio Show</title>
+    <item>
+      <guid>yt-alternate</guid>
+      <title>YouTube as alternate</title>
+      <enclosure url="https://cdn.example.com/a1.mp3" type="audio/mpeg" length="1" />
+      <podcast:alternateEnclosure type="video/mp4">
+        <podcast:source uri="https://www.youtube.com/watch?v=${YT_ID}" />
+      </podcast:alternateEnclosure>
+    </item>
+  </channel>
+</rss>`;
+    const episode = parsePodcastFeedXml(xml, 'https://feeds.example.com/show.xml').episodes[0];
+    assert.equal(episode.alternateMediaUrl, undefined);
+    assert.equal(hasNativeAlternateMedia(episode), false);
+    const sources = findEpisodeVideoSources(episode);
+    assert.deepEqual(sources.map((s) => s.kind), ['youtube']);
+    assert.equal(sources[0].youtubeVideoId, YT_ID);
+  });
+
+  it('reads a stored watch-page alternate as the external video, never a stream to switch to', () => {
+    const stored = {
+      mediaType: 'audio' as const,
+      mediaUrl: 'https://cdn.example.com/a1.mp3',
+      alternateMediaType: 'video' as const,
+      alternateMediaUrl: `https://youtu.be/${YT_ID}`,
+      alternateMimeType: 'video/mp4',
+    };
+    assert.equal(hasNativeAlternateMedia(stored), false);
+    assert.deepEqual(findEpisodeVideoSources(stored).map((s) => s.kind), ['youtube']);
+    const channelPage = { ...stored, alternateMediaUrl: 'https://www.youtube.com/@show' };
+    assert.equal(hasNativeAlternateMedia(channelPage), false);
+    assert.deepEqual(findEpisodeVideoSources(channelPage), []);
+    const realStream = { ...stored, alternateMediaUrl: 'https://cdn.example.com/a1.mp4' };
+    assert.equal(hasNativeAlternateMedia(realStream), true);
+  });
+
+  it('offers a video episode\'s own stream again in Audio Only, and nothing new while it plays', () => {
+    const dualFormat = {
+      mediaType: 'video' as const,
+      mediaUrl: 'https://cdn.example.com/show/ep1.mp4',
+      alternateMediaType: 'audio' as const,
+      alternateMediaUrl: 'https://cdn.example.com/show/ep1.mp3',
+    };
+    const sources = findEpisodeVideoSources(dualFormat);
+    assert.deepEqual(sources, [{ kind: 'rss_video', url: dualFormat.mediaUrl }]);
+    assert.equal(pickPrimaryVideoSource(dualFormat, false)?.kind, 'rss_video');
+    assert.equal(pickPrimaryVideoSource(dualFormat, true), null);
+    const videoOnly = { mediaType: 'video' as const, mediaUrl: 'https://cdn.example.com/show/ep2.mp4' };
+    assert.deepEqual(findEpisodeVideoSources(videoOnly), [], 'no audio variant to switch from');
   });
 });

@@ -25,7 +25,7 @@ Fetch and parse podcast feeds into `Podcast` and `Episode` rows, decide when eac
 | `fetchTranscriptCues(url, mimeType, signal)` | Fetches and parses a transcript (15 s timeout, 5 MB cap). |
 | Types | `ParsedFeedResult`, `ParseFeedOptions`, `FetchFeedOptions`, `FetchFeedResult` |
 
-Video alternates (`podcast:alternateEnclosure`, `media:content`) rank by the real format: the URL's extension first, then the MIME type without parameters: MP4/M4V, then HLS, then other video (WebM, MKV, MOV).
+Video alternates (`podcast:alternateEnclosure`, `media:content`) rank by the real format: the URL's extension first, then the MIME type without parameters: MP4/M4V, then HLS, then other video (WebM, MKV, MOV). A YouTube or Spotify page given as a media source (`isVideoWatchPageUrl`) is never an alternate stream: it becomes a content link, so Watch Video opens it in that app at the current time.
 
 Supported tags: RSS 2.0, Atom 1.0, `itunes:*`, Podcasting 2.0 (`podcast:chapters`, `podcast:transcript`, `podcast:funding`, `podcast:alternateEnclosure`, `podcast:value` through `parseValueBlockFromNode`), Podlove `psc:chapters`, and `media:content` / `media:group` / `media:thumbnail` for video feeds.
 

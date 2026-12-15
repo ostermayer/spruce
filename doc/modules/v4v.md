@@ -20,7 +20,8 @@ Product rule (ADR-019): a hand-off to a wallet is never taken as payment. A reci
 | `LIGHTNING_WALLETS` | Default (`lightning:`), Phoenix, Zeus, Alby Go, Primal, Breez, Wallet of Satoshi, Strike, BlueWallet |
 | `isValidLnAddress`, `isValidNodeAddress`, `isValidBolt11` | Input checks. A Lightning address host and every LNURL URL host must pass `isPublicHostname` (`utils/publicHost.ts`), the rule the server and the clip page share (Punycode TLDs accepted; IP literals, a trailing dot, `localhost`, `.local`, `.internal`, `home.arpa` refused) |
 | `decodeBolt11AmountMsat(bolt11)`, `decodeBolt11ExpiresAtMs(bolt11)` | Read the invoice amount (with `BigInt`) and expiry, so the app can check the invoice and know when it can no longer be paid |
-| `parseValueBlockFromNode(node)` | Parses `<podcast:value type="lightning">` and `<podcast:valueRecipient>` from parsed XML. A recipient record on the Boostagram key `7629169` is dropped: the Boostagram wins (also in `buildKeysendFallbackInfo`, for blocks stored before) |
+| `parseValueBlockFromNode(node)` | Parses `<podcast:value type="lightning">` and `<podcast:valueRecipient>` from parsed XML. A recipient record on the Boostagram key `7629169`, in any spelling a wallet reads as that number (`07629169`, `+7629169`, `0x746971`), is dropped: the Boostagram wins |
+| `zapCustomRecord(recipient)` | The record a payment carries, by the same rule. `canOneTapKeysend`, `buildKeysendFallbackInfo` and the Zap sheet's manual-record text read records only through it, so a block stored before the rule is held to it too |
 | `parseValueBlockFromPodcastIndexJson(value)` | Parses the Podcast Index `value` object |
 | `resolveEffectiveValueBlock(episodeValue, podcastValue)` | The episode block wins when it has recipients |
 | `calculateValueSplits(valueBlock, totalSats)` | Fee recipients first, then the rest by split, rounded with the largest-remainder method so the parts add up to `totalSats` |
@@ -29,7 +30,7 @@ Product rule (ADR-019): a hand-off to a wallet is never taken as payment. A reci
 | `requestLnurlPayInvoice(lnAddress, sats, comment, signal)` | HTTPS-only LNURL-pay (LUD-06, LUD-12, LUD-16, LUD-21). Checks `minSendable` / `maxSendable` and the returned invoice amount. Keeps the `verify` URL only when it is a safe public HTTPS URL. |
 | `isLnurlVerifySettled(body)`, `checkLnurlPaymentSettled(verifyUrl, signal)` | LUD-21 check, 8 s timeout. Only a literal `settled: true` without an error status counts. |
 | `buildWalletDeepLink(scheme, bolt11)` | Wallet URL for the chosen app |
-| `canOneTapKeysend(recipient)` | True only for a `node` recipient without `customKey` / `customValue`. A deep link cannot carry TLV records, so on a shared node the node owner would get the sats. |
+| `canOneTapKeysend(recipient)` | True only for a `node` recipient without a `zapCustomRecord`. A deep link cannot carry TLV records, so on a shared node the node owner would get the sats. |
 | `buildKeysendFallbackInfo(...)` | Node pubkey, amount and boostagram TLV for manual keysend |
 | `formatSats(sats)` | Display helper |
 

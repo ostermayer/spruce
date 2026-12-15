@@ -85,10 +85,12 @@ import {
   mergeRefreshedQueue,
   NextEpisodeInput,
   QueuePlacements,
+  keptQueueFor,
   resolveNextEpisode,
   returnPassedPins,
 } from '../playback/queueSelection';
 import {
+  correctLoadedStart,
   correctSkipIntroStart,
   flushedProgress,
   holdAfterStatus,
@@ -98,6 +100,7 @@ import {
   reachesSkipOutro,
   resolveResumePositionMs,
   resolveStartPositionMs,
+  startCheckFor,
 } from '../playback/startPosition';
 import {
   APP_SEEK_LANDING_LIMIT_MS,
@@ -1844,7 +1847,9 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
   });
 
   it('tracks the media variant switch as a pending play', () => {
-    assert.ok(storeSrc.includes('trackPendingPlay(episodeId, switchCurrentEpisodeMediaVariant)'));
+    assert.ok(
+      storeSrc.includes('trackPendingPlay(episodeId, () => switchCurrentEpisodeMediaVariant(expectedEpisodeId))')
+    );
   });
 
   it('lets a later tap or a listener action win over a Notes play', () => {
@@ -2230,11 +2235,12 @@ describe('store wiring for round 8 (I24, I26, I27)', () => {
 
   it('seeks a paused current episode and reloads only a cleared player (I27)', () => {
     const notePlay = sliceFrom(notesSrc, 'async function playNoteEpisode(', 900);
-    const seekRule = 'if (isCurrent && startMs !== undefined && canSeekCurrentInPlace(episodeId))';
+    const seekRule = 'if (isCurrent && canSeekCurrentInPlace(episodeId)) {';
     assert.ok(notePlay.includes(seekRule));
+    assert.ok(notePlay.includes('return seekCurrentNoteEpisode(episodeId, startMs, clipEndMs);'));
     assert.equal(notePlay.includes('live.isPlaying'), false);
-    const seek = sliceFrom(notesSrc, 'async function seekCurrentNoteEpisode(', 1400);
-    const resume = 'playback.isPlaying) await store.togglePlayPause();';
+    const seek = sliceFrom(notesSrc, 'async function seekCurrentNoteEpisode(', 1600);
+    const resume = 'playback.isPlaying) await store.resumeAtPosition();';
     assert.ok(seek.includes(`if (!usePineStore.getState().${resume}`));
     const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
     assert.ok(variant.includes('if (playerHoldsLiveItem(episode.id, false)) return null;'));
@@ -3943,6 +3949,47 @@ describe('start position (E46, E58)', () => {
     assert.equal(correctSkipIntroStart(30_000, 20_000), 0);
     assert.equal(correctSkipIntroStart(30_000, 10 * MIN), null);
     assert.equal(correctSkipIntroStart(30_000, 0), null);
+  });
+
+  it('checks a shared time on a feed with no duration once the real one loads', () => {
+    const undated = { isPlayed: false, positionMs: 90_000, durationMs: 0 };
+    const linkAt = 86_399_000;
+    const start = resolveStartPositionMs({ episode: undated, explicitStartMs: linkAt, skipIntroSeconds: 0 });
+    const check = startCheckFor({ start, explicitStartMs: linkAt, episode: undated });
+    assert.ok(check, 'a time with no known end is checked');
+    assert.equal(correctLoadedStart(check!, 30 * MIN), 90_000, 'past the end: the saved place');
+    assert.equal(correctLoadedStart(check!, 0), null, 'still no duration: nothing to say');
+    const inside = startCheckFor({
+      start: { startMs: 600_000, skipIntroApplied: false },
+      explicitStartMs: 600_000,
+      episode: undated,
+    });
+    assert.equal(correctLoadedStart(inside!, 30 * MIN), null, 'a time inside the episode stays');
+    const savedPastEnd = startCheckFor({ start, explicitStartMs: linkAt, episode: { ...undated, positionMs: 40 * MIN } });
+    assert.equal(correctLoadedStart(savedPastEnd!, 30 * MIN), 0);
+    const known = { ...undated, durationMs: 30 * MIN };
+    assert.equal(
+      startCheckFor({ start: { startMs: 600_000, skipIntroApplied: false }, explicitStartMs: 600_000, episode: known }),
+      null,
+      'a known duration was checked before the load'
+    );
+    const intro = resolveStartPositionMs({ episode: { ...undated, positionMs: 0 }, skipIntroSeconds: 30 });
+    const introCheck = startCheckFor({ start: intro, episode: undated });
+    assert.equal(correctLoadedStart(introCheck!, 20_000), 0, 'Skip Intro keeps its own rule');
+    assert.equal(correctLoadedStart(introCheck!, 10 * MIN), null);
+  });
+
+  it('keeps the queue when a note or link plays an episode that is already in it', () => {
+    const live = { currentEpisodeId: 'a', queueEpisodeIds: ['a', 'b', 'c'], activePlaylistId: 'pl' };
+    const kept = { playlistId: 'pl', queueIds: ['a', 'b', 'c'], keepQueueEdits: true };
+    assert.deepEqual(keptQueueFor(live, 'b'), kept);
+    assert.deepEqual(keptQueueFor(live, 'a'), kept);
+    assert.deepEqual(keptQueueFor(live, 'z'), {}, 'an episode outside the queue starts its show queue');
+    assert.deepEqual(keptQueueFor({ ...live, currentEpisodeId: 'z' }, 'z'), {
+      playlistId: 'pl',
+      queueIds: ['a', 'b', 'c'],
+      keepQueueEdits: true,
+    });
   });
 });
 

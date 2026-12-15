@@ -16,6 +16,7 @@ import {
   findPodcastByFeedUrl,
   parseOpenEpisodeUrl,
   resolveLinkStartMs,
+  runLinkedEpisodePlay,
 } from '../navigation/openEpisodeLink';
 import { restoredEpisodeGuid } from '../notes/archiveIdentity';
 import { isPublicHostname } from '../utils/publicHost';
@@ -130,6 +131,7 @@ describe('shareClipLink builder and privacy rules', () => {
       {
         ...base,
         note: { ...base.note, mediaUrl: 'http://cdn.example.com/insecure.mp3' },
+        episode: { ...base.episode!, mediaUrl: 'http://cdn.example.com/insecure.mp3' },
       },
       {
         ...base,
@@ -197,6 +199,7 @@ describe('shareClipLink builder and privacy rules', () => {
         episodeTitle: 'Long Episode '.repeat(25),
         podcastTitle: 'Long Show '.repeat(25),
       },
+      episode: { ...makePublicInput().episode!, mediaUrl: `https://cdn.example.com/${'episode-'.repeat(70)}audio.mp3` },
     });
     const url = buildShareClipUrl(longInput);
     assert.ok(url);
@@ -308,9 +311,10 @@ describe('openEpisodeLink URL parsing and library matching', () => {
       { id: 'p2', feedUrl: 'https://feeds.example.com/other.xml' },
     ];
     assert.equal(
-      findPodcastByFeedUrl(podcasts, 'http://FEEDS.EXAMPLE.COM/show')?.id,
+      findPodcastByFeedUrl(podcasts, 'https://FEEDS.EXAMPLE.COM/show/')?.id,
       'p1'
     );
+    assert.equal(findPodcastByFeedUrl(podcasts, 'http://feeds.example.com/show/'), undefined);
     assert.equal(
       findPodcastByFeedUrl(podcasts, 'https://feeds.example.com/show?token=secret'),
       undefined
@@ -415,6 +419,74 @@ describe('shareClipLink review fixes', () => {
   });
 });
 
+describe('shareClipLink round 2 fixes', () => {
+  it('refuses a media path that does not decode, as no one knows what a server reads there', () => {
+    const base = makePublicInput();
+    for (const mediaUrl of [
+      'https://cdn.example.com/p%72ivate/100%_ep.mp3',
+      'https://spruceapp.fm/api/notes%2Farchive/100%_ep.mp3',
+    ]) {
+      const input = { ...base, note: { ...base.note, mediaUrl }, episode: { ...base.episode!, mediaUrl } };
+      assert.equal(canShareClipLink(input), false, mediaUrl);
+    }
+  });
+
+  it('refuses a GUID that carries a token, such as an item link taken as the GUID', () => {
+    const base = makePublicInput();
+    for (const guid of [
+      'https://show.example.com/episodes/42?token=sample',
+      'https://show.example.com/episodes/42?%74oken=sample',
+      'https://member:pw@show.example.com/episodes/42',
+      'ep-42?X-Amz-Signature=abc',
+    ]) {
+      const input = { ...base, note: { ...base.note, episodeGuid: guid }, episode: { ...base.episode!, guid } };
+      assert.equal(buildShareClipUrl(input), null, guid);
+    }
+    const plainLink = 'https://show.example.com/episodes/42?utm_source=rss';
+    const ok = buildShareClipUrl({
+      ...base,
+      note: { ...base.note, episodeGuid: plainLink },
+      episode: { ...base.episode!, guid: plainLink },
+    });
+    assert.equal(decodeFragmentJson(ok!).g, plainLink);
+  });
+
+  it('uses the refreshed library episode\'s audio and titles, and refuses audio it made private', () => {
+    const base = makePublicInput();
+    const fresh: ShareClipEligibilityInput = {
+      ...base,
+      note: { ...base.note, episodeTitle: 'Ep 42: Calm Sofware (typo)', podcastTitle: 'Craft (old)' },
+      podcast: { ...base.podcast!, title: 'The Craft Podcast' },
+      episode: { ...base.episode!, title: 'Episode 42: Calm Software', mediaUrl: 'https://cdn.example.com/audio/ep42-v2.mp3' },
+    };
+    const decoded = decodeFragmentJson(buildShareClipUrl(fresh)!);
+    assert.equal(decoded.a, 'https://cdn.example.com/audio/ep42-v2.mp3');
+    assert.equal(decoded.t, 'Episode 42: Calm Software');
+    assert.equal(decoded.p, 'The Craft Podcast');
+    assert.match(buildShareClipMessage(fresh)!, /^The Craft Podcast — Episode 42: Calm Software \(12:34–13:19\)/);
+
+    for (const mediaUrl of ['https://cdn.example.com/private/ep42.mp3', 'https://cdn.example.com/ep42.mp3?X-Amz-Signature=abc']) {
+      const restricted = { ...fresh, episode: { ...fresh.episode!, mediaUrl } };
+      assert.equal(canShareClipLink(restricted), false, mediaUrl);
+    }
+  });
+
+  it('builds the message from the same own-library context as the link', () => {
+    const base = makePublicInput();
+    const otherShow: ShareClipEligibilityInput = {
+      ...base,
+      note: { ...base.note, durationSec: 0 },
+      podcast: { feedUrl: 'https://feeds.other.example/syndicated.xml', isImportedMedia: false, settings: {} },
+      episode: { ...base.episode!, podcastId: 'pod_other', guid: '1', durationMs: 700_000 },
+    };
+    const url = buildShareClipUrl(otherShow);
+    assert.ok(url);
+    const message = buildShareClipMessage(otherShow);
+    assert.ok(message?.includes('(12:34–13:19)'), String(message));
+    assert.ok(message?.endsWith(url!));
+  });
+});
+
 describe('one public-hostname rule with the server and the clip page', () => {
   it('decides every shared hostname case as the server does', () => {
     for (const [host, expected] of SHARED_PUBLIC_HOST_CASES) {
@@ -492,13 +564,11 @@ describe('open-episode links open the episode only', () => {
     assert.equal(fs.existsSync(path.join(root, 'src/engine/navigation/openZapRequest.ts')), false);
     const flow = read('src/engine/navigation/openEpisodeFlow.ts');
     assert.doesNotMatch(withoutComments(flow), /zap/i);
-    const play = flow.slice(flow.indexOf('async function playLinkedEpisode('));
-    const navigate = play.indexOf("router.navigate('/player')");
-    assert.ok(navigate > 0, 'the link opens the player with no params');
-    assert.ok(play.indexOf('if (!isPlayIntentCurrent(tap.intent)) return') < play.indexOf('playLibraryEpisodeAt('));
-    const dropped = play.indexOf('if (!played) return');
-    assert.ok(dropped > play.indexOf('await playing'), 'a dropped play opens nothing');
-    assert.ok(dropped < navigate);
+    // The order (intent check, play, release, open only once played) is tested on its own.
+    const play = bodyOf(flow, 'async function playLinkedEpisode(');
+    assert.match(play, /runLinkedEpisodePlay\(/);
+    assert.match(play, /tapIsCurrent: \(\) => isPlayIntentCurrent\(tap\.intent\)/);
+    assert.match(play, /openPlayer: \(\) => router\.navigate\('\/player'\)/, 'the link opens the player with no params');
 
     const player = read('src/app/player.tsx');
     assert.doesNotMatch(player, /useLocalSearchParams<\{[^}]*zap/);
@@ -512,5 +582,158 @@ describe('open-episode links open the episode only', () => {
     const confirm = withoutComments(flow.slice(flow.indexOf('function confirmSubscribeAndPlay(')));
     assert.match(confirm, /Subscribe & Play/);
     assert.doesNotMatch(confirm, /zap/i);
+  });
+});
+
+/** The body of the function or method that starts at `signature`, braces matched. */
+function bodyOf(source: string, signature: string): string {
+  const at = source.indexOf(signature);
+  assert.ok(at !== -1, `${signature} must exist`);
+  const open = source.indexOf('{', at + signature.length - 1);
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    if (source[i] === '}') depth -= 1;
+    if (depth === 0) return source.slice(at, i + 1);
+  }
+  throw new Error(`${signature} has no end`);
+}
+
+function deferredValue<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+describe('open-episode links round 2', () => {
+  it('opens only the subscription at the exact feed address, or asks to subscribe', () => {
+    const podcasts = [{ id: 'cleartext', feedUrl: 'http://feeds.example.com/show/' }];
+    assert.equal(findPodcastByFeedUrl(podcasts, 'https://feeds.example.com/show'), undefined);
+    assert.equal(findPodcastByFeedUrl(podcasts, 'https://feeds.example.com/show/'), undefined);
+    const exact = [{ id: 'exact', feedUrl: 'https://feeds.example.com/show/' }];
+    assert.equal(findPodcastByFeedUrl(exact, 'https://FEEDS.example.com/show/')?.id, 'exact');
+    assert.equal(findPodcastByFeedUrl(exact, 'https://feeds.example.com/show'), undefined);
+  });
+
+  function linkHarness(options: { episode?: { id: string; durationMs: number }; liveDurationMs?: number } = {}) {
+    const calls = { played: [] as (number | undefined)[], released: 0, notFound: 0, opened: 0, refreshed: 0 };
+    const state = { tapCurrent: true, episode: options.episode as { id: string; durationMs: number } | undefined };
+    const refresh = deferredValue<void>();
+    const play = deferredValue<boolean>();
+    const deps = {
+      findEpisode: () => state.episode,
+      refreshFeed: () => {
+        calls.refreshed += 1;
+        return refresh.promise;
+      },
+      tapIsCurrent: () => state.tapCurrent,
+      liveDurationMs: () => options.liveDurationMs ?? 0,
+      play: (_id: string, startMs: number | undefined) => {
+        calls.played.push(startMs);
+        return play.promise;
+      },
+      releaseTap: () => {
+        calls.released += 1;
+      },
+      alertNotFound: () => {
+        calls.notFound += 1;
+      },
+      openPlayer: () => {
+        calls.opened += 1;
+      },
+    };
+    return { calls, state, refresh, play, deps };
+  }
+
+  it('drops a link the listener replaced while the feed refreshed', async () => {
+    const h = linkHarness();
+    const run = runLinkedEpisodePlay({ startSec: 754 }, true, h.deps);
+    h.state.tapCurrent = false;
+    h.state.episode = { id: 'ep', durationMs: 3_600_000 };
+    h.refresh.resolve();
+    h.play.resolve(true);
+    await run;
+    assert.equal(h.calls.refreshed, 1);
+    assert.deepEqual(h.calls.played, []);
+    assert.equal(h.calls.notFound, 0);
+  });
+
+  it('says the episode is gone only while the link still counts', async () => {
+    const h = linkHarness();
+    const run = runLinkedEpisodePlay({ startSec: 0 }, true, h.deps);
+    h.refresh.resolve();
+    await run;
+    assert.equal(h.calls.notFound, 1);
+  });
+
+  it('opens the player only once the play started and was not dropped', async () => {
+    const dropped = linkHarness({ episode: { id: 'ep', durationMs: 3_600_000 } });
+    const run = runLinkedEpisodePlay({ startSec: 754 }, false, dropped.deps);
+    await Promise.resolve();
+    assert.equal(dropped.calls.released, 1, 'the tap lets go once its play started');
+    dropped.play.resolve(false);
+    await run;
+    assert.equal(dropped.calls.opened, 0);
+    assert.deepEqual(dropped.calls.played, [754_000]);
+
+    const played = linkHarness({ episode: { id: 'ep', durationMs: 3_600_000 } });
+    const ok = runLinkedEpisodePlay({ startSec: 754 }, false, played.deps);
+    played.play.resolve(true);
+    await ok;
+    assert.equal(played.calls.opened, 1);
+  });
+
+  it('judges the shared time by the player\'s duration when the feed gives none', async () => {
+    const h = linkHarness({ episode: { id: 'ep', durationMs: 0 }, liveDurationMs: 1_800_000 });
+    const run = runLinkedEpisodePlay({ startSec: 86_399 }, false, h.deps);
+    h.play.resolve(true);
+    await run;
+    assert.deepEqual(h.calls.played, [undefined], 'a time past the end never finishes the episode');
+  });
+
+  const root = path.resolve(__dirname, '../../..');
+  const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+  const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+
+  it('keeps the queue for a queued episode and plays the current one on in place', () => {
+    const play = bodyOf(notesSrc, 'async function playNoteEpisode(');
+    assert.match(play, /const sameQueue = keptQueueFor\(live, episodeId\);/);
+    assert.match(play, /\.\.\.sameQueue,/);
+    const inPlace = play.indexOf('if (isCurrent && canSeekCurrentInPlace(episodeId)) {');
+    assert.ok(inPlace !== -1 && inPlace < play.indexOf('store.playEpisode('));
+    assert.match(play, /if \(startMs === undefined\) return resumeCurrentNoteEpisode\(\);/);
+  });
+
+  it('starts a note\'s or link\'s time exactly there, with no Resume-Back', () => {
+    const seek = bodyOf(notesSrc, 'async function seekCurrentNoteEpisode(');
+    assert.match(seek, /if \(!usePineStore\.getState\(\)\.playback\.isPlaying\) await store\.resumeAtPosition\(\);/);
+    assert.doesNotMatch(seek, /togglePlayPause/);
+    const resume = bodyOf(storeSrc, 'resumeAtPosition: async () =>');
+    const cleared = resume.indexOf('pausedAtMs = null;');
+    assert.ok(cleared !== -1 && cleared < resume.indexOf('await get().togglePlayPause();'));
+  });
+
+  it('switches the media variant only of the episode a Watch Video tap was made on', () => {
+    const wrapper = bodyOf(storeSrc, 'store.switchCurrentEpisodeMediaVariant = (expectedEpisodeId) =>');
+    assert.match(wrapper, /expectedEpisodeId !== undefined && episodeId !== expectedEpisodeId/);
+    const action = bodyOf(storeSrc, 'switchCurrentEpisodeMediaVariant: async (expectedEpisodeId) =>');
+    assert.match(action, /if \(!epId \|\| \(expectedEpisodeId !== undefined && epId !== expectedEpisodeId\)\) return null;/);
+    assert.match(action, /if \(nextUsingAlternate && !hasNativeAlternateMedia\(episode\)\) return null;/);
+    const player = fs.readFileSync(path.join(root, 'src/app/player.tsx'), 'utf8');
+    assert.match(player, /onSwitchRssVideo: switchMediaVariant,/);
+    assert.match(player, /const handleSwitchMediaVariant = useCallback\(\(\) => switchMediaVariant\(\), \[switchMediaVariant\]\);/);
+  });
+
+  it('checks a start chosen without a known duration once the real one loads', () => {
+    const play = bodyOf(storeSrc, 'playEpisode: async (episodeId, options) =>');
+    assert.match(
+      play,
+      /startCheckFor\(\{\s*start: startPosition,\s*explicitStartMs: options\?\.startPositionMs,\s*episode,?\s*\}\)/
+    );
+    const status = storeSrc.indexOf('loadStartCheck?.gen === status.generation && status.durationMs > 0');
+    assert.ok(status !== -1);
+    assert.ok(storeSrc.indexOf('correctLoadedStart(', status) !== -1);
   });
 });

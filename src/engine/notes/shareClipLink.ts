@@ -7,6 +7,7 @@
 import { Episode, Podcast } from '../../models/types';
 import { classifyFeedPrivacy, FeedAuthSettings } from '../discovery/feedPrivacy';
 import { isFeedEpisodeGuid } from '../parser/episodeGuid';
+import { identifierCarriesToken, revealsMediaAccess } from '../utils/mediaAccess';
 import { isPublicHostname } from '../utils/publicHost';
 import {
   isValidLnAddress,
@@ -39,18 +40,6 @@ const MIN_TRIMMED_TITLE_CHARS = 24;
 
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
-const PRIVATE_MEDIA_HOSTS = ['patreon.com', 'memberful.com', 'supercast.com', 'supportingcast.fm'];
-/** Query keys that carry a subscriber's access (signed CDN links, tokens), read decoded. */
-const PRIVATE_MEDIA_QUERY_KEYS = new Set([
-  'token', 'auth', 'secret', 'key', 'pass', 'password', 'apikey', 'api_key', 'sig',
-  'signature', 'hmac', 'hash', 'expires', 'access_token', 'jwt', 'session', 'credential',
-  'x-amz-signature', 'x-amz-credential', 'x-amz-security-token', 'x-goog-signature',
-  'x-goog-credential', 'policy', 'key-pair-id',
-]);
-const PRIVATE_PATH_SEGMENT = 'private';
-const SPRUCE_HOST = 'spruceapp.fm';
-/** Spruce's own Notes and Archive addresses (an Archive copy's audio) never go in a link. */
-const SPRUCE_NOTES_API_PATH = '/api/notes/';
 const ARCHIVE_ID_PREFIX = 'archive:';
 const HIGH_SURROGATE_MIN = 0xd800;
 const HIGH_SURROGATE_MAX = 0xdbff;
@@ -88,11 +77,12 @@ export interface ShareClipEligibilityInput {
   >;
   clip: Pick<NoteAudioClip, 'startSec' | 'endSec'> &
     Partial<Pick<NoteAudioClip, 'quote' | 'title'>>;
-  podcast?: Pick<Podcast, 'feedUrl' | 'isImportedMedia' | 'valueBlock'> & {
-    settings?: FeedAuthSettings;
-  };
+  podcast?: Pick<Podcast, 'feedUrl' | 'isImportedMedia' | 'valueBlock'> &
+    Partial<Pick<Podcast, 'title'>> & {
+      settings?: FeedAuthSettings;
+    };
   episode?: Pick<Episode, 'id' | 'podcastId' | 'guid' | 'mediaUrl' | 'durationMs' | 'valueBlock'> &
-    Partial<Pick<Episode, 'pubDate'>>;
+    Partial<Pick<Episode, 'pubDate' | 'title'>>;
   /** True when the episode is in the listener's Archive (to catch copies aged off their feed). */
   isArchivedCopy?: boolean;
 }
@@ -142,38 +132,13 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return out;
 }
 
-const isOnDomain = (host: string, domain: string): boolean =>
-  host === domain || host.endsWith(`.${domain}`);
-
-/** The path as a server reads it (`%72` is `r`, `%2F` a slash), lowercased. */
-function decodedLowerPath(pathname: string): string {
-  try {
-    return decodeURIComponent(pathname).toLowerCase();
-  } catch {
-    return pathname.toLowerCase();
-  }
-}
-
-/** True when the address names a membership host, a private path, Spruce's own API, or a token. */
-function revealsMediaAccess(parsed: URL): boolean {
-  // The shared rule refuses a trailing dot, so `patreon.com.` never passes as another host.
-  if (!isPublicHostname(parsed.hostname)) return true;
-  const host = parsed.hostname.toLowerCase();
-  if (PRIVATE_MEDIA_HOSTS.some((d) => isOnDomain(host, d))) return true;
-  const path = decodedLowerPath(parsed.pathname);
-  if (path.split('/').includes(PRIVATE_PATH_SEGMENT)) return true;
-  if (isOnDomain(host, SPRUCE_HOST) && path.startsWith(SPRUCE_NOTES_API_PATH)) return true;
-  return [...parsed.searchParams.keys()].some((k) => PRIVATE_MEDIA_QUERY_KEYS.has(k.toLowerCase()));
-}
-
 function isPublicHttpsMediaUrl(raw: string | undefined, maxLen: number): boolean {
   if (!raw) return false;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > maxLen || CONTROL_CHAR_PATTERN.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
-    return !revealsMediaAccess(parsed);
+    return parsed.protocol === 'https:' && !revealsMediaAccess(parsed);
   } catch {
     return false;
   }
@@ -269,13 +234,16 @@ function resolveSharePayload(rawInput: ShareClipEligibilityInput): ShareClipPayl
 
   const feedUrl = (podcast?.feedUrl || note.feedUrl).trim();
   if (!isPublicHttpsFeedUrl(feedUrl, podcast?.settings)) return null;
-  const audioUrl = (note.mediaUrl || episode?.mediaUrl || '').trim();
+  // The note keeps the audio and titles of the day it was made; the library has the feed's now.
+  if (revealsStoredAccess(note.mediaUrl)) return null;
+  const audioUrl = (episode?.mediaUrl || note.mediaUrl || '').trim();
   if (!isPublicHttpsMediaUrl(audioUrl, MAX_AUDIO_URL_CHARS)) return null;
 
   const guid = note.episodeGuid.trim();
   if (!guid || guid.length > MAX_GUID_CHARS || CONTROL_CHAR_PATTERN.test(guid)) return null;
-  const episodeTitle = sanitizeLabel(note.episodeTitle, MAX_TITLE_CHARS);
-  const showTitle = sanitizeLabel(note.podcastTitle, MAX_SHOW_CHARS);
+  if (identifierCarriesToken(guid)) return null;
+  const episodeTitle = sanitizeLabel(episode?.title || note.episodeTitle, MAX_TITLE_CHARS);
+  const showTitle = sanitizeLabel(podcast?.title || note.podcastTitle, MAX_SHOW_CHARS);
   if (!episodeTitle || !showTitle) return null;
 
   const durationSec = resolveDurationSec(note.durationSec, episode?.durationMs);
@@ -300,6 +268,17 @@ function resolveSharePayload(rawInput: ShareClipEligibilityInput): ShareClipPayl
     payload.z = 1;
   }
   return payload;
+}
+
+/** True when the note's stored audio address carries access; it was a private episode's. */
+function revealsStoredAccess(mediaUrl: string | undefined): boolean {
+  const trimmed = mediaUrl?.trim();
+  if (!trimmed) return false;
+  try {
+    return revealsMediaAccess(new URL(trimmed));
+  } catch {
+    return true;
+  }
 }
 
 /** The Zap page finds recipients by the feed's own guid; a GUID Spruce made up finds nothing. */
@@ -353,21 +332,26 @@ export function canShareClipLink(input: ShareClipEligibilityInput): boolean {
   return buildShareClipUrl(input) !== null;
 }
 
-/** Builds `https://spruceapp.fm/clip#<base64url>` for a public clip, or null if disallowed. */
-export function buildShareClipUrl(input: ShareClipEligibilityInput): string | null {
+function buildShareClip(input: ShareClipEligibilityInput): { url: string; payload: ShareClipPayload } | null {
   const payload = resolveSharePayload(input);
   if (!payload) return null;
   const fragment = encodeWithinCap(payload);
-  return fragment ? `${SHARE_CLIP_BASE_URL}#${fragment}` : null;
+  return fragment ? { url: `${SHARE_CLIP_BASE_URL}#${fragment}`, payload } : null;
 }
 
-/** Builds the system share sheet text containing show/episode, clip range, and clip URL. */
+/** Builds `https://spruceapp.fm/clip#<base64url>` for a public clip, or null if disallowed. */
+export function buildShareClipUrl(input: ShareClipEligibilityInput): string | null {
+  return buildShareClip(input)?.url ?? null;
+}
+
+/**
+ * The system share sheet text: show, episode and clip range as the link has them, then the
+ * link. One payload makes both, so the text never names another show's titles or times.
+ */
 export function buildShareClipMessage(input: ShareClipEligibilityInput): string | null {
-  const url = buildShareClipUrl(input);
-  if (!url) return null;
-  const durationSec = resolveDurationSec(input.note.durationSec, input.episode?.durationMs);
-  const win = validateClipWindow(input.clip.startSec, input.clip.endSec, durationSec);
-  if (!win) return null;
-  const range = `${formatTimestampSec(win.startSec)}–${formatTimestampSec(win.endSec)}`;
-  return `${input.note.podcastTitle} — ${input.note.episodeTitle} (${range})\n${url}`;
+  const clip = buildShareClip(input);
+  if (!clip) return null;
+  const { payload, url } = clip;
+  const range = `${formatTimestampSec(payload.s)}–${formatTimestampSec(payload.e)}`;
+  return `${payload.p} — ${payload.t} (${range})\n${url}`;
 }

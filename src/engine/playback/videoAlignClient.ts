@@ -12,6 +12,7 @@ import { isRestoredCopy } from '../notes/archiveIdentity';
 import { isArchivePlaybackEpisode } from '../notes/archivePlayback';
 import { computeEpisodeKey, getNotesApiUrl, isPrivateEpisodeForNotes } from '../notes/notesModel';
 import { isFeedEpisodeGuid } from '../parser/episodeGuid';
+import { identifierCarriesToken, isPublicWebMediaUrl } from '../utils/mediaAccess';
 import { isPublicHostname } from '../utils/publicHost';
 import { isValidYoutubeVideoId } from './videoSources';
 import {
@@ -78,9 +79,11 @@ export type VideoAlignEligibility =
   | ({ allowed: true } & VideoAlignRequest)
   | { allowed: false };
 
-function hasPublicFeedHost(feedUrl: string): boolean {
+/** Only https: the server reads the feed, and a cleartext one could be rewritten on the way. */
+function isPublicHttpsFeed(feedUrl: string): boolean {
   try {
-    return isPublicHostname(new URL(feedUrl).hostname);
+    const parsed = new URL(feedUrl);
+    return parsed.protocol === 'https:' && isPublicHostname(parsed.hostname);
   } catch {
     return false;
   }
@@ -95,7 +98,9 @@ function isPrivateForAlignment(
     return true;
   }
   const feedUrl = podcast.feedUrl.trim();
-  if (!hasPublicFeedHost(feedUrl)) return true;
+  if (!isPublicHttpsFeed(feedUrl)) return true;
+  // Signed, member-only and local-network audio marks a private episode, whatever its feed.
+  if (episode.mediaUrl?.trim() && !isPublicWebMediaUrl(episode.mediaUrl)) return true;
   return isPrivateEpisodeForNotes({
     feedUrl,
     mediaUrl: episode.mediaUrl,
@@ -107,14 +112,15 @@ function isPrivateForAlignment(
 
 /**
  * Strict privacy gate for `POST /api/notes/video/align`: only a public episode of a public
- * feed on the internet, with its feed's own guid (the server finds the item by it), may
+ * https feed on the internet, with its feed's own guid (the server finds the item by it), may
  * query the server. Private, authenticated, local-network and imported episodes, Archive
- * copies and token-carrying audio never leave the device.
+ * copies, signed or token-carrying audio and token-carrying GUIDs never leave the device.
  */
 export function canRequestVideoAlignment(input: VideoAlignEligibilityInput): VideoAlignEligibility {
   const { episode, podcast, videoId } = input;
   if (!episode || !podcast || isPrivateForAlignment(episode, podcast)) return { allowed: false };
-  if (!isFeedEpisodeGuid(episode)) return { allowed: false };
+  // A GUID taken from an item link can carry that link's token: it never leaves the device.
+  if (!isFeedEpisodeGuid(episode) || identifierCarriesToken(episode.guid)) return { allowed: false };
   if (videoId != null && !isValidYoutubeVideoId(videoId)) return { allowed: false };
   const feedUrl = podcast.feedUrl.trim();
   const guid = episode.guid.trim();

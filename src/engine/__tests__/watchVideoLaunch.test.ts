@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { VideoAlignRequest } from '../playback/videoAlignClient';
+import { VideoLookupAnswer, WatchVideoPlan } from '../playback/videoLookup';
+import { youtubeVideoSource } from '../playback/videoSources';
+import { nudgeVideoLaunchTiming } from '../playback/videoTimeMap';
+import {
+  createLaunchClaims,
+  FINDING_VIDEO_NOTICE,
+  openExternalVideo,
+  PendingExternalLaunch,
+  runWatchVideoTap,
+  WatchVideoLaunchDeps,
+  WatchVideoNotice,
+  WatchVideoTap,
+} from '../playback/watchVideoLaunch';
+
+const YT_ID = 'dQw4w9WgXcQ';
+const youtube = youtubeVideoSource(YT_ID)!;
+const request: VideoAlignRequest = { episodeKey: 'a'.repeat(64), feedUrl: 'https://f.example.com/rss', guid: 'g' };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+/** A fake store and player screen: what the tap reads and every call it makes. */
+function harness(startEpisodeId = 'A') {
+  const store = { current: startEpisodeId as string | null, listenerPlays: 0, loading: false, positionSec: 400 };
+  const calls = {
+    paused: 0,
+    opened: [] as string[],
+    switched: [] as string[],
+    hud: [] as string[],
+    notices: [] as WatchVideoNotice[],
+    remembered: [] as (PendingExternalLaunch | null)[],
+    scheduled: [] as (() => void)[],
+  };
+  const claims = createLaunchClaims({
+    currentEpisodeId: () => store.current,
+    listenerPlays: () => store.listenerPlays,
+    isPlayLoading: () => store.loading,
+  });
+  const lookupAnswer = deferred<VideoLookupAnswer>();
+  const depsFor = (episodeId: string, openUrl?: (url: string) => Promise<void>): WatchVideoLaunchDeps => {
+    const ticket = claims.begin(episodeId);
+    return {
+      holds: () => claims.holds(ticket),
+      switchRssVideo: async (id) => {
+        calls.switched.push(id);
+      },
+      lookup: () => lookupAnswer.promise,
+      loadShowOffset: async () => 0,
+      audioPositionSec: () => store.positionSec,
+      pausePlayback: () => {
+        calls.paused += 1;
+      },
+      openUrl:
+        openUrl ??
+        (async (url) => {
+          calls.opened.push(url);
+        }),
+      showHud: (message) => calls.hud.push(message),
+      notify: (notice) => calls.notices.push(notice),
+      remember: (launch) => calls.remembered.push(launch),
+      scheduleNotice: (show) => {
+        calls.scheduled.push(show);
+        return () => {
+          calls.scheduled = calls.scheduled.filter((s) => s !== show);
+        };
+      },
+    };
+  };
+  return { store, calls, claims, lookupAnswer, depsFor };
+}
+
+const discoverTap = (episodeId = 'A'): WatchVideoTap => ({
+  plan: { kind: 'discover', fallback: null },
+  request,
+  episodeId,
+  podcastId: 'pod',
+  chapters: [],
+});
+const found: VideoLookupAnswer = { videoId: YT_ID, offsets: [], youtubeChapters: [], retryLater: false };
+
+describe('Watch Video launch: a waiting tap never touches a newer episode', () => {
+  it('opens the found video for the episode that is still playing', async () => {
+    const h = harness();
+    const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.equal(h.calls.paused, 1);
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID}?t=397`]);
+  });
+
+  it('drops the tap while another episode loads, as its pause would cancel that load', async () => {
+    const h = harness();
+    const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
+    // B loads (an advance, or a play whose count the test leaves alone); A stays current until B commits.
+    h.store.loading = true;
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.equal(h.calls.paused, 0, 'the pause would cancel B');
+    assert.deepEqual(h.calls.opened, []);
+  });
+
+  it('drops the tap after any play the listener started, even of the same episode', async () => {
+    const h = harness();
+    const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
+    h.store.listenerPlays += 1;
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.equal(h.calls.paused, 0);
+  });
+
+  it('drops the tap when the episode changed, or a newer tap or screen change ended it', async () => {
+    for (const change of ['episode', 'newer tap', 'invalidate'] as const) {
+      const h = harness();
+      const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
+      if (change === 'episode') h.store.current = 'B';
+      if (change === 'newer tap') h.claims.begin('A');
+      if (change === 'invalidate') h.claims.invalidate();
+      h.lookupAnswer.resolve(found);
+      await run;
+      assert.equal(h.calls.paused, 0, change);
+      assert.deepEqual(h.calls.notices, [], change);
+    }
+  });
+
+  it('never switches the stream of an episode the menu was not opened on', async () => {
+    const rssTap: WatchVideoTap = { ...discoverTap(), plan: { kind: 'rss_video' } };
+    const h = harness();
+    const deps = h.depsFor('A');
+    h.store.current = 'B'; // A finished and B started during the menu's delay
+    await runWatchVideoTap(rssTap, deps);
+    assert.deepEqual(h.calls.switched, []);
+
+    const same = harness();
+    await runWatchVideoTap(rssTap, same.depsFor('A'));
+    assert.deepEqual(same.calls.switched, ['A'], 'the store gets the episode to check it again');
+  });
+
+  it('shows "Finding video" only while the tap still holds', async () => {
+    const h = harness();
+    const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
+    assert.equal(h.calls.scheduled.length, 1);
+    h.store.current = 'B';
+    h.calls.scheduled[0]();
+    assert.deepEqual(h.calls.hud, []);
+    h.store.current = 'A';
+    h.calls.scheduled[0]();
+    assert.deepEqual(h.calls.hud, [FINDING_VIDEO_NOTICE]);
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.equal(h.calls.scheduled.length, 0, 'the notice is cancelled once the answer is in');
+  });
+
+  it('says why nothing opened only while the tap holds', async () => {
+    const retry: VideoLookupAnswer = { offsets: [], youtubeChapters: [], retryLater: true };
+    const h = harness();
+    const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
+    h.lookupAnswer.resolve(retry);
+    await run;
+    assert.deepEqual(h.calls.notices, ['retry']);
+
+    const moved = harness();
+    const stale = runWatchVideoTap(discoverTap(), moved.depsFor('A'));
+    moved.store.current = 'B';
+    moved.lookupAnswer.resolve(retry);
+    await stale;
+    assert.deepEqual(moved.calls.notices, [], 'no alert about A over B');
+  });
+
+  it('checks the claim again after the stored offsets load, right before the pause', async () => {
+    const h = harness();
+    const offset = deferred<number>();
+    const deps = { ...h.depsFor('A'), loadShowOffset: () => offset.promise };
+    const run = runWatchVideoTap(discoverTap(), deps);
+    h.lookupAnswer.resolve(found);
+    await new Promise((r) => setImmediate(r));
+    h.store.current = 'B';
+    offset.resolve(0);
+    await run;
+    assert.equal(h.calls.paused, 0);
+  });
+
+  it('forgets the launch and says so when no app opens the video', async () => {
+    const h = harness();
+    const deps = h.depsFor('A', async () => {
+      throw new Error('no app');
+    });
+    const run = runWatchVideoTap(discoverTap(), deps);
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.equal(h.calls.remembered.at(-1), null);
+    assert.deepEqual(h.calls.notices, ['open_failed']);
+  });
+});
+
+describe('Watch Video launch: Reopen nudges the original launch', () => {
+  it('reopens at the first launch\'s audio second plus the nudge, wherever the audio is now', async () => {
+    const h = harness();
+    const offsets = [
+      { audioStartSec: 0, videoStartSec: 0 },
+      { audioStartSec: 345, videoStartSec: 300 },
+    ];
+    const plan: WatchVideoPlan = { kind: 'youtube', source: youtube };
+    const run = runWatchVideoTap({ ...discoverTap(), plan }, h.depsFor('A'));
+    h.lookupAnswer.resolve({ videoId: YT_ID, offsets, youtubeChapters: [], retryLater: false });
+    await run;
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID}?t=352`]);
+    const launch = h.calls.remembered.at(-1)!;
+    assert.equal(launch.audioPositionSec, 400);
+
+    h.store.positionSec = 450; // the listener played on in Spruce before Reopen
+    const nudged = { ...launch, timing: nudgeVideoLaunchTiming(launch.timing, 'video_ahead') };
+    await openExternalVideo(nudged, h.depsFor('A'));
+    assert.equal(h.calls.opened.at(-1), `https://youtu.be/${YT_ID}?t=342`);
+    assert.equal(h.calls.remembered.at(-1)?.audioPositionSec, 400);
+  });
+
+  it('reopens nothing once another episode plays', async () => {
+    const h = harness();
+    const launch: PendingExternalLaunch = {
+      episodeId: 'A',
+      podcastId: 'pod',
+      source: youtube,
+      timing: { chapterOffsets: [], nudgeSec: 0, savesShowOffset: true },
+      audioPositionSec: 400,
+    };
+    h.store.current = 'B';
+    await openExternalVideo(launch, h.depsFor('A'));
+    assert.equal(h.calls.paused, 0);
+  });
+});
+
+describe('Watch Video hook wiring', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const hookSrc = fs.readFileSync(path.join(root, 'src/components/useWatchVideoAction.ts'), 'utf8');
+
+  it('runs taps and Reopen through the tested launch rules, with one claim per tap', () => {
+    assert.match(hookSrc, /runWatchVideoTap\(/);
+    assert.match(hookSrc, /openExternalVideo\(/);
+    assert.match(hookSrc, /createLaunchClaims\(/);
+    assert.match(hookSrc, /holds: \(\) => claims\.holds\(ticket\)/);
+  });
+});

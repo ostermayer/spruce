@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import { describe, it } from 'node:test';
 import { deriveFallbackGuid } from '../parser/feedParser';
 import { computeEpisodeKey } from '../notes/notesModel';
@@ -158,6 +156,66 @@ describe('Watch Video server lookup: device cache', () => {
     const restored = parseStoredVideoAlignCache(JSON.parse(JSON.stringify(state.saved)));
     assert.equal(Object.values(restored)[0]?.videoId, YT_ID);
   });
+
+  it('never keeps the server\'s pending miss; keeps its definite miss for a day', async () => {
+    const answers = [{ available: false, pending: true }, { available: false }];
+    let served = 0;
+    const state = { now: Date.UTC(2026, 11, 14), saved: {} as VideoAlignCacheMap };
+    const lookup = createVideoLookup({
+      loadCache: async () => state.saved,
+      saveCache: async (cache) => {
+        state.saved = cache;
+      },
+      fetchAlignment: (request) =>
+        fetchVideoAlignment({ ...request, fetchImpl: fetchReturning(answers[Math.min(served++, 1)]) }),
+      now: () => state.now,
+    });
+    const request = allowedRequest();
+    assert.equal((await lookup.lookup(request)).retryLater, true);
+    assert.deepEqual(state.saved, {}, 'a pending miss is never kept');
+    assert.equal(lookup.hasFreshMiss(request.episodeKey), false, 'the menu item stays');
+    assert.equal((await lookup.lookup(request)).retryLater, false);
+    assert.equal(lookup.hasFreshMiss(request.episodeKey), true);
+    state.now += NEGATIVE_ALIGN_TTL_MS - 1;
+    await lookup.lookup(request);
+    assert.equal(served, 2, 'a definite miss is answered on the device for a day');
+  });
+});
+
+describe('Watch Video server lookup: round 2 privacy gate', () => {
+  it('asks nothing for a cleartext feed', () => {
+    const feedUrl = 'http://feeds.example.com/public.xml';
+    assert.equal(canRequestVideoAlignment({ episode: publicEp, podcast: { ...publicPod, feedUrl } }).allowed, false);
+  });
+
+  it('asks nothing for signed, private, encoded-token, membership or local-network audio', () => {
+    const blockedMedia = [
+      'https://s3.example.com/ep1.mp3?X-Amz-Signature=abc',
+      'https://cdn.example.com/ep1.mp3?jwt=eyJhbGciOi',
+      'https://cdn.example.com/ep1.mp3?%74oken=secret',
+      'https://cdn.example.com/private/ep1.mp3',
+      'https://cdn.example.com/p%72ivate/ep1.mp3',
+      'https://cdn.example.com/p%72ivate/100%_ep1.mp3',
+      'https://www.patreon.com/file?h=1&i=2',
+      'https://spruceapp.fm/api/notes/archive/ep1.mp3',
+      'https://192.168.1.5/ep1.mp3',
+      'https://nas.local/ep1.mp3',
+      'http://localhost:8080/ep1.mp3',
+    ];
+    for (const mediaUrl of blockedMedia) {
+      const gate = canRequestVideoAlignment({ episode: { ...publicEp, mediaUrl }, podcast: publicPod });
+      assert.equal(gate.allowed, false, mediaUrl);
+    }
+    const plainHttpAudio = { ...publicEp, mediaUrl: 'http://cdn.example.com/ep1.mp3?utm_source=rss' };
+    assert.equal(canRequestVideoAlignment({ episode: plainHttpAudio, podcast: publicPod }).allowed, true);
+  });
+
+  it('asks nothing for a GUID that carries a token, such as an item link taken as the GUID', () => {
+    for (const guid of ['https://show.example.com/ep/1?token=sample', 'https://u:p@show.example.com/ep/1']) {
+      const gate = canRequestVideoAlignment({ episode: { ...publicEp, guid }, podcast: publicPod });
+      assert.equal(gate.allowed, false, guid);
+    }
+  });
 });
 
 describe('Watch Video server lookup: privacy gate', () => {
@@ -223,6 +281,21 @@ describe('Watch Video plan', () => {
     });
   });
 
+  it('asks the server nothing while Spruce already plays the episode\'s video', () => {
+    assert.equal(
+      planWatchVideo({ sources: [], primary: null, canAskServer: true, playingVideo: true }).kind,
+      'none'
+    );
+    assert.deepEqual(planWatchVideo({ sources: [spotify], primary: spotify, canAskServer: true, playingVideo: true }), {
+      kind: 'open',
+      source: spotify,
+    });
+    assert.equal(
+      planWatchVideo({ sources: [rss, youtube], primary: youtube, canAskServer: true, playingVideo: true }).kind,
+      'youtube'
+    );
+  });
+
   it('opens an explicit Spotify link as is when a lower-tier YouTube link exists', () => {
     assert.deepEqual(planWatchVideo({ sources: [spotify, youtube], primary: spotify, canAskServer: true }), {
       kind: 'open',
@@ -248,17 +321,5 @@ describe('Watch Video plan', () => {
     assert.deepEqual(chapterOffsetsFor({ offsets, youtubeChapters: [] }, chapters), offsets);
     assert.equal(chapterOffsetsFor({ offsets: [], youtubeChapters }, chapters).length, 3);
     assert.deepEqual(chapterOffsetsFor({ offsets: [], youtubeChapters }, []), []);
-  });
-});
-
-describe('Watch Video hook wiring', () => {
-  const root = path.resolve(__dirname, '../../..');
-  const hookSrc = fs.readFileSync(path.join(root, 'src/components/useWatchVideoAction.ts'), 'utf8');
-
-  it('drops a launch whose episode changed or that a newer tap replaced while it waited', () => {
-    const open = hookSrc.slice(hookSrc.indexOf('const openExternalSource'));
-    assert.match(open, /isLaunchCurrent\(launch\)/);
-    const launch = hookSrc.slice(hookSrc.indexOf('const launchWatchVideo'));
-    assert.ok(launch.indexOf('beginLaunch(') < launch.indexOf('await '), 'the launch is counted before it waits');
   });
 });

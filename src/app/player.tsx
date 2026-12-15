@@ -130,6 +130,7 @@ import {
 import { fullScreenTopPadding, horizontalSafePadding } from '../components/layoutMath';
 import { SpeedPicker } from '../components/SpeedPicker';
 import { clampSpeed, formatSpeedLabel } from '../engine/playback/speedSteps';
+import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
 
 type PlayerViewTab = 'notes' | 'artwork' | 'chapters' | 'queue' | 'marks';
 
@@ -1370,7 +1371,8 @@ export default function PlayerScreen() {
   const hasOppositeVariant = Boolean(
     episode?.alternateMediaUrl &&
       episode?.alternateMediaType &&
-      episode.alternateMediaType !== episode.mediaType
+      episode.alternateMediaType !== episode.mediaType &&
+      hasNativeAlternateMedia(episode)
   );
   const [viewTab, setViewTab] = useState<PlayerViewTab>(isVideo ? 'artwork' : 'notes');
   const [switchingVariant, setSwitchingVariant] = useState(false);
@@ -1638,13 +1640,14 @@ export default function PlayerScreen() {
     return () => clearTimeout(timer);
   }, [smartSkipNoticeAt, dismissSmartSkipNotice]);
 
-  const handleSwitchMediaVariant = useCallback(async () => {
+  // With `expectedEpisodeId` (a Watch Video tap made earlier), another episode never switches.
+  const switchMediaVariant = useCallback(async (expectedEpisodeId?: string) => {
     if (switchingVariant || !hasOppositeVariant) return;
     clearTapSeekCombo();
     hapticImpact();
     setSwitchingVariant(true);
     try {
-      const nextType = await switchCurrentEpisodeMediaVariant();
+      const nextType = await switchCurrentEpisodeMediaVariant(expectedEpisodeId);
       if (nextType === 'video') {
         setViewTab('artwork');
         showHud('Switched to Video');
@@ -1668,12 +1671,14 @@ export default function PlayerScreen() {
     setViewTab,
     setSwitchingVariant,
   ]);
+  // Buttons pass their press event: never read as the expected episode.
+  const handleSwitchMediaVariant = useCallback(() => switchMediaVariant(), [switchMediaVariant]);
 
   const watchVideo = useWatchVideoAction({
     episode,
     podcast,
     isVideo,
-    onSwitchRssVideo: handleSwitchMediaVariant,
+    onSwitchRssVideo: switchMediaVariant,
     showHud,
   });
 

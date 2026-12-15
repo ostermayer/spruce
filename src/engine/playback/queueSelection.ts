@@ -330,3 +330,23 @@ export function resolveNextEpisode(input: NextEpisodeInput): NextEpisodeSelectio
   }
   return resolveLoopStep(input, queue, epById, placements);
 }
+
+/** What a play keeps of the live queue: the playlist, the queue order and the listener's edits. */
+export interface KeptQueue {
+  playlistId?: string | null;
+  queueIds?: string[];
+  keepQueueEdits?: boolean;
+}
+
+/**
+ * The queue a note's or a shared link's play keeps: the current one when the episode is the
+ * current one or already in it, as an Up Next tap does; none (its show queue) otherwise.
+ */
+export function keptQueueFor(
+  live: { currentEpisodeId: string | null; queueEpisodeIds: readonly string[]; activePlaylistId: string | null },
+  episodeId: string
+): KeptQueue {
+  const queued = live.currentEpisodeId === episodeId || live.queueEpisodeIds.includes(episodeId);
+  if (!queued) return {};
+  return { playlistId: live.activePlaylistId, queueIds: [...live.queueEpisodeIds], keepQueueEdits: true };
+}

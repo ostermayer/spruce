@@ -174,10 +174,11 @@ import {
   sanitizeRunIds,
 } from '../engine/playback/showContinuation';
 import { buildShowQueueIds } from '../engine/playback/showQueue';
+import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
 import { planPlaylistStart } from '../engine/playback/playlistQueue';
 import { NextEpisodeInput, upNextQueue } from '../engine/playback/queueSelection';
 import {
-  correctSkipIntroStart,
+  correctLoadedStart,
   flushedProgress,
   holdAfterStatus,
   holdForClearedLoad,
@@ -190,6 +191,8 @@ import {
   resolveStartPositionMs,
   SavedEndHold,
   settleStartPosition,
+  StartCheck,
+  startCheckFor,
 } from '../engine/playback/startPosition';
 import {
   GPodderMarkHold,
@@ -684,6 +687,8 @@ export interface PineStoreState {
   addToQueueEnd: (episodeId: string) => void;
   removeFromQueue: (episodeId: string) => void;
   togglePlayPause: () => Promise<void>;
+  /** Plays the paused current episode exactly where it is: a note's or link's time, no Resume-Back. */
+  resumeAtPosition: () => Promise<void>;
   pausePlayback: () => void;
   seekToMs: (positionMs: number) => Promise<void>;
   skipForward: () => Promise<void>;
@@ -706,7 +711,8 @@ export interface PineStoreState {
   toggleContinuousPlayForActiveContext: () => Promise<boolean>;
   setSleepTimer: (mode: SleepTimerMode) => void;
   extendSleepTimer: (minutes: number) => void;
-  switchCurrentEpisodeMediaVariant: () => Promise<MediaType | null>;
+  /** Null when nothing switched; with `expectedEpisodeId`, nothing switches for another episode. */
+  switchCurrentEpisodeMediaVariant: (expectedEpisodeId?: string) => Promise<MediaType | null>;
 
   // Automatic OS Cloud Backup (iOS iCloud Backup / Android Google Auto Backup — lost-phone recovery)
   setCloudBackupCategoryEnabled: (
@@ -882,6 +888,11 @@ function playerHoldsLiveItem(episodeId: string, requestLoading: boolean): boolea
  */
 export function canSeekCurrentInPlace(episodeId: string): boolean {
   return playerHoldsLiveItem(episodeId, pendingPlay.hasRequest);
+}
+
+/** A play is loading, or a listener tap holds the slot for one (a Watch Video tap then yields). */
+export function isPlayLoading(): boolean {
+  return pendingPlay.isLoading;
 }
 
 /** A listener tap whose play request comes after a slow step (a Notes feed refresh). */
@@ -1095,8 +1106,8 @@ let lastListenerBlock: NetworkBlockKind | null = null;
 let activeSourceLocalGen = 0;
 let activeMeasuredDurationGen = 0;
 let activeMeasuredDurationMs = 0;
-let skipIntroCheckGen = 0;
-let skipIntroCheckStartMs = 0;
+/** A start the live load checks once the player knows the real duration (`startCheckFor`). */
+let loadStartCheck: { gen: number; check: StartCheck } | null = null;
 let lastStatusPlaying = false;
 let lastStatusPlayingGen = 0;
 let pendingDismissTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3532,7 +3543,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (playback.currentEpisodeId !== episode.id) return null;
     if (playerHoldsLiveItem(episode.id, false)) return null;
     const { alternateMediaUrl: url, alternateMediaType: type } = episode;
-    return playback.usingAlternateMedia && url && type ? { url, type } : null;
+    const native = hasNativeAlternateMedia(episode);
+    return playback.usingAlternateMedia && url && type && native ? { url, type } : null;
   };
 
   /**
@@ -4136,10 +4148,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
     }
 
-    // 2b. Skip Intro chosen before the real duration was known can start past a short episode's end.
-    if (skipIntroCheckGen === status.generation && status.durationMs > 0) {
-      skipIntroCheckGen = 0;
-      const correctedStartMs = correctSkipIntroStart(skipIntroCheckStartMs, status.durationMs);
+    // 2b. A start chosen before the real duration was known (Skip Intro, or a shared link's or
+    // note's time on a feed with no duration) can start past the end: it moves back once.
+    if (loadStartCheck?.gen === status.generation && status.durationMs > 0) {
+      const { check } = loadStartCheck;
+      loadStartCheck = null;
+      const correctedStartMs = correctLoadedStart(check, status.durationMs);
       if (correctedStartMs !== null) {
         moveLiveMarker(correctedStartMs);
         seekPlayer(correctedStartMs).catch(() => {});
@@ -8013,8 +8027,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episode.chapters.length > 0
           ? getActiveChapterIndex(episode.chapters, startPos)
           : -1;
-      skipIntroCheckGen = startPosition.skipIntroApplied ? generation : 0;
-      skipIntroCheckStartMs = startPos;
+      const startCheck = startCheckFor({
+        start: startPosition,
+        explicitStartMs: options?.startPositionMs,
+        episode,
+      });
+      loadStartCheck = startCheck ? { gen: generation, check: startCheck } : null;
       const editsDuringLoad = queueEditActionsAfter(queueEditLog, queueEditMark);
       const replayed = replayQueueEdits(queueIds!, episodeId, editsDuringLoad);
       // A new queue drops older edits, but not the ones made while it loaded.
@@ -8434,6 +8452,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           clipEndMs: resumeClipEndMs(s.playback.clipEndMs, targetResumePosMs),
         },
       }));
+    },
+
+    resumeAtPosition: async () => {
+      if (get().playback.isPlaying) return;
+      // Resume-Back reads the pause time as the resume starts: with none, the time stays exact.
+      pausedAtMs = null;
+      await get().togglePlayPause();
     },
 
     pausePlayback: () => {
@@ -8891,10 +8916,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       });
     },
 
-    switchCurrentEpisodeMediaVariant: async () => {
+    switchCurrentEpisodeMediaVariant: async (expectedEpisodeId) => {
       const state = get();
       const epId = state.playback.currentEpisodeId;
-      if (!epId) return null;
+      if (!epId || (expectedEpisodeId !== undefined && epId !== expectedEpisodeId)) return null;
       const episode = state.episodes.find((e) => e.id === epId);
       if (!episode || !episode.alternateMediaUrl || !episode.alternateMediaType) {
         return null;
@@ -8902,6 +8927,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       const podcast = state.podcasts.find((p) => p.id === episode.podcastId);
       const nextUsingAlternate = !state.playback.usingAlternateMedia;
+      // A YouTube or Spotify page an older parse kept as the alternate is never loaded.
+      if (nextUsingAlternate && !hasNativeAlternateMedia(episode)) return null;
       const nextMediaType: MediaType = nextUsingAlternate
         ? episode.alternateMediaType
         : episode.mediaType;
@@ -9898,11 +9925,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     trackPendingPlay(episodeId, () => playEpisode(episodeId, options));
   store.playArchivedEpisode = (item) =>
     trackPendingPlay(archivePlaybackEpisodeId(item.episodeKey), () => playArchivedEpisode(item));
-  store.switchCurrentEpisodeMediaVariant = () => {
+  store.switchCurrentEpisodeMediaVariant = (expectedEpisodeId) => {
     const episodeId = get().playback.currentEpisodeId;
-    return episodeId
-      ? trackPendingPlay(episodeId, switchCurrentEpisodeMediaVariant)
-      : switchCurrentEpisodeMediaVariant();
+    if (!episodeId || (expectedEpisodeId !== undefined && episodeId !== expectedEpisodeId)) {
+      return Promise.resolve(null);
+    }
+    return trackPendingPlay(episodeId, () => switchCurrentEpisodeMediaVariant(expectedEpisodeId));
   };
   return store;
 });

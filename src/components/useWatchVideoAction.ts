@@ -1,23 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AppState, Linking } from 'react-native';
 import { Episode, Podcast } from '../models/types';
-import { usePineStore } from '../store/usePineStore';
+import { getPlayIntentMark, isPlayLoading, usePineStore } from '../store/usePineStore';
 import { PineDatabase } from '../engine/storage/database';
 import { hapticImpact } from '../engine/utils/haptics';
-import {
-  buildExternalVideoUrl,
-  EpisodeVideoSource,
-  findEpisodeVideoSources,
-  pickPrimaryFromSources,
-  youtubeVideoSource,
-} from '../engine/playback/videoSources';
+import { findEpisodeVideoSources, pickPrimaryFromSources } from '../engine/playback/videoSources';
 import {
   formatVideoOffsetLabel,
-  mapAudioToVideoSec,
   nudgeVideoLaunchTiming,
-  startVideoLaunchTiming,
-  VideoChapterOffset,
-  VideoLaunchTiming,
   VideoNudgeDirection,
 } from '../engine/playback/videoTimeMap';
 import {
@@ -26,13 +16,17 @@ import {
   ShowVideoOffsetsMap,
   VideoAlignRequest,
 } from '../engine/playback/videoAlignClient';
+import { createVideoLookup, planWatchVideo, WatchVideoPlan } from '../engine/playback/videoLookup';
 import {
-  chapterOffsetsFor,
-  createVideoLookup,
-  planWatchVideo,
-  VideoLookupAnswer,
-  WatchVideoPlan,
-} from '../engine/playback/videoLookup';
+  createLaunchClaims,
+  LaunchProbe,
+  LaunchTicket,
+  openExternalVideo,
+  PendingExternalLaunch,
+  runWatchVideoTap,
+  WatchVideoLaunchDeps,
+  WatchVideoNotice,
+} from '../engine/playback/watchVideoLaunch';
 
 /** Shared by every player mount, so the device cache is read from storage once. */
 const videoLookup = createVideoLookup({
@@ -42,25 +36,12 @@ const videoLookup = createVideoLookup({
   now: () => Date.now(),
 });
 
-// A quick (cached) answer shows no notice; a slow one says what Spruce is doing.
-const FINDING_VIDEO_HUD_DELAY_MS = 400;
-
-interface PendingExternalLaunch {
-  episodeId: string;
-  podcastId: string;
-  source: EpisodeVideoSource;
-  timing: VideoLaunchTiming;
-}
-
-/** One tap's claim: it may still open only while no newer tap or episode replaced it. */
-interface LaunchTicket {
-  seq: number;
-  episodeId: string;
-}
-
-type LaunchTarget =
-  | { source: EpisodeVideoSource; chapterOffsets: VideoChapterOffset[] }
-  | { notice: 'none' | 'retry' };
+/** What a tap's claim reads from the store. */
+const STORE_PROBE: LaunchProbe = {
+  currentEpisodeId: () => usePineStore.getState().playback.currentEpisodeId,
+  listenerPlays: () => getPlayIntentMark().listenerPlay,
+  isPlayLoading,
+};
 
 export interface WatchVideoActionState {
   menuVisible: boolean;
@@ -81,52 +62,32 @@ function subtitleForPlan(plan: WatchVideoPlan): string | undefined {
   return undefined;
 }
 
-function alertNoVideo(notice: 'none' | 'retry'): void {
+function alertNotice(notice: WatchVideoNotice): void {
   if (notice === 'retry') {
     Alert.alert('Still Looking', 'Spruce is still looking for a video of this episode. Try again in a minute.');
+  } else if (notice === 'open_failed') {
+    Alert.alert('Could Not Open Video', 'No app was available to open this video link.');
   } else {
     Alert.alert('No Video Found', 'Spruce could not find a video of this episode.');
   }
 }
 
-async function lookupWithNotice(request: VideoAlignRequest, showHud: (msg: string) => void): Promise<VideoLookupAnswer> {
-  const notice = setTimeout(() => showHud('Finding video…'), FINDING_VIDEO_HUD_DELAY_MS);
-  try {
-    return await videoLookup.lookup(request);
-  } finally {
-    clearTimeout(notice);
-  }
-}
-
-/** Where a tap opens: the plan's source with chapter offsets, or why nothing opens. */
-async function resolveLaunchTarget(
-  plan: Exclude<WatchVideoPlan, { kind: 'none' } | { kind: 'rss_video' }>,
-  request: VideoAlignRequest | null,
-  episode: Episode,
-  showHud: (msg: string) => void
-): Promise<LaunchTarget> {
-  if (plan.kind === 'open') return { source: plan.source, chapterOffsets: [] };
-  if (plan.kind === 'youtube') {
-    if (!request) return { source: plan.source, chapterOffsets: [] };
-    const answer = await lookupWithNotice({ ...request, videoId: plan.source.youtubeVideoId }, showHud);
-    return { source: plan.source, chapterOffsets: chapterOffsetsFor(answer, episode.chapters) };
-  }
-  const answer = request ? await lookupWithNotice(request, showHud) : null;
-  const found = answer?.videoId ? youtubeVideoSource(answer.videoId) : null;
-  if (found && answer) return { source: found, chapterOffsets: chapterOffsetsFor(answer, episode.chapters) };
-  if (plan.fallback) return { source: plan.fallback, chapterOffsets: [] };
-  return { notice: answer?.retryLater ? 'retry' : 'none' };
+function scheduleNotice(show: () => void, delayMs: number): () => void {
+  const timer = setTimeout(show, delayMs);
+  return () => clearTimeout(timer);
 }
 
 /**
  * Thin player hook for "Watch Video": the RSS video stream, YouTube/Spotify handoff at the
  * aligned time (the server finds the video when no local link names one), and sync nudges.
+ * The tap itself, and every guard after its waits, is `watchVideoLaunch.ts`.
  */
 export function useWatchVideoAction(params: {
   episode: Episode | undefined;
   podcast: Podcast | undefined;
   isVideo: boolean;
-  onSwitchRssVideo: () => Promise<void>;
+  /** Switches the named episode to its video stream; nothing when another episode plays. */
+  onSwitchRssVideo: (episodeId: string) => Promise<void>;
   showHud: (msg: string) => void;
 }): WatchVideoActionState {
   const { episode, podcast, isVideo, onSwitchRssVideo, showHud } = params;
@@ -142,13 +103,14 @@ export function useWatchVideoAction(params: {
         sources,
         primary: pickPrimaryFromSources(sources, isVideo),
         canAskServer: eligibility.allowed,
+        playingVideo: isVideo,
       }),
     [sources, isVideo, eligibility.allowed]
   );
 
   const offsetsRef = useRef<ShowVideoOffsetsMap | null>(null);
   const awaitingReturnRef = useRef<PendingExternalLaunch | null>(null);
-  const launchSeqRef = useRef(0);
+  const claims = useMemo(() => createLaunchClaims(STORE_PROBE), []);
   const [nudgeLaunch, setNudgeLaunch] = useState<PendingExternalLaunch | null>(null);
   // Re-renders after the lookup cache changed, so a known miss hides the menu item.
   const [, setLookupVersion] = useState(0);
@@ -165,12 +127,9 @@ export function useWatchVideoAction(params: {
   // A new episode, or leaving the player, drops any launch still waiting on the server.
   useEffect(() => {
     awaitingReturnRef.current = null;
-    launchSeqRef.current += 1;
-    const launches = launchSeqRef;
-    return () => {
-      launches.current += 1;
-    };
-  }, [episodeId]);
+    claims.invalidate();
+    return () => claims.invalidate();
+  }, [episodeId, claims]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (next) => {
@@ -182,73 +141,48 @@ export function useWatchVideoAction(params: {
     return () => sub.remove();
   }, []);
 
-  const beginLaunch = useCallback((forEpisodeId: string): LaunchTicket => {
-    launchSeqRef.current += 1;
-    return { seq: launchSeqRef.current, episodeId: forEpisodeId };
-  }, []);
-
-  const isLaunchCurrent = useCallback(
-    (launch: LaunchTicket) =>
-      launchSeqRef.current === launch.seq &&
-      usePineStore.getState().playback.currentEpisodeId === launch.episodeId,
-    []
-  );
-
-  const openExternalSource = useCallback(
-    async (launch: LaunchTicket, source: EpisodeVideoSource, timing: VideoLaunchTiming) => {
-      // Checked right before pausing: the episode this tap was for must still be playing.
-      if (!isLaunchCurrent(launch)) return;
-      const posSec = Math.floor(usePineStore.getState().playback.positionMs / 1000);
-      const url = buildExternalVideoUrl(source, mapAudioToVideoSec({ audioPositionSec: posSec, ...timing }));
-      if (!url) return;
-      usePineStore.getState().pausePlayback();
-      const podcastId = podcast?.id ?? episode?.podcastId ?? '';
-      awaitingReturnRef.current = { episodeId: launch.episodeId, podcastId, source, timing };
-      try {
-        await Linking.openURL(url);
-      } catch {
-        awaitingReturnRef.current = null;
-        Alert.alert('Could Not Open Video', 'No app was available to open this video link.');
-      }
-    },
-    [episode?.podcastId, isLaunchCurrent, podcast?.id]
-  );
-
   const loadShowOffset = useCallback(async (podcastId: string): Promise<number> => {
     offsetsRef.current ??= await PineDatabase.loadShowVideoOffsets().catch((): ShowVideoOffsetsMap => ({}));
     return offsetsRef.current[podcastId] ?? 0;
   }, []);
 
+  const depsFor = useCallback(
+    (ticket: LaunchTicket): WatchVideoLaunchDeps => ({
+      holds: () => claims.holds(ticket),
+      switchRssVideo: onSwitchRssVideo,
+      lookup: (lookupRequest) => videoLookup.lookup(lookupRequest),
+      loadShowOffset,
+      audioPositionSec: () => Math.floor(usePineStore.getState().playback.positionMs / 1000),
+      pausePlayback: () => usePineStore.getState().pausePlayback(),
+      openUrl: async (url) => {
+        await Linking.openURL(url);
+      },
+      showHud,
+      notify: alertNotice,
+      remember: (launch) => {
+        awaitingReturnRef.current = launch;
+      },
+      scheduleNotice,
+      onLookupSettled: () => setLookupVersion((v) => v + 1),
+    }),
+    [claims, onSwitchRssVideo, loadShowOffset, showHud]
+  );
+
   const launchWatchVideo = useCallback(async () => {
     if (!episode || plan.kind === 'none') return;
-    const launch = beginLaunch(episode.id);
+    const deps = depsFor(claims.begin(episode.id));
     hapticImpact();
-    if (plan.kind === 'rss_video') {
-      await onSwitchRssVideo();
-      return;
-    }
-    const target = await resolveLaunchTarget(plan, request, episode, showHud);
-    if (plan.kind === 'discover') setLookupVersion((v) => v + 1);
-    if (!isLaunchCurrent(launch)) return;
-    if ('notice' in target) {
-      alertNoVideo(target.notice);
-      return;
-    }
-    const showOffset = await loadShowOffset(podcast?.id ?? episode.podcastId);
-    const timing = startVideoLaunchTiming(target.chapterOffsets, showOffset);
-    await openExternalSource(launch, target.source, timing);
-  }, [
-    episode,
-    podcast?.id,
-    plan,
-    request,
-    onSwitchRssVideo,
-    showHud,
-    beginLaunch,
-    isLaunchCurrent,
-    loadShowOffset,
-    openExternalSource,
-  ]);
+    await runWatchVideoTap(
+      {
+        plan,
+        request,
+        episodeId: episode.id,
+        podcastId: podcast?.id ?? episode.podcastId,
+        chapters: episode.chapters,
+      },
+      deps
+    );
+  }, [episode, podcast?.id, plan, request, claims, depsFor]);
 
   const nudgeOffset = useCallback(
     (direction: VideoNudgeDirection) => {
@@ -267,11 +201,12 @@ export function useWatchVideoAction(params: {
     [nudgeLaunch, showHud]
   );
 
+  // Reopen moves the launch the listener came back from, at that launch's audio second.
   const reopenWithOffset = useCallback(async () => {
     if (!nudgeLaunch) return;
     hapticImpact();
-    await openExternalSource(beginLaunch(nudgeLaunch.episodeId), nudgeLaunch.source, nudgeLaunch.timing);
-  }, [nudgeLaunch, beginLaunch, openExternalSource]);
+    await openExternalVideo(nudgeLaunch, depsFor(claims.begin(nudgeLaunch.episodeId)));
+  }, [nudgeLaunch, claims, depsFor]);
 
   const dismissNudge = useCallback(() => setNudgeLaunch(null), []);
 

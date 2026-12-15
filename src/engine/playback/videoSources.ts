@@ -19,16 +19,19 @@ export interface EpisodeVideoSource {
   label?: string;
 }
 
-export type EpisodeVideoSourceInput = Pick<
-  Episode,
-  | 'mediaType'
-  | 'alternateMediaUrl'
-  | 'alternateMediaType'
-  | 'alternateMimeType'
-  | 'contentLinks'
-  | 'descriptionHtml'
-  | 'description'
->;
+export type EpisodeVideoSourceInput = Pick<Episode, 'mediaType'> &
+  Partial<
+    Pick<
+      Episode,
+      | 'mediaUrl'
+      | 'alternateMediaUrl'
+      | 'alternateMediaType'
+      | 'alternateMimeType'
+      | 'contentLinks'
+      | 'descriptionHtml'
+      | 'description'
+    >
+  >;
 
 export const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 export const SPOTIFY_EPISODE_ID_RE = /^[A-Za-z0-9]{22}$/;
@@ -40,6 +43,8 @@ const YOUTUBE_MAIN_HOSTS = new Set([
   'music.youtube.com',
 ]);
 const YOUTUBE_SHORT_HOSTS = new Set(['youtu.be', 'www.youtu.be']);
+/** Sites whose addresses are pages that show a video, never a media file a player can load. */
+const WATCH_PAGE_DOMAINS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'spotify.com'];
 const SPOTIFY_OPEN_HOST = 'open.spotify.com';
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const HREF_ATTR_RE = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
@@ -103,6 +108,20 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
     return isValidYoutubeVideoId(segments[1]) ? segments[1] : null;
   }
   return null;
+}
+
+/** True when an address is a YouTube or Spotify page: it opens in their app, not in Spruce's player. */
+export function isVideoWatchPageUrl(rawUrl: string): boolean {
+  const parsed = parseSafeWebUrl(rawUrl);
+  if (!parsed) return false;
+  const host = parsed.hostname.toLowerCase();
+  return WATCH_PAGE_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+/** True when the episode's alternate is a media file Spruce's player can switch to. */
+export function hasNativeAlternateMedia(episode: Pick<Episode, 'alternateMediaUrl'>): boolean {
+  const url = episode.alternateMediaUrl?.trim() ?? '';
+  return Boolean(parseSafeWebUrl(url)) && !isVideoWatchPageUrl(url);
 }
 
 /** Extracts and strictly validates a 22-char Spotify episode ID from `open.spotify.com/episode/<id>`. */
@@ -210,25 +229,34 @@ function extractFromContentLinks(links?: readonly EpisodeContentLink[]): Episode
 }
 
 /**
+ * The feed's own video for the episode: its alternate video stream, or, for a video episode
+ * with an audio variant, its own stream (the way back from Audio Only). An alternate that is a
+ * YouTube or Spotify page (an older parse kept it) is that site's video, never a stream.
+ */
+function feedVideoSource(episode: EpisodeVideoSourceInput): EpisodeVideoSource | null {
+  if (episode.mediaType === 'video') {
+    const ownUrl = episode.mediaUrl?.trim() ?? '';
+    const switchable = episode.alternateMediaType === 'audio' && hasNativeAlternateMedia(episode);
+    return switchable && parseSafeWebUrl(ownUrl) && !isVideoWatchPageUrl(ownUrl)
+      ? { kind: 'rss_video', url: ownUrl }
+      : null;
+  }
+  const altUrl = episode.alternateMediaUrl?.trim() ?? '';
+  if (episode.alternateMediaType !== 'video' || !parseSafeWebUrl(altUrl)) return null;
+  if (isVideoWatchPageUrl(altUrl)) return classifyExternalVideoUrl(altUrl);
+  return { kind: 'rss_video', url: altUrl, mimeType: episode.alternateMimeType };
+}
+
+/**
  * Finds all video sources for an episode in priority order:
- * 1. RSS alternate video enclosure (`podcast:alternateEnclosure`)
+ * 1. The feed's own video stream (`feedVideoSource`)
  * 2. `podcast:contentLink` YouTube / Spotify links
  * 3. Show notes YouTube / Spotify links
  */
 export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
   const out: EpisodeVideoSource[] = [];
-  if (
-    episode.mediaType !== 'video' &&
-    episode.alternateMediaType === 'video' &&
-    episode.alternateMediaUrl &&
-    parseSafeWebUrl(episode.alternateMediaUrl)
-  ) {
-    out.push({
-      kind: 'rss_video',
-      url: episode.alternateMediaUrl.trim(),
-      mimeType: episode.alternateMimeType,
-    });
-  }
+  const own = feedVideoSource(episode);
+  if (own) out.push(own);
   out.push(...extractFromContentLinks(episode.contentLinks));
   out.push(...extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description));
   return dedupeSources(out);

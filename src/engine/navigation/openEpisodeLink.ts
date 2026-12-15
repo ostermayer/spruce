@@ -6,7 +6,7 @@
  */
 
 import { Episode, Podcast } from '../../models/types';
-import { isSameFeedSubscription } from '../notes/notesModel';
+import { normalizeFeedUrl } from '../utils/formatters';
 import { isPublicHostname } from '../utils/publicHost';
 
 const MAX_FEED_URL_CHARS = 500;
@@ -71,18 +71,16 @@ export function parseOpenEpisodeUrl(rawUrl: string): OpenEpisodeLinkParams | nul
 }
 
 /**
- * Finds an already-subscribed podcast at `feedUrl`: the one at that exact address first,
- * else one that differs only in scheme or trailing slash.
+ * Finds the subscription at exactly `feedUrl`: only the case of the scheme and host, a default
+ * port or a saved login may differ. Another scheme or path, even a trailing slash, can be
+ * another show with the same GUIDs, so the link then asks to subscribe instead.
  */
 export function findPodcastByFeedUrl<T extends Pick<Podcast, 'feedUrl'>>(
   podcasts: readonly T[],
   feedUrl: string
 ): T | undefined {
-  const wanted = feedUrl.trim();
-  return (
-    podcasts.find((p) => p.feedUrl.trim() === wanted) ??
-    podcasts.find((p) => isSameFeedSubscription(p.feedUrl, feedUrl))
-  );
+  const wanted = normalizeFeedUrl(feedUrl);
+  return podcasts.find((p) => normalizeFeedUrl(p.feedUrl) === wanted);
 }
 
 /**
@@ -107,4 +105,46 @@ export function findEpisodeByGuid<T extends Pick<Episode, 'id' | 'podcastId' | '
   return episodes.find(
     (e) => e.podcastId === podcastId && (e.guid.trim() === needle || e.id === needle)
   );
+}
+
+/** What a shared clip link's play reads and does; `openEpisodeFlow.ts` gives the app's. */
+export interface LinkedEpisodePlayDeps {
+  findEpisode: () => Pick<Episode, 'id' | 'durationMs'> | undefined;
+  refreshFeed: () => Promise<void>;
+  /** False once the listener started anything else after the link's tap. */
+  tapIsCurrent: () => boolean;
+  /** The player's duration of this episode when it is the loaded one, else 0. */
+  liveDurationMs: (episodeId: string) => number;
+  /** Starts the play; true once it played, false when something newer dropped it. */
+  play: (episodeId: string, startMs: number | undefined) => Promise<boolean>;
+  releaseTap: () => void;
+  alertNotFound: () => void;
+  openPlayer: () => void;
+}
+
+/**
+ * Plays a shared link's episode: refreshes its feed once when the episode is missing, drops the
+ * link when the listener started something else meanwhile, starts at the shared time (judged by
+ * the player's duration when the feed gives none), and opens the player only once it played.
+ */
+export async function runLinkedEpisodePlay(
+  target: Pick<OpenEpisodeLinkParams, 'startSec'>,
+  allowRefresh: boolean,
+  deps: LinkedEpisodePlayDeps
+): Promise<void> {
+  let episode = deps.findEpisode();
+  if (!episode && allowRefresh) {
+    await deps.refreshFeed();
+    episode = deps.findEpisode();
+  }
+  if (!deps.tapIsCurrent()) return;
+  if (!episode) {
+    deps.alertNotFound();
+    return;
+  }
+  const durationMs = deps.liveDurationMs(episode.id) || episode.durationMs;
+  const playing = deps.play(episode.id, resolveLinkStartMs(target.startSec, durationMs));
+  // The play has claimed its request: the tap's hold on the play slot ends here.
+  deps.releaseTap();
+  if (await playing) deps.openPlayer();
 }

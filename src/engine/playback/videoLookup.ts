@@ -43,14 +43,16 @@ export function planWatchVideo(input: {
   sources: readonly EpisodeVideoSource[];
   primary: EpisodeVideoSource | null;
   canAskServer: boolean;
+  /** Spruce plays the episode's video now: only a link the feed names is worth opening. */
+  playingVideo?: boolean;
 }): WatchVideoPlan {
-  const { sources, primary, canAskServer } = input;
+  const { sources, primary, canAskServer, playingVideo = false } = input;
   if (primary?.kind === 'rss_video') return { kind: 'rss_video' };
   if (primary?.kind === 'youtube') return { kind: 'youtube', source: primary };
   // The server reads the same feed item, so with a YouTube link here (below the primary
   // Spotify link) it would only find that link again: open the primary as it is.
   const hasLocalYoutube = sources.some((source) => source.kind === 'youtube');
-  if (!hasLocalYoutube && canAskServer) return { kind: 'discover', fallback: primary };
+  if (!hasLocalYoutube && canAskServer && !playingVideo) return { kind: 'discover', fallback: primary };
   return primary ? { kind: 'open', source: primary } : { kind: 'none' };
 }
 

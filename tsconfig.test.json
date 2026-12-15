@@ -140,10 +140,13 @@
     "src/engine/playback/videoTimeMap.ts",
     "src/engine/playback/videoAlignClient.ts",
     "src/engine/playback/videoLookup.ts",
+    "src/engine/playback/watchVideoLaunch.ts",
     "src/engine/parser/episodeGuid.ts",
     "src/engine/utils/publicHost.ts",
+    "src/engine/utils/mediaAccess.ts",
     "src/engine/navigation/openZapRequest.ts",
     "src/engine/__tests__/watchVideo.test.ts",
-    "src/engine/__tests__/videoLookup.test.ts"
+    "src/engine/__tests__/videoLookup.test.ts",
+    "src/engine/__tests__/watchVideoLaunch.test.ts"
   ]
 }

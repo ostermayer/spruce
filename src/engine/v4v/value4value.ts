@@ -109,16 +109,39 @@ export interface KeysendFallbackInfo {
 
 export const BOOSTAGRAM_TLV_KEY = 7629169 as const;
 
+const DECIMAL_TLV_KEY_RE = /^\+?\d+$/;
+const HEX_TLV_KEY_RE = /^0x[0-9a-f]+$/i;
+const HEX_RADIX = 16;
+
+/** True when a record key names TLV 7629169 in any spelling a wallet reads as that number. */
+function isBoostagramKey(customKey: string): boolean {
+  const key = customKey.trim();
+  if (DECIMAL_TLV_KEY_RE.test(key)) {
+    return key.replace(/^\+/, '').replace(/^0+(?=\d)/, '') === String(BOOSTAGRAM_TLV_KEY);
+  }
+  return HEX_TLV_KEY_RE.test(key) && Number.parseInt(key.slice(2), HEX_RADIX) === BOOSTAGRAM_TLV_KEY;
+}
+
 /**
  * A recipient's custom record, unless it sits on the Boostagram key: there the Boostagram
  * wins and the record is dropped (a feed must not replace the listener's message and amount).
  */
 function recipientCustomRecord(customKey?: string, customValue?: string): Pick<ValueRecipient, 'customKey' | 'customValue'> {
-  if (customKey?.trim() === String(BOOSTAGRAM_TLV_KEY)) return {};
+  if (customKey && isBoostagramKey(customKey)) return {};
   return {
     ...(customKey ? { customKey } : {}),
     ...(customValue ? { customValue } : {}),
   };
+}
+
+/**
+ * The record a Zap sends with a recipient's payment. Every payment path and the Zap sheet read
+ * it through here, so a block stored before a rule changed is held to today's rule.
+ */
+export function zapCustomRecord(
+  recipient: Pick<ValueRecipient, 'customKey' | 'customValue'>
+): Pick<ValueRecipient, 'customKey' | 'customValue'> {
+  return recipientCustomRecord(recipient.customKey, recipient.customValue);
 }
 
 export const DEFAULT_ZAP_PRESET_SATS = [100, 500, 1000, 2500, 5000, 10000] as const;
@@ -1047,7 +1070,8 @@ export function buildWalletDeepLink(scheme: string, bolt11: string): string {
  * the sats instead of the podcaster.
  */
 export function canOneTapKeysend(recipient: ValueRecipient): boolean {
-  return recipient.type === 'node' && !recipient.customKey && !recipient.customValue;
+  const record = zapCustomRecord(recipient);
+  return recipient.type === 'node' && !record.customKey && !record.customValue;
 }
 
 /**
@@ -1081,7 +1105,7 @@ export function buildKeysendFallbackInfo(
   }
 
   // A block stored before feeds dropped such records may still carry one on the Boostagram key.
-  const record = recipientCustomRecord(recipient.customKey, recipient.customValue);
+  const record = zapCustomRecord(recipient);
   const lines: string[] = [
     `Recipient: ${recipient.name}`,
     `Amount: ${formatSats(cleanSats)} sats`,
