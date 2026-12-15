@@ -242,9 +242,9 @@ export const DEFAULT_ARCHIVE_GRACE_DAYS = 7;
 export const NOTES_PRICING_VERSION = 3;
 
 export const DEFAULT_NOTES_PRICING: NotesPricingInfo = {
-  estPerHourAudioUsd: 0.09159,
-  estPerHourWithTranscriptUsd: 0.04119,
-  cacheHitUsd: 0.045795,
+  estPerHourAudioUsd: 0.091758,
+  estPerHourWithTranscriptUsd: 0.041358,
+  cacheHitUsd: 0.045879,
   searchUsd: 0.002982,
   archiveMicrosPerGbMonth: DEFAULT_ARCHIVE_MICROS_PER_GB_MONTH,
   archiveUsdPerGbMonth: DEFAULT_ARCHIVE_USD_PER_GB_MONTH,
