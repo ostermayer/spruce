@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { VideoAlignRequest } from '../playback/videoAlignClient';
-import { planWatchVideo, VideoLookupAnswer, WatchVideoPlan } from '../playback/videoLookup';
+import { planEpisodeWatchVideo, planWatchVideo, VideoLookupAnswer, WatchVideoPlan } from '../playback/videoLookup';
 import { EpisodeVideoSource, youtubeVideoSource } from '../playback/videoSources';
 import { nudgeVideoLaunchTiming } from '../playback/videoTimeMap';
 import {
@@ -296,5 +296,37 @@ describe('Watch Video final check: the feed video already plays (F16)', () => {
     assert.equal(lookups, 1);
     assert.equal(h.calls.opened.length, 1);
     assert.notEqual(h.calls.opened[0], `https://youtu.be/${YT_ID}?t=397`, 'the audio time maps through the offsets');
+  });
+});
+
+describe('Watch Video round 4: the player\'s own plan while its feed video plays (Astra F20)', () => {
+  const episode = {
+    mediaType: 'audio' as const,
+    mediaUrl: 'https://cdn.example.com/ep1.mp3',
+    alternateMediaUrl: 'https://cdn.example.com/v.mp4',
+    alternateMediaType: 'video' as const,
+    alternateMimeType: 'video/mp4',
+    contentLinks: [{ href: `https://youtu.be/${YT_ID}`, label: 'YouTube' }],
+  };
+
+  it('opens the YouTube link at the playhead and asks the server nothing', async () => {
+    const h = harness();
+    let lookups = 0;
+    const deps: WatchVideoLaunchDeps = {
+      ...h.depsFor('A'),
+      lookup: async () => {
+        lookups += 1;
+        return { videoId: YT_ID, offsets: [], youtubeChapters: [], retryLater: false };
+      },
+    };
+    const plan = planEpisodeWatchVideo({ episode, isVideo: true, canAskServer: true });
+    await runWatchVideoTap({ plan, request, episodeId: 'A', podcastId: 'pod', chapters: [] }, deps);
+    assert.equal(lookups, 0);
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID}?t=397`]);
+  });
+
+  it('offers the feed\'s video while the audio plays', () => {
+    assert.equal(planEpisodeWatchVideo({ episode, isVideo: false, canAskServer: true }).kind, 'rss_video');
+    assert.equal(planEpisodeWatchVideo({ episode: undefined, isVideo: false, canAskServer: false }).kind, 'none');
   });
 });

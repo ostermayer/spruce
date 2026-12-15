@@ -15,7 +15,12 @@ import {
   VideoAlignRequest,
   videoAlignCacheKey,
 } from './videoAlignClient';
-import { EpisodeVideoSource } from './videoSources';
+import {
+  EpisodeVideoSource,
+  EpisodeVideoSourceInput,
+  findEpisodeVideoSources,
+  pickPrimaryFromSources,
+} from './videoSources';
 import {
   matchLocalChaptersToYoutube,
   RssChapterLike,
@@ -59,6 +64,24 @@ export function planWatchVideo(input: {
   const hasLocalYoutube = sources.some((source) => source.kind === 'youtube');
   if (!hasLocalYoutube && canAskServer && !playingVideo) return { kind: 'discover', fallback: primary };
   return primary ? { kind: 'open', source: primary } : { kind: 'none' };
+}
+
+/**
+ * The plan for the player's episode, as its menu offers it: the episode's sources, the link a
+ * tap opens (not the feed's video while that plays), and no lookup while the video plays.
+ */
+export function planEpisodeWatchVideo(input: {
+  episode: EpisodeVideoSourceInput | undefined;
+  isVideo: boolean;
+  canAskServer: boolean;
+}): WatchVideoPlan {
+  const sources = input.episode ? findEpisodeVideoSources(input.episode) : [];
+  return planWatchVideo({
+    sources,
+    primary: pickPrimaryFromSources(sources, input.isVideo),
+    canAskServer: input.canAskServer,
+    playingVideo: input.isVideo,
+  });
 }
 
 /** The server's offsets, else the device's own match of RSS chapters to the video's chapters. */

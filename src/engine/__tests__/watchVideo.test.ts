@@ -446,6 +446,23 @@ describe('Watch Video round 2: watch pages and dual-format episodes', () => {
     assert.equal(hasNativeAlternateMedia(realStream), true);
   });
 
+  it('a refreshed feed\'s video beats a watch-page alternate an older parse kept', () => {
+    const YT_ID_3 = 'zyx987ABC_-';
+    const upgraded = {
+      mediaType: 'audio' as const,
+      mediaUrl: 'https://cdn.example.com/a1.mp3',
+      alternateMediaType: 'video' as const,
+      alternateMediaUrl: `https://www.youtube.com/watch?v=${YT_ID}`,
+      descriptionHtml: `<p>Our last interview: https://youtu.be/${YT_ID_3}</p>`,
+    };
+    const ids = (episode: Parameters<typeof findEpisodeVideoSources>[0]) =>
+      findEpisodeVideoSources(episode).map((s) => s.youtubeVideoId);
+    assert.deepEqual(ids(upgraded), [YT_ID, YT_ID_3], 'before a refresh it still beats show-notes links');
+    const corrected = { ...upgraded, contentLinks: [{ href: `https://youtu.be/${YT_ID_2}`, label: 'YouTube' }] };
+    assert.equal(pickPrimaryVideoSource(corrected, false)?.youtubeVideoId, YT_ID_2);
+    assert.deepEqual(ids(corrected), [YT_ID_2, YT_ID, YT_ID_3]);
+  });
+
   it('offers a video episode\'s own stream again in Audio Only, and nothing new while it plays', () => {
     const dualFormat = {
       mediaType: 'video' as const,

@@ -4,7 +4,6 @@ import { Episode, Podcast } from '../models/types';
 import { getPlayIntentMark, isPlayLoading, usePineStore } from '../store/usePineStore';
 import { PineDatabase } from '../engine/storage/database';
 import { hapticImpact } from '../engine/utils/haptics';
-import { findEpisodeVideoSources, pickPrimaryFromSources } from '../engine/playback/videoSources';
 import {
   formatVideoOffsetLabel,
   nudgeVideoLaunchTiming,
@@ -16,7 +15,7 @@ import {
   ShowVideoOffsetsMap,
   VideoAlignRequest,
 } from '../engine/playback/videoAlignClient';
-import { createVideoLookup, planWatchVideo, WatchVideoPlan } from '../engine/playback/videoLookup';
+import { createVideoLookup, planEpisodeWatchVideo, WatchVideoPlan } from '../engine/playback/videoLookup';
 import {
   createLaunchClaims,
   LaunchProbe,
@@ -93,21 +92,14 @@ export function useWatchVideoAction(params: {
   showHud: (msg: string) => void;
 }): WatchVideoActionState {
   const { episode, podcast, isVideo, onSwitchRssVideo, showHud } = params;
-  const sources = useMemo(() => (episode ? findEpisodeVideoSources(episode) : []), [episode]);
   const eligibility = useMemo(() => canRequestVideoAlignment({ episode, podcast }), [episode, podcast]);
   const request = useMemo((): VideoAlignRequest | null => {
     if (!eligibility.allowed) return null;
     return { episodeKey: eligibility.episodeKey, feedUrl: eligibility.feedUrl, guid: eligibility.guid };
   }, [eligibility]);
   const plan = useMemo(
-    () =>
-      planWatchVideo({
-        sources,
-        primary: pickPrimaryFromSources(sources, isVideo),
-        canAskServer: eligibility.allowed,
-        playingVideo: isVideo,
-      }),
-    [sources, isVideo, eligibility.allowed]
+    () => planEpisodeWatchVideo({ episode, isVideo, canAskServer: eligibility.allowed }),
+    [episode, isVideo, eligibility.allowed]
   );
 
   const offsetsRef = useRef<ShowVideoOffsetsMap | null>(null);

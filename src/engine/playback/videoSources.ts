@@ -230,8 +230,7 @@ function extractFromContentLinks(links?: readonly EpisodeContentLink[]): Episode
 
 /**
  * The feed's own video for the episode: its alternate video stream, or, for a video episode
- * with an audio variant, its own stream (the way back from Audio Only). An alternate that is a
- * YouTube or Spotify page (an older parse kept it) is that site's video, never a stream.
+ * with an audio variant, its own stream (the way back from Audio Only).
  */
 function feedVideoSource(episode: EpisodeVideoSourceInput): EpisodeVideoSource | null {
   if (episode.mediaType === 'video') {
@@ -242,22 +241,35 @@ function feedVideoSource(episode: EpisodeVideoSourceInput): EpisodeVideoSource |
       : null;
   }
   const altUrl = episode.alternateMediaUrl?.trim() ?? '';
-  if (episode.alternateMediaType !== 'video' || !parseSafeWebUrl(altUrl)) return null;
-  if (isVideoWatchPageUrl(altUrl)) return classifyExternalVideoUrl(altUrl);
+  if (episode.alternateMediaType !== 'video' || !hasNativeAlternateMedia(episode)) return null;
   return { kind: 'rss_video', url: altUrl, mimeType: episode.alternateMimeType };
+}
+
+/**
+ * A YouTube or Spotify page an older parse kept as the alternate: that site's video, never a
+ * stream. Today's parse puts it in the content links, and a refresh keeps the old alternate,
+ * so it ranks below them: a video the publisher has since corrected never wins.
+ */
+function legacyAlternateSource(episode: EpisodeVideoSourceInput): EpisodeVideoSource | null {
+  const altUrl = episode.alternateMediaUrl?.trim() ?? '';
+  if (episode.mediaType === 'video' || episode.alternateMediaType !== 'video') return null;
+  return isVideoWatchPageUrl(altUrl) ? classifyExternalVideoUrl(altUrl) : null;
 }
 
 /**
  * Finds all video sources for an episode in priority order:
  * 1. The feed's own video stream (`feedVideoSource`)
  * 2. `podcast:contentLink` YouTube / Spotify links
- * 3. Show notes YouTube / Spotify links
+ * 3. A watch-page alternate an older parse kept (`legacyAlternateSource`)
+ * 4. Show notes YouTube / Spotify links
  */
 export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
   const out: EpisodeVideoSource[] = [];
   const own = feedVideoSource(episode);
   if (own) out.push(own);
   out.push(...extractFromContentLinks(episode.contentLinks));
+  const legacy = legacyAlternateSource(episode);
+  if (legacy) out.push(legacy);
   out.push(...extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description));
   return dedupeSources(out);
 }

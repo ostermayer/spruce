@@ -37,7 +37,7 @@ import {
 } from '../playback/showContinuation';
 import { buildShowQueueIds } from '../playback/showQueue';
 import { orderPlaylistQueue, planPlaylistStart } from '../playback/playlistQueue';
-import { canSeekInPlace, PendingPlaySlot } from '../playback/pendingPlays';
+import { canSeekInPlace, currentEpisodeTap, PendingPlaySlot } from '../playback/pendingPlays';
 import {
   buildSmartSpeedPreviewTimeline,
   expectedPreviewWavBytes,
@@ -100,7 +100,6 @@ import {
   reachesSkipOutro,
   resolveResumePositionMs,
   resolveStartPositionMs,
-  settleStartCheck,
   startCheckFor,
 } from '../playback/startPosition';
 import {
@@ -1803,7 +1802,7 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
   };
 
   it('clears the player after a load that is no longer wanted (round 6 I12)', () => {
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 12500);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 13000);
     assert.ok(play.includes('if (unwanted) return clearDroppedLoad(reqId);'));
     const commit = "if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {";
     assert.ok(play.includes(commit));
@@ -2235,8 +2234,9 @@ describe('store wiring for round 8 (I24, I26, I27)', () => {
   });
 
   it('seeks a paused current episode and reloads only a cleared player (I27)', () => {
-    const notePlay = sliceFrom(notesSrc, 'async function playNoteEpisode(', 900);
-    const seekRule = 'if (isCurrent && canSeekCurrentInPlace(episodeId)) {';
+    const notePlay = sliceFrom(notesSrc, 'async function playNoteEpisode(', 1100);
+    // The time against the measured end: `currentEpisodeTap` (round 4, Astra F7).
+    const seekRule = 'inPlace: live.currentEpisodeId === episodeId && canSeekCurrentInPlace(episodeId),';
     assert.ok(notePlay.includes(seekRule));
     assert.ok(notePlay.includes('return seekCurrentNoteEpisode(episodeId, startMs, clipEndMs);'));
     assert.equal(notePlay.includes('live.isPlaying'), false);
@@ -3997,21 +3997,6 @@ describe('start position (E46, E58)', () => {
     );
   });
 
-  it('settles a start check once, and a listener seek since the load cancels it (final check F19)', () => {
-    const check = { startMs: 3_400_000, fallbackMs: 90_000, endGuardMs: 0 };
-    const pending = { gen: 7, check, actionSeq: 3 };
-    const measured = { generation: 7, durationMs: 55 * MIN };
-    assert.deepEqual(settleStartCheck(pending, measured, 3), { pending: null, correctedStartMs: 90_000 });
-    assert.deepEqual(settleStartCheck(pending, { generation: 7, durationMs: 0 }, 3), { pending, correctedStartMs: null });
-    assert.deepEqual(settleStartCheck(pending, { generation: 8, durationMs: 55 * MIN }, 3), { pending, correctedStartMs: null });
-    assert.deepEqual(
-      settleStartCheck(pending, measured, 4),
-      { pending: null, correctedStartMs: null },
-      'the listener moved since the load: their place stays'
-    );
-    assert.deepEqual(settleStartCheck(null, measured, 3), { pending: null, correctedStartMs: null });
-  });
-
   it('keeps the queue when a note or link plays an episode that is already in it', () => {
     const live = { currentEpisodeId: 'a', queueEpisodeIds: ['a', 'b', 'c'], activePlaylistId: 'pl' };
     const kept = { playlistId: 'pl', queueIds: ['a', 'b', 'c'], keepQueueEdits: true };
@@ -4755,5 +4740,31 @@ describe('a slow app seek keeps its exemption (1.0.2 review: Astra F9, GLM F1)',
     const late = consumeAppSeekForStatus(marker, { generation: 2, positionMs: 590_000 }, deadline + 1, last);
     assert.deepEqual(late, { appSeekMs: null, next: null });
     assert.equal(heldEndAfterStatus(held, statusAt(590_000), last, deadline + 1, late.appSeekMs), null);
+  });
+});
+
+describe('a link or note time on the current episode follows the measured end (round 4: Astra F7, Carbon F2)', () => {
+  // The feed says 60 min; this listener's stream lasts 55 min; the link is at 56:40.
+  const MEASURED_MS = 3_300_000;
+  const LINK_AT_MS = 3_400_000;
+
+  it('seeks in place only to a time the player has measured to be inside the stream', () => {
+    const tap = { inPlace: true, measuredDurationMs: MEASURED_MS };
+    assert.equal(currentEpisodeTap({ ...tap, startMs: 600_000 }), 'seek');
+    assert.equal(currentEpisodeTap({ ...tap, startMs: LINK_AT_MS }), 'resume', 'past the end: plays on where it is');
+    assert.equal(currentEpisodeTap({ ...tap, startMs: MEASURED_MS }), 'resume', 'the end itself would finish it');
+    assert.equal(currentEpisodeTap({ ...tap, startMs: undefined }), 'resume');
+  });
+
+  it('loads through the checked start while the player has not measured the stream yet', () => {
+    const loading = { inPlace: true, measuredDurationMs: 0 };
+    assert.equal(currentEpisodeTap({ ...loading, startMs: LINK_AT_MS }), 'load');
+    assert.equal(currentEpisodeTap({ ...loading, startMs: 600_000 }), 'load');
+    assert.equal(currentEpisodeTap({ ...loading, startMs: undefined }), 'resume', 'no time: nothing to check');
+  });
+
+  it('loads an episode the player does not hold as is', () => {
+    assert.equal(currentEpisodeTap({ inPlace: false, measuredDurationMs: MEASURED_MS, startMs: 600_000 }), 'load');
+    assert.equal(currentEpisodeTap({ inPlace: false, measuredDurationMs: 0, startMs: undefined }), 'load');
   });
 });

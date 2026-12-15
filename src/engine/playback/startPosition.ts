@@ -211,30 +211,6 @@ export function correctLoadedStart(check: StartCheck, actualDurationMs: number):
   return check.fallbackMs < lastStartMs ? check.fallbackMs : 0;
 }
 
-/** The live load's start check (`startCheckFor`), as the store keeps it until a status settles it. */
-export interface PendingStartCheck {
-  gen: number;
-  check: StartCheck;
-  /** The listener's seek, pause and clip count when the load committed. */
-  actionSeq: number;
-}
-
-/**
- * What a player status does with the live load's start check: the corrected start once the
- * player knows the real duration (null when the start fits), and the check still waiting.
- * A seek, pause or clip since the load ends the check: the listener chose the place since.
- */
-export function settleStartCheck(
-  pending: PendingStartCheck | null,
-  status: { generation: number; durationMs: number },
-  actionSeq: number
-): { pending: PendingStartCheck | null; correctedStartMs: number | null } {
-  if (pending === null || pending.gen !== status.generation) return { pending, correctedStartMs: null };
-  if (pending.actionSeq !== actionSeq) return { pending: null, correctedStartMs: null };
-  if (status.durationMs <= 0) return { pending, correctedStartMs: null };
-  return { pending: null, correctedStartMs: correctLoadedStart(pending.check, status.durationMs) };
-}
-
 /** A loaded position this close to the start counts as landed: streams seek to the nearest frame. */
 export const START_SEEK_TOLERANCE_MS = 2_000;
 /** Real playback this far in, still short of the start, means the native seek failed. */

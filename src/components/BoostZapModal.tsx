@@ -73,6 +73,8 @@ import {
   reusableZapInvoice,
   selectTargetProgress,
   ZapInvoiceRef,
+  ZapCompletion,
+  zapCompletion,
   ZapSessionState,
   ZapVerifyJob,
 } from '../engine/v4v/zapProgress';
@@ -135,6 +137,17 @@ function formatTlvSuffix(recipient: ValueRecipient): string {
   const { customKey, customValue } = zapCustomRecord(recipient);
   if (!customKey) return '';
   return ` • TLV ${customKey}${customValue ? `:${customValue}` : ''}`;
+}
+
+function recipientsLabel(count: number): string {
+  return `${count} ${count === 1 ? 'recipient' : 'recipients'}`;
+}
+
+/** Only paid shares count as sent; a share Spruce cannot pay is named, never counted. */
+function completionText(targetTitle: string, done: ZapCompletion): string {
+  const sent = `${targetTitle} complete! ${formatSats(done.sentSats)} sats sent to ${recipientsLabel(done.sentCount)}.`;
+  if (done.unsentCount === 0) return sent;
+  return `${sent} ${formatSats(done.unsentSats)} sats for ${recipientsLabel(done.unsentCount)} Spruce can't pay were not sent.`;
 }
 
 function keysendInfoText(hasLnAddresses: boolean, hasCopyOnlyNodes: boolean): string {
@@ -1074,9 +1087,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                       { color: theme.colors.text },
                     ]}
                   >
-                    {targetTitle} complete! {formatSats(effectiveSats)} sats sent to{' '}
-                    {totalRecipientsCount}{' '}
-                    {totalRecipientsCount === 1 ? 'recipient' : 'recipients'}.
+                    {completionText(targetTitle, zapCompletion(allEntries, progress))}
                   </Text>
                 </View>
               ) : null}

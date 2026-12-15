@@ -12,7 +12,12 @@
  * or redirects a split that is part-way paid.
  */
 
-import { canZapRecipient, decodeBolt11ExpiresAtMs, type ValueSplitAllocation } from './value4value';
+import {
+  canZapRecipient,
+  decodeBolt11ExpiresAtMs,
+  type ValueSplitAllocation,
+  zapCustomRecord,
+} from './value4value';
 
 /** Largest single zap, in sats. */
 export const MAX_ZAP_SATS = 10_000_000;
@@ -99,6 +104,8 @@ export function buildZapTargetKey(target: ZapTargetIdentity): string {
  * on purpose: rounding ties break by position, so a reorder can move 1 sat
  * between recipients, and a changed key would offer a paid recipient again.
  * The zap amount is already part of the target key.
+ * The record is the one a payment carries (`zapCustomRecord`): a block stored with a record on
+ * the Boostagram key and the same block refreshed without it name the same recipient.
  * Identical recipients are told apart by how often each one appeared before.
  */
 export function buildZapRecipientKeys(
@@ -106,7 +113,8 @@ export function buildZapRecipientKeys(
 ): string[] {
   const seen = new Map<string, number>();
   return allocations.map((alloc) => {
-    const { type, address, customKey, customValue } = alloc.recipient;
+    const { type, address } = alloc.recipient;
+    const { customKey, customValue } = zapCustomRecord(alloc.recipient);
     const identity = JSON.stringify([
       type,
       address.trim().toLowerCase(),
@@ -179,6 +187,25 @@ export function nextZapEntry<T extends ZapSheetEntry>(
   progress: ZapTargetProgress
 ): T | null {
   return payableEntries(entries).find((entry) => !isZapRecipientPaid(progress[entry.key])) ?? null;
+}
+
+/** What a finished Zap sent: the paid shares, and the shares Spruce could not pay. */
+export interface ZapCompletion {
+  sentSats: number;
+  sentCount: number;
+  unsentSats: number;
+  unsentCount: number;
+}
+
+function sumShares(entries: readonly ZapSheetEntry[]): { sats: number; count: number } {
+  return { sats: entries.reduce((sum, entry) => sum + entry.alloc.sats, 0), count: entries.length };
+}
+
+/** The Done banner's numbers: only paid shares count as sent. */
+export function zapCompletion(entries: readonly ZapSheetEntry[], progress: ZapTargetProgress): ZapCompletion {
+  const sent = sumShares(entries.filter((entry) => isZapRecipientPaid(progress[entry.key])));
+  const unsent = sumShares(entries.filter((entry) => !canZapRecipient(entry.alloc.recipient)));
+  return { sentSats: sent.sats, sentCount: sent.count, unsentSats: unsent.sats, unsentCount: unsent.count };
 }
 
 /** True once every share Spruce can pay is paid; never with nothing payable. */

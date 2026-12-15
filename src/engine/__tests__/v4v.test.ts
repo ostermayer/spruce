@@ -50,6 +50,7 @@ import {
   zapSessionReducer,
   ZapSessionState,
   ZapTargetIdentity,
+  zapCompletion,
 } from '../v4v/zapProgress';
 import {
   buildLightningPaymentUri,
@@ -1458,5 +1459,57 @@ describe('V4V final check: a Lightning address routed by a custom record (F4)', 
     const onlyGuest = entries.slice(0, 1);
     assert.equal(nextZapEntry(onlyGuest, {}), null, 'nothing to pay');
     assert.equal(allPayableZapEntriesPaid(onlyGuest, {}), false, 'and never Done');
+  });
+});
+
+describe('V4V round 4: paid recipients stay paid, and Done says what was sent', () => {
+  const block = (hostExtra: string) => `
+    <rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+      <channel>
+        <podcast:value type="lightning" method="keysend">
+          <podcast:valueRecipient name="Host" type="node" address="${VALID_PUBKEY_A}" split="50"${hostExtra} />
+          <podcast:valueRecipient name="Guest" type="lnaddress" address="guest@example.com" split="50" />
+        </podcast:value>
+      </channel>
+    </rss>`;
+  const parse = (xml: string): ValueBlock => {
+    const parsed = xmlParser.parse(xml) as { rss: { channel: Record<string, unknown> } };
+    return parseValueBlockFromNode(parsed.rss.channel)!;
+  };
+  const entriesOf = (valueBlock: ValueBlock) => {
+    const allocations = calculateValueSplits(valueBlock, 1000);
+    const keys = buildZapRecipientKeys(allocations);
+    return allocations.map((alloc, index) => ({ alloc, key: keys[index] }));
+  };
+
+  it('offers the unpaid guest, not the paid host, after a refresh between payments (Astra F4)', () => {
+    // An older version stored the host's record on the Boostagram key; today's parse drops it.
+    const refreshedBlock = parse(block(' customKey="7629169" customValue="hijack"'));
+    const storedBlock: ValueBlock = {
+      ...refreshedBlock,
+      recipients: refreshedBlock.recipients.map((r) =>
+        r.name === 'Host' ? { ...r, customKey: '7629169', customValue: 'hijack' } : r
+      ),
+    };
+    const before = entriesOf(storedBlock);
+    const paidHost = runZapActions([{ type: 'confirmedPaid', targetKey: TARGET_KEY, recipientKey: before[0].key }]);
+    const after = entriesOf(refreshedBlock);
+    assert.deepEqual(after.map((e) => e.key), before.map((e) => e.key), 'the same recipients, the same keys');
+    assert.equal(nextZapEntry(after, selectTargetProgress(paidHost, TARGET_KEY))?.alloc.recipient.name, 'Guest');
+  });
+
+  it('keeps a real record in the key: another guest on the same node is someone else', () => {
+    const plain = entriesOf(parse(block('')));
+    const tagged = entriesOf(parse(block(' customKey="696969" customValue="guest"')));
+    assert.notEqual(plain[0].key, tagged[0].key);
+  });
+
+  it('counts only paid shares as sent, and names the shares Spruce cannot pay (Astra F5)', () => {
+    const host = { name: 'Host', type: 'lnaddress' as const, address: 'alice@example.com', split: 60 };
+    const guest = { name: 'Guest', type: 'lnaddress' as const, address: 'guest@example.com', split: 40, customKey: '696969', customValue: 'guest' };
+    const entries = entriesOf({ type: 'lightning', method: 'keysend', recipients: [host, guest] });
+    const paid = { [entries[0].key]: { phase: 'paid' as const, via: 'verified' as const } };
+    assert.deepEqual(zapCompletion(entries, paid), { sentSats: 600, sentCount: 1, unsentSats: 400, unsentCount: 1 });
+    assert.equal(allPayableZapEntriesPaid(entries, paid), true, 'Done stays available');
   });
 });

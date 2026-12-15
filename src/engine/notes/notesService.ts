@@ -21,6 +21,7 @@ import { Episode, EpisodeBookmark, Podcast } from '../../models/types';
 import {
   beginListenerTap,
   canSeekCurrentInPlace,
+  getMeasuredDurationMs,
   getPlaybackGeneration,
   getPlayIntentMark,
   isPlayIntentCurrent,
@@ -30,6 +31,7 @@ import {
   usePineStore,
 } from '../../store/usePineStore';
 import { isPrivateFeedUrl } from '../discovery/directoryService';
+import { currentEpisodeTap } from '../playback/pendingPlays';
 import { keptQueueFor } from '../playback/queueSelection';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import {
@@ -442,7 +444,8 @@ async function findAndPlayNote(
 /**
  * Plays a library episode from a note. The current episode, playing or paused, seeks there
  * and plays on while the player holds it with nothing loading, so its media variant stays;
- * with no time to go to (a link's time past the end) it plays on where it is.
+ * with no time to go to (a link's time past the end, the measured end included) it plays on
+ * where it is. Before the player has measured it, the tap loads it (`currentEpisodeTap`).
  * Anything else loads the episode: a cold-restored current one, one whose player a dropped
  * load cleared, or one an advance is replacing (its newer request drops that advance), so
  * the clip end commits with the load itself. An episode already in the queue keeps that queue,
@@ -458,11 +461,13 @@ async function playNoteEpisode(
 ): Promise<boolean> {
   const store = usePineStore.getState();
   const live = store.playback;
-  const isCurrent = live.currentEpisodeId === episodeId;
-  if (isCurrent && canSeekCurrentInPlace(episodeId)) {
-    if (startMs === undefined) return resumeCurrentNoteEpisode();
-    return seekCurrentNoteEpisode(episodeId, startMs, clipEndMs);
-  }
+  const tap = currentEpisodeTap({
+    inPlace: live.currentEpisodeId === episodeId && canSeekCurrentInPlace(episodeId),
+    measuredDurationMs: getMeasuredDurationMs(episodeId),
+    startMs,
+  });
+  if (tap === 'resume') return resumeCurrentNoteEpisode();
+  if (tap === 'seek' && startMs !== undefined) return seekCurrentNoteEpisode(episodeId, startMs, clipEndMs);
   // The current or a queued episode keeps the queue and the listener's queue edits.
   const sameQueue = keptQueueFor(live, episodeId);
   const play = store.playEpisode(episodeId, {

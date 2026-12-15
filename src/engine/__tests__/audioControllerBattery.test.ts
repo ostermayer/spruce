@@ -370,7 +370,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
       setSmartSpeed: (enabled: boolean) => void;
       setStatusListener: (cb: (status: Record<string, unknown>) => void) => void;
       setAppInBackground: (inBackground: boolean) => void;
-      loadAndPlay: (params: Record<string, unknown>) => Promise<unknown>;
+      loadAndPlay: (params: Record<string, unknown>) => Promise<{ generation: number }>;
       play: () => void;
       pause: (opts?: { deactivateImmediately?: boolean }) => void;
       stopAndClear: () => void;
@@ -380,6 +380,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
       seekToMs: (positionMs: number) => Promise<boolean>;
       getGeneration: () => number;
       getActiveEpisodeId: () => string | null;
+      takeStartCorrection: (gen: number) => number | undefined;
     };
   };
 
@@ -1502,6 +1503,137 @@ describe('a native seek that fails is reported to the caller (1.0.2 review round
   it('answers false with no player to seek', async () => {
     const h = createHarness('ios');
     assert.equal(await h.controller.seekToMs(90_000), false);
+    h.controller.dispose();
+  });
+});
+
+describe('a checked start never plays past the measured end (1.0.4 round 4: Carbon F1, Astra F19)', () => {
+  // The feed says 60 min; this listener's assembled stream lasts 55 min; the shared time is 56:40.
+  const FEED_SAYS = makeEpisode({ id: 'ep_link', durationMs: 3_600_000 });
+  const LINK_AT_MS = 3_400_000;
+  const SAVED_PLACE_MS = 90_000;
+  const STREAM_SEC = 3300;
+  const linkCheck = { startMs: LINK_AT_MS, fallbackMs: SAVED_PLACE_MS, endGuardMs: 0 };
+  const linkLoad = {
+    episode: FEED_SAYS,
+    podcast: makePodcast(),
+    startPositionMs: LINK_AT_MS,
+    playbackRate: 1.0,
+    skipForwardSeconds: 30,
+    skipBackwardSeconds: 15,
+    autoPlay: true,
+    startCheck: linkCheck,
+  };
+
+  /** A player made by a first load, then a stream that is still loading when the link loads. */
+  async function loadingStream(durationSec: number) {
+    const h = createHarness('ios');
+    const statuses: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((st) => statuses.push(st));
+    await h.controller.loadAndPlay({ ...linkLoad, startPositionMs: 0, startCheck: null, episode: makeEpisode() });
+    const ap = h.getAudioPlayer()!;
+    const seeks: number[] = [];
+    ap.seekTo = async (sec) => {
+      seeks.push(sec);
+      ap.currentTime = sec;
+    };
+    ap.isLoaded = false;
+    ap.duration = durationSec;
+    ap.pause();
+    const playsBefore = ap.playCalls;
+    return { h, ap, statuses, seeks, playsBefore };
+  }
+
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const emit = (ap: FakeAudioPlayer, overrides: Record<string, unknown> = {}) =>
+    ap.emit('playbackStatusUpdate', { ...ap.currentStatus, ...overrides });
+
+  it('seeks once, to the saved place, and plays on there when the loaded stream is shorter', async () => {
+    const { h, ap, statuses, seeks, playsBefore } = await loadingStream(STREAM_SEC);
+    const { generation } = await h.controller.loadAndPlay(linkLoad);
+    ap.isLoaded = true;
+    emit(ap, { playing: false }); // loaded: the deferred start seek runs now
+    await settle();
+    assert.deepEqual(seeks, [SAVED_PLACE_MS / 1000], 'one native seek, never past the end');
+    assert.equal(ap.playCalls, playsBefore + 1, 'the intended play goes on');
+    emit(ap);
+    assert.equal(statuses.at(-1)!.positionMs, SAVED_PLACE_MS);
+    assert.equal(statuses.at(-1)!.didJustFinish, false);
+    assert.equal(h.controller.takeStartCorrection(generation - 1), undefined, 'only for its own load');
+    assert.equal(h.controller.takeStartCorrection(generation), SAVED_PLACE_MS, 'the store learns the new start');
+    assert.equal(h.controller.takeStartCorrection(generation), undefined, 'once');
+    h.controller.dispose();
+  });
+
+  it('keeps a start inside the stream exactly', async () => {
+    const { h, ap, seeks } = await loadingStream(STREAM_SEC);
+    const inside = { ...linkLoad, startPositionMs: 600_000, startCheck: { ...linkCheck, startMs: 600_000 } };
+    const { generation } = await h.controller.loadAndPlay(inside);
+    ap.isLoaded = true;
+    emit(ap, { playing: false });
+    await settle();
+    assert.deepEqual(seeks, [600]);
+    assert.equal(h.controller.takeStartCorrection(generation), undefined);
+    h.controller.dispose();
+  });
+
+  it('checks the start when the player loads at once (a local file), and keeps it for the store', async () => {
+    const { h, ap, statuses, seeks } = await loadingStream(STREAM_SEC);
+    ap.isLoaded = true;
+    const { generation } = await h.controller.loadAndPlay(linkLoad);
+    assert.deepEqual(seeks, [SAVED_PLACE_MS / 1000]);
+    emit(ap); // a status the store drops: it has not committed the load yet
+    assert.ok(statuses.length > 0);
+    assert.equal(h.controller.takeStartCorrection(generation), SAVED_PLACE_MS);
+    h.controller.dispose();
+  });
+
+  it('corrects a start the player reached before it knew the length, instead of finishing', async () => {
+    const { h, ap, statuses, seeks, playsBefore } = await loadingStream(0);
+    const { generation } = await h.controller.loadAndPlay(linkLoad);
+    ap.isLoaded = true;
+    emit(ap, { playing: false }); // loaded, length still unknown: the start seek goes as asked
+    await settle();
+    assert.deepEqual(seeks, [LINK_AT_MS / 1000]);
+    const sent = statuses.length;
+    ap.duration = STREAM_SEC;
+    emit(ap, { currentTime: STREAM_SEC, playing: false, didJustFinish: true });
+    await settle();
+    assert.equal(statuses.length, sent, 'the finish at the end never reaches the store');
+    assert.deepEqual(seeks, [LINK_AT_MS / 1000, SAVED_PLACE_MS / 1000]);
+    assert.ok(ap.playCalls > playsBefore + 1, 'and it plays on from the saved place');
+    assert.equal(h.controller.takeStartCorrection(generation), SAVED_PLACE_MS);
+    h.controller.dispose();
+  });
+
+  it('checks a video start the same way before its deferred seek', async () => {
+    const h = createHarness('android');
+    const statuses: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((st) => statuses.push(st));
+    const video = makeEpisode({ id: 'ep_v', mediaType: 'video', mediaUrl: 'https://cdn.example.com/v.mp4', mimeType: 'video/mp4', durationMs: 3_600_000 });
+    await h.controller.loadAndPlay({ ...linkLoad, episode: video, startPositionMs: 0, startCheck: null });
+    const vp = h.getVideoPlayer()!;
+    vp.pause();
+    vp.status = 'loading';
+    const { generation } = await h.controller.loadAndPlay({ ...linkLoad, episode: video });
+    vp.emit('sourceChange', { source: { uri: 'https://cdn.example.com/v.mp4' } });
+    vp.status = 'readyToPlay';
+    vp.duration = STREAM_SEC;
+    vp.emit('statusChange', { status: 'readyToPlay' });
+    assert.equal(vp.currentTime, SAVED_PLACE_MS / 1000, 'never past the end');
+    assert.equal(vp.playing, true);
+    assert.equal(h.controller.takeStartCorrection(generation), SAVED_PLACE_MS);
+    h.controller.dispose();
+  });
+
+  it('leaves a listener seek made while the stream loads alone', async () => {
+    const { h, ap, seeks } = await loadingStream(STREAM_SEC);
+    await h.controller.loadAndPlay(linkLoad);
+    await h.controller.seekToMs(1_000_000);
+    ap.isLoaded = true;
+    emit(ap, { playing: false });
+    await settle();
+    assert.deepEqual(seeks, [1000]);
     h.controller.dispose();
   });
 });

@@ -10,6 +10,7 @@ import { router } from 'expo-router';
 import { playLibraryEpisodeAt } from '../notes/notesService';
 import {
   beginListenerTap,
+  getMeasuredDurationMs,
   isPlayIntentCurrent,
   ListenerTap,
   usePineStore,
@@ -36,10 +37,8 @@ async function playLinkedEpisode(
       await store().refreshPodcast(podcastId, true).catch(() => {});
     },
     tapIsCurrent: () => isPlayIntentCurrent(tap.intent),
-    liveDurationMs: (episodeId) => {
-      const { playback } = store();
-      return playback.currentEpisodeId === episodeId ? playback.durationMs : 0;
-    },
+    // Only the player's measured length: the live duration may still be the feed's estimate.
+    liveDurationMs: getMeasuredDurationMs,
     play: (episodeId, startMs) => playLibraryEpisodeAt(episodeId, startMs, tap.intent),
     releaseTap: tap.release,
     alertNotFound: () =>

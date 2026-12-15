@@ -182,7 +182,6 @@ import {
   holdAfterStatus,
   holdForClearedLoad,
   PendingStart,
-  PendingStartCheck,
   pendingStartAfterSeek,
   pendingStartOf,
   playedMarkPosition,
@@ -190,7 +189,6 @@ import {
   reachesSkipOutro,
   resolveStartPositionMs,
   SavedEndHold,
-  settleStartCheck,
   settleStartPosition,
   startCheckFor,
 } from '../engine/playback/startPosition';
@@ -890,6 +888,20 @@ export function canSeekCurrentInPlace(episodeId: string): boolean {
   return playerHoldsLiveItem(episodeId, pendingPlay.hasRequest);
 }
 
+/** The live episode's length as its player measured it for this load; 0 until it has. */
+function measuredDurationFor(currentEpisodeId: string | null, episodeId: string): number {
+  return currentEpisodeId === episodeId &&
+    activeMeasuredDurationGen !== 0 &&
+    activeMeasuredDurationGen === activePlaybackGen
+    ? activeMeasuredDurationMs
+    : 0;
+}
+
+/** The measured length of `episodeId` when it is the live episode; 0 otherwise or not yet. */
+export function getMeasuredDurationMs(episodeId: string): number {
+  return measuredDurationFor(usePineStore.getState().playback.currentEpisodeId, episodeId);
+}
+
 /** A play is loading, or a listener tap holds the slot for one (a Watch Video tap then yields). */
 export function isPlayLoading(): boolean {
   return pendingPlay.isLoading;
@@ -1106,8 +1118,6 @@ let lastListenerBlock: NetworkBlockKind | null = null;
 let activeSourceLocalGen = 0;
 let activeMeasuredDurationGen = 0;
 let activeMeasuredDurationMs = 0;
-/** A start the live load checks once the player knows the real duration (`startCheckFor`). */
-let loadStartCheck: PendingStartCheck | null = null;
 let lastStatusPlaying = false;
 let lastStatusPlayingGen = 0;
 let pendingDismissTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1179,6 +1189,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   /** Every load that commits a generation says where it starts, so its early 0 is never saved. */
   const beginLoadAt = (gen: number, startMs: number) => {
     unappliedStart = pendingStartOf(gen, startMs);
+  };
+
+  /** The player moved a start past the real end back (`startCheckFor`): protect that start instead. */
+  const takeStartCorrection = (gen: number) => {
+    const startMs = audioController.takeStartCorrection(gen);
+    if (startMs === undefined) return;
+    beginLoadAt(gen, startMs);
+    moveLiveMarker(startMs);
   };
 
   /**
@@ -2870,11 +2888,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
    * shorter than the server's cut the ad times came from.
    */
   const playerMeasuredDurationMs = (episodeId: string): number =>
-    get().playback.currentEpisodeId === episodeId &&
-    activeMeasuredDurationGen !== 0 &&
-    activeMeasuredDurationGen === activePlaybackGen
-      ? activeMeasuredDurationMs
-      : 0;
+    measuredDurationFor(get().playback.currentEpisodeId, episodeId);
 
   /** A Smart Skip seek target: an ad's end, bounded only by the measured length. */
   const adSkipTargetMs = (episodeId: string, endSec: number): number => {
@@ -4010,6 +4024,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       return;
     }
     if (rawStatus.isLoaded) loadedGen = rawStatus.generation;
+    takeStartCorrection(rawStatus.generation);
     // Every position below (saves, commits, pauses, sleep timer) is the resume point until
     // the resume seek lands: the player's early 0 would erase it.
     const status = { ...rawStatus, positionMs: settleStartSeek(rawStatus) };
@@ -4146,17 +4161,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         flushListeningStats(ep.podcastId, true);
         lastStatTickAt = 0;
       }
-    }
-
-    // 2b. A start chosen before the real duration was known (Skip Intro, or a shared link's or
-    // note's time, which a feed's duration only estimates) can start past the end: it moves
-    // back once, unless the listener seeked, paused or played a clip since the load.
-    const startSettled = settleStartCheck(loadStartCheck, status, clipOpSeq);
-    loadStartCheck = startSettled.pending;
-    if (startSettled.correctedStartMs !== null) {
-      moveLiveMarker(startSettled.correctedStartMs);
-      seekPlayer(startSettled.correctedStartMs).catch(() => {});
-      return;
     }
 
     // 2c. Lock screen, CarPlay and headset play/pause reach the player, not the store.
@@ -7820,6 +7824,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         skipIntroSeconds: rules.skipIntroSeconds,
       });
       const startPos = startPosition.startMs;
+      // The player checks it against the length it measures, before its start seek.
+      const startCheck = startCheckFor({ start: startPosition, explicitStartMs: options?.startPositionMs, episode });
 
       // Build playback queue from full sorted podcast list if no explicit queue passed
       let queueIds = options?.queueIds;
@@ -7907,6 +7913,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         overrideMediaUrl: archiveLink ?? variant?.url,
         overrideMediaType: variant?.type,
         startPositionMs: startPos,
+        startCheck,
         playbackRate: rules.playbackSpeed,
         skipForwardSeconds: rules.skipForwardSeconds,
         skipBackwardSeconds: rules.skipBackwardSeconds,
@@ -8025,12 +8032,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episode.chapters.length > 0
           ? getActiveChapterIndex(episode.chapters, startPos)
           : -1;
-      const startCheck = startCheckFor({
-        start: startPosition,
-        explicitStartMs: options?.startPositionMs,
-        episode,
-      });
-      loadStartCheck = startCheck ? { gen: generation, check: startCheck, actionSeq: clipOpSeq } : null;
       const editsDuringLoad = queueEditActionsAfter(queueEditLog, queueEditMark);
       const replayed = replayQueueEdits(queueIds!, episodeId, editsDuringLoad);
       // A new queue drops older edits, but not the ones made while it loaded.

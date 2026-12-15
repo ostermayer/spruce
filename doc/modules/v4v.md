@@ -43,9 +43,10 @@ Product rule (ADR-019): a hand-off to a wallet is never taken as payment. A reci
 | `MAX_ZAP_SATS` (10 000 000), `MAX_ZAP_SATS_DIGITS`, `parseZapAmountInput(text)` | Digits only, capped at the maximum, with a `capped` flag for the UI |
 | `VERIFY_POLL_INTERVAL_MS` (2.5 s), `VERIFY_POLL_TIMEOUT_MS` (30 s), `pollUntilSettled(check, options)` | Polls a settlement check. A failed check counts as not settled, never as paid. Returns `settled`, `unsettled` or `cancelled`. |
 | `ZapRecipientProgress` | `opened` (handed to a wallet), `verifying` (polling LUD-21), `unconfirmed` (no proof; the user must confirm), `paid` (`via: 'verified' \| 'confirmed'`) |
-| `zapSessionReducer`, `createZapSessionStore`, `EMPTY_ZAP_SESSION` | Progress per zap target (feed + episode + amount, `buildZapTargetKey`) and per recipient (`buildZapRecipientKeys`). Closing the sheet or moving to another episode never loses or redirects a part-paid split. |
+| `zapSessionReducer`, `createZapSessionStore`, `EMPTY_ZAP_SESSION` | Progress per zap target (feed + episode + amount, `buildZapTargetKey`) and per recipient (`buildZapRecipientKeys`). Closing the sheet or moving to another episode never loses or redirects a part-paid split. A recipient's key uses the record a payment carries (`zapCustomRecord`), so a block stored with a record on the Boostagram key and the same block refreshed without it keep the same keys and paid states (1.0.4 round 4, Astra F4). |
 | `reusableZapInvoice(progress, nowMs)` | A retry reuses the handed-off invoice while it can still be paid (with `ZAP_INVOICE_CLOCK_SKEW_MS`, 60 s), so a wallet refuses a second payment. An unknown expiry keeps the invoice. |
 | `nextZapEntry(entries, progress)`, `allPayableZapEntriesPaid(entries, progress)` | The Zap sheet's next row and its Done state. A share Spruce cannot pay (`canZapRecipient`) is skipped and never Done: it stays listed with its own sats, never moved to anyone else. |
+| `zapCompletion(entries, progress)` | The Done banner's numbers: only paid shares count as sent; the shares Spruce cannot pay are named with their sats as not sent (1.0.4 round 4, Astra F5). |
 | `isZapRecipientPaid`, `needsZapConfirmation`, `countPaidRecipients`, `selectTargetProgress`, `listZapVerifyJobs`, `nextZapHandoffId` | Helpers |
 
 ## Public API: `lightningPayment.ts`

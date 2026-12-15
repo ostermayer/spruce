@@ -701,9 +701,9 @@ describe('open-episode links round 2', () => {
     const play = bodyOf(notesSrc, 'async function playNoteEpisode(');
     assert.match(play, /const sameQueue = keptQueueFor\(live, episodeId\);/);
     assert.match(play, /\.\.\.sameQueue,/);
-    const inPlace = play.indexOf('if (isCurrent && canSeekCurrentInPlace(episodeId)) {');
+    const inPlace = play.indexOf('const tap = currentEpisodeTap({');
     assert.ok(inPlace !== -1 && inPlace < play.indexOf('store.playEpisode('));
-    assert.match(play, /if \(startMs === undefined\) return resumeCurrentNoteEpisode\(\);/);
+    assert.match(play, /if \(tap === 'resume'\) return resumeCurrentNoteEpisode\(\);/);
   });
 
   it('starts a note\'s or link\'s time exactly there, with no Resume-Back', () => {
@@ -732,8 +732,9 @@ describe('open-episode links round 2', () => {
       play,
       /startCheckFor\(\{\s*start: startPosition,\s*explicitStartMs: options\?\.startPositionMs,\s*episode,?\s*\}\)/
     );
-    // The load keeps the listener's action count; every status settles the check (`settleStartCheck`).
-    assert.match(play, /loadStartCheck = startCheck \? \{ gen: generation, check: startCheck, actionSeq: clipOpSeq \} : null;/);
-    assert.match(storeSrc, /const startSettled = settleStartCheck\(loadStartCheck, status, clipOpSeq\);\s*loadStartCheck = startSettled\.pending;/);
+    // The player checks it before its start seek (audioControllerBattery tests); the store protects
+    // the start the player chose instead.
+    assert.match(play, /startPositionMs: startPos,\s*startCheck,/);
+    assert.match(storeSrc, /loadedGen = rawStatus\.generation;\s*takeStartCorrection\(rawStatus\.generation\);/);
   });
 });

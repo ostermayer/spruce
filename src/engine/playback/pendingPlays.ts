@@ -57,6 +57,27 @@ export class PendingPlaySlot {
  * store's live item and no play request is loading. An advance replacing the item already owns
  * the player under a newer generation, so a tap then reloads, and its newer request drops it.
  */
+/** What a Notes or link tap does to the current episode. */
+export type CurrentEpisodeTap = 'seek' | 'resume' | 'load';
+
+/**
+ * A tap's time on the episode the player holds (`inPlace`): a feed's duration only estimates
+ * the stream (inserted ads change it), so only the player's measured length can show the time
+ * fits. Past that end it plays on where it is, as a link past the end does. Not measured yet,
+ * the tap loads the episode, whose start the player checks before its start seek.
+ */
+export function currentEpisodeTap(params: {
+  inPlace: boolean;
+  measuredDurationMs: number;
+  startMs: number | undefined;
+}): CurrentEpisodeTap {
+  const { startMs, measuredDurationMs } = params;
+  if (!params.inPlace) return 'load';
+  if (startMs === undefined) return 'resume';
+  if (measuredDurationMs <= 0) return 'load';
+  return startMs < measuredDurationMs ? 'seek' : 'resume';
+}
+
 export function canSeekInPlace(params: {
   episodeId: string;
   storeGeneration: number;
