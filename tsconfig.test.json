@@ -158,6 +158,9 @@
     "src/engine/__tests__/watchVideo.test.ts",
     "src/engine/__tests__/videoLookup.test.ts",
     "src/engine/__tests__/watchVideoLaunch.test.ts",
-    "src/engine/__tests__/adTimes.test.ts"
+    "src/engine/__tests__/adTimes.test.ts",
+    "src/engine/__tests__/daiFixtures.ts",
+    "src/engine/__tests__/daiAlignment.test.ts",
+    "src/engine/__tests__/daiAlignService.test.ts"
   ]
 }

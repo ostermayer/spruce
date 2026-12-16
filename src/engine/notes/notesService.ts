@@ -138,6 +138,7 @@ import { classifyLookup } from './adTimesMaps';
 import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
+import { createDaiAlignStore } from './daiAlignStore';
 import { isArchivePlaybackEpisode } from './archivePlayback';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 
@@ -1507,7 +1508,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     });
   };
 
-  const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor);
+  // DAI alignment (ADR-047): an episode final's anchors meet the downloaded file a lookup hashed.
+  const daiAlign = createDaiAlignStore(get, (patch) => set(patch));
+  const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor, daiAlign.onEpisodeFinal);
 
   /** A ready note's ad times, kept for its episode with the length the server measured on its cut. */
   const putNoteAdTimes = async (saved: EpisodeNote): Promise<void> => {
@@ -1927,6 +1930,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             archivePreferences,
           });
           applyArchiveSnapshot(archivedCache);
+          // Kept alignments of downloaded files, into the exact maps; no alignment runs at launch.
+          void daiAlign.loadAtLaunch();
           syncJobPollingTimer();
           // One-time background move of flat legacy `.md` files into per-show folders.
           moveLegacyNoteFiles(sorted, async (moved, fromFilename) => {
@@ -2538,6 +2543,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         return localFallback;
       }
 
+      // The playing download, for its alignment: anchors may be known from an earlier lookup.
+      const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath) && Boolean(resolvedAudioHash);
+      if (hashedFile) {
+        daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath, audioHash: resolvedAudioHash });
+      }
+
       const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
       if (adLookupInFlight.has(attemptKey) || hasFreshAdLookupMiss(attemptKey)) {
         return localFallback;
@@ -2548,6 +2559,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         const res = await lookupAdTimestampsApi({
           audioHash: resolvedAudioHash,
           episodeKey,
+          includeAnchors: hashedFile,
         });
         const taken = await takeLookupAnswer(res, {
           episodeKey,
@@ -2626,6 +2638,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       let hit = false;
       let adSegments: NoteAdSegment[] = [];
       if (!skipAdLookup && !isPrivate) {
+        const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath) && Boolean(resolvedAudioHash);
+        if (hashedFile) {
+          daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath, audioHash: resolvedAudioHash });
+        }
         const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
         if (
           resolvedAudioHash &&
@@ -2642,6 +2658,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             const lookup = await lookupAdTimestampsApi({
               audioHash: resolvedAudioHash,
               episodeKey,
+              includeAnchors: hashedFile,
             });
             ({ hit, adSegments } = await takeLookupAnswer(lookup, {
               episodeKey,

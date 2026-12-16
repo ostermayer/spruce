@@ -5,6 +5,7 @@
  * Pure, so Node tests run it; `notesService.ts` applies the patches and saves the finals.
  */
 
+import type { DaiAnchors } from '../playback/daiAnchors';
 import {
   AdTimesRequestAnswer,
   AdTimestampsLookupResult,
@@ -32,6 +33,8 @@ export interface AdTimesUpdate {
   /** The length the server measured on its cut (the 1.0.3 length rule). */
   durationSec?: number;
   partial: boolean;
+  /** The server cut's anchors, with an episode's final only (DAI alignment, ADR-047). */
+  daiAnchors?: DaiAnchors;
 }
 
 /** What to do with an update: put it in the maps, and save it on the device too. */
@@ -143,6 +146,7 @@ export function lookupUpdate(
   const exact = result.matchType === 'audioHash';
   if (exact && !isValidAudioHash(sentAudioHash)) return null;
   if (!exact && result.matchType !== 'episodeKey' && !partial) return null;
+  const episodeFinal = !exact && !partial;
   return {
     episodeKey,
     ...(exact && !partial ? { audioHash: sentAudioHash } : {}),
@@ -150,6 +154,24 @@ export function lookupUpdate(
     possibleAdSegments: result.possibleAdSegments ?? [],
     ...(result.durationSec !== undefined ? { durationSec: result.durationSec } : {}),
     partial,
+    ...(episodeFinal && result.daiAnchors ? { daiAnchors: result.daiAnchors } : {}),
+  };
+}
+
+/**
+ * The maps with an aligned file's ad times (ADR-047): exact for that file, like a server
+ * audio-hash match, so the player uses them only while that downloaded file plays. A server
+ * exact match for the same file stays (null): it is the server's own answer for those bytes.
+ */
+export function alignedAdTimesPatch(
+  maps: AdTimesMaps,
+  aligned: { audioHash: string; adSegments: NoteAdSegment[]; possibleAdSegments: NoteAdSegment[] },
+  serverExact: boolean
+): Partial<AdTimesMaps> | null {
+  if (serverExact || !isValidAudioHash(aligned.audioHash)) return null;
+  return {
+    exactAdSegmentsByAudioHash: { ...maps.exactAdSegmentsByAudioHash, [aligned.audioHash]: aligned.adSegments },
+    exactPossibleAdSegmentsByAudioHash: { ...maps.exactPossibleAdSegmentsByAudioHash, [aligned.audioHash]: aligned.possibleAdSegments },
   };
 }
 

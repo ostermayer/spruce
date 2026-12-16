@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["SpruceAudioAlignModule"]
+  },
+  "android": {
+    "modules": ["com.spruceapp.audioalign.SpruceAudioAlignModule"]
+  }
+}

@@ -17,6 +17,7 @@
  */
 
 import { classifyFeedPrivacy } from '../discovery/feedPrivacy';
+import { DaiAnchors, parseDaiAnchors } from '../playback/daiAnchors';
 import { formatTopupLimitUsd } from './topupAmount';
 import { foldCharacters } from '../search/localSearch';
 
@@ -473,6 +474,11 @@ export interface AdTimestampsLookupResult {
   unavailableReason?: AdTimesUnavailableReason;
   /** The server's wait: before the next poll while pending, before the next ask when unavailable. */
   retryAfterSec?: number;
+  /**
+   * The anchors of the server's cut (ADR-047), asked for with `includeAnchors`: only with an
+   * episode's final, never with a partial or an exact (audio-hash) match.
+   */
+  daiAnchors?: DaiAnchors;
 }
 
 /**
@@ -4295,6 +4301,8 @@ async function estimateBackfillBatchApi(params: BackfillEstimateParams): Promise
 export async function lookupAdTimestampsApi(params: {
   audioHash?: string;
   episodeKey?: string;
+  /** Asks for the server cut's anchors with an episode's final (a downloaded file may use them). */
+  includeAnchors?: boolean;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
 }): Promise<AdTimestampsLookupResult> {
@@ -4313,6 +4321,7 @@ export async function lookupAdTimestampsApi(params: {
         ...(validAudioHash ? { audioHash: validAudioHash } : {}),
         // This build keeps a free job's first minutes in memory only, so it takes them.
         ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true } : {}),
+        ...(validEpisodeKey && params.includeAnchors ? { includeAnchors: true } : {}),
       }),
     },
     params.fetchImpl
@@ -4350,6 +4359,10 @@ export async function lookupAdTimestampsApi(params: {
         ? Date.parse(j.updatedAt) || undefined
         : undefined;
 
+  // Anchors belong to the episode's final alone: never to a partial or an exact match.
+  const isEpisodeFinal = Boolean(j.hit) && matchType === 'episodeKey' && j.partial !== true;
+  const daiAnchors = params.includeAnchors && isEpisodeFinal ? parseDaiAnchors(j.daiAnchors) : null;
+
   return {
     hit: Boolean(j.hit),
     matchType,
@@ -4359,6 +4372,7 @@ export async function lookupAdTimestampsApi(params: {
     updatedAt,
     ...(j.partial === true ? { partial: true } : {}),
     ...adJobStatus(j, res.retryAfterSec),
+    ...(daiAnchors ? { daiAnchors } : {}),
   };
 }
 

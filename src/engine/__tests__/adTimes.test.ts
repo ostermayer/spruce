@@ -1316,7 +1316,8 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
   it("polls the job by its episode key alone: a free job's ad times are never an exact match", () => {
     const bindingSrc = fs.readFileSync(path.join(root, 'src/engine/notes/adTimesStore.ts'), 'utf8');
     const lookup = between(bindingSrc, 'lookup: async (episodeKey) =>', '\n');
-    assert.ok(lookup.includes('lookupAdTimestampsApi({ episodeKey })'));
+    // With the anchors its final carries for a downloaded file (DAI alignment, ADR-047).
+    assert.ok(lookup.includes('lookupAdTimestampsApi({ episodeKey, includeAnchors: true })'));
     assert.equal(lookup.includes('audioHash'), false);
   });
 

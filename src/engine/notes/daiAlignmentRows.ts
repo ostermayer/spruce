@@ -1,0 +1,134 @@
+/**
+ * `dai_alignments` rows (ADR-047): the result of aligning one downloaded file of an episode to
+ * the server cut's anchors, kept so it runs once per episode key and local file hash. Pure over
+ * `NotesDatabase`, so it runs in Node tests; `notesStorage.ts` adds the write queue.
+ */
+
+import type { DaiFailReason } from '../playback/daiSearch';
+import type { NoteAdSegment } from './notesModel';
+import { safeJsonParse } from './noteRows';
+import { NotesDatabase } from './notesSchema';
+
+export type DaiAlignmentStatus = 'aligned' | 'divergent' | 'failed';
+
+export interface DaiAlignmentRecord {
+  episodeKey: string;
+  audioHash: string;
+  /** The anchors it was aligned to (`DaiAnchors.id`). */
+  anchorsId: string;
+  version: number;
+  status: DaiAlignmentStatus;
+  reason?: DaiFailReason;
+  coverage: number;
+  /** Times in the local file: auto-skip, and the Skip Ad button. */
+  adSegments: NoteAdSegment[];
+  possibleAdSegments: NoteAdSegment[];
+  attempts: number;
+  updatedAt: number;
+}
+
+interface StoredRow {
+  episode_key: string;
+  audio_hash: string;
+  anchors_id: string;
+  version: number;
+  status: string;
+  reason: string | null;
+  coverage: number;
+  ad_segments_json: string;
+  possible_ad_segments_json: string;
+  attempts: number;
+  updated_at: number;
+}
+
+/** Rows kept; older ones (files long gone) are dropped as new ones come. */
+export const DAI_ALIGNMENT_ROWS_KEPT = 1000;
+
+const STATUSES: ReadonlySet<string> = new Set(['aligned', 'divergent', 'failed']);
+const REASONS: ReadonlySet<string> = new Set(['decode', 'budget', 'timeout', 'cancelled']);
+
+const COLUMNS = `episode_key, audio_hash, anchors_id, version, status, reason, coverage, ad_segments_json,
+  possible_ad_segments_json, attempts, updated_at`;
+
+const UPSERT_SQL = `INSERT INTO dai_alignments (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(episode_key, audio_hash) DO UPDATE SET
+    anchors_id = excluded.anchors_id, version = excluded.version, status = excluded.status,
+    reason = excluded.reason, coverage = excluded.coverage, ad_segments_json = excluded.ad_segments_json,
+    possible_ad_segments_json = excluded.possible_ad_segments_json, attempts = excluded.attempts,
+    updated_at = excluded.updated_at`;
+
+const PRUNE_SQL = `DELETE FROM dai_alignments WHERE rowid IN
+  (SELECT rowid FROM dai_alignments ORDER BY updated_at DESC LIMIT -1 OFFSET ?)`;
+
+/** Segments as stored: finite, ordered, at 0.1 s (never the 1 s rounding of server answers). */
+function parseSegments(json: string): NoteAdSegment[] {
+  const raw = safeJsonParse<unknown>(json, []);
+  if (!Array.isArray(raw)) return [];
+  const out: NoteAdSegment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Record<string, unknown>;
+    if (typeof s.startSec !== 'number' || typeof s.endSec !== 'number') continue;
+    if (!Number.isFinite(s.startSec) || !Number.isFinite(s.endSec) || s.startSec < 0 || s.endSec <= s.startSec) continue;
+    out.push({
+      startSec: s.startSec,
+      endSec: s.endSec,
+      source: 'ai',
+      ...(typeof s.confidence === 'number' && Number.isFinite(s.confidence) ? { confidence: s.confidence } : {}),
+      ...(typeof s.sponsor === 'string' && s.sponsor ? { sponsor: s.sponsor } : {}),
+    });
+  }
+  return out;
+}
+
+function toRecord(row: StoredRow): DaiAlignmentRecord | null {
+  if (!STATUSES.has(row.status)) return null;
+  return {
+    episodeKey: row.episode_key,
+    audioHash: row.audio_hash,
+    anchorsId: row.anchors_id,
+    version: row.version,
+    status: row.status as DaiAlignmentStatus,
+    ...(row.reason && REASONS.has(row.reason) ? { reason: row.reason as DaiFailReason } : {}),
+    coverage: row.coverage,
+    adSegments: parseSegments(row.ad_segments_json),
+    possibleAdSegments: parseSegments(row.possible_ad_segments_json),
+    attempts: row.attempts,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function upsertDaiAlignmentRow(db: NotesDatabase, r: DaiAlignmentRecord): Promise<void> {
+  await db.runAsync(UPSERT_SQL, [
+    r.episodeKey,
+    r.audioHash,
+    r.anchorsId,
+    r.version,
+    r.status,
+    r.reason ?? null,
+    r.coverage,
+    JSON.stringify(r.adSegments),
+    JSON.stringify(r.possibleAdSegments),
+    r.attempts,
+    r.updatedAt,
+  ]);
+  await db.runAsync(PRUNE_SQL, [DAI_ALIGNMENT_ROWS_KEPT]);
+}
+
+export async function selectDaiAlignmentRow(
+  db: NotesDatabase,
+  episodeKey: string,
+  audioHash: string
+): Promise<DaiAlignmentRecord | null> {
+  const row = await db.getFirstAsync<StoredRow>(
+    `SELECT ${COLUMNS} FROM dai_alignments WHERE episode_key = ? AND audio_hash = ?`,
+    [episodeKey, audioHash]
+  );
+  return row ? toRecord(row) : null;
+}
+
+/** Every aligned file's ad times, for the player's maps at launch (no alignment runs then). */
+export async function selectAlignedDaiRows(db: NotesDatabase): Promise<DaiAlignmentRecord[]> {
+  const rows = await db.getAllAsync<StoredRow>(`SELECT ${COLUMNS} FROM dai_alignments WHERE status = 'aligned'`, []);
+  return rows.map(toRecord).filter((r): r is DaiAlignmentRecord => r !== null);
+}

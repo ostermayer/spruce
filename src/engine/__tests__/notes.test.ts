@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -152,6 +152,37 @@ import {
   sheetArrived,
   SheetPresentationState,
 } from '../../components/sheetPresentation';
+import { encodeFrames } from '../playback/daiFingerprint';
+import { DAI_EDGE_SAFETY_SEC } from '../playback/daiAlignment';
+import { buildCut, fakeDecoder, inward, noisy, randomFrames, rng, wireAnchors } from './daiFixtures';
+
+/**
+ * No test here reaches a notes server. A test that needs its answers stubs `fetch`; any other
+ * call to the notes API (a balance or health refresh a test does not wait for) meets a server
+ * that cannot be reached, as when offline. Every other address goes to the test-wide guard
+ * (`scripts/test-network-guard.js`).
+ */
+const NOTES_API_PATH = '/api/notes/';
+const guardedFetch = globalThis.fetch;
+
+function isNotesApiCall(input: string | URL | Request): boolean {
+  const address = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  try {
+    return new URL(address).pathname.startsWith(NOTES_API_PATH);
+  } catch {
+    return false;
+  }
+}
+
+before(() => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (isNotesApiCall(input)) throw new TypeError('Network request failed');
+    return guardedFetch(input, init);
+  }) as typeof fetch;
+});
+after(() => {
+  globalThis.fetch = guardedFetch;
+});
 
 const SAMPLE_CREDIT_KEY =
   'pine_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -3921,7 +3952,14 @@ interface NotesRuntimeHarness {
   execStatements: string[];
   appState: { currentState: string };
   /** The player store stub: network state, and how often archive progress was cleared. */
-  pineStoreState: { networkBlockKind: 'none' | 'offline' | 'wifi_only'; archiveProgressClears: number };
+  pineStoreState: {
+    networkBlockKind: 'none' | 'offline' | 'wifi_only';
+    archiveProgressClears: number;
+    /** The library's episodes as the player store holds them (DAI alignment reads downloads). */
+    episodes?: { id: string; downloadStatus: string; localFileUri?: string }[];
+    /** The native DAI decoder: absent unless a test sets one. */
+    fingerprintWindow?: (fileUri: string, startSec: number, durationSec: number, phases: number) => Promise<unknown>;
+  };
   notesStorage: {
     NotesStorage: {
       loadAllNotes: () => Promise<EpisodeNote[]>;
@@ -4108,6 +4146,20 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     async text(): Promise<string> {
       return fs.readFileSync(toFsPath(this.uri), 'utf8');
     }
+    /** expo-file-system's random-access handle, as the local audio hash reads it. */
+    open(): { size: number; offset: number; readBytes: (n: number) => Promise<Uint8Array>; close: () => void } {
+      const bytes = fs.readFileSync(toFsPath(this.uri));
+      return {
+        size: bytes.length,
+        offset: 0,
+        async readBytes(n: number) {
+          const out = new Uint8Array(bytes.subarray(this.offset, this.offset + n));
+          this.offset += out.length;
+          return out;
+        },
+        close: () => {},
+      };
+    }
     delete(): void {
       beforeDeleteHook?.(toFsPath(this.uri));
       fs.unlinkSync(toFsPath(this.uri));
@@ -4228,6 +4280,15 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
           addTransactionUpdateListener: () => null,
         };
       }
+      if (spec.endsWith('modules/spruce-audio-align')) {
+        return {
+          isAudioAlignAvailable: () => Boolean(pineStoreState.fingerprintWindow),
+          fingerprintWindow: async (fileUri: string, startSec: number, durationSec: number, phases: number) => {
+            if (!pineStoreState.fingerprintWindow) throw new Error('The audio decoder is not in this build.');
+            return pineStoreState.fingerprintWindow(fileUri, startSec, durationSec, phases);
+          },
+        };
+      }
       if (spec.endsWith('modules/spruce-play-billing')) {
         return {
           isPlayBillingAvailable: () => false,
@@ -4243,7 +4304,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
         return {
           usePineStore: {
             getState: () => ({
-              episodes: [],
+              episodes: pineStoreState.episodes ?? [],
               podcasts: [],
               playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
               networkBlockKind: pineStoreState.networkBlockKind,
@@ -5910,6 +5971,90 @@ describe('free ad times for every download: the notes store (phase B)', () => {
       assert.deepEqual(state(h).adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120, 600]);
     } finally {
       server.restore();
+      h.cleanup();
+    }
+  });
+});
+
+describe('DAI alignment: the notes store (ADR-047)', () => {
+  type DaiState = {
+    initializeNotes: () => Promise<void>;
+    exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
+    episodeAudioHashById: Record<string, string>;
+    ensureAdTimestampsForEpisode: (input: Record<string, unknown>) => Promise<NoteAdSegment[]>;
+    onEpisodeDownloaded: (input: Record<string, unknown>) => Promise<{ queued: boolean }>;
+  };
+  const sample = makeSampleNote();
+  const input = {
+    episodeId: 'local_ep_1',
+    podcastTitle: sample.podcastTitle,
+    episodeTitle: sample.episodeTitle,
+    feedUrl: sample.feedUrl,
+    episodeGuid: sample.episodeGuid,
+    mediaUrl: sample.mediaUrl,
+    durationSec: 1100,
+  };
+  const content = [randomFrames(9375, rng(11)), randomFrames(6250, rng(12))];
+  const server = buildCut(content, [{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }], rng(13));
+  const cut = buildCut(content, [{ adSec: 75 }, { block: 0 }, { adSec: 45 }, { block: 1 }, { adSec: 30 }], rng(14));
+  const listener = { ...cut, frames: noisy(cut.frames, 0.1, rng(15)) };
+
+  async function until(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 2000 && !check(); i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(check(), 'timed out');
+  }
+
+  it('asks for anchors only with a downloaded file, aligns it once, and keeps it for that file', async () => {
+    const h = createNotesRuntimeHarness();
+    const filePath = path.join(h.docsDir, 'episode.mp3');
+    fs.writeFileSync(filePath, Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 251)));
+    const fileUri = `file://${filePath}`;
+    const decoder = fakeDecoder(listener);
+    h.pineStoreState.episodes = [{ id: 'local_ep_1', downloadStatus: 'downloaded', localFileUri: fileUri }];
+    const phasesAsked = new Set<number>();
+    h.pineStoreState.fingerprintWindow = async (uri, startSec, durationSec, phases) => {
+      assert.equal(uri, fileUri);
+      phasesAsked.add(phases);
+      const w = await decoder.decode(startSec, durationSec);
+      return { startSec: w.startSec, phases: w.phases.map(encodeFrames), fileDurationSec: w.fileDurationSec };
+    };
+    const lookups: Record<string, unknown>[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/ad-timestamps/lookup')) lookups.push(JSON.parse(String(init?.body)));
+      const body = { hit: true, matchType: 'episodeKey', durationSec: server.durationSec, adSegments: server.ads.map((a) => ({ ...a, confidence: 0.9 })), daiAnchors: wireAnchors(server) };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const state = () => h.notesService.usePineNotesStore.getState() as unknown as DaiState;
+    try {
+      await state().initializeNotes();
+      await state().ensureAdTimestampsForEpisode(input);
+      assert.equal(lookups[0]?.includeAnchors, undefined, 'a stream never asks for anchors');
+      assert.equal(decoder.calls.length, 0);
+
+      await state().onEpisodeDownloaded({ ...input, localFilePath: fileUri });
+      assert.equal(lookups[1]?.includeAnchors, true);
+      const hash = state().episodeAudioHashById.local_ep_1;
+      assert.match(hash, /^[0-9a-f]{64}$/);
+      await until(() => Boolean(state().exactAdSegmentsByAudioHash[hash]));
+      assert.deepEqual([...phasesAsked], [2], 'every window at two phases, 32 ms apart');
+      const aligned = state().exactAdSegmentsByAudioHash[hash].map((a) => [a.startSec, a.endSec]);
+      const expected = inward(listener.ads, listener.durationSec, DAI_EDGE_SAFETY_SEC);
+      assert.deepEqual(aligned.length, expected.length);
+      aligned.forEach(([start, end], i) => {
+        assert.ok(Math.abs(start - expected[i].startSec) <= 0.1 && Math.abs(end - expected[i].endSec) <= 0.1, JSON.stringify(aligned));
+      });
+
+      // A relaunch takes the kept result into the exact maps without decoding.
+      const calls = decoder.calls.length;
+      const again = h.relaunch();
+      const relaunched = () => again.notesService.usePineNotesStore.getState() as unknown as DaiState;
+      await relaunched().initializeNotes();
+      await until(() => Boolean(relaunched().exactAdSegmentsByAudioHash[hash]));
+      assert.deepEqual(relaunched().exactAdSegmentsByAudioHash[hash].map((a) => [a.startSec, a.endSec]), aligned);
+      assert.equal(decoder.calls.length, calls);
+    } finally {
+      globalThis.fetch = origFetch;
       h.cleanup();
     }
   });

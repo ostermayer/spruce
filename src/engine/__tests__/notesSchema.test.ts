@@ -134,12 +134,12 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 9);
+    assert.equal(NOTES_SCHEMA_VERSION, 10);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
     const adCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
     assert.ok(adCols.includes('duration_sec'));
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
-    assert.deepEqual(tables.sort(), ['ad_timestamps_cache', 'credit_topups', 'episode_notes', 'notes_kv', 'personal_notes']);
+    assert.deepEqual(tables.sort(), ['ad_timestamps_cache', 'credit_topups', 'dai_alignments', 'episode_notes', 'notes_kv', 'personal_notes']);
   });
 
   for (const version of [1, 2, 3, 4, 5]) {
