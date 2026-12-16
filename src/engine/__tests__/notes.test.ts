@@ -1847,9 +1847,9 @@ describe('Half-off cached pricing, strict recovery keys & jargon-free errors', (
   });
 
   it('pins fallback pricing to live 4.2x server rates and tolerates servers omitting margin fields', async () => {
-    assert.equal(DEFAULT_NOTES_PRICING.estPerHourAudioUsd, 0.08074);
-    assert.equal(DEFAULT_NOTES_PRICING.estPerHourWithTranscriptUsd, 0.03034);
-    assert.equal(DEFAULT_NOTES_PRICING.cacheHitUsd, 0.04037);
+    assert.equal(DEFAULT_NOTES_PRICING.estPerHourAudioUsd, 0.091758);
+    assert.equal(DEFAULT_NOTES_PRICING.estPerHourWithTranscriptUsd, 0.041358);
+    assert.equal(DEFAULT_NOTES_PRICING.cacheHitUsd, 0.045879);
     assert.equal(DEFAULT_NOTES_PRICING.searchUsd, 0.002982);
     assert.equal(DEFAULT_NOTES_PRICING.archiveMicrosPerGbMonth, 120_000);
     assert.equal(DEFAULT_NOTES_PRICING.archiveUsdPerGbMonth, 0.12);
