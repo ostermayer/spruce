@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -152,6 +152,34 @@ import {
   sheetArrived,
   SheetPresentationState,
 } from '../../components/sheetPresentation';
+
+/**
+ * No test here reaches a notes server. A test that needs its answers stubs `fetch`; any other
+ * call to the notes API (a balance or health refresh a test does not wait for) meets a server
+ * that cannot be reached, as when offline. Every other address goes to the test-wide guard
+ * (`scripts/test-network-guard.js`).
+ */
+const NOTES_API_PATH = '/api/notes/';
+const guardedFetch = globalThis.fetch;
+
+function isNotesApiCall(input: string | URL | Request): boolean {
+  const address = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  try {
+    return new URL(address).pathname.startsWith(NOTES_API_PATH);
+  } catch {
+    return false;
+  }
+}
+
+before(() => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (isNotesApiCall(input)) throw new TypeError('Network request failed');
+    return guardedFetch(input, init);
+  }) as typeof fetch;
+});
+after(() => {
+  globalThis.fetch = guardedFetch;
+});
 
 const SAMPLE_CREDIT_KEY =
   'pine_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
