@@ -140,7 +140,7 @@ The video genre has its own path (`fetchVideoPodcastsChart`), because Apple has 
 
 ## Cross-cutting rule: feed privacy
 
-A private feed URL (a subscriber feed with a token, a membership host, credentials) must never leave the device. One pure function decides: `classifyFeedPrivacy(feedUrl, settings)` in `src/engine/discovery/feedPrivacy.ts` (ADR-016). It fails closed, so a URL it cannot read is private.
+A private feed URL (a subscriber feed with a token, a membership host, credentials) must never leave the device. One function decides: `classifyFeedPrivacy(feedUrl, settings)` in `src/engine/discovery/feedPrivacy.ts` (ADR-016). It fails closed, so a URL it cannot read is private. A token-shaped path alone is no secret at an address Podcast Index lists (ADR-047): the set of listed addresses (`listedFeeds.ts`) is read by this one function, so every caller below agrees.
 
 | Caller | What it protects |
 |---|---|

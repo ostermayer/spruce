@@ -76,6 +76,7 @@ import {
 } from '../engine/notes/notesService';
 import { PodcastIndexCredentials } from '../engine/discovery/podcastIndexClient';
 import {
+  askFeedListing,
   getEnvPodcastIndexCredentials,
   isPrivateFeedUrl,
   lookupFreshPodcastArtwork,
@@ -85,6 +86,7 @@ import {
   V4V_NEGATIVE_CACHE_TTL_MS,
 } from '../engine/discovery/directoryService';
 import { DirectoryShowIdentity } from '../engine/discovery/showIdentity';
+import { createFeedListingService } from '../engine/discovery/feedListingService';
 import {
   exceedsStoredIdentityLimit,
   MAX_STORED_IDENTITIES,
@@ -2446,6 +2448,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (plan.tombstoned) await PineDatabase.saveSyncTombstones(get().tombstones);
     if (plan.delta && !resubscribed()) await PineDatabase.recordSubscriptionDelta(plan.delta);
     if (!resubscribed()) await dropPendingStatesForFeed(podcast.feedUrl);
+  };
+
+  // The feed addresses Podcast Index lists (ADR-047): saved answers go into the privacy rule at
+  // launch, before any episode key is made; shows added from a directory are asked about when due.
+  const feedListings = createFeedListingService({
+    load: () => PineDatabase.loadFeedListings(),
+    save: (listings) => PineDatabase.saveFeedListings(listings),
+    ask: (address) => askFeedListing(address),
+    now: () => Date.now(),
+  });
+  /** Asks about the library's due candidates in the background; only identities read can name them. */
+  const refreshFeedListings = () => {
+    if (!directoryIdentitiesLoaded) return;
+    feedListings.refresh(get().podcasts, get().directoryIdentities).catch(() => {});
   };
 
   // False until the saved identities were read. A map saved before that would hold only this
@@ -4896,6 +4912,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       initInFlightPromise = (async () => {
         try {
           const data = await PineDatabase.loadAll();
+          // Before any episode key is made: a listed feed's episodes are keyed as public.
+          await feedListings.load();
           await loadPendingEpisodeStates();
           // A failed read is tried again before the first write (the keeper never writes unmerged).
           await archiveProgress.load();
@@ -5025,6 +5043,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           if (directoryIdentitiesLoaded || storedIdentities.loaded) {
             installSavedIdentities(directoryIdentitiesLoaded ? {} : storedIdentities.saved, installedPodcastIds());
           }
+          if (!headless) refreshFeedListings();
 
           syncAppIconBadge();
 
@@ -5413,6 +5432,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       if (await ensureDirectoryIdentitiesLoaded()) await saveDirectoryIdentities();
+      refreshFeedListings();
     },
 
     ensureDirectoryIdentitiesLoaded,

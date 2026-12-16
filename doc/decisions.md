@@ -771,3 +771,30 @@ Date: 2026-12-16.
 - A job that fails without the lookup saying so is polled until the 10-minute limit.
 - No new text in the app; nothing names a vendor or a model.
 
+
+## ADR-047: A public directory listing makes a token-shaped feed path public
+
+Date: 2026-12-16.
+
+**Context.** The shape rule (ADR-016) calls a feed private when a path segment looks like a token. Many hosts give every public show such an id: Diary of a CEO (`rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn`), MeidasTouch and 48 Hours (`rss.amperwave.net/v2/feed/audacynetwork/<32 hex>`), The Toast (`feeds.megaphone.fm/DEARMEDIALLC7892434789`). Spruce kept their episodes on private keys (ADR-032), so they got no free ad times (ADR-046), no shared Notes cache, no Watch Video and no share links. Free ad times for everyone is the owner's first priority.
+
+**Decision.**
+- A feed is public when a public directory lists it at that exact address. The shape rule stays for every feed no directory is known to list. A listing clears only the token-shaped path: a login (in the address or saved), a query that may carry a token, a membership host and a `private` segment keep a feed private, listed or not.
+- "Exact" is the canonical address an episode key hashes (`canonicalizeUrlWithoutQuery`, now in `src/engine/utils/canonicalUrl.ts`): scheme and path as given, host lowercased, query, fragment and trailing slashes dropped. Another scheme or another path is another address.
+- The app asks only about shows added from a directory row (Apple, Podcast Index) whose saved identity (`savedShowIdentities.ts`: an Apple id or a Podcasting 2.0 GUID, and the row's feed) lists the show's exact address (`listingCandidates`, `feedListing.ts`). Such an address is already public, so asking leaks nothing. A show added by its address is never asked about: its token may be a subscriber's secret (ADR-016), so it keeps the shape rule.
+- It asks Podcast Index through the server's directory proxy (`/directory/byfeedurl`, `askFeedListing`), the same directory the server asks before it takes such a feed's episode under its feed key (server ADR-047). A saved Apple id alone is not enough: the server cannot ask Apple by feed address, and an app that sent a feed key the server refuses would break Notes and Archive for that show. With both asking Podcast Index about one canonical address, they agree.
+- Answers are kept on this device (`feed_listings_v1`, at most 500): a listing is asked again after 30 days, a miss after a day, a failed question after 5 minutes. A failed question changes nothing, so no key flips on a network error. Saved answers enter the rule at launch, before any key is made (`feedListingService.ts`).
+- One set of listed addresses (`listedFeeds.ts`) is read by `classifyFeedPrivacy`, so every rule built on it agrees: Notes and Archive keys (`queueNoteKeys`, `archiveStoreIdentity`), free ad times (`planAdTimesAsk`), Watch Video, share links, directory lookups. `classifyFeedShape` is the shape rule alone.
+
+**Old data.** Nothing is migrated, and nothing is lost: both keys stay readable.
+- Notes, ad times and archive matching on the device are keyed by the capture key (`captureEpisodeKey`), the same key whether or not the feed is private. Only the key sent to the server changes.
+- A note made while its feed was private recorded it (`isPrivateFeed`, `privateSourceHash`, ADR-032). It stays private (`recapturedNote`), so Retry and backfill keep reaching its paid server job under the private key. New notes of a listed show use the feed key and share the Notes cache.
+- An archived copy under the private key is still found by library matching (`feedlessCopies` tries the private key for every episode), so Archive Now never archives and charges for it again.
+
+**Consequences.**
+- The four shows above, and every show like them added from Add, get free ad times, the shared Notes cache, Watch Video and share links after the first answer.
+- Shows subscribed before 1.0.2 (no saved identity), restored from a backup or synced from another device (identities stay on the device that saved them), and shows added by address keep private keys. Each device decides for itself; two devices of one listener may key the same show differently, which costs a cache hit, never data.
+- A show that only Apple lists at its address stays private.
+- A subscriber who publishes their own token feed in Podcast Index makes it public: the token is public then anyway. A feed delisted after a "listed" answer stays public on this device until its next answer (asked after 30 days while the show is in the library); the server refuses its feed key once its own answer ages out, and that request fails until then.
+- A note made while public whose show later turns private (delisted, or a login added) is sent under the private key from then on, as for any feed that turns private (ADR-032).
+- Server side: private server repo.

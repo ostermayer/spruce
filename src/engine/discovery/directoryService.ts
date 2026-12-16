@@ -24,6 +24,7 @@ import {
   upgradeArtworkResolution,
 } from './appleDirectory';
 import { classifyFeedPrivacy } from './feedPrivacy';
+import { FeedListingAnswer, readListingAnswer } from './feedListing';
 import {
   appleIdsConflict,
   IdentifiedDirectoryPodcast,
@@ -536,6 +537,22 @@ async function lookupProxyByFeedUrl(
   signal?: AbortSignal
 ): Promise<DirectoryPodcast | null> {
   return (await lookupProxyByFeedUrlDetailed(feedUrl, signal)).feed;
+}
+
+/**
+ * Whether Podcast Index lists a feed at this canonical address (`listedFeedAddress`), asked
+ * through the server's proxy, which the server's own check also asks (ADR-047). Only the
+ * address is sent, and only for a show added from a directory row listing it
+ * (`listingCandidates`).
+ */
+export async function askFeedListing(address: string, signal?: AbortSignal): Promise<FeedListingAnswer> {
+  try {
+    const url = `${getNotesApiUrl()}/directory/byfeedurl?url=${encodeURIComponent(address)}`;
+    const res = await fetchJsonWithTimeout<unknown>(url, { headers: { Accept: 'application/json' } }, 6_000, signal);
+    return res.ok ? readListingAnswer(res.data, address) : 'error';
+  } catch {
+    return 'error';
+  }
 }
 
 /**

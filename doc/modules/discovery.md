@@ -70,10 +70,20 @@ Requests are signed with `Authorization: sha1(apiKey + apiSecret + unixTime)` pl
 | `not-web-url` | Not an `http(s)` URL the pattern can read. |
 | `private-host` | A membership host: `patreon.com`, `memberful.com`, `supercast.com`, `supportingcast.fm` (and subdomains). |
 | `private-path` | A path segment equal to `private`. |
-| `path-token` | A path segment that looks like a secret: a UUID, 16+ hex characters, or a 20+ character letters-and-digits run. Waived for public path-id hosts: `omnycontent.com`, `feeds.redcircle.com`, and `feeds.acast.com` under `/public/`. |
+| `path-token` | A path segment that looks like a secret: a UUID, 16+ hex characters, or a 20+ character letters-and-digits run. Waived for public path-id hosts: `omnycontent.com`, `feeds.redcircle.com`, and `feeds.acast.com` under `/public/`, and at an address Podcast Index lists (ADR-047, below). |
 | `query` | Any query key outside the harmless list (`format`, `type`, `feed`, `lang`, `language`, `limit`, `page`, `sort`, `order`, `output`), or a harmless key whose value looks like a token. |
 
 The URL is read with a regular expression, not `URL`, so the answer is the same on Hermes and in Node. Users: `isPrivateFeedUrl` (directory, artwork and value-block lookups), `isPrivateEpisodeForNotes` (Notes capture and exports), `shareUrls.ts` (share sheets). See [../architecture.md](../architecture.md), "Cross-cutting rule: feed privacy".
+
+`classifyFeedShape` is the same rule without listings. `classifyFeedPrivacy` drops `path-token` (only that reason) when the feed's canonical address is in the listed set (`listedFeeds.ts`).
+
+### Listed feeds (`listedFeeds.ts`, `feedListing.ts`, `feedListingService.ts`; ADR-047)
+
+A feed that only a token-shaped path makes private is public where Podcast Index lists it at that exact address (`listedFeedAddress`: the canonical form an episode key hashes).
+
+- `listedFeeds.ts`: the set `classifyFeedPrivacy` reads (`setListedFeedAddresses`, `isListedFeedAddress`).
+- `feedListing.ts` (pure): `listingCandidates(shows, identities)` lists the library feeds the app may ask about: `path-token` by shape, no saved login, and a saved directory identity (Apple id or Podcasting 2.0 GUID) whose feeds include that exact address. A show added by address is never asked about. `readListingAnswer` reads the proxy's answer (`listed` only for the exact address; `error` for an unavailable proxy). Answers: a listing is re-asked after 30 days, a miss after a day; an error keeps the last definite answer. At most 500 are kept (`parseStoredFeedListings`).
+- `feedListingService.ts`: loads saved answers into the set at launch (before any key is made), asks due candidates one at a time through `askFeedListing` (`/directory/byfeedurl` on the server), retries an error after 5 minutes, saves to `kv_store` `feed_listings_v1`. The store calls `refresh` after launch and after a show is added from a directory.
 
 ### `showIdentity.ts` (pure)
 
