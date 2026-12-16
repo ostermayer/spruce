@@ -27,6 +27,19 @@ export const AD_ASK_ERROR_RETRY_MS = 60_000;
 export const AD_ASK_MAX_PER_EPISODE = 4;
 /** A busy server's wait when it names none (it sends 5 s for feed checks, 30 s for a full queue). */
 export const AD_ASK_BUSY_WAIT_MS = 30_000;
+/**
+ * Unprompted asks per episode and session after a rate limit or a busy server. Past these such
+ * an answer counts against `AD_ASK_MAX_PER_EPISODE`, and no retry follows.
+ */
+export const AD_ASK_MAX_COME_BACKS = 6;
+/** The longest a growing come-back wait gets, unless the server itself asks for more. */
+export const AD_ASK_COME_BACK_MAX_WAIT_MS = 60 * 60_000;
+
+/** The wait before the `n`th come-back (from 1): the server's wait, twice as long each time. */
+export function comeBackWaitMs(serverWaitMs: number, n: number): number {
+  const grown = Math.min(serverWaitMs * 2 ** (n - 1), AD_ASK_COME_BACK_MAX_WAIT_MS);
+  return Math.max(serverWaitMs, grown);
+}
 /** The server's code for a busy feed check or job queue. */
 const BUSY_SERVER_CODE = 'AD_JOBS_BUSY';
 /** The server keeps a failed episode's answer for a day, so asking sooner changes nothing. */

@@ -7,7 +7,9 @@ import { captureEpisodeKey } from '../notes/archiveIdentity';
 import {
   AD_ASK_ERROR_RETRY_MS,
   AD_ASK_FAILED_HOLD_MS,
+  AD_ASK_MAX_COME_BACKS,
   AD_ASK_MAX_PER_EPISODE,
+  comeBackWaitMs,
   AD_ASK_RATE_LIMIT_HOLD_MS,
   AD_ASK_RECHECK_HOLD_MS,
   AD_ASK_ROUTE_MISSING_HOLD_MS,
@@ -915,6 +917,7 @@ describe('the ad times service', () => {
   it("holds new asks for a rate limit's wait, then asks for every episode it held, unprompted", async () => {
     const h = serviceHarness({ answers: [new NotesApiError('RATE_LIMITED', 'x', { statusCode: 429, retryAfterSec: 30 })] });
     const other = publicEpisode({ episodeId: 'ep-202', episodeGuid: 'coin-stories-ep-202' });
+    h.audience.add('ep-202');
     await h.service.ask(publicEpisode());
     await h.service.ask(other);
     assert.equal(h.requests.length, 1);
@@ -924,11 +927,84 @@ describe('the ad times service', () => {
     assert.deepEqual(h.requests.map((r) => r.guid).sort(), [GUID, GUID, 'coin-stories-ep-202']);
   });
 
+  it('comes back after a rate limit or a busy server a few times per episode, each wait twice the last', async () => {
+    assert.equal(AD_ASK_MAX_COME_BACKS, 6);
+    const busy = () => new NotesApiError('SERVER_ERROR', 'busy', { statusCode: 503, retryAfterSec: 5, serverCode: 'AD_JOBS_BUSY' });
+    const h = serviceHarness({ answers: Array.from({ length: 20 }, busy) });
+    const askedAt: number[] = [];
+    await h.service.ask(publicEpisode());
+    for (let i = 0; i < 2 * 60; i++) {
+      if (h.requests.length > askedAt.length) askedAt.push(h.clock.now() - START_MS);
+      await h.clock.advance(5_000);
+    }
+    assert.deepEqual(askedAt, [0, 5_000, 15_000, 35_000, 75_000, 155_000, 315_000]);
+    // No seventh come-back, however long it waits.
+    await h.clock.advance(2 * 60 * 60_000);
+    assert.equal(h.requests.length, AD_ASK_MAX_COME_BACKS + 1);
+    // Past the cap such an answer counts as an ask: a trigger still asks, within the episode's cap.
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, AD_ASK_MAX_COME_BACKS + 2);
+  });
+
+  it("grows the wait from the server's own, up to an hour unless the server asks for more", () => {
+    assert.deepEqual([1, 2, 3, 4].map((n) => comeBackWaitMs(5_000, n)), [5_000, 10_000, 20_000, 40_000]);
+    assert.equal(comeBackWaitMs(30 * 60_000, 3), 60 * 60_000);
+    assert.equal(comeBackWaitMs(2 * 60 * 60_000, 4), 2 * 60 * 60_000);
+  });
+
+  it('retries only while someone is about to hear the episode, and as soon as someone is', async () => {
+    const h = serviceHarness({ answers: [new NotesApiError('NETWORK', 'offline')] });
+    await h.service.ask(publicEpisode());
+    h.audience.clear();
+    await h.clock.advance(10 * 60_000);
+    assert.equal(h.requests.length, 1);
+    h.service.pump();
+    await h.clock.flush();
+    assert.equal(h.requests.length, 1);
+    h.audience.add('ep-201');
+    h.service.refresh();
+    await h.clock.flush();
+    assert.equal(h.requests.length, 2);
+  });
+
+  it('retries again after a woken retry fails too', async () => {
+    const offline = () => new NotesApiError('NETWORK', 'offline');
+    const h = serviceHarness({ answers: [offline(), offline()] });
+    await h.service.ask(publicEpisode());
+    h.audience.clear();
+    await h.clock.advance(60_000);
+    h.audience.add('ep-201');
+    h.service.refresh();
+    await h.clock.flush();
+    assert.equal(h.requests.length, 2);
+    await h.clock.advance(60_000);
+    assert.equal(h.requests.length, 3);
+  });
+
+  it('pauses retries with the polls in the background, and drops them all with them', async () => {
+    const h = serviceHarness({ answers: [new NotesApiError('NETWORK', 'offline'), new NotesApiError('NETWORK', 'offline')] });
+    await h.service.ask(publicEpisode());
+    h.audience.clear();
+    h.service.stopUnheard();
+    h.audience.add('ep-201');
+    // Back in the foreground, still heard: the paused retry goes.
+    await h.clock.advance(60_000);
+    assert.equal(h.requests.length, 1);
+    h.service.resume();
+    await h.clock.flush();
+    assert.equal(h.requests.length, 2);
+    // Dropped with the polls: no retry follows the second failure.
+    h.service.stopAll();
+    await h.clock.advance(10 * 60_000);
+    assert.equal(h.requests.length, 2);
+  });
+
   it('asks again after a rate limit without using up the retries for failures in transit', async () => {
     const limited = () => new NotesApiError('RATE_LIMITED', 'x', { statusCode: 429, retryAfterSec: 30 });
     const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_PER_EPISODE + 1 }, limited) });
     await h.service.ask(publicEpisode());
-    await h.clock.advance(10 * 60_000);
+    // Waits of 30, 60, 120, 240 and 480 s: the sixth ask goes at 15.5 minutes.
+    await h.clock.advance(16 * 60_000);
     // Each rate limit only says when: none counts against the episode's asks.
     assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE + 2);
     assert.equal(h.service.isPolling(KEY), true);
@@ -949,11 +1025,9 @@ describe('the ad times service', () => {
     const busy = () => new NotesApiError('SERVER_ERROR', 'busy', { statusCode: 503, retryAfterSec: 5, serverCode: 'AD_JOBS_BUSY' });
     const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_PER_EPISODE + 1 }, busy) });
     await h.service.ask(publicEpisode());
-    const busyAsks = AD_ASK_MAX_PER_EPISODE + 1;
-    await h.clock.advance(5_000 * busyAsks - 1);
-    assert.equal(h.requests.length, busyAsks);
-    await h.clock.advance(1);
-    assert.equal(h.requests.length, busyAsks + 1);
+    // Waits of 5, 10, 20, 40 and 80 s: the sixth ask goes at 155 s.
+    await h.clock.advance(3 * 60_000);
+    assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE + 2);
     assert.equal(h.service.isPolling(KEY), true);
   });
 
@@ -1052,7 +1126,6 @@ describe('the ad times service', () => {
   it("retries an ask that failed in transit, up to the episode's cap", async () => {
     const offline = () => new NotesApiError('NETWORK', 'offline');
     const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_PER_EPISODE + 2 }, offline) });
-    h.audience.clear();
     await h.service.ask(publicEpisode());
     await h.clock.advance(60 * 60_000);
     assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE);

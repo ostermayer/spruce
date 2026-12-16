@@ -8,11 +8,13 @@
 
 import {
   AD_ASK_ERROR_RETRY_MS,
+  AD_ASK_MAX_COME_BACKS,
   AD_ASK_MAX_PER_EPISODE,
   AdAskRecord,
   AdTimesAskInput,
   isPendingJob,
   mayAskForAdTimes,
+  comeBackWaitMs,
   planAdTimesAsk,
   recordForAdTimesAnswer,
   recordForAdTimesError,
@@ -89,6 +91,8 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const lastAskAt = new Map<string, number>();
   /** Asks per key this session that count against `AD_ASK_MAX_PER_EPISODE`. */
   const asksCounted = new Map<string, number>();
+  /** Rate-limit and busy answers per key this session (`AD_ASK_MAX_COME_BACKS`). */
+  const comeBacks = new Map<string, number>();
   /** The earliest next lookup the server allows, kept across a pause of polling. */
   const notBeforeMs = new Map<string, number>();
   /** Keys looked at once after their poll window passed (a resume does it once). */
@@ -185,14 +189,25 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     }
   };
 
+  /**
+   * The server only said when to come back: that ask does not count, and it is asked again
+   * after a wait twice as long each time, a few times per episode. Past them it counts as an ask.
+   */
+  const comeBackLater = (episodeKey: string, serverWaitMs: number) => {
+    const n = (comeBacks.get(episodeKey) ?? 0) + 1;
+    comeBacks.set(episodeKey, n);
+    if (n > AD_ASK_MAX_COME_BACKS) return;
+    asksCounted.set(episodeKey, (asksCounted.get(episodeKey) ?? 1) - 1);
+    retries.schedule(episodeKey, deps.now() + comeBackWaitMs(serverWaitMs, n));
+  };
+
   const takeError = (episodeKey: string, err: unknown) => {
     const failure = recordForAdTimesError(err, deps.now());
     if (failure.record) records.set(episodeKey, failure.record);
     else records.delete(episodeKey);
-    // The server only said when to come back: this ask does not count.
-    if (failure.comeBackLater) asksCounted.set(episodeKey, (asksCounted.get(episodeKey) ?? 1) - 1);
     if (failure.holdAllUntilMs) holdAllUntilMs = Math.max(holdAllUntilMs, failure.holdAllUntilMs);
-    if (failure.retryAtMs !== undefined) retries.schedule(episodeKey, failure.retryAtMs);
+    if (failure.comeBackLater) comeBackLater(episodeKey, (failure.retryAtMs ?? deps.now()) - deps.now());
+    else if (failure.retryAtMs !== undefined) retries.schedule(episodeKey, failure.retryAtMs);
   };
 
   const ask = async (episode: AdTimesEpisode): Promise<void> => {
@@ -228,10 +243,18 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     }
   };
 
-  const retries = new AdTimeRetries({ now: deps.now, setTimer: deps.setTimer, clearTimer: deps.clearTimer, run: retry });
+  const retries = new AdTimeRetries({
+    now: deps.now,
+    setTimer: deps.setTimer,
+    clearTimer: deps.clearTimer,
+    run: retry,
+    // Unprompted asks go only while someone is about to hear the episode, as polls do.
+    isHeard: (episodeKey) => deps.isAudience(askers.get(episodeKey) ?? new Set()),
+  });
 
   const resume = () => {
     for (const [episodeKey, ids] of askers) resumeKey(episodeKey, ids);
+    retries.wake();
   };
 
   return {
@@ -258,12 +281,19 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
       pollers.pump();
       retries.pump();
     },
-    stopUnheard: () => pollers.stopUnheard(),
+    stopUnheard: () => {
+      pollers.stopUnheard();
+      retries.parkUnheard();
+    },
     resume,
     refresh: () => {
       pollers.stopUnheard();
+      retries.parkUnheard();
       resume();
     },
-    stopAll: () => pollers.stopAll(),
+    stopAll: () => {
+      pollers.stopAll();
+      retries.clear();
+    },
   };
 }
