@@ -706,3 +706,28 @@ Date: 2026-12-15.
 - On Android, React Native sends every finger of a multi-touch gesture to the first finger's view, so a row measures a second finger wherever it lands, as `Pressability` on that row already does.
 - A second finger whose start event did not reach this row (it landed on another view in a later frame) is not measured, however far it drags. React Native keeps this row's press until every finger lifts and tracks it by the first finger on screen, so a still tap here can still play when the other finger lifts (Astra F4 of the 2026-12-15 review).
 - Not covered, on the roadmap: a release far from the landing point with no move past the slop before it; an out-and-back excursion whose moves the JS thread coalesced; and two sequences that need a second finger resting (a guard that holds the responder on a row with no press; a same-frame landing elsewhere that keeps a drag).
+
+## ADR-043: The notes view puts back the line breaks of an unmistakable glued timestamp list, and nothing else
+
+Date: 2026-12-15.
+
+**Context.** Some hosts (Spotify for Podcasters / anchor.fm; reported on the Jack Mallers Show, `https://anchor.fm/s/e29097f4/podcast/rss`) strip every line break from show notes, so a timestamp list arrives as one run: "0:00 — Intro2:25 — Market Update5:10 — Main Street…". The Notes view showed one jumbled paragraph and linked only some times: a time glued to a letter has no word boundary, and in "Pushback1:04:45" `tokenizeShowNotes` linked the tail "04:45". A first, wider fix (branch `fix/shownotes-glued-times`) also changed chapter extraction, chapter sources, the store, the database, Smart Skip and the sleep timer. Two review rounds found 86 problems in it, many from that scope. This ADR takes ADR-043 because the old branch holds ADR-043.
+
+**Decision.**
+- Rendering only. `ShowNotesBuilder.flush` passes each block's runs through `restoreGluedTimestampLists` (`src/engine/utils/gluedTimestampList.ts`, tokens in `notesTokens.ts`) and then `tokenizeShowNotes`. Chapter extraction (`feedParser.ts`), chapter sources, the store, the database, Smart Skip and the sleep timer do not change.
+- A glued list counts only when it is unmistakable: three or more entries (a time, a separator and a title) in one styled run of one line, in strictly increasing time order, with at least one time glued straight to the last character of the title before it. A heading before the first entry is no title. The separator is a dash, an en or em dash, a colon, a pipe or a space. A time whose title would start with another time has no title. Neither end of a range ("3:00 – 4:00", "10:00 to 12:00", with any Unicode space) starts an entry.
+- A time is read whole: a lead of one or two digits, then one or two fields of exactly two digits under 60. "102:25", "1:2:10", "1:75" and "1:06:01:05" are no times, so no shorter time is read from them.
+- No entry starts inside a token that holds "://" or "@", or starts with "www." or "//" (any case, after opening punctuation). A token ends at whitespace and at a link's edge, because a link is its own element and its text is never tokenized with its neighbours.
+- The repair is a line break before each entry (the spaces before it go). There are no other repairs: no sentence breaks, no break after a bare link. Link text never changes.
+- An ambiguous start gets no break and no link. A start is ambiguous when a digit (or "digit:") stands just before the time, also across a style or link edge ("<b>Part 1</b>2:25"). It is also ambiguous when the lead has two digits, the first of them 1–9, and the time without that digit could still be the next entry: later than the previous entry, or, for a first entry, when text stands before it. "Part 1" + "2:25" shows as "Part 12:25" and could mean either. Order can settle it: after 3:10, "Mortgage Math12:48" cannot be 2:48, so 12:48 stands. A leading 0 reads the same either way, so it is never ambiguous.
+- Links come from the unchanged `tokenizeShowNotes` on the repaired text, with its duration rule. The only exception: in a repaired run, a time whose start is ambiguous stays text, also where the tokenizer would link it.
+- A block without such a list renders byte for byte as before. A snapshot recorded from main pins this (`src/engine/__tests__/fixtures/wellFormedShowNotesSnapshot.ts`).
+- The scans are linear and safe on Hermes: hand scans, no regexes or recursion on note text, and no large arrays spread into calls.
+
+**Consequences.**
+- Glued notes still give no chapters: the feed parser reads chapters from notes as before. Chapters from glued notes, publisher-first chapter sources and the chapter-replacement guards fold into the 1.0.5 auto-chapters work (roadmap).
+- Some lists stay glued: a list whose first time has a two-digit lead after text ("Season 10:00 — …"), a list that a link or styling splits inside one line, a list with fewer than three clear entries, and each entry whose start is ambiguous.
+- Because a space is a separator, a time in prose inside a repaired list can become an entry: in "…2:25 — We woke at 3:00 am5:10 — …", "3:00 am" gets its own line. It links as it did before.
+- A schemeless address with a time in it ("example.com/watch?t=1:00 — a") is not opaque. In a repaired list it can get a break before the time. The tokenizer already links that time.
+- A time that is neither an entry nor ambiguous keeps the tokenizer's rendering, tail reads included: an out-of-order "Pushback1:04:45" in a repaired list still links "04:45".
+- A repaired block adds segments, so the segment `index` of later blocks shifts. Their text and links do not change.
