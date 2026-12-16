@@ -178,17 +178,19 @@ describe('Glued show notes: only an unmistakable list is repaired', () => {
     assert.deepEqual(paragraph('See the notes.0:00 - A 5:00 - B 7:00 - C').lines, ['See the notes.0:00 - A 5:00 - B 7:00 - C']);
   });
 
-  it('takes as glue a letter of any script, a digit or closing punctuation, never opening punctuation', () => {
-    for (const end of ['.', ',', '!', '?', ')', ']', '’', '”', '…', '"', "'"]) {
+  it('takes as glue only an ASCII letter or ASCII closing punctuation, never anything else', () => {
+    for (const end of ['.', ',', '!', '?', ')', ']', '"', "'"]) {
       assert.deepEqual(paragraph(`0:00 - A 1:00 - B${end}2:00 - C`).lines, ['0:00 - A', `1:00 - B${end}`, '2:00 - C'], end);
     }
-    for (const start of ['(', '[', '{', '«', '‹', '“', '‘', '„', '「', '（', '*', '•', '・', '▪', '→', '─', '☆', '✓', '①', ' "', " '"]) {
+    const others = ['’', '”', '…', '(', '[', '{', '«', '‹', '“', '‘', '„', '「', '（', '*', '•', '・', '▪', '→', '─', '☆', '✓', '①'];
+    for (const start of [...others, '€', '\ufe0f', 'é', 'Ж', '言', ' "', " '"]) {
       assert.equal(paragraph(`0:00 - A 1:00 - B${start}2:00 - C`).lines.length, 1, start);
     }
-    assert.deepEqual(paragraph('0:00 — 前言2:25 — 市场5:10 — 结束').lines, ['0:00 — 前言', '2:25 — 市场', '5:10 — 结束']);
-    assert.deepEqual(paragraph('0:00 — Вступление2:25 — Рынок5:10 — Итог').lines, ['0:00 — Вступление', '2:25 — Рынок', '5:10 — Итог']);
-    // A Hindi title can end in a vowel sign, a combining mark.
-    assert.deepEqual(paragraph('0:00 - A 1:00 - शुरू2:00 - C').lines, ['0:00 - A', '1:00 - शुरू', '2:00 - C']);
+    // A closing quote glues, so "Top"12:25 may be "Top" + "12:25" or a title ending in 1.
+    assert.deepEqual(paragraph('0:00 — A1:00 — B2:00 — "Top"12:25 — End'), {
+      lines: ['0:00 — A', '1:00 — B', '2:00 — "Top"12:25 — End'],
+      times: at('0:00', '1:00', '2:00'),
+    });
   });
 
   it('needs strictly increasing times; a time out of order is no entry', () => {

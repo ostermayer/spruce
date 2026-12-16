@@ -1,10 +1,10 @@
 /**
  * Whitespace, glue and opaque tokens of show-notes text, for the glued-list repair
- * (`gluedTimestampList.ts`). Glue is what can end a title right before a time: a letter, a digit
- * or closing punctuation. A token is a stretch without whitespace that never runs across a
+ * (`gluedTimestampList.ts`). Glue is what can end a title right before a time: an ASCII letter
+ * or ASCII closing punctuation. A token is a stretch without whitespace that never runs across a
  * link's edge: a link is its own element, never tokenized with its neighbours. An opaque token
  * (a URL, a "www." or "//" address, an email or a handle) is one no list entry starts inside.
- * Pure and linear: hand scans; the only regex tests one character.
+ * Pure and linear: hand scans, no regexes on note text.
  */
 
 /** `[start, end)` in a text. */
@@ -27,16 +27,11 @@ const LINE_ENDS = new Set(['\n', '\r', '\u2028', '\u2029']);
 const WHITESPACE = new Set(
   ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'.split('')
 );
-/**
- * A letter, a combining mark (Hindi vowel signs end words) or a decimal digit of any script, never
- * a bullet ("•", "・", "①"), punctuation, symbol or emoji. This repo's Hermes compiler (hermesc
- * 260318099) builds Unicode property escapes into its regex bytecode. One character per test, so
- * no regex ever scans note text.
- */
-const WORD_CHARACTER = /[\p{L}\p{M}\p{Nd}]/u;
 /** Ends a sentence, an aside or a quote, so a time right after it is glued to the title. */
-const CLOSING_PUNCTUATION = new Set(['.', ',', '!', '?', ')', ']', '’', '”', '…']);
-/** A straight quote closes right after a word ('"Intro"2:25') and opens anywhere else. */
+const CLOSING_PUNCTUATION = new Set(['.', ',', '!', '?', ')', ']']);
+/** Starts an aside or a quote, so a time right after it starts fresh: "(3:00 pm)". */
+const OPENING_PUNCTUATION = new Set(['(', '[', '{', '<']);
+/** A straight quote closes right after a letter ('"Intro"2:25') and opens anywhere else. */
 const STRAIGHT_QUOTES = new Set(['"', "'"]);
 const SLASH = '/';
 const SCHEME_MARK = '://';
@@ -56,25 +51,40 @@ export function isLineSpace(ch: string | undefined): boolean {
   return isWhitespace(ch) && !isLineEnd(ch);
 }
 
-/** A letter, a combining mark or a decimal digit of any script. */
-export function isWordCharacter(ch: string | undefined): boolean {
-  return ch !== undefined && WORD_CHARACTER.test(ch);
+function isAsciiLetter(ch: string | undefined): boolean {
+  return ch !== undefined && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'));
+}
+
+function isAsciiLetterOrDigit(ch: string | undefined): boolean {
+  return isAsciiLetter(ch) || (ch !== undefined && ch >= '0' && ch <= '9');
+}
+
+function closesQuote(text: string, at: number): boolean {
+  return STRAIGHT_QUOTES.has(text[at]) && isAsciiLetter(text[at - 1]);
 }
 
 /**
- * True when `text[at]` can end a title glued to the time right after it: a letter, a digit or
- * closing punctuation. Opening punctuation and bullets lead the time instead ("(3:00 pm)").
+ * True when `text[at]` ends a title glued to the time right after it: an ASCII letter, ASCII
+ * closing punctuation, or a straight quote right after a letter. Nothing else is glue: a symbol,
+ * currency sign, emoji (with its variation selector), bullet or another script's character can
+ * lead the time or own its first digit, and a wrong seek is worse than no repair.
  */
 export function endsGluedTitle(text: string, at: number): boolean {
   const ch = text[at];
-  if (STRAIGHT_QUOTES.has(ch)) return isWordCharacter(text[at - 1]);
-  return isWordCharacter(ch) || CLOSING_PUNCTUATION.has(ch);
+  return isAsciiLetter(ch) || CLOSING_PUNCTUATION.has(ch) || closesQuote(text, at);
 }
 
-/** A URL, a "www." or "//" address, an email or a handle, also behind any opening punctuation. */
+/** True when a time starts fresh after `text[at]`: at a line start, after whitespace or opening punctuation. */
+export function startsFresh(text: string, at: number): boolean {
+  const ch = text[at];
+  if (ch === undefined || isWhitespace(ch) || OPENING_PUNCTUATION.has(ch)) return true;
+  return STRAIGHT_QUOTES.has(ch) && !closesQuote(text, at);
+}
+
+/** A URL, a "www." or "//" address, an email or a handle, also behind any punctuation, symbol or emoji. */
 function isOpaqueToken(text: string, start: number, end: number): boolean {
   let lead = start;
-  while (lead < end && text[lead] !== SLASH && !isWordCharacter(text[lead])) lead++;
+  while (lead < end && text[lead] !== SLASH && !isAsciiLetterOrDigit(text[lead])) lead++;
   const head = text.slice(lead, Math.min(end, lead + WWW_PREFIX.length)).toLowerCase();
   if (head.startsWith(RELATIVE_URL_PREFIX) || head === WWW_PREFIX) return true;
   for (let i = start; i < end; i++) {

@@ -123,6 +123,8 @@
     "src/engine/__tests__/showNotes.test.ts",
     "src/engine/__tests__/gluedShowNotes.test.ts",
     "src/engine/__tests__/showNotesSafety.test.ts",
+    "src/engine/__tests__/showNotesReview.test.ts",
+    "src/engine/__tests__/showNotesViews.ts",
     "src/engine/__tests__/discovery.test.ts",
     "src/engine/__tests__/native.test.ts",
     "src/engine/__tests__/sync.test.ts",

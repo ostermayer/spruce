@@ -14,7 +14,16 @@
  */
 import { TextSegment, tokenizeShowNotes } from './formatters';
 import { Clock, clocksIn, isDigit, joinsRange, titleStart } from './notesClocks';
-import { endsGluedTitle, isLineEnd, isLineSpace, NotesRun, OpaqueTokenTest, opaqueTokenTest, TextSpan } from './notesTokens';
+import {
+  endsGluedTitle,
+  isLineEnd,
+  isLineSpace,
+  NotesRun,
+  OpaqueTokenTest,
+  opaqueTokenTest,
+  startsFresh,
+  TextSpan,
+} from './notesTokens';
 
 /** Fewer entries, or none glued, reads as prose with times ("at 2:00 - we… at 9:00 - they…"). */
 export const MIN_GLUED_LIST_ENTRIES = 3;
@@ -107,19 +116,21 @@ function nextEntryTimes(line: RunLine, shaped: readonly boolean[]): (number | un
 }
 
 /**
- * True when the entry could start one digit later. A first digit glued to a title may end it,
- * unless the shorter time would break the order. Not glued (after a space, at a line start or
- * after opening punctuation), the whole time stands unless the next entry comes no later:
- * "Part 12:25 — Next5:00" is "Part 1" + "2:25", while "Setup 12:45 — Q&A 20:00" stands. A
- * leading zero reads the same either way, but a decimal number may end in it.
+ * True when the entry could start one digit later. Glued to a title, its first digit may end it,
+ * unless the shorter time would break the order. Fresh (after a space, at a line start or after
+ * opening punctuation), the whole time stands unless the next entry comes no later: "Part 12:25 —
+ * Next5:00" is "Part 1" + "2:25", while "Setup 12:45 — Q&A 20:00" stands. After anything else (a
+ * symbol, currency sign, emoji or another script) it is always ambiguous: "€5" + "8:00". A leading
+ * zero reads the same either way, but a decimal number may end in it.
  */
 function isAmbiguous(text: string, clock: Clock, lastMs: number | undefined, nextMs: number | undefined): boolean {
   const { ms, shortMs } = clock;
   const before = clock.start - 1;
   if (ms === undefined || shortMs === undefined) return false;
+  if (startsFresh(text, before)) return nextMs !== undefined && nextMs <= ms;
+  if (!endsGluedTitle(text, before)) return true;
   if (shortMs === ms) return DECIMAL_MARKS.has(text[before]) && isDigit(text[before - 1]);
-  if (endsGluedTitle(text, before)) return lastMs === undefined || shortMs > lastMs;
-  return nextMs !== undefined && nextMs <= ms;
+  return lastMs === undefined || shortMs > lastMs;
 }
 
 /** At least one entry after the first sits right against its title's last character. */
