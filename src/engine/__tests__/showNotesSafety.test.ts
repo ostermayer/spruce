@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { tokenizeShowNotes } from '../utils/formatters';
 import { MAX_SHOW_NOTES_CHARS, parseShowNotes, ShowNotesDocument } from '../utils/showNotesDocument';
 import { ATP_720_SHOW_NOTES_HTML } from './fixtures/atp720ShowNotes';
 import { WELL_FORMED_DURATION_MS, WELL_FORMED_PLAIN_NOTES, WELL_FORMED_SHOW_NOTES_HTML } from './fixtures/gluedShowNotes';
@@ -24,6 +25,14 @@ function lines(paragraph: string, durationMs?: number): string[] {
   const { blocks } = view(parseShowNotes(`<p>${paragraph}</p>`, '', durationMs));
   assert.equal(blocks.length, 1);
   return blocks[0].split('\n');
+}
+
+/** A one-paragraph note renders as main did: main's tokenizer on its text, unchanged. */
+function assertAsMain(paragraph: string, durationMs?: number) {
+  const { blocks } = parseShowNotes(`<p>${paragraph}</p>`, '', durationMs);
+  assert.equal(blocks.length, 1);
+  const pieces = (segments: { type: string; value: string }[]) => segments.map((s) => `${s.type}:${s.value}`);
+  assert.deepEqual(pieces(blocks[0].segments), pieces(tokenizeShowNotes(paragraph, durationMs)));
 }
 
 describe('Show notes safety: notes without a glued list render exactly as on main', () => {
@@ -94,6 +103,9 @@ describe('Show notes safety: round-2 findings that touch rendering', () => {
       blocks: ['0:00 — A\n2:00 — B\n5:00 — Intro1:06[:01] — End'],
       times: ['0:00', '2:00', '5:00'],
     });
+    // Cut by a style edge, "1:05:00" is one clock: its "05:00" in a repaired run never links.
+    const styled = view(parseShowNotes('<p>Mix <b>1:</b>05:00 — Next1:06:00 — A1:07:00 — B1:08:00 — C</p>', '', 7_200_000));
+    assert.deepEqual(styled.times, ['1:06:00', '1:07:00', '1:08:00']);
   });
 
   it('Astra F17: a scheme later in a token makes the whole token opaque', () => {
@@ -120,6 +132,73 @@ describe('Show notes safety: round-2 findings that touch rendering', () => {
   it('Astra F23: a link right after a time keeps the time linked', () => {
     const html = '<p>0:00<a href="https://example.org/i">Intro</a><br>2:25<a href="https://example.org/m">Main</a></p>';
     assert.deepEqual(view(parseShowNotes(html, '')).times, ['0:00', '2:25']);
+  });
+});
+
+describe('Show notes safety: review findings of fix/shownotes-glued-v2 (2026-12-15)', () => {
+  it('Astra F4, Neon F1: times in prose and in parentheses are no glued list', () => {
+    assertAsMain('Doors at 1:00 pm, show at 2:00 pm (3:00 pm Eastern). Replay at 14:30 UTC.');
+    assertAsMain('Highlights: (0:00 - Intro), (2:25 - Market Update), (5:10 - Main Street)');
+    assertAsMain('We talked about Apple (1:00 or so), Google (1:30 in the clip), Meta (12:00 onward), and Amazon (20:00 wrap).');
+  });
+
+  it('Astra F1: past 200 entries a block renders as on main, so Android keeps the paragraph', () => {
+    const list = (count: number) => Array.from({ length: count }, (_, i) => `${clock(i * 7)} — Topic ${'abc'[i % 3]}`).join('');
+    assert.equal(lines(`Chapters:${list(200)}`).length, 201);
+    assertAsMain(`Chapters:${list(201)}`);
+    // The cap counts every line and run of the block.
+    const two = view(parseShowNotes(`<p>${list(101)}<br><b>More:</b>${list(101)}</p>`, ''));
+    assert.equal(two.blocks[0].split('\n').length, 2);
+  });
+
+  it('Astra F2: a malformed clock in a title leaves the time before it whole', () => {
+    const notes = view(parseShowNotes('<p>0:00 — Intro5:00 — News9:00 — Opinion1:04:45 — 1:1 Coaching</p>', '', 5_400_000));
+    assert.deepEqual(notes.blocks[0].split('\n'), ['0:00 — Intro', '5:00 — News', '9:00 — Opinion', '1:04:45 — 1:1 Coaching']);
+    assert.deepEqual(notes.times, ['0:00', '5:00', '9:00', '1:04:45']);
+  });
+
+  it('Neon F2: a malformed clock in a repaired line never links, whole or in part', () => {
+    const notes = view(parseShowNotes('<p>0:00 — Intro1:00 — Outlook 20261:04:45 — Q&amp;A1:10:00 — End</p>', '', 4_500_000));
+    assert.deepEqual(notes.blocks[0].split('\n'), ['0:00 — Intro', '1:00 — Outlook 20261:04:45 — Q&A', '1:10:00 — End']);
+    assert.deepEqual(notes.times, ['0:00', '1:00', '1:10:00']);
+    const split = view(parseShowNotes('<p>0:00 — Intro1:00 — Part 1:2:25 — Next5:00 — End</p>', '', 4_500_000));
+    assert.deepEqual(split.times, ['0:00', '1:00', '5:00']);
+  });
+
+  it('a time out of order in a repaired line never links its tail ("Pushback1:04:45")', () => {
+    const notes = view(parseShowNotes('<p>0:00 — Intro1:10:00 — Mail1:20:00 — Pushback1:04:45 — Wrap</p>', '', 7_200_000));
+    assert.deepEqual(notes.blocks[0].split('\n'), ['0:00 — Intro', '1:10:00 — Mail', '1:20:00 — Pushback1:04:45 — Wrap']);
+    assert.deepEqual(notes.times, ['0:00', '1:10:00', '1:20:00']);
+  });
+
+  it('Astra F3: every clock in a repaired line is checked for an ambiguous start, entry or not', () => {
+    const notes = view(parseShowNotes('<p>0:00 — Intro1:00 — News2:00 — Top.12:25 — <b>Main</b></p>', ''));
+    assert.deepEqual(notes.blocks[0].split('\n'), ['0:00 — Intro', '1:00 — News', '2:00 — Top.12:25 — Main']);
+    assert.deepEqual(notes.times, ['0:00', '1:00', '2:00']);
+    // Spaced, with nothing after it to show a shorter reading: it links as on main.
+    const spaced = view(parseShowNotes('<p>0:00 — Intro1:00 — News2:00 — Part 13:25 — <b>Main</b></p>', ''));
+    assert.deepEqual(spaced.times, ['0:00', '1:00', '2:00', '13:25']);
+  });
+
+  it('Astra F5: a range across a style or link edge is no entry', () => {
+    assert.deepEqual(view(parseShowNotes('<p><b>1:00</b> – 2:00 — Intro3:00 — Next4:00 — End</p>', '')), {
+      blocks: ['1:00 – 2:00 — Intro3:00 — Next4:00 — End'],
+      times: ['1:00', '2:00'],
+    });
+    const linked = '<p><a href="https://example.org">10:00</a> to 12:00 — Intro13:00 — Next14:00 — End</p>';
+    assert.deepEqual(view(parseShowNotes(linked, '')), {
+      blocks: ['[10:00] to 12:00 — Intro13:00 — Next14:00 — End'],
+      times: ['12:00'],
+    });
+  });
+
+  it('Astra F6: no break inside an address after Unicode opening punctuation', () => {
+    assert.deepEqual(lines('0:00 — Intro1:00 — Main «WWW.example.com/2:00-clip» x3:00 — End'), [
+      '0:00 — Intro', '1:00 — Main «WWW.example.com/2:00-clip» x', '3:00 — End',
+    ]);
+    assert.deepEqual(lines('0:00 — Intro1:00 — Main （//cdn.example.com/2:00-clip） x3:00 — End'), [
+      '0:00 — Intro', '1:00 — Main （//cdn.example.com/2:00-clip） x', '3:00 — End',
+    ]);
   });
 });
 
@@ -168,15 +247,20 @@ describe('Show notes safety: hostile input stays fast', () => {
     }
   });
 
-  it('repairs a 5,000-entry glued list within the budget', () => {
+  it('reads a 5,000-entry glued list within the budget and renders it as on main', () => {
     const ENTRIES = 5_000;
     const list = ['Chapters:'];
     for (let i = 0; i < ENTRIES; i++) list.push(`${clock(i * 7)} — Topic ${'abc'[i % 3]}`);
     const started = performance.now();
-    const notes = view(parseShowNotes(`<p>${list.join('')}</p>`, ''));
+    parseShowNotes(`<p>${list.join('')}</p>`, '');
     const elapsed = performance.now() - started;
-    assert.equal(notes.times.length, ENTRIES);
-    assert.equal(notes.blocks[0].split('\n').length, ENTRIES + 1);
     assert.ok(elapsed < BUDGET_MS, `took ${elapsed.toFixed(0)} ms`);
+    assertAsMain(list.join(''));
+  });
+
+  it('Astra F1: 32,768 glued entries in one plain-text block add no segment', () => {
+    const line = '0:00-A1:00-B2:00-C3:00-D';
+    const doc = parseShowNotes(undefined, line + `\nX${line}`.repeat(8191), 3_600_000);
+    assert.deepEqual(doc.blocks.map((block) => block.segments.length), [2]);
   });
 });

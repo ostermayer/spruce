@@ -102,6 +102,11 @@ describe('Glued show notes: an ambiguous start is neither split nor linked', () 
       lines: ['10:00 — A', '12:00 — B', '15:00 — C'],
       times: at('10:00', '12:00', '15:00'),
     });
+    // Glued to a title, the first two-digit time could be "Top1" + "0:00".
+    assert.deepEqual(paragraph('Top10:00 — Intro2:25 — A5:10 — B7:00 — C'), {
+      lines: ['Top10:00 — Intro', '2:25 — A', '5:10 — B', '7:00 — C'],
+      times: at('2:25', '5:10', '7:00'),
+    });
   });
 
   it('splits a two-digit time when its shorter reading would break the order', () => {
@@ -111,11 +116,43 @@ describe('Glued show notes: an ambiguous start is neither split nor linked', () 
     });
   });
 
+  it('reads a spaced two-digit time whole, unless the next entry shows the shorter reading (DeepSeek F2)', () => {
+    assert.deepEqual(paragraph('0:00 — Intro1:30 — Setup 12:45 — Q&amp;A 20:00 — End'), {
+      lines: ['0:00 — Intro', '1:30 — Setup', '12:45 — Q&A', '20:00 — End'],
+      times: at('0:00', '1:30', '12:45', '20:00'),
+    });
+    assert.deepEqual(paragraph('Chapters: 10:00 — A12:00 — B15:00 — C').lines, ['Chapters:', '10:00 — A', '12:00 — B', '15:00 — C']);
+    // The next entry is the next time with a title of its own, not a range in a title.
+    assert.deepEqual(paragraph('0:00 — Intro1:30 — Setup 12:45 — Hours 2:00-3:00 Q&amp;A 20:00 — End'), {
+      lines: ['0:00 — Intro', '1:30 — Setup', '12:45 — Hours 2:00-3:00 Q&A', '20:00 — End'],
+      times: at('0:00', '1:30', '12:45', '2:00', '3:00', '20:00'),
+    });
+    // A next entry at the same time breaks the order of the whole reading.
+    assert.deepEqual(paragraph('0:00 — Intro1:15 — Part 12:25 — Next 12:25 — End'), {
+      lines: ['0:00 — Intro', '1:15 — Part 12:25 — Next', '12:25 — End'],
+      times: at('0:00', '1:15', '12:25'),
+    });
+    // Nothing after it shows a shorter reading, so it links as on main (DeepSeek F3).
+    assert.deepEqual(paragraph('0:00 — Intro1:00 — Setup2:00 — Main Part 12:25'), {
+      lines: ['0:00 — Intro', '1:00 — Setup', '2:00 — Main Part 12:25'],
+      times: at('0:00', '1:00', '2:00', '12:25'),
+    });
+  });
+
   it('never makes a start ambiguous for a leading zero, which reads the same either way', () => {
     assert.deepEqual(paragraph('00:00 — Intro01:15 — Next02:30 — End'), {
       lines: ['00:00 — Intro', '01:15 — Next', '02:30 — End'],
       times: at('00:00', '01:15', '02:30'),
     });
+    assert.deepEqual(paragraph('00:00 — Intro.01:15 — Next02:30 — End').lines, ['00:00 — Intro.', '01:15 — Next', '02:30 — End']);
+  });
+
+  it('lets a decimal number keep the leading zero after it (Neon F3)', () => {
+    assert.deepEqual(paragraph('0:00 — Intro1:00 — The Rise of Web 3.02:25 — Next5:00 — End'), {
+      lines: ['0:00 — Intro', '1:00 — The Rise of Web 3.02:25 — Next', '5:00 — End'],
+      times: at('0:00', '1:00', '5:00'),
+    });
+    assert.deepEqual(paragraph('0:00 — Intro1:00 — Industrie 4,02:25 — Next5:00 — End').times, at('0:00', '1:00', '5:00'));
   });
 
   it('never shortens a lead of three digits into a time', () => {
@@ -138,6 +175,18 @@ describe('Glued show notes: only an unmistakable list is repaired', () => {
       lines: ['Chapters:0:00 - A 5:00 - B 7:00 - C'],
       times: at('0:00', '5:00', '7:00'),
     });
+    assert.deepEqual(paragraph('See the notes.0:00 - A 5:00 - B 7:00 - C').lines, ['See the notes.0:00 - A 5:00 - B 7:00 - C']);
+  });
+
+  it('takes as glue a letter of any script, a digit or closing punctuation, never opening punctuation', () => {
+    for (const end of ['.', ',', '!', '?', ')', ']', '’', '”', '…', '"', "'"]) {
+      assert.deepEqual(paragraph(`0:00 - A 1:00 - B${end}2:00 - C`).lines, ['0:00 - A', `1:00 - B${end}`, '2:00 - C'], end);
+    }
+    for (const start of ['(', '[', '{', '«', '‹', '“', '‘', '„', '「', '（', '*', '•', ' "', " '"]) {
+      assert.equal(paragraph(`0:00 - A 1:00 - B${start}2:00 - C`).lines.length, 1, start);
+    }
+    assert.deepEqual(paragraph('0:00 — 前言2:25 — 市场5:10 — 结束').lines, ['0:00 — 前言', '2:25 — 市场', '5:10 — 结束']);
+    assert.deepEqual(paragraph('0:00 — Вступление2:25 — Рынок5:10 — Итог').lines, ['0:00 — Вступление', '2:25 — Рынок', '5:10 — Итог']);
   });
 
   it('needs strictly increasing times; a time out of order is no entry', () => {

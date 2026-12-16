@@ -28,6 +28,7 @@
     "src/engine/utils/showNotesDocument.ts",
     "src/engine/utils/gluedTimestampList.ts",
     "src/engine/utils/notesTokens.ts",
+    "src/engine/utils/notesClocks.ts",
     "src/engine/parser/feedParser.ts",
     "src/engine/parser/opml.ts",
     "src/engine/playlists/smartPlaylistEngine.ts",
