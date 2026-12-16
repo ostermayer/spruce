@@ -29,10 +29,8 @@ const WHITESPACE = new Set(
 );
 /** Ends a sentence, an aside or a quote, so a time right after it is glued to the title. */
 const CLOSING_PUNCTUATION = new Set(['.', ',', '!', '?', ')', ']']);
-/** Starts an aside or a quote, so a time right after it starts fresh: "(3:00 pm)". */
-const OPENING_PUNCTUATION = new Set(['(', '[', '{', '<']);
-/** A straight quote closes right after a letter ('"Intro"2:25') and opens anywhere else. */
-const STRAIGHT_QUOTES = new Set(['"', "'"]);
+/** "Chapters:0:00 — …": a heading's colon may stand before a list's first time. */
+const HEADING_COLON = ':';
 const SLASH = '/';
 const SCHEME_MARK = '://';
 const WWW_PREFIX = 'www.';
@@ -59,26 +57,22 @@ function isAsciiLetterOrDigit(ch: string | undefined): boolean {
   return isAsciiLetter(ch) || (ch !== undefined && ch >= '0' && ch <= '9');
 }
 
-function closesQuote(text: string, at: number): boolean {
-  return STRAIGHT_QUOTES.has(text[at]) && isAsciiLetter(text[at - 1]);
-}
-
 /**
- * True when `text[at]` ends a title glued to the time right after it: an ASCII letter, ASCII
- * closing punctuation, or a straight quote right after a letter. Nothing else is glue: a symbol,
- * currency sign, emoji (with its variation selector), bullet or another script's character can
- * lead the time or own its first digit, and a wrong seek is worse than no repair.
+ * True when `text[at]` ends a title glued to the time right after it: an ASCII letter or ASCII
+ * closing punctuation. Nothing else is glue: a quote, symbol, currency sign, emoji (with its
+ * variation selector), bullet or another script's character can lead the time or own its first
+ * digit ("6'5" + "8:00", "€5" + "8:00"), and a wrong seek is worse than no repair.
  */
 export function endsGluedTitle(text: string, at: number): boolean {
   const ch = text[at];
-  return isAsciiLetter(ch) || CLOSING_PUNCTUATION.has(ch) || closesQuote(text, at);
+  return isAsciiLetter(ch) || CLOSING_PUNCTUATION.has(ch);
 }
 
-/** True when a time starts fresh after `text[at]`: at a line start, after whitespace or opening punctuation. */
-export function startsFresh(text: string, at: number): boolean {
+/** True when a list's first time may follow `text[at]`: a line start, whitespace, glue or a heading's colon. */
+export function opensList(text: string, at: number): boolean {
   const ch = text[at];
-  if (ch === undefined || isWhitespace(ch) || OPENING_PUNCTUATION.has(ch)) return true;
-  return STRAIGHT_QUOTES.has(ch) && !closesQuote(text, at);
+  if (ch === undefined || isWhitespace(ch) || endsGluedTitle(text, at)) return true;
+  return ch === HEADING_COLON && isAsciiLetter(text[at - 1]);
 }
 
 /** A URL, a "www." or "//" address, an email or a handle, also behind any punctuation, symbol or emoji. */

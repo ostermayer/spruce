@@ -3,8 +3,8 @@
  * each holding styled text, link and timestamp segments.
  * Pure: no React Native or Expo imports, so it runs in Node tests.
  */
-import { decodeHtmlEntities, TextSegment } from './formatters';
-import { RestoredRun, restoreGluedTimestampLists, tokenizeRestoredRun } from './gluedTimestampList';
+import { decodeHtmlEntities, TextSegment, tokenizeShowNotes } from './formatters';
+import { restoreGluedTimestampLists } from './gluedTimestampList';
 import { HtmlToken, readAttribute } from './htmlTokenizer';
 import type { ShowNoteBlock, ShowNoteSegment, ShowNotesDocument } from './showNotesDocument';
 
@@ -204,9 +204,9 @@ export class ShowNotesBuilder {
   private flush(): void {
     this.trimRunEnds(' \n');
     if (this.runs.length === 0) return;
-    const texts = this.runs.map((run) => ({ text: run.chunks.join(''), isLink: Boolean(run.href) }));
-    const restored = restoreGluedTimestampLists(texts);
-    const segments = this.runs.flatMap((run, i) => this.segmentsOf(run, restored[i]));
+    const runs = this.runs.map((run) => ({ text: run.chunks.join(''), isLink: Boolean(run.href) }));
+    const texts = restoreGluedTimestampLists(runs);
+    const segments = this.runs.flatMap((run, i) => this.segmentsOf(run, texts[i]));
     this.runs = [];
     this.blocks.push({ ...this.blockFrame(), segments });
   }
@@ -224,11 +224,11 @@ export class ShowNotesBuilder {
     return frame;
   }
 
-  /** `restored` is the run's text, with the line breaks of a glued timestamp list put back. */
-  private segmentsOf(run: InlineRun, restored: RestoredRun): ShowNoteSegment[] {
+  /** `text` is the run's text, with the line breaks of a glued timestamp list put back. */
+  private segmentsOf(run: InlineRun, text: string): ShowNoteSegment[] {
     const pieces = run.href
-      ? linkPieces(restored.text, run.href)
-      : tokenizeRestoredRun(restored, this.options.maxDurationMs);
+      ? linkPieces(text, run.href)
+      : tokenizeShowNotes(text, this.options.maxDurationMs);
     return pieces.map((piece) => {
       const segment: ShowNoteSegment = { ...piece, index: this.nextSegmentIndex++ };
       if (run.bold) segment.bold = true;

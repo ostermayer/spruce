@@ -4,7 +4,7 @@ import { MAX_SHOW_NOTES_CHARS, parseShowNotes } from '../utils/showNotesDocument
 import { ATP_720_SHOW_NOTES_HTML } from './fixtures/atp720ShowNotes';
 import { WELL_FORMED_DURATION_MS, WELL_FORMED_PLAIN_NOTES, WELL_FORMED_SHOW_NOTES_HTML } from './fixtures/gluedShowNotes';
 import { WELL_FORMED_SNAPSHOT } from './fixtures/wellFormedShowNotesSnapshot';
-import { clock, lines, view } from './showNotesViews';
+import { assertAsMain, clock, lines, view } from './showNotesViews';
 
 // The glued-list repair (ADR-043) must leave every other note as main rendered it, keep out of
 // addresses, and stay linear on hostile input. Finding ids are from review round 2 of
@@ -48,57 +48,44 @@ describe('Show notes safety: round-2 findings that touch rendering', () => {
     ]);
   });
 
-  it('Neon F3, Carbon F5, Astra F19: handles keep main’s links; no entry starts inside one', () => {
+  it('Neon F3, Carbon F5, Astra F19: handles keep main’s links; a time inside one leaves the run as main', () => {
     assert.deepEqual(view(parseShowNotes('<p>The quiz starts @05:00; picks from @alice—12:30.</p>', '')).times, ['05:00', '12:30']);
     assert.deepEqual(view(parseShowNotes('<p>0:00 – Intro<br>2:25–@guest</p>', '')).times, ['0:00', '2:25']);
-    assert.deepEqual(lines('0:00 — Intro1:00 — Guest @alice2:00 — Picks3:00 — Outro'), [
-      '0:00 — Intro', '1:00 — Guest @alice2:00 — Picks', '3:00 — Outro',
-    ]);
+    assertAsMain('0:00 — Intro1:00 — Guest @alice2:00 — Picks3:00 — Outro');
   });
 
-  it('Neon F5, Carbon F3, Astra F16: no break inside an upper-case or protocol-relative URL', () => {
-    assert.deepEqual(lines('0:00 — Intro1:00 — Clips HTTPS://example.com/p/2:00-intro and //cdn.example.com/3:00-clip here4:00 — End'), [
-      '0:00 — Intro', '1:00 — Clips HTTPS://example.com/p/2:00-intro and //cdn.example.com/3:00-clip here', '4:00 — End',
-    ]);
-    assert.deepEqual(lines('0:00 — A1:00 — Http://youtu.be/a?t=2:00 — Part 1 (WWW.example.com/b?t=3:00-clip) x4:00 — End'), [
-      '0:00 — A', '1:00 — Http://youtu.be/a?t=2:00 — Part 1 (WWW.example.com/b?t=3:00-clip) x', '4:00 — End',
-    ]);
-    assert.deepEqual(lines('0:00 — A1:00 — Mirror ("//cdn.example.com/3:00-clip") x4:00 — End'), [
-      '0:00 — A', '1:00 — Mirror ("//cdn.example.com/3:00-clip") x', '4:00 — End',
-    ]);
+  it('Neon F5, Carbon F3, Astra F16, F17: a time inside an address leaves the run as main', () => {
+    assertAsMain('0:00 — Intro1:00 — Clips HTTPS://example.com/p/2:00-intro and //cdn.example.com/3:00-clip here4:00 — End');
+    assertAsMain('0:00 — A1:00 — Http://youtu.be/a?t=2:00 — Part 1 (WWW.example.com/b?t=3:00-clip) x4:00 — End');
+    assertAsMain('0:00 — A1:00 — Mirror ("//cdn.example.com/3:00-clip") x4:00 — End');
+    assertAsMain('0:00 - Intro1:00 - Visit example.net/watch?t=2:00-clip and next=https://x.org then3:00 - End5:00 - Out');
   });
 
-  it('Carbon F6: a URL in angle brackets stays whole, and main still links the time after it', () => {
+  it('Carbon F6: a time inside a URL in angle brackets leaves the run as main', () => {
     const notes = view(parseShowNotes('<p>Link: &lt;https://example.com/a&gt;0:00 — Intro3:10 — Main5:00 — End7:00 — Bye</p>', ''));
-    assert.deepEqual(notes.blocks[0].split('\n'), ['Link: <[https://example.com/a]>0:00 — Intro', '3:10 — Main', '5:00 — End', '7:00 — Bye']);
-    assert.deepEqual(notes.times, ['0:00', '3:10', '5:00', '7:00']);
+    assert.deepEqual(notes, { blocks: ['Link: <[https://example.com/a]>0:00 — Intro3:10 — Main5:00 — End7:00 — Bye'], times: ['0:00'] });
   });
 
-  it('Astra F2: a clock cut by a link gives no clickable prefix', () => {
+  it('Astra F2: a clock cut by a link or style edge leaves its runs as main', () => {
     const cut = '0:00 — A2:00 — B5:00 — Intro1:06<a href="https://example.org">:01</a> — End';
     assert.deepEqual(view(parseShowNotes(`<p>${cut}</p>`, '', TEN_MINUTES_MS)), {
-      blocks: ['0:00 — A\n2:00 — B\n5:00 — Intro1:06[:01] — End'],
-      times: ['0:00', '2:00', '5:00'],
+      blocks: ['0:00 — A2:00 — B5:00 — Intro1:06[:01] — End'],
+      times: ['0:00'],
     });
-    // Cut by a style edge, "1:05:00" is one clock: its "05:00" in a repaired run never links.
     const styled = view(parseShowNotes('<p>Mix <b>1:</b>05:00 — Next1:06:00 — A1:07:00 — B1:08:00 — C</p>', '', 7_200_000));
-    assert.deepEqual(styled.times, ['1:06:00', '1:07:00', '1:08:00']);
-  });
-
-  it('Astra F17: a scheme later in a token makes the whole token opaque', () => {
-    assert.deepEqual(lines('0:00 - Intro1:00 - Visit example.net/watch?t=2:00-clip&next=https://x.org then3:00 - End5:00 - Out'), [
-      '0:00 - Intro', '1:00 - Visit example.net/watch?t=2:00-clip&next=[https://x.org] then', '3:00 - End', '5:00 - Out',
-    ]);
+    // Main's own reads, tails included: the run is not repaired, so nothing changes.
+    assert.deepEqual(styled, {
+      blocks: ['Mix 1:05:00 — Next1:06:00 — A1:07:00 — B1:08:00 — C'],
+      times: ['05:00', '06:00', '07:00', '08:00'],
+    });
   });
 
   it('Astra F18: a domain glued to the next time keeps its ending', () => {
     assert.deepEqual(lines('0:00 - Visit spruce.Fm2:25 - Main5:10 - End'), ['0:00 - Visit spruce.Fm', '2:25 - Main', '5:10 - End']);
   });
 
-  it('Astra F20: a range with narrow no-break spaces is no entry', () => {
-    assert.deepEqual(lines('0:00 - Intro1:00 - Main 3:00\u202f–\u202f4:00 - Gym5:00 - Out'), [
-      '0:00 - Intro', '1:00 - Main 3:00\u202f–\u202f4:00 - Gym', '5:00 - Out',
-    ]);
+  it('Astra F20: a range with narrow no-break spaces leaves the run as main', () => {
+    assertAsMain('0:00 - Intro1:00 - Main 3:00\u202f–\u202f4:00 - Gym5:00 - Out');
   });
 
   it('never changes a link’s text, even when it holds a glued list', () => {

@@ -20,9 +20,9 @@ const LATER_FIELD_DIGITS = 2;
 const FIELD_BASE = 60;
 const MS_PER_SECOND = 1000;
 const TENS = 10;
-const SEPARATORS = new Set(['-', '–', '—', ':', '|']);
+/** "0:00 — Intro": the only separator between an entry's time and its title. */
+const DASHES = new Set(['-', '–', '—']);
 /** "3:00 – 4:00" and "10:00 to 12:00" are ranges: neither end starts an entry. */
-const RANGE_DASHES = new Set(['-', '–', '—']);
 const RANGE_WORD = 'to';
 
 export function isDigit(ch: string | undefined): boolean {
@@ -80,13 +80,14 @@ export function clocksIn(text: string, from: number, to: number): Clock[] {
   return clocks;
 }
 
-/** Where the title starts after the time's separator (spaces, and maybe a dash, colon or pipe), or -1. */
+/** Where the title starts after the time's dash (spaces around it are fine), or -1 when there is none. */
 export function titleStart(text: string, clock: Clock, lineEnd: number): number {
   let i = clock.end;
   while (i < lineEnd && isLineSpace(text[i])) i++;
-  if (i < lineEnd && SEPARATORS.has(text[i])) i++;
+  if (i >= lineEnd || !DASHES.has(text[i])) return -1;
+  i++;
   while (i < lineEnd && isLineSpace(text[i])) i++;
-  return i > clock.end && i < lineEnd ? i : -1;
+  return i < lineEnd ? i : -1;
 }
 
 /** True when only spaces and one dash, or spaces and "to", lie between two clocks. */
@@ -94,7 +95,7 @@ export function joinsRange(text: string, from: number, to: number): boolean {
   let i = from;
   while (i < to && isLineSpace(text[i])) i++;
   const word = text.slice(i, i + RANGE_WORD.length).toLowerCase();
-  if (RANGE_DASHES.has(text[i])) i++;
+  if (DASHES.has(text[i])) i++;
   else if (i > from && word === RANGE_WORD && isLineSpace(text[i + RANGE_WORD.length])) i += RANGE_WORD.length;
   else return false;
   while (i < to && isLineSpace(text[i])) i++;
