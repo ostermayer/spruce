@@ -9,18 +9,11 @@
  */
 import { DEFAULT_NOTES_PRICING, isRefundedTopupError, NotesApiError } from './notesModel';
 
-/** Store credit packs offered for new purchases in 1.0.3+ (v2, net of assumed 30% store cut). */
-export const APP_STORE_CREDIT_PRODUCT_IDS = [
-  'com.spruceapp.player.credits.v2.small',
-  'com.spruceapp.player.credits.v2.medium',
-  'com.spruceapp.player.credits.v2.large',
-] as const;
-
 /**
- * Retired v1 credit packs kept only for unfinished/restored transactions from 1.0.0–1.0.2,
- * which continue to credit at their original face value forever.
+ * Store credit packs offered for new purchases. Each credits its face value ($5 / $10 / $25),
+ * as on the live 1.0.0–1.0.2 apps, which show those amounts (ADR-045).
  */
-export const LEGACY_APP_STORE_CREDIT_PRODUCT_IDS = [
+export const APP_STORE_CREDIT_PRODUCT_IDS = [
   'com.spruceapp.player.credits.small',
   'com.spruceapp.player.credits.medium',
   'com.spruceapp.player.credits.large',
@@ -30,13 +23,9 @@ const OFFERED_PRODUCT_IDS: ReadonlySet<string> = new Set(APP_STORE_CREDIT_PRODUC
 
 /**
  * Credit per pack in USD, matching the server's `APPLE_IAP_PRODUCTS` and
- * `GOOGLE_PLAY_IAP_PRODUCTS` maps. v2 packs credit price x 0.70 rounded down to 5 cents
- * ($3.45 / $6.95 / $17.45); retired v1 packs keep their original face value forever.
+ * `GOOGLE_PLAY_IAP_PRODUCTS` maps.
  */
 const NOMINAL_CREDIT_USD: Readonly<Record<string, number>> = {
-  'com.spruceapp.player.credits.v2.small': 3.45,
-  'com.spruceapp.player.credits.v2.medium': 6.95,
-  'com.spruceapp.player.credits.v2.large': 17.45,
   'com.spruceapp.player.credits.small': 5,
   'com.spruceapp.player.credits.medium': 10,
   'com.spruceapp.player.credits.large': 25,
@@ -219,12 +208,12 @@ export function shouldShowLightningTopups({
   return true;
 }
 
-/** True for any Spruce credit pack (v2 and legacy v1), so pending v1 purchases still finish. */
+/** True for any Spruce credit pack, so a pending purchase still finishes. */
 export function isAppStoreCreditProduct(productId: string): boolean {
   return Object.prototype.hasOwnProperty.call(NOMINAL_CREDIT_USD, productId);
 }
 
-/** True only for currently offered v2 packs shown on the Add Credits sheet. */
+/** True only for the packs shown on the Add Credits sheet. */
 export function isOfferedAppStoreCreditProduct(productId: string): boolean {
   return OFFERED_PRODUCT_IDS.has(productId);
 }
@@ -234,7 +223,7 @@ export function nominalCreditUsd(productId: string): number {
 }
 
 /**
- * The wallet credit a store pack adds ("US$3.45 credit"), shown beside the store's localized
+ * The wallet credit a store pack adds ("US$5.00 credit"), shown beside the store's localized
  * price. Credits are US dollars; a bare "$" next to a price in another currency (Canadian,
  * Australian, Mexican dollars) would read as that currency.
  */
@@ -256,7 +245,7 @@ export function appStorePackEstimate(productId: string, perHourUsd: number): str
   return `About ${hours} ${hours === 1 ? 'hour' : 'hours'} of notes`;
 }
 
-/** Currently offered v2 packs only, once each, cheapest first; equal prices keep catalog order. */
+/** Offered packs only, once each, cheapest first; equal prices keep catalog order. */
 export function orderAppStoreProducts(products: readonly AppStoreProduct[]): AppStoreProduct[] {
   const catalogRank = (id: string) =>
     (APP_STORE_CREDIT_PRODUCT_IDS as readonly string[]).indexOf(id);
