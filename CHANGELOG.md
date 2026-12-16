@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Watch Video shows only when there is a video**: The Watch Video item appears when the feed names the episode's video, or when Spruce's server has found one, which it checks quietly when the player opens a public episode. It no longer appears just to look and then say it is still looking.
+
+### Fixed
+
+- **Wrong videos from show notes**: A video that a show links in the notes of several episodes, such as its music video or a trailer, is no longer offered as the video of each episode.
+
 ## [1.0.4] - 2026-12-16
 
 ### Added

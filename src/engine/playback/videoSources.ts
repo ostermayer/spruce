@@ -256,6 +256,31 @@ export function extractVideoLinksFromShowNotes(
   return result;
 }
 
+/** Whether the episode's show notes link the YouTube video `videoId` (its id alone is no link). */
+function notesNameVideo(episode: EpisodeVideoSourceInput, videoId: string): boolean {
+  const html = episode.descriptionHtml ?? '';
+  const plain = episode.description ?? '';
+  if (!html.includes(videoId) && !plain.includes(videoId)) return false;
+  return extractVideoLinksFromShowNotes(html, plain).some((source) => source.youtubeVideoId === videoId);
+}
+
+/**
+ * The YouTube videos the episode's show notes name that another episode of the feed (`siblings`)
+ * names in its notes too: the show's music video, trailer or promo, no one episode's video
+ * (Dan, 2026-12-16). The server drops them the same way within the items it reads.
+ */
+export function showNotesVideosSharedInFeed(
+  episode: EpisodeVideoSourceInput,
+  siblings: readonly EpisodeVideoSourceInput[]
+): Set<string> {
+  const shared = new Set<string>();
+  for (const source of extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description)) {
+    const id = source.youtubeVideoId;
+    if (id && siblings.some((other) => notesNameVideo(other, id))) shared.add(id);
+  }
+  return shared;
+}
+
 function extractFromContentLinks(links?: readonly EpisodeContentLink[]): EpisodeVideoSource[] {
   if (!Array.isArray(links) || links.length === 0) return [];
   const yt: EpisodeVideoSource[] = [];
@@ -305,9 +330,13 @@ function legacyAlternateSource(episode: EpisodeVideoSourceInput): EpisodeVideoSo
  *    (2, 3 and 5 only when they name one video, never a playlist: `isYoutubePlaylistUrl`)
  * 4. `podcast:contentLink` YouTube / Spotify links (and pages other media sources named)
  * 5. A watch-page alternate a 1.0.3 parse stored (`legacyAlternateSource`)
- * 6. Show notes YouTube / Spotify links, which may name other episodes
+ * 6. Show notes YouTube / Spotify links, which may name other episodes; never a YouTube video
+ *    the feed's other episodes name in their notes too (`sharedNotesVideoIds`)
  */
-export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
+export function findEpisodeVideoSources(
+  episode: EpisodeVideoSourceInput,
+  options: { sharedNotesVideoIds?: ReadonlySet<string> } = {}
+): EpisodeVideoSource[] {
   const out: EpisodeVideoSource[] = [];
   const own = feedVideoSource(episode);
   if (own) out.push(own);
@@ -319,7 +348,9 @@ export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): Episo
   out.push(...extractFromContentLinks(links.filter((link) => !link.alternate)));
   const legacy = legacyAlternateSource(episode);
   if (legacy) out.push(legacy);
-  out.push(...extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description));
+  const shared = options.sharedNotesVideoIds;
+  const notes = extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description);
+  out.push(...notes.filter((source) => !(source.youtubeVideoId && shared?.has(source.youtubeVideoId))));
   return dedupeSources(out);
 }
 

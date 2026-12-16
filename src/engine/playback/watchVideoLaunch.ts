@@ -66,7 +66,7 @@ export function createLaunchClaims(probe: LaunchProbe) {
 
 export type LaunchClaims = ReturnType<typeof createLaunchClaims>;
 
-export type WatchVideoNotice = 'none' | 'retry' | 'open_failed';
+export type WatchVideoNotice = 'open_failed';
 
 /** Everything a tap touches; `holds` is this tap's claim. */
 export interface WatchVideoLaunchDeps {
@@ -95,9 +95,10 @@ export interface WatchVideoTap {
   chapters: readonly RssChapterLike[];
 }
 
-type LaunchTarget =
-  | { source: EpisodeVideoSource; chapterOffsets: ReturnType<typeof chapterOffsetsFor> }
-  | { notice: 'none' | 'retry' };
+interface LaunchTarget {
+  source: EpisodeVideoSource;
+  chapterOffsets: ReturnType<typeof chapterOffsetsFor>;
+}
 
 async function lookupWithNotice(request: VideoAlignRequest, deps: WatchVideoLaunchDeps): Promise<VideoLookupAnswer> {
   const cancel = deps.scheduleNotice(() => {
@@ -110,7 +111,7 @@ async function lookupWithNotice(request: VideoAlignRequest, deps: WatchVideoLaun
   }
 }
 
-/** Where a tap opens: the plan's source with chapter offsets, or why nothing opens. */
+/** Where a tap opens: the plan's source with chapter offsets; a found video, else the known one. */
 async function resolveLaunchTarget(
   plan: Exclude<WatchVideoPlan, { kind: 'none' } | { kind: 'rss_video' }>,
   tap: WatchVideoTap,
@@ -124,10 +125,10 @@ async function resolveLaunchTarget(
     return { source: plan.source, chapterOffsets: chapterOffsetsFor(answer, chapters) };
   }
   const answer = tap.request ? await lookupWithNotice(tap.request, deps) : null;
-  const found = answer?.videoId ? youtubeVideoSource(answer.videoId) : null;
+  const named = answer?.videoId && !plan.excludedVideoIds?.includes(answer.videoId) ? answer.videoId : null;
+  const found = named ? youtubeVideoSource(named) : null;
   if (found && answer) return { source: found, chapterOffsets: chapterOffsetsFor(answer, chapters) };
-  if (plan.fallback) return { source: plan.fallback, chapterOffsets: [] };
-  return { notice: answer?.retryLater ? 'retry' : 'none' };
+  return { source: plan.fallback, chapterOffsets: [] };
 }
 
 /**
@@ -163,10 +164,6 @@ export async function runWatchVideoTap(tap: WatchVideoTap, deps: WatchVideoLaunc
   const target = await resolveLaunchTarget(plan, tap, deps);
   if (plan.kind === 'discover') deps.onLookupSettled?.();
   if (!deps.holds()) return;
-  if ('notice' in target) {
-    deps.notify(target.notice);
-    return;
-  }
   const showOffset = await deps.loadShowOffset(tap.podcastId);
   const timing = startVideoLaunchTiming(target.chapterOffsets, showOffset);
   await openExternalVideo(

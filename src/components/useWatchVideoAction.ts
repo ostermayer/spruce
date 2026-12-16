@@ -15,7 +15,12 @@ import {
   ShowVideoOffsetsMap,
   VideoAlignRequest,
 } from '../engine/playback/videoAlignClient';
-import { createVideoLookup, planEpisodeWatchVideo, WatchVideoPlan } from '../engine/playback/videoLookup';
+import {
+  createVideoLookup,
+  planEpisodeWatchVideo,
+  shouldAskInBackground,
+  WatchVideoPlan,
+} from '../engine/playback/videoLookup';
 import {
   createLaunchClaims,
   LaunchProbe,
@@ -59,18 +64,12 @@ function subtitleForPlan(plan: WatchVideoPlan): string | undefined {
   if (plan.kind === 'open') {
     return plan.source.kind === 'youtube' ? 'Open on YouTube at current time' : 'Open on Spotify at current time';
   }
-  if (plan.kind === 'discover') return plan.fallback ? 'Open the video at current time' : 'Find a video of this episode';
+  if (plan.kind === 'discover') return 'Open the video at current time';
   return undefined;
 }
 
 function alertNotice(notice: WatchVideoNotice): void {
-  if (notice === 'retry') {
-    Alert.alert('Still Looking', 'Spruce is still looking for a video of this episode. Try again in a minute.');
-  } else if (notice === 'open_failed') {
-    Alert.alert('Could Not Open Video', 'No app was available to open this video link.');
-  } else {
-    Alert.alert('No Video Found', 'Spruce could not find a video of this episode.');
-  }
+  if (notice === 'open_failed') Alert.alert('Could Not Open Video', 'No app was available to open this video link.');
 }
 
 function scheduleNotice(show: () => void, delayMs: number): () => void {
@@ -80,8 +79,9 @@ function scheduleNotice(show: () => void, delayMs: number): () => void {
 
 /**
  * Thin player hook for "Watch Video": the RSS video stream, YouTube/Spotify handoff at the
- * aligned time (the server finds the video when no local link names one), and sync nudges.
- * The tap itself, and every guard after its waits, is `watchVideoLaunch.ts`.
+ * aligned time, and sync nudges. The item shows only for a known video: one the feed declares,
+ * or one the server named (asked once in the background when the player shows a public episode
+ * with none). The tap itself, and every guard after its waits, is `watchVideoLaunch.ts`.
  */
 export function useWatchVideoAction(params: {
   episode: Episode | undefined;
@@ -97,26 +97,48 @@ export function useWatchVideoAction(params: {
     if (!eligibility.allowed) return null;
     return { episodeKey: eligibility.episodeKey, feedUrl: eligibility.feedUrl, guid: eligibility.guid };
   }, [eligibility]);
+  // The feed's other stored episodes: a show-notes video their notes name too is no episode's.
+  const siblings = useMemo(() => {
+    if (!episode) return [];
+    return usePineStore.getState().episodes.filter((e) => e.podcastId === episode.podcastId && e.id !== episode.id);
+  }, [episode]);
+  // Re-renders after the lookup cache changed, so a video the server named shows the item.
+  const [, setLookupVersion] = useState(0);
+  const [lookupLoaded, setLookupLoaded] = useState(false);
+  const serverVideoId = eligibility.allowed && lookupLoaded ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
   const plan = useMemo(
-    () => planEpisodeWatchVideo({ episode, isVideo, canAskServer: eligibility.allowed }),
-    [episode, isVideo, eligibility.allowed]
+    () => planEpisodeWatchVideo({ episode, siblings, isVideo, canAskServer: eligibility.allowed, serverVideoId }),
+    [episode, siblings, isVideo, eligibility.allowed, serverVideoId]
   );
 
   const offsetsRef = useRef<ShowVideoOffsetsMap | null>(null);
   const awaitingReturnRef = useRef<PendingExternalLaunch | null>(null);
   const claims = useMemo(() => createLaunchClaims(STORE_PROBE), []);
   const [nudgeLaunch, setNudgeLaunch] = useState<PendingExternalLaunch | null>(null);
-  // Re-renders after the lookup cache changed, so a known miss hides the menu item.
-  const [, setLookupVersion] = useState(0);
   const episodeId = episode?.id ?? null;
 
   useEffect(() => {
     let active = true;
-    videoLookup.load().then(() => active && setLookupVersion((v) => v + 1));
+    videoLookup.load().then(() => active && setLookupLoaded(true));
     return () => {
       active = false;
     };
   }, []);
+
+  // Once each time the player shows a public episode with no known video: a pending answer is
+  // asked again the next time, never in a loop.
+  useEffect(() => {
+    if (!lookupLoaded || !request || !shouldAskInBackground({ plan, request, playingVideo: isVideo }, videoLookup)) return;
+    let active = true;
+    videoLookup.lookup(request).then(
+      () => active && setLookupVersion((v) => v + 1),
+      () => {}
+    );
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [episodeId, request?.episodeKey, lookupLoaded]);
 
   // A new episode, or leaving the player, drops any launch still waiting on the server.
   useEffect(() => {
@@ -204,12 +226,8 @@ export function useWatchVideoAction(params: {
 
   const dismissNudge = useCallback(() => setNudgeLaunch(null), []);
 
-  // The server found no video lately: no menu item that would only say so again.
-  const knownMiss = eligibility.allowed && videoLookup.hasFreshMiss(eligibility.episodeKey);
-  const hidesDiscover = plan.kind === 'discover' && !plan.fallback && knownMiss;
-
   return {
-    menuVisible: plan.kind !== 'none' && !hidesDiscover,
+    menuVisible: plan.kind !== 'none',
     menuSubtitle: subtitleForPlan(plan),
     nudgeVisible: Boolean(nudgeLaunch && nudgeLaunch.episodeId === episodeId),
     syncOffsetSec: nudgeLaunch?.timing.nudgeSec ?? 0,

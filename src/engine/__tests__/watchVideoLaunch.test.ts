@@ -18,7 +18,10 @@ import {
 } from '../playback/watchVideoLaunch';
 
 const YT_ID = 'dQw4w9WgXcQ';
+const YT_ID_2 = 'abc123XYZ_-';
 const youtube = youtubeVideoSource(YT_ID)!;
+/** The video the menu already knows: a Spotify link, or a video the server named before. */
+const knownVideo = youtubeVideoSource(YT_ID_2)!;
 const request: VideoAlignRequest = { episodeKey: 'a'.repeat(64), feedUrl: 'https://f.example.com/rss', guid: 'g' };
 
 function deferred<T>() {
@@ -80,7 +83,7 @@ function harness(startEpisodeId = 'A') {
 }
 
 const discoverTap = (episodeId = 'A'): WatchVideoTap => ({
-  plan: { kind: 'discover', fallback: null },
+  plan: { kind: 'discover', fallback: knownVideo },
   request,
   episodeId,
   podcastId: 'pod',
@@ -160,20 +163,30 @@ describe('Watch Video launch: a waiting tap never touches a newer episode', () =
     assert.equal(h.calls.scheduled.length, 0, 'the notice is cancelled once the answer is in');
   });
 
-  it('says why nothing opened only while the tap holds', async () => {
+  it('opens the video the menu knew when the server names none now, only while the tap holds', async () => {
     const retry: VideoLookupAnswer = { offsets: [], youtubeChapters: [], retryLater: true };
     const h = harness();
     const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
     h.lookupAnswer.resolve(retry);
     await run;
-    assert.deepEqual(h.calls.notices, ['retry']);
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID_2}?t=397`]);
+    assert.deepEqual(h.calls.notices, [], 'no "Still Looking"');
 
     const moved = harness();
     const stale = runWatchVideoTap(discoverTap(), moved.depsFor('A'));
     moved.store.current = 'B';
     moved.lookupAnswer.resolve(retry);
     await stale;
-    assert.deepEqual(moved.calls.notices, [], 'no alert about A over B');
+    assert.deepEqual([moved.calls.opened, moved.calls.notices], [[], []], 'nothing about A over B');
+  });
+
+  it('never opens a video the feed\'s notes share, though the server names it', async () => {
+    const h = harness();
+    const tap = { ...discoverTap(), plan: { kind: 'discover' as const, fallback: knownVideo, excludedVideoIds: [YT_ID] } };
+    const run = runWatchVideoTap(tap, h.depsFor('A'));
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID_2}?t=397`]);
   });
 
   it('checks the claim again after the stored offsets load, right before the pause', async () => {

@@ -9,6 +9,7 @@ import {
   findEpisodeVideoSources,
   hasNativeAlternateMedia,
   pickPrimaryVideoSource,
+  showNotesVideosSharedInFeed,
 } from '../playback/videoSources';
 import {
   applyVideoNudgeOffset,
@@ -777,5 +778,31 @@ describe('Watch Video round 8: feed URLs are read with their character reference
     const atom = `<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><link href="https://show.example.com/?p=1&#038;lang=en" /></feed>`;
     assert.equal(parsePodcastFeedXml(atom, FEED_URL).podcast.link, 'https://show.example.com/?p=1&lang=en');
+  });
+});
+
+describe('Watch Video: a show-notes video other episodes of the feed name is no episode\'s', () => {
+  const promo = `<p>Our music video: <a href="https://www.youtube.com/watch?v=${YT_ID}">Bishop Gunn</a></p>`;
+  const ep = (id: string, notes: string, extra: object = {}) => ({ id, mediaType: 'audio' as const, descriptionHtml: notes, ...extra });
+  const ids = (sources: { youtubeVideoId?: string }[]) => sources.map((source) => source.youtubeVideoId);
+
+  it('drops a music video every episode links (This Past Weekend), keeps one only this episode names', () => {
+    const own = ep('a', `${promo} Clip: https://youtu.be/${YT_ID_2}`);
+    const shared = showNotesVideosSharedInFeed(own, [ep('b', promo), ep('c', 'No links.')]);
+    assert.deepEqual([...shared], [YT_ID]);
+    assert.deepEqual(ids(findEpisodeVideoSources(own, { sharedNotesVideoIds: shared })), [YT_ID_2]);
+    assert.equal(showNotesVideosSharedInFeed(own, [ep('c', 'No links.')]).size, 0, 'one episode alone shares nothing');
+  });
+
+  it('counts only a sibling whose notes link the video, not one that merely holds its id', () => {
+    const own = ep('a', promo);
+    const lookalike = ep('b', `Read more: https://example.com/articles/${YT_ID}`);
+    assert.equal(showNotesVideosSharedInFeed(own, [lookalike]).size, 0);
+  });
+
+  it('a declared link stands, though other episodes\' notes name the same video', () => {
+    const own = ep('a', promo, { contentLinks: [{ href: `https://youtu.be/${YT_ID}`, label: 'Watch' }] });
+    const shared = showNotesVideosSharedInFeed(own, [ep('b', promo)]);
+    assert.deepEqual(ids(findEpisodeVideoSources(own, { sharedNotesVideoIds: shared })), [YT_ID]);
   });
 });
