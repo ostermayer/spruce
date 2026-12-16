@@ -861,6 +861,13 @@ export function getPlaybackGeneration(): number {
   return activePlaybackGen;
 }
 
+let peekNextEpisodeId: () => string | null = () => null;
+
+/** The episode Next would play after the current one (never the queue's history), or null. */
+export function nextEpisodeIdToPlay(): string | null {
+  return peekNextEpisodeId();
+}
+
 function noteListenerAction(): void {
   listenerActionCounter++;
 }
@@ -3024,10 +3031,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (seg) rewoundSmartSkipRanges.push({ startSec: seg.startSec, endSec: seg.endSec });
   };
 
-  /** What auto-skip passes over: dismissed ads, ads it took already, and ads the listener rewound into. */
+  /**
+   * What auto-skip leaves to the listener: ads they dismissed or rewound into. Ads it took
+   * already are passed separately: a final that extends one past its skip is skipped again.
+   */
   const autoSkipPassedRanges = (): readonly SmartSkipDismissedRange[] => [
     ...dismissedSmartSkipRanges,
-    ...autoSkippedSmartSkipRanges,
     ...rewoundSmartSkipRanges,
   ];
 
@@ -3469,6 +3478,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       playlists: curState.playlists,
       passedIds: [...passedEpisodeIds],
     });
+  peekNextEpisodeId = () =>
+    resolveNextEpisodeSelection(get().playback.currentEpisodeId ?? '', get(), { allowLoop: true }).nextId ?? null;
 
   /**
    * Up Next shows what Next will play: the effective upcoming part. With Priority Play, Next
@@ -4243,6 +4254,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         },
       }));
     }
+    // Playback started (in the app, or from the lock screen, CarPlay or headphones): now that the
+    // store says it plays, the episode's pending ad job, and its next episode's, are polled again.
+    if (isPlayingChanged && status.isPlaying) usePineNotesStore.getState().resumeAdTimesPolling();
 
     // 3a. If streaming a public episode hits a playback error (e.g., dead CDN 404/410),
     // automatically fall back once per generation to the user's Archived MP3 if available!
@@ -4482,7 +4496,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             posSec,
             segments,
             dismissedSmartSkipKeys,
-            autoSkipPassedRanges()
+            autoSkipPassedRanges(),
+            autoSkippedSmartSkipRanges
           );
           if (target) {
             autoSkippedSmartSkipRanges.push({ startSec: target.startSec, endSec: target.endSec });
@@ -6760,7 +6775,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (logReason) {
           recordLog('info', 'Downloads', logReason);
         }
-        askForEpisodeAdTimes(episodeId);
       };
 
       let transferStarted = false;
@@ -8463,6 +8477,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           clipEndMs: resumeClipEndMs(s.playback.clipEndMs, targetResumePosMs),
         },
       }));
+      usePineNotesStore.getState().resumeAdTimesPolling();
     },
 
     pausePlayback: () => {

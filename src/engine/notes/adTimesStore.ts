@@ -6,7 +6,7 @@
  */
 
 import { AppState } from 'react-native';
-import { usePineStore } from '../../store/usePineStore';
+import { nextEpisodeIdToPlay, usePineStore } from '../../store/usePineStore';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 import { AdTimesMaps, AdTimesUpdate, holdsEpisodeAdTimes, holdsFinalAdTimes, planAdTimesUpdate, withAdTimes } from './adTimesMaps';
 import { isAdPollAudience } from './adTimesPolling';
@@ -39,7 +39,7 @@ export interface AdTimesStore {
 function isAudienceNow(episodeIds: ReadonlySet<string>): boolean {
   const st = usePineStore.getState();
   const appInBackground = AppState.currentState === 'background';
-  const nextEpisodeId = st.playback.queueEpisodeIds[0];
+  const nextEpisodeId = nextEpisodeIdToPlay();
   for (const episodeId of episodeIds) {
     const episode = st.episodes.find((e) => e.id === episodeId);
     if (!episode) continue;
@@ -78,21 +78,36 @@ async function saveFinal(u: AdTimesUpdate, updatedAt?: number): Promise<void> {
 
 export function createAdTimesStore(get: () => AdTimesStoreState, set: (patch: Partial<AdTimesMaps>) => void): AdTimesStore {
   const partialKeys = new Set<string>();
+  /** Episodes with a final this session, an ad-free one too (it keeps nothing in the maps). */
+  const finalKeys = new Set<string>();
+
+  /** An exact final fits one file: the episode's own ad times and state stay for a stream. */
+  const putExact = async (u: AdTimesUpdate, updatedAt?: number): Promise<NoteAdSegment[]> => {
+    const patch = withAdTimes(get(), u, false);
+    if (patch) set(patch);
+    await saveFinal(u, updatedAt);
+    return u.adSegments;
+  };
 
   const put = async (update: AdTimesUpdate, updatedAt?: number): Promise<NoteAdSegment[]> => {
     const u = normalized(update);
-    const exact = !u.partial && isValidAudioHash(u.audioHash);
-    if (!exact && !u.episodeKey) return [];
+    if (!u.partial && isValidAudioHash(u.audioHash)) return putExact(u, updatedAt);
+    if (!u.episodeKey) return [];
     const heldPartial = partialKeys.has(u.episodeKey);
-    const plan = planAdTimesUpdate(u, { present: holdsEpisodeAdTimes(get(), u.episodeKey), partial: heldPartial });
+    const holdsFinalEntry = finalKeys.has(u.episodeKey) || (!heldPartial && holdsEpisodeAdTimes(get(), u.episodeKey));
+    const plan = planAdTimesUpdate(u, holdsFinalEntry);
     if (!plan.apply) return [];
-    if (u.partial) partialKeys.add(u.episodeKey);
-    else partialKeys.delete(u.episodeKey);
+    if (u.partial) {
+      partialKeys.add(u.episodeKey);
+    } else {
+      partialKeys.delete(u.episodeKey);
+      finalKeys.add(u.episodeKey);
+    }
     // Computed and set with no await between: nothing else can change the maps meanwhile.
     const patch = withAdTimes(get(), u, heldPartial);
     if (patch) set(patch);
     if (plan.persist) await saveFinal(u, updatedAt);
-    return exact || patch ? u.adSegments : [];
+    return patch ? u.adSegments : [];
   };
 
   const holdsFinal = (episodeKey: string): boolean => {
@@ -102,6 +117,7 @@ export function createAdTimesStore(get: () => AdTimesStoreState, set: (patch: Pa
       episodeKey,
       audioHash: s.episodeAudioHashByKey[episodeKey],
       heldPartial: partialKeys.has(episodeKey),
+      finalSeen: finalKeys.has(episodeKey),
       noteHasAdTimes: Boolean(note?.adSegments?.length || note?.possibleAdSegments?.length),
     });
   };
@@ -111,12 +127,8 @@ export function createAdTimesStore(get: () => AdTimesStoreState, set: (patch: Pa
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     request: (payload) => requestAdTimestampsApi({ payload }),
-    lookup: async (episodeKey) => {
-      // The downloaded file's hash, when known: an exact match then fits that file alone.
-      const audioHash = get().episodeAudioHashByKey[episodeKey];
-      const result = await lookupAdTimestampsApi({ episodeKey, audioHash });
-      return { result, ...(audioHash ? { audioHash } : {}) };
-    },
+    // A free job's ad times are the episode's, never an exact match: polled by the key alone.
+    lookup: async (episodeKey) => ({ result: await lookupAdTimestampsApi({ episodeKey }) }),
     holdsFinal,
     apply: (update) => {
       void put(update);

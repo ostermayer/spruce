@@ -25,30 +25,34 @@ export interface AdPollAudienceInput {
   currentEpisodeId?: string | null;
   isPlaying: boolean;
   downloading: boolean;
+  /** What Next would play after the current episode (never the queue's history). */
   nextEpisodeId?: string | null;
   appInBackground: boolean;
   smartSkipOn: boolean;
 }
 
 /**
- * Whether someone is about to hear the episode: it is in the player, downloading, or next in
- * the queue. In the background only the episode that plays counts.
+ * Whether someone is about to hear the episode: it plays, it downloads, or it plays next. A
+ * paused episode does not count; in the background only the episode that plays counts.
  */
 export function isAdPollAudience(a: AdPollAudienceInput): boolean {
   if (!a.smartSkipOn) return false;
-  const inPlayer = a.currentEpisodeId === a.episodeId;
-  if (a.appInBackground) return inPlayer && a.isPlaying;
-  return inPlayer || a.downloading || a.nextEpisodeId === a.episodeId;
+  const plays = a.currentEpisodeId === a.episodeId && a.isPlaying;
+  if (a.appInBackground) return plays;
+  return plays || a.downloading || a.nextEpisodeId === a.episodeId;
 }
 
-/** What one poll found. `apply` puts its ad times in the store, only if the poll still stands. */
+/**
+ * What one poll found. A final, an unavailable job or a job gone (a restart lost it) ends the
+ * poller; the rest poll again, no sooner than the server's wait. `apply` puts its ad times in
+ * the store, only if the poll still stands.
+ */
 export interface AdPollOutcome {
   result:
     | { kind: 'final' }
-    | { kind: 'partial' }
-    | { kind: 'none' }
     | { kind: 'unavailable' }
-    | { kind: 'error'; retryAfterSec?: number };
+    | { kind: 'gone' }
+    | { kind: 'partial' | 'none' | 'error'; retryAfterSec?: number };
   apply?: () => void;
 }
 
@@ -153,10 +157,10 @@ export class AdTimesPollers {
     entry.pollsDone += 1;
     outcome.apply?.();
     const { result } = outcome;
-    if (result.kind === 'final' || result.kind === 'unavailable') {
+    if (result.kind === 'final' || result.kind === 'unavailable' || result.kind === 'gone') {
       this.stop(episodeKey);
       return;
     }
-    this.schedule(episodeKey, entry, adPollDelayMs(entry.pollsDone, result.kind === 'error' ? result.retryAfterSec : undefined));
+    this.schedule(episodeKey, entry, adPollDelayMs(entry.pollsDone, result.retryAfterSec));
   }
 }

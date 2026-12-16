@@ -131,7 +131,7 @@ import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
 import { isFinalUnpaidTopup, mayStopPolling } from './pendingTopups';
-import { lookupUpdate } from './adTimesMaps';
+import { classifyLookup } from './adTimesMaps';
 import { createAdTimesStore } from './adTimesStore';
 
 export * from './notesModel';
@@ -1454,17 +1454,19 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   };
 
   /**
-   * Puts a lookup's answer in the maps as both lookups always did, except that a partial (the
-   * free job's first minutes) stays in memory and its job is polled. `hit`: the server has the
+   * Puts a lookup's answer in the maps as both lookups always did, with the free job's status
+   * first: while it runs, its first minutes stay in memory, its job is polled and nothing counts
+   * as a miss; when none will run, no ask until the server's time. `hit`: the server has the
    * episode's ad times or is finding them.
    */
   const takeLookupAnswer = async (
     res: AdTimestampsLookupResult,
     ctx: { episodeKey: string; audioHash?: string; attemptKey: string; episodeId?: string }
   ): Promise<{ hit: boolean; adSegments: NoteAdSegment[] }> => {
-    const update = lookupUpdate(ctx.episodeKey, res, ctx.audioHash);
-    if (update?.partial) {
-      const adSegments = await adTimes.put(update);
+    const reading = classifyLookup(ctx.episodeKey, res, ctx.audioHash);
+    const { update } = reading;
+    if (reading.job === 'pending') {
+      const adSegments = update ? await adTimes.put(update) : [];
       if (ctx.episodeId) adTimes.service.watch(ctx.episodeKey, ctx.episodeId);
       return { hit: true, adSegments };
     }
@@ -1472,12 +1474,15 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       adLookupMissTimestampByKey.delete(ctx.attemptKey);
       return { hit: true, adSegments: await adTimes.put(update, res.updatedAt) };
     }
+    if (reading.job === 'unavailable') adTimes.service.hold(ctx.episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
+    // A partial no job stands behind: its ads now, and no miss, so the next lookup sees more.
+    if (update?.partial) return { hit: false, adSegments: await adTimes.put(update) };
     // The episode's times (or none) are a miss for this exact file, kept for 15 minutes.
     recordAdLookupMiss(ctx.attemptKey);
-    if (update && (update.adSegments.length > 0 || update.possibleAdSegments.length > 0)) {
-      return { hit: true, adSegments: await adTimes.put(update, res.updatedAt) };
-    }
-    return { hit: false, adSegments: [] };
+    if (!update) return { hit: false, adSegments: [] };
+    // An ad-free final keeps nothing, yet it is final: no ask follows.
+    const adSegments = await adTimes.put(update, res.updatedAt);
+    return { hit: update.adSegments.length > 0 || update.possibleAdSegments.length > 0, adSegments };
   };
 
   const isNotesPollingEnvironmentActive = (): boolean => {

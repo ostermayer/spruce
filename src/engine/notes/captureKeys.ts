@@ -106,11 +106,11 @@ function sendableFeedUrl(feedUrl: string | undefined): string | undefined {
 }
 
 /**
- * The feed and guid a public capture sends to `/queue`, `/archive/store` and
- * `/ad-timestamps/request`: both or neither, as the server takes them. The server verifies the
- * key, so it is made from exactly these (`computeEpisodeKey`), else from the audio address alone.
+ * The feed and guid a public capture sends to `/queue` and `/archive/store`: both or neither,
+ * as the server takes them. The server verifies the key, so it is made from exactly these
+ * (`computeEpisodeKey`), else from the audio address alone.
  */
-export function sentFeedAndGuid(input: {
+function sentFeedAndGuid(input: {
   feedUrl?: string;
   episodeGuid?: string;
 }): { feedUrl: string; guid: string } | undefined {

@@ -7,6 +7,8 @@
  */
 
 import {
+  AD_ASK_ERROR_RETRY_MS,
+  AD_ASK_MAX_RETRIES,
   AdAskRecord,
   AdTimesAskInput,
   isPendingJob,
@@ -14,10 +16,18 @@ import {
   planAdTimesAsk,
   recordForAdTimesAnswer,
   recordForAdTimesError,
+  unavailableUntilMs,
 } from './adTimesAsk';
-import { AdTimesUpdate, lookupUpdate, requestUpdate } from './adTimesMaps';
+import { AdTimesUpdate, classifyLookup, LookupReading, requestUpdate } from './adTimesMaps';
 import { AdPollOutcome, AdTimesPollers } from './adTimesPolling';
-import { AdTimesRequestAnswer, AdTimesRequestPayload, AdTimestampsLookupResult, NotesApiError } from './notesModel';
+import { AdTimeRetries } from './adTimeRetries';
+import {
+  AdTimesRequestAnswer,
+  AdTimesRequestPayload,
+  AdTimestampsLookupResult,
+  AdTimesUnavailableReason,
+  NotesApiError,
+} from './notesModel';
 
 /** An episode of the library, as the ask rule reads it. */
 export interface AdTimesEpisode extends AdTimesAskInput {
@@ -29,8 +39,8 @@ export interface AdTimesServiceDeps {
   setTimer(fn: () => void, ms: number): unknown;
   clearTimer(handle: unknown): void;
   request(payload: AdTimesRequestPayload): Promise<AdTimesRequestAnswer>;
-  /** The free lookup; `audioHash` is the file hash it sent, if any. */
-  lookup(episodeKey: string): Promise<{ result: AdTimestampsLookupResult; audioHash?: string }>;
+  /** The free lookup of the episode's job, by its key alone. */
+  lookup(episodeKey: string): Promise<{ result: AdTimestampsLookupResult }>;
   /** Final ad times for the episode are already on the device. */
   holdsFinal(episodeKey: string): boolean;
   /** Puts ad times in the store: a final is saved, a partial stays in memory. */
@@ -42,45 +52,71 @@ export interface AdTimesServiceDeps {
 export interface AdTimesService {
   /** Asks for an episode's ads once, or polls the job an earlier ask started. */
   ask(episode: AdTimesEpisode): Promise<void>;
-  /** Polls a job a lookup elsewhere found running (a partial answer). */
+  /** A lookup elsewhere said the episode's job runs: poll it while it matters. */
   watch(episodeKey: string, episodeId: string): void;
+  /** A lookup elsewhere said no job will run now: no ask until the reason's time. */
+  hold(episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number): void;
   /** Whether the server runs a job for the episode, as far as this device knows. */
   isPending(episodeKey: string): boolean;
   isPolling(episodeKey: string): boolean;
   pump(): void;
   stopUnheard(): void;
-  /** Polls again, in the foreground, every job that is still pending and matters now. */
+  /** Polls again every job that is still pending and matters now (playback started, the app is back). */
   resume(): void;
   stopAll(): void;
 }
 
-/** What one lookup means for its poller, and the ad times it brings. */
-function pollOutcome(update: AdTimesUpdate | null, result: AdTimestampsLookupResult): AdPollOutcome['result'] {
-  if (update) return { kind: update.partial ? 'partial' : 'final' };
-  return { kind: result.unavailable ? 'unavailable' : 'none' };
+/** What one poll means for its poller. A job gone (a restart lost it) stops it, as a final does. */
+function pollResult(reading: LookupReading): AdPollOutcome['result'] {
+  if (reading.job === 'final' || reading.job === 'unavailable') return { kind: reading.job };
+  if (reading.job === 'none') return { kind: 'gone' };
+  return { kind: reading.update ? 'partial' : 'none', retryAfterSec: reading.retryAfterSec };
 }
 
 export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const records = new Map<string, AdAskRecord>();
-  /** The episodes that asked for each key: a resume polls for them. */
+  /** The episodes that asked for each key (a resume polls for them) and the last of them (a retry asks it). */
   const askers = new Map<string, Set<string>>();
+  const lastEpisode = new Map<string, AdTimesEpisode>();
+  const lastAskAt = new Map<string, number>();
+  /** Unprompted asks in a row after a failure in transit or a vanished job. */
+  const retriesInARow = new Map<string, number>();
   let holdAllUntilMs = 0;
 
+  const holdRecord = (episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number) => {
+    records.set(episodeKey, { kind: 'held', untilMs: unavailableUntilMs(reason, deps.now(), retryAfterSec) });
+  };
+
+  /** A retry of the server's wait (a rate limit) is free; one after a failure counts. */
+  const retryAt = (episodeKey: string, atMs: number, counted: boolean) => {
+    if (counted) {
+      const done = retriesInARow.get(episodeKey) ?? 0;
+      if (done >= AD_ASK_MAX_RETRIES) return;
+      retriesInARow.set(episodeKey, done + 1);
+    }
+    retries.schedule(episodeKey, atMs);
+  };
+
   const pollOnce = async (episodeKey: string): Promise<AdPollOutcome> => {
+    let reading: LookupReading;
     try {
-      const { result, audioHash } = await deps.lookup(episodeKey);
-      const update = lookupUpdate(episodeKey, result, audioHash);
-      const outcome = pollOutcome(update, result);
-      return {
-        result: outcome,
-        apply: () => {
-          if (update) deps.apply(update);
-          if (outcome.kind === 'final') records.set(episodeKey, { kind: 'ready' });
-          if (outcome.kind === 'unavailable') records.set(episodeKey, recordForAdTimesAnswer({ status: 'unavailable', reason: 'failed' }, deps.now()));
-        },
-      };
+      reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
     } catch (err) {
       return { result: { kind: 'error', retryAfterSec: err instanceof NotesApiError ? err.retryAfterSec : undefined } };
+    }
+    const result = pollResult(reading);
+    return { result, apply: () => takeReading(episodeKey, reading) };
+  };
+
+  /** A poll's answer: its ads at once, then what the job's status means for the next ask. */
+  const takeReading = (episodeKey: string, reading: LookupReading) => {
+    if (reading.update) deps.apply(reading.update);
+    if (reading.job === 'final') records.set(episodeKey, { kind: 'ready' });
+    if (reading.job === 'unavailable') holdRecord(episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
+    if (reading.job === 'none') {
+      // The job is gone: free to ask again, once a minute after the last ask at most.
+      records.delete(episodeKey);
+      retryAt(episodeKey, Math.max(deps.now(), (lastAskAt.get(episodeKey) ?? 0) + AD_ASK_ERROR_RETRY_MS), true);
     }
   };
 
@@ -104,6 +140,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   };
 
   const takeAnswer = (episodeKey: string, episodeId: string, answer: AdTimesRequestAnswer) => {
+    retriesInARow.delete(episodeKey);
     records.set(episodeKey, recordForAdTimesAnswer(answer, deps.now()));
     const update = requestUpdate(episodeKey, answer);
     if (update) deps.apply(update);
@@ -112,29 +149,47 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
   const takeError = (episodeKey: string, err: unknown) => {
     const failure = recordForAdTimesError(err, deps.now());
-    records.set(episodeKey, failure.record);
+    if (failure.record) records.set(episodeKey, failure.record);
+    else records.delete(episodeKey);
     if (failure.holdAllUntilMs) holdAllUntilMs = Math.max(holdAllUntilMs, failure.holdAllUntilMs);
+    if (failure.retryAtMs !== undefined) retryAt(episodeKey, failure.retryAtMs, !failure.holdAllUntilMs);
   };
 
-  return {
-    async ask(episode) {
-      const plan = planAdTimesAsk(episode);
-      if (!plan.ask || deps.holdsFinal(plan.episodeKey)) return;
-      const { episodeKey } = plan;
-      remember(episodeKey, episode.episodeId);
-      const record = records.get(episodeKey);
-      if (isPendingJob(record, deps.now())) {
-        pollers.start(episodeKey, episode.episodeId, record.sinceMs);
-        return;
-      }
-      if (!mayAskForAdTimes(record, deps.now()) || deps.now() < holdAllUntilMs) return;
-      records.set(episodeKey, { kind: 'asking' });
-      try {
-        takeAnswer(episodeKey, episode.episodeId, await deps.request(plan.payload));
-      } catch (err) {
-        takeError(episodeKey, err);
-      }
+  const ask = async (episode: AdTimesEpisode): Promise<void> => {
+    const plan = planAdTimesAsk(episode);
+    if (!plan.ask || deps.holdsFinal(plan.episodeKey)) return;
+    const { episodeKey } = plan;
+    remember(episodeKey, episode.episodeId);
+    lastEpisode.set(episodeKey, episode);
+    const record = records.get(episodeKey);
+    if (isPendingJob(record, deps.now())) {
+      pollers.start(episodeKey, episode.episodeId, record.sinceMs);
+      return;
+    }
+    if (!mayAskForAdTimes(record, deps.now())) return;
+    // A rate limit holds new asks only: this one waits for the server's time, then goes.
+    if (deps.now() < holdAllUntilMs) return retryAt(episodeKey, holdAllUntilMs, false);
+    records.set(episodeKey, { kind: 'asking' });
+    lastAskAt.set(episodeKey, deps.now());
+    try {
+      takeAnswer(episodeKey, episode.episodeId, await deps.request(plan.payload));
+    } catch (err) {
+      takeError(episodeKey, err);
+    }
+  };
+
+  const retries = new AdTimeRetries({
+    now: deps.now,
+    setTimer: deps.setTimer,
+    clearTimer: deps.clearTimer,
+    run: async (episodeKey) => {
+      const episode = lastEpisode.get(episodeKey);
+      if (episode) await ask(episode);
     },
+  });
+
+  return {
+    ask,
 
     watch(episodeKey, episodeId) {
       remember(episodeKey, episodeId);
@@ -143,6 +198,8 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
       }
       pollPending(episodeKey, episodeId);
     },
+
+    hold: holdRecord,
 
     isPending: (episodeKey) => {
       const record = records.get(episodeKey);

@@ -464,20 +464,25 @@ export interface AdTimestampsLookupResult {
   /** The length the server measured on the cut these times came from; absent when unmeasured. */
   durationSec?: number;
   updatedAt?: number;
-  /** The free ad job still runs: these are its first minutes only, never kept on the device. */
+  /** These are the free ad job's first minutes only, never kept on the device. */
   partial?: boolean;
-  /** The server runs no ad job for this episode now, so polling stops. */
+  /** The free ad job for this episode runs now (`status: 'pending'`), with or without a partial. */
+  pending?: boolean;
+  /** The server runs no ad job for this episode now (`status: 'unavailable'`), so polling stops. */
   unavailable?: boolean;
+  unavailableReason?: AdTimesUnavailableReason;
+  /** The server's wait: before the next poll while pending, before the next ask when unavailable. */
+  retryAfterSec?: number;
 }
 
-/** `POST /ad-timestamps/request` body: a public episode's identity only, nothing about the listener. */
+/**
+ * `POST /ad-timestamps/request` body: a public episode's identity only. No audio link and no
+ * length: either can carry the listener's own cut; the server reads the enclosure from the feed.
+ */
 export interface AdTimesRequestPayload {
   episodeKey: string;
   feedUrl: string;
   guid: string;
-  mediaUrl: string;
-  /** The feed's claim; the server measures the length itself. */
-  durationSec?: number;
 }
 
 /** Why the server runs no ad job now; `unknown` is any reason this build does not know. */
@@ -494,7 +499,7 @@ export interface AdTimesFound {
 export type AdTimesRequestAnswer =
   | ({ status: 'ready' } & AdTimesFound)
   | ({ status: 'pending'; partial: boolean; retryAfterSec?: number } & AdTimesFound)
-  | { status: 'unavailable'; reason: AdTimesUnavailableReason };
+  | { status: 'unavailable'; reason: AdTimesUnavailableReason; retryAfterSec?: number };
 
 export interface ServerNoteContent {
   episodeKey: string;
@@ -4306,7 +4311,8 @@ export async function lookupAdTimestampsApi(params: {
       method: 'POST',
       body: JSON.stringify({
         ...(validAudioHash ? { audioHash: validAudioHash } : {}),
-        ...(validEpisodeKey ? { episodeKey: validEpisodeKey } : {}),
+        // This build keeps a free job's first minutes in memory only, so it takes them.
+        ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true } : {}),
       }),
     },
     params.fetchImpl
@@ -4352,11 +4358,27 @@ export async function lookupAdTimestampsApi(params: {
     ...(durationSec !== undefined ? { durationSec } : {}),
     updatedAt,
     ...(j.partial === true ? { partial: true } : {}),
-    ...(j.status === 'unavailable' ? { unavailable: true } : {}),
+    ...adJobStatus(j, res.retryAfterSec),
   };
 }
 
 const AD_TIMES_UNAVAILABLE_REASONS: ReadonlySet<string> = new Set(['capped', 'failed', 'too_long', 'unverified']);
+
+function unavailableReason(raw: unknown): AdTimesUnavailableReason {
+  return typeof raw === 'string' && AD_TIMES_UNAVAILABLE_REASONS.has(raw) ? (raw as AdTimesUnavailableReason) : 'unknown';
+}
+
+/** The free job's status a lookup carries: pending, or unavailable with its reason; the server's wait either way. */
+function adJobStatus(
+  j: Record<string, unknown>,
+  retryAfterHeaderSec?: number
+): Pick<AdTimestampsLookupResult, 'pending' | 'unavailable' | 'unavailableReason' | 'retryAfterSec'> {
+  const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
+  const wait = retryAfterSec !== undefined ? { retryAfterSec } : {};
+  if (j.status === 'unavailable') return { unavailable: true, unavailableReason: unavailableReason(j.reason), ...wait };
+  if (j.status === 'pending') return { pending: true, ...wait };
+  return {};
+}
 
 /** Ad times in a request answer, bounded by the length the server measured, as a lookup's are. */
 function adTimesFound(j: Record<string, unknown>): AdTimesFound {
@@ -4378,19 +4400,13 @@ export function parseAdTimesRequestAnswer(
   retryAfterHeaderSec?: number
 ): AdTimesRequestAnswer | null {
   if (!j) return null;
+  const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
+  const wait = retryAfterSec !== undefined ? { retryAfterSec } : {};
   if (j.status === 'ready') return { status: 'ready', ...adTimesFound(j) };
+  // Before the 202 and any ads it carries: no job will run now, whatever else came with it.
+  if (j.status === 'unavailable') return { status: 'unavailable', reason: unavailableReason(j.reason), ...wait };
   if (j.status === 'pending' || httpStatus === 202) {
-    const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
-    return {
-      status: 'pending',
-      partial: j.partial === true,
-      ...adTimesFound(j),
-      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
-    };
-  }
-  if (j.status === 'unavailable') {
-    const reason = typeof j.reason === 'string' && AD_TIMES_UNAVAILABLE_REASONS.has(j.reason) ? j.reason : 'unknown';
-    return { status: 'unavailable', reason: reason as AdTimesUnavailableReason };
+    return { status: 'pending', partial: j.partial === true, ...adTimesFound(j), ...wait };
   }
   return null;
 }

@@ -551,28 +551,44 @@ export function isSmartSkipSegmentDismissed(
   return false;
 }
 
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+/** A skip must leave at least this much of an ad to be worth taking (and taking again). */
+const MIN_SKIP_REMAINING_SEC = 2;
+
+/**
+ * Whether auto-skip already took this ad to its end. A range it skipped that stops short of the
+ * ad's end (the first minutes' ad, extended by the final) leaves the rest to skip.
+ */
+function wasAutoSkippedToEnd(seg: SmartSkipSegment, autoSkippedRanges: readonly SmartSkipDismissedRange[]): boolean {
+  return autoSkippedRanges.some(
+    (r) => r.endSec >= seg.endSec - MIN_SKIP_REMAINING_SEC && isSmartSkipSegmentDismissed(seg, NO_KEYS, [r])
+  );
+}
+
 /**
  * Returns the active sponsor segment to skip if `positionSec` is inside an un-dismissed
- * segment with at least 2 seconds remaining.
+ * segment with at least 2 seconds remaining. `dismissedRanges` (dismissed, rewound into) keep
+ * an overlapping ad; `autoSkippedRanges` keep it only when the skip reached its end.
  */
 export function findSmartSkipTarget(
   positionSec: number,
   segments: SmartSkipSegment[],
   dismissedKeys: ReadonlySet<string>,
-  dismissedRanges?: readonly SmartSkipDismissedRange[]
+  dismissedRanges?: readonly SmartSkipDismissedRange[],
+  autoSkippedRanges: readonly SmartSkipDismissedRange[] = []
 ): SmartSkipSegment | null {
   if (!Number.isFinite(positionSec) || segments.length === 0) return null;
   for (const seg of segments) {
     if (seg.confidence < MIN_AUTO_SKIP_CONFIDENCE) continue;
     if (isSmartSkipSegmentDismissed(seg, dismissedKeys, dismissedRanges)) continue;
-    if (positionSec >= seg.startSec && positionSec < seg.endSec - 2) {
+    if (wasAutoSkippedToEnd(seg, autoSkippedRanges)) continue;
+    if (positionSec >= seg.startSec && positionSec < seg.endSec - MIN_SKIP_REMAINING_SEC) {
       return seg;
     }
   }
   return null;
 }
-
-const NO_KEYS: ReadonlySet<string> = new Set();
 
 /**
  * An ad auto-skip would take at `positionSec` that the listener rewound into: auto-skip leaves
