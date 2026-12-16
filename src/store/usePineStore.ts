@@ -8931,6 +8931,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       const startPosMs = getLivePlaybackPosition(state.playback).positionMs;
+      // The other variant is another file, maybe shorter: its measured length decides the
+      // start, as for a link's time, so a start past its end never finishes the episode.
+      const startCheck = startCheckFor({
+        start: { startMs: startPosMs, skipIntroApplied: false },
+        explicitStartMs: startPosMs,
+        episode,
+      });
       const wasPlaying = state.playback.isPlaying;
       const rules = resolveEffectivePlaybackRules(podcast, state.settings, nextMediaType);
       const feedPassword = podcast?.settings.hasPassword
@@ -8945,6 +8952,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           podcast,
           feedPassword,
           startPositionMs: startPosMs,
+          startCheck,
           playbackRate: rules.playbackSpeed,
           skipForwardSeconds: rules.skipForwardSeconds,
           skipBackwardSeconds: rules.skipBackwardSeconds,

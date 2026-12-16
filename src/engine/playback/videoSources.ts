@@ -44,6 +44,8 @@ const YOUTUBE_MAIN_HOSTS = new Set([
   'music.youtube.com',
 ]);
 const YOUTUBE_SHORT_HOSTS = new Set(['youtu.be', 'www.youtu.be']);
+/** Privacy-enhanced embeds: only `/embed/<id>` names a video there, as the server reads them. */
+const YOUTUBE_NOCOOKIE_HOSTS = new Set(['youtube-nocookie.com', 'www.youtube-nocookie.com']);
 /** Sites whose addresses are pages that show a video, never a media file a player can load. */
 const WATCH_PAGE_DOMAINS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'spotify.com'];
 const SPOTIFY_OPEN_HOST = 'open.spotify.com';
@@ -86,7 +88,8 @@ function parseSafeWebUrl(raw: string): URL | null {
 
 /**
  * Extracts and strictly validates an 11-char YouTube video ID from official YouTube URLs:
- * `youtube.com/watch?v=`, `youtu.be/`, `youtube.com/live/`, `m.youtube.com`, `music.youtube.com`.
+ * `youtube.com/watch?v=`, `youtu.be/`, `youtube.com/live/`, `m.youtube.com`, `music.youtube.com`,
+ * and `youtube-nocookie.com/embed/` (notes-server `extractYoutubeVideoId` reads the same).
  * Intentionally ignores `/shorts/` promo clips and channel/playlist links without a video ID.
  */
 export function extractYoutubeVideoId(rawUrl: string): string | null {
@@ -97,6 +100,10 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
 
   if (YOUTUBE_SHORT_HOSTS.has(host)) {
     const id = segments[0] ?? '';
+    return isValidYoutubeVideoId(id) ? id : null;
+  }
+  if (YOUTUBE_NOCOOKIE_HOSTS.has(host)) {
+    const id = segments[0] === 'embed' ? (segments[1] ?? '') : '';
     return isValidYoutubeVideoId(id) ? id : null;
   }
   if (!YOUTUBE_MAIN_HOSTS.has(host)) return null;

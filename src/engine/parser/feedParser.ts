@@ -981,6 +981,7 @@ function parseAtomFeed(
       alternateMimeType: atomAlternate?.mimeType,
       contentLinks: atomContentLinks,
       artworkUrl: extractImageUrl(entry, baseUrl) || undefined,
+      link: readAtomEntryLink(entry, baseUrl),
       isPlayed: false,
       isStarred: false,
       downloadStatus: 'not_downloaded',
@@ -995,6 +996,20 @@ function parseAtomFeed(
   }
 
   return { podcast, episodes };
+}
+
+/**
+ * The entry's web page: its first `<link>` with no rel or rel="alternate", resolved against the
+ * feed. Watch Video ranks it as an RSS item's `<link>`, and the server reads the same link
+ * (notes-server `readItemLink`), so both pick the same video.
+ */
+function readAtomEntryLink(entry: Record<string, unknown>, baseUrl: string): string | undefined {
+  const page = asArray(entry.link).find((l) => {
+    const rel = getAttr(l, 'rel').toLowerCase();
+    return !rel || rel === 'alternate';
+  });
+  const resolved = page ? resolveFeedRelativeUrl(getAttr(page, 'href'), baseUrl) : '';
+  return /^https?:\/\//i.test(resolved) ? resolved : undefined;
 }
 
 interface AtomEnclosure {

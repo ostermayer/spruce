@@ -563,3 +563,65 @@ describe('Watch Video: the same source order as the server (final check F7 parit
     assert.deepEqual(youtubeIds(legacy), [LINK, CONTENT, ALT, NOTES]);
   });
 });
+
+describe('Watch Video final check round 5: privacy embeds and Atom links name the episode (Astra F4, F5)', () => {
+  const CURRENT = 'currentVid1';
+  const PREVIOUS = 'previousVi1';
+  const FEED_URL = 'https://feeds.example.com/show.xml';
+
+  it('reads a youtube-nocookie embed as YouTube, as the server does (youtubeChapters.mjs:153)', () => {
+    for (const host of ['youtube-nocookie.com', 'www.youtube-nocookie.com']) {
+      assert.equal(extractYoutubeVideoId(`https://${host}/embed/${CURRENT}?start=30`), CURRENT);
+      assert.equal(extractYoutubeVideoId(`https://${host}/watch?v=${CURRENT}`), null, 'embed path only');
+      assert.equal(extractYoutubeVideoId(`https://${host}/v/${CURRENT}`), null, 'embed path only');
+    }
+    assert.equal(extractYoutubeVideoId(`https://evil-youtube-nocookie.com/embed/${CURRENT}`), null);
+  });
+
+  it('picks the current episode\'s privacy embed over a previous episode in the notes', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel><title>Show</title>
+    <item>
+      <guid>nocookie-1</guid><title>Episode</title>
+      <description>Last week: https://youtu.be/${PREVIOUS}</description>
+      <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" length="1" />
+      <podcast:alternateEnclosure type="video/mp4">
+        <podcast:source uri="https://www.youtube-nocookie.com/embed/${CURRENT}" />
+      </podcast:alternateEnclosure>
+    </item>
+  </channel>
+</rss>`;
+    const episode = parsePodcastFeedXml(xml, FEED_URL).episodes[0];
+    assert.equal(hasNativeAlternateMedia(episode), false);
+    assert.equal(pickPrimaryVideoSource(episode)?.youtubeVideoId, CURRENT);
+  });
+
+  const atomFeed = (links: string, content = `Last week: https://youtu.be/${PREVIOUS}`) => `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom Show</title>
+  <entry>
+    <id>urn:ep:1</id><title>Episode</title><updated>2026-12-01T00:00:00Z</updated>
+    <link rel="enclosure" href="https://cdn.example.com/a1.mp3" type="audio/mpeg" length="1" />
+    ${links}
+    <content type="html">${content}</content>
+  </entry>
+</feed>`;
+  const atomEpisode = (links: string, content?: string) => parsePodcastFeedXml(atomFeed(links, content), FEED_URL).episodes[0];
+
+  it('keeps an Atom entry\'s alternate link and ranks it as the item link, above the notes', () => {
+    const episode = atomEpisode(`<link rel="alternate" href="https://www.youtube.com/watch?v=${CURRENT}" />`);
+    assert.equal(episode.link, `https://www.youtube.com/watch?v=${CURRENT}`);
+    assert.deepEqual(findEpisodeVideoSources(episode).map((s) => s.youtubeVideoId), [CURRENT, PREVIOUS]);
+    assert.equal(pickPrimaryVideoSource(episode)?.youtubeVideoId, CURRENT);
+  });
+
+  it('reads the first rel-less or alternate link, as the server does, resolved against the feed', () => {
+    const relative = atomEpisode(`<link rel="self" href="https://feeds.example.com/e/1.xml" /><link href="/episodes/1" />`);
+    assert.equal(relative.link, 'https://feeds.example.com/episodes/1');
+    const upper = atomEpisode(`<link rel="ALTERNATE" href="https://youtu.be/${CURRENT}" />`);
+    assert.equal(upper.link, `https://youtu.be/${CURRENT}`);
+    const none = atomEpisode(`<link rel="related" href="https://youtu.be/${CURRENT}" />`);
+    assert.equal(none.link, undefined);
+  });
+});
