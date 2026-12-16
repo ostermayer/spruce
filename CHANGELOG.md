@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-16
+
+### Changed
+
+- **Smart Skip and per-listener ads**: Some shows insert different ads for each listener, so your copy of an episode can have its ads at other times than the copy the ad times were found on. Smart Skip now skips automatically only when your copy is the same length as that copy; otherwise it shows the Skip Ad button, so it never skips part of the show.
+- **Rewinding into an ad**: When you go back into an ad that Smart Skip skipped, from the app, the lock screen, CarPlay or headphones, it no longer skips it again. The Skip Ad button stays, so you can still skip it. Undo returns you to the start of the ad, also when the episode runs longer than the feed says.
+- **Credit packs show their credit**: Each App Store and Google Play credit pack now shows the credit it adds in US dollars (for example "US$5.00 credit") beside the store price.
+- **Current prices before you connect**: Notes and Archive prices shown before Spruce reaches the server now match today's prices. Archive sizes and costs use the same gigabytes the bill uses.
+
+### Fixed
+
+- **Swiping no longer plays an episode**: Swiping an episode row to delete it, or dragging across a row in a playlist, no longer starts that episode or stops the one playing. A drag that starts on the red Delete button no longer deletes. Buttons inside rows ignore a touch that moves more than a few points.
+- **Storage screen**: The top of the Storage list no longer resets while downloads progress.
+- **Archive settings**: Action rows no longer show arrows, since they do not open another screen.
+
 ## [1.0.2] - 2026-12-14
 
 ### Added

@@ -6,7 +6,7 @@
       "spruce",
       "pine"
     ],
-    "version": "1.0.2",
+    "version": "1.0.3",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -135,7 +135,7 @@
     },
     "android": {
       "package": "com.spruceapp.player",
-      "versionCode": 8,
+      "versionCode": 9,
       "adaptiveIcon": {
         "backgroundColor": "#0D2B1D",
         "foregroundImage": "./assets/android-icon-foreground.png",
