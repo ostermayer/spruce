@@ -4,6 +4,7 @@
  * address and guid (ADR-031, ADR-032).
  */
 
+import { classifyFeedShape } from '../discovery/feedPrivacy';
 import type { NotesCaptureCandidate } from './noteCapture';
 import {
   ArchiveStoreInput,
@@ -141,6 +142,40 @@ export function queueNoteKeys(note: KeyedNote, access: CaptureAccess): QueueNote
   }
   const serverEpisodeKey = computeEpisodeKey(sentFeedAndGuid(note) ?? { mediaUrl: note.mediaUrl });
   return { serverEpisodeKey, publicFeedUrl: sendableFeedUrl(note.feedUrl) };
+}
+
+/** The note under its other key, and that key (`alternateKeyedNote`). */
+export interface AlternateKeyedNote<T> {
+  note: T;
+  episodeKey: string;
+}
+
+/** Whether only a feed listing decides the note's key: no private record or login, a token-shaped path, no query. */
+function keyHangsOnListing(note: KeyedNote, access: CaptureAccess): boolean {
+  if (note.isPrivateFeed || note.privateSourceHash || access.isPrivateFeed || access.isImportedMedia) return false;
+  if (access.username?.trim() || access.hasPassword) return false;
+  const feedUrl = note.feedUrl?.trim() ?? '';
+  // Notes call any feed with a query private, listed or not.
+  if (!feedUrl || feedUrl.split('#')[0].includes('?')) return false;
+  return classifyFeedShape(feedUrl) === 'path-token';
+}
+
+/**
+ * The note keyed the other way when only a listing decides its key (ADR-047): a note with no
+ * private record (an older one too) whose feed's one private sign is its token path. Made while
+ * the feed was not known listed, its paid job is under the private key; made while it was, under
+ * the feed key. A capture tries this key after a definite miss under its own
+ * (`runCaptureServerStep`), so a listing answer that came or went never loses a paid job. A
+ * private alternate carries its source (`withPrivateSource`), so a note found there stays private;
+ * a public one cannot be recorded, and is found there again when needed. Undefined otherwise.
+ */
+export function alternateKeyedNote<T extends KeyedNote>(note: T, access: CaptureAccess): AlternateKeyedNote<T> | undefined {
+  if (!keyHangsOnListing(note, access)) return undefined;
+  if (queueNoteKeys(note, access).publicFeedUrl) {
+    const privateNote = withPrivateSource({ ...note, isPrivateFeed: true }, access);
+    return { note: privateNote, episodeKey: queueNoteKeys(privateNote, access).serverEpisodeKey };
+  }
+  return { note, episodeKey: computeEpisodeKey(sentFeedAndGuid(note) ?? { mediaUrl: note.mediaUrl }) };
 }
 
 /** Where an archived episode comes from, as `/archive/store` may learn it. */

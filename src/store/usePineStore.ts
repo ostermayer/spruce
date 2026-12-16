@@ -76,7 +76,7 @@ import {
 } from '../engine/notes/notesService';
 import { PodcastIndexCredentials } from '../engine/discovery/podcastIndexClient';
 import {
-  askFeedListing,
+  askFeedListings,
   getEnvPodcastIndexCredentials,
   isPrivateFeedUrl,
   lookupFreshPodcastArtwork,
@@ -87,6 +87,8 @@ import {
 } from '../engine/discovery/directoryService';
 import { DirectoryShowIdentity } from '../engine/discovery/showIdentity';
 import { createFeedListingService } from '../engine/discovery/feedListingService';
+import { onListedFeedsChange } from '../engine/discovery/listedFeeds';
+
 import {
   exceedsStoredIdentityLimit,
   MAX_STORED_IDENTITIES,
@@ -378,6 +380,9 @@ import {
   stableId,
 } from '../engine/utils/formatters';
 
+// How long a new show waits for its listing answer before its first downloads (ADR-047).
+const FEED_LISTING_SUBSCRIBE_WAIT_MS = 4_000;
+
 export const IMPORTED_MEDIA_PODCAST_ID = 'pod_imported_local_media';
 /** Names no feed: logs stay free of the listener's library. */
 const MEMBERSHIP_NOT_RESTORED_LOG =
@@ -441,6 +446,8 @@ export interface PineStoreState {
    * Add tab still reads "Added" for a row under another feed URL. Device-only.
    */
   directoryIdentities: Record<string, DirectoryShowIdentity>;
+  /** Bumped when the listed feed addresses change (ADR-047): screens that read feed privacy re-read it. */
+  listedFeedsEpoch: number;
 
   // Dedicated high-frequency progress maps so downloads NEVER clone the episodes array
   downloadProgressById: Record<string, number>;
@@ -495,6 +502,8 @@ export interface PineStoreState {
    * Add tab calls it before matching rows, so a failed read never offers a duplicate.
    */
   ensureDirectoryIdentitiesLoaded: () => Promise<boolean>;
+  /** Asks the server, by hash, about every due token-shaped library feed (ADR-047). */
+  refreshFeedListings: () => void;
   refreshPodcast: (
     podcastId: string,
     force?: boolean,
@@ -2451,18 +2460,28 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   // The feed addresses Podcast Index lists (ADR-047): saved answers go into the privacy rule at
-  // launch, before any episode key is made; shows added from a directory are asked about when due.
+  // launch, before any episode key is made; every token-shaped library feed is asked about by hash
+  // when due. A change bumps `listedFeedsEpoch`, so screens that read the rule update.
   const feedListings = createFeedListingService({
     load: () => PineDatabase.loadFeedListings(),
     save: (listings) => PineDatabase.saveFeedListings(listings),
-    ask: (address) => askFeedListing(address),
+    ask: (hashes) => askFeedListings(hashes),
     now: () => Date.now(),
   });
-  /** Asks about the library's due candidates in the background; only identities read can name them. */
+  onListedFeedsChange(() => set((s) => ({ listedFeedsEpoch: s.listedFeedsEpoch + 1 })));
+  /** Asks about the library's due candidates in the background (launch, foreground, network back, refresh). */
   const refreshFeedListings = () => {
-    if (!directoryIdentitiesLoaded) return;
-    feedListings.refresh(get().podcasts, get().directoryIdentities).catch(() => {});
+    feedListings.refresh(get().podcasts).catch(() => {});
   };
+  /**
+   * A new show's listing decides its keys, so it is asked about before its first downloads, ad
+   * asks and backfills; past FEED_LISTING_SUBSCRIBE_WAIT_MS they go on under the shape rule.
+   */
+  const waitForFeedListing = (podcast: Pick<Podcast, 'feedUrl' | 'settings'>) =>
+    Promise.race([
+      feedListings.refresh([podcast]).catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, FEED_LISTING_SUBSCRIBE_WAIT_MS)),
+    ]);
 
   // False until the saved identities were read. A map saved before that would hold only this
   // session's entries and erase every saved one, so nothing is saved until a read succeeds.
@@ -4722,6 +4741,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} },
     logs: [],
     directoryIdentities: {},
+    listedFeedsEpoch: 0,
     downloadProgressById: {},
     downloadMetricsById: {},
     silentStreamCacheById: {},
@@ -4792,6 +4812,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               .getState()
               .pollPendingJobs({ silent: true })
               .catch(() => {});
+            refreshFeedListings();
           }
           if (get().settings.wifiOnlyStreaming && isNetworkDefinitelyCellular(netState)) {
             pauseActiveStreamForWifiPolicy(
@@ -4805,6 +4826,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (uiStartupMaintenanceRan) return;
         uiStartupMaintenanceRan = true;
         ensureNetworkSubscription();
+        // A launch the OS began in the background asked nothing on screen's behalf yet.
+        refreshFeedListings();
 
         // Defer non-blocking startup maintenance after first paint!
         setTimeout(() => {
@@ -5043,7 +5066,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           if (directoryIdentitiesLoaded || storedIdentities.loaded) {
             installSavedIdentities(directoryIdentitiesLoaded ? {} : storedIdentities.saved, installedPodcastIds());
           }
-          if (!headless) refreshFeedListings();
+          refreshFeedListings();
 
           syncAppIconBadge();
 
@@ -5349,6 +5372,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           `Subscribed to "${podcast.title}" (${episodes.length} episodes).`
         );
 
+        await waitForFeedListing(podcast);
         if (!options?.skipAutoDownload) startInitialSubscribeDownloads(podcast.id);
 
         schedulePearSnapshotPush();
@@ -5432,8 +5456,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       if (await ensureDirectoryIdentitiesLoaded()) await saveDirectoryIdentities();
-      refreshFeedListings();
     },
+
+    refreshFeedListings,
 
     ensureDirectoryIdentitiesLoaded,
 
@@ -5882,6 +5907,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     refreshDuePodcasts: async (options) => {
       const headless = Boolean(options?.headless);
       if (get().isRefreshingAll) return { updatedShows: 0, newEpisodes: 0 };
+      // Due and failed listing answers are asked again with every refresh (ADR-047).
+      refreshFeedListings();
       // Claim the flag before the first await, so a second trigger cannot pass the guard.
       set({ isRefreshingAll: true });
       let updatedShows = 0;

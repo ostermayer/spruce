@@ -160,13 +160,17 @@ function classify(
   if (url.segments.some((segment) => segment.toLowerCase() === PRIVATE_PATH_SEGMENT)) {
     return 'private-path';
   }
+  // Before the path: a query that may carry access is final, listed or not (as on the server).
+  if (url.query.some(queryPairRevealsAccess)) return 'query';
   const tokenPath = !hasPublicPathIds(url) && url.segments.some(looksLikeToken);
   if (tokenPath && !(readListings && isListedFeedAddress(feedUrl))) return 'path-token';
-  if (url.query.some(queryPairRevealsAccess)) return 'query';
   return null;
 }
 
-/** Why a feed's address and settings alone make it private, or null; listings aside. */
+/**
+ * Why a feed's address and settings alone make it private, or null; listings aside. `path-token`
+ * means the token-shaped path is its only private sign, the one a listing can clear.
+ */
 export function classifyFeedShape(feedUrl: string, settings?: FeedAuthSettings): FeedPrivacyReason | null {
   return classify(feedUrl, settings, false);
 }

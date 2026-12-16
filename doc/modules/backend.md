@@ -50,6 +50,7 @@ This page covers what the app can see: the API, what the app sends, prices and r
 | `GET /api/notes/directory/search?q=&max=` | None | 120/min | Podcast Index `/search/byterm` |
 | `GET /api/notes/directory/trending?max=&cat=&lang=` | None | 120/min | Podcast Index `/podcasts/trending` |
 | `GET /api/notes/directory/byfeedurl?url=` | None | 120/min | Podcast Index `/podcasts/byfeedurl` |
+| `POST /api/notes/directory/listed` | None | 20/min | Which feed address hashes (`{ hashes }`, 1–100 sha256) the server's copy of Podcast Index's catalog lists: `{ listed: [bool] }`, `503` before its first build (ADR-047) |
 | `GET /api/notes/directory/byitunesid?ids=` | None | 20/min | Up to 50 Apple ids to Podcast Index `/podcasts/byitunesid`; answers within 4.5 s with what has resolved |
 
 `/queue`, `/search-expand` and `/search-rerank` hold credit before they call a provider, then settle the hold to the metered cost. A wallet that cannot cover a hold gets `402 INSUFFICIENT_CREDITS` with `requiredMicros` (the hold).

@@ -79,11 +79,11 @@ The URL is read with a regular expression, not `URL`, so the answer is the same 
 
 ### Listed feeds (`listedFeeds.ts`, `feedListing.ts`, `feedListingService.ts`; ADR-047)
 
-A feed that only a token-shaped path makes private is public where Podcast Index lists it at that exact address (`listedFeedAddress`: the canonical form an episode key hashes).
+A feed that only a token-shaped path makes private is public where Podcast Index's public catalog lists it at that exact address (`listedFeedAddress`: scheme and host lowercased, default port, fragment and trailing slashes dropped; login, path and query as given). The server keeps the catalog as hashes; the app asks it by hash.
 
-- `listedFeeds.ts`: the set `classifyFeedPrivacy` reads (`setListedFeedAddresses`, `isListedFeedAddress`).
-- `feedListing.ts` (pure): `listingCandidates(shows, identities)` lists the library feeds the app may ask about: `path-token` by shape, no saved login, and a saved directory identity (Apple id or Podcasting 2.0 GUID) whose feeds include that exact address. A show added by address is never asked about. `readListingAnswer` reads the proxy's answer (`listed` only for the exact address; `error` for an unavailable proxy). Answers: a listing is re-asked after 30 days, a miss after a day; an error keeps the last definite answer. At most 500 are kept (`parseStoredFeedListings`).
-- `feedListingService.ts`: loads saved answers into the set at launch (before any key is made), asks due candidates one at a time through `askFeedListing` (`/directory/byfeedurl` on the server), retries an error after 5 minutes, saves to `kv_store` `feed_listings_v1`. The store calls `refresh` after launch and after a show is added from a directory.
+- `listedFeeds.ts`: the set `classifyFeedPrivacy` reads (`setListedFeedAddresses`, `isListedFeedAddress`), and the one change listener (`onListedFeedsChange`) the store uses to bump `listedFeedsEpoch`.
+- `feedListing.ts` (pure): `listingCandidates(shows)` lists every library feed whose only private sign is its token path (`classifyFeedShape === 'path-token'`, a saved login counted), however it was added. `listingHash` is sha256 of the address, the only thing sent. `readListingAnswers` reads `{ listed: [bool] }`; anything else is `error` for each hash. A listing is re-asked after a week, a miss after a day; an error keeps the last definite answer; a listing is never dropped for room (only the oldest of 2,000 misses go).
+- `feedListingService.ts`: loads saved answers into the set at launch (before any key is made; a failed read is retried before the next question and never saved over), asks due candidates in batches of 100 through `askFeedListings` (`POST /directory/listed` on the server), retries an error after 5 minutes, saves to `kv_store` `feed_listings_v1`. The store calls `refreshFeedListings` at launch, on a foreground return, when the network comes back and with every feed refresh, and `subscribeToFeed` waits up to 4 s for a new show's answer before its first downloads.
 
 ### `showIdentity.ts` (pure)
 

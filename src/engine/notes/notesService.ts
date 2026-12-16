@@ -40,7 +40,7 @@ import {
   hasJobInFlight,
   opensNoteAsIs,
 } from './noteCapture';
-import { buildArchiveStoreInput, isPrivateFeedCapture, queueNoteKeys, withPrivateSource } from './captureKeys';
+import { alternateKeyedNote, buildArchiveStoreInput, isPrivateFeedCapture, queueNoteKeys, withPrivateSource } from './captureKeys';
 import { findCopyBeforeArchiving, LibraryCapture } from './captureArchiveMatch';
 import {
   backfillEstimateInput,
@@ -2870,6 +2870,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             queue: (payload) => queueEpisodeNoteApi({ creditKey: requestCreditKey, payload }),
             // A show saved with a login is private even when its feed URL looks public.
             keys: (note) => queueNoteKeys(note, input),
+            // A listing answer that came or went never loses a paid job (ADR-047).
+            alternate: (note) => alternateKeyedNote(note, input),
             isAborted: isAutoCaptureAborted,
             onSwitch: (note) => {
               sentNote = note;

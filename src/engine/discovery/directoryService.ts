@@ -24,7 +24,7 @@ import {
   upgradeArtworkResolution,
 } from './appleDirectory';
 import { classifyFeedPrivacy } from './feedPrivacy';
-import { FeedListingAnswer, readListingAnswer } from './feedListing';
+import { FeedListingAnswer, readListingAnswers } from './feedListing';
 import {
   appleIdsConflict,
   IdentifiedDirectoryPodcast,
@@ -540,18 +540,25 @@ async function lookupProxyByFeedUrl(
 }
 
 /**
- * Whether Podcast Index lists a feed at this canonical address (`listedFeedAddress`), asked
- * through the server's proxy, which the server's own check also asks (ADR-047). Only the
- * address is sent, and only for a show added from a directory row listing it
- * (`listingCandidates`).
+ * Which of these feed address hashes (`listingHash`) the server's copy of Podcast Index's
+ * catalog lists (ADR-047, `POST /directory/listed`): one answer per hash, in order, or `error`
+ * for all. Only the hashes are sent, never an address.
  */
-export async function askFeedListing(address: string, signal?: AbortSignal): Promise<FeedListingAnswer> {
+export async function askFeedListings(hashes: readonly string[], signal?: AbortSignal): Promise<FeedListingAnswer[]> {
   try {
-    const url = `${getNotesApiUrl()}/directory/byfeedurl?url=${encodeURIComponent(address)}`;
-    const res = await fetchJsonWithTimeout<unknown>(url, { headers: { Accept: 'application/json' } }, 6_000, signal);
-    return res.ok ? readListingAnswer(res.data, address) : 'error';
+    const res = await fetchJsonWithTimeout<unknown>(
+      `${getNotesApiUrl()}/directory/listed`,
+      {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hashes }),
+      },
+      6_000,
+      signal
+    );
+    return res.ok ? readListingAnswers(res.data, hashes.length) : readListingAnswers(null, hashes.length);
   } catch {
-    return 'error';
+    return readListingAnswers(null, hashes.length);
   }
 }
 

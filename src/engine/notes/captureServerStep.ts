@@ -20,6 +20,11 @@ export interface CaptureServerDeps<N extends QueuedNoteFields> {
   isAborted(): boolean;
   /** Hears the note with its new audio link once it switches, before any request under it. */
   onSwitch(note: N): void;
+  /**
+   * The note under its other key when only a feed listing decides its key (`alternateKeyedNote`,
+   * ADR-047); undefined otherwise. Tried after a definite miss under the current key.
+   */
+  alternate?(note: N): { note: N; episodeKey: string } | undefined;
 }
 
 export interface CaptureServerRequest<N> {
@@ -51,6 +56,22 @@ async function lookupUnderKeys<N extends QueuedNoteFields>(
   return answer.status === 'miss' ? null : { via: 'lookup', note, answer };
 }
 
+/**
+ * After a definite miss: the note's other key, when a listing decides it, may hold its paid job
+ * (made before the feed was found listed, or while it was). A hit there is billed like any
+ * `/lookup` hit, so it waits on the same check as `/queue`.
+ */
+async function lookupUnderAlternate<N extends QueuedNoteFields>(
+  note: N,
+  deps: CaptureServerDeps<N>
+): Promise<CaptureServerResult<N> | null> {
+  const other = deps.alternate?.(note);
+  if (!other || other.episodeKey === deps.keys(note).serverEpisodeKey) return null;
+  if (deps.isAborted()) return ABORTED;
+  const answer = await deps.lookup(other.episodeKey);
+  return answer.status === 'miss' ? null : { via: 'lookup', note: other.note, answer };
+}
+
 async function queueUnlessAborted<N extends QueuedNoteFields>(
   note: N,
   deps: CaptureServerDeps<N>
@@ -66,7 +87,8 @@ async function queueUnlessAborted<N extends QueuedNoteFields>(
  * error ends there, as before: only a definite miss proves no job and no cached note under the
  * current key, so only then may the note switch to its fallback link. A switched note is looked
  * up under its new key (a hit there is billed and returned as usual), and queued under it on a
- * second miss. Without a fallback link a miss queues under the current key.
+ * second miss. Without a fallback link a miss queues under the current key. Before any of that,
+ * a note whose key hangs on a feed listing is looked up under its other key too (ADR-047).
  */
 export async function runCaptureServerStep<N extends QueuedNoteFields>(
   request: CaptureServerRequest<N>,
@@ -74,6 +96,8 @@ export async function runCaptureServerStep<N extends QueuedNoteFields>(
 ): Promise<CaptureServerResult<N>> {
   const current = await lookupUnderKeys(request.note, deps);
   if (current) return current;
+  const alternate = await lookupUnderAlternate(request.note, deps);
+  if (alternate) return alternate;
   if (!request.fallbackMediaUrl) return queueUnlessAborted(request.note, deps);
   // A `/lookup` hit under the new key is billed too, so it waits on the same check as `/queue`.
   if (deps.isAborted()) return ABORTED;
