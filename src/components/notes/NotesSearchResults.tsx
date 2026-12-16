@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import {
   EpisodeNote,
   findLibraryEpisodeForNote,
+  findOwnLibraryEpisodeForNote,
   formatTimestampSec,
   HybridSearchResult,
   NoteAudioClip,
@@ -20,6 +21,7 @@ import {
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { usePineStore } from '../../store/usePineStore';
+import { canShareClipLink } from '../../engine/notes/shareClipLink';
 import { formatRelativeDate } from '../../engine/utils/formatters';
 import { noteRowLabel } from '../../engine/utils/uiLabels';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
@@ -35,6 +37,7 @@ export interface NotesSearchResultsProps {
   onPlayOrRedownload: (note: EpisodeNote, mode: 'play' | 'download', startSec?: number) => void;
   onPlayClip: (note: EpisodeNote, clip: NoteAudioClip) => void;
   onShareClipMp3: (note: EpisodeNote, clip: NoteAudioClip) => void;
+  onShareClipLink?: (note: EpisodeNote, clip: NoteAudioClip) => void;
 }
 
 function AiAnswerSummary({
@@ -104,15 +107,21 @@ export function NotesSearchResults({
   onPlayOrRedownload,
   onPlayClip,
   onShareClipMp3,
+  onShareClipLink,
 }: NotesSearchResultsProps) {
   const notesByKey = usePineNotesStore((s) => s.notesByKey);
+  const archivedEpisodes = usePineNotesStore((s) => s.archivedEpisodes);
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
+  const archivedKeys = useMemo(
+    () => new Set(archivedEpisodes.map((item) => item.episodeKey)),
+    [archivedEpisodes]
+  );
 
   return (
     <FlatList
       data={hits}
-      extraData={{ notesByKey, episodes, podcasts }}
+      extraData={{ notesByKey, archivedKeys, episodes, podcasts }}
       keyExtractor={(item) => item.note.episodeKey}
       windowSize={7}
       maxToRenderPerBatch={8}
@@ -143,6 +152,9 @@ export function NotesSearchResults({
         const hasTranscript = Boolean(storedSpruce && storedSpruce.transcript.length > 0);
         const hasMediaUrl = Boolean(note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl.trim()));
         const hasLibraryEpisode = Boolean(findLibraryEpisodeForNote(note).episode);
+        // Share Link reads only the note's own subscription, never a show sharing its audio.
+        const ownLibrary = findOwnLibraryEpisodeForNote(note);
+        const isArchivedCopy = archivedKeys.has(note.episodeKey);
         const canPlayOrDownload = hasMediaUrl || hasLibraryEpisode;
         return (
           <View
@@ -262,6 +274,30 @@ export function NotesSearchResults({
                             {isExporting ? 'Trimming…' : 'Share Clip (.mp3)'}
                           </Text>
                         </TouchableOpacity>
+                        {onShareClipLink &&
+                        canShareClipLink({
+                          note,
+                          clip,
+                          podcast: ownLibrary.podcast,
+                          episode: ownLibrary.episode,
+                          isArchivedCopy,
+                        }) ? (
+                          <TouchableOpacity
+                            hitSlop={6}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Share web link for clip from ${formatTimestampSec(clip.startSec)} to ${formatTimestampSec(clip.endSec)}`}
+                            onPress={() => onShareClipLink(note, clip)}
+                            style={[
+                              styles.clipShareBtn,
+                              { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+                            ]}
+                          >
+                            <Ionicons name="link-outline" size={13} color={theme.colors.accent} />
+                            <Text style={[styles.clipShareText, { color: theme.colors.text }]}>
+                              Share Link
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
                       </View>
                       {clip.quote ? (
                         <Text numberOfLines={3} style={[styles.clipQuote, { color: theme.colors.textSecondary }]}>

@@ -10,6 +10,7 @@ import {
   Chapter,
   DEFAULT_PODCAST_SETTINGS,
   Episode,
+  EpisodeContentLink,
   MediaType,
   Podcast,
   TranscriptCue,
@@ -24,6 +25,10 @@ import {
   stripHtmlToText,
 } from '../utils/formatters';
 import { parseValueBlockFromNode } from '../v4v/value4value';
+import { isVideoWatchPageUrl } from '../playback/videoSources';
+import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
+
+export { deriveFallbackGuid } from './episodeGuid';
 
 export interface ParsedFeedResult {
   podcast: Podcast;
@@ -119,8 +124,18 @@ function detectMediaType(mimeType: string, url: string): MediaType {
   return 'audio';
 }
 
+/**
+ * A URL as the feed means it. WordPress and others escape the `&` in a URL once more than XML
+ * needs (`&#038;`, `&#38;`, `&#x26;`, `&amp;amp;`), and the XML parser decodes only the named
+ * XML entities, so `list=` would hide behind `&#038;`. Every URL the parse keeps is decoded
+ * here once, from the feed's text; a percent escape such as `%26` stays as written.
+ */
+function feedUrlText(raw: string): string {
+  return decodeHtmlEntities(raw).trim();
+}
+
 function resolveFeedRelativeUrl(rawUrl: string, baseFeedUrl: string): string {
-  const trimmed = rawUrl.trim();
+  const trimmed = feedUrlText(rawUrl);
   if (!trimmed) return '';
   if (trimmed.startsWith('//')) return `https:${trimmed}`;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
@@ -384,6 +399,116 @@ function collectMediaCandidates(
   return candidates;
 }
 
+const MAX_CONTENT_LINKS_PER_EPISODE = 10;
+
+const MP4_PRIORITY = 3;
+const HLS_PRIORITY = 2;
+const OTHER_VIDEO_PRIORITY = 1;
+const HLS_MIME_TYPES = new Set(['application/x-mpegurl', 'application/vnd.apple.mpegurl']);
+const MP4_EXTENSIONS = new Set(['mp4', 'm4v']);
+const OTHER_VIDEO_EXTENSIONS = new Set(['webm', 'mkv', 'mov', 'avi', 'ogv']);
+const VIDEO_URL_EXTENSION_RE = /\.([a-z0-9]{2,5})(?:[?#]|$)/i;
+
+/**
+ * Ranks an alternate video: MP4, then HLS, then anything else. A recognized file extension
+ * wins over the type, since an untyped candidate's type is only a guess (`collectMediaCandidates`
+ * calls any untyped video `video/mp4`, a WebM file included).
+ */
+function videoFormatPriority(candidate: MediaCandidate): number {
+  const extension = VIDEO_URL_EXTENSION_RE.exec(candidate.url)?.[1]?.toLowerCase();
+  if (extension && MP4_EXTENSIONS.has(extension)) return MP4_PRIORITY;
+  if (extension === 'm3u8') return HLS_PRIORITY;
+  if (extension && OTHER_VIDEO_EXTENSIONS.has(extension)) return OTHER_VIDEO_PRIORITY;
+  const mime = candidate.mimeType.split(';')[0].trim().toLowerCase();
+  if (mime === 'video/mp4') return MP4_PRIORITY;
+  return HLS_MIME_TYPES.has(mime) ? HLS_PRIORITY : OTHER_VIDEO_PRIORITY;
+}
+
+/**
+ * Picks the best opposite-type media candidate (`podcast:alternateEnclosure` / `media:content`).
+ * For alternate video, prefers MP4 first, then HLS (`.m3u8`), tie-breaking by bitrate.
+ */
+function selectPreferredAlternate(
+  candidates: MediaCandidate[],
+  primaryMediaType: MediaType
+): MediaCandidate | undefined {
+  const oppositeType: MediaType = primaryMediaType === 'audio' ? 'video' : 'audio';
+  // A YouTube or Spotify page is no stream: it becomes a content link (`withWatchPageLinks`).
+  const matching = candidates.filter(
+    (c) => c.mediaType === oppositeType && !isVideoWatchPageUrl(c.url)
+  );
+  if (matching.length === 0) return undefined;
+  return matching.sort((a, b) => {
+    if (oppositeType === 'video') {
+      const rankDiff = videoFormatPriority(b) - videoFormatPriority(a);
+      if (rankDiff !== 0) return rankDiff;
+    }
+    return (b.bitrate ?? 0) - (a.bitrate ?? 0);
+  })[0];
+}
+
+/** YouTube or Spotify pages the item gives as `podcast:alternateEnclosure` sources, any type. */
+function alternateEnclosurePages(item: Record<string, unknown>, baseFeedUrl: string): string[] {
+  const pages: string[] = [];
+  for (const alt of asArray(item['podcast:alternateEnclosure'])) {
+    if (!alt || typeof alt !== 'object') continue;
+    for (const src of asArray((alt as Record<string, unknown>)['podcast:source'])) {
+      const url = resolveFeedRelativeUrl(getAttr(src, 'uri'), baseFeedUrl);
+      if (url && isVideoWatchPageUrl(url) && !pages.includes(url)) pages.push(url);
+    }
+  }
+  return pages;
+}
+
+/**
+ * The content links plus any YouTube or Spotify page a feed gave as a media source: Watch Video
+ * opens it in that app at the current time, and the player never loads it. In the server's
+ * order (notes-server `readItemVideoIds`): the alternate-enclosure pages first, marked so Watch
+ * Video ranks them above the item's `<link>`, then the `podcast:contentLink`s, then a page
+ * another media source named (which the server does not read).
+ */
+function withWatchPageLinks(
+  item: Record<string, unknown>,
+  links: EpisodeContentLink[] | undefined,
+  candidates: readonly MediaCandidate[],
+  baseFeedUrl: string
+): EpisodeContentLink[] | undefined {
+  const declared = links ?? [];
+  const alternates = alternateEnclosurePages(item, baseFeedUrl).map((href) => {
+    const label = declared.find((link) => link.href === href)?.label;
+    return { href, ...(label ? { label } : {}), alternate: true as const };
+  });
+  // A content link equal to an alternate page stays too: it declares the video on its own,
+  // when Watch Video reads no episode video in the alternate (a playlist page).
+  const taken = new Set([...alternates, ...declared].map((link) => link.href));
+  const others = [...new Set(candidates.map((c) => c.url))]
+    .filter((url) => isVideoWatchPageUrl(url) && !taken.has(url))
+    .map((href) => ({ href }));
+  const merged = [...alternates, ...declared, ...others];
+  return merged.length > 0 ? merged.slice(0, MAX_CONTENT_LINKS_PER_EPISODE) : undefined;
+}
+
+function extractContentLinks(
+  node: Record<string, unknown>,
+  baseFeedUrl: string
+): EpisodeContentLink[] | undefined {
+  const rawNodes = asArray(node['podcast:contentLink']);
+  if (rawNodes.length === 0) return undefined;
+  const seen = new Set<string>();
+  const links: EpisodeContentLink[] = [];
+  for (const entry of rawNodes) {
+    const rawHref = getAttr(entry, 'href');
+    if (!rawHref) continue;
+    const href = resolveFeedRelativeUrl(rawHref, baseFeedUrl);
+    if (!href || !/^https?:\/\//i.test(href) || seen.has(href)) continue;
+    seen.add(href);
+    const label = getPlainText(entry) || undefined;
+    links.push(label ? { href, label } : { href });
+    if (links.length >= MAX_CONTENT_LINKS_PER_EPISODE) break;
+  }
+  return links.length > 0 ? links : undefined;
+}
+
 function parsePodloveChapters(item: Record<string, unknown>): Chapter[] {
   const container = item['psc:chapters'] as Record<string, unknown> | undefined;
   if (!container) return [];
@@ -400,8 +525,8 @@ function parsePodloveChapters(item: Record<string, unknown>): Chapter[] {
       id: `psc_${i}_${startMs}`,
       startMs,
       title,
-      href: getAttr(ch, 'href') || undefined,
-      imageUrl: getAttr(ch, 'image') || undefined,
+      href: feedUrlText(getAttr(ch, 'href')) || undefined,
+      imageUrl: feedUrlText(getAttr(ch, 'image')) || undefined,
     });
   }
 
@@ -568,7 +693,7 @@ function parseRssFeed(
     getText(channel['itunes:summary']);
   const description = stripHtmlToText(rawDesc);
   const artworkUrl = extractImageUrl(channel, baseUrl);
-  const link = getText(channel.link);
+  const link = feedUrlText(getText(channel.link));
   const language = getText(channel.language) || undefined;
   const explicit = parseExplicit(channel['itunes:explicit']);
 
@@ -583,7 +708,7 @@ function parseRssFeed(
   }
 
   const fundingNode = asArray(channel['podcast:funding'])[0];
-  const fundingUrl = getAttr(fundingNode, 'url') || undefined;
+  const fundingUrl = feedUrlText(getAttr(fundingNode, 'url')) || undefined;
   const fundingLabel = getText(fundingNode) || undefined;
   const valueBlock = parseValueBlockFromNode(channel);
 
@@ -629,13 +754,9 @@ function parseRssFeed(
 
     // Primary enclosure is first candidate (standard RSS <enclosure> wins, or highest-quality media:content)
     const primary = candidates[0];
-    // If feed also supplies an alternate media type (e.g., Video alongside Audio via Podcasting 2.0 alternateEnclosure),
-    // capture the highest-bitrate alternate variant so the player can seamlessly toggle Video <-> Audio!
-    const oppositeType: MediaType = primary.mediaType === 'audio' ? 'video' : 'audio';
-    const alternateCandidates = candidates
-      .filter((c) => c.mediaType === oppositeType)
-      .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
-    const alternate = alternateCandidates[0];
+    // Prefer MP4 then HLS for alternate video streams, tie-breaking by bitrate.
+    const alternate = selectPreferredAlternate(candidates, primary.mediaType);
+    const contentLinks = withWatchPageLinks(item, extractContentLinks(item, baseUrl), candidates, baseUrl);
 
     const mediaUrl = primary.url;
     const mimeType = primary.mimeType;
@@ -673,7 +794,8 @@ function parseRssFeed(
     // Keep 0 for missing/unparsable pubDate so undated items never jump to top on every refresh
     const pubDate = parsePubDate(item.pubDate || item['dc:date']);
     const epArtwork = extractImageUrl(item, baseUrl) || undefined;
-    const epLink = getText(item.link) || undefined;
+    // The GUID above reads the link as written, so a stored episode keeps its identity.
+    const epLink = feedUrlText(getText(item.link)) || undefined;
 
     const seasonNum = parseInt(getText(item['itunes:season']), 10);
     const episodeNum = parseInt(getText(item['itunes:episode']), 10);
@@ -714,6 +836,7 @@ function parseRssFeed(
       alternateMediaUrl: alternate?.url,
       alternateMediaType: alternate?.mediaType,
       alternateMimeType: alternate?.mimeType,
+      contentLinks,
       artworkUrl: epArtwork,
       link: epLink,
       season: Number.isFinite(seasonNum) ? seasonNum : undefined,
@@ -747,14 +870,6 @@ function countItemLinks(items: unknown[]): Map<string, number> {
   return counts;
 }
 
-function stripFragment(url: string): string {
-  return url.split('#')[0];
-}
-
-function stripQueryAndFragment(url: string): string {
-  return stripFragment(url).split('?')[0];
-}
-
 function countMediaPaths(mediaUrls: string[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const url of mediaUrls) {
@@ -764,31 +879,8 @@ function countMediaPaths(mediaUrls: string[]): Map<string, number> {
   return counts;
 }
 
-/**
- * GUID for an item that has none. A GUID already stored for the same media URL always
- * wins. Media URLs often carry rotating tokens, so they come last and without the query,
- * unless other items share that path (`download.php?id=1`): then the query tells the
- * episodes apart. A link counts only when it is unique.
- */
-export function deriveFallbackGuid(params: {
-  link: string;
-  title: string;
-  pubDate: number;
-  mediaUrl: string;
-  mediaPathIsShared?: boolean;
-  guidByMediaUrl?: ReadonlyMap<string, string>;
-}): string {
-  const stored = params.guidByMediaUrl?.get(params.mediaUrl);
-  if (stored) return stored;
-  if (params.link) return params.link;
-  if (params.pubDate > 0) return stableId('guid', `${params.title}|${params.pubDate}`);
-  return params.mediaPathIsShared
-    ? stripFragment(params.mediaUrl)
-    : stripQueryAndFragment(params.mediaUrl);
-}
-
 function readNewFeedUrl(channel: Record<string, unknown>, feedUrl: string): string | undefined {
-  const raw = getText(channel['itunes:new-feed-url']);
+  const raw = feedUrlText(getText(channel['itunes:new-feed-url']));
   if (!/^https?:\/\//i.test(raw)) return undefined;
   const next = normalizeFeedUrl(raw);
   return next !== normalizeFeedUrl(feedUrl) ? next : undefined;
@@ -812,7 +904,7 @@ function parseAtomFeed(
   let link: string | undefined;
   for (const l of asArray(feed.link)) {
     const rel = getAttr(l, 'rel');
-    const href = getAttr(l, 'href');
+    const href = feedUrlText(getAttr(l, 'href'));
     if (href && (!rel || rel === 'alternate')) {
       link = href;
       break;
@@ -871,6 +963,15 @@ function parseAtomFeed(
     const chapters = extractChaptersFromShowNotes(plainDescription, durationMs);
     const { url: atomTranscriptUrl, type: atomTranscriptType } =
       selectPreferredTranscript(asArray(entry['podcast:transcript']), baseUrl);
+    const atomMediaType = detectMediaType(mimeType, mediaUrl);
+    const atomCandidates = collectMediaCandidates(entry, baseUrl);
+    const atomAlternate = selectPreferredAlternate(atomCandidates, atomMediaType);
+    const atomContentLinks = withWatchPageLinks(
+      entry,
+      extractContentLinks(entry, baseUrl),
+      atomCandidates,
+      baseUrl
+    );
 
     episodes.push({
       id: stableId('ep', `${podcastId}::${guid}`),
@@ -883,10 +984,15 @@ function parseAtomFeed(
       durationMs,
       positionMs: 0,
       mediaUrl,
-      mediaType: detectMediaType(mimeType, mediaUrl),
+      mediaType: atomMediaType,
       mimeType,
       fileSizeBytes,
+      alternateMediaUrl: atomAlternate?.url,
+      alternateMediaType: atomAlternate?.mediaType,
+      alternateMimeType: atomAlternate?.mimeType,
+      contentLinks: atomContentLinks,
       artworkUrl: extractImageUrl(entry, baseUrl) || undefined,
+      link: readAtomEntryLink(entry, baseUrl),
       isPlayed: false,
       isStarred: false,
       downloadStatus: 'not_downloaded',
@@ -901,6 +1007,20 @@ function parseAtomFeed(
   }
 
   return { podcast, episodes };
+}
+
+/**
+ * The entry's web page: its first `<link>` with no rel or rel="alternate", resolved against the
+ * feed. Watch Video ranks it as an RSS item's `<link>`, and the server reads the same link
+ * (notes-server `readItemLink`), so both pick the same video.
+ */
+function readAtomEntryLink(entry: Record<string, unknown>, baseUrl: string): string | undefined {
+  const page = asArray(entry.link).find((l) => {
+    const rel = getAttr(l, 'rel').toLowerCase();
+    return !rel || rel === 'alternate';
+  });
+  const resolved = page ? resolveFeedRelativeUrl(getAttr(page, 'href'), baseUrl) : '';
+  return /^https?:\/\//i.test(resolved) ? resolved : undefined;
 }
 
 interface AtomEnclosure {

@@ -55,6 +55,8 @@ import {
   countsAsUnplayed,
 } from '../library/backlog';
 import { MAX_TIME_AHEAD_MS, normalizeBackupPodcast, restoredPeerSubscribedAt } from '../sync/backupValidation';
+import { refreshedFeedFields } from '../parser/refreshedEpisode';
+import { findEpisodeVideoSources } from '../playback/videoSources';
 import {
   boundedLearnedTime,
   isMembershipNotSaved,
@@ -2398,7 +2400,7 @@ function openPineDatabase(sqlite: DatabaseSync): PineDatabaseUnderTest {
   return mod.PineDatabase;
 }
 
-/** The v5 layout: rows are written, then the columns v6 and v7 add are taken away again. */
+/** The v5 layout: rows are written, then the columns v6, v7 and v8 add are taken away again. */
 async function createV5Database(
   sqlite: DatabaseSync,
   seed: (db: PineDatabaseUnderTest) => Promise<void>
@@ -2408,6 +2410,7 @@ async function createV5Database(
   await seed(db);
   sqlite.exec(`
     ALTER TABLE episodes DROP COLUMN listener_touched_at;
+    ALTER TABLE episodes DROP COLUMN content_links_json;
     ALTER TABLE podcasts DROP COLUMN peer_subscribed_at;
     ALTER TABLE podcasts DROP COLUMN awaiting_first_episodes;
     PRAGMA user_version = 5;
@@ -2417,7 +2420,7 @@ async function createV5Database(
 const userVersion = (sqlite: DatabaseSync) =>
   Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 
-describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
+describe('Schema v6, v7 and v8: local queue touch, peer subscribe time and content links', () => {
   it('a v5 database upgrades in place, keeping every row', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
@@ -2426,7 +2429,7 @@ describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 7);
+      assert.equal(userVersion(sqlite), 8);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
       // A row from an older build is not marked, so it refreshes normally.
@@ -2434,6 +2437,7 @@ describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
       assert.equal(loaded.episodes[0].isStarred, true);
       assert.equal(loaded.episodes[0].updatedAt, T0 + 5);
       assert.equal(loaded.episodes[0].listenerTouchedAt, undefined);
+      assert.equal(loaded.episodes[0].contentLinks, undefined);
     } finally {
       sqlite.close();
     }
@@ -2445,7 +2449,74 @@ describe('Schema v6 and v7: local queue touch and peer subscribe time', () => {
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 7);
+      assert.equal(userVersion(sqlite), 8);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('content links survive every episode write and a feed refresh can change them', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    const links = [{ href: 'https://youtu.be/dQw4w9WgXcQ', label: 'Watch on YouTube 🌲' }];
+    const stored = async (db: PineDatabaseUnderTest) => (await db.loadAll()).episodes[0].contentLinks;
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([makeEpisode({ contentLinks: links })]);
+      assert.deepEqual(await stored(db), links);
+      await db.updateEpisodeUserStatesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 30 })]);
+      assert.deepEqual(await stored(db), links);
+      const moved = [{ href: 'https://open.spotify.com/episode/4rOoJ6Egrf8K2IrywzwOMk' }];
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ contentLinks: moved })]);
+      assert.deepEqual(await stored(db), moved);
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ contentLinks: undefined })]);
+      assert.equal(await stored(db), undefined);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('a refresh without the alternate video clears it, in the store merge and in SQLite (final check F6)', async () => {
+    const item = (alternate: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel><title>Show</title>
+    <item>
+      <guid>g1</guid><title>Episode</title>
+      <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" length="1" />
+      <podcast:alternateEnclosure type="video/mp4"><podcast:source uri="${alternate}" /></podcast:alternateEnclosure>
+    </item>
+  </channel>
+</rss>`;
+    const parse = (xml: string) => parsePodcastFeedXml(xml, 'https://feeds.example.com/show.xml').episodes[0];
+    // The publisher replaces its MP4 with a YouTube page; today's parse makes that a content link.
+    const before = parse(item('https://cdn.example.com/ep1.mp4'));
+    const after = parse(item('https://www.youtube.com/watch?v=dQw4w9WgXcQ'));
+    assert.equal(before.alternateMediaUrl, 'https://cdn.example.com/ep1.mp4');
+    assert.equal(after.alternateMediaUrl, undefined);
+
+    const stored = makeEpisode({ ...before, id: 'ep_1', podcastId: 'pod_1', durationMs: 60 * 60_000 });
+    const merged: Episode = { ...stored, ...after, ...refreshedFeedFields(stored, { ...stored, ...after }), id: 'ep_1', podcastId: 'pod_1' };
+    assert.equal(merged.alternateMediaUrl, undefined, 'the store merge drops the old MP4');
+    assert.equal(merged.durationMs, 60 * 60_000, 'and keeps what the refresh lacks');
+
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([stored]);
+      await db.upsertRefreshedEpisodesBatch([merged]);
+      const loaded = (await db.loadAll()).episodes[0];
+      assert.equal(loaded.alternateMediaUrl, undefined);
+      assert.equal(loaded.alternateMediaType, undefined);
+      assert.equal(findEpisodeVideoSources(loaded)[0]?.kind, 'youtube', 'Watch Video opens the new video');
+
+      // The publisher drops the video and changes nothing else: the write is not skipped as unchanged.
+      await db.upsertEpisodesBatch([stored]);
+      const dropped: Episode = { ...stored, ...refreshedFeedFields(stored, { ...stored, alternateMediaUrl: undefined, alternateMediaType: undefined, alternateMimeType: undefined }) };
+      await db.upsertRefreshedEpisodesBatch([dropped]);
+      assert.equal((await db.loadAll()).episodes[0].alternateMediaUrl, undefined);
     } finally {
       sqlite.close();
     }

@@ -15,6 +15,7 @@
  *  - Keysend node fallback URI + copyable Boostagram TLV payload
  */
 
+import { isPublicHostname } from '../utils/publicHost';
 import lightningWalletsConfig from './lightningWallets.json';
 
 export type ValueRecipientType = 'node' | 'lnaddress';
@@ -108,6 +109,41 @@ export interface KeysendFallbackInfo {
 
 export const BOOSTAGRAM_TLV_KEY = 7629169 as const;
 
+const DECIMAL_TLV_KEY_RE = /^\+?\d+$/;
+const HEX_TLV_KEY_RE = /^0x[0-9a-f]+$/i;
+const HEX_RADIX = 16;
+
+/** True when a record key names TLV 7629169 in any spelling a wallet reads as that number. */
+function isBoostagramKey(customKey: string): boolean {
+  const key = customKey.trim();
+  if (DECIMAL_TLV_KEY_RE.test(key)) {
+    return key.replace(/^\+/, '').replace(/^0+(?=\d)/, '') === String(BOOSTAGRAM_TLV_KEY);
+  }
+  return HEX_TLV_KEY_RE.test(key) && Number.parseInt(key.slice(2), HEX_RADIX) === BOOSTAGRAM_TLV_KEY;
+}
+
+/**
+ * A recipient's custom record, unless it sits on the Boostagram key: there the Boostagram
+ * wins and the record is dropped (a feed must not replace the listener's message and amount).
+ */
+function recipientCustomRecord(customKey?: string, customValue?: string): Pick<ValueRecipient, 'customKey' | 'customValue'> {
+  if (customKey && isBoostagramKey(customKey)) return {};
+  return {
+    ...(customKey ? { customKey } : {}),
+    ...(customValue ? { customValue } : {}),
+  };
+}
+
+/**
+ * The record a Zap sends with a recipient's payment. Every payment path and the Zap sheet read
+ * it through here, so a block stored before a rule changed is held to today's rule.
+ */
+export function zapCustomRecord(
+  recipient: Pick<ValueRecipient, 'customKey' | 'customValue'>
+): Pick<ValueRecipient, 'customKey' | 'customValue'> {
+  return recipientCustomRecord(recipient.customKey, recipient.customValue);
+}
+
 export const DEFAULT_ZAP_PRESET_SATS = [100, 500, 1000, 2500, 5000, 10000] as const;
 
 const rawWalletEntries = lightningWalletsConfig.wallets as readonly WalletConfigEntry[];
@@ -160,7 +196,6 @@ const MAX_LNURL_RESPONSE_BYTES = 512 * 1024; // 512 KB guard
 
 const LN_ADDRESS_BASIC_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const LN_USER_SAFE_RE = /^[a-zA-Z0-9._+-]{1,128}$/;
-const PUBLIC_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const NODE_PUBKEY_HEX_RE = /^[0-9a-fA-F]{66}$/;
 const BECH32_LNURL_RE = /^lnurl1[02-9ac-hj-np-z]{6,}$/i;
 // Strict BOLT #11 HRP + Bech32 data charset (excludes 1, b, i, o in data part)
@@ -272,8 +307,10 @@ function normalizeRecipient(fields: {
 
   const rawName = parseOptionalStringField(fields.name);
   const name = rawName || (recipientTypeRaw === 'lnaddress' ? address : 'Creator');
-  const customKey = parseOptionalStringField(fields.customKey);
-  const customValue = parseOptionalStringField(fields.customValue);
+  const record = recipientCustomRecord(
+    parseOptionalStringField(fields.customKey),
+    parseOptionalStringField(fields.customValue)
+  );
   const fee = parseFeeFlag(fields.fee) ? true : undefined;
 
   return {
@@ -281,28 +318,9 @@ function normalizeRecipient(fields: {
     type: recipientTypeRaw,
     address,
     split,
-    ...(customKey ? { customKey } : {}),
-    ...(customValue ? { customValue } : {}),
+    ...record,
     ...(fee ? { fee } : {}),
   };
-}
-
-function isDisallowedHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower.endsWith('.home.arpa')
-  ) {
-    return true;
-  }
-  // Disallow raw IPv4 / IPv6 literals for clearnet HTTPS LNURL endpoints
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lower) || lower.includes(':')) {
-    return true;
-  }
-  return !PUBLIC_HOSTNAME_RE.test(lower);
 }
 
 function isSafePublicHttpsUrl(rawUrl: string): boolean {
@@ -310,7 +328,7 @@ function isSafePublicHttpsUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    if (isDisallowedHostname(parsed.hostname)) return false;
+    if (!isPublicHostname(parsed.hostname)) return false;
     return true;
   } catch {
     return false;
@@ -328,7 +346,7 @@ export function isValidLnAddress(address: string): boolean {
   const [user, host] = parts;
   if (!user || !host) return false;
   if (user === '.' || user === '..' || !LN_USER_SAFE_RE.test(user)) return false;
-  if (isDisallowedHostname(host)) return false;
+  if (!isPublicHostname(host)) return false;
   return true;
 }
 
@@ -998,6 +1016,22 @@ export async function requestLnurlPayInvoice(
 }
 
 /**
+ * A live invoice for one split recipient. A recipient an invoice cannot pay (`canPayByInvoice`)
+ * is refused before any request, so its share never reaches the account without its record.
+ */
+export async function requestRecipientInvoice(
+  recipient: ValueRecipient,
+  sats: number,
+  comment?: string,
+  signal?: AbortSignal
+): Promise<LnurlPayInvoiceResult> {
+  if (!canPayByInvoice(recipient)) {
+    throw new Error("Spruce can't pay this share with a Lightning invoice.");
+  }
+  return requestLnurlPayInvoice(recipient.address, sats, comment, signal);
+}
+
+/**
  * Reads an LNURL verify (LUD-21) response. Only a literal `settled: true`
  * proves payment; an error, a pending invoice or any other shape does not.
  */
@@ -1052,7 +1086,29 @@ export function buildWalletDeepLink(scheme: string, bolt11: string): string {
  * the sats instead of the podcaster.
  */
 export function canOneTapKeysend(recipient: ValueRecipient): boolean {
-  return recipient.type === 'node' && !recipient.customKey && !recipient.customValue;
+  const record = zapCustomRecord(recipient);
+  return recipient.type === 'node' && !record.customKey && !record.customValue;
+}
+
+type ZapRouteFields = Pick<ValueRecipient, 'type' | 'customKey' | 'customValue'>;
+
+/**
+ * True when Spruce may pay this recipient with a plain LNURL invoice: a Lightning address with
+ * no custom record. An invoice cannot carry the record a share is routed by (a guest on a shared
+ * account), so the account would get the sats without it. The share page applies the same rule
+ * (`pagePaysByInvoice`, website/clip/clip-zap-math.js in the server repo).
+ */
+export function canPayByInvoice(recipient: ZapRouteFields): boolean {
+  const record = zapCustomRecord(recipient);
+  return recipient.type === 'lnaddress' && !record.customKey && !record.customValue;
+}
+
+/**
+ * True when Spruce can pay this recipient at all: by invoice, or by keysend for a node (a node
+ * with a record gets the copy flow). A Lightning address with a record has no such path.
+ */
+export function canZapRecipient(recipient: ZapRouteFields): boolean {
+  return recipient.type === 'node' || canPayByInvoice(recipient);
 }
 
 /**
@@ -1085,16 +1141,18 @@ export function buildKeysendFallbackInfo(
     zeusDeepLinkUrl = `zeusln:lightning:${pubkey}`;
   }
 
+  // A block stored before feeds dropped such records may still carry one on the Boostagram key.
+  const record = zapCustomRecord(recipient);
   const lines: string[] = [
     `Recipient: ${recipient.name}`,
     `Amount: ${formatSats(cleanSats)} sats`,
     isBech32Lnurl ? `LNURL: ${address}` : `Node Pubkey: ${pubkey}`,
   ];
-  if (recipient.customKey) {
-    lines.push(`Custom Key: ${recipient.customKey}`);
+  if (record.customKey) {
+    lines.push(`Custom Key: ${record.customKey}`);
   }
-  if (recipient.customValue) {
-    lines.push(`Custom Value: ${recipient.customValue}`);
+  if (record.customValue) {
+    lines.push(`Custom Value: ${record.customValue}`);
   }
   lines.push(`Boostagram TLV (${BOOSTAGRAM_TLV_KEY}): ${boostagramJson}`);
 
@@ -1103,8 +1161,7 @@ export function buildKeysendFallbackInfo(
     zeusDeepLinkUrl,
     pubkey,
     sats: cleanSats,
-    ...(recipient.customKey ? { customKey: recipient.customKey } : {}),
-    ...(recipient.customValue ? { customValue: recipient.customValue } : {}),
+    ...record,
     boostagramTlvKey: BOOSTAGRAM_TLV_KEY,
     boostagramJson,
     copyText: lines.join('\n'),

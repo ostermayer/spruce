@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { deriveFallbackGuid } from '../parser/feedParser';
+import { computeEpisodeKey } from '../notes/notesModel';
+import {
+  canRequestVideoAlignment,
+  FOUND_ALIGN_TTL_MS,
+  fetchVideoAlignment,
+  NEGATIVE_ALIGN_TTL_MS,
+  parseStoredVideoAlignCache,
+  VideoAlignCacheMap,
+  VideoAlignmentResult,
+  VideoAlignRequest,
+} from '../playback/videoAlignClient';
+import { chapterOffsetsFor, createVideoLookup, planWatchVideo } from '../playback/videoLookup';
+import { EpisodeVideoSource } from '../playback/videoSources';
+
+const YT_ID = 'dQw4w9WgXcQ';
+const YT_ID_2 = 'abc123XYZ_-';
+const SP_ID = '4rOoJ6Egrf8K2IrywzwOMk';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const publicPod = {
+  feedUrl: 'https://feeds.example.com/public.xml',
+  isImportedMedia: false,
+  settings: {},
+};
+const publicEp = {
+  id: 'ep-1',
+  podcastId: 'pod-1',
+  guid: 'ep-guid-1',
+  mediaUrl: 'https://cdn.example.com/ep1.mp3',
+  pubDate: Date.UTC(2026, 11, 1),
+};
+
+function fetchReturning(body: unknown, status = 200, seen?: unknown[]): typeof fetch {
+  return (async (_url: string, init?: RequestInit) => {
+    seen?.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify(body), { status });
+  }) as typeof fetch;
+}
+
+function allowedRequest(): VideoAlignRequest {
+  const gate = canRequestVideoAlignment({ episode: publicEp, podcast: publicPod });
+  assert.equal(gate.allowed, true);
+  if (!gate.allowed) throw new Error('unreachable');
+  return { episodeKey: gate.episodeKey, feedUrl: gate.feedUrl, guid: gate.guid };
+}
+
+describe('Watch Video server lookup: request shape and answers', () => {
+  it('sends feedUrl and guid that make the episode key, and a video id only when there is one', async () => {
+    const request = allowedRequest();
+    assert.equal(request.episodeKey, computeEpisodeKey({ feedUrl: request.feedUrl, guid: request.guid }));
+    assert.equal(request.feedUrl, publicPod.feedUrl);
+    assert.equal(request.guid, publicEp.guid);
+
+    const seen: unknown[] = [];
+    await fetchVideoAlignment({ ...request, videoId: YT_ID, fetchImpl: fetchReturning({}, 200, seen) });
+    await fetchVideoAlignment({ ...request, fetchImpl: fetchReturning({}, 200, seen) });
+    assert.deepEqual(seen[0], { ...request, videoId: YT_ID });
+    assert.deepEqual(seen[1], request);
+  });
+
+  it('reads the video the server found and its pending flag', async () => {
+    const request = allowedRequest();
+    const offsets = [
+      { audioStartSec: 340, videoStartSec: 300 },
+      { audioStartSec: 1245, videoStartSec: 1200 },
+    ];
+    const found = await fetchVideoAlignment({
+      ...request,
+      fetchImpl: fetchReturning({ available: true, videoId: YT_ID_2, offsets }),
+    });
+    assert.equal(found.available, true);
+    assert.equal(found.videoId, YT_ID_2);
+
+    const pending = await fetchVideoAlignment({
+      ...request,
+      fetchImpl: fetchReturning({ available: false, pending: true }),
+    });
+    assert.equal(pending.pending, true);
+    assert.equal(pending.videoId, undefined);
+
+    const forged = await fetchVideoAlignment({
+      ...request,
+      fetchImpl: fetchReturning({ available: false, videoId: 'javascript:alert(1)' }),
+    });
+    assert.equal(forged.videoId, undefined);
+
+    const otherVideo = await fetchVideoAlignment({
+      ...request,
+      videoId: YT_ID,
+      fetchImpl: fetchReturning({ available: true, videoId: YT_ID_2, offsets }),
+    });
+    assert.equal(otherVideo.available, false, 'offsets for another video never apply to ours');
+  });
+});
+
+describe('Watch Video server lookup: device cache', () => {
+  function fakeDeps(answers: VideoAlignmentResult[]) {
+    const state = { now: Date.UTC(2026, 11, 14), fetches: 0, saved: {} as VideoAlignCacheMap };
+    const deps = {
+      loadCache: async () => state.saved,
+      saveCache: async (cache: VideoAlignCacheMap) => {
+        state.saved = cache;
+      },
+      fetchAlignment: async () => {
+        const answer = answers[Math.min(state.fetches, answers.length - 1)];
+        state.fetches += 1;
+        return answer;
+      },
+      now: () => state.now,
+    };
+    return { state, deps };
+  }
+  const none = { available: false, offsets: [], youtubeChapters: [] };
+
+  it('never caches a pending or failed answer, so the next tap asks again', async () => {
+    const { state, deps } = fakeDeps([
+      { ...none, pending: true },
+      { ...none, transientFailure: true },
+      { ...none, videoId: YT_ID },
+    ]);
+    const lookup = createVideoLookup(deps);
+    const request = allowedRequest();
+    assert.equal((await lookup.lookup(request)).retryLater, true);
+    assert.equal((await lookup.lookup(request)).retryLater, true);
+    assert.equal((await lookup.lookup(request)).videoId, YT_ID);
+    assert.equal(state.fetches, 3);
+    assert.equal(Object.keys(state.saved).length, 1);
+  });
+
+  it('keeps a miss for a day, then asks again; keeps a found alignment', async () => {
+    const aligned = {
+      available: true,
+      videoId: YT_ID,
+      offsets: [
+        { audioStartSec: 0, videoStartSec: 0 },
+        { audioStartSec: 300, videoStartSec: 280 },
+      ],
+      youtubeChapters: [],
+    };
+    const { state, deps } = fakeDeps([none, aligned]);
+    const lookup = createVideoLookup(deps);
+    const request = allowedRequest();
+    await lookup.lookup(request);
+    assert.equal(lookup.hasFreshMiss(request.episodeKey), true);
+    await lookup.lookup(request);
+    assert.equal(state.fetches, 1, 'a fresh miss is answered on the device');
+    state.now += NEGATIVE_ALIGN_TTL_MS + 1;
+    assert.equal(lookup.hasFreshMiss(request.episodeKey), false);
+    assert.equal((await lookup.lookup(request)).offsets.length, 2);
+    state.now += 6 * DAY_MS;
+    await lookup.lookup(request);
+    assert.equal(state.fetches, 2, 'a found alignment stays cached for a week');
+
+    const restored = parseStoredVideoAlignCache(JSON.parse(JSON.stringify(state.saved)));
+    assert.equal(Object.values(restored)[0]?.videoId, YT_ID);
+  });
+
+  it('asks again once a found video is a week old, so a wrong match heals (final check bound)', async () => {
+    const aligned = (videoId: string) => ({
+      available: true,
+      videoId,
+      offsets: [
+        { audioStartSec: 0, videoStartSec: 0 },
+        { audioStartSec: 300, videoStartSec: 280 },
+      ],
+      youtubeChapters: [],
+    });
+    const { state, deps } = fakeDeps([aligned(YT_ID), aligned(YT_ID_2)]);
+    const request = allowedRequest();
+    const first = createVideoLookup(deps);
+    assert.equal((await first.lookup(request)).videoId, YT_ID);
+    state.now += FOUND_ALIGN_TTL_MS - 1;
+    assert.equal((await first.lookup(request)).videoId, YT_ID, 'still fresh');
+    state.now += 1;
+    // The app started again: the stored answer is read back from disk.
+    const relaunched = createVideoLookup(deps);
+    assert.equal((await relaunched.lookup(request)).videoId, YT_ID_2, 'the server is asked again');
+    assert.equal(state.fetches, 2);
+    assert.equal(Object.values(state.saved)[0]?.videoId, YT_ID_2, 'and its new answer is kept');
+  });
+
+  it('never keeps the server\'s pending miss; keeps its definite miss for a day', async () => {
+    const answers = [{ available: false, pending: true }, { available: false }];
+    let served = 0;
+    const state = { now: Date.UTC(2026, 11, 14), saved: {} as VideoAlignCacheMap };
+    const lookup = createVideoLookup({
+      loadCache: async () => state.saved,
+      saveCache: async (cache) => {
+        state.saved = cache;
+      },
+      fetchAlignment: (request) =>
+        fetchVideoAlignment({ ...request, fetchImpl: fetchReturning(answers[Math.min(served++, 1)]) }),
+      now: () => state.now,
+    });
+    const request = allowedRequest();
+    assert.equal((await lookup.lookup(request)).retryLater, true);
+    assert.deepEqual(state.saved, {}, 'a pending miss is never kept');
+    assert.equal(lookup.hasFreshMiss(request.episodeKey), false, 'the menu item stays');
+    assert.equal((await lookup.lookup(request)).retryLater, false);
+    assert.equal(lookup.hasFreshMiss(request.episodeKey), true);
+    state.now += NEGATIVE_ALIGN_TTL_MS - 1;
+    await lookup.lookup(request);
+    assert.equal(served, 2, 'a definite miss is answered on the device for a day');
+  });
+});
+
+describe('Watch Video server lookup: round 2 privacy gate', () => {
+  it('asks nothing for a cleartext feed', () => {
+    const feedUrl = 'http://feeds.example.com/public.xml';
+    assert.equal(canRequestVideoAlignment({ episode: publicEp, podcast: { ...publicPod, feedUrl } }).allowed, false);
+  });
+
+  it('asks nothing for signed, private, encoded-token, membership or local-network audio', () => {
+    const blockedMedia = [
+      'https://s3.example.com/ep1.mp3?X-Amz-Signature=abc',
+      'https://cdn.example.com/ep1.mp3?jwt=eyJhbGciOi',
+      'https://cdn.example.com/ep1.mp3?%74oken=secret',
+      'https://cdn.example.com/private/ep1.mp3',
+      'https://cdn.example.com/p%72ivate/ep1.mp3',
+      'https://cdn.example.com/p%72ivate/100%_ep1.mp3',
+      'https://www.patreon.com/file?h=1&i=2',
+      'https://spruceapp.fm/api/notes/archive/ep1.mp3',
+      'https://192.168.1.5/ep1.mp3',
+      'https://nas.local/ep1.mp3',
+      'http://localhost:8080/ep1.mp3',
+    ];
+    for (const mediaUrl of blockedMedia) {
+      const gate = canRequestVideoAlignment({ episode: { ...publicEp, mediaUrl }, podcast: publicPod });
+      assert.equal(gate.allowed, false, mediaUrl);
+    }
+    const plainHttpAudio = { ...publicEp, mediaUrl: 'http://cdn.example.com/ep1.mp3?utm_source=rss' };
+    assert.equal(canRequestVideoAlignment({ episode: plainHttpAudio, podcast: publicPod }).allowed, true);
+  });
+
+  it('asks nothing for a GUID that carries a token, such as an item link taken as the GUID', () => {
+    for (const guid of ['https://show.example.com/ep/1?token=sample', 'https://u:p@show.example.com/ep/1']) {
+      const gate = canRequestVideoAlignment({ episode: { ...publicEp, guid }, podcast: publicPod });
+      assert.equal(gate.allowed, false, guid);
+    }
+  });
+});
+
+describe('Watch Video server lookup: privacy gate', () => {
+  it('asks nothing for local-network feeds, token media or private feeds', () => {
+    const blockedFeeds = [
+      'http://192.168.1.5:8080/feed.xml',
+      'https://nas.local./podcasts.xml',
+      'https://localhost/rss.xml',
+      'https://intranet/feed.xml',
+      'https://media.company.internal/all-hands.xml',
+      'https://router.home.arpa/feed.xml',
+    ];
+    for (const feedUrl of blockedFeeds) {
+      const gate = canRequestVideoAlignment({ episode: publicEp, podcast: { ...publicPod, feedUrl } });
+      assert.equal(gate.allowed, false, feedUrl);
+    }
+    const tokenMedia = { ...publicEp, mediaUrl: 'https://cdn.example.com/ep1.mp3?token=secret' };
+    assert.equal(canRequestVideoAlignment({ episode: tokenMedia, podcast: publicPod }).allowed, false);
+  });
+
+  it('asks nothing for an episode whose feed has no guid', () => {
+    const title = 'Episode 1';
+    const madeUp = deriveFallbackGuid({ link: '', title, pubDate: publicEp.pubDate, mediaUrl: publicEp.mediaUrl });
+    const fromMedia = deriveFallbackGuid({ link: '', title, pubDate: 0, mediaUrl: publicEp.mediaUrl });
+    const cases = [
+      { ...publicEp, guid: '' },
+      { ...publicEp, guid: publicEp.id },
+      { ...publicEp, guid: madeUp },
+      { ...publicEp, guid: fromMedia, pubDate: 0 },
+    ];
+    for (const episode of cases) {
+      assert.equal(canRequestVideoAlignment({ episode, podcast: publicPod }).allowed, false, episode.guid);
+    }
+    const realGuidUndated = { ...publicEp, guid: 'urn:show:ep-1', pubDate: 0 };
+    assert.equal(canRequestVideoAlignment({ episode: realGuidUndated, podcast: publicPod }).allowed, true);
+  });
+});
+
+describe('Watch Video plan', () => {
+  const youtube: EpisodeVideoSource = { kind: 'youtube', url: `https://youtu.be/${YT_ID}`, youtubeVideoId: YT_ID };
+  const spotify: EpisodeVideoSource = {
+    kind: 'spotify',
+    url: `https://open.spotify.com/episode/${SP_ID}`,
+    spotifyEpisodeId: SP_ID,
+  };
+  const rss: EpisodeVideoSource = { kind: 'rss_video', url: 'https://cdn.example.com/v.mp4' };
+
+  it('switches to the RSS stream, aligns a local YouTube link, or asks the server without one', () => {
+    assert.equal(planWatchVideo({ sources: [rss, youtube], primary: rss, canAskServer: true }).kind, 'rss_video');
+    assert.equal(planWatchVideo({ sources: [youtube], primary: youtube, canAskServer: true }).kind, 'youtube');
+    assert.deepEqual(planWatchVideo({ sources: [spotify], primary: spotify, canAskServer: true }), {
+      kind: 'discover',
+      fallback: spotify,
+    });
+    assert.deepEqual(planWatchVideo({ sources: [], primary: null, canAskServer: true }), {
+      kind: 'discover',
+      fallback: null,
+    });
+    assert.equal(planWatchVideo({ sources: [], primary: null, canAskServer: false }).kind, 'none');
+    assert.deepEqual(planWatchVideo({ sources: [spotify], primary: spotify, canAskServer: false }), {
+      kind: 'open',
+      source: spotify,
+    });
+  });
+
+  it('asks the server nothing while Spruce already plays the episode\'s video', () => {
+    assert.equal(
+      planWatchVideo({ sources: [], primary: null, canAskServer: true, playingVideo: true }).kind,
+      'none'
+    );
+    assert.deepEqual(planWatchVideo({ sources: [spotify], primary: spotify, canAskServer: true, playingVideo: true }), {
+      kind: 'open',
+      source: spotify,
+    });
+    assert.deepEqual(planWatchVideo({ sources: [rss, youtube], primary: youtube, canAskServer: true, playingVideo: true }), {
+      kind: 'open',
+      source: youtube,
+    });
+  });
+
+  it('opens an explicit Spotify link as is when a lower-tier YouTube link exists', () => {
+    assert.deepEqual(planWatchVideo({ sources: [spotify, youtube], primary: spotify, canAskServer: true }), {
+      kind: 'open',
+      source: spotify,
+    });
+  });
+
+  it('uses server offsets, else matches local chapters to the server\'s YouTube chapters', () => {
+    const offsets = [
+      { audioStartSec: 0, videoStartSec: 0 },
+      { audioStartSec: 300, videoStartSec: 280 },
+    ];
+    const chapters = [
+      { startMs: 0, title: 'Intro' },
+      { startMs: 340_000, title: 'Building Calm Software' },
+      { startMs: 1_250_000, title: 'Mobile Audio Engine' },
+    ];
+    const youtubeChapters = [
+      { startSec: 0, title: 'Intro' },
+      { startSec: 300, title: 'Building Calm Software' },
+      { startSec: 1200, title: 'Mobile Audio Engine' },
+    ];
+    assert.deepEqual(chapterOffsetsFor({ offsets, youtubeChapters: [] }, chapters), offsets);
+    assert.equal(chapterOffsetsFor({ offsets: [], youtubeChapters }, chapters).length, 3);
+    assert.deepEqual(chapterOffsetsFor({ offsets: [], youtubeChapters }, []), []);
+  });
+});

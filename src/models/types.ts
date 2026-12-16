@@ -139,6 +139,16 @@ export interface EpisodeBookmark {
   createdAt: number;
 }
 
+export interface EpisodeContentLink {
+  href: string;
+  label?: string;
+  /**
+   * A YouTube or Spotify page the item gave as a `podcast:alternateEnclosure` source, not a
+   * `podcast:contentLink`: Watch Video ranks it above the item's `<link>`, as the server does.
+   */
+  alternate?: true;
+}
+
 export interface PodcastOverrideSettings {
   autoDownload: AutoDownloadMode;
   episodesToKeep: EpisodesToKeepMode;
@@ -215,6 +225,7 @@ export interface Episode {
   alternateMediaUrl?: string; // Dual-format Audio/Video RSS or Podcasting 2.0 alternateEnclosure
   alternateMediaType?: MediaType;
   alternateMimeType?: string;
+  contentLinks?: EpisodeContentLink[]; // Podcasting 2.0 <podcast:contentLink> URLs
   artworkUrl?: string;
   link?: string;
   season?: number;

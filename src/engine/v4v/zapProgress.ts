@@ -12,7 +12,12 @@
  * or redirects a split that is part-way paid.
  */
 
-import { decodeBolt11ExpiresAtMs, type ValueSplitAllocation } from './value4value';
+import {
+  canZapRecipient,
+  decodeBolt11ExpiresAtMs,
+  type ValueSplitAllocation,
+  zapCustomRecord,
+} from './value4value';
 
 /** Largest single zap, in sats. */
 export const MAX_ZAP_SATS = 10_000_000;
@@ -34,14 +39,15 @@ export interface ZapInvoiceRef {
   verifyUrl?: string;
 }
 
+/** Every phase keeps the sats handed to the wallet: what this recipient was (or may be) paid. */
 export type ZapRecipientProgress =
   /** Handed to a wallet (deep link or copy); the user has not come back yet. */
-  | { phase: 'opened'; handoffId: number; invoice?: ZapInvoiceRef; isRetry: boolean }
+  | { phase: 'opened'; sats: number; handoffId: number; invoice?: ZapInvoiceRef; isRetry: boolean }
   /** Back from the wallet; polling the LUD-21 verify URL. */
-  | { phase: 'verifying'; verifyUrl: string; invoice: ZapInvoiceRef }
+  | { phase: 'verifying'; sats: number; verifyUrl: string; invoice: ZapInvoiceRef }
   /** Back from the wallet with no proof of payment; the user must confirm. */
-  | { phase: 'unconfirmed'; invoice?: ZapInvoiceRef }
-  | { phase: 'paid'; via: 'verified' | 'confirmed' };
+  | { phase: 'unconfirmed'; sats: number; invoice?: ZapInvoiceRef }
+  | { phase: 'paid'; sats: number; via: 'verified' | 'confirmed' };
 
 export type ZapTargetProgress = Readonly<Record<string, ZapRecipientProgress>>;
 
@@ -55,7 +61,8 @@ export interface ZapSessionState {
 }
 
 export type ZapSessionAction =
-  | ({ type: 'handedOff'; handoffId: number; invoice?: ZapInvoiceRef } & ZapRecipientRef)
+  /** `sats` for this recipient, out of `zapSats`, the amount the listener chose for the Zap. */
+  | ({ type: 'handedOff'; handoffId: number; sats: number; zapSats: number; invoice?: ZapInvoiceRef } & ZapRecipientRef)
   | ({ type: 'handoffFailed'; handoffId: number } & ZapRecipientRef)
   | { type: 'walletReturned' }
   | ({ type: 'verifyFinished'; settled: boolean } & ZapRecipientRef)
@@ -99,6 +106,8 @@ export function buildZapTargetKey(target: ZapTargetIdentity): string {
  * on purpose: rounding ties break by position, so a reorder can move 1 sat
  * between recipients, and a changed key would offer a paid recipient again.
  * The zap amount is already part of the target key.
+ * The record is the one a payment carries (`zapCustomRecord`): a block stored with a record on
+ * the Boostagram key and the same block refreshed without it name the same recipient.
  * Identical recipients are told apart by how often each one appeared before.
  */
 export function buildZapRecipientKeys(
@@ -106,7 +115,8 @@ export function buildZapRecipientKeys(
 ): string[] {
   const seen = new Map<string, number>();
   return allocations.map((alloc) => {
-    const { type, address, customKey, customValue } = alloc.recipient;
+    const { type, address } = alloc.recipient;
+    const { customKey, customValue } = zapCustomRecord(alloc.recipient);
     const identity = JSON.stringify([
       type,
       address.trim().toLowerCase(),
@@ -158,6 +168,105 @@ export function countPaidRecipients(
   recipientKeys: readonly string[]
 ): number {
   return recipientKeys.filter((key) => isZapRecipientPaid(progress[key])).length;
+}
+
+/** One split row of the Zap sheet: who it pays, and its key in the session store. */
+export interface ZapSheetEntry {
+  alloc: ValueSplitAllocation;
+  key: string;
+}
+
+/** A row as the sheet shows it: `alloc.sats` is what it pays now (`buildZapSheetEntries`). */
+export interface ZapSheetRow extends ZapSheetEntry {
+  index: number;
+  /** Its split share is more than what is left of the Zap's amount. */
+  capped: boolean;
+}
+
+/** Sats this Zap handed to wallets (paid, or maybe paid), except `exceptKey`'s. */
+function handedOffSats(progress: ZapTargetProgress, exceptKey?: string): number {
+  return Object.entries(progress).reduce(
+    (sum, [key, recipient]) => (key === exceptKey ? sum : sum + recipient.sats),
+    0
+  );
+}
+
+/**
+ * Whether handoff `handoffId` stands, so the wallet may open: the store recorded it, or the
+ * row was paid already (a deliberate extra tip, which the store does not count).
+ */
+export function handoffStands(progress: ZapRecipientProgress | undefined, handoffId: number): boolean {
+  if (progress?.phase === 'paid') return true;
+  return progress?.phase === 'opened' && progress.handoffId === handoffId;
+}
+
+/** What `recipientKey` may still be handed: the Zap's amount less every other handoff. */
+export function zapBudgetFor(progress: ZapTargetProgress, recipientKey: string, zapSats: number): number {
+  return Math.max(0, zapSats - handedOffSats(progress, recipientKey));
+}
+
+/**
+ * The Zap sheet's rows for the current split. A row handed to a wallet keeps the sats it was
+ * handed (a retry asks for the same amount). Any other row pays its split share, capped at what
+ * is left of the Zap's amount: a split that changed between openings never pays past it. With
+ * the split unchanged the cap never applies, since the shares add up to the amount at most.
+ */
+export function buildZapSheetEntries(
+  allocations: readonly ValueSplitAllocation[],
+  progress: ZapTargetProgress,
+  zapSats: number
+): ZapSheetRow[] {
+  const keys = buildZapRecipientKeys(allocations);
+  const leftSats = Math.max(0, zapSats - handedOffSats(progress));
+  return allocations.map((alloc, index) => {
+    const handed = progress[keys[index]];
+    const sats = handed ? handed.sats : Math.min(alloc.sats, leftSats);
+    return { alloc: { ...alloc, sats }, key: keys[index], index, capped: !handed && sats < alloc.sats };
+  });
+}
+
+/** Rows Spruce can pay with something left to pay: a row the Zap's amount ran out for has 0. */
+function payableEntries<T extends ZapSheetEntry>(entries: readonly T[]): T[] {
+  return entries.filter((entry) => canZapRecipient(entry.alloc.recipient) && entry.alloc.sats > 0);
+}
+
+/**
+ * The next row to pay, in feed order. A share Spruce cannot pay (`canZapRecipient`) is
+ * skipped: it stays listed with its own sats and never moves to anyone else.
+ */
+export function nextZapEntry<T extends ZapSheetEntry>(
+  entries: readonly T[],
+  progress: ZapTargetProgress
+): T | null {
+  return payableEntries(entries).find((entry) => !isZapRecipientPaid(progress[entry.key])) ?? null;
+}
+
+/** What a finished Zap sent: the paid shares, and the shares Spruce could not pay. */
+export interface ZapCompletion {
+  sentSats: number;
+  sentCount: number;
+  unsentSats: number;
+  unsentCount: number;
+}
+
+function sumShares(entries: readonly ZapSheetEntry[]): { sats: number; count: number } {
+  return { sats: entries.reduce((sum, entry) => sum + entry.alloc.sats, 0), count: entries.length };
+}
+
+/** The Done banner's numbers: only paid shares count as sent. */
+export function zapCompletion(entries: readonly ZapSheetEntry[], progress: ZapTargetProgress): ZapCompletion {
+  const sent = sumShares(entries.filter((entry) => isZapRecipientPaid(progress[entry.key])));
+  const unsent = sumShares(entries.filter((entry) => !canZapRecipient(entry.alloc.recipient)));
+  return { sentSats: sent.sats, sentCount: sent.count, unsentSats: unsent.sats, unsentCount: unsent.count };
+}
+
+/** True once every share Spruce can pay is paid; never with nothing payable. */
+export function allPayableZapEntriesPaid(
+  entries: readonly ZapSheetEntry[],
+  progress: ZapTargetProgress
+): boolean {
+  const payable = payableEntries(entries);
+  return payable.length > 0 && payable.every((entry) => isZapRecipientPaid(progress[entry.key]));
 }
 
 /**
@@ -215,7 +324,7 @@ export function zapSessionReducer(
     case 'verifyFinished':
       return finishVerify(state, action, action.settled);
     case 'confirmedPaid':
-      return setProgress(state, action, { phase: 'paid', via: 'confirmed' });
+      return confirmPaid(state, action);
     case 'reset':
       return setProgress(state, action, undefined);
   }
@@ -228,8 +337,12 @@ function handOff(
   const current = getProgress(state, action);
   // A paid recipient stays paid: paying it again is an extra tip, not a retry.
   if (isZapRecipientPaid(current)) return state;
+  // The bound itself: the sats handed to wallets for one Zap never pass its amount.
+  const budget = zapBudgetFor(selectTargetProgress(state, action.targetKey), action.recipientKey, action.zapSats);
+  if (action.sats <= 0 || action.sats > budget) return state;
   return setProgress(state, action, {
     phase: 'opened',
+    sats: action.sats,
     handoffId: action.handoffId,
     isRetry: current !== undefined,
     ...(action.invoice ? { invoice: action.invoice } : {}),
@@ -246,7 +359,7 @@ function failHandoff(
   if (current?.phase !== 'opened' || current.handoffId !== handoffId) return state;
   // An earlier attempt may still have paid, so a failed retry keeps asking.
   const fallback: ZapRecipientProgress | undefined = current.isRetry
-    ? { phase: 'unconfirmed', ...(current.invoice ? { invoice: current.invoice } : {}) }
+    ? { phase: 'unconfirmed', sats: current.sats, ...(current.invoice ? { invoice: current.invoice } : {}) }
     : undefined;
   return setProgress(state, ref, fallback);
 }
@@ -258,13 +371,13 @@ function failHandoff(
 function returnFromWallet(state: ZapSessionState): ZapSessionState {
   return listRecipientEntries(state).reduce((next, { ref, progress }) => {
     if (progress.phase !== 'opened') return next;
-    const { invoice } = progress;
+    const { invoice, sats } = progress;
     return setProgress(
       next,
       ref,
       invoice?.verifyUrl
-        ? { phase: 'verifying', verifyUrl: invoice.verifyUrl, invoice }
-        : { phase: 'unconfirmed', ...(invoice ? { invoice } : {}) }
+        ? { phase: 'verifying', sats, verifyUrl: invoice.verifyUrl, invoice }
+        : { phase: 'unconfirmed', sats, ...(invoice ? { invoice } : {}) }
     );
   }, state);
 }
@@ -281,9 +394,15 @@ function finishVerify(
     state,
     ref,
     settled
-      ? { phase: 'paid', via: 'verified' }
-      : { phase: 'unconfirmed', invoice: current.invoice }
+      ? { phase: 'paid', sats: current.sats, via: 'verified' }
+      : { phase: 'unconfirmed', sats: current.sats, invoice: current.invoice }
   );
+}
+
+function confirmPaid(state: ZapSessionState, ref: ZapRecipientRef): ZapSessionState {
+  const current = getProgress(state, ref);
+  if (!current) return state;
+  return setProgress(state, ref, { phase: 'paid', sats: current.sats, via: 'confirmed' });
 }
 
 function getProgress(

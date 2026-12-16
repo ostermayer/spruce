@@ -41,6 +41,7 @@ import {
   markInitialLaunchRouteCompleted,
   resolveInitialLaunchRoutes,
 } from '../engine/navigation/launchRoute';
+import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
 import { audioController } from '../engine/playback/audioController';
 import { pearSyncClient } from '../engine/sync/pearSyncClient';
 import { removeLegacyUnlockReceipt } from '../engine/storage/legacyUnlockCleanup';
@@ -225,6 +226,11 @@ function handleCustomSchemeLink(url: string) {
           .then(() => router.navigate('/player'))
           .catch(alertShortcutFailure);
       }
+      return;
+    }
+
+    if (host === 'open-episode') {
+      handleOpenEpisodeLink(url);
       return;
     }
 

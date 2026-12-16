@@ -63,6 +63,8 @@ import {
   resumeCaptureAfterSheetClosed,
 } from '../components/confirmNotesCapture';
 import { VideoPodcastStage } from '../components/VideoPodcastStage';
+import { VideoSyncNudgeBar } from '../components/WatchVideoControl';
+import { useWatchVideoAction } from '../components/useWatchVideoAction';
 import { BoostZapModal } from '../components/BoostZapModal';
 import { NotesCreditsModal } from '../components/NotesPaywallModal';
 import {
@@ -128,6 +130,7 @@ import {
 import { fullScreenTopPadding, horizontalSafePadding } from '../components/layoutMath';
 import { SpeedPicker } from '../components/SpeedPicker';
 import { clampSpeed, formatSpeedLabel } from '../engine/playback/speedSteps';
+import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
 
 type PlayerViewTab = 'notes' | 'artwork' | 'chapters' | 'queue' | 'marks';
 
@@ -1368,7 +1371,8 @@ export default function PlayerScreen() {
   const hasOppositeVariant = Boolean(
     episode?.alternateMediaUrl &&
       episode?.alternateMediaType &&
-      episode.alternateMediaType !== episode.mediaType
+      episode.alternateMediaType !== episode.mediaType &&
+      hasNativeAlternateMedia(episode)
   );
   const [viewTab, setViewTab] = useState<PlayerViewTab>(isVideo ? 'artwork' : 'notes');
   const [switchingVariant, setSwitchingVariant] = useState(false);
@@ -1489,6 +1493,10 @@ export default function PlayerScreen() {
     () => resolveEffectiveValueBlock(episode?.valueBlock, podcast?.valueBlock),
     [episode?.valueBlock, podcast?.valueBlock]
   );
+
+  // An episode without recipients unmounts the sheet; it must not reopen on a later one.
+  // Adjusted while rendering (React's pattern for state that follows props), not in an effect.
+  if (!effectiveValueBlock && zapModalVisible) setZapModalVisible(false);
 
   // The key Notes use; an Archive copy keeps its original note's key.
   const episodeNoteKey = useMemo(
@@ -1632,13 +1640,14 @@ export default function PlayerScreen() {
     return () => clearTimeout(timer);
   }, [smartSkipNoticeAt, dismissSmartSkipNotice]);
 
-  const handleSwitchMediaVariant = useCallback(async () => {
+  // With `expectedEpisodeId` (a Watch Video tap made earlier), another episode never switches.
+  const switchMediaVariant = useCallback(async (expectedEpisodeId?: string) => {
     if (switchingVariant || !hasOppositeVariant) return;
     clearTapSeekCombo();
     hapticImpact();
     setSwitchingVariant(true);
     try {
-      const nextType = await switchCurrentEpisodeMediaVariant();
+      const nextType = await switchCurrentEpisodeMediaVariant(expectedEpisodeId);
       if (nextType === 'video') {
         setViewTab('artwork');
         showHud('Switched to Video');
@@ -1662,6 +1671,16 @@ export default function PlayerScreen() {
     setViewTab,
     setSwitchingVariant,
   ]);
+  // Buttons pass their press event: never read as the expected episode.
+  const handleSwitchMediaVariant = useCallback(() => switchMediaVariant(), [switchMediaVariant]);
+
+  const watchVideo = useWatchVideoAction({
+    episode,
+    podcast,
+    isVideo,
+    onSwitchRssVideo: switchMediaVariant,
+    showHud,
+  });
 
   /** A control whose change didn't save says so, instead of looking like the tap did nothing. */
   const alertControlNotChanged = (title: string) => () => Alert.alert(title, 'Try again.');
@@ -2822,6 +2841,17 @@ export default function PlayerScreen() {
         </View>
       ) : null}
 
+      <VideoSyncNudgeBar
+        visible={watchVideo.nudgeVisible}
+        offsetSec={watchVideo.syncOffsetSec}
+        accentColor={playerAccent}
+        onNudge={watchVideo.nudgeOffset}
+        onReopen={() => {
+          watchVideo.reopenWithOffset().catch(() => {});
+        }}
+        onDismiss={watchVideo.dismissNudge}
+      />
+
       {/* 6. Bottom Dock: Isolated Scrubber + Transport + Volume + Utilities */}
       <View style={[styles.bottomDock, { backgroundColor: DC.chromeBg }]}>
         <PlayerScrubberDock
@@ -3245,6 +3275,20 @@ export default function PlayerScreen() {
         visible={moreSheetVisible}
         title={episode.title}
         items={[
+          ...(watchVideo.menuVisible
+            ? [
+                {
+                  label: 'Watch Video',
+                  subtitle: watchVideo.menuSubtitle,
+                  icon: 'videocam-outline' as const,
+                  onPress: () => {
+                    setTimeout(() => {
+                      watchVideo.launchWatchVideo().catch(() => {});
+                    }, 60);
+                  },
+                },
+              ]
+            : []),
           ...(effectiveValueBlock
             ? [
                 {

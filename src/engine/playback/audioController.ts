@@ -71,6 +71,8 @@ import {
   shouldPromptForSmartSpeedPermission,
 } from './playbackTransitions';
 import { VoiceBoostLeveler } from './voiceBoost';
+import { createLoadStartGuard, LateStartCorrection } from './loadStartGuard';
+import type { StartCheck } from './startPosition';
 
 /** iOS: stop waiting for expo-video's sourceChange after this long (an unexpected uri form). */
 const VIDEO_SWAP_FALLBACK_MS = 1500;
@@ -105,6 +107,13 @@ export interface PlaybackStatusCallbackPayload {
   didJustFinish: boolean;
   effectivePlaybackRate: number;
   error: string | null;
+}
+
+/** A player's length in seconds as ms; 0 while unknown (NaN, Infinity or none). */
+function msOf(durationSec: number | null | undefined): number {
+  return typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+    ? Math.round(durationSec * 1000)
+    : 0;
 }
 
 export interface LoadResult {
@@ -153,6 +162,8 @@ class PinePlaybackController {
   private generation = 0;
   private pendingSeekMs: number | null = null;
   private pendingSeekGen = 0;
+  /** The load's checked start: never played past the end the player measures. */
+  private startGuard = createLoadStartGuard();
   private pendingAutoPlay = false;
   private pendingVideoPlaybackRate: number | null = null;
   private seekCancelled = false;
@@ -596,8 +607,13 @@ class PinePlaybackController {
             this.pendingSeekMs !== null &&
             this.pendingSeekGen === this.generation
           ) {
-            const seekTarget = this.pendingSeekMs;
             const shouldPlay = this.pendingAutoPlay && !this.seekCancelled;
+            const seekTarget = this.startGuard.seekTarget(
+              this.generation,
+              this.pendingSeekMs,
+              msOf(status.duration),
+              shouldPlay
+            );
             const expectedGen = this.generation;
             this.pendingSeekMs = null;
             this.pendingAutoPlay = false;
@@ -622,6 +638,14 @@ class PinePlaybackController {
                   this.syncNativeSmartSpeedSampling(true);
                 }
               });
+            return;
+          }
+
+          // A start seek made before the length was known may sit at the end: move it back
+          // before this status (often the finish there) reaches the store.
+          const late = this.startGuard.afterStatus(this.generation, msOf(status.duration));
+          if (late) {
+            this.applyLateStart(late);
             return;
           }
 
@@ -963,8 +987,13 @@ class PinePlaybackController {
           this.pendingSeekMs !== null &&
           this.pendingSeekGen === this.generation
         ) {
-          const seekTarget = this.pendingSeekMs;
           const shouldPlay = this.pendingAutoPlay && !this.seekCancelled;
+          const seekTarget = this.startGuard.seekTarget(
+            this.generation,
+            this.pendingSeekMs,
+            msOf(this.videoPlayer.duration),
+            shouldPlay
+          );
           this.pendingSeekMs = null;
           this.pendingAutoPlay = false;
           try {
@@ -987,6 +1016,12 @@ class PinePlaybackController {
             this.syncVideoTimeUpdateInterval(false);
             this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
           }
+          return;
+        }
+
+        const late = this.startGuard.afterStatus(this.generation, msOf(this.videoPlayer.duration));
+        if (late) {
+          this.applyLateStart(late);
           return;
         }
 
@@ -1042,8 +1077,11 @@ class PinePlaybackController {
     voiceBoost?: boolean;
     overrideMediaUrl?: string;
     overrideMediaType?: MediaType;
+    /** The start to check once the player measures the stream (`startCheckFor`). */
+    startCheck?: StartCheck | null;
   }): Promise<LoadResult> {
     const gen = ++this.generation;
+    this.startGuard.begin(gen, params.startCheck ?? null);
     this.loadingEpisodeId = params.episode.id;
     this.seekCancelled = false;
     this.idleSessionDeactivator.cancel();
@@ -1194,7 +1232,8 @@ class PinePlaybackController {
       this.pendingVideoPlaybackRate = clampedRate;
 
       if (this.pendingSeekMs !== null && vp.status === 'readyToPlay') {
-        vp.currentTime = this.pendingSeekMs / 1000;
+        const target = this.startGuard.seekTarget(gen, this.pendingSeekMs, msOf(vp.duration), this.pendingAutoPlay);
+        vp.currentTime = target / 1000;
         this.pendingSeekMs = null;
       }
       if (this.pendingAutoPlay && this.pendingSeekMs === null && !this.seekCancelled) {
@@ -1285,7 +1324,7 @@ class PinePlaybackController {
 
     if (player.isLoaded) {
       if (this.pendingSeekMs !== null) {
-        const target = this.pendingSeekMs;
+        const target = this.startGuard.seekTarget(gen, this.pendingSeekMs, msOf(player.duration), this.pendingAutoPlay);
         this.pendingSeekMs = null;
         try {
           await player.seekTo(target / 1000);
@@ -1343,6 +1382,7 @@ class PinePlaybackController {
     this.activeEpisodeId = null;
     this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
+    this.startGuard.cancel();
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
     this.lastAudioPlaying = false;
@@ -1437,6 +1477,7 @@ class PinePlaybackController {
     this.activeEpisodeId = null;
     this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
+    this.startGuard.cancel();
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
     this.lastAudioPlaying = false;
@@ -1465,6 +1506,8 @@ class PinePlaybackController {
    * tracks its seek (`seekPlayer`) reads the answer.
    */
   async seekToMs(positionMs: number): Promise<boolean> {
+    // The caller chose this place: the load's start check no longer applies.
+    this.startGuard.cancel();
     const clampedSec = Math.max(0, positionMs / 1000);
     const { restoreRate } = this.silenceTrimmer.resetForSeek();
     this.onSmartSpeedCallback?.(0, false);
@@ -1498,6 +1541,29 @@ class PinePlaybackController {
     } catch {
       return false;
     }
+  }
+
+  /** Moves a start that sat past the measured end back, and plays on when the load meant to. */
+  private applyLateStart(late: LateStartCorrection): void {
+    const gen = this.generation;
+    const play = late.play && !this.seekCancelled;
+    const resume = () => {
+      if (play && this.generation === gen && !this.seekCancelled) this.play();
+    };
+    if (this.activeBackend === 'video') {
+      if (this.videoPlayer) this.videoPlayer.currentTime = late.startMs / 1000;
+      resume();
+      return;
+    }
+    this.audioPlayer?.seekTo(late.startMs / 1000).catch(() => {}).then(resume);
+  }
+
+  /**
+   * Where load `gen` started instead of its checked start, once; undefined when it kept it.
+   * The store asks with each status it accepts: a status before it committed the load would lose it.
+   */
+  takeStartCorrection(gen: number): number | undefined {
+    return this.startGuard.takeReport(gen);
   }
 
   /** Keeps a seek for when the player has loaded, and plays on after it if it was playing. */

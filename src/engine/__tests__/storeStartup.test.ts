@@ -13,6 +13,7 @@ import path from 'node:path';
 import { ARCHIVE_PAYMENT_DUE_MESSAGE } from '../notes/archiveLink';
 import { DEFAULT_PODCAST_SETTINGS } from '../../models/types';
 import { parseCloudBackupSnapshot } from '../storage/cloudBackupModel';
+import { createLoadStartGuard } from '../playback/loadStartGuard';
 import { normalizeFeedUrl, stableId } from '../utils/formatters';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -2032,5 +2033,65 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     const measured = await streaming((key) => note(key, { measuredDurationSec: 3600.4 }));
     measured.tick(125_000, 3_600_000);
     assert.deepEqual(measured.seeks, [165_000]);
+  });
+});
+
+describe('1.0.4 final check: a switch to a shorter video never starts past its end (Astra F8)', () => {
+  const EP = 'video-variant';
+  const AUDIO_MS = 3_600_000;
+  /** Minute 57 of the audio; its MP4 lasts 56 minutes. */
+  const AUDIO_AT_MS = 3_420_000;
+  const VIDEO_MS = 3_360_000;
+  const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
+
+  async function switchedAt(positionMs: number) {
+    const { store, player } = playbackRuntime();
+    const episode = episodeFixture(EP, {
+      alternateMediaUrl: 'https://cdn.example.com/v.mp4',
+      alternateMediaType: 'video',
+      alternateMimeType: 'video/mp4',
+    });
+    store.setState({ episodes: [episode], podcasts: [podcastFixture('show')] });
+    const loads: Record<string, unknown>[] = [];
+    player.loadAndPlay = async (params: Record<string, unknown>) => {
+      loads.push(params);
+      return loadedAt(loads.length);
+    };
+    await (store.getState().playEpisode as (id: string) => Promise<void>)(EP);
+    player.onStatusCallback?.({
+      generation: 1,
+      episodeId: EP,
+      mediaType: 'audio',
+      positionMs,
+      durationMs: AUDIO_MS,
+      isPlaying: true,
+      isBuffering: false,
+      isLoaded: true,
+      didJustFinish: false,
+      effectivePlaybackRate: 1,
+      error: null,
+    });
+    await (store.getState().switchCurrentEpisodeMediaVariant as (id: string) => Promise<unknown>)(EP);
+    assert.equal(loads.length, 2);
+    return loads[1] as { startPositionMs: number; startCheck?: Parameters<ReturnType<typeof createLoadStartGuard>['begin']>[1]; overrideMediaType: string };
+  }
+
+  /** Where the player's start seek goes once it has measured the video (the round-4 guard). */
+  function startSeek(load: Awaited<ReturnType<typeof switchedAt>>, measuredMs: number): number {
+    const guard = createLoadStartGuard();
+    guard.begin(2, load.startCheck ?? null);
+    return guard.seekTarget(2, load.startPositionMs, measuredMs, true);
+  }
+
+  it('starts inside the measured video when the audio position lies past its end', async () => {
+    const load = await switchedAt(AUDIO_AT_MS);
+    assert.equal(load.overrideMediaType, 'video');
+    assert.equal(load.startPositionMs, AUDIO_AT_MS);
+    assert.ok(startSeek(load, VIDEO_MS) < VIDEO_MS, 'never a seek past the end, which would finish the episode');
+  });
+
+  it('keeps the audio position exactly when the video is long enough', async () => {
+    const load = await switchedAt(AUDIO_AT_MS);
+    assert.equal(startSeek(load, AUDIO_MS), AUDIO_AT_MS);
   });
 });
