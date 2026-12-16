@@ -5,7 +5,7 @@
  * own Babel preset (as Metro does), in both orders. Packages are stubbed; every module of
  * the app itself is real.
  */
-import { describe, it } from 'node:test';
+import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -70,6 +70,76 @@ function resolveRelative(fromFile: string, spec: string): string {
 }
 
 type ModuleExports = Record<string, unknown>;
+type TimerHandle = ReturnType<typeof setTimeout>;
+
+/**
+ * The timers the app's modules start here (ad-time asks and polls, retries, flushes). Each is
+ * cleared after its test, so none fires into a later test or keeps the runner from exiting.
+ */
+function createAppTimers() {
+  const live = new Map<TimerHandle, 'timeout' | 'interval'>();
+  const clear = (handle: TimerHandle | undefined) => {
+    if (handle === undefined) return;
+    if (live.get(handle) === 'interval') clearInterval(handle);
+    else clearTimeout(handle);
+    live.delete(handle);
+  };
+  return {
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): TimerHandle => {
+      const handle = setTimeout(() => {
+        live.delete(handle);
+        fn(...args);
+      }, ms);
+      live.set(handle, 'timeout');
+      return handle;
+    },
+    setInterval: (fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): TimerHandle => {
+      const handle = setInterval(fn, ms, ...args);
+      live.set(handle, 'interval');
+      return handle;
+    },
+    clearTimeout: clear,
+    clearInterval: clear,
+    pending: () => live.size,
+    clearAll: () => [...live.keys()].forEach(clear),
+  };
+}
+
+const appTimers = createAppTimers();
+afterEach(() => appTimers.clearAll());
+
+/** The notes server's answers the store asks for while it plays; nothing reaches a real server. */
+const NOTES_API_PATH = '/api/notes';
+const notesServerAnswers: Record<string, { status: number; body: unknown }> = {
+  '/health': { status: 200, body: { ok: true, configured: false } },
+  '/ad-timestamps/lookup': { status: 404, body: { hit: false } },
+  '/ad-timestamps/request': { status: 200, body: { status: 'unavailable', reason: 'unverified' } },
+};
+
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === 'string') return input;
+  return input instanceof URL ? input.href : input.url;
+}
+
+/** A fetch that answers the notes endpoints above and hands every other call to the guard. */
+function fakeNotesServer(guarded: typeof fetch): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(requestUrl(input));
+    const endpoint = url.pathname.startsWith(NOTES_API_PATH) ? url.pathname.slice(NOTES_API_PATH.length) : '';
+    const answer = notesServerAnswers[endpoint];
+    if (!answer) return guarded(input, init);
+    const headers = { 'content-type': 'application/json' };
+    return new Response(JSON.stringify(answer.body), { status: answer.status, headers });
+  }) as typeof fetch;
+}
+
+const guardedFetch = globalThis.fetch;
+before(() => {
+  globalThis.fetch = fakeNotesServer(guardedFetch);
+});
+after(() => {
+  globalThis.fetch = guardedFetch;
+});
 
 /** Loads `entries` in order into a fresh module registry, as Metro would on a cold start. */
 function loadInOrder(entries: string[], packages: Record<string, unknown> = {}): ModuleExports[] {
@@ -88,8 +158,9 @@ function loadInOrder(entries: string[], packages: Record<string, unknown> = {}):
       if (spec in packages) return packages[spec];
       return REAL_PACKAGES.test(spec) ? requireFromRoot(spec) : stub();
     };
-    const run = new Function('require', 'module', 'exports', compile(file));
-    run(requireFn, mod, mod.exports);
+    const timerNames = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] as const;
+    const run = new Function('require', 'module', 'exports', ...timerNames, compile(file));
+    run(requireFn, mod, mod.exports, ...timerNames.map((name) => appTimers[name]));
     return mod.exports;
   };
   return entries.map((entry) => load(path.join(SRC, entry)));
@@ -2093,5 +2164,34 @@ describe('1.0.4 final check: a switch to a shorter video never starts past its e
   it('keeps the audio position exactly when the video is long enough', async () => {
     const load = await switchedAt(AUDIO_AT_MS);
     assert.equal(startSeek(load, AUDIO_MS), AUDIO_AT_MS);
+  });
+});
+
+describe('The store harness reaches no server and leaves nothing running', () => {
+  const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
+
+  it('answers the notes endpoints a play asks for, and the play starts app timers', async () => {
+    const { store, notes, player } = playbackRuntime();
+    store.setState({ episodes: [episodeFixture('timed')], podcasts: [podcastFixture('show')] });
+    const asked: string[] = [];
+    const answering = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      asked.push(new URL(requestUrl(input)).pathname);
+      return answering(input, init);
+    }) as typeof fetch;
+    try {
+      player.loadAndPlay = async () => loadedAt(1);
+      await (store.getState().playEpisode as (id: string) => Promise<void>)('timed');
+      await (notes.getState().initializeNotes as () => Promise<void>)();
+      await flush();
+    } finally {
+      globalThis.fetch = answering;
+    }
+    assert.ok(asked.includes('/api/notes/health'), JSON.stringify(asked));
+    assert.ok(appTimers.pending() > 0, 'the play started timers for this test to leave behind');
+  });
+
+  it('clears every timer the last test started', () => {
+    assert.equal(appTimers.pending(), 0);
   });
 });
