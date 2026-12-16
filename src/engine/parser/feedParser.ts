@@ -27,6 +27,7 @@ import {
 import { parseValueBlockFromNode } from '../v4v/value4value';
 import { isVideoWatchPageUrl } from '../playback/videoSources';
 import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
+import { withoutSharedVideoLinks } from './sharedVideoLinks';
 
 export { deriveFallbackGuid } from './episodeGuid';
 
@@ -846,7 +847,11 @@ function parseRssFeed(
     });
   }
 
-  return { podcast, episodes, newFeedUrl: readNewFeedUrl(channel, feedUrl) };
+  return {
+    podcast,
+    episodes: withoutSharedVideoLinks(episodes),
+    newFeedUrl: readNewFeedUrl(channel, feedUrl),
+  };
 }
 
 function countItemLinks(items: unknown[]): Map<string, number> {
@@ -995,7 +1000,7 @@ function parseAtomFeed(
     });
   }
 
-  return { podcast, episodes };
+  return { podcast, episodes: withoutSharedVideoLinks(episodes) };
 }
 
 /**

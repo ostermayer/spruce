@@ -625,3 +625,81 @@ describe('Watch Video final check round 5: privacy embeds and Atom links name th
     assert.equal(none.link, undefined);
   });
 });
+
+describe('Watch Video round 6: only an episode-specific link names the episode (Astra F4, F5)', () => {
+  const PLAYLIST_START = 'playStart01';
+  const OWN_1 = 'ownVideo001';
+  const OWN_2 = 'ownVideo002';
+  const FEED_URL = 'https://feeds.example.com/show.xml';
+  const playlistPage = (index: number) => `https://www.youtube.com/watch?v=${PLAYLIST_START}&amp;list=PLshow&amp;index=${index}`;
+  const firstPicks = (xml: string) =>
+    parsePodcastFeedXml(xml, FEED_URL).episodes.map((episode) => pickPrimaryVideoSource(episode)?.youtubeVideoId);
+
+  it('never lets an Atom alternate link several entries share outrank their own videos', () => {
+    const entry = (n: number, own: string) => `
+  <entry>
+    <id>urn:ep:${n}</id><title>Episode ${n}</title><updated>2026-12-0${n}T00:00:00Z</updated>
+    <link rel="enclosure" href="https://cdn.example.com/a${n}.mp3" type="audio/mpeg" length="1" />
+    <link rel="alternate" href="${playlistPage(n)}" />
+    <podcast:contentLink href="https://youtu.be/${own}">Watch</podcast:contentLink>
+  </entry>`;
+    const xml = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <title>Atom Show</title>${entry(1, OWN_1)}${entry(2, OWN_2)}
+</feed>`;
+    assert.deepEqual(firstPicks(xml), [OWN_1, OWN_2]);
+  });
+
+  it('drops an RSS alternate page or item link shared by several items, compared by the video it names', () => {
+    const item = (n: number, own: string, shared: string) => `
+    <item>
+      <guid>rss-${n}</guid><title>Episode ${n}</title>${shared}
+      <enclosure url="https://cdn.example.com/r${n}.mp3" type="audio/mpeg" length="1" />
+      <podcast:contentLink href="https://youtu.be/${own}">Watch</podcast:contentLink>
+    </item>`;
+    const alternate = (n: number) =>
+      `<podcast:alternateEnclosure type="video/mp4"><podcast:source uri="${playlistPage(n)}" /></podcast:alternateEnclosure>`;
+    const rss = (items: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Show</title>${items}</channel></rss>`;
+    assert.deepEqual(firstPicks(rss(item(1, OWN_1, alternate(1)) + item(2, OWN_2, alternate(2)))), [OWN_1, OWN_2]);
+    const link = (n: number) => `<link>${playlistPage(n)}</link>`;
+    assert.deepEqual(firstPicks(rss(item(1, OWN_1, link(1)) + item(2, OWN_2, link(2)))), [OWN_1, OWN_2]);
+    // One item's alternate and another's item link name the same video: neither owns it.
+    assert.deepEqual(firstPicks(rss(item(1, OWN_1, alternate(1)) + item(2, OWN_2, link(2)))), [OWN_1, OWN_2]);
+  });
+
+  it('keeps an item link only one item gives, even when another item\'s notes or content link name it', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Show</title>
+    <item>
+      <guid>rss-2</guid><title>Episode 2</title><link>https://youtu.be/${OWN_2}</link>
+      <description>Last week: https://youtu.be/${OWN_1}</description>
+      <enclosure url="https://cdn.example.com/r2.mp3" type="audio/mpeg" length="1" />
+      <podcast:contentLink href="https://youtu.be/${OWN_1}">Previous</podcast:contentLink>
+    </item>
+    <item>
+      <guid>rss-1</guid><title>Episode 1</title><link>https://youtu.be/${OWN_1}</link>
+      <enclosure url="https://cdn.example.com/r1.mp3" type="audio/mpeg" length="1" />
+    </item>
+</channel></rss>`;
+    const episodes = parsePodcastFeedXml(xml, FEED_URL).episodes;
+    assert.deepEqual(episodes.map((e) => e.link), [`https://youtu.be/${OWN_2}`, `https://youtu.be/${OWN_1}`]);
+    assert.deepEqual(firstPicks(xml), [OWN_2, OWN_1]);
+    const twice = xml.replace(
+      `<link>https://youtu.be/${OWN_1}</link>`,
+      `<link>https://youtu.be/${OWN_1}</link><podcast:alternateEnclosure type="video/mp4"><podcast:source uri="https://www.youtube.com/watch?v=${OWN_1}" /></podcast:alternateEnclosure>`
+    );
+    assert.deepEqual(firstPicks(twice), [OWN_2, OWN_1], 'one item naming its own video twice still owns it');
+  });
+
+  it('never reads a playlist or live-stream embed as a video', () => {
+    for (const host of ['www.youtube.com', 'youtube.com', 'www.youtube-nocookie.com', 'youtube-nocookie.com']) {
+      assert.equal(extractYoutubeVideoId(`https://${host}/embed/videoseries?list=PLshow`), null, host);
+      assert.equal(extractYoutubeVideoId(`https://${host}/embed/live_stream?channel=UCshow`), null, host);
+    }
+    const notes = `<p><iframe src="https://www.youtube-nocookie.com/embed/videoseries?list=PLshow"></iframe></p>
+<p>Watch this episode: <a href="https://www.youtube.com/watch?v=${OWN_1}">YouTube</a></p>`;
+    const episode = { mediaType: 'audio' as const, descriptionHtml: notes };
+    assert.equal(pickPrimaryVideoSource(episode)?.youtubeVideoId, OWN_1);
+  });
+});

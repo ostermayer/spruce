@@ -46,6 +46,8 @@ const YOUTUBE_MAIN_HOSTS = new Set([
 const YOUTUBE_SHORT_HOSTS = new Set(['youtu.be', 'www.youtu.be']);
 /** Privacy-enhanced embeds: only `/embed/<id>` names a video there, as the server reads them. */
 const YOUTUBE_NOCOOKIE_HOSTS = new Set(['youtube-nocookie.com', 'www.youtube-nocookie.com']);
+/** Path words after `/embed/` that name a playlist or a channel's live stream, never one video. */
+const YOUTUBE_RESERVED_PATH_WORDS = new Set(['videoseries', 'live_stream', 'playlist']);
 /** Sites whose addresses are pages that show a video, never a media file a player can load. */
 const WATCH_PAGE_DOMAINS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'spotify.com'];
 const SPOTIFY_OPEN_HOST = 'open.spotify.com';
@@ -103,8 +105,7 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
     return isValidYoutubeVideoId(id) ? id : null;
   }
   if (YOUTUBE_NOCOOKIE_HOSTS.has(host)) {
-    const id = segments[0] === 'embed' ? (segments[1] ?? '') : '';
-    return isValidYoutubeVideoId(id) ? id : null;
+    return segments[0] === 'embed' ? pathVideoId(segments[1]) : null;
   }
   if (!YOUTUBE_MAIN_HOSTS.has(host)) return null;
 
@@ -112,10 +113,14 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
     const id = parsed.searchParams.get('v') ?? '';
     return isValidYoutubeVideoId(id) ? id : null;
   }
-  if ((segments[0] === 'live' || segments[0] === 'embed') && segments[1]) {
-    return isValidYoutubeVideoId(segments[1]) ? segments[1] : null;
-  }
+  if (segments[0] === 'live' || segments[0] === 'embed') return pathVideoId(segments[1]);
   return null;
+}
+
+/** The video id in an `/embed/<id>` or `/live/<id>` path; `videoseries` and the like are none. */
+function pathVideoId(segment: string | undefined): string | null {
+  const id = segment ?? '';
+  return isValidYoutubeVideoId(id) && !YOUTUBE_RESERVED_PATH_WORDS.has(id.toLowerCase()) ? id : null;
 }
 
 /** True when an address is a YouTube or Spotify page: it opens in their app, not in Spruce's player. */
