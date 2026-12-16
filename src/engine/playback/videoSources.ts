@@ -28,6 +28,7 @@ export type EpisodeVideoSourceInput = Pick<Episode, 'mediaType'> &
       | 'alternateMediaType'
       | 'alternateMimeType'
       | 'contentLinks'
+      | 'link'
       | 'descriptionHtml'
       | 'description'
     >
@@ -152,20 +153,25 @@ function classifyExternalVideoUrl(rawUrl: string, label?: string): EpisodeVideoS
   return null;
 }
 
+/**
+ * Every link in the text, in the order a reader meets it: an HTML link and a plain-text address
+ * count alike, so a later "previous episode" link never outranks the episode's own video.
+ */
 function collectRawUrls(text: string): string[] {
-  const urls: string[] = [];
+  const found: { at: number; url: string }[] = [];
   const bounded = text.slice(0, MAX_SHOW_NOTES_SCAN_CHARS);
   let m: RegExpExecArray | null;
   HREF_ATTR_RE.lastIndex = 0;
   while ((m = HREF_ATTR_RE.exec(bounded)) !== null) {
     const candidate = m[1] || m[2];
-    if (candidate) urls.push(candidate);
+    if (candidate) found.push({ at: m.index, url: candidate });
   }
   PLAIN_URL_RE.lastIndex = 0;
   while ((m = PLAIN_URL_RE.exec(bounded)) !== null) {
-    urls.push(m[0]);
+    found.push({ at: m.index, url: m[0] });
   }
-  return urls;
+  // A stable sort: an href's own address (found again as plain text) keeps its place.
+  return found.sort((a, b) => a.at - b.at).map((entry) => entry.url);
 }
 
 function dedupeSources(sources: readonly EpisodeVideoSource[]): EpisodeVideoSource[] {
@@ -257,17 +263,24 @@ function legacyAlternateSource(episode: EpisodeVideoSourceInput): EpisodeVideoSo
 }
 
 /**
- * Finds all video sources for an episode in priority order:
+ * Finds all video sources for an episode in the server's order (notes-server
+ * `readItemVideoIds`), after the feed's own stream:
  * 1. The feed's own video stream (`feedVideoSource`)
- * 2. `podcast:contentLink` YouTube / Spotify links
- * 3. A watch-page alternate an older parse kept (`legacyAlternateSource`)
- * 4. Show notes YouTube / Spotify links
+ * 2. YouTube / Spotify pages given as `podcast:alternateEnclosure` sources (`alternate` links)
+ * 3. The item's own `<link>`, when it is a YouTube or Spotify page: the episode names its video
+ * 4. `podcast:contentLink` YouTube / Spotify links (and pages other media sources named)
+ * 5. A watch-page alternate a 1.0.3 parse stored (`legacyAlternateSource`)
+ * 6. Show notes YouTube / Spotify links, which may name other episodes
  */
 export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
   const out: EpisodeVideoSource[] = [];
   const own = feedVideoSource(episode);
   if (own) out.push(own);
-  out.push(...extractFromContentLinks(episode.contentLinks));
+  const links = episode.contentLinks ?? [];
+  out.push(...extractFromContentLinks(links.filter((link) => link.alternate)));
+  const itemLink = episode.link ? classifyExternalVideoUrl(episode.link) : null;
+  if (itemLink) out.push(itemLink);
+  out.push(...extractFromContentLinks(links.filter((link) => !link.alternate)));
   const legacy = legacyAlternateSource(episode);
   if (legacy) out.push(legacy);
   out.push(...extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description));

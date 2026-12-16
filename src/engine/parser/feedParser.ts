@@ -437,21 +437,45 @@ function selectPreferredAlternate(
   })[0];
 }
 
+/** YouTube or Spotify pages the item gives as `podcast:alternateEnclosure` sources, any type. */
+function alternateEnclosurePages(item: Record<string, unknown>, baseFeedUrl: string): string[] {
+  const pages: string[] = [];
+  for (const alt of asArray(item['podcast:alternateEnclosure'])) {
+    if (!alt || typeof alt !== 'object') continue;
+    for (const src of asArray((alt as Record<string, unknown>)['podcast:source'])) {
+      const url = resolveFeedRelativeUrl(getAttr(src, 'uri'), baseFeedUrl);
+      if (url && isVideoWatchPageUrl(url) && !pages.includes(url)) pages.push(url);
+    }
+  }
+  return pages;
+}
+
 /**
- * The content links plus any YouTube or Spotify page a feed gave as an alternate media source:
- * Watch Video opens it in that app at the current time, and the player never loads it.
+ * The content links plus any YouTube or Spotify page a feed gave as a media source: Watch Video
+ * opens it in that app at the current time, and the player never loads it. In the server's
+ * order (notes-server `readItemVideoIds`): the alternate-enclosure pages first, marked so Watch
+ * Video ranks them above the item's `<link>`, then the `podcast:contentLink`s, then a page
+ * another media source named (which the server does not read).
  */
 function withWatchPageLinks(
+  item: Record<string, unknown>,
   links: EpisodeContentLink[] | undefined,
-  candidates: readonly MediaCandidate[]
+  candidates: readonly MediaCandidate[],
+  baseFeedUrl: string
 ): EpisodeContentLink[] | undefined {
-  const known = new Set((links ?? []).map((link) => link.href));
-  const pages = candidates
-    .map((c) => c.url)
-    .filter((url) => isVideoWatchPageUrl(url) && !known.has(url));
-  if (pages.length === 0) return links;
-  const merged = [...(links ?? []), ...[...new Set(pages)].map((href) => ({ href }))];
-  return merged.slice(0, MAX_CONTENT_LINKS_PER_EPISODE);
+  const declared = links ?? [];
+  const alternates = alternateEnclosurePages(item, baseFeedUrl).map((href) => {
+    const label = declared.find((link) => link.href === href)?.label;
+    return { href, ...(label ? { label } : {}), alternate: true as const };
+  });
+  const taken = new Set(alternates.map((link) => link.href));
+  const rest = declared.filter((link) => !taken.has(link.href));
+  rest.forEach((link) => taken.add(link.href));
+  const others = [...new Set(candidates.map((c) => c.url))]
+    .filter((url) => isVideoWatchPageUrl(url) && !taken.has(url))
+    .map((href) => ({ href }));
+  const merged = [...alternates, ...rest, ...others];
+  return merged.length > 0 ? merged.slice(0, MAX_CONTENT_LINKS_PER_EPISODE) : undefined;
 }
 
 function extractContentLinks(
@@ -722,7 +746,7 @@ function parseRssFeed(
     const primary = candidates[0];
     // Prefer MP4 then HLS for alternate video streams, tie-breaking by bitrate.
     const alternate = selectPreferredAlternate(candidates, primary.mediaType);
-    const contentLinks = withWatchPageLinks(extractContentLinks(item, baseUrl), candidates);
+    const contentLinks = withWatchPageLinks(item, extractContentLinks(item, baseUrl), candidates, baseUrl);
 
     const mediaUrl = primary.url;
     const mimeType = primary.mimeType;
@@ -932,8 +956,10 @@ function parseAtomFeed(
     const atomCandidates = collectMediaCandidates(entry, baseUrl);
     const atomAlternate = selectPreferredAlternate(atomCandidates, atomMediaType);
     const atomContentLinks = withWatchPageLinks(
+      entry,
       extractContentLinks(entry, baseUrl),
-      atomCandidates
+      atomCandidates,
+      baseUrl
     );
 
     episodes.push({

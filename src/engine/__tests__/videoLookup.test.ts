@@ -4,6 +4,7 @@ import { deriveFallbackGuid } from '../parser/feedParser';
 import { computeEpisodeKey } from '../notes/notesModel';
 import {
   canRequestVideoAlignment,
+  FOUND_ALIGN_TTL_MS,
   fetchVideoAlignment,
   NEGATIVE_ALIGN_TTL_MS,
   parseStoredVideoAlignCache,
@@ -149,12 +150,36 @@ describe('Watch Video server lookup: device cache', () => {
     state.now += NEGATIVE_ALIGN_TTL_MS + 1;
     assert.equal(lookup.hasFreshMiss(request.episodeKey), false);
     assert.equal((await lookup.lookup(request)).offsets.length, 2);
-    state.now += 30 * DAY_MS;
+    state.now += 6 * DAY_MS;
     await lookup.lookup(request);
-    assert.equal(state.fetches, 2, 'a found alignment stays cached');
+    assert.equal(state.fetches, 2, 'a found alignment stays cached for a week');
 
     const restored = parseStoredVideoAlignCache(JSON.parse(JSON.stringify(state.saved)));
     assert.equal(Object.values(restored)[0]?.videoId, YT_ID);
+  });
+
+  it('asks again once a found video is a week old, so a wrong match heals (final check bound)', async () => {
+    const aligned = (videoId: string) => ({
+      available: true,
+      videoId,
+      offsets: [
+        { audioStartSec: 0, videoStartSec: 0 },
+        { audioStartSec: 300, videoStartSec: 280 },
+      ],
+      youtubeChapters: [],
+    });
+    const { state, deps } = fakeDeps([aligned(YT_ID), aligned(YT_ID_2)]);
+    const request = allowedRequest();
+    const first = createVideoLookup(deps);
+    assert.equal((await first.lookup(request)).videoId, YT_ID);
+    state.now += FOUND_ALIGN_TTL_MS - 1;
+    assert.equal((await first.lookup(request)).videoId, YT_ID, 'still fresh');
+    state.now += 1;
+    // The app started again: the stored answer is read back from disk.
+    const relaunched = createVideoLookup(deps);
+    assert.equal((await relaunched.lookup(request)).videoId, YT_ID_2, 'the server is asked again');
+    assert.equal(state.fetches, 2);
+    assert.equal(Object.values(state.saved)[0]?.videoId, YT_ID_2, 'and its new answer is kept');
   });
 
   it('never keeps the server\'s pending miss; keeps its definite miss for a day', async () => {

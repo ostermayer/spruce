@@ -28,11 +28,13 @@ import {
   resolveEffectiveValueBlock,
   resolveLnAddressToLnurlpUrl,
   ValueBlock,
+  ValueRecipient,
   zapCustomRecord,
 } from '../v4v/value4value';
 import {
   allPayableZapEntriesPaid,
   buildZapRecipientKeys,
+  buildZapSheetEntries,
   buildZapTargetKey,
   countPaidRecipients,
   createZapSessionStore,
@@ -50,6 +52,8 @@ import {
   zapSessionReducer,
   ZapSessionState,
   ZapTargetIdentity,
+  handoffStands,
+  zapBudgetFor,
   zapCompletion,
 } from '../v4v/zapProgress';
 import {
@@ -923,6 +927,8 @@ const EPISODE_TARGET: ZapTargetIdentity = {
 const TARGET_KEY = buildZapTargetKey(EPISODE_TARGET);
 const HOST = { targetKey: TARGET_KEY, recipientKey: 'host' };
 const COHOST = { targetKey: TARGET_KEY, recipientKey: 'cohost' };
+/** One recipient's share of the 1,000-sat Zap. */
+const PAY = { sats: 500, zapSats: 1000 };
 const VERIFY_URL = 'https://example.com/lnurlp/verify/abc123';
 const VERIFIABLE_INVOICE = { bolt11: SAMPLE_BOLT11, verifyUrl: VERIFY_URL };
 
@@ -944,7 +950,7 @@ function hostProgress(state: ZapSessionState) {
 describe('V4V zap progress: returning from the wallet (UI-02)', () => {
   it('return without a verify URL leaves the recipient unconfirmed, not paid', () => {
     const state = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1 },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1 },
       { type: 'walletReturned' },
     ]);
     assert.equal(hostProgress(state)?.phase, 'unconfirmed');
@@ -954,44 +960,44 @@ describe('V4V zap progress: returning from the wallet (UI-02)', () => {
 
   it('return with a verify URL polls it; settled: true marks the recipient paid', () => {
     const returned = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1, invoice: VERIFIABLE_INVOICE },
       { type: 'walletReturned' },
     ]);
     assert.equal(hostProgress(returned)?.phase, 'verifying');
     assert.deepEqual(listZapVerifyJobs(returned), [{ ...HOST, verifyUrl: VERIFY_URL }]);
 
     const settled = zapSessionReducer(returned, { type: 'verifyFinished', ...HOST, settled: true });
-    assert.deepEqual(hostProgress(settled), { phase: 'paid', via: 'verified' });
+    assert.deepEqual(hostProgress(settled), { phase: 'paid', sats: 500, via: 'verified' });
     assert.deepEqual(listZapVerifyJobs(settled), []);
   });
 
   it('verify settled: false keeps the recipient unpaid, asks the user, and keeps the invoice', () => {
     const state = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1, invoice: VERIFIABLE_INVOICE },
       { type: 'walletReturned' },
       { type: 'verifyFinished', ...HOST, settled: false },
     ]);
-    assert.deepEqual(hostProgress(state), { phase: 'unconfirmed', invoice: VERIFIABLE_INVOICE });
+    assert.deepEqual(hostProgress(state), { phase: 'unconfirmed', sats: 500, invoice: VERIFIABLE_INVOICE });
     assert.equal(countPaidRecipients(selectTargetProgress(state, TARGET_KEY), ['host']), 0);
   });
 
   it('only verified or user-confirmed recipients count as paid', () => {
     const state = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1 },
-      { type: 'handedOff', ...COHOST, handoffId: 2 },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1 },
+      { type: 'handedOff', ...COHOST, ...PAY, handoffId: 2 },
       { type: 'walletReturned' },
       { type: 'confirmedPaid', ...COHOST },
     ]);
     const progress = selectTargetProgress(state, TARGET_KEY);
     assert.equal(countPaidRecipients(progress, ['host', 'cohost']), 1);
-    assert.deepEqual(progress.cohost, { phase: 'paid', via: 'confirmed' });
+    assert.deepEqual(progress.cohost, { phase: 'paid', sats: 500, via: 'confirmed' });
   });
 
   it('a return moves every recipient handed to a wallet, in any target', () => {
     const otherRef = { ...HOST, targetKey: buildZapTargetKey({ ...EPISODE_TARGET, totalSats: 2000 }) };
     const state = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1, invoice: VERIFIABLE_INVOICE },
-      { type: 'handedOff', ...otherRef, handoffId: 2 },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...otherRef, ...PAY, handoffId: 2 },
       { type: 'walletReturned' },
     ]);
     assert.equal(hostProgress(state)?.phase, 'verifying');
@@ -1002,7 +1008,7 @@ describe('V4V zap progress: returning from the wallet (UI-02)', () => {
     assert.equal(zapSessionReducer(EMPTY_ZAP_SESSION, { type: 'walletReturned' }), EMPTY_ZAP_SESSION);
 
     const reset = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1, invoice: VERIFIABLE_INVOICE },
       { type: 'walletReturned' },
       { type: 'reset', ...HOST },
     ]);
@@ -1013,15 +1019,15 @@ describe('V4V zap progress: returning from the wallet (UI-02)', () => {
 
   it('a failed first launch clears the handoff; a paid recipient stays paid when tipped again', () => {
     const failed = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1 },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1 },
       { type: 'handoffFailed', ...HOST, handoffId: 1 },
     ]);
     assert.deepEqual(failed, EMPTY_ZAP_SESSION);
 
     const tippedAgain = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1 },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1 },
       { type: 'confirmedPaid', ...HOST },
-      { type: 'handedOff', ...HOST, handoffId: 2 },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 2 },
       { type: 'handoffFailed', ...HOST, handoffId: 2 },
     ]);
     assert.equal(hostProgress(tippedAgain)?.phase, 'paid');
@@ -1029,9 +1035,9 @@ describe('V4V zap progress: returning from the wallet (UI-02)', () => {
 
   it('a late failure of an older launch cannot undo a newer retry', () => {
     const state = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1, invoice: VERIFIABLE_INVOICE },
       { type: 'walletReturned' },
-      { type: 'handedOff', ...HOST, handoffId: 2, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 2, invoice: VERIFIABLE_INVOICE },
       { type: 'handoffFailed', ...HOST, handoffId: 1 },
     ]);
     assert.equal(hostProgress(state)?.phase, 'opened');
@@ -1041,19 +1047,19 @@ describe('V4V zap progress: returning from the wallet (UI-02)', () => {
 
   it('a failed retry keeps asking, because the earlier attempt may have paid', () => {
     const state = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1, invoice: VERIFIABLE_INVOICE },
       { type: 'walletReturned' },
       { type: 'verifyFinished', ...HOST, settled: false },
-      { type: 'handedOff', ...HOST, handoffId: 2, invoice: VERIFIABLE_INVOICE },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 2, invoice: VERIFIABLE_INVOICE },
       { type: 'handoffFailed', ...HOST, handoffId: 2 },
     ]);
-    assert.deepEqual(hostProgress(state), { phase: 'unconfirmed', invoice: VERIFIABLE_INVOICE });
+    assert.deepEqual(hostProgress(state), { phase: 'unconfirmed', sats: 500, invoice: VERIFIABLE_INVOICE });
   });
 });
 
 describe('V4V zap progress: retry reuses the handed-off invoice (UI-02)', () => {
   const expiresAtMs = (SPEC_TIMESTAMP_SEC + 60) * 1000;
-  const unconfirmed = { phase: 'unconfirmed' as const, invoice: { bolt11: specInvoice(SIXTY_SECOND_EXPIRY_FIELD) } };
+  const unconfirmed = { phase: 'unconfirmed' as const, sats: 500, invoice: { bolt11: specInvoice(SIXTY_SECOND_EXPIRY_FIELD) } };
 
   it('decodes BOLT11 expiry from the x field, or the 3600 s default', () => {
     assert.equal(decodeBolt11ExpiresAtMs(specInvoice(SIXTY_SECOND_EXPIRY_FIELD)), expiresAtMs);
@@ -1070,10 +1076,10 @@ describe('V4V zap progress: retry reuses the handed-off invoice (UI-02)', () => 
   });
 
   it('keeps an invoice whose expiry cannot be read, and never reuses for paid or invoice-less recipients', () => {
-    const unreadable = { phase: 'unconfirmed' as const, invoice: { bolt11: SAMPLE_BOLT11 } };
+    const unreadable = { phase: 'unconfirmed' as const, sats: 500, invoice: { bolt11: SAMPLE_BOLT11 } };
     assert.equal(reusableZapInvoice(unreadable, Number.MAX_SAFE_INTEGER), unreadable.invoice);
-    assert.equal(reusableZapInvoice({ phase: 'paid', via: 'confirmed' }, 0), undefined);
-    assert.equal(reusableZapInvoice({ phase: 'unconfirmed' }, 0), undefined);
+    assert.equal(reusableZapInvoice({ phase: 'paid', sats: 500, via: 'confirmed' }, 0), undefined);
+    assert.equal(reusableZapInvoice({ phase: 'unconfirmed', sats: 500 }, 0), undefined);
     assert.equal(reusableZapInvoice(undefined, 0), undefined);
   });
 });
@@ -1253,7 +1259,7 @@ describe('V4V: canOneTapKeysend (UI-03)', () => {
 
 describe('V4V zap progress: per-target memory (UI-25)', () => {
   const paidHost = runZapActions([
-    { type: 'handedOff', ...HOST, handoffId: 1 },
+    { type: 'handedOff', ...HOST, ...PAY, handoffId: 1 },
     { type: 'walletReturned' },
     { type: 'confirmedPaid', ...HOST },
   ]);
@@ -1279,7 +1285,7 @@ describe('V4V zap progress: per-target memory (UI-25)', () => {
   it('a wallet return still lands on the original target after the target changes', () => {
     const otherKey = buildZapTargetKey({ ...EPISODE_TARGET, episodeGuid: 'ep-43' });
     const state = runZapActions([
-      { type: 'handedOff', ...HOST, handoffId: 1 },
+      { type: 'handedOff', ...HOST, ...PAY, handoffId: 1 },
       { type: 'walletReturned' },
     ]);
     assert.equal(hostProgress(state)?.phase, 'unconfirmed');
@@ -1318,7 +1324,7 @@ describe('V4V zap progress: per-target memory (UI-25)', () => {
     });
     store.dispatch({ type: 'walletReturned' });
     assert.equal(notifications, 0);
-    store.dispatch({ type: 'handedOff', ...HOST, handoffId: 1 });
+    store.dispatch({ type: 'handedOff', ...HOST, ...PAY, handoffId: 1 });
     assert.equal(notifications, 1);
     assert.equal(selectTargetProgress(store.getState(), TARGET_KEY).host?.phase, 'opened');
     unsubscribe();
@@ -1448,7 +1454,7 @@ describe('V4V final check: a Lightning address routed by a custom record (F4)', 
     const entries = allocations.map((alloc, index) => ({ alloc, key: keys[index] }));
     assert.equal(entries[0].alloc.sats, 500, 'the guest share stays with the guest');
     const paid = (...rows: number[]) =>
-      Object.fromEntries(rows.map((row) => [keys[row], { phase: 'paid' as const, via: 'confirmed' as const }]));
+      Object.fromEntries(rows.map((row) => [keys[row], { phase: 'paid' as const, sats: 1, via: 'confirmed' as const }]));
 
     assert.equal(nextZapEntry(entries, {}), entries[1], 'the host comes first');
     assert.equal(nextZapEntry(entries, paid(1)), entries[2]);
@@ -1492,7 +1498,11 @@ describe('V4V round 4: paid recipients stay paid, and Done says what was sent', 
       ),
     };
     const before = entriesOf(storedBlock);
-    const paidHost = runZapActions([{ type: 'confirmedPaid', targetKey: TARGET_KEY, recipientKey: before[0].key }]);
+    const hostRef = { targetKey: TARGET_KEY, recipientKey: before[0].key };
+    const paidHost = runZapActions([
+      { type: 'handedOff', ...hostRef, ...PAY, handoffId: 1 },
+      { type: 'confirmedPaid', ...hostRef },
+    ]);
     const after = entriesOf(refreshedBlock);
     assert.deepEqual(after.map((e) => e.key), before.map((e) => e.key), 'the same recipients, the same keys');
     assert.equal(nextZapEntry(after, selectTargetProgress(paidHost, TARGET_KEY))?.alloc.recipient.name, 'Guest');
@@ -1508,8 +1518,125 @@ describe('V4V round 4: paid recipients stay paid, and Done says what was sent', 
     const host = { name: 'Host', type: 'lnaddress' as const, address: 'alice@example.com', split: 60 };
     const guest = { name: 'Guest', type: 'lnaddress' as const, address: 'guest@example.com', split: 40, customKey: '696969', customValue: 'guest' };
     const entries = entriesOf({ type: 'lightning', method: 'keysend', recipients: [host, guest] });
-    const paid = { [entries[0].key]: { phase: 'paid' as const, via: 'verified' as const } };
+    const paid = { [entries[0].key]: { phase: 'paid' as const, sats: 600, via: 'verified' as const } };
     assert.deepEqual(zapCompletion(entries, paid), { sentSats: 600, sentCount: 1, unsentSats: 400, unsentCount: 1 });
     assert.equal(allPayableZapEntriesPaid(entries, paid), true, 'Done stays available');
+  });
+});
+
+describe('V4V final check: a Zap never pays past the chosen amount (Astra F1)', () => {
+  const ZAP_SATS = 1000;
+  const a = { name: 'A', type: 'lnaddress' as const, address: 'a@example.com', split: 90 };
+  const b = { name: 'B', type: 'lnaddress' as const, address: 'b@example.com', split: 5 };
+  const guest = { name: 'Guest', type: 'lnaddress' as const, address: 'g@example.com', split: 5, customKey: '696969', customValue: 'g' };
+  const c = { name: 'C', type: 'lnaddress' as const, address: 'c@example.com', split: 5 };
+  const block = (splits: [number, number, number], third: ValueRecipient = guest): ValueBlock => ({
+    type: 'lightning',
+    method: 'keysend',
+    recipients: [{ ...a, split: splits[0] }, { ...b, split: splits[1] }, { ...third, split: splits[2] }],
+  });
+  const rows = (splits: [number, number, number], state: ZapSessionState, third: ValueRecipient = guest) =>
+    buildZapSheetEntries(
+      calculateValueSplits(block(splits, third), ZAP_SATS),
+      selectTargetProgress(state, TARGET_KEY),
+      ZAP_SATS
+    );
+  const pay = (state: ZapSessionState, row: { key: string; alloc: { sats: number } }, handoffId: number) =>
+    [
+      { type: 'handedOff' as const, targetKey: TARGET_KEY, recipientKey: row.key, sats: row.alloc.sats, zapSats: ZAP_SATS, handoffId },
+      { type: 'confirmedPaid' as const, targetKey: TARGET_KEY, recipientKey: row.key },
+    ].reduce(zapSessionReducer, state);
+
+  it('caps a share the new split grew at what is left, after a split change between openings', () => {
+    const first = rows([90, 5, 5], EMPTY_ZAP_SESSION);
+    assert.equal(first[0].alloc.sats, 900);
+    const paidA = pay(EMPTY_ZAP_SESSION, first[0], 1);
+
+    // The publisher changes the split to 5/90/5; the sheet opens again.
+    const reopened = rows([5, 90, 5], paidA);
+    assert.equal(reopened[0].alloc.sats, 900, 'a paid row keeps what it was paid');
+    assert.equal(reopened[1].alloc.sats, 100, 'B gets what is left, not 900');
+    assert.equal(reopened[1].capped, true);
+    const next = nextZapEntry(reopened, selectTargetProgress(paidA, TARGET_KEY))!;
+    assert.equal(next.alloc.recipient.name, 'B');
+
+    const paidB = pay(paidA, next, 2);
+    const done = rows([5, 90, 5], paidB);
+    const progress = selectTargetProgress(paidB, TARGET_KEY);
+    assert.equal(allPayableZapEntriesPaid(done, progress), true);
+    assert.equal(zapCompletion(done, progress).sentSats, ZAP_SATS);
+  });
+
+  it('refuses a handoff that would pass the chosen amount', () => {
+    const first = rows([90, 5, 5], EMPTY_ZAP_SESSION);
+    const paidA = pay(EMPTY_ZAP_SESSION, first[0], 1);
+    const stale = { type: 'handedOff' as const, targetKey: TARGET_KEY, recipientKey: first[1].key, sats: 900, zapSats: ZAP_SATS, handoffId: 2 };
+    assert.equal(zapSessionReducer(paidA, stale), paidA, 'B at its new 900-sat share is refused');
+    const fits = zapSessionReducer(paidA, { ...stale, sats: 100 });
+    assert.equal(selectTargetProgress(fits, TARGET_KEY)[first[1].key]?.phase, 'opened');
+    assert.equal(zapSessionReducer(paidA, { ...stale, sats: 0 }), paidA, 'nothing to hand off');
+  });
+
+  it('counts a payment that may have gone through: an unconfirmed handoff holds its sats', () => {
+    const first = rows([90, 5, 5], EMPTY_ZAP_SESSION);
+    const openedA = zapSessionReducer(EMPTY_ZAP_SESSION, {
+      type: 'handedOff', targetKey: TARGET_KEY, recipientKey: first[0].key, sats: 900, zapSats: ZAP_SATS, handoffId: 1,
+    });
+    const returned = zapSessionReducer(openedA, { type: 'walletReturned' });
+    const reopened = rows([5, 90, 5], returned);
+    assert.equal(reopened[0].alloc.sats, 900, 'a retry asks for the same 900 sats');
+    assert.equal(reopened[1].alloc.sats, 100);
+    assert.equal(zapBudgetFor(selectTargetProgress(returned, TARGET_KEY), first[0].key, ZAP_SATS), ZAP_SATS);
+  });
+
+  it('stops when the amount is spent: a share with nothing left is skipped, and the Zap is done', () => {
+    // A and C first: 900 + 50. The split then moves 90% to B, with 50 sats left.
+    const first = rows([90, 5, 5], EMPTY_ZAP_SESSION, c);
+    const paidAC = pay(pay(EMPTY_ZAP_SESSION, first[0], 1), first[2], 2);
+    const reopened = rows([5, 90, 5], paidAC, c);
+    assert.equal(reopened[1].alloc.sats, 50, 'B gets the 50 sats left');
+    const paidB = pay(paidAC, reopened[1], 3);
+    const progress = selectTargetProgress(paidB, TARGET_KEY);
+    assert.equal(zapCompletion(rows([5, 90, 5], paidB, c), progress).sentSats, ZAP_SATS);
+
+    // Paid in full before the change: a share the new split adds has nothing left.
+    const paidAll = pay(paidAC, first[1], 3);
+    const spent = rows([5, 90, 5], paidAll, c);
+    const spentProgress = selectTargetProgress(paidAll, TARGET_KEY);
+    assert.equal(nextZapEntry(spent, spentProgress), null);
+    assert.equal(allPayableZapEntriesPaid(spent, spentProgress), true);
+    const withNewcomer = buildZapSheetEntries(
+      calculateValueSplits({ ...block([5, 90, 5], c), recipients: [...block([5, 90, 5], c).recipients, { name: 'D', type: 'lnaddress', address: 'd@example.com', split: 50 }] }, ZAP_SATS),
+      spentProgress,
+      ZAP_SATS
+    );
+    const newcomer = withNewcomer.find((row) => row.alloc.recipient.name === 'D')!;
+    assert.equal(newcomer.alloc.sats, 0, 'the amount is spent');
+    assert.equal(nextZapEntry(withNewcomer, spentProgress), null, 'so nothing is offered');
+    assert.equal(allPayableZapEntriesPaid(withNewcomer, spentProgress), true, 'and the Zap is done');
+  });
+
+  it('opens the wallet only for a handoff the store recorded, or an extra tip on a paid row', () => {
+    const first = rows([90, 5, 5], EMPTY_ZAP_SESSION);
+    const paidA = pay(EMPTY_ZAP_SESSION, first[0], 1);
+    const tryB = (sats: number) => {
+      const state = zapSessionReducer(paidA, {
+        type: 'handedOff', targetKey: TARGET_KEY, recipientKey: first[1].key, sats, zapSats: ZAP_SATS, handoffId: 7,
+      });
+      return handoffStands(selectTargetProgress(state, TARGET_KEY)[first[1].key], 7);
+    };
+    assert.equal(tryB(900), false, 'refused: no wallet opens');
+    assert.equal(tryB(100), true);
+    assert.equal(handoffStands(selectTargetProgress(paidA, TARGET_KEY)[first[0].key], 9), true, 'Pay Again');
+    const opened = { phase: 'opened' as const, sats: 100, handoffId: 6, isRetry: false };
+    assert.equal(handoffStands(opened, 7), false, 'an older handoff is not this one');
+  });
+
+  it('pays the split as is when nothing changed', () => {
+    const plain = rows([90, 5, 5], EMPTY_ZAP_SESSION);
+    assert.deepEqual(plain.map((row) => row.alloc.sats), [900, 50, 50]);
+    assert.deepEqual(plain.map((row) => row.capped), [false, false, false]);
+    const paidA = pay(EMPTY_ZAP_SESSION, plain[0], 1);
+    assert.deepEqual(rows([90, 5, 5], paidA).map((row) => row.alloc.sats), [900, 50, 50]);
   });
 });

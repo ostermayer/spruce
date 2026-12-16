@@ -473,9 +473,10 @@ export function hasRefreshedEpisodeMetadataChanged(
 
   const nextPubDate = ep.pubDate > 0 ? ep.pubDate : existing.pub_date;
   const nextDuration = existing.duration_ms > 0 ? existing.duration_ms : ep.durationMs;
-  const nextAltUrl = ep.alternateMediaUrl ?? existing.alternate_media_url;
-  const nextAltType = ep.alternateMediaType ?? existing.alternate_media_type;
-  const nextAltMime = ep.alternateMimeType ?? existing.alternate_mime_type;
+  // The parse is authoritative for the alternate media: a refresh without one clears it.
+  const nextAltUrl = ep.alternateMediaUrl ?? null;
+  const nextAltType = ep.alternateMediaType ?? null;
+  const nextAltMime = ep.alternateMimeType ?? null;
   const nextContentLinksJson =
     ep.contentLinks && ep.contentLinks.length > 0 ? JSON.stringify(ep.contentLinks) : null;
   const nextArtwork =
@@ -1261,9 +1262,9 @@ export const PineDatabase = {
               media_type = excluded.media_type,
               mime_type = excluded.mime_type,
               file_size_bytes = excluded.file_size_bytes,
-              alternate_media_url = COALESCE(excluded.alternate_media_url, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_media_url ELSE NULL END),
-              alternate_media_type = COALESCE(excluded.alternate_media_type, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_media_type ELSE NULL END),
-              alternate_mime_type = COALESCE(excluded.alternate_mime_type, CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.alternate_mime_type ELSE NULL END),
+              alternate_media_url = excluded.alternate_media_url,
+              alternate_media_type = excluded.alternate_media_type,
+              alternate_mime_type = excluded.alternate_mime_type,
               content_links_json = excluded.content_links_json,
               artwork_url = COALESCE(NULLIF(excluded.artwork_url, ''), episodes.artwork_url),
               link = excluded.link,

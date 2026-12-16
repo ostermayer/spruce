@@ -478,3 +478,88 @@ describe('Watch Video round 2: watch pages and dual-format episodes', () => {
     assert.deepEqual(findEpisodeVideoSources(videoOnly), [], 'no audio variant to switch from');
   });
 });
+
+describe('Watch Video final check: the episode\'s own link and notes in reading order (F7, F8)', () => {
+  const THIS_EPISODE = 'abcdefghijk';
+  const PREVIOUS = '12345678901';
+
+  it('ranks the item\'s own YouTube link above a show-notes link to another video (F7)', () => {
+    const episode = {
+      mediaType: 'audio' as const,
+      link: `https://www.youtube.com/watch?v=${THIS_EPISODE}`,
+      descriptionHtml: `<p>Last week: <a href="https://youtu.be/${PREVIOUS}">previous episode</a></p>`,
+    };
+    assert.equal(pickPrimaryVideoSource(episode)?.youtubeVideoId, THIS_EPISODE);
+    const ids = findEpisodeVideoSources(episode).map((s) => s.youtubeVideoId);
+    assert.deepEqual(ids, [THIS_EPISODE, PREVIOUS]);
+  });
+
+  it('keeps an item link that is no video out, and ranks the item link above a content link (server order)', () => {
+    const page = { mediaType: 'audio' as const, link: 'https://show.example.com/ep1' };
+    assert.deepEqual(findEpisodeVideoSources(page), []);
+    const declared = {
+      mediaType: 'audio' as const,
+      link: `https://youtu.be/${THIS_EPISODE}`,
+      contentLinks: [{ href: `https://youtu.be/${YT_ID}` }],
+    };
+    assert.deepEqual(findEpisodeVideoSources(declared).map((s) => s.youtubeVideoId), [THIS_EPISODE, YT_ID]);
+  });
+
+  it('reads show-notes links in the order they appear, plain text and HTML alike (F8)', () => {
+    const html = `<p>Watch this episode: https://youtu.be/${THIS_EPISODE}</p>` +
+      `<p><a href="https://youtu.be/${PREVIOUS}">Previous episode</a></p>`;
+    assert.deepEqual(extractVideoLinksFromShowNotes(html, '').map((s) => s.youtubeVideoId), [THIS_EPISODE, PREVIOUS]);
+    const hrefFirst = `<a href="https://youtu.be/${PREVIOUS}">Previous</a> then https://youtu.be/${THIS_EPISODE}`;
+    assert.deepEqual(extractVideoLinksFromShowNotes(hrefFirst, '').map((s) => s.youtubeVideoId), [PREVIOUS, THIS_EPISODE]);
+  });
+});
+
+describe('Watch Video: the same source order as the server (final check F7 parity)', () => {
+  const ALT = 'altVideo001';
+  const LINK = 'linkVideo01';
+  const CONTENT = 'contentLnk1';
+  const NOTES = 'notesVideo1';
+  const feed = (alternateUri: string, extra = '') => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel><title>Show</title>
+    <item>
+      <guid>parity-1</guid><title>Episode</title>
+      <link>https://youtu.be/${LINK}</link>
+      <description>Last week: https://youtu.be/${NOTES}</description>
+      <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" length="1" />
+      <podcast:alternateEnclosure type="video/mp4"><podcast:source uri="${alternateUri}" /></podcast:alternateEnclosure>
+      <podcast:contentLink href="https://youtu.be/${CONTENT}">Watch</podcast:contentLink>${extra}
+    </item>
+  </channel>
+</rss>`;
+  const episodeOf = (xml: string) => parsePodcastFeedXml(xml, 'https://feeds.example.com/show.xml').episodes[0];
+  const youtubeIds = (episode: Parameters<typeof findEpisodeVideoSources>[0]) =>
+    findEpisodeVideoSources(episode).flatMap((s) => (s.youtubeVideoId ? [s.youtubeVideoId] : []));
+
+  it('ranks alternate enclosure, item link, content link, then show notes, as the server does', () => {
+    const episode = episodeOf(feed(`https://www.youtube.com/watch?v=${ALT}`));
+    // notes-server/videoFeedReader.mjs:168-178 (`readItemVideoIds`) reads this item as
+    // [podcast:source, <link>, podcast:contentLink, show notes]: its first pick is ALT.
+    assert.deepEqual(youtubeIds(episode), [ALT, LINK, CONTENT, NOTES]);
+    assert.equal(pickPrimaryVideoSource(episode)?.youtubeVideoId, ALT);
+    const stored = JSON.parse(JSON.stringify(episode)) as typeof episode;
+    assert.equal(pickPrimaryVideoSource(stored)?.youtubeVideoId, ALT, 'the order survives storage');
+  });
+
+  it('keeps an alternate page first when a content link names it too', () => {
+    const episode = episodeOf(feed(`https://youtu.be/${ALT}`, `<podcast:contentLink href="https://youtu.be/${ALT}">Video</podcast:contentLink>`));
+    assert.deepEqual(youtubeIds(episode), [ALT, LINK, CONTENT, NOTES]);
+  });
+
+  it('ranks a 1.0.3 stored watch-page alternate right after the feed\'s declared links', () => {
+    const legacy = {
+      mediaType: 'audio' as const,
+      alternateMediaUrl: `https://www.youtube.com/watch?v=${ALT}`,
+      alternateMediaType: 'video' as const,
+      link: `https://youtu.be/${LINK}`,
+      contentLinks: [{ href: `https://youtu.be/${CONTENT}` }],
+      description: `https://youtu.be/${NOTES}`,
+    };
+    assert.deepEqual(youtubeIds(legacy), [LINK, CONTENT, ALT, NOTES]);
+  });
+});

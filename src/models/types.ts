@@ -142,6 +142,11 @@ export interface EpisodeBookmark {
 export interface EpisodeContentLink {
   href: string;
   label?: string;
+  /**
+   * A YouTube or Spotify page the item gave as a `podcast:alternateEnclosure` source, not a
+   * `podcast:contentLink`: Watch Video ranks it above the item's `<link>`, as the server does.
+   */
+  alternate?: true;
 }
 
 export interface PodcastOverrideSettings {

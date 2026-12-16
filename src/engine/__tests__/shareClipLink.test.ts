@@ -693,6 +693,27 @@ describe('open-episode links round 2', () => {
     assert.deepEqual(h.calls.played, [undefined], 'a time past the end never finishes the episode');
   });
 
+  it('passes a time past the feed\'s duration on: the player judges it by the length it measures (final check F9)', async () => {
+    // The feed says 30 min; this listener's stream lasts 32 min; the link is at 30:40.
+    const notLoaded = linkHarness({ episode: { id: 'ep', durationMs: 1_800_000 } });
+    const run = runLinkedEpisodePlay({ startSec: 1_840 }, false, notLoaded.deps);
+    notLoaded.play.resolve(true);
+    await run;
+    assert.deepEqual(notLoaded.calls.played, [1_840_000], 'the load start check decides');
+
+    const measuredLonger = linkHarness({ episode: { id: 'ep', durationMs: 1_800_000 }, liveDurationMs: 1_920_000 });
+    const longer = runLinkedEpisodePlay({ startSec: 1_840 }, false, measuredLonger.deps);
+    measuredLonger.play.resolve(true);
+    await longer;
+    assert.deepEqual(measuredLonger.calls.played, [1_840_000]);
+
+    const measuredShorter = linkHarness({ episode: { id: 'ep', durationMs: 3_600_000 }, liveDurationMs: 1_800_000 });
+    const shorter = runLinkedEpisodePlay({ startSec: 1_840 }, false, measuredShorter.deps);
+    measuredShorter.play.resolve(true);
+    await shorter;
+    assert.deepEqual(measuredShorter.calls.played, [undefined], 'past the measured end: plays from its place');
+  });
+
   const root = path.resolve(__dirname, '../../..');
   const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
   const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');

@@ -52,15 +52,15 @@ import {
   requestRecipientInvoice,
   ValueBlock,
   ValueRecipient,
-  ValueSplitAllocation,
   WalletAppDescriptor,
 } from '../engine/v4v/value4value';
 import {
   allPayableZapEntriesPaid,
-  buildZapRecipientKeys,
+  buildZapSheetEntries,
   buildZapTargetKey,
   countPaidRecipients,
   createZapSessionStore,
+  handoffStands,
   isZapRecipientPaid,
   listZapVerifyJobs,
   MAX_ZAP_SATS,
@@ -76,6 +76,7 @@ import {
   ZapCompletion,
   zapCompletion,
   ZapSessionState,
+  ZapSheetRow,
   ZapVerifyJob,
 } from '../engine/v4v/zapProgress';
 
@@ -101,11 +102,8 @@ const NOTHING_PAYABLE_LABEL = "Can't Pay From Spruce";
 // leaving the screen, and the player moving on to another episode.
 const zapSessionStore = createZapSessionStore();
 
-interface ZapEntry {
-  alloc: ValueSplitAllocation;
-  index: number;
-  key: string;
-}
+/** `alloc.sats` is what the row pays now, never past what is left of the Zap's amount. */
+type ZapEntry = ZapSheetRow;
 
 interface ZapTargetSnapshot {
   valueBlock: ValueBlock;
@@ -137,6 +135,12 @@ function formatTlvSuffix(recipient: ValueRecipient): string {
   const { customKey, customValue } = zapCustomRecord(recipient);
   if (!customKey) return '';
   return ` • TLV ${customKey}${customValue ? `:${customValue}` : ''}`;
+}
+
+/** A share the split grew after earlier payments of this Zap: it gets only what is left. */
+function cappedShareNote(sats: number, zapSats: number): string {
+  const spent = `The split changed after earlier payments of this Zap, and its ${formatSats(zapSats)} sats`;
+  return sats === 0 ? `${spent} are spent: nothing is left for this share.` : `${spent} are nearly spent: this share gets the ${formatSats(sats)} sats left.`;
 }
 
 function recipientsLabel(count: number): string {
@@ -365,10 +369,10 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     [valueBlock, effectiveSats]
   );
 
-  const allEntries = useMemo<ZapEntry[]>(() => {
-    const keys = buildZapRecipientKeys(allocations);
-    return allocations.map((alloc, index) => ({ alloc, index, key: keys[index] }));
-  }, [allocations]);
+  const allEntries = useMemo<ZapEntry[]>(
+    () => buildZapSheetEntries(allocations, progress, effectiveSats),
+    [allocations, progress, effectiveSats]
+  );
 
   // An address with a custom record is not here: it stays listed, and Spruce never pays it.
   const invoiceEntries = useMemo(
@@ -592,20 +596,30 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     [abortInvoiceRequest]
   );
 
-  /** Records that this recipient was handed to a wallet, so the return is checked. */
+  /**
+   * Records that this recipient was handed to a wallet, so the return is checked. Null when the
+   * store refused it (it would pass the Zap's amount): then no wallet opens and nothing is copied.
+   */
   const recordHandoff = useCallback(
-    (entry: ZapEntry, invoice?: ZapInvoiceRef): number => {
+    (entry: ZapEntry, invoice?: ZapInvoiceRef): number | null => {
       const handoffId = nextZapHandoffId();
       zapSessionStore.dispatch({
         type: 'handedOff',
         targetKey,
         recipientKey: entry.key,
         handoffId,
+        sats: entry.alloc.sats,
+        zapSats: effectiveSats,
         ...(invoice ? { invoice } : {}),
       });
-      return handoffId;
+      const recorded = selectTargetProgress(zapSessionStore.getState(), targetKey)[entry.key];
+      if (handoffStands(recorded, handoffId)) return handoffId;
+      setErrorMessage(
+        `${entry.alloc.recipient.name}: this payment would pass the Zap's ${formatSats(effectiveSats)} sats, so Spruce did not start it.`
+      );
+      return null;
     },
-    [targetKey]
+    [effectiveSats, targetKey]
   );
 
   const recordHandoffFailed = useCallback(
@@ -676,6 +690,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
         walletUrls.push(buildWalletDeepLink('lightning', invoice.bolt11));
       }
       const handoffId = recordHandoff(entry, invoice);
+      if (handoffId === null) return;
       if (await openFirstUrl(walletUrls)) return;
 
       recordHandoffFailed(entry, handoffId);
@@ -699,8 +714,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
   const handleCopyBolt11Entry = useCallback(
     async (entry: ZapEntry, forceFresh = false) => {
       const invoice = await ensureInvoiceForRecipient(entry, forceFresh);
-      if (!invoice) return;
-      recordHandoff(entry, invoice);
+      if (!invoice || recordHandoff(entry, invoice) === null) return;
       await copyTextSafe(
         invoice.bolt11,
         `Copied BOLT11 (${entry.alloc.recipient.name})`,
@@ -719,7 +733,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
         entry.alloc.sats,
         boostagramJson
       );
-      recordHandoff(entry);
+      if (recordHandoff(entry) === null) return;
       await copyTextSafe(
         info.copyText,
         `Copied Node & Boostagram (${entry.alloc.recipient.name})`,
@@ -806,6 +820,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     copyBoostMessageForKeysend();
 
     const handoffId = recordHandoff(entry);
+    if (handoffId === null) return;
     const walletUrls = keysendOpensZeus
       ? [info.zeusDeepLinkUrl, info.deepLinkUrl]
       : [info.deepLinkUrl];
@@ -908,15 +923,15 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     if (nextIsVerifying) return 'Checking Payment…';
     if (nothingPayable) return NOTHING_PAYABLE_LABEL;
 
+    // One row pays what it pays now: after a split change that can be less than the amount.
+    const onlySats = formatSats(allEntries[0]?.alloc.sats ?? effectiveSats);
     if (totalRecipientsCount === 1 && invoiceEntries.length === 1) {
-      return `Zap ${formatSats(effectiveSats)} sats`;
+      return `Zap ${onlySats} sats`;
     }
 
     if (totalRecipientsCount === 1 && nodeAllocations.length === 1) {
-      if (nextIsCopyOnlyNode) return `Copy Keysend Details (${formatSats(effectiveSats)} sats)`;
-      return keysendOpensZeus
-        ? `Open in Zeus (${formatSats(effectiveSats)} sats)`
-        : `Open Keysend Wallet (${formatSats(effectiveSats)} sats)`;
+      if (nextIsCopyOnlyNode) return `Copy Keysend Details (${onlySats} sats)`;
+      return keysendOpensZeus ? `Open in Zeus (${onlySats} sats)` : `Open Keysend Wallet (${onlySats} sats)`;
     }
 
     if (nextUnpaidEntry) {
@@ -938,6 +953,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
 
     return `Zap ${formatSats(effectiveSats)} sats`;
   }, [
+    allEntries,
     allRecipientsPaid,
     allocations.length,
     effectiveSats,
@@ -1373,6 +1389,8 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                     const isNode = alloc.recipient.type === 'node';
                     const needsCustomRecord = isNode && !canOneTapKeysend(alloc.recipient);
                     const cannotPay = !canZapRecipient(alloc.recipient);
+                    // The split changed after earlier payments: nothing past the Zap's amount.
+                    const nothingLeft = !cannotPay && !recipientProgress && alloc.sats === 0;
                     const isLast = entry.index === allEntries.length - 1;
 
                     return (
@@ -1542,8 +1560,19 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                           </Text>
                         ) : null}
 
+                        {entry.capped && !cannotPay ? (
+                          <Text
+                            style={[
+                              styles.customRecordNote,
+                              { color: theme.colors.text },
+                            ]}
+                          >
+                            {cappedShareNote(alloc.sats, effectiveSats)}
+                          </Text>
+                        ) : null}
+
                         {/* Per-recipient action chips for multi-recipient or node recipients */}
-                        {!cannotPay && (totalRecipientsCount > 1 || isNode || recipientProgress) ? (
+                        {!cannotPay && !nothingLeft && (totalRecipientsCount > 1 || isNode || recipientProgress) ? (
                           <View style={styles.recipientActionsRow}>
                             {awaitingConfirmation ? (
                               <>

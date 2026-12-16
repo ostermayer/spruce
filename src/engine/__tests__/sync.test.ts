@@ -55,6 +55,8 @@ import {
   countsAsUnplayed,
 } from '../library/backlog';
 import { MAX_TIME_AHEAD_MS, normalizeBackupPodcast, restoredPeerSubscribedAt } from '../sync/backupValidation';
+import { refreshedFeedFields } from '../parser/refreshedEpisode';
+import { findEpisodeVideoSources } from '../playback/videoSources';
 import {
   boundedLearnedTime,
   isMembershipNotSaved,
@@ -2470,6 +2472,51 @@ describe('Schema v6, v7 and v8: local queue touch, peer subscribe time and conte
       assert.deepEqual(await stored(db), moved);
       await db.upsertRefreshedEpisodesBatch([makeEpisode({ contentLinks: undefined })]);
       assert.equal(await stored(db), undefined);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('a refresh without the alternate video clears it, in the store merge and in SQLite (final check F6)', async () => {
+    const item = (alternate: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel><title>Show</title>
+    <item>
+      <guid>g1</guid><title>Episode</title>
+      <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" length="1" />
+      <podcast:alternateEnclosure type="video/mp4"><podcast:source uri="${alternate}" /></podcast:alternateEnclosure>
+    </item>
+  </channel>
+</rss>`;
+    const parse = (xml: string) => parsePodcastFeedXml(xml, 'https://feeds.example.com/show.xml').episodes[0];
+    // The publisher replaces its MP4 with a YouTube page; today's parse makes that a content link.
+    const before = parse(item('https://cdn.example.com/ep1.mp4'));
+    const after = parse(item('https://www.youtube.com/watch?v=dQw4w9WgXcQ'));
+    assert.equal(before.alternateMediaUrl, 'https://cdn.example.com/ep1.mp4');
+    assert.equal(after.alternateMediaUrl, undefined);
+
+    const stored = makeEpisode({ ...before, id: 'ep_1', podcastId: 'pod_1', durationMs: 60 * 60_000 });
+    const merged: Episode = { ...stored, ...after, ...refreshedFeedFields(stored, { ...stored, ...after }), id: 'ep_1', podcastId: 'pod_1' };
+    assert.equal(merged.alternateMediaUrl, undefined, 'the store merge drops the old MP4');
+    assert.equal(merged.durationMs, 60 * 60_000, 'and keeps what the refresh lacks');
+
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([stored]);
+      await db.upsertRefreshedEpisodesBatch([merged]);
+      const loaded = (await db.loadAll()).episodes[0];
+      assert.equal(loaded.alternateMediaUrl, undefined);
+      assert.equal(loaded.alternateMediaType, undefined);
+      assert.equal(findEpisodeVideoSources(loaded)[0]?.kind, 'youtube', 'Watch Video opens the new video');
+
+      // The publisher drops the video and changes nothing else: the write is not skipped as unchanged.
+      await db.upsertEpisodesBatch([stored]);
+      const dropped: Episode = { ...stored, ...refreshedFeedFields(stored, { ...stored, alternateMediaUrl: undefined, alternateMediaType: undefined, alternateMimeType: undefined }) };
+      await db.upsertRefreshedEpisodesBatch([dropped]);
+      assert.equal((await db.loadAll()).episodes[0].alternateMediaUrl, undefined);
     } finally {
       sqlite.close();
     }

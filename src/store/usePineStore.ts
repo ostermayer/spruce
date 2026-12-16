@@ -136,6 +136,7 @@ import {
   shouldStopTransfersOnNetworkChange,
   TransferStopReason,
 } from '../engine/downloads/transferPolicy';
+import { refreshedFeedFields } from '../engine/parser/refreshedEpisode';
 import {
   appendQueueEditLog,
   applyQueueEdit,
@@ -5520,9 +5521,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           for (const incoming of res.parsed.episodes) {
             const existing = latestById.get(incoming.id);
             if (existing) {
-              const sourceChanged =
-                existing.mediaUrl !== incoming.mediaUrl ||
-                existing.mediaType !== incoming.mediaType;
               // A rotated token or tracking prefix keeps the download; a real media change
               // never deletes the current, starred or in-progress file and re-queues the rest.
               const downloadPlan = planRefreshedDownload(
@@ -5540,30 +5538,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               }
               const merged: Episode = {
                 ...incoming,
-                pubDate: incoming.pubDate > 0 ? incoming.pubDate : existing.pubDate,
+                ...refreshedFeedFields(existing, incoming),
                 positionMs: existing.positionMs,
-                durationMs:
-                  sourceChanged
-                    ? incoming.durationMs
-                    : existing.durationMs > 0
-                      ? existing.durationMs
-                      : incoming.durationMs,
-                alternateMediaUrl:
-                  incoming.alternateMediaUrl ??
-                  (sourceChanged ? undefined : existing.alternateMediaUrl),
-                alternateMediaType:
-                  incoming.alternateMediaType ??
-                  (sourceChanged ? undefined : existing.alternateMediaType),
-                alternateMimeType:
-                  incoming.alternateMimeType ??
-                  (sourceChanged ? undefined : existing.alternateMimeType),
-                artworkUrl: incoming.artworkUrl || existing.artworkUrl,
                 isPlayed: existing.isPlayed,
                 playedAt: existing.playedAt,
                 isStarred: existing.isStarred,
                 ...refreshedDownloadFields(existing, downloadPlan),
-                chapters:
-                  incoming.chapters.length > 0 ? incoming.chapters : existing.chapters,
                 bookmarks: existing.bookmarks,
                 isArchived: existing.isArchived,
                 updatedAt: existing.updatedAt,

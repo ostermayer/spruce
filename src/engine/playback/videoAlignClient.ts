@@ -30,6 +30,11 @@ export const MAX_CACHED_ALIGN_ENTRIES = 200;
  * again: the server may find the video, or align it once a transcript exists, later.
  */
 export const NEGATIVE_ALIGN_TTL_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long the device keeps an answer that found and aligned a video. A match can be wrong (a
+ * feed fixed later, a better match on the server), so after this the next tap asks again.
+ */
+export const FOUND_ALIGN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SERVER_ITEMS = 80;
 const MAX_CHAPTER_TITLE_CHARS = 160;
 const EPISODE_KEY_RE = /^[a-f0-9]{64}$/;
@@ -218,11 +223,13 @@ export function isCacheableAlignment(result: VideoAlignmentResult): boolean {
   return !result.pending && !result.transientFailure;
 }
 
-/** An alignment is kept; a miss only for `NEGATIVE_ALIGN_TTL_MS` (and never from the future). */
+/**
+ * An alignment is kept for `FOUND_ALIGN_TTL_MS`, a miss (or a video not aligned yet) for
+ * `NEGATIVE_ALIGN_TTL_MS`; never an entry from the future, nor one stored with no time.
+ */
 export function isFreshAlignEntry(entry: CachedVideoAlignmentEntry, now: number): boolean {
-  if (entry.available) return true;
   const age = now - entry.cachedAt;
-  return age >= 0 && age < NEGATIVE_ALIGN_TTL_MS;
+  return age >= 0 && age < (entry.available ? FOUND_ALIGN_TTL_MS : NEGATIVE_ALIGN_TTL_MS);
 }
 
 export function parseStoredShowVideoOffsets(raw: unknown): ShowVideoOffsetsMap {
