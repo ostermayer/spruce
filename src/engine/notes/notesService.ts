@@ -132,7 +132,11 @@ import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
 import { isFinalUnpaidTopup, mayStopPolling } from './pendingTopups';
 import { classifyLookup } from './adTimesMaps';
+import { adAudienceChanged } from './adTimesPolling';
+import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
+import { isArchivePlaybackEpisode } from './archivePlayback';
+import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 
 export * from './notesModel';
 export {
@@ -203,6 +207,26 @@ export function buildCaptureInputFromStoreEpisode(
     username: podcast?.settings.username,
     hasPassword: podcast?.settings.hasPassword,
     isImportedMedia: podcast?.isImportedMedia,
+  };
+}
+
+/**
+ * A library episode as free ad times read it now: its show's Smart Skip mode, its feed's own
+ * GUID (never the local ID that stands in for a missing one elsewhere), and whether it has its
+ * file. Null for an episode gone from the library or a session-only archive stream.
+ */
+export function adTimesEpisodeFor(episodeId: string): (EpisodeCaptureInput & AdTimesEpisode) | null {
+  const st = usePineStore.getState();
+  const episode = st.episodes.find((e) => e.id === episodeId);
+  if (!episode || isArchivePlaybackEpisode(episode)) return null;
+  const podcast = st.podcasts.find((p) => p.id === episode.podcastId);
+  const { smartSkipMode } = resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType);
+  return {
+    ...buildCaptureInputFromStoreEpisode(episode, podcast),
+    episodeId,
+    episodeGuid: episode.guid ?? '',
+    smartSkipMode,
+    hasLocalFile: episode.downloadStatus === 'downloaded',
   };
 }
 
@@ -1191,7 +1215,9 @@ export interface PineNotesStoreState {
    * or as it plays with none; then polls the job while someone is about to hear the episode.
    * Smart Skip off, private feeds and imported media never ask (`adTimesAsk.ts`).
    */
-  askForAdTimes: (input: EpisodeCaptureInput & { smartSkipMode: SmartSkipMode }) => Promise<void>;
+  askForAdTimes: (input: EpisodeCaptureInput & { smartSkipMode: SmartSkipMode; hasLocalFile?: boolean }) => Promise<void>;
+  /** What plays, the queue, a download or a setting changed: stops and starts ad-time polls. */
+  refreshAdTimesAudience: () => void;
   /** Runs ad-time polls that are due; status ticks call it where JS timers sleep. */
   pumpAdTimesPolling: () => void;
   /** The app went to the background: stops every ad-time poll but the playing episode's. */
@@ -1439,7 +1465,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     });
   };
 
-  const adTimes = createAdTimesStore(get, (patch) => set(patch));
+  const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor);
 
   /** A ready note's ad times, kept for its episode with the length the server measured on its cut. */
   const putNoteAdTimes = async (saved: EpisodeNote): Promise<void> => {
@@ -1467,9 +1493,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     const { update } = reading;
     if (reading.job === 'pending') {
       const adSegments = update ? await adTimes.put(update) : [];
-      if (ctx.episodeId) adTimes.service.watch(ctx.episodeKey, ctx.episodeId);
+      if (ctx.episodeId) adTimes.service.watch(ctx.episodeKey, ctx.episodeId, reading.retryAfterSec);
       return { hit: true, adSegments };
     }
+    // An exact match is final and fits this file alone (`lookupUpdate` gives a partial no hash).
     if (update?.audioHash) {
       adLookupMissTimestampByKey.delete(ctx.attemptKey);
       return { hit: true, adSegments: await adTimes.put(update, res.updatedAt) };
@@ -1789,6 +1816,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async initializeNotes() {
       watchNetworkRecovery();
+      watchAdTimesAudience();
       if (get().initialized) return;
       if (!initNotesPromise) {
         initNotesPromise = (async () => {
@@ -2512,6 +2540,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     resumeAdTimesPolling() {
       adTimes.service.resume();
+    },
+
+    refreshAdTimesAudience() {
+      adTimes.service.refresh();
     },
 
     async onEpisodeDownloaded(input, options) {
@@ -3369,6 +3401,30 @@ usePineNotesStore.subscribe((next, prev) => {
   if (next.archivedEpisodes === prev.archivedEpisodes || next.archivedEpisodes.length === 0) return;
   usePineStore.getState().archiveListChanged(next.archivedEpisodes.map((item) => item.episodeKey));
 });
+
+let adTimesAudienceWatched = false;
+
+/**
+ * The one hook that starts and stops ad-time polls: any player-store change that can move the
+ * audience (play, pause, Play Next and queue edits, a stream switching to its file, a clip, a
+ * download, Smart Skip or a show's privacy). Wired by `initializeNotes`, as below.
+ */
+function watchAdTimesAudience(): void {
+  if (adTimesAudienceWatched) return;
+  adTimesAudienceWatched = true;
+  const snapshot = (st: ReturnType<typeof usePineStore.getState>) => ({
+    currentEpisodeId: st.playback.currentEpisodeId,
+    isPlaying: st.playback.isPlaying,
+    queueEpisodeIds: st.playback.queueEpisodeIds,
+    episodes: st.episodes,
+    podcasts: st.podcasts,
+    settings: st.settings,
+    playlists: st.playlists,
+  });
+  usePineStore.subscribe((next, prev) => {
+    if (adAudienceChanged(snapshot(prev), snapshot(next))) usePineNotesStore.getState().refreshAdTimesAudience();
+  });
+}
 
 let networkRecoveryWatched = false;
 

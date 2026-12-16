@@ -42,6 +42,65 @@ export function isAdPollAudience(a: AdPollAudienceInput): boolean {
   return plays || a.downloading || a.nextEpisodeId === a.episodeId;
 }
 
+/** The player and library now, as the audience rule reads them for a set of episodes. */
+export interface AdPollView {
+  currentEpisodeId?: string | null;
+  isPlaying: boolean;
+  nextEpisodeId?: string | null;
+  appInBackground: boolean;
+  /**
+   * The episode as it is now: whether it may be asked for at all (Smart Skip on, public,
+   * subscribed: `planAdTimesAsk`) and whether it downloads. Null when it is gone.
+   */
+  episode(episodeId: string): { eligible: boolean; downloading: boolean } | null;
+}
+
+/** Whether someone is about to hear one of these episodes now, each read as it is now. */
+export function anyAdPollAudience(episodeIds: ReadonlySet<string>, view: AdPollView): boolean {
+  for (const episodeId of episodeIds) {
+    const episode = view.episode(episodeId);
+    if (!episode) continue;
+    const heard = isAdPollAudience({
+      episodeId,
+      currentEpisodeId: view.currentEpisodeId,
+      isPlaying: view.isPlaying,
+      downloading: episode.downloading,
+      nextEpisodeId: view.nextEpisodeId,
+      appInBackground: view.appInBackground,
+      smartSkipOn: episode.eligible,
+    });
+    if (heard) return true;
+  }
+  return false;
+}
+
+/** The player store's parts the audience depends on. */
+export interface AdAudienceSnapshot {
+  currentEpisodeId: string | null;
+  isPlaying: boolean;
+  queueEpisodeIds: readonly string[];
+  episodes: readonly unknown[];
+  podcasts: readonly unknown[];
+  settings: unknown;
+  playlists: readonly unknown[];
+}
+
+/**
+ * Whether a store change can move the audience: what plays, play or pause, the queue (Play
+ * Next, edits), a download, Smart Skip or a show's privacy. The store replaces what changed.
+ */
+export function adAudienceChanged(prev: AdAudienceSnapshot, next: AdAudienceSnapshot): boolean {
+  return (
+    prev.currentEpisodeId !== next.currentEpisodeId ||
+    prev.isPlaying !== next.isPlaying ||
+    prev.queueEpisodeIds !== next.queueEpisodeIds ||
+    prev.episodes !== next.episodes ||
+    prev.podcasts !== next.podcasts ||
+    prev.settings !== next.settings ||
+    prev.playlists !== next.playlists
+  );
+}
+
 /**
  * What one poll found. A final, an unavailable job or a job gone (a restart lost it) ends the
  * poller; the rest poll again, no sooner than the server's wait. `apply` puts its ad times in

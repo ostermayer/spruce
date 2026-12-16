@@ -5794,6 +5794,64 @@ describe('free ad times for every download: the notes store (phase B)', () => {
     }
   });
 
+  it('never sends a GUID made from the audio link (Astra F1)', async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve(() => ({ status: 202, body: { status: 'pending', partial: false } }));
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).askForAdTimes({ ...input, episodeGuid: `${sample.mediaUrl}?listener_id=42`, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.includes('/ad-timestamps/')).length, 0);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it('holds the next ask for a partial audio-hash answer that says no job runs (Neon F2, Carbon F3)', async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve((url) =>
+      url.endsWith('/ad-timestamps/lookup')
+        ? {
+            status: 200,
+            body: { hit: true, matchType: 'audioHash', partial: true, adSegments: [PARTIAL_AD], status: 'unavailable', reason: 'capped', retryAfterSec: 300 },
+          }
+        : { status: 202, body: { status: 'pending', partial: false } }
+    );
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode({ ...input, audioHash: 'e'.repeat(64) });
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length, 0);
+      const exact = (h.notesService.usePineNotesStore.getState() as unknown as { exactAdSegmentsByAudioHash: Record<string, unknown> })
+        .exactAdSegmentsByAudioHash;
+      assert.equal(exact['e'.repeat(64)], undefined);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it("asks for a stream though the episode's old file had an exact match (Astra F21)", async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve((url) =>
+      url.endsWith('/ad-timestamps/lookup')
+        ? { status: 200, body: { hit: true, matchType: 'audioHash', adSegments: [PARTIAL_AD] } }
+        : { status: 202, body: { status: 'pending', partial: false } }
+    );
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode({ ...input, audioHash: 'e'.repeat(64) });
+      const requests = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length;
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto', hasLocalFile: true });
+      assert.equal(requests(), 0);
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto', hasLocalFile: false });
+      assert.equal(requests(), 1);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
   it("asks no sooner than the time an unavailable lookup gives (Neon F7, Carbon F7)", async () => {
     const h = createNotesRuntimeHarness();
     const server = serve((url) =>

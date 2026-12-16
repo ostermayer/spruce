@@ -67,6 +67,7 @@ import {
 import { walletEpoch } from '../engine/notes/walletEpoch';
 import { restoredCopyArchiveKey } from '../engine/notes/archiveIdentity';
 import {
+  adTimesEpisodeFor,
   buildCaptureInputFromStoreEpisode,
   loadPersistedCreditKey,
   normalizeCreditKey,
@@ -2862,21 +2863,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
   /**
    * Asks the server to find an episode's ads, free, so they are ready when it plays (a download
-   * queued or started, a play with none). The notes service sends nothing for Smart Skip off,
-   * a private feed or imported media, and asks once per episode.
+   * started, a play with none). The notes service reads the episode as it is now and sends
+   * nothing for Smart Skip off, a private feed, imported media or a GUID the app made up.
    */
   const askForEpisodeAdTimes = (episodeId: string) => {
-    const st = get();
-    const episode = st.episodes.find((e) => e.id === episodeId);
-    if (!episode || isArchivePlaybackEpisode(episode)) return;
-    // Without the feed's own GUID the capture key uses the local ID, which the server cannot verify.
-    if (!episode.guid?.trim()) return;
-    const podcast = st.podcasts.find((p) => p.id === episode.podcastId);
-    const { smartSkipMode } = resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType);
-    usePineNotesStore
-      .getState()
-      .askForAdTimes({ ...buildCaptureInputFromStoreEpisode(episode, podcast), smartSkipMode })
-      .catch(() => {});
+    const episode = adTimesEpisodeFor(episodeId);
+    if (episode) usePineNotesStore.getState().askForAdTimes(episode).catch(() => {});
   };
 
   /**
@@ -4254,9 +4246,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         },
       }));
     }
-    // Playback started (in the app, or from the lock screen, CarPlay or headphones): now that the
-    // store says it plays, the episode's pending ad job, and its next episode's, are polled again.
-    if (isPlayingChanged && status.isPlaying) usePineNotesStore.getState().resumeAdTimesPolling();
 
     // 3a. If streaming a public episode hits a playback error (e.g., dead CDN 404/410),
     // automatically fall back once per generation to the user's Archived MP3 if available!
@@ -8477,7 +8466,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           clipEndMs: resumeClipEndMs(s.playback.clipEndMs, targetResumePosMs),
         },
       }));
-      usePineNotesStore.getState().resumeAdTimesPolling();
     },
 
     pausePlayback: () => {

@@ -7,10 +7,10 @@
 
 import { AppState } from 'react-native';
 import { nextEpisodeIdToPlay, usePineStore } from '../../store/usePineStore';
-import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 import { AdTimesMaps, AdTimesUpdate, holdsEpisodeAdTimes, holdsFinalAdTimes, planAdTimesUpdate, withAdTimes } from './adTimesMaps';
-import { isAdPollAudience } from './adTimesPolling';
-import { AdTimesService, createAdTimesService } from './adTimesService';
+import { planAdTimesAsk } from './adTimesAsk';
+import { anyAdPollAudience } from './adTimesPolling';
+import { AdTimesEpisode, AdTimesService, createAdTimesService } from './adTimesService';
 import {
   EpisodeNote,
   isValidAudioHash,
@@ -35,28 +35,24 @@ export interface AdTimesStore {
   holdsPartial(episodeKey: string): boolean;
 }
 
-/** Whether someone is about to hear one of these episodes now, as the player store says. */
-function isAudienceNow(episodeIds: ReadonlySet<string>): boolean {
+/** Resolves a library episode as it is now (settings, privacy, subscription), or null when it is gone. */
+export type ResolveAdTimesEpisode = (episodeId: string) => AdTimesEpisode | null;
+
+/** Whether someone is about to hear one of these episodes now, each read as it is now. */
+function isAudienceNow(episodeIds: ReadonlySet<string>, resolve: ResolveAdTimesEpisode): boolean {
   const st = usePineStore.getState();
-  const appInBackground = AppState.currentState === 'background';
-  const nextEpisodeId = nextEpisodeIdToPlay();
-  for (const episodeId of episodeIds) {
-    const episode = st.episodes.find((e) => e.id === episodeId);
-    if (!episode) continue;
-    const podcast = st.podcasts.find((p) => p.id === episode.podcastId);
-    const rules = resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType);
-    const heard = isAdPollAudience({
-      episodeId,
-      currentEpisodeId: st.playback.currentEpisodeId,
-      isPlaying: st.playback.isPlaying,
-      downloading: episode.downloadStatus === 'downloading',
-      nextEpisodeId,
-      appInBackground,
-      smartSkipOn: rules.smartSkipMode !== 'off',
-    });
-    if (heard) return true;
-  }
-  return false;
+  return anyAdPollAudience(episodeIds, {
+    currentEpisodeId: st.playback.currentEpisodeId,
+    isPlaying: st.playback.isPlaying,
+    nextEpisodeId: nextEpisodeIdToPlay(),
+    appInBackground: AppState.currentState === 'background',
+    episode: (episodeId) => {
+      const episode = resolve(episodeId);
+      if (!episode) return null;
+      const downloading = st.episodes.find((e) => e.id === episodeId)?.downloadStatus === 'downloading';
+      return { eligible: planAdTimesAsk(episode).ask, downloading };
+    },
+  });
 }
 
 function normalized(update: AdTimesUpdate): AdTimesUpdate {
@@ -76,7 +72,11 @@ async function saveFinal(u: AdTimesUpdate, updatedAt?: number): Promise<void> {
   await saved.catch(() => {});
 }
 
-export function createAdTimesStore(get: () => AdTimesStoreState, set: (patch: Partial<AdTimesMaps>) => void): AdTimesStore {
+export function createAdTimesStore(
+  get: () => AdTimesStoreState,
+  set: (patch: Partial<AdTimesMaps>) => void,
+  resolve: ResolveAdTimesEpisode
+): AdTimesStore {
   const partialKeys = new Set<string>();
   /** Episodes with a final this session, an ad-free one too (it keeps nothing in the maps). */
   const finalKeys = new Set<string>();
@@ -110,12 +110,13 @@ export function createAdTimesStore(get: () => AdTimesStoreState, set: (patch: Pa
     return patch ? u.adSegments : [];
   };
 
-  const holdsFinal = (episodeKey: string): boolean => {
+  const holdsFinal = (episodeKey: string, episode: AdTimesEpisode): boolean => {
     const s = get();
     const note = s.notesByKey[episodeKey];
     return holdsFinalAdTimes(s, {
       episodeKey,
       audioHash: s.episodeAudioHashByKey[episodeKey],
+      hasLocalFile: Boolean(episode.hasLocalFile),
       heldPartial: partialKeys.has(episodeKey),
       finalSeen: finalKeys.has(episodeKey),
       noteHasAdTimes: Boolean(note?.adSegments?.length || note?.possibleAdSegments?.length),
@@ -129,11 +130,12 @@ export function createAdTimesStore(get: () => AdTimesStoreState, set: (patch: Pa
     request: (payload) => requestAdTimestampsApi({ payload }),
     // A free job's ad times are the episode's, never an exact match: polled by the key alone.
     lookup: async (episodeKey) => ({ result: await lookupAdTimestampsApi({ episodeKey }) }),
+    resolve,
     holdsFinal,
     apply: (update) => {
       void put(update);
     },
-    isAudience: isAudienceNow,
+    isAudience: (episodeIds) => isAudienceNow(episodeIds, resolve),
   });
 
   return { service, put, holdsPartial: (episodeKey) => partialKeys.has(episodeKey) };

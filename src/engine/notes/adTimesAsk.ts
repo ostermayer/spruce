@@ -20,8 +20,15 @@ import {
 
 /** After an ask that failed in transit (offline, a 5xx), it is asked again after this. */
 export const AD_ASK_ERROR_RETRY_MS = 60_000;
-/** Asks again after a failure in transit, or for a job that vanished, at most this many times in a row. */
-export const AD_ASK_MAX_RETRIES = 3;
+/**
+ * Asks per episode and session at most, whatever their cause (a trigger, a retry, a job that
+ * vanished). A rate limit or a busy server only says when to come back: those never count.
+ */
+export const AD_ASK_MAX_PER_EPISODE = 4;
+/** A busy server's wait when it names none (it sends 5 s for feed checks, 30 s for a full queue). */
+export const AD_ASK_BUSY_WAIT_MS = 30_000;
+/** The server's code for a busy feed check or job queue. */
+const BUSY_SERVER_CODE = 'AD_JOBS_BUSY';
 /** The server keeps a failed episode's answer for a day, so asking sooner changes nothing. */
 export const AD_ASK_FAILED_HOLD_MS = 24 * 60 * 60_000;
 /** A feed check that failed (the server forgets it after 10 minutes), or a reason this build does not know. */
@@ -45,11 +52,31 @@ export interface AdTimesAskInput {
   isImportedMedia?: boolean;
 }
 
-export type AdTimesAskBlock = 'smart_skip_off' | 'private' | 'not_web' | 'no_feed_identity' | 'key_mismatch';
+export type AdTimesAskBlock = 'smart_skip_off' | 'private' | 'not_web' | 'no_feed_identity' | 'derived_guid' | 'key_mismatch';
 
 export type AdTimesAskPlan =
   | { ask: true; episodeKey: string; payload: AdTimesRequestPayload }
   | { ask: false; reason: AdTimesAskBlock };
+
+/** `stableId('guid', …)` in feedParser: the GUID of an item with no GUID, link or one audio path. */
+const MADE_UP_GUID_RE = /^guid_[0-9a-z]{14}$/;
+/** An address of an audio or video file. */
+const MEDIA_FILE_RE = /\.(mp3|m4a|m4b|mp4|m4v|aac|ogg|oga|opus|wav|flac|mov|webm)$/i;
+
+const withoutQuery = (url: string): string => url.split('#')[0].split('?')[0];
+
+/**
+ * A GUID the app made for an item that has none (feedParser's `deriveFallbackGuid`), or one
+ * that is an audio address: never sent, since an audio address can carry the listener's own
+ * query. Episodes keep no record of where a GUID came from, so this goes by its shape; an
+ * item link the parser used in its place reads as the feed's own (a public page).
+ */
+export function isDerivedGuid(guid: string, mediaUrl: string): boolean {
+  if (MADE_UP_GUID_RE.test(guid)) return true;
+  const path = withoutQuery(guid);
+  if (path === withoutQuery(mediaUrl.trim())) return true;
+  return isWebUrl(guid) && MEDIA_FILE_RE.test(path);
+}
 
 /**
  * Whether an episode may be sent at all, and the exact body. A private feed (the Notes rule,
@@ -62,10 +89,12 @@ export function planAdTimesAsk(input: AdTimesAskInput): AdTimesAskPlan {
   if (input.smartSkipMode === 'off') return { ask: false, reason: 'smart_skip_off' };
   if (isPrivateEpisodeForNotes(input)) return { ask: false, reason: 'private' };
   if (!isWebUrl(input.mediaUrl?.trim() ?? '')) return { ask: false, reason: 'not_web' };
-  // A feed that is no web address is private already (`isPrivateEpisodeForNotes`).
-  const feedUrl = input.feedUrl?.trim() ?? '';
+  // A feed that is no web address is private already (`isPrivateEpisodeForNotes`). Its
+  // fragment never reaches the server when the feed is fetched, so it is not sent either.
+  const feedUrl = (input.feedUrl ?? '').split('#')[0].trim();
   const guid = input.episodeGuid?.trim() ?? '';
   if (!guid) return { ask: false, reason: 'no_feed_identity' };
+  if (isDerivedGuid(guid, input.mediaUrl ?? '')) return { ask: false, reason: 'derived_guid' };
   const episodeKey = computeEpisodeKey({ feedUrl, guid });
   if (episodeKey !== captureEpisodeKey(input)) return { ask: false, reason: 'key_mismatch' };
   return { ask: true, episodeKey, payload: { episodeKey, feedUrl, guid } };
@@ -116,12 +145,14 @@ export function recordForAdTimesAnswer(answer: AdTimesRequestAnswer, nowMs: numb
 
 /**
  * After a failed ask: the episode's record (null: free to ask), a hold on every new ask when
- * the server asks for one, and when to ask for this episode again unprompted.
+ * the server asks for one, when to ask for this episode again unprompted, and whether the
+ * server only said when to come back (a rate limit, busy): such an ask never counts.
  */
 export interface AdAskFailure {
   record: AdAskRecord | null;
   holdAllUntilMs?: number;
   retryAtMs?: number;
+  comeBackLater?: boolean;
 }
 
 function waitMs(err: NotesApiError, fallbackMs: number): number {
@@ -132,7 +163,10 @@ export function recordForAdTimesError(err: unknown, nowMs: number): AdAskFailure
   if (err instanceof NotesApiError && err.code === 'RATE_LIMITED') {
     // Only new asks wait, and only for the server's wait; then this episode is asked again.
     const untilMs = nowMs + waitMs(err, AD_ASK_RATE_LIMIT_HOLD_MS);
-    return { record: null, holdAllUntilMs: untilMs, retryAtMs: untilMs };
+    return { record: null, holdAllUntilMs: untilMs, retryAtMs: untilMs, comeBackLater: true };
+  }
+  if (err instanceof NotesApiError && err.serverCode === BUSY_SERVER_CODE) {
+    return { record: null, retryAtMs: nowMs + waitMs(err, AD_ASK_BUSY_WAIT_MS), comeBackLater: true };
   }
   if (err instanceof NotesApiError && err.statusCode !== undefined && ROUTE_MISSING_STATUSES.has(err.statusCode)) {
     const untilMs = nowMs + AD_ASK_ROUTE_MISSING_HOLD_MS;

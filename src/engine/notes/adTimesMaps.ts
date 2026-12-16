@@ -53,15 +53,23 @@ export function holdsEpisodeAdTimes(maps: AdTimesMaps, episodeKey: string): bool
 /**
  * Whether final ad times for the episode are already on the device, so there is nothing to
  * ask for: its own final entry, a final seen this session (an ad-free one keeps nothing in the
- * maps), an exact match for its file, or a note's ad times.
+ * maps), an exact match for its downloaded file while it has that file (a stream of the
+ * episode cannot use it), or a note's ad times.
  */
 export function holdsFinalAdTimes(
   maps: AdTimesMaps,
-  q: { episodeKey: string; audioHash?: string; heldPartial: boolean; finalSeen: boolean; noteHasAdTimes: boolean }
+  q: {
+    episodeKey: string;
+    audioHash?: string;
+    hasLocalFile: boolean;
+    heldPartial: boolean;
+    finalSeen: boolean;
+    noteHasAdTimes: boolean;
+  }
 ): boolean {
   if (q.finalSeen) return true;
   if (!q.heldPartial && holdsEpisodeAdTimes(maps, q.episodeKey)) return true;
-  if (q.audioHash && has(maps.exactAdSegmentsByAudioHash, q.audioHash)) return true;
+  if (q.hasLocalFile && q.audioHash && has(maps.exactAdSegmentsByAudioHash, q.audioHash)) return true;
   return q.noteHasAdTimes;
 }
 
@@ -122,7 +130,8 @@ export function withAdTimes(maps: AdTimesMaps, u: AdTimesUpdate, heldPartial: bo
 
 /**
  * A lookup's answer as an update, or null for a miss. A final needs the match the store keys
- * by (an exact match only with the hash it sent); a partial without a match is the episode's.
+ * by (an exact match only with the hash it sent); a partial is always the episode's, never an
+ * exact match, whatever match it names.
  */
 export function lookupUpdate(
   episodeKey: string,
@@ -136,7 +145,7 @@ export function lookupUpdate(
   if (!exact && result.matchType !== 'episodeKey' && !partial) return null;
   return {
     episodeKey,
-    ...(exact ? { audioHash: sentAudioHash } : {}),
+    ...(exact && !partial ? { audioHash: sentAudioHash } : {}),
     adSegments: result.adSegments,
     possibleAdSegments: result.possibleAdSegments ?? [],
     ...(result.durationSec !== undefined ? { durationSec: result.durationSec } : {}),

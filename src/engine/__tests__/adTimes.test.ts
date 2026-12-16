@@ -7,7 +7,7 @@ import { captureEpisodeKey } from '../notes/archiveIdentity';
 import {
   AD_ASK_ERROR_RETRY_MS,
   AD_ASK_FAILED_HOLD_MS,
-  AD_ASK_MAX_RETRIES,
+  AD_ASK_MAX_PER_EPISODE,
   AD_ASK_RATE_LIMIT_HOLD_MS,
   AD_ASK_RECHECK_HOLD_MS,
   AD_ASK_ROUTE_MISSING_HOLD_MS,
@@ -33,6 +33,8 @@ import {
   AdPollOutcome,
   AdTimesPollers,
   adPollDelayMs,
+  adAudienceChanged,
+  anyAdPollAudience,
   isAdPollAudience,
 } from '../notes/adTimesPolling';
 import { AdTimesEpisode, AdTimesServiceDeps, createAdTimesService } from '../notes/adTimesService';
@@ -285,6 +287,36 @@ describe('when to ask for ad times', () => {
     }
   });
 
+  it('never sends a GUID the app made up for an item without one, which can carry the audio link', () => {
+    const derived = [
+      'guid_0a1b2c3d4e5f6g',
+      MEDIA,
+      `${MEDIA}?listener_id=42`,
+      'https://cdn.example.com/other/ep201-old.mp3',
+      'https://cdn.example.com/download.php?id=1&listener_id=42'.replace('download.php', 'coin-stories/ep201.mp3'),
+    ];
+    for (const episodeGuid of derived) {
+      assert.deepEqual(planAdTimesAsk(publicEpisode({ episodeGuid })), { ask: false, reason: 'derived_guid' }, episodeGuid);
+    }
+    // An audio address with no file extension: the same path is the same address.
+    const script = 'https://cdn.example.com/download.php?id=201';
+    assert.deepEqual(planAdTimesAsk(publicEpisode({ mediaUrl: script, episodeGuid: `${script}&listener_id=42` })), {
+      ask: false,
+      reason: 'derived_guid',
+    });
+    // A feed's own GUID: a tag, an opaque id, a permalink (WordPress keeps a query in it).
+    for (const episodeGuid of ['tag:example.com,2026:201', 'a1b2c3', 'https://coinstories.example.com/?p=201', 'https://coinstories.example.com/episodes/201']) {
+      assert.equal(planAdTimesAsk(publicEpisode({ episodeGuid })).ask, true, episodeGuid);
+    }
+  });
+
+  it('drops the fragment of the feed address it sends', () => {
+    const plan = planAdTimesAsk(publicEpisode({ feedUrl: `${FEED}#listener=42` }));
+    assert.ok(plan.ask);
+    assert.equal(plan.payload.feedUrl, FEED);
+    assert.equal(plan.episodeKey, KEY);
+  });
+
   it("never sends the audio link or a length, which can carry the listener's own cut", () => {
     const plan = planAdTimesAsk({ ...publicEpisode({ mediaUrl: `${MEDIA}?listener_id=client-42` }), durationSec: 3678 } as AdTimesEpisode);
     assert.ok(plan.ask);
@@ -332,7 +364,10 @@ describe('when to ask for ad times', () => {
 
   it("holds new asks for a rate limit's wait and retries the episode then; a missing route holds all, a refusal only this one", () => {
     const limited = recordForAdTimesError(new NotesApiError('RATE_LIMITED', 'x', { statusCode: 429, retryAfterSec: 120 }), START_MS);
-    assert.deepEqual(limited, { record: null, holdAllUntilMs: START_MS + 120_000, retryAtMs: START_MS + 120_000 });
+    assert.deepEqual(limited, { record: null, holdAllUntilMs: START_MS + 120_000, retryAtMs: START_MS + 120_000, comeBackLater: true });
+    // A busy server holds only this episode, for its wait (30 s when it names none).
+    const busy = recordForAdTimesError(new NotesApiError('SERVER_ERROR', 'x', { statusCode: 503, serverCode: 'AD_JOBS_BUSY' }), START_MS);
+    assert.deepEqual(busy, { record: null, retryAtMs: START_MS + 30_000, comeBackLater: true });
     const limitedNoWait = recordForAdTimesError(new NotesApiError('RATE_LIMITED', 'x', { statusCode: 429 }), START_MS);
     assert.equal(limitedNoWait.holdAllUntilMs, START_MS + AD_ASK_RATE_LIMIT_HOLD_MS);
     for (const statusCode of [404, 405, 501]) {
@@ -384,6 +419,53 @@ describe('when to poll for ad times', () => {
     assert.equal(isAdPollAudience({ ...base, appInBackground: true, currentEpisodeId: 'ep-1', isPlaying: false }), false);
     assert.equal(isAdPollAudience({ ...base, appInBackground: true, downloading: true }), false);
     assert.equal(isAdPollAudience({ ...base, appInBackground: true, nextEpisodeId: 'ep-1' }), false);
+  });
+});
+
+describe('who is about to hear an episode, as the player says now', () => {
+  const view = (overrides: Partial<Parameters<typeof anyAdPollAudience>[1]> = {}) => ({
+    currentEpisodeId: 'ep-1',
+    isPlaying: true,
+    nextEpisodeId: 'ep-2',
+    appInBackground: false,
+    episode: (id: string) => (id === 'gone' ? null : { eligible: true, downloading: id === 'ep-3' }),
+    ...overrides,
+  });
+
+  it('reads each episode as it is now: gone, or no longer eligible, it is not polled', () => {
+    assert.equal(anyAdPollAudience(new Set(['ep-1']), view()), true);
+    assert.equal(anyAdPollAudience(new Set(['ep-2']), view()), true);
+    assert.equal(anyAdPollAudience(new Set(['ep-3']), view()), true);
+    assert.equal(anyAdPollAudience(new Set(['ep-4']), view()), false);
+    assert.equal(anyAdPollAudience(new Set(['gone', 'ep-4']), view()), false);
+    assert.equal(anyAdPollAudience(new Set(['ep-4', 'ep-1']), view()), true);
+    // Smart Skip turned off, the show made private: no longer eligible.
+    const ineligible = view({ episode: () => ({ eligible: false, downloading: true }) });
+    assert.equal(anyAdPollAudience(new Set(['ep-1']), ineligible), false);
+  });
+
+  it('notices every change that can move the audience', () => {
+    const base = {
+      currentEpisodeId: 'ep-1',
+      isPlaying: true,
+      queueEpisodeIds: ['ep-1', 'ep-2'],
+      episodes: [],
+      podcasts: [],
+      settings: {},
+      playlists: [],
+    };
+    assert.equal(adAudienceChanged(base, { ...base }), false);
+    for (const change of [
+      { currentEpisodeId: 'ep-2' },
+      { isPlaying: false },
+      { queueEpisodeIds: ['ep-1', 'ep-3'] },
+      { episodes: [] },
+      { podcasts: [] },
+      { settings: {} },
+      { playlists: [] },
+    ]) {
+      assert.equal(adAudienceChanged(base, { ...base, ...change }), true, Object.keys(change)[0]);
+    }
   });
 });
 
@@ -585,7 +667,7 @@ describe('what Smart Skip keeps of an answer', () => {
   });
 
   it('knows final ad times are on the device, but not a partial', () => {
-    const q = { episodeKey: KEY, heldPartial: false, finalSeen: false, noteHasAdTimes: false };
+    const q = { episodeKey: KEY, heldPartial: false, finalSeen: false, noteHasAdTimes: false, hasLocalFile: true };
     const withEntry = { ...emptyMaps(), adSegmentsByKey: { [KEY]: [ad(1, 60)] } };
     assert.equal(holdsFinalAdTimes(emptyMaps(), q), false);
     assert.equal(holdsFinalAdTimes(withEntry, q), true);
@@ -594,6 +676,19 @@ describe('what Smart Skip keeps of an answer', () => {
     assert.equal(holdsFinalAdTimes(emptyMaps(), { ...q, noteHasAdTimes: true }), true);
     // An ad-free final keeps nothing in the maps, yet it is final.
     assert.equal(holdsFinalAdTimes(emptyMaps(), { ...q, finalSeen: true }), true);
+    // A file's exact match says nothing of a stream of the episode (the download is gone).
+    assert.equal(
+      holdsFinalAdTimes({ ...emptyMaps(), exactAdSegmentsByAudioHash: { [AUDIO_HASH]: [] } }, { ...q, audioHash: AUDIO_HASH, hasLocalFile: false }),
+      false
+    );
+  });
+
+  it('never takes a partial audio-hash match for an exact final', () => {
+    const partialExact: AdTimestampsLookupResult = { hit: true, matchType: 'audioHash', partial: true, adSegments: [ad(1, 60)] };
+    const update = lookupUpdate(KEY, partialExact, AUDIO_HASH);
+    assert.equal(update?.partial, true);
+    assert.equal(update?.audioHash, undefined);
+    assert.equal(classifyLookup(KEY, { ...partialExact, unavailable: true, unavailableReason: 'capped' }, AUDIO_HASH).update?.audioHash, undefined);
   });
 
   it('reads what a lookup says about the job, the status first', () => {
@@ -693,6 +788,11 @@ function serviceHarness(options: {
   const lookups: number[] = [];
   const applied: AdTimesUpdate[] = [];
   const audience = new Set<string>(['ep-201']);
+  /** The library as it is now: what a retry reads. */
+  const library = new Map<string, AdTimesEpisode | null>([
+    ['ep-201', publicEpisode()],
+    ['ep-202', publicEpisode({ episodeId: 'ep-202', episodeGuid: 'coin-stories-ep-202' })],
+  ]);
   let holdsFinal = options.holdsFinal ?? false;
   const answers = options.answers ?? [];
   const lookupAnswers = options.lookups ?? [];
@@ -713,6 +813,7 @@ function serviceHarness(options: {
       if (next instanceof Error) throw next;
       return { result: next };
     },
+    resolve: (episodeId) => library.get(episodeId) ?? null,
     holdsFinal: () => holdsFinal,
     apply: (u) => {
       applied.push(u);
@@ -721,7 +822,7 @@ function serviceHarness(options: {
     },
     isAudience: (ids) => [...ids].some((id) => audience.has(id)),
   };
-  return { clock, service: createAdTimesService(deps), requests, lookups, applied, audience };
+  return { clock, service: createAdTimesService(deps), requests, lookups, applied, audience, library };
 }
 
 describe('the ad times service', () => {
@@ -823,24 +924,119 @@ describe('the ad times service', () => {
     assert.deepEqual(h.requests.map((r) => r.guid).sort(), [GUID, GUID, 'coin-stories-ep-202']);
   });
 
-  it('asks again after every rate limit, however many come in a row', async () => {
+  it('asks again after a rate limit without using up the retries for failures in transit', async () => {
     const limited = () => new NotesApiError('RATE_LIMITED', 'x', { statusCode: 429, retryAfterSec: 30 });
-    const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_RETRIES + 2 }, limited) });
+    const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_PER_EPISODE + 1 }, limited) });
     await h.service.ask(publicEpisode());
     await h.clock.advance(10 * 60_000);
-    assert.equal(h.requests.length, AD_ASK_MAX_RETRIES + 3);
+    // Each rate limit only says when: none counts against the episode's asks.
+    assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE + 2);
+    assert.equal(h.service.isPolling(KEY), true);
   });
 
-  it('counts retries afresh after an answer', async () => {
-    const offline = () => new NotesApiError('NETWORK', 'offline');
-    const h = serviceHarness({
-      answers: [...Array.from({ length: AD_ASK_MAX_RETRIES }, offline), { status: 'pending', partial: false, adSegments: [], possibleAdSegments: [] }],
-      lookups: [{ hit: false, adSegments: [] }],
-    });
+  it('asks for one episode at most a few times a session, whatever the cause', async () => {
+    assert.equal(AD_ASK_MAX_PER_EPISODE, 4);
+    const gone: AdTimestampsLookupResult = { hit: false, adSegments: [] };
+    const h = serviceHarness({ lookups: Array.from({ length: 20 }, () => gone) });
     await h.service.ask(publicEpisode());
-    await h.clock.advance(10 * 60_000);
-    // Three failures, the pending answer, then the job gone: asked once more.
-    assert.equal(h.requests.length, AD_ASK_MAX_RETRIES + 2);
+    await h.clock.advance(60 * 60_000);
+    assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE);
+  });
+
+  it('waits out a busy server by its wait, without using up the retries for failures in transit', async () => {
+    const busy = () => new NotesApiError('SERVER_ERROR', 'busy', { statusCode: 503, retryAfterSec: 5, serverCode: 'AD_JOBS_BUSY' });
+    const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_PER_EPISODE + 1 }, busy) });
+    await h.service.ask(publicEpisode());
+    const busyAsks = AD_ASK_MAX_PER_EPISODE + 1;
+    await h.clock.advance(5_000 * busyAsks - 1);
+    assert.equal(h.requests.length, busyAsks);
+    await h.clock.advance(1);
+    assert.equal(h.requests.length, busyAsks + 1);
+    assert.equal(h.service.isPolling(KEY), true);
+  });
+
+  it('reads the episode as it is now before a retry, and drops it when it may no longer ask', async () => {
+    const offline = () => new NotesApiError('NETWORK', 'offline');
+    const states: [string, AdTimesEpisode | null][] = [
+      ['Smart Skip off', publicEpisode({ smartSkipMode: 'off' })],
+      ['private', publicEpisode({ hasPassword: true })],
+      ['unsubscribed', null],
+    ];
+    for (const [label, now] of states) {
+      const h = serviceHarness({ answers: [offline()] });
+      await h.service.ask(publicEpisode());
+      h.library.set('ep-201', now);
+      await h.clock.advance(5 * 60_000);
+      assert.equal(h.requests.length, 1, label);
+    }
+    const h = serviceHarness({ answers: [offline()] });
+    await h.service.ask(publicEpisode());
+    h.library.set('ep-201', publicEpisode({ smartSkipMode: 'manual' }));
+    await h.clock.advance(60_000);
+    assert.equal(h.requests.length, 2);
+  });
+
+  it('runs a due retry from a status tick when timers do not fire (Android in the background)', async () => {
+    const h = serviceHarness({ answers: [new NotesApiError('NETWORK', 'offline')] });
+    await h.service.ask(publicEpisode());
+    h.clock.skip(59_999);
+    h.service.pump();
+    await h.clock.flush();
+    assert.equal(h.requests.length, 1);
+    h.clock.skip(1);
+    h.service.pump();
+    await h.clock.flush();
+    assert.equal(h.requests.length, 2);
+  });
+
+  it("keeps the server's wait for a lookup elsewhere, and across a pause of polling", async () => {
+    const h = serviceHarness({ lookups: [{ hit: false, adSegments: [], pending: true, retryAfterSec: 60 }] });
+    h.service.watch(KEY, 'ep-201', 20);
+    await h.clock.advance(19_999);
+    assert.deepEqual(h.lookups, []);
+    await h.clock.advance(1);
+    assert.deepEqual(h.lookups, [20_000]);
+    // That lookup asked for a minute: a pause and a resume do not shorten it.
+    h.audience.clear();
+    h.service.stopUnheard();
+    h.audience.add('ep-201');
+    h.service.resume();
+    await h.clock.advance(59_999);
+    assert.deepEqual(h.lookups, [20_000]);
+    await h.clock.advance(1);
+    assert.deepEqual(h.lookups, [20_000, 80_000]);
+  });
+
+  it('looks once more when playback resumes after the 10-minute window', async () => {
+    const h = serviceHarness({ lookups: [{ hit: true, matchType: 'episodeKey', adSegments: [ad(30, 90)] }] });
+    h.audience.clear();
+    await h.service.ask(publicEpisode());
+    h.clock.skip(AD_POLL_WINDOW_MS + 60_000);
+    h.audience.add('ep-201');
+    // Two resumes at once still look once.
+    h.service.resume();
+    h.service.resume();
+    await h.clock.flush();
+    assert.equal(h.lookups.length, 1);
+    assert.equal(h.applied.filter((u) => !u.partial).length, 1);
+    h.service.resume();
+    await h.clock.flush();
+    assert.equal(h.lookups.length, 1);
+  });
+
+  it('starts and stops polls when the audience changes', async () => {
+    const h = serviceHarness();
+    h.audience.clear();
+    await h.service.ask(publicEpisode());
+    assert.equal(h.service.isPolling(KEY), false);
+    h.audience.add('ep-201');
+    h.service.refresh();
+    assert.equal(h.service.isPolling(KEY), true);
+    h.audience.clear();
+    h.service.refresh();
+    assert.equal(h.service.isPolling(KEY), false);
   });
 
   it('keeps polling a job while new asks are held', async () => {
@@ -853,16 +1049,15 @@ describe('the ad times service', () => {
     assert.deepEqual(h.lookups, [5_000, 15_000]);
   });
 
-  it('retries an ask that failed in transit, a few times at most', async () => {
+  it("retries an ask that failed in transit, up to the episode's cap", async () => {
     const offline = () => new NotesApiError('NETWORK', 'offline');
-    const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_RETRIES + 2 }, offline) });
+    const h = serviceHarness({ answers: Array.from({ length: AD_ASK_MAX_PER_EPISODE + 2 }, offline) });
     h.audience.clear();
     await h.service.ask(publicEpisode());
     await h.clock.advance(60 * 60_000);
-    assert.equal(h.requests.length, 1 + AD_ASK_MAX_RETRIES);
-    // A new trigger asks again.
+    assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE);
     await h.service.ask(publicEpisode());
-    assert.equal(h.requests.length, 2 + AD_ASK_MAX_RETRIES);
+    assert.equal(h.requests.length, AD_ASK_MAX_PER_EPISODE);
   });
 
   it('holds an unverified feed only for a while', async () => {
@@ -1010,12 +1205,23 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
     assert.ok(download.indexOf('.onEpisodeDownloaded({') > download.indexOf('downloadEpisodeMedia('));
   });
 
-  it('polls again whenever playback starts: in the app, from the lock screen, CarPlay or headphones', () => {
-    // Every status that turns playing commits it first, so the audience rule sees it playing.
-    const commit = between(storeSrc, 'if (shouldCommitPlayback) {', '// 3a.');
-    assert.ok(commit.indexOf('isPlaying: status.isPlaying') < commit.indexOf('if (isPlayingChanged && status.isPlaying) usePineNotesStore.getState().resumeAdTimesPolling();'));
-    const resume = between(storeSrc, 'const resumeReqId = ++playRequestCounter;', 'pausePlayback: () => {');
-    assert.ok(resume.indexOf('isPlaying: true') < resume.indexOf('resumeAdTimesPolling()'));
+  it('drives every poll start and stop from one hook on the player store', () => {
+    // Play, pause, Play Next and queue edits, a stream switching to its file, a clip: one subscription sees them all.
+    const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+    const watch = between(notesSrc, 'function watchAdTimesAudience(): void {', '\n}\n');
+    assert.ok(watch.includes('usePineStore.subscribe('));
+    assert.ok(watch.includes('adAudienceChanged('));
+    assert.ok(watch.includes('refreshAdTimesAudience()'));
+    assert.equal(storeSrc.includes('resumeAdTimesPolling'), false);
+  });
+
+  it('asks with the episode as the library holds it now, through the notes service', () => {
+    const helper = between(storeSrc, 'const askForEpisodeAdTimes = ', 'const playerMeasuredDurationMs');
+    assert.ok(helper.includes('const episode = adTimesEpisodeFor(episodeId);'));
+    assert.ok(helper.includes('if (episode) usePineNotesStore.getState().askForAdTimes(episode)'));
+    // A lookup at play or download hands its wait to the poller.
+    const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+    assert.ok(notesSrc.includes('adTimes.service.watch(ctx.episodeKey, ctx.episodeId, reading.retryAfterSec)'));
   });
 
   it('leaves only dismissed and rewound ads to the listener; ads auto-skip took are passed apart', () => {
@@ -1048,12 +1254,13 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
     assert.ok(smartSkipOn.includes('.then(() => askForEpisodeAdTimes(curEp.id))'));
   });
 
-  it("passes the show\'s own Smart Skip mode, and never asks for a session-only archive stream", () => {
-    const helper = between(storeSrc, 'const askForEpisodeAdTimes = ', 'const playerMeasuredDurationMs');
-    assert.ok(helper.includes('isArchivePlaybackEpisode(episode)) return;'));
-    assert.ok(helper.includes('if (!episode.guid?.trim()) return;'));
-    assert.ok(helper.includes('resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType)'));
-    assert.ok(helper.includes('smartSkipMode }'));
+  it("reads the show's own Smart Skip mode and the feed's own GUID, never an archive stream", () => {
+    const notesSrc = fs.readFileSync(path.join(root, 'src/engine/notes/notesService.ts'), 'utf8');
+    const resolver = between(notesSrc, 'export function adTimesEpisodeFor(', '\n}\n');
+    assert.ok(resolver.includes('isArchivePlaybackEpisode(episode)'));
+    assert.ok(resolver.includes('resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType)'));
+    // Never the local ID that stands in for a missing GUID elsewhere.
+    assert.ok(resolver.includes("episodeGuid: episode.guid ?? '',"));
   });
 
   it('rides background status ticks, stops unheard polls in the background and resumes them', () => {
