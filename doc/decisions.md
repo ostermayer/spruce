@@ -706,3 +706,14 @@ Date: 2026-12-15.
 - On Android, React Native sends every finger of a multi-touch gesture to the first finger's view, so a row measures a second finger wherever it lands, as `Pressability` on that row already does.
 - A second finger whose start event did not reach this row (it landed on another view in a later frame) is not measured, however far it drags. React Native keeps this row's press until every finger lifts and tracks it by the first finger on screen, so a still tap here can still play when the other finger lifts (Astra F4 of the 2026-12-15 review).
 - Not covered, on the roadmap: a release far from the landing point with no move past the slop before it; an out-and-back excursion whose moves the JS thread coalesced; and two sequences that need a second finger resting (a guard that holds the responder on a row with no press; a same-frame landing elsewhere that keeps a drag).
+
+## ADR-045: The store credit packs keep crediting their face value
+
+Date: 2026-12-16.
+
+**Context.** The App Store and Google Play packs ($4.99, $9.99, $24.99) credit $5, $10 and $25. The stores keep 30%, so a $4.99 pack brings Spruce about $3.49 for $5 of credit: about 66% margin at the 4.2× Notes multiplier, below the 75% target of 2026-12-14. The 1.0.3 plan (`doc/plans/2026-12-14-v2-packs.md`) added three v2 products that credit the store's net ($3.45, $6.95, $17.45). They were never created in App Store Connect or Play Console.
+
+**Decision.** Dan, 2026-12-16: keep the existing products. The app offers and credits only `com.spruceapp.player.credits.small`, `.medium` and `.large` at their face value; it neither offers nor credits a v2 product. The server keeps the v2 entries in its product tables, so a later switch needs only the store products and an app release.
+
+**Consequences.** Store sales run at about 66% margin; Lightning top-ups keep the full margin. Nothing changes for listeners: every app version shows and credits the same amounts.
+
