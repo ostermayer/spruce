@@ -156,6 +156,7 @@ const AS_MAIN: [string, string, number?][] = [
   ['a time inside an address in brackets', '0:00 — Intro1:00 — Watch (www.example.com/clip2:00-preview)'],
   ['a time inside a // address in brackets', '0:00 — Intro1:00 — Watch (//cdn.example.com/clip2:00-preview)'],
   ['a time inside an address in guillemets', '0:00 — Intro1:00 — Watch «www.example.com/clip2:00-preview»'],
+  ['a time inside a // address in guillemets', '0:00 — Intro1:00 — Watch «//cdn.example.com/clip2:00-preview»'],
 ];
 
 describe('Glued show notes: all or nothing, one doubtful clock leaves the run as main', () => {

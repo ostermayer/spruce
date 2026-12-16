@@ -29,14 +29,19 @@ export function isDigit(ch: string | undefined): boolean {
   return ch !== undefined && ch >= '0' && ch <= '9';
 }
 
-/** Where a run of ":digits" groups starting at `from` ends, never past `limit`. */
+/**
+ * Where a run of ":digits" groups starting at `from` ends, never past `limit`. A group may start
+ * with several colons, so "3::30" is one malformed clock, never skipped.
+ */
 function colonGroupsEnd(text: string, from: number, limit: number): number {
   let end = from;
-  while (end + 1 < limit && text[end] === ':' && isDigit(text[end + 1])) {
-    end += 2;
+  for (;;) {
+    let digits = end;
+    while (digits < limit && text[digits] === ':') digits++;
+    if (digits === end || digits >= limit || !isDigit(text[digits])) return end;
+    end = digits + 1;
     while (end < limit && isDigit(text[end])) end++;
   }
-  return end;
 }
 
 /** The time `text[start, end)` shows when read whole: a 1–2 digit lead, then 1–2 fields of 00–59. */
@@ -90,7 +95,7 @@ export function titleStart(text: string, clock: Clock, lineEnd: number): number 
   return i < lineEnd ? i : -1;
 }
 
-/** True when only spaces and one dash, or spaces and "to", lie between two clocks. */
+/** True when only spaces and dashes ("–", " -- "), or spaces and "to", lie between two clocks. */
 export function joinsRange(text: string, from: number, to: number): boolean {
   let i = from;
   while (i < to && isLineSpace(text[i])) i++;
@@ -98,6 +103,6 @@ export function joinsRange(text: string, from: number, to: number): boolean {
   if (DASHES.has(text[i])) i++;
   else if (i > from && word === RANGE_WORD && isLineSpace(text[i + RANGE_WORD.length])) i += RANGE_WORD.length;
   else return false;
-  while (i < to && isLineSpace(text[i])) i++;
+  while (i < to && (isLineSpace(text[i]) || DASHES.has(text[i]))) i++;
   return i === to;
 }

@@ -75,15 +75,23 @@ export function opensList(text: string, at: number): boolean {
   return ch === HEADING_COLON && isAsciiLetter(text[at - 1]);
 }
 
-/** A URL, a "www." or "//" address, an email or a handle, also behind any punctuation, symbol or emoji. */
+/** True when `text[i, end)` starts with "www." in any case. */
+function startsWww(text: string, i: number, end: number): boolean {
+  return i + WWW_PREFIX.length <= end && text.slice(i, i + WWW_PREFIX.length).toLowerCase() === WWW_PREFIX;
+}
+
+/**
+ * A URL, an address or an email: a token that holds "://", "www." (any case) or "@" anywhere
+ * ("Reading:www.example.com/…"), or that starts with "//" behind any punctuation, symbol or emoji.
+ */
 function isOpaqueToken(text: string, start: number, end: number): boolean {
   let lead = start;
   while (lead < end && text[lead] !== SLASH && !isAsciiLetterOrDigit(text[lead])) lead++;
-  const head = text.slice(lead, Math.min(end, lead + WWW_PREFIX.length)).toLowerCase();
-  if (head.startsWith(RELATIVE_URL_PREFIX) || head === WWW_PREFIX) return true;
+  if (text.startsWith(RELATIVE_URL_PREFIX, lead) && lead + RELATIVE_URL_PREFIX.length <= end) return true;
   for (let i = start; i < end; i++) {
     if (text[i] === '@') return true;
     if (text[i] === ':' && i + SCHEME_MARK.length <= end && text.startsWith(SCHEME_MARK, i)) return true;
+    if ((text[i] === 'w' || text[i] === 'W') && startsWww(text, i, end)) return true;
   }
   return false;
 }

@@ -3,8 +3,8 @@
  * each holding styled text, link and timestamp segments.
  * Pure: no React Native or Expo imports, so it runs in Node tests.
  */
-import { decodeHtmlEntities, TextSegment, tokenizeShowNotes } from './formatters';
-import { restoreGluedTimestampLists } from './gluedTimestampList';
+import { blockPieces } from './blockPieces';
+import { decodeHtmlEntities } from './formatters';
 import { HtmlToken, readAttribute } from './htmlTokenizer';
 import type { ShowNoteBlock, ShowNoteSegment, ShowNotesDocument } from './showNotesDocument';
 
@@ -64,18 +64,6 @@ function trimEnd(text: string, chars: string): string {
   let end = text.length;
   while (end > 0 && chars.includes(text[end - 1])) end--;
   return text.slice(0, end);
-}
-
-/** Keeps spaces around a link label outside the link, so they are not underlined. */
-function linkPieces(label: string, href: string): TextSegment[] {
-  const value = label.trim();
-  if (!value) return [{ type: 'text', value: label }];
-  const lead = label.slice(0, label.indexOf(value));
-  const trail = label.slice(lead.length + value.length);
-  const pieces: TextSegment[] = lead ? [{ type: 'text', value: lead }] : [];
-  pieces.push({ type: 'url', value, href });
-  if (trail) pieces.push({ type: 'text', value: trail });
-  return pieces;
 }
 
 export class ShowNotesBuilder {
@@ -204,9 +192,9 @@ export class ShowNotesBuilder {
   private flush(): void {
     this.trimRunEnds(' \n');
     if (this.runs.length === 0) return;
-    const runs = this.runs.map((run) => ({ text: run.chunks.join(''), isLink: Boolean(run.href) }));
-    const texts = restoreGluedTimestampLists(runs);
-    const segments = this.runs.flatMap((run, i) => this.segmentsOf(run, texts[i]));
+    const runs = this.runs.map(({ chunks, href, bold, italic }) => ({ text: chunks.join(''), href, bold, italic }));
+    const pieces = blockPieces(runs, this.options.maxDurationMs);
+    const segments = pieces.map((piece): ShowNoteSegment => ({ ...piece, index: this.nextSegmentIndex++ }));
     this.runs = [];
     this.blocks.push({ ...this.blockFrame(), segments });
   }
@@ -222,19 +210,6 @@ export class ShowNotesBuilder {
       level.item.markerShown = true;
     }
     return frame;
-  }
-
-  /** `text` is the run's text, with the line breaks of a glued timestamp list put back. */
-  private segmentsOf(run: InlineRun, text: string): ShowNoteSegment[] {
-    const pieces = run.href
-      ? linkPieces(text, run.href)
-      : tokenizeShowNotes(text, this.options.maxDurationMs);
-    return pieces.map((piece) => {
-      const segment: ShowNoteSegment = { ...piece, index: this.nextSegmentIndex++ };
-      if (run.bold) segment.bold = true;
-      if (run.italic) segment.italic = true;
-      return segment;
-    });
   }
 
   private listDepth(): number {

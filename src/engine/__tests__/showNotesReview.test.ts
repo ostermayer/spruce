@@ -115,3 +115,45 @@ describe('Show notes safety: final review 3 of fix/shownotes-glued-v2 (2026-12-1
     assertAsMain('0:00 — Intro1:00 — Part 12:25 — Why we left Web35:00 — Alternatives8:00 — Wrap');
   });
 });
+
+describe('Show notes safety: final review 4 of fix/shownotes-glued-v2 (2026-12-16)', () => {
+  it('F1: a repair that would pass the segment cap gives way to main, links and styles kept', () => {
+    const doc = parseShowNotes(`<p><b>${'3:00 '.repeat(1997)}</b>0:00-A1:00-B2:00-C</p>`, '');
+    const segments = doc.blocks[0].segments;
+    assert.equal(segments.length, 3996);
+    assert.deepEqual(segments[0], { type: 'timestamp', value: '3:00', ms: 180_000, index: 0, bold: true });
+    assert.ok(!segments.some((segment) => segment.value.includes('\n')));
+    // A repair that just fits stays.
+    const fits = parseShowNotes(`<p><b>x ${'3:00 '.repeat(1996)}</b>0:00-A1:00-B2:00-C</p>`, '');
+    assert.equal(fits.blocks[0].segments.length, MAX_SEGMENTS_PER_BLOCK);
+    assert.equal(fits.blocks[0].segments.at(-1)?.value, '-C');
+    // Main at exactly the cap is still main.
+    const atCap = parseShowNotes(`<p><b>${'3:00 '.repeat(1999)}</b>0:00-A1:00-B2:00-C</p>`, '');
+    assert.equal(atCap.blocks[0].segments.length, MAX_SEGMENTS_PER_BLOCK);
+    assert.equal(atCap.blocks[0].segments.at(-1)?.value, '-A1:00-B2:00-C');
+    // Past the cap on main too, the block is main's text, flat.
+    const flat = parseShowNotes(`<p><i>${'3:00 '.repeat(2001)}</i>0:00-A1:00-B2:00-C</p>`, '');
+    assert.deepEqual(flat.blocks[0].segments, [{ type: 'text', value: `${'3:00 '.repeat(2001)}0:00-A1:00-B2:00-C`, index: 0 }]);
+    // Styles carry through: an italic run stays italic.
+    assert.deepEqual(parseShowNotes('<p><i>0:00 — A</i></p>', '').blocks[0].segments[0], {
+      type: 'timestamp', value: '0:00', ms: 0, index: 0, italic: true,
+    });
+  });
+
+  it('F3: a malformed clock anywhere leaves the run as main', () => {
+    assertAsMain('0:00 — Intro1:00 — News2:00 — Interview3::30 — Wrap');
+    assertAsMain('0:00 — Intro1:00 — At 3::30 we start2:00 — Wrap');
+  });
+
+  it('F4: a token with "www." anywhere is opaque', () => {
+    assertAsMain('0:00 — Welcome1:00 — Reading:www.biblegateway.com/passage/?search=John3:16-18');
+  });
+
+  it('F5: any run of dashes between two clocks is a range, also across a style edge', () => {
+    for (const dashes of [' -- ', ' – — ', '—']) {
+      const notes = view(parseShowNotes(`<p><b>0:00</b>${dashes}1:00 - Intro2:00 - News3:00 - Outro</p>`, ''));
+      assert.deepEqual(notes.blocks, [`0:00${dashes}1:00 - Intro2:00 - News3:00 - Outro`], dashes);
+    }
+  });
+});
+
