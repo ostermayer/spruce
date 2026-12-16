@@ -65,6 +65,7 @@ import {
   PAUSE_IDLE_DEACTIVATE_MS,
   videoVoiceBoostActive,
 } from './playbackGuards';
+import { FeedVideoStart, resolveFeedVideoUri, VIDEO_START_ERROR, withVideoLoadDeadline } from './feedVideoStart';
 import { POSITION_JUMP_MS } from './heldEnd';
 import {
   isLocalPlaybackSource,
@@ -133,6 +134,8 @@ class PinePlaybackController {
   private videoSubs: { remove: () => void }[] = [];
   /** Generation whose replaceAsync resolved; older video events are dropped. */
   private videoSourceGen = 0;
+  private readonly videoStart = new FeedVideoStart();
+  private videoStartPositionMs = 0;
   /** Generation current when expo-video reported the expected new item (iOS swaps after resolving). */
   private videoSwapGen = 0;
   private expectedVideoUri: string | null = null;
@@ -238,7 +241,25 @@ class PinePlaybackController {
     }
   }
 
+  private watchVideoStart(vp: VideoPlayer, startedAt?: number): void {
+    const gen = this.generation;
+    this.videoStart.watch(() => {
+      const episodeId = this.activeEpisodeId;
+      if (this.generation !== gen || !episodeId || this.activeBackend !== 'video' || this.seekCancelled) return;
+      // Leave the item paused for a retry. A late ready event must not take over audio.
+      const positionMs = this.pendingSeekMs ?? (msOf(vp.currentTime) || this.videoStartPositionMs);
+      this.pause();
+      this.onStatusCallback?.({
+        generation: gen, episodeId, positionMs, mediaType: 'video',
+        durationMs: msOf(vp.duration), effectivePlaybackRate: vp.playbackRate || 1,
+        isPlaying: false, isBuffering: false, isLoaded: false, didJustFinish: false,
+        error: VIDEO_START_ERROR,
+      });
+    }, startedAt);
+  }
+
   private clearVideoMediaItem(vp: VideoPlayer, force = false): void {
+    this.videoStart.reset(false);
     this.expectedVideoUri = null;
     this.videoSourceGen = 0;
     this.videoSwapGen = 0;
@@ -945,7 +966,11 @@ class PinePlaybackController {
       this.lastVideoTimeUpdateInterval = 0;
       this.videoPlayer = vp;
 
-      const emitVideoStatus = (didJustFinish = false, errorMsg: string | null = null) => {
+      const emitVideoStatus = (
+        didJustFinish = false,
+        errorMsg: string | null = null,
+        event?: { metadataDuration?: number; timeUpdate?: boolean }
+      ) => {
         if (this.activeBackend !== 'video' || !this.activeEpisodeId || !this.videoPlayer) {
           return;
         }
@@ -959,6 +984,8 @@ class PinePlaybackController {
         if (!acceptVideoEvent(gate)) return;
         const videoPlayingNow =
           Boolean(this.videoPlayer.playing) && !didJustFinish && errorMsg === null;
+        if (didJustFinish || errorMsg) this.videoStart.cancel();
+        if (event?.timeUpdate && videoPlayingNow && this.videoStart.pending) this.videoStart.sample(vp.currentTime);
         this.syncVideoTimeUpdateInterval(videoPlayingNow);
         if (videoPlayingNow) {
           this.intendsToPlay = true;
@@ -983,7 +1010,8 @@ class PinePlaybackController {
         const isLoaded = this.videoPlayer.status === 'readyToPlay';
 
         if (
-          isLoaded &&
+          (isLoaded || event?.metadataDuration !== undefined) &&
+          !didJustFinish && !errorMsg &&
           this.pendingSeekMs !== null &&
           this.pendingSeekGen === this.generation
         ) {
@@ -991,17 +1019,19 @@ class PinePlaybackController {
           const seekTarget = this.startGuard.seekTarget(
             this.generation,
             this.pendingSeekMs,
-            msOf(this.videoPlayer.duration),
+            msOf(event?.metadataDuration) || msOf(this.videoPlayer.duration),
             shouldPlay
           );
           this.pendingSeekMs = null;
           this.pendingAutoPlay = false;
           try {
+            this.videoStartPositionMs = seekTarget;
             this.videoPlayer.currentTime = seekTarget / 1000;
           } catch {
             // ignore
           }
           if (shouldPlay) {
+            notePlaybackSessionClaim();
             this.idleSessionDeactivator.cancel();
             this.videoPlayer.play();
             this.syncVideoTimeUpdateInterval(true);
@@ -1032,7 +1062,7 @@ class PinePlaybackController {
           positionMs: Math.round((this.videoPlayer.currentTime || 0) * 1000),
           durationMs: Math.round((this.videoPlayer.duration || 0) * 1000),
           isPlaying: this.videoPlayer.playing,
-          isBuffering: this.videoPlayer.status === 'loading',
+          isBuffering: this.videoPlayer.status === 'loading' && !this.seekCancelled,
           isLoaded,
           didJustFinish,
           effectivePlaybackRate: this.videoPlayer.playbackRate || 1.0,
@@ -1041,7 +1071,7 @@ class PinePlaybackController {
       };
 
       this.videoSubs.push(
-        vp.addListener('timeUpdate', () => emitVideoStatus(false)),
+        vp.addListener('timeUpdate', () => emitVideoStatus(false, null, { timeUpdate: true })),
         vp.addListener('playingChange', () => emitVideoStatus(false)),
         vp.addListener('statusChange', ({ status, error }) => {
           emitVideoStatus(
@@ -1052,7 +1082,17 @@ class PinePlaybackController {
         vp.addListener('playToEnd', () => emitVideoStatus(true)),
         vp.addListener('sourceChange', ({ source }) => {
           // A late swap of an earlier video must not open the gate for the current one.
-          if (isSameVideoSource(this.expectedVideoUri, source)) this.videoSwapGen = this.generation;
+          if (!isSameVideoSource(this.expectedVideoUri, source)) return;
+          this.videoSwapGen = this.generation;
+          // A readiness event can arrive before the item swap opens the gate.
+          if (this.pendingSeekMs !== null && vp.status === 'readyToPlay') emitVideoStatus();
+        }),
+        vp.addListener('sourceLoad', ({ videoSource, duration }) => {
+          // iOS can stay "loading" while paused, waiting to buffer the beginning. Once the
+          // current item's metadata is available, ask AVPlayer to buffer the intended seek.
+          if (Platform.OS !== 'ios' || this.pendingSeekMs === null || vp.status === 'error') return;
+          if (!isSameVideoSource(this.expectedVideoUri, videoSource)) return;
+          emitVideoStatus(false, null, { metadataDuration: duration });
         })
       );
       this.emitVideoStatusNow = () => emitVideoStatus(false);
@@ -1081,6 +1121,8 @@ class PinePlaybackController {
     startCheck?: StartCheck | null;
   }): Promise<LoadResult> {
     const gen = ++this.generation;
+    this.videoStart.reset(false);
+    this.expectedVideoUri = null;
     this.startGuard.begin(gen, params.startCheck ?? null);
     this.loadingEpisodeId = params.episode.id;
     this.seekCancelled = false;
@@ -1200,11 +1242,18 @@ class PinePlaybackController {
             ? ('dash' as const)
             : ('auto' as const);
 
-      this.expectedVideoUri = uri;
+      const startedAt = performance.now();
+      const streaming = !useLocal && /^https?:\/\//i.test(uri);
+      const videoUri = streaming && contentType === 'auto' && !params.feedPassword && !headers.Authorization
+        ? await resolveFeedVideoUri(uri, params.podcast) : uri;
+      if (gen !== this.generation) {
+        return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
+      }
+      this.expectedVideoUri = videoUri;
       this.videoHasMediaItem = true;
       try {
-        await vp.replaceAsync({
-          uri,
+        const replacement = vp.replaceAsync({
+          uri: videoUri,
           contentType,
           headers: Object.keys(headers).length > 0 ? headers : undefined,
           metadata: {
@@ -1213,7 +1262,11 @@ class PinePlaybackController {
             artwork: artworkUrl,
           },
         });
+        await (streaming ? withVideoLoadDeadline(replacement, startedAt) : replacement);
       } catch (err) {
+        if (this.generation !== gen) {
+          return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
+        }
         this.abandonFailedLoad(gen);
         throw err;
       }
@@ -1231,8 +1284,13 @@ class PinePlaybackController {
       vp.preservesPitch = true;
       this.pendingVideoPlaybackRate = clampedRate;
 
-      if (this.pendingSeekMs !== null && vp.status === 'readyToPlay') {
+      this.videoStart.reset(streaming);
+      this.videoStartPositionMs = params.startPositionMs;
+      if (this.pendingAutoPlay && !this.seekCancelled) this.watchVideoStart(vp, startedAt);
+      const swapped = Platform.OS !== 'ios' || this.videoSwapGen === gen;
+      if (swapped && this.pendingSeekMs !== null && vp.status === 'readyToPlay') {
         const target = this.startGuard.seekTarget(gen, this.pendingSeekMs, msOf(vp.duration), this.pendingAutoPlay);
+        this.videoStartPositionMs = target;
         vp.currentTime = target / 1000;
         this.pendingSeekMs = null;
       }
@@ -1419,6 +1477,14 @@ class PinePlaybackController {
         this.videoPlayer.volume = targetVolume;
         this.lastVolume = targetVolume;
       }
+      this.watchVideoStart(this.videoPlayer);
+      if (this.pendingSeekMs !== null && this.pendingSeekGen === this.generation) {
+        this.pendingAutoPlay = true;
+        if (this.videoStart.pending) {
+          this.emitVideoStatusNow?.();
+          return;
+        }
+      }
       notePlaybackSessionClaim();
       this.videoPlayer.play();
       this.syncVideoTimeUpdateInterval(true);
@@ -1444,6 +1510,7 @@ class PinePlaybackController {
   }
 
   pause(options?: { deactivateImmediately?: boolean }): void {
+    this.videoStart.cancel();
     // Always cancel pending autoplay & in-flight seek autoplay so a loading track never starts after Pause!
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;

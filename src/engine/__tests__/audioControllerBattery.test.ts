@@ -81,7 +81,12 @@ const REPO_ROOT = fs.existsSync(path.join(process.cwd(), 'src', 'engine', 'playb
   : path.resolve(__dirname, '..', '..', '..');
 const AUDIO_CONTROLLER_PATH = path.join(REPO_ROOT, 'src', 'engine', 'playback', 'audioController.ts');
 
-function createHarness(platformOS: 'ios' | 'android' = 'ios') {
+function createHarness(
+  platformOS: 'ios' | 'android' = 'ios',
+  fetchImpl?: typeof fetch,
+  videoStatus = 'readyToPlay',
+  hangVideoLoad = false
+) {
   const smartSpeedSamplingCalls: boolean[] = [];
   /** Smart Speed's monotonic clock (`performance.now()` in the controller). */
   const clock = { nowMs: 1000 };
@@ -221,7 +226,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
     let interval = 0;
     const vp: FakeVideoPlayer = {
       playing: false,
-      status: 'readyToPlay',
+      status: videoStatus,
       currentTime: 42,
       duration: 1800,
       playbackRate: 1,
@@ -260,6 +265,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
       },
       async replaceAsync(source) {
         vp.replaceAsyncCalls.push(source);
+        if (source && hangVideoLoad) await new Promise<void>(() => {});
       },
       release() {},
     };
@@ -356,10 +362,11 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
       '__filename',
       '__dirname',
       'performance',
+      'fetch',
       transpiled.outputText
     );
     const fakePerformance = { now: () => clock.nowMs };
-    fn(mod.exports, localRequire, mod, filePath, path.dirname(filePath), fakePerformance);
+    fn(mod.exports, localRequire, mod, filePath, path.dirname(filePath), fakePerformance, fetchImpl ?? globalThis.fetch);
     tsCache.set(filePath, mod.exports);
     return mod.exports;
   };
@@ -450,6 +457,244 @@ function makeEpisode(overrides: Partial<Episode> = {}): Episode {
     ...overrides,
   };
 }
+
+describe('feed video startup', () => {
+  const hls = 'https://video.example.org/main.m3u8';
+  const wrapped = 'https://tracker.example.org/redirect.mp3/traffic.libsyn.com/secure/id/episode.mp4?show=one';
+  const final = 'https://content.libsyn.com/episode.mp4?expires=soon';
+  const load = (url = hls) => ({
+    episode: makeEpisode({ alternateMediaType: 'video', alternateMediaUrl: url,
+      alternateMimeType: url === hls ? 'application/x-mpegURL' : 'video/mp4' }),
+    podcast: makePodcast(), overrideMediaType: 'video', overrideMediaUrl: url,
+    playbackRate: 1.25, startPositionMs: 900_000, autoPlay: true,
+    skipForwardSeconds: 30, skipBackwardSeconds: 15,
+  });
+  function response(url: string, type = 'video/mp4') {
+    return { ok: true, url, headers: { get: () => type } } as unknown as Response;
+  }
+
+  it('resolves a wrapped MP4 once per play and uses the final URL for the player and source events', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const calls: string[] = [];
+    const h = createHarness('ios', async (input, options) => {
+      calls.push(`${options?.method} ${input}`);
+      return response(final);
+    }, 'loading');
+    const params = load(wrapped);
+    await h.controller.loadAndPlay(params);
+    const vp = h.getVideoPlayer()!;
+    assert.deepEqual(calls, [`HEAD ${wrapped}`]);
+    assert.equal((vp.replaceAsyncCalls[0] as { uri: string }).uri, final);
+    assert.equal(params.episode.alternateMediaUrl, wrapped);
+    vp.emit('sourceChange', { source: { uri: final } });
+    vp.emit('sourceLoad', { videoSource: { uri: final }, duration: 4600 });
+    assert.equal(vp.currentTime, 900);
+    assert.equal(vp.playing, true);
+    h.controller.dispose();
+  });
+
+  it('skips preflight for adaptive masters, normal MP4s, local files and private feeds', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let calls = 0;
+    const h = createHarness('ios', async () => { calls++; return response(final); });
+    for (const url of [hls, 'https://cdn.example.org/a.mp4', 'file:///offline.mp4', wrapped]) {
+      const params = load(url);
+      if (url === wrapped) params.podcast.settings.hasPassword = true;
+      await h.controller.loadAndPlay(params);
+      const source = h.getVideoPlayer()!.replaceAsyncCalls.at(-1) as { uri: string; contentType: string };
+      assert.equal(source.uri, url);
+      if (url === hls) assert.equal(source.contentType, 'hls');
+    }
+    assert.equal(calls, 0);
+    h.controller.dispose();
+  });
+
+  it('keeps the feed URL when HEAD fails or returns an unusable destination', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const res of [null, response('http://content.libsyn.com/v.mp4'), response('https://other.example.org/v.mp4'), response(final, 'text/html')]) {
+      const h = createHarness('ios', async () => {
+        if (!res) throw new Error('HEAD unsupported');
+        return res;
+      });
+      await h.controller.loadAndPlay(load(wrapped));
+      assert.equal((h.getVideoPlayer()!.replaceAsyncCalls[0] as { uri: string }).uri, wrapped);
+      h.controller.dispose();
+    }
+  });
+
+  it('times out a stuck redirect check and ignores a result superseded by audio', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const supersede of [false, true]) {
+      let signal: AbortSignal | null | undefined;
+      const h = createHarness('ios', (_, init) => {
+        signal = init?.signal;
+        return new Promise<Response>(() => {});
+      });
+      const pending = h.controller.loadAndPlay(load(wrapped));
+      await new Promise<void>((done) => setImmediate(done));
+      assert.ok(signal);
+      if (supersede) await h.controller.loadAndPlay({ ...load(), overrideMediaType: 'audio', overrideMediaUrl: undefined });
+      t.mock.timers.tick(3000);
+      await pending;
+      assert.equal(signal.aborted, true);
+      const sources = h.getVideoPlayer()?.replaceAsyncCalls.filter(Boolean) ?? [];
+      assert.equal(sources.length, supersede ? 0 : 1);
+      h.controller.dispose();
+    }
+  });
+
+  it('uses matching iOS metadata to seek and play when readyToPlay never arrives', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios', undefined, 'loading');
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    vp.emit('sourceChange', { source: { uri: hls } });
+    vp.emit('sourceLoad', { videoSource: { uri: wrapped }, duration: 1000 });
+    assert.equal(vp.playing, false);
+    vp.emit('sourceLoad', { videoSource: { uri: hls }, duration: 3510 });
+    assert.equal(vp.currentTime, 900);
+    assert.equal(vp.playing, true);
+    assert.equal(vp.playbackRate, 1.25);
+    vp.currentTime = 904;
+    vp.emit('sourceLoad', { videoSource: { uri: hls }, duration: 3510 });
+    assert.equal(vp.currentTime, 904, 'metadata must not rewind a second time');
+    h.controller.dispose();
+  });
+
+  it('handles readiness arriving before sourceChange without seeking the outgoing iOS item', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios');
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    assert.equal(vp.currentTime, 42);
+    vp.emit('sourceChange', { source: { uri: hls } });
+    assert.equal(vp.currentTime, 900);
+    assert.equal(vp.playing, true);
+    h.controller.dispose();
+  });
+
+  it('bounds a hung replaceAsync and abandons the old video before a late load can start', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios', undefined, 'loading', true);
+    const pending = h.controller.loadAndPlay(load());
+    await new Promise<void>((done) => setImmediate(done));
+    t.mock.timers.tick(15_000);
+    // A broken deadline should fail this case without hanging the rest of the suite.
+    const unfinished = new Promise<void>((done) => setImmediate(done));
+    await assert.rejects(Promise.race([pending, unfinished]), /video.*stream/i);
+    assert.equal(h.controller.getActiveEpisodeId(), null);
+    assert.equal(h.getVideoPlayer()!.replaceAsyncCalls.at(-1), null);
+    h.controller.dispose();
+  });
+
+  it('ends endless buffering and one-frame playback without losing the requested resume time', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const frame of [false, true]) {
+      const h = createHarness('ios', undefined, 'loading');
+      const statuses: Record<string, unknown>[] = [];
+      h.controller.setStatusListener((status) => statuses.push(status));
+      await h.controller.loadAndPlay(load());
+      const vp = h.getVideoPlayer()!;
+      vp.emit('sourceChange', { source: hls });
+      if (frame) {
+        vp.status = 'readyToPlay';
+        vp.emit('statusChange', { status: vp.status });
+        vp.emit('timeUpdate');
+      }
+      t.mock.timers.tick(9000);
+      const failed = statuses.at(-1);
+      assert.match(String(failed?.error), /video.*stream/i);
+      assert.equal(failed?.isBuffering, false);
+      assert.equal(failed?.positionMs, 900_000);
+      assert.equal(vp.playing, false);
+      vp.status = 'readyToPlay';
+      vp.emit('statusChange', { status: vp.status });
+      assert.equal(vp.playing, false, 'a late ready event cannot autoplay after timeout');
+      h.controller.dispose();
+    }
+  });
+
+  it('shares a ten-second startup budget between opening the stream and proving progress', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios', undefined, 'loading');
+    const errors: unknown[] = [];
+    h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
+    await h.controller.loadAndPlay({ ...load(), autoPlay: false });
+    const vp = h.getVideoPlayer()!;
+    vp.replaceAsync = async () => { h.clock.nowMs += 7000; };
+    await h.controller.loadAndPlay(load());
+    t.mock.timers.tick(3100);
+    assert.equal(errors.length, 1);
+    h.controller.dispose();
+  });
+
+  it('a pause cancels the start and an explicit retry can still play from the pending seek', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios', undefined, 'loading');
+    const errors: unknown[] = [];
+    h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    vp.emit('sourceChange', { source: hls });
+    h.controller.pause();
+    t.mock.timers.tick(12_000);
+    assert.deepEqual(errors, []);
+    h.controller.play();
+    assert.equal(vp.playing, false, 'the start seek comes before resuming');
+    vp.emit('sourceLoad', { videoSource: hls, duration: 3500 });
+    assert.equal(vp.playing, true);
+    assert.equal(vp.currentTime, 900);
+    t.mock.timers.tick(9000);
+    assert.equal(errors.length, 1, 'the retry also has a deadline');
+    h.controller.dispose();
+  });
+
+  it('a play after an established stream rebuffers can restart the player to satisfy a deferred seek', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('android');
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    vp.emit('timeUpdate');
+    vp.currentTime += 0.5;
+    vp.emit('timeUpdate');
+    h.controller.pause();
+    vp.status = 'loading';
+    await h.controller.seekToMs(950_000);
+    h.controller.play();
+    assert.equal(vp.playing, true);
+    vp.status = 'readyToPlay';
+    vp.emit('statusChange', { status: vp.status });
+    assert.equal(vp.currentTime, 950);
+    assert.equal(vp.playing, true);
+    h.controller.dispose();
+  });
+
+  it('does not interrupt advancing video, a pause, a replacement or a stopped player', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const outcome of ['advance', 'pause', 'replace', 'stop']) {
+      const h = createHarness('android', undefined, 'loading');
+      const errors: unknown[] = [];
+      h.controller.setStatusListener((status) => { if (status.error) errors.push(status.error); });
+      await h.controller.loadAndPlay(load());
+      const vp = h.getVideoPlayer()!;
+      if (outcome === 'advance') {
+        vp.status = 'readyToPlay';
+        vp.emit('statusChange', { status: vp.status });
+        for (const pos of [900, 900.5, 901]) {
+          vp.currentTime = pos;
+          vp.emit('timeUpdate');
+        }
+      } else if (outcome === 'stop') h.controller.stopAndClear();
+      else if (outcome === 'replace') {
+        await h.controller.loadAndPlay({ ...load(), overrideMediaType: 'audio', overrideMediaUrl: undefined });
+      } else h.controller.pause();
+      t.mock.timers.tick(15_000);
+      assert.deepEqual(errors, [], outcome);
+      assert.equal(vp.playing, outcome === 'advance');
+      h.controller.dispose();
+    }
+  });
+});
 
 describe('audioController battery optimizations', () => {
   it('configures 500ms audio updateInterval and platform-specific keepAudioSessionActive', async () => {
