@@ -131,6 +131,28 @@ export function isVideoWatchPageUrl(rawUrl: string): boolean {
   return WATCH_PAGE_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
+/**
+ * True when a YouTube address carries a playlist (`list=`): it names the show's playlist, such
+ * as a landing page every entry repeats, not this episode's video. A `/playlist` page names no
+ * video id at all (`extractYoutubeVideoId`).
+ */
+export function isYoutubePlaylistUrl(rawUrl: string): boolean {
+  const parsed = parseSafeWebUrl(rawUrl);
+  return Boolean(parsed && isYoutubeHost(parsed.hostname.toLowerCase()) && parsed.searchParams.get('list'));
+}
+
+function isYoutubeHost(host: string): boolean {
+  return YOUTUBE_MAIN_HOSTS.has(host) || YOUTUBE_SHORT_HOSTS.has(host) || YOUTUBE_NOCOOKIE_HOSTS.has(host);
+}
+
+/**
+ * An alternate page or item link declares the episode's video only when it names one video, not
+ * a playlist. Content links and show notes are read as they are.
+ */
+function declaredEpisodeVideo(rawUrl: string): EpisodeVideoSource | null {
+  return isYoutubePlaylistUrl(rawUrl) ? null : classifyExternalVideoUrl(rawUrl);
+}
+
 /** True when the episode's alternate is a media file Spruce's player can switch to. */
 export function hasNativeAlternateMedia(episode: Pick<Episode, 'alternateMediaUrl'>): boolean {
   const url = episode.alternateMediaUrl?.trim() ?? '';
@@ -271,7 +293,7 @@ function feedVideoSource(episode: EpisodeVideoSourceInput): EpisodeVideoSource |
 function legacyAlternateSource(episode: EpisodeVideoSourceInput): EpisodeVideoSource | null {
   const altUrl = episode.alternateMediaUrl?.trim() ?? '';
   if (episode.mediaType === 'video' || episode.alternateMediaType !== 'video') return null;
-  return isVideoWatchPageUrl(altUrl) ? classifyExternalVideoUrl(altUrl) : null;
+  return isVideoWatchPageUrl(altUrl) ? declaredEpisodeVideo(altUrl) : null;
 }
 
 /**
@@ -280,6 +302,7 @@ function legacyAlternateSource(episode: EpisodeVideoSourceInput): EpisodeVideoSo
  * 1. The feed's own video stream (`feedVideoSource`)
  * 2. YouTube / Spotify pages given as `podcast:alternateEnclosure` sources (`alternate` links)
  * 3. The item's own `<link>`, when it is a YouTube or Spotify page: the episode names its video
+ *    (2, 3 and 5 only when they name one video, never a playlist: `isYoutubePlaylistUrl`)
  * 4. `podcast:contentLink` YouTube / Spotify links (and pages other media sources named)
  * 5. A watch-page alternate a 1.0.3 parse stored (`legacyAlternateSource`)
  * 6. Show notes YouTube / Spotify links, which may name other episodes
@@ -289,8 +312,9 @@ export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): Episo
   const own = feedVideoSource(episode);
   if (own) out.push(own);
   const links = episode.contentLinks ?? [];
-  out.push(...extractFromContentLinks(links.filter((link) => link.alternate)));
-  const itemLink = episode.link ? classifyExternalVideoUrl(episode.link) : null;
+  const alternates = links.filter((link) => link.alternate);
+  out.push(...extractFromContentLinks(alternates.filter((link) => !isYoutubePlaylistUrl(link.href))));
+  const itemLink = episode.link ? declaredEpisodeVideo(episode.link) : null;
   if (itemLink) out.push(itemLink);
   out.push(...extractFromContentLinks(links.filter((link) => !link.alternate)));
   const legacy = legacyAlternateSource(episode);

@@ -27,7 +27,6 @@ import {
 import { parseValueBlockFromNode } from '../v4v/value4value';
 import { isVideoWatchPageUrl } from '../playback/videoSources';
 import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
-import { withoutSharedVideoLinks } from './sharedVideoLinks';
 
 export { deriveFallbackGuid } from './episodeGuid';
 
@@ -469,13 +468,13 @@ function withWatchPageLinks(
     const label = declared.find((link) => link.href === href)?.label;
     return { href, ...(label ? { label } : {}), alternate: true as const };
   });
-  const taken = new Set(alternates.map((link) => link.href));
-  const rest = declared.filter((link) => !taken.has(link.href));
-  rest.forEach((link) => taken.add(link.href));
+  // A content link equal to an alternate page stays too: it declares the video on its own,
+  // when Watch Video reads no episode video in the alternate (a playlist page).
+  const taken = new Set([...alternates, ...declared].map((link) => link.href));
   const others = [...new Set(candidates.map((c) => c.url))]
     .filter((url) => isVideoWatchPageUrl(url) && !taken.has(url))
     .map((href) => ({ href }));
-  const merged = [...alternates, ...rest, ...others];
+  const merged = [...alternates, ...declared, ...others];
   return merged.length > 0 ? merged.slice(0, MAX_CONTENT_LINKS_PER_EPISODE) : undefined;
 }
 
@@ -847,11 +846,7 @@ function parseRssFeed(
     });
   }
 
-  return {
-    podcast,
-    episodes: withoutSharedVideoLinks(episodes),
-    newFeedUrl: readNewFeedUrl(channel, feedUrl),
-  };
+  return { podcast, episodes, newFeedUrl: readNewFeedUrl(channel, feedUrl) };
 }
 
 function countItemLinks(items: unknown[]): Map<string, number> {
@@ -1000,7 +995,7 @@ function parseAtomFeed(
     });
   }
 
-  return { podcast, episodes: withoutSharedVideoLinks(episodes) };
+  return { podcast, episodes };
 }
 
 /**
