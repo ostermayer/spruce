@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-16
+
+### Added
+
+- **Watch Video**: When an episode has a video version, Watch Video opens it at the same moment in the show. A video file the feed provides plays inside Spruce. A YouTube or Spotify video that the feed or the episode's own page names opens there, lined up by the episode's chapters when they match, with a "Video ahead / behind" nudge that Spruce remembers for each show.
+- **Ads found for new downloads**: When you download an episode of a public show with Smart Skip on, Spruce asks its server to find the ads, for free. The first ten minutes are ready in about half a minute and the rest soon after, and an ad found while it plays is skipped from where you are. Each episode is checked once and the result is shared with every listener. Shows that insert different ads for each listener keep the Skip Ad button until their ad times can be matched to your copy.
+- **Share a clip as a link**: Share Link makes a web page (spruceapp.fm/clip) that plays your clip, up to 3 minutes, straight from the podcast's own audio, with the show's art. Anyone can open it, and it opens the episode in Spruce when Spruce is installed. For shows with Value for Value splits, the page lets the listener Zap the show's recipients with a Lightning wallet.
+
+### Changed
+
+- **Show notes with run-together timestamps**: Some podcast hosts remove every line break, so a chapter list ran together ("0:00 — Intro2:25 — Market Update…"). Spruce now puts each entry on its own line when the list is unmistakable; anything less clear shows as before.
+- **Links open the episode**: A shared Spruce link opens the episode at its moment; it never opens a Zap sheet by itself.
+
+### Fixed
+
+- **Switching to a shorter video**: Switching from audio to a video version that is shorter than your place no longer jumps past the video's end.
+- **Feed links with encoded characters**: Audio and video links that a feed writes with encoded characters (common in WordPress feeds) now open the right address.
+
 ## [1.0.3] - 2026-12-16
 
 ### Changed
