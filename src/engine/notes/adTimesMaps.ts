@@ -1,0 +1,185 @@
+/**
+ * What Smart Skip keeps of an ad-times answer, in the notes store's maps. A final answer
+ * replaces what was there and is saved, as before. A partial answer (the free ad job's first
+ * minutes) stays in memory only: it never replaces a final, and a final always replaces it.
+ * Pure, so Node tests run it; `notesService.ts` applies the patches and saves the finals.
+ */
+
+import {
+  AdTimesRequestAnswer,
+  AdTimestampsLookupResult,
+  AdTimesUnavailableReason,
+  isValidAudioHash,
+  NoteAdSegment,
+} from './notesModel';
+
+/** The notes store's ad maps (`PineNotesStoreState`), which the player reads on every tick. */
+export interface AdTimesMaps {
+  exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
+  exactPossibleAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
+  adSegmentsByKey: Record<string, NoteAdSegment[]>;
+  possibleAdSegmentsByKey: Record<string, NoteAdSegment[]>;
+  adDurationSecByKey: Record<string, number>;
+}
+
+/** One answer's ad times for an episode. */
+export interface AdTimesUpdate {
+  episodeKey: string;
+  /** Set when the server matched this exact file: its times then fit that file alone. */
+  audioHash?: string;
+  adSegments: NoteAdSegment[];
+  possibleAdSegments: NoteAdSegment[];
+  /** The length the server measured on its cut (the 1.0.3 length rule). */
+  durationSec?: number;
+  partial: boolean;
+}
+
+/** What to do with an update: put it in the maps, and save it on the device too. */
+export interface AdTimesPlan {
+  apply: boolean;
+  persist: boolean;
+}
+
+const has = (map: object, key: string): boolean => Object.prototype.hasOwnProperty.call(map, key);
+
+const hasAds = (u: Pick<AdTimesUpdate, 'adSegments' | 'possibleAdSegments'>): boolean =>
+  u.adSegments.length > 0 || u.possibleAdSegments.length > 0;
+
+/** Whether the episode's own (episode-key) entry is in the maps, final or partial. */
+export function holdsEpisodeAdTimes(maps: AdTimesMaps, episodeKey: string): boolean {
+  return has(maps.adSegmentsByKey, episodeKey) || has(maps.possibleAdSegmentsByKey, episodeKey);
+}
+
+/**
+ * Whether final ad times for the episode are already on the device, so there is nothing to
+ * ask for: its own final entry, a final seen this session (an ad-free one keeps nothing in the
+ * maps), an exact match for its downloaded file while it has that file (a stream of the
+ * episode cannot use it), or a note's ad times.
+ */
+export function holdsFinalAdTimes(
+  maps: AdTimesMaps,
+  q: {
+    episodeKey: string;
+    audioHash?: string;
+    hasLocalFile: boolean;
+    heldPartial: boolean;
+    finalSeen: boolean;
+    noteHasAdTimes: boolean;
+  }
+): boolean {
+  if (q.finalSeen) return true;
+  if (!q.heldPartial && holdsEpisodeAdTimes(maps, q.episodeKey)) return true;
+  if (q.hasLocalFile && q.audioHash && has(maps.exactAdSegmentsByAudioHash, q.audioHash)) return true;
+  return q.noteHasAdTimes;
+}
+
+/**
+ * A final is applied and saved. A partial is applied in memory only, when it has ads and the
+ * episode holds no final of its own (a late partial never undoes a final, an empty one too).
+ */
+export function planAdTimesUpdate(update: AdTimesUpdate, episodeHoldsFinal: boolean): AdTimesPlan {
+  if (!update.partial) return { apply: true, persist: true };
+  return { apply: !episodeHoldsFinal && hasAds(update), persist: false };
+}
+
+function withEntry<T>(map: Record<string, T>, key: string, value: T | undefined): Record<string, T> {
+  if (value === undefined) {
+    if (!has(map, key)) return map;
+    const next = { ...map };
+    delete next[key];
+    return next;
+  }
+  return { ...map, [key]: value };
+}
+
+function nonEmpty(segments: NoteAdSegment[]): NoteAdSegment[] | undefined {
+  return segments.length > 0 ? segments : undefined;
+}
+
+function positiveOrUndefined(sec: number | undefined): number | undefined {
+  return typeof sec === 'number' && Number.isFinite(sec) && sec > 0 ? sec : undefined;
+}
+
+/** The episode-key entry set to these times, or removed when they are empty. */
+function episodeEntryPatch(maps: AdTimesMaps, key: string, u: AdTimesUpdate): Partial<AdTimesMaps> {
+  return {
+    adSegmentsByKey: withEntry(maps.adSegmentsByKey, key, nonEmpty(u.adSegments)),
+    possibleAdSegmentsByKey: withEntry(maps.possibleAdSegmentsByKey, key, nonEmpty(u.possibleAdSegments)),
+    adDurationSecByKey: withEntry(maps.adDurationSecByKey, key, positiveOrUndefined(u.durationSec)),
+  };
+}
+
+/**
+ * The maps after an applied update, or null when nothing changes. A partial always goes under
+ * the episode key, so the length rule decides if it auto-skips. An exact final is kept even
+ * when empty (a verified ad-free file) and fits that file alone: the episode's own ad times
+ * stay for a stream of it. An empty episode final changes nothing, as before, unless it
+ * replaces a partial.
+ */
+export function withAdTimes(maps: AdTimesMaps, u: AdTimesUpdate, heldPartial: boolean): Partial<AdTimesMaps> | null {
+  const exact = !u.partial && isValidAudioHash(u.audioHash) ? u.audioHash : undefined;
+  if (exact) {
+    return {
+      exactAdSegmentsByAudioHash: { ...maps.exactAdSegmentsByAudioHash, [exact]: u.adSegments },
+      exactPossibleAdSegmentsByAudioHash: { ...maps.exactPossibleAdSegmentsByAudioHash, [exact]: u.possibleAdSegments },
+    };
+  }
+  if (!hasAds(u) && !heldPartial) return null;
+  return episodeEntryPatch(maps, u.episodeKey, u);
+}
+
+/**
+ * A lookup's answer as an update, or null for a miss. A final needs the match the store keys
+ * by (an exact match only with the hash it sent); a partial is always the episode's, never an
+ * exact match, whatever match it names.
+ */
+export function lookupUpdate(
+  episodeKey: string,
+  result: AdTimestampsLookupResult,
+  sentAudioHash?: string
+): AdTimesUpdate | null {
+  const partial = result.partial === true;
+  if (!result.hit && !partial) return null;
+  const exact = result.matchType === 'audioHash';
+  if (exact && !isValidAudioHash(sentAudioHash)) return null;
+  if (!exact && result.matchType !== 'episodeKey' && !partial) return null;
+  return {
+    episodeKey,
+    ...(exact && !partial ? { audioHash: sentAudioHash } : {}),
+    adSegments: result.adSegments,
+    possibleAdSegments: result.possibleAdSegments ?? [],
+    ...(result.durationSec !== undefined ? { durationSec: result.durationSec } : {}),
+    partial,
+  };
+}
+
+/** A request answer as an update: ready is final, pending carries the first minutes' ads. */
+export function requestUpdate(episodeKey: string, answer: AdTimesRequestAnswer): AdTimesUpdate | null {
+  if (answer.status === 'unavailable') return null;
+  return {
+    episodeKey,
+    adSegments: answer.adSegments,
+    possibleAdSegments: answer.possibleAdSegments,
+    ...(answer.durationSec !== undefined ? { durationSec: answer.durationSec } : {}),
+    partial: answer.status === 'pending',
+  };
+}
+
+/** What a lookup says about the episode's free job, and the ad times it brings. */
+export interface LookupReading {
+  update: AdTimesUpdate | null;
+  /** `none`: no final and no job running (a miss, or a partial a restart left behind). */
+  job: 'final' | 'pending' | 'unavailable' | 'none';
+  reason?: AdTimesUnavailableReason;
+  retryAfterSec?: number;
+}
+
+/** A final is final; otherwise the job's status decides, whatever ads came with it. */
+export function classifyLookup(episodeKey: string, result: AdTimestampsLookupResult, sentAudioHash?: string): LookupReading {
+  const update = lookupUpdate(episodeKey, result, sentAudioHash);
+  const wait = result.retryAfterSec !== undefined ? { retryAfterSec: result.retryAfterSec } : {};
+  if (update && !update.partial) return { update, job: 'final' };
+  if (result.unavailable) return { update, job: 'unavailable', reason: result.unavailableReason ?? 'unknown', ...wait };
+  if (result.pending) return { update, job: 'pending', ...wait };
+  return { update, job: 'none' };
+}

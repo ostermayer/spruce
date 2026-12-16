@@ -1699,7 +1699,7 @@ describe('Smart Skip Ad Segments, DAI Audio Fingerprint & Ad-Free Transcripts (#
       fetchImpl: mockFetch,
     });
     assert.equal(sawLookupAuthHeader, undefined);
-    assert.deepEqual(lookupBody, { audioHash, episodeKey });
+    assert.deepEqual(lookupBody, { audioHash, episodeKey, acceptsPartial: true });
     assert.equal(lookupRes.hit, true);
     assert.equal(lookupRes.matchType, 'audioHash');
     assert.equal(lookupRes.adSegments.length, 1);
@@ -4245,7 +4245,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
             getState: () => ({
               episodes: [],
               podcasts: [],
-              playback: {},
+              playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
               networkBlockKind: pineStoreState.networkBlockKind,
               clearArchiveProgress: async () => {
                 pineStoreState.archiveProgressClears += 1;
@@ -4255,6 +4255,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
             }),
             subscribe: () => () => {},
           },
+          nextEpisodeIdToPlay: () => null,
         };
       }
       if (spec.endsWith('useSuperSearch')) {
@@ -5585,6 +5586,330 @@ describe('1.0.3 review: Smart Skip ad times keep the server-measured length of t
       assert.deepEqual(found.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550]]);
     } finally {
       restore();
+      h.cleanup();
+    }
+  });
+});
+
+describe('free ad times for every download: the notes store (phase B)', () => {
+  const PARTIAL_AD = { startSec: 120, endSec: 180, confidence: 0.95 };
+  const MIDDLE_AD = { startSec: 600, endSec: 660, confidence: 0.95 };
+  const LATE_AD = { startSec: 2400, endSec: 2460, confidence: 0.95 };
+  type AdTimesState = {
+    adSegmentsByKey: Record<string, NoteAdSegment[]>;
+    adDurationSecByKey: Record<string, number>;
+    ensureAdTimestampsForEpisode: (input: Record<string, unknown>) => Promise<NoteAdSegment[]>;
+    askForAdTimes: (input: Record<string, unknown>) => Promise<void>;
+    onEpisodeDownloaded: (input: Record<string, unknown>) => Promise<{ queued: boolean }>;
+  };
+  const state = (h: NotesRuntimeHarness) => h.notesService.usePineNotesStore.getState() as unknown as AdTimesState;
+  const sample = makeSampleNote();
+  const input = {
+    episodeId: 'local_ep_1',
+    podcastTitle: sample.podcastTitle,
+    episodeTitle: sample.episodeTitle,
+    feedUrl: sample.feedUrl,
+    episodeGuid: sample.episodeGuid,
+    mediaUrl: sample.mediaUrl,
+    durationSec: 3600,
+  };
+
+  /** `fetch` answering by path; every request is recorded with its body and headers. */
+  function serve(answer: (url: string) => { status: number; body: unknown }) {
+    const origFetch = globalThis.fetch;
+    const seen: { url: string; body: unknown; auth: string | null }[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seen.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null, auth: headers.Authorization ?? null });
+      const { status, body } = answer(url);
+      return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    return { seen, restore: () => (globalThis.fetch = origFetch) };
+  }
+
+  it('keeps a partial in memory only; the final replaces it and is saved', async () => {
+    const h = createNotesRuntimeHarness();
+    let final = false;
+    let partialAds = [PARTIAL_AD];
+    const server = serve(() => ({
+      status: 200,
+      body: final
+        ? { hit: true, matchType: 'episodeKey', durationSec: 3600, adSegments: [PARTIAL_AD, LATE_AD] }
+        : { hit: true, matchType: 'episodeKey', durationSec: 3600, partial: true, status: 'pending', adSegments: partialAds },
+    }));
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode(input);
+      assert.deepEqual(state(h).adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120]);
+      assert.equal(state(h).adDurationSecByKey[sample.episodeKey], 3600);
+      const afterPartial = h.relaunch();
+      await afterPartial.notesService.usePineNotesStore.getState().initializeNotes();
+      const reloaded = afterPartial.notesService.usePineNotesStore.getState() as unknown as AdTimesState;
+      assert.equal(reloaded.adSegmentsByKey[sample.episodeKey], undefined);
+
+      // A newer partial replaces the one held in memory.
+      partialAds = [PARTIAL_AD, MIDDLE_AD];
+      await state(h).ensureAdTimestampsForEpisode(input);
+      assert.deepEqual(state(h).adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120, 600]);
+
+      final = true;
+      await reloaded.ensureAdTimestampsForEpisode(input);
+      const replaced = () => afterPartial.notesService.usePineNotesStore.getState() as unknown as AdTimesState;
+      assert.deepEqual(replaced().adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120, 2400]);
+      // A late partial never replaces the final.
+      final = false;
+      const lookups = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/lookup')).length;
+      const before = lookups();
+      await replaced().ensureAdTimestampsForEpisode({ ...input, audioHash: 'e'.repeat(64) });
+      assert.equal(lookups(), before + 1);
+      assert.deepEqual(replaced().adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120, 2400]);
+      const afterFinal = h.relaunch();
+      await afterFinal.notesService.usePineNotesStore.getState().initializeNotes();
+      const saved = afterFinal.notesService.usePineNotesStore.getState() as unknown as AdTimesState;
+      assert.deepEqual(saved.adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120, 2400]);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it('asks with the public identity only, never for a private feed or with Smart Skip off', async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve(() => ({ status: 202, body: { status: 'pending', partial: false, retryAfterSec: 5 } }));
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'off' });
+      await state(h).askForAdTimes({ ...input, feedUrl: `${sample.feedUrl}?token=member`, smartSkipMode: 'auto' });
+      await state(h).askForAdTimes({ ...input, username: 'member', smartSkipMode: 'auto' });
+      await state(h).askForAdTimes({ ...input, isImportedMedia: true, smartSkipMode: 'auto' });
+      const adRequests = () => server.seen.filter((r) => r.url.includes('/ad-timestamps/'));
+      assert.deepEqual(adRequests(), []);
+
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'manual' });
+      assert.deepEqual(adRequests(), [
+        {
+          url: 'https://spruceapp.fm/api/notes/ad-timestamps/request',
+          body: { episodeKey: sample.episodeKey, feedUrl: sample.feedUrl, guid: sample.episodeGuid },
+          auth: null,
+        },
+      ]);
+    } finally {
+      (h.notesService.usePineNotesStore.getState() as unknown as { pauseAdTimesPolling: () => void }).pauseAdTimesPolling();
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it('leaves paid Notes to listening while a free ad job runs, so one episode is not transcribed twice', async () => {
+    const run = async (askFirst: boolean) => {
+      const h = createNotesRuntimeHarness();
+      const server = serve((url) =>
+        url.endsWith('/ad-timestamps/request')
+          ? { status: 202, body: { status: 'pending', partial: false } }
+          : url.endsWith('/ad-timestamps/lookup')
+            ? { status: 200, body: { hit: false, adSegments: [] } }
+            : { status: 503, body: { error: 'SERVER_ERROR' } }
+      );
+      try {
+        const store = h.notesService.usePineNotesStore;
+        await store.getState().initializeNotes();
+        store.setState({
+          wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 5_000_000, balanceUsd: 5 },
+          preferences: { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true },
+        });
+        if (askFirst) await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
+        await state(h).onEpisodeDownloaded(input);
+        // A paid capture starts with the note lookup, then the queue.
+        return server.seen.some((r) => r.url.endsWith('/notes/lookup') || r.url.endsWith('/notes/queue'));
+      } finally {
+        server.restore();
+        h.cleanup();
+      }
+    };
+    assert.equal(await run(false), true);
+    assert.equal(await run(true), false);
+  });
+
+  it('leaves paid Notes to listening when the lookup says a free job runs, though no ask was answered (Astra F7)', async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve((url) =>
+      url.endsWith('/ad-timestamps/lookup')
+        ? { status: 200, body: { hit: false, matchType: null, adSegments: [], partial: false, status: 'pending', retryAfterSec: 5 } }
+        : { status: 503, body: { error: 'SERVER_ERROR' } }
+    );
+    try {
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().initializeNotes();
+      store.setState({
+        wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 5_000_000, balanceUsd: 5 },
+        preferences: { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true },
+      });
+      const result = await state(h).onEpisodeDownloaded(input);
+      assert.equal(result.queued, false);
+      assert.equal(server.seen.some((r) => r.url.endsWith('/notes/lookup') || r.url.endsWith('/notes/queue')), false);
+      // And a pending answer is no miss: the next lookup asks the server again.
+      const lookups = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/lookup')).length;
+      const before = lookups();
+      await state(h).ensureAdTimestampsForEpisode(input);
+      assert.equal(lookups(), before + 1);
+      // The job is known to run: a play polls it rather than asking for another.
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length, 0);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it('lets the next request restart a job a partial was left by (Astra F6, Carbon F3, Neon F5)', async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve((url) =>
+      url.endsWith('/ad-timestamps/lookup')
+        ? { status: 200, body: { hit: true, matchType: 'episodeKey', durationSec: 3600, partial: true, adSegments: [PARTIAL_AD] } }
+        : url.endsWith('/ad-timestamps/request')
+          ? { status: 202, body: { status: 'pending', partial: false } }
+          : { status: 503, body: { error: 'SERVER_ERROR' } }
+    );
+    try {
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().initializeNotes();
+      store.setState({
+        wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 5_000_000, balanceUsd: 5 },
+        preferences: { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true },
+      });
+      // No job runs behind it: a download's paid Notes go ahead, and the lookup is no miss.
+      await state(h).onEpisodeDownloaded(input);
+      assert.equal(server.seen.some((r) => r.url.endsWith('/notes/lookup')), true);
+      const lookups = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/lookup')).length;
+      const before = lookups();
+      await state(h).ensureAdTimestampsForEpisode(input);
+      assert.equal(lookups(), before + 1);
+      // Its first minutes are kept, and a play asks, which restarts the job.
+      assert.deepEqual(state(h).adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120]);
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length, 1);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it('never sends a GUID made from the audio link (Astra F1)', async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve(() => ({ status: 202, body: { status: 'pending', partial: false } }));
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).askForAdTimes({ ...input, episodeGuid: `${sample.mediaUrl}?listener_id=42`, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.includes('/ad-timestamps/')).length, 0);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it('holds the next ask for a partial audio-hash answer that says no job runs (Neon F2, Carbon F3)', async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve((url) =>
+      url.endsWith('/ad-timestamps/lookup')
+        ? {
+            status: 200,
+            body: { hit: true, matchType: 'audioHash', partial: true, adSegments: [PARTIAL_AD], status: 'unavailable', reason: 'capped', retryAfterSec: 300 },
+          }
+        : { status: 202, body: { status: 'pending', partial: false } }
+    );
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode({ ...input, audioHash: 'e'.repeat(64) });
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length, 0);
+      const exact = (h.notesService.usePineNotesStore.getState() as unknown as { exactAdSegmentsByAudioHash: Record<string, unknown> })
+        .exactAdSegmentsByAudioHash;
+      assert.equal(exact['e'.repeat(64)], undefined);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it("asks for a stream though the episode's old file had an exact match (Astra F21)", async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve((url) =>
+      url.endsWith('/ad-timestamps/lookup')
+        ? { status: 200, body: { hit: true, matchType: 'audioHash', adSegments: [PARTIAL_AD] } }
+        : { status: 202, body: { status: 'pending', partial: false } }
+    );
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode({ ...input, audioHash: 'e'.repeat(64) });
+      const requests = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length;
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto', hasLocalFile: true });
+      assert.equal(requests(), 0);
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto', hasLocalFile: false });
+      assert.equal(requests(), 1);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it("asks no sooner than the time an unavailable lookup gives (Neon F7, Carbon F7)", async () => {
+    const h = createNotesRuntimeHarness();
+    const server = serve((url) =>
+      url.endsWith('/ad-timestamps/lookup')
+        ? { status: 200, body: { hit: false, adSegments: [], status: 'unavailable', reason: 'capped', retryAfterSec: 300 } }
+        : { status: 202, body: { status: 'pending', partial: false } }
+    );
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode(input);
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length, 0);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it('never lets a late partial undo an ad-free final (Astra F15)', async () => {
+    const h = createNotesRuntimeHarness();
+    let body: unknown = { hit: true, matchType: 'episodeKey', durationSec: 3600, adSegments: [] };
+    const server = serve(() => ({ status: 200, body }));
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode(input);
+      // An ad-free final keeps nothing in the maps, and still nothing is asked for.
+      await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
+      assert.equal(server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length, 0);
+      body = { hit: true, matchType: 'episodeKey', durationSec: 3600, partial: true, status: 'pending', adSegments: [PARTIAL_AD] };
+      await state(h).ensureAdTimestampsForEpisode({ ...input, audioHash: 'e'.repeat(64) });
+      assert.equal(server.seen.filter((r) => r.url.endsWith('/ad-timestamps/lookup')).length, 2);
+      assert.equal(state(h).adSegmentsByKey[sample.episodeKey], undefined);
+    } finally {
+      server.restore();
+      h.cleanup();
+    }
+  });
+
+  it("keeps the episode's own ad times for a stream when an exact match arrives for the file", async () => {
+    const h = createNotesRuntimeHarness();
+    let body: unknown = { hit: true, matchType: 'episodeKey', durationSec: 3600, partial: true, status: 'pending', adSegments: [PARTIAL_AD] };
+    const server = serve(() => ({ status: 200, body }));
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      await state(h).ensureAdTimestampsForEpisode(input);
+      body = { hit: true, matchType: 'audioHash', adSegments: [PARTIAL_AD, LATE_AD] };
+      await state(h).ensureAdTimestampsForEpisode({ ...input, audioHash: 'e'.repeat(64) });
+      const after = h.notesService.usePineNotesStore.getState() as unknown as AdTimesState & {
+        exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
+      };
+      assert.deepEqual(after.exactAdSegmentsByAudioHash['e'.repeat(64)]?.map((a) => a.startSec), [120, 2400]);
+      assert.deepEqual(after.adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120]);
+      // The episode's job is not done by the file's match: its next partial still lands.
+      body = { hit: true, matchType: 'episodeKey', durationSec: 3600, partial: true, status: 'pending', adSegments: [PARTIAL_AD, MIDDLE_AD] };
+      await state(h).ensureAdTimestampsForEpisode({ ...input, audioHash: 'f'.repeat(64) });
+      assert.deepEqual(state(h).adSegmentsByKey[sample.episodeKey]?.map((a) => a.startSec), [120, 600]);
+    } finally {
+      server.restore();
       h.cleanup();
     }
   });

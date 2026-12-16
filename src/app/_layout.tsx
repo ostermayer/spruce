@@ -706,6 +706,8 @@ export default function RootLayout() {
       if (next === 'background') {
         wasInBackground = true;
         usePineStore.getState().handleAppBackground();
+        // Ad-time polls go on only for the episode that plays.
+        usePineNotesStore.getState().pauseAdTimesPolling();
 
         if (pearSuspendTimer) clearTimeout(pearSuspendTimer);
         pearSuspendTimer = setTimeout(() => {
@@ -745,6 +747,7 @@ export default function RootLayout() {
           state.refreshDuePodcasts().catch(() => {});
         }
         state.drainQueuedDownloads().catch(() => {});
+        usePineNotesStore.getState().resumeAdTimesPolling();
 
         const now = Date.now();
         if (now - lastRetentionCleanupAt >= FOREGROUND_MAINTENANCE_COOLDOWN_MS) {

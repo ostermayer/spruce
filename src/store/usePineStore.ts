@@ -67,6 +67,7 @@ import {
 import { walletEpoch } from '../engine/notes/walletEpoch';
 import { restoredCopyArchiveKey } from '../engine/notes/archiveIdentity';
 import {
+  adTimesEpisodeFor,
   buildCaptureInputFromStoreEpisode,
   loadPersistedCreditKey,
   normalizeCreditKey,
@@ -864,6 +865,13 @@ export function isPlayIntentCurrent(mark: PlayIntentMark): boolean {
 /** The controller item playing now, so a Notes clip end binds to the item it was set for. */
 export function getPlaybackGeneration(): number {
   return activePlaybackGen;
+}
+
+let peekNextEpisodeId: () => string | null = () => null;
+
+/** The episode Next would play after the current one (never the queue's history), or null. */
+export function nextEpisodeIdToPlay(): string | null {
+  return peekNextEpisodeId();
 }
 
 function noteListenerAction(): void {
@@ -2884,6 +2892,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   /**
+   * Asks the server to find an episode's ads, free, so they are ready when it plays (a download
+   * started, a play with none). The notes service reads the episode as it is now and sends
+   * nothing for Smart Skip off, a private feed, imported media or a GUID the app made up.
+   */
+  const askForEpisodeAdTimes = (episodeId: string) => {
+    const episode = adTimesEpisodeFor(episodeId);
+    if (episode) usePineNotesStore.getState().askForAdTimes(episode).catch(() => {});
+  };
+
+  /**
    * The length the player measured for `episodeId`'s file playing now; 0 when unknown. Ad times
    * and the seeks past them are bounded by it alone: never by the feed's length, which may be
    * shorter than the server's cut the ad times came from.
@@ -3031,10 +3049,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (seg) rewoundSmartSkipRanges.push({ startSec: seg.startSec, endSec: seg.endSec });
   };
 
-  /** What auto-skip passes over: dismissed ads, ads it took already, and ads the listener rewound into. */
+  /**
+   * What auto-skip leaves to the listener: ads they dismissed or rewound into. Ads it took
+   * already are passed separately: a final that extends one past its skip is skipped again.
+   */
   const autoSkipPassedRanges = (): readonly SmartSkipDismissedRange[] => [
     ...dismissedSmartSkipRanges,
-    ...autoSkippedSmartSkipRanges,
     ...rewoundSmartSkipRanges,
   ];
 
@@ -3281,6 +3301,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ...buildCaptureInputFromStoreEpisode(curEp, curPod),
           localFilePath: isLocal ? curEp.localFileUri : undefined,
         })
+        // After the free lookup: only an episode still without ad times asks.
+        .then(() => askForEpisodeAdTimes(curEp.id))
         .catch(() => {});
     }
   };
@@ -3474,6 +3496,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       playlists: curState.playlists,
       passedIds: [...passedEpisodeIds],
     });
+  peekNextEpisodeId = () =>
+    resolveNextEpisodeSelection(get().playback.currentEpisodeId ?? '', get(), { allowLoop: true }).nextId ?? null;
 
   /**
    * Up Next shows what Next will play: the effective upcoming part. With Priority Play, Next
@@ -4041,6 +4065,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     const now = Date.now();
     const isForeground = isAppForegroundActive();
+    // Android runs no JS timers in the background; the playing episode's ad-time polls ride on ticks.
+    if (!isForeground) usePineNotesStore.getState().pumpAdTimesPolling();
 
     // Skip Outro's own pause still pending for this item: a playing status is its echo (I42).
     const selfPausePending = selfPauseGen !== 0 && selfPauseGen === status.generation;
@@ -4476,7 +4502,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             posSec,
             segments,
             dismissedSmartSkipKeys,
-            autoSkipPassedRanges()
+            autoSkipPassedRanges(),
+            autoSkippedSmartSkipRanges
           );
           if (target) {
             autoSkippedSmartSkipRanges.push({ startSec: target.startSec, endSec: target.endSec });
@@ -6830,6 +6857,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               }),
         }));
 
+        // At the start, not the end: a listener who plays it as soon as it lands has its ads.
+        askForEpisodeAdTimes(episodeId);
+
         // Persist 'queued' in SQLite for non-silent downloads so an abrupt OS kill mid-transfer resumes cleanly
         if (!silentStreamCache) {
           await PineDatabase.updateEpisodeDownloadState({
@@ -8120,6 +8150,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             ...buildCaptureInputFromStoreEpisode(episode, podcast),
             localFilePath: isLocal ? episode.localFileUri : undefined,
           })
+          // After the free lookup: an episode that plays with no ad times asks for them.
+          .then(() => askForEpisodeAdTimes(episodeId))
           .catch(() => {});
       }
 

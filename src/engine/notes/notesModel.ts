@@ -464,7 +464,42 @@ export interface AdTimestampsLookupResult {
   /** The length the server measured on the cut these times came from; absent when unmeasured. */
   durationSec?: number;
   updatedAt?: number;
+  /** These are the free ad job's first minutes only, never kept on the device. */
+  partial?: boolean;
+  /** The free ad job for this episode runs now (`status: 'pending'`), with or without a partial. */
+  pending?: boolean;
+  /** The server runs no ad job for this episode now (`status: 'unavailable'`), so polling stops. */
+  unavailable?: boolean;
+  unavailableReason?: AdTimesUnavailableReason;
+  /** The server's wait: before the next poll while pending, before the next ask when unavailable. */
+  retryAfterSec?: number;
 }
+
+/**
+ * `POST /ad-timestamps/request` body: a public episode's identity only. No audio link and no
+ * length: either can carry the listener's own cut; the server reads the enclosure from the feed.
+ */
+export interface AdTimesRequestPayload {
+  episodeKey: string;
+  feedUrl: string;
+  guid: string;
+}
+
+/** Why the server runs no ad job now; `unknown` is any reason this build does not know. */
+export type AdTimesUnavailableReason = 'capped' | 'failed' | 'too_long' | 'unverified' | 'unknown';
+
+/** The ad times a ready or pending answer carries, bounded by the server's own length. */
+export interface AdTimesFound {
+  adSegments: NoteAdSegment[];
+  possibleAdSegments: NoteAdSegment[];
+  durationSec?: number;
+}
+
+/** What `/ad-timestamps/request` answered. Errors (400, 429, offline) throw `NotesApiError`. */
+export type AdTimesRequestAnswer =
+  | ({ status: 'ready' } & AdTimesFound)
+  | ({ status: 'pending'; partial: boolean; retryAfterSec?: number } & AdTimesFound)
+  | { status: 'unavailable'; reason: AdTimesUnavailableReason; retryAfterSec?: number };
 
 export interface ServerNoteContent {
   episodeKey: string;
@@ -4276,7 +4311,8 @@ export async function lookupAdTimestampsApi(params: {
       method: 'POST',
       body: JSON.stringify({
         ...(validAudioHash ? { audioHash: validAudioHash } : {}),
-        ...(validEpisodeKey ? { episodeKey: validEpisodeKey } : {}),
+        // This build keeps a free job's first minutes in memory only, so it takes them.
+        ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true } : {}),
       }),
     },
     params.fetchImpl
@@ -4321,7 +4357,80 @@ export async function lookupAdTimestampsApi(params: {
     ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
     ...(durationSec !== undefined ? { durationSec } : {}),
     updatedAt,
+    ...(j.partial === true ? { partial: true } : {}),
+    ...adJobStatus(j, res.retryAfterSec),
   };
+}
+
+const AD_TIMES_UNAVAILABLE_REASONS: ReadonlySet<string> = new Set(['capped', 'failed', 'too_long', 'unverified']);
+
+function unavailableReason(raw: unknown): AdTimesUnavailableReason {
+  return typeof raw === 'string' && AD_TIMES_UNAVAILABLE_REASONS.has(raw) ? (raw as AdTimesUnavailableReason) : 'unknown';
+}
+
+/** The free job's status a lookup carries: pending, or unavailable with its reason; the server's wait either way. */
+function adJobStatus(
+  j: Record<string, unknown>,
+  retryAfterHeaderSec?: number
+): Pick<AdTimestampsLookupResult, 'pending' | 'unavailable' | 'unavailableReason' | 'retryAfterSec'> {
+  const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
+  const wait = retryAfterSec !== undefined ? { retryAfterSec } : {};
+  if (j.status === 'unavailable') return { unavailable: true, unavailableReason: unavailableReason(j.reason), ...wait };
+  if (j.status === 'pending') return { pending: true, ...wait };
+  return {};
+}
+
+/** Ad times in a request answer, bounded by the length the server measured, as a lookup's are. */
+function adTimesFound(j: Record<string, unknown>): AdTimesFound {
+  const durationSec = positiveSecondsOrUndefined(j.durationSec ?? j.duration_sec);
+  return {
+    adSegments: normalizeAdSegments(j.adSegments ?? j.ad_segments, durationSec, 'ai'),
+    possibleAdSegments: normalizeAdSegments(j.possibleAdSegments ?? j.possible_ad_segments, durationSec, 'ai'),
+    ...(durationSec !== undefined ? { durationSec } : {}),
+  };
+}
+
+/**
+ * Reads a `/ad-timestamps/request` answer: `ready`, `pending` (a 202, with the first minutes'
+ * ads once found) or `unavailable`. Null for anything else, which the caller treats as an error.
+ */
+export function parseAdTimesRequestAnswer(
+  httpStatus: number,
+  j: Record<string, unknown> | null,
+  retryAfterHeaderSec?: number
+): AdTimesRequestAnswer | null {
+  if (!j) return null;
+  const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
+  const wait = retryAfterSec !== undefined ? { retryAfterSec } : {};
+  if (j.status === 'ready') return { status: 'ready', ...adTimesFound(j) };
+  // Before the 202 and any ads it carries: no job will run now, whatever else came with it.
+  if (j.status === 'unavailable') return { status: 'unavailable', reason: unavailableReason(j.reason), ...wait };
+  if (j.status === 'pending' || httpStatus === 202) {
+    return { status: 'pending', partial: j.partial === true, ...adTimesFound(j), ...wait };
+  }
+  return null;
+}
+
+/**
+ * Asks the server to find a public episode's ads (`POST /ad-timestamps/request`). Free and
+ * unauthenticated: no credit key, no listener data, only the episode's public identity.
+ */
+export async function requestAdTimestampsApi(params: {
+  payload: AdTimesRequestPayload;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<AdTimesRequestAnswer> {
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/ad-timestamps/request`,
+    { method: 'POST', body: JSON.stringify(params.payload) },
+    params.fetchImpl
+  );
+  const answer = res.ok ? parseAdTimesRequestAnswer(res.status, res.json, res.retryAfterSec) : null;
+  if (!answer) {
+    throwForNotesError(res.status, res.json, 'Could not ask for ad times.', res.retryAfterSec);
+  }
+  return answer;
 }
 
 export async function lookupEpisodeNoteApi(params: {
