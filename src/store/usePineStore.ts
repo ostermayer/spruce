@@ -2854,6 +2854,25 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   /**
+   * Asks the server to find an episode's ads, free, so they are ready when it plays (a download
+   * queued or started, a play with none). The notes service sends nothing for Smart Skip off,
+   * a private feed or imported media, and asks once per episode.
+   */
+  const askForEpisodeAdTimes = (episodeId: string) => {
+    const st = get();
+    const episode = st.episodes.find((e) => e.id === episodeId);
+    if (!episode || isArchivePlaybackEpisode(episode)) return;
+    // Without the feed's own GUID the capture key uses the local ID, which the server cannot verify.
+    if (!episode.guid?.trim()) return;
+    const podcast = st.podcasts.find((p) => p.id === episode.podcastId);
+    const { smartSkipMode } = resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType);
+    usePineNotesStore
+      .getState()
+      .askForAdTimes({ ...buildCaptureInputFromStoreEpisode(episode, podcast), smartSkipMode })
+      .catch(() => {});
+  };
+
+  /**
    * The length the player measured for `episodeId`'s file playing now; 0 when unknown. Ad times
    * and the seeks past them are bounded by it alone: never by the feed's length, which may be
    * shorter than the server's cut the ad times came from.
@@ -3255,6 +3274,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ...buildCaptureInputFromStoreEpisode(curEp, curPod),
           localFilePath: isLocal ? curEp.localFileUri : undefined,
         })
+        // After the free lookup: only an episode still without ad times asks.
+        .then(() => askForEpisodeAdTimes(curEp.id))
         .catch(() => {});
     }
   };
@@ -4013,6 +4034,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     const now = Date.now();
     const isForeground = isAppForegroundActive();
+    // Android runs no JS timers in the background; the playing episode's ad-time polls ride on ticks.
+    if (!isForeground) usePineNotesStore.getState().pumpAdTimesPolling();
 
     // Skip Outro's own pause still pending for this item: a playing status is its echo (I42).
     const selfPausePending = selfPauseGen !== 0 && selfPauseGen === status.generation;
@@ -6737,6 +6760,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (logReason) {
           recordLog('info', 'Downloads', logReason);
         }
+        askForEpisodeAdTimes(episodeId);
       };
 
       let transferStarted = false;
@@ -6833,6 +6857,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 },
               }),
         }));
+
+        // At the start, not the end: a listener who plays it as soon as it lands has its ads.
+        askForEpisodeAdTimes(episodeId);
 
         // Persist 'queued' in SQLite for non-silent downloads so an abrupt OS kill mid-transfer resumes cleanly
         if (!silentStreamCache) {
@@ -8123,6 +8150,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             ...buildCaptureInputFromStoreEpisode(episode, podcast),
             localFilePath: isLocal ? episode.localFileUri : undefined,
           })
+          // After the free lookup: an episode that plays with no ad times asks for them.
+          .then(() => askForEpisodeAdTimes(episodeId))
           .catch(() => {});
       }
 

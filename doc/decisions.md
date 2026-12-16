@@ -706,3 +706,26 @@ Date: 2026-12-15.
 - On Android, React Native sends every finger of a multi-touch gesture to the first finger's view, so a row measures a second finger wherever it lands, as `Pressability` on that row already does.
 - A second finger whose start event did not reach this row (it landed on another view in a later frame) is not measured, however far it drags. React Native keeps this row's press until every finger lifts and tracks it by the first finger on screen, so a still tap here can still play when the other finger lifts (Astra F4 of the 2026-12-15 review).
 - Not covered, on the roadmap: a release far from the landing point with no move past the slop before it; an out-and-back excursion whose moves the JS thread coalesced; and two sequences that need a second finger resting (a guard that holds the responder on a row with no press; a same-frame landing elsewhere that keeps a drag).
+
+## ADR-046: Free ad times for every download, asked for as the download starts
+
+Date: 2026-12-16.
+
+**Context.** Smart Skip had ad times only as a side product of a paid Notes job, or of the free lookup after a download finished. Nobody had made Notes for any recent Coin Stories episode, so the server had no ad times and the app skipped nothing. Dan (2026-12-15): ad skipping is a priority; a listener who refreshes a show and starts to listen as soon as the episode downloads must have its ads skipped; it is free, and Spruce pays once per episode for everyone. The server side (a job that finds the first 10 minutes' ads first, a $5 daily cap, `POST /api/notes/ad-timestamps/request`, a `partial` field on the lookup) is in the private server repo. Plan: `doc/plans/2026-12-15-ads-every-download.md`.
+
+**Decision.**
+- The app asks at the start, not the end: when a download is queued, when its transfer starts, and when an episode plays (or Smart Skip is turned on) with no final ad times after the free lookup. Every download path goes through `downloadEpisode`, so one call covers manual, automatic, smart playlist and stream-cache downloads. It also asks for an episode downloaded before this release when it plays.
+- It sends only a public episode's identity (`episodeKey`, `feedUrl`, `guid`, `mediaUrl`, the feed's `durationSec`), never a credit key. Smart Skip off for the show, a private feed, imported media and a local file never ask (`planAdTimesAsk`, the stricter Notes privacy rule). The server verifies the key, and the store keeps ad times under the capture key, so the app sends only when the two are the same key.
+- Once per episode and session, held by the answer: `capped` until 00:00 UTC, `failed` for the server's 24 h, the other reasons and a `400` for the session; a `429` holds every ask for its wait. The record lives in memory only: a relaunch may ask once more, and the server answers from its cache.
+- A pending job is polled through the lookup (5 s, 10 s, then 20 s; at most 10 minutes from when it was first seen pending; one poller per episode), only while the episode plays, downloads or is next in Up Next, and in the background only while it plays. Android runs no JS timers in the background, so the player's status ticks run polls that are due.
+- Partial and final answers go straight into the maps the player reads on every tick. A final is saved as before; a partial stays in memory, under the episode key, so the 1.0.3 length rule still decides between auto-skip and the Skip Ad button until the DAI alignment (phase C). A partial never replaces a final.
+- The lookup after a download stays as the fallback. While a free job runs, the download-time Automatic Notes capture waits for listening, so the episode is not transcribed twice at once.
+- The rules are pure (`adTimesAsk.ts`, `adTimesPolling.ts`, `adTimesMaps.ts`) and the service takes its clock, timers, network and store as dependencies (`adTimesService.ts`), so Node tests run the whole flow on a fake clock.
+
+**Consequences.**
+- Every public episode with Smart Skip on asks once when it downloads, whoever listens: the server's cap and rate limits bound the cost, and a capped day leaves the episode to the next trigger after 00:00 UTC.
+- A partial answer auto-skips only when it carries the server's measured length (`durationSec`) and the playing file matches it within 2 s. A partial without a length only offers the Skip Ad button.
+- An Automatic Notes listener whose download starts a free job gets Notes at 120 s of listening instead of at download time.
+- A job that fails without the lookup saying so is polled until the 10-minute limit.
+- No new text in the app; nothing names a vendor or a model.
+

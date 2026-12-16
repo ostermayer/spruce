@@ -1,0 +1,162 @@
+/**
+ * When Spruce polls `/ad-timestamps/lookup` for a job the server runs: 5 s, 10 s, then every
+ * 20 s, for at most 10 minutes, and only while someone is about to hear the episode. One
+ * poller per episode key. The clock, timers and the poll itself are injected, so Node tests
+ * run the real schedule on a fake clock.
+ */
+
+/** The first waits: the first minutes' ads come about 45 s after the ask. */
+export const AD_POLL_FIRST_DELAYS_MS: readonly number[] = [5_000, 10_000];
+export const AD_POLL_STEADY_DELAY_MS = 20_000;
+/** A job not done 10 minutes after it was seen pending is left to the next play or download. */
+export const AD_POLL_WINDOW_MS = 10 * 60_000;
+const MS_PER_SECOND = 1000;
+
+/** The wait before the next poll: the schedule, or longer when the server asks for it. */
+export function adPollDelayMs(pollsDone: number, retryAfterSec?: number): number {
+  const scheduled = AD_POLL_FIRST_DELAYS_MS[pollsDone] ?? AD_POLL_STEADY_DELAY_MS;
+  const asked = retryAfterSec && retryAfterSec > 0 ? Math.min(retryAfterSec * MS_PER_SECOND, AD_POLL_WINDOW_MS) : 0;
+  return Math.max(scheduled, asked);
+}
+
+/** One episode as the audience rule reads the player, the downloads and the app state. */
+export interface AdPollAudienceInput {
+  episodeId: string;
+  currentEpisodeId?: string | null;
+  isPlaying: boolean;
+  downloading: boolean;
+  nextEpisodeId?: string | null;
+  appInBackground: boolean;
+  smartSkipOn: boolean;
+}
+
+/**
+ * Whether someone is about to hear the episode: it is in the player, downloading, or next in
+ * the queue. In the background only the episode that plays counts.
+ */
+export function isAdPollAudience(a: AdPollAudienceInput): boolean {
+  if (!a.smartSkipOn) return false;
+  const inPlayer = a.currentEpisodeId === a.episodeId;
+  if (a.appInBackground) return inPlayer && a.isPlaying;
+  return inPlayer || a.downloading || a.nextEpisodeId === a.episodeId;
+}
+
+/** What one poll found. `apply` puts its ad times in the store, only if the poll still stands. */
+export interface AdPollOutcome {
+  result:
+    | { kind: 'final' }
+    | { kind: 'partial' }
+    | { kind: 'none' }
+    | { kind: 'unavailable' }
+    | { kind: 'error'; retryAfterSec?: number };
+  apply?: () => void;
+}
+
+export interface AdPollerDeps {
+  now(): number;
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(handle: unknown): void;
+  poll(episodeKey: string): Promise<AdPollOutcome>;
+  isAudience(episodeIds: ReadonlySet<string>): boolean;
+}
+
+interface PollEntry {
+  episodeIds: Set<string>;
+  sinceMs: number;
+  pollsDone: number;
+  dueAtMs: number;
+  timer: unknown;
+  inFlight: boolean;
+}
+
+export class AdTimesPollers {
+  private readonly entries = new Map<string, PollEntry>();
+
+  constructor(private readonly deps: AdPollerDeps) {}
+
+  isPolling(episodeKey: string): boolean {
+    return this.entries.has(episodeKey);
+  }
+
+  /**
+   * Polls a job seen pending since `sinceMs`, while someone is about to hear it. A second
+   * start for the same key only adds the episode. False when it does not poll.
+   */
+  start(episodeKey: string, episodeId: string, sinceMs: number, retryAfterSec?: number): boolean {
+    const running = this.entries.get(episodeKey);
+    if (running) {
+      running.episodeIds.add(episodeId);
+      return true;
+    }
+    const episodeIds = new Set([episodeId]);
+    if (this.deps.now() - sinceMs >= AD_POLL_WINDOW_MS || !this.deps.isAudience(episodeIds)) return false;
+    const entry: PollEntry = { episodeIds, sinceMs, pollsDone: 0, dueAtMs: 0, timer: null, inFlight: false };
+    this.entries.set(episodeKey, entry);
+    this.schedule(episodeKey, entry, adPollDelayMs(0, retryAfterSec));
+    return true;
+  }
+
+  /** Ends a poller; an answer still on its way is dropped. */
+  stop(episodeKey: string): void {
+    const entry = this.entries.get(episodeKey);
+    if (!entry) return;
+    if (entry.timer !== null) this.deps.clearTimer(entry.timer);
+    this.entries.delete(episodeKey);
+  }
+
+  stopAll(): void {
+    for (const key of [...this.entries.keys()]) this.stop(key);
+  }
+
+  /** Stops every poller nobody is about to hear now (the app went to the background). */
+  stopUnheard(): void {
+    for (const [key, entry] of [...this.entries]) {
+      if (!this.deps.isAudience(entry.episodeIds)) this.stop(key);
+    }
+  }
+
+  /** Runs the polls that are due. Android runs no JS timers in the background; status ticks still come. */
+  pump(): void {
+    const now = this.deps.now();
+    for (const [key, entry] of [...this.entries]) {
+      if (now >= entry.dueAtMs) void this.fire(key);
+    }
+  }
+
+  private schedule(episodeKey: string, entry: PollEntry, delayMs: number): void {
+    if (entry.timer !== null) this.deps.clearTimer(entry.timer);
+    entry.dueAtMs = this.deps.now() + delayMs;
+    entry.timer = this.deps.setTimer(() => {
+      entry.timer = null;
+      void this.fire(episodeKey);
+    }, delayMs);
+  }
+
+  private async fire(episodeKey: string): Promise<void> {
+    const entry = this.entries.get(episodeKey);
+    if (!entry || entry.inFlight) return;
+    if (this.deps.now() - entry.sinceMs >= AD_POLL_WINDOW_MS || !this.deps.isAudience(entry.episodeIds)) {
+      this.stop(episodeKey);
+      return;
+    }
+    entry.inFlight = true;
+    if (entry.timer !== null) this.deps.clearTimer(entry.timer);
+    entry.timer = null;
+    let outcome: AdPollOutcome;
+    try {
+      outcome = await this.deps.poll(episodeKey);
+    } catch {
+      outcome = { result: { kind: 'error' } };
+    }
+    if (this.entries.get(episodeKey) !== entry) return;
+    entry.inFlight = false;
+    entry.pollsDone += 1;
+    outcome.apply?.();
+    const { result } = outcome;
+    if (result.kind === 'final' || result.kind === 'unavailable') {
+      this.stop(episodeKey);
+      return;
+    }
+    this.schedule(episodeKey, entry, adPollDelayMs(entry.pollsDone, result.kind === 'error' ? result.retryAfterSec : undefined));
+  }
+}

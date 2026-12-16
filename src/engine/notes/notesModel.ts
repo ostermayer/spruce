@@ -464,7 +464,37 @@ export interface AdTimestampsLookupResult {
   /** The length the server measured on the cut these times came from; absent when unmeasured. */
   durationSec?: number;
   updatedAt?: number;
+  /** The free ad job still runs: these are its first minutes only, never kept on the device. */
+  partial?: boolean;
+  /** The server runs no ad job for this episode now, so polling stops. */
+  unavailable?: boolean;
 }
+
+/** `POST /ad-timestamps/request` body: a public episode's identity only, nothing about the listener. */
+export interface AdTimesRequestPayload {
+  episodeKey: string;
+  feedUrl: string;
+  guid: string;
+  mediaUrl: string;
+  /** The feed's claim; the server measures the length itself. */
+  durationSec?: number;
+}
+
+/** Why the server runs no ad job now; `unknown` is any reason this build does not know. */
+export type AdTimesUnavailableReason = 'capped' | 'failed' | 'too_long' | 'unverified' | 'unknown';
+
+/** The ad times a ready or pending answer carries, bounded by the server's own length. */
+export interface AdTimesFound {
+  adSegments: NoteAdSegment[];
+  possibleAdSegments: NoteAdSegment[];
+  durationSec?: number;
+}
+
+/** What `/ad-timestamps/request` answered. Errors (400, 429, offline) throw `NotesApiError`. */
+export type AdTimesRequestAnswer =
+  | ({ status: 'ready' } & AdTimesFound)
+  | ({ status: 'pending'; partial: boolean; retryAfterSec?: number } & AdTimesFound)
+  | { status: 'unavailable'; reason: AdTimesUnavailableReason };
 
 export interface ServerNoteContent {
   episodeKey: string;
@@ -4321,7 +4351,70 @@ export async function lookupAdTimestampsApi(params: {
     ...(possibleAdSegments !== undefined ? { possibleAdSegments } : {}),
     ...(durationSec !== undefined ? { durationSec } : {}),
     updatedAt,
+    ...(j.partial === true ? { partial: true } : {}),
+    ...(j.status === 'unavailable' ? { unavailable: true } : {}),
   };
+}
+
+const AD_TIMES_UNAVAILABLE_REASONS: ReadonlySet<string> = new Set(['capped', 'failed', 'too_long', 'unverified']);
+
+/** Ad times in a request answer, bounded by the length the server measured, as a lookup's are. */
+function adTimesFound(j: Record<string, unknown>): AdTimesFound {
+  const durationSec = positiveSecondsOrUndefined(j.durationSec ?? j.duration_sec);
+  return {
+    adSegments: normalizeAdSegments(j.adSegments ?? j.ad_segments, durationSec, 'ai'),
+    possibleAdSegments: normalizeAdSegments(j.possibleAdSegments ?? j.possible_ad_segments, durationSec, 'ai'),
+    ...(durationSec !== undefined ? { durationSec } : {}),
+  };
+}
+
+/**
+ * Reads a `/ad-timestamps/request` answer: `ready`, `pending` (a 202, with the first minutes'
+ * ads once found) or `unavailable`. Null for anything else, which the caller treats as an error.
+ */
+export function parseAdTimesRequestAnswer(
+  httpStatus: number,
+  j: Record<string, unknown> | null,
+  retryAfterHeaderSec?: number
+): AdTimesRequestAnswer | null {
+  if (!j) return null;
+  if (j.status === 'ready') return { status: 'ready', ...adTimesFound(j) };
+  if (j.status === 'pending' || httpStatus === 202) {
+    const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
+    return {
+      status: 'pending',
+      partial: j.partial === true,
+      ...adTimesFound(j),
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+    };
+  }
+  if (j.status === 'unavailable') {
+    const reason = typeof j.reason === 'string' && AD_TIMES_UNAVAILABLE_REASONS.has(j.reason) ? j.reason : 'unknown';
+    return { status: 'unavailable', reason: reason as AdTimesUnavailableReason };
+  }
+  return null;
+}
+
+/**
+ * Asks the server to find a public episode's ads (`POST /ad-timestamps/request`). Free and
+ * unauthenticated: no credit key, no listener data, only the episode's public identity.
+ */
+export async function requestAdTimestampsApi(params: {
+  payload: AdTimesRequestPayload;
+  apiBaseUrl?: string;
+  fetchImpl?: NotesFetchLike;
+}): Promise<AdTimesRequestAnswer> {
+  const base = getNotesApiUrl(params.apiBaseUrl);
+  const res = await fetchNotesJson(
+    `${base}/ad-timestamps/request`,
+    { method: 'POST', body: JSON.stringify(params.payload) },
+    params.fetchImpl
+  );
+  const answer = res.ok ? parseAdTimesRequestAnswer(res.status, res.json, res.retryAfterSec) : null;
+  if (!answer) {
+    throwForNotesError(res.status, res.json, 'Could not ask for ad times.', res.retryAfterSec);
+  }
+  return answer;
 }
 
 export async function lookupEpisodeNoteApi(params: {

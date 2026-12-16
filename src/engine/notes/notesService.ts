@@ -17,7 +17,7 @@ import * as Sharing from 'expo-sharing';
 import { create, useStore } from 'zustand';
 import * as StoreKit from '../../../modules/spruce-storekit';
 import * as PlayBilling from '../../../modules/spruce-play-billing';
-import { Episode, EpisodeBookmark, Podcast } from '../../models/types';
+import { Episode, EpisodeBookmark, Podcast, SmartSkipMode } from '../../models/types';
 import {
   beginListenerTap,
   canSeekCurrentInPlace,
@@ -54,6 +54,7 @@ import { captureEpisodeKey, libraryEpisodeKey } from './archiveIdentity';
 import { AppStoreCreditsState, AppStoreKit, createAppStoreService } from './appStoreService';
 import { nominalCreditUsd, shouldShowLightningTopups, StoreProvider } from './appStorePurchases';
 import {
+  AdTimestampsLookupResult,
   applyServerNoteToLocal,
   archiveEpisodeApi,
   ArchivedEpisodeItem,
@@ -92,7 +93,6 @@ import {
   lookupAdTimestampsApi,
   lookupEpisodeNoteApi,
   microsToUsd,
-  normalizeAdSegments,
   normalizeCreditKey,
   normalizeExcludedFeedUrls,
   NoteAdSegment,
@@ -131,6 +131,8 @@ import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
 import { isFinalUnpaidTopup, mayStopPolling } from './pendingTopups';
+import { lookupUpdate } from './adTimesMaps';
+import { createAdTimesStore } from './adTimesStore';
 
 export * from './notesModel';
 export {
@@ -1185,6 +1187,19 @@ export interface PineNotesStoreState {
   ensureAdTimestampsForEpisode: (input: EpisodeCaptureInput) => Promise<NoteAdSegment[]>;
 
   /**
+   * Asks the server to find a public episode's ads, free, as its download is queued or starts
+   * or as it plays with none; then polls the job while someone is about to hear the episode.
+   * Smart Skip off, private feeds and imported media never ask (`adTimesAsk.ts`).
+   */
+  askForAdTimes: (input: EpisodeCaptureInput & { smartSkipMode: SmartSkipMode }) => Promise<void>;
+  /** Runs ad-time polls that are due; status ticks call it where JS timers sleep. */
+  pumpAdTimesPolling: () => void;
+  /** The app went to the background: stops every ad-time poll but the playing episode's. */
+  pauseAdTimesPolling: () => void;
+  /** The app is back: polls again every pending job someone is about to hear. */
+  resumeAdTimesPolling: () => void;
+
+  /**
    * Explicit user action to generate/fetch notes for an episode immediately.
    */
   captureEpisodeNow: (
@@ -1424,87 +1439,47 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     });
   };
 
-  const persistCachedAdSegments = async (params: {
-    episodeKey?: string;
-    audioHash?: string;
-    matchType: 'audioHash' | 'episodeKey';
-    adSegments?: NoteAdSegment[];
-    possibleAdSegments?: NoteAdSegment[];
-    durationSec?: number;
-    updatedAt?: number;
-  }): Promise<NoteAdSegment[]> => {
-    const normalized = normalizeAdSegments(params.adSegments);
-    const normalizedPossible = normalizeAdSegments(params.possibleAdSegments);
+  const adTimes = createAdTimesStore(get, (patch) => set(patch));
 
-    if (params.matchType === 'audioHash') {
-      if (!isValidAudioHash(params.audioHash)) return normalized;
-      const hash = params.audioHash;
-      // Verified exact-audio match: persist EVEN `[]` so ad-free cuts suppress episodeKey fallback!
-      set((s) => ({
-        exactAdSegmentsByAudioHash: {
-          ...s.exactAdSegmentsByAudioHash,
-          [hash]: normalized,
-        },
-        exactPossibleAdSegmentsByAudioHash: {
-          ...s.exactPossibleAdSegmentsByAudioHash,
-          [hash]: normalizedPossible,
-        },
-      }));
-      await NotesStorage.saveCachedAdSegments({
-        audioHash: hash,
-        matchType: 'audioHash',
-        adSegments: normalized,
-        possibleAdSegments: normalizedPossible,
-        updatedAt: params.updatedAt,
-      }).catch(() => {});
-      return normalized;
-    }
-
-    // Episode-level fallback or canonical note ads: NEVER store under `audioHash`!
-    if (
-      (normalized.length === 0 && normalizedPossible.length === 0) ||
-      !params.episodeKey
-    ) {
-      return [];
-    }
-    const epKey = params.episodeKey;
-    const validDurationSec =
-      typeof params.durationSec === 'number' &&
-      Number.isFinite(params.durationSec) &&
-      params.durationSec > 0
-        ? params.durationSec
-        : undefined;
-    set((s) => {
-      const nextAds = { ...s.adSegmentsByKey };
-      if (normalized.length > 0) nextAds[epKey] = normalized;
-      else delete nextAds[epKey];
-
-      const nextPossible = { ...s.possibleAdSegmentsByKey };
-      if (normalizedPossible.length > 0) nextPossible[epKey] = normalizedPossible;
-      else delete nextPossible[epKey];
-
-      const nextDurations = { ...s.adDurationSecByKey };
-      if (validDurationSec !== undefined) nextDurations[epKey] = validDurationSec;
-      else delete nextDurations[epKey];
-
-      return {
-        adSegmentsByKey: nextAds,
-        possibleAdSegmentsByKey: nextPossible,
-        adDurationSecByKey: nextDurations,
-      };
+  /** A ready note's ad times, kept for its episode with the length the server measured on its cut. */
+  const putNoteAdTimes = async (saved: EpisodeNote): Promise<void> => {
+    if (!saved.adSegments?.length && !saved.possibleAdSegments?.length) return;
+    await adTimes.put({
+      episodeKey: saved.episodeKey,
+      adSegments: saved.adSegments ?? [],
+      possibleAdSegments: saved.possibleAdSegments ?? [],
+      durationSec: saved.measuredDurationSec,
+      partial: false,
     });
-    if (normalized.length > 0 || normalizedPossible.length > 0) {
-      await NotesStorage.saveCachedAdSegments({
-        episodeKey: epKey,
-        matchType: 'episodeKey',
-        adSegments: normalized,
-        possibleAdSegments: normalizedPossible,
-        durationSec: validDurationSec,
-        updatedAt: params.updatedAt,
-      }).catch(() => {});
-    }
-    return normalized;
   };
+
+  /**
+   * Puts a lookup's answer in the maps as both lookups always did, except that a partial (the
+   * free job's first minutes) stays in memory and its job is polled. `hit`: the server has the
+   * episode's ad times or is finding them.
+   */
+  const takeLookupAnswer = async (
+    res: AdTimestampsLookupResult,
+    ctx: { episodeKey: string; audioHash?: string; attemptKey: string; episodeId?: string }
+  ): Promise<{ hit: boolean; adSegments: NoteAdSegment[] }> => {
+    const update = lookupUpdate(ctx.episodeKey, res, ctx.audioHash);
+    if (update?.partial) {
+      const adSegments = await adTimes.put(update);
+      if (ctx.episodeId) adTimes.service.watch(ctx.episodeKey, ctx.episodeId);
+      return { hit: true, adSegments };
+    }
+    if (update?.audioHash) {
+      adLookupMissTimestampByKey.delete(ctx.attemptKey);
+      return { hit: true, adSegments: await adTimes.put(update, res.updatedAt) };
+    }
+    // The episode's times (or none) are a miss for this exact file, kept for 15 minutes.
+    recordAdLookupMiss(ctx.attemptKey);
+    if (update && (update.adSegments.length > 0 || update.possibleAdSegments.length > 0)) {
+      return { hit: true, adSegments: await adTimes.put(update, res.updatedAt) };
+    }
+    return { hit: false, adSegments: [] };
+  };
+
   const isNotesPollingEnvironmentActive = (): boolean => {
     if ((AppState?.currentState ?? 'active') !== 'active') return false;
     if (usePineStore.getState().networkBlockKind === 'offline') return false;
@@ -1543,20 +1518,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   const saveServerReadyNote = async (note: EpisodeNote, server: ServerNoteContent): Promise<EpisodeNote> => {
     const saved = await NotesStorage.upsertNote(applyServerNoteToLocal(note, server));
     set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
-    if (
-      (saved.adSegments && saved.adSegments.length > 0) ||
-      (saved.possibleAdSegments && saved.possibleAdSegments.length > 0)
-    ) {
-      // Canonical note adSegments are episode-level ONLY (never stored as verified audioHash!),
-      // with the length the server measured on their cut: never the feed's.
-      await persistCachedAdSegments({
-        episodeKey: saved.episodeKey,
-        matchType: 'episodeKey',
-        adSegments: saved.adSegments,
-        possibleAdSegments: saved.possibleAdSegments,
-        durationSec: saved.measuredDurationSec,
-      });
-    }
+    // A note's ad times are episode-level only (never an exact audio match), with the length
+    // the server measured on their cut: never the feed's.
+    await putNoteAdTimes(saved);
     return saved;
   };
 
@@ -2510,33 +2474,13 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           audioHash: resolvedAudioHash,
           episodeKey,
         });
-        if (res.hit && res.matchType === 'audioHash' && resolvedAudioHash) {
-          adLookupMissTimestampByKey.delete(attemptKey);
-          return await persistCachedAdSegments({
-            audioHash: resolvedAudioHash,
-            matchType: 'audioHash',
-            adSegments: res.adSegments,
-            possibleAdSegments: res.possibleAdSegments,
-            updatedAt: res.updatedAt,
-          });
-        }
-        if (
-          res.hit &&
-          res.matchType === 'episodeKey' &&
-          (res.adSegments.length > 0 || (res.possibleAdSegments?.length ?? 0) > 0)
-        ) {
-          // Record miss for the exact audioHash attempt (with 15m TTL) while storing episodeKey fallback ONLY under episodeKey!
-          recordAdLookupMiss(attemptKey);
-          return await persistCachedAdSegments({
-            episodeKey,
-            matchType: 'episodeKey',
-            adSegments: res.adSegments,
-            possibleAdSegments: res.possibleAdSegments,
-            durationSec: res.durationSec,
-            updatedAt: res.updatedAt,
-          });
-        }
-        recordAdLookupMiss(attemptKey);
+        const taken = await takeLookupAnswer(res, {
+          episodeKey,
+          audioHash: resolvedAudioHash,
+          attemptKey,
+          episodeId: input.episodeId,
+        });
+        if (taken.hit) return taken.adSegments;
       } catch {
         // Offline / transient network error -> do NOT cache as miss so next play retries
       } finally {
@@ -2544,6 +2488,25 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
 
       return localFallback;
+    },
+
+    async askForAdTimes(input) {
+      if (!get().initialized) {
+        await get().initializeNotes();
+      }
+      await adTimes.service.ask({ ...input, episodeId: input.episodeId ?? '' });
+    },
+
+    pumpAdTimesPolling() {
+      adTimes.service.pump();
+    },
+
+    pauseAdTimesPolling() {
+      adTimes.service.stopUnheard();
+    },
+
+    resumeAdTimesPolling() {
+      adTimes.service.resume();
     },
 
     async onEpisodeDownloaded(input, options) {
@@ -2601,34 +2564,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               audioHash: resolvedAudioHash,
               episodeKey,
             });
-            if (lookup.hit && lookup.matchType === 'audioHash' && resolvedAudioHash) {
-              adLookupMissTimestampByKey.delete(attemptKey);
-              hit = true;
-              adSegments = await persistCachedAdSegments({
-                audioHash: resolvedAudioHash,
-                matchType: 'audioHash',
-                adSegments: lookup.adSegments,
-                possibleAdSegments: lookup.possibleAdSegments,
-                updatedAt: lookup.updatedAt,
-              });
-            } else if (
-              lookup.hit &&
-              lookup.matchType === 'episodeKey' &&
-              (lookup.adSegments.length > 0 || (lookup.possibleAdSegments?.length ?? 0) > 0)
-            ) {
-              recordAdLookupMiss(attemptKey);
-              hit = true;
-              adSegments = await persistCachedAdSegments({
-                episodeKey,
-                matchType: 'episodeKey',
-                adSegments: lookup.adSegments,
-                possibleAdSegments: lookup.possibleAdSegments,
-                durationSec: lookup.durationSec,
-                updatedAt: lookup.updatedAt,
-              });
-            } else {
-              recordAdLookupMiss(attemptKey);
-            }
+            ({ hit, adSegments } = await takeLookupAnswer(lookup, {
+              episodeKey,
+              audioHash: resolvedAudioHash,
+              attemptKey,
+              episodeId: input.episodeId,
+            }));
           } catch {
             // Non-fatal: continue offline cleanly without poisoning miss cache
           } finally {
@@ -2638,6 +2579,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
 
       // Step 2: On miss + auto-transcribe ON + credits > $0 + eligible & not excluded -> queue at download time!
+      // A free ad job still running counts as a hit: Notes then wait for listening, so the
+      // episode is not transcribed twice at once.
+      if (adTimes.service.isPending(episodeKey)) hit = true;
       const existing = get().notesByKey[episodeKey];
       const decision = shouldAutoQueueEpisodeForNotes({
         wallet: get().wallet,
@@ -2965,18 +2909,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 continue;
               }
               set((s) => notesSlice(upsertInList(s.notes, saved)));
-              if (
-                (saved.adSegments && saved.adSegments.length > 0) ||
-                (saved.possibleAdSegments && saved.possibleAdSegments.length > 0)
-              ) {
-                await persistCachedAdSegments({
-                  episodeKey: saved.episodeKey,
-                  matchType: 'episodeKey',
-                  adSegments: saved.adSegments,
-                  possibleAdSegments: saved.possibleAdSegments,
-                  durationSec: saved.measuredDurationSec,
-                });
-              }
+              await putNoteAdTimes(saved);
               completed++;
               anyProgress = true;
             } else if (poll.status === 'failed') {
