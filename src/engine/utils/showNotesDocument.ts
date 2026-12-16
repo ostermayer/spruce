@@ -11,6 +11,13 @@ import { LAYOUT_TAGS, ShowNotesBuilder } from './showNotesBuilder';
 /** Longer notes are cut here, so a hostile feed cannot stall the UI thread. */
 export const MAX_SHOW_NOTES_CHARS = 256 * 1024;
 
+/**
+ * Most segments one block keeps. A block renders as one native Text, and Android's MapBuffer
+ * counts its fragments in 16 bits: past 65,535 the whole paragraph vanishes. A block with more
+ * segments shows as plain text, with no links or styles.
+ */
+export const MAX_SEGMENTS_PER_BLOCK = 4_000;
+
 /** Text, web link or tappable timestamp. `index` runs through the whole document. */
 export interface ShowNoteSegment extends TextSegment {
   index: number;
@@ -57,11 +64,27 @@ export function parseShowNotes(
     const collapseWhitespace = tokens.some(isLayoutTag);
     const builder = new ShowNotesBuilder({ maxDurationMs, collapseWhitespace });
     for (const token of tokens) builder.consume(token);
-    return builder.finish();
+    return withinSegmentCap(builder.finish());
   }
   const builder = new ShowNotesBuilder({ maxDurationMs, collapseWhitespace: false });
   builder.consume({ kind: 'text', text: (plainFallback ?? '').slice(0, MAX_SHOW_NOTES_CHARS) });
-  return builder.finish();
+  return withinSegmentCap(builder.finish());
+}
+
+/** Each block within the segment cap. Segment indices run on through the document. */
+function withinSegmentCap(doc: ShowNotesDocument): ShowNotesDocument {
+  if (doc.blocks.every((block) => block.segments.length <= MAX_SEGMENTS_PER_BLOCK)) return doc;
+  let index = 0;
+  const blocks = doc.blocks.map((block): ShowNoteBlock => {
+    const fits = block.segments.length <= MAX_SEGMENTS_PER_BLOCK;
+    const segments: TextSegment[] = fits ? block.segments : [{ type: 'text', value: plainText(block) }];
+    return { ...block, segments: segments.map((segment) => ({ ...segment, index: index++ })) };
+  });
+  return { blocks };
+}
+
+function plainText(block: ShowNoteBlock): string {
+  return block.segments.map((segment) => segment.value).join('');
 }
 
 function isLayoutTag(token: HtmlToken): boolean {

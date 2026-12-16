@@ -182,11 +182,13 @@ describe('Glued show notes: only an unmistakable list is repaired', () => {
     for (const end of ['.', ',', '!', '?', ')', ']', '’', '”', '…', '"', "'"]) {
       assert.deepEqual(paragraph(`0:00 - A 1:00 - B${end}2:00 - C`).lines, ['0:00 - A', `1:00 - B${end}`, '2:00 - C'], end);
     }
-    for (const start of ['(', '[', '{', '«', '‹', '“', '‘', '„', '「', '（', '*', '•', ' "', " '"]) {
+    for (const start of ['(', '[', '{', '«', '‹', '“', '‘', '„', '「', '（', '*', '•', '・', '▪', '→', '─', '☆', '✓', '①', ' "', " '"]) {
       assert.equal(paragraph(`0:00 - A 1:00 - B${start}2:00 - C`).lines.length, 1, start);
     }
     assert.deepEqual(paragraph('0:00 — 前言2:25 — 市场5:10 — 结束').lines, ['0:00 — 前言', '2:25 — 市场', '5:10 — 结束']);
     assert.deepEqual(paragraph('0:00 — Вступление2:25 — Рынок5:10 — Итог').lines, ['0:00 — Вступление', '2:25 — Рынок', '5:10 — Итог']);
+    // A Hindi title can end in a vowel sign, a combining mark.
+    assert.deepEqual(paragraph('0:00 - A 1:00 - शुरू2:00 - C').lines, ['0:00 - A', '1:00 - शुरू', '2:00 - C']);
   });
 
   it('needs strictly increasing times; a time out of order is no entry', () => {

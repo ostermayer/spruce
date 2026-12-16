@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { tokenizeShowNotes } from '../utils/formatters';
-import { MAX_SHOW_NOTES_CHARS, parseShowNotes, ShowNotesDocument } from '../utils/showNotesDocument';
+import { MAX_SEGMENTS_PER_BLOCK, MAX_SHOW_NOTES_CHARS, parseShowNotes, ShowNotesDocument, showNoteTimestamps } from '../utils/showNotesDocument';
 import { ATP_720_SHOW_NOTES_HTML } from './fixtures/atp720ShowNotes';
 import { WELL_FORMED_DURATION_MS, WELL_FORMED_PLAIN_NOTES, WELL_FORMED_SHOW_NOTES_HTML } from './fixtures/gluedShowNotes';
 import { WELL_FORMED_SNAPSHOT } from './fixtures/wellFormedShowNotesSnapshot';
@@ -202,6 +202,35 @@ describe('Show notes safety: review findings of fix/shownotes-glued-v2 (2026-12-
   });
 });
 
+describe('Show notes safety: final review of fix/shownotes-glued-v2 (2026-12-16)', () => {
+  it('Astra F2: Japanese bullets are no glue, and an address after one stays whole', () => {
+    assertAsMain('・1:00 受付 ・2:00 開演 ・3:00 終演');
+    assert.deepEqual(lines('0:00 — Intro1:00 — Main ・www.example.com/2:00-clip x3:00 — End'), [
+      '0:00 — Intro', '1:00 — Main ・www.example.com/2:00-clip x', '3:00 — End',
+    ]);
+  });
+
+  it('Astra F1: a block of more segments than the cap shows as plain text, so Android keeps it', () => {
+    const many = `${'0:00 '.repeat(32_765)}0:00-A1:00-B2:00-C`;
+    // The text as it would show: the glued list at the end keeps its restored breaks.
+    const shown = `${'0:00 '.repeat(32_765).trimEnd()}\n0:00-A\n1:00-B\n2:00-C`;
+    for (const doc of [parseShowNotes(undefined, many, 3_600_000), parseShowNotes(`<p>${many}</p>`, '', 3_600_000)]) {
+      // Lengths first: a failing deep compare of 65,536 segments takes minutes to print.
+      assert.deepEqual(doc.blocks.map((block) => block.segments.length), [1]);
+      assert.deepEqual(doc.blocks[0].segments, [{ type: 'text', value: shown, index: 0 }]);
+    }
+    const full = 'x 0:00 '.repeat(MAX_SEGMENTS_PER_BLOCK / 2).trim();
+    const over = parseShowNotes(`<p>${full}</p><p>${full} x 0:00</p><p>0:00 Intro</p>`, '');
+    assert.deepEqual(over.blocks.map((block) => block.segments.length), [MAX_SEGMENTS_PER_BLOCK, 1, 2]);
+    assert.deepEqual(over.blocks[1].segments, [{ type: 'text', value: `${full} x 0:00`, index: MAX_SEGMENTS_PER_BLOCK }]);
+    // Indices run on through the document, so the highlight finds the next block's time.
+    assert.deepEqual(showNoteTimestamps(over).slice(-1), [{ index: MAX_SEGMENTS_PER_BLOCK + 1, ms: 0 }]);
+    const styled = parseShowNotes(`<p>${'<b>a</b>b'.repeat(MAX_SEGMENTS_PER_BLOCK / 2 + 1)}</p>`, '');
+    assert.equal(styled.blocks[0].segments.length, 1);
+    assert.deepEqual(styled.blocks[0].segments, [{ type: 'text', value: 'ab'.repeat(MAX_SEGMENTS_PER_BLOCK / 2 + 1), index: 0 }]);
+  });
+});
+
 /** "m:ss" under an hour, "h:mm:ss" after. */
 function clock(seconds: number): string {
   const ss = String(seconds % 60).padStart(2, '0');
@@ -247,7 +276,7 @@ describe('Show notes safety: hostile input stays fast', () => {
     }
   });
 
-  it('reads a 5,000-entry glued list within the budget and renders it as on main', () => {
+  it('reads a 5,000-entry glued list within the budget and shows it as plain text', () => {
     const ENTRIES = 5_000;
     const list = ['Chapters:'];
     for (let i = 0; i < ENTRIES; i++) list.push(`${clock(i * 7)} — Topic ${'abc'[i % 3]}`);
@@ -255,7 +284,9 @@ describe('Show notes safety: hostile input stays fast', () => {
     parseShowNotes(`<p>${list.join('')}</p>`, '');
     const elapsed = performance.now() - started;
     assert.ok(elapsed < BUDGET_MS, `took ${elapsed.toFixed(0)} ms`);
-    assertAsMain(list.join(''));
+    // Past the entry cap it renders as on main, and main's tail reads pass the segment cap.
+    const notes = parseShowNotes(`<p>${list.join('')}</p>`, '');
+    assert.deepEqual(notes.blocks[0].segments, [{ type: 'text', value: list.join(''), index: 0 }]);
   });
 
   it('Astra F1: 32,768 glued entries in one plain-text block add no segment', () => {

@@ -4,7 +4,7 @@
  * or closing punctuation. A token is a stretch without whitespace that never runs across a
  * link's edge: a link is its own element, never tokenized with its neighbours. An opaque token
  * (a URL, a "www." or "//" address, an email or a handle) is one no list entry starts inside.
- * Pure and linear: hand scans, no regexes on note text.
+ * Pure and linear: hand scans; the only regex tests one character.
  */
 
 /** `[start, end)` in a text. */
@@ -28,16 +28,12 @@ const WHITESPACE = new Set(
   ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'.split('')
 );
 /**
- * Code points that are never part of a word: controls, spaces, punctuation, symbols, arrows,
- * dingbats, CJK and full-width punctuation, variation selectors and emoji halves. Explicit ranges
- * instead of \p{…}, as in local search, so older Hermes builds parse it.
+ * A letter, a combining mark (Hindi vowel signs end words) or a decimal digit of any script, never
+ * a bullet ("•", "・", "①"), punctuation, symbol or emoji. This repo's Hermes compiler (hermesc
+ * 260318099) builds Unicode property escapes into its regex bytecode. One character per test, so
+ * no regex ever scans note text.
  */
-const NON_WORD_RANGES: readonly (readonly [number, number])[] = [
-  [0x0000, 0x002f], [0x003a, 0x0040], [0x005b, 0x0060], [0x007b, 0x00bf], [0x00d7, 0x00d7],
-  [0x00f7, 0x00f7], [0x2000, 0x206f], [0x2190, 0x2bff], [0x2e00, 0x2e7f], [0x3000, 0x303f],
-  [0xd800, 0xdfff], [0xfe00, 0xfe1f], [0xfe30, 0xfe6f], [0xff00, 0xff0f], [0xff1a, 0xff20],
-  [0xff3b, 0xff40], [0xff5b, 0xff65],
-];
+const WORD_CHARACTER = /[\p{L}\p{M}\p{Nd}]/u;
 /** Ends a sentence, an aside or a quote, so a time right after it is glued to the title. */
 const CLOSING_PUNCTUATION = new Set(['.', ',', '!', '?', ')', ']', '’', '”', '…']);
 /** A straight quote closes right after a word ('"Intro"2:25') and opens anywhere else. */
@@ -60,11 +56,9 @@ export function isLineSpace(ch: string | undefined): boolean {
   return isWhitespace(ch) && !isLineEnd(ch);
 }
 
-/** A letter or digit of any script. */
+/** A letter, a combining mark or a decimal digit of any script. */
 export function isWordCharacter(ch: string | undefined): boolean {
-  if (ch === undefined || isWhitespace(ch)) return false;
-  const code = ch.charCodeAt(0);
-  return !NON_WORD_RANGES.some(([low, high]) => code >= low && code <= high);
+  return ch !== undefined && WORD_CHARACTER.test(ch);
 }
 
 /**
