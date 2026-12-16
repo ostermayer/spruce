@@ -11,6 +11,9 @@ import { LAYOUT_TAGS, ShowNotesBuilder } from './showNotesBuilder';
 /** Longer notes are cut here, so a hostile feed cannot stall the UI thread. */
 export const MAX_SHOW_NOTES_CHARS = 256 * 1024;
 
+/** A block with more segments shows as plain text (ADR-043, `blockPieces.ts`). */
+export { MAX_SEGMENTS_PER_BLOCK } from './blockPieces';
+
 /** Text, web link or tappable timestamp. `index` runs through the whole document. */
 export interface ShowNoteSegment extends TextSegment {
   index: number;

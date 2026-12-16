@@ -683,6 +683,38 @@ Date: 2026-12-12.
 - Settings shows an Unplayed order chosen on the playlist screen by that order's sort-sheet name, even when Settings does not offer it (Shortest First, say).
 - `sortByPriorityThenNewest` (a shortcut for the `priority_then_newest` playlist sort) stays exported, but no code calls it any more.
 
+## ADR-043: The notes view puts back the line breaks of a glued timestamp list, all or nothing per run
+
+Date: 2026-12-15.
+
+**Context.** Some hosts (Spotify for Podcasters / anchor.fm; reported on the Jack Mallers Show, `https://anchor.fm/s/e29097f4/podcast/rss`) strip every line break from show notes, so a timestamp list arrives as one run: "0:00 — Intro2:25 — Market Update5:10 — Main Street…". The Notes view showed one jumbled paragraph and linked only some times: a time glued to a letter has no word boundary, and in "Pushback1:04:45" `tokenizeShowNotes` linked the tail "04:45". A first, wider fix (branch `fix/shownotes-glued-times`) also changed chapter extraction, chapter sources, the store, the database, Smart Skip and the sleep timer. Two review rounds found 86 problems in it, many from that scope. The old branch also used the number ADR-043. It is not merged, so this ADR takes it.
+
+**Decision.**
+- Rendering only. `ShowNotesBuilder.flush` passes each block's runs through `restoreGluedTimestampLists` (`src/engine/utils/gluedTimestampList.ts`, clocks in `notesClocks.ts`, tokens and glue in `notesTokens.ts`) and then the unchanged `tokenizeShowNotes`. Chapter extraction (`feedParser.ts`), chapter sources, the store, the database, Smart Skip and the sleep timer do not change.
+- All or nothing. One styled run of one line is repaired only when every clock in it is an unmistakable entry, and there are three or more. If any clock fails any test, the run renders exactly as main did: no breaks, main's links, tail reads included. There is no partial repair and no suppressed link.
+- An entry is:
+  - a whole time: a lead of one or two digits, then one or two fields of exactly two digits under 60. "102:25", "1:2:10", "1:75", "3::30" and "1:06:01:05" are no times, and each fails its run. Clocks are read in the block's joined text, so a clock that a style or link edge cuts ("<b>Part 1</b>2:25") is one clock, and it fails its runs;
+  - followed by a dash (-, – or —, with any Unicode spaces around it) and a title in the same run. A space, colon or pipe is no separator;
+  - later than the entry before it;
+  - glued straight to the title before it: an ASCII letter or ASCII closing punctuation (. , ! ? ) ]). The first entry may also start the line, follow whitespace, or follow a heading's colon right after an ASCII letter ("Chapters:0:00", "Timestamps:");
+  - not ambiguous: a glued two-digit lead whose shorter time could still follow the entry before ("Web3" + "2:25" shows as "Web32:25"; for a first entry always), or a leading zero right after a decimal number ("Web 3.0" + "2:25"). Order can settle it: after 3:10, "Mortgage Math12:48" cannot be 2:48;
+  - not the second end of a range with the clock before it: only spaces and dashes ("3:00 – 4:00", "0:00 -- 1:00") or "to" between them, also across a style or link edge;
+  - not inside a token that holds "://", "www." (any case) or "@" anywhere ("Reading:www.example.com/…"), or that starts with "//" after any leading characters other than ASCII letters, digits and "/". A token ends at whitespace and at a link's edge.
+- The repair is a line break before each entry (the spaces before it go). Link text never changes. In a repaired run every clock is an entry at a line start, so `tokenizeShowNotes` links each one whole.
+- A block with more than 200 entries (`MAX_REPAIRED_ENTRIES`) renders as before. A block keeps at most 4,000 segments (`MAX_SEGMENTS_PER_BLOCK`, `blockPieces.ts`): a repair that would pass the cap gives way to the block as main rendered it, and only a block past the cap on main too shows as main's text, plain, with no links or styles. A block is one native Text, and Android's MapBuffer counts its fragments in 16 bits, so past 65,535 the whole paragraph vanishes. The segment cap also fixes main: 32,765 spaced times in one paragraph made 65,532 segments there.
+- A block without a repaired run renders byte for byte as before. A snapshot recorded from main pins this (`src/engine/__tests__/fixtures/wellFormedShowNotesSnapshot.ts`).
+- The scans are linear and safe on Hermes: hand scans, no regexes or recursion on note text, and no large arrays spread into calls.
+
+**Why all or nothing.** Five review rounds found ever new ways a partly repaired run could seek wrong: a digit a title owns ("Part 1" + "2:25", "6'5" + "8:00", "€5" + "8:00"), prose times ("4x1:00 fast"), chained numbered titles, and links a partial repair had to suppress or let through. Every heuristic that kept part of a run fixed some cases and opened others. A run that passes every test has no doubtful clock left, and a run that fails renders exactly as main did, so the repair can never add a wrong seek of its own. A wrong seek is worse than no repair.
+
+**Consequences.**
+- Glued notes still give no chapters: the feed parser reads chapters from notes as before. Chapters from glued notes, publisher-first chapter sources and the chapter-replacement guards fold into the 1.0.5 auto-chapters work (roadmap).
+- Only the plain anchor.fm shape is repaired: "0:00 — Intro2:25 — Market Update…", also after prose and a heading ("…Chapters:0:00 — …"). Lists with space, colon or pipe separators, one spaced or out-of-order entry, a time in an address, or a title ending in a number before a two-digit time stay glued.
+- Glued lists in other scripts are not repaired ("0:00 — 前言2:25 — 市场", Cyrillic, Hindi): they render as before. A Unicode letter test would also take symbols, bullets and emoji variation selectors, and a character before a time that is no ASCII letter can own the time's first digit ("€5" + "8:00").
+- A run that is not repaired keeps main's wrong reads: in "Pushback1:04:45" main links "04:45". Fixing those is main's tokenizer's job, not this repair's.
+- A spaced first time stands as written, also where the heading before it ends in a number ("Part 12:25 — …" at the start of a run): main links it the same way.
+- A repaired block adds segments, so the segment `index` of later blocks shifts. Their text and links do not change.
+
 ## ADR-044: A touch that travels on a swipe row is never a tap
 
 Date: 2026-12-15.
@@ -716,4 +748,3 @@ Date: 2026-12-16.
 **Decision.** Dan, 2026-12-16: keep the existing products. The app offers and credits only `com.spruceapp.player.credits.small`, `.medium` and `.large` at their face value; it neither offers nor credits a v2 product. The server keeps the v2 entries in its product tables, so a later switch needs only the store products and an app release.
 
 **Consequences.** Store sales run at about 66% margin; Lightning top-ups keep the full margin. Nothing changes for listeners: every app version shows and credits the same amounts.
-
