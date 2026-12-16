@@ -124,8 +124,18 @@ function detectMediaType(mimeType: string, url: string): MediaType {
   return 'audio';
 }
 
+/**
+ * A URL as the feed means it. WordPress and others escape the `&` in a URL once more than XML
+ * needs (`&#038;`, `&#38;`, `&#x26;`, `&amp;amp;`), and the XML parser decodes only the named
+ * XML entities, so `list=` would hide behind `&#038;`. Every URL the parse keeps is decoded
+ * here once, from the feed's text; a percent escape such as `%26` stays as written.
+ */
+function feedUrlText(raw: string): string {
+  return decodeHtmlEntities(raw).trim();
+}
+
 function resolveFeedRelativeUrl(rawUrl: string, baseFeedUrl: string): string {
-  const trimmed = rawUrl.trim();
+  const trimmed = feedUrlText(rawUrl);
   if (!trimmed) return '';
   if (trimmed.startsWith('//')) return `https:${trimmed}`;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
@@ -515,8 +525,8 @@ function parsePodloveChapters(item: Record<string, unknown>): Chapter[] {
       id: `psc_${i}_${startMs}`,
       startMs,
       title,
-      href: getAttr(ch, 'href') || undefined,
-      imageUrl: getAttr(ch, 'image') || undefined,
+      href: feedUrlText(getAttr(ch, 'href')) || undefined,
+      imageUrl: feedUrlText(getAttr(ch, 'image')) || undefined,
     });
   }
 
@@ -683,7 +693,7 @@ function parseRssFeed(
     getText(channel['itunes:summary']);
   const description = stripHtmlToText(rawDesc);
   const artworkUrl = extractImageUrl(channel, baseUrl);
-  const link = getText(channel.link);
+  const link = feedUrlText(getText(channel.link));
   const language = getText(channel.language) || undefined;
   const explicit = parseExplicit(channel['itunes:explicit']);
 
@@ -698,7 +708,7 @@ function parseRssFeed(
   }
 
   const fundingNode = asArray(channel['podcast:funding'])[0];
-  const fundingUrl = getAttr(fundingNode, 'url') || undefined;
+  const fundingUrl = feedUrlText(getAttr(fundingNode, 'url')) || undefined;
   const fundingLabel = getText(fundingNode) || undefined;
   const valueBlock = parseValueBlockFromNode(channel);
 
@@ -784,7 +794,8 @@ function parseRssFeed(
     // Keep 0 for missing/unparsable pubDate so undated items never jump to top on every refresh
     const pubDate = parsePubDate(item.pubDate || item['dc:date']);
     const epArtwork = extractImageUrl(item, baseUrl) || undefined;
-    const epLink = getText(item.link) || undefined;
+    // The GUID above reads the link as written, so a stored episode keeps its identity.
+    const epLink = feedUrlText(getText(item.link)) || undefined;
 
     const seasonNum = parseInt(getText(item['itunes:season']), 10);
     const episodeNum = parseInt(getText(item['itunes:episode']), 10);
@@ -869,7 +880,7 @@ function countMediaPaths(mediaUrls: string[]): Map<string, number> {
 }
 
 function readNewFeedUrl(channel: Record<string, unknown>, feedUrl: string): string | undefined {
-  const raw = getText(channel['itunes:new-feed-url']);
+  const raw = feedUrlText(getText(channel['itunes:new-feed-url']));
   if (!/^https?:\/\//i.test(raw)) return undefined;
   const next = normalizeFeedUrl(raw);
   return next !== normalizeFeedUrl(feedUrl) ? next : undefined;
@@ -893,7 +904,7 @@ function parseAtomFeed(
   let link: string | undefined;
   for (const l of asArray(feed.link)) {
     const rel = getAttr(l, 'rel');
-    const href = getAttr(l, 'href');
+    const href = feedUrlText(getAttr(l, 'href'));
     if (href && (!rel || rel === 'alternate')) {
       link = href;
       break;

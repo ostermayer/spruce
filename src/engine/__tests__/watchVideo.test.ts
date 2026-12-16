@@ -710,3 +710,72 @@ describe('Watch Video round 7: a playlist link names no episode video (Astra r6 
     assert.equal(pickPrimaryVideoSource(episode)?.youtubeVideoId, OWN_1);
   });
 });
+
+describe('Watch Video round 8: feed URLs are read with their character references decoded (Astra F1)', () => {
+  const PLAYLIST_START = 'playStart01';
+  const OWN_1 = 'ownVideo001';
+  const OWN_2 = 'ownVideo002';
+  const FEED_URL = 'https://feeds.example.com/show.xml';
+  /** How WordPress and other feeds escape the `&` before `list=`, once more than XML needs. */
+  const ESCAPED_AMPERSANDS = ['&#038;', '&#38;', '&#x26;', '&amp;amp;'];
+  const rss = (items: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Show</title>${items}</channel></rss>`;
+  const item = (n: number, tags: string, own: string) => `
+    <item>
+      <guid>wp-${n}</guid><title>Episode ${n}</title>${tags}
+      <enclosure url="https://cdn.example.com/w${n}.mp3" type="audio/mpeg" length="1" />
+      <podcast:contentLink href="https://youtu.be/${own}">Watch</podcast:contentLink>
+    </item>`;
+  const firstPicks = (xml: string) =>
+    parsePodcastFeedXml(xml, FEED_URL).episodes.map((episode) => pickPrimaryVideoSource(episode)?.youtubeVideoId);
+
+  it('opens each item\'s own content link when the shared playlist link escapes its ampersand', () => {
+    for (const amp of ESCAPED_AMPERSANDS) {
+      const playlist = `https://www.youtube.com/watch?v=${PLAYLIST_START}${amp}list=PLshow`;
+      const alternate = `<podcast:alternateEnclosure type="video/mp4"><podcast:source uri="${playlist}" /></podcast:alternateEnclosure>`;
+      assert.deepEqual(firstPicks(rss(item(1, alternate, OWN_1) + item(2, alternate, OWN_2))), [OWN_1, OWN_2], amp);
+      const link = `<link>${playlist}</link>`;
+      assert.deepEqual(firstPicks(rss(item(1, link, OWN_1) + item(2, link, OWN_2))), [OWN_1, OWN_2], amp);
+    }
+  });
+
+  it('stores the decoded address for the enclosure and the links, decoding once (a literal %26 stays)', () => {
+    const xml = rss(`
+    <item>
+      <title>Undated</title>
+      <link>https://show.example.com/ep?id=1&#038;ref=rss</link>
+      <enclosure url="https://cdn.example.com/ep.mp3?a=1&#038;b=%26c&amp;amp;d=2" type="audio/mpeg" length="1" />
+      <podcast:contentLink href="https://youtu.be/${OWN_1}?t=5&#x26;si=x">Watch</podcast:contentLink>
+      <psc:chapters xmlns:psc="http://podlove.org/simple-chapters">
+        <psc:chapter start="00:00:00" title="Intro" href="https://show.example.com/c?a=1&#038;b=2" image="https://show.example.com/i.jpg?w=1&#038;h=1" />
+        <psc:chapter start="00:01:00" title="Main" />
+      </psc:chapters>
+    </item>`);
+    const episode = parsePodcastFeedXml(xml, FEED_URL).episodes[0];
+    assert.equal(episode.mediaUrl, 'https://cdn.example.com/ep.mp3?a=1&b=%26c&d=2');
+    assert.equal(episode.link, 'https://show.example.com/ep?id=1&ref=rss');
+    assert.deepEqual(episode.contentLinks, [{ href: `https://youtu.be/${OWN_1}?t=5&si=x`, label: 'Watch' }]);
+    assert.deepEqual(
+      [episode.chapters[0]?.href, episode.chapters[0]?.imageUrl],
+      ['https://show.example.com/c?a=1&b=2', 'https://show.example.com/i.jpg?w=1&h=1']
+    );
+    // The made-up GUID still reads the link as written, so a stored episode keeps its identity.
+    assert.equal(episode.guid, 'https://show.example.com/ep?id=1&#038;ref=rss');
+  });
+
+  it('decodes the show\'s own addresses the same way: its site, funding page and new feed', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+  <title>Show</title><link>https://show.example.com/?p=1&#038;lang=en</link>
+  <podcast:funding url="https://show.example.com/give?a=1&#38;b=2">Support</podcast:funding>
+  <itunes:new-feed-url>https://feeds.example.com/new.xml?a=1&#x26;b=2</itunes:new-feed-url>
+</channel></rss>`;
+    const parsed = parsePodcastFeedXml(xml, FEED_URL);
+    assert.equal(parsed.podcast.link, 'https://show.example.com/?p=1&lang=en');
+    assert.equal(parsed.podcast.fundingUrl, 'https://show.example.com/give?a=1&b=2');
+    assert.ok(parsed.newFeedUrl?.endsWith('new.xml?a=1&b=2'), parsed.newFeedUrl);
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><link href="https://show.example.com/?p=1&#038;lang=en" /></feed>`;
+    assert.equal(parsePodcastFeedXml(atom, FEED_URL).podcast.link, 'https://show.example.com/?p=1&lang=en');
+  });
+});
