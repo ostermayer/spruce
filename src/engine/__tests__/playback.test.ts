@@ -1802,7 +1802,10 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
   };
 
   it('clears the player after a load that is no longer wanted (round 6 I12)', () => {
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 13000);
+    const start = storeSrc.indexOf('playEpisode: async (episodeId, options) =>');
+    const end = storeSrc.indexOf('playEpisodeClip: async', start);
+    assert.ok(start !== -1 && end > start);
+    const play = storeSrc.slice(start, end);
     assert.ok(play.includes('if (unwanted) return clearDroppedLoad(reqId);'));
     const commit = "if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {";
     assert.ok(play.includes(commit));

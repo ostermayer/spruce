@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { isPictureInPictureSupported, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
@@ -24,7 +24,7 @@ interface VideoPodcastStageProps {
 /**
  * Downcast-grade native VideoPodcastStage attached to the singleton `VideoPlayer`
  * owned by `audioController`:
- *  - Re-binds cleanly whenever `videoReadyGen` or `currentEpisodeId` updates
+ *  - Subscribes to the controller's confirmed item, including local-file handoffs
  *  - Fullscreen button honoring `Force Landscape Video` setting
  *  - Picture-in-Picture (PiP) button on supported iOS/Android devices
  *  - Aspect Fit / Fill toggle (`contain` vs `cover`)
@@ -36,17 +36,13 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
   onSwitchToAudio,
 }: VideoPodcastStageProps) {
   const videoViewRef = useRef<VideoView | null>(null);
-  const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
-  const videoReadyGen = usePineStore((s) => s.playback.videoReadyGen);
+  const { player } = useSyncExternalStore(audioController.subscribeVideo, audioController.getVideoSnapshot);
+  const unavailable = usePineStore((s) => Boolean(s.playback.playbackError) && !s.playback.isBuffering);
   const forceLandscapeVideo = usePineStore((s) => s.settings.forceLandscapeVideo);
   const accentTint = usePineStore((s) => s.settings.accentTint);
   const videoAccent = getAccentTintOption(accentTint).dark.accent;
   const [contentFit, setContentFit] = useState<'contain' | 'cover'>('contain');
 
-  // Re-read active VideoPlayer whenever episode or videoReadyGen changes
-  const player = currentEpisodeId && videoReadyGen >= 0
-    ? audioController.getActiveVideoPlayer()
-    : null;
   const pipSupported = useMemo(() => isPictureInPictureSupported(), []);
   const fullscreenOptions = forceLandscapeVideo
     ? FULLSCREEN_OPTIONS_LANDSCAPE
@@ -58,7 +54,6 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
         {player ? (
           <VideoView
             ref={videoViewRef}
-            key={`${currentEpisodeId}_${videoReadyGen}`}
             player={player}
             style={styles.video}
             contentFit={contentFit}
@@ -70,7 +65,9 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
         ) : (
           <View style={styles.placeholder}>
             <Ionicons name="videocam-outline" size={32} color="#8E8E93" />
-            <Text style={styles.placeholderText}>Loading video stream…</Text>
+            <Text style={styles.placeholderText}>
+              {unavailable ? 'Video unavailable' : 'Loading video stream…'}
+            </Text>
           </View>
         )}
       </View>

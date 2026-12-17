@@ -380,6 +380,9 @@ function createHarness(
       setAppInBackground: (inBackground: boolean) => void;
       loadAndPlay: (params: Record<string, unknown>) => Promise<{ generation: number; superseded: boolean; paused?: boolean }>;
       needsVideoReload: () => boolean;
+      setNativePlayPolicy: (check: () => Promise<boolean>) => void;
+      subscribeVideo: (fn: () => void) => () => void;
+      getVideoSnapshot: () => { version: number; player: FakeVideoPlayer | null };
       play: () => void;
       pause: (opts?: { deactivateImmediately?: boolean }) => void;
       stopAndClear: () => void;
@@ -603,7 +606,7 @@ describe('feed video startup', () => {
         vp.emit('statusChange', { status: vp.status });
         vp.emit('timeUpdate');
       }
-      t.mock.timers.tick(9000);
+      t.mock.timers.tick(10_001);
       const failed = statuses.at(-1);
       assert.match(String(failed?.error), /video.*stream/i);
       assert.equal(failed?.isBuffering, false);
@@ -630,7 +633,7 @@ describe('feed video startup', () => {
     h.controller.dispose();
   });
 
-  it('keeps early matching metadata until both replacement and the iOS swap have completed', async (t) => {
+  it('keeps early matching metadata and waits for replacement before playing', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const swapFirst of [true, false]) {
       let release!: () => void;
@@ -649,7 +652,8 @@ describe('feed video startup', () => {
       release();
       await pending;
       if (!swapFirst) {
-        assert.equal(vp.playing, false);
+        // Matching sourceLoad also identifies the installed item when sourceChange is absent.
+        assert.equal(vp.playing, true);
         vp.emit('sourceChange', { source: hls });
       }
       assert.deepEqual([vp.currentTime, vp.playing], [900, true]);
@@ -694,7 +698,7 @@ describe('feed video startup', () => {
     vp.emit('statusChange', { status: 'readyToPlay' });
     assert.equal(seen.length, 0);
     assert.equal(vp.playing, false);
-    t.mock.timers.tick(9000);
+    t.mock.timers.tick(10_001);
     assert.match(String(seen.at(-1)?.error), /stream/i);
     assert.deepEqual([seen.at(-1)?.positionMs, seen.at(-1)?.durationMs], [0, 0]);
     vp.emit('sourceChange', { source: hls });
@@ -785,9 +789,9 @@ describe('feed video startup', () => {
     h.controller.dispose();
   });
 
-  it('aborts HEAD and settles replacement deadlines immediately on pause, stop, dispose and supersede', async (t) => {
+  it('aborts HEAD and settles replacement deadlines immediately on stop, dispose and supersede', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    for (const action of ['pause', 'stopAndClear', 'dispose', 'replace'] as const) {
+    for (const action of ['stopAndClear', 'dispose', 'replace'] as const) {
       for (const head of [true, false]) {
         let signal: AbortSignal | null | undefined;
         let arrive!: () => void;
@@ -820,10 +824,12 @@ describe('feed video startup', () => {
     assert.equal(requests, 1);
     h.controller.pause();
     h.clock.nowMs += 60_000;
-    assert.ok(h.controller.needsVideoReload());
+    assert.equal(h.controller.needsVideoReload(), false);
+    h.controller.play();
+    assert.equal(requests, 1);
     await h.controller.loadAndPlay(params);
     assert.equal(requests, 2);
-    t.mock.timers.tick(9000);
+    t.mock.timers.tick(10_001);
     assert.ok(h.controller.needsVideoReload());
     await h.controller.loadAndPlay(params);
     assert.equal(requests, 3);
@@ -848,7 +854,7 @@ describe('feed video startup', () => {
     vp.play();
     vp.emit('playingChange', { isPlaying: true });
     assert.equal(seen.at(-1)?.isBuffering, true);
-    t.mock.timers.tick(9000);
+    t.mock.timers.tick(10_001);
     assert.match(String(seen.at(-1)?.error), /stream/i);
     h.controller.dispose();
   });
@@ -870,23 +876,368 @@ describe('feed video startup', () => {
         vp.currentTime += 0.5;
         vp.emit('timeUpdate');
       }
-      t.mock.timers.tick(9000);
+      t.mock.timers.tick(10_001);
       assert.equal(errors.length, kind === 'sustained' ? 0 : 1, kind);
       h.controller.dispose();
     }
   });
 
-  it('gives playback a fresh progress window after a slow replacement and iOS item swap', async (t) => {
+  it('keeps one native player through handoffs, publishes each item and detaches on failure', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const os of ['ios', 'android'] as const) {
+      const h = createHarness(os);
+      const seen: number[] = [];
+      const unsubscribe = h.controller.subscribeVideo(() => seen.push(h.controller.getVideoSnapshot().version));
+      assert.ok(h.controller.getVideoSnapshot().player === null, 'there is no player before the first load');
+      await h.controller.loadAndPlay(load());
+      const vp = h.getVideoPlayer()!;
+      vp.emit('sourceChange', { source: hls });
+      let releases = 0;
+      vp.release = () => { releases++; };
+      assert.ok(h.controller.getVideoSnapshot().player === vp, 'the stage must receive the current player');
+      const first = h.controller.getVideoSnapshot();
+      const local = 'file:///local.mp4';
+      await h.controller.loadAndPlay(load(local));
+      vp.emit('sourceChange', { source: local });
+      assert.ok(h.getVideoPlayer() === vp, 'a handoff must keep the same native player');
+      assert.equal(vp.showNowPlayingNotification, true);
+      assert.equal(vp.replaceAsyncCalls.includes(null), false);
+      assert.ok(h.controller.getVideoSnapshot().version > first.version);
+      assert.ok(h.controller.getVideoSnapshot().player === vp, 'the stage must receive the current player');
+      vp.replaceAsync = async () => { throw new Error('failed'); };
+      await assert.rejects(h.controller.loadAndPlay(load()), /failed/);
+      assert.ok(h.controller.getVideoSnapshot().player === null, 'a failed load must detach the view');
+      assert.equal(releases, 0);
+      assert.ok(seen.length >= 3);
+      unsubscribe();
+      h.controller.dispose();
+    }
+  });
+
+  it('accepts normalized hostnames and matching loaded items but never a different path', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness();
+    await h.controller.loadAndPlay(load('https://Video.Example.org/main.m3u8'));
+    const vp = h.getVideoPlayer()!;
+    vp.emit('sourceChange', { source: hls.replace('main', 'Main') });
+    assert.equal(vp.playing, false);
+    vp.emit('sourceLoad', { videoSource: hls, duration: 1800 });
+    t.mock.timers.tick(300);
+    assert.equal(vp.playing, true);
+    h.controller.dispose();
+  });
+
+  it('surfaces a native error before swap without waiting for the watchdog', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness();
+    const errors: unknown[] = [];
+    h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    vp.status = 'error';
+    vp.emit('statusChange', { status: 'error', error: { message: 'native load failure' } });
+    assert.deepEqual(errors, ['native load failure']);
+    assert.equal(h.controller.needsVideoReload(), true);
+    h.controller.dispose();
+  });
+
+  it('blocks tracker HEAD before any request and checks policy again after redirect', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let calls = 0;
+    const h = createHarness('ios', async () => { calls++; return response(final); });
+    const beforeStream = async () => { throw new Error('cellular'); };
+    await assert.rejects(h.controller.loadAndPlay({ ...load(wrapped), beforeStream }), /cellular/);
+    assert.equal(calls, 0);
+    h.controller.dispose();
+  });
+
+  it('keeps the selected item paused during HEAD and replacement', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const head of [true, false]) {
+      let open!: () => void;
+      let arrive!: () => void;
+      const waiting = new Promise<void>((resolve) => { arrive = resolve; });
+      const gate = new Promise<void>((resolve) => { open = resolve; });
+      const h = createHarness('ios', async () => { arrive(); await gate; return response(final); },
+        'readyToPlay', async () => { if (!head) { arrive(); await gate; } });
+      const pending = h.controller.loadAndPlay(load(head ? wrapped : hls));
+      await waiting;
+      h.controller.pause();
+      open();
+      const result = await pending;
+      assert.equal(result.superseded, false);
+      assert.equal(result.paused, true);
+      const vp = h.getVideoPlayer()!;
+      vp.emit('sourceChange', { source: head ? final : hls });
+      assert.equal(vp.playing, false);
+      h.controller.play();
+      assert.deepEqual([vp.currentTime, vp.playing], [900, true]);
+      h.controller.dispose();
+    }
+  });
+
+  it('honors native Play policy, rate and deferred resume through one play path', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios', undefined, 'loading');
+    let allowed = false;
+    let checks = 0;
+    h.controller.setNativePlayPolicy(async () => { checks++; return allowed; });
+    await h.controller.loadAndPlay({ ...load(), autoPlay: false });
+    const vp = h.getVideoPlayer()!;
+    vp.emit('sourceChange', { source: hls });
+    h.controller.applyPlaybackRate(1.75);
+    for (allowed of [false, true]) {
+      vp.play();
+      vp.emit('playingChange', { isPlaying: true });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(vp.playing, false);
+    }
+    assert.equal(checks, 2);
+    vp.emit('sourceLoad', { videoSource: hls, duration: 1800 });
+    assert.deepEqual([vp.playing, vp.currentTime, vp.playbackRate], [true, 900, 1.75]);
+    h.controller.dispose();
+  });
+
+  it('holds native Play through its own pause echo while a resume awaits metadata', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const gated of [false, true]) {
+      const h = createHarness('ios', undefined, 'loading');
+      if (gated) h.controller.setNativePlayPolicy(async () => true);
+      await h.controller.loadAndPlay({ ...load(), autoPlay: false });
+      const vp = h.getVideoPlayer()!;
+      vp.emit('sourceChange', { source: hls });
+      vp.play();
+      vp.emit('playingChange', { isPlaying: true });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(vp.playing, false);
+      vp.emit('playingChange', { isPlaying: false });
+      vp.emit('sourceLoad', { videoSource: hls, duration: 1800 });
+      assert.deepEqual([vp.playing, vp.currentTime], [true, 900]);
+      h.controller.dispose();
+    }
+  });
+
+  it('does not replace a refused initial seek with progress from zero', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness();
+    const seen: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((s) => seen.push(s));
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    let writes = 0;
+    Object.defineProperty(vp, 'currentTime', {
+      get: () => 0, set: () => { writes++; throw new Error('refused'); },
+    });
+    vp.emit('sourceChange', { source: hls });
+    vp.emit('statusChange', { status: 'readyToPlay' });
+    vp.emit('timeUpdate');
+    assert.equal(writes, 1);
+    assert.equal(vp.playing, false);
+    t.mock.timers.tick(10_001);
+    assert.equal(seen.at(-1)?.positionMs, 900_000);
+    assert.ok(seen.at(-1)?.error);
+    h.controller.dispose();
+  });
+
+  it('matches default ports and the iOS private file alias without weakening path identity', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const [requested, reported] of [
+      ['https://video.example.org:443/main.m3u8', hls],
+      ['file:///var/mobile/A%20B.mp4', 'file:///private/var/mobile/A B.mp4'],
+    ]) {
+      const h = createHarness();
+      await h.controller.loadAndPlay(load(requested));
+      const vp = h.getVideoPlayer()!;
+      vp.emit('sourceChange', { source: reported + '-other' });
+      assert.equal(vp.playing, false);
+      vp.emit('sourceChange', { source: reported });
+      assert.equal(vp.playing, true);
+      h.controller.dispose();
+    }
+  });
+
+  it('a playingChange false during buffer starvation keeps the watchdog and buffering state', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios');
+    const seen: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((s) => seen.push(s));
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    vp.emit('sourceChange', { source: hls });
+    vp.emit('timeUpdate');
+    vp.status = 'loading';
+    vp.playing = false;
+    vp.emit('playingChange', { isPlaying: false });
+    assert.equal(seen.at(-1)?.isBuffering, true);
+    t.mock.timers.tick(10_001);
+    assert.match(String(seen.at(-1)?.error), /stream/i);
+    h.controller.dispose();
+  });
+
+  it('issues a seek once for a snapped keyframe and respects native position before sustained progress', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios');
+    const seen: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((s) => seen.push(s));
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    let time = 0;
+    let writes = 0;
+    Object.defineProperty(vp, 'currentTime', {
+      get: () => time, set: (target: number) => { time = target - 3; writes++; },
+    });
+    vp.emit('sourceChange', { source: hls });
+    vp.emit('timeUpdate');
+    assert.equal(seen.at(-1)?.isLoaded, true);
+    time = 898;
+    vp.emit('timeUpdate');
+    assert.equal(writes, 1);
+    time = 1210;
+    vp.emit('timeUpdate');
+    vp.pause();
+    vp.emit('playingChange', { isPlaying: false });
+    assert.equal(seen.at(-1)?.positionMs, 1_210_000);
+    h.controller.dispose();
+  });
+
+  it('a refused seek after startup fails once and restores native position reporting', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('android');
+    const seen: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((s) => seen.push(s));
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    for (const at of [900, 901, 902, 903]) {
+      h.clock.nowMs += 1000;
+      vp.currentTime = at;
+      vp.emit('timeUpdate');
+    }
+    let writes = 0;
+    Object.defineProperty(vp, 'currentTime', {
+      get: () => 904, set: () => { writes++; throw new Error('refused'); },
+    });
+    assert.equal(await h.controller.seekToMs(300_000), false);
+    vp.emit('timeUpdate');
+    vp.emit('timeUpdate');
+    assert.equal(writes, 1);
+    assert.equal(seen.at(-1)?.positionMs, 904_000);
+    h.controller.dispose();
+  });
+
+  it('corrects a too-late checked start before consuming playToEnd', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios');
+    await h.controller.loadAndPlay({ ...load(), startCheck: { startMs: 900_000, fallbackMs: 90_000, endGuardMs: 0 } });
+    const vp = h.getVideoPlayer()!;
+    vp.duration = NaN;
+    vp.emit('sourceChange', { source: hls });
+    vp.duration = 500;
+    vp.playing = false;
+    vp.emit('playToEnd');
+    assert.deepEqual([vp.playing, vp.currentTime], [true, 90]);
+    h.controller.dispose();
+  });
+
+  it('bounds stuck local loading and restarts the deadline for a listener seek', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('android');
+    const errors: unknown[] = [];
+    h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
+    await h.controller.loadAndPlay(load());
+    t.mock.timers.tick(7000);
+    h.clock.nowMs += 7000;
+    await h.controller.seekToMs(300_000);
+    t.mock.timers.tick(4000);
+    assert.deepEqual(errors, []);
+    t.mock.timers.tick(6100);
+    assert.equal(errors.length, 1);
+    h.controller.dispose();
+    const local = createHarness('ios', undefined, 'loading', true);
+    const result = local.controller.loadAndPlay(load('file:///local.mp4'));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(10_001);
+    await assert.rejects(Promise.race([result, new Promise<void>((resolve) => setImmediate(resolve))]), /video/i);
+    local.controller.dispose();
+  });
+
+  it('keeps the opening budget while audio mode or a late start correction waits', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness();
+    h.controller.ensureAudioMode = () => new Promise<void>(() => {});
+    const pending = h.controller.loadAndPlay(load());
+    t.mock.timers.tick(10_001);
+    await assert.rejects(Promise.race([pending, new Promise<void>((resolve) => setImmediate(resolve))]), /video/i);
+    h.controller.dispose();
+
+    const late = createHarness();
+    const errors: unknown[] = [];
+    late.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
+    await late.controller.loadAndPlay({ ...load(), startCheck: { startMs: 900_000, fallbackMs: 0, endGuardMs: 0 } });
+    const vp = late.getVideoPlayer()!;
+    vp.duration = NaN;
+    vp.emit('sourceChange', { source: hls });
+    t.mock.timers.tick(8000);
+    late.clock.nowMs += 8000;
+    vp.duration = 500;
+    vp.emit('statusChange', { status: 'readyToPlay' });
+    t.mock.timers.tick(2001);
+    assert.equal(errors.length, 1);
+    late.controller.dispose();
+  });
+
+  it('waits for a slow native seek without writing its target on every tick', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness();
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    let writes = 0;
+    let position = 0;
+    Object.defineProperty(vp, 'currentTime', {
+      get: () => position, set: () => { writes++; },
+    });
+    vp.emit('sourceChange', { source: hls });
+    vp.emit('timeUpdate');
+    vp.emit('statusChange', { status: 'readyToPlay' });
+    position = 898;
+    vp.emit('timeUpdate');
+    assert.equal(writes, 1);
+    h.controller.dispose();
+  });
+
+  it('restarts the startup budget at a native scrub and exposes a short clip boundary', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness();
+    const seen: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((s) => seen.push(s));
+    await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    vp.emit('sourceChange', { source: hls });
+    vp.emit('timeUpdate');
+    t.mock.timers.tick(8500);
+    h.clock.nowMs += 8500;
+    vp.currentTime = 1100;
+    vp.emit('timeUpdate');
+    t.mock.timers.tick(1000);
+    h.clock.nowMs += 1000;
+    vp.currentTime = 1101;
+    vp.emit('timeUpdate');
+    assert.equal(seen.at(-1)?.positionMs, 1_101_000);
+    t.mock.timers.tick(800);
+    assert.ok(!seen.some((s) => s.error));
+    t.mock.timers.tick(8300);
+    assert.ok(seen.at(-1)?.error);
+    h.controller.dispose();
+  });
+
+  it('uses one ten second budget including replacement and the item swap', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const h = createHarness('ios', undefined, 'loading', async () => { h.clock.nowMs += 9200; });
     const errors: unknown[] = [];
     h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
     await h.controller.loadAndPlay(load());
-    t.mock.timers.tick(6500);
+    t.mock.timers.tick(500);
     h.getVideoPlayer()!.emit('sourceChange', { source: hls });
-    t.mock.timers.tick(5000);
-    assert.equal(errors.length, 0);
-    t.mock.timers.tick(3200);
+    t.mock.timers.tick(301);
     assert.equal(errors.length, 1);
     h.controller.dispose();
   });
@@ -907,7 +1258,7 @@ describe('feed video startup', () => {
     vp.emit('sourceLoad', { videoSource: hls, duration: 3500 });
     assert.equal(vp.playing, true);
     assert.equal(vp.currentTime, 900);
-    t.mock.timers.tick(9000);
+    t.mock.timers.tick(10_001);
     assert.equal(errors.length, 1, 'the retry also has a deadline');
     h.controller.dispose();
   });

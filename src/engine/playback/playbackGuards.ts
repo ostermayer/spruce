@@ -34,7 +34,14 @@ export interface VideoEventGate {
 
 function decodeUriSafely(uri: string): string {
   try {
-    return decodeURI(uri);
+    // Native URL serializers can normalize scheme and host. Paths and query values
+    // remain case-sensitive, including signed URLs.
+    return decodeURI(uri)
+      .replace(/^file:\/+?(?:private\/)?(?=var\/)/i, 'file:///')
+      .replace(/^https?:\/\/[^/?#]+/i, (origin) => {
+        const lower = origin.toLowerCase();
+        return lower.replace(lower.startsWith('https:') ? /:443$/ : /:80$/, '');
+      });
   } catch {
     return uri;
   }

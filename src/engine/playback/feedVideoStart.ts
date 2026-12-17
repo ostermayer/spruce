@@ -6,7 +6,6 @@ import { acceptVideoEvent } from './playbackGuards';
 const REDIRECT_TIMEOUT_MS = 2_500;
 const REDIRECT_TTL_MS = 30_000;
 const OPEN_TIMEOUT_MS = 10_000;
-const PROGRESS_TIMEOUT_MS = 8_000;
 const MIN_PLAYBACK_SPAN_MS = 2_000;
 export const VIDEO_START_ERROR = 'Video is unavailable for streaming right now. Please try again.';
 
@@ -69,23 +68,26 @@ export class FeedVideoRedirects {
   }
 }
 
-/** All asynchronous work for a single video load belongs to this generation. */
+/** One opening budget covers policy, redirect resolution, native replacement and progress. */
 export class FeedVideoStart {
   private readonly lifetime = new AbortController();
   readonly signal = this.lifetime.signal;
   sourceGeneration = 0;
   swapGeneration = 0;
   uri: string | null = null;
-  expiresAt = Infinity;
   metadataMs = 0;
   streaming = false;
   failed = false;
+  loadError?: string;
   playSent = false;
   canResume = false;
   seekPending: boolean;
-  seekIssued = false;
+  seekPhase: 'waiting' | 'metadata' | 'ready' | 'refused' = 'waiting';
+  seekAt = 0;
   started = false;
+  measured = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private deadline = performance.now() + OPEN_TIMEOUT_MS;
   private previous?: { seconds: number; at: number };
   private advancingMs = 0;
   private advances = 0;
@@ -103,15 +105,24 @@ export class FeedVideoStart {
     return !this.signal.aborted && !this.failed && acceptVideoEvent(this);
   }
 
-  async replace(work: Promise<void>): Promise<void> {
-    await untilCancelled(work, this.signal, this.streaming ? OPEN_TIMEOUT_MS : undefined);
+  private get remaining(): number {
+    return Math.max(0, this.deadline - performance.now());
   }
 
-  seek(positionMs: number): void {
+  async open<T>(work: Promise<T>): Promise<T | undefined> {
+    return untilCancelled(work, this.signal, this.remaining);
+  }
+
+  setSeekTarget(positionMs: number): void {
     this.positionMs = positionMs;
     this.seekPending = true;
-    this.seekIssued = false;
-    this.resetSamples();
+    this.measured = false;
+    this.seekPhase = 'waiting';
+  }
+
+  restart(): void {
+    this.stopWatch();
+    this.deadline = performance.now() + OPEN_TIMEOUT_MS;
   }
 
   private resetSamples(): void {
@@ -119,21 +130,25 @@ export class FeedVideoStart {
     this.advancingMs = this.advances = 0;
   }
 
-  /** After replacement, bound the swap itself. A confirmed swap gets its own full window. */
   watch(onTimeout: () => void): void {
-    if (!this.streaming || this.started || !this.wantsPlay || this.timer !== undefined) return;
-    this.timer = setTimeout(onTimeout, PROGRESS_TIMEOUT_MS);
+    if (this.started || !this.wantsPlay || !this.sourceGeneration || this.timer !== undefined) return;
+    this.timer = setTimeout(onTimeout, this.remaining);
   }
 
-  /** Measure advancing playback time, excluding discontinuities and isolated seek jumps. */
+  /** A measured position can drive a clip end long before startup is proven. */
   sample(seconds: number, rate: number): void {
-    if (this.started || this.seekPending || !Number.isFinite(seconds)) return;
+    if (this.seekPending || !Number.isFinite(seconds)) return;
+    this.measured = true;
+    if (this.started) return;
     const at = performance.now();
     const previous = this.previous;
     if (previous) {
       const delta = seconds - previous.seconds;
       const elapsed = at - previous.at;
-      if (delta <= 0 || elapsed <= 0 || delta > (elapsed / 1000) * Math.max(1, rate) + 0.5) {
+      if (delta < -0.5 || delta > (elapsed / 1000) * Math.max(1, rate) + 1) {
+        // A native scrub moves the baseline just like a seek from Spruce.
+        this.restart();
+      } else if (delta <= 0 || elapsed <= 0) {
         this.resetSamples();
       } else {
         this.advances++;

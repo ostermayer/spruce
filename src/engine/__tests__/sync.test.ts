@@ -2783,7 +2783,9 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
     // DeepSeek L2: trySwitchCurrentToLocalFile guards re-entrant loadAndPlay calls with localSwitchInFlight
     const switchStart = storeSrc.indexOf('const trySwitchCurrentToLocalFile = async');
     assert.ok(switchStart !== -1, 'trySwitchCurrentToLocalFile must exist');
-    const switchSlice = storeSrc.slice(switchStart, switchStart + 3500);
+    const switchEnd = storeSrc.indexOf('const recordQueueEdit =', switchStart);
+    assert.ok(switchEnd > switchStart);
+    const switchSlice = storeSrc.slice(switchStart, switchEnd);
     assert.ok(switchSlice.includes("if (localSwitchInFlight) return 'fallback';"));
     assert.ok(switchSlice.includes('localSwitchInFlight = true;'));
     assert.ok(switchSlice.includes('localSwitchInFlight = false;'));
