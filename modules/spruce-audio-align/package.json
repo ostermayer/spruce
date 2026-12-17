@@ -1,0 +1,9 @@
+{
+  "name": "spruce-audio-align",
+  "version": "1.0.0",
+  "description": "Decodes a window of a downloaded episode and returns its dai-fp-v1 audio fingerprint for Spruce's DAI ad alignment",
+  "main": "index.ts",
+  "license": "GPL-3.0-or-later",
+  "author": "Spruce",
+  "homepage": "https://spruceapp.fm"
+}

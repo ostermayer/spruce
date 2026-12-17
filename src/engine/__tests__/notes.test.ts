@@ -83,7 +83,7 @@ import {
   toggleExcludedFeedUrl,
   validateClipWindow,
 } from '../notes/notesModel';
-import { resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
+import { alignedFileKey, resolveAlignedContentHash, resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
 import {
   archiveEpisodeApi,
   daysUntil,
@@ -152,6 +152,9 @@ import {
   sheetArrived,
   SheetPresentationState,
 } from '../../components/sheetPresentation';
+import { DAI_SPLICE_MARGIN_SEC } from '../playback/daiEdges';
+import { DAI_FP_HOP_SEC, encodeFrames } from '../playback/daiFingerprint';
+import { buildCut, fakeDecoder, inward, noisy, randomFrames, rng, wireAnchors } from './daiFixtures';
 
 /**
  * No test here reaches a notes server. A test that needs its answers stubs `fetch`; any other
@@ -3953,7 +3956,18 @@ interface NotesRuntimeHarness {
   execStatements: string[];
   appState: { currentState: string };
   /** The player store stub: network state, and how often archive progress was cleared. */
-  pineStoreState: { networkBlockKind: 'none' | 'offline' | 'wifi_only'; archiveProgressClears: number };
+  pineStoreState: {
+    networkBlockKind: 'none' | 'offline' | 'wifi_only';
+    archiveProgressClears: number;
+    /** The library's episodes as the player store holds them (DAI alignment reads downloads). */
+    episodes?: { id: string; downloadStatus: string; localFileUri?: string; downloadedAt?: number }[];
+    /** The native DAI decoder: absent unless a test sets one. */
+    fingerprintWindow?: (fileUri: string, startSec: number, durationSec: number, phases: number, deadlineMs: number) => Promise<unknown>;
+    /** Calls to the native module's cancel and release; `hashFails`: the next hashes fail. */
+    audioAlignCancels?: number;
+    hashFails?: boolean;
+    audioAlignReleases?: number;
+  };
   notesStorage: {
     NotesStorage: {
       loadAllNotes: () => Promise<EpisodeNote[]>;
@@ -4140,6 +4154,20 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     async text(): Promise<string> {
       return fs.readFileSync(toFsPath(this.uri), 'utf8');
     }
+    /** expo-file-system's random-access handle, as the local audio hash reads it. */
+    open(): { size: number; offset: number; readBytes: (n: number) => Promise<Uint8Array>; close: () => void } {
+      const bytes = fs.readFileSync(toFsPath(this.uri));
+      return {
+        size: bytes.length,
+        offset: 0,
+        async readBytes(n: number) {
+          const out = new Uint8Array(bytes.subarray(this.offset, this.offset + n));
+          this.offset += out.length;
+          return out;
+        },
+        close: () => {},
+      };
+    }
     delete(): void {
       beforeDeleteHook?.(toFsPath(this.uri));
       fs.unlinkSync(toFsPath(this.uri));
@@ -4260,6 +4288,26 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
           addTransactionUpdateListener: () => null,
         };
       }
+      if (spec.endsWith('modules/spruce-audio-align')) {
+        return {
+          isAudioAlignAvailable: () => Boolean(pineStoreState.fingerprintWindow),
+          fingerprintWindow: async (fileUri: string, startSec: number, durationSec: number, phases: number, deadlineMs: number) => {
+            if (!pineStoreState.fingerprintWindow) throw new Error('The audio decoder is not in this build.');
+            return pineStoreState.fingerprintWindow(fileUri, startSec, durationSec, phases, deadlineMs);
+          },
+          // As the native module: SHA-256 of every byte of the file now at that address.
+          fileContentHash: async (fileUri: string) => {
+            if (pineStoreState.hashFails) throw Object.assign(new Error('cancelled'), { code: 'ERR_AUDIO_WINDOW_CANCELLED' });
+            return crypto.createHash('sha256').update(fs.readFileSync(toFsPath(fileUri))).digest('hex');
+          },
+          cancelFingerprinting: () => {
+            pineStoreState.audioAlignCancels = (pineStoreState.audioAlignCancels ?? 0) + 1;
+          },
+          releaseDecoder: () => {
+            pineStoreState.audioAlignReleases = (pineStoreState.audioAlignReleases ?? 0) + 1;
+          },
+        };
+      }
       if (spec.endsWith('modules/spruce-play-billing')) {
         return {
           isPlayBillingAvailable: () => false,
@@ -4275,7 +4323,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
         return {
           usePineStore: {
             getState: () => ({
-              episodes: [],
+              episodes: pineStoreState.episodes ?? [],
               podcasts: [],
               playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
               networkBlockKind: pineStoreState.networkBlockKind,
@@ -5989,6 +6037,252 @@ describe('free ad times for every download: the notes store (phase B)', () => {
     } finally {
       server.restore();
       h.cleanup();
+    }
+  });
+});
+
+describe('DAI alignment: the notes store (ADR-049)', () => {
+  type DaiState = {
+    initializeNotes: () => Promise<void>;
+    exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
+    alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+    alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+    episodeAudioHashById: Record<string, string>;
+    episodeContentHashById: Record<string, { contentHash: string; downloadedAt?: number }>;
+    ensureAdTimestampsForEpisode: (input: Record<string, unknown>) => Promise<NoteAdSegment[]>;
+    onEpisodeDownloaded: (input: Record<string, unknown>) => Promise<{ queued: boolean }>;
+  };
+  const sample = makeSampleNote();
+  const input = {
+    episodeId: 'local_ep_1',
+    podcastTitle: sample.podcastTitle,
+    episodeTitle: sample.episodeTitle,
+    feedUrl: sample.feedUrl,
+    episodeGuid: sample.episodeGuid,
+    mediaUrl: sample.mediaUrl,
+    durationSec: 1100,
+  };
+  const content = [randomFrames(9375, rng(11)), randomFrames(6250, rng(12))];
+  const server = buildCut(content, [{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }], rng(13));
+  const cut = buildCut(content, [{ adSec: 40 }, { block: 0 }, { adSec: 45 }, { block: 1 }, { adSec: 30 }], rng(14));
+  const listener = { ...cut, frames: noisy(cut.frames, 0.1, rng(15)) };
+  const finalBody = { hit: true, matchType: 'episodeKey', durationSec: server.durationSec, adSegments: server.ads.map((a) => ({ ...a, confidence: 0.9 })), daiAnchors: wireAnchors(server) };
+  const sha256 = (filePath: string) => crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+
+  async function until(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 2000 && !check(); i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(check(), 'timed out');
+  }
+
+  /** A harness with one downloaded episode at `episode.mp3`, the fake decoder, and `fetch` answering `answer`. */
+  function setUp(answer: (url: string, body: Record<string, unknown>) => unknown) {
+    const h = createNotesRuntimeHarness();
+    const filePath = path.join(h.docsDir, 'episode.mp3');
+    fs.writeFileSync(filePath, Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 251)));
+    const fileUri = `file://${filePath}`;
+    const decoder = fakeDecoder(listener);
+    h.pineStoreState.episodes = [{ id: 'local_ep_1', downloadStatus: 'downloaded', localFileUri: fileUri, downloadedAt: 1000 }];
+    const phasesAsked = new Set<number>();
+    h.pineStoreState.fingerprintWindow = async (uri, startSec, durationSec, phases, deadlineMs) => {
+      assert.equal(uri, fileUri);
+      phasesAsked.add(phases);
+      const w = await decoder.decode(startSec, durationSec, deadlineMs);
+      return { startSec: w.startSec, phases: w.phases.map(encodeFrames), fileDurationSec: w.fileDurationSec };
+    };
+    const lookups: Record<string, unknown>[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/ad-timestamps/lookup')) lookups.push(body);
+      return new Response(JSON.stringify(answer(url, body)), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const state = () => h.notesService.usePineNotesStore.getState() as unknown as DaiState;
+    const done = () => {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    };
+    return { h, filePath, fileUri, decoder, phasesAsked, lookups, state, done };
+  }
+
+  it('asks for anchors only with a downloaded file, aligns it once, and keeps it for that file', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      await t.state().initializeNotes();
+      await t.state().ensureAdTimestampsForEpisode(input);
+      assert.equal(t.lookups[0]?.includeAnchors, undefined, 'a stream never asks for anchors');
+      assert.equal(t.decoder.calls.length, 0);
+
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      assert.equal(t.lookups[1]?.includeAnchors, true);
+      const contentHash = sha256(t.filePath);
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]));
+      assert.deepEqual(t.state().episodeContentHashById.local_ep_1, { contentHash, downloadedAt: 1000 });
+      assert.deepEqual([...t.phasesAsked], [2], 'every window at two phases, 32 ms apart');
+      assert.equal(t.state().exactAdSegmentsByAudioHash[t.state().episodeAudioHashById.local_ep_1], undefined, "never in the server's exact maps");
+      assert.equal(t.h.pineStoreState.audioAlignReleases, 1, 'the decoder lets go of the file after the job');
+      const aligned = t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)].map((a) => [a.startSec, a.endSec]);
+      // Splices found by edge words; a synthetic end edge reads two hops late (daiAlignment.test.ts).
+      // The server's cut ends with show: the listener's post-roll is the Skip Ad button only.
+      const expected = inward(listener.ads.slice(0, 2), listener.durationSec, DAI_SPLICE_MARGIN_SEC);
+      assert.equal(t.state().alignedPossibleAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]?.length, 1);
+      assert.deepEqual(aligned.length, expected.length);
+      aligned.forEach(([start, end], i) => {
+        const tail = expected[i].startSec > 0.05 ? 2 * DAI_FP_HOP_SEC : 0;
+        assert.ok(Math.abs(start - expected[i].startSec - tail) <= 0.15 && Math.abs(end - expected[i].endSec) <= 0.15, JSON.stringify(aligned));
+      });
+
+      // A relaunch has the kept result once launch is done (review Neon F7, Carbon F7), without decoding.
+      const calls = t.decoder.calls.length;
+      const again = t.h.relaunch();
+      const relaunched = () => again.notesService.usePineNotesStore.getState() as unknown as DaiState;
+      await relaunched().initializeNotes();
+      assert.deepEqual(relaunched().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]?.map((a) => [a.startSec, a.endSec]), aligned);
+      assert.equal(t.decoder.calls.length, calls);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('a download replaced by another cut: its content hash is found again, and the old times are not its own (review Carbon F2, Astra F2)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      await t.state().initializeNotes();
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      const first = sha256(t.filePath);
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, first)]));
+      // Downloaded again at the same address: other bytes, a new download time.
+      fs.writeFileSync(t.filePath, Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 7) % 253)));
+      t.h.pineStoreState.episodes = [{ id: 'local_ep_1', downloadStatus: 'downloaded', localFileUri: t.fileUri, downloadedAt: 2000 }];
+      // Before its own hash is found, the new download never takes the old one's times.
+      const noted = t.state().episodeContentHashById.local_ep_1;
+      assert.equal(resolveAlignedContentHash({ noted, downloadedAt: 2000, playingLocalFile: true }), undefined);
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      const second = sha256(t.filePath);
+      await until(() => t.state().episodeContentHashById.local_ep_1?.contentHash === second);
+      assert.equal(t.state().episodeContentHashById.local_ep_1?.downloadedAt, 2000);
+      assert.notEqual(first, second);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('a hash that fails, or is found again, keeps the download’s alignment in use (review round 2, Astra F8, DeepSeek F4)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      await t.state().initializeNotes();
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      const contentHash = sha256(t.filePath);
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]));
+      // A play while the app is suspended: the native hash is cancelled.
+      t.h.pineStoreState.hashFails = true;
+      const pending = t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      assert.deepEqual(t.state().episodeContentHashById.local_ep_1, { contentHash, downloadedAt: 1000 }, 'kept while it is found again');
+      await pending;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(t.state().episodeContentHashById.local_ep_1, { contentHash, downloadedAt: 1000 }, 'kept when that fails');
+    } finally {
+      t.done();
+    }
+  });
+
+  it('notes the download’s content hash even when a sampled-hash exact match answers first (review round 2, DeepSeek F1)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      await t.state().initializeNotes();
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      const sampled = t.state().episodeAudioHashById.local_ep_1;
+      const store = t.h.notesService.usePineNotesStore;
+      store.setState({ exactAdSegmentsByAudioHash: { ...t.state().exactAdSegmentsByAudioHash, [sampled]: [{ startSec: 1200, endSec: 1260, confidence: 0.9, source: 'ai' }] } } as never);
+      store.setState({ episodeContentHashById: {} } as never);
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      await until(() => Boolean(t.state().episodeContentHashById.local_ep_1));
+      assert.equal(t.state().episodeContentHashById.local_ep_1.contentHash, sha256(t.filePath));
+    } finally {
+      t.done();
+    }
+  });
+
+  // Final check, Carbon F2: two cuts of one size can share the sampled bytes, so a sampled-hash
+  // exact answer never stands in for the download's alignment.
+  const exactBody = { hit: true, matchType: 'audioHash', durationSec: server.durationSec, adSegments: [{ startSec: 600, endSec: 660, confidence: 0.9 }] };
+  const exactOrFinal = (_url: string, body: Record<string, unknown>) => (body.audioHash ? exactBody : finalBody);
+
+  it('an exact answer for a download brings the episode’s anchors too, and the download is aligned (final check, Carbon F2)', async () => {
+    const t = setUp(exactOrFinal);
+    try {
+      await t.state().initializeNotes();
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      assert.ok(t.lookups[0]?.audioHash, 'the download’s own lookup');
+      const contentHash = sha256(t.filePath);
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]));
+      const anchorsAsk = t.lookups[1];
+      assert.deepEqual([anchorsAsk?.episodeKey, anchorsAsk?.audioHash, anchorsAsk?.includeAnchors], [sample.episodeKey, undefined, true], 'the episode key alone, for its anchors');
+      assert.ok(Object.keys(t.state().exactAdSegmentsByAudioHash).length > 0, 'the exact answer is kept');
+    } finally {
+      t.done();
+    }
+  });
+
+  for (const entry of ['play', 'download'] as const) {
+    it(`an exact match already held still brings the anchors at ${entry}, once a session (final check, Carbon F2)`, async () => {
+      let answer: (url: string, body: Record<string, unknown>) => unknown = () => ({ hit: false });
+      const t = setUp((url, body) => answer(url, body));
+      try {
+        await t.state().initializeNotes();
+        await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+        answer = exactOrFinal;
+        const sampled = t.state().episodeAudioHashById.local_ep_1;
+        assert.ok(sampled);
+        const store = t.h.notesService.usePineNotesStore;
+        store.setState({ exactAdSegmentsByAudioHash: { [sampled]: exactBody.adSegments.map((a) => ({ ...a, source: 'ai' as const })) } } as never);
+        const asked = t.lookups.length;
+        const trigger = () =>
+          entry === 'play'
+            ? t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri })
+            : t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+        await trigger();
+        await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, sha256(t.filePath))]));
+        assert.deepEqual(t.lookups.slice(asked).map((l) => [l.episodeKey, l.audioHash, l.includeAnchors]), [[sample.episodeKey, undefined, true]]);
+        await trigger();
+        assert.equal(t.lookups.length, asked + 1, 'once a session');
+      } finally {
+        t.done();
+      }
+    });
+  }
+
+  it('a finished paid note lifts the lookup miss, so the next play brings its anchors (review Carbon F8)', async () => {
+    let answer: unknown = { hit: false };
+    const t = setUp(() => answer);
+    try {
+      await t.state().initializeNotes();
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      assert.equal(t.lookups.length, 1);
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      assert.equal(t.lookups.length, 1, 'a fresh miss holds the next lookup');
+      // The paid note for this episode finishes on the server.
+      const note = makeSampleNote({ episodeKey: sample.episodeKey, status: 'processing', jobId: 'job_dai', durationSec: 1100, adSegments: [] });
+      answer = {
+        jobId: 'job_dai',
+        episodeKey: note.episodeKey,
+        status: 'ready',
+        note: { episodeKey: note.episodeKey, summary: 'S', transcript: [], adSegments: server.ads, measuredDurationSec: server.durationSec },
+      };
+      const store = t.h.notesService.usePineNotesStore;
+      store.setState({
+        notes: [note],
+        notesByKey: { [note.episodeKey]: note },
+        wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 500_000, balanceUsd: 0.5 },
+      });
+      await store.getState().pollPendingJobs();
+      store.getState().pauseJobPolling();
+      answer = finalBody;
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      assert.equal(t.lookups.length, 2);
+      assert.equal(t.lookups[1]?.includeAnchors, true);
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, sha256(t.filePath))]));
+    } finally {
+      t.done();
     }
   });
 });

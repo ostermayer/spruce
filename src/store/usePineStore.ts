@@ -304,6 +304,10 @@ import {
   findSmartSkipTarget,
   isSmartSkipSegmentDismissed,
   resolveEpisodeAdSegments,
+  alignedFileKey,
+  exactMatchApplies,
+  resolveAlignedAdSegments,
+  resolveAlignedContentHash,
   resolveExactAudioHash,
   resolveFallbackEpisodeAdSegments,
   SmartSkipDismissedRange,
@@ -1116,6 +1120,8 @@ let smartSkipLastAdCacheRef: unknown = null;
 let smartSkipLastPossibleAdCacheRef: unknown = null;
 let smartSkipLastNoteAdRef: unknown = null;
 let smartSkipLastNotePossibleAdRef: unknown = null;
+let smartSkipLastAlignedAdRef: unknown = null;
+let smartSkipLastAlignedPossibleAdRef: unknown = null;
 let smartSkipCachedSegments: SmartSkipSegment[] = [];
 let smartSkipCachedPossibleSegments: SmartSkipSegment[] = [];
 let thresholdFiredForEpisodeId: string | null = null;
@@ -3041,22 +3047,33 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const notesState = usePineNotesStore.getState();
     // Hashed once per episode; an Archive copy finds its note under its archive key.
     const epKey = noteKeyForEpisode(episode, podcast);
+    const playingLocalFile =
+      get().playback.currentEpisodeId === episode.id
+        ? activeSourceLocalGen !== 0 && activeSourceLocalGen === activePlaybackGen
+        : episode.downloadStatus === 'downloaded';
+    // A DAI-aligned download's times (ADR-049): for this episode and the file whose content hash
+    // was found for this download. They win over a sampled-hash exact match, which two cuts of one
+    // size can share (review round 2, DeepSeek F1); a download found to be another cut gets no
+    // exact match either (final check, Carbon F2).
+    const contentHash = resolveAlignedContentHash({
+      noted: notesState.episodeContentHashById[episode.id],
+      downloadedAt: episode.downloadedAt,
+      playingLocalFile,
+    });
+    const alignedKey = contentHash ? alignedFileKey(epKey, contentHash) : undefined;
+    const alignedAdSegs = alignedKey ? notesState.alignedAdSegmentsByFile[alignedKey] : undefined;
+    const alignedPossibleAdSegs = alignedAdSegs ? notesState.alignedPossibleAdSegmentsByFile[alignedKey!] : undefined;
     // Exact (audio-hash) segments fit only the downloaded file; a stream can carry other ads.
     const resolvedAudioHash = resolveExactAudioHash({
       hashByEpisodeId: notesState.episodeAudioHashById[episode.id],
       hashByEpisodeKey: notesState.episodeAudioHashByKey[epKey],
-      playingLocalFile:
-        get().playback.currentEpisodeId === episode.id
-          ? activeSourceLocalGen !== 0 && activeSourceLocalGen === activePlaybackGen
-          : episode.downloadStatus === 'downloaded',
+      playingLocalFile,
     });
-    const hasExactAudioMatch = Boolean(
-      resolvedAudioHash &&
-        Object.prototype.hasOwnProperty.call(
-          notesState.exactAdSegmentsByAudioHash,
-          resolvedAudioHash
-        )
-    );
+    const hasExactAudioMatch = exactMatchApplies({
+      hasExact: Boolean(resolvedAudioHash && Object.prototype.hasOwnProperty.call(notesState.exactAdSegmentsByAudioHash, resolvedAudioHash)),
+      aligned: Boolean(alignedAdSegs),
+      divergent: Boolean(alignedKey && notesState.divergentFiles[alignedKey]),
+    });
     const exactAdSegs = hasExactAudioMatch
       ? notesState.exactAdSegmentsByAudioHash[resolvedAudioHash!]
       : undefined;
@@ -3083,11 +3100,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const lengthMatches = [cachedDurationSec, noteDurationSec]
       .map((source) => (doesEpisodeAdDurationMatch(playingDurationSec, source) ? 1 : 0))
       .join('');
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${contentHash ?? ''}|${alignedAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
       exactAdSegs === smartSkipLastExactAdRef &&
       exactPossibleAdSegs === smartSkipLastExactPossibleAdRef &&
+      alignedAdSegs === smartSkipLastAlignedAdRef &&
+      alignedPossibleAdSegs === smartSkipLastAlignedPossibleAdRef &&
       cachedAdSegs === smartSkipLastAdCacheRef &&
       cachedPossibleAdSegs === smartSkipLastPossibleAdCacheRef &&
       noteAdSegs === smartSkipLastNoteAdRef &&
@@ -3113,6 +3132,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         smartSkipCachedSegments = [];
         smartSkipCachedPossibleSegments = [];
       }
+    } else if (alignedAdSegs) {
+      // Exact for that file; the episode's sponsor chapters still count, as the Skip Ad button
+      // only (alignment never proves a file ad-free, and chapters are on the publisher's clock).
+      const resolved = resolveAlignedAdSegments({
+        adSegments: alignedAdSegs,
+        possibleAdSegments: alignedPossibleAdSegs,
+        chapters: episode.chapters,
+        durationSec: adBoundSec,
+        chapterEndSec: chapterEndMs / 1000,
+      });
+      smartSkipCachedSegments = resolved.autoSkip;
+      smartSkipCachedPossibleSegments = resolved.possible;
     } else {
       const resolved = resolveFallbackEpisodeAdSegments({
         playingDurationSec,
@@ -3134,6 +3165,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     smartSkipCacheKey = cacheKey;
     smartSkipLastExactAdRef = exactAdSegs;
     smartSkipLastExactPossibleAdRef = exactPossibleAdSegs;
+    smartSkipLastAlignedAdRef = alignedAdSegs;
+    smartSkipLastAlignedPossibleAdRef = alignedPossibleAdSegs;
     smartSkipLastAdCacheRef = cachedAdSegs;
     smartSkipLastPossibleAdCacheRef = cachedPossibleAdSegs;
     smartSkipLastNoteAdRef = noteAdSegs;
@@ -8298,6 +8331,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       smartSkipLastPossibleAdCacheRef = null;
       smartSkipLastNoteAdRef = null;
       smartSkipLastNotePossibleAdRef = null;
+      smartSkipLastAlignedAdRef = null;
+      smartSkipLastAlignedPossibleAdRef = null;
       smartSkipCachedSegments = [];
       smartSkipCachedPossibleSegments = [];
       lastChapterIdxForSleep = getActiveChapterIndex(episode.chapters, startPos);

@@ -167,6 +167,11 @@
     "src/engine/playback/youtubeTerms.ts",
     "src/engine/playback/playerTabs.ts",
     "src/engine/__tests__/inlineYoutube.test.ts",
-    "src/engine/__tests__/inlineYoutubeReview.test.ts"
+    "src/engine/__tests__/inlineYoutubeReview.test.ts",
+    "src/engine/__tests__/daiFixtures.ts",
+    "src/engine/__tests__/daiAlignment.test.ts",
+    "src/engine/__tests__/daiAlignService.test.ts",
+    "src/engine/__tests__/daiSkipRule.test.ts",
+    "src/engine/__tests__/daiSearch.test.ts"
   ]
 }

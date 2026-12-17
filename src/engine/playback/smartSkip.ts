@@ -60,6 +60,11 @@ export interface ResolvedEpisodeAdSegments {
 
 const MIN_AD_SEC = 10;
 const MAX_AD_SEC = 360;
+/**
+ * A possible ad only offers the Skip Ad button, never an automatic skip: it may be longer than an
+ * automatic one (a DAI-aligned gap the server's cut had no ad for may run past 360 s).
+ */
+const MAX_POSSIBLE_AD_SEC = 900;
 const MIN_TRANSCRIPT_AD_SEC = 15;
 const MAX_TRANSCRIPT_AD_SEC = 240;
 const MIN_AI_CONFIDENCE = 0.75;
@@ -355,7 +360,7 @@ function normalizePossibleSegments(
   for (const seg of possibleAiSegments) {
     const conf = typeof seg.confidence === 'number' ? seg.confidence : WEAK_CHAPTER_CONFIDENCE;
     if (!Number.isFinite(conf) || conf <= 0) continue;
-    const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec);
+    const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec, MIN_AD_SEC, MAX_POSSIBLE_AD_SEC);
     if (!bounds) continue;
     const source: SmartSkipSource = seg.source ?? 'ai';
     candidates.push({
@@ -380,7 +385,7 @@ function normalizePossibleSegments(
     }
     const prevWins = prev.confidence >= seg.confidence;
     const nextStart = Math.min(prev.startSec, seg.startSec);
-    const nextEnd = Math.min(nextStart + MAX_AD_SEC, Math.max(prev.endSec, seg.endSec));
+    const nextEnd = Math.min(nextStart + MAX_POSSIBLE_AD_SEC, Math.max(prev.endSec, seg.endSec));
     prev.startSec = nextStart;
     prev.endSec = nextEnd;
     prev.key = makeSmartSkipSegmentKey(nextStart, nextEnd);
@@ -665,6 +670,83 @@ export function resolveExactAudioHash(params: {
   return params.hashByEpisodeId || params.hashByEpisodeKey;
 }
 
+/** The aligned maps' key: an episode and its file's content (two episodes may share one file). */
+export const alignedFileKey = (episodeKey: string, contentHash: string) => `${episodeKey}|${contentHash}`;
+
+/** A download's content hash, as found for the download made at `downloadedAt`. */
+export interface DownloadContentHash {
+  contentHash: string;
+  downloadedAt?: number;
+}
+
+/**
+ * A DAI-aligned download's ad times (ADR-049) are kept by its file's content hash: they apply only
+ * while that very download plays (the hash was found for it, not for one it replaced), never a stream.
+ */
+export function resolveAlignedContentHash(params: {
+  noted?: DownloadContentHash;
+  downloadedAt?: number;
+  playingLocalFile: boolean;
+}): string | undefined {
+  const { noted } = params;
+  return params.playingLocalFile && noted && noted.downloadedAt === params.downloadedAt ? noted.contentHash : undefined;
+}
+
+/**
+ * An aligned file's ad times with the episode's sponsor chapters. Chapters are on the publisher's
+ * own timeline, never moved by the alignment, so on an aligned download they offer the Skip Ad
+ * button only: alignment finding no ad never proves the file ad-free (review round 1, Astra F16),
+ * and a chapter never auto-skips over show the alignment placed (review round 2, Carbon F1, Astra
+ * F7). A chapter the alignment's spans touch is dropped: joined to the alignment's button it would
+ * widen it, and past an auto-skip it would offer a button over the show the skip lands on (final
+ * check, Carbon F4).
+ */
+export function resolveAlignedAdSegments(params: {
+  adSegments: SmartSkipRawSegment[];
+  possibleAdSegments?: SmartSkipRawSegment[];
+  chapters?: Chapter[];
+  durationSec: number;
+  chapterEndSec?: number;
+}): ResolvedEpisodeAdSegments {
+  const aligned = [...params.adSegments, ...(params.possibleAdSegments ?? [])];
+  const chapters = chapterButtons(params.chapters, params.chapterEndSec ?? params.durationSec).filter(
+    (chapter) => !aligned.some((span) => wouldJoin(chapter, span))
+  );
+  return resolveEpisodeAdSegments({
+    aiSegments: params.adSegments.length > 0 ? params.adSegments : undefined,
+    possibleAiSegments: [...(params.possibleAdSegments ?? []), ...chapters],
+    durationSec: params.durationSec,
+  });
+}
+
+/** Two spans that overlap, or lie close enough for the merge to join them. */
+const wouldJoin = (a: SmartSkipRawSegment, b: SmartSkipRawSegment) =>
+  a.startSec <= b.endSec + AD_MERGE_GAP_SEC && b.startSec <= a.endSec + AD_MERGE_GAP_SEC;
+
+/**
+ * Whether a sampled-hash exact match answers for the playing file: never when the file was aligned
+ * (its own times win) or found to be another cut (two cuts of one size can share the sampled
+ * bytes; final check, Carbon F2).
+ */
+export function exactMatchApplies(params: { hasExact: boolean; aligned: boolean; divergent: boolean }): boolean {
+  return params.hasExact && !params.aligned && !params.divergent;
+}
+
+/** Sponsor chapters as Skip Ad buttons only: for a file whose ads do not follow the publisher's timeline. */
+function chapterButtons(chapters: Chapter[] | undefined, chapterEndSec: number): SmartSkipRawSegment[] {
+  if (!Array.isArray(chapters)) return [];
+  return detectSponsorChapters(chapters, chapterEndSec).map((c) => ({
+    startSec: c.startSec,
+    endSec: c.endSec,
+    confidence: WEAK_CHAPTER_CONFIDENCE,
+    source: 'chapter' as const,
+  }));
+}
+
+/** Both lengths known and different: the playing file is another cut (a DAI variant). */
+const isOtherCut = (playingSec: number | null | undefined, sourceSec: number | null | undefined) =>
+  Number(playingSec) > 0 && Number(sourceSec) > 0 && !doesEpisodeAdDurationMatch(playingSec, sourceSec);
+
 /** Max duration difference (seconds) for episode-level fallback ad times to auto-skip. */
 export const EPISODE_AD_DURATION_TOLERANCE_SEC = 2;
 
@@ -776,11 +858,15 @@ export function resolveFallbackEpisodeAdSegments(
   splitByLengthMatch(params.noteAdSegments, params.notePossibleAdSegments, noteMatches, out);
   // Transcript cues share the note's cut: scanned for auto-skip only on its length.
   if (!noteMatches) out.manualPossible.push(...transcriptReadsForButton(params));
+  // A file known to be another cut (a DAI variant): its sponsor chapters are buttons only (review
+  // round 2, Carbon F1).
+  const otherCut = isOtherCut(playingDurationSec, params.cachedDurationSec) || isOtherCut(playingDurationSec, params.noteDurationSec);
+  if (otherCut) out.manualPossible.push(...chapterButtons(params.chapters, params.chapterEndSec ?? params.clampDurationSec));
 
   return resolveEpisodeAdSegments({
     aiSegments: out.autoAi.length > 0 ? out.autoAi : undefined,
     possibleAiSegments: out.manualPossible.length > 0 ? out.manualPossible : undefined,
-    chapters: params.chapters,
+    chapters: otherCut ? undefined : params.chapters,
     transcript: noteMatches ? params.transcript : undefined,
     durationSec: params.clampDurationSec,
     chapterEndSec: params.chapterEndSec,

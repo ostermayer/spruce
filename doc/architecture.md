@@ -1,6 +1,6 @@
 # Architecture
 
-Spruce is an Expo SDK 58 / React Native 0.88 app (`package.json`). All app code is TypeScript under `src/`. Two local Expo native modules live under `modules/`. Two config plugins live under `plugins/`. One Bare worklet lives under `workers/`. The notes server backs the optional Notes & Transcripts feature and the Podcast Index proxy.
+Spruce is an Expo SDK 58 / React Native 0.88 app (`package.json`). All app code is TypeScript under `src/`. Local Expo native modules live under `modules/` (see [modules/native-modules.md](modules/native-modules.md)). Two config plugins live under `plugins/`. One Bare worklet lives under `workers/`. The notes server backs the optional Notes & Transcripts feature and the Podcast Index proxy.
 
 The design has four layers:
 
@@ -22,7 +22,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | Library | `src/engine/library/*` | "Newest only" backlog rule, bulk played marks, swipe-Delete Undo, show priority levels | [modules/library.md](modules/library.md) |
 | Discovery | `src/engine/discovery/*` | Search, Top Podcasts chart, show identity, feed privacy, artwork and value-block lookup | [modules/discovery.md](modules/discovery.md) |
 | Feeds | `src/engine/parser/*`, `src/engine/refresh/*` | RSS/Atom parsing, OPML, refresh scheduling, background task | [modules/feeds.md](modules/feeds.md) |
-| Playback | `src/engine/playback/*` | `audioController`, next-episode rules, start position, transitions, player guards, Smart Speed, Smart Skip, Voice Boost, chapters, gestures | [modules/playback.md](modules/playback.md) |
+| Playback | `src/engine/playback/*` | `audioController`, next-episode rules, start position, transitions, player guards, Smart Speed, Smart Skip, DAI alignment, Voice Boost, chapters, gestures | [modules/playback.md](modules/playback.md) |
 | Downloads | `src/engine/downloads/*` | Download queue, slots, transfer policy, network policy, retention rules, URL import | [modules/downloads.md](modules/downloads.md) |
 | Playlists | `src/engine/playlists/smartPlaylistEngine.ts` | Built-in and smart playlist evaluation | [modules/store.md](modules/store.md) |
 | Storage | `src/engine/storage/*` | SQLite (`PineDatabase`), Keychain (`SecureSecrets`), cloud backup snapshot | [modules/storage.md](modules/storage.md) |

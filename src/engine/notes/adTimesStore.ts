@@ -72,10 +72,14 @@ async function saveFinal(u: AdTimesUpdate, updatedAt?: number): Promise<void> {
   await saved.catch(() => {});
 }
 
+/** Called with each episode final put in the maps (its anchors, when it came with them). */
+export type OnEpisodeFinal = (update: AdTimesUpdate) => void;
+
 export function createAdTimesStore(
   get: () => AdTimesStoreState,
   set: (patch: Partial<AdTimesMaps>) => void,
-  resolve: ResolveAdTimesEpisode
+  resolve: ResolveAdTimesEpisode,
+  onEpisodeFinal?: OnEpisodeFinal
 ): AdTimesStore {
   const partialKeys = new Set<string>();
   /** Episodes with a final this session, an ad-free one too (it keeps nothing in the maps). */
@@ -106,6 +110,8 @@ export function createAdTimesStore(
     // Computed and set with no await between: nothing else can change the maps meanwhile.
     const patch = withAdTimes(get(), u, heldPartial);
     if (patch) set(patch);
+    // An ad-free final too: a listener's own cut may still carry inserted ads.
+    if (!u.partial) onEpisodeFinal?.(u);
     if (plan.persist) await saveFinal(u, updatedAt);
     return patch ? u.adSegments : [];
   };
@@ -128,8 +134,9 @@ export function createAdTimesStore(
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     request: (payload) => requestAdTimestampsApi({ payload }),
-    // A free job's ad times are the episode's, never an exact match: polled by the key alone.
-    lookup: async (episodeKey) => ({ result: await lookupAdTimestampsApi({ episodeKey }) }),
+    // A free job's ad times are the episode's, never an exact match: polled by the key alone,
+    // with the anchors its final carries for a downloaded file (ADR-049).
+    lookup: async (episodeKey) => ({ result: await lookupAdTimestampsApi({ episodeKey, includeAnchors: true }) }),
     resolve,
     holdsFinal,
     apply: (update) => {

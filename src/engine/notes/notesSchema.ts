@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 9;
+export const NOTES_SCHEMA_VERSION = 11;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -112,6 +112,28 @@ const CREDIT_TOPUPS_TABLE_SQL = `
   );
 `;
 
+/**
+ * One DAI alignment per downloaded file of an episode (`daiAlignmentRows.ts`, ADR-049): run once
+ * per episode key and file content hash (SHA-256 of every byte), against the anchors named by
+ * `anchors_id`.
+ */
+const DAI_ALIGNMENTS_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS dai_alignments (
+    episode_key TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    anchors_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    coverage REAL NOT NULL DEFAULT 0,
+    ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (episode_key, content_hash)
+  );
+`;
+
 const setVersionSql = (version: number) => `PRAGMA user_version = ${version};`;
 
 /** Every table at the current schema; a table already there keeps its shape. */
@@ -121,7 +143,8 @@ async function createNotesTables(db: NotesDatabase): Promise<void> {
       NOTES_KV_TABLE_SQL +
       AD_TIMESTAMPS_CACHE_TABLE_SQL +
       PERSONAL_NOTES_TABLE_SQL +
-      CREDIT_TOPUPS_TABLE_SQL
+      CREDIT_TOPUPS_TABLE_SQL +
+      DAI_ALIGNMENTS_TABLE_SQL
   );
 }
 
@@ -190,7 +213,20 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
       await addNoteColumnIfMissing(db, 'possible_ad_segments_json', "TEXT NOT NULL DEFAULT '[]'");
     },
   },
+  // DAI alignments of downloaded files. Older versions never read the table.
+  { version: 10, migrate: (db) => db.execAsync(DAI_ALIGNMENTS_TABLE_SQL) },
+  // A test build's schema 10 keyed alignments by the sampled audio hash: that table is dropped and
+  // made anew (its rows are only a cache: each file aligns again; review round 2, Astra F15).
+  { version: 11, migrate: rebuildSampledHashAlignments },
 ];
+
+async function rebuildSampledHashAlignments(db: NotesDatabase): Promise<void> {
+  const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(dai_alignments)', []);
+  if (columns.length > 0 && !columns.some((c) => c.name === 'content_hash')) {
+    await db.execAsync('DROP TABLE dai_alignments;');
+  }
+  await db.execAsync(DAI_ALIGNMENTS_TABLE_SQL);
+}
 
 /** The database's schema version (`PRAGMA user_version`); 0 for a new database. */
 export async function notesSchemaVersion(db: NotesDatabase): Promise<number> {
