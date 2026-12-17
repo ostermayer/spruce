@@ -771,3 +771,39 @@ Date: 2026-12-16.
 - A job that fails without the lookup saying so is polled until the 10-minute limit.
 - No new text in the app; nothing names a vendor or a model.
 
+
+## ADR-047: A public directory listing makes a token-shaped feed path public
+
+Date: 2026-12-16 (redesigned the same day after review: "Local list", Dan; keys pinned and evidence required after the second review round).
+
+**Context.** The shape rule (ADR-016) calls a feed private when a path segment looks like a token. Many hosts give every public show such an id: Diary of a CEO (`rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn`), MeidasTouch and 48 Hours (`rss.amperwave.net/v2/feed/audacynetwork/<32 hex>`), The Toast (`feeds.megaphone.fm/DEARMEDIALLC7892434789`). Spruce kept their episodes on private keys (ADR-032), so they got no free ad times (ADR-046), no shared Notes cache, no Watch Video and no share links. Free ad times for everyone is the owner's first priority.
+
+**Why a listing proves a feed public.** A subscriber feed's address is its secret, and its host keeps it out of public directories, which list an address for anyone to follow. An address anyone can download from Podcast Index's public catalog grants nothing a listener does not already have.
+
+**Decision.**
+- A feed whose only private sign is a token-shaped path is public when a public directory lists it at that exact address. Every other sign (a login in the address or saved, a query that may carry a token, a membership host, a `private` segment) stays final, listed or not; the query rule is read before the path rule, as on the server.
+- "Exact" is `listedFeedAddress` (`listedFeeds.ts`; the server's `listingAddress` is the same rule, with the same test rows in both repos): the address as `new URL` spells it (scheme and host lowercased, a default port and the fragment dropped, non-ASCII text as UTF-8 escapes, `'` in the query as `%27`), without trailing path slashes; the login, path and query otherwise as given. An address with a dot segment, a non-ASCII host, a character `new URL` would rewrite or a bad port has no listing address and stays private.
+- The app calls such a feed public only with two answers that agree (review round 2: GLM F3):
+  - its own directory evidence of the exact address: the show was added from a directory row listing it (the row's identity is noted before the show's first download), or a directory search by the show's title (through the server's search proxy; only the title is sent) returns it. At most five title searches a refresh; a search that found nothing is tried again after a week;
+  - the server's answer, by hash: `POST /directory/listed` with sha256 of the address (`askFeedListings`), up to 100 a request. The server keeps its own weekly copy of Podcast Index's catalog (private server repo, ADR-047). The server's word alone never makes a feed public, so a server that lied could not make the app send an address.
+- Answers are kept on this device (`feed_listings_v1`): a listing is asked again after a week, a miss after a day, a failed question or search after 5 minutes. A failed question changes nothing. An unsubscribed show's answers are forgotten (review round 2: Astra F14). A save that fails is tried again with the next refresh (Astra F15); damaged saved text reads as none and is replaced (Neon F7); a read that fails is tried again before the next question and nothing is saved over it.
+- Due answers are asked at launch (in the foreground; a background launch asks with its feed refresh, after the Wi-Fi rule), on a foreground return, when the network comes back, with every feed refresh, a pull to refresh, a show refreshed by hand and a feed move (review round 2: Astra F16, Carbon F9). A refresh with nothing to ask never waits for another (Astra F19).
+- A new show is asked about before its first downloads, ad asks and backfills (`subscribeToFeed` waits up to 4 s). A backup restore, a Pear merge and an OPML import set each show's saved login before anything reads its privacy, and ask once for the whole batch before the restored shows download (review round 2: Carbon F5, Astra F18).
+- One set of listed addresses (`listedFeeds.ts`) is read by `classifyFeedPrivacy`, so every rule built on it agrees: Notes and Archive keys, free ad times, Watch Video, share links, directory lookups. A change bumps `listedFeedsEpoch`, so Watch Video and Share Link update on screen, and runs the free ad lookup and ask for the episode playing (review round 2: Astra F17).
+- A feed's fragment is the listener's own: it never goes to a directory or into a share (Astra F7). Notes and Archive send the feed as subscribed, without its fragment, so the server checks the address the app reads; the key is its canonical form either way (Astra F13).
+- An episode of a feed public only by a listing, with a GUID the app made up (`isDerivedGuid`), keeps its private key: the server could never find that GUID in the feed (Astra F6).
+
+**Keys are pinned.** Once an episode has a note, an archive copy or a paid or queued job, its server key never changes, whatever the listing says later; a listing change decides keys only for episodes with no paid record (review round 2: Astra F1–F5, Neon F4, Carbon F4, DeepSeek F1).
+- A note records at its first capture whether it is private (`isPrivateFeed`, and its source hash). A note recorded private stays on its private key. A note recorded public reads its token path as listed from then on (`isPrivateNote`, `classifyFeedPrivacy(..., { tokenPathListed })`), so a listing that goes away never re-keys it, through Retry, backfill and a fresh audio link; only a login, a query or a membership address can still make it private (ADR-032). An older note without a record follows today's rule once and records it.
+- An archived copy is found under the private key and the feed key (`findArchivedCopy`), so Archive Now never buys an episode twice. Asks in flight are held by the episode, not its server key, so a listing answer between two asks cannot start a second upload, and an upload whose answer was lost refreshes the Archive list before another ask (review round 2: Astra F3).
+- The earlier lookup under both keys is gone: pinning keeps each note on the one key it was sent under.
+
+**Old data.** Nothing is migrated. Notes, ad times and archive matching on the device are keyed by the capture key (`captureEpisodeKey`), the same whether or not the feed is private. Notes made while their feed was private recorded it and keep their keys; archive copies under either key are found.
+
+**Consequences.**
+- The four shows above, and every show like them, get free ad times, the shared Notes cache, Watch Video and share links once both answers agree, on every device, however the show was added.
+- The server learns the hash of each token-shaped feed with directory evidence, and Spruce's search proxy (then Podcast Index) learns the titles of token-shaped shows without a saved directory row. For a subscriber's address the hash names nothing the server can read.
+- A show whose title search does not find its exact address (some subscriptions made long ago, renamed shows, a title too common to rank) stays private until a search finds it.
+- App and server read one list, so they agree, except for up to a week after the catalog changes: a feed delisted after a "listed" answer is refused by the server for new keys until the next answer; notes and copies already made keep theirs.
+- A subscriber who submits their own token feed to Podcast Index makes it public: the token is public then anyway.
+- Server side: private server repo.

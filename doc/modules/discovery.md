@@ -70,10 +70,20 @@ Requests are signed with `Authorization: sha1(apiKey + apiSecret + unixTime)` pl
 | `not-web-url` | Not an `http(s)` URL the pattern can read. |
 | `private-host` | A membership host: `patreon.com`, `memberful.com`, `supercast.com`, `supportingcast.fm` (and subdomains). |
 | `private-path` | A path segment equal to `private`. |
-| `path-token` | A path segment that looks like a secret: a UUID, 16+ hex characters, or a 20+ character letters-and-digits run. Waived for public path-id hosts: `omnycontent.com`, `feeds.redcircle.com`, and `feeds.acast.com` under `/public/`. |
+| `path-token` | A path segment that looks like a secret: a UUID, 16+ hex characters, or a 20+ character letters-and-digits run. Waived for public path-id hosts: `omnycontent.com`, `feeds.redcircle.com`, and `feeds.acast.com` under `/public/`, and at an address Podcast Index lists (ADR-047, below). |
 | `query` | Any query key outside the harmless list (`format`, `type`, `feed`, `lang`, `language`, `limit`, `page`, `sort`, `order`, `output`), or a harmless key whose value looks like a token. |
 
 The URL is read with a regular expression, not `URL`, so the answer is the same on Hermes and in Node. Users: `isPrivateFeedUrl` (directory, artwork and value-block lookups), `isPrivateEpisodeForNotes` (Notes capture and exports), `shareUrls.ts` (share sheets). See [../architecture.md](../architecture.md), "Cross-cutting rule: feed privacy".
+
+`classifyFeedShape` is the same rule without listings. `classifyFeedPrivacy` drops `path-token` (only that reason) when the feed's canonical address is in the listed set (`listedFeeds.ts`).
+
+### Listed feeds (`listedFeeds.ts`, `feedListing.ts`, `feedListingService.ts`; ADR-047)
+
+A feed whose only private sign is a token-shaped path is public where a directory lists it at that exact address (`listedFeedAddress`: the address as `new URL` spells it, trailing slashes dropped; login, path and query as given; '' for a dot segment, a non-ASCII host, a character `new URL` rewrites or a bad port). Public needs two answers: the app's own directory evidence and the server's answer by hash.
+
+- `listedFeeds.ts`: the set `classifyFeedPrivacy` reads (`setListedFeedAddresses`, `isListedFeedAddress`), and the one change listener (`onListedFeedsChange`) the store uses to bump `listedFeedsEpoch` and restart Smart Skip for the episode playing.
+- `feedListing.ts` (pure): `listingCandidates(shows)` lists every library feed whose only private sign is its token path (`classifyFeedShape === 'path-token'`, a saved login counted). Evidence: `identityLists` (a saved directory row with an Apple id or Podcasting 2.0 GUID listing the exact address) or `searchLists` (a title search's feed addresses). `listingHash` is sha256 of the address, the only thing sent. `listedAddressesOf` needs evidence and a listed answer. A listing is re-asked after a week, a miss after a day; a failed search after a week; an error keeps the last definite answer; `keepOnly` forgets addresses no longer in the library.
+- `feedListingService.ts`: loads saved answers into the set at launch (damaged text reads as none; a failed read is retried before the next question and never saved over), looks for evidence (at most 5 title searches a refresh, through `searchDirectoryFeedUrls`), asks due addresses with evidence in batches of 100 through `askFeedListings` (`POST /directory/listed`), retries errors after 5 minutes, saves to `kv_store` `feed_listings_v1` (again after a failed save). The store calls `refreshFeedListings` (the whole library) at launch, on a foreground return, when the network comes back, with every refresh and on a feed move; `subscribeToFeed` waits up to 4 s for a new show's answer, and bulk restores and imports ask once for the batch.
 
 ### `showIdentity.ts` (pure)
 

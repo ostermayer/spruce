@@ -264,6 +264,21 @@ function podcastFixture(id: string): Record<string, unknown> {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+describe('Listed feeds reach the screens (ADR-047, review: Carbon F5)', () => {
+  it('bumps listedFeedsEpoch when the listed set changes, and offers the refresh the app shell calls', () => {
+    const [storeModule, listedModule] = loadInOrder([STORE, 'engine/discovery/listedFeeds.ts']);
+    const store = storeModule.usePineStore as StoreLike;
+    const setListed = listedModule.setListedFeedAddresses as (addresses: string[]) => void;
+    assert.equal(store.getState().listedFeedsEpoch, 0);
+    setListed(['https://rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn']);
+    assert.equal(store.getState().listedFeedsEpoch, 1);
+    setListed(['https://rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn']);
+    assert.equal(store.getState().listedFeedsEpoch, 1, 'the same set is no change');
+    assert.equal(typeof store.getState().refreshFeedListings, 'function');
+    setListed([]);
+  });
+});
+
 describe('Both stores start in either import order', () => {
   for (const entries of [[NOTES, STORE], [STORE, NOTES]]) {
     it(`starts with ${path.basename(entries[0])} loaded first`, () => {

@@ -113,6 +113,8 @@ export function NotesSearchResults({
   const archivedEpisodes = usePineNotesStore((s) => s.archivedEpisodes);
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
+  // Share Link reads feed privacy, which a listing answer can change (ADR-047): re-render then.
+  usePineStore((s) => s.listedFeedsEpoch);
   const archivedKeys = useMemo(
     () => new Set(archivedEpisodes.map((item) => item.episodeKey)),
     [archivedEpisodes]

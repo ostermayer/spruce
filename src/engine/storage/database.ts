@@ -29,6 +29,7 @@ import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { parseStoredArchiveProgress, StoredArchiveProgress } from '../notes/archiveProgress';
 import type { DirectoryShowIdentity } from '../discovery/showIdentity';
 import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
+import type { FeedListings } from '../discovery/feedListing';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
 import {
@@ -60,6 +61,7 @@ const CLOUD_BACKUP_META_KEY = 'cloud_backup_meta';
 const V4V_CHECK_CACHE_KEY = 'v4v_check_cache';
 const ARCHIVE_PLAYBACK_PROGRESS_KEY = 'archive_playback_progress_v1';
 const DIRECTORY_IDENTITIES_KEY = 'directory_show_identities_v1';
+const FEED_LISTINGS_KEY = 'feed_listings_v1';
 const SHOW_VIDEO_OFFSETS_KEY = 'video_show_offsets_v1';
 const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
 const LOG_PRUNE_BATCH_SIZE = 25;
@@ -1994,6 +1996,35 @@ export const PineDatabase = {
       await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
         DIRECTORY_IDENTITIES_KEY,
         JSON.stringify(identities),
+      ]);
+    });
+  },
+
+  /**
+   * What Podcast Index answered about the feed addresses of shows added from a directory
+   * (ADR-047), by listing address. Kept on this device only; read raw, as the caller validates
+   * it (`parseStoredFeedListings`). Damaged JSON reads as none, so it is replaced.
+   */
+  async loadFeedListings(): Promise<unknown> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM kv_store WHERE key = ?', [
+      FEED_LISTINGS_KEY,
+    ]);
+    if (row?.value == null) return undefined;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      // Damaged text is no answer: the next save replaces it (review: Neon F7). A failed read still throws.
+      return undefined;
+    }
+  },
+
+  async saveFeedListings(listings: FeedListings): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        FEED_LISTINGS_KEY,
+        JSON.stringify(listings),
       ]);
     });
   },

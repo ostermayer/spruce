@@ -401,6 +401,8 @@ export default function AddTabScreen() {
       const pod = await subscribeToFeed(item.feedUrl, undefined, {
         fallbackArtworkUrl: item.artworkUrl,
         fallbackValueBlock: item.valueBlock,
+        // The row lists this exact address: evidence for its listing before its first download.
+        directoryIdentity: directoryIdentityOf(item),
       });
       // Only the "Added" match is lost if the save fails; the show is subscribed either way.
       rememberDirectoryIdentity(pod.id, directoryIdentityOf(item)).catch(() => {});
