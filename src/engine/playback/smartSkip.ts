@@ -670,6 +670,9 @@ export function resolveExactAudioHash(params: {
   return params.hashByEpisodeId || params.hashByEpisodeKey;
 }
 
+/** The aligned maps' key: an episode and its file's content (two episodes may share one file). */
+export const alignedFileKey = (episodeKey: string, contentHash: string) => `${episodeKey}|${contentHash}`;
+
 /** A download's content hash, as found for the download made at `downloadedAt`. */
 export interface DownloadContentHash {
   contentHash: string;
@@ -690,9 +693,11 @@ export function resolveAlignedContentHash(params: {
 }
 
 /**
- * An aligned file's ad times with the episode's sponsor chapters: alignment finds the inserted
- * ads, never proves the file ad-free, so a publisher's "Ad Break" chapter still counts (an AI
- * range keeps its bounds where the two overlap).
+ * An aligned file's ad times with the episode's sponsor chapters. Chapters are on the publisher's
+ * own timeline, never moved by the alignment, so on an aligned download they offer the Skip Ad
+ * button only: alignment finding no ad never proves the file ad-free (review round 1, Astra F16),
+ * and a chapter never auto-skips over show the alignment placed (review round 2, Carbon F1, Astra
+ * F7). Where the alignment's button and a chapter overlap, the button stays a button.
  */
 export function resolveAlignedAdSegments(params: {
   adSegments: SmartSkipRawSegment[];
@@ -703,12 +708,25 @@ export function resolveAlignedAdSegments(params: {
 }): ResolvedEpisodeAdSegments {
   return resolveEpisodeAdSegments({
     aiSegments: params.adSegments.length > 0 ? params.adSegments : undefined,
-    possibleAiSegments: params.possibleAdSegments,
-    chapters: params.chapters,
+    possibleAiSegments: [...(params.possibleAdSegments ?? []), ...chapterButtons(params.chapters, params.chapterEndSec ?? params.durationSec)],
     durationSec: params.durationSec,
-    chapterEndSec: params.chapterEndSec,
   });
 }
+
+/** Sponsor chapters as Skip Ad buttons only: for a file whose ads do not follow the publisher's timeline. */
+function chapterButtons(chapters: Chapter[] | undefined, chapterEndSec: number): SmartSkipRawSegment[] {
+  if (!Array.isArray(chapters)) return [];
+  return detectSponsorChapters(chapters, chapterEndSec).map((c) => ({
+    startSec: c.startSec,
+    endSec: c.endSec,
+    confidence: WEAK_CHAPTER_CONFIDENCE,
+    source: 'chapter' as const,
+  }));
+}
+
+/** Both lengths known and different: the playing file is another cut (a DAI variant). */
+const isOtherCut = (playingSec: number | null | undefined, sourceSec: number | null | undefined) =>
+  Number(playingSec) > 0 && Number(sourceSec) > 0 && !doesEpisodeAdDurationMatch(playingSec, sourceSec);
 
 /** Max duration difference (seconds) for episode-level fallback ad times to auto-skip. */
 export const EPISODE_AD_DURATION_TOLERANCE_SEC = 2;
@@ -821,11 +839,15 @@ export function resolveFallbackEpisodeAdSegments(
   splitByLengthMatch(params.noteAdSegments, params.notePossibleAdSegments, noteMatches, out);
   // Transcript cues share the note's cut: scanned for auto-skip only on its length.
   if (!noteMatches) out.manualPossible.push(...transcriptReadsForButton(params));
+  // A file known to be another cut (a DAI variant): its sponsor chapters are buttons only (review
+  // round 2, Carbon F1).
+  const otherCut = isOtherCut(playingDurationSec, params.cachedDurationSec) || isOtherCut(playingDurationSec, params.noteDurationSec);
+  if (otherCut) out.manualPossible.push(...chapterButtons(params.chapters, params.chapterEndSec ?? params.clampDurationSec));
 
   return resolveEpisodeAdSegments({
     aiSegments: out.autoAi.length > 0 ? out.autoAi : undefined,
     possibleAiSegments: out.manualPossible.length > 0 ? out.manualPossible : undefined,
-    chapters: params.chapters,
+    chapters: otherCut ? undefined : params.chapters,
     transcript: noteMatches ? params.transcript : undefined,
     durationSec: params.clampDurationSec,
     chapterEndSec: params.chapterEndSec,

@@ -83,7 +83,7 @@ import {
   toggleExcludedFeedUrl,
   validateClipWindow,
 } from '../notes/notesModel';
-import { resolveAlignedContentHash, resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
+import { alignedFileKey, resolveAlignedContentHash, resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
 import {
   archiveEpisodeApi,
   daysUntil,
@@ -3959,8 +3959,9 @@ interface NotesRuntimeHarness {
     episodes?: { id: string; downloadStatus: string; localFileUri?: string; downloadedAt?: number }[];
     /** The native DAI decoder: absent unless a test sets one. */
     fingerprintWindow?: (fileUri: string, startSec: number, durationSec: number, phases: number, deadlineMs: number) => Promise<unknown>;
-    /** Calls to the native module's cancel and release. */
+    /** Calls to the native module's cancel and release; `hashFails`: the next hashes fail. */
     audioAlignCancels?: number;
+    hashFails?: boolean;
     audioAlignReleases?: number;
   };
   notesStorage: {
@@ -4291,7 +4292,10 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
             return pineStoreState.fingerprintWindow(fileUri, startSec, durationSec, phases, deadlineMs);
           },
           // As the native module: SHA-256 of every byte of the file now at that address.
-          fileContentHash: async (fileUri: string) => crypto.createHash('sha256').update(fs.readFileSync(toFsPath(fileUri))).digest('hex'),
+          fileContentHash: async (fileUri: string) => {
+            if (pineStoreState.hashFails) throw Object.assign(new Error('cancelled'), { code: 'ERR_AUDIO_WINDOW_CANCELLED' });
+            return crypto.createHash('sha256').update(fs.readFileSync(toFsPath(fileUri))).digest('hex');
+          },
           cancelFingerprinting: () => {
             pineStoreState.audioAlignCancels = (pineStoreState.audioAlignCancels ?? 0) + 1;
           },
@@ -5991,8 +5995,8 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
   type DaiState = {
     initializeNotes: () => Promise<void>;
     exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
-    alignedAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
-    alignedPossibleAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
+    alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+    alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
     episodeAudioHashById: Record<string, string>;
     episodeContentHashById: Record<string, { contentHash: string; downloadedAt?: number }>;
     ensureAdTimestampsForEpisode: (input: Record<string, unknown>) => Promise<NoteAdSegment[]>;
@@ -6010,7 +6014,7 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
   };
   const content = [randomFrames(9375, rng(11)), randomFrames(6250, rng(12))];
   const server = buildCut(content, [{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }], rng(13));
-  const cut = buildCut(content, [{ adSec: 75 }, { block: 0 }, { adSec: 45 }, { block: 1 }, { adSec: 30 }], rng(14));
+  const cut = buildCut(content, [{ adSec: 40 }, { block: 0 }, { adSec: 45 }, { block: 1 }, { adSec: 30 }], rng(14));
   const listener = { ...cut, frames: noisy(cut.frames, 0.1, rng(15)) };
   const finalBody = { hit: true, matchType: 'episodeKey', durationSec: server.durationSec, adSegments: server.ads.map((a) => ({ ...a, confidence: 0.9 })), daiAnchors: wireAnchors(server) };
   const sha256 = (filePath: string) => crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -6061,16 +6065,16 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
       await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
       assert.equal(t.lookups[1]?.includeAnchors, true);
       const contentHash = sha256(t.filePath);
-      await until(() => Boolean(t.state().alignedAdSegmentsByContentHash[contentHash]));
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]));
       assert.deepEqual(t.state().episodeContentHashById.local_ep_1, { contentHash, downloadedAt: 1000 });
       assert.deepEqual([...t.phasesAsked], [2], 'every window at two phases, 32 ms apart');
       assert.equal(t.state().exactAdSegmentsByAudioHash[t.state().episodeAudioHashById.local_ep_1], undefined, "never in the server's exact maps");
       assert.equal(t.h.pineStoreState.audioAlignReleases, 1, 'the decoder lets go of the file after the job');
-      const aligned = t.state().alignedAdSegmentsByContentHash[contentHash].map((a) => [a.startSec, a.endSec]);
+      const aligned = t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)].map((a) => [a.startSec, a.endSec]);
       // Splices found by edge words; a synthetic end edge reads two hops late (daiAlignment.test.ts).
       // The server's cut ends with show: the listener's post-roll is the Skip Ad button only.
       const expected = inward(listener.ads.slice(0, 2), listener.durationSec, DAI_SPLICE_MARGIN_SEC);
-      assert.equal(t.state().alignedPossibleAdSegmentsByContentHash[contentHash]?.length, 1);
+      assert.equal(t.state().alignedPossibleAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]?.length, 1);
       assert.deepEqual(aligned.length, expected.length);
       aligned.forEach(([start, end], i) => {
         const tail = expected[i].startSec > 0.05 ? 2 * DAI_FP_HOP_SEC : 0;
@@ -6082,7 +6086,7 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
       const again = t.h.relaunch();
       const relaunched = () => again.notesService.usePineNotesStore.getState() as unknown as DaiState;
       await relaunched().initializeNotes();
-      assert.deepEqual(relaunched().alignedAdSegmentsByContentHash[contentHash]?.map((a) => [a.startSec, a.endSec]), aligned);
+      assert.deepEqual(relaunched().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]?.map((a) => [a.startSec, a.endSec]), aligned);
       assert.equal(t.decoder.calls.length, calls);
     } finally {
       t.done();
@@ -6095,7 +6099,7 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
       await t.state().initializeNotes();
       await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
       const first = sha256(t.filePath);
-      await until(() => Boolean(t.state().alignedAdSegmentsByContentHash[first]));
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, first)]));
       // Downloaded again at the same address: other bytes, a new download time.
       fs.writeFileSync(t.filePath, Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 7) % 253)));
       t.h.pineStoreState.episodes = [{ id: 'local_ep_1', downloadStatus: 'downloaded', localFileUri: t.fileUri, downloadedAt: 2000 }];
@@ -6107,6 +6111,42 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
       await until(() => t.state().episodeContentHashById.local_ep_1?.contentHash === second);
       assert.equal(t.state().episodeContentHashById.local_ep_1?.downloadedAt, 2000);
       assert.notEqual(first, second);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('a hash that fails, or is found again, keeps the download’s alignment in use (review round 2, Astra F8, DeepSeek F4)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      await t.state().initializeNotes();
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      const contentHash = sha256(t.filePath);
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]));
+      // A play while the app is suspended: the native hash is cancelled.
+      t.h.pineStoreState.hashFails = true;
+      const pending = t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      assert.deepEqual(t.state().episodeContentHashById.local_ep_1, { contentHash, downloadedAt: 1000 }, 'kept while it is found again');
+      await pending;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(t.state().episodeContentHashById.local_ep_1, { contentHash, downloadedAt: 1000 }, 'kept when that fails');
+    } finally {
+      t.done();
+    }
+  });
+
+  it('notes the download’s content hash even when a sampled-hash exact match answers first (review round 2, DeepSeek F1)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      await t.state().initializeNotes();
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      const sampled = t.state().episodeAudioHashById.local_ep_1;
+      const store = t.h.notesService.usePineNotesStore;
+      store.setState({ exactAdSegmentsByAudioHash: { ...t.state().exactAdSegmentsByAudioHash, [sampled]: [{ startSec: 1200, endSec: 1260, confidence: 0.9, source: 'ai' }] } } as never);
+      store.setState({ episodeContentHashById: {} } as never);
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      await until(() => Boolean(t.state().episodeContentHashById.local_ep_1));
+      assert.equal(t.state().episodeContentHashById.local_ep_1.contentHash, sha256(t.filePath));
     } finally {
       t.done();
     }
@@ -6141,7 +6181,7 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
       await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
       assert.equal(t.lookups.length, 2);
       assert.equal(t.lookups[1]?.includeAnchors, true);
-      await until(() => Boolean(t.state().alignedAdSegmentsByContentHash[sha256(t.filePath)]));
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, sha256(t.filePath))]));
     } finally {
       t.done();
     }

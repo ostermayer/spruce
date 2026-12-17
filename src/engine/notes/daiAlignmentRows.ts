@@ -5,6 +5,7 @@
  */
 
 import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
+import { alignedFileKey } from '../playback/smartSkip';
 import type { DaiFailReason } from '../playback/daiSearch';
 import type { NoteAdSegment } from './notesModel';
 import { safeJsonParse } from './noteRows';
@@ -138,20 +139,24 @@ export async function selectAlignedDaiRows(db: NotesDatabase): Promise<DaiAlignm
   return rows.map(toRecord).filter((r): r is DaiAlignmentRecord => r !== null);
 }
 
-/** The player's maps of aligned ad times by content hash. */
+/**
+ * The player's maps of aligned ad times by episode and file (`alignedFileKey`), as the rows are
+ * kept: two episodes can share one file with different cuts' ads (review round 2, Astra F13).
+ */
 export interface AlignedAdTimes {
-  alignedAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
-  alignedPossibleAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
+  alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+  alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
 }
 
 /** The maps with these aligned records added, built in one pass (no copy per record). */
 export function withAlignedRecords(maps: AlignedAdTimes, records: readonly DaiAlignmentRecord[]): AlignedAdTimes {
-  const ads = { ...maps.alignedAdSegmentsByContentHash };
-  const possible = { ...maps.alignedPossibleAdSegmentsByContentHash };
+  const ads = { ...maps.alignedAdSegmentsByFile };
+  const possible = { ...maps.alignedPossibleAdSegmentsByFile };
   for (const r of records) {
     if (r.status !== 'aligned' || r.version !== DAI_ALIGN_VERSION) continue;
-    ads[r.contentHash] = r.adSegments;
-    possible[r.contentHash] = r.possibleAdSegments;
+    const key = alignedFileKey(r.episodeKey, r.contentHash);
+    ads[key] = r.adSegments;
+    possible[key] = r.possibleAdSegments;
   }
-  return { alignedAdSegmentsByContentHash: ads, alignedPossibleAdSegmentsByContentHash: possible };
+  return { alignedAdSegmentsByFile: ads, alignedPossibleAdSegmentsByFile: possible };
 }

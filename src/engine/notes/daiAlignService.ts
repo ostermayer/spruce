@@ -49,6 +49,8 @@ export interface DaiAlignServiceDeps {
   mayRun(): boolean;
   /** Frees what the decoder kept for the last file (after each job). */
   releaseDecoder(): void;
+  /** Stops native work a run abandoned past its deadline. */
+  abandonDecode?(): void;
 }
 
 export interface DaiAlignService {
@@ -110,6 +112,7 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
       decode: (startSec, durationSec, deadlineMs) => deps.decode(file.fileUri, startSec, durationSec, deadlineMs),
       now: deps.now,
       shouldStop: () => !mayGoOn(),
+      abandon: deps.abandonDecode,
     });
     // Stopped, or the file went or changed while it ran: nothing is kept, the next trigger runs it.
     if (result.status === 'failed' && result.reason === 'cancelled') return;

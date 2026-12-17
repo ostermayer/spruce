@@ -12,8 +12,19 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * A window's failure for JS, with a code the search reads: a deadline or a cancel stays one
+ * (`ERR_AUDIO_WINDOW_TIMEOUT`, `ERR_AUDIO_WINDOW_CANCELLED`), never a decode error that would be
+ * kept as the file's result (review round 2, Astra F10).
+ */
 internal class AudioWindowException(message: String, cause: Throwable?) :
-  CodedException("ERR_AUDIO_WINDOW", message, cause)
+  CodedException(codeOf(cause), message, cause)
+
+private fun codeOf(cause: Throwable?): String = when ((cause as? AudioWindowDecoder.Stopped)?.message) {
+  "timeout" -> "ERR_AUDIO_WINDOW_TIMEOUT"
+  "cancelled" -> "ERR_AUDIO_WINDOW_CANCELLED"
+  else -> "ERR_AUDIO_WINDOW"
+}
 
 /**
  * DAI alignment's decoder (ADR-047): the `dai-fp-v1` descriptors of one window of a downloaded
@@ -44,6 +55,7 @@ class SpruceAudioAlignModule : Module() {
         mapOf(
           "startSec" to window.startSec,
           "phases" to window.phasesBase64,
+          "quiet" to window.quietBase64,
           "fileDurationSec" to window.fileDurationSec
         )
       }

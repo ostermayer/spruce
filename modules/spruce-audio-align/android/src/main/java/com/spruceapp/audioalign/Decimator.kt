@@ -14,6 +14,8 @@ import kotlin.math.sin
 class Decimator(inputRate: Int, private val startSec: Double, private val sink: (Double) -> Unit) {
   companion object {
     const val OUTPUT_RATE = 8000
+    /** The most a decoder's clock may move between two samples (a frame's priming, a rounding). */
+    const val MAX_GAP_SEC = 0.5
     private const val CUTOFF_HZ = 3600.0
     private const val ORDER = 8
   }
@@ -65,8 +67,13 @@ class Decimator(inputRate: Int, private val startSec: Double, private val sink: 
   var firstSec = Double.NaN
     private set
 
-  /** One mono sample at `sec` (file time). Samples before the window still warm the filter. */
+  /**
+   * One mono sample at `sec` (file time). Samples before the window still warm the filter. A clock
+   * that jumps more than MAX_GAP_SEC fails the window: filling the gap would push minutes of made-up
+   * samples (review round 2, Neon F4, GLM F2).
+   */
   fun push(sec: Double, value: Double) {
+    if (!previousSec.isNaN() && sec - previousSec > MAX_GAP_SEC) throw IllegalStateException("The decoder's clock jumped.")
     var y = value
     for (stage in stages) y = stage.process(y)
     if (firstSec.isNaN() && sec >= startSec) {

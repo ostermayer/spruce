@@ -30,6 +30,13 @@ export const DAI_FP_BAND_EDGES: readonly number[] = [
 
 /** A match must differ in at most this share of bits... */
 export const DAI_MATCH_MAX_BER = 0.32;
+/**
+ * A word is quiet when either of its frames' RMS is under this (dBFS): master silence, dither, the
+ * edge of a pause. Its bits compare a frame of noise, so a quiet word neither agrees nor disagrees
+ * with the server's (`daiEdges.ts`).
+ */
+export const DAI_QUIET_FLOOR_DBFS = -70;
+const QUIET_RMS = 10 ** (DAI_QUIET_FLOOR_DBFS / 20);
 /** ...and the best other place, more than 2 s away, must be at least this much worse. */
 export const DAI_MATCH_MIN_MARGIN = 0.06;
 export const DAI_MATCH_EXCLUDE_SEC = 2;
@@ -79,11 +86,20 @@ export function decodeFrames(text: string): Uint16Array | null {
 
 /** The wire form of descriptors (tests and the eval script build anchors with it). */
 export function encodeFrames(frames: Uint16Array): string {
+  const bytes = new Uint8Array(frames.length * 2);
+  frames.forEach((w, i) => {
+    bytes[2 * i] = w & 0xff;
+    bytes[2 * i + 1] = w >> 8;
+  });
+  return encodeBytes(bytes);
+}
+
+/** Standard padded base64 of bytes. */
+function encodeBytes(bytes: Uint8Array): string {
   let out = '';
-  const byteAt = (i: number) => (i % 2 === 0 ? frames[i >> 1] & 0xff : frames[i >> 1] >> 8);
-  const length = frames.length * 2;
+  const length = bytes.length;
   for (let i = 0; i < length; i += 3) {
-    const n = (byteAt(i) << 16) | ((i + 1 < length ? byteAt(i + 1) : 0) << 8) | (i + 2 < length ? byteAt(i + 2) : 0);
+    const n = (bytes[i] << 16) | ((i + 1 < length ? bytes[i + 1] : 0) << 8) | (i + 2 < length ? bytes[i + 2] : 0);
     out += B64_CHARS[n >> 18] + B64_CHARS[(n >> 12) & 63];
     out += i + 1 < length ? B64_CHARS[(n >> 6) & 63] : '=';
     out += i + 2 < length ? B64_CHARS[n & 63] : '=';
@@ -148,24 +164,60 @@ function bandDifferences(samples: ArrayLike<number>, offset: number, re: Float64
   }
 }
 
-/** The reference `dai-fp-v1` descriptors of 8 kHz mono PCM (Node tests, eval and parity). */
-export function fingerprintPcm(samples: ArrayLike<number>): Uint16Array {
+/** Descriptors with their quiet mask (1 for a quiet word), as the native windows carry them. */
+export interface FingerprintWords extends Uint16Array {
+  quiet?: Uint8Array;
+}
+
+function frameIsQuiet(samples: ArrayLike<number>, offset: number): boolean {
+  let sum = 0;
+  for (let i = 0; i < DAI_FP_FRAME_SIZE; i += 1) sum += samples[offset + i] * samples[offset + i];
+  return Math.sqrt(sum / DAI_FP_FRAME_SIZE) < QUIET_RMS;
+}
+
+/**
+ * The reference `dai-fp-v1` descriptors of 8 kHz mono PCM (Node tests, eval and parity), with
+ * their quiet mask attached (`quiet`): a window built from them carries it to the edge search.
+ */
+export function fingerprintPcm(samples: ArrayLike<number>): FingerprintWords {
   const fftFrames = samples.length < DAI_FP_FRAME_SIZE ? 0 : Math.floor((samples.length - DAI_FP_FRAME_SIZE) / DAI_FP_HOP_SIZE) + 1;
-  const out = new Uint16Array(Math.max(0, fftFrames - 1));
+  const out: FingerprintWords = new Uint16Array(Math.max(0, fftFrames - 1));
+  const quiet = new Uint8Array(out.length);
+  let previousQuiet = false;
   const re = new Float64Array(DAI_FP_FRAME_SIZE);
   const im = new Float64Array(DAI_FP_FRAME_SIZE);
   let previous = new Float64Array(DAI_FP_BITS_PER_FRAME);
   let current = new Float64Array(DAI_FP_BITS_PER_FRAME);
   for (let f = 0; f < fftFrames; f += 1) {
     bandDifferences(samples, f * DAI_FP_HOP_SIZE, re, im, current);
+    const isQuiet = frameIsQuiet(samples, f * DAI_FP_HOP_SIZE);
     if (f > 0) {
       let word = 0;
       for (let m = 0; m < DAI_FP_BITS_PER_FRAME; m += 1) if (current[m] - previous[m] > 0) word |= 1 << m;
       out[f - 1] = word;
+      quiet[f - 1] = isQuiet || previousQuiet ? 1 : 0;
     }
+    previousQuiet = isQuiet;
     [previous, current] = [current, previous];
   }
+  out.quiet = quiet;
   return out;
+}
+
+/** A quiet mask as the native windows send it: one bit a word, least significant first, base64. */
+export function decodeQuietMask(text: string, words: number): Uint8Array | null {
+  const bytes = text === '' ? new Uint8Array(0) : decodeBase64(text);
+  if (!bytes || bytes.length !== Math.ceil(words / 8)) return null;
+  return Uint8Array.from({ length: words }, (_, k) => (bytes[k >> 3] >> (k & 7)) & 1);
+}
+
+/** The native windows' form of a quiet mask (tests and parity). */
+export function encodeQuietMask(quiet: Uint8Array): string {
+  const bytes = new Uint8Array(Math.ceil(quiet.length / 8));
+  quiet.forEach((q, k) => {
+    if (q) bytes[k >> 3] |= 1 << (k & 7);
+  });
+  return bytes.length === 0 ? '' : encodeBytes(bytes);
 }
 
 /** Bits that differ between two descriptors. */

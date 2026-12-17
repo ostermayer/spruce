@@ -187,6 +187,19 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
       noteWait(episodeKey, answer.retryAfterSec);
       pollPending(episodeKey, episodeId);
     }
+    // A final that came between the lookup and this ask has anchors the ask's answer leaves out:
+    // one lookup brings them, for a download's alignment (review round 2, Astra F14).
+    if (answer.status === 'ready') void fetchAnchors(episodeKey);
+  };
+
+  /** The episode final's anchors, from one lookup; nothing else of its answer is taken. */
+  const fetchAnchors = async (episodeKey: string) => {
+    try {
+      const reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
+      if (reading.job === 'final' && reading.update?.daiAnchors) deps.apply(reading.update);
+    } catch {
+      // The download keeps the 1.0.3 rule until its next lookup.
+    }
   };
 
   /**

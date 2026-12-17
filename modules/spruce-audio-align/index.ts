@@ -9,6 +9,8 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 export interface FingerprintWindow {
   startSec: number;
   phases: string[];
+  /** Per phase, one quiet bit a descriptor (RMS under -70 dBFS), least significant first, base64. */
+  quiet?: string[];
   /** The audio track's length as the decoder measured it. */
   fileDurationSec: number;
 }
@@ -36,23 +38,20 @@ export function isAudioAlignAvailable(): boolean {
 
 function toWindow(raw: unknown): FingerprintWindow {
   const w = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
-  const { startSec, phases, fileDurationSec } = w;
-  if (
-    typeof startSec !== 'number' ||
-    !Array.isArray(phases) ||
-    !phases.every((p) => typeof p === 'string') ||
-    typeof fileDurationSec !== 'number'
-  ) {
+  const { startSec, phases, quiet, fileDurationSec } = w;
+  const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((p) => typeof p === 'string');
+  if (typeof startSec !== 'number' || !strings(phases) || (quiet !== undefined && !strings(quiet)) || typeof fileDurationSec !== 'number') {
     throw new Error('The audio decoder returned an unexpected window.');
   }
-  return { startSec, phases: phases as string[], fileDurationSec };
+  return { startSec, phases, ...(quiet !== undefined ? { quiet } : {}), fileDurationSec };
 }
 
 /**
  * Decodes `durationSec` (at most 300 s) of a downloaded file from `startSec` and fingerprints
  * it at `phases` phases (1 to 4). `fileUri` is a `file://` URI or an absolute path. Rejects when
- * the module is missing, the file cannot be read, `deadlineMs` passed or `cancelFingerprinting`
- * was called while it ran.
+ * the module is missing, the file cannot be read, `deadlineMs` passed (code
+ * `ERR_AUDIO_WINDOW_TIMEOUT`) or `cancelFingerprinting` was called while it ran
+ * (`ERR_AUDIO_WINDOW_CANCELLED`).
  */
 export async function fingerprintWindow(
   fileUri: string,

@@ -10,7 +10,8 @@ import kotlin.math.sin
  * as `src/engine/playback/daiFingerprint.ts` (the reference) and the iOS `AudioFingerprintDSP.swift`:
  * 1,024-sample periodic Hann frames, hop 512, 17 frozen bands, bit m of descriptor k set when
  * band difference m grew from FFT frame k to k + 1. A DSP made with `skip` drops that many samples
- * first: the same audio fingerprinted at a later phase. Pure Kotlin: no Android types.
+ * first: the same audio fingerprinted at a later phase. Each descriptor also has a quiet bit: either
+ * of its frames' RMS under -70 dBFS (its bits compare noise). Pure Kotlin: no Android types.
  */
 class AudioFingerprintDSP(skip: Int = 0) {
   companion object {
@@ -18,6 +19,8 @@ class AudioFingerprintDSP(skip: Int = 0) {
     const val HOP_SIZE = 512
     private const val BITS = 16
     private const val LOG_FLOOR = 1e-12
+    /** -70 dBFS RMS (`DAI_QUIET_FLOOR_DBFS`). */
+    private val QUIET_RMS = Math.pow(10.0, -70.0 / 20.0)
     private val BAND_EDGES = intArrayOf(38, 44, 51, 58, 67, 77, 89, 102, 118, 135, 156, 179, 206, 237, 273, 314, 361, 410)
     private val HANN = DoubleArray(FRAME_SIZE) { n -> 0.5 * (1 - cos(2 * PI * n / FRAME_SIZE)) }
     private val BIT_REVERSED = IntArray(FRAME_SIZE).also { table ->
@@ -45,6 +48,8 @@ class AudioFingerprintDSP(skip: Int = 0) {
   private var current = DoubleArray(BITS)
   private var fftFrames = 0
   private var words = IntArray(4096)
+  private var quiet = BooleanArray(4096)
+  private var previousQuiet = false
   var count = 0
     private set
 
@@ -93,10 +98,13 @@ class AudioFingerprintDSP(skip: Int = 0) {
   }
 
   private fun processFrame() {
+    var sum = 0.0
     for (i in 0 until FRAME_SIZE) {
+      sum += ring[i] * ring[i]
       re[i] = ring[i] * HANN[i]
       im[i] = 0.0
     }
+    val isQuiet = Math.sqrt(sum / FRAME_SIZE) < QUIET_RMS
     fft()
     var level = 0.0
     for (band in 0 until BAND_EDGES.size - 1) {
@@ -109,13 +117,25 @@ class AudioFingerprintDSP(skip: Int = 0) {
     if (fftFrames > 0) {
       var word = 0
       for (m in 0 until BITS) if (current[m] - previous[m] > 0) word = word or (1 shl m)
-      if (count == words.size) words = words.copyOf(words.size * 2)
+      if (count == words.size) {
+        words = words.copyOf(words.size * 2)
+        quiet = quiet.copyOf(quiet.size * 2)
+      }
+      quiet[count] = isQuiet || previousQuiet
       words[count++] = word
     }
+    previousQuiet = isQuiet
     val last = previous
     previous = current
     current = last
     fftFrames++
+  }
+
+  /** The quiet bits, one a descriptor, least significant first. */
+  fun quietBytes(): ByteArray {
+    val out = ByteArray((count + 7) / 8)
+    for (k in 0 until count) if (quiet[k]) out[k shr 3] = (out[k shr 3].toInt() or (1 shl (k and 7))).toByte()
+    return out
   }
 
   /** The descriptors as little-endian uint16 bytes, the anchors' wire form before base64. */

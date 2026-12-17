@@ -72,14 +72,6 @@ async function contentHashOf(fileUri: string): Promise<string | null> {
 }
 
 export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Partial<DaiAlignState>) => void): DaiAlignStore {
-  const forget = (episodeId: string) => {
-    const hashes = get().episodeContentHashById;
-    if (!(episodeId in hashes)) return;
-    const next = { ...hashes };
-    delete next[episodeId];
-    set({ episodeContentHashById: next });
-  };
-
   const apply = (record: DaiAlignmentRecord) => set(withAlignedRecords(get(), [record]));
 
   const service = createDaiAlignService({
@@ -94,20 +86,35 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
     isStillLocal,
     mayRun,
     releaseDecoder,
+    abandonDecode: cancelFingerprinting,
   });
 
-  // A suspension stops a decode in flight at once; the job keeps nothing and runs again later.
+  // A suspension stops a decode in flight at once; the job keeps nothing and runs again later. In
+  // the background that is also a pause (lock screen, headphones, CarPlay, a sleep timer), which
+  // changes no app state (review round 2, Neon F5): watched from the first download noted (the
+  // player store is not there yet while the stores are made).
   AppState.addEventListener?.('change', () => {
     if (!mayRun()) cancelFingerprinting();
   });
+  let watchingPauses = false;
+  const watchPauses = () => {
+    if (watchingPauses) return;
+    watchingPauses = true;
+    usePineStore.subscribe?.((state, previous) => {
+      if (previous.playback.isPlaying && !state.playback.isPlaying && !mayRun()) cancelFingerprinting();
+    });
+  };
 
   return {
     service,
     async noteLocalFile(input) {
       const { episodeKey, episodeId, localFilePath } = input;
       if (!episodeId || !localFilePath || !isValidEpisodeKey(episodeKey)) return;
-      forget(episodeId);
       if (!isAudioAlignAvailable()) return;
+      watchPauses();
+      // The hash found for this download stays while it is found again, and when that fails (a
+      // failed hash proves nothing; review round 2, Astra F8, DeepSeek F4). Another download (a
+      // new download time) never uses it meanwhile (`resolveAlignedContentHash`).
       const downloadedAt = downloadOf(episodeId)?.downloadedAt;
       const contentHash = await contentHashOf(localFilePath).catch(() => null);
       const sameDownload = isStillLocal({ episodeId, fileUri: localFilePath }) && downloadOf(episodeId)?.downloadedAt === downloadedAt;

@@ -19,7 +19,7 @@ import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
 import { DAI_SPLICE_MARGIN_SEC } from '../playback/daiEdges';
 import { decodedWindowFrom, DecodedWindow } from '../playback/daiSearch';
 import { encodeFrames } from '../playback/daiFingerprint';
-import { resolveAlignedContentHash, resolveEpisodeAdSegments } from '../playback/smartSkip';
+import { alignedFileKey, resolveAlignedContentHash, resolveEpisodeAdSegments } from '../playback/smartSkip';
 import { anchorsFor, buildCut, Cut, fakeDecoder, noisy, randomFrames, rng, wireAnchors } from './daiFixtures';
 
 function nodeNotesDatabase(db: DatabaseSync): NotesDatabase {
@@ -54,11 +54,29 @@ function record(overrides: Partial<DaiAlignmentRecord> = {}): DaiAlignmentRecord
   };
 }
 
-describe('Notes database: DAI alignments (schema 10)', () => {
+describe('Notes database: DAI alignments (schemas 10 and 11)', () => {
+  it('rebuilds a test build’s schema-10 table keyed by the sampled audio hash (review round 2, Astra F15)', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    raw.exec(`DROP TABLE dai_alignments;
+      CREATE TABLE dai_alignments (episode_key TEXT NOT NULL, audio_hash TEXT NOT NULL, anchors_id TEXT NOT NULL, version INTEGER NOT NULL,
+        status TEXT NOT NULL, reason TEXT, coverage REAL NOT NULL DEFAULT 0, ad_segments_json TEXT NOT NULL DEFAULT '[]',
+        possible_ad_segments_json TEXT NOT NULL DEFAULT '[]', attempts INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (episode_key, audio_hash));
+      INSERT INTO dai_alignments (episode_key, audio_hash, anchors_id, version, status, updated_at) VALUES ('k', 'h', 'a', 1, 'aligned', 1);
+      PRAGMA user_version = 10;`);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), 11);
+    await upsertDaiAlignmentRow(db, record());
+    assert.deepEqual(await selectDaiAlignmentRow(db, KEY, HASH), record());
+    assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM dai_alignments').get() as { n: number }).n, 1, 'the old rows are gone');
+  });
+
   it('a new database has the table; a schema-9 one gets it and keeps its rows', async () => {
     const fresh = new DatabaseSync(':memory:');
     await migrateNotesDatabase(nodeNotesDatabase(fresh));
-    assert.equal(NOTES_SCHEMA_VERSION, 10);
+    assert.equal(NOTES_SCHEMA_VERSION, 11);
     const tables = (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
     assert.ok(tables.includes('dai_alignments'));
 
@@ -68,7 +86,7 @@ describe('Notes database: DAI alignments (schema 10)', () => {
     await upsertAdTimestampsRow(db, { key: KEY, type: 'episodeKey', adSegments: [{ startSec: 1, endSec: 30 }], possibleAdSegments: [], durationSec: 3600, updatedAt: 5 });
     raw.exec('DROP TABLE dai_alignments; PRAGMA user_version = 9;');
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 10);
+    assert.equal(await notesSchemaVersion(db), 11);
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM ad_timestamps_cache').get() as { n: number }).n, 1);
     await upsertDaiAlignmentRow(db, record());
     assert.ok(await selectDaiAlignmentRow(db, KEY, HASH));
@@ -113,7 +131,7 @@ describe('Notes database: DAI alignments (schema 10)', () => {
 const content = [randomFrames(9375, rng(1)), randomFrames(7000, rng(2))];
 const server = buildCut(content, [{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }], rng(3));
 const listenerOf = (seed: number): Cut => {
-  const cut = buildCut(content, [{ adSec: 75 }, { block: 0 }, { adSec: 45 }, { block: 1 }, { adSec: 30 }], rng(seed));
+  const cut = buildCut(content, [{ adSec: 40 }, { block: 0 }, { adSec: 45 }, { block: 1 }, { adSec: 30 }], rng(seed));
   return { ...cut, frames: noisy(cut.frames, 0.1, rng(seed + 1)) };
 };
 const listener = listenerOf(4);
@@ -353,6 +371,23 @@ describe('DAI alignment service: once per episode and downloaded file', () => {
     assert.equal(h.saved.length + h.applied.length, 0);
   });
 
+  it('cancels the native decode it abandons past its deadline (review round 2, Neon F5)', async () => {
+    const h = harness();
+    let abandoned = 0;
+    h.deps.abandonDecode = () => {
+      abandoned += 1;
+    };
+    // The clock moves 1.4 s at each reading: 200 ms are left when the decode starts, and it hangs.
+    h.state.clockStep = 1400;
+    h.deps.decode = () => new Promise<never>(() => undefined);
+    const service = createDaiAlignService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(edition());
+    await service.idle();
+    assert.equal(abandoned, 1);
+    assert.deepEqual(h.saved.map((r) => [r.status, r.reason]), [['failed', 'timeout']]);
+  });
+
   it('runs one job at a time', async () => {
     const h = harness();
     const service = createDaiAlignService(h.deps);
@@ -406,7 +441,8 @@ describe('DAI alignment: the lookup asks for anchors', () => {
 });
 
 describe('DAI alignment: Smart Skip treats an aligned result as exact for that file only', () => {
-  const empty = { alignedAdSegmentsByContentHash: {}, alignedPossibleAdSegmentsByContentHash: {} };
+  const empty = { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {} };
+  const fileKey = alignedFileKey(KEY, HASH);
 
   it("puts aligned times under the file's content hash, apart from the server's exact matches, in one pass (review Astra F18)", () => {
     const maps = withAlignedRecords(empty, [
@@ -414,13 +450,20 @@ describe('DAI alignment: Smart Skip treats an aligned result as exact for that f
       record({ contentHash: HASH_2, status: 'divergent' }),
       record({ contentHash: 'c'.repeat(64), version: DAI_ALIGN_VERSION + 1 }),
     ]);
-    assert.deepEqual(maps.alignedAdSegmentsByContentHash, { [HASH]: record().adSegments });
-    assert.deepEqual(maps.alignedPossibleAdSegmentsByContentHash, { [HASH]: record().possibleAdSegments });
-    assert.deepEqual(empty.alignedAdSegmentsByContentHash, {}, 'the maps given are not changed');
+    assert.deepEqual(maps.alignedAdSegmentsByFile, { [fileKey]: record().adSegments });
+    assert.deepEqual(maps.alignedPossibleAdSegmentsByFile, { [fileKey]: record().possibleAdSegments });
+    assert.deepEqual(empty.alignedAdSegmentsByFile, {}, 'the maps given are not changed');
     const many = Array.from({ length: 1000 }, (_, i) => record({ contentHash: i.toString(16).padStart(64, '0') }));
     const started = Date.now();
-    assert.equal(Object.keys(withAlignedRecords(empty, many).alignedAdSegmentsByContentHash).length, 1000);
+    assert.equal(Object.keys(withAlignedRecords(empty, many).alignedAdSegmentsByFile).length, 1000);
     assert.ok(Date.now() - started < 200);
+  });
+
+  it('keeps two episodes that share one file apart: each its own cut’s times (review round 2, Astra F13)', () => {
+    const other = record({ episodeKey: OTHER_KEY, adSegments: [{ startSec: 500, endSec: 560, confidence: 0.9, source: 'ai' }] });
+    const maps = withAlignedRecords(empty, [record(), other]);
+    assert.deepEqual(maps.alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)], record().adSegments);
+    assert.deepEqual(maps.alignedAdSegmentsByFile[alignedFileKey(OTHER_KEY, HASH)], other.adSegments);
   });
 
   it('uses them only while the download whose content was hashed plays (review Carbon F2, Neon F1)', () => {

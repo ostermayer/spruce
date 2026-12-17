@@ -291,6 +291,7 @@ import {
   findSmartSkipTarget,
   isSmartSkipSegmentDismissed,
   resolveEpisodeAdSegments,
+  alignedFileKey,
   resolveAlignedAdSegments,
   resolveAlignedContentHash,
   resolveExactAudioHash,
@@ -2933,6 +2934,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       get().playback.currentEpisodeId === episode.id
         ? activeSourceLocalGen !== 0 && activeSourceLocalGen === activePlaybackGen
         : episode.downloadStatus === 'downloaded';
+    // A DAI-aligned download's times (ADR-047): for this episode and the file whose content hash
+    // was found for this download. They win over a sampled-hash exact match, which two cuts of one
+    // size can share (review round 2, DeepSeek F1).
+    const contentHash = resolveAlignedContentHash({
+      noted: notesState.episodeContentHashById[episode.id],
+      downloadedAt: episode.downloadedAt,
+      playingLocalFile,
+    });
+    const alignedKey = contentHash ? alignedFileKey(epKey, contentHash) : undefined;
+    const alignedAdSegs = alignedKey ? notesState.alignedAdSegmentsByFile[alignedKey] : undefined;
+    const alignedPossibleAdSegs = alignedAdSegs ? notesState.alignedPossibleAdSegmentsByFile[alignedKey!] : undefined;
     // Exact (audio-hash) segments fit only the downloaded file; a stream can carry other ads.
     const resolvedAudioHash = resolveExactAudioHash({
       hashByEpisodeId: notesState.episodeAudioHashById[episode.id],
@@ -2940,7 +2952,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       playingLocalFile,
     });
     const hasExactAudioMatch = Boolean(
-      resolvedAudioHash &&
+      !alignedAdSegs &&
+        resolvedAudioHash &&
         Object.prototype.hasOwnProperty.call(
           notesState.exactAdSegmentsByAudioHash,
           resolvedAudioHash
@@ -2952,14 +2965,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const exactPossibleAdSegs = hasExactAudioMatch
       ? notesState.exactPossibleAdSegmentsByAudioHash[resolvedAudioHash!]
       : undefined;
-    // A DAI-aligned download's times (ADR-047): for the file whose content hash this play found.
-    const contentHash = resolveAlignedContentHash({
-      noted: notesState.episodeContentHashById[episode.id],
-      downloadedAt: episode.downloadedAt,
-      playingLocalFile,
-    });
-    const alignedAdSegs = !hasExactAudioMatch && contentHash ? notesState.alignedAdSegmentsByContentHash[contentHash] : undefined;
-    const alignedPossibleAdSegs = alignedAdSegs ? notesState.alignedPossibleAdSegmentsByContentHash[contentHash!] : undefined;
     const cachedAdSegs = notesState.adSegmentsByKey[epKey];
     const cachedPossibleAdSegs = notesState.possibleAdSegmentsByKey[epKey];
     const cachedDurationSec = notesState.adDurationSecByKey[epKey];
@@ -3013,8 +3018,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         smartSkipCachedPossibleSegments = [];
       }
     } else if (alignedAdSegs) {
-      // Exact for that file; the episode's sponsor chapters still count (alignment never proves
-      // a file ad-free).
+      // Exact for that file; the episode's sponsor chapters still count, as the Skip Ad button
+      // only (alignment never proves a file ad-free, and chapters are on the publisher's clock).
       const resolved = resolveAlignedAdSegments({
         adSegments: alignedAdSegs,
         possibleAdSegments: alignedPossibleAdSegs,

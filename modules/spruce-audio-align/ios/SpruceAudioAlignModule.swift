@@ -15,11 +15,12 @@ public final class SpruceAudioAlignModule: Module {
           try await AudioWindowReader.shared.read(url: url, startSec: startSec, durationSec: durationSec, phases: phases, deadlineMs: deadlineMs)
         }.value
       } catch {
-        throw AudioWindowException(String(describing: error))
+        throw audioWindowException(error)
       }
       return [
         "startSec": window.startSec,
         "phases": window.phasesBase64,
+        "quiet": window.quietBase64,
         "fileDurationSec": window.fileDurationSec,
       ]
     }
@@ -31,7 +32,7 @@ public final class SpruceAudioAlignModule: Module {
           try AudioWindowReader.shared.contentHash(url: url)
         }.value
       } catch {
-        throw AudioWindowException(String(describing: error))
+        throw audioWindowException(error)
       }
     }
 
@@ -45,8 +46,17 @@ public final class SpruceAudioAlignModule: Module {
   }
 }
 
-internal final class AudioWindowException: GenericException<String>, @unchecked Sendable {
-  override var reason: String {
-    param
+/**
+ * A window's failure for JS, with a code the search reads: a deadline or a cancel stays one
+ * (`ERR_AUDIO_WINDOW_TIMEOUT`, `ERR_AUDIO_WINDOW_CANCELLED`), never a decode error that would be
+ * kept as the file's result (review round 2, Astra F10).
+ */
+private func audioWindowException(_ error: Error) -> Exception {
+  let code: String
+  switch error as? AudioWindowError {
+  case .timeout: code = "ERR_AUDIO_WINDOW_TIMEOUT"
+  case .cancelled: code = "ERR_AUDIO_WINDOW_CANCELLED"
+  default: code = "ERR_AUDIO_WINDOW"
   }
+  return Exception(name: "AudioWindowException", description: String(describing: error), code: code)
 }

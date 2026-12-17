@@ -7,6 +7,8 @@ import Foundation
 struct FingerprintWindow {
   let startSec: Double
   let phasesBase64: [String]
+  /// Per phase, one quiet bit a descriptor (least significant first), base64.
+  let quietBase64: [String]
   let fileDurationSec: Double
 }
 
@@ -99,35 +101,24 @@ final class AudioWindowReader: @unchecked Sendable {
     return generation
   }
 
-  private func asset(for identity: FileIdentity) -> AVURLAsset {
+  /// The file's asset, made once per file identity (the whole-file frame walk runs outside the lock).
+  private func asset(for identity: FileIdentity, stop: () -> AudioWindowError?) throws -> AVURLAsset {
     lock.lock()
-    defer { lock.unlock() }
-    if let cached, cached.identity == identity { return cached.asset }
-    // Precise timing: a VBR MP3's times then come from its frames, not an estimate. A CBR MP3's
-    // byte offsets are exact without it, and with it every window took about a second (macOS 27,
-    // an hour-long file) instead of about 12 ms.
-    let precise = !Self.isConstantBitrateMP3(identity.url)
-    let asset = AVURLAsset(url: identity.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: precise])
-    cached = (identity, asset)
-    return asset
-  }
-
-  /// An MP3 whose first frame is a LAME "Info" header (the CBR form of the Xing header).
-  static func isConstantBitrateMP3(_ url: URL) -> Bool {
-    guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-    defer { try? handle.close() }
-    guard let head = try? handle.read(upToCount: 10), head.count == 10 else { return false }
-    var offset: UInt64 = 0
-    // An ID3v2 tag first: 10 bytes and a synchsafe size.
-    if head.starts(with: Array("ID3".utf8)) {
-      let size = head[6..<10].reduce(UInt64(0)) { ($0 << 7) | UInt64($1 & 0x7f) }
-      offset = 10 + size + ((head[5] & 0x10) != 0 ? 10 : 0)
+    if let cached, cached.identity == identity {
+      lock.unlock()
+      return cached.asset
     }
-    guard (try? handle.seek(toOffset: offset)) != nil, let frame = try? handle.read(upToCount: 200), frame.count > 40 else { return false }
-    let bytes = [UInt8](frame)
-    guard bytes[0] == 0xff, (bytes[1] & 0xe0) == 0xe0 else { return false }
-    let info = Array("Info".utf8)
-    return (0...(bytes.count - info.count)).contains { Array(bytes[$0..<($0 + info.count)]) == info }
+    lock.unlock()
+    // Precise timing: a VBR or stitched MP3's times then come from its frames, not an estimate.
+    // Only an MP3 proven one bitrate and one sample rate frame by frame (`MP3Frames`) does without:
+    // its byte offsets are exact, and with precise timing every window of an hour-long CBR file took
+    // about a second (macOS 27) instead of about 12 ms (review round 2, Neon F1, Carbon F4, GLM F3).
+    let precise = try !MP3Frames.isUniform(identity.url, stop: stop)
+    let asset = AVURLAsset(url: identity.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: precise])
+    lock.lock()
+    cached = (identity, asset)
+    lock.unlock()
+    return asset
   }
 
   /// SHA-256 of every byte, as lowercase hex; kept per file identity.
@@ -157,7 +148,11 @@ final class AudioWindowReader: @unchecked Sendable {
   func read(url: URL, startSec: Double, durationSec: Double, phases: Int, deadlineMs: Double) async throws -> FingerprintWindow {
     let deadline = Date().addingTimeInterval(max(0, deadlineMs) / 1000)
     let started = currentGeneration()
-    let asset = asset(for: try FileIdentity.of(url))
+    let stop = { () -> AudioWindowError? in
+      if self.currentGeneration() != started { return .cancelled }
+      return Date() > deadline ? .timeout : nil
+    }
+    let asset = try asset(for: try FileIdentity.of(url), stop: stop)
     guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw AudioWindowError.noAudioTrack }
     // The audio track's own end: a video's frames past its sound are no audio to align.
     let range = try await track.load(.timeRange)
@@ -167,17 +162,19 @@ final class AudioWindowReader: @unchecked Sendable {
     let length = min(Self.maxWindowSec, durationSec.isFinite ? max(0, durationSec) : 0, fileSec - start)
     let phaseCount = min(Self.maxPhases, max(1, phases))
     if length <= 0 {
-      return FingerprintWindow(startSec: start, phasesBase64: Array(repeating: "", count: phaseCount), fileDurationSec: fileSec)
+      let empty = Array(repeating: "", count: phaseCount)
+      return FingerprintWindow(startSec: start, phasesBase64: empty, quietBase64: empty, fileDurationSec: fileSec)
     }
     // Phase p starts p / P of a hop later.
     let dsps = (0..<phaseCount).compactMap { p in AudioFingerprintDSP(skip: p * AudioFingerprintDSP.hopSize / phaseCount) }
     guard dsps.count == phaseCount else { throw AudioWindowError.unreadable("no FFT") }
-    let stop = { () -> AudioWindowError? in
-      if self.currentGeneration() != started { return .cancelled }
-      return Date() > deadline ? .timeout : nil
-    }
     let firstSec = try decode(track: track, asset: asset, start: start, length: length, into: dsps, stop: stop)
-    return FingerprintWindow(startSec: firstSec ?? start, phasesBase64: dsps.map { $0.base64Descriptors() }, fileDurationSec: fileSec)
+    return FingerprintWindow(
+      startSec: firstSec ?? start,
+      phasesBase64: dsps.map { $0.base64Descriptors() },
+      quietBase64: dsps.map { $0.base64Quiet() },
+      fileDurationSec: fileSec
+    )
   }
 
   /// Streams the window's PCM into every phase's DSP; returns the time of its first sample.
@@ -210,9 +207,16 @@ final class AudioWindowReader: @unchecked Sendable {
       let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
       if count == 0 { continue }
       // The first buffer that carries samples dates the window (not an empty one before it).
+      // Samples before `start` (an encoder's priming, stamped before 0) are dropped, as on Android
+      // (review round 2, Neon F6).
+      var drop = 0
       if firstSec == nil {
         let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
-        if pts.isNumeric { firstSec = CMTimeGetSeconds(pts) }
+        guard pts.isNumeric else { continue }
+        let ptsSec = CMTimeGetSeconds(pts)
+        drop = min(count, max(0, Int(((start - ptsSec) * Self.sampleRate).rounded())))
+        if drop == count { continue }
+        firstSec = ptsSec + Double(drop) / Self.sampleRate
       }
       if scratch.count < count { scratch = [Float](repeating: 0, count: count) }
       // Copied out: a block buffer need not be contiguous.
@@ -221,7 +225,7 @@ final class AudioWindowReader: @unchecked Sendable {
       }
       guard status == kCMBlockBufferNoErr else { throw AudioWindowError.unreadable("PCM copy") }
       scratch.withUnsafeBufferPointer { all in
-        let samples = UnsafeBufferPointer(rebasing: all[0..<count])
+        let samples = UnsafeBufferPointer(rebasing: all[drop..<count])
         for dsp in dsps { dsp.push(samples) }
       }
     }

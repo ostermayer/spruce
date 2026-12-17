@@ -53,6 +53,8 @@ import {
   requestAdTimestampsApi,
 } from '../notes/notesModel';
 import { findSmartSkipTarget, resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
+import { parseDaiAnchors } from '../playback/daiAnchors';
+import { randomFrames, rng, wireAnchors } from './daiFixtures';
 
 const FEED = 'https://feeds.example.com/coin-stories.xml';
 const GUID = 'coin-stories-ep-201';
@@ -839,6 +841,16 @@ describe('the ad times service', () => {
     await h.service.ask(publicEpisode());
     assert.equal(h.requests.length, 1);
     assert.equal(h.clock.pendingTimers(), 0);
+  });
+
+  it('a ready answer to the ask brings the final’s anchors with one lookup (review round 2, Astra F14)', async () => {
+    const anchors = parseDaiAnchors(wireAnchors({ frames: randomFrames(5000, rng(3)), blocks: [{ startSec: 30, endSec: 300 }] }))!;
+    const final = { hit: true, matchType: 'episodeKey', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320, daiAnchors: anchors } as AdTimestampsLookupResult;
+    const h = serviceHarness({ answers: [{ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }], lookups: [final] });
+    await h.service.ask(publicEpisode());
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 1);
+    assert.equal(h.applied.at(-1)?.daiAnchors?.id, anchors.id);
   });
 
   it('sends nothing with Smart Skip off, for a private feed, imported media, or ad times on the device', async () => {

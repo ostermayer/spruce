@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { alignDai, DaiAlignResult, DaiServerAds } from '../playback/daiAlignment';
 import { anchorCandidates, DAI_FP_HOP_SEC, decideAnchorMatch } from '../playback/daiFingerprint';
 import { DAI_DECODER_WARMUP_SEC } from '../playback/daiSearch';
-import { resolveAlignedAdSegments } from '../playback/smartSkip';
+import { resolveAlignedAdSegments, resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
 import type { Chapter } from '../../models/types';
 import { anchorPlan, anchorsFor, buildCut, Cut, CutPart, fakeDecoder, framesFor, noisy, randomFrames, rng } from './daiFixtures';
 
@@ -54,13 +54,14 @@ describe('DAI search: every place within reach', () => {
   const parts: CutPart[] = [{ adSec: 30 }, { block: A }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }, { adSec: 20 }];
 
   it("an end anchor's equally good place later in its window: no match, and nothing skipped over the show (review Astra F3)", async () => {
-    // Block A repeats its closing 12 s at 116 s; the listener has 128 s inserted at 60 s, so A's
-    // end anchor is searched one slot wide and its first place in that window is the repeat.
+    // Block A repeats its closing 12 s at 116 s; the listener has 300 s inserted at 60 s, so A's
+    // end anchor is searched one slot wide, and the repeat is in its first 240 s tile, the anchor
+    // itself only in the second: only reading the whole window sees both.
     const repeating = withRepeat(SHOW, A, 116, A, 226, 12);
     const server = serverOf(parts, repeating);
-    const listener = listenerOf([{ adSec: 30 }, { block: A, toSec: 60 }, { adSec: 128 }, { block: A, fromSec: 60 }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }, { adSec: 20 }], 51, repeating);
+    const listener = listenerOf([{ adSec: 30 }, { block: A, toSec: 60 }, { adSec: 300 }, { block: A, fromSec: 60 }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }, { adSec: 20 }], 51, repeating);
     const { result } = await run(server, listener);
-    const showA = { startSec: 30 + 60 + 128, endSec: 30 + 240 + 128 };
+    const showA = { startSec: 30 + 60 + 300, endSec: 30 + 240 + 300 };
     for (const ad of ads(result)) assert.ok(!overlaps(ad, showA), `${JSON.stringify(ad)} over block A`);
   });
 
@@ -131,7 +132,8 @@ describe('DAI budgets: decodes charged whole, deadlines, stops', () => {
   const server = serverOf([{ adSec: 30 }, { block: A }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }, { adSec: 20 }]);
   const listener = listenerOf([{ adSec: 45 }, { block: A }, { adSec: 60 }, { block: B }, { adSec: 30 }, { block: C }, { adSec: 25 }], 61);
 
-  it('charges every decode its window and the warm-up before it starts (review Astra F12)', async () => {
+  it('charges every decode its window and the warm-up, 0.3 s and one MP3 frame, before it starts (review Astra F12)', async () => {
+    assert.ok(DAI_DECODER_WARMUP_SEC >= 0.3 + 1152 / 32000 - 1e-9);
     const { result, decoder } = await run(server, listener);
     const charged = decoder.calls.reduce((sum, c) => sum + c.durationSec + DAI_DECODER_WARMUP_SEC, 0);
     assert.ok(Math.abs(result.decodedSec - charged) < 1e-6, `${result.decodedSec} vs ${charged}`);
@@ -183,9 +185,38 @@ describe("Smart Skip on an aligned file (the player's side)", () => {
     { id: 'c3', startMs: 112_000, title: 'Interview' },
   ];
 
-  it("keeps the episode's sponsor chapters: alignment finding no ad never proves the file ad-free (review Astra F16)", () => {
+  it("keeps the episode's sponsor chapters as the Skip Ad button only: alignment never proves a file ad-free (review Astra F16), and chapters are on the publisher's clock (review round 2, Carbon F1)", () => {
     const resolved = resolveAlignedAdSegments({ adSegments: [], chapters, durationSec: 600 });
-    assert.ok(resolved.autoSkip.some((s) => s.startSec === 80 && s.endSec === 112), JSON.stringify(resolved));
+    assert.deepEqual(resolved.autoSkip, []);
+    assert.ok(resolved.possible.some((s) => s.startSec === 80 && s.endSec === 112), JSON.stringify(resolved));
+  });
+
+  it("never lets a chapter auto-skip over the alignment's button (review round 2, Astra F7)", () => {
+    const wide: Chapter[] = [
+      { id: 'c1', startMs: 0, title: 'Intro' },
+      { id: 'c2', startMs: 128_000, title: 'Ad Break' },
+      { id: 'c3', startMs: 216_000, title: 'Interview' },
+    ];
+    const resolved = resolveAlignedAdSegments({
+      adSegments: [],
+      possibleAdSegments: [{ startSec: 128.4, endSec: 215.7, confidence: 0.6, source: 'ai' }],
+      chapters: wide,
+      durationSec: 600,
+    });
+    assert.deepEqual(resolved.autoSkip, []);
+  });
+
+  it('a download known to be another cut (its length is not the server\'s): sponsor chapters are buttons there too (review round 2, Carbon F1)', () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1800,
+      clampDurationSec: 1800,
+      chapterEndSec: 1800,
+      cachedAdSegments: [{ startSec: 600, endSec: 660, confidence: 0.9 }],
+      cachedDurationSec: 1700,
+      chapters,
+    } as Parameters<typeof resolveFallbackEpisodeAdSegments>[0]);
+    assert.ok(!resolved.autoSkip.some((s) => s.startSec === 80), JSON.stringify(resolved));
+    assert.ok(resolved.possible.some((s) => s.startSec === 80));
   });
 
   it('offers the Skip Ad button for a gap longer than 360 s; never an auto-skip that long (review Astra F17)', () => {
@@ -196,5 +227,59 @@ describe("Smart Skip on an aligned file (the player's side)", () => {
     });
     assert.ok(resolved.possible.some((s) => s.startSec === 1200 && s.endSec === 1599), JSON.stringify(resolved));
     assert.ok(!resolved.autoSkip.some((s) => s.endSec - s.startSec > 360));
+  });
+});
+
+describe('DAI search: review round 2', () => {
+  const server = serverOf([{ adSec: 30 }, { block: A }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }, { adSec: 20 }]);
+  it('long pods fit the budget: a start anchor’s first tile reaches where the server’s cut puts it (gate: Omny/Triton)', async () => {
+    // Four 150 s pods, in both cuts: fixed 120 s tiles read two tiles a pod and ran out of budget.
+    const long = [600, 600, 600, 600].map((sec, i) => randomFrames(framesFor(sec), rng(820 + i)));
+    const parts: CutPart[] = [{ adSec: 150 }, { block: 0 }, { adSec: 150 }, { block: 1 }, { adSec: 150 }, { block: 2 }, { adSec: 150 }, { block: 3 }];
+    const pods = serverOf(parts, long);
+    const mine = listenerOf([{ adSec: 155 }, { block: 0 }, { adSec: 145 }, { block: 1 }, { adSec: 160 }, { block: 2 }, { adSec: 150 }, { block: 3 }], 72, long);
+    const { result, decoder } = await run(pods, mine);
+    // Fixed 120 s tiles: two a pod, over the budget (failed). Now one tile a pod.
+    assert.equal(result.status, 'aligned', JSON.stringify(result));
+    assert.ok(decoder.decodedSec() < 840, `decoded ${decoder.decodedSec()} s`);
+  });
+
+  it('a native stop stays a stop: a cancel is never kept as a decode failure, a timeout is tried again (review round 2, Astra F10)', async () => {
+    for (const [code, reason] of [
+      ['ERR_AUDIO_WINDOW_CANCELLED', 'cancelled'],
+      ['ERR_AUDIO_WINDOW_TIMEOUT', 'timeout'],
+      ['ERR_AUDIO_WINDOW', 'decode'],
+    ] as const) {
+      const decode = async () => {
+        throw Object.assign(new Error('native'), { code });
+      };
+      const result = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, decode, now: () => 0 });
+      assert.equal(result.status === 'failed' && result.reason, reason);
+    }
+  });
+
+  it('an abandoned decode is cancelled natively, and its late failure goes unseen (review round 2, Neon F5, GLM F4)', { timeout: 5000 }, async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    let abandoned = 0;
+    try {
+      const decode = () => new Promise<never>((_, reject) => setTimeout(() => reject(new Error('late')), 400));
+      const result = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, decode, now: () => Date.now(), maxWallMs: 40, abandon: () => (abandoned += 1) });
+      assert.equal(result.status === 'failed' && result.reason, 'timeout');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    assert.equal(abandoned, 1);
+    assert.deepEqual(unhandled, []);
+  });
+
+  it('a break much longer than the server’s costs no more than 120 s tiles did (the matrix: four 3-minute breaks)', async () => {
+    const content = [1200, 900, 1100].map((sec, i) => randomFrames(framesFor(sec), rng(100 + i)));
+    const srv = serverOf([{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 30 }], content);
+    const mine = listenerOf([{ adSec: 180 }, { block: 0 }, { adSec: 180 }, { block: 1 }, { adSec: 180 }, { block: 2 }, { adSec: 180 }], 74, content);
+    const { result } = await run(srv, mine);
+    assert.equal(result.status, 'aligned', JSON.stringify(result));
   });
 });

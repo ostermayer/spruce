@@ -1125,8 +1125,8 @@ export interface PineNotesStoreState {
    * DAI-aligned downloads' ad times (ADR-047) by file content hash (SHA-256 of every byte), apart
    * from the server's exact matches: used only while the downloaded file of that hash plays.
    */
-  alignedAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
-  alignedPossibleAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
+  alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+  alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
   /** `episodeId -> content hash` of its downloaded file, found again at each play and download. */
   episodeContentHashById: Record<string, DownloadContentHash>;
   /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
@@ -1889,8 +1889,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     exactPossibleAdSegmentsByAudioHash: {},
     episodeAudioHashById: {},
     episodeAudioHashByKey: {},
-    alignedAdSegmentsByContentHash: {},
-    alignedPossibleAdSegmentsByContentHash: {},
+    alignedAdSegmentsByFile: {},
+    alignedPossibleAdSegmentsByFile: {},
     episodeContentHashById: {},
     adSegmentsByKey: {},
     possibleAdSegmentsByKey: {},
@@ -2567,6 +2567,20 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
       }
 
+      // The playing download, for its alignment, before any early answer: its content hash beats
+      // a sampled-hash exact match (review round 2, DeepSeek F1). Anchors may be known already.
+      const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath);
+      const isPrivate = isPrivateEpisodeForNotes({
+        feedUrl: input.feedUrl,
+        mediaUrl: input.mediaUrl,
+        username: input.username,
+        hasPassword: input.hasPassword,
+        isImportedMedia: input.isImportedMedia,
+      });
+      if (hashedFile && !isPrivate) {
+        void daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath });
+      }
+
       const state = get();
       // Authoritative exact DAI audioHash cache hit (even `[]` for verified ad-free cut!)
       if (
@@ -2585,22 +2599,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         [];
 
       // Respect privacy: never query public ad-timestamps DB for private/authenticated/local feeds
-      if (
-        isPrivateEpisodeForNotes({
-          feedUrl: input.feedUrl,
-          mediaUrl: input.mediaUrl,
-          username: input.username,
-          hasPassword: input.hasPassword,
-          isImportedMedia: input.isImportedMedia,
-        })
-      ) {
+      if (isPrivate) {
         return localFallback;
-      }
-
-      // The playing download, for its alignment: anchors may be known from an earlier lookup.
-      const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath);
-      if (hashedFile) {
-        void daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath });
       }
 
       const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;

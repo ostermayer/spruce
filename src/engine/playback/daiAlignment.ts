@@ -20,7 +20,9 @@ import type { NoteAdSegment } from '../notes/notesModel';
 import { contentBetween, coverageOf, derivedAds, DaiServerAds, Found, isEndEdge, isStartEdge } from './daiAds';
 import { blockEdges, edgeAnchors } from './daiEdges';
 import { DaiAnchor, DaiAnchors, DaiBlock } from './daiAnchors';
+import { DAI_FP_HOP_SEC } from './daiFingerprint';
 import { createWindowSearch, DaiAlignStop, DaiFailReason, DaiSearchDeps, DaiWindowSearch } from './daiSearch';
+import { LOCATE_SEC } from './daiWindows';
 
 export const DAI_ALIGN_VERSION = 1;
 export const DAI_COVERAGE_MIN = 0.55;
@@ -107,6 +109,8 @@ class CoverageBound {
 function expectedPlace(anchors: DaiAnchors, last: Found | undefined, anchor: DaiAnchor) {
   const fromRef = last ? last.anchor.refSec : 0;
   const fromLocal = last ? last.localSec : 0;
+  // Where the server's own cut puts it: the listener's ads as long as the server's.
+  const hintSec = fromLocal + (anchor.refSec - fromRef);
   const adRoom = (fileSec: number) => {
     const room = fileSec - fromLocal - contentBetween(anchors.blocks, fromRef, Infinity);
     return fileSec > 0 && room >= 0 ? room : Infinity;
@@ -115,6 +119,7 @@ function expectedPlace(anchors: DaiAnchors, last: Found | undefined, anchor: Dai
     lower: fromLocal + contentBetween(anchors.blocks, fromRef, anchor.refSec),
     slots: last ? anchor.blockIndex - last.anchor.blockIndex : anchor.blockIndex + 1,
     adRoom,
+    hintSec,
   };
 }
 
@@ -134,14 +139,16 @@ async function findAnchors(anchors: DaiAnchors, search: DaiWindowSearch): Promis
     // A checkpoint of a block already out cannot change the coverage: not worth a search.
     if (anchor.role === 'mid' && bound.isOut(anchor.blockIndex)) continue;
     const confirmed = found.length >= CONFIRMING_MATCHES;
-    const { lower, slots, adRoom } = expectedPlace(anchors, found[found.length - 1], anchor);
+    const { lower, slots, adRoom, hintSec } = expectedPlace(anchors, found[found.length - 1], anchor);
     const ahead = (slotSec: number) => (fileSec: number) => lower + Math.min(slotSec, adRoom(fileSec) + SLACK_SEC);
     // A start anchor may settle at its first acceptable place (`daiSearch.ts`); the others read their whole window.
-    const firstPlace = anchor.role === 'start';
+    // An end anchor's edge words come in the same tile (one decode, not two).
+    const tailSec = anchor.after ? anchor.after.length * DAI_FP_HOP_SEC + LOCATE_SEC : 0;
+    const options = { firstPlace: anchor.role === 'start', hintSec, tailSec };
     let match =
       slots === 0
-        ? await search.find(anchor.frames, lower - SAME_BLOCK_SLACK_SEC, lower + SAME_BLOCK_SLACK_SEC)
-        : await search.find(anchor.frames, lower - SLACK_SEC, ahead(AD_SLOT_AHEAD_SEC * Math.min(slots, MAX_SLOTS_AHEAD)), firstPlace);
+        ? await search.find(anchor.frames, lower - SAME_BLOCK_SLACK_SEC, lower + SAME_BLOCK_SLACK_SEC, { tailSec })
+        : await search.find(anchor.frames, lower - SLACK_SEC, ahead(AD_SLOT_AHEAD_SEC * Math.min(slots, MAX_SLOTS_AHEAD)), options);
     const mayWiden =
       widenedBlocks.size < (confirmed ? MAX_WIDENED_SEARCHES : 1) && !widenedBlocks.has(anchor.blockIndex) && !bound.isOut(anchor.blockIndex);
     if (!match && slots === 0 && mayWiden) {
@@ -188,10 +195,22 @@ export function consistentChain(found: readonly Found[], blocks: readonly DaiBlo
 }
 
 /**
+ * The cut's outermost anchors (the first block's start, the last block's end): where intro and
+ * outro music sits, which other episodes of the show share (review round 2, Astra F2).
+ */
+function isFurniture(anchors: DaiAnchors, anchor: DaiAnchor): boolean {
+  const first = anchors.anchors[0];
+  const last = anchors.anchors[anchors.anchors.length - 1];
+  return (anchor === first && anchor.role !== 'mid') || (anchor === last && anchor.role !== 'mid');
+}
+
+/**
  * More than one match behind the alignment: two blocks matched, or in a cut of one block its start
- * and end, a minute of content apart. A shared jingle matches one anchor of one block, never this.
+ * and end, a minute of content apart; and at least one match away from the cut's very start and
+ * end (a checkpoint or an edge at a break), so intro and outro music alone never aligns a file.
  */
 export function hasEvidence(anchors: DaiAnchors, chain: readonly Found[], matchedBlocks: number): boolean {
+  if (!chain.some((f) => !isFurniture(anchors, f.anchor))) return false;
   const anchoredBlocks = new Set(anchors.anchors.map((a) => a.blockIndex)).size;
   if (anchoredBlocks >= 2) return matchedBlocks >= 2;
   const start = chain.find((f) => f.anchor.role === 'start');
@@ -219,7 +238,7 @@ export async function alignDai(input: DaiAlignInput): Promise<DaiAlignResult> {
     const coverage = coverageOf(input.anchors.blocks, picks);
     const evidence = hasEvidence(input.anchors, chain, picks.filter((e) => e.matched).length);
     if (rejected || coverage < DAI_COVERAGE_MIN || !evidence) return { status: 'divergent', coverage, ...cost() };
-    const edges = await blockEdges(input.anchors, picks, search.wordsAt);
+    const edges = await blockEdges(input.anchors, picks, search);
     search.checkpoint();
     const ads = derivedAds(input.anchors, chain, edges, input.serverAds, search.fileDurationSec(), input.serverDurationSec);
     return { status: 'aligned', coverage, ...ads, ...cost() };

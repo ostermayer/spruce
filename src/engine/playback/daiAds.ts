@@ -9,8 +9,9 @@
  * and both its edges are sure. The Skip Ad button only: a region where the server had no ad (an
  * editorial intro or outro, a pre-roll its download did not get), one with an edge in doubt, or
  * one across blocks without anchors under 12.064 s (show too short to place: the server lists it
- * however short). Nothing: a region across anchored show that was not found, or across a block of
- * 12.064 s or more without anchors (it lost them to silence or the 24-anchor budget; a button
+ * however short), or a pre-roll or post-roll more than 15 s longer than the server's slot (it may
+ * hold added show). Nothing: a region across anchored show that was not found, or across a block
+ * of 12.064 s or more without anchors (it lost them to silence or the 24-anchor budget; a button
  * there would skip real show). Every end next to show content moves inside by its edge's margin.
  */
 
@@ -28,8 +29,18 @@ export const DAI_MAX_AUTO_AD_SEC = 360;
  * listener may hear up to a second of an ad at each end instead.
  */
 export const DAI_EDGE_SAFETY_SEC = 1;
-/** The server's times are milliseconds: its cut ends with an ad when its last block ends sooner. */
-const SERVER_CLOCK_SEC = 0.001;
+/**
+ * The server's cut starts or ends with an ad slot only past this: anything shorter is its length's
+ * rounding, never an ad (review round 2, GLM F1; an ad is at least 10 s).
+ */
+const SERVER_SLOT_MIN_SEC = 0.5;
+/**
+ * A pre-roll or post-roll region has one edge only: past the listener's own copy of the server's
+ * show it runs to the file's start or end unchecked. It auto-skips only when it is at most this
+ * longer than the server's slot there (one more ad spot); longer, it may hold added show (a bonus
+ * ending, an editorial opening): the Skip Ad button (review round 2, Astra F3).
+ */
+export const DAI_OUTER_SLOT_TOLERANCE_SEC = 15;
 /** The shortest block the server can anchor (one anchor and two 2 s insets): a shorter one has none. */
 const SHORT_SHOW_SEC = DAI_ANCHOR_SPAN_SEC + 2 * 2;
 /** Two anchors of one block agree on the shift within this. */
@@ -143,13 +154,16 @@ function region(left: Edge | undefined, right: Edge | undefined, endSec: number,
   };
 }
 
+/** An outer region (pre-roll, post-roll) auto-skips at a server slot no more than one ad spot shorter. */
+const outerFits = (regionSec: number, slotSec: number) => slotSec > SERVER_SLOT_MIN_SEC && regionSec <= slotSec + DAI_OUTER_SLOT_TOLERANCE_SEC;
+
 /** The regions between edges, by the skip rule above. */
 function regionsOf(anchors: DaiAnchors, edges: readonly BlockEdges[], serverAds: DaiServerAds, fileSec: number, serverSec?: number): Region[] {
   const blocks = anchors.blocks;
   const regions: Region[] = [];
   const first = edges.findIndex((e) => e.start);
   const before = first >= 0 ? between(anchors, 0, first) : 'none';
-  if (before !== 'none') regions.push(region(undefined, edges[first].start, fileSec, before === 'empty' && blocks[0].startSec > 0));
+  if (before !== 'none') regions.push(region(undefined, edges[first].start, fileSec, before === 'empty' && outerFits(edges[first].start!.sec, blocks[0].startSec)));
   edges.forEach((e, i) => {
     const next = edges.findIndex((n, j) => j > i && n.start);
     const inside = next >= 0 ? between(anchors, i + 1, next) : 'none';
@@ -160,8 +174,8 @@ function regionsOf(anchors: DaiAnchors, edges: readonly BlockEdges[], serverAds:
   });
   const tail = edges.map((e) => Boolean(e.end)).lastIndexOf(true);
   const after = tail >= 0 && fileSec > 0 ? between(anchors, tail + 1, blocks.length) : 'none';
-  const serverPostRoll = serverSec !== undefined && blocks[blocks.length - 1].endSec < serverSec - SERVER_CLOCK_SEC;
-  if (after !== 'none') regions.push(region(edges[tail].end, undefined, fileSec, after === 'empty' && serverPostRoll));
+  const serverPostRollSec = serverSec !== undefined ? serverSec - blocks[blocks.length - 1].endSec : 0;
+  if (after !== 'none') regions.push(region(edges[tail].end, undefined, fileSec, after === 'empty' && outerFits(fileSec - edges[tail].end!.sec, serverPostRollSec)));
   return regions;
 }
 

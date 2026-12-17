@@ -13,7 +13,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /** One decoded window: in phase p of P, descriptor k is at `startSec + (k + p / P) * 0.064`. */
-class FingerprintWindow(val startSec: Double, val phasesBase64: List<String>, val fileDurationSec: Double)
+class FingerprintWindow(val startSec: Double, val phasesBase64: List<String>, val quietBase64: List<String>, val fileDurationSec: Double)
 
 /**
  * Decodes a time window of a downloaded file with MediaCodec, mixes it to mono, brings it to
@@ -63,7 +63,7 @@ object AudioWindowDecoder {
       } ?: throw IllegalStateException("The file has no audio track.")
       val format = extractor.getTrackFormat(track)
       val mime = format.getString(MediaFormat.KEY_MIME)!!
-      val mp3 = if (mime == MP3_MIME) Mp3FrameIndex.of(path) else null
+      val mp3 = if (mime == MP3_MIME) Mp3FrameIndex.of(path, stop) else null
       val fileSec = mp3?.let { it.durationUs / US_PER_SEC }
         ?: if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) / US_PER_SEC else 0.0
       if (fileSec <= 0) throw IllegalStateException("The file has no duration.")
@@ -72,12 +72,12 @@ object AudioWindowDecoder {
       val phaseCount = min(MAX_PHASES, max(1, phases))
       // Phase p starts p / P of a hop later.
       val dsps = List(phaseCount) { p -> AudioFingerprintDSP(skip = p * AudioFingerprintDSP.HOP_SIZE / phaseCount) }
-      if (length <= 0) return FingerprintWindow(start, List(phaseCount) { "" }, fileSec)
+      if (length <= 0) return FingerprintWindow(start, List(phaseCount) { "" }, List(phaseCount) { "" }, fileSec)
       val fromUs = max(0L, (start * US_PER_SEC).toLong() - PREROLL_US)
       val untilUs = ((start + length) * US_PER_SEC).toLong() + PREROLL_US
       val input: Input = if (mp3 != null) {
         file = RandomAccessFile(path, "r")
-        mp3Input(mp3, Mp3FrameIndex.Reader(file), fromUs, untilUs)
+        mp3Input(mp3, Mp3FrameIndex.Reader(file), fromUs, untilUs, stop)
       } else {
         extractor.selectTrack(track)
         extractor.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -89,7 +89,8 @@ object AudioWindowDecoder {
       codec.start()
       val firstSec = run(input, codec, WindowSink(start, start + length) { sample -> for (dsp in dsps) dsp.push(sample) }, stop)
       val encoded = dsps.map { Base64.encodeToString(it.descriptorBytes(), Base64.NO_WRAP) }
-      return FingerprintWindow(firstSec ?: start, encoded, fileSec)
+      val quiet = dsps.map { Base64.encodeToString(it.quietBytes(), Base64.NO_WRAP) }
+      return FingerprintWindow(firstSec ?: start, encoded, quiet, fileSec)
     } finally {
       try { codec?.stop() } catch (_: Throwable) {}
       try { codec?.release() } catch (_: Throwable) {}
@@ -109,15 +110,25 @@ object AudioWindowDecoder {
   }
 
   /**
-   * MP3 frames from the checkpoint before `fromUs`, at their exact times, several whole frames
-   * to an input buffer: a software codec runs in another process, and a buffer per 26 ms frame
-   * made each window cost its round trips (measured: four times the decoding itself).
+   * MP3 frames from the one that holds `fromUs` (walked to by header from the checkpoint before
+   * it, so the decoder reads the warm-up the search pays for and one frame more at most; review
+   * round 2, Astra F12), at their exact times, several whole frames to an input buffer: a software
+   * codec runs in another process, and a buffer per 26 ms frame made each window cost its round
+   * trips (measured: four times the decoding itself).
    */
-  private fun mp3Input(index: Mp3FrameIndex, reader: Mp3FrameIndex.Reader, fromUs: Long, untilUs: Long): Input {
-    val (offset, timeUs) = index.checkpointBefore(fromUs)
+  private fun mp3Input(index: Mp3FrameIndex, reader: Mp3FrameIndex.Reader, fromUs: Long, untilUs: Long, stop: () -> Unit): Input {
+    var (offset, checkpointUs) = index.checkpointBefore(fromUs)
+    var startTime = checkpointUs.toDouble()
+    while (true) {
+      val frame = Mp3FrameIndex.nextFrame(reader, offset, synced = true, stop = stop) ?: break
+      val frameUs = frame.samples * US_PER_SEC / frame.sampleRate
+      if (startTime + frameUs > fromUs) break
+      offset = frame.offset + frame.length
+      startTime += frameUs
+    }
     return object : Input {
       private var at = offset
-      private var time = timeUs.toDouble()
+      private var time = startTime
       private var bytes = ByteArray(0)
 
       override fun next(buffer: ByteBuffer): Pair<Int, Long>? {
@@ -126,7 +137,7 @@ object AudioWindowDecoder {
         var frames = 0
         while (frames < MP3_FRAMES_PER_BUFFER && time <= untilUs) {
           // Checkpoints and each frame's end are frame starts: walked as the index walked them.
-          val frame = Mp3FrameIndex.nextFrame(reader, at, synced = true) ?: break
+          val frame = Mp3FrameIndex.nextFrame(reader, at, synced = true, stop = stop) ?: break
           if (frame.length > buffer.remaining()) break
           if (bytes.size < frame.length) bytes = ByteArray(frame.length)
           val read = reader.read(frame.offset, bytes, frame.length)

@@ -294,13 +294,18 @@ function assertAds(
 describe('DAI alignment: synthetic cuts', () => {
   const server = serverCut();
 
-  it('pre-roll swap: 30 s on the server, 75 s here; every other ad lines up too', async () => {
-    const listener = listenerCut([{ adSec: 75 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 30 }]);
+  it('pre-roll swap: 30 s on the server, 40 s here, auto-skipped; 75 s here, the Skip Ad button (review round 2, Astra F3)', async () => {
+    const listener = listenerCut([{ adSec: 40 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 30 }]);
     const { result, decoder } = await align(server, listener);
     const r = adsOf(result);
     assertAds(r.adSegments, listener.ads, listener.durationSec);
     assert.equal(r.coverage, 1);
     assert.ok(decoder.decodedSec() <= DAI_MAX_DECODED_SEC);
+    // More than one ad spot (15 s) longer than the server's: it may hold added show.
+    const longer = listenerCut([{ adSec: 75 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 30 }]);
+    const l = adsOf((await align(server, longer)).result);
+    assertAds(l.adSegments, longer.ads.slice(1), longer.durationSec);
+    assertAds(l.possibleAdSegments, longer.ads.slice(0, 1), longer.durationSec);
   });
 
   it('server cut without a pre-roll or a post-roll: those of the listener are the Skip Ad button only', async () => {
@@ -309,9 +314,9 @@ describe('DAI alignment: synthetic cuts', () => {
     const listener = listenerCut([{ adSec: 45 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 40 }]);
     const r = adsOf((await align(noPreNoPost, listener)).result);
     assertAds(r.adSegments, listener.ads.slice(1, 3), listener.durationSec);
-    // The server's track starts and ends with show: its edge words agree to their far end there,
-    // so those edges keep the 1 s margin.
-    assertAds(r.possibleAdSegments, [listener.ads[0], listener.ads[3]], listener.durationSec, DAI_EDGE_SAFETY_SEC);
+    // The server's track starts and ends with show: its edge words agree to their far end there
+    // (the track's own ends), so those edges sit the splice margin inside it.
+    assertAds(r.possibleAdSegments, [listener.ads[0], listener.ads[3]], listener.durationSec, DAI_SPLICE_MARGIN_SEC);
   });
 
   it('mid-rolls longer, shorter and unsold: exact, and nothing where no ad was sold', async () => {
@@ -323,11 +328,14 @@ describe('DAI alignment: synthetic cuts', () => {
     assertAds(adsOf((await align(server, shorter)).result).adSegments, shorter.ads, shorter.durationSec);
   });
 
-  it('post-roll swap: 30 s on the server, 90 s here', async () => {
-    const listener = listenerCut([{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 90 }]);
+  it('post-roll swap: 30 s on the server, 45 s here, auto-skipped to the end; 90 s here, the Skip Ad button', async () => {
+    const listener = listenerCut([{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 45 }]);
     const r = adsOf((await align(server, listener)).result);
     assertAds(r.adSegments, listener.ads, listener.durationSec);
     assert.ok(Math.abs(r.adSegments[3].endSec - listener.durationSec) <= 0.1);
+    const longer = listenerCut([{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 90 }]);
+    const l = adsOf((await align(server, longer)).result);
+    assertAds(l.possibleAdSegments, longer.ads.slice(3), longer.durationSec);
   });
 
   it('an ad inserted inside a block (no server ad there) is never skipped; the rest line up', async () => {
@@ -376,22 +384,19 @@ describe('DAI alignment: synthetic cuts', () => {
   });
 
   it('never skips show content: every edge next to it is at least its margin inside the ad', async () => {
-    const listener = listenerCut([{ adSec: 75 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 30 }]);
-    // With edge words: a quarter second inside the splice; without (an older server): 1 s.
-    for (const [edgeWords, marginSec] of [
-      [true, DAI_SPLICE_MARGIN_SEC],
-      [false, DAI_EDGE_SAFETY_SEC],
-    ] as const) {
-      const r = adsOf((await align(server, listener, NO_ADS, { anchors: anchorsFor(server, undefined, edgeWords) })).result);
-      assert.equal(r.adSegments.length, listener.ads.length);
-      for (const ad of r.adSegments) {
-        const truth = listener.ads.find((t) => t.startSec < ad.endSec && t.endSec > ad.startSec)!;
-        if (truth.startSec > 0) assert.ok(ad.startSec >= truth.startSec + marginSec - 1e-6, `start ${ad.startSec} of ${truth.startSec}`);
-        else assert.equal(ad.startSec, 0);
-        if (truth.endSec < listener.durationSec - 0.05) assert.ok(ad.endSec <= truth.endSec - marginSec + 1e-6, `end ${ad.endSec} of ${truth.endSec}`);
-      }
-      if (!edgeWords) assertAds(r.adSegments, listener.ads, listener.durationSec, DAI_EDGE_SAFETY_SEC);
+    const listener = listenerCut([{ adSec: 40 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 30 }]);
+    const r = adsOf((await align(server, listener)).result);
+    assert.equal(r.adSegments.length, listener.ads.length);
+    for (const ad of r.adSegments) {
+      const truth = listener.ads.find((t) => t.startSec < ad.endSec && t.endSec > ad.startSec)!;
+      if (truth.startSec > 0) assert.ok(ad.startSec >= truth.startSec + DAI_SPLICE_MARGIN_SEC - 1e-6, `start ${ad.startSec} of ${truth.startSec}`);
+      else assert.equal(ad.startSec, 0);
+      if (truth.endSec < listener.durationSec - 0.05) assert.ok(ad.endSec <= truth.endSec - DAI_SPLICE_MARGIN_SEC + 1e-6, `end ${ad.endSec} of ${truth.endSec}`);
     }
+    // Without edge words (an older server) no edge is checked: the Skip Ad button only, 1 s inside.
+    const unchecked = adsOf((await align(server, listener, NO_ADS, { anchors: anchorsFor(server, undefined, false) })).result);
+    assert.equal(unchecked.adSegments.length, 0);
+    assertAds(unchecked.possibleAdSegments, listener.ads, listener.durationSec, DAI_EDGE_SAFETY_SEC);
   });
 
   it('a block whose middle changed (most checkpoints missed) does not count, though its edges still give ads', async () => {
@@ -566,19 +571,20 @@ describe('DAI alignment: from PCM, as the native decoder sees it', () => {
     };
     const serverDurationSec = serverPcm.length / 8000;
     const r = adsOf(await alignDai({ anchors, serverAds: NO_ADS, serverDurationSec, decode, now: () => 0 }));
+    // The pre-roll (37 s here, 20 s on the server) is more than one ad spot longer: the button.
     const truth = [
-      { startSec: 0, endSec: pre },
       { startSec: pre + 90, endSec: pre + 90 + mid1 },
       { startSec: pre + 90 + mid1 + 70, endSec: pre + 90 + mid1 + 70 + mid2 },
     ];
     assert.equal(r.adSegments.length, truth.length, JSON.stringify(r.adSegments));
     // The server's cut ends with show content: the listener's tail is the Skip Ad button only.
     const tailStart = pre + 90 + mid1 + 70 + mid2 + 80;
-    assert.equal(r.possibleAdSegments.length, 1);
-    assert.ok(Math.abs(r.possibleAdSegments[0].startSec - (tailStart + DAI_EDGE_SAFETY_SEC)) <= 0.15);
+    assert.equal(r.possibleAdSegments.length, 2);
+    assert.ok(r.possibleAdSegments[0].startSec === 0 && pre - r.possibleAdSegments[0].endSec >= 0.35);
+    assert.ok(r.possibleAdSegments[1].startSec - tailStart >= 0.35 && r.possibleAdSegments[1].startSec - tailStart <= 0.85);
     // Edge words find each splice to a few words: every edge next to show is inside the ad by the
-    // splice margin give or take that (80 random cuts measured 0.15 to 0.50 s; 1 s without them).
-    const inside = (sec: number) => assert.ok(sec >= 0.1 && sec <= 0.6, `${sec.toFixed(3)} s inside the ad`);
+    // splice margin give or take that (0.35 to 0.85 s; never into show).
+    const inside = (sec: number) => assert.ok(sec >= 0.35 && sec <= 0.85, `${sec.toFixed(3)} s inside the ad`);
     r.adSegments.forEach((ad, i) => {
       if (truth[i].startSec > 0) inside(ad.startSec - truth[i].startSec);
       else assert.equal(ad.startSec, 0);

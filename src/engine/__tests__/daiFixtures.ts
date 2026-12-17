@@ -44,8 +44,11 @@ export function noisy(frames: Uint16Array, p: number, next: () => number): Uint1
   return out;
 }
 
-/** A part of a cut: show content (`block` index into the episode), or an ad of `sec` seconds. */
-export type CutPart = { block: number; fromSec?: number; toSec?: number } | { adSec: number; seed?: number };
+/**
+ * A part of a cut: show content (`block` index into the episode), an ad of `sec` seconds, or
+ * `quietSec` of master silence (dither: words that are noise, marked quiet as the decoder marks them).
+ */
+export type CutPart = { block: number; fromSec?: number; toSec?: number } | { adSec: number; seed?: number } | { quietSec: number };
 
 export interface Cut {
   frames: Uint16Array;
@@ -54,16 +57,24 @@ export interface Cut {
   /** Where each content block starts and ends in this cut (whole blocks only). */
   blocks: { startSec: number; endSec: number }[];
   durationSec: number;
+  /** 1 for a quiet word (silence parts). */
+  quiet?: Uint8Array;
 }
 
 /** Builds a cut from shared content (`content[block]`) and its own ads. */
 export function buildCut(content: readonly Uint16Array[], parts: readonly CutPart[], next: () => number): Cut {
   const pieces: Uint16Array[] = [];
+  const quietSpans: [number, number][] = [];
   const ads: Cut['ads'] = [];
   const blocks: Cut['blocks'] = [];
   let at = 0;
   for (const part of parts) {
-    if ('adSec' in part) {
+    if ('quietSec' in part) {
+      const n = framesFor(part.quietSec);
+      pieces.push(randomFrames(n, next));
+      quietSpans.push([at, at + n]);
+      at += n;
+    } else if ('adSec' in part) {
       const n = framesFor(part.adSec);
       if (n === 0) continue;
       pieces.push(randomFrames(n, part.seed === undefined ? next : rng(part.seed)));
@@ -91,7 +102,9 @@ export function buildCut(content: readonly Uint16Array[], parts: readonly CutPar
     if (last && Math.abs(last.endSec - ad.startSec) < 1e-9) last.endSec = ad.endSec;
     else merged.push({ ...ad });
   }
-  return { frames, ads: merged, blocks, durationSec: at * DAI_FP_HOP_SEC };
+  const quiet = new Uint8Array(at);
+  for (const [from, to] of quietSpans) quiet.fill(1, from, to);
+  return { frames, ads: merged, blocks, durationSec: at * DAI_FP_HOP_SEC, ...(quietSpans.length > 0 ? { quiet } : {}) };
 }
 
 export interface AnchorSpec {
@@ -100,9 +113,18 @@ export interface AnchorSpec {
   refSec: number;
 }
 
+/** A cut without a long block gets one checkpoint in its longest block of 40 s or more (the server's). */
+const CHECKPOINT_BLOCK_SEC = 40;
+
 /** Anchor places for blocks, as the server plans them. */
 export function anchorPlan(blocks: readonly { startSec: number; endSec: number }[]): AnchorSpec[] {
   const out: AnchorSpec[] = [];
+  const hasLong = blocks.some((b) => b.endSec - b.startSec >= 600);
+  let longest = -1;
+  blocks.forEach((b, i) => {
+    const length = b.endSec - b.startSec;
+    if (length >= CHECKPOINT_BLOCK_SEC && (longest < 0 || length > blocks[longest].endSec - blocks[longest].startSec)) longest = i;
+  });
   blocks.forEach((b, blockIndex) => {
     const length = b.endSec - b.startSec;
     if (length < SHORT_BLOCK_SEC) {
@@ -112,22 +134,32 @@ export function anchorPlan(blocks: readonly { startSec: number; endSec: number }
     out.push({ blockIndex, role: 'start', refSec: b.startSec + 2 });
     if (length >= 600) {
       for (let t = b.startSec + 300; t <= b.endSec - 150; t += 300) out.push({ blockIndex, role: 'mid', refSec: t });
+    } else if (!hasLong && blockIndex === longest) {
+      out.push({ blockIndex, role: 'mid', refSec: (b.startSec + b.endSec - DAI_ANCHOR_SPAN_SEC) / 2 });
     }
     out.push({ blockIndex, role: 'end', refSec: b.endSec - 2 - DAI_ANCHOR_SPAN_SEC });
   });
   return out;
 }
 
-/** Edge words on each side of an edge anchor, as the server sends them (`daiAnchors.mjs`). */
-export const EDGE_WORDS = 47;
+/** Edge words reach this far past their block's edge, as the server sends them (`daiAnchors.mjs`). */
+const EDGE_PAST_SEC = 1;
+const MAX_EDGE_WORDS = Math.ceil(15 / DAI_FP_HOP_SEC);
 
-/** An edge anchor's edge words: the 47 just before a start, just after an end (fewer at the track's ends). */
-function edgeWordsFor(frames: Uint16Array, role: AnchorSpec['role'], at: number): Record<string, string> {
+/**
+ * An edge anchor's edge words, as the server sends them: every word from the anchor out to 1 s
+ * past its block's edge (fewer at the track's ends).
+ */
+function edgeWordsFor(frames: Uint16Array, role: AnchorSpec['role'], at: number, block: { startSec: number; endSec: number }): Record<string, string> {
   const out: Record<string, string> = {};
-  if (role === 'start' || role === 'both') out.before = encodeFrames(frames.subarray(Math.max(0, at - EDGE_WORDS), at));
+  if (role === 'start' || role === 'both') {
+    const reach = Math.ceil((at * DAI_FP_HOP_SEC - (block.startSec - EDGE_PAST_SEC)) / DAI_FP_HOP_SEC - 1e-9);
+    out.before = encodeFrames(frames.subarray(Math.max(0, at - Math.min(MAX_EDGE_WORDS, reach)), at));
+  }
   if (role === 'end' || role === 'both') {
     const from = at + ANCHOR_FRAMES;
-    out.after = encodeFrames(frames.subarray(from, Math.min(frames.length, from + EDGE_WORDS)));
+    const reach = Math.ceil((block.endSec + EDGE_PAST_SEC - from * DAI_FP_HOP_SEC) / DAI_FP_HOP_SEC - 1e-9);
+    out.after = encodeFrames(frames.subarray(from, Math.min(frames.length, from + Math.min(MAX_EDGE_WORDS, reach))));
   }
   return out;
 }
@@ -149,7 +181,7 @@ export function wireAnchors(server: Pick<Cut, 'frames' | 'blocks'>, plan = ancho
         role: a.role,
         refSec: Math.round(at * DAI_FP_HOP_SEC * 1000) / 1000,
         fp: encodeFrames(server.frames.subarray(at, at + ANCHOR_FRAMES)),
-        ...(edgeWords ? edgeWordsFor(server.frames, a.role, at) : {}),
+        ...(edgeWords ? edgeWordsFor(server.frames, a.role, at, server.blocks[a.blockIndex]) : {}),
       };
     }),
   };
@@ -173,7 +205,7 @@ export interface FakeDecoder {
  * give D / 0.064 - 2 descriptors, as the native one does. `onCall` runs first and may throw, or
  * return a promise that never settles (a stalled native read).
  */
-export function fakeDecoder(cut: Pick<Cut, 'frames' | 'durationSec'>, onCall?: (startSec: number) => void | Promise<never>): FakeDecoder {
+export function fakeDecoder(cut: Pick<Cut, 'frames' | 'durationSec' | 'quiet'>, onCall?: (startSec: number) => void | Promise<never>): FakeDecoder {
   const calls: FakeDecoder['calls'] = [];
   let decoded = 0;
   const decode = async (startSec: number, durationSec: number, deadlineMs: number): Promise<DecodedWindow> => {
@@ -186,6 +218,7 @@ export function fakeDecoder(cut: Pick<Cut, 'frames' | 'durationSec'>, onCall?: (
     return {
       startSec: from * DAI_FP_HOP_SEC,
       phases: [cut.frames.slice(from, Math.max(from, to))],
+      ...(cut.quiet ? { quiet: [cut.quiet.slice(from, Math.max(from, to))] } : {}),
       fileDurationSec: cut.durationSec,
     };
   };

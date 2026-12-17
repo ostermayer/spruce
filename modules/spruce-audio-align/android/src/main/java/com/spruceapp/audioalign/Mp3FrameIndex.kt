@@ -34,20 +34,26 @@ internal class Mp3FrameIndex private constructor(
     private val BITRATES_V2 = intArrayOf(0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
     private val RATES = arrayOf(intArrayOf(11025, 12000, 8000), intArrayOf(0, 0, 0), intArrayOf(22050, 24000, 16000), intArrayOf(44100, 48000, 32000))
 
-    private var cached: Mp3FrameIndex? = null
+    /** Bytes scanned, or frames walked, between two `stop` checks. */
+    private const val STOP_EVERY = 4096
+
+    /** The last file's index; read and written without a lock, so `release` never waits on a scan. */
+    @Volatile private var cached: Mp3FrameIndex? = null
 
     /** Drops the kept index (after each job): the next job reads its file afresh. */
-    @Synchronized
     fun release() {
       cached = null
     }
 
-    /** The index of `path`, built once per file (and again when the file changed). */
-    @Synchronized
-    fun of(path: String): Mp3FrameIndex {
+    /**
+     * The index of `path`, built once per file (and again when the file changed). The scan checks
+     * `stop` (a deadline, a cancel) as it goes and holds no lock (review round 2, Neon F3, Carbon F5,
+     * DeepSeek F3, Astra F11).
+     */
+    fun of(path: String, stop: () -> Unit = {}): Mp3FrameIndex {
       val file = File(path)
       cached?.let { if (it.path == path && it.fileLength == file.length() && it.modified == file.lastModified()) return it }
-      return RandomAccessFile(file, "r").use { build(path, file, Reader(it)) }.also { cached = it }
+      return RandomAccessFile(file, "r").use { build(path, file, Reader(it), stop) }.also { cached = it }
     }
 
     /** The frame whose header starts at `at`, or null when none does. */
@@ -79,10 +85,11 @@ internal class Mp3FrameIndex private constructor(
      * The next frame at or after `from`, past tags and junk; null at the end. `synced`: `from` is
      * where the previous frame ended, so a valid header there counts on its own.
      */
-    fun nextFrame(reader: Reader, from: Long, synced: Boolean = false): Frame? {
+    fun nextFrame(reader: Reader, from: Long, synced: Boolean = false, stop: () -> Unit = {}): Frame? {
       if (synced) frameAt(reader, from)?.let { return it }
       var at = from
       while (at + 4 <= reader.length) {
+        if ((at - from) % STOP_EVERY == 0L) stop()
         val tag = id3Length(reader, at)
         if (tag != null) {
           at += tag
@@ -123,15 +130,16 @@ internal class Mp3FrameIndex private constructor(
     private fun tagAt(reader: Reader, at: Long, tag: String): Boolean =
       at + 4 <= reader.length && tag.indices.all { reader.byte(at + it) == tag[it].code }
 
-    private fun build(path: String, file: File, reader: Reader): Mp3FrameIndex {
+    private fun build(path: String, file: File, reader: Reader, stop: () -> Unit): Mp3FrameIndex {
       val offsets = ArrayList<Long>()
       val times = ArrayList<Long>()
       var timeUs = 0.0
       var count = 0
       var first: Frame? = null
-      var frame = nextFrame(reader, 0)
-      if (frame != null && isInfoFrame(reader, frame)) frame = nextFrame(reader, frame.offset + frame.length)
+      var frame = nextFrame(reader, 0, stop = stop)
+      if (frame != null && isInfoFrame(reader, frame)) frame = nextFrame(reader, frame.offset + frame.length, stop = stop)
       while (frame != null) {
+        if (count % STOP_EVERY == 0) stop()
         if (first == null) first = frame
         if (count % CHECKPOINT_EVERY == 0) {
           offsets.add(frame.offset)
@@ -139,7 +147,7 @@ internal class Mp3FrameIndex private constructor(
         }
         timeUs += frame.samples * 1_000_000.0 / frame.sampleRate
         count++
-        frame = nextFrame(reader, frame.offset + frame.length, synced = true)
+        frame = nextFrame(reader, frame.offset + frame.length, synced = true, stop = stop)
       }
       require(first != null) { "No MP3 audio frames." }
       val channels = if ((reader.byte(first.offset + 3) shr 6) == 3) 1 else 2

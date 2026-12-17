@@ -7,9 +7,10 @@
  *    anchors: [{ blockIndex, role, refSec, fp, before?, after? }] }`; `fp` is little-endian uint16
  * base64 (canonical, as the server writes it), and `refSec` is the server-file time of the
  * anchor's first descriptor. Every stretch of show is a block, however short; one without anchors
- * is listed all the same. Edge words: a `start` or `both` anchor may carry `before`, the up to 47
- * words that end where it starts, an `end` or `both` anchor `after`, the up to 47 that start where
- * it ends (`daiEdges.ts` finds the true splice with them); a `mid` anchor carries neither.
+ * is listed all the same. Edge words: a `start` or `both` anchor carries `before`, the words that
+ * end where it starts, an `end` or `both` anchor `after`, those that start where it ends, each
+ * from the anchor to 1 s past its block's edge (1 to 235; `daiEdges.ts` finds the true splice with
+ * them); a `mid` anchor carries neither.
  */
 
 import { DAI_FP_FRAME_SIZE, DAI_FP_HOP_SEC, DAI_FP_HOP_SIZE, DAI_FP_SAMPLE_RATE, DAI_FP_VERSION, decodeFrames, encodeFrames } from './daiFingerprint';
@@ -20,8 +21,11 @@ export const DAI_MAX_BLOCKS = 13;
 /** An anchor is 124 descriptors: 8.064 s of audio from `refSec`. */
 export const DAI_ANCHOR_WORDS = 124;
 export const DAI_ANCHOR_SPAN_SEC = (DAI_ANCHOR_WORDS * DAI_FP_HOP_SIZE + DAI_FP_FRAME_SIZE) / DAI_FP_SAMPLE_RATE;
-/** At most this many edge words on each side (3 s: the 2 s inset and about 1 s past the edge). */
-export const DAI_EDGE_WORDS = 47;
+/**
+ * At most this many edge words on each side: a 12 s nudge, the 2 s inset and 1 s past the edge
+ * (15 s; the server sends every word from the anchor to 1 s past its block's edge).
+ */
+export const DAI_EDGE_WORDS = Math.ceil(15 / DAI_FP_HOP_SEC);
 const EPSILON = 1e-6;
 
 export type DaiAnchorRole = 'start' | 'end' | 'both' | 'mid';

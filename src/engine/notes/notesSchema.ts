@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 10;
+export const NOTES_SCHEMA_VERSION = 11;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -215,7 +215,18 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
   },
   // DAI alignments of downloaded files. Older versions never read the table.
   { version: 10, migrate: (db) => db.execAsync(DAI_ALIGNMENTS_TABLE_SQL) },
+  // A test build's schema 10 keyed alignments by the sampled audio hash: that table is dropped and
+  // made anew (its rows are only a cache: each file aligns again; review round 2, Astra F15).
+  { version: 11, migrate: rebuildSampledHashAlignments },
 ];
+
+async function rebuildSampledHashAlignments(db: NotesDatabase): Promise<void> {
+  const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(dai_alignments)', []);
+  if (columns.length > 0 && !columns.some((c) => c.name === 'content_hash')) {
+    await db.execAsync('DROP TABLE dai_alignments;');
+  }
+  await db.execAsync(DAI_ALIGNMENTS_TABLE_SQL);
+}
 
 /** The database's schema version (`PRAGMA user_version`); 0 for a new database. */
 export async function notesSchemaVersion(db: NotesDatabase): Promise<number> {
