@@ -8,7 +8,7 @@
  */
 
 import { DAI_ANCHOR_SPAN_SEC, DaiAnchors, parseDaiAnchors } from '../playback/daiAnchors';
-import { DAI_FP_HOP_SEC, encodeFrames } from '../playback/daiFingerprint';
+import { DAI_FP_HOP_SEC, encodeFrames, encodeQuietMask } from '../playback/daiFingerprint';
 import { DecodedWindow, DecodeWindow } from '../playback/daiSearch';
 
 export const ANCHOR_FRAMES = 124;
@@ -148,18 +148,24 @@ const MAX_EDGE_WORDS = Math.ceil(15 / DAI_FP_HOP_SEC);
 
 /**
  * An edge anchor's edge words, as the server sends them: every word from the anchor out to 1 s
- * past its block's edge (fewer at the track's ends).
+ * past its block's edge (fewer at the track's ends), with their quiet mask.
  */
-function edgeWordsFor(frames: Uint16Array, role: AnchorSpec['role'], at: number, block: { startSec: number; endSec: number }): Record<string, string> {
+function edgeWordsFor(server: Pick<Cut, 'frames' | 'quiet'>, role: AnchorSpec['role'], at: number, block: { startSec: number; endSec: number }): Record<string, string> {
+  const { frames } = server;
+  const quiet = server.quiet ?? new Uint8Array(frames.length);
   const out: Record<string, string> = {};
   if (role === 'start' || role === 'both') {
     const reach = Math.ceil((at * DAI_FP_HOP_SEC - (block.startSec - EDGE_PAST_SEC)) / DAI_FP_HOP_SEC - 1e-9);
-    out.before = encodeFrames(frames.subarray(Math.max(0, at - Math.min(MAX_EDGE_WORDS, reach)), at));
+    const from = Math.max(0, at - Math.min(MAX_EDGE_WORDS, reach));
+    out.before = encodeFrames(frames.subarray(from, at));
+    out.beforeQuiet = encodeQuietMask(quiet.subarray(from, at));
   }
   if (role === 'end' || role === 'both') {
     const from = at + ANCHOR_FRAMES;
     const reach = Math.ceil((block.endSec + EDGE_PAST_SEC - from * DAI_FP_HOP_SEC) / DAI_FP_HOP_SEC - 1e-9);
-    out.after = encodeFrames(frames.subarray(from, Math.min(frames.length, from + Math.min(MAX_EDGE_WORDS, reach))));
+    const to = Math.min(frames.length, from + Math.min(MAX_EDGE_WORDS, reach));
+    out.after = encodeFrames(frames.subarray(from, to));
+    out.afterQuiet = encodeQuietMask(quiet.subarray(from, to));
   }
   return out;
 }
@@ -168,7 +174,7 @@ function edgeWordsFor(frames: Uint16Array, role: AnchorSpec['role'], at: number,
  * The wire `daiAnchors` the server would send for its cut (fingerprints sliced from its track);
  * `edgeWords: false` as a server before edge words.
  */
-export function wireAnchors(server: Pick<Cut, 'frames' | 'blocks'>, plan = anchorPlan(server.blocks), edgeWords = true): Record<string, unknown> {
+export function wireAnchors(server: Pick<Cut, 'frames' | 'blocks' | 'quiet'>, plan = anchorPlan(server.blocks), edgeWords = true): Record<string, unknown> {
   return {
     v: 1,
     sampleRate: 8000,
@@ -181,13 +187,13 @@ export function wireAnchors(server: Pick<Cut, 'frames' | 'blocks'>, plan = ancho
         role: a.role,
         refSec: Math.round(at * DAI_FP_HOP_SEC * 1000) / 1000,
         fp: encodeFrames(server.frames.subarray(at, at + ANCHOR_FRAMES)),
-        ...(edgeWords ? edgeWordsFor(server.frames, a.role, at, server.blocks[a.blockIndex]) : {}),
+        ...(edgeWords ? edgeWordsFor(server, a.role, at, server.blocks[a.blockIndex]) : {}),
       };
     }),
   };
 }
 
-export function anchorsFor(server: Pick<Cut, 'frames' | 'blocks'>, plan?: AnchorSpec[], edgeWords = true): DaiAnchors {
+export function anchorsFor(server: Pick<Cut, 'frames' | 'blocks' | 'quiet'>, plan?: AnchorSpec[], edgeWords = true): DaiAnchors {
   const parsed = parseDaiAnchors(wireAnchors(server, plan, edgeWords));
   if (!parsed) throw new Error('fixture anchors did not parse');
   return parsed;

@@ -1,13 +1,15 @@
 /**
- * Block edges in the listener's file (ADR-047). A block starts where its start anchor (or `both`)
+ * Block edges in the listener's file (ADR-049). A block starts where its start anchor (or `both`)
  * was found less the show between the server's edge and that anchor, and ends likewise. The
  * server's edges are whole-second ad times, so each edge anchor carries its edge words (`before`
  * a start, `after` an end): every word from the anchor out to 1 s past the block's edge. From the
  * matched anchor the listener's words are compared outward, word by word; where the copy stops
  * agreeing is the true splice, to about a word (64 ms) or a stitcher's fade, and the ad ends half a
- * second short of it. A quiet word (master silence, dither: its bits are noise) neither agrees nor disagrees, so
- * silence next to a splice counts with the show and never makes an edge unsure (the real-cuts
- * gate: -102 dB silence around Omny/Triton breaks).
+ * second short of it. A word quiet in both cuts (master silence, dither: its bits are noise)
+ * neither agrees nor disagrees, so silence next to a splice counts with the show and never makes
+ * an edge unsure (the real-cuts gate: -102 dB silence around Omny/Triton breaks). Silence in the
+ * listener's cut alone, where the server has show (an ad's padding), counts as it reads: it never
+ * stands in for the server's show (final check, Carbon F1).
  *
  * Sure edges: the copy stops agreeing within 0.6 s of the server's edge (its whole-second rounding
  * and the words' timing), or agrees to the far end, 1 s past the server's edge: show runs at least
@@ -68,18 +70,20 @@ export interface EdgeReader {
 /**
  * How many words, from the anchor outward, the listener's copy agrees with the server's: the change
  * point where agreeing words (bit errors near the anchor's own) give way to unrelated ones (half
- * the bits). A quiet listener word scores nothing either way. Both runs are ordered outward; ties
- * keep the longer agreement (so quiet words next to the agreement join it).
+ * the bits). A word quiet in both cuts (`localQuiet`, `serverQuiet`) scores nothing either way;
+ * without the server's mask no word does. Both runs (and masks) are ordered outward; ties keep
+ * the longer agreement (so quiet words next to the agreement join it).
  */
-export function agreedWords(server: Uint16Array, local: Uint16Array, anchorBer: number, quiet?: Uint8Array): number {
+export function agreedWords(server: Uint16Array, local: Uint16Array, anchorBer: number, localQuiet?: Uint8Array, serverQuiet?: Uint8Array): number {
   const threshold = (DAI_FP_BITS_PER_FRAME * (Math.min(anchorBer, DAI_MATCH_MAX_BER) + RANDOM_BER)) / 2;
   const count = Math.min(server.length, local.length);
-  const silent = widened(quiet, count);
+  const listenerSilent = widened(localQuiet, count);
+  const serverSilent = widened(serverQuiet, count);
   let score = 0;
   let best = 0;
   let agreed = 0;
   for (let j = 0; j < count; j += 1) {
-    if (!silent[j]) score += threshold - wordErrors(server[j], local[j]);
+    if (!(listenerSilent[j] && serverSilent[j])) score += threshold - wordErrors(server[j], local[j]);
     if (score >= best) {
       best = score;
       agreed = j + 1;
@@ -89,6 +93,7 @@ export function agreedWords(server: Uint16Array, local: Uint16Array, anchorBer: 
 }
 
 const reversed = <T extends Uint16Array | Uint8Array>(words: T): T => words.slice().reverse() as T;
+const reversedMask = (mask: Uint8Array | undefined) => (mask ? reversed(mask) : undefined);
 
 /** The quiet mask with QUIET_REACH_WORDS more on each side of every quiet stretch. */
 function widened(quiet: Uint8Array | undefined, count: number): Uint8Array {
@@ -144,7 +149,7 @@ async function startEdge(found: Found, blockStartSec: number, reader: EdgeReader
   const runs = reach > 0 ? await reader.edgeRuns(found.anchor.frames, found.localSec, reach, 0) : undefined;
   if (reach > 0 && (!runs || runs.before.words.length < reach)) return unverified(serverEdgeSec);
   const local = runs?.before;
-  const agreed = local ? agreedWords(reversed(before), reversed(local.words), found.ber, reversed(local.quiet)) : 0;
+  const agreed = local ? agreedWords(reversed(before), reversed(local.words), found.ber, reversed(local.quiet), reversedMask(found.anchor.beforeQuiet)) : 0;
   return edgeFrom({
     outward: -1,
     serverEdgeSec,
@@ -168,7 +173,7 @@ async function endEdge(found: Found, blockEndSec: number, reader: EdgeReader): P
   // Fewer words than asked only where the file ends; anywhere else the edge cannot be checked.
   const atFileEnd = anchorEndSec + local.words.length * DAI_FP_HOP_SEC >= reader.fileDurationSec() - REACH_TOLERANCE_SEC;
   if (local.words.length < after.length && !atFileEnd) return unverified(serverEdgeSec);
-  const agreed = agreedWords(after, local.words, found.ber, local.quiet);
+  const agreed = agreedWords(after, local.words, found.ber, local.quiet, found.anchor.afterQuiet);
   return edgeFrom({
     outward: 1,
     serverEdgeSec,

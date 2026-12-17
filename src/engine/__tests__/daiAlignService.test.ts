@@ -8,7 +8,7 @@ import { createDaiAlignService, DAI_MAX_ATTEMPTS, DaiAlignServiceDeps, DaiLocalF
 import {
   DAI_ALIGNMENT_ROWS_KEPT,
   DaiAlignmentRecord,
-  selectAlignedDaiRows,
+  selectSettledDaiRows,
   selectDaiAlignmentRow,
   upsertDaiAlignmentRow,
   withAlignedRecords,
@@ -19,7 +19,7 @@ import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
 import { DAI_SPLICE_MARGIN_SEC } from '../playback/daiEdges';
 import { decodedWindowFrom, DecodedWindow } from '../playback/daiSearch';
 import { encodeFrames } from '../playback/daiFingerprint';
-import { alignedFileKey, resolveAlignedContentHash, resolveEpisodeAdSegments } from '../playback/smartSkip';
+import { alignedFileKey, exactMatchApplies, resolveAlignedContentHash, resolveEpisodeAdSegments } from '../playback/smartSkip';
 import { anchorsFor, buildCut, Cut, fakeDecoder, noisy, randomFrames, rng, wireAnchors } from './daiFixtures';
 
 function nodeNotesDatabase(db: DatabaseSync): NotesDatabase {
@@ -110,14 +110,16 @@ describe('Notes database: DAI alignments (schemas 10 and 11)', () => {
     assert.equal(await selectDaiAlignmentRow(db, OTHER_KEY, HASH), null);
   });
 
-  it('lists only aligned rows of this alignment version for launch, and keeps the newest rows only (review Neon F5)', async () => {
+  it('lists the settled rows (aligned, divergent) of this alignment version for launch, and keeps the newest rows only (review Neon F5; final check, Carbon F2)', async () => {
     const raw = new DatabaseSync(':memory:');
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     await upsertDaiAlignmentRow(db, record());
     await upsertDaiAlignmentRow(db, record({ episodeKey: OTHER_KEY, status: 'divergent' }));
     await upsertDaiAlignmentRow(db, record({ contentHash: HASH_2, version: DAI_ALIGN_VERSION - 1 }));
-    assert.deepEqual((await selectAlignedDaiRows(db)).map((r) => [r.episodeKey, r.contentHash]), [[KEY, HASH]]);
+    await upsertDaiAlignmentRow(db, record({ episodeKey: OTHER_KEY, contentHash: HASH_2, status: 'failed', reason: 'budget' }));
+    const settled = (await selectSettledDaiRows(db)).map((r) => [r.episodeKey, r.contentHash, r.status]).sort();
+    assert.deepEqual(settled, [[KEY, HASH, 'aligned'], [OTHER_KEY, HASH, 'divergent']].sort());
     for (let i = 0; i < DAI_ALIGNMENT_ROWS_KEPT + 5; i += 1) {
       await upsertDaiAlignmentRow(db, record({ contentHash: i.toString(16).padStart(64, '0'), updatedAt: 1_800_000_000_000 + i }));
     }
@@ -293,12 +295,15 @@ describe('DAI alignment service: once per episode and downloaded file', () => {
     s2.noteEdition(edition());
     await s2.idle();
     assert.deepEqual(h.saved.map((r) => r.status), ['divergent']);
-    assert.equal(h.applied.length, 0, 'a divergent result changes nothing');
+    // The file is known to be another cut: a sampled-hash exact match no longer answers for it
+    // (final check, Carbon F2).
+    assert.deepEqual(h.applied.map((r) => r.status), ['divergent']);
     const s3 = createDaiAlignService(h.deps);
     s3.noteFile(FILE);
     s3.noteEdition(edition());
     await s3.idle();
     assert.equal(h.saved.length, 1);
+    assert.deepEqual(h.applied.map((r) => r.status), ['divergent', 'divergent'], 'the kept verdict is applied again, without decoding');
   });
 
   it(`a run that took too long is tried again, ${DAI_MAX_ATTEMPTS} times in all`, async () => {
@@ -441,8 +446,28 @@ describe('DAI alignment: the lookup asks for anchors', () => {
 });
 
 describe('DAI alignment: Smart Skip treats an aligned result as exact for that file only', () => {
-  const empty = { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {} };
+  const empty = { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} };
   const fileKey = alignedFileKey(KEY, HASH);
+
+  it('marks a divergent file, and the newest verdict for a file stands: aligned or divergent (final check, Carbon F2)', () => {
+    const divergent = withAlignedRecords(empty, [record({ status: 'divergent', adSegments: [], possibleAdSegments: [] })]);
+    assert.deepEqual(divergent.divergentFiles, { [fileKey]: true });
+    assert.deepEqual(divergent.alignedAdSegmentsByFile, {});
+    const realigned = withAlignedRecords(divergent, [record()]);
+    assert.deepEqual(realigned.divergentFiles, {});
+    assert.deepEqual(realigned.alignedAdSegmentsByFile, { [fileKey]: record().adSegments });
+    const diverged = withAlignedRecords(realigned, [record({ status: 'divergent', adSegments: [], possibleAdSegments: [] })]);
+    assert.deepEqual([diverged.alignedAdSegmentsByFile, diverged.alignedPossibleAdSegmentsByFile, diverged.divergentFiles], [{}, {}, { [fileKey]: true }]);
+    // A failure proves nothing: the verdict before it stands.
+    assert.deepEqual(withAlignedRecords(realigned, [record({ status: 'failed', reason: 'budget' })]), realigned);
+  });
+
+  it('lets a sampled-hash exact match answer only for a file neither aligned nor found to be another cut (final check, Carbon F2)', () => {
+    assert.equal(exactMatchApplies({ hasExact: true, aligned: false, divergent: false }), true);
+    assert.equal(exactMatchApplies({ hasExact: true, aligned: true, divergent: false }), false, 'aligned times win');
+    assert.equal(exactMatchApplies({ hasExact: true, aligned: false, divergent: true }), false, 'two cuts can share the sampled bytes');
+    assert.equal(exactMatchApplies({ hasExact: false, aligned: false, divergent: false }), false);
+  });
 
   it("puts aligned times under the file's content hash, apart from the server's exact matches, in one pass (review Astra F18)", () => {
     const maps = withAlignedRecords(empty, [

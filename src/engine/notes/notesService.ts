@@ -1122,11 +1122,13 @@ export interface PineNotesStoreState {
   /** O(1) map of `episodeKey -> 64-hex audioHash` resolved on download or playback start. */
   episodeAudioHashByKey: Record<string, string>;
   /**
-   * DAI-aligned downloads' ad times (ADR-047) by file content hash (SHA-256 of every byte), apart
+   * DAI-aligned downloads' ad times (ADR-049) by file content hash (SHA-256 of every byte), apart
    * from the server's exact matches: used only while the downloaded file of that hash plays.
    */
   alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
   alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+  /** Downloads (`alignedFileKey`) found to be another cut: no sampled-hash exact match answers for them. */
+  divergentFiles: Record<string, true>;
   /** `episodeId -> content hash` of its downloaded file, found again at each play and download. */
   episodeContentHashById: Record<string, DownloadContentHash>;
   /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
@@ -1458,7 +1460,7 @@ function recordAdLookupMiss(key: string): void {
 
 /**
  * An episode's lookups are no longer misses: its final came another way (a paid note), and the
- * next lookup brings it with its anchors for a downloaded file (DAI alignment, ADR-047).
+ * next lookup brings it with its anchors for a downloaded file (DAI alignment, ADR-049).
  */
 function clearAdLookupMisses(episodeKey: string): void {
   for (const key of [...adLookupMissTimestampByKey.keys()]) {
@@ -1553,7 +1555,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     return computeLocalFileAudioHash(input.localFilePath);
   };
 
-  // DAI alignment (ADR-047): an episode final's anchors meet the downloaded file a lookup hashed.
+  // DAI alignment (ADR-049): an episode final's anchors meet the downloaded file a lookup hashed.
   const daiAlign = createDaiAlignStore(get, (patch) => set(patch));
   const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor, daiAlign.onEpisodeFinal);
 
@@ -1582,7 +1584,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
    */
   const takeLookupAnswer = async (
     res: AdTimestampsLookupResult,
-    ctx: { episodeKey: string; audioHash?: string; attemptKey: string; episodeId?: string }
+    ctx: { episodeKey: string; audioHash?: string; attemptKey: string; episodeId?: string; includeAnchors?: boolean }
   ): Promise<{ hit: boolean; adSegments: NoteAdSegment[] }> => {
     const reading = classifyLookup(ctx.episodeKey, res, ctx.audioHash);
     const { update } = reading;
@@ -1592,8 +1594,11 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       return { hit: true, adSegments };
     }
     // An exact match is final and fits this file alone (`lookupUpdate` gives a partial no hash).
+    // Its sampled bytes may be another cut's: a download is aligned to the episode's anchors all
+    // the same (final check, Carbon F2).
     if (update?.audioHash) {
       adLookupMissTimestampByKey.delete(ctx.attemptKey);
+      if (ctx.includeAnchors) adTimes.service.fetchAnchorsOnce(ctx.episodeKey);
       return { hit: true, adSegments: await adTimes.put(update, res.updatedAt) };
     }
     if (reading.job === 'unavailable') adTimes.service.hold(ctx.episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
@@ -1891,6 +1896,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     episodeAudioHashByKey: {},
     alignedAdSegmentsByFile: {},
     alignedPossibleAdSegmentsByFile: {},
+    divergentFiles: {},
     episodeContentHashById: {},
     adSegmentsByKey: {},
     possibleAdSegmentsByKey: {},
@@ -1946,7 +1952,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             })),
             // Kept alignments of downloaded files, before the store counts as ready (no
             // alignment runs at launch): a play right after launch finds them.
-            NotesStorage.loadAlignedDaiAlignments().catch(() => [] as DaiAlignmentRecord[]),
+            NotesStorage.loadSettledDaiAlignments().catch(() => [] as DaiAlignmentRecord[]),
           ]);
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
           const archivedCache = itemsForWallet(storedArchive, wallet.creditKey);
@@ -2582,7 +2588,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
 
       const state = get();
-      // Authoritative exact DAI audioHash cache hit (even `[]` for verified ad-free cut!)
+      // Authoritative exact DAI audioHash cache hit (even `[]` for verified ad-free cut!), with
+      // the episode's anchors for a download all the same (final check, Carbon F2).
       if (
         resolvedAudioHash &&
         Object.prototype.hasOwnProperty.call(
@@ -2590,6 +2597,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           resolvedAudioHash
         )
       ) {
+        if (hashedFile && !isPrivate) adTimes.service.fetchAnchorsOnce(episodeKey);
         return state.exactAdSegmentsByAudioHash[resolvedAudioHash];
       }
 
@@ -2620,6 +2628,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           audioHash: resolvedAudioHash,
           attemptKey,
           episodeId: input.episodeId,
+          includeAnchors: hashedFile,
         });
         if (taken.hit) return taken.adSegments;
       } catch {
@@ -2704,6 +2713,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         ) {
           hit = true;
           adSegments = get().exactAdSegmentsByAudioHash[resolvedAudioHash];
+          if (hashedFile) adTimes.service.fetchAnchorsOnce(episodeKey);
         } else if (!adLookupInFlight.has(attemptKey)) {
           adLookupInFlight.add(attemptKey);
           try {
@@ -2717,6 +2727,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               audioHash: resolvedAudioHash,
               attemptKey,
               episodeId: input.episodeId,
+              includeAnchors: hashedFile,
             }));
           } catch {
             // Non-fatal: continue offline cleanly without poisoning miss cache

@@ -1,5 +1,5 @@
 /**
- * The notes store's side of DAI alignment (ADR-047): the real decoder, hashing, storage, clock and
+ * The notes store's side of DAI alignment (ADR-049): the real decoder, hashing, storage, clock and
  * app state for `createDaiAlignService`, and the one way aligned ad times enter the player's maps.
  * Aligned times are kept by the file's content hash (SHA-256 of every byte), apart from the
  * server's exact matches, and the player uses them only while the download whose content hash was

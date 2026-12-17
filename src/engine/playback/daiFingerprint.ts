@@ -1,6 +1,6 @@
 /**
  * `dai-fp-v1`: the audio fingerprint the server stores at the edges of each content block of its
- * cut, and that the phone finds again in its own download (ADR-047). Pure, so Node tests, the
+ * cut, and that the phone finds again in its own download (ADR-049). Pure, so Node tests, the
  * eval script and the app share one definition; the native decoders (`modules/spruce-audio-align`)
  * compute the same frames on the device.
  *

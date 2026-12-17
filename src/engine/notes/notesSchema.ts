@@ -113,7 +113,7 @@ const CREDIT_TOPUPS_TABLE_SQL = `
 `;
 
 /**
- * One DAI alignment per downloaded file of an episode (`daiAlignmentRows.ts`, ADR-047): run once
+ * One DAI alignment per downloaded file of an episode (`daiAlignmentRows.ts`, ADR-049): run once
  * per episode key and file content hash (SHA-256 of every byte), against the anchors named by
  * `anchors_id`.
  */

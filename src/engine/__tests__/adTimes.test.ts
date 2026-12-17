@@ -853,6 +853,24 @@ describe('the ad times service', () => {
     assert.equal(h.applied.at(-1)?.daiAnchors?.id, anchors.id);
   });
 
+  it('brings the anchors for an exact match once a session, and again after a lookup that failed (final check, Carbon F2)', async () => {
+    const anchors = parseDaiAnchors(wireAnchors({ frames: randomFrames(5000, rng(4)), blocks: [{ startSec: 30, endSec: 300 }] }))!;
+    const final = { hit: true, matchType: 'episodeKey', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320, daiAnchors: anchors } as AdTimestampsLookupResult;
+    const h = serviceHarness({ lookups: [new Error('offline') as never, final] });
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    h.service.fetchAnchorsOnce(KEY);
+    h.service.fetchAnchorsOnce(KEY);
+    await settle();
+    assert.equal(h.lookups.length, 1, 'one lookup at a time');
+    h.service.fetchAnchorsOnce(KEY);
+    await settle();
+    assert.equal(h.lookups.length, 2, 'asked again after a failure');
+    assert.equal(h.applied.at(-1)?.daiAnchors?.id, anchors.id);
+    h.service.fetchAnchorsOnce(KEY);
+    await settle();
+    assert.equal(h.lookups.length, 2, 'once a session after it answered');
+  });
+
   it('sends nothing with Smart Skip off, for a private feed, imported media, or ad times on the device', async () => {
     const h = serviceHarness();
     await h.service.ask(publicEpisode({ smartSkipMode: 'off' }));
@@ -1325,10 +1343,17 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
     assert.equal(bindingSrc.includes('queueEpisodeIds'), false);
   });
 
+  it('lets a sampled-hash exact match answer only for a file neither aligned nor found to be another cut (final check, Carbon F2)', () => {
+    const skip = between(storeSrc, 'const getSmartSkipSegmentsForEpisode = (', 'smartSkipCacheKey = cacheKey;');
+    const exact = between(skip, 'const hasExactAudioMatch = ', ';\n');
+    assert.ok(exact.includes('exactMatchApplies({'), exact);
+    assert.ok(exact.includes('divergent: Boolean(alignedKey && notesState.divergentFiles[alignedKey])'), exact);
+  });
+
   it("polls the job by its episode key alone: a free job's ad times are never an exact match", () => {
     const bindingSrc = fs.readFileSync(path.join(root, 'src/engine/notes/adTimesStore.ts'), 'utf8');
     const lookup = between(bindingSrc, 'lookup: async (episodeKey) =>', '\n');
-    // With the anchors its final carries for a downloaded file (DAI alignment, ADR-047).
+    // With the anchors its final carries for a downloaded file (DAI alignment, ADR-049).
     assert.ok(lookup.includes('lookupAdTimestampsApi({ episodeKey, includeAnchors: true })'));
     assert.equal(lookup.includes('audioHash'), false);
   });

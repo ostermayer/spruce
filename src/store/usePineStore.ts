@@ -292,6 +292,7 @@ import {
   isSmartSkipSegmentDismissed,
   resolveEpisodeAdSegments,
   alignedFileKey,
+  exactMatchApplies,
   resolveAlignedAdSegments,
   resolveAlignedContentHash,
   resolveExactAudioHash,
@@ -2934,9 +2935,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       get().playback.currentEpisodeId === episode.id
         ? activeSourceLocalGen !== 0 && activeSourceLocalGen === activePlaybackGen
         : episode.downloadStatus === 'downloaded';
-    // A DAI-aligned download's times (ADR-047): for this episode and the file whose content hash
+    // A DAI-aligned download's times (ADR-049): for this episode and the file whose content hash
     // was found for this download. They win over a sampled-hash exact match, which two cuts of one
-    // size can share (review round 2, DeepSeek F1).
+    // size can share (review round 2, DeepSeek F1); a download found to be another cut gets no
+    // exact match either (final check, Carbon F2).
     const contentHash = resolveAlignedContentHash({
       noted: notesState.episodeContentHashById[episode.id],
       downloadedAt: episode.downloadedAt,
@@ -2951,14 +2953,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       hashByEpisodeKey: notesState.episodeAudioHashByKey[epKey],
       playingLocalFile,
     });
-    const hasExactAudioMatch = Boolean(
-      !alignedAdSegs &&
-        resolvedAudioHash &&
-        Object.prototype.hasOwnProperty.call(
-          notesState.exactAdSegmentsByAudioHash,
-          resolvedAudioHash
-        )
-    );
+    const hasExactAudioMatch = exactMatchApplies({
+      hasExact: Boolean(resolvedAudioHash && Object.prototype.hasOwnProperty.call(notesState.exactAdSegmentsByAudioHash, resolvedAudioHash)),
+      aligned: Boolean(alignedAdSegs),
+      divergent: Boolean(alignedKey && notesState.divergentFiles[alignedKey]),
+    });
     const exactAdSegs = hasExactAudioMatch
       ? notesState.exactAdSegmentsByAudioHash[resolvedAudioHash!]
       : undefined;

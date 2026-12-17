@@ -121,10 +121,9 @@ object AudioWindowDecoder {
     var startTime = checkpointUs.toDouble()
     while (true) {
       val frame = Mp3FrameIndex.nextFrame(reader, offset, synced = true, stop = stop) ?: break
-      val frameUs = frame.samples * US_PER_SEC / frame.sampleRate
-      if (startTime + frameUs > fromUs) break
+      if (startTime + frame.durationUs > fromUs) break
       offset = frame.offset + frame.length
-      startTime += frameUs
+      startTime += frame.durationUs
     }
     return object : Input {
       private var at = offset
@@ -134,22 +133,16 @@ object AudioWindowDecoder {
       override fun next(buffer: ByteBuffer): Pair<Int, Long>? {
         buffer.clear()
         val firstTimeUs = time.toLong()
-        var frames = 0
-        while (frames < MP3_FRAMES_PER_BUFFER && time <= untilUs) {
-          // Checkpoints and each frame's end are frame starts: walked as the index walked them.
-          val frame = Mp3FrameIndex.nextFrame(reader, at, synced = true, stop = stop) ?: break
-          if (frame.length > buffer.remaining()) break
+        // Checkpoints and each frame's end are frame starts: walked as the index walked them.
+        for (frame in Mp3FrameIndex.batch(reader, at, time, untilUs, MP3_FRAMES_PER_BUFFER, buffer.remaining(), stop)) {
           if (bytes.size < frame.length) bytes = ByteArray(frame.length)
           val read = reader.read(frame.offset, bytes, frame.length)
           if (read <= 0) break
           buffer.put(bytes, 0, read)
           at = frame.offset + frame.length
-          time += frame.samples * US_PER_SEC / frame.sampleRate
-          frames++
-          // A stitched file may change rate: a new rate starts its own buffer.
-          if (Mp3FrameIndex.nextFrame(reader, at, synced = true)?.sampleRate?.let { it != frame.sampleRate } == true) break
+          time += frame.durationUs
         }
-        return if (frames == 0) null else buffer.position() to firstTimeUs
+        return if (buffer.position() == 0) null else buffer.position() to firstTimeUs
       }
     }
   }

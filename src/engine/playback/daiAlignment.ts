@@ -1,5 +1,5 @@
 /**
- * DAI alignment (ADR-047): finds the server cut's content blocks in the listener's downloaded
+ * DAI alignment (ADR-049): finds the server cut's content blocks in the listener's downloaded
  * file by their anchors, and calls inserted ads what lies between them. Pure: the decoder and
  * the clock are injected (`daiSearch.ts`), so Node tests run every rule on a fake decoder.
  *

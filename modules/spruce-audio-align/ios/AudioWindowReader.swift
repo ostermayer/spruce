@@ -177,6 +177,15 @@ final class AudioWindowReader: @unchecked Sendable {
     )
   }
 
+  /// The samples to drop from a buffer stamped `ptsSec` so the window starts at `start`, and the
+  /// time of the first one kept. Rounded up, so a window never dates before `start`: 44.1 kHz
+  /// priming is no whole number of 8 kHz samples, and rounding to nearest dated a file's first
+  /// window just before 0, which the search refuses (final check, Neon F1).
+  static func trimmed(start: Double, ptsSec: Double, count: Int) -> (drop: Int, firstSec: Double) {
+    let drop = min(count, max(0, Int(((start - ptsSec) * sampleRate).rounded(.up))))
+    return (drop, max(start, ptsSec + Double(drop) / sampleRate))
+  }
+
   /// Streams the window's PCM into every phase's DSP; returns the time of its first sample.
   private func decode(
     track: AVAssetTrack,
@@ -213,10 +222,10 @@ final class AudioWindowReader: @unchecked Sendable {
       if firstSec == nil {
         let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
         guard pts.isNumeric else { continue }
-        let ptsSec = CMTimeGetSeconds(pts)
-        drop = min(count, max(0, Int(((start - ptsSec) * Self.sampleRate).rounded())))
+        let trim = Self.trimmed(start: start, ptsSec: CMTimeGetSeconds(pts), count: count)
+        drop = trim.drop
         if drop == count { continue }
-        firstSec = ptsSec + Double(drop) / Self.sampleRate
+        firstSec = trim.firstSec
       }
       if scratch.count < count { scratch = [Float](repeating: 0, count: count) }
       // Copied out: a block buffer need not be contiguous.

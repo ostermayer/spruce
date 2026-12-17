@@ -2,7 +2,7 @@ import { Platform } from 'react-native';
 import { requireOptionalNativeModule } from 'expo-modules-core';
 
 /**
- * One decoded window of a downloaded file: `dai-fp-v1` descriptors (ADR-047) at each phase. In
+ * One decoded window of a downloaded file: `dai-fp-v1` descriptors (ADR-049) at each phase. In
  * phase p of P, descriptor k sits at `startSec + (k + p / P) * 0.064` s in the file; each phase is
  * the descriptors' little-endian uint16 base64, the same form as the server's anchors.
  */

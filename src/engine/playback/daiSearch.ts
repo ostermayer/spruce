@@ -1,6 +1,6 @@
 /**
  * Finds anchors in the listener's file one search window at a time, decoding only what a search
- * needs (ADR-047): the file is read in tiles through the native decoder, each tile once per run.
+ * needs (ADR-049): the file is read in tiles through the native decoder, each tile once per run.
  * A search reads its whole window before it decides (review: a match accepted at the first tile
  * missed an equally good place in a later one, which the margin rule must see), but for a block's
  * start anchor (`firstPlace`): it may stop at the first acceptable place once every place before it

@@ -1,5 +1,5 @@
 /**
- * DAI alignment's skip rule, splices and evidence (ADR-047, review round 1): an auto-skip only
+ * DAI alignment's skip rule, splices and evidence (ADR-049, review round 1): an auto-skip only
  * where the server's cut had an ad slot and both edges are sure; the Skip Ad button where the
  * server had none, an edge is in doubt or short show sits between; nothing across show that cannot
  * be placed. Each case is a synthetic cut (`daiFixtures.ts`).
@@ -266,7 +266,7 @@ describe('DAI anchors: edge words on the wire', () => {
     assert.equal(tamper((a) => (a[0].before = encodeFrames(new Uint16Array(236)))), null, '236 words');
     assert.equal(tamper((a) => (a[role(a, 'end')].before = a[0].before)), null, 'before on an end anchor');
     assert.equal(tamper((a) => (a[role(a, 'mid')].after = a[role(a, 'end')].after)), null, 'after on a checkpoint');
-    assert.ok(tamper((a) => delete a[0].before), 'edge words are optional (an older server)');
+    assert.ok(tamper((a) => delete a[0].before && delete a[0].beforeQuiet), 'edge words are optional (an older server)');
     // Base64 whose unused bits are set decodes to the same words but is not what the server writes.
     assert.equal(tamper((a) => (a[0].before = 'AAB=')), null);
   });
@@ -359,6 +359,42 @@ describe('DAI review round 2: never skip show at edges', () => {
     const mid = r.adSegments.find((ad) => overlaps(ad, { startSec: silenceEnd, endSec: localBlock(listener, B).startSec }));
     assert.ok(mid, `the break is still an auto-skip: ${JSON.stringify(r)}`);
     assert.ok(mid.startSec >= silenceEnd, `${mid.startSec} after the silence ${silenceEnd}`);
+  });
+
+  it('silence on the listener’s side only never stands in for the server’s show: the edge is in doubt (final check, Carbon F1)', async () => {
+    // The server's block A opens with speech. The listener's cut plays its first 0.8 s, then a
+    // 32 s ad that ends in 1.35 s of master silence, then the rest of A: the silence lies where the
+    // server has show, so it must not join the agreement and make the pre-roll's edge sure.
+    const server = serverOf([{ adSec: 32 }, { block: A }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }]);
+    const listener = listenerOf([{ block: A, toSec: 0.832 }, { adSec: 30.656 }, { quietSec: 1.344 }, { block: A, fromSec: 0.832 }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }], 69);
+    const r = aligned((await run(server, listener)).result);
+    const openingShow = { startSec: 0, endSec: 0.832 };
+    assertNoneOver(r.adSegments, openingShow, 'auto-skip');
+    assert.ok(r.possibleAdSegments.some((ad) => ad.startSec < 1 && ad.endSec > 30), `the pre-roll is the Skip Ad button: ${JSON.stringify(r)}`);
+  });
+
+  it('the same at an end edge: an ad that opens in silence 0.8 s before the server’s edge never takes the show after it (final check, Carbon F1)', async () => {
+    const server = serverOf([{ adSec: 30 }, { block: A }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }]);
+    const aSec = SHOW[A].length * DAI_FP_HOP_SEC;
+    const listener = listenerOf([{ adSec: 30 }, { block: A, toSec: aSec - 0.832 }, { quietSec: 1.344 }, { adSec: 38.656 }, { block: A, fromSec: aSec - 0.832 }, { adSec: 40 }, { block: B }, { adSec: 30 }, { block: C }], 70);
+    const r = aligned((await run(server, listener)).result);
+    const tail = localBlock(listener, A);
+    assert.ok(tail.endSec - tail.startSec < 1, 'the listener’s last 0.8 s of A, between two ads');
+    assertNoneOver(r.adSegments, tail, 'auto-skip');
+  });
+
+  it('agreedWords: a listener-quiet word counts as it reads unless the server’s word is quiet too (final check, Carbon F1)', () => {
+    const next = rng(6);
+    const server = randomFrames(40, next);
+    // 10 agreeing words, then 20 of the listener's silence (noise) over the server's show.
+    const local = Uint16Array.from({ length: 40 }, (_, i) => (i < 10 ? server[i] : Math.floor(next() * 65536)));
+    const listenerQuiet = Uint8Array.from({ length: 40 }, (_, i) => (i >= 10 && i < 30 ? 1 : 0));
+    assert.ok(agreedWords(server, local, 0.1, listenerQuiet, new Uint8Array(40)) <= 10 + 1, 'the server has show there: no agreement');
+    assert.ok(agreedWords(server, local, 0.1, listenerQuiet) <= 10 + 1, 'no server mask: no word is neutral');
+    // Quiet in both cuts: neutral, and the two words past a quiet stretch with it (they straddle it).
+    const both = agreedWords(server, local, 0.1, listenerQuiet, listenerQuiet);
+    assert.ok(both >= 30 && both <= 32, `quiet in both cuts: neutral (${both})`);
+    assert.ok(agreedWords(server, local, 0.1, new Uint8Array(40), listenerQuiet) <= 10 + 1, 'the server quiet, the listener not: no agreement');
   });
 
   it('the same ad as the server’s next to the show: the far end of the edge words with half a second, not 2 s (gate)', async () => {

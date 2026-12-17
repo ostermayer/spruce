@@ -680,7 +680,7 @@ export interface DownloadContentHash {
 }
 
 /**
- * A DAI-aligned download's ad times (ADR-047) are kept by its file's content hash: they apply only
+ * A DAI-aligned download's ad times (ADR-049) are kept by its file's content hash: they apply only
  * while that very download plays (the hash was found for it, not for one it replaced), never a stream.
  */
 export function resolveAlignedContentHash(params: {
@@ -697,7 +697,9 @@ export function resolveAlignedContentHash(params: {
  * own timeline, never moved by the alignment, so on an aligned download they offer the Skip Ad
  * button only: alignment finding no ad never proves the file ad-free (review round 1, Astra F16),
  * and a chapter never auto-skips over show the alignment placed (review round 2, Carbon F1, Astra
- * F7). Where the alignment's button and a chapter overlap, the button stays a button.
+ * F7). A chapter the alignment's spans touch is dropped: joined to the alignment's button it would
+ * widen it, and past an auto-skip it would offer a button over the show the skip lands on (final
+ * check, Carbon F4).
  */
 export function resolveAlignedAdSegments(params: {
   adSegments: SmartSkipRawSegment[];
@@ -706,11 +708,28 @@ export function resolveAlignedAdSegments(params: {
   durationSec: number;
   chapterEndSec?: number;
 }): ResolvedEpisodeAdSegments {
+  const aligned = [...params.adSegments, ...(params.possibleAdSegments ?? [])];
+  const chapters = chapterButtons(params.chapters, params.chapterEndSec ?? params.durationSec).filter(
+    (chapter) => !aligned.some((span) => wouldJoin(chapter, span))
+  );
   return resolveEpisodeAdSegments({
     aiSegments: params.adSegments.length > 0 ? params.adSegments : undefined,
-    possibleAiSegments: [...(params.possibleAdSegments ?? []), ...chapterButtons(params.chapters, params.chapterEndSec ?? params.durationSec)],
+    possibleAiSegments: [...(params.possibleAdSegments ?? []), ...chapters],
     durationSec: params.durationSec,
   });
+}
+
+/** Two spans that overlap, or lie close enough for the merge to join them. */
+const wouldJoin = (a: SmartSkipRawSegment, b: SmartSkipRawSegment) =>
+  a.startSec <= b.endSec + AD_MERGE_GAP_SEC && b.startSec <= a.endSec + AD_MERGE_GAP_SEC;
+
+/**
+ * Whether a sampled-hash exact match answers for the playing file: never when the file was aligned
+ * (its own times win) or found to be another cut (two cuts of one size can share the sampled
+ * bytes; final check, Carbon F2).
+ */
+export function exactMatchApplies(params: { hasExact: boolean; aligned: boolean; divergent: boolean }): boolean {
+  return params.hasExact && !params.aligned && !params.divergent;
 }
 
 /** Sponsor chapters as Skip Ad buttons only: for a file whose ads do not follow the publisher's timeline. */

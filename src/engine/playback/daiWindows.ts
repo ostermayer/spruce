@@ -1,5 +1,5 @@
 /**
- * Decoded windows of the listener's file (ADR-047): what the native decoder returns for one window
+ * Decoded windows of the listener's file (ADR-049): what the native decoder returns for one window
  * and how the search reads words out of the windows a run has decoded. Pure.
  */
 

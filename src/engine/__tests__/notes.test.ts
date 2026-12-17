@@ -5991,7 +5991,7 @@ describe('free ad times for every download: the notes store (phase B)', () => {
   });
 });
 
-describe('DAI alignment: the notes store (ADR-047)', () => {
+describe('DAI alignment: the notes store (ADR-049)', () => {
   type DaiState = {
     initializeNotes: () => Promise<void>;
     exactAdSegmentsByAudioHash: Record<string, NoteAdSegment[]>;
@@ -6151,6 +6151,55 @@ describe('DAI alignment: the notes store (ADR-047)', () => {
       t.done();
     }
   });
+
+  // Final check, Carbon F2: two cuts of one size can share the sampled bytes, so a sampled-hash
+  // exact answer never stands in for the download's alignment.
+  const exactBody = { hit: true, matchType: 'audioHash', durationSec: server.durationSec, adSegments: [{ startSec: 600, endSec: 660, confidence: 0.9 }] };
+  const exactOrFinal = (_url: string, body: Record<string, unknown>) => (body.audioHash ? exactBody : finalBody);
+
+  it('an exact answer for a download brings the episode’s anchors too, and the download is aligned (final check, Carbon F2)', async () => {
+    const t = setUp(exactOrFinal);
+    try {
+      await t.state().initializeNotes();
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      assert.ok(t.lookups[0]?.audioHash, 'the download’s own lookup');
+      const contentHash = sha256(t.filePath);
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]));
+      const anchorsAsk = t.lookups[1];
+      assert.deepEqual([anchorsAsk?.episodeKey, anchorsAsk?.audioHash, anchorsAsk?.includeAnchors], [sample.episodeKey, undefined, true], 'the episode key alone, for its anchors');
+      assert.ok(Object.keys(t.state().exactAdSegmentsByAudioHash).length > 0, 'the exact answer is kept');
+    } finally {
+      t.done();
+    }
+  });
+
+  for (const entry of ['play', 'download'] as const) {
+    it(`an exact match already held still brings the anchors at ${entry}, once a session (final check, Carbon F2)`, async () => {
+      let answer: (url: string, body: Record<string, unknown>) => unknown = () => ({ hit: false });
+      const t = setUp((url, body) => answer(url, body));
+      try {
+        await t.state().initializeNotes();
+        await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+        answer = exactOrFinal;
+        const sampled = t.state().episodeAudioHashById.local_ep_1;
+        assert.ok(sampled);
+        const store = t.h.notesService.usePineNotesStore;
+        store.setState({ exactAdSegmentsByAudioHash: { [sampled]: exactBody.adSegments.map((a) => ({ ...a, source: 'ai' as const })) } } as never);
+        const asked = t.lookups.length;
+        const trigger = () =>
+          entry === 'play'
+            ? t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri })
+            : t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+        await trigger();
+        await until(() => Boolean(t.state().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, sha256(t.filePath))]));
+        assert.deepEqual(t.lookups.slice(asked).map((l) => [l.episodeKey, l.audioHash, l.includeAnchors]), [[sample.episodeKey, undefined, true]]);
+        await trigger();
+        assert.equal(t.lookups.length, asked + 1, 'once a session');
+      } finally {
+        t.done();
+      }
+    });
+  }
 
   it('a finished paid note lifts the lookup miss, so the next play brings its anchors (review Carbon F8)', async () => {
     let answer: unknown = { hit: false };

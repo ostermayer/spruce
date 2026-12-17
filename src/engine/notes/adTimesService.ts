@@ -64,6 +64,11 @@ export interface AdTimesService {
   watch(episodeKey: string, episodeId: string, retryAfterSec?: number): void;
   /** A lookup elsewhere said no job will run now: no ask until the reason's time. */
   hold(episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number): void;
+  /**
+   * The episode final's anchors for a download a sampled-hash exact match answered: one lookup a
+   * session, so the download is aligned all the same (final check, Carbon F2).
+   */
+  fetchAnchorsOnce(episodeKey: string): void;
   /** Whether the server runs a job for the episode, as far as this device knows. */
   isPending(episodeKey: string): boolean;
   isPolling(episodeKey: string): boolean;
@@ -97,6 +102,8 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const notBeforeMs = new Map<string, number>();
   /** Keys looked at once after their poll window passed (a resume does it once). */
   const rechecked = new Set<string>();
+  /** Keys whose anchors were fetched this session for an exact match (`fetchAnchorsOnce`). */
+  const anchorsFetched = new Set<string>();
   let holdAllUntilMs = 0;
 
   const waitFor = (episodeKey: string, retryAfterSec?: number): number | undefined => {
@@ -192,14 +199,25 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (answer.status === 'ready') void fetchAnchors(episodeKey);
   };
 
-  /** The episode final's anchors, from one lookup; nothing else of its answer is taken. */
-  const fetchAnchors = async (episodeKey: string) => {
+  /** The episode final's anchors, from one lookup; nothing else of its answer is taken. False when it failed. */
+  const fetchAnchors = async (episodeKey: string): Promise<boolean> => {
     try {
       const reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
       if (reading.job === 'final' && reading.update?.daiAnchors) deps.apply(reading.update);
+      return true;
     } catch {
       // The download keeps the 1.0.3 rule until its next lookup.
+      return false;
     }
+  };
+
+  const fetchAnchorsOnce = (episodeKey: string) => {
+    if (anchorsFetched.has(episodeKey)) return;
+    anchorsFetched.add(episodeKey);
+    void fetchAnchors(episodeKey).then((fetched) => {
+      // A failed lookup is asked again at the next play.
+      if (!fetched) anchorsFetched.delete(episodeKey);
+    });
   };
 
   /**
@@ -272,6 +290,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
   return {
     ask,
+    fetchAnchorsOnce,
 
     watch(episodeKey, episodeId, retryAfterSec) {
       remember(episodeKey, episodeId);

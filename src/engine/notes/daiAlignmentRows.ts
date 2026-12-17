@@ -1,5 +1,5 @@
 /**
- * `dai_alignments` rows (ADR-047): the result of aligning one downloaded file of an episode to
+ * `dai_alignments` rows (ADR-049): the result of aligning one downloaded file of an episode to
  * the server cut's anchors, kept so it runs once per episode key and file content hash. Pure over
  * `NotesDatabase`, so it runs in Node tests; `notesStorage.ts` adds the write queue.
  */
@@ -130,10 +130,13 @@ export async function selectDaiAlignmentRow(
   return row ? toRecord(row) : null;
 }
 
-/** Every aligned file's ad times of this alignment version, for the player's maps at launch. */
-export async function selectAlignedDaiRows(db: NotesDatabase): Promise<DaiAlignmentRecord[]> {
+/**
+ * Every settled verdict of this alignment version (aligned files' ad times, and files found to be
+ * another cut), for the player's maps at launch. A failure proves nothing and is not listed.
+ */
+export async function selectSettledDaiRows(db: NotesDatabase): Promise<DaiAlignmentRecord[]> {
   const rows = await db.getAllAsync<StoredRow>(
-    `SELECT ${COLUMNS} FROM dai_alignments WHERE status = 'aligned' AND version = ?`,
+    `SELECT ${COLUMNS} FROM dai_alignments WHERE status IN ('aligned', 'divergent') AND version = ?`,
     [DAI_ALIGN_VERSION]
   );
   return rows.map(toRecord).filter((r): r is DaiAlignmentRecord => r !== null);
@@ -142,21 +145,35 @@ export async function selectAlignedDaiRows(db: NotesDatabase): Promise<DaiAlignm
 /**
  * The player's maps of aligned ad times by episode and file (`alignedFileKey`), as the rows are
  * kept: two episodes can share one file with different cuts' ads (review round 2, Astra F13).
+ * `divergentFiles`: files found to be another cut than the server's, where a sampled-hash exact
+ * match must not answer (two cuts of one size can share the sampled bytes; final check, Carbon F2).
  */
 export interface AlignedAdTimes {
   alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
   alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+  divergentFiles: Record<string, true>;
 }
 
-/** The maps with these aligned records added, built in one pass (no copy per record). */
+/**
+ * The maps with these verdicts applied, in one pass (no copy per record): a file's newest verdict
+ * stands, aligned or divergent; a failure proves nothing and changes nothing.
+ */
 export function withAlignedRecords(maps: AlignedAdTimes, records: readonly DaiAlignmentRecord[]): AlignedAdTimes {
   const ads = { ...maps.alignedAdSegmentsByFile };
   const possible = { ...maps.alignedPossibleAdSegmentsByFile };
+  const divergent = { ...maps.divergentFiles };
   for (const r of records) {
-    if (r.status !== 'aligned' || r.version !== DAI_ALIGN_VERSION) continue;
+    if (r.status === 'failed' || r.version !== DAI_ALIGN_VERSION) continue;
     const key = alignedFileKey(r.episodeKey, r.contentHash);
-    ads[key] = r.adSegments;
-    possible[key] = r.possibleAdSegments;
+    if (r.status === 'aligned') {
+      ads[key] = r.adSegments;
+      possible[key] = r.possibleAdSegments;
+      delete divergent[key];
+    } else {
+      delete ads[key];
+      delete possible[key];
+      divergent[key] = true;
+    }
   }
-  return { alignedAdSegmentsByFile: ads, alignedPossibleAdSegmentsByFile: possible };
+  return { alignedAdSegmentsByFile: ads, alignedPossibleAdSegmentsByFile: possible, divergentFiles: divergent };
 }

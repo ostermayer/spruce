@@ -27,7 +27,7 @@ private fun codeOf(cause: Throwable?): String = when ((cause as? AudioWindowDeco
 }
 
 /**
- * DAI alignment's decoder (ADR-047): the `dai-fp-v1` descriptors of one window of a downloaded
+ * DAI alignment's decoder (ADR-049): the `dai-fp-v1` descriptors of one window of a downloaded
  * file, and the file's content hash. One background-priority thread works, one call at a time,
  * off the JS thread; `cancelAll` stops the call in flight (a generation it checks as it goes).
  */

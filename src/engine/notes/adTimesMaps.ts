@@ -33,7 +33,7 @@ export interface AdTimesUpdate {
   /** The length the server measured on its cut (the 1.0.3 length rule). */
   durationSec?: number;
   partial: boolean;
-  /** The server cut's anchors, with an episode's final only (DAI alignment, ADR-047). */
+  /** The server cut's anchors, with an episode's final only (DAI alignment, ADR-049). */
   daiAnchors?: DaiAnchors;
 }
 

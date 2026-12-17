@@ -1,5 +1,5 @@
 /**
- * DAI alignment's search and budgets (ADR-047, review round 1): a rival anywhere in an end,
+ * DAI alignment's search and budgets (ADR-049, review round 1): a rival anywhere in an end,
  * `both` or checkpoint anchor's window counts; a start anchor may settle at its first place, which
  * can only shorten the ad before it; the margin sees every place within reach; each decode is
  * charged whole, gets the time left as its deadline and is abandoned past it; nothing is kept from
@@ -204,6 +204,45 @@ describe("Smart Skip on an aligned file (the player's side)", () => {
       durationSec: 600,
     });
     assert.deepEqual(resolved.autoSkip, []);
+  });
+
+  // Final check, Carbon F4: the chapter is on the publisher's clock (pre-roll 60 s), the listener's
+  // pre-roll is 30 s, so the chapter sits 30 s late over the first 30 s of the next block.
+  const shifted: Chapter[] = [
+    { id: 'c1', startMs: 60_000, title: 'Show' },
+    { id: 'c2', startMs: 660_000, title: 'Ad Break' },
+    { id: 'c3', startMs: 720_000, title: 'Show' },
+  ];
+
+  it("never widens the alignment's button with a chapter on the publisher's clock (final check, Carbon F4)", () => {
+    const resolved = resolveAlignedAdSegments({
+      adSegments: [],
+      possibleAdSegments: [{ startSec: 631, endSec: 689, confidence: 0.6, source: 'ai' }],
+      chapters: shifted,
+      durationSec: 1290,
+    });
+    assert.deepEqual(resolved.possible.map((s) => [s.startSec, s.endSec]), [[631, 689]], JSON.stringify(resolved));
+  });
+
+  it('drops a chapter button over a region the alignment skips: no button where the skip lands (final check, Carbon F4)', () => {
+    const resolved = resolveAlignedAdSegments({
+      adSegments: [{ startSec: 630.5, endSec: 689.5, confidence: 0.95, source: 'ai' }],
+      chapters: shifted,
+      durationSec: 1290,
+    });
+    assert.deepEqual(resolved.autoSkip.map((s) => [s.startSec, s.endSec]), [[630.5, 689.5]]);
+    assert.deepEqual(resolved.possible, [], JSON.stringify(resolved));
+  });
+
+  it("keeps a chapter button the alignment's spans do not touch, and never joins it to them (final check, Carbon F4)", () => {
+    const resolved = resolveAlignedAdSegments({
+      adSegments: [{ startSec: 10, endSec: 40, confidence: 0.95, source: 'ai' }],
+      possibleAdSegments: [{ startSec: 640.3, endSec: 659.8, confidence: 0.6, source: 'ai' }],
+      chapters: [...chapters, ...shifted],
+      durationSec: 1290,
+    });
+    // 80–112 touches nothing: kept. 660–720 starts 0.2 s after the button: it would join it, so it goes.
+    assert.deepEqual(resolved.possible.map((s) => [s.startSec, s.endSec]), [[80, 112], [640.3, 659.8]], JSON.stringify(resolved));
   });
 
   it('a download known to be another cut (its length is not the server\'s): sponsor chapters are buttons there too (review round 2, Carbon F1)', () => {

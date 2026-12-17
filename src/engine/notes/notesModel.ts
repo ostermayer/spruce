@@ -475,7 +475,7 @@ export interface AdTimestampsLookupResult {
   /** The server's wait: before the next poll while pending, before the next ask when unavailable. */
   retryAfterSec?: number;
   /**
-   * The anchors of the server's cut (ADR-047), asked for with `includeAnchors`: only with an
+   * The anchors of the server's cut (ADR-049), asked for with `includeAnchors`: only with an
    * episode's final, never with a partial or an exact (audio-hash) match.
    */
   daiAnchors?: DaiAnchors;

@@ -13,6 +13,7 @@ import {
   decodeBase64,
   decodeFrames,
   encodeFrames,
+  encodeQuietMask,
   fingerprintPcm,
 } from '../playback/daiFingerprint';
 import { createWindowSearch, DAI_MAX_DECODED_SEC } from '../playback/daiSearch';
@@ -231,6 +232,33 @@ describe('daiAnchors (the lookup contract)', () => {
       [anchors[0], anchors[0], anchors[2]],
     ];
     for (const list of damaged) assert.equal(parseDaiAnchors({ ...wire, anchors: list }), null);
+  });
+
+  it('reads each edge’s quiet mask with its words, one bit a word, and nowhere else (final check, Carbon F1)', () => {
+    const anchors = wire.anchors as Record<string, unknown>[];
+    const parsed = parseDaiAnchors(wire)!;
+    const [start, , end] = parsed.anchors;
+    assert.equal(start.beforeQuiet?.length, start.before?.length);
+    assert.equal(end.afterQuiet?.length, end.after?.length);
+    const quiet = Uint8Array.from({ length: start.before!.length }, (_, j) => (j >= 10 && j < 20 ? 1 : 0));
+    const marked = parseDaiAnchors({ ...wire, anchors: [{ ...anchors[0], beforeQuiet: encodeQuietMask(quiet) }, ...anchors.slice(1)] })!;
+    assert.deepEqual([...marked.anchors[0].beforeQuiet!], [...quiet]);
+    assert.notEqual(marked.id, parsed.id, 'the mask is part of the payload');
+    // A payload without masks (a record stored before them): no word of the server's counts as quiet.
+    const { beforeQuiet: _b, ...bare } = anchors[0];
+    assert.equal(parseDaiAnchors({ ...wire, anchors: [bare, ...anchors.slice(1)] })!.anchors[0].beforeQuiet, undefined);
+    // A bit past the last word: the mask of one more word, read for its own count.
+    assert.notEqual(start.before!.length % 8, 0);
+    const stray = encodeQuietMask(Uint8Array.from({ length: start.before!.length + 1 }, (_, j) => (j === start.before!.length ? 1 : 0)));
+    const damaged = [
+      { ...anchors[0], beforeQuiet: encodeQuietMask(new Uint8Array(start.before!.length + 8)) },
+      { ...anchors[0], beforeQuiet: encodeQuietMask(new Uint8Array(start.before!.length - 8)) },
+      { ...anchors[0], beforeQuiet: stray },
+      { ...anchors[0], beforeQuiet: 7 },
+      { ...anchors[0], afterQuiet: anchors[2].afterQuiet },
+      { ...anchors[0], before: undefined },
+    ];
+    for (const anchor of damaged) assert.equal(parseDaiAnchors({ ...wire, anchors: [anchor, ...anchors.slice(1)] }), null, JSON.stringify(anchor).slice(0, 60));
   });
 
   it('names the payload: other anchors, another id', () => {

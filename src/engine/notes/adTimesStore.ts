@@ -135,7 +135,7 @@ export function createAdTimesStore(
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     request: (payload) => requestAdTimestampsApi({ payload }),
     // A free job's ad times are the episode's, never an exact match: polled by the key alone,
-    // with the anchors its final carries for a downloaded file (ADR-047).
+    // with the anchors its final carries for a downloaded file (ADR-049).
     lookup: async (episodeKey) => ({ result: await lookupAdTimestampsApi({ episodeKey, includeAnchors: true }) }),
     resolve,
     holdsFinal,

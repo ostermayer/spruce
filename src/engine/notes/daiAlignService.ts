@@ -1,5 +1,5 @@
 /**
- * Runs DAI alignment (ADR-047) once per episode key and downloaded file, when both are known: the
+ * Runs DAI alignment (ADR-049) once per episode key and downloaded file, when both are known: the
  * file (from the lookup at download end or at play) and the server's final ad times with their
  * anchors (from any lookup or poll). A file is known by its content hash (SHA-256 of every byte):
  * the lookup's sampled hash can be the same for two cuts of equal size, so results are kept, found
@@ -41,7 +41,7 @@ export interface DaiAlignServiceDeps {
   contentHash(fileUri: string): Promise<string | null>;
   load(episodeKey: string, contentHash: string): Promise<DaiAlignmentRecord | null>;
   save(record: DaiAlignmentRecord): Promise<void>;
-  /** Puts an aligned file's ad times in the player's maps. */
+  /** Puts a settled verdict in the player's maps: an aligned file's ad times, or a file found to be another cut. */
   apply(record: DaiAlignmentRecord): void;
   /** The file is still the episode's downloaded file. */
   isStillLocal(file: DaiLocalFile): boolean;
@@ -119,7 +119,7 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
     const contentHash = await deps.contentHash(file.fileUri).catch(() => null);
     if (contentHash !== file.contentHash || !deps.isStillLocal(file)) return;
     const record = recordOf(file, edition, result, stored, deps.now());
-    if (record.status === 'aligned') deps.apply(record);
+    if (record.status !== 'failed') deps.apply(record);
     if (isSettled(record, edition.anchors.id)) settled.add(`${file.episodeKey}|${file.contentHash}|${edition.anchors.id}`);
     await deps.save(record).catch(() => {});
   };
@@ -131,7 +131,7 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
     const stored = await deps.load(episodeKey, file.contentHash).catch(() => null);
     if (stored && isSettled(stored, edition.anchors.id)) {
       settled.add(`${episodeKey}|${file.contentHash}|${edition.anchors.id}`);
-      if (stored.status === 'aligned') deps.apply(stored);
+      if (stored.status !== 'failed') deps.apply(stored);
       return;
     }
     try {

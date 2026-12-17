@@ -1,6 +1,6 @@
 import ExpoModulesCore
 
-/// DAI alignment's decoder (ADR-047): the `dai-fp-v1` descriptors of one window of a downloaded
+/// DAI alignment's decoder (ADR-049): the `dai-fp-v1` descriptors of one window of a downloaded
 /// file, and the file's content hash. Decoding and hashing run off the JS and main threads at
 /// utility priority; JS runs one job at a time and can stop them (`cancelAll`).
 public final class SpruceAudioAlignModule: Module {

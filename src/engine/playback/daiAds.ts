@@ -1,5 +1,5 @@
 /**
- * DAI alignment's ads (ADR-047): how much of the server's content was found, and what lies between
+ * DAI alignment's ads (ADR-049): how much of the server's content was found, and what lies between
  * the blocks' local edges (`daiEdges.ts`). Pure.
  *
  * The skip rule (never skip show content; when in doubt, the Skip Ad button or nothing). The

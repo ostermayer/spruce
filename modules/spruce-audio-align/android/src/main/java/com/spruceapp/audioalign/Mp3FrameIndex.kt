@@ -24,8 +24,14 @@ internal class Mp3FrameIndex private constructor(
   val sampleRate: Int,
   val channels: Int
 ) {
-  /** One frame: where it is, how long, and its audio's length. */
-  class Frame(val offset: Long, val length: Int, val samples: Int, val sampleRate: Int)
+  /** One frame: where it is, how long, its audio's length and its format. */
+  class Frame(val offset: Long, val length: Int, val samples: Int, val sampleRate: Int, val channels: Int) {
+    val durationUs: Double
+      get() = samples * 1_000_000.0 / sampleRate
+
+    /** Decodes under the same output format as `other`. */
+    fun sameFormat(other: Frame): Boolean = sampleRate == other.sampleRate && channels == other.channels
+  }
 
   companion object {
     private const val CHECKPOINT_EVERY = 16
@@ -71,7 +77,8 @@ internal class Mp3FrameIndex private constructor(
       val mpeg1 = version == 3
       val bitrate = (if (mpeg1) BITRATES_V1 else BITRATES_V2)[bitrateIndex] * 1000
       val length = (if (mpeg1) 144 else 72) * bitrate / rate + ((b2 shr 1) and 1)
-      return Frame(at, length, if (mpeg1) 1152 else 576, rate)
+      val channels = if ((reader.byte(at + 3) shr 6) == 3) 1 else 2
+      return Frame(at, length, if (mpeg1) 1152 else 576, rate, channels)
     }
 
     /** A frame here whose successor follows it: not a stray 0xFF in the data. */
@@ -99,6 +106,28 @@ internal class Mp3FrameIndex private constructor(
         at++
       }
       return null
+    }
+
+    /**
+     * The frames from `from` (a frame start, at `fromUs`) to queue as one decoder input: whole
+     * frames, at most `maxFrames` and `room` bytes, until past `untilUs`, all of one format. A
+     * software codec decodes a buffer under one output format, so a stitched file's change of rate
+     * or of channels starts a new buffer; every scan, the look ahead too, checks `stop` (final
+     * check, Neon F4, Carbon F5).
+     */
+    fun batch(reader: Reader, from: Long, fromUs: Double, untilUs: Long, maxFrames: Int, room: Int, stop: () -> Unit): List<Frame> {
+      val frames = ArrayList<Frame>()
+      var timeUs = fromUs
+      var bytes = 0
+      var frame = nextFrame(reader, from, synced = true, stop = stop)
+      while (frame != null && frames.size < maxFrames && timeUs <= untilUs && bytes + frame.length <= room) {
+        if (frames.isNotEmpty() && !frame.sameFormat(frames[0])) break
+        frames.add(frame)
+        bytes += frame.length
+        timeUs += frame.durationUs
+        frame = nextFrame(reader, frame.offset + frame.length, synced = true, stop = stop)
+      }
+      return frames
     }
 
     /** The length of a whole ID3v2 tag at `at`, or null when none starts there. */
@@ -145,14 +174,13 @@ internal class Mp3FrameIndex private constructor(
           offsets.add(frame.offset)
           times.add(timeUs.toLong())
         }
-        timeUs += frame.samples * 1_000_000.0 / frame.sampleRate
+        timeUs += frame.durationUs
         count++
         frame = nextFrame(reader, frame.offset + frame.length, synced = true, stop = stop)
       }
       require(first != null) { "No MP3 audio frames." }
-      val channels = if ((reader.byte(first.offset + 3) shr 6) == 3) 1 else 2
       return Mp3FrameIndex(
-        path, file.length(), file.lastModified(), offsets.toLongArray(), times.toLongArray(), timeUs.toLong(), first.sampleRate, channels
+        path, file.length(), file.lastModified(), offsets.toLongArray(), times.toLongArray(), timeUs.toLong(), first.sampleRate, first.channels
       )
     }
   }
