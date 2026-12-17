@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 
 import { parseDaiAnchors } from '../playback/daiAnchors';
 import { alignDai, consistentChain, DAI_COVERAGE_MIN, DAI_EDGE_SAFETY_SEC, DaiAlignResult, DaiServerAds, Found } from '../playback/daiAlignment';
+import { DAI_SPLICE_MARGIN_SEC } from '../playback/daiEdges';
 import {
   anchorCandidates,
   DAI_FP_BAND_EDGES,
@@ -224,6 +225,7 @@ describe('daiAnchors (the lookup contract)', () => {
       [{ ...anchors[0], refSec: (wire.blocks as { startSec: number }[])[0].startSec - 0.064 }, ...anchors.slice(1)],
       [anchors[0], { ...anchors[1], fp: 'AAAA' }, anchors[2]], // not 124 words
       [anchors[0], { ...anchors[1], fp: encodeFrames(randomFrames(125, rng(8))) }, anchors[2]],
+      [anchors[0], { ...anchors[1], fp: encodeFrames(randomFrames(123, rng(8))) }, anchors[2]],
       [anchors[0], anchors[1], { ...anchors[2], role: 'side' }],
       [anchors[1], anchors[0], anchors[2]], // out of time order
       [anchors[0], anchors[0], anchors[2]],
@@ -253,7 +255,7 @@ function listenerCut(parts: CutPart[], seed = 300): Cut {
 
 async function align(server: Cut, listener: Cut, serverAds = NO_ADS, extra: Partial<Parameters<typeof alignDai>[0]> = {}) {
   const decoder = fakeDecoder(listener);
-  const result = await alignDai({ anchors: anchorsFor(server), serverAds, decode: decoder.decode, now: () => 0, ...extra });
+  const result = await alignDai({ anchors: anchorsFor(server), serverAds, serverDurationSec: server.durationSec, decode: decoder.decode, now: () => 0, ...extra });
   return { result, decoder };
 }
 
@@ -263,20 +265,29 @@ function adsOf(result: DaiAlignResult) {
 }
 
 /**
- * Derived ads equal the listener's own moved inward by the safety margin where they touch show
- * content, to the 0.1 s the app keeps.
+ * A synthetic word is one hop of audio, a real one three (two frames of 1024 samples): an end edge
+ * found by edge words reads two hops after the synthetic content's end (inward, never into show).
+ */
+const SYNTHETIC_TAIL_SEC = 2 * DAI_FP_HOP_SEC;
+
+/**
+ * Derived ads equal the listener's own moved inward where they touch show content: by the splice
+ * margin where edge words found the splice (to a word, and the 0.1 s the app keeps), by the safety
+ * margin where they could not. Never past the true edge into show content.
  */
 function assertAds(
   actual: { startSec: number; endSec: number }[],
   truth: { startSec: number; endSec: number }[],
   durationSec: number,
-  marginSec = DAI_EDGE_SAFETY_SEC
+  marginSec = DAI_SPLICE_MARGIN_SEC
 ) {
-  const expected = inward(truth, durationSec, marginSec);
+  const tail = marginSec === DAI_SPLICE_MARGIN_SEC ? SYNTHETIC_TAIL_SEC : 0;
+  const expected = inward(truth, durationSec, marginSec).map((e) => ({ ...e, startSec: e.startSec > 0.05 ? e.startSec + tail : e.startSec }));
   assert.equal(actual.length, expected.length, `${JSON.stringify(actual)} vs ${JSON.stringify(expected)}`);
   actual.forEach((a, i) => {
-    assert.ok(Math.abs(a.startSec - expected[i].startSec) <= 0.1, `start ${a.startSec} vs ${expected[i].startSec}`);
-    assert.ok(Math.abs(a.endSec - expected[i].endSec) <= 0.1, `end ${a.endSec} vs ${expected[i].endSec}`);
+    assert.ok(Math.abs(a.startSec - expected[i].startSec) <= 0.15, `start ${a.startSec} vs ${expected[i].startSec}`);
+    assert.ok(Math.abs(a.endSec - expected[i].endSec) <= 0.15, `end ${a.endSec} vs ${expected[i].endSec}`);
+    assert.ok(a.startSec >= truth[i].startSec - 1e-9 && a.endSec <= truth[i].endSec + 1e-9, 'never past the ad into show content');
   });
 }
 
@@ -292,10 +303,15 @@ describe('DAI alignment: synthetic cuts', () => {
     assert.ok(decoder.decodedSec() <= DAI_MAX_DECODED_SEC);
   });
 
-  it('server cut without a pre-roll: the listener 45 s one is skipped', async () => {
-    const noPre = serverCut([{ block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }]);
-    const listener = listenerCut([{ adSec: 45 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }]);
-    assertAds(adsOf((await align(noPre, listener)).result).adSegments, listener.ads, listener.durationSec);
+  it('server cut without a pre-roll or a post-roll: those of the listener are the Skip Ad button only', async () => {
+    // Its server had no ad there: the region may be an editorial intro or outro (review Astra F7).
+    const noPreNoPost = serverCut([{ block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }]);
+    const listener = listenerCut([{ adSec: 45 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 40 }]);
+    const r = adsOf((await align(noPreNoPost, listener)).result);
+    assertAds(r.adSegments, listener.ads.slice(1, 3), listener.durationSec);
+    // The server's track starts and ends with show: its edge words agree to their far end there,
+    // so those edges keep the 1 s margin.
+    assertAds(r.possibleAdSegments, [listener.ads[0], listener.ads[3]], listener.durationSec, DAI_EDGE_SAFETY_SEC);
   });
 
   it('mid-rolls longer, shorter and unsold: exact, and nothing where no ad was sold', async () => {
@@ -332,7 +348,8 @@ describe('DAI alignment: synthetic cuts', () => {
     const otherEpisode = buildCut(other, [{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }], rng(901));
     const { result, decoder } = await align(server, otherEpisode);
     assert.equal(result.status, 'divergent');
-    assert.ok(decoder.decodedSec() <= 2 * 370, `quick reject decoded ${decoder.decodedSec()} s`);
+    // Two misses before two matches end it: about one window and a half (without that rule, 505 s).
+    assert.ok(decoder.decodedSec() <= 400, `quick reject decoded ${decoder.decodedSec()} s`);
   });
 
   it('a cut missing too much of the server content is divergent; enough of it is aligned', async () => {
@@ -353,20 +370,27 @@ describe('DAI alignment: synthetic cuts', () => {
     const anchors = anchorsFor(server, plan);
     const endOf1 = anchors.anchors.findIndex((a) => a.blockIndex === 1 && a.role === 'end');
     anchors.anchors[endOf1] = { ...anchors.anchors[endOf1], frames: randomFrames(ANCHOR_FRAMES, rng(77)) };
-    const result = await alignDai({ anchors, serverAds: NO_ADS, decode: fakeDecoder(listener).decode, now: () => 0 });
+    const result = await alignDai({ anchors, serverAds: NO_ADS, serverDurationSec: server.durationSec, decode: fakeDecoder(listener).decode, now: () => 0 });
     const r = adsOf(result);
     assertAds(r.adSegments, [listener.ads[0], listener.ads[1], listener.ads[3]], listener.durationSec);
   });
 
-  it('never skips show content: every edge next to it is at least 1 s inside the ad', async () => {
+  it('never skips show content: every edge next to it is at least its margin inside the ad', async () => {
     const listener = listenerCut([{ adSec: 75 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 90 }, { block: 2 }, { adSec: 30 }]);
-    const r = adsOf((await align(server, listener)).result);
-    assert.equal(r.adSegments.length, listener.ads.length);
-    for (const ad of r.adSegments) {
-      const truth = listener.ads.find((t) => t.startSec < ad.endSec && t.endSec > ad.startSec)!;
-      if (truth.startSec > 0) assert.ok(ad.startSec >= truth.startSec + 1 - 1e-6, `start ${ad.startSec} of ${truth.startSec}`);
-      else assert.equal(ad.startSec, 0);
-      if (truth.endSec < listener.durationSec - 0.05) assert.ok(ad.endSec <= truth.endSec - 1 + 1e-6, `end ${ad.endSec} of ${truth.endSec}`);
+    // With edge words: a quarter second inside the splice; without (an older server): 1 s.
+    for (const [edgeWords, marginSec] of [
+      [true, DAI_SPLICE_MARGIN_SEC],
+      [false, DAI_EDGE_SAFETY_SEC],
+    ] as const) {
+      const r = adsOf((await align(server, listener, NO_ADS, { anchors: anchorsFor(server, undefined, edgeWords) })).result);
+      assert.equal(r.adSegments.length, listener.ads.length);
+      for (const ad of r.adSegments) {
+        const truth = listener.ads.find((t) => t.startSec < ad.endSec && t.endSec > ad.startSec)!;
+        if (truth.startSec > 0) assert.ok(ad.startSec >= truth.startSec + marginSec - 1e-6, `start ${ad.startSec} of ${truth.startSec}`);
+        else assert.equal(ad.startSec, 0);
+        if (truth.endSec < listener.durationSec - 0.05) assert.ok(ad.endSec <= truth.endSec - marginSec + 1e-6, `end ${ad.endSec} of ${truth.endSec}`);
+      }
+      if (!edgeWords) assertAds(r.adSegments, listener.ads, listener.durationSec, DAI_EDGE_SAFETY_SEC);
     }
   });
 
@@ -397,8 +421,9 @@ describe('DAI alignment: synthetic cuts', () => {
     const { result } = await align(server, listener, NO_ADS, { maxDecodedSec: 100_000 });
     assert.equal(result.status, 'divergent', JSON.stringify(result));
     assert.ok(result.status === 'divergent' && result.coverage > 0.3 && result.coverage < DAI_COVERAGE_MIN);
-    // Block 2's start missed: the search ends there, before its checkpoints and end.
-    assert.ok(result.decodedSec < 1500, `decoded ${result.decodedSec}`);
+    // Block 2's start missed: the search ends there, before its checkpoints and end (344 s; to the
+    // end of the file without the bound, 820 s).
+    assert.ok(result.decodedSec < 500, `decoded ${result.decodedSec}`);
   });
 
   it('a gap under 10 s is no ad; over 360 s only the Skip Ad button', async () => {
@@ -437,8 +462,8 @@ describe('DAI alignment: synthetic cuts', () => {
     ]);
     const r = adsOf((await align(server, listener, serverAds)).result);
     // Block 1 is shifted by +90 (inserted) + 20 (longer mid-roll) = 110 s.
-    // The server's own possible ads keep their times (the Skip Ad button only): no margin.
-    assertAds(r.possibleAdSegments, [{ startSec: 1610, endSec: 1640 }], listener.durationSec, 0);
+    // Moved inward by the margin too (review DeepSeek F3): the server's edges are whole seconds.
+    assertAds(r.possibleAdSegments, [{ startSec: 1610, endSec: 1640 }], listener.durationSec, DAI_EDGE_SAFETY_SEC);
   });
 });
 
@@ -457,13 +482,13 @@ describe('DAI alignment: budgets and failures change nothing', () => {
     const decoder = fakeDecoder(listener, () => {
       clock += 400;
     });
-    const result = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, decode: decoder.decode, now: () => clock });
+    const result = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, serverDurationSec: server.durationSec, decode: decoder.decode, now: () => clock });
     assert.deepEqual([result.status, result.status === 'failed' && result.reason], ['failed', 'timeout']);
     assert.ok(decoder.calls.length <= 9);
   });
 
   it('a decode error, an empty window or a window elsewhere fails the run', async () => {
-    const throwing = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, decode: async () => { throw new Error('codec'); }, now: () => 0 });
+    const throwing = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, serverDurationSec: server.durationSec, decode: async () => { throw new Error('codec'); }, now: () => 0 });
     assert.equal(throwing.status === 'failed' && throwing.reason, 'decode');
     const misplaced = await alignDai({
       anchors: anchorsFor(server),
@@ -478,7 +503,7 @@ describe('DAI alignment: budgets and failures change nothing', () => {
     const early = await alignDai({
       anchors: anchorsFor(server),
       serverAds: NO_ADS,
-      decode: (startSec, durationSec) => decoder.decode(startSec >= 30 ? startSec - 30 : startSec, durationSec),
+      decode: (startSec, durationSec, deadlineMs) => decoder.decode(startSec >= 30 ? startSec - 30 : startSec, durationSec, deadlineMs),
       now: () => 0,
     });
     assert.equal(early.status === 'failed' && early.reason, 'decode', 'a window from elsewhere than asked is a decode error');
@@ -496,7 +521,7 @@ describe('DAI alignment: budgets and failures change nothing', () => {
     const decoder = fakeDecoder(listener, () => {
       calls += 1;
     });
-    const result = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, decode: decoder.decode, now: () => 0, shouldStop: () => calls >= 3 });
+    const result = await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, serverDurationSec: server.durationSec, decode: decoder.decode, now: () => 0, shouldStop: () => calls >= 3 });
     assert.deepEqual([result.status, result.status === 'failed' && result.reason], ['failed', 'cancelled']);
     assert.equal(calls, 3);
   });
@@ -504,13 +529,13 @@ describe('DAI alignment: budgets and failures change nothing', () => {
   it('a search that reaches the real end of a file whose length was an estimate just ends there', async () => {
     const without2 = listenerCut([{ adSec: 30 }, { block: 0 }, { adSec: 60 }, { block: 1 }, { adSec: 30 }]);
     const estimated = { ...without2, durationSec: without2.durationSec + 40 };
-    const r = adsOf(await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, decode: fakeDecoder(estimated).decode, now: () => 0 }));
+    const r = adsOf(await alignDai({ anchors: anchorsFor(server), serverAds: NO_ADS, serverDurationSec: server.durationSec, decode: fakeDecoder(estimated).decode, now: () => 0 }));
     assertAds(r.adSegments, without2.ads.slice(0, 2), without2.durationSec);
   });
 });
 
 describe('DAI alignment: from PCM, as the native decoder sees it', () => {
-  it('finds edges of a cut shifted by non-hop amounts, quieter, within 0.15 s, never into show content', async () => {
+  it('finds the splices of a cut shifted by non-hop amounts, quieter, to a few words, never into show content', async () => {
     const blocks = [speechPcm(90, 41), speechPcm(70, 42), speechPcm(80, 43)];
     const tone = (sec: number, hz: number) => Float32Array.from({ length: Math.round(sec * 8000) }, (_, i) => 0.2 * Math.sin((2 * Math.PI * hz * i) / 8000) * (i % 4000 < 2000 ? 1 : 0.3));
     const concat = (parts: Float32Array[]) => {
@@ -539,20 +564,25 @@ describe('DAI alignment: from PCM, as the native decoder sees it', () => {
       const slice = listenerPcm.subarray(from, Math.min(listenerPcm.length, from + Math.round(durationSec * 8000)));
       return { startSec: from / 8000, phases: [fingerprintPcm(slice), fingerprintPcm(slice.subarray(256))], fileDurationSec };
     };
-    const r = adsOf(await alignDai({ anchors, serverAds: NO_ADS, decode, now: () => 0 }));
+    const serverDurationSec = serverPcm.length / 8000;
+    const r = adsOf(await alignDai({ anchors, serverAds: NO_ADS, serverDurationSec, decode, now: () => 0 }));
     const truth = [
       { startSec: 0, endSec: pre },
       { startSec: pre + 90, endSec: pre + 90 + mid1 },
       { startSec: pre + 90 + mid1 + 70, endSec: pre + 90 + mid1 + 70 + mid2 },
-      { startSec: pre + 90 + mid1 + 70 + mid2 + 80, endSec: fileDurationSec },
     ];
     assert.equal(r.adSegments.length, truth.length, JSON.stringify(r.adSegments));
-    // Within 0.15 s of the true edges moved inward by the margin: the alignment's own error.
-    const expected = inward(truth, fileDurationSec, DAI_EDGE_SAFETY_SEC);
+    // The server's cut ends with show content: the listener's tail is the Skip Ad button only.
+    const tailStart = pre + 90 + mid1 + 70 + mid2 + 80;
+    assert.equal(r.possibleAdSegments.length, 1);
+    assert.ok(Math.abs(r.possibleAdSegments[0].startSec - (tailStart + DAI_EDGE_SAFETY_SEC)) <= 0.15);
+    // Edge words find each splice to a few words: every edge next to show is inside the ad by the
+    // splice margin give or take that (80 random cuts measured 0.15 to 0.50 s; 1 s without them).
+    const inside = (sec: number) => assert.ok(sec >= 0.1 && sec <= 0.6, `${sec.toFixed(3)} s inside the ad`);
     r.adSegments.forEach((ad, i) => {
-      assert.ok(Math.abs(ad.startSec - expected[i].startSec) <= 0.15, `ad ${i} start ${ad.startSec} vs ${expected[i].startSec}`);
-      assert.ok(Math.abs(ad.endSec - expected[i].endSec) <= 0.15, `ad ${i} end ${ad.endSec} vs ${expected[i].endSec}`);
-      assert.ok(ad.startSec >= truth[i].startSec - 1e-9 && ad.endSec <= truth[i].endSec + 1e-9, 'never past the ad into show content');
+      if (truth[i].startSec > 0) inside(ad.startSec - truth[i].startSec);
+      else assert.equal(ad.startSec, 0);
+      inside(truth[i].endSec - ad.endSec);
     });
   });
 });

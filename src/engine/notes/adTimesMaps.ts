@@ -158,23 +158,6 @@ export function lookupUpdate(
   };
 }
 
-/**
- * The maps with an aligned file's ad times (ADR-047): exact for that file, like a server
- * audio-hash match, so the player uses them only while that downloaded file plays. A server
- * exact match for the same file stays (null): it is the server's own answer for those bytes.
- */
-export function alignedAdTimesPatch(
-  maps: AdTimesMaps,
-  aligned: { audioHash: string; adSegments: NoteAdSegment[]; possibleAdSegments: NoteAdSegment[] },
-  serverExact: boolean
-): Partial<AdTimesMaps> | null {
-  if (serverExact || !isValidAudioHash(aligned.audioHash)) return null;
-  return {
-    exactAdSegmentsByAudioHash: { ...maps.exactAdSegmentsByAudioHash, [aligned.audioHash]: aligned.adSegments },
-    exactPossibleAdSegmentsByAudioHash: { ...maps.exactPossibleAdSegmentsByAudioHash, [aligned.audioHash]: aligned.possibleAdSegments },
-  };
-}
-
 /** A request answer as an update: ready is final, pending carries the first minutes' ads. */
 export function requestUpdate(episodeKey: string, answer: AdTimesRequestAnswer): AdTimesUpdate | null {
   if (answer.status === 'unavailable') return null;

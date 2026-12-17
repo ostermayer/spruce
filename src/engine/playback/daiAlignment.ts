@@ -4,16 +4,21 @@
  * the clock are injected (`daiSearch.ts`), so Node tests run every rule on a fake decoder.
  *
  * Anchors are searched in server order, each where the content so far says it can be: from the
- * last match plus the content between (content never shrinks), up to one ad slot later (360 s),
- * or within 1.5 s inside the same block (content there is contiguous; a block's first miss is
- * searched again one slot wide, for an ad inserted inside the block). Matches then form the
- * longest consistent chain; a block counts when both its edges (and half its checkpoints) are in
- * it. With at least 55% of the server's content found, the ads are what lies between matched
- * edges (`daiAds.ts`); otherwise nothing changes.
+ * last match plus the content between (content never shrinks), up to one ad slot later (360 s)
+ * and never more than the ad time the file can still hold (its length less the server content
+ * still to come), or within 1.5 s inside the same block (content there is contiguous; a block's
+ * first miss is searched again one slot wide, for an ad inserted inside the block). Matches then
+ * form the longest consistent chain; a block counts when both its edges (and half its checkpoints)
+ * are in it. The file is this cut only with at least 55% of the server's content found and more
+ * than one match behind it: two blocks matched (one block of the cut: its start and end, a minute
+ * of content apart), so a show's jingle alone never aligns. Then each block edge is placed at its
+ * splice by the anchor's edge words (`daiEdges.ts`), and the ads are what lies between the edges
+ * (`daiAds.ts`); otherwise nothing changes.
  */
 
 import type { NoteAdSegment } from '../notes/notesModel';
-import { blockEdges, contentBetween, coverageOf, derivedAds, DaiServerAds, Found, isEndEdge, isStartEdge } from './daiAds';
+import { contentBetween, coverageOf, derivedAds, DaiServerAds, Found, isEndEdge, isStartEdge } from './daiAds';
+import { blockEdges, edgeAnchors } from './daiEdges';
 import { DaiAnchor, DaiAnchors, DaiBlock } from './daiAnchors';
 import { createWindowSearch, DaiAlignStop, DaiFailReason, DaiSearchDeps, DaiWindowSearch } from './daiSearch';
 
@@ -39,6 +44,8 @@ const CONFIRMING_MATCHES = 2;
 const QUICK_REJECT_MISSES = 2;
 /** How much content may seem to shrink between two matches (one hop plus decoder timing). */
 const CHAIN_TOLERANCE_SEC = 1;
+/** A cut of one block needs its start and end matched at least this much content apart. */
+const ONE_BLOCK_EVIDENCE_SEC = 60;
 
 export type DaiAlignResult =
   | { status: 'aligned'; coverage: number; adSegments: NoteAdSegment[]; possibleAdSegments: NoteAdSegment[]; decodedSec: number; elapsedMs: number }
@@ -60,6 +67,21 @@ class CoverageBound {
     this.possible = this.total;
     const count = (i: number, test: (a: DaiAnchor) => boolean) => anchors.anchors.filter((a) => a.blockIndex === i && test(a)).length;
     this.left = anchors.blocks.map((_, i) => ({ start: count(i, isStartEdge), end: count(i, isEndEdge), mids: count(i, (a) => a.role === 'mid'), midsMissed: 0 }));
+    // A block without an anchor on an edge can never count.
+    this.left.forEach((b, i) => {
+      if (b.start <= 0 || b.end <= 0) this.markOut(i);
+    });
+  }
+
+  private markOut(blockIndex: number): void {
+    if (this.out.has(blockIndex)) return;
+    this.out.add(blockIndex);
+    const block = this.anchors.blocks[blockIndex];
+    this.possible -= block.endSec - block.startSec;
+  }
+
+  share(): number {
+    return this.total > 0 ? this.possible / this.total : 0;
   }
 
   isOut(blockIndex: number): boolean {
@@ -72,21 +94,27 @@ class CoverageBound {
     if (isStartEdge(anchor)) b.start -= 1;
     if (isEndEdge(anchor)) b.end -= 1;
     if (anchor.role === 'mid') b.midsMissed += 1;
-    if (!this.out.has(anchor.blockIndex) && (b.start <= 0 || b.end <= 0 || b.midsMissed * 2 > b.mids)) {
-      this.out.add(anchor.blockIndex);
-      const block = this.anchors.blocks[anchor.blockIndex];
-      this.possible -= block.endSec - block.startSec;
-    }
-    return this.total > 0 ? this.possible / this.total : 0;
+    if (b.start <= 0 || b.end <= 0 || b.midsMissed * 2 > b.mids) this.markOut(anchor.blockIndex);
+    return this.share();
   }
 }
 
-/** Where the content found so far puts an anchor, and how many ad slots lie before it. */
-function expectedPlace(anchors: DaiAnchors, last: Found | undefined, anchor: DaiAnchor): { lower: number; slots: number } {
-  if (!last) return { lower: contentBetween(anchors.blocks, 0, anchor.refSec), slots: anchor.blockIndex + 1 };
+/**
+ * Where the content found so far puts an anchor, how many ad slots lie before it, and how much ad
+ * time the file can still hold there: its length less the server content still to come. A file
+ * too short for that content lacks some of it (no bound then: the coverage rule judges the file).
+ */
+function expectedPlace(anchors: DaiAnchors, last: Found | undefined, anchor: DaiAnchor) {
+  const fromRef = last ? last.anchor.refSec : 0;
+  const fromLocal = last ? last.localSec : 0;
+  const adRoom = (fileSec: number) => {
+    const room = fileSec - fromLocal - contentBetween(anchors.blocks, fromRef, Infinity);
+    return fileSec > 0 && room >= 0 ? room : Infinity;
+  };
   return {
-    lower: last.localSec + contentBetween(anchors.blocks, last.anchor.refSec, anchor.refSec),
-    slots: anchor.blockIndex - last.anchor.blockIndex,
+    lower: fromLocal + contentBetween(anchors.blocks, fromRef, anchor.refSec),
+    slots: last ? anchor.blockIndex - last.anchor.blockIndex : anchor.blockIndex + 1,
+    adRoom,
   };
 }
 
@@ -99,22 +127,26 @@ function expectedPlace(anchors: DaiAnchors, last: Found | undefined, anchor: Dai
 async function findAnchors(anchors: DaiAnchors, search: DaiWindowSearch): Promise<{ found: Found[]; rejected: boolean }> {
   const found: Found[] = [];
   const bound = new CoverageBound(anchors);
+  if (bound.share() < DAI_COVERAGE_MIN) return { found, rejected: true };
   const widenedBlocks = new Set<number>();
   let misses = 0;
   for (const anchor of anchors.anchors) {
     // A checkpoint of a block already out cannot change the coverage: not worth a search.
     if (anchor.role === 'mid' && bound.isOut(anchor.blockIndex)) continue;
     const confirmed = found.length >= CONFIRMING_MATCHES;
-    const { lower, slots } = expectedPlace(anchors, found[found.length - 1], anchor);
+    const { lower, slots, adRoom } = expectedPlace(anchors, found[found.length - 1], anchor);
+    const ahead = (slotSec: number) => (fileSec: number) => lower + Math.min(slotSec, adRoom(fileSec) + SLACK_SEC);
+    // A start anchor may settle at its first acceptable place (`daiSearch.ts`); the others read their whole window.
+    const firstPlace = anchor.role === 'start';
     let match =
       slots === 0
         ? await search.find(anchor.frames, lower - SAME_BLOCK_SLACK_SEC, lower + SAME_BLOCK_SLACK_SEC)
-        : await search.find(anchor.frames, lower - SLACK_SEC, lower + AD_SLOT_AHEAD_SEC * Math.min(slots, MAX_SLOTS_AHEAD));
+        : await search.find(anchor.frames, lower - SLACK_SEC, ahead(AD_SLOT_AHEAD_SEC * Math.min(slots, MAX_SLOTS_AHEAD)), firstPlace);
     const mayWiden =
       widenedBlocks.size < (confirmed ? MAX_WIDENED_SEARCHES : 1) && !widenedBlocks.has(anchor.blockIndex) && !bound.isOut(anchor.blockIndex);
     if (!match && slots === 0 && mayWiden) {
       widenedBlocks.add(anchor.blockIndex);
-      match = await search.find(anchor.frames, lower - SLACK_SEC, lower + AD_SLOT_AHEAD_SEC);
+      match = await search.find(anchor.frames, lower - SLACK_SEC, ahead(AD_SLOT_AHEAD_SEC));
     }
     if (match) {
       found.push({ anchor, localSec: match.sec, ber: match.ber });
@@ -155,9 +187,23 @@ export function consistentChain(found: readonly Found[], blocks: readonly DaiBlo
   return chain;
 }
 
+/**
+ * More than one match behind the alignment: two blocks matched, or in a cut of one block its start
+ * and end, a minute of content apart. A shared jingle matches one anchor of one block, never this.
+ */
+export function hasEvidence(anchors: DaiAnchors, chain: readonly Found[], matchedBlocks: number): boolean {
+  const anchoredBlocks = new Set(anchors.anchors.map((a) => a.blockIndex)).size;
+  if (anchoredBlocks >= 2) return matchedBlocks >= 2;
+  const start = chain.find((f) => f.anchor.role === 'start');
+  const end = [...chain].reverse().find((f) => f.anchor.role === 'end');
+  return Boolean(start && end && end.anchor.refSec - start.anchor.refSec >= ONE_BLOCK_EVIDENCE_SEC);
+}
+
 export interface DaiAlignInput extends DaiSearchDeps {
   anchors: DaiAnchors;
   serverAds: DaiServerAds;
+  /** The length the server measured on its cut (the blocks' clock): tells a post-roll slot. */
+  serverDurationSec?: number;
 }
 
 /** Aligns one downloaded file to the server cut's anchors. Never throws. */
@@ -166,10 +212,16 @@ export async function alignDai(input: DaiAlignInput): Promise<DaiAlignResult> {
   const cost = () => ({ decodedSec: search.decodedSec(), elapsedMs: search.elapsedMs() });
   try {
     const { found, rejected } = await findAnchors(input.anchors, search);
+    // Nothing is kept from a run that had to stop or ran out of time on its last decode.
+    search.checkpoint();
     const chain = consistentChain(found, input.anchors.blocks);
-    const coverage = coverageOf(input.anchors.blocks, blockEdges(input.anchors, chain));
-    if (rejected || coverage < DAI_COVERAGE_MIN) return { status: 'divergent', coverage, ...cost() };
-    const ads = derivedAds(input.anchors, chain, input.serverAds, search.fileDurationSec());
+    const picks = edgeAnchors(input.anchors, chain);
+    const coverage = coverageOf(input.anchors.blocks, picks);
+    const evidence = hasEvidence(input.anchors, chain, picks.filter((e) => e.matched).length);
+    if (rejected || coverage < DAI_COVERAGE_MIN || !evidence) return { status: 'divergent', coverage, ...cost() };
+    const edges = await blockEdges(input.anchors, picks, search.wordsAt);
+    search.checkpoint();
+    const ads = derivedAds(input.anchors, chain, edges, input.serverAds, search.fileDurationSec(), input.serverDurationSec);
     return { status: 'aligned', coverage, ...ads, ...cost() };
   } catch (err) {
     const reason: DaiFailReason = err instanceof DaiAlignStop ? err.reason : 'decode';

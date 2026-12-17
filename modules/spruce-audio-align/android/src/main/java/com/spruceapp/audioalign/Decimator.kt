@@ -8,9 +8,10 @@ import kotlin.math.sin
  * Mono PCM at the decoder's rate to 8 kHz on the window's own clock: an 8th-order Butterworth
  * low-pass at 3.6 kHz (four biquads) keeps what lies above 4 kHz from folding into the 300 to
  * 3,200 Hz bands, then linear interpolation (accurate on a signal 5x oversampled) puts samples at
- * exactly `startSec + m / 8000`. Pure Kotlin: no Android types.
+ * exactly `startSec + m / 8000`. A stitched file may change rate inside a window: `changeRate`
+ * resets only the filter, so the window's clock goes on. Pure Kotlin: no Android types.
  */
-class Decimator(private val inputRate: Int, private val startSec: Double, private val sink: (Double) -> Unit) {
+class Decimator(inputRate: Int, private val startSec: Double, private val sink: (Double) -> Unit) {
   companion object {
     const val OUTPUT_RATE = 8000
     private const val CUTOFF_HZ = 3600.0
@@ -43,13 +44,20 @@ class Decimator(private val inputRate: Int, private val startSec: Double, privat
     }
   }
 
+  private var stages = stagesFor(inputRate)
+
   // Butterworth poles in conjugate pairs: Q = 1 / (2 cos((2k - 1) pi / 2N)).
-  private val stages =
-    if (inputRate > OUTPUT_RATE) {
-      (1..ORDER / 2).map { k -> Biquad(CUTOFF_HZ, inputRate.toDouble(), 1 / (2 * cos((2 * k - 1) * PI / (2 * ORDER)))) }
+  private fun stagesFor(rate: Int): List<Biquad> =
+    if (rate > OUTPUT_RATE) {
+      (1..ORDER / 2).map { k -> Biquad(CUTOFF_HZ, rate.toDouble(), 1 / (2 * cos((2 * k - 1) * PI / (2 * ORDER)))) }
     } else {
       emptyList()
     }
+
+  /** The input's rate changed: a filter for the new rate; the output clock and samples go on. */
+  fun changeRate(rate: Int) {
+    stages = stagesFor(rate)
+  }
   private var previousSec = Double.NaN
   private var previousValue = 0.0
   private var emitted = 0L

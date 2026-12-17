@@ -9,12 +9,15 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 export interface FingerprintWindow {
   startSec: number;
   phases: string[];
-  /** The whole file's length as the decoder measured it. */
+  /** The audio track's length as the decoder measured it. */
   fileDurationSec: number;
 }
 
 interface SpruceAudioAlignNativeModule {
-  fingerprintWindow(fileUri: string, startSec: number, durationSec: number, phases: number): Promise<unknown>;
+  fingerprintWindow(fileUri: string, startSec: number, durationSec: number, phases: number, deadlineMs: number): Promise<unknown>;
+  fileContentHash(fileUri: string): Promise<string>;
+  cancelAll(): void;
+  releaseCaches(): void;
 }
 
 const nativeModule =
@@ -48,15 +51,39 @@ function toWindow(raw: unknown): FingerprintWindow {
 /**
  * Decodes `durationSec` (at most 300 s) of a downloaded file from `startSec` and fingerprints
  * it at `phases` phases (1 to 4). `fileUri` is a `file://` URI or an absolute path. Rejects when
- * the module is missing or the file cannot be read.
+ * the module is missing, the file cannot be read, `deadlineMs` passed or `cancelFingerprinting`
+ * was called while it ran.
  */
 export async function fingerprintWindow(
   fileUri: string,
   startSec: number,
   durationSec: number,
-  phases: number
+  phases: number,
+  deadlineMs: number
 ): Promise<FingerprintWindow> {
   if (!nativeModule) throw new Error('The audio decoder is not in this build.');
   const phaseCount = Math.min(MAX_PHASES, Math.max(1, Math.round(phases)));
-  return toWindow(await nativeModule.fingerprintWindow(fileUri, startSec, Math.min(MAX_WINDOW_SEC, durationSec), phaseCount));
+  const deadline = Math.max(0, Math.round(deadlineMs));
+  return toWindow(await nativeModule.fingerprintWindow(fileUri, startSec, Math.min(MAX_WINDOW_SEC, durationSec), phaseCount, deadline));
+}
+
+/**
+ * SHA-256 of every byte of a downloaded file, as 64 lowercase hex digits: the file's identity for
+ * its alignment. Kept per file while its size, change time and inode stay the same.
+ */
+export async function fileContentHash(fileUri: string): Promise<string> {
+  if (!nativeModule) throw new Error('The audio decoder is not in this build.');
+  const hash = await nativeModule.fileContentHash(fileUri);
+  if (typeof hash !== 'string') throw new Error('The audio decoder returned no hash.');
+  return hash;
+}
+
+/** Stops every decode and hash in flight (they reject); later calls run as usual. */
+export function cancelFingerprinting(): void {
+  nativeModule?.cancelAll();
+}
+
+/** Frees what the decoder kept for the last file (an asset, an MP3 frame index). */
+export function releaseDecoder(): void {
+  nativeModule?.releaseCaches();
 }

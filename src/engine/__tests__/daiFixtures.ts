@@ -94,7 +94,7 @@ export function buildCut(content: readonly Uint16Array[], parts: readonly CutPar
   return { frames, ads: merged, blocks, durationSec: at * DAI_FP_HOP_SEC };
 }
 
-interface AnchorSpec {
+export interface AnchorSpec {
   blockIndex: number;
   role: 'start' | 'end' | 'both' | 'mid';
   refSec: number;
@@ -118,8 +118,25 @@ export function anchorPlan(blocks: readonly { startSec: number; endSec: number }
   return out;
 }
 
-/** The wire `daiAnchors` the server would send for its cut (fingerprints sliced from its track). */
-export function wireAnchors(server: Pick<Cut, 'frames' | 'blocks'>, plan = anchorPlan(server.blocks)): Record<string, unknown> {
+/** Edge words on each side of an edge anchor, as the server sends them (`daiAnchors.mjs`). */
+export const EDGE_WORDS = 47;
+
+/** An edge anchor's edge words: the 47 just before a start, just after an end (fewer at the track's ends). */
+function edgeWordsFor(frames: Uint16Array, role: AnchorSpec['role'], at: number): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (role === 'start' || role === 'both') out.before = encodeFrames(frames.subarray(Math.max(0, at - EDGE_WORDS), at));
+  if (role === 'end' || role === 'both') {
+    const from = at + ANCHOR_FRAMES;
+    out.after = encodeFrames(frames.subarray(from, Math.min(frames.length, from + EDGE_WORDS)));
+  }
+  return out;
+}
+
+/**
+ * The wire `daiAnchors` the server would send for its cut (fingerprints sliced from its track);
+ * `edgeWords: false` as a server before edge words.
+ */
+export function wireAnchors(server: Pick<Cut, 'frames' | 'blocks'>, plan = anchorPlan(server.blocks), edgeWords = true): Record<string, unknown> {
   return {
     v: 1,
     sampleRate: 8000,
@@ -132,33 +149,37 @@ export function wireAnchors(server: Pick<Cut, 'frames' | 'blocks'>, plan = ancho
         role: a.role,
         refSec: Math.round(at * DAI_FP_HOP_SEC * 1000) / 1000,
         fp: encodeFrames(server.frames.subarray(at, at + ANCHOR_FRAMES)),
+        ...(edgeWords ? edgeWordsFor(server.frames, a.role, at) : {}),
       };
     }),
   };
 }
 
-export function anchorsFor(server: Pick<Cut, 'frames' | 'blocks'>, plan?: AnchorSpec[]): DaiAnchors {
-  const parsed = parseDaiAnchors(wireAnchors(server, plan));
+export function anchorsFor(server: Pick<Cut, 'frames' | 'blocks'>, plan?: AnchorSpec[], edgeWords = true): DaiAnchors {
+  const parsed = parseDaiAnchors(wireAnchors(server, plan, edgeWords));
   if (!parsed) throw new Error('fixture anchors did not parse');
   return parsed;
 }
 
 export interface FakeDecoder {
   decode: DecodeWindow;
-  calls: { startSec: number; durationSec: number }[];
-  decodedSec(): number;
+  calls: { startSec: number; durationSec: number; deadlineMs: number }[];
+  /** Audio seconds this decoder returned. */
+  decodedSec: () => number;
 }
 
 /**
  * A decoder over a cut's descriptors at one phase (a frame-level cut has no finer time): D seconds
- * give D / 0.064 - 2 descriptors, as the native one does.
+ * give D / 0.064 - 2 descriptors, as the native one does. `onCall` runs first and may throw, or
+ * return a promise that never settles (a stalled native read).
  */
-export function fakeDecoder(cut: Pick<Cut, 'frames' | 'durationSec'>, onCall?: (startSec: number) => void): FakeDecoder {
+export function fakeDecoder(cut: Pick<Cut, 'frames' | 'durationSec'>, onCall?: (startSec: number) => void | Promise<never>): FakeDecoder {
   const calls: FakeDecoder['calls'] = [];
   let decoded = 0;
-  const decode = async (startSec: number, durationSec: number): Promise<DecodedWindow> => {
-    calls.push({ startSec, durationSec });
-    onCall?.(startSec);
+  const decode = async (startSec: number, durationSec: number, deadlineMs: number): Promise<DecodedWindow> => {
+    calls.push({ startSec, durationSec, deadlineMs });
+    const stall = onCall?.(startSec);
+    if (stall) await stall;
     const from = Math.round(startSec / DAI_FP_HOP_SEC);
     const to = Math.min(cut.frames.length, from + Math.max(0, Math.floor(durationSec / DAI_FP_HOP_SEC + 1e-9) - 2));
     decoded += Math.max(0, to - from) * DAI_FP_HOP_SEC;

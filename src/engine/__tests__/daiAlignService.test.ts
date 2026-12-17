@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
-import { alignedAdTimesPatch, AdTimesMaps, lookupUpdate } from '../notes/adTimesMaps';
+import { lookupUpdate } from '../notes/adTimesMaps';
 import { upsertAdTimestampsRow } from '../notes/adTimestampRows';
 import { createDaiAlignService, DAI_MAX_ATTEMPTS, DaiAlignServiceDeps, DaiLocalFile } from '../notes/daiAlignService';
 import {
@@ -11,13 +11,15 @@ import {
   selectAlignedDaiRows,
   selectDaiAlignmentRow,
   upsertDaiAlignmentRow,
+  withAlignedRecords,
 } from '../notes/daiAlignmentRows';
 import { computeEpisodeKey, lookupAdTimestampsApi, NotesFetchLike } from '../notes/notesModel';
 import { migrateNotesDatabase, NOTES_SCHEMA_VERSION, NotesBindValue, NotesDatabase, notesSchemaVersion } from '../notes/notesSchema';
-import { DAI_ALIGN_VERSION, DAI_EDGE_SAFETY_SEC } from '../playback/daiAlignment';
+import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
+import { DAI_SPLICE_MARGIN_SEC } from '../playback/daiEdges';
 import { decodedWindowFrom, DecodedWindow } from '../playback/daiSearch';
 import { encodeFrames } from '../playback/daiFingerprint';
-import { resolveEpisodeAdSegments, resolveExactAudioHash } from '../playback/smartSkip';
+import { resolveAlignedContentHash, resolveEpisodeAdSegments } from '../playback/smartSkip';
 import { anchorsFor, buildCut, Cut, fakeDecoder, noisy, randomFrames, rng, wireAnchors } from './daiFixtures';
 
 function nodeNotesDatabase(db: DatabaseSync): NotesDatabase {
@@ -39,7 +41,7 @@ const HASH_2 = 'b'.repeat(64);
 function record(overrides: Partial<DaiAlignmentRecord> = {}): DaiAlignmentRecord {
   return {
     episodeKey: KEY,
-    audioHash: HASH,
+    contentHash: HASH,
     anchorsId: 'anchors-1',
     version: DAI_ALIGN_VERSION,
     status: 'aligned',
@@ -85,20 +87,21 @@ describe('Notes database: DAI alignments (schema 10)', () => {
     const replaced = await selectDaiAlignmentRow(db, KEY, HASH);
     assert.equal(replaced?.status, 'divergent');
     assert.equal(replaced?.attempts, 2);
-    await upsertDaiAlignmentRow(db, record({ status: 'failed', reason: 'timeout', audioHash: HASH_2 }));
+    await upsertDaiAlignmentRow(db, record({ status: 'failed', reason: 'timeout', contentHash: HASH_2 }));
     assert.equal((await selectDaiAlignmentRow(db, KEY, HASH_2))?.reason, 'timeout');
     assert.equal(await selectDaiAlignmentRow(db, OTHER_KEY, HASH), null);
   });
 
-  it('lists only aligned rows for launch, and keeps the newest rows only', async () => {
+  it('lists only aligned rows of this alignment version for launch, and keeps the newest rows only (review Neon F5)', async () => {
     const raw = new DatabaseSync(':memory:');
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     await upsertDaiAlignmentRow(db, record());
     await upsertDaiAlignmentRow(db, record({ episodeKey: OTHER_KEY, status: 'divergent' }));
-    assert.deepEqual((await selectAlignedDaiRows(db)).map((r) => r.episodeKey), [KEY]);
+    await upsertDaiAlignmentRow(db, record({ contentHash: HASH_2, version: DAI_ALIGN_VERSION - 1 }));
+    assert.deepEqual((await selectAlignedDaiRows(db)).map((r) => [r.episodeKey, r.contentHash]), [[KEY, HASH]]);
     for (let i = 0; i < DAI_ALIGNMENT_ROWS_KEPT + 5; i += 1) {
-      await upsertDaiAlignmentRow(db, record({ audioHash: i.toString(16).padStart(64, '0'), updatedAt: 1_800_000_000_000 + i }));
+      await upsertDaiAlignmentRow(db, record({ contentHash: i.toString(16).padStart(64, '0'), updatedAt: 1_800_000_000_000 + i }));
     }
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM dai_alignments').get() as { n: number }).n, DAI_ALIGNMENT_ROWS_KEPT);
     assert.equal(await selectDaiAlignmentRow(db, KEY, HASH), null);
@@ -114,7 +117,8 @@ const listenerOf = (seed: number): Cut => {
   return { ...cut, frames: noisy(cut.frames, 0.1, rng(seed + 1)) };
 };
 const listener = listenerOf(4);
-const FILE: DaiLocalFile = { episodeKey: KEY, episodeId: 'ep-1', fileUri: 'file:///downloads/ep-1.mp3', audioHash: HASH };
+const FILE: DaiLocalFile = { episodeKey: KEY, episodeId: 'ep-1', fileUri: 'file:///downloads/ep-1.mp3', contentHash: HASH };
+const FILE_2: DaiLocalFile = { episodeKey: OTHER_KEY, episodeId: 'ep-2', fileUri: 'file:///downloads/ep-2.mp3', contentHash: HASH_2 };
 const edition = (anchors = anchorsFor(server)) => ({ episodeKey: KEY, anchors, serverAds: { adSegments: [], possibleAdSegments: [] } });
 
 interface Harness {
@@ -122,6 +126,9 @@ interface Harness {
   saved: DaiAlignmentRecord[];
   applied: DaiAlignmentRecord[];
   decodes: string[];
+  /** The content hash of the file now at each address. */
+  hashes: Record<string, string>;
+  released: number;
   state: { available: boolean; mayRun: boolean; local: boolean; clockStep: number; maxConcurrent: number };
 }
 
@@ -131,6 +138,8 @@ function harness(cut: Cut = listener, stored = new Map<string, DaiAlignmentRecor
     saved: [],
     applied: [],
     decodes: [],
+    hashes: { [FILE.fileUri]: HASH, [FILE_2.fileUri]: HASH_2 },
+    released: 0,
     state: { available: true, mayRun: true, local: true, clockStep: 0, maxConcurrent: 0 },
     deps: null!,
   };
@@ -139,24 +148,28 @@ function harness(cut: Cut = listener, stored = new Map<string, DaiAlignmentRecor
   h.deps = {
     now: () => (clock += h.state.clockStep),
     available: () => h.state.available,
-    decode: async (fileUri, startSec, durationSec) => {
+    decode: async (fileUri, startSec, durationSec, deadlineMs) => {
       h.decodes.push(fileUri);
       running += 1;
       h.state.maxConcurrent = Math.max(h.state.maxConcurrent, running);
       await new Promise((resolve) => setImmediate(resolve));
       running -= 1;
-      return decoder.decode(startSec, durationSec);
+      return decoder.decode(startSec, durationSec, deadlineMs);
     },
-    load: async (episodeKey, audioHash) => stored.get(`${episodeKey}|${audioHash}`) ?? null,
+    contentHash: async (fileUri) => h.hashes[fileUri] ?? null,
+    load: async (episodeKey, contentHash) => stored.get(`${episodeKey}|${contentHash}`) ?? null,
     save: async (r) => {
       h.saved.push(r);
-      stored.set(`${r.episodeKey}|${r.audioHash}`, r);
+      stored.set(`${r.episodeKey}|${r.contentHash}`, r);
     },
     apply: (r) => {
       h.applied.push(r);
     },
     isStillLocal: () => h.state.local,
     mayRun: () => h.state.mayRun,
+    releaseDecoder: () => {
+      h.released += 1;
+    },
   };
   return h;
 }
@@ -173,7 +186,11 @@ describe('DAI alignment service: once per episode and downloaded file', () => {
     assert.equal(h.saved.length, 1);
     assert.equal(h.saved[0].status, 'aligned');
     assert.deepEqual(h.applied, h.saved);
-    assert.ok(Math.abs(h.saved[0].adSegments[0].endSec - (75 - DAI_EDGE_SAFETY_SEC)) <= 0.1);
+    const preRollEnd = listener.ads[0].endSec;
+    // The splice found to a few words, the ad ending the splice margin inside it (never past).
+    const inside = preRollEnd - h.saved[0].adSegments[0].endSec;
+    assert.ok(inside >= DAI_SPLICE_MARGIN_SEC - 0.05 && inside <= DAI_SPLICE_MARGIN_SEC + 0.3, `${inside} s inside`);
+    assert.equal(h.released, 1, 'the decoder lets go of the file after the job');
     const decodes = h.decodes.length;
     service.noteFile(FILE);
     service.noteEdition(edition());
@@ -202,10 +219,43 @@ describe('DAI alignment service: once per episode and downloaded file', () => {
     service.noteEdition(edition(anchorsFor(otherServer)));
     await service.idle();
     assert.equal(h.saved.length, 2);
-    service.noteFile({ ...FILE, audioHash: HASH_2 });
+    // Downloaded again at the same address: another file, found by its content.
+    h.hashes[FILE.fileUri] = HASH_2;
+    service.noteFile({ ...FILE, contentHash: HASH_2 });
     await service.idle();
     assert.equal(h.saved.length, 3);
-    assert.deepEqual(h.saved.map((r) => r.audioHash), [HASH, HASH, HASH_2]);
+    assert.deepEqual(h.saved.map((r) => r.contentHash), [HASH, HASH, HASH_2]);
+  });
+
+  it('keeps nothing for a file deleted while its content was hashed again', async () => {
+    const h = harness();
+    const service = createDaiAlignService(h.deps);
+    const realHash = h.deps.contentHash;
+    h.deps.contentHash = async (uri) => {
+      h.state.local = false;
+      return realHash(uri);
+    };
+    service.noteFile(FILE);
+    service.noteEdition(edition());
+    await service.idle();
+    assert.ok(h.decodes.length > 0);
+    assert.equal(h.saved.length + h.applied.length, 0);
+  });
+
+  it('keeps nothing when the file was replaced while it ran: its content is no longer the one it started with (review Astra F9, Neon F6)', async () => {
+    const h = harness();
+    const service = createDaiAlignService(h.deps);
+    const realDecode = h.deps.decode;
+    h.deps.decode = async (...args) => {
+      h.hashes[FILE.fileUri] = HASH_2;
+      return realDecode(...args);
+    };
+    service.noteFile(FILE);
+    service.noteEdition(edition());
+    await service.idle();
+    assert.ok(h.decodes.length > 0);
+    assert.equal(h.saved.length + h.applied.length, 0, 'nothing kept under either hash');
+    assert.equal(h.released, 1);
   });
 
   it('never runs without the native decoder, and a divergent file runs once', async () => {
@@ -307,7 +357,7 @@ describe('DAI alignment service: once per episode and downloaded file', () => {
     const h = harness();
     const service = createDaiAlignService(h.deps);
     service.noteFile(FILE);
-    service.noteFile({ ...FILE, episodeKey: OTHER_KEY, episodeId: 'ep-2', audioHash: HASH_2 });
+    service.noteFile(FILE_2);
     service.noteEdition(edition());
     service.noteEdition({ ...edition(), episodeKey: OTHER_KEY });
     await service.idle();
@@ -356,28 +406,35 @@ describe('DAI alignment: the lookup asks for anchors', () => {
 });
 
 describe('DAI alignment: Smart Skip treats an aligned result as exact for that file only', () => {
-  const maps = (): AdTimesMaps => ({
-    exactAdSegmentsByAudioHash: {},
-    exactPossibleAdSegmentsByAudioHash: {},
-    adSegmentsByKey: {},
-    possibleAdSegmentsByKey: {},
-    adDurationSecByKey: {},
+  const empty = { alignedAdSegmentsByContentHash: {}, alignedPossibleAdSegmentsByContentHash: {} };
+
+  it("puts aligned times under the file's content hash, apart from the server's exact matches, in one pass (review Astra F18)", () => {
+    const maps = withAlignedRecords(empty, [
+      record(),
+      record({ contentHash: HASH_2, status: 'divergent' }),
+      record({ contentHash: 'c'.repeat(64), version: DAI_ALIGN_VERSION + 1 }),
+    ]);
+    assert.deepEqual(maps.alignedAdSegmentsByContentHash, { [HASH]: record().adSegments });
+    assert.deepEqual(maps.alignedPossibleAdSegmentsByContentHash, { [HASH]: record().possibleAdSegments });
+    assert.deepEqual(empty.alignedAdSegmentsByContentHash, {}, 'the maps given are not changed');
+    const many = Array.from({ length: 1000 }, (_, i) => record({ contentHash: i.toString(16).padStart(64, '0') }));
+    const started = Date.now();
+    assert.equal(Object.keys(withAlignedRecords(empty, many).alignedAdSegmentsByContentHash).length, 1000);
+    assert.ok(Date.now() - started < 200);
   });
 
-  it('puts aligned times under the file hash, never over a server exact match', () => {
-    const patch = alignedAdTimesPatch(maps(), record(), false);
-    assert.deepEqual(patch?.exactAdSegmentsByAudioHash?.[HASH], record().adSegments);
-    assert.deepEqual(patch?.exactPossibleAdSegmentsByAudioHash?.[HASH], record().possibleAdSegments);
-    assert.equal(alignedAdTimesPatch(maps(), record(), true), null);
-    assert.equal(alignedAdTimesPatch(maps(), record({ audioHash: 'not-a-hash' }), false), null);
+  it('uses them only while the download whose content was hashed plays (review Carbon F2, Neon F1)', () => {
+    const noted = { contentHash: HASH, downloadedAt: 1000 };
+    assert.equal(resolveAlignedContentHash({ noted, downloadedAt: 1000, playingLocalFile: true }), HASH);
+    assert.equal(resolveAlignedContentHash({ noted, downloadedAt: 1000, playingLocalFile: false }), undefined, 'a stream');
+    assert.equal(resolveAlignedContentHash({ noted, downloadedAt: 2000, playingLocalFile: true }), undefined, 'downloaded again, not hashed yet');
+    assert.equal(resolveAlignedContentHash({ noted: undefined, downloadedAt: 1000, playingLocalFile: true }), undefined);
   });
 
   it('auto-skips them at 0.1 s while the downloaded file plays; a stream does not use them', () => {
     const resolved = resolveEpisodeAdSegments({ aiSegments: record().adSegments, possibleAiSegments: record().possibleAdSegments, durationSec: 3600 });
     assert.deepEqual(resolved.autoSkip.map((s) => [s.startSec, s.endSec]), [[0, 75.3]]);
     assert.deepEqual(resolved.possible.map((s) => [s.startSec, s.endSec]), [[1200.1, 1230.4]]);
-    assert.equal(resolveExactAudioHash({ hashByEpisodeId: HASH, playingLocalFile: true }), HASH);
-    assert.equal(resolveExactAudioHash({ hashByEpisodeId: HASH, playingLocalFile: false }), undefined);
   });
 
   it('reads a native window with its phases; a malformed one is an error', () => {

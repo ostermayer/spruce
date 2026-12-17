@@ -8,9 +8,11 @@ import java.io.RandomAccessFile
  * whose 1/256-of-the-file steps put a seek in an hour-long file seconds off (measured on Android
  * 36), so DAI alignment never seeks an MP3 through it. This scans the frame headers once and
  * keeps every 16th frame's byte offset and start time: a window is then fed to the decoder from
- * an exact frame. A stitched file's tags, junk and sample rate changes are stepped over. Time 0
- * is the first audio frame (a Xing, Info or VBRI frame holds no audio and is not counted).
- * Pure Kotlin: no Android types.
+ * an exact frame. A stitched file's tags, junk and sample rate changes are stepped over: once in
+ * sync, a frame counts by its own header (the frame before a tag or a rate change too); to find
+ * sync again a frame must be followed by another, and an ID3 tag is skipped only when its header
+ * is whole and its size fits the file. Time 0 is the first audio frame (a Xing, Info or VBRI frame
+ * holds no audio and is not counted). Pure Kotlin: no Android types.
  */
 internal class Mp3FrameIndex private constructor(
   val path: String,
@@ -34,6 +36,12 @@ internal class Mp3FrameIndex private constructor(
 
     private var cached: Mp3FrameIndex? = null
 
+    /** Drops the kept index (after each job): the next job reads its file afresh. */
+    @Synchronized
+    fun release() {
+      cached = null
+    }
+
     /** The index of `path`, built once per file (and again when the file changed). */
     @Synchronized
     fun of(path: String): Mp3FrameIndex {
@@ -51,8 +59,9 @@ internal class Mp3FrameIndex private constructor(
       if (version == 1 || (b1 shr 1) and 3 != 1) return null // reserved version, or not Layer III
       val b2 = reader.byte(at + 2)
       val bitrateIndex = b2 shr 4
-      val rate = RATES[version][(b2 shr 2) and 3]
-      if (bitrateIndex == 0 || bitrateIndex == 15 || rate == 0) return null
+      val rateIndex = (b2 shr 2) and 3
+      if (bitrateIndex == 0 || bitrateIndex == 15 || rateIndex == 3) return null // free, bad or reserved
+      val rate = RATES[version][rateIndex]
       val mpeg1 = version == 3
       val bitrate = (if (mpeg1) BITRATES_V1 else BITRATES_V2)[bitrateIndex] * 1000
       val length = (if (mpeg1) 144 else 72) * bitrate / rate + ((b2 shr 1) and 1)
@@ -66,12 +75,17 @@ internal class Mp3FrameIndex private constructor(
       return if (next >= reader.length || frameAt(reader, next)?.sampleRate == frame.sampleRate) frame else null
     }
 
-    /** The next frame at or after `from`, past tags and junk; null at the end. */
-    fun nextFrame(reader: Reader, from: Long): Frame? {
+    /**
+     * The next frame at or after `from`, past tags and junk; null at the end. `synced`: `from` is
+     * where the previous frame ended, so a valid header there counts on its own.
+     */
+    fun nextFrame(reader: Reader, from: Long, synced: Boolean = false): Frame? {
+      if (synced) frameAt(reader, from)?.let { return it }
       var at = from
       while (at + 4 <= reader.length) {
-        if (reader.byte(at) == 'I'.code && reader.byte(at + 1) == 'D'.code && reader.byte(at + 2) == '3'.code) {
-          at += id3Length(reader, at)
+        val tag = id3Length(reader, at)
+        if (tag != null) {
+          at += tag
           continue
         }
         syncedFrameAt(reader, at)?.let { return it }
@@ -80,12 +94,21 @@ internal class Mp3FrameIndex private constructor(
       return null
     }
 
-    private fun id3Length(reader: Reader, at: Long): Long {
-      if (at + 10 > reader.length) return 3
+    /** The length of a whole ID3v2 tag at `at`, or null when none starts there. */
+    private fun id3Length(reader: Reader, at: Long): Long? {
+      if (at + 10 > reader.length || !tagAt(reader, at, "ID3")) return null
+      val version = reader.byte(at + 3)
+      val revision = reader.byte(at + 4)
+      val flags = reader.byte(at + 5)
+      if (version == 0xff || revision == 0xff || flags and 0x0f != 0) return null
       var size = 0L
-      for (i in 6..9) size = (size shl 7) or (reader.byte(at + i).toLong() and 0x7f)
-      val footer = if (reader.byte(at + 5) and 0x10 != 0) 10 else 0
-      return 10 + size + footer
+      for (i in 6..9) {
+        val b = reader.byte(at + i)
+        if (b and 0x80 != 0) return null // a size byte is synchsafe: seven bits
+        size = (size shl 7) or b.toLong()
+      }
+      val length = 10 + size + (if (flags and 0x10 != 0) 10 else 0)
+      return if (at + length <= reader.length) length else null
     }
 
     /** A Xing, Info or VBRI header frame: the encoder's notes, no audio. */
@@ -116,7 +139,7 @@ internal class Mp3FrameIndex private constructor(
         }
         timeUs += frame.samples * 1_000_000.0 / frame.sampleRate
         count++
-        frame = nextFrame(reader, frame.offset + frame.length)
+        frame = nextFrame(reader, frame.offset + frame.length, synced = true)
       }
       require(first != null) { "No MP3 audio frames." }
       val channels = if ((reader.byte(first.offset + 3) shr 6) == 3) 1 else 2

@@ -10,13 +10,15 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 internal class AudioWindowException(message: String, cause: Throwable?) :
   CodedException("ERR_AUDIO_WINDOW", message, cause)
 
 /**
  * DAI alignment's decoder (ADR-047): the `dai-fp-v1` descriptors of one window of a downloaded
- * file. One background-priority thread decodes, one window at a time, off the JS thread.
+ * file, and the file's content hash. One background-priority thread works, one call at a time,
+ * off the JS thread; `cancelAll` stops the call in flight (a generation it checks as it goes).
  */
 class SpruceAudioAlignModule : Module() {
   private val executor = Executors.newSingleThreadExecutor { task ->
@@ -26,14 +28,16 @@ class SpruceAudioAlignModule : Module() {
     }, "SpruceAudioAlign")
   }
   private val decoderThread = executor.asCoroutineDispatcher()
+  private val generation = AtomicInteger()
 
   override fun definition() = ModuleDefinition {
     Name("SpruceAudioAlign")
 
-    AsyncFunction("fingerprintWindow") Coroutine { fileUri: String, startSec: Double, durationSec: Double, phases: Int ->
+    AsyncFunction("fingerprintWindow") Coroutine { fileUri: String, startSec: Double, durationSec: Double, phases: Int, deadlineMs: Double ->
+      val started = generation.get()
       withContext(decoderThread) {
         val window = try {
-          AudioWindowDecoder.decode(localPath(fileUri), startSec, durationSec, phases)
+          AudioWindowDecoder.decode(localPath(fileUri), startSec, durationSec, phases, deadlineMs.toLong()) { generation.get() != started }
         } catch (error: Throwable) {
           throw AudioWindowException(error.message ?: "The audio could not be read.", error)
         }
@@ -43,6 +47,25 @@ class SpruceAudioAlignModule : Module() {
           "fileDurationSec" to window.fileDurationSec
         )
       }
+    }
+
+    AsyncFunction("fileContentHash") Coroutine { fileUri: String ->
+      val started = generation.get()
+      withContext(decoderThread) {
+        try {
+          FileContentHash.of(localPath(fileUri)) { generation.get() != started }
+        } catch (error: Throwable) {
+          throw AudioWindowException(error.message ?: "The file could not be read.", error)
+        }
+      }
+    }
+
+    Function("cancelAll") {
+      generation.incrementAndGet()
+    }
+
+    Function("releaseCaches") {
+      Mp3FrameIndex.release()
     }
 
     OnDestroy {

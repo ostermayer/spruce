@@ -139,6 +139,8 @@ import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
 import { createDaiAlignStore } from './daiAlignStore';
+import { DaiAlignmentRecord, withAlignedRecords } from './daiAlignmentRows';
+import type { DownloadContentHash } from '../playback/smartSkip';
 import { isArchivePlaybackEpisode } from './archivePlayback';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 
@@ -1119,6 +1121,14 @@ export interface PineNotesStoreState {
   episodeAudioHashById: Record<string, string>;
   /** O(1) map of `episodeKey -> 64-hex audioHash` resolved on download or playback start. */
   episodeAudioHashByKey: Record<string, string>;
+  /**
+   * DAI-aligned downloads' ad times (ADR-047) by file content hash (SHA-256 of every byte), apart
+   * from the server's exact matches: used only while the downloaded file of that hash plays.
+   */
+  alignedAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
+  alignedPossibleAdSegmentsByContentHash: Record<string, NoteAdSegment[]>;
+  /** `episodeId -> content hash` of its downloaded file, found again at each play and download. */
+  episodeContentHashById: Record<string, DownloadContentHash>;
   /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
   adSegmentsByKey: Record<string, NoteAdSegment[]>;
   /** O(1) cache of episode-level (`episodeKey`) possible ad segments (manual Skip Ad only). */
@@ -1446,6 +1456,16 @@ function recordAdLookupMiss(key: string): void {
   }
 }
 
+/**
+ * An episode's lookups are no longer misses: its final came another way (a paid note), and the
+ * next lookup brings it with its anchors for a downloaded file (DAI alignment, ADR-047).
+ */
+function clearAdLookupMisses(episodeKey: string): void {
+  for (const key of [...adLookupMissTimestampByKey.keys()]) {
+    if (key.startsWith(`${episodeKey}|`)) adLookupMissTimestampByKey.delete(key);
+  }
+}
+
 /** How often a paid link for an item listed in grace may reload the Archive list. */
 const STALE_GRACE_REFRESH_MS = 60_000;
 
@@ -1508,12 +1528,42 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     });
   };
 
+  /**
+   * Drops the hashes recorded for an episode before its downloaded file is hashed again: a file
+   * replaced at the same address must not meet the times of the one before meanwhile.
+   */
+  const forgetResolvedAudioHash = (episodeKey: string, episodeId: string | undefined) => {
+    set((s) => {
+      const byId = episodeId !== undefined && episodeId in s.episodeAudioHashById;
+      const byKey = episodeKey in s.episodeAudioHashByKey;
+      if (!byId && !byKey) return s;
+      const nextById = { ...s.episodeAudioHashById };
+      const nextByKey = { ...s.episodeAudioHashByKey };
+      if (episodeId !== undefined) delete nextById[episodeId];
+      delete nextByKey[episodeKey];
+      return { episodeAudioHashById: nextById, episodeAudioHashByKey: nextByKey };
+    });
+  };
+
+  /** A downloaded file about to be used (download end, or play): its sampled hash, found again. */
+  const hashLocalFile = async (input: EpisodeCaptureInput, episodeKey: string): Promise<string | undefined> => {
+    if (isValidAudioHash(input.audioHash)) return input.audioHash;
+    if (!input.localFilePath) return undefined;
+    forgetResolvedAudioHash(episodeKey, input.episodeId);
+    return computeLocalFileAudioHash(input.localFilePath);
+  };
+
   // DAI alignment (ADR-047): an episode final's anchors meet the downloaded file a lookup hashed.
   const daiAlign = createDaiAlignStore(get, (patch) => set(patch));
   const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor, daiAlign.onEpisodeFinal);
 
-  /** A ready note's ad times, kept for its episode with the length the server measured on its cut. */
+  /**
+   * A ready note's ad times, kept for its episode with the length the server measured on its cut.
+   * Its episode's lookups are no longer misses, ad-free or not: the server now has its final (with
+   * anchors for a downloaded file, review Carbon F8). Every way a note becomes ready comes here.
+   */
   const putNoteAdTimes = async (saved: EpisodeNote): Promise<void> => {
+    clearAdLookupMisses(saved.episodeKey);
     if (!saved.adSegments?.length && !saved.possibleAdSegments?.length) return;
     await adTimes.put({
       episodeKey: saved.episodeKey,
@@ -1839,6 +1889,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     exactPossibleAdSegmentsByAudioHash: {},
     episodeAudioHashById: {},
     episodeAudioHashByKey: {},
+    alignedAdSegmentsByContentHash: {},
+    alignedPossibleAdSegmentsByContentHash: {},
+    episodeContentHashById: {},
     adSegmentsByKey: {},
     possibleAdSegmentsByKey: {},
     adDurationSecByKey: {},
@@ -1873,6 +1926,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             archivePreferences,
             storedArchive,
             cachedSplit,
+            alignedRecords,
           ] = await Promise.all([
             NotesStorage.loadAllNotes(),
             NotesStorage.loadPersonalNotes().catch(() => null),
@@ -1890,6 +1944,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
               durationSecByEpisodeKey: {} as Record<string, number>,
             })),
+            // Kept alignments of downloaded files, before the store counts as ready (no
+            // alignment runs at launch): a play right after launch finds them.
+            NotesStorage.loadAlignedDaiAlignments().catch(() => [] as DaiAlignmentRecord[]),
           ]);
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
           const archivedCache = itemsForWallet(storedArchive, wallet.creditKey);
@@ -1925,13 +1982,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             adSegmentsByKey: cachedSplit.byEpisodeKey,
             possibleAdSegmentsByKey: cachedSplit.possibleByEpisodeKey,
             adDurationSecByKey: cachedSplit.durationSecByEpisodeKey,
+            ...withAlignedRecords(get(), alignedRecords),
             wallet,
             preferences,
             archivePreferences,
           });
           applyArchiveSnapshot(archivedCache);
-          // Kept alignments of downloaded files, into the exact maps; no alignment runs at launch.
-          void daiAlign.loadAtLaunch();
           syncJobPollingTimer();
           // One-time background move of flat legacy `.md` files into per-show folders.
           moveLegacyNoteFiles(sorted, async (moved, fromFilename) => {
@@ -2505,9 +2561,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
       const episodeKey = captureEpisodeKey(input);
 
-      const resolvedAudioHash = isValidAudioHash(input.audioHash)
-        ? input.audioHash
-        : await computeLocalFileAudioHash(input.localFilePath);
+      const resolvedAudioHash = await hashLocalFile(input, episodeKey);
 
       if (resolvedAudioHash) {
         recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
@@ -2544,9 +2598,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
 
       // The playing download, for its alignment: anchors may be known from an earlier lookup.
-      const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath) && Boolean(resolvedAudioHash);
+      const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath);
       if (hashedFile) {
-        daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath, audioHash: resolvedAudioHash });
+        void daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath });
       }
 
       const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
@@ -2626,9 +2680,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
 
       const episodeKey = captureEpisodeKey(input);
-      const resolvedAudioHash = isValidAudioHash(input.audioHash)
-        ? input.audioHash
-        : await computeLocalFileAudioHash(input.localFilePath);
+      const resolvedAudioHash = await hashLocalFile(input, episodeKey);
 
       if (resolvedAudioHash) {
         recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
@@ -2638,9 +2690,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       let hit = false;
       let adSegments: NoteAdSegment[] = [];
       if (!skipAdLookup && !isPrivate) {
-        const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath) && Boolean(resolvedAudioHash);
+        const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath);
         if (hashedFile) {
-          daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath, audioHash: resolvedAudioHash });
+          void daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath });
         }
         const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
         if (

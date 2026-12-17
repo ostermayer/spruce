@@ -114,12 +114,13 @@ const CREDIT_TOPUPS_TABLE_SQL = `
 
 /**
  * One DAI alignment per downloaded file of an episode (`daiAlignmentRows.ts`, ADR-047): run once
- * per episode key and local file hash, against the anchors named by `anchors_id`.
+ * per episode key and file content hash (SHA-256 of every byte), against the anchors named by
+ * `anchors_id`.
  */
 const DAI_ALIGNMENTS_TABLE_SQL = `
   CREATE TABLE IF NOT EXISTS dai_alignments (
     episode_key TEXT NOT NULL,
-    audio_hash TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
     anchors_id TEXT NOT NULL,
     version INTEGER NOT NULL,
     status TEXT NOT NULL,
@@ -129,7 +130,7 @@ const DAI_ALIGNMENTS_TABLE_SQL = `
     possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
     attempts INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL,
-    PRIMARY KEY (episode_key, audio_hash)
+    PRIMARY KEY (episode_key, content_hash)
   );
 `;
 

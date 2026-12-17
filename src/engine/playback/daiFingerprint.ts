@@ -33,12 +33,6 @@ export const DAI_MATCH_MAX_BER = 0.32;
 /** ...and the best other place, more than 2 s away, must be at least this much worse. */
 export const DAI_MATCH_MIN_MARGIN = 0.06;
 export const DAI_MATCH_EXCLUDE_SEC = 2;
-/**
- * First stage: the anchor's first 32 frames (2 s) at a loose 0.45. Bits are time differences, so
- * a place one hop off reads as unrelated (see the tests): the cheap stage cuts bits, never hops.
- */
-const PREFIX_FRAMES = 32;
-const PREFIX_MAX_BER = 0.45;
 const LOG_FLOOR = 1e-12;
 
 const POPCOUNT_8 = new Uint8Array(256);
@@ -174,10 +168,16 @@ export function fingerprintPcm(samples: ArrayLike<number>): Uint16Array {
   return out;
 }
 
-/** Bits that differ between `anchor[from..to)` and `frames` at `at`, stopping once past `cap`. */
-function bitErrors(anchor: Uint16Array, frames: Uint16Array, at: number, from: number, to: number, cap: number): number {
+/** Bits that differ between two descriptors. */
+export function wordErrors(a: number, b: number): number {
+  const x = (a ^ b) & 0xffff;
+  return POPCOUNT_8[x & 0xff] + POPCOUNT_8[x >> 8];
+}
+
+/** Bits that differ between the anchor and `frames` at `at`, stopping once past `cap`. */
+function bitErrors(anchor: Uint16Array, frames: Uint16Array, at: number, cap: number): number {
   let errors = 0;
-  for (let i = from; i < to; i += 1) {
+  for (let i = 0; i < anchor.length; i += 1) {
     const x = anchor[i] ^ frames[at + i];
     errors += POPCOUNT_8[x & 0xff] + POPCOUNT_8[x >> 8];
     if (errors > cap) return errors;
@@ -194,7 +194,10 @@ export interface AnchorCandidate {
 /**
  * Every place in `frames` (stamped `startSec + k * hop`) where the anchor may start, for starts in
  * [`fromSec`, `toSec`], whose errors stay within the best allowed plus the margin: the only places
- * that can be a match or spoil one (`decideAnchorMatch`).
+ * that can be a match or spoil one (`decideAnchorMatch`). Each place is counted whole until it
+ * passes that cap; no earlier stage drops a place the margin rule needs (review: a rival with a
+ * damaged first second still spoils a match). Bits are time differences, so a place one hop off
+ * reads as unrelated: every hop is tried.
  */
 export function anchorCandidates(
   anchor: Uint16Array,
@@ -206,15 +209,11 @@ export function anchorCandidates(
   const n = anchor.length;
   const bits = n * DAI_FP_BITS_PER_FRAME;
   const cap = Math.floor(DAI_MATCH_MAX_BER * bits) + Math.ceil(DAI_MATCH_MIN_MARGIN * bits);
-  const prefix = Math.min(PREFIX_FRAMES, n);
-  const prefixCap = Math.floor(PREFIX_MAX_BER * prefix * DAI_FP_BITS_PER_FRAME);
   const first = Math.max(0, Math.ceil((fromSec - startSec) / DAI_FP_HOP_SEC - 1e-9));
   const last = Math.min(frames.length - n, Math.floor((toSec - startSec) / DAI_FP_HOP_SEC + 1e-9));
   const out: AnchorCandidate[] = [];
   for (let at = first; at <= last; at += 1) {
-    const head = bitErrors(anchor, frames, at, 0, prefix, prefixCap);
-    if (head > prefixCap) continue;
-    const errors = head + bitErrors(anchor, frames, at, prefix, n, cap - head);
+    const errors = bitErrors(anchor, frames, at, cap);
     if (errors <= cap) out.push({ sec: startSec + at * DAI_FP_HOP_SEC, errors });
   }
   return out;

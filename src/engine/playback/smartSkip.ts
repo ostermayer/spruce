@@ -60,6 +60,11 @@ export interface ResolvedEpisodeAdSegments {
 
 const MIN_AD_SEC = 10;
 const MAX_AD_SEC = 360;
+/**
+ * A possible ad only offers the Skip Ad button, never an automatic skip: it may be longer than an
+ * automatic one (a DAI-aligned gap the server's cut had no ad for may run past 360 s).
+ */
+const MAX_POSSIBLE_AD_SEC = 900;
 const MIN_TRANSCRIPT_AD_SEC = 15;
 const MAX_TRANSCRIPT_AD_SEC = 240;
 const MIN_AI_CONFIDENCE = 0.75;
@@ -355,7 +360,7 @@ function normalizePossibleSegments(
   for (const seg of possibleAiSegments) {
     const conf = typeof seg.confidence === 'number' ? seg.confidence : WEAK_CHAPTER_CONFIDENCE;
     if (!Number.isFinite(conf) || conf <= 0) continue;
-    const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec);
+    const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec, MIN_AD_SEC, MAX_POSSIBLE_AD_SEC);
     if (!bounds) continue;
     const source: SmartSkipSource = seg.source ?? 'ai';
     candidates.push({
@@ -380,7 +385,7 @@ function normalizePossibleSegments(
     }
     const prevWins = prev.confidence >= seg.confidence;
     const nextStart = Math.min(prev.startSec, seg.startSec);
-    const nextEnd = Math.min(nextStart + MAX_AD_SEC, Math.max(prev.endSec, seg.endSec));
+    const nextEnd = Math.min(nextStart + MAX_POSSIBLE_AD_SEC, Math.max(prev.endSec, seg.endSec));
     prev.startSec = nextStart;
     prev.endSec = nextEnd;
     prev.key = makeSmartSkipSegmentKey(nextStart, nextEnd);
@@ -663,6 +668,46 @@ export function resolveExactAudioHash(params: {
 }): string | undefined {
   if (!params.playingLocalFile) return undefined;
   return params.hashByEpisodeId || params.hashByEpisodeKey;
+}
+
+/** A download's content hash, as found for the download made at `downloadedAt`. */
+export interface DownloadContentHash {
+  contentHash: string;
+  downloadedAt?: number;
+}
+
+/**
+ * A DAI-aligned download's ad times (ADR-047) are kept by its file's content hash: they apply only
+ * while that very download plays (the hash was found for it, not for one it replaced), never a stream.
+ */
+export function resolveAlignedContentHash(params: {
+  noted?: DownloadContentHash;
+  downloadedAt?: number;
+  playingLocalFile: boolean;
+}): string | undefined {
+  const { noted } = params;
+  return params.playingLocalFile && noted && noted.downloadedAt === params.downloadedAt ? noted.contentHash : undefined;
+}
+
+/**
+ * An aligned file's ad times with the episode's sponsor chapters: alignment finds the inserted
+ * ads, never proves the file ad-free, so a publisher's "Ad Break" chapter still counts (an AI
+ * range keeps its bounds where the two overlap).
+ */
+export function resolveAlignedAdSegments(params: {
+  adSegments: SmartSkipRawSegment[];
+  possibleAdSegments?: SmartSkipRawSegment[];
+  chapters?: Chapter[];
+  durationSec: number;
+  chapterEndSec?: number;
+}): ResolvedEpisodeAdSegments {
+  return resolveEpisodeAdSegments({
+    aiSegments: params.adSegments.length > 0 ? params.adSegments : undefined,
+    possibleAiSegments: params.possibleAdSegments,
+    chapters: params.chapters,
+    durationSec: params.durationSec,
+    chapterEndSec: params.chapterEndSec,
+  });
 }
 
 /** Max duration difference (seconds) for episode-level fallback ad times to auto-skip. */

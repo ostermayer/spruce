@@ -1,10 +1,13 @@
 /**
- * Runs DAI alignment (ADR-047) once per episode key and local file hash, when both are known:
- * the downloaded file (from the lookup at download end or at play) and the server's final ad
- * times with their anchors (from any lookup or poll). One job at a time; a job stops when its
- * file is no longer the episode's download or the app may not run (suspended), and runs again
- * at the next trigger. Results are kept (`dai_alignments`); an aligned one goes to the player's
- * exact maps for that file. Pure: storage, decoder, clock and the app's state are injected.
+ * Runs DAI alignment (ADR-047) once per episode key and downloaded file, when both are known: the
+ * file (from the lookup at download end or at play) and the server's final ad times with their
+ * anchors (from any lookup or poll). A file is known by its content hash (SHA-256 of every byte):
+ * the lookup's sampled hash can be the same for two cuts of equal size, so results are kept, found
+ * and used only by the content hash, and a run keeps its result only when the file still has the
+ * hash it started with (a download replaced at the same address never inherits another's times).
+ * One job at a time; a job stops when its file is no longer the episode's download or the app may
+ * not run (suspended), and runs again at the next trigger. Pure: storage, decoder, hashing, clock
+ * and the app's state are injected.
  */
 
 import { DaiAnchors } from '../playback/daiAnchors';
@@ -12,12 +15,12 @@ import { alignDai, DAI_ALIGN_VERSION, DaiAlignResult, DaiServerAds } from '../pl
 import { DecodedWindow } from '../playback/daiSearch';
 import { DaiAlignmentRecord } from './daiAlignmentRows';
 
-/** A downloaded file of an episode, as the lookup that hashed it saw it. */
+/** A downloaded file of an episode, known by its content hash. */
 export interface DaiLocalFile {
   episodeKey: string;
   episodeId: string;
   fileUri: string;
-  audioHash: string;
+  contentHash: string;
 }
 
 /** The server's final ad times for an episode, with the anchors of its cut. */
@@ -25,14 +28,18 @@ export interface DaiEdition {
   episodeKey: string;
   anchors: DaiAnchors;
   serverAds: DaiServerAds;
+  /** The length the server measured on its cut (its blocks' clock). */
+  serverDurationSec?: number;
 }
 
 export interface DaiAlignServiceDeps {
   now(): number;
   /** The native decoder is in this build. */
   available(): boolean;
-  decode(fileUri: string, startSec: number, durationSec: number): Promise<DecodedWindow>;
-  load(episodeKey: string, audioHash: string): Promise<DaiAlignmentRecord | null>;
+  decode(fileUri: string, startSec: number, durationSec: number, deadlineMs: number): Promise<DecodedWindow>;
+  /** The content hash of the file now at `fileUri`, or null when it cannot be read. */
+  contentHash(fileUri: string): Promise<string | null>;
+  load(episodeKey: string, contentHash: string): Promise<DaiAlignmentRecord | null>;
   save(record: DaiAlignmentRecord): Promise<void>;
   /** Puts an aligned file's ad times in the player's maps. */
   apply(record: DaiAlignmentRecord): void;
@@ -40,6 +47,8 @@ export interface DaiAlignServiceDeps {
   isStillLocal(file: DaiLocalFile): boolean;
   /** The app may do background work now (not suspended). */
   mayRun(): boolean;
+  /** Frees what the decoder kept for the last file (after each job). */
+  releaseDecoder(): void;
 }
 
 export interface DaiAlignService {
@@ -69,7 +78,7 @@ function recordOf(file: DaiLocalFile, edition: DaiEdition, result: DaiAlignResul
   const again = previous && previous.anchorsId === edition.anchors.id ? previous.attempts : 0;
   return {
     episodeKey: file.episodeKey,
-    audioHash: file.audioHash,
+    contentHash: file.contentHash,
     anchorsId: edition.anchors.id,
     version: DAI_ALIGN_VERSION,
     status: result.status,
@@ -85,44 +94,55 @@ function recordOf(file: DaiLocalFile, edition: DaiEdition, result: DaiAlignResul
 export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignService {
   const files = new Map<string, DaiLocalFile>();
   const editions = new Map<string, DaiEdition>();
-  /** `episodeKey|audioHash|anchorsId` with a result that stands. */
+  /** `episodeKey|contentHash|anchorsId` with a result that stands. */
   const settled = new Set<string>();
   const queued = new Set<string>();
   let chain: Promise<void> = Promise.resolve();
 
-  const run = async (episodeKey: string): Promise<void> => {
-    const file = files.get(episodeKey);
-    const edition = editions.get(episodeKey);
-    if (!file || !edition) return;
-    const id = `${episodeKey}|${file.audioHash}|${edition.anchors.id}`;
-    const stored = await deps.load(episodeKey, file.audioHash).catch(() => null);
-    if (stored && isSettled(stored, edition.anchors.id)) {
-      settled.add(id);
-      if (stored.status === 'aligned') deps.apply(stored);
-      return;
-    }
+  /** Aligns, and keeps the result only if the file still has the content it started with. */
+  const align = async (file: DaiLocalFile, edition: DaiEdition, stored: DaiAlignmentRecord | null): Promise<void> => {
     const mayGoOn = () => deps.mayRun() && deps.isStillLocal(file);
     if (!mayGoOn()) return;
     const result = await alignDai({
       anchors: edition.anchors,
       serverAds: edition.serverAds,
-      decode: (startSec, durationSec) => deps.decode(file.fileUri, startSec, durationSec),
+      serverDurationSec: edition.serverDurationSec,
+      decode: (startSec, durationSec, deadlineMs) => deps.decode(file.fileUri, startSec, durationSec, deadlineMs),
       now: deps.now,
       shouldStop: () => !mayGoOn(),
     });
-    // Stopped, or the file went while it ran: nothing is kept, the next trigger runs it again.
-    if ((result.status === 'failed' && result.reason === 'cancelled') || !deps.isStillLocal(file)) return;
+    // Stopped, or the file went or changed while it ran: nothing is kept, the next trigger runs it.
+    if (result.status === 'failed' && result.reason === 'cancelled') return;
+    const contentHash = await deps.contentHash(file.fileUri).catch(() => null);
+    if (contentHash !== file.contentHash || !deps.isStillLocal(file)) return;
     const record = recordOf(file, edition, result, stored, deps.now());
     if (record.status === 'aligned') deps.apply(record);
-    if (isSettled(record, edition.anchors.id)) settled.add(id);
+    if (isSettled(record, edition.anchors.id)) settled.add(`${file.episodeKey}|${file.contentHash}|${edition.anchors.id}`);
     await deps.save(record).catch(() => {});
+  };
+
+  const run = async (episodeKey: string): Promise<void> => {
+    const file = files.get(episodeKey);
+    const edition = editions.get(episodeKey);
+    if (!file || !edition) return;
+    const stored = await deps.load(episodeKey, file.contentHash).catch(() => null);
+    if (stored && isSettled(stored, edition.anchors.id)) {
+      settled.add(`${episodeKey}|${file.contentHash}|${edition.anchors.id}`);
+      if (stored.status === 'aligned') deps.apply(stored);
+      return;
+    }
+    try {
+      await align(file, edition, stored);
+    } finally {
+      deps.releaseDecoder();
+    }
   };
 
   const consider = (episodeKey: string) => {
     const file = files.get(episodeKey);
     const edition = editions.get(episodeKey);
     if (!file || !edition || !deps.available()) return;
-    const key = `${episodeKey}|${file.audioHash}`;
+    const key = `${episodeKey}|${file.contentHash}`;
     if (queued.has(key) || settled.has(`${key}|${edition.anchors.id}`)) return;
     queued.add(key);
     chain = chain

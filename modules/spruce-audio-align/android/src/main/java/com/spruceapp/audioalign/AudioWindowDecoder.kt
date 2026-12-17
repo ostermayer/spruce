@@ -21,7 +21,8 @@ class FingerprintWindow(val startSec: Double, val phasesBase64: List<String>, va
  * descriptors is held, never the PCM. An MP3 is fed from its own frame index (`Mp3FrameIndex`:
  * MediaExtractor's MP3 seek is seconds off in a long file); anything else through MediaExtractor,
  * whose MP4 sample tables are exact. Decoding starts 300 ms early so the codec and the filter
- * settle; the codec, the extractor and the file are always released.
+ * settle; the codec, the extractor and the file are always released. A window stops at its
+ * deadline or when cancelled (`stop`), checked on every turn of the codec loop.
  */
 object AudioWindowDecoder {
   const val MAX_WINDOW_SEC = 300.0
@@ -40,7 +41,18 @@ object AudioWindowDecoder {
     fun next(buffer: ByteBuffer): Pair<Int, Long>?
   }
 
-  fun decode(path: String, startSec: Double, durationSec: Double, phases: Int): FingerprintWindow {
+  /** Why a window stopped before its end (its message is the reason). */
+  class Stopped(reason: String) : RuntimeException(reason)
+
+  /**
+   * `deadlineMs`: how long the window may take; `cancelled`: true once JS stopped every window.
+   */
+  fun decode(path: String, startSec: Double, durationSec: Double, phases: Int, deadlineMs: Long, cancelled: () -> Boolean): FingerprintWindow {
+    val deadlineAt = SystemClock.elapsedRealtime() + max(0L, deadlineMs)
+    val stop = {
+      if (cancelled()) throw Stopped("cancelled")
+      if (SystemClock.elapsedRealtime() > deadlineAt) throw Stopped("timeout")
+    }
     val extractor = MediaExtractor()
     var file: RandomAccessFile? = null
     var codec: MediaCodec? = null
@@ -71,10 +83,11 @@ object AudioWindowDecoder {
         extractor.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         extractorInput(extractor, untilUs)
       }
+      stop()
       codec = MediaCodec.createDecoderByType(mime)
       codec.configure(mp3?.let { MediaFormat.createAudioFormat(MP3_MIME, it.sampleRate, it.channels) } ?: format, null, null, 0)
       codec.start()
-      val firstSec = run(input, codec, WindowSink(start, start + length) { sample -> for (dsp in dsps) dsp.push(sample) })
+      val firstSec = run(input, codec, WindowSink(start, start + length) { sample -> for (dsp in dsps) dsp.push(sample) }, stop)
       val encoded = dsps.map { Base64.encodeToString(it.descriptorBytes(), Base64.NO_WRAP) }
       return FingerprintWindow(firstSec ?: start, encoded, fileSec)
     } finally {
@@ -112,7 +125,8 @@ object AudioWindowDecoder {
         val firstTimeUs = time.toLong()
         var frames = 0
         while (frames < MP3_FRAMES_PER_BUFFER && time <= untilUs) {
-          val frame = Mp3FrameIndex.nextFrame(reader, at) ?: break
+          // Checkpoints and each frame's end are frame starts: walked as the index walked them.
+          val frame = Mp3FrameIndex.nextFrame(reader, at, synced = true) ?: break
           if (frame.length > buffer.remaining()) break
           if (bytes.size < frame.length) bytes = ByteArray(frame.length)
           val read = reader.read(frame.offset, bytes, frame.length)
@@ -122,7 +136,7 @@ object AudioWindowDecoder {
           time += frame.samples * US_PER_SEC / frame.sampleRate
           frames++
           // A stitched file may change rate: a new rate starts its own buffer.
-          if (Mp3FrameIndex.nextFrame(reader, at)?.sampleRate?.let { it != frame.sampleRate } == true) break
+          if (Mp3FrameIndex.nextFrame(reader, at, synced = true)?.sampleRate?.let { it != frame.sampleRate } == true) break
         }
         return if (frames == 0) null else buffer.position() to firstTimeUs
       }
@@ -130,11 +144,12 @@ object AudioWindowDecoder {
   }
 
   /** Pumps input and output until the window is covered or the stream ends. */
-  private fun run(input: Input, codec: MediaCodec, sink: WindowSink): Double? {
+  private fun run(input: Input, codec: MediaCodec, sink: WindowSink, stop: () -> Unit): Double? {
     val info = MediaCodec.BufferInfo()
     var inputDone = false
     var lastProgress = SystemClock.elapsedRealtime()
     while (!sink.done) {
+      stop()
       while (!inputDone) {
         val index = codec.dequeueInputBuffer(0)
         if (index < 0) break
@@ -184,8 +199,10 @@ object AudioWindowDecoder {
       floatPcm = format.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
         format.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
       if (newRate != rate) {
+        // A rate change inside the window keeps its clock: only the filter is made anew.
+        val current = decimator
+        if (current == null) decimator = Decimator(newRate, startSec, emit) else current.changeRate(newRate)
         rate = newRate
-        decimator = Decimator(rate, startSec, emit)
       }
       hasFormat = true
     }
