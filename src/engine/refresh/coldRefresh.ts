@@ -5,7 +5,7 @@ import { computePrivateEpisodeKey, privateSourceUrl, sha256Hex } from '../notes/
 import { fetchAndParseFeed } from '../parser/feedParser';
 import { ColdRefreshDatabase as db, type ColdCheck } from '../storage/database';
 import { SecureSecrets } from '../storage/secureSecrets';
-import { normalizeFeedUrl, stableId } from '../utils/formatters';
+import { stableId } from '../utils/formatters';
 import { selectDuePodcasts } from './adaptiveScheduler';
 
 const TASK_BUDGET_MS = 20_000;
@@ -78,17 +78,13 @@ function snapshot(p: Podcast): string {
   ]));
 }
 
-function eligible(p: Podcast, deferred: ReadonlySet<string>): boolean {
-  return !p.isImportedMedia && !p.awaitingFirstEpisodes && p.settings.notificationsEnabled === true &&
-    !deferred.has(normalizeFeedUrl(p.feedUrl));
+function eligible(p: Podcast): boolean {
+  return !p.isImportedMedia && !p.awaitingFirstEpisodes && p.settings.notificationsEnabled === true;
 }
 
-async function currentSubscription(
-  show: Podcast, settings?: Awaited<ReturnType<typeof db.settings>>
-): Promise<Podcast | undefined> {
-  const { interval, deferred } = settings ?? await db.settings(show.feedUrl);
+async function currentSubscription(show: Podcast, interval: number): Promise<Podcast | undefined> {
   const [live] = await db.podcasts(show.id);
-  if (!live || snapshot(live) !== snapshot(show) || !eligible(live, deferred)) return;
+  if (!live || snapshot(live) !== snapshot(show) || !eligible(live)) return;
   return selectDuePodcasts([live], interval)[0];
 }
 
@@ -103,8 +99,8 @@ async function checkFeed(
     ? await SecureSecrets.getPodcastPassword(id)
     : undefined;
   if (!active()) return;
-  const settings = await db.settings(show.feedUrl);
-  if (!await currentSubscription(show, settings) || !active()) return;
+  const settings = await db.settings();
+  if (!await currentSubscription(show, settings.interval) || !active()) return;
   const base = snapshot(show);
   const validators = previous?.snapshot === base ? previous : show;
   const guidByMediaUrl = new Map(stored.map((e) => [e.media_url, e.guid]));
@@ -136,15 +132,21 @@ async function checkFeed(
     const outstanding = new Set(previous?.notified.filter((key) => !known.has(key)));
     const notified = new Set<string>();
     const mediaHashes: Record<string, string> = {};
-    const unseen: string[] = [];
+    const unseen: Episode[] = [];
+    const current = await db.settings(show.feedUrl);
+    let deferred = false;
     for (const ep of parsed.episodes) {
       // A title edit can change the ID between a cold alert and the UI insert.
       // Consume its old reservation even if the new ID is already stored.
       const priorId = reserved(ep);
       if (priorId) outstanding.delete(priorId);
       if (known.has(ep.id) || restored(ep)) continue;
+      if (!priorId && current.hasPendingState(ep)) {
+        deferred = true;
+        continue;
+      }
       if (notified.size >= MAX_NOTIFIED_PER_SHOW) return;
-      if (!priorId) unseen.push(ep.title);
+      if (!priorId) unseen.push(ep);
       notified.add(ep.id);
       // A token can rotate without changing the ID, before a later title edit.
       mediaHashes[ep.id] = mediaHash(ep);
@@ -163,13 +165,15 @@ async function checkFeed(
         if (hash) mediaHashes[key] = hash;
       }
     }
-    if (!active() || !await currentSubscription(show) || !active()) return;
+    // A 304 must not hide a deferred episode after its pending state clears.
+    if (deferred && !previous && !notified.size) return;
+    if (!active() || !await currentSubscription(show, current.interval) || !active()) return;
     const state: ColdCheck = {
       libraryRefreshedAt: show.lastRefreshedAt,
       cursor: previous?.cursor,
       snapshot: base,
-      etag: result.etag && result.etag.length <= MAX_VALIDATOR_LENGTH ? result.etag : undefined,
-      lastModified: result.lastModified && result.lastModified.length <= MAX_VALIDATOR_LENGTH
+      etag: !deferred && result.etag && result.etag.length <= MAX_VALIDATOR_LENGTH ? result.etag : undefined,
+      lastModified: !deferred && result.lastModified && result.lastModified.length <= MAX_VALIDATOR_LENGTH
         ? result.lastModified : undefined,
       notified: [...notified],
       mediaHashes,
@@ -179,8 +183,10 @@ async function checkFeed(
     if (JSON.stringify(previous) === JSON.stringify(state)) return;
     if (!await db.save(show, raw, state, signal) || !unseen.length || !active()) return;
     if (!await alerts.permitted()) return;
-    const latest = await currentSubscription(show);
-    if (latest && active()) await alerts.schedule(latest.title, unseen);
+    const delivery = await db.settings(show.feedUrl);
+    const latest = await currentSubscription(show, delivery.interval);
+    const titles = unseen.filter((ep) => !delivery.hasPendingState(ep)).map((ep) => ep.title);
+    if (latest && active() && titles.length) await alerts.schedule(latest.title, titles);
   };
   const decision = Promise.race([publish(), deadline]);
   pendingAlerts.set(id, decision);
@@ -193,9 +199,9 @@ async function checkFeed(
 
 async function sweep(alerts: Alerts, signal: AbortSignal, deadline: Promise<void>) {
   if (!await alerts.permitted() || signal.aborted || !await db.ready()) return;
-  const { interval, deferred } = await db.settings();
+  const { interval } = await db.settings();
   if (interval <= 0 || signal.aborted) return;
-  const due = selectDuePodcasts(await db.podcasts(), interval).filter((p) => eligible(p, deferred));
+  const due = selectDuePodcasts(await db.podcasts(), interval).filter(eligible);
   // Rotate by a full worker group before any request can stall. Keep the cursor
   // on the first eligible show's cold row so it survives process death.
   if (due.length > MAX_CONCURRENT_FEEDS) {

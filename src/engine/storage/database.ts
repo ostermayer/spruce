@@ -34,7 +34,6 @@ import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
 import {
   GPodderPendingAdd,
-  gpodderIdentityKey,
   parseGPodderPendingAdds,
   serializeGPodderPendingAdds,
 } from '../sync/gpodderSync';
@@ -757,36 +756,33 @@ export const ColdRefreshDatabase = {
 
   async settings(feedUrl?: string) {
     const db = await openLibrary();
-    const rows = await db.getAllAsync<{ key: string; value: string }>(
-      'SELECT key, value FROM kv_store WHERE key IN (?, ?)',
-      ['global_settings', GPODDER_PENDING_ADDS_KEY]
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?', ['global_settings']
     );
-    const values = new Map(rows.map(({ key, value }) => [key, value]));
-    const saved = safeJsonParse<Partial<GlobalSettings>>(values.get('global_settings'), {}) ?? {};
-    const sync = saved.gpodder;
-    const deferred = new Set<string>();
-    // Outgoing plays and subscription changes already belong to the library.
-    // Only incoming work for this account can defer a feed.
-    if (sync?.enabled && typeof sync.serverUrl === 'string' && typeof sync.username === 'string') {
-      const adds = safeJsonParse<unknown>(values.get(GPODDER_PENDING_ADDS_KEY), null);
-      for (const add of parseGPodderPendingAdds(adds, gpodderIdentityKey(sync))) {
-        deferred.add(normalizeFeedUrl(add.feedUrl));
-      }
-    }
-
-    // Skip decoding unrelated pending states on per-feed rechecks.
-    // When there is a match, use the store's global age and row limits.
-    if (!feedUrl || await db.getFirstAsync(
-      'SELECT 1 FROM pending_episode_states WHERE feed_url = ? LIMIT 1', [normalizeFeedUrl(feedUrl)]
+    const saved = safeJsonParse<Partial<GlobalSettings>>(row?.value, {}) ?? {};
+    // Pending subscription adds cannot affect a completed local subscription.
+    // Index only pending episode identities from this feed.
+    const guids = new Set<string>();
+    const media = new Set<string>();
+    const feed = feedUrl && normalizeFeedUrl(feedUrl);
+    if (feed && await db.getFirstAsync(
+      'SELECT 1 FROM pending_episode_states WHERE feed_url = ? LIMIT 1', [feed]
     )) {
+      // Apply the store's global gPodder cap before selecting this feed.
       for (const pending of prunePendingStates(await readPendingEpisodeStates(db), Date.now())) {
-        if (pending.source === 'restore' || sync?.enabled) deferred.add(pending.podcastFeedUrl);
+        if (pending.podcastFeedUrl !== feed) continue;
+        if (pending.restore?.guid) guids.add(pending.restore.guid);
+        if (saved.gpodder?.enabled === true && pending.action) {
+          if (pending.action.guid) guids.add(pending.action.guid);
+          if (typeof pending.action.episode === 'string') media.add(normalizeFeedUrl(pending.action.episode));
+        }
       }
     }
     return {
       interval: saved.autoRefreshIntervalMinutes ?? DEFAULT_GLOBAL_SETTINGS.autoRefreshIntervalMinutes,
       wifiOnly: saved.wifiOnlyRefresh ?? DEFAULT_GLOBAL_SETTINGS.wifiOnlyRefresh,
-      deferred,
+      hasPendingState: (ep: Episode) => guids.has(ep.guid) ||
+        (media.size > 0 && media.has(normalizeFeedUrl(ep.mediaUrl))),
     };
   },
 
