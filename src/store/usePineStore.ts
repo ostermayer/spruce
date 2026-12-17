@@ -183,6 +183,8 @@ import {
 } from '../engine/playback/showContinuation';
 import { buildShowQueueIds } from '../engine/playback/showQueue';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
+import { requestBackgroundVideoLookup } from '../engine/playback/videoLookup';
+import { sharedVideoLookup } from '../engine/playback/videoLookupService';
 import {
   currentInlineTransport,
   InlineTransport,
@@ -3021,6 +3023,34 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const askForEpisodeAdTimes = (episodeId: string) => {
     const episode = adTimesEpisodeFor(episodeId);
     if (episode) usePineNotesStore.getState().askForAdTimes(episode).catch(() => {});
+  };
+
+  /**
+   * Starts the quiet Watch Video lookup as soon as an episode begins playing in the foreground
+   * (same public-only eligibility, feed-GUID-only, cache, refusal, and retry rules as the player
+   * screen), so opening the full player usually finds the answer cached and starts on Video.
+   */
+  const warmVideoLookupForEpisode = (episodeId: string) => {
+    if (!isAppForegroundActive()) return;
+    const current = get();
+    if (current.playback.currentEpisodeId !== episodeId) return;
+    const ep = current.episodes.find((e) => e.id === episodeId);
+    if (!ep) return;
+    const pod = current.podcasts.find((p) => p.id === ep.podcastId);
+    const siblings = current.episodes.filter(
+      (e) => e.podcastId === ep.podcastId && e.id !== ep.id
+    );
+    requestBackgroundVideoLookup(
+      {
+        episode: ep,
+        podcast: pod,
+        siblings,
+        isVideo: current.playback.activeMediaType === 'video',
+        isForeground: () =>
+          isAppForegroundActive() && get().playback.currentEpisodeId === episodeId,
+      },
+      sharedVideoLookup
+    ).catch(() => {});
   };
 
   /**
@@ -8381,6 +8411,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       cleanupReplacedEpisode(replacedId, episodeId, options?.automatic === true);
       if (startPaused) return;
 
+      warmVideoLookupForEpisode(episodeId);
+
       if (episode.chaptersUrl && episode.chapters.length === 0) {
         get().loadExternalChaptersForEpisode(episodeId).catch(() => {});
       }
@@ -8725,6 +8757,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           clipEndMs: resumeClipEndMs(s.playback.clipEndMs, targetResumePosMs),
         },
       }));
+      warmVideoLookupForEpisode(epId);
     },
 
     stopInlineVideoHere: () => {

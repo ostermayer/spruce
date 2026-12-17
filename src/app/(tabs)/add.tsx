@@ -5,6 +5,7 @@ import {
   Alert,
   BackHandler,
   FlatList,
+  Keyboard,
   Platform,
   ScrollView,
   ScrollViewProps,
@@ -389,7 +390,8 @@ export default function AddTabScreen() {
     const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
     const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(library, saved));
     if (existingId) {
-      // An added show opens its page; close the preview first so it never covers the page.
+      // An added show opens its page; dismiss the keyboard and close the preview first.
+      Keyboard.dismiss();
       setPreviewShow(null);
       router.push(`/podcast/${encodeURIComponent(existingId)}`);
       return;
@@ -594,6 +596,8 @@ export default function AddTabScreen() {
       ) : (
         <FlatList
           data={results}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           keyExtractor={(item) => `${item.id}_${item.feedUrl}`}
           windowSize={7}
           maxToRenderPerBatch={8}
@@ -622,7 +626,10 @@ export default function AddTabScreen() {
                 item={item}
                 subscribed={findSubscribedPodcastId(item, subscribedShowIndex) !== undefined}
                 busy={Boolean(subscribingUrls[normalizeFeedUrl(item.feedUrl)])}
-                onPreview={() => setPreviewShow(item)}
+                onPreview={() => {
+                  Keyboard.dismiss();
+                  setPreviewShow(item);
+                }}
                 onSubscribe={() => handleSubscribeDirectory(item)}
                 theme={theme}
               />

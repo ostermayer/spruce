@@ -8,6 +8,7 @@ import { PineLogo } from '../../components/PineLogo';
 import { shareTextAsFile } from '../../engine/downloads/downloadManager';
 import { useReadableContentStyle } from '../../components/safeLayout';
 import { YOUTUBE_TERMS_LINKS } from '../../engine/playback/youtubeTerms';
+import { formatSpeedRange } from '../../engine/playback/speedSteps';
 
 
 const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
@@ -117,7 +118,7 @@ export default function AboutDiagnosticsScreen() {
         <SettingsRow
           icon="speedometer-outline"
           title="Speed (1¼X) & Smart Speed (⚡)"
-          subtitle="Tap speed for 0.5x–3.0x controls; hold to cycle presets; tap ⚡ for silence trimming"
+          subtitle={`Tap for ${formatSpeedRange('audio')} audio or ${formatSpeedRange('video')} feed video (YouTube uses its own speed control). Hold for presets. Tap ⚡ to trim silence.`}
           isLast
           theme={theme}
         />

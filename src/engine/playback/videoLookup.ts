@@ -6,12 +6,15 @@
  */
 
 import {
+  backgroundAlignRequest,
   CachedVideoAlignmentEntry,
+  canRequestVideoAlignment,
   isCacheableAlignment,
   isFreshAlignEntry,
   NEGATIVE_ALIGN_TTL_MS,
   pruneVideoAlignCache,
   VideoAlignCacheMap,
+  VideoAlignEligibilityInput,
   VideoAlignmentResult,
   VideoAlignRequest,
   videoAlignCacheKey,
@@ -152,12 +155,61 @@ export function planEpisodeWatchVideo(input: {
  */
 export function shouldAskInBackground(
   input: { plan: WatchVideoPlan; request: VideoAlignRequest | null; playingVideo: boolean },
-  lookup: Pick<VideoLookup, 'hasFreshMiss' | 'knownVideoId' | 'askedRecently'>
+  lookup: Pick<VideoLookup, 'hasFreshMiss' | 'knownVideoId' | 'askedRecently'> &
+    Partial<Pick<VideoLookup, 'isAsking'>>
 ): boolean {
   const { plan, request, playingVideo } = input;
   if (plan.kind !== 'none' || !request || playingVideo) return false;
   const key = request.episodeKey;
+  // Rejoin an already in-flight lookup for this episode so the player receives its answer.
+  if (lookup.isAsking?.(key)) return true;
   return !lookup.hasFreshMiss(key) && !lookup.knownVideoId(key) && !lookup.askedRecently(key);
+}
+
+export interface BackgroundVideoLookupInput {
+  episode:
+    | (EpisodeVideoSourceInput &
+        NonNullable<VideoAlignEligibilityInput['episode']> & { link?: string })
+    | undefined;
+  podcast: VideoAlignEligibilityInput['podcast'];
+  /** The feed's other stored episodes, used to drop shared show-notes links. */
+  siblings?: readonly EpisodeVideoSourceInput[];
+  isVideo: boolean;
+  /** Checked before reading cache and again before asking the server. */
+  isForeground: () => boolean;
+}
+
+/**
+ * Quiet background Watch Video check when an episode starts playing in the foreground:
+ * identical privacy, eligibility, refusal, cache, and retry rules as the player screen.
+ * Returns true when this call started a server lookup.
+ */
+export async function requestBackgroundVideoLookup(
+  input: BackgroundVideoLookupInput,
+  lookup: VideoLookup
+): Promise<boolean> {
+  const { episode, podcast, siblings = [], isVideo, isForeground } = input;
+  if (!episode || isVideo || !isForeground()) return false;
+  const eligibility = canRequestVideoAlignment({ episode, podcast });
+  if (!eligibility.allowed) return false;
+  const request = backgroundAlignRequest(episode, eligibility);
+  if (!request) return false;
+  await lookup.load();
+  if (!isForeground()) return false;
+  if (lookup.isAsking(eligibility.episodeKey)) return false;
+  const serverVideoId = lookup.knownVideoId(eligibility.episodeKey);
+  const refusedVideoIds = lookup.refusedVideoIds(eligibility.episodeKey);
+  const plan = planEpisodeWatchVideo({
+    episode,
+    siblings,
+    isVideo,
+    canAskServer: true,
+    serverVideoId,
+    refusedVideoIds,
+  });
+  if (!shouldAskInBackground({ plan, request, playingVideo: isVideo }, lookup)) return false;
+  await lookup.lookup(request);
+  return true;
 }
 
 /** The server's offsets, else the device's own match of RSS chapters to the video's chapters. */
@@ -233,12 +285,48 @@ function isKeptAnswer(request: VideoAlignRequest, result: VideoAlignmentResult):
  */
 export function createVideoLookup(deps: VideoLookupDeps) {
   let cache: VideoAlignCacheMap | null = null;
+  let loading: Promise<VideoAlignCacheMap> | null = null;
+  let version = 0;
+  const listeners = new Set<() => void>();
   const named = new Map<string, { videoId: string; at: number }>();
   const unanswered = new Map<string, number>();
 
+  function notify(): void {
+    version += 1;
+    for (const listener of listeners) listener();
+  }
+
+  function subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  function getVersion(): number {
+    return version;
+  }
+
+  function isLoaded(): boolean {
+    return cache !== null;
+  }
+
   async function load(): Promise<VideoAlignCacheMap> {
-    if (!cache) cache = await deps.loadCache().catch((): VideoAlignCacheMap => ({}));
-    return cache;
+    if (cache) return cache;
+    if (!loading) {
+      loading = deps
+        .loadCache()
+        .catch((): VideoAlignCacheMap => ({}))
+        .then((loaded) => {
+          cache = loaded;
+          notify();
+          return loaded;
+        })
+        .finally(() => {
+          loading = null;
+        });
+    }
+    return loading;
   }
 
   function remember(key: string, result: VideoAlignmentResult, current: VideoAlignCacheMap): void {
@@ -248,6 +336,10 @@ export function createVideoLookup(deps: VideoLookupDeps) {
 
   /** Background questions in flight, by episode: a second one waits for the first (review F21). */
   const asking = new Map<string, Promise<VideoLookupAnswer>>();
+
+  function isAsking(episodeKey: string): boolean {
+    return asking.has(episodeKey);
+  }
 
   async function lookup(request: VideoAlignRequest): Promise<VideoLookupAnswer> {
     if (!request.discoverOnly) return ask(request);
@@ -267,12 +359,18 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     if (hit && isFreshAlignEntry(hit, deps.now())) return answerFrom(hit, false);
     const result = await deps.fetchAlignment(request);
     const kept = isKeptAnswer(request, result);
-    if (kept) remember(key, result, cache ?? current);
+    let changed = false;
+    if (kept) {
+      remember(key, result, cache ?? current);
+      changed = true;
+    }
     // A kept answer outranks this memory (`knownVideoId`); a busy server's empty answer forgets none.
     if (!kept && result.videoId && !request.videoId) {
       named.set(request.episodeKey, { videoId: result.videoId, at: deps.now() });
+      changed = true;
     }
     if (request.discoverOnly && !isCacheableAlignment(result)) unanswered.set(request.episodeKey, deps.now());
+    if (changed) notify();
     return answerFrom(result, !isCacheableAlignment(result));
   }
 
@@ -307,7 +405,18 @@ export function createVideoLookup(deps: VideoLookupDeps) {
       .map(([key]) => key.slice(prefix.length));
   }
 
-  return { load, lookup, hasFreshMiss, knownVideoId, askedRecently, refusedVideoIds };
+  return {
+    load,
+    isLoaded,
+    isAsking,
+    subscribe,
+    getVersion,
+    lookup,
+    hasFreshMiss,
+    knownVideoId,
+    askedRecently,
+    refusedVideoIds,
+  };
 }
 
 export type VideoLookup = ReturnType<typeof createVideoLookup>;

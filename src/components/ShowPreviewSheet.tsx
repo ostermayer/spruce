@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   Modal,
   Pressable,
   ScrollView,
@@ -47,6 +48,9 @@ export function ShowPreviewSheet({
 }) {
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
+  useEffect(() => {
+    if (show !== null) Keyboard.dismiss();
+  }, [show]);
   return (
     <Modal visible={show !== null} transparent animationType="fade" onRequestClose={onClose}>
       <Pressable

@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { DirectoryPodcast } from '../../models/types';
 import { mapITunesSearchItem } from '../discovery/appleDirectory';
@@ -1512,4 +1514,16 @@ describe('Battery audit: V4V directory lookup 30-day negative caching', () => {
 
     clearV4vLookupCache();
   });
+});
+
+it('search results handle the first tap with the keyboard up and dismiss it on drag, preview or navigation', () => {
+  const add = fs.readFileSync(path.resolve(__dirname, '../../../src/app/(tabs)/add.tsx'), 'utf8');
+  const preview = fs.readFileSync(path.resolve(__dirname, '../../../src/components/ShowPreviewSheet.tsx'), 'utf8');
+  const lists = add.match(/<FlatList\b[^>]*?data=\{results\}[^>]*?>/g) ?? [];
+  assert.equal(lists.length, 1, 'search and charts share the results list');
+  assert.match(lists[0], /keyboardShouldPersistTaps="handled"/);
+  assert.match(lists[0], /keyboardDismissMode="on-drag"/);
+  assert.match(add, /onPreview=\{\(\) => \{\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(item\);\s*\}\}/);
+  assert.match(add, /if \(existingId\) \{\s*\/\/[^\n]*\n\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(null\);\s*router\.push\(/);
+  assert.match(preview, /if \(show !== null\) Keyboard\.dismiss\(\);/);
 });

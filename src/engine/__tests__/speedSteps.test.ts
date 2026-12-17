@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   clampSpeed,
   formatSpeedLabel,
+  formatSpeedRange,
   SPEED_LIMITS,
   SPEED_STEP,
   speedPresetsFor,
@@ -35,6 +38,18 @@ describe('speedSteps', () => {
   it('rounds 1.234 to 1.25', () => {
     assert.equal(clampSpeed(1.234, 'audio'), 1.25);
     assert.equal(clampSpeed(1.224, 'audio'), 1.2);
+  });
+
+  it('derives Help and picker speed ranges from SPEED_LIMITS and clarifies feed video vs YouTube', () => {
+    assert.equal(formatSpeedRange('audio'), '0.5x–2x');
+    assert.equal(formatSpeedRange('video'), '0.5x–3x');
+    const picker = fs.readFileSync(path.resolve(__dirname, '../../../src/components/SpeedPicker.tsx'), 'utf8');
+    const about = fs.readFileSync(path.resolve(__dirname, '../../../src/app/settings/about.tsx'), 'utf8');
+    assert.match(picker, /formatSpeedRange\(media\)/);
+    assert.match(
+      about,
+      /formatSpeedRange\('audio'\)[\s\S]*formatSpeedRange\('video'\)\} feed video \(YouTube uses its own speed control\)/
+    );
   });
 
   it('labels drop trailing zeros', () => {

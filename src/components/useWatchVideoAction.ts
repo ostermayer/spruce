@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, Linking } from 'react-native';
 import { Episode, Podcast } from '../models/types';
 import { getPlayIntentMark, isPlayLoading, noListenerActionSince, usePineStore } from '../store/usePineStore';
@@ -12,16 +12,15 @@ import {
 import {
   backgroundAlignRequest,
   canRequestVideoAlignment,
-  fetchVideoAlignment,
   ShowVideoOffsetsMap,
   VideoAlignRequest,
 } from '../engine/playback/videoAlignClient';
 import {
-  createVideoLookup,
   planEpisodeWatchVideo,
   shouldAskInBackground,
   WatchVideoPlan,
 } from '../engine/playback/videoLookup';
+import { sharedVideoLookup as videoLookup } from '../engine/playback/videoLookupService';
 import {
   createInlineVideoSession,
   currentInlineTransport,
@@ -42,14 +41,6 @@ import {
   WatchVideoLaunchDeps,
   WatchVideoNotice,
 } from '../engine/playback/watchVideoLaunch';
-
-/** Shared by every player mount, so the device cache is read from storage once. */
-const videoLookup = createVideoLookup({
-  loadCache: () => PineDatabase.loadVideoAlignCache(),
-  saveCache: (cache) => PineDatabase.saveVideoAlignCache(cache),
-  fetchAlignment: (request) => fetchVideoAlignment(request),
-  now: () => Date.now(),
-});
 
 /** What the inline session asks of the player screen showing it, bound while one is mounted. */
 const inlineBinding: {
@@ -189,9 +180,11 @@ export function useWatchVideoAction(params: {
     if (!episode) return [];
     return usePineStore.getState().episodes.filter((e) => e.podcastId === episode.podcastId && e.id !== episode.id);
   }, [episode]);
-  // Re-renders after the lookup cache changed, so a video the server named shows the item.
-  const [, setLookupVersion] = useState(0);
-  const [lookupLoaded, setLookupLoaded] = useState(false);
+  // Subscribed to the shared lookup store so answers fetched on Play are read synchronously on
+  // open, and any in-flight lookup settling after open updates the tabs without switching them.
+  const lookupVersion = useSyncExternalStore(videoLookup.subscribe, videoLookup.getVersion);
+  void lookupVersion;
+  const lookupLoaded = videoLookup.isLoaded();
   const serverVideoId = eligibility.allowed && lookupLoaded ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
   // A string, so the plan is worked out again only when the refusals change.
   const refused = eligibility.allowed && lookupLoaded ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
@@ -216,11 +209,9 @@ export function useWatchVideoAction(params: {
   const episodeId = episode?.id ?? null;
 
   useEffect(() => {
-    let active = true;
-    videoLookup.load().then(() => active && setLookupLoaded(true));
-    return () => {
-      active = false;
-    };
+    if (!videoLookup.isLoaded()) {
+      videoLookup.load().catch(() => {});
+    }
   }, []);
 
   // Once each time the player shows a public episode with no known video, with the app on
@@ -229,14 +220,7 @@ export function useWatchVideoAction(params: {
     const background = episode && request ? backgroundAlignRequest(episode, request) : null;
     if (!lookupLoaded || !screenActive) return;
     if (!shouldAskInBackground({ plan, request: background, playingVideo: isVideo }, videoLookup) || !background) return;
-    let active = true;
-    videoLookup.lookup(background).then(
-      () => active && setLookupVersion((v) => v + 1),
-      () => {}
-    );
-    return () => {
-      active = false;
-    };
+    videoLookup.lookup(background).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodeId, request?.episodeKey, lookupLoaded, screenActive]);
 
@@ -299,7 +283,6 @@ export function useWatchVideoAction(params: {
         awaitingReturnRef.current = launch;
       },
       scheduleNotice,
-      onLookupSettled: () => setLookupVersion((v) => v + 1),
       openInline: async (launch) => {
         // A stage too small for YouTube's player opens the video in YouTube.
         if (!screenRef.current.fits) return false;

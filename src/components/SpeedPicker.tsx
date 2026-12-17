@@ -13,6 +13,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   clampSpeed,
   formatSpeedLabel,
+  formatSpeedRange,
   SPEED_LIMITS,
   SPEED_STEP,
   SpeedMediaKind,
@@ -144,7 +145,7 @@ export function SpeedPicker({
               { color: theme.colors.textSecondary },
             ]}
           >
-            {formatSpeedLabel(limits.min)}–{formatSpeedLabel(limits.max)} in 0.05x steps
+            {formatSpeedRange(media)} in 0.05x steps
           </Text>
         </View>
 

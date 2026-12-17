@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import { deriveFallbackGuid } from '../parser/feedParser';
 import { computeEpisodeKey } from '../notes/notesModel';
@@ -20,6 +22,7 @@ import {
   createVideoLookup,
   planEpisodeWatchVideo,
   planWatchVideo,
+  requestBackgroundVideoLookup,
   shouldAskInBackground,
 } from '../playback/videoLookup';
 import { EpisodeVideoSource, youtubeVideoSource } from '../playback/videoSources';
@@ -693,5 +696,148 @@ describe('Watch Video: round 2 review of feat/inline-youtube a52d38d, discovery 
     release({ ...none, pending: true });
     await Promise.all([first, second]);
     assert.equal(fetches, 1);
+  });
+});
+
+describe('Watch Video v2: early foreground-play lookup', () => {
+  const now = Date.UTC(2026, 11, 17);
+  const ep = { ...publicEp, mediaType: 'audio' as const, descriptionHtml: 'Show notes without links.' };
+
+  it('starts a quiet discoverOnly lookup on foreground Play once per episode and dedupes with player open', async () => {
+    let loadCalls = 0;
+    const sent: VideoAlignRequest[] = [];
+    let releaseFetch: (value: VideoAlignmentResult) => void = () => {};
+    const lookup = createVideoLookup({
+      loadCache: async () => {
+        loadCalls += 1;
+        return {};
+      },
+      saveCache: async () => {},
+      fetchAlignment: (request) => {
+        sent.push(request);
+        return new Promise<VideoAlignmentResult>((resolve) => {
+          releaseFetch = resolve;
+        });
+      },
+      now: () => now,
+    });
+    let notifications = 0;
+    const unsubscribe = lookup.subscribe(() => {
+      notifications += 1;
+    });
+    assert.equal(lookup.isLoaded(), false);
+
+    const first = requestBackgroundVideoLookup(
+      { episode: ep, podcast: publicPod, siblings: [], isVideo: false, isForeground: () => true },
+      lookup
+    );
+    const duplicatePlay = requestBackgroundVideoLookup(
+      { episode: ep, podcast: publicPod, siblings: [], isVideo: false, isForeground: () => true },
+      lookup
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(loadCalls, 1, 'concurrent loads share one SQLite read');
+    assert.equal(lookup.isLoaded(), true);
+    assert.equal(sent.length, 1, 'only one server lookup starts');
+    assert.equal(sent[0].discoverOnly, true, 'never starts paid alignment work');
+
+    // Player opens while the foreground-play lookup is still in flight: rejoins the same promise.
+    const request = sent[0];
+    assert.equal(lookup.isAsking(request.episodeKey), true);
+    assert.equal(
+      shouldAskInBackground({ plan: { kind: 'none' }, request, playingVideo: false }, lookup),
+      true
+    );
+    const playerJoin = lookup.lookup(request);
+    assert.equal(sent.length, 1, 'rejoining never sends a second HTTP request');
+
+    releaseFetch({ available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] });
+    const [startedFirst, startedSecond] = await Promise.all([first, duplicatePlay, playerJoin]);
+    assert.equal(startedFirst, true);
+    assert.equal(startedSecond, false);
+    assert.equal(lookup.knownVideoId(request.episodeKey), YT_ID);
+    assert.equal(notifications, 2, 'notified on load and on answer');
+
+    // A later Play for the same episode sees the cached video and sends nothing.
+    const third = await requestBackgroundVideoLookup(
+      { episode: ep, podcast: publicPod, siblings: [], isVideo: false, isForeground: () => true },
+      lookup
+    );
+    assert.equal(third, false);
+    assert.equal(sent.length, 1);
+    unsubscribe();
+  });
+
+  it('never asks in the background, if backgrounded during load, for video playback, or for private feeds', async () => {
+    let fetches = 0;
+    let releaseCache: (cache: VideoAlignCacheMap) => void = () => {};
+    let foreground = false;
+    const lookup = createVideoLookup({
+      loadCache: () => new Promise<VideoAlignCacheMap>((resolve) => { releaseCache = resolve; }),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+
+    // Background auto-advance / lock screen: returns immediately before touching cache or network.
+    assert.equal(
+      await requestBackgroundVideoLookup(
+        { episode: ep, podcast: publicPod, isVideo: false, isForeground: () => false },
+        lookup
+      ),
+      false
+    );
+    // Private / auth / local-network / imported / link-GUID feeds: rejected before cache or network.
+    for (const [label, episode, podcast] of [
+      ['private auth feed', ep, { ...publicPod, settings: { username: 'u', hasPassword: true } }],
+      ['local network feed', ep, { ...publicPod, feedUrl: 'https://nas.local/feed.xml' }],
+      ['imported media', ep, { ...publicPod, isImportedMedia: true }],
+      ['token media URL', { ...ep, mediaUrl: 'https://cdn.example.com/ep1.mp3?token=secret' }, publicPod],
+      ['link-derived GUID', { ...ep, guid: 'https://show.example.com/ep1', link: 'https://show.example.com/ep1' }, publicPod],
+    ] as const) {
+      assert.equal(
+        await requestBackgroundVideoLookup(
+          { episode, podcast, isVideo: false, isForeground: () => true },
+          lookup
+        ),
+        false,
+        label
+      );
+    }
+    // Already playing feed video: rejected.
+    assert.equal(
+      await requestBackgroundVideoLookup(
+        { episode: ep, podcast: publicPod, isVideo: true, isForeground: () => true },
+        lookup
+      ),
+      false
+    );
+
+    // App goes to background while cache is loading: aborts before calling the server.
+    foreground = true;
+    const aborted = requestBackgroundVideoLookup(
+      { episode: ep, podcast: publicPod, isVideo: false, isForeground: () => foreground },
+      lookup
+    );
+    foreground = false;
+    releaseCache({});
+    assert.equal(await aborted, false);
+    assert.equal(fetches, 0);
+  });
+
+  it('wires foreground Play and player hook to the shared lookup store', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const store = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const hook = fs.readFileSync(path.join(root, 'src/components/useWatchVideoAction.ts'), 'utf8');
+    const layout = fs.readFileSync(path.join(root, 'src/app/_layout.tsx'), 'utf8');
+    assert.match(store, /const warmVideoLookupForEpisode = \(episodeId: string\) => \{[\s\S]{0,200}if \(!isAppForegroundActive\(\)\) return;/);
+    assert.match(store, /requestBackgroundVideoLookup\(/);
+    assert.match(store, /if \(startPaused\) return;\s*warmVideoLookupForEpisode\(episodeId\);/);
+    assert.match(hook, /useSyncExternalStore\(videoLookup\.subscribe, videoLookup\.getVersion\)/);
+    assert.match(hook, /const lookupLoaded = videoLookup\.isLoaded\(\);/);
+    assert.match(layout, /sharedVideoLookup\.load\(\)\.catch/);
   });
 });
