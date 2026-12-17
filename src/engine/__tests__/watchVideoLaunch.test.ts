@@ -335,7 +335,10 @@ describe('Watch Video round 4: the player\'s own plan while its feed video plays
       },
     };
     const plan = planEpisodeWatchVideo({ episode, isVideo: true, canAskServer: true });
+    // The feed player owns the stage, even on a device that can play YouTube inline.
+    deps.openInline = async () => assert.fail('cannot put YouTube behind a feed video');
     await runWatchVideoTap({ plan, request, episodeId: 'A', podcastId: 'pod', chapters: [] }, deps);
+    assert.equal(h.calls.paused, 1);
     assert.equal(lookups, 0);
     assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID}?t=397`]);
   });
@@ -414,6 +417,18 @@ describe('Watch Video launch: review of fix/video-notes (2026-12-16)', () => {
     assert.equal(h.calls.paused, 0);
     assert.deepEqual(h.calls.opened, []);
     assert.deepEqual(h.calls.hud, [NO_VIDEO_NOTICE]);
+  });
+
+  it('says why nothing opened only while the tap holds', async () => {
+    for (const current of ['A', 'B']) {
+      const h = harness();
+      const run = runWatchVideoTap(serverOnly(), h.depsFor('A'));
+      h.store.current = current;
+      h.lookupAnswer.resolve(miss);
+      await run;
+      assert.deepEqual(h.calls.hud, current === 'A' ? [NO_VIDEO_NOTICE] : []);
+      assert.deepEqual(h.calls.notices, []);
+    }
   });
 
   it('Astra F13: an answer still pending opens the video the server named, unaligned', async () => {

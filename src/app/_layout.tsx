@@ -42,6 +42,7 @@ import {
   resolveInitialLaunchRoutes,
 } from '../engine/navigation/launchRoute';
 import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
+import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { audioController } from '../engine/playback/audioController';
 import { handBackInlineVideo } from '../engine/playback/inlineYoutube';
 import { pearSyncClient } from '../engine/sync/pearSyncClient';
@@ -110,7 +111,7 @@ function handleCustomSchemeLink(url: string) {
         if (firstUnplayed) {
           store.playEpisode(firstUnplayed.id).catch(alertShortcutFailure);
         }
-      } else if (!handBackInlineVideo() && !store.playback.isPlaying) {
+      } else if (!handBackInlineVideo() && !wantsPlayback(store.playback)) {
         // A YouTube video playing inline hands back to the podcast instead (Play means audio).
         store.togglePlayPause().catch(alertShortcutFailure);
       }

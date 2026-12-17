@@ -656,6 +656,18 @@ describe('Pear apply (E03, E04, E05, E11, E13)', () => {
     assert.equal(withLiveShowSettings(unchanged, live), unchanged);
   });
 
+  it('feed video buffering protects a live sync position without treating paused audio as playing', () => {
+    const prev = makeEpisode({ positionMs: 1000 });
+    const next = makeEpisode({ positionMs: 9000 });
+    const pb = { currentEpisodeId: prev.id, isPlaying: false, isBuffering: true,
+      activeMediaType: 'video' as const, durationMs: 20_000, positionMs: 5000 };
+    assert.equal(shouldReseekLoadedPlayer(prev, next, pb), false);
+    assert.equal(withLivePlaybackPosition([prev], pb, T0)[0].positionMs, 5000);
+    const audio = { ...pb, activeMediaType: 'audio' as const };
+    assert.equal(shouldReseekLoadedPlayer(prev, next, audio), true);
+    assert.equal(withLivePlaybackPosition([prev], audio, T0)[0].positionMs, 1000);
+  });
+
   it('E11: a synced position re-seeks a loaded, paused player only', () => {
     const prev = makeEpisode({ positionMs: 600_000 });
     const next = makeEpisode({ positionMs: 1_800_000 });
@@ -2784,7 +2796,9 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
     // DeepSeek L2: trySwitchCurrentToLocalFile guards re-entrant loadAndPlay calls with localSwitchInFlight
     const switchStart = storeSrc.indexOf('const trySwitchCurrentToLocalFile = async');
     assert.ok(switchStart !== -1, 'trySwitchCurrentToLocalFile must exist');
-    const switchSlice = storeSrc.slice(switchStart, switchStart + 3500);
+    const switchEnd = storeSrc.indexOf('const recordQueueEdit =', switchStart);
+    assert.ok(switchEnd > switchStart);
+    const switchSlice = storeSrc.slice(switchStart, switchEnd);
     assert.ok(switchSlice.includes("if (localSwitchInFlight) return 'fallback';"));
     assert.ok(switchSlice.includes('localSwitchInFlight = true;'));
     assert.ok(switchSlice.includes('localSwitchInFlight = false;'));

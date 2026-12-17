@@ -11,6 +11,7 @@ import {
   Playlist,
   Podcast,
 } from '../../models/types';
+import { wantsPlayback } from '../playback/playbackGuards';
 import { normalizeFeedUrl } from '../utils/formatters';
 
 export interface SyncTombstones {
@@ -188,7 +189,7 @@ export function withLivePlaybackPosition(
   nowMs: number
 ): Episode[] {
   const { currentEpisodeId, positionMs, durationMs } = playback;
-  if (!currentEpisodeId || !playback.isPlaying || positionMs <= 0) return episodes;
+  if (!currentEpisodeId || !wantsPlayback(playback) || positionMs <= 0) return episodes;
   return episodes.map((ep) => {
     if (ep.id !== currentEpisodeId || ep.positionMs === positionMs) return ep;
     return {

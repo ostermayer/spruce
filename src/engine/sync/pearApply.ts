@@ -4,6 +4,7 @@
  * record before it overwrites anything.
  */
 
+import { wantsPlayback } from '../playback/playbackGuards';
 import { Episode } from '../../models/types';
 import { mergeBookmarks, PearEpisodeStateRecord } from './pearSyncModel';
 
@@ -77,7 +78,7 @@ export function shouldReseekLoadedPlayer(
   return (
     prev.id === playback.currentEpisodeId &&
     next.id === prev.id &&
-    !playback.isPlaying &&
+    !wantsPlayback(playback) &&
     next.positionMs !== prev.positionMs &&
     next.positionMs !== playback.positionMs
   );

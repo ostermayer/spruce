@@ -190,7 +190,8 @@ export async function runWatchVideoTap(tap: WatchVideoTap, deps: WatchVideoLaunc
   const showOffset = await deps.loadShowOffset(tap.podcastId);
   const timing = startVideoLaunchTiming(target.chapterOffsets, showOffset);
   const launch = { episodeId: tap.episodeId, podcastId: tap.podcastId, source: target.source, timing };
-  if (target.source.kind === 'youtube' && deps.openInline) {
+  // An 'open' YouTube link belongs to an episode whose feed video already owns the stage.
+  if (plan.kind !== 'open' && target.source.kind === 'youtube' && deps.openInline) {
     if (!deps.holds()) return;
     if (await deps.openInline({ ...launch, audioPositionSec: deps.audioPositionSec() })) return;
   }

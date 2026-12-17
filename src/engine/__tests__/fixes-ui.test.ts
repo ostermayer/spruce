@@ -5,6 +5,7 @@ import path from 'node:path';
 import { parseTranscript } from '../parser/feedParser';
 import { createIncomingUrlBus } from '../utils/incomingFileBus';
 import { isUntimedTranscript, resolveScrubberDurationMs } from '../utils/playbackDisplay';
+import { posterFrameSize, videoFrameSize } from '../playback/playerTabs';
 import { appendShareUrl, shareableEpisodeUrl, shareableFeedUrl } from '../utils/shareUrls';
 import {
   countEpisodesToMark,
@@ -1602,6 +1603,27 @@ describe('Y04 Device Sync speaks plainly', () => {
     assert.equal(plainDeviceSyncError(new Error('Disk full.')), 'Disk full.');
     assert.equal(plainDeviceSyncError('boom'), 'boom');
   });
+});
+
+// Y11's artwork stage is now the Video tab. Its poster follows the 16:9 frame when it fits
+// and takes the full scrollable width on a stage too small for inline playback.
+describe('Y11 player poster fits the video stage', () => {
+  for (const [device, width, height, expected] of [
+    ['regular phone', 402, 384, { width: 378, height: 212, fits: true }],
+    ['short outer display', 466, 230.6, { width: 168, height: 94, fits: false }],
+    ['shorter than the controls', 466, 40, { width: 0, height: 0, fits: false }],
+    ['landscape tablet', 1366, 560, { width: 753, height: 423, fits: true }],
+    ['large tablet', 1032, 1100, { width: 1008, height: 567, fits: true }],
+    ['before measurement', 0, 600, null],
+    ['fractional Split View width', 290.8, 700, { width: 266, height: 149, fits: false }],
+    ['narrower than the player minimum', 150, 700, { width: 126, height: 70, fits: false }],
+  ] as const) {
+    it(device, () => {
+      const frame = videoFrameSize({ width, height });
+      assert.deepEqual(frame, expected);
+      assert.deepEqual(posterFrameSize(frame), expected?.fits ? expected : null);
+    });
+  }
 });
 
 // iPhone Duo: the window resizes between an outer display with a side camera and a near-square

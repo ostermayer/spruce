@@ -1550,7 +1550,7 @@ describe('store wiring for round 4 (H1, H3, H6, H8, H9)', () => {
   });
 
   it('counts only the listener play requests in the play-intent mark', () => {
-    assert.ok(storeSrc.includes("claimPlayRequest(options?.automatic ? 'automatic' : 'listener')"));
+    assert.ok(storeSrc.includes("claimPlayRequest(reqId, options?.automatic ? 'automatic' : 'listener')"));
     const advance = sliceFrom('const advanceAfterCompletion = async', 600);
     assert.ok(advance.includes('automatic: true'));
     assert.ok(sliceFrom('playNextEpisode: async', 1400).includes('automatic: false'));
@@ -1666,6 +1666,16 @@ describe('one pending-play slot, owned by its request (round 5 I6)', () => {
     assert.equal(slot.episodeId, 'A');
     slot.release(older);
     assert.equal(slot.isLoading, false);
+  });
+
+  it('keeps the pending load visible after a newer preflight is refused', () => {
+    const slot = new PendingPlaySlot();
+    const opening = slot.take(0, 1, 'current');
+    const refused = slot.take(1, 2, 'refused');
+    slot.release(refused);
+    assert.equal(slot.episodeId, 'current');
+    slot.release(opening);
+    assert.equal(slot.hasRequest, false);
   });
 
   it('lets only the newest request free the slot', () => {
@@ -1802,7 +1812,10 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
   };
 
   it('clears the player after a load that is no longer wanted (round 6 I12)', () => {
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) =>', 13000);
+    const start = storeSrc.indexOf('playEpisode: async (episodeId, options) =>');
+    const end = storeSrc.indexOf('playEpisodeClip: async', start);
+    assert.ok(start !== -1 && end > start);
+    const play = storeSrc.slice(start, end);
     assert.ok(play.includes('if (unwanted) return clearDroppedLoad(reqId);'));
     const commit = "if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {";
     assert.ok(play.includes(commit));
@@ -1832,7 +1845,7 @@ describe('store wiring for round 5 (I1, I3, I4, I6, I7, I9, I11)', () => {
     // Only when it supersedes loads: a key change must not cancel a library play (merge M2).
     assert.ok(clear.includes('if (supersedeLoads) {\n      noteListenerAction();'));
     // It also supersedes a load in flight (round 6 I18).
-    assert.ok(clear.includes('playRequestCounter++;'));
+    assert.ok(clear.includes('supersedePendingPlays();'));
     assert.ok(sliceFrom(storeSrc, 'setSleepTimer: (mode) =>', 200).includes('noteListenerAction('));
     const dismiss = sliceFrom(storeSrc, 'dismissEpisode: async', 1500);
     assert.ok(dismiss.includes('clearCurrentEpisode()'));
@@ -1938,7 +1951,10 @@ describe('store wiring for round 6 (I13, I15, I17, I18)', () => {
     const seek = sliceFrom(notesSrc, 'async function seekCurrentNoteEpisode(', 1400);
     const armed = seek.indexOf('store.armClipEnd(episodeId, mark)');
     assert.ok(armed !== -1 && seek.indexOf('await seek;') < armed);
-    const clip = sliceFrom(storeSrc, 'playEpisodeClip: async', 1400);
+    const start = storeSrc.indexOf('playEpisodeClip: async');
+    const end = storeSrc.indexOf('armClipEnd: (episodeId, intent)', start);
+    assert.ok(start >= 0 && end > start);
+    const clip = storeSrc.slice(start, end);
     const seeked = clip.indexOf('await seekPlayer(safeStart);');
     assert.ok(seeked !== -1 && seeked < clip.indexOf('clipEndArmed = true;'));
     const commit = sliceFrom(storeSrc, 'clipEpisodeId = episodeId;\n      clipWindowSeq++;', 200);
@@ -2113,7 +2129,7 @@ describe('store wiring for round 7 (I19, I22, I23)', () => {
   });
 
   it('claims no request for an episode gone from the library (I23)', () => {
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 800);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 12000);
     const missing = play.indexOf('if (!episode) return;');
     assert.ok(missing !== -1 && missing < play.indexOf('claimPlayRequest('));
     assert.ok(missing < play.indexOf('stickyPlaybackError = false;'));
@@ -2245,7 +2261,10 @@ describe('store wiring for round 8 (I24, I26, I27)', () => {
     assert.ok(seek.includes(`if (!usePineStore.getState().${resume}`));
     const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
     assert.ok(variant.includes('if (playerHoldsLiveItem(episode.id, false)) return null;'));
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 17000);
+    const play = storeSrc.slice(
+      storeSrc.indexOf('playEpisode: async (episodeId, options) => {'),
+      storeSrc.indexOf('playEpisodeClip: async (episodeId, startMs, endMs) => {')
+    );
     assert.ok(play.includes('const variant = clearedPlayerVariant(state, episode);'));
     assert.ok(play.includes('!state.silentStreamCacheById[episodeId] &&'));
     assert.ok(play.includes('overrideMediaUrl: archiveLink ?? variant?.url,'));
@@ -2788,8 +2807,10 @@ describe('a saved end holds for saving, not for the live marker (rounds 12, 13)'
     assert.ok(background.includes('Math.abs(save.positionMs - lastPersistedPosMs) >= 500'));
     // A dropped load flushes before its generation goes, so the hold still matches.
     const dropped = from('const clearDroppedLoad = (reqId: number) => {', 700);
-    const flushed = dropped.indexOf('commitCurrentPositionToEpisodesList(');
-    assert.ok(flushed !== -1 && flushed < dropped.indexOf('clearPlaybackGeneration();'));
+    assert.ok(dropped.includes('saveAndClearPlaybackGeneration();'));
+    const save = from('const saveAndClearPlaybackGeneration = () => {', 600);
+    const flushed = save.indexOf('commitCurrentPositionToEpisodesList(');
+    assert.ok(flushed !== -1 && flushed < save.indexOf('clearPlaybackGeneration();'));
     assert.ok(from('  const seekCurrentTo = async', 900).includes('moveLiveMarker(clamped);'));
     // A seek of the podcast goes through seekCurrentTo; one while YouTube plays inline goes to the video.
     assert.ok(from('    seekToMs: (positionMs) => {', 300).includes('return seekCurrentTo(positionMs, false);'));
@@ -2842,10 +2863,11 @@ describe('gPodder and cleared loads keep the saved end (round 14)', () => {
     assert.equal((storeSrc.match(/enqueueGPodderPlay\(/g) ?? []).length, 3);
     assert.ok(storeSrc.includes('enqueueGPodderPlay(outPod, outgoing, outLive.positionMs'));
     // The generation goes to 0 only through clearPlaybackGeneration, which carries the hold
-    // (the other match is the declaration). Five resets: round 14's three, a refused play
-    // (`stopForRefusedPlay`) and a load whose episode went.
+    // (the other match is the declaration). Three failure paths share the save helper.
+    // A refused play and a vanished episode each clear their own generation.
     assert.equal((storeSrc.match(/activePlaybackGen = 0;/g) ?? []).length, 2);
-    assert.equal((storeSrc.match(/clearPlaybackGeneration\(\);/g) ?? []).length, 5);
+    assert.equal((storeSrc.match(/clearPlaybackGeneration\(\);/g) ?? []).length, 3);
+    assert.equal((storeSrc.match(/saveAndClearPlaybackGeneration\(\);/g) ?? []).length, 3);
     const clear = storeSrc.slice(storeSrc.indexOf('function clearPlaybackGeneration()'), undefined);
     assert.ok(clear.slice(0, 300).includes('holdForClearedLoad(savedEndHold, live)'));
   });
@@ -2910,7 +2932,7 @@ describe('merge review fixes (M1 to M6)', () => {
 
   it('lets a key change keep a library play; the removed stream cannot advance (M2)', () => {
     const clear = sliceFrom('const clearCurrentEpisode = (supersedeLoads = true) =>', 200);
-    const both = 'if (supersedeLoads) {\n      noteListenerAction();\n      playRequestCounter++;';
+    const both = 'if (supersedeLoads) {\n      noteListenerAction();\n      supersedePendingPlays();';
     assert.ok(clear.includes(both));
     const marks = { generation: 2, playRequest: 4, listenerAction: 6 };
     const ended = { episodeId: 'S', playLoadingAtEnd: false, atEnd: marks, now: marks };

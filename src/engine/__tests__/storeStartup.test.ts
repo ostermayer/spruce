@@ -622,6 +622,8 @@ describe('A refused archive play says why, and only for the newest play', () => 
       return loaded(1);
     };
     await (state().playEpisode as (id: string) => Promise<void>)('current');
+    player.getGeneration = () => 1;
+    player.getActiveEpisodeId = () => 'current';
     // Paused on its video variant, near the end.
     (state().pausePlayback as () => void)();
     store.setState({ playback: { ...(state().playback as object), activeMediaType: 'video' } });
@@ -982,6 +984,331 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       });
     return { ...runtime, writes, state, action, playEpisode, saved, linkIs };
   }
+
+  async function feedVideoRuntime() {
+    const r = recordingRuntime();
+    const ep = episodeFixture('dual', {
+      alternateMediaType: 'video', alternateMediaUrl: 'https://cdn.example.org/v.mp4',
+      alternateMimeType: 'video/mp4',
+    });
+    r.store.setState({ episodes: [ep, episodeFixture('next')], podcasts: [podcastFixture('show')] });
+    const loads: Record<string, unknown>[] = [];
+    r.player.loadAndPlay = async (p: Record<string, unknown>) => {
+      loads.push(p);
+      return loadedAt(loads.length);
+    };
+    r.player.getGeneration = () => loads.length;
+    r.player.getActiveEpisodeId = () => (loads.at(-1)?.episode as { id: string })?.id;
+    await r.playEpisode('dual');
+    r.player.onStatusCallback?.(statusOf('dual', 90_000));
+    await r.action<[string]>('switchCurrentEpisodeMediaVariant')('dual');
+    const fail = () => r.player.onStatusCallback?.(statusOf('dual', 90_000, {
+      generation: 2, mediaType: 'video', isPlaying: false, isLoaded: false,
+      error: 'Video is unavailable for streaming right now. Please try again.',
+    }));
+    const playback = () => r.state().playback as Record<string, unknown>;
+    return { ...r, fail, playback, loads };
+  }
+
+  it('feed video refused policy leaves the opening request and all outgoing state intact', async () => {
+    for (const reason of ['Wi-Fi only', 'Playable Downloads']) {
+      const r = await feedVideoRuntime();
+      r.calls.length = 0;
+      let resolve!: () => void;
+      let entered!: () => void;
+      const waiting = new Promise<void>((done) => { entered = done; });
+      const allow = new Promise<void>((done) => { resolve = done; });
+      r.player.loadAndPlay = async () => { entered(); await allow; return loadedAt(3); };
+      const pending = r.playEpisode('dual', { stillWanted: () => true });
+      await waiting;
+      const before = r.intentMark();
+      r.store.setState({
+        episodes: (r.state().episodes as Record<string, unknown>[]).map((ep) => ep.id === 'next' && reason === 'Playable Downloads'
+          ? { ...ep, downloadStatus: 'downloading' } : ep),
+        settings: { ...r.state().settings as object, playableDownloads: false },
+        silentStreamCacheById: { dual: true },
+        cancelDownload: () => r.calls.push('cancel'),
+      });
+      r.downloads.canStreamOnCurrentNetwork = async () => ({ allowed: false, reason: 'Wi-Fi only' });
+      await assert.rejects(r.playEpisode('next'), new RegExp(reason));
+      resolve();
+      await pending;
+      assert.deepEqual(r.intentMark(), before);
+      assert.deepEqual(r.calls, []);
+      assert.equal(r.playback().isPlaying, true);
+    }
+  });
+
+  it('feed video Play reloads the displayed episode when the player is opening another', async () => {
+    const r = await feedVideoRuntime();
+    r.action<[]>('pausePlayback')();
+    const load = r.player.loadAndPlay;
+    let release!: () => void;
+    let opening!: () => void;
+    const waiting = new Promise<void>((done) => { opening = done; });
+    const gate = new Promise<void>((done) => { release = done; });
+    r.player.loadAndPlay = async () => {
+      r.player.getGeneration = () => 3;
+      r.player.getActiveEpisodeId = () => 'next';
+      r.player.loadAndPlay = load;
+      opening();
+      await gate;
+      return { ...loadedAt(3), superseded: true };
+    };
+    const other = r.playEpisode('next');
+    await waiting;
+    r.calls.length = 0;
+    await r.action<[]>('togglePlayPause')();
+    release();
+    await other;
+    assert.deepEqual(r.calls, []);
+    assert.equal(r.loads.length, 3);
+    assert.equal((r.loads[2].episode as { id: string }).id, 'dual');
+    assert.equal(r.loads[2].overrideMediaType, 'video');
+    assert.equal(r.loads[2].startPositionMs, 90_000);
+  });
+
+  it('feed video preserves the live position and clip on failed variant and retry loads', async () => {
+    for (const switchVariant of [true, false]) {
+      const r = await feedVideoRuntime();
+      const load = r.player.loadAndPlay;
+      r.player.onStatusCallback?.(statusOf('dual', 2_400_000, { generation: 2, mediaType: 'video' }));
+      r.store.setState({ playback: { ...r.playback(), clipEndMs: 2_450_000 } });
+      r.player.loadAndPlay = async () => { throw new Error('cannot open'); };
+      await assert.rejects(switchVariant
+        ? r.action<[string]>('switchCurrentEpisodeMediaVariant')('dual')
+        : r.playEpisode('dual'), /cannot open/);
+      assert.equal(r.saved('dual')?.positionMs, 2_400_000);
+      r.player.loadAndPlay = load;
+      await r.action<[]>('togglePlayPause')();
+      assert.equal(r.loads.at(-1)?.startPositionMs, 2_400_000);
+      assert.equal(r.playback().clipEndMs, 2_450_000);
+    }
+  });
+
+  it('feed video scrubbing during buffering hands playback to the finished download', async () => {
+    const r = recordingRuntime();
+    const ep = episodeFixture('movie', { mediaType: 'video', mimeType: 'video/mp4',
+      mediaUrl: 'https://cdn.example.org/movie.mp4' });
+    r.store.setState({ episodes: [ep], podcasts: [podcastFixture('show')] });
+    const loads: Record<string, unknown>[] = [];
+    r.player.loadAndPlay = async (params: Record<string, unknown>) => {
+      loads.push(params);
+      return { ...loadedAt(loads.length), playingLocal: loads.length > 1 };
+    };
+    r.downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true });
+    r.downloads.localFileExists = (uri?: string) => uri === 'file:///movie.mp4';
+    r.downloads.downloadEpisodeMedia = async () => ({
+      cancelled: false, localFileUri: 'file:///movie.mp4', fileSizeBytes: 10,
+    });
+    r.database.updateEpisodeDownloadState = async () => {};
+    await r.playEpisode('movie');
+    await r.action<[string]>('downloadEpisode')('movie');
+    r.store.setState({ playback: { ...r.state().playback as object, isPlaying: false, isBuffering: true } });
+    await r.action<[number]>('seekToMs')(55_000);
+    assert.equal(loads.length, 2);
+    assert.equal(loads[1].startPositionMs, 55_000);
+    assert.equal(loads[1].autoPlay, true);
+  });
+
+  it('feed video Audio Only keeps playing when the video is buffering', async () => {
+    const r = await feedVideoRuntime();
+    r.store.setState({ playback: { ...r.playback(), isPlaying: false, isBuffering: true } });
+    await r.action<[string]>('switchCurrentEpisodeMediaVariant')('dual');
+    assert.equal(r.loads.at(-1)?.autoPlay, true);
+    assert.equal(r.playback().isPlaying, true);
+    assert.equal(r.playback().activeMediaType, 'audio');
+  });
+
+  it('feed video keeps a committed startup when the next selection is refused', async () => {
+    const r = await feedVideoRuntime();
+    let cancelled = 0;
+    r.player.cancelVideoStartup = () => { cancelled++; };
+    r.downloads.canStreamOnCurrentNetwork = async () => ({ allowed: false, reason: 'cellular' });
+    await assert.rejects(r.playEpisode('next'), /cellular/);
+    assert.equal(cancelled, 0);
+    assert.equal(r.playback().currentEpisodeId, 'dual');
+  });
+
+  it('feed video commits a new selection paused when pause arrives at the network handoff', async () => {
+    const r = await feedVideoRuntime();
+    let allowed = false;
+    r.player.loadAndPlay = async (params: { beforeStream: () => Promise<boolean> }) => {
+      r.action<[]>('pausePlayback')();
+      allowed = await params.beforeStream();
+      return { ...loadedAt(3), superseded: !allowed, paused: true };
+    };
+    await r.playEpisode('next');
+    assert.equal(allowed, true);
+    assert.deepEqual([r.playback().currentEpisodeId, r.playback().isPlaying], ['next', false]);
+    await settle();
+  });
+
+  it('feed video explicit Play never pauses a buffering audio episode', async () => {
+    const r = recordingRuntime();
+    r.store.setState({ episodes: [episodeFixture('audio')] });
+    r.player.loadAndPlay = async () => loadedAt(1);
+    await r.playEpisode('audio');
+    r.player.getGeneration = () => 1;
+    r.player.getActiveEpisodeId = () => 'audio';
+    r.player.onStatusCallback?.(statusOf('audio', 1000, { isPlaying: false, isBuffering: true }));
+    r.calls.length = 0;
+    await r.action<[]>('resumeAtPosition')();
+    assert.deepEqual(r.calls, ['play']);
+  });
+
+  it('feed video Archive recovery takes the final position and pause from the replacement', async () => {
+    const r = await feedVideoRuntime();
+    r.linkIs('https://store.example.com/archive');
+    r.player.loadAndPlay = async () => ({ ...loadedAt(3), paused: true, videoPositionMs: 550_000 });
+    r.fail();
+    await settle();
+    assert.equal(r.playback().positionMs, 550_000);
+    assert.equal(r.playback().isPlaying, false);
+  });
+
+  it('feed video clears a displaced generation after Archive failure so Play reloads', async () => {
+    const r = await feedVideoRuntime();
+    r.linkIs('https://store.example.com/archive');
+    const load = r.player.loadAndPlay;
+    r.player.loadAndPlay = async () => {
+      r.player.getActiveEpisodeId = () => null;
+      throw new Error('handoff failed');
+    };
+    r.fail();
+    await settle();
+    r.player.loadAndPlay = load;
+    await r.action<[]>('togglePlayPause')();
+    assert.equal(r.loads.length, 3);
+    assert.equal(r.loads[2].startPositionMs, 90_000);
+    await settle();
+  });
+
+  it('feed video refreshes the synchronous fallback start after a scrub', async () => {
+    const r = await feedVideoRuntime();
+    r.linkIs('https://store.example.com/archive');
+    const load = r.player.loadAndPlay;
+    r.player.loadAndPlay = async () => {
+      await r.action<[number]>('seekToMs')(510_000);
+      r.player.loadAndPlay = load;
+      throw new Error('handoff failed');
+    };
+    await r.playEpisode('dual');
+    assert.equal(r.loads.at(-1)?.startPositionMs, 510_000);
+    await settle();
+  });
+
+  it('feed video routes a scrub to a loading variant of this episode only', async () => {
+    const r = await feedVideoRuntime();
+    const seeks: number[] = [];
+    r.player.isOpeningVideo = () => true;
+    r.player.isOpeningRemoteVideo = () => false;
+    r.player.getGeneration = () => 3;
+    r.player.seekToMs = async (_ms: number, generation: number) => { seeks.push(generation); return true; };
+    for (const id of ['next', 'dual']) {
+      r.player.getCurrentOrLoadingEpisodeId = () => id;
+      await r.action<[number]>('seekToMs')(120_000);
+    }
+    await settle();
+    assert.deepEqual(seeks, [2, 3]);
+  });
+
+  it('feed video guards both primary and alternate URL handoffs after a network change', async () => {
+    const r = await feedVideoRuntime();
+    r.downloads.canStreamOnCurrentNetwork = async () => ({ allowed: false, reason: 'Wi-Fi only' });
+    assert.equal(await (r.loads[0].beforeStream as () => Promise<boolean>)(), false, 'superseded');
+    await assert.rejects(r.loads[1].beforeStream as () => Promise<boolean>, /Wi-Fi/);
+  });
+
+  it('feed video a denied resume or variant leaves an earlier network decision current', async () => {
+    for (const variant of [false, true]) {
+      const r = await feedVideoRuntime();
+      r.action<[]>('pausePlayback')();
+      r.store.setState({ settings: { ...r.state().settings as object, wifiOnlyStreaming: true } });
+      const gate = wifiGate(r.downloads, 1);
+      const policy = r.player.nativePlayPolicy as () => Promise<boolean>;
+      const approved = policy();
+      const mark = r.intentMark();
+      await gate.reached;
+      r.downloads.canStreamOnCurrentNetwork = async () => ({ allowed: false, reason: 'Wi-Fi only' });
+      await assert.rejects(variant
+        ? r.action<[string]>('switchCurrentEpisodeMediaVariant')('dual')
+        : r.action<[]>('togglePlayPause')(), /Wi-Fi only/);
+      gate.open();
+      assert.equal(await approved, true);
+      assert.deepEqual(r.intentMark(), mark);
+    }
+  });
+
+  it('feed video native Play consults current Wi-Fi policy and ignores stale approvals', async () => {
+    const r = await feedVideoRuntime();
+    const policy = r.player.nativePlayPolicy as () => Promise<boolean> | undefined;
+    r.store.setState({ settings: { ...r.state().settings as object, wifiOnlyStreaming: true } });
+    r.downloads.canStreamOnCurrentNetwork = async () => ({ allowed: false, reason: 'Wi-Fi only' });
+    assert.equal(await policy(), false);
+    assert.equal(r.playback().playbackError, 'Wi-Fi only');
+    r.downloads.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    const approval = policy();
+    r.action<[]>('pausePlayback')();
+    assert.equal(await approval, false);
+  });
+
+  it('feed video checks Wi-Fi on timeout recovery and commits the Archive audio variant only on success', async () => {
+    for (const blocked of [true, false]) {
+      const r = await feedVideoRuntime();
+      r.linkIs('https://store.example.com/audio');
+      let handoffChecked = false;
+      r.downloads.canStreamOnCurrentNetwork = async () => ({ allowed: !blocked });
+      r.player.loadAndPlay = async (params: Record<string, unknown>) => {
+        r.loads.push(params);
+        handoffChecked = await (params.beforeStream as () => Promise<boolean>)();
+        return loadedAt(3);
+      };
+      r.fail();
+      await settle();
+      assert.equal(r.loads.length, blocked ? 2 : 3);
+      assert.equal(r.playback().isBuffering, false);
+      assert.equal(r.playback().activeMediaType, blocked ? 'video' : 'audio');
+      assert.equal(r.playback().usingAlternateMedia, blocked);
+      assert.equal(handoffChecked, !blocked);
+    }
+  });
+
+  it('feed video timeout cannot start Archive recovery while the next request waits on Wi-Fi', async () => {
+    const r = await feedVideoRuntime();
+    r.linkIs('https://store.example.com/audio');
+    const gate = wifiGate(r.downloads, 1);
+    const next = r.playEpisode('next');
+    await gate.reached;
+    r.fail();
+    await settle();
+    gate.open();
+    await next;
+    assert.equal(r.loads.length, 3);
+    assert.equal(r.playback().currentEpisodeId, 'next');
+  });
+
+  it('feed video Play reloads a failed alternate at its position and pause clears buffering', async () => {
+    for (const failed of [true, false]) {
+      const r = await feedVideoRuntime();
+      r.notes.setState({ getArchivedMediaUrl: async () => ({ kind: 'failed' }) });
+      if (failed) {
+        r.fail();
+        await settle();
+      } else {
+        await r.action<[]>('togglePlayPause')();
+        assert.equal(r.playback().isBuffering, false);
+      }
+      r.player.needsVideoReload = () => true;
+      await r.action<[]>('togglePlayPause')();
+      assert.equal(r.loads.length, 3);
+      assert.equal(r.loads[2].overrideMediaType, 'video');
+      assert.equal(r.loads[2].startPositionMs, 90_000);
+      r.action<[]>('pausePlayback')();
+      assert.equal(r.playback().isBuffering, false);
+      await settle();
+    }
+  });
 
   it('saves a paused lock-screen seek after an Archive stream completed (M1)', async () => {
     const { store, player, writes, state, playEpisode, saved } = recordingRuntime();
@@ -1779,6 +2106,8 @@ describe('1.0.2 review round 2: an app seek that never lands never hides a liste
     runtime.player.loadAndPlay = async () => ({ generation: 1, effectiveRate: 1, superseded: false, playingLocal: false });
     const action = (name: string) => runtime.store.getState()[name] as (...args: unknown[]) => Promise<void>;
     await action('playEpisode')(STREAM_ID);
+    runtime.player.getGeneration = () => 1;
+    runtime.player.getActiveEpisodeId = () => STREAM_ID;
     runtime.player.onStatusCallback?.(statusOf(PLAYED_AT));
     await action('setEpisodePlayed')(STREAM_ID, true);
     (runtime.store.getState().pausePlayback as () => void)();
@@ -2329,6 +2658,52 @@ describe('Inline YouTube final check: stopping the video keeps its place for the
     assert.equal((inlineModule.currentInlineTransport as () => unknown)(), null);
     assert.equal(episodes.find((e) => e.id === 'A')?.positionMs, 1_500_000);
     assert.deepEqual(seeks, [1_500_000]);
+  });
+
+  it('a stale variant tap cannot load behind YouTube, and a fresh episode stops it before loading', async () => {
+    const [, storeModule, playerModule, downloads, transport] = loadInOrder([
+      NOTES, STORE, 'engine/playback/audioController.ts', 'engine/downloads/downloadManager.ts',
+      'engine/playback/inlineYoutubeTransport.ts',
+    ]);
+    const store = storeModule.usePineStore as StoreLike;
+    const player = playerModule.audioController as Player;
+    const calls: string[] = [];
+    downloads.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    player.seekToMs = async () => true;
+    player.loadAndPlay = async () => {
+      calls.push('load');
+      return { generation: 1, effectiveRate: 1, superseded: false, playingLocal: false };
+    };
+    store.setState({
+      episodes: [episodeFixture('A', {
+        alternateMediaType: 'video', alternateMediaUrl: 'https://cdn.example.com/a.mp4',
+      }), episodeFixture('B', { mediaType: 'video', mediaUrl: 'https://cdn.example.com/b.mp4' })],
+      podcasts: [podcastFixture('show')],
+      playback: { ...(store.getState().playback as object), currentEpisodeId: 'A' },
+    });
+    const inline = transport as typeof import('../playback/inlineYoutubeTransport');
+    const video = {
+      isPlaying: () => true,
+      startedAt: () => 0,
+      pause: () => calls.push('pause'),
+      togglePlay: () => calls.push('toggle'),
+      seekToAudioMs: () => {},
+      handBack: async () => {},
+      stop: () => {
+        calls.push('stop');
+        inline.releaseInlineTransport(video);
+      },
+    };
+    inline.takeInlineTransport(video);
+    const state = store.getState();
+    await (state.togglePlayPause as () => Promise<void>)();
+    (state.pausePlayback as () => void)();
+    assert.equal(await (state.switchCurrentEpisodeMediaVariant as (id: string) => Promise<unknown>)('A'), null);
+    assert.deepEqual(calls, ['toggle', 'pause']);
+    await (state.playEpisode as (id: string) => Promise<void>)('B');
+    await flush();
+    assert.deepEqual(calls, ['toggle', 'pause', 'stop', 'load']);
+    assert.equal(inline.currentInlineTransport(), null);
   });
 
   it('a playing status from before the pause never ends a video just started (Neon F3)', async () => {

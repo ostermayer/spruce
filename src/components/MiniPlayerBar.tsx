@@ -2,6 +2,7 @@ import React, { useCallback, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
+import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { usePineStore } from '../store/usePineStore';
 import { PineTheme, usePineTheme } from '../theme/theme';
 import { PodcastArtwork } from './PodcastArtwork';
@@ -165,7 +166,7 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
     const ep = findEpisodeById(s.episodes, s.playback.currentEpisodeId);
     return ep ? findPodcastById(s.podcasts, ep.podcastId) : undefined;
   });
-  const isPlaying = usePineStore((s) => s.playback.isPlaying);
+  const isPlaying = usePineStore((s) => wantsPlayback(s.playback));
   const activeMediaType = usePineStore((s) => s.playback.activeMediaType);
   const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();

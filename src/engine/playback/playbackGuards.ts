@@ -22,6 +22,15 @@ export function isStaleAudioStatus(
   return status.didJustFinish || (status.isLoaded && !readLiveLoaded());
 }
 
+/** Video buffering retains Play intent until a pause, error or completion. */
+export function wantsPlayback(playback: {
+  isPlaying: boolean;
+  activeMediaType?: MediaType;
+  isBuffering?: boolean;
+}): boolean {
+  return playback.isPlaying || (playback.activeMediaType === 'video' && playback.isBuffering === true);
+}
+
 export interface VideoEventGate {
   generation: number;
   /** Generation whose replaceAsync resolved. */
@@ -34,7 +43,14 @@ export interface VideoEventGate {
 
 function decodeUriSafely(uri: string): string {
   try {
-    return decodeURI(uri);
+    // Native URL serializers can normalize scheme and host. Paths and query values
+    // remain case-sensitive, including signed URLs.
+    return decodeURI(uri)
+      .replace(/^file:\/+?(?:private\/)?(?=var\/)/i, 'file:///')
+      .replace(/^https?:\/\/[^/?#]+/i, (origin) => {
+        const lower = origin.toLowerCase();
+        return lower.replace(lower.startsWith('https:') ? /:443$/ : /:80$/, '');
+      });
   } catch {
     return uri;
   }
