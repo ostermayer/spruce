@@ -75,9 +75,7 @@ export interface NativeSamplingInput {
 }
 
 /** Smart Speed always needs samples; Voice Boost needs them on iOS (it runs in the tap) or when JS levels. */
-export function needsNativeAudioTap(
-  input: Pick<NativeSamplingInput, 'platform' | 'smartSpeed' | 'voiceBoost' | 'nativeVoiceBoostSupported'>
-): boolean {
+export function needsNativeAudioTap(input: NativeSamplingInput): boolean {
   return (
     input.smartSpeed ||
     (input.voiceBoost && (input.platform === 'ios' || !input.nativeVoiceBoostSupported))

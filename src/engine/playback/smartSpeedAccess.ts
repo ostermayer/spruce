@@ -72,17 +72,20 @@ export interface SmartSpeedSwitchSteps {
   explain: () => Promise<boolean>;
   request: () => Promise<AudioAccessResult>;
   offerSettings: () => Promise<void>;
+  /** Cancels a question whose dialog Android dropped; true when one was cancelled. */
+  cancelStrandedQuestion: () => boolean;
 }
 
 /** The newest switch change. An older one still saving or checking stops without a word. */
 let latestChange = 0;
-/** One question at a time: the explanation, Android's dialog, then the Settings offer. */
-let asking = false;
+/** The change whose questions are up (explanation, Android's dialog, Settings offer), if any. */
+let askingChange: number | null = null;
 
 /**
  * Saves the listener's choice. Turning Smart Speed on in Android without access explains why
  * first, then asks; a blocked request offers Settings. Resolves to whether Smart Speed now
  * works, or `null` when a newer change took over or a question is already up (show nothing).
+ * One flow asks at a time; a stranded question (its dialog dropped by Android) gives way.
  */
 export async function changeSmartSpeed(
   next: boolean,
@@ -101,12 +104,13 @@ export async function changeSmartSpeed(
   const allowed = await steps.checkAccess();
   if (superseded()) return null;
   if (allowed) return steps.settingIsOn();
-  if (asking) return null;
-  asking = true;
+  // A tap means no dialog is up (they are modal): an open question left over is stranded.
+  if (askingChange !== null && !steps.cancelStrandedQuestion()) return null;
+  askingChange = change;
   try {
     return await askForAccess(steps);
   } finally {
-    asking = false;
+    if (askingChange === change) askingChange = null;
   }
 }
 

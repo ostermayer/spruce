@@ -10,7 +10,11 @@ import {
   smartSpeedActive,
   subscribeSmartSpeedAudioAccess,
 } from '../engine/playback/smartSpeedAccess';
-import { askWhileOnScreen, QuestionHost } from '../engine/utils/screenAlert';
+import {
+  askWhileOnScreen,
+  cancelStrandedQuestions,
+  QuestionHost,
+} from '../engine/utils/screenAlert';
 import { alertOverPlayer } from './useInlineCover';
 
 export interface SmartSpeedSwitch {
@@ -20,7 +24,7 @@ export interface SmartSpeedSwitch {
   onChange: (next: boolean) => Promise<boolean | null>;
 }
 
-/** Spruce's screen: Back or an outside tap cancels; going to the background cancels too. */
+/** Spruce's screen: Back or an outside tap cancels. A trip to the background marks a question. */
 const screenHost: QuestionHost = {
   isOnScreen: () => AppState.currentState === 'active',
   onLeaveScreen: (leave) => {
@@ -74,6 +78,7 @@ export function useSmartSpeedSwitch(): SmartSpeedSwitch {
         explain: () => askWhileOnScreen(AUDIO_ACCESS_EXPLANATION, screenHost),
         request: () => audioController.requestSmartSpeedPermission(),
         offerSettings: offerAudioAccessSettings,
+        cancelStrandedQuestion: cancelStrandedQuestions,
       }),
     [setSmartSpeedEnabled]
   );

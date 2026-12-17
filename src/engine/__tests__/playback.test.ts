@@ -147,7 +147,12 @@ import {
   SmartSpeedSwitchSteps,
   subscribeSmartSpeedAudioAccess,
 } from '../playback/smartSpeedAccess';
-import { askWhileOnScreen, QuestionCopy, QuestionHost } from '../utils/screenAlert';
+import {
+  askWhileOnScreen,
+  cancelStrandedQuestions,
+  QuestionCopy,
+  QuestionHost,
+} from '../utils/screenAlert';
 import {
   CLIP_ECHO_TOLERANCE_MS,
   clipBoundaryStep,
@@ -4821,6 +4826,7 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
       offerSettings: async () => {
         log.push('settings');
       },
+      cancelStrandedQuestion: () => false,
     });
     return { app, steps };
   }
@@ -4936,6 +4942,40 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
     answer(true);
     assert.equal(await first, true, 'Continue on the shown explanation still asks');
     assert.deepEqual(app.log.filter((step) => step === 'explain'), ['explain']);
+  });
+
+  it('round 2 item 1: a tap that finds a stranded question (dialog dropped) cancels it and starts fresh', async () => {
+    const { app, steps } = fakeApp();
+    let answerOld: (confirmed: boolean) => void = () => {};
+    const oldFlow = changeSmartSpeed(true, {
+      ...steps(),
+      explain: () => {
+        app.log.push('explain:old');
+        return new Promise<boolean>((resolve) => (answerOld = resolve));
+      },
+    });
+    await flush();
+    let answerNew: (confirmed: boolean) => void = () => {};
+    const newFlow = changeSmartSpeed(true, {
+      ...steps(),
+      cancelStrandedQuestion: () => {
+        answerOld(false); // what cancelStrandedQuestions does to the dropped question
+        return true;
+      },
+      explain: () => {
+        app.log.push('explain:new');
+        return new Promise<boolean>((resolve) => (answerNew = resolve));
+      },
+    });
+    assert.equal(await oldFlow, false, 'the stranded question ends as Not Now');
+    await flush();
+    assert.equal(await changeSmartSpeed(true, steps()), null, 'the fresh flow still owns the asking');
+    answerNew(true);
+    assert.equal(await newFlow, true);
+    assert.deepEqual(app.log.filter((step) => step.startsWith('explain')), [
+      'explain:old',
+      'explain:new',
+    ]);
   });
 
   it('round 1 item 3: a failed save of a superseded tap stays quiet', async () => {
@@ -5080,7 +5120,15 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
     assert.match(hook, /askWhileOnScreen\(AUDIO_ACCESS_SETTINGS, screenHost\)/);
     assert.match(hook, /\{ cancelable: true, onDismiss: \(\) => answer\(false\) \}/);
     assert.match(hook, /isOnScreen: \(\) => AppState\.currentState === 'active'/);
+    assert.match(hook, /cancelStrandedQuestion: cancelStrandedQuestions/);
     assert.doesNotMatch(hook, /confirmAction/);
+  });
+
+  it('round 2 item 2: on Android, window focus (split screen) checks access again', () => {
+    assert.match(
+      read('src/app/_layout.tsx'),
+      /Platform\.OS !== 'android'\) return;\s*const focusSub = AppState\.addEventListener\('focus', \(\) => \{\s*audioController\.refreshAudioAccessIfUsed\(\);/
+    );
   });
 });
 
@@ -5138,14 +5186,29 @@ describe('askWhileOnScreen: a question that always settles (round 1 items 4, 5)'
     assert.equal(await asked, false);
   });
 
-  it('leaving the screen settles false and takes the cover down; a late answer changes nothing', async () => {
+  it('round 2 item 1: leaving the screen does not settle; Continue after the return still answers', async () => {
     const { host, state } = fakeHost();
     const asked = askWhileOnScreen(copy, host);
-    state.leave();
+    state.leave(); // Home: Android keeps the dialog
+    assert.equal(state.released, 0, 'the dialog still covers the player');
     state.answer(true);
-    assert.equal(await asked, false);
+    assert.equal(await asked, true);
     assert.equal(state.released, 1);
     assert.equal(state.watching, 0);
+  });
+
+  it('round 2 item 1: cancelStrandedQuestions cancels only questions open across a background trip', async () => {
+    const crossed = fakeHost();
+    const stayed = fakeHost();
+    const strandedAsk = askWhileOnScreen(copy, crossed.host);
+    const liveAsk = askWhileOnScreen(copy, stayed.host);
+    crossed.state.leave();
+    assert.equal(cancelStrandedQuestions(), true);
+    assert.equal(await strandedAsk, false);
+    assert.equal(crossed.state.released, 1, 'its cover comes down');
+    assert.equal(cancelStrandedQuestions(), false, 'nothing else stranded');
+    stayed.state.answer(true);
+    assert.equal(await liveAsk, true);
   });
 
   it('an answer during show still takes everything down once', async () => {

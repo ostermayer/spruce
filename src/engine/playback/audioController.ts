@@ -62,7 +62,6 @@ import {
   FINISH_IDLE_DEACTIVATE_MS,
   isSameVideoSource,
   isStaleAudioStatus,
-  needsNativeAudioTap,
   PAUSE_IDLE_DEACTIVATE_MS,
   videoVoiceBoostActive,
 } from './playbackGuards';
@@ -316,7 +315,7 @@ class PinePlaybackController {
       } else if (this.activeBackend === 'audio') {
         this.emitAudioStatusNow();
       }
-      this.refreshAudioAccessIfSampling();
+      this.refreshAudioAccessIfUsed();
     }
   }
 
@@ -359,17 +358,15 @@ class PinePlaybackController {
     this.checkSmartSpeedAccess().catch(() => {});
   }
 
-  /** A return to the foreground checks again while anything reads samples on Android. */
-  private refreshAudioAccessIfSampling(): void {
-    const wantsSamples =
-      Platform.OS === 'android' &&
-      needsNativeAudioTap({
-        platform: Platform.OS,
-        smartSpeed: this.silenceTrimmer.isEnabled(),
-        voiceBoost: this.voiceBoostEnabled,
-        nativeVoiceBoostSupported: isNativeVoiceBoostSupported(),
-      });
-    if (wantsSamples) this.refreshAudioAccess();
+  /**
+   * Checks again (never asks) while anything could read samples on Android: Smart Speed, or
+   * Voice Boost, whose fallback leveler samples where native effects fail. That is known only
+   * while playing, so any Voice Boost counts, paused or not started. The app calls this on a
+   * return to the foreground and when its window regains focus (split screen).
+   */
+  refreshAudioAccessIfUsed(): void {
+    if (Platform.OS !== 'android') return;
+    if (this.silenceTrimmer.isEnabled() || this.voiceBoostEnabled) this.refreshAudioAccess();
   }
 
   /** Smart Speed can work: on, and on Android allowed to read the audio. */
@@ -488,6 +485,8 @@ class PinePlaybackController {
       this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
     }
     this.syncNativeSampling();
+    // Like Smart Speed: access allowed while Voice Boost was off reaches its fallback leveler.
+    if (enabled) this.refreshAudioAccessIfUsed();
   }
 
   setSmartSpeedLevel(level: SmartSpeedLevel): void {
@@ -517,16 +516,14 @@ class PinePlaybackController {
 
   /**
    * Asks Android for the access Smart Speed needs. Only the Smart Speed switch calls this, after
-   * its own explanation (so no rationale here); one request at a time, only while on screen,
-   * and only while Smart Speed is on (a restore may have turned it off meanwhile).
+   * its own explanation (so no rationale here); one request at a time, only while on screen.
+   * The switch reads the saved setting first: the trimmer here can lag behind it.
    */
   async requestSmartSpeedPermission(): Promise<AudioAccessResult> {
     if (Platform.OS !== 'android') return 'granted';
-    const mayAsk =
-      !this.androidRecordAudioRequestInFlight &&
-      AppState.currentState === 'active' &&
-      this.silenceTrimmer.isEnabled();
-    if (!mayAsk) return 'denied';
+    if (this.androidRecordAudioRequestInFlight || AppState.currentState !== 'active') {
+      return 'denied';
+    }
     this.androidRecordAudioRequestInFlight = true;
     try {
       const status = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
