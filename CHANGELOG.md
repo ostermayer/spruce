@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Android: Spruce opens again**: Spruce 1.0.4 for Android closed as soon as it opened, on every launch. The release build had removed a part that Android's background-task service needs when the app starts. The build now keeps it.
+
 ## [1.0.4] - 2026-12-16
 
 ### Added

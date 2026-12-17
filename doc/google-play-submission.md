@@ -339,6 +339,7 @@ Use this text if Play Console prompts for reviewer instructions (no AI vendor na
 4. Build the signed release `.aab`:
    - **EAS Cloud Build (recommended):** `npx eas-cli@latest build --platform android --profile production`
    - **Or local Gradle release bundle:** `npx expo prebuild --clean --platform android` followed by `./gradlew bundleRelease` inside `android/` (requires release signing config).
+   - **R8 keep rules:** release builds are minified (`android.enableMinifyInReleaseBuilds=true`, the Expo default). Classes Android or a library builds by reflection need keep rules, set in `app.json` under `expo-build-properties` → `android.extraProguardRules` (never by hand in `android/`). Room databases (WorkManager's, which starts at every launch) and WorkManager workers are kept there; 1.0.4 shipped without them and crashed at launch. Before a release, cold-launch the minified APK and check `adb logcat -b crash`.
 
 ### 8.2 Internal Testing & Billing End-to-End Verification
 
