@@ -2245,7 +2245,10 @@ describe('store wiring for round 8 (I24, I26, I27)', () => {
     assert.ok(seek.includes(`if (!usePineStore.getState().${resume}`));
     const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
     assert.ok(variant.includes('if (playerHoldsLiveItem(episode.id, false)) return null;'));
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 17000);
+    const play = storeSrc.slice(
+      storeSrc.indexOf('playEpisode: async (episodeId, options) => {'),
+      storeSrc.indexOf('playEpisodeClip: async (episodeId, startMs, endMs) => {')
+    );
     assert.ok(play.includes('const variant = clearedPlayerVariant(state, episode);'));
     assert.ok(play.includes('!state.silentStreamCacheById[episodeId] &&'));
     assert.ok(play.includes('overrideMediaUrl: archiveLink ?? variant?.url,'));

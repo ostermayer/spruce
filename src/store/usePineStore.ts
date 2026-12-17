@@ -880,6 +880,7 @@ function noteListenerAction(): void {
 
 /** The native player holds this episode as the store's live item: no load replaced it. */
 function playerHoldsLiveItem(episodeId: string, requestLoading: boolean): boolean {
+  if (audioController.needsVideoReload()) return false;
   return canSeekInPlace({
     episodeId,
     storeGeneration: activePlaybackGen,
@@ -937,6 +938,7 @@ export function beginListenerTap(): ListenerTap {
 /** Claims the next play request; the listener's own requests also move the play-intent mark. */
 function claimPlayRequest(origin: 'listener' | 'automatic'): number {
   if (origin === 'listener') listenerPlayCounter++;
+  audioController.cancelVideoStartup();
   return ++playRequestCounter;
 }
 let clipOpSeq = 0;
@@ -1213,7 +1215,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
    * Before the player has loaded, or while a start has not landed yet, the seek target is
    * the new start to protect (`pendingStartAfterSeek`).
    */
-  const seekPlayer = (positionMs: number): Promise<void> => {
+  const seekPlayer = (positionMs: number, generation = activePlaybackGen): Promise<void> => {
     // A dead source can't seek; its reload starts there, even when it is already on its way.
     if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
     const marker: AppSeekMarker = { gen: activePlaybackGen, positionMs, atMs: Date.now() };
@@ -1228,7 +1230,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const dropMarker = () => {
       if (lastAppSeek === marker) lastAppSeek = null;
     };
-    return audioController.seekToMs(positionMs).then(
+    return audioController.seekToMs(positionMs, generation).then(
       (accepted) => {
         if (!accepted) dropMarker();
       },
@@ -3156,7 +3158,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       switchedToLocal = switchResult === 'switched';
     }
     if (!switchedToLocal) {
-      await seekPlayer(clamped);
+      // A scrub of this episode during its own handoff supersedes the saved start.
+      // The old screen for another episode has no authority over the incoming item.
+      const sameVideo = audioController.isOpeningRemoteVideo() &&
+        audioController.getCurrentOrLoadingEpisodeId() === playback.currentEpisodeId;
+      await seekPlayer(clamped, sameVideo ? audioController.getGeneration() : activePlaybackGen);
     }
 
     if (playback.currentEpisodeId) {
@@ -3309,15 +3315,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
   const pauseActiveStreamForWifiPolicy = (reason?: string) => {
     const st = get();
-    if (!st.playback.isPlaying || !st.playback.currentEpisodeId) return;
-    // Check the source that is actually playing: an alternate video, archived media or a
-    // stream whose cache finished mid-play are still remote even when a download exists.
-    if (isActiveSourceLocal()) return;
-    audioController.pause();
+    // The store may still show the outgoing local episode while the next URL opens.
+    const opening = audioController.isOpeningRemoteVideo();
+    if (!opening && (!st.playback.currentEpisodeId || isActiveSourceLocal() ||
+        (!st.playback.isPlaying && !st.playback.isBuffering))) return;
+    playRequestCounter++;
+    if (opening) clearDroppedLoad(lastLoadStartReqId);
+    else audioController.pause();
     set((s) => ({
       playback: {
         ...s.playback,
         isPlaying: false,
+        isBuffering: false,
         playbackError: reason || 'Streaming paused because Stream on Wi-Fi Only is enabled.',
       },
     }));
@@ -3362,6 +3371,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const loadRes = await audioController.loadAndPlay({
         episode: ep,
         podcast,
+        beforeStream: () => streamAllowedNow(() => reqId !== playRequestCounter),
         startPositionMs: targetPosMs,
         playbackRate: st.playback.playbackSpeed || rules.playbackSpeed,
         skipForwardSeconds: rules.skipForwardSeconds,
@@ -4037,6 +4047,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }));
   };
 
+  audioController.setVideoReloadListener((generation) => {
+    if (generation !== activePlaybackGen || pendingPlay.isLoading) return;
+    get().resumeAtPosition().catch(() => {});
+  });
+
   // Wire unified native audio + video playback status updates
   audioController.setStatusListener((rawStatus) => {
     const state = get();
@@ -4268,7 +4283,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // automatically fall back once per generation to the user's Archived MP3 if available!
     // A session-only archive stream instead gets a fresh link: signed links expire.
     const recoveryKey =
-      status.error && !localFileExists(ep.localFileUri)
+      status.error && !pendingPlay.isLoading && !localFileExists(ep.localFileUri)
         ? archiveRecoveryKey({
             episode: ep,
             podcast,
@@ -4288,7 +4303,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // ask counts as not made, so a later error asks again.
       const askedAtRequest = playRequestCounter;
       const listenerMovedOn = () => {
-        if (playRequestCounter === askedAtRequest) return false;
+        if (playRequestCounter === askedAtRequest && activePlaybackGen === fallbackGen &&
+            get().playback.currentEpisodeId === ep.id) return false;
         if (archiveFallbackTriedForGen === fallbackGen) archiveFallbackTriedForGen = 0;
         return true;
       };
@@ -4313,17 +4329,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             return;
           }
           const archivedUrl = link.url;
-          if (isSessionOnly) rememberArchiveLink(ep.id, archivedUrl);
-          const liveRules = resolveEffectivePlaybackRules(
-            podcast,
-            liveState.settings,
-            liveState.playback.activeMediaType
-          );
+          const liveRules = resolveEffectivePlaybackRules(podcast, liveState.settings, ep.mediaType);
           const feedPassword = podcast?.settings.hasPassword
             ? await SecureSecrets.getPodcastPassword(podcast.id)
             : undefined;
-          // Still this wallet's link and the listener's play, right before it is used.
-          if (currentArchiveLink(link).kind === 'stale' || listenerMovedOn()) return;
+          const dropped = () => listenerMovedOn() || currentArchiveLink(link).kind !== 'ok';
+          if (dropped() || !(await streamAllowedNow(dropped))) return;
+          if (isSessionOnly) rememberArchiveLink(ep.id, archivedUrl);
+          lastLoadStartReqId = askedAtRequest;
           const resumeMs = livePositionOr(ep);
           const res = await audioController.loadAndPlay({
             episode: ep,
@@ -4341,8 +4354,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             smartSpeedLevel: liveState.settings.smartSpeedLevel ?? 'gentle',
             voiceBoost: liveRules.voiceBoost,
             overrideMediaUrl: archivedUrl,
+            beforeStream: () => streamAllowedNow(dropped),
           });
           if (!res.superseded) {
+            if (dropped()) return clearDroppedLoad(askedAtRequest);
             activePlaybackGen = res.generation;
             activeSourceLocalGen = res.playingLocal ? res.generation : 0;
             beginLoadAt(res.generation, resumeMs);
@@ -4354,11 +4369,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             }
             stickyPlaybackError = false;
             set((s) => ({
-              playback: { ...s.playback, isPlaying: true, playbackError: null },
+              playback: {
+                ...s.playback, isPlaying: true, isBuffering: false, playbackError: null,
+                activeMediaType: ep.mediaType, usingAlternateMedia: false, playbackSpeed: res.effectiveRate,
+                videoReadyGen: s.playback.videoReadyGen + (ep.mediaType === 'video' ? 1 : 0),
+              },
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!listenerMovedOn()) retryArchiveRecoveryLater(fallbackGen);
+        });
       return;
     }
 
@@ -7833,7 +7854,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         explicitStartMs: options?.startPositionMs,
         skipIntroSeconds: rules.skipIntroSeconds,
       });
-      const startPos = startPosition.startMs;
+      let startPos = startPosition.startMs;
       // The player checks it against the length it measures, before its start seek.
       const startCheck = startCheckFor({ start: startPosition, explicitStartMs: options?.startPositionMs, episode });
 
@@ -7920,6 +7941,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episode,
         podcast,
         feedPassword,
+        beforeStream: () => streamAllowedNow(() => dropped() ||
+          (loadedLinkAnswer !== null && currentArchiveLink(loadedLinkAnswer).kind !== 'ok')),
         overrideMediaUrl: archiveLink ?? variant?.url,
         overrideMediaType: variant?.type,
         startPositionMs: startPos,
@@ -7963,6 +7986,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               // The Archive copy is the episode's own media, not the alternate variant.
               loadRes = await audioController.loadAndPlay({
                 ...playParams,
+                beforeStream: () => streamAllowedNow(() => dropped() || currentArchiveLink(answer).kind !== 'ok'),
                 overrideMediaUrl: archivedUrl,
                 overrideMediaType: undefined,
               });
@@ -8009,7 +8033,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         requestIsCurrent: reqId === playRequestCounter,
         conditional: options?.stillWanted !== undefined,
       });
-      if (loadOutcome === 'discard') return;
+      if (loadOutcome === 'discard') {
+        if (!audioController.getActiveEpisodeId()) clearDroppedLoad(reqId);
+        return;
+      }
       // The player and the lock screen already hold this episode: clear them.
       if (loadOutcome === 'drop' || options?.stillWanted?.() === false) {
         return clearDroppedLoad(reqId);
@@ -8023,7 +8050,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
         return;
       }
-      const startPaused = loadOutcome === 'commit_paused';
+      startPos = loadRes.videoPositionMs ?? startPos;
+      const startPaused = loadOutcome === 'commit_paused' || loadRes.paused === true;
       if (startPaused) audioController.pause();
       const { generation, effectiveRate } = loadRes;
 
@@ -8173,9 +8201,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const safeStart = Math.max(0, Math.round(startMs));
       const safeEnd = Math.max(safeStart + 1000, Math.round(endMs));
       const state = get();
-      if (state.playback.currentEpisodeId === episodeId && activePlaybackGen > 0) {
+      if (state.playback.currentEpisodeId === episodeId && activePlaybackGen > 0 &&
+          !audioController.needsVideoReload()) {
         const myClipSeq = ++clipOpSeq;
         const myGen = activePlaybackGen;
+        const dropped = () => clipOpSeq !== myClipSeq || activePlaybackGen !== myGen;
+        if (!isActiveSourceLocal() && !(await streamAllowedNow(dropped))) return;
         if (heldEnd?.episodeId === episodeId) heldEnd = null;
         noteListenerAction();
         stickyPlaybackError = false;
@@ -8191,6 +8222,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ) {
           return;
         }
+        if (!isActiveSourceLocal() && !(await streamAllowedNow(dropped))) return;
         moveLiveMarker(safeStart);
         // The seek landed: from now on the clip end stops playback.
         clipEndArmed = true;
@@ -8359,7 +8391,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // A pause or resume while an episode's completion runs wins over its auto-advance.
       noteListenerAction();
 
-      if (state.playback.isPlaying) {
+      if (state.playback.isPlaying || state.playback.isBuffering) {
         const livePos = getLivePlaybackPosition(state.playback);
         playRequestCounter++;
         clipOpSeq++;
@@ -8386,19 +8418,24 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             positionMs: livePos.positionMs,
             durationMs: livePos.durationMs,
             isPlaying: false,
+            isBuffering: false,
           },
         }));
         return;
       }
 
       stickyPlaybackError = false;
-      // If cold-restored session (never loaded into controller yet), load now
-      if (activePlaybackGen === 0) {
+      const retryVideo = audioController.needsVideoReload();
+      if (activePlaybackGen === 0 || retryVideo) {
         // playEpisode resolves the start: a threshold-marked episode resumes, not restarts.
         await get().playEpisode(epId, {
           playlistId: state.playback.activePlaylistId,
           queueIds: state.playback.queueEpisodeIds,
           keepQueueEdits: true,
+          ...(retryVideo ? {
+            startPositionMs: getLivePlaybackPosition(state.playback).positionMs,
+            clipEndMs: state.playback.clipEndMs ?? undefined,
+          } : {}),
         });
         return;
       }
@@ -8505,6 +8542,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           positionMs: livePos.positionMs,
           durationMs: livePos.durationMs,
           isPlaying: false,
+          isBuffering: false,
         },
       }));
     },
@@ -8997,6 +9035,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           voiceBoost: rules.voiceBoost,
           overrideMediaUrl,
           overrideMediaType: nextMediaType,
+          beforeStream: () => streamAllowedNow(() => reqId !== playRequestCounter),
         })
         .catch((err: unknown) => {
           // The controller dropped the failed load; the next Play must load cold. A Pause
@@ -9013,13 +9052,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         superseded: loadRes.superseded,
         requestIsCurrent: reqId === playRequestCounter,
       });
-      if (switchOutcome === 'discard') return null;
-      const keepPlaying = wasPlaying && switchOutcome === 'commit_playing';
+      if (switchOutcome === 'discard') {
+        if (!audioController.getActiveEpisodeId()) clearDroppedLoad(reqId);
+        return null;
+      }
+      const keepPlaying = wasPlaying && !loadRes.paused && switchOutcome === 'commit_playing';
       if (!keepPlaying) audioController.pause();
 
       activePlaybackGen = loadRes.generation;
       activeSourceLocalGen = loadRes.playingLocal ? loadRes.generation : 0;
-      beginLoadAt(loadRes.generation, startPosMs);
+      beginLoadAt(loadRes.generation, loadRes.videoPositionMs ?? startPosMs);
       pendingLocalSwitchEpisodeId = null;
       latestSmartSpeedTrimming = false;
       stickyPlaybackError = false;

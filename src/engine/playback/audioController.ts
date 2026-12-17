@@ -1,6 +1,6 @@
 /**
  * Unified Cross-Platform Audio & Video Playback Controller.
- * Built on Expo SDK 58 `expo-audio` AND singleton `expo-video` (`createVideoPlayer`).
+ * Built on Expo SDK 58 `expo-audio` and `expo-video` (`createVideoPlayer`).
  *
  * Features & Audit Hardening:
  *  - Single playback abstraction for BOTH audio and video episodes
@@ -52,7 +52,6 @@ import { resolveEpisodeArtwork } from '../utils/artwork';
 import { computePcmRms } from './pcmLevel';
 import { SilenceTrimmer } from './silenceTrimmer';
 import {
-  acceptVideoEvent,
   AUDIO_UPDATE_INTERVAL_MS,
   computeNativeSmartSpeedSamplingWanted,
   computeSamplingWanted,
@@ -65,7 +64,7 @@ import {
   PAUSE_IDLE_DEACTIVATE_MS,
   videoVoiceBoostActive,
 } from './playbackGuards';
-import { FeedVideoStart, resolveFeedVideoUri, VIDEO_START_ERROR, withVideoLoadDeadline } from './feedVideoStart';
+import { FeedVideoRedirects, FeedVideoStart, VIDEO_START_ERROR } from './feedVideoStart';
 import { POSITION_JUMP_MS } from './heldEnd';
 import {
   isLocalPlaybackSource,
@@ -74,9 +73,6 @@ import {
 import { VoiceBoostLeveler } from './voiceBoost';
 import { createLoadStartGuard, LateStartCorrection } from './loadStartGuard';
 import type { StartCheck } from './startPosition';
-
-/** iOS: stop waiting for expo-video's sourceChange after this long (an unexpected uri form). */
-const VIDEO_SWAP_FALLBACK_MS = 1500;
 
 /** Monotonic time for Smart Speed: a wall-clock step must not block its stall check or cooldown. */
 function smartSpeedNowMs(): number {
@@ -121,6 +117,9 @@ export interface LoadResult {
   generation: number;
   effectiveRate: number;
   superseded: boolean;
+  /** A listener can seek or pause the incoming video before the store commits it. */
+  videoPositionMs?: number;
+  paused?: boolean;
   /** True when this load plays the downloaded file rather than a remote stream. */
   playingLocal: boolean;
 }
@@ -132,13 +131,9 @@ class PinePlaybackController {
 
   private videoPlayer: VideoPlayer | null = null;
   private videoSubs: { remove: () => void }[] = [];
-  /** Generation whose replaceAsync resolved; older video events are dropped. */
-  private videoSourceGen = 0;
-  private readonly videoStart = new FeedVideoStart();
-  private videoStartPositionMs = 0;
-  /** Generation current when expo-video reported the expected new item (iOS swaps after resolving). */
-  private videoSwapGen = 0;
-  private expectedVideoUri: string | null = null;
+  private videoStart: FeedVideoStart | null = null;
+  private readonly redirects = new FeedVideoRedirects();
+  private onVideoReload?: (generation: number) => void;
   private emitVideoStatusNow: (() => void) | null = null;
   /** The fallback leveler changed the volume and must undo it when it stops. */
   private fallbackLevelerEngaged = false;
@@ -193,7 +188,6 @@ class PinePlaybackController {
   private videoHasMediaItem = false;
   private appInBackground = AppState.currentState === 'background';
   private lastAudioPlaying = false;
-  private lastVideoPlaying = false;
   private samplingActive = false;
   private androidRecordAudioGranted: boolean | null = null;
   private androidRecordAudioRequestInFlight = false;
@@ -241,29 +235,44 @@ class PinePlaybackController {
     }
   }
 
-  private watchVideoStart(vp: VideoPlayer, startedAt?: number): void {
-    const gen = this.generation;
-    this.videoStart.watch(() => {
+  /** Cancel a load as soon as the store claims a different play, even before its first await. */
+  cancelVideoStartup(): void {
+    const session = this.videoStart;
+    if (!session || session.started || session.failed) return;
+    if (!session.sourceGeneration) {
+      this.abandonFailedLoad(session.generation);
+    } else {
+      this.pause();
+      session.cancel();
+    }
+  }
+
+  needsVideoReload(): boolean {
+    const session = this.videoStart;
+    return Boolean(session && (session.failed || session.signal.aborted || performance.now() >= session.expiresAt));
+  }
+
+  private isCurrentVideo(session: FeedVideoStart): boolean {
+    return this.videoStart === session && session.generation === this.generation && !session.signal.aborted;
+  }
+
+  private watchVideoStart(session: FeedVideoStart): void {
+    session.watch(() => {
       const episodeId = this.activeEpisodeId;
-      if (this.generation !== gen || !episodeId || this.activeBackend !== 'video' || this.seekCancelled) return;
-      // Leave the item paused for a retry. A late ready event must not take over audio.
-      const positionMs = this.pendingSeekMs ?? (msOf(vp.currentTime) || this.videoStartPositionMs);
+      if (!this.isCurrentVideo(session) || !episodeId || !session.wantsPlay || session.started) return;
+      session.failed = true;
+      this.redirects.clear();
       this.pause();
       this.onStatusCallback?.({
-        generation: gen, episodeId, positionMs, mediaType: 'video',
-        durationMs: msOf(vp.duration), effectivePlaybackRate: vp.playbackRate || 1,
+        generation: session.generation, episodeId, positionMs: session.positionMs, mediaType: 'video',
+        durationMs: 0, effectivePlaybackRate: this.videoPlayer?.playbackRate || 1,
         isPlaying: false, isBuffering: false, isLoaded: false, didJustFinish: false,
         error: VIDEO_START_ERROR,
       });
-    }, startedAt);
+    });
   }
 
   private clearVideoMediaItem(vp: VideoPlayer, force = false): void {
-    this.videoStart.reset(false);
-    this.expectedVideoUri = null;
-    this.videoSourceGen = 0;
-    this.videoSwapGen = 0;
-    this.lastVideoPlaying = false;
     this.syncVideoTimeUpdateInterval(false);
     try {
       vp.pause();
@@ -406,6 +415,14 @@ class PinePlaybackController {
 
   setStatusListener(cb: (status: PlaybackStatusCallbackPayload) => void): void {
     this.onStatusCallback = cb;
+  }
+
+  setVideoReloadListener(callback: (generation: number) => void): void {
+    this.onVideoReload = callback;
+  }
+
+  isOpeningRemoteVideo(): boolean {
+    return Boolean(this.videoStart?.streaming && !this.videoStart.sourceGeneration);
   }
 
   setSmartSpeedListener(
@@ -569,7 +586,7 @@ class PinePlaybackController {
       this.audioStatusSub = this.audioPlayer.addListener(
         'playbackStatusUpdate',
         (status: AudioStatus) => {
-          if (this.activeBackend !== 'audio' || !this.activeEpisodeId) return;
+          if (this.activeBackend !== 'audio' || !this.activeEpisodeId || this.loadingEpisodeId) return;
           // Until this generation's item is ready, a "loaded" status was built for the outgoing item.
           if (
             this.appliedAudioRateForGen !== this.generation &&
@@ -955,149 +972,154 @@ class PinePlaybackController {
     this.audioPlayer.play();
   }
 
-  private ensureVideoPlayer(): VideoPlayer {
-    if (!this.videoPlayer) {
-      const vp = createVideoPlayer(null);
-      vp.preservesPitch = true;
-      vp.allowsExternalPlayback = true;
-      vp.staysActiveInBackground = true;
-      vp.showNowPlayingNotification = true;
-      vp.timeUpdateEventInterval = 0;
-      this.lastVideoTimeUpdateInterval = 0;
-      this.videoPlayer = vp;
-
-      const emitVideoStatus = (
-        didJustFinish = false,
-        errorMsg: string | null = null,
-        event?: { metadataDuration?: number; timeUpdate?: boolean }
-      ) => {
-        if (this.activeBackend !== 'video' || !this.activeEpisodeId || !this.videoPlayer) {
-          return;
-        }
-        // Events before the new item is in the player describe the outgoing video.
-        const gate = {
-          generation: this.generation,
-          sourceGeneration: this.videoSourceGen,
-          swapGeneration: this.videoSwapGen,
-          waitsForItemSwap: Platform.OS === 'ios',
-        };
-        if (!acceptVideoEvent(gate)) return;
-        const videoPlayingNow =
-          Boolean(this.videoPlayer.playing) && !didJustFinish && errorMsg === null;
-        if (didJustFinish || errorMsg) this.videoStart.cancel();
-        if (event?.timeUpdate && videoPlayingNow && this.videoStart.pending) this.videoStart.sample(vp.currentTime);
-        this.syncVideoTimeUpdateInterval(videoPlayingNow);
-        if (videoPlayingNow) {
-          this.intendsToPlay = true;
-          this.idleSessionDeactivator.cancel();
-        } else if (didJustFinish || errorMsg !== null) {
-          this.intendsToPlay = false;
-          this.idleSessionDeactivator.schedule(FINISH_IDLE_DEACTIVATE_MS);
-        } else if (this.lastVideoPlaying && this.videoPlayer.status !== 'loading') {
-          this.intendsToPlay = false;
-          this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
-        }
-        this.lastVideoPlaying = videoPlayingNow;
-        // expo-video handles notification, lock-screen and Bluetooth pauses natively.
-        this.syncNativeVoiceBoostActive(
-          videoVoiceBoostActive({
-            voiceBoostEnabled: this.voiceBoostEnabled,
-            isPlaying: this.videoPlayer.playing,
-            finished: didJustFinish,
-            failed: errorMsg !== null,
-          })
-        );
-        const isLoaded = this.videoPlayer.status === 'readyToPlay';
-
-        if (
-          (isLoaded || event?.metadataDuration !== undefined) &&
-          !didJustFinish && !errorMsg &&
-          this.pendingSeekMs !== null &&
-          this.pendingSeekGen === this.generation
-        ) {
-          const shouldPlay = this.pendingAutoPlay && !this.seekCancelled;
-          const seekTarget = this.startGuard.seekTarget(
-            this.generation,
-            this.pendingSeekMs,
-            msOf(event?.metadataDuration) || msOf(this.videoPlayer.duration),
-            shouldPlay
-          );
-          this.pendingSeekMs = null;
-          this.pendingAutoPlay = false;
-          try {
-            this.videoStartPositionMs = seekTarget;
-            this.videoPlayer.currentTime = seekTarget / 1000;
-          } catch {
-            // ignore
-          }
-          if (shouldPlay) {
-            notePlaybackSessionClaim();
-            this.idleSessionDeactivator.cancel();
-            this.videoPlayer.play();
-            this.syncVideoTimeUpdateInterval(true);
-            if (this.pendingVideoPlaybackRate !== null) {
-              this.videoPlayer.preservesPitch = true;
-              this.videoPlayer.playbackRate = this.pendingVideoPlaybackRate;
-              this.pendingVideoPlaybackRate = null;
-            }
-          } else {
-            this.videoPlayer.pause();
-            this.lastVideoPlaying = false;
-            this.syncVideoTimeUpdateInterval(false);
-            this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
-          }
-          return;
-        }
-
-        const late = this.startGuard.afterStatus(this.generation, msOf(this.videoPlayer.duration));
-        if (late) {
-          this.applyLateStart(late);
-          return;
-        }
-
-        this.onStatusCallback?.({
-          generation: this.generation,
-          episodeId: this.activeEpisodeId,
-          mediaType: 'video',
-          positionMs: Math.round((this.videoPlayer.currentTime || 0) * 1000),
-          durationMs: Math.round((this.videoPlayer.duration || 0) * 1000),
-          isPlaying: this.videoPlayer.playing,
-          isBuffering: this.videoPlayer.status === 'loading' && !this.seekCancelled,
-          isLoaded,
-          didJustFinish,
-          effectivePlaybackRate: this.videoPlayer.playbackRate || 1.0,
-          error: errorMsg,
-        });
-      };
-
-      this.videoSubs.push(
-        vp.addListener('timeUpdate', () => emitVideoStatus(false, null, { timeUpdate: true })),
-        vp.addListener('playingChange', () => emitVideoStatus(false)),
-        vp.addListener('statusChange', ({ status, error }) => {
-          emitVideoStatus(
-            false,
-            status === 'error' ? error?.message ?? 'Video playback error' : null
-          );
-        }),
-        vp.addListener('playToEnd', () => emitVideoStatus(true)),
-        vp.addListener('sourceChange', ({ source }) => {
-          // A late swap of an earlier video must not open the gate for the current one.
-          if (!isSameVideoSource(this.expectedVideoUri, source)) return;
-          this.videoSwapGen = this.generation;
-          // A readiness event can arrive before the item swap opens the gate.
-          if (this.pendingSeekMs !== null && vp.status === 'readyToPlay') emitVideoStatus();
-        }),
-        vp.addListener('sourceLoad', ({ videoSource, duration }) => {
-          // iOS can stay "loading" while paused, waiting to buffer the beginning. Once the
-          // current item's metadata is available, ask AVPlayer to buffer the intended seek.
-          if (Platform.OS !== 'ios' || this.pendingSeekMs === null || vp.status === 'error') return;
-          if (!isSameVideoSource(this.expectedVideoUri, videoSource)) return;
-          emitVideoStatus(false, null, { metadataDuration: duration });
-        })
-      );
-      this.emitVideoStatusNow = () => emitVideoStatus(false);
+  /** Native time, pause and finish events carry no source id. Give each load its own emitter. */
+  private createSessionPlayer(session: FeedVideoStart): VideoPlayer {
+    if (this.videoPlayer) {
+      this.clearVideoMediaItem(this.videoPlayer);
+      this.releaseVideoPlayer();
     }
-    return this.videoPlayer;
+    const vp = createVideoPlayer(null);
+    vp.preservesPitch = true;
+    vp.allowsExternalPlayback = true;
+    vp.staysActiveInBackground = true;
+    vp.showNowPlayingNotification = true;
+    vp.timeUpdateEventInterval = 0;
+    this.lastVideoTimeUpdateInterval = 0;
+    this.videoPlayer = vp;
+
+    const current = () => this.isCurrentVideo(session) && vp === this.videoPlayer;
+    const emit = (event?: { tick?: boolean; finished?: boolean; error?: string; playing?: boolean }) => {
+      if (!current() || !session.ready || !this.activeEpisodeId) return;
+      const finished = Boolean(event?.finished);
+      const error = event?.error ?? null;
+      if (error || finished || event?.playing === false) {
+        session.stopWatch();
+        session.wantsPlay = session.playSent = this.intendsToPlay = false;
+        this.seekCancelled = true;
+        if (error) {
+          session.failed = true;
+          this.redirects.clear();
+        }
+        this.idleSessionDeactivator.schedule(error || finished ? FINISH_IDLE_DEACTIVATE_MS : PAUSE_IDLE_DEACTIVATE_MS);
+      } else if (event?.playing === true) {
+        session.wantsPlay = session.playSent = this.intendsToPlay = true;
+        this.seekCancelled = false;
+        this.idleSessionDeactivator.cancel();
+        this.watchVideoStart(session);
+      }
+
+      if (!finished && !error) this.advanceVideoStart(session, vp, event?.tick);
+      const playing = session.wantsPlay && (event?.playing ?? vp.playing);
+      if (event?.tick && playing) session.sample(vp.currentTime, vp.playbackRate);
+      this.syncVideoTimeUpdateInterval(playing);
+      this.syncNativeVoiceBoostActive(videoVoiceBoostActive({
+        voiceBoostEnabled: this.voiceBoostEnabled, isPlaying: playing, finished, failed: Boolean(error),
+      }));
+      const durationMs = msOf(vp.duration) || session.metadataMs;
+      const late = this.startGuard.afterStatus(session.generation, durationMs);
+      if (late && !error) {
+        session.seek(late.startMs);
+        this.advanceVideoStart(session, vp);
+        return;
+      }
+      const protectedPosition = !session.started || session.seekPending;
+      if (!protectedPosition && Number.isFinite(vp.currentTime)) session.positionMs = msOf(vp.currentTime);
+      this.onStatusCallback?.({
+        generation: session.generation,
+        episodeId: this.activeEpisodeId,
+        mediaType: 'video',
+        positionMs: session.positionMs,
+        durationMs,
+        isPlaying: playing,
+        isBuffering: session.wantsPlay && (vp.status === 'loading' || session.seekPending),
+        isLoaded: vp.status === 'readyToPlay' && !protectedPosition,
+        didJustFinish: finished,
+        effectivePlaybackRate: vp.playbackRate || 1,
+        error,
+      });
+    };
+
+    this.videoSubs.push(
+      vp.addListener('timeUpdate', () => emit({ tick: true })),
+      vp.addListener('playingChange', ({ isPlaying }) => {
+        if (!current()) return;
+        // A native pause may follow the new swap before replaceAsync resolves.
+        if (!session.sourceGeneration && session.swapGeneration && !isPlaying) {
+          session.wantsPlay = this.intendsToPlay = false;
+          this.seekCancelled = true;
+          return;
+        }
+        // Native controls can resume a paused signed URL long after it expired.
+        if (isPlaying && !session.wantsPlay && this.needsVideoReload()) {
+          vp.pause();
+          this.onVideoReload?.(session.generation);
+          return;
+        }
+        emit({ playing: isPlaying });
+      }),
+      vp.addListener('statusChange', ({ status, error }) => {
+        emit(status === 'error' ? { error: error?.message ?? 'Video playback error' } : undefined);
+      }),
+      vp.addListener('playToEnd', () => emit({ finished: true })),
+      vp.addListener('sourceChange', ({ source }) => {
+        if (!current() || session.swapGeneration || !isSameVideoSource(session.uri, source)) return;
+        session.swapGeneration = session.generation;
+        if (session.ready && session.waitsForItemSwap) {
+          session.stopWatch();
+          this.watchVideoStart(session);
+          emit();
+        }
+      }),
+      vp.addListener('sourceLoad', ({ videoSource, duration }) => {
+        if (!current() || !isSameVideoSource(session.uri, videoSource)) return;
+        // Metadata may arrive before either replaceAsync or sourceChange. It proves neither.
+        session.metadataMs = msOf(duration) || session.metadataMs;
+        if (session.metadataMs) emit();
+      })
+    );
+    this.emitVideoStatusNow = () => emit();
+    return vp;
+  }
+
+  /** A pre-ready assignment can throw or be ignored. Keep the target until the player lands. */
+  private advanceVideoStart(session: FeedVideoStart, vp: VideoPlayer, tick = false): void {
+    if (!session.ready || vp.status === 'error') return;
+    if (session.seekPending) {
+      const ready = vp.status === 'readyToPlay';
+      const duration = ready ? msOf(vp.duration) || session.metadataMs : session.metadataMs;
+      const offsetMs = vp.currentTime * 1000 - session.positionMs;
+      const landed = offsetMs >= -1000 && offsetMs <= Math.max(2500, (vp.playbackRate || 1) * 1500);
+      if (session.seekIssued && landed && (tick || ready)) {
+        session.seekPending = false;
+      } else if (ready || (duration && !session.seekIssued && !session.started)) {
+        session.positionMs = this.startGuard.seekTarget(
+          session.generation, session.positionMs, duration, session.wantsPlay
+        );
+        try {
+          vp.currentTime = session.positionMs / 1000;
+          session.seekIssued = true;
+          // A setter can echo the request before AVPlayer has actually moved.
+          session.seekPending = true;
+        } catch {
+          session.seekIssued = false;
+        }
+      }
+    }
+
+    // During a rebuffer the player may need Play to reach readiness for a user seek.
+    if (!session.wantsPlay || session.playSent ||
+        (session.seekPending && !session.seekIssued && !session.canResume)) return;
+    session.playSent = session.canResume = true;
+    notePlaybackSessionClaim();
+    this.idleSessionDeactivator.cancel();
+    vp.play();
+    this.syncVideoTimeUpdateInterval(true);
+    if (this.pendingVideoPlaybackRate !== null) {
+      vp.preservesPitch = true;
+      vp.playbackRate = this.pendingVideoPlaybackRate;
+      this.pendingVideoPlaybackRate = null;
+    }
+    this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
   }
 
   async loadAndPlay(params: {
@@ -1117,12 +1139,17 @@ class PinePlaybackController {
     voiceBoost?: boolean;
     overrideMediaUrl?: string;
     overrideMediaType?: MediaType;
+    /** Recheck the request and Wi-Fi policy at the native handoff, after any redirects. */
+    beforeStream?: () => Promise<boolean>;
     /** The start to check once the player measures the stream (`startCheckFor`). */
     startCheck?: StartCheck | null;
   }): Promise<LoadResult> {
     const gen = ++this.generation;
-    this.videoStart.reset(false);
-    this.expectedVideoUri = null;
+    this.videoStart?.cancel();
+    const session = (params.overrideMediaType ?? params.episode.mediaType) === 'video'
+      ? new FeedVideoStart(gen, Platform.OS === 'ios', params.startPositionMs, params.autoPlay) : null;
+    this.videoStart = session;
+    const superseded = { generation: gen, effectiveRate: params.playbackRate, superseded: true, playingLocal: false };
     this.startGuard.begin(gen, params.startCheck ?? null);
     this.loadingEpisodeId = params.episode.id;
     this.seekCancelled = false;
@@ -1134,12 +1161,7 @@ class PinePlaybackController {
       throw err;
     }
     if (this.generation !== gen) {
-      return {
-        generation: gen,
-        effectiveRate: params.playbackRate,
-        superseded: true,
-        playingLocal: false,
-      };
+      return superseded;
     }
     const effectiveAutoPlay = params.autoPlay && !this.seekCancelled;
     this.intendsToPlay = effectiveAutoPlay;
@@ -1151,7 +1173,6 @@ class PinePlaybackController {
     this.smartSpeedAwaitsPlayback = false;
     this.rateUnconfirmed = false;
     this.activeEpisodeId = params.episode.id;
-    this.loadingEpisodeId = null;
     if (params.volumeAdjustment !== undefined) {
       this.baseVolume = volumeFromAdjustment(params.volumeAdjustment);
     }
@@ -1170,8 +1191,6 @@ class PinePlaybackController {
     this.pendingVideoPlaybackRate = null;
     this.lastVolume = this.baseVolume;
 
-    const effectiveMediaType: MediaType =
-      params.overrideMediaType ?? params.episode.mediaType;
     const useLocal = isLocalPlaybackSource({
       downloadStatus: params.episode.downloadStatus,
       localFileExists: localFileExists(params.episode.localFileUri),
@@ -1198,7 +1217,7 @@ class PinePlaybackController {
       : undefined;
     const remoteSkip = params.remoteMediaSkip !== false;
 
-    if (effectiveMediaType === 'video') {
+    if (session) {
       if (this.audioPlayer) {
         this.audioPlayer.pause();
         this.lastAudioPlaying = false;
@@ -1208,25 +1227,15 @@ class PinePlaybackController {
           // ignore
         }
       }
+      this.loadingEpisodeId = null;
       this.activeBackend = 'video';
       this.syncNativeSampling();
       this.syncNativeSmartSpeedSampling(false);
-      const vp = this.ensureVideoPlayer();
+      const vp = this.createSessionPlayer(session);
       this.targetVoiceBoost(vp);
-      vp.pause();
-      this.lastVideoPlaying = false;
-      this.syncVideoTimeUpdateInterval(false);
+      this.syncNativeVoiceBoostActive(false);
       vp.volume = this.baseVolume;
-      vp.showNowPlayingNotification = true;
-      const clampedRate = Math.min(
-        VIDEO_MAX_SPEED,
-        Math.max(AUDIO_MIN_SPEED, params.playbackRate)
-      );
-      vp.preservesPitch = true;
-
-      this.pendingSeekMs = params.startPositionMs > 0 ? params.startPositionMs : null;
-      this.pendingSeekGen = gen;
-      this.pendingAutoPlay = effectiveAutoPlay;
+      const clampedRate = Math.min(VIDEO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, params.playbackRate));
 
       const sourceMime = (
         params.overrideMediaUrl
@@ -1242,18 +1251,21 @@ class PinePlaybackController {
             ? ('dash' as const)
             : ('auto' as const);
 
-      const startedAt = performance.now();
-      const streaming = !useLocal && /^https?:\/\//i.test(uri);
-      const videoUri = streaming && contentType === 'auto' && !params.feedPassword && !headers.Authorization
-        ? await resolveFeedVideoUri(uri, params.podcast) : uri;
-      if (gen !== this.generation) {
-        return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
-      }
-      this.expectedVideoUri = videoUri;
-      this.videoHasMediaItem = true;
+      session.streaming = !useLocal && /^https?:\/\//i.test(uri);
+      const destination = session.streaming && contentType === 'auto' && !params.feedPassword && !headers.Authorization
+        ? await this.redirects.resolve(uri, params.podcast, session.signal) : undefined;
+      if (!this.isCurrentVideo(session)) return superseded;
+      session.uri = destination?.uri ?? uri;
+      session.expiresAt = destination?.expiresAt ?? Infinity;
       try {
-        const replacement = vp.replaceAsync({
-          uri: videoUri,
+        if (session.streaming && params.beforeStream && !(await params.beforeStream())) {
+          this.abandonFailedLoad(gen);
+          return superseded;
+        }
+        if (!this.isCurrentVideo(session)) return superseded;
+        this.videoHasMediaItem = true;
+        await session.replace(vp.replaceAsync({
+          uri: session.uri,
           contentType,
           headers: Object.keys(headers).length > 0 ? headers : undefined,
           metadata: {
@@ -1261,59 +1273,25 @@ class PinePlaybackController {
             artist: params.podcast?.title || 'Spruce',
             artwork: artworkUrl,
           },
-        });
-        await (streaming ? withVideoLoadDeadline(replacement, startedAt) : replacement);
+        }));
       } catch (err) {
-        if (this.generation !== gen) {
-          return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
-        }
+        if (!this.isCurrentVideo(session)) return superseded;
+        this.redirects.clear();
         this.abandonFailedLoad(gen);
         throw err;
       }
-
-      if (this.generation !== gen) {
-        if (this.activeEpisodeId === null || this.activeBackend !== 'video') {
-          this.clearVideoMediaItem(vp, true);
-        }
-        return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
-      }
-      this.videoSourceGen = gen;
-      this.armVideoSwapFallback(gen);
-
-      // Defer setting vp.playbackRate until play() — on iOS AVPlayer, setting playbackRate > 0 triggers playback!
-      vp.preservesPitch = true;
+      if (!this.isCurrentVideo(session)) return superseded;
+      session.sourceGeneration = gen;
+      // AVPlayer starts playing if assigned a positive rate, so apply it only at Play.
       this.pendingVideoPlaybackRate = clampedRate;
+      this.watchVideoStart(session);
+      this.advanceVideoStart(session, vp);
+      if (!session.wantsPlay) this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
 
-      this.videoStart.reset(streaming);
-      this.videoStartPositionMs = params.startPositionMs;
-      if (this.pendingAutoPlay && !this.seekCancelled) this.watchVideoStart(vp, startedAt);
-      const swapped = Platform.OS !== 'ios' || this.videoSwapGen === gen;
-      if (swapped && this.pendingSeekMs !== null && vp.status === 'readyToPlay') {
-        const target = this.startGuard.seekTarget(gen, this.pendingSeekMs, msOf(vp.duration), this.pendingAutoPlay);
-        this.videoStartPositionMs = target;
-        vp.currentTime = target / 1000;
-        this.pendingSeekMs = null;
-      }
-      if (this.pendingAutoPlay && this.pendingSeekMs === null && !this.seekCancelled) {
-        notePlaybackSessionClaim();
-        this.idleSessionDeactivator.cancel();
-        vp.play();
-        this.syncVideoTimeUpdateInterval(true);
-        vp.playbackRate = clampedRate;
-        this.pendingVideoPlaybackRate = null;
-        this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
-        this.pendingAutoPlay = false;
-      } else {
-        vp.pause();
-        this.lastVideoPlaying = false;
-        this.syncVideoTimeUpdateInterval(false);
-        this.syncNativeVoiceBoostActive(false);
-        if (!this.pendingAutoPlay) {
-          this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
-        }
-      }
-
-      return { generation: gen, effectiveRate: clampedRate, superseded: false, playingLocal: useLocal };
+      return {
+        generation: gen, effectiveRate: clampedRate, superseded: false, playingLocal: useLocal,
+        videoPositionMs: session.positionMs, paused: !session.wantsPlay,
+      };
     }
 
     // Audio backend path — ensure iOS AVAudioSession stays in .spokenAudio mode for speech clarity
@@ -1351,6 +1329,12 @@ class PinePlaybackController {
       // ignore
     }
     try {
+      if (!useLocal && params.beforeStream && !(await params.beforeStream())) {
+        this.abandonFailedLoad(gen);
+        return superseded;
+      }
+      if (this.generation !== gen) return superseded;
+      this.loadingEpisodeId = null;
       player.replace(source);
     } catch (err) {
       this.abandonFailedLoad(gen);
@@ -1423,20 +1407,12 @@ class PinePlaybackController {
     return { generation: gen, effectiveRate: clampedRate, superseded: false, playingLocal: useLocal };
   }
 
-  /** If expo-video never reports the expected swap, stop dropping the new video's events. */
-  private armVideoSwapFallback(gen: number): void {
-    if (Platform.OS !== 'ios' || this.videoSwapGen === gen) return;
-    setTimeout(() => {
-      if (this.generation !== gen || this.videoSwapGen === gen) return;
-      this.videoSwapGen = gen;
-      this.emitVideoStatusNow?.();
-    }, VIDEO_SWAP_FALLBACK_MS);
-  }
-
   /** A failed replace must not leave the controller owning an episode the store never loaded. */
   private abandonFailedLoad(gen: number): void {
     if (this.generation !== gen) return;
     this.generation++;
+    this.videoStart?.cancel();
+    this.videoStart = null;
     this.activeEpisodeId = null;
     this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
@@ -1444,7 +1420,6 @@ class PinePlaybackController {
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
     this.lastAudioPlaying = false;
-    this.lastVideoPlaying = false;
     try {
       if (this.activeBackend === 'video' && this.videoPlayer) {
         this.clearVideoMediaItem(this.videoPlayer, true);
@@ -1477,24 +1452,15 @@ class PinePlaybackController {
         this.videoPlayer.volume = targetVolume;
         this.lastVolume = targetVolume;
       }
-      this.watchVideoStart(this.videoPlayer);
-      if (this.pendingSeekMs !== null && this.pendingSeekGen === this.generation) {
-        this.pendingAutoPlay = true;
-        if (this.videoStart.pending) {
-          this.emitVideoStatusNow?.();
-          return;
-        }
+      const session = this.videoStart;
+      if (!session || !this.isCurrentVideo(session)) return;
+      if (this.needsVideoReload()) {
+        this.onVideoReload?.(session.generation);
+        return;
       }
-      notePlaybackSessionClaim();
-      this.videoPlayer.play();
-      this.syncVideoTimeUpdateInterval(true);
-      this.syncNativeSmartSpeedSampling(false);
-      if (this.pendingVideoPlaybackRate !== null) {
-        this.videoPlayer.preservesPitch = true;
-        this.videoPlayer.playbackRate = this.pendingVideoPlaybackRate;
-        this.pendingVideoPlaybackRate = null;
-      }
-      this.syncNativeVoiceBoostActive(this.voiceBoostEnabled);
+      session.wantsPlay = true;
+      if (session.sourceGeneration) this.watchVideoStart(session);
+      this.advanceVideoStart(session, this.videoPlayer);
       return;
     }
     if (!this.audioPlayer) return;
@@ -1510,13 +1476,17 @@ class PinePlaybackController {
   }
 
   pause(options?: { deactivateImmediately?: boolean }): void {
-    this.videoStart.cancel();
+    const session = this.videoStart;
+    if (session) {
+      session.stopWatch();
+      session.wantsPlay = session.playSent = false;
+      if (!session.sourceGeneration) this.abandonFailedLoad(session.generation);
+    }
     // Always cancel pending autoplay & in-flight seek autoplay so a loading track never starts after Pause!
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
     this.seekCancelled = true;
     this.lastAudioPlaying = false;
-    this.lastVideoPlaying = false;
     // iOS keeps the tap (and its Voice Boost AGC) through a pause; Android stops its Visualizer.
     this.syncNativeSampling({ isPlaying: false });
     this.syncNativeSmartSpeedSampling(false);
@@ -1541,6 +1511,8 @@ class PinePlaybackController {
     this.smartSpeedAwaitsPlayback = false;
     this.rateUnconfirmed = false;
     this.generation++;
+    this.videoStart?.cancel();
+    this.videoStart = null;
     this.activeEpisodeId = null;
     this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
@@ -1548,7 +1520,6 @@ class PinePlaybackController {
     this.pendingAutoPlay = false;
     this.intendsToPlay = false;
     this.lastAudioPlaying = false;
-    this.lastVideoPlaying = false;
     this.pendingVideoPlaybackRate = null;
     this.syncNativeSampling();
     this.syncNativeSmartSpeedSampling(false);
@@ -1572,7 +1543,8 @@ class PinePlaybackController {
    * false rather than rejecting, so a caller that only seeks needs no catch, and one that
    * tracks its seek (`seekPlayer`) reads the answer.
    */
-  async seekToMs(positionMs: number): Promise<boolean> {
+  async seekToMs(positionMs: number, generation = this.generation): Promise<boolean> {
+    if (generation !== this.generation) return false;
     // The caller chose this place: the load's start check no longer applies.
     this.startGuard.cancel();
     const clampedSec = Math.max(0, positionMs / 1000);
@@ -1581,21 +1553,14 @@ class PinePlaybackController {
     if (restoreRate !== null && this.activeBackend === 'audio') this.applyExpectedAudioRate();
     // A seek of our own is no jump to detect: the next status starts a new position baseline.
     this.lastStatusPosition = null;
-    if (this.activeBackend === 'video') {
-      if (!this.videoPlayer) return false;
-      if (this.videoPlayer.status !== 'readyToPlay') {
-        // expo-video reports 'loading' while rebuffering: keep playing after the deferred seek.
-        this.deferSeek(positionMs);
-        return true;
-      }
-      this.pendingSeekMs = null;
-      try {
-        this.videoPlayer.currentTime = clampedSec;
-        return true;
-      } catch {
-        return false;
-      }
+    if (this.videoStart) {
+      const session = this.videoStart;
+      if (!this.isCurrentVideo(session) || session.failed) return false;
+      session.seek(Math.max(0, positionMs));
+      if (this.videoPlayer && session.ready) this.advanceVideoStart(session, this.videoPlayer);
+      return true;
     }
+    if (this.activeBackend === 'video') return false;
     if (!this.audioPlayer) return false;
     if (!this.audioPlayer.isLoaded) {
       this.deferSeek(positionMs);
@@ -1617,11 +1582,6 @@ class PinePlaybackController {
     const resume = () => {
       if (play && this.generation === gen && !this.seekCancelled) this.play();
     };
-    if (this.activeBackend === 'video') {
-      if (this.videoPlayer) this.videoPlayer.currentTime = late.startMs / 1000;
-      resume();
-      return;
-    }
     this.audioPlayer?.seekTo(late.startMs / 1000).catch(() => {}).then(resume);
   }
 
@@ -1645,7 +1605,7 @@ class PinePlaybackController {
       const clamped = Math.min(VIDEO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, rate));
       if (this.videoPlayer) {
         this.videoPlayer.preservesPitch = true;
-        if (this.videoPlayer.playing) {
+        if (this.videoPlayer.playing && this.videoStart?.ready && this.videoStart.wantsPlay) {
           this.videoPlayer.playbackRate = clamped;
           this.pendingVideoPlaybackRate = null;
         } else {
@@ -1767,6 +1727,11 @@ class PinePlaybackController {
       }
       this.audioPlayer = null;
     }
+    this.releaseVideoPlayer();
+    this.redirects.clear();
+  }
+
+  private releaseVideoPlayer(): void {
     for (const s of this.videoSubs) s.remove();
     this.videoSubs = [];
     this.emitVideoStatusNow = null;
