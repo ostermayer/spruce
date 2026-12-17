@@ -139,15 +139,6 @@ export function computeLeveledVolume(
   return Math.min(1, Math.max(MIN_AUDIBLE_VOLUME, baseVolume * levelerGain * fade));
 }
 
-/** Android needs RECORD_AUDIO for Smart Speed; ask once, only while the app is on screen. */
-export function shouldPromptForSmartSpeedPermission(state: {
-  granted: boolean | null;
-  alreadyPrompted: boolean;
-  appIsActive: boolean;
-}): boolean {
-  return state.appIsActive && !state.alreadyPrompted && state.granted !== true;
-}
-
 export type PlayedMarkTrigger = 'manual' | 'threshold' | 'finished';
 
 /** Only real listening (threshold or the end of the episode) may start paid Notes capture. */

@@ -48,6 +48,7 @@
     "src/engine/playback/playlistQueue.ts",
     "src/engine/playback/startPosition.ts",
     "src/engine/playback/playbackTransitions.ts",
+    "src/engine/playback/smartSpeedAccess.ts",
     "src/engine/playback/playbackGuards.ts",
     "src/engine/playback/speedSteps.ts",
     "src/engine/playback/volumeAdjustment.ts",

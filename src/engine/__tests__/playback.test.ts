@@ -134,9 +134,18 @@ import {
   replacedEpisodeCleanup,
   resolveResumeBackTargetMs,
   selfPauseSettled,
-  shouldPromptForSmartSpeedPermission,
   streamRecovered,
 } from '../playback/playbackTransitions';
+import {
+  AUDIO_ACCESS_EXPLANATION,
+  AUDIO_ACCESS_SETTINGS,
+  AudioAccessResult,
+  changeSmartSpeed,
+  getSmartSpeedAudioAccess,
+  noteSmartSpeedAudioAccess,
+  smartSpeedActive,
+  subscribeSmartSpeedAudioAccess,
+} from '../playback/smartSpeedAccess';
 import {
   CLIP_ECHO_TOLERANCE_MS,
   clipBoundaryStep,
@@ -4228,14 +4237,6 @@ describe('playback transitions (E31, E52, E55, E61, E62, E63)', () => {
     assert.equal(computeLeveledVolume(1, 1, 0), MIN_AUDIBLE_VOLUME);
   });
 
-  it('asks for the Smart Speed microphone permission once, only on screen', () => {
-    const ask = { granted: null, alreadyPrompted: false, appIsActive: true };
-    assert.equal(shouldPromptForSmartSpeedPermission(ask), true);
-    assert.equal(shouldPromptForSmartSpeedPermission({ ...ask, appIsActive: false }), false);
-    assert.equal(shouldPromptForSmartSpeedPermission({ ...ask, alreadyPrompted: true }), false);
-    assert.equal(shouldPromptForSmartSpeedPermission({ ...ask, granted: true }), false);
-  });
-
   it('knows when the player plays the local file', () => {
     const local = { downloadStatus: 'downloaded' as const, localFileExists: true };
     assert.equal(isLocalPlaybackSource(local), true);
@@ -4768,5 +4769,192 @@ describe('a link or note time on the current episode follows the measured end (r
   it('loads an episode the player does not hold as is', () => {
     assert.equal(currentEpisodeTap({ inPlace: false, measuredDurationMs: MEASURED_MS, startMs: 600_000 }), 'load');
     assert.equal(currentEpisodeTap({ inPlace: false, measuredDurationMs: 0, startMs: undefined }), 'load');
+  });
+});
+
+describe('Smart Speed asks for Android audio access only from its switch', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
+  const sourceFiles = (dir: string): string[] =>
+    fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) return entry.name === '__tests__' ? [] : sourceFiles(rel);
+      return /\.tsx?$/.test(entry.name) ? [rel] : [];
+    });
+
+  /** Runs the switch flow with fakes and records each step it took. */
+  async function runSwitch(
+    next: boolean,
+    options: {
+      platform?: string;
+      access?: boolean;
+      continues?: boolean;
+      result?: AudioAccessResult;
+    } = {}
+  ) {
+    const steps: string[] = [];
+    const on = await changeSmartSpeed(next, {
+      platform: options.platform ?? 'android',
+      save: async (enabled) => {
+        steps.push(`save:${enabled}`);
+      },
+      checkAccess: async () => {
+        steps.push('check');
+        return options.access ?? false;
+      },
+      explain: async () => {
+        steps.push('explain');
+        return options.continues ?? true;
+      },
+      request: async () => {
+        steps.push('request');
+        return options.result ?? 'granted';
+      },
+      offerSettings: () => {
+        steps.push('settings');
+      },
+    });
+    return { on, steps };
+  }
+
+  it('the switch shows on only when the setting is on and Android allows access; iOS ignores access', () => {
+    for (const audioAccess of [true, false, null]) {
+      assert.equal(smartSpeedActive({ setting: true, platform: 'ios', audioAccess }), true);
+      assert.equal(smartSpeedActive({ setting: false, platform: 'ios', audioAccess }), false);
+    }
+    assert.equal(smartSpeedActive({ setting: true, platform: 'android', audioAccess: true }), true);
+    assert.equal(smartSpeedActive({ setting: true, platform: 'android', audioAccess: false }), false);
+    assert.equal(smartSpeedActive({ setting: true, platform: 'android', audioAccess: null }), false);
+    assert.equal(smartSpeedActive({ setting: false, platform: 'android', audioAccess: true }), false);
+  });
+
+  it('turning on with access already allowed saves and asks nothing', async () => {
+    assert.deepEqual(await runSwitch(true, { access: true }), {
+      on: true,
+      steps: ['save:true', 'check'],
+    });
+  });
+
+  it('turning on without access explains first; Not Now asks nothing', async () => {
+    assert.deepEqual(await runSwitch(true, { continues: false }), {
+      on: false,
+      steps: ['save:true', 'check', 'explain'],
+    });
+  });
+
+  it('Continue asks Android; granted turns Smart Speed on, denied leaves it off', async () => {
+    assert.deepEqual(await runSwitch(true, { result: 'granted' }), {
+      on: true,
+      steps: ['save:true', 'check', 'explain', 'request'],
+    });
+    assert.deepEqual(await runSwitch(true, { result: 'denied' }), {
+      on: false,
+      steps: ['save:true', 'check', 'explain', 'request'],
+    });
+  });
+
+  it('a blocked request offers Settings', async () => {
+    assert.deepEqual(await runSwitch(true, { result: 'blocked' }), {
+      on: false,
+      steps: ['save:true', 'check', 'explain', 'request', 'settings'],
+    });
+  });
+
+  it('turning off, and iOS, only save', async () => {
+    assert.deepEqual(await runSwitch(false), { on: false, steps: ['save:false'] });
+    assert.deepEqual(await runSwitch(true, { platform: 'ios' }), {
+      on: true,
+      steps: ['save:true'],
+    });
+  });
+
+  it('a failed save stops the flow before any question', async () => {
+    const asked: string[] = [];
+    await assert.rejects(
+      changeSmartSpeed(true, {
+        platform: 'android',
+        save: async () => {
+          throw new Error('disk full');
+        },
+        checkAccess: async () => {
+          asked.push('check');
+          return false;
+        },
+        explain: async () => {
+          asked.push('explain');
+          return true;
+        },
+        request: async () => {
+          asked.push('request');
+          return 'granted';
+        },
+        offerSettings: () => asked.push('settings'),
+      })
+    );
+    assert.deepEqual(asked, []);
+  });
+
+  it('subscribers hear a change of access, once', () => {
+    const start = getSmartSpeedAudioAccess();
+    let heard = 0;
+    const stop = subscribeSmartSpeedAudioAccess(() => {
+      heard += 1;
+    });
+    noteSmartSpeedAudioAccess(true);
+    noteSmartSpeedAudioAccess(true);
+    noteSmartSpeedAudioAccess(false);
+    stop();
+    noteSmartSpeedAudioAccess(true);
+    assert.equal(heard, start === true ? 1 : 2);
+    assert.equal(getSmartSpeedAudioAccess(), true);
+  });
+
+  it('the alerts say exactly what the listener was promised', () => {
+    assert.deepEqual(AUDIO_ACCESS_EXPLANATION, {
+      title: 'Smart Speed Needs Audio Access',
+      message:
+        'To find silences, Smart Speed listens to the episode as it plays. Android calls this permission "record audio". Spruce does not record, keep, or send any sound.',
+      cancelLabel: 'Not Now',
+      confirmLabel: 'Continue',
+    });
+    assert.equal(AUDIO_ACCESS_SETTINGS.title, 'Allow Audio Access in Settings');
+    assert.equal(
+      AUDIO_ACCESS_SETTINGS.message,
+      'Android has turned off audio access for Spruce. To use Smart Speed, open Settings, then Permissions, then Microphone, and choose Allow.'
+    );
+    assert.equal(AUDIO_ACCESS_SETTINGS.confirmLabel, 'Open Settings');
+  });
+
+  it('Play, settings writes, restore and sync never ask: the store has no request', () => {
+    const store = read('src/store/usePineStore.ts');
+    assert.doesNotMatch(store, /requestSmartSpeedPermission/);
+    assert.doesNotMatch(store, /PermissionsAndroid/);
+    // Settings writes still turn the trimmer on; the controller only checks there.
+    assert.match(store, /if \(patch\.smartSpeed !== undefined\) \{[^}]*audioController\.setSmartSpeed\(next\.smartSpeed\);/);
+  });
+
+  it('only the Smart Speed switch asks, and the controller is the one place that calls Android', () => {
+    const callers = sourceFiles('src')
+      .filter((file) => /\.requestSmartSpeedPermission\(/.test(read(file)))
+      .sort();
+    assert.deepEqual(callers, [path.join('src', 'components', 'useSmartSpeedSwitch.ts')]);
+    const requesters = sourceFiles('src')
+      .filter((file) => /PermissionsAndroid\.request\(/.test(read(file)))
+      .sort();
+    assert.deepEqual(requesters, [path.join('src', 'engine', 'playback', 'audioController.ts')]);
+    // Our explanation replaces React Native's rationale dialog.
+    assert.match(
+      read('src/engine/playback/audioController.ts'),
+      /PermissionsAndroid\.request\(PermissionsAndroid\.PERMISSIONS\.RECORD_AUDIO\);/
+    );
+  });
+
+  it('both screens show and change Smart Speed through the shared switch', () => {
+    for (const file of ['src/app/player.tsx', 'src/app/settings/global.tsx']) {
+      const screen = read(file);
+      assert.match(screen, /= useSmartSpeedSwitch\(\);/, file);
+      assert.doesNotMatch(screen, /settings\.smartSpeed\b/, `${file} reads the raw setting`);
+      assert.doesNotMatch(screen, /\{ smartSpeed: /, `${file} writes the raw setting`);
+    }
   });
 });

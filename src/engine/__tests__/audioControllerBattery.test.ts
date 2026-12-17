@@ -81,8 +81,21 @@ const REPO_ROOT = fs.existsSync(path.join(process.cwd(), 'src', 'engine', 'playb
   : path.resolve(__dirname, '..', '..', '..');
 const AUDIO_CONTROLLER_PATH = path.join(REPO_ROOT, 'src', 'engine', 'playback', 'audioController.ts');
 
-function createHarness(platformOS: 'ios' | 'android' = 'ios') {
+/** Android's RECORD_AUDIO as the fake sees it; tests change it between steps. */
+interface FakeAudioAccess {
+  granted: boolean;
+  /** What the next request answers (React Native's PermissionsAndroid.RESULTS values). */
+  requestStatus: string;
+  requests: number;
+  checks: number;
+}
+
+function createHarness(
+  platformOS: 'ios' | 'android' = 'ios',
+  access: FakeAudioAccess = { granted: true, requestStatus: 'granted', requests: 0, checks: 0 }
+) {
   const smartSpeedSamplingCalls: boolean[] = [];
+  const appState = { currentState: 'active' };
   /** Smart Speed's monotonic clock (`performance.now()` in the controller). */
   const clock = { nowMs: 1000 };
   let smartSpeedRmsListener: ((rms: number) => void) | null = null;
@@ -286,12 +299,19 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
     const localRequire = (request: string): unknown => {
       if (request === 'react-native') {
         return {
-          AppState: { currentState: 'active' },
+          AppState: appState,
           PermissionsAndroid: {
             PERMISSIONS: { RECORD_AUDIO: 'RECORD_AUDIO' },
-            RESULTS: { GRANTED: 'granted' },
-            check: async () => true,
-            request: async () => 'granted',
+            RESULTS: { GRANTED: 'granted', DENIED: 'denied', NEVER_ASK_AGAIN: 'never_ask_again' },
+            check: async () => {
+              access.checks += 1;
+              return access.granted;
+            },
+            request: async () => {
+              access.requests += 1;
+              if (access.requestStatus === 'granted') access.granted = true;
+              return access.requestStatus;
+            },
           },
           Platform: { OS: platformOS },
         };
@@ -368,6 +388,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
     audioController: {
       ensureAudioMode: () => Promise<void>;
       setSmartSpeed: (enabled: boolean) => void;
+      requestSmartSpeedPermission: () => Promise<string>;
       setStatusListener: (cb: (status: Record<string, unknown>) => void) => void;
       setAppInBackground: (inBackground: boolean) => void;
       loadAndPlay: (params: Record<string, unknown>) => Promise<{ generation: number }>;
@@ -399,6 +420,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios') {
 
   return {
     controller: exportsObj.audioController,
+    appState,
     getAudioPlayer: () => fakeAudioPlayer,
     getVideoPlayer: () => fakeVideoPlayer,
     clock,
@@ -1634,6 +1656,84 @@ describe('a checked start never plays past the measured end (1.0.4 round 4: Carb
     emit(ap, { playing: false });
     await settle();
     assert.deepEqual(seeks, [1000]);
+    h.controller.dispose();
+  });
+});
+
+describe('audioController Android audio access for Smart Speed', () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  async function playWithoutAccess() {
+    const access: FakeAudioAccess = {
+      granted: false,
+      requestStatus: 'granted',
+      requests: 0,
+      checks: 0,
+    };
+    const h = createHarness('android', access);
+    h.controller.setSmartSpeed(true);
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs: 0,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+      smartSpeed: true,
+    });
+    await settle();
+    const ap = h.getAudioPlayer()!;
+    return { h, ap, access, tick: () => ap.emit('playbackStatusUpdate', ap.currentStatus) };
+  }
+
+  it('Play never asks; sampling stays off, and statuses do not check on every tick', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess();
+    const checksAfterStart = access.checks;
+    for (let i = 0; i < 5; i++) tick();
+    await settle();
+    assert.equal(access.requests, 0);
+    assert.equal(ap.samplingCalls.includes(true), false);
+    assert.equal(access.checks, checksAfterStart);
+    h.controller.dispose();
+  });
+
+  it('access allowed in system Settings works when the app returns, without asking', async () => {
+    const { h, ap, access } = await playWithoutAccess();
+    access.granted = true;
+    h.controller.setAppInBackground(true);
+    h.controller.setAppInBackground(false);
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it("the request maps Android's answers, and a grant works on the playing episode at once", async () => {
+    const { h, ap, access } = await playWithoutAccess();
+    access.requestStatus = 'denied';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied');
+    access.requestStatus = 'never_ask_again';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'blocked');
+    assert.equal(ap.samplingCalls.includes(true), false);
+    access.requestStatus = 'granted';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'granted');
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 3);
+    h.controller.dispose();
+  });
+
+  it('asks one at a time, and never while the app is not on screen', async () => {
+    const { h, access } = await playWithoutAccess();
+    const [first, second] = await Promise.all([
+      h.controller.requestSmartSpeedPermission(),
+      h.controller.requestSmartSpeedPermission(),
+    ]);
+    assert.deepEqual([first, second], ['granted', 'denied']);
+    assert.equal(access.requests, 1);
+    h.appState.currentState = 'background';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied');
+    assert.equal(access.requests, 1);
     h.controller.dispose();
   });
 });
