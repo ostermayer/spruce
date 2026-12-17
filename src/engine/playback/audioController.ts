@@ -66,10 +66,13 @@ import {
   videoVoiceBoostActive,
 } from './playbackGuards';
 import { POSITION_JUMP_MS } from './heldEnd';
+import { isLocalPlaybackSource } from './playbackTransitions';
 import {
-  isLocalPlaybackSource,
-  shouldPromptForSmartSpeedPermission,
-} from './playbackTransitions';
+  AudioAccessResult,
+  getSmartSpeedAudioAccess,
+  noteSmartSpeedAudioAccess,
+  smartSpeedActive,
+} from './smartSpeedAccess';
 import { VoiceBoostLeveler } from './voiceBoost';
 import { createLoadStartGuard, LateStartCorrection } from './loadStartGuard';
 import type { StartCheck } from './startPosition';
@@ -107,6 +110,13 @@ export interface PlaybackStatusCallbackPayload {
   didJustFinish: boolean;
   effectivePlaybackRate: number;
   error: string | null;
+}
+
+/** Android's answer to a permission request, in the switch's terms. */
+function toAudioAccessResult(status: string): AudioAccessResult {
+  if (status === PermissionsAndroid.RESULTS.GRANTED) return 'granted';
+  if (status === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) return 'blocked';
+  return 'denied';
 }
 
 /** A player's length in seconds as ms; 0 while unknown (NaN, Infinity or none). */
@@ -192,9 +202,8 @@ class PinePlaybackController {
   private lastAudioPlaying = false;
   private lastVideoPlaying = false;
   private samplingActive = false;
-  private androidRecordAudioGranted: boolean | null = null;
-  private androidRecordAudioRequestInFlight = false;
-  private androidRecordAudioPrompted = false;
+  /** Android's open permission dialog, if any; a trip to the background marks it. */
+  private permissionRequest: { crossedBackground: boolean } | null = null;
 
   private readonly idleSessionDeactivator = createIdleSessionDeactivator({
     canDeactivate: () =>
@@ -300,6 +309,7 @@ class PinePlaybackController {
   setAppInBackground(inBackground: boolean): void {
     const wasInBackground = this.appInBackground;
     this.appInBackground = inBackground;
+    if (inBackground && this.permissionRequest) this.permissionRequest.crossedBackground = true;
     this.syncVideoTimeUpdateInterval();
     if (!inBackground && wasInBackground) {
       if (this.activeBackend === 'video') {
@@ -307,6 +317,7 @@ class PinePlaybackController {
       } else if (this.activeBackend === 'audio') {
         this.emitAudioStatusNow();
       }
+      this.refreshAudioAccessIfUsed();
     }
   }
 
@@ -323,45 +334,50 @@ class PinePlaybackController {
     setNativeVoiceBoostTarget(player);
   }
 
-  private async ensureAndroidSmartSpeedPermission(
-    requestIfMissing: boolean
-  ): Promise<boolean> {
+  /**
+   * Checks (never asks) whether Android lets Spruce read the playing audio; true on iOS.
+   * A grant starts sampling on the playing episode at once.
+   */
+  async checkSmartSpeedAccess(): Promise<boolean> {
     if (Platform.OS !== 'android') return true;
+    let granted: boolean;
     try {
-      const hasPerm = await PermissionsAndroid.check(
-        PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
-      );
-      if (hasPerm) {
-        this.androidRecordAudioGranted = true;
-        return true;
-      }
-      if (!requestIfMissing) {
-        this.androidRecordAudioGranted = false;
-        return false;
-      }
-      if (this.androidRecordAudioRequestInFlight) return false;
-      this.androidRecordAudioRequestInFlight = true;
-      try {
-        const res = await PermissionsAndroid.request(
-          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
-          {
-            title: 'Allow Smart Speed Silence Detection',
-            message:
-              "Android requires audio visualizer permission for Smart Speed to detect dead air locally. Nothing is recorded or uploaded.",
-            buttonPositive: 'Allow',
-            buttonNegative: 'Not Now',
-          }
-        );
-        const granted = res === PermissionsAndroid.RESULTS.GRANTED;
-        this.androidRecordAudioGranted = granted;
-        return granted;
-      } finally {
-        this.androidRecordAudioRequestInFlight = false;
-      }
+      granted = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
     } catch {
-      this.androidRecordAudioGranted = false;
+      // No answer: keep what is known, so an unknown state checks again at the next status.
       return false;
     }
+    noteSmartSpeedAudioAccess(granted);
+    if (granted) this.syncNativeSampling();
+    return granted;
+  }
+
+  /**
+   * Checks access again (never asks). Android can allow it outside Spruce: system Settings,
+   * split screen, or voice search's own microphone question.
+   */
+  refreshAudioAccess(): void {
+    this.checkSmartSpeedAccess().catch(() => {});
+  }
+
+  /**
+   * Checks again (never asks) while anything could read samples on Android: Smart Speed, or
+   * Voice Boost, whose fallback leveler samples where native effects fail. That is known only
+   * while playing, so any Voice Boost counts, paused or not started. The app calls this on a
+   * return to the foreground and when its window regains focus (split screen).
+   */
+  refreshAudioAccessIfUsed(): void {
+    if (Platform.OS !== 'android') return;
+    if (this.silenceTrimmer.isEnabled() || this.voiceBoostEnabled) this.refreshAudioAccess();
+  }
+
+  /** Smart Speed can work: on, and on Android allowed to read the audio. */
+  private smartSpeedWorks(): boolean {
+    return smartSpeedActive({
+      setting: this.silenceTrimmer.isEnabled(),
+      platform: Platform.OS,
+      audioAccess: getSmartSpeedAudioAccess(),
+    });
   }
 
   async ensureAudioMode(): Promise<void> {
@@ -430,9 +446,11 @@ class PinePlaybackController {
         voiceBoost: this.voiceBoostEnabled,
         nativeVoiceBoostSupported: isNativeVoiceBoostSupported(),
       });
-    if (canSample && Platform.OS === 'android' && this.androidRecordAudioGranted !== true) {
-      // Android expo-audio Visualizer silently no-ops without RECORD_AUDIO; check asynchronously
-      // and NEVER cache samplingActive = true until permission is confirmed!
+    const access = getSmartSpeedAudioAccess();
+    if (canSample && Platform.OS === 'android' && access !== true) {
+      // Android expo-audio Visualizer silently no-ops without RECORD_AUDIO: NEVER cache
+      // samplingActive = true until the permission is confirmed. A known answer waits for the
+      // next check (app active, the switch), so statuses do not check on every tick.
       if (this.samplingActive) {
         this.samplingActive = false;
         try {
@@ -441,11 +459,7 @@ class PinePlaybackController {
           // ignore
         }
       }
-      this.ensureAndroidSmartSpeedPermission(false)
-        .then((granted) => {
-          if (granted) this.syncNativeSampling();
-        })
-        .catch(() => {});
+      if (access === null) this.refreshAudioAccess();
       return;
     }
     if (canSample === this.samplingActive) return;
@@ -473,6 +487,8 @@ class PinePlaybackController {
       this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
     }
     this.syncNativeSampling();
+    // Like Smart Speed: access allowed while Voice Boost was off reaches its fallback leveler.
+    if (enabled) this.refreshAudioAccessIfUsed();
   }
 
   setSmartSpeedLevel(level: SmartSpeedLevel): void {
@@ -493,44 +509,48 @@ class PinePlaybackController {
       return;
     }
     if (Platform.OS === 'android') {
-      // Only check here: initialize() and the headless task call this, and must never prompt.
-      this.ensureAndroidSmartSpeedPermission(false)
-        .then((granted) => this.resumeSamplingIfGranted(granted))
-        .catch(() => {});
+      // Only check here: initialize(), the headless task and settings writes call this.
+      this.refreshAudioAccess();
       return;
     }
     this.syncNativeSampling();
   }
 
-  private resumeSamplingIfGranted(granted: boolean): void {
-    if (
-      granted &&
-      this.silenceTrimmer.isEnabled() &&
-      this.activeBackend === 'audio' &&
-      this.audioPlayer?.playing &&
-      this.audioPlayer?.isLoaded
-    ) {
-      this.syncNativeSampling();
+  /**
+   * Asks Android for the access Smart Speed needs. Only the Smart Speed switch calls this, after
+   * its own explanation (so no rationale here); one request at a time, only while on screen.
+   * The switch reads the saved setting first: the trimmer here can lag behind it.
+   */
+  async requestSmartSpeedPermission(): Promise<AudioAccessResult> {
+    if (Platform.OS !== 'android') return 'granted';
+    if (this.permissionRequest || AppState.currentState !== 'active') return 'denied';
+    const request = { crossedBackground: false };
+    this.permissionRequest = request;
+    try {
+      const status = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+      // A dropped request's late answer must not overwrite a newer one.
+      if (this.permissionRequest !== request) return 'denied';
+      const result = toAudioAccessResult(status);
+      noteSmartSpeedAudioAccess(result === 'granted');
+      if (result === 'granted') this.syncNativeSampling();
+      return result;
+    } catch {
+      return 'denied';
+    } finally {
+      if (this.permissionRequest === request) this.permissionRequest = null;
     }
   }
 
   /**
-   * Asks for the Android permission Smart Speed needs, at most once per app run and only
-   * while the app is on screen (Smart Speed toggle or a foreground Play).
+   * Drops a request that was open across a trip to the background. Call it only on a switch
+   * tap: Android's dialog stays on top of Spruce while it is open, so a tap means Android
+   * destroyed the activity with it, and its answer never comes. True when one was dropped.
    */
-  async requestSmartSpeedPermission(): Promise<boolean> {
-    if (Platform.OS !== 'android' || !this.silenceTrimmer.isEnabled()) return true;
-    const granted = await this.ensureAndroidSmartSpeedPermission(false);
-    const prompt = shouldPromptForSmartSpeedPermission({
-      granted,
-      alreadyPrompted: this.androidRecordAudioPrompted,
-      appIsActive: AppState.currentState === 'active',
-    });
-    if (!prompt) return granted;
-    this.androidRecordAudioPrompted = true;
-    const result = await this.ensureAndroidSmartSpeedPermission(true);
-    this.resumeSamplingIfGranted(result);
-    return result;
+  dropStrandedPermissionRequest(): boolean {
+    const stranded =
+      this.permissionRequest?.crossedBackground === true && AppState.currentState === 'active';
+    if (stranded) this.permissionRequest = null;
+    return stranded;
   }
 
   private ensureAudioPlayer(): AudioPlayer {
@@ -756,8 +776,8 @@ class PinePlaybackController {
     // With Smart Speed off, statuses leave the rate alone, as before Smart Speed: an external
     // controller (Android Auto, a media key, Siri) may set it. A refused change still retries,
     // and every rate write is checked until a playing status shows it.
-    const ownsRate =
-      this.silenceTrimmer.isEnabled() || this.pendingBaseRate || this.rateUnconfirmed;
+    // Smart Speed that cannot work (Android without audio access) leaves the rate alone too.
+    const ownsRate = this.smartSpeedWorks() || this.pendingBaseRate || this.rateUnconfirmed;
     if (wasAwaitingPlayback) {
       // iOS writes the rate only while playing, and AVPlayer resumes at its requested rate,
       // which can be an old boost. Once per rebuffer; the first loaded status re-applies below.
@@ -1124,6 +1144,8 @@ class PinePlaybackController {
       this.voiceBoostLeveler.setEnabled(params.voiceBoost);
       setNativeVoiceBoostEnabled(params.voiceBoost);
     }
+    // A show's own Voice Boost or Smart Speed may start sampling: an old denial checks again.
+    if (getSmartSpeedAudioAccess() !== true) this.refreshAudioAccessIfUsed();
     this.voiceBoostLeveler.reset();
     this.pendingVideoPlaybackRate = null;
     this.lastVolume = this.baseVolume;

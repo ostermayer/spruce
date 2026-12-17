@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A Video tab in place of the Artwork tab**: The player shows a Video tab only when the episode has a video, and opens on it. Tap the artwork at the top right to see the full artwork.
 
+- **Smart Speed on Android asks first**: Android no longer asks for audio access when you press Play. Spruce asks only when you turn Smart Speed on, and explains why first. Smart Speed stays off until you allow it.
+
 - **Watch Video shows only when there is a video**: The Watch Video item appears when the feed names the episode's video, or when Spruce's server has found one, which it checks quietly when the player opens a public episode. It no longer appears just to look and then say it is still looking. The quiet check sends only the feed's own episode ID, and it never starts paid work on the server.
 
 ### Fixed

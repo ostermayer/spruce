@@ -154,6 +154,7 @@ import {
   YOUTUBE_TERMS_LINKS,
 } from '../engine/playback/youtubeTerms';
 import { alertOverPlayer, useInlineCovered } from '../components/useInlineCover';
+import { useSmartSpeedSwitch } from '../components/useSmartSpeedSwitch';
 
 const PLAYER_TAB_LABELS: Record<PlayerViewTab, string> = {
   notes: 'Notes',
@@ -788,7 +789,6 @@ interface PlayerSpeedSheetProps {
   setPlaybackSpeed: (rate: number, perPodcast?: boolean) => Promise<void>;
   clearCurrentPodcastSpeedOverride: () => Promise<void>;
   setVoiceBoostEnabled: (enabled: boolean, perPodcast?: boolean) => Promise<void>;
-  setSmartSpeedEnabled: (enabled: boolean) => Promise<void>;
   setSmartSkipMode: (mode: SmartSkipMode, perPodcast?: boolean) => Promise<void>;
   updateGlobalSettings: (patch: Partial<GlobalSettings>) => Promise<void>;
 }
@@ -811,10 +811,10 @@ function PlayerSpeedSheetBody({
   setPlaybackSpeed,
   clearCurrentPodcastSpeedOverride,
   setVoiceBoostEnabled,
-  setSmartSpeedEnabled,
   setSmartSkipMode,
   updateGlobalSettings,
 }: PlayerSpeedSheetProps) {
+  const smartSpeed = useSmartSpeedSwitch();
   const smartSpeedSavedSeconds = usePineStore(selectSmartSpeedSavedSeconds);
   const {
     playingMode: smartSpeedPreviewMode,
@@ -833,7 +833,7 @@ function PlayerSpeedSheetBody({
 
   useEffect(() => {
     stopPreview();
-  }, [settings.smartSpeed, settings.smartSpeedLevel, stopPreview]);
+  }, [smartSpeed.value, settings.smartSpeedLevel, stopPreview]);
 
   useEffect(() => {
     return () => {
@@ -977,10 +977,10 @@ function PlayerSpeedSheetBody({
                 style={[
                   styles.smartSpeedCardCol,
                   {
-                    backgroundColor: settings.smartSpeed
+                    backgroundColor: smartSpeed.value
                       ? theme.colors.surfaceHighlight
                       : theme.colors.surface,
-                    borderColor: settings.smartSpeed
+                    borderColor: smartSpeed.value
                       ? theme.colors.accent
                       : theme.colors.border,
                   },
@@ -988,10 +988,10 @@ function PlayerSpeedSheetBody({
               >
                 <View style={styles.smartSpeedTopRow}>
                   <Ionicons
-                    name={settings.smartSpeed ? 'flash' : 'flash-outline'}
+                    name={smartSpeed.value ? 'flash' : 'flash-outline'}
                     size={20}
                     color={
-                      settings.smartSpeed
+                      smartSpeed.value
                         ? theme.colors.accent
                         : theme.colors.textSecondary
                     }
@@ -1015,19 +1015,23 @@ function PlayerSpeedSheetBody({
                     </Text>
                   </View>
                   <Switch
-                    value={settings.smartSpeed}
+                    value={smartSpeed.value}
                     onValueChange={(v) => {
                       hapticImpact();
                       if (!v) stopPreview();
-                      setSmartSpeedEnabled(v).catch(() => {});
-                      showHud(v ? 'Smart Speed enabled' : 'Smart Speed disabled');
+                      smartSpeed
+                        .onChange(v)
+                        .then((on) => {
+                          if (on === v) showHud(v ? 'Smart Speed enabled' : 'Smart Speed disabled');
+                        })
+                        .catch(() => {});
                     }}
                     trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                    thumbColor={settings.smartSpeed ? theme.colors.accentText : '#FFFFFF'}
+                    thumbColor={smartSpeed.value ? theme.colors.accentText : '#FFFFFF'}
                   />
                 </View>
 
-                {settings.smartSpeed ? (
+                {smartSpeed.value ? (
                   <>
                     <View style={styles.smartSpeedChipsRow}>
                       {SMART_SPEED_LEVEL_ORDER.map((levelId) => {
@@ -1348,7 +1352,7 @@ export default function PlayerScreen() {
     (s) => s.clearCurrentPodcastSpeedOverride
   );
   const cyclePlaybackSpeed = usePineStore((s) => s.cyclePlaybackSpeed);
-  const setSmartSpeedEnabled = usePineStore((s) => s.setSmartSpeedEnabled);
+  const smartSpeed = useSmartSpeedSwitch();
   const setVoiceBoostEnabled = usePineStore((s) => s.setVoiceBoostEnabled);
   const setSmartSkipMode = usePineStore((s) => s.setSmartSkipMode);
   const skipActiveAdSegment = usePineStore((s) => s.skipActiveAdSegment);
@@ -3011,7 +3015,7 @@ export default function PlayerScreen() {
           episodeDurationMs={episode.durationMs}
           playbackSpeed={playbackSpeed}
           isBuffering={isBuffering}
-          smartSpeedEnabled={settings.smartSpeed}
+          smartSpeedEnabled={smartSpeed.value}
           showRemainingTime={settings.showRemainingTime}
           playerAccent={playerAccent}
           tapSeekTargetMs={tapSeekTargetMs}
@@ -3164,29 +3168,32 @@ export default function PlayerScreen() {
                 accessibilityRole="button"
                 onPress={() => {
                   haptic();
-                  const next = !settings.smartSpeed;
-                  setSmartSpeedEnabled(next)
-                    .then(() => showHud(next ? 'Smart Speed enabled' : 'Smart Speed disabled'))
+                  const next = !smartSpeed.value;
+                  smartSpeed
+                    .onChange(next)
+                    .then((on) => {
+                      if (on === next) showHud(next ? 'Smart Speed enabled' : 'Smart Speed disabled');
+                    })
                     .catch(alertControlNotChanged("Couldn't Change Smart Speed"));
                 }}
                 hitSlop={6}
                 style={[
                   styles.smartSpeedMiniBtn,
-                  settings.smartSpeed && {
+                  smartSpeed.value && {
                     backgroundColor: DC.bannerBg,
                     borderColor: playerAccent,
                   },
                 ]}
                 accessibilityLabel={
-                  settings.smartSpeed
+                  smartSpeed.value
                     ? 'Smart Speed silence trimming on'
                     : 'Smart Speed silence trimming off'
                 }
               >
                 <Ionicons
-                  name={settings.smartSpeed ? 'flash' : 'flash-outline'}
+                  name={smartSpeed.value ? 'flash' : 'flash-outline'}
                   size={13}
-                  color={settings.smartSpeed ? playerAccent : DC.textSubtle}
+                  color={smartSpeed.value ? playerAccent : DC.textSubtle}
                 />
               </TouchableOpacity>
             ) : null}
@@ -3405,7 +3412,6 @@ export default function PlayerScreen() {
         setPlaybackSpeed={setPlaybackSpeed}
         clearCurrentPodcastSpeedOverride={clearCurrentPodcastSpeedOverride}
         setVoiceBoostEnabled={setVoiceBoostEnabled}
-        setSmartSpeedEnabled={setSmartSpeedEnabled}
         setSmartSkipMode={setSmartSkipMode}
         updateGlobalSettings={updateGlobalSettings}
       />

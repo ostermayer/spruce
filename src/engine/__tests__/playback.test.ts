@@ -134,9 +134,25 @@ import {
   replacedEpisodeCleanup,
   resolveResumeBackTargetMs,
   selfPauseSettled,
-  shouldPromptForSmartSpeedPermission,
   streamRecovered,
 } from '../playback/playbackTransitions';
+import {
+  AUDIO_ACCESS_EXPLANATION,
+  AUDIO_ACCESS_SETTINGS,
+  AudioAccessResult,
+  changeSmartSpeed,
+  getSmartSpeedAudioAccess,
+  noteSmartSpeedAudioAccess,
+  smartSpeedActive,
+  SmartSpeedSwitchSteps,
+  subscribeSmartSpeedAudioAccess,
+} from '../playback/smartSpeedAccess';
+import {
+  askWhileOnScreen,
+  cancelStrandedQuestions,
+  QuestionCopy,
+  QuestionHost,
+} from '../utils/screenAlert';
 import {
   CLIP_ECHO_TOLERANCE_MS,
   clipBoundaryStep,
@@ -4228,14 +4244,6 @@ describe('playback transitions (E31, E52, E55, E61, E62, E63)', () => {
     assert.equal(computeLeveledVolume(1, 1, 0), MIN_AUDIBLE_VOLUME);
   });
 
-  it('asks for the Smart Speed microphone permission once, only on screen', () => {
-    const ask = { granted: null, alreadyPrompted: false, appIsActive: true };
-    assert.equal(shouldPromptForSmartSpeedPermission(ask), true);
-    assert.equal(shouldPromptForSmartSpeedPermission({ ...ask, appIsActive: false }), false);
-    assert.equal(shouldPromptForSmartSpeedPermission({ ...ask, alreadyPrompted: true }), false);
-    assert.equal(shouldPromptForSmartSpeedPermission({ ...ask, granted: true }), false);
-  });
-
   it('knows when the player plays the local file', () => {
     const local = { downloadStatus: 'downloaded' as const, localFileExists: true };
     assert.equal(isLocalPlaybackSource(local), true);
@@ -4768,5 +4776,508 @@ describe('a link or note time on the current episode follows the measured end (r
   it('loads an episode the player does not hold as is', () => {
     assert.equal(currentEpisodeTap({ inPlace: false, measuredDurationMs: MEASURED_MS, startMs: 600_000 }), 'load');
     assert.equal(currentEpisodeTap({ inPlace: false, measuredDurationMs: 0, startMs: undefined }), 'load');
+  });
+});
+
+describe('Smart Speed asks for Android audio access only from its switch', () => {
+  const root = path.resolve(__dirname, '../../..');
+  const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
+  const sourceFiles = (dir: string): string[] =>
+    fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) return entry.name === '__tests__' ? [] : sourceFiles(rel);
+      return /\.tsx?$/.test(entry.name) ? [rel] : [];
+    });
+
+  interface FakeSwitchOptions {
+    platform?: string;
+    access?: boolean;
+    continues?: boolean;
+    result?: AudioAccessResult;
+    /** Holds each save until the test lets it finish. */
+    holdSaves?: boolean;
+  }
+
+  /** One fake app: a shared setting, a step log, and saves the test can hold. */
+  function fakeApp(options: FakeSwitchOptions = {}) {
+    const log: string[] = [];
+    const held: (() => void)[] = [];
+    const app = { setting: true, log, held };
+    const steps = (): SmartSpeedSwitchSteps => ({
+      platform: options.platform ?? 'android',
+      save: async (enabled) => {
+        log.push(`save:${enabled}`);
+        if (options.holdSaves) await new Promise<void>((done) => held.push(done));
+        app.setting = enabled;
+      },
+      settingIsOn: () => app.setting,
+      checkAccess: async () => {
+        log.push('check');
+        return options.access ?? false;
+      },
+      explain: async () => {
+        log.push('explain');
+        return options.continues ?? true;
+      },
+      request: async () => {
+        log.push('request');
+        return options.result ?? 'granted';
+      },
+      offerSettings: async () => {
+        log.push('settings');
+      },
+      cancelStranded: () => false,
+    });
+    return { app, steps };
+  }
+
+  /** Runs the switch flow with fakes and records each step it took. */
+  async function runSwitch(next: boolean, options: FakeSwitchOptions = {}) {
+    const { app, steps } = fakeApp(options);
+    const on = await changeSmartSpeed(next, steps());
+    return { on, steps: app.log };
+  }
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  it('the switch shows on only when the setting is on and Android allows access; iOS ignores access', () => {
+    for (const audioAccess of [true, false, null]) {
+      assert.equal(smartSpeedActive({ setting: true, platform: 'ios', audioAccess }), true);
+      assert.equal(smartSpeedActive({ setting: false, platform: 'ios', audioAccess }), false);
+    }
+    assert.equal(smartSpeedActive({ setting: true, platform: 'android', audioAccess: true }), true);
+    assert.equal(smartSpeedActive({ setting: true, platform: 'android', audioAccess: false }), false);
+    assert.equal(smartSpeedActive({ setting: true, platform: 'android', audioAccess: null }), false);
+    assert.equal(smartSpeedActive({ setting: false, platform: 'android', audioAccess: true }), false);
+  });
+
+  it('turning on with access already allowed saves and asks nothing', async () => {
+    assert.deepEqual(await runSwitch(true, { access: true }), {
+      on: true,
+      steps: ['save:true', 'check'],
+    });
+  });
+
+  it('turning on without access explains first; Not Now asks nothing', async () => {
+    assert.deepEqual(await runSwitch(true, { continues: false }), {
+      on: false,
+      steps: ['save:true', 'check', 'explain'],
+    });
+  });
+
+  it('Continue asks Android; granted turns Smart Speed on, denied leaves it off', async () => {
+    assert.deepEqual(await runSwitch(true, { result: 'granted' }), {
+      on: true,
+      steps: ['save:true', 'check', 'explain', 'request'],
+    });
+    assert.deepEqual(await runSwitch(true, { result: 'denied' }), {
+      on: false,
+      steps: ['save:true', 'check', 'explain', 'request'],
+    });
+  });
+
+  it('a blocked request offers Settings', async () => {
+    assert.deepEqual(await runSwitch(true, { result: 'blocked' }), {
+      on: false,
+      steps: ['save:true', 'check', 'explain', 'request', 'settings'],
+    });
+  });
+
+  it('turning off, and iOS, only save', async () => {
+    assert.deepEqual(await runSwitch(false), { on: false, steps: ['save:false'] });
+    assert.deepEqual(await runSwitch(true, { platform: 'ios' }), {
+      on: true,
+      steps: ['save:true'],
+    });
+  });
+
+  it('a failed save stops the flow before any question', async () => {
+    const { app, steps } = fakeApp();
+    await assert.rejects(
+      changeSmartSpeed(true, {
+        ...steps(),
+        save: async () => {
+          throw new Error('disk full');
+        },
+      })
+    );
+    assert.deepEqual(app.log, []);
+  });
+
+  it('round 1 item 3: a double tap shows one explanation; the older tap ends without a word', async () => {
+    const { app, steps } = fakeApp({ holdSaves: true });
+    const first = changeSmartSpeed(true, steps());
+    const second = changeSmartSpeed(true, steps());
+    await flush();
+    app.held.splice(0).forEach((done) => done());
+    assert.deepEqual(await Promise.all([first, second]), [null, true]);
+    assert.deepEqual(app.log.filter((step) => step === 'explain'), ['explain']);
+    assert.deepEqual(app.log.filter((step) => step === 'request'), ['request']);
+  });
+
+  it('round 1 item 3: on, then off before the explanation: nothing is asked', async () => {
+    const { app, steps } = fakeApp({ holdSaves: true });
+    const turnOn = changeSmartSpeed(true, steps());
+    const turnOff = changeSmartSpeed(false, steps());
+    await flush();
+    app.held.splice(0).forEach((done) => done());
+    assert.deepEqual(await Promise.all([turnOn, turnOff]), [null, false]);
+    assert.deepEqual(app.log, ['save:true', 'save:false']);
+  });
+
+  it('round 1 item 3: a tap while a question is up asks nothing more', async () => {
+    const { app, steps } = fakeApp();
+    let answer: (confirmed: boolean) => void = () => {};
+    const slowExplain = {
+      ...steps(),
+      explain: () => {
+        app.log.push('explain');
+        return new Promise<boolean>((resolve) => (answer = resolve));
+      },
+    };
+    const first = changeSmartSpeed(true, slowExplain);
+    await flush();
+    const second = await changeSmartSpeed(true, steps());
+    assert.equal(second, null, 'no feedback for the extra tap');
+    answer(true);
+    assert.equal(await first, true, 'Continue on the shown explanation still asks');
+    assert.deepEqual(app.log.filter((step) => step === 'explain'), ['explain']);
+  });
+
+  it('round 2 item 1: a tap that finds a stranded question (dialog dropped) cancels it and starts fresh', async () => {
+    const { app, steps } = fakeApp();
+    let answerOld: (confirmed: boolean) => void = () => {};
+    const oldFlow = changeSmartSpeed(true, {
+      ...steps(),
+      explain: () => {
+        app.log.push('explain:old');
+        return new Promise<boolean>((resolve) => (answerOld = resolve));
+      },
+    });
+    await flush();
+    let answerNew: (confirmed: boolean) => void = () => {};
+    const newFlow = changeSmartSpeed(true, {
+      ...steps(),
+      cancelStranded: () => {
+        answerOld(false); // what cancelStrandedQuestions does to the dropped question
+        return true;
+      },
+      explain: () => {
+        app.log.push('explain:new');
+        return new Promise<boolean>((resolve) => (answerNew = resolve));
+      },
+    });
+    assert.equal(await oldFlow, false, 'the stranded question ends as Not Now');
+    await flush();
+    assert.equal(await changeSmartSpeed(true, steps()), null, 'the fresh flow still owns the asking');
+    answerNew(true);
+    assert.equal(await newFlow, true);
+    assert.deepEqual(app.log.filter((step) => step.startsWith('explain')), [
+      'explain:old',
+      'explain:new',
+    ]);
+  });
+
+  it('final check item 2: a tap supersedes a flow whose system request Android lost', async () => {
+    const { app, steps } = fakeApp();
+    const lostFlow = changeSmartSpeed(true, {
+      ...steps(),
+      request: () => {
+        app.log.push('request:lost');
+        return new Promise<AudioAccessResult>(() => {}); // never answers
+      },
+    });
+    await flush();
+    let dropped = false;
+    const fresh = await changeSmartSpeed(true, {
+      ...steps(),
+      cancelStranded: () => (dropped = true), // the controller dropped the lost request
+    });
+    assert.equal(dropped, true);
+    assert.equal(fresh, true);
+    assert.deepEqual(app.log.filter((step) => step.startsWith('request')), [
+      'request:lost',
+      'request',
+    ]);
+    void lostFlow;
+  });
+
+  it('final check item 3: every tap releases what Android dropped, before any early return', async () => {
+    for (const [next, options] of [
+      [false, {}],
+      [true, { platform: 'ios' }],
+      [true, { access: true }],
+    ] as [boolean, FakeSwitchOptions][]) {
+      const { steps } = fakeApp(options);
+      let released = 0;
+      await changeSmartSpeed(next, {
+        ...steps(),
+        cancelStranded: () => {
+          released += 1;
+          return false;
+        },
+      });
+      assert.equal(released, 1, `${next} ${JSON.stringify(options)}`);
+    }
+  });
+
+  it('round 1 item 3: a failed save of a superseded tap stays quiet', async () => {
+    const { app, steps } = fakeApp({ holdSaves: true });
+    const failing = changeSmartSpeed(true, {
+      ...steps(),
+      save: () => new Promise<void>((_, fail) => app.held.push(() => fail(new Error('disk')))),
+    });
+    const newer = changeSmartSpeed(false, steps());
+    await flush();
+    app.held.splice(0).forEach((done) => done());
+    assert.deepEqual(await Promise.all([failing, newer]), [null, false]);
+  });
+
+  it('round 1 item 8: a restore that turns Smart Speed off stops the flow and reports off', async () => {
+    const offBeforeRequest = fakeApp();
+    const explainThenRestore = {
+      ...offBeforeRequest.steps(),
+      explain: async () => {
+        offBeforeRequest.app.setting = false; // the restore lands while the explanation is up
+        return true;
+      },
+    };
+    assert.equal(await changeSmartSpeed(true, explainThenRestore), false);
+    assert.equal(offBeforeRequest.app.log.includes('request'), false);
+
+    const offDuringRequest = fakeApp({ result: 'granted' });
+    const requestThenRestore = {
+      ...offDuringRequest.steps(),
+      request: async (): Promise<AudioAccessResult> => {
+        offDuringRequest.app.setting = false;
+        return 'granted';
+      },
+    };
+    assert.equal(await changeSmartSpeed(true, requestThenRestore), false, 'no success reported');
+
+    const offWithAccess = fakeApp({ access: true });
+    const checkThenRestore = {
+      ...offWithAccess.steps(),
+      checkAccess: async () => {
+        offWithAccess.app.setting = false;
+        return true;
+      },
+    };
+    assert.equal(await changeSmartSpeed(true, checkThenRestore), false);
+  });
+
+  it('round 1 item 9: iOS on then off quickly: only the latest tap reports', async () => {
+    const { app, steps } = fakeApp({ platform: 'ios', holdSaves: true });
+    const turnOn = changeSmartSpeed(true, steps());
+    const turnOff = changeSmartSpeed(false, steps());
+    await flush();
+    app.held.splice(0).forEach((done) => done());
+    assert.deepEqual(await Promise.all([turnOn, turnOff]), [null, false]);
+  });
+
+  it('subscribers hear a change of access, once', () => {
+    const start = getSmartSpeedAudioAccess();
+    let heard = 0;
+    const stop = subscribeSmartSpeedAudioAccess(() => {
+      heard += 1;
+    });
+    noteSmartSpeedAudioAccess(true);
+    noteSmartSpeedAudioAccess(true);
+    noteSmartSpeedAudioAccess(false);
+    stop();
+    noteSmartSpeedAudioAccess(true);
+    assert.equal(heard, start === true ? 1 : 2);
+    assert.equal(getSmartSpeedAudioAccess(), true);
+  });
+
+  it('the alerts say exactly what the listener was promised', () => {
+    assert.deepEqual(AUDIO_ACCESS_EXPLANATION, {
+      title: 'Smart Speed Needs Audio Access',
+      message:
+        'To find silences, Smart Speed listens to the episode as it plays. Android calls this permission "record audio". Spruce does not record, keep, or send any sound.',
+      cancelLabel: 'Not Now',
+      confirmLabel: 'Continue',
+    });
+    assert.deepEqual(AUDIO_ACCESS_SETTINGS, {
+      title: 'Allow Audio Access in Settings',
+      message:
+        'Android has turned off audio access for Spruce. To use Smart Speed, open Settings, then Permissions, then Microphone, and choose Allow.',
+      cancelLabel: 'Cancel',
+      confirmLabel: 'Open Settings',
+    });
+  });
+
+  it('Play, settings writes, restore and sync never ask: the store has no request', () => {
+    const store = read('src/store/usePineStore.ts');
+    assert.doesNotMatch(store, /requestSmartSpeedPermission/);
+    assert.doesNotMatch(store, /PermissionsAndroid/);
+    // Settings writes still turn the trimmer on; the controller only checks there.
+    assert.match(store, /if \(patch\.smartSpeed !== undefined\) \{[^}]*audioController\.setSmartSpeed\(next\.smartSpeed\);/);
+  });
+
+  it('only the Smart Speed switch asks, and the controller is the one place that calls Android', () => {
+    const callers = sourceFiles('src')
+      .filter((file) => /\.requestSmartSpeedPermission\(/.test(read(file)))
+      .sort();
+    assert.deepEqual(callers, [path.join('src', 'components', 'useSmartSpeedSwitch.ts')]);
+    const requesters = sourceFiles('src')
+      .filter((file) => /PermissionsAndroid\.request\(/.test(read(file)))
+      .sort();
+    assert.deepEqual(requesters, [path.join('src', 'engine', 'playback', 'audioController.ts')]);
+    // Our explanation replaces React Native's rationale dialog.
+    assert.match(
+      read('src/engine/playback/audioController.ts'),
+      /PermissionsAndroid\.request\(PermissionsAndroid\.PERMISSIONS\.RECORD_AUDIO\);/
+    );
+  });
+
+  it('both screens show and change Smart Speed through the shared switch', () => {
+    for (const file of ['src/app/player.tsx', 'src/app/settings/global.tsx']) {
+      const screen = read(file);
+      assert.match(screen, /= useSmartSpeedSwitch\(\);/, file);
+      assert.doesNotMatch(screen, /settings\.smartSpeed\b/, `${file} reads the raw setting`);
+      assert.doesNotMatch(screen, /\{ smartSpeed: /, `${file} writes the raw setting`);
+    }
+  });
+
+  it('round 1 item 2: each switch checks again when it mounts, and so does voice search', () => {
+    const player = read('src/app/player.tsx');
+    assert.equal(
+      (player.match(/= useSmartSpeedSwitch\(\);/g) ?? []).length,
+      2,
+      'the player (its button) and the speed sheet each hold the switch'
+    );
+    assert.match(
+      read('src/components/useSmartSpeedSwitch.ts'),
+      /useEffect\(\(\) => \{\s*audioController\.refreshAudioAccess\(\);\s*\}, \[\]\);/
+    );
+    assert.match(
+      read('src/components/VoiceSearchButton.tsx'),
+      /await startVoiceRecognition\(\);[\s\S]{0,160}audioController\.refreshAudioAccess\(\);/
+    );
+  });
+
+  it('round 1 items 4, 5: both questions go through askWhileOnScreen, cancelable, Back = cancel', () => {
+    const hook = read('src/components/useSmartSpeedSwitch.ts');
+    assert.match(hook, /explain: \(\) => askWhileOnScreen\(AUDIO_ACCESS_EXPLANATION, screenHost\)/);
+    assert.match(hook, /askWhileOnScreen\(AUDIO_ACCESS_SETTINGS, screenHost\)/);
+    assert.match(hook, /\{ cancelable: true, onDismiss: \(\) => answer\(false\) \}/);
+    assert.match(hook, /isOnScreen: \(\) => AppState\.currentState === 'active'/);
+    assert.match(hook, /cancelStranded,\n/);
+    assert.doesNotMatch(hook, /confirmAction/);
+  });
+
+  it('final check items 2, 3: a tap cancels stranded questions and requests; access or off releases questions', () => {
+    const hook = read('src/components/useSmartSpeedSwitch.ts');
+    assert.match(
+      hook,
+      /const question = cancelStrandedQuestions\(\);\s*const request = audioController\.dropStrandedPermissionRequest\(\);\s*return question \|\| request;/
+    );
+    assert.match(
+      hook,
+      /if \(!setting \|\| audioAccess === true\) cancelStrandedQuestions\(\);\s*\}, \[setting, audioAccess\]\);/
+    );
+  });
+
+  it('round 2 item 2: on Android, window focus (split screen) checks access again', () => {
+    assert.match(
+      read('src/app/_layout.tsx'),
+      /Platform\.OS !== 'android'\) return;\s*const focusSub = AppState\.addEventListener\('focus', \(\) => \{\s*audioController\.refreshAudioAccessIfUsed\(\);/
+    );
+  });
+});
+
+describe('askWhileOnScreen: a question that always settles (round 1 items 4, 5)', () => {
+  const copy: QuestionCopy = { title: 'T', message: 'M', cancelLabel: 'No', confirmLabel: 'Yes' };
+
+  function fakeHost(onScreen = true) {
+    const state = {
+      shown: 0,
+      released: 0,
+      watching: 0,
+      answer: (_confirmed: boolean) => {},
+      leave: () => {},
+    };
+    const host: QuestionHost = {
+      isOnScreen: () => onScreen,
+      onLeaveScreen: (leave) => {
+        state.watching += 1;
+        state.leave = leave;
+        return () => {
+          state.watching -= 1;
+        };
+      },
+      show: (_copy, answer) => {
+        state.shown += 1;
+        state.answer = answer;
+        return () => {
+          state.released += 1;
+        };
+      },
+    };
+    return { host, state };
+  }
+
+  it('off screen: nothing shows, and it settles as cancelled', async () => {
+    const { host, state } = fakeHost(false);
+    assert.equal(await askWhileOnScreen(copy, host), false);
+    assert.equal(state.shown, 0);
+    assert.equal(state.watching, 0);
+  });
+
+  it('the confirm button settles true and takes the cover down', async () => {
+    const { host, state } = fakeHost();
+    const asked = askWhileOnScreen(copy, host);
+    state.answer(true);
+    assert.equal(await asked, true);
+    assert.equal(state.released, 1);
+    assert.equal(state.watching, 0);
+  });
+
+  it('Back or an outside tap (a dismiss) settles false', async () => {
+    const { host, state } = fakeHost();
+    const asked = askWhileOnScreen(copy, host);
+    state.answer(false);
+    assert.equal(await asked, false);
+  });
+
+  it('round 2 item 1: leaving the screen does not settle; Continue after the return still answers', async () => {
+    const { host, state } = fakeHost();
+    const asked = askWhileOnScreen(copy, host);
+    state.leave(); // Home: Android keeps the dialog
+    assert.equal(state.released, 0, 'the dialog still covers the player');
+    state.answer(true);
+    assert.equal(await asked, true);
+    assert.equal(state.released, 1);
+    assert.equal(state.watching, 0);
+  });
+
+  it('round 2 item 1: cancelStrandedQuestions cancels only questions open across a background trip', async () => {
+    const crossed = fakeHost();
+    const stayed = fakeHost();
+    const strandedAsk = askWhileOnScreen(copy, crossed.host);
+    const liveAsk = askWhileOnScreen(copy, stayed.host);
+    crossed.state.leave();
+    assert.equal(cancelStrandedQuestions(), true);
+    assert.equal(await strandedAsk, false);
+    assert.equal(crossed.state.released, 1, 'its cover comes down');
+    assert.equal(cancelStrandedQuestions(), false, 'nothing else stranded');
+    stayed.state.answer(true);
+    assert.equal(await liveAsk, true);
+  });
+
+  it('an answer during show still takes everything down once', async () => {
+    const { host, state } = fakeHost();
+    const eager: QuestionHost = {
+      ...host,
+      show: (shownCopy, answer) => {
+        const release = host.show(shownCopy, answer);
+        answer(false);
+        return release;
+      },
+    };
+    assert.equal(await askWhileOnScreen(copy, eager), false);
+    assert.equal(state.released, 1);
+    assert.equal(state.watching, 0);
   });
 });
