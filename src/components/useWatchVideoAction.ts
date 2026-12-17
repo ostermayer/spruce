@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, AppState, Linking } from 'react-native';
+import { AppState, Linking } from 'react-native';
 import { Episode, Podcast } from '../models/types';
-import { getPlayIntentMark, isPlayLoading, usePineStore } from '../store/usePineStore';
+import { getPlayIntentMark, isPlayLoading, noListenerActionSince, usePineStore } from '../store/usePineStore';
 import { PineDatabase } from '../engine/storage/database';
 import { hapticImpact } from '../engine/utils/haptics';
 import {
@@ -27,7 +27,10 @@ import {
   currentInlineTransport,
   InlineVideoSession,
   InlineVideoSnapshot,
+  leaveInlineVideo,
 } from '../engine/playback/inlineYoutube';
+import { alertOverPlayer } from './useInlineCover';
+import { youtubeNoticeRead } from '../engine/playback/youtubeTerms';
 import { KnownVideoKind, knownVideoKind } from '../engine/playback/playerTabs';
 import {
   createLaunchClaims,
@@ -64,12 +67,18 @@ const inlineSession = createInlineVideoSession({
   returnToAudio: async (sessionEpisodeId, audioSec, play) => {
     const store = usePineStore.getState();
     if (store.playback.currentEpisodeId !== sessionEpisodeId) return;
-    await store.seekToMs(audioSec * 1000);
-    // The seek waited: play only the same episode, and only while no other video plays inline.
+    const seeking = store.seekToMs(audioSec * 1000);
+    // Taken after the seek counted itself: a Pause (or any play) the listener makes while the
+    // seek waits wins, and the handback then plays nothing.
+    const mark = getPlayIntentMark();
+    await seeking;
     const after = usePineStore.getState();
-    if (play && after.playback.currentEpisodeId === sessionEpisodeId && !currentInlineTransport()) {
-      await after.resumeAtPosition();
-    }
+    const stillOurs = after.playback.currentEpisodeId === sessionEpisodeId && !currentInlineTransport();
+    if (!play || !stillOurs || !noListenerActionSince(mark)) return;
+    // A refused resume (Stream on Wi-Fi Only on cellular) says why instead of doing nothing.
+    await after.resumeAtPosition().catch((err: unknown) => {
+      inlineBinding.showHud(err instanceof Error && err.message ? err.message : 'Could not play the episode.');
+    });
   },
   showAudioPosition: (sessionEpisodeId, audioSec) =>
     usePineStore.getState().showInlineVideoPosition(sessionEpisodeId, Math.round(audioSec * 1000)),
@@ -103,6 +112,8 @@ export interface WatchVideoActionState {
   nudgeVisible: boolean;
   syncOffsetSec: number;
   launchWatchVideo: () => Promise<void>;
+  /** The same tap, but the video opens in YouTube's app or site: nothing loads in Spruce. */
+  launchWatchVideoOutside: () => Promise<void>;
   nudgeOffset: (direction: VideoNudgeDirection) => void;
   reopenWithOffset: () => Promise<void>;
   dismissNudge: () => void;
@@ -121,7 +132,7 @@ function subtitleForPlan(plan: WatchVideoPlan): string | undefined {
 }
 
 function alertNotice(notice: WatchVideoNotice): void {
-  if (notice === 'open_failed') Alert.alert('Could Not Open Video', 'No app was available to open this video link.');
+  if (notice === 'open_failed') alertOverPlayer('Could Not Open Video', 'No app was available to open this video link.');
 }
 
 function scheduleNotice(show: () => void, delayMs: number): () => void {
@@ -146,8 +157,22 @@ export function useWatchVideoAction(params: {
   /** A YouTube video starts inline: the player shows its Video tab. */
   onInlineStart: () => void;
   showHud: (msg: string) => void;
+  /** The player is on screen (not under another screen, not in the background): a tap holds. */
+  screenShown: boolean;
+  /** The player is on screen and in front: the background question may ask. */
+  screenActive: boolean;
+  /** YouTube's player fits the Video tab's stage; else a video opens in YouTube. */
+  fitsInline: boolean;
+  /** A YouTube video would play inline before the notice was read (`youtubeNoticeRead`): the player shows it. */
+  onYoutubeNoticeNeeded: () => void;
 }): WatchVideoActionState {
   const { episode, podcast, isVideo, onSwitchRssVideo, hasFeedVideo, onInlineStart, showHud } = params;
+  const { screenShown, screenActive, fitsInline, onYoutubeNoticeNeeded } = params;
+  // Read by a tap after its waits: the screen as it is then, not as it was at the tap.
+  const screenRef = useRef({ shown: screenShown, fits: fitsInline });
+  useEffect(() => {
+    screenRef.current = { shown: screenShown, fits: fitsInline };
+  }, [screenShown, fitsInline]);
   const eligibility = useMemo(() => canRequestVideoAlignment({ episode, podcast }), [episode, podcast]);
   const request = useMemo((): VideoAlignRequest | null => {
     if (!eligibility.allowed) return null;
@@ -196,7 +221,7 @@ export function useWatchVideoAction(params: {
   // screen: an unanswered question waits a while before it is asked again, never in a loop.
   useEffect(() => {
     const background = episode && request ? backgroundAlignRequest(episode, request) : null;
-    if (!lookupLoaded || AppState.currentState !== 'active') return;
+    if (!lookupLoaded || !screenActive) return;
     if (!shouldAskInBackground({ plan, request: background, playingVideo: isVideo }, videoLookup) || !background) return;
     let active = true;
     videoLookup.lookup(background).then(
@@ -207,7 +232,7 @@ export function useWatchVideoAction(params: {
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [episodeId, request?.episodeKey, lookupLoaded]);
+  }, [episodeId, request?.episodeKey, lookupLoaded, screenActive]);
 
   // A new episode, or leaving the player, drops any launch still waiting on the server.
   useEffect(() => {
@@ -251,7 +276,9 @@ export function useWatchVideoAction(params: {
 
   const depsFor = useCallback(
     (ticket: LaunchTicket): WatchVideoLaunchDeps => ({
-      holds: () => claims.holds(ticket),
+      // Another screen over the player, or the background, ends a tap still waiting: nothing
+      // starts or opens unseen (a sheet only pauses what starts).
+      holds: () => claims.holds(ticket) && screenRef.current.shown,
       switchRssVideo: onSwitchRssVideo,
       lookup: (lookupRequest) => videoLookup.lookup(lookupRequest),
       loadShowOffset,
@@ -268,12 +295,24 @@ export function useWatchVideoAction(params: {
       scheduleNotice,
       onLookupSettled: () => setLookupVersion((v) => v + 1),
       openInline: async (launch) => {
+        // A stage too small for YouTube's player opens the video in YouTube.
+        if (!screenRef.current.fits) return false;
+        // The first video waits for the notice that videos play through YouTube.
+        if (!youtubeNoticeRead()) {
+          onYoutubeNoticeNeeded();
+          return true;
+        }
         const started = inlineSession.start(launch);
-        if (started) onInlineStart();
+        if (started) {
+          // A sync bar left from a video opened in YouTube before is over.
+          awaitingReturnRef.current = null;
+          setNudgeLaunch(null);
+          onInlineStart();
+        }
         return started;
       },
     }),
-    [claims, onSwitchRssVideo, loadShowOffset, showHud, onInlineStart]
+    [claims, onSwitchRssVideo, loadShowOffset, showHud, onInlineStart, onYoutubeNoticeNeeded]
   );
   // The inline session reaches this screen while it is mounted: its state, its HUD, and the
   // YouTube launch a video that cannot play inline falls back to.
@@ -304,6 +343,16 @@ export function useWatchVideoAction(params: {
     );
   }, [episode, podcast?.id, plan, request, claims, depsFor]);
 
+  const launchWatchVideoOutside = useCallback(async () => {
+    if (!episode || plan.kind === 'none') return;
+    const deps: WatchVideoLaunchDeps = { ...depsFor(claims.begin(episode.id)), openInline: undefined };
+    hapticImpact();
+    await runWatchVideoTap(
+      { plan, request, episodeId: episode.id, podcastId: podcast?.id ?? episode.podcastId, chapters: episode.chapters },
+      deps
+    );
+  }, [episode, podcast?.id, plan, request, claims, depsFor]);
+
   const nudgeOffset = useCallback(
     (direction: VideoNudgeDirection) => {
       if (!nudgeLaunch) return;
@@ -325,6 +374,8 @@ export function useWatchVideoAction(params: {
   const reopenWithOffset = useCallback(async () => {
     if (!nudgeLaunch) return;
     hapticImpact();
+    // A video playing here hands back first: it never plays on while YouTube opens.
+    await leaveInlineVideo();
     await openExternalVideo(nudgeLaunch, depsFor(claims.begin(nudgeLaunch.episodeId)));
   }, [nudgeLaunch, claims, depsFor]);
 
@@ -339,9 +390,11 @@ export function useWatchVideoAction(params: {
     answersLoaded: lookupLoaded,
     inline,
     inlineSession,
-    nudgeVisible: Boolean(nudgeLaunch && nudgeLaunch.episodeId === episodeId),
+    // The sync bar belongs to a video opened in YouTube, never to one playing here.
+    nudgeVisible: Boolean(nudgeLaunch && nudgeLaunch.episodeId === episodeId && !inlineHere),
     syncOffsetSec: nudgeLaunch?.timing.nudgeSec ?? 0,
     launchWatchVideo,
+    launchWatchVideoOutside,
     nudgeOffset,
     reopenWithOffset,
     dismissNudge,

@@ -53,6 +53,11 @@ const WATCH_PAGE_DOMAINS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', '
 const SPOTIFY_OPEN_HOST = 'open.spotify.com';
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const HREF_ATTR_RE = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+/** A YouTube or Spotify address written without its scheme (`//open.spotify.com/embed/…`). */
+const SCHEME_RELATIVE_VIDEO_RE =
+  /(?<![:\w/])\/\/(?:www\.|m\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com|open\.spotify\.com)\/[^\s<>"'`)\]}]+/gi;
+/** A Spotify app link to an episode (`spotify:episode:<id>`). */
+const SPOTIFY_EPISODE_URI_RE = /\bspotify:episode:([A-Za-z0-9]{22})\b/g;
 const PLAIN_URL_RE = /\bhttps?:\/\/[^\s<>"'`)\]}]+/gi;
 const TRAILING_PUNCT_RE = /[.,;:!?]+$/;
 const MAX_SHOW_NOTES_SCAN_CHARS = 65_536;
@@ -225,6 +230,15 @@ function collectRawUrls(text: string): string[] {
   while ((m = PLAIN_URL_RE.exec(bounded)) !== null) {
     found.push({ at: m.index, url: m[0] });
   }
+  // The server reads these forms too (notes-server `findYoutubeVideoIds`, Spotify ids).
+  SCHEME_RELATIVE_VIDEO_RE.lastIndex = 0;
+  while ((m = SCHEME_RELATIVE_VIDEO_RE.exec(bounded)) !== null) {
+    found.push({ at: m.index, url: `https:${m[0]}` });
+  }
+  SPOTIFY_EPISODE_URI_RE.lastIndex = 0;
+  while ((m = SPOTIFY_EPISODE_URI_RE.exec(bounded)) !== null) {
+    found.push({ at: m.index, url: `https://open.spotify.com/episode/${m[1]}` });
+  }
   // A stable sort: an href's own address (found again as plain text) keeps its place.
   return found.sort((a, b) => a.at - b.at).map((entry) => entry.url);
 }
@@ -391,6 +405,19 @@ export function findEpisodeVideoSources(
   episode: EpisodeVideoSourceInput,
   options: { sharedNotesSources?: ReadonlySet<string> } = {}
 ): EpisodeVideoSource[] {
+  const out = declaredVideoSources(episode);
+  const shared = options.sharedNotesSources;
+  const notes = extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description);
+  out.push(...notes.filter((source) => !shared?.has(videoSourceKey(source))));
+  return dedupeSources(out);
+}
+
+/**
+ * The sources the feed declares for the episode (1-5 of `findEpisodeVideoSources`): its own
+ * stream, alternates, item link, content links, a 1.0.3 alternate. Not show notes, which may
+ * name other episodes.
+ */
+export function declaredVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
   const out: EpisodeVideoSource[] = [];
   const own = feedVideoSource(episode);
   if (own) out.push(own);
@@ -402,10 +429,7 @@ export function findEpisodeVideoSources(
   out.push(...extractFromContentLinks(links.filter((link) => !link.alternate)));
   const legacy = legacyAlternateSource(episode);
   if (legacy) out.push(legacy);
-  const shared = options.sharedNotesSources;
-  const notes = extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description);
-  out.push(...notes.filter((source) => !shared?.has(videoSourceKey(source))));
-  return dedupeSources(out);
+  return out;
 }
 
 /**

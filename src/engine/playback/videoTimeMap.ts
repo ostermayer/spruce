@@ -86,15 +86,22 @@ export function mapAudioToVideoSec(params: {
 }
 
 /** The chapter delta (video minus audio) around a video second: the inverse of `chapterDeltaSec`. */
-function videoChapterDeltaSec(offsets: readonly VideoChapterOffset[], videoPos: number): number {
-  if (offsets.length === 0) return 0;
+/**
+ * The audio second of `videoPos` through the video's chapter it falls in, never past where the
+ * next chapter starts in the audio: a stretch only the video has (an insert) maps to the audio
+ * where the next chapter starts, so leaving the video there skips no podcast (review F13).
+ */
+function audioThroughVideoChapter(offsets: readonly VideoChapterOffset[], videoPos: number): number {
+  if (offsets.length === 0) return videoPos;
   const sorted = [...offsets].sort((a, b) => a.videoStartSec - b.videoStartSec);
-  let active = sorted[0];
-  for (const entry of sorted) {
-    if (entry.videoStartSec <= videoPos) active = entry;
-    else break;
-  }
-  return active.videoStartSec - active.audioStartSec;
+  let index = 0;
+  sorted.forEach((entry, i) => {
+    if (entry.videoStartSec <= videoPos) index = i;
+  });
+  const active = sorted[index];
+  const audio = videoPos - (active.videoStartSec - active.audioStartSec);
+  const next = sorted[index + 1];
+  return next && next.audioStartSec > active.audioStartSec ? Math.min(audio, next.audioStartSec) : audio;
 }
 
 /**
@@ -109,7 +116,7 @@ export function mapVideoToAudioSec(params: {
 }): number {
   const videoPos = Number.isFinite(params.videoPositionSec) ? Math.max(0, params.videoPositionSec) : 0;
   const unnudged = videoPos - clampShowVideoOffsetSec(params.nudgeSec ?? 0);
-  return Math.max(0, Math.round(unnudged - videoChapterDeltaSec(params.chapterOffsets ?? [], unnudged)));
+  return Math.max(0, Math.round(audioThroughVideoChapter(params.chapterOffsets ?? [], unnudged)));
 }
 
 /**

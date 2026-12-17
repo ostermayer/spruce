@@ -19,9 +19,11 @@ import {
 import {
   EpisodeVideoSource,
   EpisodeVideoSourceInput,
+  declaredVideoSources,
   findEpisodeVideoSources,
   pickPrimaryFromSources,
   showNotesVideosSharedInFeed,
+  videoSourceKey,
   youtubeVideoSource,
 } from './videoSources';
 import {
@@ -42,8 +44,12 @@ export type WatchVideoPlan =
   | { kind: 'none' }
   /** Switch to the feed's own video stream inside Spruce. */
   | { kind: 'rss_video' }
-  /** Open a local YouTube link, aligned through the server when the episode may ask. */
-  | { kind: 'youtube'; source: EpisodeVideoSource }
+  /**
+   * Open a local YouTube link, aligned through the server when the episode may ask. `fromNotes`:
+   * only the show notes name it (no declaration), so a server still working on the episode
+   * (an unnamed pending answer) has not confirmed it yet.
+   */
+  | { kind: 'youtube'; source: EpisodeVideoSource; fromNotes?: boolean }
   /**
    * Open a link as it is: a Spotify link that outranks any YouTube link, or the feed's own link
    * while Spruce plays the episode's video.
@@ -60,6 +66,8 @@ export type WatchVideoPlan =
       fallback: EpisodeVideoSource;
       excludedVideoIds?: readonly string[];
       fallbackFromServer?: boolean;
+      /** The YouTube video the server named for the episode, when it named one. */
+      serverVideoId?: string;
     };
 
 export function planWatchVideo(input: {
@@ -87,6 +95,7 @@ export function planWatchVideo(input: {
       fallback: known,
       ...(excludedVideoIds.length > 0 ? { excludedVideoIds } : {}),
       ...(primary ? {} : { fallbackFromServer: true }),
+      ...(serverVideo?.youtubeVideoId ? { serverVideoId: serverVideo.youtubeVideoId } : {}),
     };
   }
   return primary ? { kind: 'open', source: primary } : { kind: 'none' };
@@ -112,11 +121,16 @@ export function planEpisodeWatchVideo(input: {
 }): WatchVideoPlan {
   const { episode, siblings = [] } = input;
   const shared = episode ? showNotesVideosSharedInFeed(episode, siblings) : new Set<string>();
-  for (const id of input.refusedVideoIds ?? []) shared.add(`yt:${id}`);
-  const sources = episode ? findEpisodeVideoSources(episode, { sharedNotesSources: shared }) : [];
+  const refused = new Set((input.refusedVideoIds ?? []).map((id) => `yt:${id}`));
+  for (const key of refused) shared.add(key);
+  // A video the server refused is no source, declared or not (review F17); the local sibling
+  // count above leaves declarations alone.
+  const sources = (episode ? findEpisodeVideoSources(episode, { sharedNotesSources: shared }) : []).filter(
+    (source) => !refused.has(videoSourceKey(source))
+  );
   const serverId = input.serverVideoId;
   const serverVideoId = serverId && !shared.has(`yt:${serverId}`) ? serverId : null;
-  return planWatchVideo({
+  const plan = planWatchVideo({
     sources,
     primary: pickPrimaryFromSources(sources, input.isVideo),
     canAskServer: input.canAskServer,
@@ -124,6 +138,9 @@ export function planEpisodeWatchVideo(input: {
     serverVideo: serverVideoId ? youtubeVideoSource(serverVideoId) : null,
     excludedVideoIds: [...shared].filter((key) => key.startsWith('yt:')).map((key) => key.slice(3)),
   });
+  if (plan.kind !== 'youtube' || !episode) return plan;
+  const declared = new Set(declaredVideoSources(episode).map(videoSourceKey));
+  return declared.has(videoSourceKey(plan.source)) ? plan : { ...plan, fromNotes: true };
 }
 
 /**
@@ -173,6 +190,8 @@ export interface VideoLookupAnswer {
   retryLater: boolean;
   /** The server refused the proposed video: the feed's other items link it too. */
   shared?: boolean;
+  /** The server answered that it is still working (not a failed request). */
+  pending?: boolean;
 }
 
 function answerFrom(result: CachedVideoAlignmentEntry | VideoAlignmentResult, retryLater: boolean): VideoLookupAnswer {
@@ -182,6 +201,7 @@ function answerFrom(result: CachedVideoAlignmentEntry | VideoAlignmentResult, re
     youtubeChapters: result.youtubeChapters,
     retryLater,
     ...(result.shared ? { shared: true } : {}),
+    ...('pending' in result && result.pending ? { pending: true } : {}),
   };
 }
 
@@ -226,7 +246,21 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     deps.saveCache(cache).catch(() => {});
   }
 
+  /** Background questions in flight, by episode: a second one waits for the first (review F21). */
+  const asking = new Map<string, Promise<VideoLookupAnswer>>();
+
   async function lookup(request: VideoAlignRequest): Promise<VideoLookupAnswer> {
+    if (!request.discoverOnly) return ask(request);
+    const inFlight = asking.get(request.episodeKey);
+    if (inFlight) return inFlight;
+    // Reserved before the wait: the episode is not asked again while this question is out.
+    unanswered.set(request.episodeKey, deps.now());
+    const question = ask(request).finally(() => asking.delete(request.episodeKey));
+    asking.set(request.episodeKey, question);
+    return question;
+  }
+
+  async function ask(request: VideoAlignRequest): Promise<VideoLookupAnswer> {
     const current = await load();
     const key = videoAlignCacheKey(request.episodeKey, request.videoId);
     const hit = current[key];

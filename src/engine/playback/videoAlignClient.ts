@@ -139,7 +139,8 @@ export function canRequestVideoAlignment(input: VideoAlignEligibilityInput): Vid
   if (!isFeedEpisodeGuid(episode) || identifierCarriesToken(episode.guid)) return { allowed: false };
   if (isDerivedGuid(episode.guid.trim(), episode.mediaUrl ?? '')) return { allowed: false };
   if (videoId != null && !isValidYoutubeVideoId(videoId)) return { allowed: false };
-  const feedUrl = podcast.feedUrl.trim();
+  // A fragment never reaches a feed's server, so it never goes to Spruce's either (the ads rule).
+  const feedUrl = podcast.feedUrl.split('#')[0].trim();
   const guid = episode.guid.trim();
   const episodeKey = computeEpisodeKey({ feedUrl, guid });
   return { allowed: true, episodeKey, feedUrl, guid, ...(videoId ? { videoId } : {}) };
@@ -156,7 +157,8 @@ export function backgroundAlignRequest(
 ): VideoAlignRequest | null {
   const link = episode.link?.trim();
   // The parser keeps a link-made GUID as written (`&#038;`) but decodes the link itself.
-  if (link && (link === episode.guid.trim() || link === decodeHtmlEntities(episode.guid.trim()))) return null;
+  const guid = episode.guid.trim();
+  if (link && (link === guid || link === decodeHtmlEntities(guid).trim())) return null;
   return { episodeKey: request.episodeKey, feedUrl: request.feedUrl, guid: request.guid, discoverOnly: true };
 }
 

@@ -8,6 +8,7 @@
  */
 
 import { InlinePlayerEvent, YT_STATE } from './inlineYoutubePage';
+import { InlineTransport, releaseInlineTransport, takeInlineTransport } from './inlineYoutubeTransport';
 import { EpisodeVideoSource, isValidYoutubeVideoId } from './videoSources';
 import { mapAudioToVideoSec, mapVideoToAudioSec, VideoLaunchTiming } from './videoTimeMap';
 
@@ -22,14 +23,18 @@ export {
   YT_STATE,
 } from './inlineYoutubePage';
 export type { InlineNavigation, InlinePlayerEvent } from './inlineYoutubePage';
+export {
+  currentInlineTransport,
+  handBackInlineVideo,
+  leaveInlineVideo,
+  stopInlineVideo,
+} from './inlineYoutubeTransport';
+export type { InlineTransport } from './inlineYoutubeTransport';
 
 /** An embed that never reports in this long failed to load: the video opens in YouTube instead. */
 export const INLINE_LOAD_TIMEOUT_MS = 15_000;
-/**
- * The main video has started when it first plays this close to the second it was asked to start
- * at; until then the time a loading player or a pre-roll ad reports is no place in the episode.
- */
-export const START_MATCH_SEC = 10;
+/** A sheet that closes and another that opens at once (More, then its item) never play the video between. */
+export const UNCOVER_SETTLE_MS = 400;
 
 /** What one inline launch plays: the episode, its YouTube video and how time maps. */
 export interface InlineVideoTarget {
@@ -49,6 +54,15 @@ export type InlinePhase = 'idle' | 'loading' | 'playing' | 'paused';
  * end, or the listener following one of YouTube's own links out to YouTube (`handoff`).
  */
 export type InlineReturnReason = 'user' | 'background' | 'leave' | 'audio_resumed' | 'ended' | 'handoff';
+
+/**
+ * What the player screen lets the inline video do (YouTube's terms: it never plays unseen, and
+ * nothing covers it): play while the player is on screen with nothing over it (`visible`);
+ * pause under a sheet, a dialog or iOS over the app (`covered`); hand back to the podcast when
+ * the player is not on screen at all (`hidden`: another screen pushed over it, or a stage too
+ * small for YouTube's player).
+ */
+export type InlineVisibility = 'visible' | 'covered' | 'hidden';
 
 export interface InlineVideoSnapshot {
   phase: InlinePhase;
@@ -79,75 +93,63 @@ export interface InlineVideoDeps {
   onChange(snapshot: InlineVideoSnapshot): void;
 }
 
-/** The transport the store hands play, pause and seek to while a video plays inline. */
-export interface InlineTransport {
-  isPlaying(): boolean;
-  togglePlay(): void;
-  pause(): void;
-  seekToAudioMs(positionMs: number): void;
-  /** Back to the podcast, playing, at the video's time. */
-  handBack(): void;
-}
-
-let activeTransport: InlineTransport | null = null;
-
-/** The inline video's transport while one plays in Spruce's player, else null. */
-export function currentInlineTransport(): InlineTransport | null {
-  return activeTransport;
-}
-
-/**
- * CarPlay's and Siri's Play mean the podcast: a video playing inline hands back to it, playing,
- * at the video's time. False when no video plays inline.
- */
-export function handBackInlineVideo(): boolean {
-  if (!activeTransport) return false;
-  activeTransport.handBack();
-  return true;
-}
-
 const IDLE: InlineVideoSnapshot = { phase: 'idle', episodeId: null, videoId: null, startVideoSec: 0, playing: false };
 
 /**
- * One player screen's inline video. `start` pauses the podcast and plays the video from the
- * mapped second; the page's reports keep the podcast's timer on the video's mapped time; the
- * player's own controls drive the video while it plays (`currentInlineTransport`). Back to audio
- * (the listener, leaving the player, the app going to the background, the podcast resumed from
- * elsewhere, the video's end) pauses the video and returns the podcast to the video's mapped
- * time; it plays on when the listener asked, or the video was playing as it left the screen.
- * An embed error, a page that fails or never reports opens the video in YouTube instead.
+ * One player screen's inline video. `start` pauses the podcast and loads the video at the mapped
+ * second; Spruce plays it once the player is ready and on screen. Only the main video's reports
+ * (its own video id) move the podcast's place: a loading player and an ad, named or not, never
+ * do. The player's own controls drive the video while it plays (`currentInlineTransport`). Back
+ * to audio (the listener, leaving the player, the app going to the background, the podcast
+ * resumed from elsewhere, the video's end) pauses the video and returns the podcast to the
+ * video's mapped time; it plays on when the listener asked, or the video was playing. An embed
+ * error, a page that fails or a player that never plays opens the video in YouTube instead.
  */
 export function createInlineVideoSession(deps: InlineVideoDeps) {
   let target: InlineVideoTarget | null = null;
   let bridge: InlinePlayerBridge | null = null;
   let phase: InlinePhase = 'idle';
   let startVideoSec = 0;
+  /** The main video's last known second, and when it was known; it runs on only while `mainPlaying`. */
   let lastVideoSec = 0;
   let lastAt = 0;
+  /** The iframe plays something (an ad too): the player's Play/Pause and a handback read this. */
   let playing = false;
-  /** The main video played at its start second: its reports are the episode's place now. */
+  /** The main video itself plays: only then does its clock run between reports. */
+  let mainPlaying = false;
+  /** The main video has reported: its second is the episode's place from now on. */
   let started = false;
-  let covered = false;
-  /** A cover paused the video: uncovering plays it on, and a handback counts it as playing. */
-  let pausedByCover = false;
+  /** A seek the listener made before the main video started: the place to hand back to. */
+  let seekedBeforeStart = false;
+  let ready = false;
+  let visibility: InlineVisibility = 'visible';
+  /** The video should play once it may (the listener's intent): before it started, or under a cover. */
+  let wantsPlay = false;
   let cancelLoadTimeout: (() => void) | null = null;
+  let cancelUncover: (() => void) | null = null;
 
   const snapshot = (): InlineVideoSnapshot =>
     target
       ? { phase, episodeId: target.episodeId, videoId: target.source.youtubeVideoId ?? null, startVideoSec, playing }
       : IDLE;
   const emit = () => deps.onChange(snapshot());
-  const videoNowSec = () => lastVideoSec + (playing ? Math.max(0, deps.now() - lastAt) / 1000 : 0);
+  const videoNowSec = () => lastVideoSec + (mainPlaying ? Math.max(0, deps.now() - lastAt) / 1000 : 0);
   const audioSecAt = (videoSec: number) => mapVideoToAudioSec({ videoPositionSec: videoSec, ...target!.timing });
-  /** The podcast's place now: the video's, once the main video started; else where it left. */
-  const audioNowSec = (current: InlineVideoTarget) => (started ? audioSecAt(videoNowSec()) : current.audioPositionSec);
+  /** The podcast's place now: the video's, once the main video reported or the listener moved it. */
+  const audioNowSec = (current: InlineVideoTarget) =>
+    started || seekedBeforeStart ? audioSecAt(videoNowSec()) : current.audioPositionSec;
 
-  /** The player asked the video to move: it shows there at once, so a second skip counts from it. */
+  /** Plays the video only while the player shows it; otherwise it plays once it may. */
+  function playIfVisible(): void {
+    wantsPlay = true;
+    if (ready && visibility === 'visible') bridge?.play();
+  }
+
   function seekToAudioMs(positionMs: number): void {
     if (!target) return;
     const videoSec = mapAudioToVideoSec({ audioPositionSec: positionMs / 1000, ...target.timing, leadSec: 0 });
     bridge?.seekTo(videoSec);
-    if (!started) startVideoSec = videoSec;
+    if (!started) seekedBeforeStart = true;
     lastVideoSec = videoSec;
     lastAt = deps.now();
     deps.showAudioPosition(target.episodeId, audioSecAt(videoSec));
@@ -155,79 +157,123 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
 
   const transport: InlineTransport = {
     isPlaying: () => playing,
-    togglePlay: () => (playing ? bridge?.pause() : bridge?.play()),
-    pause: () => bridge?.pause(),
+    togglePlay: () => {
+      if (playing || wantsPlay) {
+        wantsPlay = false;
+        bridge?.pause();
+      } else {
+        playIfVisible();
+      }
+    },
+    pause: () => {
+      wantsPlay = false;
+      bridge?.pause();
+    },
     seekToAudioMs,
-    handBack: () => void backToAudio('audio_resumed').catch(() => {}),
+    handBack: (reason) => backToAudio(reason),
+    stop: () => abandon(),
   };
 
   function end(): InlineVideoTarget | null {
     const ended = target;
     cancelLoadTimeout?.();
     cancelLoadTimeout = null;
-    if (activeTransport === transport) activeTransport = null;
+    cancelUncover?.();
+    cancelUncover = null;
+    releaseInlineTransport(transport);
     target = null;
     phase = 'idle';
     playing = false;
+    mainPlaying = false;
     started = false;
-    covered = false;
-    pausedByCover = false;
+    seekedBeforeStart = false;
+    ready = false;
+    wantsPlay = false;
     emit();
     return ended;
   }
 
-  /** The embed failed: YouTube opens where the video was (where it left, if it never started). */
+  /**
+   * The embed failed: the podcast moves to the video's place, paused, and YouTube opens there
+   * (where it left, if the video never played).
+   */
   async function fail(): Promise<void> {
     if (!target) return;
     const audioPositionSec = audioNowSec(target);
     const failed = end();
-    if (failed) await deps.openExternally({ ...failed, audioPositionSec });
+    if (!failed) return;
+    await deps.returnToAudio(failed.episodeId, audioPositionSec, false);
+    await deps.openExternally({ ...failed, audioPositionSec });
+  }
+
+  /** Until the main video plays, the load timeout stands; it never fires while the player is covered. */
+  function armLoadTimeout(current: InlineVideoTarget): void {
+    cancelLoadTimeout?.();
+    cancelLoadTimeout = deps.schedule(() => {
+      cancelLoadTimeout = null;
+      if (target !== current || started) return;
+      if (visibility !== 'visible') armLoadTimeout(current);
+      else fail().catch(() => {});
+    }, INLINE_LOAD_TIMEOUT_MS);
   }
 
   const isSameVideo = (next: InlineVideoTarget) =>
     target?.episodeId === next.episodeId && target.source.youtubeVideoId === next.source.youtubeVideoId;
 
+  /** Starts the video; false when it cannot (no YouTube video, or the player is not on screen). */
   function start(next: InlineVideoTarget): boolean {
     if (!next.source.youtubeVideoId || !isValidYoutubeVideoId(next.source.youtubeVideoId)) return false;
+    if (visibility === 'hidden') return false;
     // The same video again (a second tap): it plays on where it is.
     if (isSameVideo(next)) return true;
     if (target) end();
     deps.pauseAudio();
     target = next;
     phase = 'loading';
-    playing = false;
     startVideoSec = mapAudioToVideoSec({ audioPositionSec: next.audioPositionSec, ...next.timing });
     lastVideoSec = startVideoSec;
     lastAt = deps.now();
-    activeTransport = transport;
-    cancelLoadTimeout = deps.schedule(() => {
-      if (target === next && phase === 'loading') fail().catch(() => {});
-    }, INLINE_LOAD_TIMEOUT_MS);
+    wantsPlay = true;
+    takeInlineTransport(transport);
+    armLoadTimeout(next);
     deps.showHud('Switched to Video');
     emit();
     return true;
   }
 
   /**
-   * A report of the player's time and state. Any report means the player is up (a pre-roll ad
-   * too), so the load timeout ends. Only the main video's time counts (an ad names another video,
-   * or plays far from the start second), and only once it played at its start (`started`).
+   * A report of the player's time and state. Only the main video counts (its own id: an ad,
+   * named or not, never moves or ends anything). Anything playing while the player is covered
+   * pauses at once.
    */
   function onPlayerReport(event: { time: number; state: number; vid?: string }, current: InlineVideoTarget): void {
-    cancelLoadTimeout?.();
-    cancelLoadTimeout = null;
-    const isMain = !event.vid || event.vid === current.source.youtubeVideoId;
-    const playable = event.state === YT_STATE.PLAYING || event.state === YT_STATE.PAUSED;
-    if (isMain && playable && !started) started = Math.abs(event.time - startVideoSec) <= START_MATCH_SEC;
+    const isMain = event.vid === current.source.youtubeVideoId;
+    if (event.state === YT_STATE.PLAYING && visibility !== 'visible') {
+      wantsPlay = true;
+      bridge?.pause();
+    }
     playing = event.state === YT_STATE.PLAYING;
-    // A report that still says playing right after the cover's pause is stale: the cover holds.
-    if (playing && !covered) pausedByCover = false;
-    if (playable) phase = playing ? 'playing' : 'paused';
-    if (isMain && playable && started) {
+    // Seen and settled: playing needs no more wanting; paused by the listener (YouTube's own
+    // control) wants nothing. A cover's pause keeps the wish.
+    if (visibility === 'visible' && (playing || (isMain && event.state === YT_STATE.PAUSED))) wantsPlay = false;
+    if (isMain && (playing || event.state === YT_STATE.PAUSED)) {
+      if (!started) {
+        started = true;
+        cancelLoadTimeout?.();
+        cancelLoadTimeout = null;
+      }
       lastVideoSec = event.time;
       lastAt = deps.now();
       deps.showAudioPosition(current.episodeId, audioSecAt(event.time));
+    } else if (mainPlaying) {
+      // The main video stopped (an ad, buffering): its clock holds where it was.
+      lastVideoSec = videoNowSec();
+      lastAt = deps.now();
     }
+    mainPlaying = isMain && playing;
+    // A pre-roll ad playing means the player is up: the load wait starts again after it.
+    if (!started && playing && !isMain) armLoadTimeout(current);
+    if (playing || event.state === YT_STATE.PAUSED) phase = playing ? 'playing' : 'paused';
     emit();
   }
 
@@ -239,31 +285,49 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
       fail().catch(() => {});
       return;
     }
-    if (event.type === 'ready') return;
+    if (event.type === 'ready') {
+      ready = true;
+      if (wantsPlay) playIfVisible();
+      return;
+    }
     if (event.state === YT_STATE.ENDED) {
-      // Only the main video's end, once it played, ends the session: never an ad's.
-      if (!started || (event.vid && event.vid !== current.source.youtubeVideoId)) return;
+      // The main video's end hands back, and the podcast plays on from there; an ad's ends nothing.
+      if (event.vid !== current.source.youtubeVideoId) return;
+      started = true;
       lastVideoSec = event.time;
-      playing = false;
+      mainPlaying = false;
       backToAudio('ended').catch(() => {});
       return;
     }
     onPlayerReport(event, current);
   }
 
-  /** A sheet over the player, or iOS over the app: the video pauses, and plays on after. */
-  function setCovered(next: boolean): void {
-    if (!target || next === covered) {
-      covered = next && Boolean(target);
+  /**
+   * The player screen's state (`inlineVisibility`): hidden hands back; covered pauses at once;
+   * visible plays on after `UNCOVER_SETTLE_MS`, so a sheet that follows another never lets the
+   * video play between them. Kept while no video plays, so a later start honours it.
+   */
+  function setVisibility(next: InlineVisibility): void {
+    visibility = next;
+    cancelUncover?.();
+    cancelUncover = null;
+    if (!target) return;
+    if (next === 'hidden') {
+      backToAudio('leave').catch(() => {});
       return;
     }
-    covered = next;
-    if (next && playing) {
-      pausedByCover = true;
-      bridge?.pause();
-    } else if (!next && pausedByCover) {
-      pausedByCover = false;
-      bridge?.play();
+    if (next === 'covered') {
+      if (playing) {
+        wantsPlay = true;
+        bridge?.pause();
+      }
+      return;
+    }
+    if (wantsPlay && ready) {
+      cancelUncover = deps.schedule(() => {
+        cancelUncover = null;
+        if (target && visibility === 'visible' && wantsPlay) bridge?.play();
+      }, UNCOVER_SETTLE_MS);
     }
   }
 
@@ -271,12 +335,15 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
   async function backToAudio(reason: InlineReturnReason): Promise<void> {
     if (!target) return;
     const { episodeId } = target;
-    const wasPlaying = playing || pausedByCover;
+    const wasPlaying = playing || wantsPlay;
     const audioSec = audioNowSec(target);
     bridge?.pause();
     end();
     const play =
-      reason === 'user' || reason === 'audio_resumed' || ((reason === 'background' || reason === 'leave') && wasPlaying);
+      reason === 'user' ||
+      reason === 'audio_resumed' ||
+      reason === 'ended' ||
+      ((reason === 'background' || reason === 'leave') && wasPlaying);
     if (reason === 'user') deps.showHud('Switched to Audio Only');
     await deps.returnToAudio(episodeId, audioSec, play);
   }
@@ -293,7 +360,9 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     handle,
     backToAudio,
     abandon,
-    setCovered,
+    setVisibility,
+    /** What the player screen last said (`inlineVisibility`). */
+    visibility: () => visibility,
     /** The page could not load (a web view error or a crashed web content process). */
     pageFailed: () => fail(),
     attach: (next: InlinePlayerBridge | null) => {

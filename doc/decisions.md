@@ -788,7 +788,9 @@ Date: 2026-12-16.
 - The poster replaces the artwork stage, so `playerArtworkSize` and the stage's padding constant are gone with the Artwork tab.
 - The "Switch to Video" pill under the artwork is gone; the Notes banner keeps "Watch Video" for any known video.
 - The player's toasts never cover YouTube's player: while it is on screen they show in a row below the video (`hudPlacement`), and the Smart Skip pill is hidden.
-- The inline video never plays unseen (review of f866ea1): the player's sheets and iOS's `inactive` pause it, another screen over the player hands back to the podcast, and CarPlay's and Siri's Play mean the podcast. Its place counts only once the main video played at its start second, so a loading player or an ad never moves the podcast.
+- The inline video never plays unseen (reviews of f866ea1 and a52d38d): one gate (`inlineVisibility`) pauses it under any cover (sheets, pickers, the share sheet, dialogs, iOS `inactive`) and hands back when the player is hidden; it never starts itself. Only the main video's own reports move the podcast, and only this page's messages (a nonce) count. While it plays, play, pause and seek are the video's, and any other podcast action hands back or stops it first.
+- Spruce identifies itself to YouTube by its registered app id (`https://com.spruceapp.player` as the page's base URL and `origin`), as YouTube's Required Minimum Functionality asks of apps; the privacy page must name that Referer instead of spruceapp.fm.
+- Before the first inline video loads, the listener agrees ("Agree and Watch" / "Not Now") to YouTube's Terms of Service, Google's Privacy Policy and Spruce's Privacy Policy and Terms (https://spruceapp.fm/privacy/, https://spruceapp.fm/terms/); nothing loads from YouTube before that. The agreement is stored by version; the links stay under the Video tab and in Settings → About. Dan reviews whether the policy needs assent earlier than the first video.
 - A video plays inline only while the player is on screen and the app is in front; Spotify links still open Spotify.
 - Spruce's site is named as the embedding origin, but nothing is loaded from it and no request goes to it.
 

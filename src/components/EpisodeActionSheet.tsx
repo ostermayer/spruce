@@ -13,6 +13,8 @@ import { formatDurationCompact, formatRelativeDate } from '../engine/utils/forma
 import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
 import { isArchivePlaybackEpisode } from '../engine/notes/archivePlayback';
 import { openMyNotesForEpisode } from './notes/myNotesNavigation';
+import { useInlineCover } from './useInlineCover';
+import { whileCoveringPlayer } from '../engine/playback/inlineCovers';
 import {
   getBacklogIndex,
   isBacklogEpisode,
@@ -245,13 +247,16 @@ function EpisodeActionSheetBody({
       label: 'Share Episode',
       icon: 'share-outline',
       onPress: () => {
-        Share.share({
-          title: episode.title,
-          message: appendShareUrl(
-            `${podcast?.title ? `${podcast.title}: ` : ''}${episode.title}`,
-            shareableEpisodeUrl(episode, podcast)
-          ),
-        }).catch(() => {});
+        // The share sheet covers the player: an inline video pauses until it closes.
+        whileCoveringPlayer(() =>
+          Share.share({
+            title: episode.title,
+            message: appendShareUrl(
+              `${podcast?.title ? `${podcast.title}: ` : ''}${episode.title}`,
+              shareableEpisodeUrl(episode, podcast)
+            ),
+          })
+        ).catch(() => {});
       },
     },
   ];
@@ -357,6 +362,9 @@ export function EpisodeActionSheet({
   const closePlaylistPicker = useCallback(() => {
     setPlaylistPickerEpisodeId(null);
   }, []);
+  // The picker opens as this sheet closes: it covers the player too, so an inline video stays
+  // paused between them.
+  useInlineCover(playlistPickerEpisodeId !== null);
 
   if (!visible && !playlistPickerEpisodeId) return null;
 

@@ -17,6 +17,8 @@ export const FINDING_VIDEO_NOTICE_DELAY_MS = 400;
 export const FINDING_VIDEO_NOTICE = 'Finding video…';
 /** The video the menu offered turned out to be none of this episode's. */
 export const NO_VIDEO_NOTICE = 'No Video for This Episode';
+/** The server is still checking the video the notes name: try again shortly. */
+export const VIDEO_NOT_READY_NOTICE = 'Video Not Ready Yet';
 
 /** A video opened outside Spruce: where the nudge bar and Reopen start from. */
 export interface PendingExternalLaunch {
@@ -127,13 +129,16 @@ async function resolveLaunchTarget(
   plan: Exclude<WatchVideoPlan, { kind: 'none' } | { kind: 'rss_video' }>,
   tap: WatchVideoTap,
   deps: WatchVideoLaunchDeps
-): Promise<LaunchTarget | null> {
+): Promise<LaunchTarget | null | 'pending'> {
   if (plan.kind === 'open') return { source: plan.source, chapterOffsets: [] };
   const chapters = [...tap.chapters];
   if (plan.kind === 'youtube') {
     if (!tap.request) return { source: plan.source, chapterOffsets: [] };
     const answer = await lookupWithNotice({ ...tap.request, videoId: plan.source.youtubeVideoId }, deps);
     if (answer.shared) return null;
+    // Only the notes name it, and the server, still working, has not confirmed it yet: it may be
+    // the show's promo (review F14). A failed request opens it as before.
+    if (plan.fromNotes && answer.pending && answer.videoId !== plan.source.youtubeVideoId) return 'pending';
     return { source: plan.source, chapterOffsets: chapterOffsetsFor(answer, chapters) };
   }
   const answer = tap.request ? await lookupWithNotice(tap.request, deps) : null;
@@ -178,8 +183,8 @@ export async function runWatchVideoTap(tap: WatchVideoTap, deps: WatchVideoLaunc
   const target = await resolveLaunchTarget(plan, tap, deps);
   if (plan.kind !== 'open') deps.onLookupSettled?.();
   if (!deps.holds()) return;
-  if (!target) {
-    deps.showHud(NO_VIDEO_NOTICE);
+  if (!target || target === 'pending') {
+    deps.showHud(target === 'pending' ? VIDEO_NOT_READY_NOTICE : NO_VIDEO_NOTICE);
     return;
   }
   const showOffset = await deps.loadShowOffset(tap.podcastId);

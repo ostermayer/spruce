@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { deriveFallbackGuid } from '../parser/feedParser';
 import { computeEpisodeKey } from '../notes/notesModel';
+import { identifierCarriesToken } from '../utils/mediaAccess';
 import {
   backgroundAlignRequest,
   canRequestVideoAlignment,
@@ -380,6 +381,7 @@ describe('Watch Video: the item shows only for a known video (Dan, 2026-12-16)',
       kind: 'discover',
       fallback: youtube,
       fallbackFromServer: true,
+      serverVideoId: YT_ID,
     });
     const declared = ep('a', `Watch: https://youtu.be/${YT_ID_2}`);
     assert.equal(planEpisodeWatchVideo({ episode: declared, isVideo: false, canAskServer: true }).kind, 'youtube');
@@ -606,9 +608,9 @@ describe('Watch Video: review of feat/inline-youtube f866ea1 (agy swarm F10, F11
     const sources = (notes: string) =>
       planEpisodeWatchVideo({ episode: ep('a', notes), isVideo: false, canAskServer: false });
     const wp = `<a href="https://www.youtube.com/watch?feature=share&#038;v=${YT_ID}">Watch</a>`;
-    assert.deepEqual(sources(wp), { kind: 'youtube', source: youtubeVideoSource(YT_ID) });
+    assert.deepEqual(sources(wp), { kind: 'youtube', source: youtubeVideoSource(YT_ID), fromNotes: true });
     const escapedPath = `https://youtu.be/${YT_ID.slice(0, -1)}%51`;
-    assert.deepEqual(sources(escapedPath), { kind: 'youtube', source: youtubeVideoSource(YT_ID) });
+    assert.deepEqual(sources(escapedPath), { kind: 'youtube', source: youtubeVideoSource(YT_ID), fromNotes: true });
     const embed = `<iframe src="https://open.spotify.com/embed/episode/${SP_ID}"></iframe> https://open.spotify.com/embed/episode/${SP_ID}`;
     const spotify = sources(embed);
     assert.equal(spotify.kind === 'open' && spotify.source.spotifyEpisodeId, SP_ID);
@@ -618,5 +620,78 @@ describe('Watch Video: review of feat/inline-youtube f866ea1 (agy swarm F10, F11
     const own = ep('a', `Watch https://youtu.be/${YT_ID}`);
     const sibling = ep('b', `<a href="https://www.youtube.com/watch?feature=share&#038;v=${YT_ID}">promo</a>`);
     assert.equal(planEpisodeWatchVideo({ episode: own, siblings: [sibling], isVideo: false, canAskServer: false }).kind, 'none');
+  });
+});
+
+describe('Watch Video: round 2 review of feat/inline-youtube a52d38d, discovery (app side)', () => {
+  const none = { available: false, offsets: [], youtubeChapters: [] };
+  const ep = (id: string, notes: string, extra: object = {}) => ({ id, mediaType: 'audio' as const, descriptionHtml: notes, ...extra });
+
+  it('Astra F1: a fragment never leaves the device; a GUID with a token in its fragment never leaves at all', () => {
+    const feed = { ...publicPod, feedUrl: 'https://feeds.example.com/main.xml#access_token=EXAMPLE' };
+    const gate = canRequestVideoAlignment({ episode: publicEp, podcast: feed });
+    assert.equal(gate.allowed && gate.feedUrl, 'https://feeds.example.com/main.xml');
+    assert.equal(gate.allowed && gate.episodeKey, computeEpisodeKey({ feedUrl: 'https://feeds.example.com/main.xml', guid: publicEp.guid }));
+    const guid = 'https://show.example.com/ep/1#access_token=EXAMPLE';
+    assert.equal(canRequestVideoAlignment({ episode: { ...publicEp, guid }, podcast: publicPod }).allowed, false);
+  });
+
+  it('Carbon F1: thousands of escaped layers are read a few at a time and refused, never recursed', () => {
+    const deep = `https://show.example.com/ep?x=1${'&amp;'.repeat(1)}${'amp;'.repeat(3500)}token=1`;
+    assert.equal(identifierCarriesToken(deep), true);
+    assert.equal(identifierCarriesToken('x'.repeat(3000)), true, 'too long to be an id');
+    assert.equal(identifierCarriesToken('urn:show:ep-1'), false);
+  });
+
+  it('Carbon F9: an entity-escaped link with spaces around it still reads as the link', () => {
+    const page = 'https://show.example.com/ep1';
+    const gate = canRequestVideoAlignment({ episode: { ...publicEp, guid: page }, podcast: publicPod });
+    if (!gate.allowed) throw new Error('allowed');
+    assert.equal(backgroundAlignRequest({ guid: `&#10;${page}&#10;`, link: page }, gate), null);
+  });
+
+  it('Astra F17: a video the server refused is no source, declared or not', () => {
+    const declared = ep('a', 'No links.', { contentLinks: [{ href: `https://youtu.be/${YT_ID}`, label: 'Watch' }] });
+    assert.equal(planEpisodeWatchVideo({ episode: declared, isVideo: false, canAskServer: true }).kind, 'youtube');
+    assert.equal(planEpisodeWatchVideo({ episode: declared, isVideo: false, canAskServer: true, refusedVideoIds: [YT_ID] }).kind, 'none');
+  });
+
+  it('Astra F18: a sibling\'s Spotify embed without its scheme, or an app link, counts as the same episode', () => {
+    const own = ep('a', `Listen: https://open.spotify.com/episode/${SP_ID}`);
+    for (const notes of [`<iframe src="//open.spotify.com/embed/episode/${SP_ID}"></iframe>`, `Open spotify:episode:${SP_ID}`]) {
+      assert.equal(planEpisodeWatchVideo({ episode: own, siblings: [ep('b', notes)], isVideo: false, canAskServer: false }).kind, 'none', notes);
+    }
+  });
+
+  it('Astra F14: a YouTube plan only the notes name says so; a declared one does not', () => {
+    const notes = planEpisodeWatchVideo({ episode: ep('a', `https://youtu.be/${YT_ID}`), isVideo: false, canAskServer: true });
+    assert.equal(notes.kind === 'youtube' && notes.fromNotes, true);
+    const declared = ep('a', `https://youtu.be/${YT_ID}`, { contentLinks: [{ href: `https://youtu.be/${YT_ID}`, label: 'Watch' }] });
+    const plan = planEpisodeWatchVideo({ episode: declared, isVideo: false, canAskServer: true });
+    assert.equal(plan.kind === 'youtube' && Boolean(plan.fromNotes), false);
+  });
+
+  it('Astra F21: background questions for one episode share one request and reserve the retry', async () => {
+    let fetches = 0;
+    let release: (value: VideoAlignmentResult) => void = () => {};
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: () => {
+        fetches += 1;
+        return new Promise<VideoAlignmentResult>((resolve) => {
+          release = resolve;
+        });
+      },
+      now: () => Date.UTC(2026, 11, 16),
+    });
+    const request = { ...allowedRequest(), discoverOnly: true as const };
+    const first = lookup.lookup(request);
+    const second = lookup.lookup(request);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(lookup.askedRecently(request.episodeKey), true, 'reserved while it is out');
+    release({ ...none, pending: true });
+    await Promise.all([first, second]);
+    assert.equal(fetches, 1);
   });
 });

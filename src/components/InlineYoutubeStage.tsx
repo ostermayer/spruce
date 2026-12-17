@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AccessibilityInfo, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
@@ -8,8 +8,10 @@ import {
   INLINE_PLAYER_ORIGIN,
   inlineNavigation,
   inlinePlayerCommand,
+  makeInlineNonce,
   parseInlinePlayerMessage,
 } from '../engine/playback/inlineYoutubePage';
+import { VideoFrame } from '../engine/playback/playerTabs';
 import { usePineStore } from '../store/usePineStore';
 import { getAccentTintOption } from '../theme/theme';
 
@@ -24,6 +26,8 @@ interface InlineYoutubeStageProps {
   startSec: number;
   /** The player's toast, shown below the video: nothing may cover YouTube's player. */
   notice: string | null;
+  /** The frame that fits the stage (`videoFrameSize`); null until it is measured. */
+  frame: VideoFrame | null;
 }
 
 /**
@@ -40,12 +44,15 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
   videoId,
   startSec,
   notice,
+  frame,
 }: InlineYoutubeStageProps) {
   const webViewRef = useRef<WebView<object> | null>(null);
   const accentTint = usePineStore((s) => s.settings.accentTint);
   const videoAccent = getAccentTintOption(accentTint).dark.accent;
+  // One secret per mounted player: a message without it (an ad's frame) is ignored.
+  const [nonce] = useState(makeInlineNonce);
   // Built once per video: a new start second while it plays must not reload the player.
-  const html = useMemo(() => buildYoutubeEmbedHtml({ videoId, startSec }), [videoId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const html = useMemo(() => buildYoutubeEmbedHtml({ videoId, startSec, nonce }), [videoId, nonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     session.attach({
@@ -66,8 +73,8 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
 
   // A web page YouTube's player links to opens outside Spruce, with the podcast at the video's
   // time; the embed page and YouTube's frames load in place; other schemes open nowhere.
-  const routeNavigation = (url: string, isTopFrame: boolean | undefined): boolean => {
-    const action = inlineNavigation({ url, isTopFrame });
+  const routeNavigation = (url: string, isTopFrame: boolean | undefined, newWindow = false): boolean => {
+    const action = inlineNavigation({ url, isTopFrame, newWindow });
     if (action === 'open_outside') {
       session.backToAudio('handoff').catch(() => {});
       Linking.openURL(url).catch(() => {});
@@ -76,8 +83,8 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
   };
 
   return (
-    <View style={styles.outer}>
-      <View style={styles.wrap}>
+    <View style={[styles.outer, frame ? { width: frame.width } : null]}>
+      <View style={[styles.wrap, frame ? { width: frame.width, height: frame.height } : null]}>
         <EmbedWebView
           ref={webViewRef}
           source={{ html, baseUrl: INLINE_PLAYER_ORIGIN }}
@@ -94,12 +101,12 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
           bounces={false}
           setSupportMultipleWindows
           javaScriptCanOpenWindowsAutomatically={false}
-          onMessage={(event: WebViewMessageEvent) => session.handle(parseInlinePlayerMessage(event.nativeEvent.data))}
+          onMessage={(event: WebViewMessageEvent) => session.handle(parseInlinePlayerMessage(event.nativeEvent.data, nonce))}
           onShouldStartLoadWithRequest={(request) =>
             routeNavigation(request.url, (request as { isTopFrame?: boolean }).isTopFrame)
           }
           onOpenWindow={(event) => {
-            routeNavigation(event.nativeEvent.targetUrl, true);
+            routeNavigation(event.nativeEvent.targetUrl, true, true);
           }}
           onError={() => session.pageFailed().catch(() => {})}
           onContentProcessDidTerminate={() => session.pageFailed().catch(() => {})}

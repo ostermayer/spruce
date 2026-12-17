@@ -2205,11 +2205,14 @@ describe('Inline YouTube: the store hands play, pause and seek to the video play
       pause: () => video.push('pause'),
       seekTo: (sec: number) => video.push(`seek ${sec}`),
     });
+    // Ready, it plays; the listener paused it with YouTube's own control: Play plays it again.
+    session.handle({ type: 'ready' });
+    session.handle({ type: 'time', time: 597, state: 2, vid: 'dQw4w9WgXcQ' });
     const state = () => store.getState();
     await (state().togglePlayPause as () => Promise<void>)();
     (state().pausePlayback as () => void)();
     await (state().seekToMs as (ms: number) => Promise<void>)(120_000);
-    assert.deepEqual(video, ['play', 'pause', 'seek 120']);
+    assert.deepEqual(video, ['play', 'play', 'pause', 'seek 120']);
     assert.deepEqual(podcastCalls, [], 'the podcast player is untouched while the video plays');
     session.abandon();
     assert.equal((inlineModule.currentInlineTransport as () => unknown)(), null, 'the podcast takes its controls back');

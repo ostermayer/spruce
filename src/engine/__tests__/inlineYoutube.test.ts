@@ -29,6 +29,7 @@ import { youtubeVideoSource } from '../playback/videoSources';
 import { mapAudioToVideoSec, mapVideoToAudioSec } from '../playback/videoTimeMap';
 
 const YT_ID = 'dQw4w9WgXcQ';
+const NONCE = 'abc123def456ghi789jk';
 const youtube = youtubeVideoSource(YT_ID)!;
 const offsets = [
   { audioStartSec: 0, videoStartSec: 0 },
@@ -60,7 +61,7 @@ describe('Inline video: time maps both ways', () => {
 
 describe('Inline video: the embed page', () => {
   it('is YouTube\'s own player on youtube-nocookie.com, inline, from the mapped second', () => {
-    const html = buildYoutubeEmbedHtml({ videoId: YT_ID, startSec: 897.6 });
+    const html = buildYoutubeEmbedHtml({ videoId: YT_ID, startSec: 897.6, nonce: NONCE });
     assert.match(html, /"host":"https:\/\/www\.youtube-nocookie\.com"/);
     assert.match(html, /https:\/\/www\.youtube\.com\/iframe_api/);
     assert.match(html, /"playsinline":1/);
@@ -68,16 +69,20 @@ describe('Inline video: the embed page', () => {
     assert.match(html, new RegExp(`"origin":"${INLINE_PLAYER_ORIGIN.replace(/\./g, '\\.')}"`));
     assert.doesNotMatch(html, /"controls":0|mute|modestbranding/, 'controls, sound and branding stay YouTube\'s');
     assert.equal((html.match(/<div /g) ?? []).length, 1, 'nothing over the player');
-    assert.throws(() => buildYoutubeEmbedHtml({ videoId: '"><script>', startSec: 0 }));
+    assert.throws(() => buildYoutubeEmbedHtml({ videoId: '"><script>', startSec: 0, nonce: NONCE }));
+    assert.throws(() => buildYoutubeEmbedHtml({ videoId: YT_ID, startSec: 0, nonce: '"; alert(1); "' }));
+    assert.doesNotMatch(html, /"autoplay"/, 'Spruce plays it once it is on screen');
   });
 
   it('reads only well-formed messages and sends only known commands', () => {
-    assert.deepEqual(parseInlinePlayerMessage('{"type":"state","time":12.5,"state":1}'), { type: 'state', time: 12.5, state: 1, vid: '' });
-    assert.deepEqual(parseInlinePlayerMessage('{"type":"error","code":150}'), { type: 'error', code: 150 });
-    assert.deepEqual(parseInlinePlayerMessage('{"type":"ready"}'), { type: 'ready' });
+    const signed = (body: string) => body.replace(/^\{/, `{"n":"${NONCE}",`);
+    assert.deepEqual(parseInlinePlayerMessage(signed('{"type":"state","time":12.5,"state":1}'), NONCE), { type: 'state', time: 12.5, state: 1, vid: '' });
+    assert.deepEqual(parseInlinePlayerMessage(signed('{"type":"error","code":150}'), NONCE), { type: 'error', code: 150 });
+    assert.deepEqual(parseInlinePlayerMessage(signed('{"type":"ready"}'), NONCE), { type: 'ready' });
     for (const bad of ['', 'nope', '{"type":"time"}', '{"type":"state","time":"x","state":1}', 42, 'x'.repeat(600)]) {
-      assert.equal(parseInlinePlayerMessage(bad), null, String(bad).slice(0, 20));
+      assert.equal(parseInlinePlayerMessage(typeof bad === 'string' ? signed(bad) : bad, NONCE), null, String(bad).slice(0, 20));
     }
+    assert.equal(parseInlinePlayerMessage('{"type":"ready"}', NONCE), null, 'no nonce: another frame');
     assert.equal(inlinePlayerCommand('seek', 61.5), 'window.spruceCommand && window.spruceCommand("seek", 61.5); true;');
     assert.equal(inlinePlayerCommand('pause'), 'window.spruceCommand && window.spruceCommand("pause", 0); true;');
   });
@@ -141,8 +146,8 @@ describe('Inline video: audio -> video -> audio', () => {
     assert.equal(h.session.snapshot().phase, 'loading');
     assert.equal(h.session.snapshot().startVideoSec, 837, 'audio 900 -> video 840, 3 s early');
     assert.ok(currentInlineTransport(), 'the player\'s controls drive the video');
-    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING });
-    h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING });
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID });
+    h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING, vid: YT_ID });
     assert.deepEqual(h.calls.shown, [897, 1020]);
     assert.equal(h.session.snapshot().phase, 'playing');
     assert.deepEqual(h.calls.hud, ['Switched to Video']);
@@ -151,8 +156,8 @@ describe('Inline video: audio -> video -> audio', () => {
   it('Audio Only returns the podcast to the video\'s mapped time and plays it', async () => {
     const h = harness();
     h.session.start(h.target);
-    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
-    h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING });
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID }); // the main video at its start
+    h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING, vid: YT_ID });
     h.clock.now += 4_000;
     await h.session.backToAudio('user');
     assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 1024, play: true }], 'the video played 4 s past its last report');
@@ -166,15 +171,15 @@ describe('Inline video: audio -> video -> audio', () => {
     for (const reason of ['background', 'leave'] as const) {
       const playing = harness();
       playing.session.start(playing.target);
-      playing.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING });
-      playing.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING });
+      playing.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID });
+      playing.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING, vid: YT_ID });
       await playing.session.backToAudio(reason);
       assert.deepEqual(playing.calls.returned, [{ episodeId: 'A', audioSec: 1020, play: true }], reason);
 
       const paused = harness();
       paused.session.start(paused.target);
-      paused.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING });
-      paused.session.handle({ type: 'state', time: 960, state: YT_STATE.PAUSED });
+      paused.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID });
+      paused.session.handle({ type: 'state', time: 960, state: YT_STATE.PAUSED, vid: YT_ID });
       paused.clock.now += 60_000;
       await paused.session.backToAudio(reason);
       assert.deepEqual(paused.calls.returned, [{ episodeId: 'A', audioSec: 1020, play: false }], `${reason}, paused`);
@@ -184,8 +189,8 @@ describe('Inline video: audio -> video -> audio', () => {
   it('the podcast resumed from elsewhere (lock screen, CarPlay) takes over at the video\'s time', async () => {
     const h = harness();
     h.session.start(h.target);
-    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
-    h.session.handle({ type: 'state', time: 960, state: YT_STATE.PAUSED });
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID }); // the main video at its start
+    h.session.handle({ type: 'state', time: 960, state: YT_STATE.PAUSED, vid: YT_ID });
     await h.session.backToAudio('audio_resumed');
     assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 1020, play: true }]);
   });
@@ -193,8 +198,8 @@ describe('Inline video: audio -> video -> audio', () => {
   it('following YouTube\'s own link out returns the podcast to the video\'s time, paused', async () => {
     const h = harness();
     h.session.start(h.target);
-    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
-    h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING });
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID }); // the main video at its start
+    h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING, vid: YT_ID });
     await h.session.backToAudio('handoff');
     assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 1020, play: false }]);
   });
@@ -207,12 +212,12 @@ describe('Inline video: audio -> video -> audio', () => {
     assert.equal(currentInlineTransport(), null);
   });
 
-  it('the video\'s end returns to the podcast there, paused', () => {
+  it('the video\'s end returns to the podcast there, which plays on (completion follows its own rules)', () => {
     const h = harness();
     h.session.start(h.target);
-    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
-    h.session.handle({ type: 'state', time: 2400, state: YT_STATE.ENDED });
-    assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 2550, play: false }]);
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID }); // the main video at its start
+    h.session.handle({ type: 'state', time: 2400, state: YT_STATE.ENDED, vid: YT_ID });
+    assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 2550, play: true }]);
   });
 
   it('the player\'s own controls play, pause and seek the video on its timeline', () => {
@@ -220,8 +225,8 @@ describe('Inline video: audio -> video -> audio', () => {
     h.session.start(h.target);
     const transport = currentInlineTransport()!;
     assert.equal(transport.isPlaying(), false, 'the player shows Play until the video reports');
-    transport.togglePlay();
-    h.session.handle({ type: 'state', time: 840, state: YT_STATE.PLAYING });
+    h.session.handle({ type: 'ready' });
+    h.session.handle({ type: 'state', time: 840, state: YT_STATE.PLAYING, vid: YT_ID });
     assert.equal(transport.isPlaying(), true, 'and Pause while it plays');
     transport.togglePlay();
     transport.seekToAudioMs(1_900_000);
@@ -232,12 +237,13 @@ describe('Inline video: audio -> video -> audio', () => {
 
 describe('Inline video: fallbacks', () => {
   for (const code of [101, 150, 153, 2, 5, 100]) {
-    it(`an embed error ${code} opens the video in YouTube at its time, as before`, () => {
+    it(`an embed error ${code} opens the video in YouTube at its time, as before`, async () => {
       const h = harness();
       h.session.start(h.target);
       h.session.handle({ type: 'error', code });
+      await new Promise((resolve) => setImmediate(resolve));
       assert.deepEqual(h.calls.external, [h.target]);
-      assert.deepEqual(h.calls.returned, [], 'the podcast stays paused, as for any video opened in YouTube');
+      assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 900, play: false }], 'the podcast waits there, paused');
       assert.equal(currentInlineTransport(), null);
     });
   }
@@ -252,11 +258,12 @@ describe('Inline video: fallbacks', () => {
     silent.session.start(silent.target);
     assert.equal(silent.timers[0].ms, INLINE_LOAD_TIMEOUT_MS);
     silent.timers[0].fn();
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(silent.calls.external.length, 1);
 
     const playing = harness();
     playing.session.start(playing.target);
-    playing.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING });
+    playing.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING, vid: YT_ID });
     assert.equal(playing.timers[0].cancelled, true, 'a video that plays has loaded');
   });
 
@@ -275,7 +282,7 @@ describe('Inline video: fallbacks', () => {
     h.session.start(h.target);
     await h.session.backToAudio('user');
     h.session.handle({ type: 'error', code: 150 });
-    h.session.handle({ type: 'time', time: 10, state: YT_STATE.PLAYING });
+    h.session.handle({ type: 'time', time: 10, state: YT_STATE.PLAYING, vid: YT_ID });
     assert.deepEqual([h.calls.external.length, h.calls.shown.length], [0, 0]);
   });
 });
@@ -334,7 +341,7 @@ describe('Inline video: nothing covers YouTube\'s player (its embed terms)', () 
   });
 
   it('the inline stage keeps only YouTube\'s player inside the video frame, the toast in a row below it', () => {
-    assert.match(stageSrc, /<View style=\{styles\.wrap\}>\s*<EmbedWebView[^>]*?[\s\S]*?\/>\s*<\/View>/);
+    assert.match(stageSrc, /<View style=\{\[styles\.wrap, [^\n]*\]\}>\s*<EmbedWebView[^>]*?[\s\S]*?\/>\s*<\/View>/);
     const frameEnd = stageSrc.indexOf('</View>', stageSrc.indexOf('<EmbedWebView'));
     assert.ok(stageSrc.indexOf('styles.noticeRow') > frameEnd, 'the toast row comes after the video frame closes');
     assert.match(stageSrc, /AccessibilityInfo\.announceForAccessibility\(notice\)/);

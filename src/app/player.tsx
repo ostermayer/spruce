@@ -3,7 +3,6 @@ import {
   AccessibilityActionEvent,
   AccessibilityActionInfo,
   ActivityIndicator,
-  Alert,
   AppState,
   FlatList,
   Linking,
@@ -141,7 +140,19 @@ import {
   videoTabStage,
   hudPlacement,
   inlineVisibility,
+  videoFrameSize,
 } from '../engine/playback/playerTabs';
+import { whileCoveringPlayer } from '../engine/playback/inlineCovers';
+import { PineDatabase } from '../engine/storage/database';
+import { YoutubeNoticeCard } from '../components/YoutubeNoticeCard';
+import {
+  isCurrentYoutubeAgreement,
+  markYoutubeNoticeRead,
+  YOUTUBE_NOTICE_VERSION,
+  YOUTUBE_TERMS_INFO_LABEL,
+  YOUTUBE_TERMS_LINKS,
+} from '../engine/playback/youtubeTerms';
+import { alertOverPlayer, useInlineCovered } from '../components/useInlineCover';
 
 const PLAYER_TAB_LABELS: Record<PlayerViewTab, string> = {
   notes: 'Notes',
@@ -1486,7 +1497,38 @@ export default function PlayerScreen() {
   // Note capture awaits the server; navigating after the user left would pop the wrong screen.
   // Also gate ActivityIndicator spinners on focus + active AppState to avoid offscreen 60-120Hz spins.
   const [isFocused, setIsFocused] = useState(true);
-  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
+  const [appState, setAppState] = useState<string>(() => AppState.currentState ?? 'active');
+  const appActive = appState === 'active';
+  // Before the first YouTube video plays inline, the Video tab says it plays through YouTube.
+  const [youtubeNoticeVisible, setYoutubeNoticeVisible] = useState(false);
+  useEffect(() => {
+    PineDatabase.loadYoutubeAgreement()
+      .then((stored) => isCurrentYoutubeAgreement(stored) && markYoutubeNoticeRead())
+      .catch(() => {});
+  }, []);
+  // The terms stay one tap away after the agreement: a dialog (it covers the player) of links.
+  const showYoutubeTerms = useCallback(() => {
+    alertOverPlayer(
+      YOUTUBE_TERMS_INFO_LABEL,
+      'Videos here play in YouTube\'s own player, under these terms and policies.',
+      [
+        ...YOUTUBE_TERMS_LINKS.map((link) => ({
+          text: link.label,
+          onPress: () => {
+            Linking.openURL(link.url).catch(() => {});
+          },
+        })),
+        { text: 'Close', style: 'cancel' as const },
+      ]
+    );
+  }, []);
+  const showYoutubeNotice = useCallback(() => {
+    setViewTab('video');
+    setYoutubeNoticeVisible(true);
+  }, [setViewTab, setYoutubeNoticeVisible]);
+  // The Video tab's stage, measured: YouTube's player and the poster fit it (`videoFrameSize`).
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const videoFrame = useMemo(() => videoFrameSize(stageSize), [stageSize]);
   const isScreenFocusedRef = useRef(false);
   useFocusEffect(
     useCallback(() => {
@@ -1500,7 +1542,7 @@ export default function PlayerScreen() {
   );
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      setAppActive(nextState === 'active');
+      setAppState(nextState);
     });
     return () => sub.remove();
   }, []);
@@ -1608,7 +1650,7 @@ export default function PlayerScreen() {
     const captureInput = buildCaptureInputFromStoreEpisode(episode, podcast);
     // Said before the cost question: Notes need audio its feed still lists.
     if (isArchiveCopyCapture(captureInput)) {
-      Alert.alert(ARCHIVED_COPY_CAPTURE_NOTICE.title, ARCHIVED_COPY_CAPTURE_NOTICE.message);
+      alertOverPlayer(ARCHIVED_COPY_CAPTURE_NOTICE.title, ARCHIVED_COPY_CAPTURE_NOTICE.message);
       return;
     }
     if (!(await confirmNotesCaptureCost(captureInput))) return;
@@ -1632,7 +1674,7 @@ export default function PlayerScreen() {
         pendingCaptureRef.current = captureInput;
         setNotesCreditsVisible(true);
       } else {
-        Alert.alert(
+        alertOverPlayer(
           'Notes & Transcripts',
           err instanceof Error ? err.message : String(err)
         );
@@ -1697,7 +1739,7 @@ export default function PlayerScreen() {
         showHud('Switched to Audio Only');
       }
     } catch (err) {
-      Alert.alert(
+      alertOverPlayer(
         'Stream Switch Error',
         err instanceof Error ? err.message : String(err)
       );
@@ -1725,10 +1767,16 @@ export default function PlayerScreen() {
     hasFeedVideo: hasOppositeVariant,
     onInlineStart: showVideoTab,
     showHud,
+    // A pending launch holds while the player is on screen (a sheet or iOS over it only pauses);
+    // the background question asks only while it is in front.
+    screenShown: isFocused && appState !== 'background',
+    screenActive: isFocused && appActive,
+    fitsInline: videoFrame?.fits ?? true,
+    onYoutubeNoticeNeeded: showYoutubeNotice,
   });
 
   /** A control whose change didn't save says so, instead of looking like the tap did nothing. */
-  const alertControlNotChanged = (title: string) => () => Alert.alert(title, 'Try again.');
+  const alertControlNotChanged = (title: string) => () => alertOverPlayer(title, 'Try again.');
 
   const haptic = () => {
     hapticImpact();
@@ -1781,7 +1829,9 @@ export default function PlayerScreen() {
 
   // The tabs (no Artwork tab: the top-right artwork opens it): a Video tab only with a known video.
   const tabFacts: PlayerTabFacts = {
-    hasVideo: watchVideo.knownVideo !== null,
+    // The notice before a first YouTube video shows in the Video tab, also for a video only a
+    // tap found (the menu knew a Spotify link).
+    hasVideo: watchVideo.knownVideo !== null || youtubeNoticeVisible,
     hasNotes: parsedShowNotes.blocks.length > 0,
     hasChapters: sortedChapters.length > 0,
   };
@@ -1835,9 +1885,11 @@ export default function PlayerScreen() {
       setVideoOpeningEpisodeId((current) => (current === episodeId ? null : current));
     }
   }, [clearTapSeekCombo, videoOpening, episodeId, setViewTab, knownVideoKind, switchMediaVariant, launchWatchVideoAction]);
-  // YouTube's terms: the inline video never plays unseen or under one of the player's sheets. A
-  // sheet or iOS over the app pauses it; another screen pushed over the player hands back to the
-  // podcast, as leaving the player does.
+  // The one gate for an inline YouTube video (YouTube's terms): one of the player's sheets, a
+  // picker, the share sheet, a dialog or iOS over the app pauses it; another screen over the
+  // player, the background or a stage too small for it hands back to the podcast. The session
+  // keeps the last state, so a video a pending tap starts later honours it too.
+  const otherCover = useInlineCovered();
   const sheetOpen =
     artworkViewerVisible ||
     speedSheetVisible ||
@@ -1846,11 +1898,15 @@ export default function PlayerScreen() {
     episodeActionsVisible ||
     zapModalVisible ||
     notesCreditsVisible;
-  const inlineView = inlineVisibility({ focused: isFocused, appActive, sheetOpen });
+  const inlineView = inlineVisibility({
+    focused: isFocused,
+    appState,
+    covered: sheetOpen || otherCover,
+    fits: videoFrame?.fits ?? true,
+  });
   const inlineSession = watchVideo.inlineSession;
   useEffect(() => {
-    if (inlineView === 'hidden') inlineSession.backToAudio('leave').catch(() => {});
-    else inlineSession.setCovered(inlineView === 'covered');
+    inlineSession.setVisibility(inlineView);
   }, [inlineView, inlineSession]);
   // Primitive integer selector: only changes when playback crosses a chapter boundary.
   const liveActiveChapterIdx = usePineStore((s) =>
@@ -2347,8 +2403,9 @@ export default function PlayerScreen() {
       <View
         style={[styles.stageArea, { backgroundColor: DC.notesBg }]}
         onLayout={(e) => {
-          const w = e.nativeEvent.layout.width;
+          const { width: w, height: h } = e.nativeEvent.layout;
           if (w > 0) stageWidthRef.current = w;
+          setStageSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
         }}
       >
         {viewTab === 'notes' ? (
@@ -2432,6 +2489,23 @@ export default function PlayerScreen() {
                 videoId={watchVideo.inline.videoId}
                 startSec={watchVideo.inline.startVideoSec}
                 notice={hudSpot === 'below_video' ? hudMessage : null}
+                frame={videoFrame}
+              />
+            ) : youtubeNoticeVisible ? (
+              <YoutubeNoticeCard
+                accent={playerAccent}
+                frame={videoFrame}
+                onClose={() => setYoutubeNoticeVisible(false)}
+                onWatchOutside={() => {
+                  setYoutubeNoticeVisible(false);
+                  watchVideo.launchWatchVideoOutside().catch(() => {});
+                }}
+                onAgree={() => {
+                  setYoutubeNoticeVisible(false);
+                  markYoutubeNoticeRead();
+                  PineDatabase.saveYoutubeAgreement(YOUTUBE_NOTICE_VERSION).catch(() => {});
+                  watchKnownVideo().catch(() => {});
+                }}
               />
             ) : (
               <VideoPosterStage
@@ -2443,6 +2517,7 @@ export default function PlayerScreen() {
                 accent={playerAccent}
                 sourceLabel={knownVideoKind ? videoSourceLabel(knownVideoKind) : null}
                 busy={switchingVariant || videoOpening}
+                frame={videoFrame}
                 onWatch={() => {
                   markInteractivePress();
                   watchKnownVideo().catch(() => {});
@@ -2452,6 +2527,16 @@ export default function PlayerScreen() {
             {activeChapter ? (
               <Text numberOfLines={1} style={styles.videoChapterLabel}>
                 Chapter {activeChapterIdx + 1}: {activeChapter.title}
+              </Text>
+            ) : null}
+            {knownVideoKind === 'youtube' && videoStage !== 'feed_video' ? (
+              <Text
+                accessibilityRole="link"
+                accessibilityLabel={YOUTUBE_TERMS_INFO_LABEL}
+                onPress={showYoutubeTerms}
+                style={[styles.videoTermsLink, { color: playerAccent }]}
+              >
+                {YOUTUBE_TERMS_INFO_LABEL}
               </Text>
             ) : null}
           </View>
@@ -2635,7 +2720,7 @@ export default function PlayerScreen() {
                         queueIds: queueEpisodeIds,
                         keepQueueEdits: true,
                       }).catch((err) =>
-                        Alert.alert(
+                        alertOverPlayer(
                           'Playback Error',
                           err instanceof Error ? err.message : String(err)
                         )
@@ -2977,7 +3062,7 @@ export default function PlayerScreen() {
             onPress={() => {
               haptic();
               togglePlayPause().catch((err) =>
-                Alert.alert(
+                alertOverPlayer(
                   'Playback Error',
                   err instanceof Error ? err.message : String(err)
                 )
@@ -3268,7 +3353,7 @@ export default function PlayerScreen() {
               <TouchableOpacity
                 accessibilityRole="button"
                 onPress={() =>
-                  Alert.alert(
+                  alertOverPlayer(
                     'Audio Output',
                     'Use your Android system media output switcher in Quick Settings to cast or route to Bluetooth devices.'
                   )
@@ -3364,13 +3449,16 @@ export default function PlayerScreen() {
             icon: 'share-outline',
             onPress: () => {
               const posMs = usePineStore.getState().playback.positionMs;
-              Share.share({
-                title: episode.title,
-                message: appendShareUrl(
-                  `Listening to "${episode.title}" (${podcast?.title ?? ''}) at ${formatTimeMs(posMs)}`,
-                  shareableEpisodeUrl(episode, podcast)
-                ),
-              }).catch(() => {});
+              // The share sheet covers the player: an inline video pauses until it closes.
+              whileCoveringPlayer(() =>
+                Share.share({
+                  title: episode.title,
+                  message: appendShareUrl(
+                    `Listening to "${episode.title}" (${podcast?.title ?? ''}) at ${formatTimeMs(posMs)}`,
+                    shareableEpisodeUrl(episode, podcast)
+                  ),
+                })
+              ).catch(() => {});
             },
           },
           {
@@ -3415,7 +3503,7 @@ export default function PlayerScreen() {
                 if (!isPlayIntentCurrent(intent) || live.currentEpisodeId !== episode.id) return;
                 await playNextEpisode();
               } catch (err) {
-                Alert.alert(
+                alertOverPlayer(
                   'Playback Error',
                   err instanceof Error ? err.message : String(err)
                 );
@@ -3741,7 +3829,15 @@ const styles = StyleSheet.create({
   videoContainer: {
     flex: 1,
     justifyContent: 'center',
+    alignItems: 'center',
     paddingHorizontal: 12,
+    // Nothing in the Video tab ever spills over the pills or the controls (`videoFrameSize`).
+    overflow: 'hidden',
+  },
+  videoTermsLink: {
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 6,
   },
   videoChapterLabel: {
     color: DC.text,

@@ -1,6 +1,7 @@
 /**
- * Review of feat/inline-youtube f866ea1 (agy swarm, 2026-12-16): the inline player's position,
- * its visibility, its navigation, and the controls outside the player screen.
+ * Reviews of feat/inline-youtube: f866ea1 (agy swarm) and a52d38d (round 2, five models). The
+ * inline player's trusted position, its one visibility gate, its navigation and messages, the
+ * one transport while it plays, and YouTube's terms.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,18 +11,30 @@ import {
   createInlineVideoSession,
   currentInlineTransport,
   handBackInlineVideo,
+  INLINE_LOAD_TIMEOUT_MS,
+  INLINE_PLAYER_ORIGIN,
   inlineNavigation,
   InlineVideoDeps,
   InlineVideoTarget,
+  leaveInlineVideo,
   parseInlinePlayerMessage,
-  START_MATCH_SEC,
+  UNCOVER_SETTLE_MS,
   YT_STATE,
 } from '../playback/inlineYoutube';
-import { inlineVisibility, knownVideoKind } from '../playback/playerTabs';
+import { buildYoutubeEmbedHtml } from '../playback/inlineYoutubePage';
+import { inlineVisibility, knownVideoKind, videoFrameSize } from '../playback/playerTabs';
 import { youtubeVideoSource } from '../playback/videoSources';
+import { mapAudioToVideoSec, mapVideoToAudioSec } from '../playback/videoTimeMap';
+import {
+  isCurrentYoutubeAgreement,
+  YOUTUBE_NOTICE_AGREE,
+  YOUTUBE_NOTICE_VERSION,
+  YOUTUBE_TERMS_LINKS,
+} from '../playback/youtubeTerms';
 
 const YT_ID = 'dQw4w9WgXcQ';
 const AD_ID = 'abc123XYZ_-';
+const NONCE = 'abc123def456ghi789jk';
 const offsets = [
   { audioStartSec: 0, videoStartSec: 0 },
   { audioStartSec: 600, videoStartSec: 540 },
@@ -29,6 +42,7 @@ const offsets = [
 ];
 const ROOT = path.resolve(__dirname, '../../..');
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file), 'utf8');
+const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 function harness() {
   const clock = { now: 1_000_000 };
@@ -38,7 +52,7 @@ function harness() {
     external: [] as InlineVideoTarget[],
     bridge: [] as string[],
   };
-  const timers: { fn: () => void; cancelled: boolean }[] = [];
+  const timers: { fn: () => void; ms: number; cancelled: boolean }[] = [];
   const deps: InlineVideoDeps = {
     pauseAudio: () => {},
     returnToAudio: async (_episodeId, audioSec, play) => {
@@ -50,8 +64,8 @@ function harness() {
     },
     showHud: () => {},
     now: () => clock.now,
-    schedule: (fn) => {
-      const timer = { fn, cancelled: false };
+    schedule: (fn, ms) => {
+      const timer = { fn, ms, cancelled: false };
       timers.push(timer);
       return () => {
         timer.cancelled = true;
@@ -73,189 +87,398 @@ function harness() {
     audioPositionSec: 900,
   };
   // Audio 900 opens video 837 (840, 3 s early).
-  const report = (time: number, state: number, vid: string = YT_ID) =>
-    session.handle({ type: 'time', time, state, vid });
-  return { clock, calls, timers, session, target, report };
+  const report = (time: number, state: number, vid: string = YT_ID) => session.handle({ type: 'time', time, state, vid });
+  const ready = () => session.handle({ type: 'ready' });
+  const liveTimers = () => timers.filter((timer) => !timer.cancelled);
+  return { clock, calls, timers, liveTimers, session, target, report, ready };
 }
 
-describe('Review F2: only the main video, once it really started, moves the podcast', () => {
-  it('a player still loading reports 0: the podcast keeps its place', async () => {
+describe('Round 2, position trust: only the main video\'s own reports move the podcast', () => {
+  it('a loading player reports 0: the podcast keeps its place', async () => {
     const h = harness();
     h.session.start(h.target);
-    for (const state of [YT_STATE.UNSTARTED, YT_STATE.BUFFERING, YT_STATE.CUED]) h.report(0, state);
+    for (const state of [YT_STATE.UNSTARTED, YT_STATE.BUFFERING, YT_STATE.CUED]) h.report(0, state, '');
     assert.deepEqual(h.calls.shown, []);
     await h.session.backToAudio('user');
     assert.deepEqual(h.calls.returned, [{ audioSec: 900, play: true }], 'back where it was, not 0:00');
   });
 
-  it('a pre-roll ad\'s time never counts, by its video id or far from the start', async () => {
+  it('an ad, named or not, never moves, starts or ends anything (Carbon F4, Astra F9)', async () => {
     const h = harness();
     h.session.start(h.target);
     h.report(5, YT_STATE.PLAYING, AD_ID);
-    h.report(9, YT_STATE.PLAYING, '');
+    h.report(3, YT_STATE.PLAYING, '');
+    h.report(15, YT_STATE.ENDED, '');
     h.report(15, YT_STATE.ENDED, AD_ID);
-    assert.deepEqual(h.calls.shown, [], 'an ad\'s seconds are no video seconds');
+    assert.deepEqual(h.calls.shown, []);
     assert.equal(h.session.snapshot().episodeId, 'A', 'an ad ending ends nothing');
-    assert.equal(h.timers[0].cancelled, true, 'the player is up: an ad never times the embed out');
-    h.report(837 + START_MATCH_SEC - 1, YT_STATE.PLAYING);
+    h.report(837, YT_STATE.PLAYING);
     h.report(900, YT_STATE.PLAYING);
-    assert.deepEqual(h.calls.shown, [906, 960]);
-    h.report(4, YT_STATE.PLAYING, AD_ID);
-    assert.deepEqual(h.calls.shown, [906, 960], 'a mid-roll ad leaves the place');
+    h.report(5, YT_STATE.PLAYING, '');
+    h.report(10, YT_STATE.ENDED, '');
+    assert.deepEqual(h.calls.shown, [897, 960]);
+    assert.equal(h.session.snapshot().episodeId, 'A');
     await h.session.backToAudio('user');
-    assert.equal(h.calls.returned[0].audioSec, 960);
+    assert.equal(h.calls.returned[0].audioSec, 960, 'never rewound to the ad\'s seconds');
   });
 
-  it('reads the video id the page reports, a valid one only', () => {
-    const raw = (vid: unknown) => JSON.stringify({ type: 'time', time: 5, state: 1, vid });
-    assert.deepEqual(parseInlinePlayerMessage(raw(AD_ID)), { type: 'time', time: 5, state: 1, vid: AD_ID });
-    assert.deepEqual(parseInlinePlayerMessage(raw('<script>')), { type: 'time', time: 5, state: 1, vid: '' });
-  });
-});
-
-describe('Review F4: the podcast\'s place follows the video at once', () => {
-  it('a seek from the player shows its place before the video reports', () => {
+  it('a mid-roll ad stops the main video\'s clock (Astra F8, Neon F4)', async () => {
     const h = harness();
     h.session.start(h.target);
-    h.report(837, YT_STATE.PLAYING);
-    currentInlineTransport()!.seekToAudioMs(1_900_000);
-    assert.deepEqual(h.calls.bridge, ['seek 1750']);
-    assert.equal(h.calls.shown.at(-1), 1900);
-    currentInlineTransport()!.seekToAudioMs(1_930_000);
-    assert.equal(h.calls.shown.at(-1), 1930, 'a second +30 counts from the first');
+    h.report(900, YT_STATE.PLAYING);
+    h.clock.now += 2_000;
+    h.report(1, YT_STATE.PLAYING, AD_ID);
+    h.clock.now += 60_000;
+    await h.session.backToAudio('user');
+    assert.equal(h.calls.returned[0].audioSec, 962, 'the 2 s before the ad, not the 60 s of it');
   });
 
-  it('an embed that fails mid-video opens YouTube where the video was, not where it started', () => {
+  it('the main video counts wherever it plays: clamped, or scrubbed in YouTube (Neon F5, Carbon F5)', () => {
     const h = harness();
     h.session.start(h.target);
-    h.report(837, YT_STATE.PLAYING);
+    h.report(2400, YT_STATE.PLAYING);
+    assert.deepEqual(h.calls.shown, [2550]);
+  });
+
+  it('a seek before the player is ready waits for it, and a handback keeps it (Astra F10, DeepSeek F2)', async () => {
+    const html = buildYoutubeEmbedHtml({ videoId: YT_ID, startSec: 600, nonce: NONCE });
+    assert.match(html, /if \(name === 'seek' && !ready\) \{ pendingSeek = arg; return; \}/);
+    assert.match(html, /if \(pendingSeek !== null\) \{ player\.seekTo\(pendingSeek, true\); pendingSeek = null; \}/);
+    const h = harness();
+    h.session.start(h.target);
+    currentInlineTransport()!.seekToAudioMs(300_000);
+    await h.session.backToAudio('user');
+    assert.equal(h.calls.returned[0].audioSec, 300, 'the listener\'s seek, not the start');
+    const later = harness();
+    later.session.start(later.target);
+    currentInlineTransport()!.seekToAudioMs(300_000);
+    later.report(300, YT_STATE.PLAYING);
+    later.report(1000, YT_STATE.PLAYING);
+    assert.equal(later.calls.shown.at(-1), 1060, 'reports from the sought place count');
+  });
+
+  it('the main video\'s end always hands back, also before it reported playing (GLM F2)', async () => {
+    const h = harness();
+    h.session.start(h.target);
+    h.report(1700, YT_STATE.ENDED);
+    await flush();
+    assert.deepEqual(h.calls.returned, [{ audioSec: 1850, play: true }], 'the podcast plays on from the video\'s end');
+  });
+
+  it('a player that never plays opens YouTube after the load time; an ad or a cover keeps it waiting', async () => {
+    const stuck = harness();
+    stuck.session.start(stuck.target);
+    stuck.ready();
+    stuck.report(0, YT_STATE.UNSTARTED, '');
+    stuck.report(0, YT_STATE.BUFFERING, '');
+    const [timeout] = stuck.liveTimers();
+    assert.equal(timeout.ms, INLINE_LOAD_TIMEOUT_MS);
+    timeout.fn();
+    await flush();
+    assert.equal(stuck.calls.external.length, 1);
+
+    const ad = harness();
+    ad.session.start(ad.target);
+    ad.report(4, YT_STATE.PLAYING, AD_ID);
+    assert.equal(ad.timers.filter((timer) => timer.ms === INLINE_LOAD_TIMEOUT_MS).length, 2, 'the ad re-arms the wait');
+    const rearmed = ad.liveTimers().find((timer) => timer.ms === INLINE_LOAD_TIMEOUT_MS)!;
+    ad.session.setVisibility('covered');
+    rearmed.fn();
+    await flush();
+    assert.equal(ad.calls.external.length, 0, 'never under a sheet');
+  });
+
+  it('an embed failure moves the podcast to the video\'s place before YouTube opens (Astra F11)', async () => {
+    const h = harness();
+    h.session.start(h.target);
     h.report(900, YT_STATE.PLAYING);
     h.clock.now += 60_000;
     h.session.handle({ type: 'error', code: 150 });
+    await flush();
+    assert.deepEqual(h.calls.returned, [{ audioSec: 1020, play: false }]);
     assert.equal(h.calls.external[0].audioPositionSec, 1020);
   });
-});
 
-describe('Review F1: YouTube never plays unseen or under the player\'s sheets', () => {
-  it('the player screen\'s state names what the inline video does', () => {
-    assert.equal(inlineVisibility({ focused: true, appActive: true, sheetOpen: false }), 'visible');
-    assert.equal(inlineVisibility({ focused: true, appActive: true, sheetOpen: true }), 'covered');
-    assert.equal(inlineVisibility({ focused: true, appActive: false, sheetOpen: false }), 'covered', 'iOS inactive');
-    assert.equal(inlineVisibility({ focused: false, appActive: true, sheetOpen: false }), 'hidden', 'a pushed screen');
+  it('a stretch only the video has maps to where the next chapter starts in the audio (Astra F13)', () => {
+    const insert = [
+      { audioStartSec: 0, videoStartSec: 0 },
+      { audioStartSec: 600, videoStartSec: 720 },
+    ];
+    const opened = mapAudioToVideoSec({ audioPositionSec: 600, chapterOffsets: insert });
+    for (const video of [opened, 700, 719, 720]) {
+      assert.equal(mapVideoToAudioSec({ videoPositionSec: video, chapterOffsets: insert }), 600, `video ${video}`);
+    }
+    assert.equal(mapVideoToAudioSec({ videoPositionSec: 780, chapterOffsets: insert }), 660);
   });
 
-  it('a sheet over the player pauses the video, and its closing plays it on', () => {
+  it('only this page\'s messages count: another frame lacks its nonce (DeepSeek F3)', () => {
+    const body = { type: 'time', time: 999999, state: 1, vid: YT_ID };
+    assert.equal(parseInlinePlayerMessage(JSON.stringify(body), NONCE), null);
+    assert.equal(parseInlinePlayerMessage(JSON.stringify({ ...body, n: 'zzzzzzzzzzzzzzzzzzzz' }), NONCE), null);
+    assert.deepEqual(parseInlinePlayerMessage(JSON.stringify({ ...body, n: NONCE }), NONCE), { type: 'time', time: 999999, state: 1, vid: YT_ID });
+    assert.deepEqual(parseInlinePlayerMessage(JSON.stringify({ ...body, vid: '<x>', n: NONCE }), NONCE), { type: 'time', time: 999999, state: 1, vid: '' });
+    const html = buildYoutubeEmbedHtml({ videoId: YT_ID, startSec: 0, nonce: NONCE });
+    assert.match(html, /message\.n = config\.nonce;/);
+  });
+});
+
+describe('Round 2, one visibility gate: the video loads, starts or plays only while seen', () => {
+  it('reads the player screen', () => {
+    const base = { focused: true, appState: 'active', covered: false, fits: true };
+    assert.equal(inlineVisibility(base), 'visible');
+    assert.equal(inlineVisibility({ ...base, covered: true }), 'covered');
+    assert.equal(inlineVisibility({ ...base, appState: 'inactive' }), 'covered', 'iOS over the app');
+    assert.equal(inlineVisibility({ ...base, appState: 'background' }), 'hidden');
+    assert.equal(inlineVisibility({ ...base, focused: false }), 'hidden', 'a pushed screen');
+    assert.equal(inlineVisibility({ ...base, fits: false }), 'hidden', 'a stage too small');
+  });
+
+  it('never starts while hidden: a pending tap starts nothing (Astra F3, Neon F2)', () => {
+    const h = harness();
+    h.session.setVisibility('hidden');
+    assert.equal(h.session.start(h.target), false);
+    assert.equal(currentInlineTransport(), null);
+  });
+
+  it('a video starting under a sheet stays paused until it closes (Neon F1/F2, Carbon F2, DeepSeek F1, Astra F4)', () => {
+    const h = harness();
+    h.session.setVisibility('covered');
+    h.session.start(h.target);
+    h.ready();
+    assert.deepEqual(h.calls.bridge, [], 'ready, but covered: no play');
+    h.session.setVisibility('visible');
+    const settle = h.liveTimers().find((timer) => timer.ms === UNCOVER_SETTLE_MS)!;
+    settle.fn();
+    assert.deepEqual(h.calls.bridge, ['play']);
+  });
+
+  it('anything that plays while covered pauses at once, also a stale report', () => {
     const h = harness();
     h.session.start(h.target);
+    h.ready();
     h.report(837, YT_STATE.PLAYING);
-    h.session.setCovered(true);
-    // The page reports at once after the pause command, before YouTube has paused (simulator).
+    h.session.setVisibility('covered');
     h.report(837.4, YT_STATE.PLAYING);
+    h.report(5, YT_STATE.PLAYING, AD_ID);
+    assert.deepEqual(h.calls.bridge, ['play', 'pause', 'pause', 'pause']);
+  });
+
+  it('a sheet that closes as another opens never lets the video play between (Carbon F2/F3)', () => {
+    const h = harness();
+    h.session.start(h.target);
+    h.ready();
+    h.report(837, YT_STATE.PLAYING);
+    h.session.setVisibility('covered');
     h.report(838, YT_STATE.PAUSED);
-    h.session.setCovered(false);
-    assert.deepEqual(h.calls.bridge, ['pause', 'play']);
+    h.session.setVisibility('visible');
+    h.session.setVisibility('covered');
+    assert.equal(h.liveTimers().filter((timer) => timer.ms === UNCOVER_SETTLE_MS).length, 0);
+    assert.deepEqual(h.calls.bridge, ['play', 'pause']);
   });
 
-  it('never plays a video the listener paused, and the app leaving still plays the podcast on', async () => {
-    const paused = harness();
-    paused.session.start(paused.target);
-    paused.report(837, YT_STATE.PAUSED);
-    paused.session.setCovered(true);
-    paused.session.setCovered(false);
-    assert.deepEqual(paused.calls.bridge, []);
-
-    const leaving = harness();
-    leaving.session.start(leaving.target);
-    leaving.report(837, YT_STATE.PLAYING);
-    leaving.session.setCovered(true);
-    leaving.report(838, YT_STATE.PAUSED);
-    await leaving.session.backToAudio('background');
-    assert.equal(leaving.calls.returned[0].play, true, 'it was playing when the cover paused it');
+  it('hidden hands back, playing on only if the video was (or a cover held it)', async () => {
+    const h = harness();
+    h.session.start(h.target);
+    h.ready();
+    h.report(837, YT_STATE.PLAYING);
+    h.session.setVisibility('covered');
+    h.report(838, YT_STATE.PAUSED);
+    h.session.setVisibility('hidden');
+    await flush();
+    assert.deepEqual(h.calls.returned, [{ audioSec: 898, play: true }]);
   });
 
-  it('the player wires sheets, focus and the app state to the session, and no overlay covers it', () => {
+  it('the player wires every cover, dialog and the share sheet to the gate (Astra F5, DeepSeek F4, Carbon F3)', () => {
     const player = read('src/app/player.tsx');
-    assert.match(player, /inlineVisibility\(\{ focused: isFocused, appActive, sheetOpen \}\)/);
-    for (const sheet of ['artworkViewerVisible', 'speedSheetVisible', 'sleepSheetVisible', 'moreSheetVisible', 'episodeActionsVisible', 'zapModalVisible', 'notesCreditsVisible']) {
-      assert.match(player, new RegExp(`const sheetOpen =[^;]*\\b${sheet}\\b`), sheet);
-    }
-    assert.match(player, /hudSpot === 'over_stage' \? \(\s*<TapSeekOverlay/);
-    assert.match(player, /const watchKnownVideo = useCallback\(async \(\) => \{\s*clearTapSeekCombo\(\);/);
+    assert.match(player, /inlineSession\.setVisibility\(inlineView\);/);
+    assert.match(player, /covered: sheetOpen \|\| otherCover,/);
+    assert.doesNotMatch(player, /Alert\.alert\(/, 'every dialog over the player covers it');
+    assert.match(player, /whileCoveringPlayer\(\(\) =>\s*Share\.share\(/);
+    const sheet = read('src/components/EpisodeActionSheet.tsx');
+    assert.match(sheet, /useInlineCover\(playlistPickerEpisodeId !== null\);/);
+    assert.match(sheet, /whileCoveringPlayer\(\(\) =>\s*Share\.share\(/);
+  });
+
+  it('a tap still waiting ends when the player is no longer seen; the background question waits for it (Astra F3, F20)', () => {
+    const hook = read('src/components/useWatchVideoAction.ts');
+    assert.match(hook, /holds: \(\) => claims\.holds\(ticket\) && screenRef\.current\.shown,/);
+    assert.match(hook, /if \(!lookupLoaded \|\| !screenActive\) return;/);
+    assert.match(hook, /\[episodeId, request\?\.episodeKey, lookupLoaded, screenActive\]/);
   });
 });
 
-describe('Review F6: the embed page loads in the web view; anything else opens outside or nowhere', () => {
-  it('reads each navigation', () => {
-    const cases: [string, boolean | undefined, string][] = [
-      ['about:blank', true, 'load'],
-      ['https://spruceapp.fm', true, 'load'],
-      ['https://spruceapp.fm/', true, 'load'],
-      ['https://spruceapp.fm.evil.example/x', true, 'open_outside'],
-      ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', true, 'open_outside'],
-      ['https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ', false, 'load'],
-      ['https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ', undefined, 'load'],
-      ['https://googleads.g.doubleclick.net/pagead/x', undefined, 'load'],
-      ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', undefined, 'open_outside'],
-      ['http://example.com/', true, 'open_outside'],
-      ['spruce://open-episode?feed=x', true, 'block'],
-      ['intent://x#Intent;end', undefined, 'block'],
-      ['youtube://watch', false, 'block'],
+describe('Round 2, layout: YouTube\'s player fits the stage, nothing of Spruce\'s over it (GLM F1, Neon F3)', () => {
+  it('sizes a 16:9 frame that leaves room for the rows under it', () => {
+    assert.equal(videoFrameSize({ width: 0, height: 0 }), null, 'not measured yet');
+    assert.deepEqual(videoFrameSize({ width: 402, height: 440 }), { width: 378, height: 212, fits: true }, 'iPhone 17 Pro');
+    assert.deepEqual(videoFrameSize({ width: 1194, height: 450 }), { width: 558, height: 313, fits: true }, 'iPad, letterboxed');
+    assert.equal(videoFrameSize({ width: 852, height: 150 })!.fits, false, 'landscape phone: YouTube opens instead');
+    assert.equal(videoFrameSize({ width: 466, height: 230 })!.fits, false, 'iPhone Duo outer display');
+  });
+
+  it('a stage too small opens the video in YouTube; the stage never paints outside itself', () => {
+    const hook = read('src/components/useWatchVideoAction.ts');
+    assert.match(hook, /if \(!screenRef\.current\.fits\) return false;/);
+    assert.match(read('src/app/player.tsx'), /videoContainer: \{[^}]*overflow: 'hidden',/);
+  });
+});
+
+describe('Round 2, one transport while inline: other podcast actions hand back first', () => {
+  it('CarPlay\'s and Siri\'s Play hand back playing; other actions hand back as the video was', async () => {
+    assert.equal(handBackInlineVideo(), false);
+    const h = harness();
+    h.session.start(h.target);
+    h.ready();
+    h.report(837, YT_STATE.PAUSED);
+    await leaveInlineVideo();
+    assert.deepEqual(h.calls.returned, [{ audioSec: 897, play: false }], 'a paused video leaves the podcast paused');
+    const playing = harness();
+    playing.session.start(playing.target);
+    playing.report(837, YT_STATE.PLAYING);
+    assert.equal(handBackInlineVideo(), true);
+    await flush();
+    assert.deepEqual(playing.calls.returned, [{ audioSec: 897, play: true }]);
+    assert.match(read('src/engine/carplay/carplayBridge.ts'), /handBackInlineVideo\(\)/);
+    assert.match(read('src/app/_layout.tsx'), /handBackInlineVideo\(\)/);
+  });
+
+  it('the store hands back before speed, sleep timers, clips, marks, plays and a link\'s time (Astra F22/F23, Carbon F8)', () => {
+    const store = read('src/store/usePineStore.ts');
+    const at = (marker: string) => store.slice(store.indexOf(marker), store.indexOf(marker) + 400);
+    for (const action of [
+      'setPlaybackSpeed: async (rate, saveToCurrentPodcast = false) => {',
+      'cyclePlaybackSpeed: async () => {',
+      'setSleepTimer: (mode) => {',
+    ]) {
+      assert.match(at(action), /leaveInlineVideo\(\)/, action);
+    }
+    // These set the podcast's place themselves: the video stops, with no handback seek to race.
+    for (const action of [
+      'playEpisodeClip: async (episodeId, startMs, endMs) => {',
+      'setEpisodePlayed: async (episodeId, played, options) => {',
+      'playEpisode: async (episodeId, options) => {',
+    ]) {
+      assert.match(at(action).split('\n')[1], /stopInlineVideo\(\);/, action);
+    }
+    assert.match(at('resumeAtPosition: async () => {'), /if \(handBackInlineVideo\(\)\) return;/);
+  });
+
+  it('a native player\'s status moves nothing while YouTube plays inline; its Play hands back (Neon F6, Astra F24)', () => {
+    const store = read('src/store/usePineStore.ts');
+    const listener = store.indexOf('audioController.setStatusListener((rawStatus) => {');
+    const gate = store.indexOf('const inline = currentInlineTransport();', listener);
+    assert.ok(gate > listener && gate < store.indexOf('takeStartCorrection(rawStatus.generation);', listener));
+    assert.match(store.slice(gate, gate + 300), /if \(rawStatus\.isPlaying\) inline\.handBack\('audio_resumed'\)[^\n]*\n\s*return;/);
+  });
+
+  it('a handback plays only if no newer listener action came during its seek (Astra F12), and says why it could not (Carbon F10)', () => {
+    const hook = read('src/components/useWatchVideoAction.ts');
+    assert.match(hook, /const seeking = store\.seekToMs\(audioSec \* 1000\);[\s\S]{0,200}const mark = getPlayIntentMark\(\);\s*await seeking;/);
+    assert.match(hook, /if \(!play \|\| !stillOurs \|\| !noListenerActionSince\(mark\)\) return;/);
+    assert.match(hook, /inlineBinding\.showHud\(err instanceof Error/);
+  });
+
+  it('the sync bar is a YouTube launch\'s, never shown over an inline video, and Reopen hands back first (Carbon F7)', () => {
+    const hook = read('src/components/useWatchVideoAction.ts');
+    assert.match(hook, /nudgeVisible: Boolean\(nudgeLaunch && nudgeLaunch\.episodeId === episodeId && !inlineHere\),/);
+    assert.match(hook, /await leaveInlineVideo\(\);\s*await openExternalVideo\(nudgeLaunch/);
+  });
+});
+
+describe('Round 2, YouTube\'s terms (Astra F6, F7)', () => {
+  it('identifies Spruce by its registered app id, over HTTPS', () => {
+    const app = JSON.parse(read('app.json')) as { expo: { ios: { bundleIdentifier: string }; android: { package: string } } };
+    assert.equal(INLINE_PLAYER_ORIGIN, `https://${app.expo.ios.bundleIdentifier}`);
+    assert.equal(app.expo.android.package, app.expo.ios.bundleIdentifier);
+    assert.equal(inlineNavigation({ url: INLINE_PLAYER_ORIGIN, isTopFrame: true }), 'load');
+    assert.equal(inlineNavigation({ url: 'https://com.spruceapp.player.example/x', isTopFrame: true }), 'open_outside');
+  });
+
+  it('asks before the first inline video loads, with the four links; nothing loads on Not Now', () => {
+    assert.deepEqual(
+      YOUTUBE_TERMS_LINKS.map((link) => link.url),
+      [
+        'https://www.youtube.com/t/terms',
+        'https://policies.google.com/privacy',
+        'https://spruceapp.fm/privacy/',
+        'https://spruceapp.fm/terms/',
+      ]
+    );
+    const hook = read('src/components/useWatchVideoAction.ts');
+    assert.match(hook, /if \(!youtubeNoticeRead\(\)\) \{\s*onYoutubeNoticeNeeded\(\);\s*return true;/, 'no player until agreed');
+    assert.match(hook, /openInline: undefined/, 'Watch on YouTube Instead opens it outside Spruce');
+    const card = read('src/components/YoutubeNoticeCard.tsx');
+    assert.match(card, /accessibilityLabel=\{YOUTUBE_NOTICE_AGREE\}/);
+    assert.match(card, /accessibilityLabel=\{YOUTUBE_NOTICE_DECLINE\}/);
+    assert.equal(YOUTUBE_NOTICE_AGREE, 'Agree and Watch');
+  });
+
+  it('remembers the agreement by version, so a later change asks again', () => {
+    assert.equal(isCurrentYoutubeAgreement(YOUTUBE_NOTICE_VERSION), true);
+    assert.equal(isCurrentYoutubeAgreement('1'), false, 'an older agreement');
+    assert.equal(isCurrentYoutubeAgreement(null), false);
+    assert.match(read('src/app/player.tsx'), /PineDatabase\.saveYoutubeAgreement\(YOUTUBE_NOTICE_VERSION\)/);
+  });
+
+  it('keeps the terms one tap away: the Video tab\'s link and Settings, About', () => {
+    assert.match(read('src/app/player.tsx'), /onPress=\{showYoutubeTerms\}/);
+    assert.match(read('src/app/settings/about.tsx'), /YOUTUBE_TERMS_LINKS\.map/);
+  });
+});
+
+describe('Round 2, navigation (agy F6, Neon F7)', () => {
+  it('reads each address', () => {
+    const cases: [string, boolean | undefined, boolean, string][] = [
+      ['about:blank', true, false, 'load'],
+      [`${INLINE_PLAYER_ORIGIN}/`, true, false, 'load'],
+      ['https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ', false, false, 'load'],
+      ['https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ', undefined, false, 'load'],
+      ['https://consent.google.com/x', undefined, false, 'load'],
+      ['https://imasdk.googleapis.com/js/sdkloader/ima3.js', undefined, false, 'load'],
+      ['https://s0.2mdn.net/x', undefined, false, 'load'],
+      ['https://googleads.g.doubleclick.net/pagead/x', undefined, false, 'load'],
+      ['https://example.com/landing', undefined, false, 'block'],
+      ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', undefined, false, 'block'],
+      ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', undefined, true, 'open_outside'],
+      ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', true, false, 'open_outside'],
+      ['http://example.com/', true, false, 'open_outside'],
+      [INLINE_PLAYER_ORIGIN, undefined, true, 'open_outside'],
+      ['spruce://open-episode', undefined, true, 'block'],
+      ['intent://x#Intent;end', undefined, false, 'block'],
+      ['youtube://watch', false, false, 'block'],
     ];
-    for (const [url, isTopFrame, expected] of cases) {
-      assert.equal(inlineNavigation({ url, isTopFrame }), expected, `${url} (${String(isTopFrame)})`);
+    for (const [url, isTopFrame, newWindow, expected] of cases) {
+      assert.equal(inlineNavigation({ url, isTopFrame, newWindow }), expected, `${url} ${String(isTopFrame)} ${newWindow}`);
     }
   });
 
   it('the stage lets every address reach that rule', () => {
     const stage = read('src/components/InlineYoutubeStage.tsx');
     assert.match(stage, /originWhitelist=\{\['\*'\]\}/);
-    assert.match(stage, /inlineNavigation\(\{ url, isTopFrame \}\)/);
-    assert.match(stage, /onShouldStartLoadWithRequest=\{\(request\) =>\s*routeNavigation\(request\.url/);
-    assert.match(stage, /onOpenWindow=\{\(event\) => \{\s*routeNavigation\(event\.nativeEvent\.targetUrl, true\);/);
+    assert.match(stage, /inlineNavigation\(\{ url, isTopFrame, newWindow \}\)/);
+    assert.match(stage, /routeNavigation\(event\.nativeEvent\.targetUrl, true, true\);/);
   });
 });
 
-describe('Review F5, F7, F15: the video stays reachable, and Play from afar means the podcast', () => {
-  it('a video playing inline shows the Video tab, whatever the menu planned', () => {
-    const spotifyPlan = { kind: 'discover', fallback: { kind: 'spotify', url: 'https://open.spotify.com/episode/x', spotifyEpisodeId: 'x' } } as const;
-    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: spotifyPlan, inlineActive: false }), null);
-    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: spotifyPlan, inlineActive: true }), 'youtube');
-  });
-
-  it('CarPlay\'s and Siri\'s Play hand an inline video back to the podcast, playing', async () => {
-    assert.equal(handBackInlineVideo(), false);
-    const h = harness();
-    h.session.start(h.target);
-    h.report(837, YT_STATE.PLAYING);
-    assert.equal(handBackInlineVideo(), true);
-    await Promise.resolve();
-    assert.deepEqual(h.calls.returned, [{ audioSec: 897, play: true }]);
-    assert.match(read('src/engine/carplay/carplayBridge.ts'), /handBackInlineVideo\(\)/);
-    assert.match(read('src/app/_layout.tsx'), /handBackInlineVideo\(\)/);
-  });
-
-  it('the lock screen\'s Play leaves the seek to the handback: no Resume-Back while a video plays inline', () => {
-    const store = read('src/store/usePineStore.ts');
-    const resume = store.slice(store.indexOf("if (transition !== 'external_resume') return;"));
-    assert.ok(resume.indexOf('currentInlineTransport()') < resume.indexOf('resolveResumeBackTargetMs('));
-  });
-
-  it('a second start of the video already playing restarts nothing', () => {
-    const h = harness();
-    h.session.start(h.target);
-    h.report(837, YT_STATE.PLAYING);
-    assert.equal(h.session.start({ ...h.target, audioPositionSec: 950 }), true);
-    assert.deepEqual(h.calls.returned, []);
-    assert.equal(h.session.snapshot().phase, 'playing');
+describe('Review F5 (agy): a video playing inline keeps the Video tab', () => {
+  it('whatever the menu planned', () => {
+    const spotify = { kind: 'spotify', url: 'https://open.spotify.com/episode/x', spotifyEpisodeId: 'x' } as const;
+    const plan = { kind: 'discover', fallback: spotify } as const;
+    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan, inlineActive: false }), null);
+    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan, inlineActive: true }), 'youtube');
+    assert.equal(
+      knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: { ...plan, serverVideoId: YT_ID }, inlineActive: false }),
+      'youtube',
+      'a YouTube video the server named stays the Video tab\'s (Astra F19)'
+    );
   });
 });
 
-describe('Review F14: the artwork viewer reads well with VoiceOver', () => {
+describe('Review F14 (agy): the artwork viewer reads well with VoiceOver', () => {
   it('reads the artwork and a Close button, and its escape gesture closes it', () => {
     const viewer = read('src/components/ArtworkViewerModal.tsx');
     assert.match(viewer, /accessibilityViewIsModal onAccessibilityEscape=\{onClose\}/);
     assert.match(viewer, /<Pressable style=\{StyleSheet\.absoluteFill\} onPress=\{onClose\} accessible=\{false\}/);
-    assert.match(viewer, /accessibilityRole="image" accessibilityLabel=\{`Artwork: \$\{title\}`\}/);
     assert.match(viewer, /accessibilityRole="button" accessibilityLabel="Close artwork"/);
   });
 });

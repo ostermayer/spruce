@@ -64,6 +64,8 @@ const SHOW_VIDEO_OFFSETS_KEY = 'video_show_offsets_v1';
 // v2: answers stored before the shared notes rule (2026-12-16) may name a show's promo.
 const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v2';
 const LEGACY_VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
+/** The version of the YouTube terms the listener agreed to (`YoutubeNoticeCard`). */
+const YOUTUBE_NOTICE_KEY = 'youtube_notice_agreement';
 const LOG_PRUNE_BATCH_SIZE = 25;
 
 export interface V4vCheckCache {
@@ -1997,6 +1999,22 @@ export const PineDatabase = {
         DIRECTORY_IDENTITIES_KEY,
         JSON.stringify(identities),
       ]);
+    });
+  },
+
+  /** The version of the YouTube terms the listener agreed to, or null. */
+  async loadYoutubeAgreement(): Promise<string | null> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM kv_store WHERE key = ?', [
+      YOUTUBE_NOTICE_KEY,
+    ]);
+    return row?.value ?? null;
+  },
+
+  async saveYoutubeAgreement(version: string): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [YOUTUBE_NOTICE_KEY, version]);
     });
   },
 

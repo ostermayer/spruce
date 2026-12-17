@@ -2,7 +2,7 @@ import React from 'react';
 import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { PodcastArtwork } from './PodcastArtwork';
-import { watchVideoAccessibilityLabel } from '../engine/playback/playerTabs';
+import { VideoFrame, watchVideoAccessibilityLabel } from '../engine/playback/playerTabs';
 import { usePineStore } from '../store/usePineStore';
 import { PineTheme } from '../theme/theme';
 
@@ -17,6 +17,8 @@ interface VideoPosterStageProps {
   sourceLabel: string | null;
   busy: boolean;
   onWatch: () => void;
+  /** The frame that fits the stage (`videoFrameSize`), the player's own; null until measured. */
+  frame: VideoFrame | null;
 }
 
 /**
@@ -33,6 +35,7 @@ export const VideoPosterStage = React.memo(function VideoPosterStage({
   sourceLabel,
   busy,
   onWatch,
+  frame,
 }: VideoPosterStageProps) {
   // Whole seconds: this small control re-renders once a second, never the player around it.
   const positionSec = usePineStore((s) => Math.floor(s.playback.positionMs / 1000));
@@ -44,14 +47,14 @@ export const VideoPosterStage = React.memo(function VideoPosterStage({
       activeOpacity={0.85}
       disabled={busy}
       onPress={onWatch}
-      style={styles.wrap}
+      style={[styles.wrap, frame ? { width: frame.width, height: frame.height, minHeight: 0 } : null]}
     >
       <View style={styles.poster}>
         <PodcastArtwork
           uri={artworkUri}
           fallbackUri={fallbackArtworkUri}
           title={title}
-          size={200}
+          size={Math.max(48, Math.min(200, (frame?.height ?? 220) - 20))}
           radius={10}
           theme={theme}
           isImportedMedia={isImportedMedia}

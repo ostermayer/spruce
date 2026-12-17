@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **YouTube videos play in Spruce**: When an episode's video is on YouTube, Watch Video now plays it right in the player, at the same moment in the show, the same way a video version from the feed plays. "Audio Only" switches back to the podcast at the video's moment. A video whose owner does not allow playing it in other apps still opens in YouTube.
+- **YouTube videos play in Spruce**: When an episode's video is on YouTube, Watch Video now plays it right in the player, at the same moment in the show, the same way a video version from the feed plays. "Audio Only" switches back to the podcast at the video's moment. A video whose owner does not allow playing it in other apps still opens in YouTube. Before the first video, Spruce asks you to agree to YouTube's terms and Google's privacy policy; nothing loads from YouTube until you do.
 
 ### Changed
 

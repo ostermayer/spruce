@@ -177,7 +177,12 @@ import {
 } from '../engine/playback/showContinuation';
 import { buildShowQueueIds } from '../engine/playback/showQueue';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
-import { currentInlineTransport } from '../engine/playback/inlineYoutube';
+import {
+  currentInlineTransport,
+  handBackInlineVideo,
+  leaveInlineVideo,
+  stopInlineVideo,
+} from '../engine/playback/inlineYoutube';
 import { planPlaylistStart } from '../engine/playback/playlistQueue';
 import { NextEpisodeInput, upNextQueue } from '../engine/playback/queueSelection';
 import {
@@ -969,6 +974,9 @@ let smartSpeedSavedDirty = false;
 let activePlaybackGen = 0;
 let latestPlaybackEpisodeId: string | null = null;
 let latestPlaybackPosMs = 0;
+/** How often a YouTube video playing inline saves the podcast's place (`showInlineVideoPosition`). */
+const INLINE_PROGRESS_SAVE_MS = 10_000;
+let lastInlineCommitAt = 0;
 /** A completion's saved end for the live load: no position write of that load undercuts it. */
 let savedEndHold: SavedEndHold | null = null;
 /**
@@ -4060,6 +4068,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     ) {
       return;
     }
+    // YouTube inline: a native status moves nothing (no Smart Skip, Skip Outro); a Play hands back.
+    const inline = currentInlineTransport();
+    if (inline) {
+      if (rawStatus.isPlaying) inline.handBack('audio_resumed').catch(() => {});
+      return;
+    }
     if (rawStatus.isLoaded) loadedGen = rawStatus.generation;
     takeStartCorrection(rawStatus.generation);
     // Every position below (saves, commits, pauses, sleep timer) is the resume point until
@@ -6383,6 +6397,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     setEpisodePlayed: async (episodeId, played, options) => {
+      if (get().playback.currentEpisodeId === episodeId) stopInlineVideo(); // the mark sets the place
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep) return [];
       // A stream's state is saved after the seek below: not if the recovery key changed meanwhile.
@@ -7774,6 +7789,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playEpisode: async (episodeId, options) => {
+      if (get().playback.currentEpisodeId === episodeId) stopInlineVideo(); // its podcast, from the video's place
       const state = get();
       const episode = state.episodes.find((e) => e.id === episodeId);
       // Gone from the library: no request is claimed, so nothing in flight is cancelled.
@@ -8182,6 +8198,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playEpisodeClip: async (episodeId, startMs, endMs) => {
+      stopInlineVideo(); // A clip is the podcast's: a YouTube video playing inline stops.
       const safeStart = Math.max(0, Math.round(startMs));
       const safeEnd = Math.max(safeStart + 1000, Math.round(endMs));
       const state = get();
@@ -8489,9 +8506,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const clamped = Math.max(0, positionMs);
       if (latestPlaybackEpisodeId === episodeId) moveLiveMarker(clamped);
       set((s) => ({ playback: { ...s.playback, positionMs: clamped } }));
+      // Watched progress is saved as it goes, as a playing podcast's is, so a crash or a swipe
+      // from the app switcher keeps it.
+      const now = Date.now();
+      if (now - lastInlineCommitAt >= INLINE_PROGRESS_SAVE_MS) {
+        lastInlineCommitAt = now;
+        commitCurrentPositionToEpisodesList(episodeId, clamped, pb.durationMs);
+      }
     },
 
     resumeAtPosition: async () => {
+      // A link's or a note's time while YouTube plays inline: the podcast takes over there.
+      if (handBackInlineVideo()) return;
       if (get().playback.isPlaying) return;
       // Resume-Back reads the pause time as the resume starts: with none, the time stays exact.
       pausedAtMs = null;
@@ -8669,6 +8695,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     setPlaybackSpeed: async (rate, saveToCurrentPodcast = false) => {
+      // A speed is the podcast's (YouTube's player has its own): an inline video hands back first.
+      await leaveInlineVideo();
       const ep = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
       const mediaType: MediaType = get().playback.activeMediaType;
       const clamped = clampSpeedForMediaType(rate, mediaType);
@@ -8703,6 +8731,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     cyclePlaybackSpeed: async () => {
+      await leaveInlineVideo();
       const { settings, playback, episodes } = get();
       const ep = episodes.find((e) => e.id === playback.currentEpisodeId);
       const basePresets =
@@ -8908,6 +8937,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     setSleepTimer: (mode) => {
       // A timer set while an episode ends wins over its auto-advance.
       if (mode.type !== 'off') noteListenerAction();
+      // A sleep timer counts the podcast: a YouTube video playing inline hands back first.
+      leaveInlineVideo().catch(() => {});
       audioController.restoreBaseVolume();
       chapterSleepArmed = false;
       lastChapterIdxForSleep = -1;

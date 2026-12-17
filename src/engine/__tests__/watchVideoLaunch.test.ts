@@ -10,6 +10,7 @@ import {
   createLaunchClaims,
   FINDING_VIDEO_NOTICE,
   NO_VIDEO_NOTICE,
+  VIDEO_NOT_READY_NOTICE,
   openExternalVideo,
   PendingExternalLaunch,
   runWatchVideoTap,
@@ -441,5 +442,33 @@ describe('Watch Video launch: review of fix/video-notes (2026-12-16)', () => {
     assert.equal(h.calls.paused, 0);
     assert.deepEqual(h.calls.opened, []);
     assert.deepEqual(h.calls.hud, [NO_VIDEO_NOTICE]);
+  });
+});
+
+describe('Watch Video launch: round 2 review (Astra F14)', () => {
+  const pending: VideoLookupAnswer = { offsets: [], youtubeChapters: [], retryLater: true, pending: true };
+
+  it('a video only the notes name waits while the server, still working, has not named it', async () => {
+    const h = harness();
+    const tap: WatchVideoTap = { ...discoverTap(), plan: { kind: 'youtube', source: youtube, fromNotes: true } };
+    const run = runWatchVideoTap(tap, h.depsFor('A'));
+    h.lookupAnswer.resolve(pending);
+    await run;
+    assert.deepEqual([h.calls.paused, h.calls.opened, h.calls.hud], [0, [], [VIDEO_NOT_READY_NOTICE]]);
+  });
+
+  it('opens it when the server named it, when the request failed, or when the feed declares it', async () => {
+    const cases: [WatchVideoPlan, VideoLookupAnswer][] = [
+      [{ kind: 'youtube', source: youtube, fromNotes: true }, { ...pending, videoId: YT_ID }],
+      [{ kind: 'youtube', source: youtube, fromNotes: true }, { offsets: [], youtubeChapters: [], retryLater: true }],
+      [{ kind: 'youtube', source: youtube }, pending],
+    ];
+    for (const [plan, answer] of cases) {
+      const h = harness();
+      const run = runWatchVideoTap({ ...discoverTap(), plan }, h.depsFor('A'));
+      h.lookupAnswer.resolve(answer);
+      await run;
+      assert.equal(h.calls.opened.length, 1, JSON.stringify(answer));
+    }
   });
 });

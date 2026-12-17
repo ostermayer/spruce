@@ -6,6 +6,7 @@
  * Zero React Native / Expo imports so every rule stays unit-testable in Node.
  */
 
+import type { InlineVisibility } from './inlineYoutube';
 import { WatchVideoPlan } from './videoLookup';
 
 export type PlayerViewTab = 'notes' | 'video' | 'chapters' | 'queue' | 'marks';
@@ -30,7 +31,9 @@ export function knownVideoKind(input: {
   if (input.inlineActive) return 'youtube';
   const { plan } = input;
   if (plan.kind === 'youtube') return 'youtube';
-  if (plan.kind === 'discover' && plan.fallback.kind === 'youtube') return 'youtube';
+  // A YouTube video the server named stays the Video tab's, also when a Spotify link is the
+  // menu's fallback (review F19).
+  if (plan.kind === 'discover' && (plan.fallback.kind === 'youtube' || plan.serverVideoId)) return 'youtube';
   return null;
 }
 
@@ -68,16 +71,48 @@ export function videoTabStage(input: { isVideo: boolean; inlineVideoEpisodeId: s
 }
 
 /**
- * What the player screen lets an inline YouTube video do (YouTube's terms: it never plays unseen,
- * and nothing covers it): play while visible; pause under one of the player's sheets or while iOS
- * shows something over the app (`inactive`); hand back to the podcast when another screen is
- * pushed over the player.
+ * The one gate for an inline YouTube video (YouTube's terms: it never plays unseen, and nothing
+ * covers it): `visible` while the player screen is on screen, in front, with nothing over it;
+ * `covered` under a sheet, a picker, the share sheet, a dialog or iOS over the app (`inactive`);
+ * `hidden` when another screen is pushed over the player, the app is in the background, or the
+ * stage is too small for YouTube's player (`videoFrameSize`).
  */
-export type InlineVisibility = 'visible' | 'covered' | 'hidden';
+export function inlineVisibility(input: {
+  focused: boolean;
+  appState: string;
+  covered: boolean;
+  fits: boolean;
+}): InlineVisibility {
+  if (!input.focused || !input.fits || input.appState === 'background') return 'hidden';
+  return input.appState === 'active' && !input.covered ? 'visible' : 'covered';
+}
 
-export function inlineVisibility(input: { focused: boolean; appActive: boolean; sheetOpen: boolean }): InlineVisibility {
-  if (!input.focused) return 'hidden';
-  return input.appActive && !input.sheetOpen ? 'visible' : 'covered';
+/** The Video tab's side padding (`styles.videoContainer`). */
+export const VIDEO_STAGE_PADDING_PT = 12;
+/** Room under the video: the Audio Only chip, the toast row, the chapter line and the terms link. */
+export const VIDEO_STAGE_RESERVED_PT = 136;
+/** YouTube's Required Minimum Functionality: a player viewport of at least 200 × 200. */
+export const YOUTUBE_MIN_PLAYER_PT = 200;
+
+export interface VideoFrame {
+  width: number;
+  height: number;
+  /** YouTube's player fits: at least 200 × 200 with nothing of Spruce's over it. */
+  fits: boolean;
+}
+
+/**
+ * The Video tab's frame for the poster and YouTube's player: 16:9, as wide as the stage allows
+ * and no taller than the room left above the rows under it, so nothing of Spruce's ever overlaps
+ * it (letterboxed on an iPad or a landscape phone). Null until the stage is measured.
+ */
+export function videoFrameSize(stage: { width: number; height: number }): VideoFrame | null {
+  if (!(stage.width > 0) || !(stage.height > 0)) return null;
+  const roomAcross = stage.width - 2 * VIDEO_STAGE_PADDING_PT;
+  const roomAbove = stage.height - VIDEO_STAGE_RESERVED_PT;
+  const width = Math.max(0, Math.floor(Math.min(roomAcross, (roomAbove * 16) / 9)));
+  const height = Math.floor((width * 9) / 16);
+  return { width, height, fits: width >= YOUTUBE_MIN_PLAYER_PT && height >= YOUTUBE_MIN_PLAYER_PT };
 }
 
 /**
