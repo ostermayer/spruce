@@ -5,30 +5,30 @@
  * listener wants Smart Speed and Android lets it listen, and only the switch ever asks.
  * Zero React Native / Expo imports so the rules stay unit-testable in Node.
  */
-import type { ConfirmationCopy } from '../utils/confirmationCopy';
+import type { QuestionCopy } from '../utils/screenAlert';
 
 /** How a request for audio access ended; `blocked`: Android will not ask again. */
 export type AudioAccessResult = 'granted' | 'denied' | 'blocked';
 
-export const AUDIO_ACCESS_EXPLANATION = {
+export const AUDIO_ACCESS_EXPLANATION: QuestionCopy = {
   title: 'Smart Speed Needs Audio Access',
   message:
     'To find silences, Smart Speed listens to the episode as it plays. Android calls this permission "record audio". Spruce does not record, keep, or send any sound.',
   cancelLabel: 'Not Now',
   confirmLabel: 'Continue',
-} as const;
+};
 
-export const AUDIO_ACCESS_SETTINGS: ConfirmationCopy = {
+export const AUDIO_ACCESS_SETTINGS: QuestionCopy = {
   title: 'Allow Audio Access in Settings',
   message:
     'Android has turned off audio access for Spruce. To use Smart Speed, open Settings, then Permissions, then Microphone, and choose Allow.',
+  cancelLabel: 'Cancel',
   confirmLabel: 'Open Settings',
-  destructive: false,
 };
 
 type Listener = () => void;
 
-/** `null` until the first check: unknown, and never taken as allowed. */
+/** `null` until a check answers: unknown, and never taken as allowed. */
 let audioAccess: boolean | null = null;
 const listeners = new Set<Listener>();
 
@@ -36,7 +36,7 @@ export function getSmartSpeedAudioAccess(): boolean | null {
   return audioAccess;
 }
 
-/** Records the result of a check or a request; subscribers hear only a change. */
+/** Records the answer of a check or a request; subscribers hear only a change. */
 export function noteSmartSpeedAudioAccess(granted: boolean): void {
   if (audioAccess === granted) return;
   audioAccess = granted;
@@ -64,27 +64,58 @@ export function smartSpeedActive(input: {
 export interface SmartSpeedSwitchSteps {
   platform: string;
   save: (enabled: boolean) => Promise<void>;
+  /** The saved setting now: a restore or another write may have changed it meanwhile. */
+  settingIsOn: () => boolean;
   /** Checks only; never shows Android's dialog. */
   checkAccess: () => Promise<boolean>;
   /** Shows the explanation; resolves true on Continue. */
   explain: () => Promise<boolean>;
   request: () => Promise<AudioAccessResult>;
-  offerSettings: () => void;
+  offerSettings: () => Promise<void>;
 }
+
+/** The newest switch change. An older one still saving or checking stops without a word. */
+let latestChange = 0;
+/** One question at a time: the explanation, Android's dialog, then the Settings offer. */
+let asking = false;
 
 /**
  * Saves the listener's choice. Turning Smart Speed on in Android without access explains why
- * first, then asks; a blocked request offers Settings. Resolves to whether Smart Speed now works.
+ * first, then asks; a blocked request offers Settings. Resolves to whether Smart Speed now
+ * works, or `null` when a newer change took over or a question is already up (show nothing).
  */
 export async function changeSmartSpeed(
   next: boolean,
   steps: SmartSpeedSwitchSteps
-): Promise<boolean> {
-  await steps.save(next);
+): Promise<boolean | null> {
+  const change = ++latestChange;
+  const superseded = () => change !== latestChange;
+  try {
+    await steps.save(next);
+  } catch (error) {
+    if (superseded()) return null;
+    throw error;
+  }
+  if (superseded()) return null;
   if (!next || steps.platform !== 'android') return next;
-  if (await steps.checkAccess()) return true;
-  if (!(await steps.explain())) return false;
+  const allowed = await steps.checkAccess();
+  if (superseded()) return null;
+  if (allowed) return steps.settingIsOn();
+  if (asking) return null;
+  asking = true;
+  try {
+    return await askForAccess(steps);
+  } finally {
+    asking = false;
+  }
+}
+
+/** Explains, asks Android, offers Settings when blocked. Stops once the setting is off. */
+async function askForAccess(steps: SmartSpeedSwitchSteps): Promise<boolean> {
+  if (!steps.settingIsOn() || !(await steps.explain())) return false;
+  if (!steps.settingIsOn()) return false;
   const result = await steps.request();
-  if (result === 'blocked') steps.offerSettings();
+  if (!steps.settingIsOn()) return false;
+  if (result === 'blocked') await steps.offerSettings();
   return result === 'granted';
 }

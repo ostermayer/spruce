@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useSyncExternalStore } from 'react';
-import { Linking, Platform } from 'react-native';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { AppState, Linking, Platform } from 'react-native';
 import { usePineStore } from '../store/usePineStore';
 import { audioController } from '../engine/playback/audioController';
 import {
@@ -10,40 +10,49 @@ import {
   smartSpeedActive,
   subscribeSmartSpeedAudioAccess,
 } from '../engine/playback/smartSpeedAccess';
-import { confirmAction } from './DowncastUI';
+import { askWhileOnScreen, QuestionHost } from '../engine/utils/screenAlert';
 import { alertOverPlayer } from './useInlineCover';
 
 export interface SmartSpeedSwitch {
   /** On only when the setting is on and Android lets Smart Speed listen. */
   value: boolean;
-  /** Resolves to whether Smart Speed works after the change. */
-  onChange: (next: boolean) => Promise<boolean>;
+  /** Resolves to whether Smart Speed works after the change; `null`: a newer change took over. */
+  onChange: (next: boolean) => Promise<boolean | null>;
 }
 
-/** Android's own dialog says "record audio": say why first. Resolves true on Continue. */
-function explainAudioAccess(): Promise<boolean> {
-  const copy = AUDIO_ACCESS_EXPLANATION;
-  return new Promise((resolve) => {
+/** Spruce's screen: Back or an outside tap cancels; going to the background cancels too. */
+const screenHost: QuestionHost = {
+  isOnScreen: () => AppState.currentState === 'active',
+  onLeaveScreen: (leave) => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'background') leave();
+    });
+    return () => sub.remove();
+  },
+  show: (copy, answer) =>
     alertOverPlayer(
       copy.title,
       copy.message,
       [
-        { text: copy.cancelLabel, style: 'cancel', onPress: () => resolve(false) },
-        { text: copy.confirmLabel, onPress: () => resolve(true) },
+        { text: copy.cancelLabel, style: 'cancel', onPress: () => answer(false) },
+        { text: copy.confirmLabel, onPress: () => answer(true) },
       ],
-      { onDismiss: () => resolve(false) }
-    );
-  });
-}
+      { cancelable: true, onDismiss: () => answer(false) }
+    ),
+};
 
 /** Android no longer asks once blocked; only system Settings can allow it then. */
-function offerAudioAccessSettings(): void {
-  confirmAction(AUDIO_ACCESS_SETTINGS, () => {
+async function offerAudioAccessSettings(): Promise<void> {
+  if (await askWhileOnScreen(AUDIO_ACCESS_SETTINGS, screenHost)) {
     Linking.openSettings().catch(() => {});
-  });
+  }
 }
 
-/** The one Smart Speed switch behavior, shared by the player and Settings. */
+/**
+ * The one Smart Speed switch behavior, for the player, its speed sheet and Settings. Each use
+ * checks access again (never asks) when it mounts: Android can allow it without Spruce leaving
+ * the screen (split screen).
+ */
 export function useSmartSpeedSwitch(): SmartSpeedSwitch {
   const setting = usePineStore((s) => s.settings.smartSpeed);
   const setSmartSpeedEnabled = usePineStore((s) => s.setSmartSpeedEnabled);
@@ -52,19 +61,21 @@ export function useSmartSpeedSwitch(): SmartSpeedSwitch {
     getSmartSpeedAudioAccess,
     getSmartSpeedAudioAccess
   );
+  useEffect(() => {
+    audioController.refreshAudioAccess();
+  }, []);
   const onChange = useCallback(
     (next: boolean) =>
       changeSmartSpeed(next, {
         platform: Platform.OS,
         save: setSmartSpeedEnabled,
+        settingIsOn: () => usePineStore.getState().settings.smartSpeed,
         checkAccess: () => audioController.checkSmartSpeedAccess(),
-        explain: explainAudioAccess,
+        explain: () => askWhileOnScreen(AUDIO_ACCESS_EXPLANATION, screenHost),
         request: () => audioController.requestSmartSpeedPermission(),
         offerSettings: offerAudioAccessSettings,
       }),
     [setSmartSpeedEnabled]
   );
-  const value = smartSpeedActive({ setting, platform: Platform.OS, audioAccess });
-  // One object per change, so memoized sheets that take it stay put.
-  return useMemo(() => ({ value, onChange }), [value, onChange]);
+  return { value: smartSpeedActive({ setting, platform: Platform.OS, audioAccess }), onChange };
 }

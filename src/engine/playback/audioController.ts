@@ -62,6 +62,7 @@ import {
   FINISH_IDLE_DEACTIVATE_MS,
   isSameVideoSource,
   isStaleAudioStatus,
+  needsNativeAudioTap,
   PAUSE_IDLE_DEACTIVATE_MS,
   videoVoiceBoostActive,
 } from './playbackGuards';
@@ -71,6 +72,7 @@ import {
   AudioAccessResult,
   getSmartSpeedAudioAccess,
   noteSmartSpeedAudioAccess,
+  smartSpeedActive,
 } from './smartSpeedAccess';
 import { VoiceBoostLeveler } from './voiceBoost';
 import { createLoadStartGuard, LateStartCorrection } from './loadStartGuard';
@@ -314,7 +316,7 @@ class PinePlaybackController {
       } else if (this.activeBackend === 'audio') {
         this.emitAudioStatusNow();
       }
-      this.refreshSmartSpeedAccess();
+      this.refreshAudioAccessIfSampling();
     }
   }
 
@@ -331,28 +333,52 @@ class PinePlaybackController {
     setNativeVoiceBoostTarget(player);
   }
 
-  /** Checks (never asks) whether Android lets Smart Speed read the audio; true on iOS. */
+  /**
+   * Checks (never asks) whether Android lets Spruce read the playing audio; true on iOS.
+   * A grant starts sampling on the playing episode at once.
+   */
   async checkSmartSpeedAccess(): Promise<boolean> {
     if (Platform.OS !== 'android') return true;
-    let granted = false;
+    let granted: boolean;
     try {
       granted = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
     } catch {
-      // Unknown counts as missing: the Visualizer needs the permission.
+      // No answer: keep what is known, so an unknown state checks again at the next status.
+      return false;
     }
     noteSmartSpeedAudioAccess(granted);
+    if (granted) this.syncNativeSampling();
     return granted;
   }
 
   /**
-   * Access can change in system Settings while Spruce is away, and the startup check runs here:
-   * check again (never ask) and let Smart Speed work on the playing episode at once.
+   * Checks access again (never asks). Android can allow it outside Spruce: system Settings,
+   * split screen, or voice search's own microphone question.
    */
-  private refreshSmartSpeedAccess(): void {
-    if (Platform.OS !== 'android' || !this.silenceTrimmer.isEnabled()) return;
-    this.checkSmartSpeedAccess()
-      .then((granted) => this.resumeSamplingIfGranted(granted))
-      .catch(() => {});
+  refreshAudioAccess(): void {
+    this.checkSmartSpeedAccess().catch(() => {});
+  }
+
+  /** A return to the foreground checks again while anything reads samples on Android. */
+  private refreshAudioAccessIfSampling(): void {
+    const wantsSamples =
+      Platform.OS === 'android' &&
+      needsNativeAudioTap({
+        platform: Platform.OS,
+        smartSpeed: this.silenceTrimmer.isEnabled(),
+        voiceBoost: this.voiceBoostEnabled,
+        nativeVoiceBoostSupported: isNativeVoiceBoostSupported(),
+      });
+    if (wantsSamples) this.refreshAudioAccess();
+  }
+
+  /** Smart Speed can work: on, and on Android allowed to read the audio. */
+  private smartSpeedWorks(): boolean {
+    return smartSpeedActive({
+      setting: this.silenceTrimmer.isEnabled(),
+      platform: Platform.OS,
+      audioAccess: getSmartSpeedAudioAccess(),
+    });
   }
 
   async ensureAudioMode(): Promise<void> {
@@ -434,13 +460,7 @@ class PinePlaybackController {
           // ignore
         }
       }
-      if (access === null) {
-        this.checkSmartSpeedAccess()
-          .then((granted) => {
-            if (granted) this.syncNativeSampling();
-          })
-          .catch(() => {});
-      }
+      if (access === null) this.refreshAudioAccess();
       return;
     }
     if (canSample === this.samplingActive) return;
@@ -489,39 +509,30 @@ class PinePlaybackController {
     }
     if (Platform.OS === 'android') {
       // Only check here: initialize(), the headless task and settings writes call this.
-      this.refreshSmartSpeedAccess();
+      this.refreshAudioAccess();
       return;
     }
     this.syncNativeSampling();
   }
 
-  private resumeSamplingIfGranted(granted: boolean): void {
-    if (
-      granted &&
-      this.silenceTrimmer.isEnabled() &&
-      this.activeBackend === 'audio' &&
-      this.audioPlayer?.playing &&
-      this.audioPlayer?.isLoaded
-    ) {
-      this.syncNativeSampling();
-    }
-  }
-
   /**
    * Asks Android for the access Smart Speed needs. Only the Smart Speed switch calls this, after
-   * its own explanation (so no rationale here); one request at a time, only while on screen.
+   * its own explanation (so no rationale here); one request at a time, only while on screen,
+   * and only while Smart Speed is on (a restore may have turned it off meanwhile).
    */
   async requestSmartSpeedPermission(): Promise<AudioAccessResult> {
     if (Platform.OS !== 'android') return 'granted';
-    if (this.androidRecordAudioRequestInFlight || AppState.currentState !== 'active') {
-      return 'denied';
-    }
+    const mayAsk =
+      !this.androidRecordAudioRequestInFlight &&
+      AppState.currentState === 'active' &&
+      this.silenceTrimmer.isEnabled();
+    if (!mayAsk) return 'denied';
     this.androidRecordAudioRequestInFlight = true;
     try {
       const status = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
       const result = toAudioAccessResult(status);
       noteSmartSpeedAudioAccess(result === 'granted');
-      this.resumeSamplingIfGranted(result === 'granted');
+      if (result === 'granted') this.syncNativeSampling();
       return result;
     } catch {
       return 'denied';
@@ -753,8 +764,8 @@ class PinePlaybackController {
     // With Smart Speed off, statuses leave the rate alone, as before Smart Speed: an external
     // controller (Android Auto, a media key, Siri) may set it. A refused change still retries,
     // and every rate write is checked until a playing status shows it.
-    const ownsRate =
-      this.silenceTrimmer.isEnabled() || this.pendingBaseRate || this.rateUnconfirmed;
+    // Smart Speed that cannot work (Android without audio access) leaves the rate alone too.
+    const ownsRate = this.smartSpeedWorks() || this.pendingBaseRate || this.rateUnconfirmed;
     if (wasAwaitingPlayback) {
       // iOS writes the rate only while playing, and AVPlayer resumes at its requested rate,
       // which can be an old boost. Once per rebuffer; the first loaded status re-applies below.

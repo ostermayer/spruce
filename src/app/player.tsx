@@ -154,7 +154,7 @@ import {
   YOUTUBE_TERMS_LINKS,
 } from '../engine/playback/youtubeTerms';
 import { alertOverPlayer, useInlineCovered } from '../components/useInlineCover';
-import { SmartSpeedSwitch, useSmartSpeedSwitch } from '../components/useSmartSpeedSwitch';
+import { useSmartSpeedSwitch } from '../components/useSmartSpeedSwitch';
 
 const PLAYER_TAB_LABELS: Record<PlayerViewTab, string> = {
   notes: 'Notes',
@@ -789,7 +789,6 @@ interface PlayerSpeedSheetProps {
   setPlaybackSpeed: (rate: number, perPodcast?: boolean) => Promise<void>;
   clearCurrentPodcastSpeedOverride: () => Promise<void>;
   setVoiceBoostEnabled: (enabled: boolean, perPodcast?: boolean) => Promise<void>;
-  smartSpeed: SmartSpeedSwitch;
   setSmartSkipMode: (mode: SmartSkipMode, perPodcast?: boolean) => Promise<void>;
   updateGlobalSettings: (patch: Partial<GlobalSettings>) => Promise<void>;
 }
@@ -812,10 +811,10 @@ function PlayerSpeedSheetBody({
   setPlaybackSpeed,
   clearCurrentPodcastSpeedOverride,
   setVoiceBoostEnabled,
-  smartSpeed,
   setSmartSkipMode,
   updateGlobalSettings,
 }: PlayerSpeedSheetProps) {
+  const smartSpeed = useSmartSpeedSwitch();
   const smartSpeedSavedSeconds = usePineStore(selectSmartSpeedSavedSeconds);
   const {
     playingMode: smartSpeedPreviewMode,
@@ -3413,7 +3412,6 @@ export default function PlayerScreen() {
         setPlaybackSpeed={setPlaybackSpeed}
         clearCurrentPodcastSpeedOverride={clearCurrentPodcastSpeedOverride}
         setVoiceBoostEnabled={setVoiceBoostEnabled}
-        smartSpeed={smartSpeed}
         setSmartSkipMode={setSmartSkipMode}
         updateGlobalSettings={updateGlobalSettings}
       />

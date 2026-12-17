@@ -88,11 +88,14 @@ interface FakeAudioAccess {
   requestStatus: string;
   requests: number;
   checks: number;
+  /** While true, a check throws, as a native bridge call can. */
+  checkThrows?: boolean;
 }
 
 function createHarness(
   platformOS: 'ios' | 'android' = 'ios',
-  access: FakeAudioAccess = { granted: true, requestStatus: 'granted', requests: 0, checks: 0 }
+  access: FakeAudioAccess = { granted: true, requestStatus: 'granted', requests: 0, checks: 0 },
+  nativeVoiceBoostSupported = true
 ) {
   const smartSpeedSamplingCalls: boolean[] = [];
   const appState = { currentState: 'active' };
@@ -305,6 +308,7 @@ function createHarness(
             RESULTS: { GRANTED: 'granted', DENIED: 'denied', NEVER_ASK_AGAIN: 'never_ask_again' },
             check: async () => {
               access.checks += 1;
+              if (access.checkThrows) throw new Error('bridge');
               return access.granted;
             },
             request: async () => {
@@ -344,7 +348,7 @@ function createHarness(
             deactivateAudioSessionCalls += 1;
             return true;
           },
-          isNativeVoiceBoostSupported: () => true,
+          isNativeVoiceBoostSupported: () => nativeVoiceBoostSupported,
           notePlaybackSessionClaim: () => {},
           setNativeSmartSpeedSamplingEnabled: (enabled: boolean) => {
             smartSpeedSamplingCalls.push(enabled);
@@ -389,6 +393,7 @@ function createHarness(
       ensureAudioMode: () => Promise<void>;
       setSmartSpeed: (enabled: boolean) => void;
       requestSmartSpeedPermission: () => Promise<string>;
+      refreshAudioAccess: () => void;
       setStatusListener: (cb: (status: Record<string, unknown>) => void) => void;
       setAppInBackground: (inBackground: boolean) => void;
       loadAndPlay: (params: Record<string, unknown>) => Promise<{ generation: number }>;
@@ -1662,16 +1667,20 @@ describe('a checked start never plays past the measured end (1.0.4 round 4: Carb
 
 describe('audioController Android audio access for Smart Speed', () => {
   const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const noAccess = (): FakeAudioAccess => ({
+    granted: false,
+    requestStatus: 'granted',
+    requests: 0,
+    checks: 0,
+  });
 
-  async function playWithoutAccess() {
-    const access: FakeAudioAccess = {
-      granted: false,
-      requestStatus: 'granted',
-      requests: 0,
-      checks: 0,
-    };
-    const h = createHarness('android', access);
-    h.controller.setSmartSpeed(true);
+  async function playWithoutAccess(
+    options: { smartSpeed?: boolean; nativeVoiceBoost?: boolean; access?: FakeAudioAccess } = {}
+  ) {
+    const smartSpeed = options.smartSpeed ?? true;
+    const access = options.access ?? noAccess();
+    const h = createHarness('android', access, options.nativeVoiceBoost ?? true);
+    h.controller.setSmartSpeed(smartSpeed);
     await h.controller.loadAndPlay({
       episode: makeEpisode(),
       podcast: makePodcast(),
@@ -1680,11 +1689,13 @@ describe('audioController Android audio access for Smart Speed', () => {
       skipForwardSeconds: 30,
       skipBackwardSeconds: 15,
       autoPlay: true,
-      smartSpeed: true,
+      smartSpeed,
     });
     await settle();
     const ap = h.getAudioPlayer()!;
-    return { h, ap, access, tick: () => ap.emit('playbackStatusUpdate', ap.currentStatus) };
+    const tick = (overrides: Record<string, unknown> = {}) =>
+      ap.emit('playbackStatusUpdate', { ...ap.currentStatus, ...overrides });
+    return { h, ap, access, tick };
   }
 
   it('Play never asks; sampling stays off, and statuses do not check on every tick', async () => {
@@ -1709,6 +1720,79 @@ describe('audioController Android audio access for Smart Speed', () => {
     h.controller.dispose();
   });
 
+  it('round 1 item 1: the Voice Boost fallback leveler gets samples after a grant, with Smart Speed off', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess({
+      smartSpeed: false,
+      nativeVoiceBoost: false,
+    });
+    tick();
+    await settle();
+    assert.equal(ap.samplingCalls.includes(true), false, 'no access yet');
+    access.granted = true;
+    h.controller.setAppInBackground(true);
+    h.controller.setAppInBackground(false);
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 1: a return with nothing that samples does not check', async () => {
+    const { h, access } = await playWithoutAccess({ smartSpeed: false });
+    const checksBefore = access.checks;
+    h.controller.setAppInBackground(true);
+    h.controller.setAppInBackground(false);
+    await settle();
+    assert.equal(access.checks, checksBefore);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 2: a check without leaving Spruce (split screen, voice search) starts sampling at once', async () => {
+    const { h, ap, access } = await playWithoutAccess();
+    access.granted = true;
+    h.controller.refreshAudioAccess();
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 6: a check that throws is not a denial; the next status checks again', async () => {
+    const access = { ...noAccess(), granted: true, checkThrows: true };
+    const { h, ap, tick } = await playWithoutAccess({ access });
+    tick();
+    await settle();
+    assert.equal(ap.samplingCalls.includes(true), false);
+    const checksWhileThrowing = access.checks;
+    tick();
+    await settle();
+    assert.ok(access.checks > checksWhileThrowing, 'unknown access checks again');
+    access.checkThrows = false;
+    tick();
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 7: Smart Speed that cannot listen leaves an external rate alone; with access it owns the rate', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess();
+    tick(); // the load's own rate re-apply
+    tick(); // a playing status confirms it
+    ap.playbackRate = 1.5; // an external controller (Android Auto, a media key)
+    const callsBefore = ap.rateCalls.length;
+    tick();
+    tick({ isBuffering: true, isLoaded: false });
+    tick();
+    assert.deepEqual(ap.rateCalls.slice(callsBefore), [], 'the switch shows off: 1.5x stays');
+    assert.equal(ap.playbackRate, 1.5);
+    access.granted = true;
+    h.controller.refreshAudioAccess();
+    await settle();
+    tick();
+    assert.deepEqual(ap.rateCalls.slice(callsBefore), [1], 'Smart Speed works now: the app rate');
+    h.controller.dispose();
+  });
+
   it("the request maps Android's answers, and a grant works on the playing episode at once", async () => {
     const { h, ap, access } = await playWithoutAccess();
     access.requestStatus = 'denied';
@@ -1723,7 +1807,7 @@ describe('audioController Android audio access for Smart Speed', () => {
     h.controller.dispose();
   });
 
-  it('asks one at a time, and never while the app is not on screen', async () => {
+  it('asks one at a time, never while the app is not on screen, and never with Smart Speed off (round 1 item 8)', async () => {
     const { h, access } = await playWithoutAccess();
     const [first, second] = await Promise.all([
       h.controller.requestSmartSpeedPermission(),
@@ -1732,6 +1816,9 @@ describe('audioController Android audio access for Smart Speed', () => {
     assert.deepEqual([first, second], ['granted', 'denied']);
     assert.equal(access.requests, 1);
     h.appState.currentState = 'background';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied');
+    h.appState.currentState = 'active';
+    h.controller.setSmartSpeed(false); // a restore turned it off meanwhile
     assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied');
     assert.equal(access.requests, 1);
     h.controller.dispose();

@@ -16,6 +16,7 @@ import {
   stopVoiceRecognition,
 } from '../../modules/pine-system-volume';
 import { usePineStore } from '../store/usePineStore';
+import { audioController } from '../engine/playback/audioController';
 
 export interface VoiceSearchButtonProps {
   onTranscript: (text: string, isFinal: boolean) => void;
@@ -160,6 +161,8 @@ export function VoiceSearchButton({
     ownsSessionRef.current = true;
     try {
       const res = await startVoiceRecognition();
+      // Voice search may have just been allowed the microphone, which Smart Speed reads with.
+      audioController.refreshAudioAccess();
       if (!mountedRef.current) {
         ownsSessionRef.current = false;
         if (res.started) stopVoiceRecognition();
