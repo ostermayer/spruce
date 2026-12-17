@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **New-episode alerts on Android when Spruce is closed**: Android's scheduled check now runs even after Android has closed Spruce. It looks for new episodes of the shows you get alerts for and tells you, once per episode. Downloads and ad finding start when you open Spruce.
+
 ### Changed
 
 - **Smart Skip for shows that insert their own ads**: Some shows put different ads into each download. Spruce now finds the show's own audio in your downloaded file, so ads found on the server's copy are skipped in yours too. When a match is not certain, you get the Skip Ad button instead, so show content is never skipped.
