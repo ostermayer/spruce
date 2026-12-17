@@ -11,7 +11,7 @@ The App Store Connect steps are done by hand. This list covers Spruce 1.0.4 (2) 
 | Bundle ID | `com.spruceapp.player` |
 | Release date | `2026-12-17` (planned) |
 | Terms of Use URL (linked in app) | `https://spruceapp.fm/terms/` (verify live before submission) |
-| Age Rating — Advertising | **Review before submitting** — Spruce itself has no ads or ad SDK, but unmodified YouTube embeds can display YouTube's own ads after opt-in; see section 8 and the Advertising note below. |
+| Age Rating — Advertising | **No** (Dan, 2026-12-17): Spruce itself has no ads or ad SDK. Unmodified YouTube embeds can show YouTube's own ads after opt-in; the Advertising paragraph in the review notes (section 8) explains this. |
 | Native build required | **Yes** — `react-native-webview` (`14.0.1`) was added for the inline YouTube player; run `npx expo prebuild --clean` before archiving in Xcode. |
 
 ### What's New (1.0.4)
@@ -78,6 +78,8 @@ In **Business**, the Paid Apps Agreement must be **Active**, with the tax forms 
 Test the three packs in the App Store sandbox before submission. Confirm the expected credit, retry an interrupted purchase and verify the resulting balance. Limit testing to invited testers and close the test window after review.
 
 ## 5. App Privacy questionnaire
+
+**Decision (Dan, 2026-12-17):** add Advertising Data, Coarse Location and Performance Data, all Not Linked and Not Tracking, for the embedded YouTube player; leave Product Interaction at App Functionality only (Note D). `app.json` `ios.privacyManifests` carries the same three entries since build 2.
 
 Apple's definitions ([App Privacy Details](https://developer.apple.com/app-store/app-privacy-details/)):
 - **Collect:** *"transmitting data off the device in a way that allows you and/or your third-party partners to access it for a period longer than what is necessary to service the transmitted request in real time."*
@@ -191,7 +193,7 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 
 ### Age Rating: Advertising (check for 1.0.4 build 2)
 
-On 2026-12-12 Apple's automated scan stopped review of 1.0.0 (build 4) because it matched the Smart Skip strings ("Skip Ad", "Smart Skip (Ads)", "Skipped Ad") while Age Rating → Advertising was "No". Starting in **1.0.4 (build 2)**, unmodified YouTube embeds can also display YouTube's own ads inside the app after the listener agrees to YouTube's terms. Keep the updated Advertising paragraph above in App Review Information notes, and confirm in App Store Connect whether to keep Age Rating → Advertising as **No** (no developer/SDK ads) or switch it to **Yes** to reflect YouTube's own ads inside embedded videos.
+On 2026-12-12 Apple's automated scan stopped review of 1.0.0 (build 4) because it matched the Smart Skip strings ("Skip Ad", "Smart Skip (Ads)", "Skipped Ad") while Age Rating → Advertising was "No". Starting in **1.0.4 (build 2)**, unmodified YouTube embeds can also display YouTube's own ads inside the app after the listener agrees to YouTube's terms. Decision (Dan, 2026-12-17): keep Age Rating → Advertising at **No**, because Spruce serves no ads and has no ad SDK. Keep the Advertising paragraph above in the App Review Information notes so the reviewer knows the YouTube player can show YouTube's own ads.
 
 ## 9. Build and upload
 
