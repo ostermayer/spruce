@@ -202,7 +202,8 @@ class PinePlaybackController {
   private lastAudioPlaying = false;
   private lastVideoPlaying = false;
   private samplingActive = false;
-  private androidRecordAudioRequestInFlight = false;
+  /** Android's open permission dialog, if any; a trip to the background marks it. */
+  private permissionRequest: { crossedBackground: boolean } | null = null;
 
   private readonly idleSessionDeactivator = createIdleSessionDeactivator({
     canDeactivate: () =>
@@ -308,6 +309,7 @@ class PinePlaybackController {
   setAppInBackground(inBackground: boolean): void {
     const wasInBackground = this.appInBackground;
     this.appInBackground = inBackground;
+    if (inBackground && this.permissionRequest) this.permissionRequest.crossedBackground = true;
     this.syncVideoTimeUpdateInterval();
     if (!inBackground && wasInBackground) {
       if (this.activeBackend === 'video') {
@@ -521,12 +523,13 @@ class PinePlaybackController {
    */
   async requestSmartSpeedPermission(): Promise<AudioAccessResult> {
     if (Platform.OS !== 'android') return 'granted';
-    if (this.androidRecordAudioRequestInFlight || AppState.currentState !== 'active') {
-      return 'denied';
-    }
-    this.androidRecordAudioRequestInFlight = true;
+    if (this.permissionRequest || AppState.currentState !== 'active') return 'denied';
+    const request = { crossedBackground: false };
+    this.permissionRequest = request;
     try {
       const status = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+      // A dropped request's late answer must not overwrite a newer one.
+      if (this.permissionRequest !== request) return 'denied';
       const result = toAudioAccessResult(status);
       noteSmartSpeedAudioAccess(result === 'granted');
       if (result === 'granted') this.syncNativeSampling();
@@ -534,8 +537,20 @@ class PinePlaybackController {
     } catch {
       return 'denied';
     } finally {
-      this.androidRecordAudioRequestInFlight = false;
+      if (this.permissionRequest === request) this.permissionRequest = null;
     }
+  }
+
+  /**
+   * Drops a request that was open across a trip to the background. Call it only on a switch
+   * tap: Android's dialog stays on top of Spruce while it is open, so a tap means Android
+   * destroyed the activity with it, and its answer never comes. True when one was dropped.
+   */
+  dropStrandedPermissionRequest(): boolean {
+    const stranded =
+      this.permissionRequest?.crossedBackground === true && AppState.currentState === 'active';
+    if (stranded) this.permissionRequest = null;
+    return stranded;
   }
 
   private ensureAudioPlayer(): AudioPlayer {
@@ -1129,6 +1144,8 @@ class PinePlaybackController {
       this.voiceBoostLeveler.setEnabled(params.voiceBoost);
       setNativeVoiceBoostEnabled(params.voiceBoost);
     }
+    // A show's own Voice Boost or Smart Speed may start sampling: an old denial checks again.
+    if (getSmartSpeedAudioAccess() !== true) this.refreshAudioAccessIfUsed();
     this.voiceBoostLeveler.reset();
     this.pendingVideoPlaybackRate = null;
     this.lastVolume = this.baseVolume;

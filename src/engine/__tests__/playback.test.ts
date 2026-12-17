@@ -4826,7 +4826,7 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
       offerSettings: async () => {
         log.push('settings');
       },
-      cancelStrandedQuestion: () => false,
+      cancelStranded: () => false,
     });
     return { app, steps };
   }
@@ -4958,7 +4958,7 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
     let answerNew: (confirmed: boolean) => void = () => {};
     const newFlow = changeSmartSpeed(true, {
       ...steps(),
-      cancelStrandedQuestion: () => {
+      cancelStranded: () => {
         answerOld(false); // what cancelStrandedQuestions does to the dropped question
         return true;
       },
@@ -4976,6 +4976,49 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
       'explain:old',
       'explain:new',
     ]);
+  });
+
+  it('final check item 2: a tap supersedes a flow whose system request Android lost', async () => {
+    const { app, steps } = fakeApp();
+    const lostFlow = changeSmartSpeed(true, {
+      ...steps(),
+      request: () => {
+        app.log.push('request:lost');
+        return new Promise<AudioAccessResult>(() => {}); // never answers
+      },
+    });
+    await flush();
+    let dropped = false;
+    const fresh = await changeSmartSpeed(true, {
+      ...steps(),
+      cancelStranded: () => (dropped = true), // the controller dropped the lost request
+    });
+    assert.equal(dropped, true);
+    assert.equal(fresh, true);
+    assert.deepEqual(app.log.filter((step) => step.startsWith('request')), [
+      'request:lost',
+      'request',
+    ]);
+    void lostFlow;
+  });
+
+  it('final check item 3: every tap releases what Android dropped, before any early return', async () => {
+    for (const [next, options] of [
+      [false, {}],
+      [true, { platform: 'ios' }],
+      [true, { access: true }],
+    ] as [boolean, FakeSwitchOptions][]) {
+      const { steps } = fakeApp(options);
+      let released = 0;
+      await changeSmartSpeed(next, {
+        ...steps(),
+        cancelStranded: () => {
+          released += 1;
+          return false;
+        },
+      });
+      assert.equal(released, 1, `${next} ${JSON.stringify(options)}`);
+    }
   });
 
   it('round 1 item 3: a failed save of a superseded tap stays quiet', async () => {
@@ -5120,8 +5163,20 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
     assert.match(hook, /askWhileOnScreen\(AUDIO_ACCESS_SETTINGS, screenHost\)/);
     assert.match(hook, /\{ cancelable: true, onDismiss: \(\) => answer\(false\) \}/);
     assert.match(hook, /isOnScreen: \(\) => AppState\.currentState === 'active'/);
-    assert.match(hook, /cancelStrandedQuestion: cancelStrandedQuestions/);
+    assert.match(hook, /cancelStranded,\n/);
     assert.doesNotMatch(hook, /confirmAction/);
+  });
+
+  it('final check items 2, 3: a tap cancels stranded questions and requests; access or off releases questions', () => {
+    const hook = read('src/components/useSmartSpeedSwitch.ts');
+    assert.match(
+      hook,
+      /const question = cancelStrandedQuestions\(\);\s*const request = audioController\.dropStrandedPermissionRequest\(\);\s*return question \|\| request;/
+    );
+    assert.match(
+      hook,
+      /if \(!setting \|\| audioAccess === true\) cancelStrandedQuestions\(\);\s*\}, \[setting, audioAccess\]\);/
+    );
   });
 
   it('round 2 item 2: on Android, window focus (split screen) checks access again', () => {

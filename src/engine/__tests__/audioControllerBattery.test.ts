@@ -90,6 +90,10 @@ interface FakeAudioAccess {
   checks: number;
   /** While true, a check throws, as a native bridge call can. */
   checkThrows?: boolean;
+  /** While true, a request waits for the test (its dialog is up, or lost with the activity). */
+  holdRequests?: boolean;
+  /** The answers of held requests, oldest first. */
+  heldRequests?: ((status: string) => void)[];
 }
 
 function createHarness(
@@ -315,6 +319,11 @@ function createHarness(
             },
             request: async () => {
               access.requests += 1;
+              if (access.holdRequests) {
+                return new Promise<string>((answer) => {
+                  access.heldRequests = [...(access.heldRequests ?? []), answer];
+                });
+              }
               if (access.requestStatus === 'granted') access.granted = true;
               return access.requestStatus;
             },
@@ -397,6 +406,7 @@ function createHarness(
       requestSmartSpeedPermission: () => Promise<string>;
       refreshAudioAccess: () => void;
       refreshAudioAccessIfUsed: () => void;
+      dropStrandedPermissionRequest: () => boolean;
       setVoiceBoost: (enabled: boolean) => void;
       setStatusListener: (cb: (status: Record<string, unknown>) => void) => void;
       setAppInBackground: (inBackground: boolean) => void;
@@ -1887,4 +1897,68 @@ describe('audioController Android audio access for Smart Speed', () => {
     assert.equal(ap.samplingCalls.at(-1), true);
     h.controller.dispose();
   });
+
+  it('final check item 1: a show whose own Voice Boost starts sampling checks an old denial again', async () => {
+    const access = noAccess();
+    const h = createHarness('android', access, false);
+    h.controller.setSmartSpeed(false);
+    h.controller.setVoiceBoost(false);
+    h.controller.refreshAudioAccess(); // a switch mount noted the denial
+    await settle();
+    access.granted = true; // allowed in Settings while nothing could sample
+    const checksBefore = access.checks;
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs: 0,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+      smartSpeed: false,
+      voiceBoost: true, // the show's own setting
+    });
+    await settle();
+    assert.ok(access.checks > checksBefore);
+    const ap = h.getAudioPlayer()!;
+    ap.emit('playbackStatusUpdate', ap.currentStatus);
+    assert.equal(ap.samplingCalls.at(-1), true, 'the fallback leveler samples');
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('final check item 2: a request open across a background trip can be dropped; its late answer is ignored', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess();
+    access.holdRequests = true;
+    const lost = h.controller.requestSmartSpeedPermission();
+    assert.equal(h.controller.dropStrandedPermissionRequest(), false, 'no trip yet: it is on screen');
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied', 'never two at once');
+    h.controller.setAppInBackground(true); // Android destroys the activity with the dialog
+    h.controller.setAppInBackground(false);
+    assert.equal(h.controller.dropStrandedPermissionRequest(), true);
+    const fresh = h.controller.requestSmartSpeedPermission();
+    assert.equal(access.requests, 2, 'a fresh request reaches Android');
+    access.heldRequests![1]('granted');
+    access.granted = true;
+    assert.equal(await fresh, 'granted');
+    assert.equal(ap.samplingCalls.at(-1), true);
+    access.heldRequests![0]('denied'); // the lost request answers late
+    assert.equal(await lost, 'denied');
+    tick(); // a status after the late answer: sampling must stay on
+    assert.equal(ap.samplingCalls.at(-1), true, 'the late answer changes nothing');
+    h.controller.dispose();
+  });
+
+  it('final check item 2: a request that answers normally after the dialog is not dropped afterwards', async () => {
+    const { h, access } = await playWithoutAccess();
+    access.holdRequests = true;
+    const asked = h.controller.requestSmartSpeedPermission();
+    h.controller.setAppInBackground(true); // the system dialog pauses Spruce
+    access.heldRequests![0]('denied');
+    assert.equal(await asked, 'denied');
+    h.controller.setAppInBackground(false);
+    assert.equal(h.controller.dropStrandedPermissionRequest(), false, 'nothing open');
+    h.controller.dispose();
+  });
 });
+

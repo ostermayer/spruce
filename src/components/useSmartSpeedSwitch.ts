@@ -45,6 +45,16 @@ const screenHost: QuestionHost = {
     ),
 };
 
+/**
+ * On a switch tap: cancels a question or a system request that Android dropped with its
+ * activity. Both are tried; true when either was cancelled.
+ */
+function cancelStranded(): boolean {
+  const question = cancelStrandedQuestions();
+  const request = audioController.dropStrandedPermissionRequest();
+  return question || request;
+}
+
 /** Android no longer asks once blocked; only system Settings can allow it then. */
 async function offerAudioAccessSettings(): Promise<void> {
   if (await askWhileOnScreen(AUDIO_ACCESS_SETTINGS, screenHost)) {
@@ -68,6 +78,11 @@ export function useSmartSpeedSwitch(): SmartSpeedSwitch {
   useEffect(() => {
     audioController.refreshAudioAccess();
   }, []);
+  useEffect(() => {
+    // Nothing is left to ask: release a question left open across a background trip, whose
+    // dialog Android may have dropped (and whose buttons would change nothing now).
+    if (!setting || audioAccess === true) cancelStrandedQuestions();
+  }, [setting, audioAccess]);
   const onChange = useCallback(
     (next: boolean) =>
       changeSmartSpeed(next, {
@@ -78,7 +93,7 @@ export function useSmartSpeedSwitch(): SmartSpeedSwitch {
         explain: () => askWhileOnScreen(AUDIO_ACCESS_EXPLANATION, screenHost),
         request: () => audioController.requestSmartSpeedPermission(),
         offerSettings: offerAudioAccessSettings,
-        cancelStrandedQuestion: cancelStrandedQuestions,
+        cancelStranded,
       }),
     [setSmartSpeedEnabled]
   );

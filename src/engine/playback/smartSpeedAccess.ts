@@ -72,8 +72,11 @@ export interface SmartSpeedSwitchSteps {
   explain: () => Promise<boolean>;
   request: () => Promise<AudioAccessResult>;
   offerSettings: () => Promise<void>;
-  /** Cancels a question whose dialog Android dropped; true when one was cancelled. */
-  cancelStrandedQuestion: () => boolean;
+  /**
+   * Cancels a question or a system request open across a trip to the background (Android
+   * dropped its dialog with the activity); true when one was cancelled.
+   */
+  cancelStranded: () => boolean;
 }
 
 /** The newest switch change. An older one still saving or checking stops without a word. */
@@ -85,13 +88,16 @@ let askingChange: number | null = null;
  * Saves the listener's choice. Turning Smart Speed on in Android without access explains why
  * first, then asks; a blocked request offers Settings. Resolves to whether Smart Speed now
  * works, or `null` when a newer change took over or a question is already up (show nothing).
- * One flow asks at a time; a stranded question (its dialog dropped by Android) gives way.
+ * One flow asks at a time; a stranded question or request (dropped by Android) gives way.
  */
 export async function changeSmartSpeed(
   next: boolean,
   steps: SmartSpeedSwitchSteps
 ): Promise<boolean | null> {
   const change = ++latestChange;
+  // A tap means no dialog is up (they are modal): what is still open across a trip to the
+  // background was dropped by Android. Release it, and the asking it held.
+  if (steps.cancelStranded()) askingChange = null;
   const superseded = () => change !== latestChange;
   try {
     await steps.save(next);
@@ -104,8 +110,7 @@ export async function changeSmartSpeed(
   const allowed = await steps.checkAccess();
   if (superseded()) return null;
   if (allowed) return steps.settingIsOn();
-  // A tap means no dialog is up (they are modal): an open question left over is stranded.
-  if (askingChange !== null && !steps.cancelStrandedQuestion()) return null;
+  if (askingChange !== null) return null;
   askingChange = change;
   try {
     return await askForAccess(steps);

@@ -235,6 +235,7 @@
 | Android Smart Speed access | Rare sequence, older than this flow: a restore or an episode load that finishes out of order can leave the player's Smart Speed state behind the saved setting until the next settings write (review round 2, Astra F7). |
 | Android Smart Speed access | Rare sequence: a restore that lands during a switch tap's save can show a stale "Smart Speed enabled" or "disabled" HUD (review round 2, Astra F8, DeepSeek F2). |
 | Android Smart Speed access | The speed sheet's pacing example stops when audio access changes, not only when the setting changes (review round 2, DeepSeek F3). |
+| Android Smart Speed access | Rare sequence: a quick trip to the background while a Watch Video lookup is still running clears the player covers (`clearInlineCovers()`), so the inline video can start under a Smart Speed question that is still open (final check, Carbon F3). |
 | CarPlay | iOS only. Not visible in the car until the entitlement is enabled. |
 | Priority levels | Update every device. Reordering shows on an older version resets their priority levels to Normal (ADR-042). |
 | iPhone Duo | Layouts follow the window and its side insets (ADR-022) and were checked in the Duo simulator; the fold (reserved regions) is not handled, and nothing has run on a real iPhone Duo yet. |
