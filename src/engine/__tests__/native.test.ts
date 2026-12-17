@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { createRefCountedLifecycle } from '../carplay/carplayLifecycle';
 import { buildCarPlayLibrarySnapshot, shouldApplyChapterCommand } from '../carplay/carplayModel';
@@ -451,5 +453,29 @@ describe('CarPlay snapshot JSON (NAT-09)', () => {
       }
       assert.ok(Number.isFinite(ep.progress as number));
     }
+  });
+});
+
+describe('Android release build: R8 keeps what is built by reflection', () => {
+  const REPO_ROOT = path.resolve(__dirname, '../../..');
+  type PluginEntry = string | [string, { android?: { extraProguardRules?: string } }];
+  const plugins = (
+    JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'app.json'), 'utf8')) as { expo: { plugins: PluginEntry[] } }
+  ).expo.plugins;
+  const buildProperties = plugins.find(
+    (entry): entry is Exclude<PluginEntry, string> => Array.isArray(entry) && entry[0] === 'expo-build-properties'
+  );
+  const rules = buildProperties?.[1].android?.extraProguardRules ?? '';
+
+  it('keeps the no-argument constructor of every Room database (WorkManager crashes at launch without it)', () => {
+    assert.match(rules, /^-keep class \* extends androidx\.room\.RoomDatabase \{ <init>\(\); \}$/m);
+  });
+
+  it('keeps the constructors WorkManager calls by reflection', () => {
+    assert.match(
+      rules,
+      /^-keep class \* extends androidx\.work\.ListenableWorker \{ public <init>\(android\.content\.Context, androidx\.work\.WorkerParameters\); \}$/m
+    );
+    assert.match(rules, /^-keep class \* extends androidx\.work\.InputMerger \{ public <init>\(\); \}$/m);
   });
 });
