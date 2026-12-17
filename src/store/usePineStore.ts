@@ -183,6 +183,8 @@ import {
 } from '../engine/playback/showContinuation';
 import { buildShowQueueIds } from '../engine/playback/showQueue';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
+import { requestBackgroundVideoLookup } from '../engine/playback/videoLookup';
+import { sharedVideoLookup } from '../engine/playback/videoLookupService';
 import {
   currentInlineTransport,
   InlineTransport,
@@ -670,6 +672,12 @@ export interface PineStoreState {
       automatic?: boolean;
       /** Internal: a Loop Lists step; once it commits, its queue counts as wrapped. */
       wrapsQueue?: boolean;
+      /**
+       * Passed ONLY by in-app Play/Resume UI taps: schedules a quiet background Watch Video
+       * lookup after playback commits. CarPlay, lock-screen, headset, shortcut, and auto-advance
+       * paths leave this unset so they never query the server on Play (Carbon F1, Astra F3).
+       */
+      warmVideoLookup?: boolean;
     }
   ) => Promise<void>;
   playEpisodeClip: (
@@ -686,7 +694,11 @@ export interface PineStoreState {
   clearClipEnd: (clip: number) => void;
   /** Arms the clip end once its seek has landed, while the listener started nothing since. */
   armClipEnd: (episodeId: string, intent: PlayIntentMark) => void;
-  playPlaylist: (playlistId: string, startEpisodeId?: string) => Promise<boolean>;
+  playPlaylist: (
+    playlistId: string,
+    startEpisodeId?: string,
+    options?: { warmVideoLookup?: boolean }
+  ) => Promise<boolean>;
   /** Streams an archived copy that is not in the library; its progress is kept on this device. */
   playArchivedEpisode: (item: ArchivedEpisodeItem) => Promise<void>;
   /** An Archive row plays this library episode: its recovery and link renewal use that row's copy. */
@@ -719,7 +731,7 @@ export interface PineStoreState {
   playNextInQueue: (episodeId: string) => void;
   addToQueueEnd: (episodeId: string) => void;
   removeFromQueue: (episodeId: string) => void;
-  togglePlayPause: () => Promise<void>;
+  togglePlayPause: (options?: { warmVideoLookup?: boolean }) => Promise<void>;
   /** Plays the paused current episode exactly where it is: a note's or link's time, no Resume-Back. */
   resumeAtPosition: () => Promise<void>;
   pausePlayback: () => void;
@@ -3019,6 +3031,86 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const askForEpisodeAdTimes = (episodeId: string) => {
     const episode = adTimesEpisodeFor(episodeId);
     if (episode) usePineNotesStore.getState().askForAdTimes(episode).catch(() => {});
+  };
+
+  /**
+   * Memoizes the sibling episode array per `(podcastId, episodeId)` so repeated resumes keep the
+   * same array identity (hitting `siblingCounts` WeakMap in `videoSources.ts`) even after position
+   * saves replace the top-level `episodes` array (Astra F6, Neon F2).
+   */
+  let cachedSiblingsEntry: {
+    podcastId: string;
+    episodeId: string;
+    siblings: readonly Episode[];
+  } | null = null;
+  let pendingVideoLookupWarmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const getCachedSiblingsForEpisode = (
+    episodes: readonly Episode[],
+    podcastId: string,
+    episodeId: string
+  ): readonly Episode[] => {
+    const next: Episode[] = [];
+    for (let i = 0; i < episodes.length; i += 1) {
+      const candidate = episodes[i];
+      if (candidate.podcastId === podcastId && candidate.id !== episodeId) {
+        next.push(candidate);
+      }
+    }
+    if (
+      cachedSiblingsEntry &&
+      cachedSiblingsEntry.podcastId === podcastId &&
+      cachedSiblingsEntry.episodeId === episodeId &&
+      cachedSiblingsEntry.siblings.length === next.length &&
+      next.every((ep, idx) => ep === cachedSiblingsEntry!.siblings[idx])
+    ) {
+      return cachedSiblingsEntry.siblings;
+    }
+    cachedSiblingsEntry = { podcastId, episodeId, siblings: next };
+    return next;
+  };
+
+  /**
+   * Schedules the quiet Watch Video lookup on the next tick after an in-app Play/Resume commits,
+   * so Play/Resume resolves immediately without scanning show notes synchronously (Astra F6,
+   * Neon F2). Re-reads live state and eligibility after awaiting the device cache (Astra F1).
+   */
+  const scheduleVideoLookupWarm = (episodeId: string) => {
+    if (!isAppForegroundActive()) return;
+    if (pendingVideoLookupWarmTimer !== null) {
+      clearTimeout(pendingVideoLookupWarmTimer);
+      pendingVideoLookupWarmTimer = null;
+    }
+    pendingVideoLookupWarmTimer = setTimeout(() => {
+      pendingVideoLookupWarmTimer = null;
+      if (!isAppForegroundActive()) return;
+      const initial = get();
+      if (initial.playback.currentEpisodeId !== episodeId || !initial.playback.isPlaying) return;
+      requestBackgroundVideoLookup(
+        {
+          readCurrent: () => {
+            const state = get();
+            if (state.playback.currentEpisodeId !== episodeId || !state.playback.isPlaying) {
+              return null;
+            }
+            const ep = state.episodes.find((e) => e.id === episodeId);
+            if (!ep) return null;
+            const pod = state.podcasts.find((p) => p.id === ep.podcastId);
+            return {
+              episode: ep,
+              podcast: pod,
+              isVideo: state.playback.activeMediaType === 'video',
+              siblings: () => getCachedSiblingsForEpisode(state.episodes, ep.podcastId, ep.id),
+            };
+          },
+          isForeground: () =>
+            isAppForegroundActive() &&
+            get().playback.currentEpisodeId === episodeId &&
+            get().playback.isPlaying,
+        },
+        sharedVideoLookup
+      ).catch(() => {});
+    }, 0);
   };
 
   /**
@@ -8380,6 +8472,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       cleanupReplacedEpisode(replacedId, episodeId, options?.automatic === true);
       if (startPaused) return;
 
+      if (options?.warmVideoLookup === true && !options?.automatic) {
+        scheduleVideoLookupWarm(episodeId);
+      }
+
       if (episode.chaptersUrl && episode.chapters.length === 0) {
         get().loadExternalChaptersForEpisode(episodeId).catch(() => {});
       }
@@ -8489,7 +8585,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       set((s) => ({ playback: { ...s.playback, clipEndMs: null } }));
     },
 
-    playPlaylist: async (playlistId, startEpisodeId) => {
+    playPlaylist: async (playlistId, startEpisodeId, options) => {
       const state = get();
       const playlist = state.playlists.find((p) => p.id === playlistId);
       if (!playlist) return false;
@@ -8508,6 +8604,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await get().playEpisode(start.startId, {
         playlistId,
         queueIds: start.queueIds,
+        ...(options?.warmVideoLookup ? { warmVideoLookup: true } : {}),
       });
       return true;
     },
@@ -8603,7 +8700,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // A refreshed playlist must not bring the removed episode back as the next one.
     removeFromQueue: (episodeId) => editQueue({ kind: 'remove', episodeId }),
 
-    togglePlayPause: async () => {
+    togglePlayPause: async (options) => {
       // A YouTube video playing inline in the player takes the player's controls (inlineYoutube.ts).
       const inline = currentInlineTransport();
       if (inline) {
@@ -8657,6 +8754,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           playlistId: state.playback.activePlaylistId,
           queueIds: state.playback.queueEpisodeIds,
           keepQueueEdits: true,
+          ...(options?.warmVideoLookup ? { warmVideoLookup: true } : {}),
           ...(latestPlaybackEpisodeId === epId ? {
             startPositionMs: getLivePlaybackPosition(state.playback).positionMs,
             clipEndMs: state.playback.clipEndMs ?? undefined,
@@ -8687,7 +8785,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         !state.playback.usingAlternateMedia
       ) {
         const switchResult = await trySwitchCurrentToLocalFile(targetResumePosMs, true);
-        if (switchResult === 'switched') noteListenerAction();
+        if (switchResult === 'switched') {
+          noteListenerAction();
+          if (
+            options?.warmVideoLookup &&
+            get().playback.isPlaying &&
+            get().playback.currentEpisodeId === epId
+          ) {
+            scheduleVideoLookupWarm(epId);
+          }
+        }
         if (switchResult !== 'fallback') return;
       }
 
@@ -8724,6 +8831,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           clipEndMs: resumeClipEndMs(s.playback.clipEndMs, targetResumePosMs),
         },
       }));
+      if (options?.warmVideoLookup) {
+        scheduleVideoLookupWarm(epId);
+      }
     },
 
     stopInlineVideoHere: () => {

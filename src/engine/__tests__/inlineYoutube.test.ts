@@ -299,7 +299,7 @@ describe('Player tabs: no Artwork tab, a Video tab only for a known video (Dan, 
     assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: none, inlineActive: false }), null);
   });
 
-  it('shows Video where Artwork was, only with a video, and opens on the most useful tab', () => {
+  it('shows Video where Artwork was, only with a video, and opens on the most useful tab without switching after open', () => {
     assert.deepEqual(playerTabsFor(true), ['notes', 'video', 'chapters', 'queue', 'marks']);
     assert.deepEqual(playerTabsFor(false), ['notes', 'chapters', 'queue', 'marks']);
     assert.equal(defaultPlayerTab({ hasVideo: true, hasNotes: true, hasChapters: true }), 'video');
@@ -308,6 +308,14 @@ describe('Player tabs: no Artwork tab, a Video tab only for a known video (Dan, 
     assert.equal(defaultPlayerTab({ hasVideo: false, hasNotes: false, hasChapters: false }), 'queue');
     assert.equal(keepPlayerTab('marks', { hasVideo: false, hasNotes: true, hasChapters: false }), 'marks');
     assert.equal(keepPlayerTab('video', { hasVideo: false, hasNotes: true, hasChapters: false }), 'notes', 'a video gone');
+    // Frozen default chosen once at open stays on Notes even after a late lookup adds Video.
+    assert.equal(keepPlayerTab('notes', { hasVideo: true, hasNotes: true, hasChapters: true }), 'notes');
+    const player = fs.readFileSync(path.resolve(__dirname, '../../../src/app/player.tsx'), 'utf8');
+    assert.match(
+      player,
+      /prev\.episodeId === episodeId && prev\.frozenDefault\s*\?\s*prev\s*:\s*\{\s*episodeId,\s*tab: prev\.episodeId === episodeId \? prev\.tab : null,\s*frozenDefault: defaultPlayerTab\(tabFactsRef\.current\),\s*\}/
+    );
+    assert.doesNotMatch(player, /playerTabAfterLookup/);
   });
 
   it('shows the poster until a video plays, then that video; reads its play control aloud', () => {

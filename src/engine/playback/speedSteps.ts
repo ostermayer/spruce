@@ -49,3 +49,9 @@ export function formatSpeedLabel(speed: number): string {
   const snapped = Math.round(safe * STEPS_PER_UNIT) / STEPS_PER_UNIT;
   return `${Number(snapped.toFixed(2))}x`;
 }
+
+/** Formats the supported speed range for a media type from `SPEED_LIMITS`: "0.5x–2x" or "0.5x–3x". */
+export function formatSpeedRange(media: SpeedMediaKind): string {
+  const limits = SPEED_LIMITS[media];
+  return `${formatSpeedLabel(limits.min)}–${formatSpeedLabel(limits.max)}`;
+}

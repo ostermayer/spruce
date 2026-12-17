@@ -126,6 +126,23 @@ export function sameSubscriptionFeed(a: string, b: string): boolean {
   return subscriptionFeedKey(a) === subscriptionFeedKey(b);
 }
 
+/**
+ * Whether two directory rows refer to the same show (same scheme-less feed, alternate feed, or
+ * shared strong iTunes/Podcasting 2.0 id without conflicting Apple ids). Used for synchronous
+ * in-flight subscribe deduplication on the Add screen.
+ */
+export function directoryRowsMatchShow(
+  a: IdentifiedDirectoryPodcast,
+  b: IdentifiedDirectoryPodcast
+): boolean {
+  if (subscriptionFeedKey(a.feedUrl) === subscriptionFeedKey(b.feedUrl)) return true;
+  if (appleIdsConflict(a, b)) return false;
+  const feedsA = new Set(rowFeedKeys(a));
+  if (rowFeedKeys(b).some((key) => feedsA.has(key))) return true;
+  const idsA = new Set(strongIdKeys(a));
+  return strongIdKeys(b).some((key) => idsA.has(key));
+}
+
 /** The shows a key names; a key listing two or more is ambiguous and names none. */
 type ShowsByKey = ReadonlyMap<string, readonly string[]>;
 

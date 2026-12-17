@@ -45,6 +45,7 @@ import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
 import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { audioController } from '../engine/playback/audioController';
 import { handBackInlineVideo } from '../engine/playback/inlineYoutube';
+import { sharedVideoLookup } from '../engine/playback/videoLookupService';
 import { pearSyncClient } from '../engine/sync/pearSyncClient';
 import { removeLegacyUnlockReceipt } from '../engine/storage/legacyUnlockCleanup';
 import { DismissUndoHud } from '../components/DismissUndoHud';
@@ -337,6 +338,7 @@ export default function RootLayout() {
         .then(() => {
           if (!mounted) return;
           usePineNotesStore.getState().initializeNotes().catch(() => {});
+          sharedVideoLookup.load().catch(() => {});
           removeLegacyUnlockReceipt();
         })
         .catch((err) => {

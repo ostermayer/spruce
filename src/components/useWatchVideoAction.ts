@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, Linking } from 'react-native';
 import { Episode, Podcast } from '../models/types';
 import { getPlayIntentMark, isPlayLoading, noListenerActionSince, usePineStore } from '../store/usePineStore';
@@ -12,16 +12,15 @@ import {
 import {
   backgroundAlignRequest,
   canRequestVideoAlignment,
-  fetchVideoAlignment,
   ShowVideoOffsetsMap,
   VideoAlignRequest,
 } from '../engine/playback/videoAlignClient';
 import {
-  createVideoLookup,
   planEpisodeWatchVideo,
   shouldAskInBackground,
   WatchVideoPlan,
 } from '../engine/playback/videoLookup';
+import { sharedVideoLookup as videoLookup } from '../engine/playback/videoLookupService';
 import {
   createInlineVideoSession,
   currentInlineTransport,
@@ -42,14 +41,6 @@ import {
   WatchVideoLaunchDeps,
   WatchVideoNotice,
 } from '../engine/playback/watchVideoLaunch';
-
-/** Shared by every player mount, so the device cache is read from storage once. */
-const videoLookup = createVideoLookup({
-  loadCache: () => PineDatabase.loadVideoAlignCache(),
-  saveCache: (cache) => PineDatabase.saveVideoAlignCache(cache),
-  fetchAlignment: (request) => fetchVideoAlignment(request),
-  now: () => Date.now(),
-});
 
 /** What the inline session asks of the player screen showing it, bound while one is mounted. */
 const inlineBinding: {
@@ -168,11 +159,11 @@ export function useWatchVideoAction(params: {
 }): WatchVideoActionState {
   const { episode, podcast, isVideo, onSwitchRssVideo, hasFeedVideo, onInlineStart, showHud } = params;
   const { screenShown, screenActive, fitsInline, onYoutubeNoticeNeeded } = params;
-  // Read by a tap after its waits: the screen as it is then, not as it was at the tap.
-  const screenRef = useRef({ shown: screenShown, fits: fitsInline });
+  // Read by taps and background asks right before dispatch: live screen state, not stale closure state.
+  const screenRef = useRef({ shown: screenShown, active: screenActive, fits: fitsInline });
   useEffect(() => {
-    screenRef.current = { shown: screenShown, fits: fitsInline };
-  }, [screenShown, fitsInline]);
+    screenRef.current = { shown: screenShown, active: screenActive, fits: fitsInline };
+  }, [screenShown, screenActive, fitsInline]);
   // A listing answer can make the show public (ADR-047): eligibility is read again when it does.
   const listedFeedsEpoch = usePineStore((s) => s.listedFeedsEpoch);
   const eligibility = useMemo(() => {
@@ -189,12 +180,19 @@ export function useWatchVideoAction(params: {
     if (!episode) return [];
     return usePineStore.getState().episodes.filter((e) => e.podcastId === episode.podcastId && e.id !== episode.id);
   }, [episode]);
-  // Re-renders after the lookup cache changed, so a video the server named shows the item.
-  const [, setLookupVersion] = useState(0);
-  const [lookupLoaded, setLookupLoaded] = useState(false);
-  const serverVideoId = eligibility.allowed && lookupLoaded ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
+  // Subscribed to the shared lookup store so answers fetched on Play are read synchronously on
+  // open, and any in-flight lookup settling after open updates the tabs without switching them.
+  const lookupVersion = useSyncExternalStore(videoLookup.subscribe, videoLookup.getVersion);
+  void lookupVersion;
+  // `lookupLoaded` stays strictly false after a failed disk read (preserving write protection and
+  // blocking uncached background asks), while `loadSettled` lets the player freeze its default tab
+  // once the mount load settles (Neon F1, Carbon F2). In-memory answers still surface on render 1.
+  const lookupLoaded = videoLookup.isLoaded();
+  const [loadSettled, setLoadSettled] = useState(() => videoLookup.isLoaded());
+  const loadSettledRef = useRef(loadSettled);
+  const serverVideoId = eligibility.allowed ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
   // A string, so the plan is worked out again only when the refusals change.
-  const refused = eligibility.allowed && lookupLoaded ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
+  const refused = eligibility.allowed ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
   const plan = useMemo(
     () =>
       planEpisodeWatchVideo({
@@ -215,13 +213,51 @@ export function useWatchVideoAction(params: {
   const [nudgeLaunch, setNudgeLaunch] = useState<PendingExternalLaunch | null>(null);
   const episodeId = episode?.id ?? null;
 
+  // Settle initial mount load to freeze the default tab, and retry disk reads on later episode
+  // changes or foreground return if a transient failure left the cache unread (Neon F1, F2).
   useEffect(() => {
+    if (videoLookup.isLoaded()) {
+      loadSettledRef.current = true;
+      return;
+    }
+    if (loadSettledRef.current && !screenActive) return;
     let active = true;
-    videoLookup.load().then(() => active && setLookupLoaded(true));
+    videoLookup
+      .load()
+      .catch(() => {})
+      .finally(() => {
+        if (active) {
+          loadSettledRef.current = true;
+          setLoadSettled(true);
+        }
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [episodeId, screenActive]);
+
+  /** Live foreground & privacy check immediately before any server call (Astra F1, Neon F1). */
+  const canDispatchToServer = useCallback(
+    (expectedEpisodeKey: string, opts: { background: boolean; videoId?: string }): boolean => {
+      if (opts.background) {
+        if (!screenRef.current.active || AppState.currentState !== 'active') return false;
+      } else if (!screenRef.current.shown || AppState.currentState === 'background') {
+        return false;
+      }
+      const live = usePineStore.getState();
+      const liveEpId = live.playback.currentEpisodeId;
+      if (!liveEpId || liveEpId !== episodeId) return false;
+      if (opts.background && live.playback.activeMediaType === 'video') return false;
+      const liveEp = live.episodes.find((e) => e.id === liveEpId);
+      if (!liveEp) return false;
+      const livePod = live.podcasts.find((p) => p.id === liveEp.podcastId);
+      const gate = canRequestVideoAlignment({ episode: liveEp, podcast: livePod, videoId: opts.videoId });
+      if (!gate.allowed || gate.episodeKey !== expectedEpisodeKey) return false;
+      if (opts.background && !backgroundAlignRequest(liveEp, gate)) return false;
+      return true;
+    },
+    [episodeId]
+  );
 
   // Once each time the player shows a public episode with no known video, with the app on
   // screen: an unanswered question waits a while before it is asked again, never in a loop.
@@ -229,14 +265,11 @@ export function useWatchVideoAction(params: {
     const background = episode && request ? backgroundAlignRequest(episode, request) : null;
     if (!lookupLoaded || !screenActive) return;
     if (!shouldAskInBackground({ plan, request: background, playingVideo: isVideo }, videoLookup) || !background) return;
-    let active = true;
-    videoLookup.lookup(background).then(
-      () => active && setLookupVersion((v) => v + 1),
-      () => {}
-    );
-    return () => {
-      active = false;
-    };
+    videoLookup
+      .lookup(background, {
+        beforeFetch: () => canDispatchToServer(background.episodeKey, { background: true }),
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodeId, request?.episodeKey, lookupLoaded, screenActive]);
 
@@ -283,10 +316,18 @@ export function useWatchVideoAction(params: {
   const depsFor = useCallback(
     (ticket: LaunchTicket): WatchVideoLaunchDeps => ({
       // Another screen over the player, or the background, ends a tap still waiting: nothing
-      // starts or opens unseen (a sheet only pauses what starts).
-      holds: () => claims.holds(ticket) && screenRef.current.shown,
+      // starts or opens unseen (check AppState directly too before passive effects flush; Carbon F1).
+      holds: () => claims.holds(ticket) && screenRef.current.shown && AppState.currentState !== 'background',
       switchRssVideo: onSwitchRssVideo,
-      lookup: (lookupRequest) => videoLookup.lookup(lookupRequest),
+      lookup: (lookupRequest) =>
+        videoLookup.lookup(lookupRequest, {
+          beforeFetch: () =>
+            claims.holds(ticket) &&
+            canDispatchToServer(lookupRequest.episodeKey, {
+              background: false,
+              videoId: lookupRequest.videoId,
+            }),
+        }),
       loadShowOffset,
       audioPositionSec: () => Math.floor(usePineStore.getState().playback.positionMs / 1000),
       pausePlayback: () => usePineStore.getState().pausePlayback(),
@@ -299,8 +340,11 @@ export function useWatchVideoAction(params: {
         awaitingReturnRef.current = launch;
       },
       scheduleNotice,
-      onLookupSettled: () => setLookupVersion((v) => v + 1),
       openInline: async (launch) => {
+        // Abort unseen launches if backgrounded before passive visibility effects flush (Carbon F1).
+        if (!claims.holds(ticket) || !screenRef.current.shown || AppState.currentState === 'background') {
+          return true;
+        }
         // A stage too small for YouTube's player opens the video in YouTube.
         if (!screenRef.current.fits) return false;
         // The first video waits for the notice that videos play through YouTube.
@@ -318,7 +362,7 @@ export function useWatchVideoAction(params: {
         return started;
       },
     }),
-    [claims, onSwitchRssVideo, loadShowOffset, showHud, onInlineStart, onYoutubeNoticeNeeded]
+    [claims, canDispatchToServer, onSwitchRssVideo, loadShowOffset, showHud, onInlineStart, onYoutubeNoticeNeeded]
   );
   // The inline session reaches this screen while it is mounted: its state, its HUD, and the
   // YouTube launch a video that cannot play inline falls back to.
@@ -393,7 +437,7 @@ export function useWatchVideoAction(params: {
     menuVisible: plan.kind !== 'none' && !inlineHere,
     menuSubtitle: subtitleForPlan(plan),
     knownVideo: knownVideoKind({ isVideo, hasFeedVideo, plan, inlineActive: inlineHere }),
-    answersLoaded: lookupLoaded,
+    answersLoaded: lookupLoaded || loadSettled,
     inline,
     inlineSession,
     // The sync bar belongs to a video opened in YouTube, never to one playing here.

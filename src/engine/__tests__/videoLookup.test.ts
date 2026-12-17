@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { setListedFeedAddresses } from '../discovery/listedFeeds';
+import { restoredEpisodeGuid } from '../notes/archiveIdentity';
+import { archivePlaybackEpisodeId } from '../notes/archivePlayback';
 import { deriveFallbackGuid } from '../parser/feedParser';
 import { computeEpisodeKey } from '../notes/notesModel';
 import { identifierCarriesToken } from '../utils/mediaAccess';
@@ -8,6 +13,7 @@ import {
   canRequestVideoAlignment,
   FOUND_ALIGN_TTL_MS,
   fetchVideoAlignment,
+  MAX_CACHED_ALIGN_ENTRIES,
   NEGATIVE_ALIGN_TTL_MS,
   parseStoredVideoAlignCache,
   VideoAlignCacheMap,
@@ -20,6 +26,7 @@ import {
   createVideoLookup,
   planEpisodeWatchVideo,
   planWatchVideo,
+  requestBackgroundVideoLookup,
   shouldAskInBackground,
 } from '../playback/videoLookup';
 import { EpisodeVideoSource, youtubeVideoSource } from '../playback/videoSources';
@@ -693,5 +700,738 @@ describe('Watch Video: round 2 review of feat/inline-youtube a52d38d, discovery 
     release({ ...none, pending: true });
     await Promise.all([first, second]);
     assert.equal(fetches, 1);
+  });
+});
+
+describe('Watch Video v2: early foreground-play lookup & round 1 fixes', () => {
+  const now = Date.UTC(2026, 11, 17);
+  const ep = { ...publicEp, mediaType: 'audio' as const, descriptionHtml: 'Show notes without links.' };
+  const offsets = [
+    { audioStartSec: 340, videoStartSec: 300 },
+    { audioStartSec: 1245, videoStartSec: 1200 },
+  ];
+
+  it('starts a quiet discoverOnly lookup on foreground Play once per episode and dedupes with player open', async () => {
+    let loadCalls = 0;
+    const sent: VideoAlignRequest[] = [];
+    let releaseFetch: (value: VideoAlignmentResult) => void = () => {};
+    const lookup = createVideoLookup({
+      loadCache: async () => {
+        loadCalls += 1;
+        return {};
+      },
+      saveCache: async () => {},
+      fetchAlignment: (request) => {
+        sent.push(request);
+        return new Promise<VideoAlignmentResult>((resolve) => {
+          releaseFetch = resolve;
+        });
+      },
+      now: () => now,
+    });
+    let notifications = 0;
+    const unsubscribe = lookup.subscribe(() => {
+      notifications += 1;
+    });
+    assert.equal(lookup.isLoaded(), false);
+
+    const snap = () => ({ episode: ep, podcast: publicPod, isVideo: false });
+    const first = requestBackgroundVideoLookup(
+      { readCurrent: snap, isForeground: () => true },
+      lookup
+    );
+    const duplicatePlay = requestBackgroundVideoLookup(
+      { readCurrent: snap, isForeground: () => true },
+      lookup
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(loadCalls, 1, 'concurrent loads share one SQLite read');
+    assert.equal(lookup.isLoaded(), true);
+    assert.equal(sent.length, 1, 'only one server lookup starts');
+    assert.equal(sent[0].discoverOnly, true, 'never starts paid alignment work');
+
+    // Player opens while the foreground-play lookup is still in flight: rejoins the same promise.
+    const request = sent[0];
+    assert.equal(lookup.isAsking(request.episodeKey), true);
+    assert.equal(
+      shouldAskInBackground({ plan: { kind: 'none' }, request, playingVideo: false }, lookup),
+      true
+    );
+    const playerJoin = lookup.lookup(request);
+    assert.equal(sent.length, 1, 'rejoining never sends a second HTTP request');
+
+    releaseFetch({ available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] });
+    const [startedFirst, startedSecond] = await Promise.all([first, duplicatePlay, playerJoin]);
+    assert.equal(startedFirst, true);
+    assert.equal(startedSecond, false);
+    assert.equal(lookup.knownVideoId(request.episodeKey), YT_ID);
+    assert.equal(notifications, 2, 'notified on load and on answer');
+
+    // A later Play for the same episode sees the cached video and sends nothing.
+    const third = await requestBackgroundVideoLookup(
+      { readCurrent: snap, isForeground: () => true },
+      lookup
+    );
+    assert.equal(third, false);
+    assert.equal(sent.length, 1);
+    unsubscribe();
+  });
+
+  it('never asks in the background, if backgrounded during load, for video playback, or for private feeds', async () => {
+    let fetches = 0;
+    let releaseCache: (cache: VideoAlignCacheMap) => void = () => {};
+    let foreground = false;
+    const lookup = createVideoLookup({
+      loadCache: () => new Promise<VideoAlignCacheMap>((resolve) => { releaseCache = resolve; }),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+
+    // Background auto-advance / lock screen: returns immediately before touching cache or network.
+    assert.equal(
+      await requestBackgroundVideoLookup(
+        { readCurrent: () => ({ episode: ep, podcast: publicPod, isVideo: false }), isForeground: () => false },
+        lookup
+      ),
+      false
+    );
+    // Private / auth / local-network / imported / link-GUID / Archive feeds: rejected before cache or network.
+    const sessionArchiveEp = {
+      ...ep,
+      id: archivePlaybackEpisodeId('0'.repeat(64)),
+      mediaUrl: 'https://api.spruceapp.fm/archive/signed?token=secret',
+    };
+    // Real restored copy keeps a public https mediaUrl and carries the restored-copy GUID prefix (DeepSeek F2).
+    const restoredEp = {
+      ...ep,
+      guid: restoredEpisodeGuid('a'.repeat(64)),
+    };
+    for (const [label, episode, podcast] of [
+      ['private auth feed', ep, { ...publicPod, settings: { username: 'u', hasPassword: true } }],
+      ['local network feed', ep, { ...publicPod, feedUrl: 'https://nas.local/feed.xml' }],
+      ['imported media', ep, { ...publicPod, isImportedMedia: true }],
+      ['token media URL', { ...ep, mediaUrl: 'https://cdn.example.com/ep1.mp3?token=secret' }, publicPod],
+      ['link-derived GUID', { ...ep, guid: 'https://show.example.com/ep1', link: 'https://show.example.com/ep1' }, publicPod],
+      ['session-only Archive episode', sessionArchiveEp, publicPod],
+      ['restored Archive copy', restoredEp, publicPod],
+    ] as const) {
+      assert.equal(
+        await requestBackgroundVideoLookup(
+          { readCurrent: () => ({ episode, podcast, isVideo: false }), isForeground: () => true },
+          lookup
+        ),
+        false,
+        label
+      );
+    }
+    // Already playing feed video: rejected.
+    assert.equal(
+      await requestBackgroundVideoLookup(
+        { readCurrent: () => ({ episode: ep, podcast: publicPod, isVideo: true }), isForeground: () => true },
+        lookup
+      ),
+      false
+    );
+
+    // App goes to background while cache is loading: aborts before calling the server.
+    foreground = true;
+    const aborted = requestBackgroundVideoLookup(
+      { readCurrent: () => ({ episode: ep, podcast: publicPod, isVideo: false }), isForeground: () => foreground },
+      lookup
+    );
+    foreground = false;
+    releaseCache({});
+    assert.equal(await aborted, false);
+    assert.equal(fetches, 0);
+  });
+
+  it('item 2 (Astra F1): re-checks live listing/privacy eligibility after awaiting cache load', async () => {
+    const tokenFeed = 'https://rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn';
+    const tokenPod = { ...publicPod, feedUrl: tokenFeed };
+    let fetches = 0;
+    let releaseCache: (cache: VideoAlignCacheMap) => void = () => {};
+    const lookup = createVideoLookup({
+      loadCache: () => new Promise<VideoAlignCacheMap>((resolve) => { releaseCache = resolve; }),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+
+    try {
+      // Initially public via Podcast Index listing.
+      setListedFeedAddresses([tokenFeed]);
+      const pending = requestBackgroundVideoLookup(
+        { readCurrent: () => ({ episode: ep, podcast: tokenPod, isVideo: false }), isForeground: () => true },
+        lookup
+      );
+      // Listing refresh removes the feed before cache load finishes.
+      setListedFeedAddresses([]);
+      releaseCache({});
+      assert.equal(await pending, false);
+      assert.equal(fetches, 0, 'delisted token-shaped feed must never be sent after cache load');
+    } finally {
+      setListedFeedAddresses([]);
+    }
+  });
+
+  it('item 3 (GLM F1, DeepSeek F2, Astra F8): failed or pending play-time lookup does not consume player open-time retry', async () => {
+    let fetches = 0;
+    const answers: VideoAlignmentResult[] = [
+      { available: false, offsets: [], youtubeChapters: [], transientFailure: true },
+      { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] },
+    ];
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: async () => answers[Math.min(fetches++, answers.length - 1)],
+      now: () => now,
+    });
+    const gate = canRequestVideoAlignment({ episode: ep, podcast: publicPod });
+    assert.equal(gate.allowed, true);
+    if (!gate.allowed) return;
+    const req = backgroundAlignRequest(ep, gate)!;
+
+    // Offline play-time lookup fails transiently.
+    const started = await requestBackgroundVideoLookup(
+      { readCurrent: () => ({ episode: ep, podcast: publicPod, isVideo: false }), isForeground: () => true },
+      lookup
+    );
+    assert.equal(started, true);
+    assert.equal(fetches, 1);
+    assert.equal(lookup.askedRecently(req.episodeKey), false, 'play-time failure must not consume retry cooldown');
+    assert.equal(
+      shouldAskInBackground({ plan: { kind: 'none' }, request: req, playingVideo: false }, lookup),
+      true,
+      'player screen still asks on open after connectivity returns'
+    );
+
+    // Player opens once back online and gets the video.
+    await lookup.lookup(req);
+    assert.equal(fetches, 2);
+    assert.equal(lookup.knownVideoId(req.episodeKey), YT_ID);
+  });
+
+  it('item 3: player joining an in-flight play-time discovery upgrades retry reservation', async () => {
+    let releaseFetch: (value: VideoAlignmentResult) => void = () => {};
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: () =>
+        new Promise<VideoAlignmentResult>((resolve) => {
+          releaseFetch = resolve;
+        }),
+      now: () => now,
+    });
+    const gate = canRequestVideoAlignment({ episode: ep, podcast: publicPod });
+    assert.equal(gate.allowed, true);
+    if (!gate.allowed) return;
+    const req = backgroundAlignRequest(ep, gate)!;
+
+    const warm = requestBackgroundVideoLookup(
+      { readCurrent: () => ({ episode: ep, podcast: publicPod, isVideo: false }), isForeground: () => true },
+      lookup
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(lookup.askedRecently(req.episodeKey), false, 'play-time alone did not reserve retry');
+
+    // Player opens while in flight and joins: now retry cooldown is reserved like main.
+    const join = lookup.lookup(req);
+    assert.equal(lookup.askedRecently(req.episodeKey), true);
+    releaseFetch({ available: false, offsets: [], youtubeChapters: [], transientFailure: true });
+    await Promise.all([warm, join]);
+    assert.equal(lookup.askedRecently(req.episodeKey), true);
+  });
+
+  it('item 4 (Carbon F3, Astra F10): transient loadCache failure never latches empty cache or overwrites disk', async () => {
+    let failNextLoad = true;
+    let loadCalls = 0;
+    let saveCalls = 0;
+    const persistedKey = computeEpisodeKey({ feedUrl: publicPod.feedUrl, guid: 'persisted-ep' });
+    let disk: VideoAlignCacheMap = {
+      [`${persistedKey}:auto`]: {
+        available: true,
+        videoId: YT_ID_2,
+        offsets,
+        youtubeChapters: [],
+        cachedAt: now,
+      },
+    };
+    const lookup = createVideoLookup({
+      loadCache: async () => {
+        loadCalls += 1;
+        if (failNextLoad) throw new Error('SQLite busy');
+        return disk;
+      },
+      saveCache: async (next) => {
+        saveCalls += 1;
+        disk = next;
+      },
+      fetchAlignment: async () => ({ available: false, offsets: [], youtubeChapters: [] }),
+      now: () => now,
+    });
+
+    // Startup read fails transiently: must NOT latch isLoaded() or allow saveCache().
+    await lookup.load();
+    assert.equal(lookup.isLoaded(), false);
+    assert.equal(loadCalls, 1);
+
+    // An unrelated lookup while disk is still unread runs in memory but MUST NOT overwrite disk.
+    const req = allowedRequest();
+    await lookup.lookup({ ...req, discoverOnly: true });
+    assert.equal(saveCalls, 0, 'must never overwrite persisted disk cache before a clean load');
+    assert.equal(disk[`${persistedKey}:auto`]?.videoId, YT_ID_2);
+
+    // Next load succeeds: retries disk read, merges in-memory entries, preserves disk answers, and marks loaded.
+    failNextLoad = false;
+    await lookup.load();
+    assert.equal(lookup.isLoaded(), true);
+    assert.equal(lookup.knownVideoId(persistedKey), YT_ID_2);
+    assert.equal(lookup.hasFreshMiss(req.episodeKey), true);
+  });
+
+  it('item 5 (Astra F6, Neon F2): short-circuits before scanning siblings and skips siblings when episode notes have no links', async () => {
+    let siblingScans = 0;
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: async () => ({ available: false, offsets: [], youtubeChapters: [] }),
+      now: () => now,
+    });
+
+    // Episode with no video links in notes: never calls siblings().
+    const started = await requestBackgroundVideoLookup(
+      {
+        readCurrent: () => ({
+          episode: ep,
+          podcast: publicPod,
+          isVideo: false,
+          siblings: () => {
+            siblingScans += 1;
+            return [];
+          },
+        }),
+        isForeground: () => true,
+      },
+      lookup
+    );
+    assert.equal(started, true);
+    assert.equal(siblingScans, 0, 'siblings() is skipped when episode notes have no video links');
+
+    // Second Play on the same (now cached-miss) episode with notes links: short-circuits BEFORE siblings().
+    const withNotesLink = { ...ep, description: `Watch https://youtu.be/${YT_ID}` };
+    const second = await requestBackgroundVideoLookup(
+      {
+        readCurrent: () => ({
+          episode: withNotesLink,
+          podcast: publicPod,
+          isVideo: false,
+          siblings: () => {
+            siblingScans += 1;
+            return [];
+          },
+        }),
+        isForeground: () => true,
+      },
+      lookup
+    );
+    assert.equal(second, false);
+    assert.equal(siblingScans, 0, 'already-missed episode short-circuits before scanning siblings');
+  });
+
+  it('item 6 (Astra F9): unrelated episode eviction from 200-entry cache retains fresh knownVideoId for episode A', async () => {
+    let clock = now;
+    const reqA = allowedRequest();
+    const initial: VideoAlignCacheMap = {
+      [`${reqA.episodeKey}:auto`]: {
+        available: true,
+        videoId: YT_ID,
+        offsets,
+        youtubeChapters: [],
+        cachedAt: now,
+      },
+    };
+    for (let i = 1; i < MAX_CACHED_ALIGN_ENTRIES; i += 1) {
+      const k = computeEpisodeKey({ feedUrl: publicPod.feedUrl, guid: `filler-${i}` });
+      initial[`${k}:auto`] = {
+        available: false,
+        offsets: [],
+        youtubeChapters: [],
+        cachedAt: now + i,
+      };
+    }
+    const lookup = createVideoLookup({
+      loadCache: async () => initial,
+      saveCache: async () => {},
+      fetchAlignment: async () => ({ available: false, offsets: [], youtubeChapters: [] }),
+      now: () => clock,
+    });
+    await lookup.load();
+    assert.equal(lookup.knownVideoId(reqA.episodeKey), YT_ID);
+
+    // Unrelated episode B returns a miss and pushes oldest entry A out of the 200-entry disk map.
+    clock = now + 10_000;
+    const keyB = computeEpisodeKey({ feedUrl: publicPod.feedUrl, guid: 'unrelated-b' });
+    await lookup.lookup({ episodeKey: keyB, feedUrl: publicPod.feedUrl, guid: 'unrelated-b', discoverOnly: true });
+
+    // A's fresh video knowledge survives the unrelated eviction so A's Video tab stays intact!
+    assert.equal(lookup.knownVideoId(reqA.episodeKey), YT_ID);
+
+    // Expiry still clears it after FOUND_ALIGN_TTL_MS.
+    clock = now + FOUND_ALIGN_TTL_MS + 1;
+    assert.equal(lookup.knownVideoId(reqA.episodeKey), null);
+  });
+
+  it('item 7 (Astra F5): slow discoverOnly response never overwrites a Watch Video tap alignment on the same auto key', async () => {
+    let releaseDiscover: (v: VideoAlignmentResult) => void = () => {};
+    let releaseTap: (v: VideoAlignmentResult) => void = () => {};
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: (request) =>
+        new Promise<VideoAlignmentResult>((resolve) => {
+          if (request.discoverOnly) releaseDiscover = resolve;
+          else releaseTap = resolve;
+        }),
+      now: () => now,
+    });
+    const req = allowedRequest();
+
+    // Play starts discoverOnly first, then a Watch Video tap starts a full alignment request.
+    const discoverPromise = lookup.lookup({ ...req, discoverOnly: true }, { reserveRetry: false });
+    await new Promise((resolve) => setImmediate(resolve));
+    const tapPromise = lookup.lookup(req);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Tap resolves with full alignment first; older discoverOnly settles later with a miss.
+    releaseTap({ available: true, videoId: YT_ID, offsets, youtubeChapters: [] });
+    const tapAnswer = await tapPromise;
+    assert.equal(tapAnswer.videoId, YT_ID);
+    assert.equal(tapAnswer.offsets.length, 2);
+
+    releaseDiscover({ available: false, offsets: [], youtubeChapters: [] });
+    await discoverPromise;
+
+    assert.equal(lookup.knownVideoId(req.episodeKey), YT_ID, 'late discoverOnly miss must not clobber alignment');
+    assert.equal(lookup.hasFreshMiss(req.episodeKey), false);
+    const cached = await lookup.lookup(req);
+    assert.equal(cached.offsets.length, 2, 'subsequent lookup still reads the aligned offsets');
+  });
+
+  it('item 8 (Astra F4): play-time discovery sends strictly { episodeKey, feedUrl, guid, discoverOnly } with no media/Archive URL', async () => {
+    const sentBodies: unknown[] = [];
+    const gate = canRequestVideoAlignment({ episode: ep, podcast: publicPod });
+    assert.equal(gate.allowed, true);
+    if (!gate.allowed) return;
+    const req = backgroundAlignRequest(ep, gate)!;
+    await fetchVideoAlignment({ ...req, fetchImpl: fetchReturning({}, 200, sentBodies) });
+    assert.deepEqual(sentBodies, [
+      { episodeKey: req.episodeKey, feedUrl: req.feedUrl, guid: req.guid, discoverOnly: true },
+    ]);
+  });
+
+  it('items 1, 5, 9: only in-app Play/Resume taps opt into warmVideoLookup; CarPlay, shortcuts, and auto-advance never do', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const store = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
+    const hook = fs.readFileSync(path.join(root, 'src/components/useWatchVideoAction.ts'), 'utf8');
+    const layout = fs.readFileSync(path.join(root, 'src/app/_layout.tsx'), 'utf8');
+    const carplay = fs.readFileSync(path.join(root, 'src/engine/carplay/carplayBridge.ts'), 'utf8');
+
+    // Store defers warm lookup off the Play/Resume commit via setTimeout(..., 0) and gates on explicit opt-in.
+    assert.match(store, /const scheduleVideoLookupWarm = \(episodeId: string\) => \{[\s\S]{0,400}setTimeout\(/);
+    assert.match(store, /if \(options\?\.warmVideoLookup === true && !options\?\.automatic\) \{\s*scheduleVideoLookupWarm\(episodeId\);/);
+    // Item 9: completed-download local switch on in-app Resume warms when committed playing.
+    assert.match(
+      store,
+      /const switchResult = await trySwitchCurrentToLocalFile\(targetResumePosMs, true\);[\s\S]{0,300}options\?\.warmVideoLookup[\s\S]{0,220}scheduleVideoLookupWarm\(epId\);/
+    );
+    // CarPlay and _layout shortcuts NEVER opt into warmVideoLookup.
+    assert.doesNotMatch(carplay, /warmVideoLookup/);
+    assert.doesNotMatch(layout, /warmVideoLookup/);
+    // In-app UI Play/Resume surfaces opt into warmVideoLookup.
+    for (const rel of [
+      'src/app/podcast/[id].tsx',
+      'src/app/playlist/[id].tsx',
+      'src/app/(tabs)/downloads.tsx',
+      'src/app/episode/[id].tsx',
+      'src/app/storage.tsx',
+      'src/components/MiniPlayerBar.tsx',
+      'src/components/EpisodeActionSheet.tsx',
+      'src/app/note/[id].tsx',
+    ]) {
+      const src = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.match(src, /warmVideoLookup:\s*true/, `${rel} should opt in on UI Play/Resume`);
+    }
+    assert.match(hook, /useSyncExternalStore\(videoLookup\.subscribe, videoLookup\.getVersion\)/);
+    assert.match(hook, /const lookupLoaded = videoLookup\.isLoaded\(\);/);
+    assert.match(hook, /beforeFetch:\s*\(\) => canDispatchToServer\(background\.episodeKey, \{ background: true \}\)/);
+    assert.match(hook, /beforeFetch:\s*\(\) =>[\s\S]{0,120}canDispatchToServer\(lookupRequest\.episodeKey/);
+    assert.match(layout, /sharedVideoLookup\.load\(\)\.catch/);
+  });
+});
+
+describe('Watch Video v2: review round 2 fixes', () => {
+  const now = Date.UTC(2026, 11, 17);
+  const ep = { ...publicEp, mediaType: 'audio' as const, descriptionHtml: 'Show notes without links.' };
+  const offsets = [
+    { audioStartSec: 340, videoStartSec: 300 },
+    { audioStartSec: 1245, videoStartSec: 1200 },
+  ];
+
+  it('r2 item 1 (Astra F1, Neon F1): failed cache load stops play-time warm-up immediately with no second load or fetch', async () => {
+    let loadCalls = 0;
+    let fetches = 0;
+    const lookup = createVideoLookup({
+      loadCache: async () => {
+        loadCalls += 1;
+        throw new Error('SQLite busy');
+      },
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+
+    const started = await requestBackgroundVideoLookup(
+      { readCurrent: () => ({ episode: ep, podcast: publicPod, isVideo: false }), isForeground: () => true },
+      lookup
+    );
+    assert.equal(started, false);
+    assert.equal(loadCalls, 1, 'awaits the single shared load() and never starts a second load in ask()');
+    assert.equal(fetches, 0, 'never hits the server after a failed cache read');
+    assert.equal(lookup.isLoaded(), false);
+  });
+
+  it('r2 item 1: beforeFetch blocks server dispatch when foreground/eligibility flips right before fetch and rolls back retry reservation', async () => {
+    let fetches = 0;
+    let releaseLoad: (cache: VideoAlignCacheMap) => void = () => {};
+    let authorized = true;
+    const lookup = createVideoLookup({
+      loadCache: () =>
+        new Promise<VideoAlignCacheMap>((resolve) => {
+          releaseLoad = resolve;
+        }),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+    const req = { ...allowedRequest(), discoverOnly: true as const };
+
+    const pending = lookup.lookup(req, { beforeFetch: () => authorized });
+    // App backgrounds or feed becomes private before load() settles.
+    authorized = false;
+    releaseLoad({});
+    const answer = await pending;
+    assert.equal(fetches, 0, 'beforeFetch stopped dispatch immediately before fetchAlignment');
+    assert.equal(answer.retryLater, true);
+    assert.equal(lookup.askedRecently(req.episodeKey), false, 'aborted beforeFetch must not consume retry cooldown');
+    assert.equal(lookup.warmedRecently(req.episodeKey), false);
+  });
+
+  it('r2 item 2 (DeepSeek F1, Astra F6, Carbon F2): failed read keeps answersLoaded false, protects disk alignments on merge, and flushes learned entries on recovery', async () => {
+    let failLoad = true;
+    let saveCalls = 0;
+    const reqA = allowedRequest();
+    const epBKey = computeEpisodeKey({ feedUrl: publicPod.feedUrl, guid: 'ep-b' });
+    const reqB: VideoAlignRequest = { episodeKey: epBKey, feedUrl: publicPod.feedUrl, guid: 'ep-b' };
+
+    // Disk already holds a fresh aligned answer for episode A.
+    let disk: VideoAlignCacheMap = {
+      [`${reqA.episodeKey}:auto`]: {
+        available: true,
+        videoId: YT_ID,
+        offsets,
+        youtubeChapters: [],
+        cachedAt: now,
+      },
+    };
+    const lookup = createVideoLookup({
+      loadCache: async () => {
+        if (failLoad) throw new Error('SQLite busy');
+        return { ...disk };
+      },
+      saveCache: async (next) => {
+        saveCalls += 1;
+        disk = { ...next };
+      },
+      fetchAlignment: async (request) =>
+        request.episodeKey === reqB.episodeKey
+          ? { available: true, videoId: YT_ID_2, offsets, youtubeChapters: [] }
+          : { available: false, offsets: [], youtubeChapters: [] },
+      now: () => now,
+    });
+
+    await lookup.load();
+    assert.equal(lookup.isLoaded(), false, 'failed load never reports loaded');
+
+    // While disk is unread: episode A gets a miss in memory and episode B learns an alignment in memory.
+    await lookup.lookup(reqA);
+    await lookup.lookup(reqB);
+    assert.equal(saveCalls, 0, 'never writes over disk before a successful read');
+    assert.equal(lookup.knownVideoId(reqB.episodeKey), YT_ID_2, 'in-memory answer stays readable immediately');
+
+    // Disk recovers: fresh disk alignment for A beats the in-memory miss (Astra F6), AND newly learned B flushes to disk (Carbon F2).
+    failLoad = false;
+    await lookup.load();
+    assert.equal(lookup.isLoaded(), true);
+    assert.equal(lookup.knownVideoId(reqA.episodeKey), YT_ID, 'fresh disk alignment survives in-memory miss');
+    assert.equal(lookup.hasFreshMiss(reqA.episodeKey), false);
+    assert.equal(lookup.knownVideoId(reqB.episodeKey), YT_ID_2);
+    assert.equal(saveCalls, 1, 'learned in-memory answers flush once disk recovers');
+    assert.equal(disk[`${reqA.episodeKey}:auto`]?.available, true);
+    assert.equal(disk[`${reqB.episodeKey}:auto`]?.videoId, YT_ID_2);
+  });
+
+  it('r2 item 3 (Neon F2, Astra F11): play-time warm-up cools down for BACKGROUND_RETRY_MS across Pause/Resume while preserving player open-time retry', async () => {
+    let clock = now;
+    let fetches = 0;
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        if (fetches === 1) return { available: false, offsets: [], youtubeChapters: [], pending: true };
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => clock,
+    });
+    const gate = canRequestVideoAlignment({ episode: ep, podcast: publicPod });
+    assert.equal(gate.allowed, true);
+    if (!gate.allowed) return;
+    const req = backgroundAlignRequest(ep, gate)!;
+    const snap = () => ({ episode: ep, podcast: publicPod, isVideo: false });
+
+    // First Play gets pending -> sets play-time cooldown, leaves player open-time cooldown untouched.
+    assert.equal(await requestBackgroundVideoLookup({ readCurrent: snap, isForeground: () => true }, lookup), true);
+    assert.equal(fetches, 1);
+    assert.equal(lookup.warmedRecently(req.episodeKey), true);
+    assert.equal(lookup.askedRecently(req.episodeKey), false);
+
+    // Repeated Pause/Resume taps within BACKGROUND_RETRY_MS do NOT re-query.
+    for (let i = 0; i < 4; i += 1) {
+      clock += 30_000;
+      assert.equal(await requestBackgroundVideoLookup({ readCurrent: snap, isForeground: () => true }, lookup), false);
+    }
+    assert.equal(fetches, 1, 'repeated resumes must respect play-time cooldown');
+
+    // Player open-time ask is STILL allowed immediately (does not check play-time cooldown).
+    assert.equal(shouldAskInBackground({ plan: { kind: 'none' }, request: req, playingVideo: false }, lookup), true);
+    await lookup.lookup(req);
+    assert.equal(fetches, 2);
+    assert.equal(lookup.knownVideoId(req.episodeKey), YT_ID);
+  });
+
+  it('r2 item 3: play-time warm-up respects definite misses and shared-video refusals identically to main open-time', async () => {
+    const req = allowedRequest();
+    let fetches = 0;
+    const lookup = createVideoLookup({
+      loadCache: async () => ({
+        [`${req.episodeKey}:${YT_ID}`]: {
+          available: false,
+          shared: true,
+          offsets: [],
+          youtubeChapters: [],
+          cachedAt: now,
+        },
+        [`${req.episodeKey}:auto`]: {
+          available: false,
+          offsets: [],
+          youtubeChapters: [],
+          cachedAt: now,
+        },
+      }),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+    const withRefusedLink = { ...ep, description: `Watch https://youtu.be/${YT_ID}` };
+    const started = await requestBackgroundVideoLookup(
+      { readCurrent: () => ({ episode: withRefusedLink, podcast: publicPod, isVideo: false }), isForeground: () => true },
+      lookup
+    );
+    assert.equal(started, false);
+    assert.equal(fetches, 0);
+  });
+
+  it('r2 item 4 (Astra F9): useWatchVideoAction surfaces in-memory known videos immediately on render 1 without gating on lookupLoaded', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const hook = fs.readFileSync(path.join(root, 'src/components/useWatchVideoAction.ts'), 'utf8');
+    assert.doesNotMatch(hook, /loadAttempted/);
+    assert.match(hook, /const lookupLoaded = videoLookup\.isLoaded\(\);/);
+    assert.match(hook, /const serverVideoId = eligibility\.allowed \? videoLookup\.knownVideoId\(eligibility\.episodeKey\) : null;/);
+    assert.match(hook, /const refused = eligibility\.allowed \? videoLookup\.refusedVideoIds\(eligibility\.episodeKey\)\.join\(','\) : '';/);
+  });
+
+  it('final check (Neon F1, F2; Carbon F1, F2): settles tab freeze on failed read, retries load on episode/foreground change, and guards Watch Video taps against backgrounding', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const hook = fs.readFileSync(path.join(root, 'src/components/useWatchVideoAction.ts'), 'utf8');
+    // Neon F1 + Carbon F2: freeze tab once mount load settles, while keeping lookupLoaded strictly isLoaded().
+    assert.match(hook, /const \[loadSettled, setLoadSettled\] = useState\(\(\) => videoLookup\.isLoaded\(\)\);/);
+    assert.match(hook, /answersLoaded: lookupLoaded \|\| loadSettled,/);
+    assert.match(hook, /if \(!lookupLoaded \|\| !screenActive\) return;/);
+    // Neon F2: retry disk load on episode change or foreground return while unread (never when backgrounding after settle).
+    assert.match(hook, /if \(loadSettledRef\.current && !screenActive\) return;/);
+    assert.match(hook, /videoLookup\s*\.load\(\)[\s\S]{0,180}setLoadSettled\(true\);[\s\S]{0,120}\[episodeId, screenActive\]/);
+    // Carbon F1: direct AppState !== 'background' check in holds and openInline so aborted taps never pause or launch unseen.
+    assert.match(hook, /holds: \(\) => claims\.holds\(ticket\) && screenRef\.current\.shown && AppState\.currentState !== 'background',/);
+    assert.match(hook, /openInline: async \(launch\) => \{\s*\/\/[^\n]*\n\s*if \(!claims\.holds\(ticket\) \|\| !screenRef\.current\.shown \|\| AppState\.currentState === 'background'\) \{\s*return true;/);
+  });
+
+  it('final check (Neon F3): a joined caller\'s passing beforeFetch still dispatches when the first caller\'s predicate turns false', async () => {
+    let fetches = 0;
+    let releaseLoad: (cache: VideoAlignCacheMap) => void = () => {};
+    let warmAllowed = true;
+    let playerAllowed = true;
+    const lookup = createVideoLookup({
+      loadCache: () =>
+        new Promise<VideoAlignCacheMap>((resolve) => {
+          releaseLoad = resolve;
+        }),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+    const req = { ...allowedRequest(), discoverOnly: true as const };
+
+    // Play-time warm-up starts first, then playback pauses (warmAllowed -> false) while active player joins.
+    const warmPromise = lookup.lookup(req, { reserveRetry: false, beforeFetch: () => warmAllowed });
+    warmAllowed = false;
+    const playerPromise = lookup.lookup(req, { beforeFetch: () => playerAllowed });
+
+    releaseLoad({});
+    const [warmRes, playerRes] = await Promise.all([warmPromise, playerPromise]);
+    assert.equal(fetches, 1, 'player caller authorized dispatch even though warm-up caller paused');
+    assert.equal(warmRes.videoId, YT_ID);
+    assert.equal(playerRes.videoId, YT_ID);
+
+    // When ALL joined callers return false, dispatch still aborts and rolls back unanswered.
+    const req2: VideoAlignRequest = {
+      episodeKey: computeEpisodeKey({ feedUrl: publicPod.feedUrl, guid: 'ep-both-denied' }),
+      feedUrl: publicPod.feedUrl,
+      guid: 'ep-both-denied',
+      discoverOnly: true,
+    };
+    const p1 = lookup.lookup(req2, { reserveRetry: false, beforeFetch: () => false });
+    const p2 = lookup.lookup(req2, { beforeFetch: () => false });
+    await Promise.all([p1, p2]);
+    assert.equal(fetches, 1, 'no fetch when every joined caller declines');
+    assert.equal(lookup.askedRecently(req2.episodeKey), false, 'aborted joined call rolls back retry reservation');
   });
 });

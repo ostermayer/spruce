@@ -70,7 +70,7 @@ function EpisodeActionSheetBody({
       onPress: () => {
         usePineStore
           .getState()
-          .playEpisode(episode.id)
+          .playEpisode(episode.id, { warmVideoLookup: true })
           .catch((err) =>
             alertOverPlayer(
               'Playback Error',

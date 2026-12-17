@@ -2149,7 +2149,7 @@ describe('store wiring for round 7 (I19, I22, I23)', () => {
     const missing = play.indexOf('if (!episode) return;');
     assert.ok(missing !== -1 && missing < play.indexOf('claimPlayRequest('));
     assert.ok(missing < play.indexOf('stickyPlaybackError = false;'));
-    const playlist = sliceFrom(storeSrc, 'playPlaylist: async (playlistId, startEpisodeId)', 800);
+    const playlist = sliceFrom(storeSrc, 'playPlaylist: async (playlistId, startEpisodeId, options)', 800);
     assert.ok(playlist.includes('inLibrary: (id) => state.episodes.some((e) => e.id === id),'));
   });
 });
@@ -3244,7 +3244,7 @@ describe('gPodder marks use the best known duration and plays release them (roun
   it('releases the hold in every explicit play and marks with the best duration (store)', () => {
     const root = path.resolve(__dirname, '../../..');
     const storeSrc = fs.readFileSync(path.join(root, 'src/store/usePineStore.ts'), 'utf8');
-    const toggle = storeSrc.slice(storeSrc.indexOf('togglePlayPause: async () => {'));
+    const toggle = storeSrc.slice(storeSrc.indexOf('togglePlayPause: async (options) => {'));
     const resume = toggle.slice(toggle.indexOf('releaseGPodderMark(epId);'));
     assert.ok(toggle.indexOf('releaseGPodderMark(epId);') > 0);
     assert.ok(resume.slice(0, 120).includes('audioController.play();'));

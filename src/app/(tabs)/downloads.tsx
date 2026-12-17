@@ -275,10 +275,10 @@ export default function DownloadsTabScreen() {
   const handlePlay = useCallback(
     (episodeId: string) => {
       if (usePineStore.getState().playback.currentEpisodeId === episodeId) {
-        togglePlayPause().catch(() => {});
+        togglePlayPause({ warmVideoLookup: true }).catch(() => {});
         return;
       }
-      playEpisode(episodeId).catch((err) =>
+      playEpisode(episodeId, { warmVideoLookup: true }).catch((err) =>
         Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
       );
     },

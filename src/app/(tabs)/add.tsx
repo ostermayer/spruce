@@ -5,6 +5,7 @@ import {
   Alert,
   BackHandler,
   FlatList,
+  Keyboard,
   Platform,
   ScrollView,
   ScrollViewProps,
@@ -27,12 +28,12 @@ import {
 } from '../../engine/discovery/directoryService';
 import {
   buildSubscribedShowIndex,
+  directoryRowsMatchShow,
   findSubscribedPodcastId,
   IdentifiedDirectoryPodcast,
 } from '../../engine/discovery/showIdentity';
 import { directoryIdentityOf } from '../../engine/discovery/savedShowIdentities';
 import { readTextFileFromUri } from '../../engine/downloads/downloadManager';
-import { normalizeFeedUrl } from '../../engine/utils/formatters';
 import { directoryRowLabel, subscribeButtonLabel } from '../../engine/utils/uiLabels';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
@@ -141,7 +142,8 @@ export default function AddTabScreen() {
   const [loadingDirectory, setLoadingDirectory] = useState(false);
   const [chartFailed, setChartFailed] = useState(false);
   const [chartReloadKey, setChartReloadKey] = useState(0);
-  const [subscribingUrls, setSubscribingUrls] = useState<Record<string, boolean>>({});
+  const [inFlightShows, setInFlightShows] = useState<IdentifiedDirectoryPodcast[]>([]);
+  const inFlightDirectoryOpsRef = useRef<IdentifiedDirectoryPodcast[]>([]);
   const [previewShow, setPreviewShow] = useState<IdentifiedDirectoryPodcast | null>(null);
   // Search only: why results are local, and where Super Search rows start.
   const [searchNotice, setSearchNotice] = useState<string | null>(null);
@@ -383,45 +385,52 @@ export default function AddTabScreen() {
     }
   };
 
-  const handleSubscribeDirectory = async (item: IdentifiedDirectoryPodcast) => {
-    // Match against the saved identities, read again first if launch could not read them.
-    await ensureDirectoryIdentitiesLoaded();
-    const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
-    const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(library, saved));
-    if (existingId) {
-      // An added show opens its page; close the preview first so it never covers the page.
-      setPreviewShow(null);
-      router.push(`/podcast/${encodeURIComponent(existingId)}`);
-      return;
-    }
+  const handleSubscribeDirectory = useCallback(
+    async (item: IdentifiedDirectoryPodcast) => {
+      // Synchronous lock per show identity so rapid taps or alternate feed URLs cannot duplicate work.
+      if (inFlightDirectoryOpsRef.current.some((active) => directoryRowsMatchShow(active, item))) {
+        return;
+      }
+      inFlightDirectoryOpsRef.current = [...inFlightDirectoryOpsRef.current, item];
+      setInFlightShows(inFlightDirectoryOpsRef.current);
+      try {
+        // Match against the saved identities, read again first if launch could not read them.
+        await ensureDirectoryIdentitiesLoaded();
+        const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
+        const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(library, saved));
+        if (existingId) {
+          // An added show opens its page; dismiss the keyboard and close the preview first.
+          Keyboard.dismiss();
+          setPreviewShow(null);
+          router.push(`/podcast/${encodeURIComponent(existingId)}`);
+          return;
+        }
 
-    const key = normalizeFeedUrl(item.feedUrl);
-    setSubscribingUrls((s) => ({ ...s, [key]: true }));
-    try {
-      const pod = await subscribeToFeed(item.feedUrl, undefined, {
-        fallbackArtworkUrl: item.artworkUrl,
-        fallbackValueBlock: item.valueBlock,
-        // The row lists this exact address: evidence for its listing before its first download.
-        directoryIdentity: directoryIdentityOf(item),
-      });
-      // Only the "Added" match is lost if the save fails; the show is subscribed either way.
-      rememberDirectoryIdentity(pod.id, directoryIdentityOf(item)).catch(() => {});
-      // The row's "Added ✓" confirms it on screen; VoiceOver keeps focus on the button,
-      // so say it aloud too instead of a blocking alert.
-      AccessibilityInfo.announceForAccessibility(subscribeButtonLabel(item.title, true));
-    } catch (err) {
-      Alert.alert(
-        'Subscription Failed',
-        err instanceof Error ? err.message : 'Could not fetch RSS feed.'
-      );
-    } finally {
-      setSubscribingUrls((s) => {
-        const next = { ...s };
-        delete next[key];
-        return next;
-      });
-    }
-  };
+        const pod = await subscribeToFeed(item.feedUrl, undefined, {
+          fallbackArtworkUrl: item.artworkUrl,
+          fallbackValueBlock: item.valueBlock,
+          // The row lists this exact address: evidence for its listing before its first download.
+          directoryIdentity: directoryIdentityOf(item),
+        });
+        // Only the "Added" match is lost if the save fails; the show is subscribed either way.
+        rememberDirectoryIdentity(pod.id, directoryIdentityOf(item)).catch(() => {});
+        // The row's "Added ✓" confirms it on screen; VoiceOver keeps focus on the button,
+        // so say it aloud too instead of a blocking alert.
+        AccessibilityInfo.announceForAccessibility(subscribeButtonLabel(item.title, true));
+      } catch (err) {
+        Alert.alert(
+          'Subscription Failed',
+          err instanceof Error ? err.message : 'Could not fetch RSS feed.'
+        );
+      } finally {
+        inFlightDirectoryOpsRef.current = inFlightDirectoryOpsRef.current.filter(
+          (active) => active !== item
+        );
+        setInFlightShows(inFlightDirectoryOpsRef.current);
+      }
+    },
+    [ensureDirectoryIdentitiesLoaded, subscribeToFeed, rememberDirectoryIdentity]
+  );
 
   const handlePreviewAdd = () => {
     if (previewShow) handleSubscribeDirectory(previewShow).catch(() => {});
@@ -594,6 +603,8 @@ export default function AddTabScreen() {
       ) : (
         <FlatList
           data={results}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           keyExtractor={(item) => `${item.id}_${item.feedUrl}`}
           windowSize={7}
           maxToRenderPerBatch={8}
@@ -621,8 +632,11 @@ export default function AddTabScreen() {
               <DirectoryRow
                 item={item}
                 subscribed={findSubscribedPodcastId(item, subscribedShowIndex) !== undefined}
-                busy={Boolean(subscribingUrls[normalizeFeedUrl(item.feedUrl)])}
-                onPreview={() => setPreviewShow(item)}
+                busy={inFlightShows.some((active) => directoryRowsMatchShow(active, item))}
+                onPreview={() => {
+                  Keyboard.dismiss();
+                  setPreviewShow(item);
+                }}
                 onSubscribe={() => handleSubscribeDirectory(item)}
                 theme={theme}
               />
@@ -636,7 +650,10 @@ export default function AddTabScreen() {
           previewShow !== null &&
           findSubscribedPodcastId(previewShow, subscribedShowIndex) !== undefined
         }
-        busy={previewShow !== null && Boolean(subscribingUrls[normalizeFeedUrl(previewShow.feedUrl)])}
+        busy={
+          previewShow !== null &&
+          inFlightShows.some((active) => directoryRowsMatchShow(active, previewShow))
+        }
         onAdd={handlePreviewAdd}
         onClose={() => setPreviewShow(null)}
         theme={theme}

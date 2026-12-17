@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Smart Skip for shows that insert their own ads**: Some shows put different ads into each download. Spruce now finds the show's own audio in your downloaded file, so ads found on the server's copy are skipped in yours too. When a match is not certain, you get the Skip Ad button instead, so show content is never skipped.
 - **Feed videos start or say so**: A video version from the feed now starts at your place in the show, follows Wi-Fi Only on every way you press Play, and tells you when it cannot start within ten seconds instead of waiting silently.
 
+### Fixed
+
+- **Video on first open**: When you tap Play or Resume on a public episode in Spruce, Spruce now checks quietly for its video right away (after playback starts, never from CarPlay, lock-screen controls, or auto-advance), so opening the player usually starts on the Video tab without ever switching tabs while you read.
+- **Adding a podcast from search**: One tap on a search result or its Add button now works even with the keyboard open, and opening a show preview or subscribed show dismisses the keyboard.
+- **Playback speeds in Help & Feedback**: Help now shows the ranges for audio (0.5x–2x) and feed video (0.5x–3x), noting that YouTube uses its own speed control.
+
 ## [1.0.4] - 2026-12-16
 
 ### Added

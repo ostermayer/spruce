@@ -178,7 +178,7 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
 
   const handleTogglePlayPause = useCallback(() => {
     hapticSelection();
-    usePineStore.getState().togglePlayPause().catch(() => {});
+    usePineStore.getState().togglePlayPause({ warmVideoLookup: true }).catch(() => {});
   }, []);
 
   if (!episode) return null;
