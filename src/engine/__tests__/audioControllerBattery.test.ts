@@ -81,13 +81,41 @@ const REPO_ROOT = fs.existsSync(path.join(process.cwd(), 'src', 'engine', 'playb
   : path.resolve(__dirname, '..', '..', '..');
 const AUDIO_CONTROLLER_PATH = path.join(REPO_ROOT, 'src', 'engine', 'playback', 'audioController.ts');
 
-function createHarness(
-  platformOS: 'ios' | 'android' = 'ios',
-  fetchImpl?: typeof fetch,
-  videoStatus = 'readyToPlay',
-  hangVideoLoad: boolean | (() => Promise<void>) = false
-) {
+/** Android's RECORD_AUDIO as the fake sees it; tests change it between steps. */
+interface FakeAudioAccess {
+  granted: boolean;
+  /** What the next request answers (React Native's PermissionsAndroid.RESULTS values). */
+  requestStatus: string;
+  requests: number;
+  checks: number;
+  /** While true, a check throws, as a native bridge call can. */
+  checkThrows?: boolean;
+  /** While true, a request waits for the test (its dialog is up, or lost with the activity). */
+  holdRequests?: boolean;
+  /** The answers of held requests, oldest first. */
+  heldRequests?: ((status: string) => void)[];
+}
+
+interface HarnessOptions {
+  fetchImpl?: typeof fetch;
+  videoStatus?: string;
+  hangVideoLoad?: boolean | (() => Promise<void>);
+  access?: FakeAudioAccess;
+  nativeVoiceBoostSupported?: boolean;
+}
+
+function createHarness(platformOS: 'ios' | 'android' = 'ios', options: HarnessOptions = {}) {
+  const {
+    fetchImpl,
+    videoStatus = 'readyToPlay',
+    hangVideoLoad = false,
+    access = { granted: true, requestStatus: 'granted', requests: 0, checks: 0 },
+    nativeVoiceBoostSupported = true,
+  } = options;
   const smartSpeedSamplingCalls: boolean[] = [];
+  const appState = { currentState: 'active' };
+  /** Android knows native Voice Boost support only while playing; tests change it. */
+  const native = { voiceBoostSupported: nativeVoiceBoostSupported };
   /** Smart Speed's monotonic clock (`performance.now()` in the controller). */
   const clock = { nowMs: 1000 };
   let smartSpeedRmsListener: ((rms: number) => void) | null = null;
@@ -293,12 +321,25 @@ function createHarness(
     const localRequire = (request: string): unknown => {
       if (request === 'react-native') {
         return {
-          AppState: { currentState: 'active' },
+          AppState: appState,
           PermissionsAndroid: {
             PERMISSIONS: { RECORD_AUDIO: 'RECORD_AUDIO' },
-            RESULTS: { GRANTED: 'granted' },
-            check: async () => true,
-            request: async () => 'granted',
+            RESULTS: { GRANTED: 'granted', DENIED: 'denied', NEVER_ASK_AGAIN: 'never_ask_again' },
+            check: async () => {
+              access.checks += 1;
+              if (access.checkThrows) throw new Error('bridge');
+              return access.granted;
+            },
+            request: async () => {
+              access.requests += 1;
+              if (access.holdRequests) {
+                return new Promise<string>((answer) => {
+                  access.heldRequests = [...(access.heldRequests ?? []), answer];
+                });
+              }
+              if (access.requestStatus === 'granted') access.granted = true;
+              return access.requestStatus;
+            },
           },
           Platform: { OS: platformOS },
         };
@@ -331,7 +372,7 @@ function createHarness(
             deactivateAudioSessionCalls += 1;
             return true;
           },
-          isNativeVoiceBoostSupported: () => true,
+          isNativeVoiceBoostSupported: () => native.voiceBoostSupported,
           notePlaybackSessionClaim: () => {},
           setNativeSmartSpeedSamplingEnabled: (enabled: boolean) => {
             smartSpeedSamplingCalls.push(enabled);
@@ -376,6 +417,11 @@ function createHarness(
     audioController: {
       ensureAudioMode: () => Promise<void>;
       setSmartSpeed: (enabled: boolean) => void;
+      requestSmartSpeedPermission: () => Promise<string>;
+      refreshAudioAccess: () => void;
+      refreshAudioAccessIfUsed: () => void;
+      dropStrandedPermissionRequest: () => boolean;
+      setVoiceBoost: (enabled: boolean) => void;
       setStatusListener: (cb: (status: Record<string, unknown>) => void) => void;
       setAppInBackground: (inBackground: boolean) => void;
       loadAndPlay: (params: Record<string, unknown>) => Promise<{ generation: number; superseded: boolean; paused?: boolean }>;
@@ -411,6 +457,8 @@ function createHarness(
 
   return {
     controller: exportsObj.audioController,
+    appState,
+    native,
     getAudioPlayer: () => fakeAudioPlayer,
     getVideoPlayer: () => fakeVideoPlayer,
     clock,
@@ -510,7 +558,7 @@ describe('feed video startup', () => {
 
   it('settles a wide metadata seek before readiness without seeking twice', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading');
+    const h = createHarness('ios', { videoStatus: 'loading' });
     const seen: Record<string, unknown>[] = [];
     h.controller.setStatusListener((s) => seen.push(s));
     await h.controller.loadAndPlay(load());
@@ -532,8 +580,11 @@ describe('feed video startup', () => {
   it('ignores outgoing failures during and after replacement until the incoming iOS item is confirmed', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let swap = false;
-    const h = createHarness('ios', undefined, 'readyToPlay', async () => {
-      if (swap) h.getVideoPlayer()!.emit('statusChange', { status: 'error', error: { message: 'old' } });
+    const h = createHarness('ios', {
+      videoStatus: 'readyToPlay',
+      hangVideoLoad: async () => {
+        if (swap) h.getVideoPlayer()!.emit('statusChange', { status: 'error', error: { message: 'old' } });
+      },
     });
     const errors: unknown[] = [];
     h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
@@ -555,7 +606,7 @@ describe('feed video startup', () => {
   it('holds repeated native Play until the saved seek, including a pause echo across the swap', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const beforeSwap of [false, true]) {
-      const h = createHarness('ios', undefined, 'loading');
+      const h = createHarness('ios', { videoStatus: 'loading' });
       await h.controller.loadAndPlay(load());
       const vp = h.getVideoPlayer()!;
       if (!beforeSwap) vp.emit('sourceChange', { source: hls });
@@ -614,10 +665,13 @@ describe('feed video startup', () => {
   it('resolves a wrapped MP4 once per play and uses the final URL for the player and source events', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const calls: string[] = [];
-    const h = createHarness('ios', async (input, options) => {
-      calls.push(`${options?.method} ${input}`);
-      return response(final);
-    }, 'loading');
+    const h = createHarness('ios', {
+      fetchImpl: async (input, options) => {
+        calls.push(`${options?.method} ${input}`);
+        return response(final);
+      },
+      videoStatus: 'loading',
+    });
     const params = load(wrapped);
     await h.controller.loadAndPlay(params);
     const vp = h.getVideoPlayer()!;
@@ -634,7 +688,7 @@ describe('feed video startup', () => {
   it('skips preflight for adaptive masters, normal MP4s, local files and private feeds', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let calls = 0;
-    const h = createHarness('ios', async () => { calls++; return response(final); });
+    const h = createHarness('ios', { fetchImpl: async () => { calls++; return response(final); } });
     for (const url of [hls, 'https://cdn.example.org/a.mp4', 'file:///offline.mp4', wrapped]) {
       const params = load(url);
       if (url === wrapped) params.podcast.settings.hasPassword = true;
@@ -650,9 +704,11 @@ describe('feed video startup', () => {
   it('keeps the feed URL when HEAD fails or returns an unusable destination', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const res of [null, response('http://content.libsyn.com/v.mp4'), response('https://other.example.org/v.mp4'), response(final, 'text/html')]) {
-      const h = createHarness('ios', async () => {
-        if (!res) throw new Error('HEAD unsupported');
-        return res;
+      const h = createHarness('ios', {
+        fetchImpl: async () => {
+          if (!res) throw new Error('HEAD unsupported');
+          return res;
+        },
       });
       await h.controller.loadAndPlay(load(wrapped));
       assert.equal((h.getVideoPlayer()!.replaceAsyncCalls[0] as { uri: string }).uri, wrapped);
@@ -664,9 +720,11 @@ describe('feed video startup', () => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const supersede of [false, true]) {
       let signal: AbortSignal | null | undefined;
-      const h = createHarness('ios', (_, init) => {
-        signal = init?.signal;
-        return new Promise<Response>(() => {});
+      const h = createHarness('ios', {
+        fetchImpl: (_, init) => {
+          signal = init?.signal;
+          return new Promise<Response>(() => {});
+        },
       });
       const pending = h.controller.loadAndPlay(load(wrapped));
       await new Promise<void>((done) => setImmediate(done));
@@ -683,7 +741,7 @@ describe('feed video startup', () => {
 
   it('uses matching iOS metadata to seek and play when readyToPlay never arrives', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading');
+    const h = createHarness('ios', { videoStatus: 'loading' });
     await h.controller.loadAndPlay(load());
     const vp = h.getVideoPlayer()!;
     vp.emit('sourceChange', { source: { uri: hls } });
@@ -713,7 +771,7 @@ describe('feed video startup', () => {
 
   it('bounds a hung replaceAsync and abandons the old video before a late load can start', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading', true);
+    const h = createHarness('ios', { videoStatus: 'loading', hangVideoLoad: true });
     const pending = h.controller.loadAndPlay(load());
     await new Promise<void>((done) => setImmediate(done));
     t.mock.timers.tick(15_000);
@@ -728,7 +786,7 @@ describe('feed video startup', () => {
   it('ends endless buffering and one-frame playback without losing the requested resume time', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const frame of [false, true]) {
-      const h = createHarness('ios', undefined, 'loading');
+      const h = createHarness('ios', { videoStatus: 'loading' });
       const statuses: Record<string, unknown>[] = [];
       h.controller.setStatusListener((status) => statuses.push(status));
       await h.controller.loadAndPlay(load());
@@ -754,7 +812,7 @@ describe('feed video startup', () => {
 
   it('resumes a paused iOS scrub after metadata while still loading', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading');
+    const h = createHarness('ios', { videoStatus: 'loading' });
     await h.controller.loadAndPlay(load());
     const vp = h.getVideoPlayer()!;
     vp.emit('sourceChange', { source: hls });
@@ -772,10 +830,13 @@ describe('feed video startup', () => {
       let release!: () => void;
       let entered!: () => void;
       const replacing = new Promise<void>((resolve) => { entered = resolve; });
-      const h = createHarness('ios', undefined, 'loading', () => new Promise<void>((resolve) => {
-        release = resolve;
-        entered();
-      }));
+      const h = createHarness('ios', {
+        videoStatus: 'loading',
+        hangVideoLoad: () => new Promise<void>((resolve) => {
+          release = resolve;
+          entered();
+        }),
+      });
       const pending = h.controller.loadAndPlay(load());
       await replacing;
       const vp = h.getVideoPlayer()!;
@@ -796,11 +857,14 @@ describe('feed video startup', () => {
 
   it('keeps an external pause reported after the swap while replacement is still settling', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading', async () => {
-      const vp = h.getVideoPlayer()!;
-      vp.emit('sourceChange', { source: hls });
-      vp.emit('sourceLoad', { videoSource: hls, duration: 1800 });
-      vp.emit('playingChange', { isPlaying: false });
+    const h = createHarness('ios', {
+      videoStatus: 'loading',
+      hangVideoLoad: async () => {
+        const vp = h.getVideoPlayer()!;
+        vp.emit('sourceChange', { source: hls });
+        vp.emit('sourceLoad', { videoSource: hls, duration: 1800 });
+        vp.emit('playingChange', { isPlaying: false });
+      },
     });
     const result = await h.controller.loadAndPlay(load());
     const vp = h.getVideoPlayer()!;
@@ -841,7 +905,7 @@ describe('feed video startup', () => {
 
   it('waits for actual time updates even when the pre-ready setter echoes the target', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading');
+    const h = createHarness('ios', { videoStatus: 'loading' });
     await h.controller.loadAndPlay(load());
     const vp = h.getVideoPlayer()!;
     vp.emit('sourceChange', { source: hls });
@@ -858,7 +922,7 @@ describe('feed video startup', () => {
   it('retains a resume through invalid metadata, a rejected seek and a silently ignored seek', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const reject of [true, false]) {
-      const h = createHarness('ios', undefined, 'loading');
+      const h = createHarness('ios', { videoStatus: 'loading' });
       const seen: Record<string, unknown>[] = [];
       h.controller.setStatusListener((s) => seen.push(s));
       await h.controller.loadAndPlay(load());
@@ -893,7 +957,9 @@ describe('feed video startup', () => {
     let release!: (res: Response) => void;
     let started!: () => void;
     const head = new Promise<void>((resolve) => { started = resolve; });
-    const h = createHarness('ios', () => new Promise<Response>((resolve) => { release = resolve; started(); }));
+    const h = createHarness('ios', {
+      fetchImpl: () => new Promise<Response>((resolve) => { release = resolve; started(); }),
+    });
     const old = await h.controller.loadAndPlay(load());
     const pending = h.controller.loadAndPlay(load(wrapped));
     await head;
@@ -910,7 +976,7 @@ describe('feed video startup', () => {
   it('checks Wi-Fi again after HEAD and before handing a URL to either backend', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let cellular = false;
-    const h = createHarness('ios', async () => { cellular = true; return response(final); });
+    const h = createHarness('ios', { fetchImpl: async () => { cellular = true; return response(final); } });
     const beforeStream = async () => {
       if (cellular) throw new Error('Wi-Fi only');
       return true;
@@ -929,11 +995,15 @@ describe('feed video startup', () => {
         let signal: AbortSignal | null | undefined;
         let arrive!: () => void;
         const started = new Promise<void>((resolve) => { arrive = resolve; });
-        const h = createHarness('ios', (_, init) => {
-          signal = init?.signal;
-          arrive();
-          return new Promise<Response>(() => {});
-        }, 'loading', () => { arrive(); return new Promise<void>(() => {}); });
+        const h = createHarness('ios', {
+          fetchImpl: (_, init) => {
+            signal = init?.signal;
+            arrive();
+            return new Promise<Response>(() => {});
+          },
+          videoStatus: 'loading',
+          hangVideoLoad: () => { arrive(); return new Promise<void>(() => {}); },
+        });
         const pending = h.controller.loadAndPlay(load(head ? wrapped : hls));
         await started;
         if (action === 'replace') await h.controller.loadAndPlay({ ...load(), overrideMediaType: 'audio', overrideMediaUrl: undefined });
@@ -950,7 +1020,9 @@ describe('feed video startup', () => {
   it('expires resolved M4V destinations and discards them immediately on startup failure', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let requests = 0;
-    const h = createHarness('android', async () => response(final + ++requests, 'video/x-m4v'));
+    const h = createHarness('android', {
+      fetchImpl: async () => response(final + ++requests, 'video/x-m4v'),
+    });
     const params = load(wrapped.replace('.mp4', '.m4v'));
     await h.controller.loadAndPlay(params);
     await h.controller.loadAndPlay(params);
@@ -971,7 +1043,7 @@ describe('feed video startup', () => {
 
   it('cancels on external pause even while loading and rearms on native Play', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading');
+    const h = createHarness('ios', { videoStatus: 'loading' });
     const seen: Record<string, unknown>[] = [];
     h.controller.setStatusListener((s) => seen.push(s));
     await h.controller.loadAndPlay(load());
@@ -1077,7 +1149,7 @@ describe('feed video startup', () => {
   it('blocks tracker HEAD before any request and checks policy again after redirect', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let calls = 0;
-    const h = createHarness('ios', async () => { calls++; return response(final); });
+    const h = createHarness('ios', { fetchImpl: async () => { calls++; return response(final); } });
     const beforeStream = async () => { throw new Error('cellular'); };
     await assert.rejects(h.controller.loadAndPlay({ ...load(wrapped), beforeStream }), /cellular/);
     assert.equal(calls, 0);
@@ -1091,8 +1163,11 @@ describe('feed video startup', () => {
       let arrive!: () => void;
       const waiting = new Promise<void>((resolve) => { arrive = resolve; });
       const gate = new Promise<void>((resolve) => { open = resolve; });
-      const h = createHarness('ios', async () => { arrive(); await gate; return response(final); },
-        'readyToPlay', async () => { if (!head) { arrive(); await gate; } });
+      const h = createHarness('ios', {
+        fetchImpl: async () => { arrive(); await gate; return response(final); },
+        videoStatus: 'readyToPlay',
+        hangVideoLoad: async () => { if (!head) { arrive(); await gate; } },
+      });
       const pending = h.controller.loadAndPlay(load(head ? wrapped : hls));
       await waiting;
       h.controller.pause();
@@ -1111,7 +1186,7 @@ describe('feed video startup', () => {
 
   it('honors native Play policy, rate and deferred resume through one play path', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading');
+    const h = createHarness('ios', { videoStatus: 'loading' });
     let allowed = false;
     let checks = 0;
     h.controller.setNativePlayPolicy(async () => { checks++; return allowed; });
@@ -1134,7 +1209,7 @@ describe('feed video startup', () => {
   it('holds native Play through its own pause echo while a resume awaits metadata', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const gated of [false, true]) {
-      const h = createHarness('ios', undefined, 'loading');
+      const h = createHarness('ios', { videoStatus: 'loading' });
       if (gated) h.controller.setNativePlayPolicy(async () => true);
       await h.controller.loadAndPlay({ ...load(), autoPlay: false });
       const vp = h.getVideoPlayer()!;
@@ -1285,7 +1360,7 @@ describe('feed video startup', () => {
     t.mock.timers.tick(6100);
     assert.equal(errors.length, 1);
     h.controller.dispose();
-    const local = createHarness('ios', undefined, 'loading', true);
+    const local = createHarness('ios', { videoStatus: 'loading', hangVideoLoad: true });
     const result = local.controller.loadAndPlay(load('file:///local.mp4'));
     await new Promise<void>((resolve) => setImmediate(resolve));
     t.mock.timers.tick(10_001);
@@ -1364,7 +1439,10 @@ describe('feed video startup', () => {
 
   it('uses one ten second budget including replacement and the item swap', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading', async () => { h.clock.nowMs += 9200; });
+    const h = createHarness('ios', {
+      videoStatus: 'loading',
+      hangVideoLoad: async () => { h.clock.nowMs += 9200; },
+    });
     const errors: unknown[] = [];
     h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
     await h.controller.loadAndPlay(load());
@@ -1377,7 +1455,7 @@ describe('feed video startup', () => {
 
   it('a pause cancels the start and an explicit retry can still play from the pending seek', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const h = createHarness('ios', undefined, 'loading');
+    const h = createHarness('ios', { videoStatus: 'loading' });
     const errors: unknown[] = [];
     h.controller.setStatusListener((s) => { if (s.error) errors.push(s.error); });
     await h.controller.loadAndPlay(load());
@@ -1419,7 +1497,7 @@ describe('feed video startup', () => {
   it('does not interrupt advancing video, a pause, a replacement or a stopped player', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     for (const outcome of ['advance', 'pause', 'replace', 'stop']) {
-      const h = createHarness('android', undefined, 'loading');
+      const h = createHarness('android', { videoStatus: 'loading' });
       const errors: unknown[] = [];
       h.controller.setStatusListener((status) => { if (status.error) errors.push(status.error); });
       await h.controller.loadAndPlay(load());
@@ -2606,7 +2684,7 @@ describe('a checked start never plays past the measured end (1.0.4 round 4: Carb
   });
 
   it('checks a video start the same way before its deferred seek', async () => {
-    const h = createHarness('android', undefined, 'loading');
+    const h = createHarness('android', { videoStatus: 'loading' });
     const statuses: Record<string, unknown>[] = [];
     h.controller.setStatusListener((st) => statuses.push(st));
     const video = makeEpisode({ id: 'ep_v', mediaType: 'video', mediaUrl: 'https://cdn.example.com/v.mp4', mimeType: 'video/mp4', durationMs: 3_600_000 });
@@ -2630,6 +2708,291 @@ describe('a checked start never plays past the measured end (1.0.4 round 4: Carb
     emit(ap, { playing: false });
     await settle();
     assert.deepEqual(seeks, [1000]);
+    h.controller.dispose();
+  });
+});
+
+describe('audioController Android audio access for Smart Speed', () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const noAccess = (): FakeAudioAccess => ({
+    granted: false,
+    requestStatus: 'granted',
+    requests: 0,
+    checks: 0,
+  });
+
+  async function playWithoutAccess(
+    options: {
+      smartSpeed?: boolean;
+      voiceBoost?: boolean;
+      nativeVoiceBoost?: boolean;
+      access?: FakeAudioAccess;
+    } = {}
+  ) {
+    const smartSpeed = options.smartSpeed ?? true;
+    const access = options.access ?? noAccess();
+    const h = createHarness('android', {
+      access,
+      nativeVoiceBoostSupported: options.nativeVoiceBoost ?? true,
+    });
+    h.controller.setVoiceBoost(options.voiceBoost ?? true);
+    h.controller.setSmartSpeed(smartSpeed);
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs: 0,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+      smartSpeed,
+    });
+    await settle();
+    const ap = h.getAudioPlayer()!;
+    const tick = (overrides: Record<string, unknown> = {}) =>
+      ap.emit('playbackStatusUpdate', { ...ap.currentStatus, ...overrides });
+    return { h, ap, access, tick };
+  }
+
+  it('Play never asks; sampling stays off, and statuses do not check on every tick', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess();
+    const checksAfterStart = access.checks;
+    for (let i = 0; i < 5; i++) tick();
+    await settle();
+    assert.equal(access.requests, 0);
+    assert.equal(ap.samplingCalls.includes(true), false);
+    assert.equal(access.checks, checksAfterStart);
+    h.controller.dispose();
+  });
+
+  it('access allowed in system Settings works when the app returns, without asking', async () => {
+    const { h, ap, access } = await playWithoutAccess();
+    access.granted = true;
+    h.controller.setAppInBackground(true);
+    h.controller.setAppInBackground(false);
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 1: the Voice Boost fallback leveler gets samples after a grant, with Smart Speed off', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess({
+      smartSpeed: false,
+      nativeVoiceBoost: false,
+    });
+    tick();
+    await settle();
+    assert.equal(ap.samplingCalls.includes(true), false, 'no access yet');
+    access.granted = true;
+    h.controller.setAppInBackground(true);
+    h.controller.setAppInBackground(false);
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 1: a return with nothing that could sample does not check', async () => {
+    const { h, access } = await playWithoutAccess({ smartSpeed: false, voiceBoost: false });
+    const checksBefore = access.checks;
+    h.controller.setAppInBackground(true);
+    h.controller.setAppInBackground(false);
+    await settle();
+    assert.equal(access.checks, checksBefore);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 2: a check without leaving Spruce (split screen, voice search) starts sampling at once', async () => {
+    const { h, ap, access } = await playWithoutAccess();
+    access.granted = true;
+    h.controller.refreshAudioAccess();
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 6: a check that throws is not a denial; the next status checks again', async () => {
+    const access = { ...noAccess(), granted: true, checkThrows: true };
+    const { h, ap, tick } = await playWithoutAccess({ access });
+    tick();
+    await settle();
+    assert.equal(ap.samplingCalls.includes(true), false);
+    const checksWhileThrowing = access.checks;
+    tick();
+    await settle();
+    assert.ok(access.checks > checksWhileThrowing, 'unknown access checks again');
+    access.checkThrows = false;
+    tick();
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    h.controller.dispose();
+  });
+
+  it('round 1 item 7: Smart Speed that cannot listen leaves an external rate alone; with access it owns the rate', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess();
+    tick(); // the load's own rate re-apply
+    tick(); // a playing status confirms it
+    ap.playbackRate = 1.5; // an external controller (Android Auto, a media key)
+    const callsBefore = ap.rateCalls.length;
+    tick();
+    tick({ isBuffering: true, isLoaded: false });
+    tick();
+    assert.deepEqual(ap.rateCalls.slice(callsBefore), [], 'the switch shows off: 1.5x stays');
+    assert.equal(ap.playbackRate, 1.5);
+    access.granted = true;
+    h.controller.refreshAudioAccess();
+    await settle();
+    tick();
+    assert.deepEqual(ap.rateCalls.slice(callsBefore), [1], 'Smart Speed works now: the app rate');
+    h.controller.dispose();
+  });
+
+  it("the request maps Android's answers, and a grant works on the playing episode at once", async () => {
+    const { h, ap, access } = await playWithoutAccess();
+    access.requestStatus = 'denied';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied');
+    access.requestStatus = 'never_ask_again';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'blocked');
+    assert.equal(ap.samplingCalls.includes(true), false);
+    access.requestStatus = 'granted';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'granted');
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 3);
+    h.controller.dispose();
+  });
+
+  it('asks one at a time, and never while the app is not on screen', async () => {
+    const { h, access } = await playWithoutAccess();
+    const [first, second] = await Promise.all([
+      h.controller.requestSmartSpeedPermission(),
+      h.controller.requestSmartSpeedPermission(),
+    ]);
+    assert.deepEqual([first, second], ['granted', 'denied']);
+    assert.equal(access.requests, 1);
+    h.appState.currentState = 'background';
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied');
+    assert.equal(access.requests, 1);
+    h.controller.dispose();
+  });
+
+  it('round 2 item 4: the request does not depend on the controller trimmer (the saved setting decides)', async () => {
+    const { h, access } = await playWithoutAccess();
+    h.controller.setSmartSpeed(false); // an older load or restore left the trimmer off
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'granted');
+    assert.equal(access.requests, 1);
+    h.controller.dispose();
+  });
+
+  it('round 2 item 3: a return while paused checks for Voice Boost too, and the grant works on Play', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess({
+      smartSpeed: false,
+      nativeVoiceBoost: false,
+    });
+    tick();
+    await settle();
+    h.controller.pause();
+    h.native.voiceBoostSupported = true; // optimistic while paused: no effect is attached
+    access.granted = true;
+    const checksBefore = access.checks;
+    h.controller.setAppInBackground(true);
+    h.controller.setAppInBackground(false);
+    await settle();
+    assert.ok(access.checks > checksBefore, 'checked although paused');
+    h.native.voiceBoostSupported = false; // the effects fail again when playback restarts
+    h.controller.play();
+    tick();
+    assert.equal(ap.samplingCalls.at(-1), true, 'the fallback leveler samples');
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('round 2 item 3: turning Voice Boost on checks again, like Smart Speed', async () => {
+    const { h, ap, access } = await playWithoutAccess({
+      smartSpeed: false,
+      voiceBoost: false,
+      nativeVoiceBoost: false,
+    });
+    h.controller.refreshAudioAccess(); // a switch mount noted the denial
+    await settle();
+    access.granted = true; // allowed in Settings while nothing could sample
+    h.controller.setVoiceBoost(true);
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('round 2 item 2: window focus (split screen) checks again through refreshAudioAccessIfUsed', async () => {
+    const { h, ap, access } = await playWithoutAccess();
+    access.granted = true;
+    h.controller.refreshAudioAccessIfUsed();
+    await settle();
+    assert.equal(ap.samplingCalls.at(-1), true);
+    h.controller.dispose();
+  });
+
+  it('final check item 1: a show whose own Voice Boost starts sampling checks an old denial again', async () => {
+    const access = noAccess();
+    const h = createHarness('android', { access, nativeVoiceBoostSupported: false });
+    h.controller.setSmartSpeed(false);
+    h.controller.setVoiceBoost(false);
+    h.controller.refreshAudioAccess(); // a switch mount noted the denial
+    await settle();
+    access.granted = true; // allowed in Settings while nothing could sample
+    const checksBefore = access.checks;
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs: 0,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+      smartSpeed: false,
+      voiceBoost: true, // the show's own setting
+    });
+    await settle();
+    assert.ok(access.checks > checksBefore);
+    const ap = h.getAudioPlayer()!;
+    ap.emit('playbackStatusUpdate', ap.currentStatus);
+    assert.equal(ap.samplingCalls.at(-1), true, 'the fallback leveler samples');
+    assert.equal(access.requests, 0);
+    h.controller.dispose();
+  });
+
+  it('final check item 2: a request open across a background trip can be dropped; its late answer is ignored', async () => {
+    const { h, ap, access, tick } = await playWithoutAccess();
+    access.holdRequests = true;
+    const lost = h.controller.requestSmartSpeedPermission();
+    assert.equal(h.controller.dropStrandedPermissionRequest(), false, 'no trip yet: it is on screen');
+    assert.equal(await h.controller.requestSmartSpeedPermission(), 'denied', 'never two at once');
+    h.controller.setAppInBackground(true); // Android destroys the activity with the dialog
+    h.controller.setAppInBackground(false);
+    assert.equal(h.controller.dropStrandedPermissionRequest(), true);
+    const fresh = h.controller.requestSmartSpeedPermission();
+    assert.equal(access.requests, 2, 'a fresh request reaches Android');
+    access.heldRequests![1]('granted');
+    access.granted = true;
+    assert.equal(await fresh, 'granted');
+    assert.equal(ap.samplingCalls.at(-1), true);
+    access.heldRequests![0]('denied'); // the lost request answers late
+    assert.equal(await lost, 'denied');
+    tick(); // a status after the late answer: sampling must stay on
+    assert.equal(ap.samplingCalls.at(-1), true, 'the late answer changes nothing');
+    h.controller.dispose();
+  });
+
+  it('final check item 2: a request that answers normally after the dialog is not dropped afterwards', async () => {
+    const { h, access } = await playWithoutAccess();
+    access.holdRequests = true;
+    const asked = h.controller.requestSmartSpeedPermission();
+    h.controller.setAppInBackground(true); // the system dialog pauses Spruce
+    access.heldRequests![0]('denied');
+    assert.equal(await asked, 'denied');
+    h.controller.setAppInBackground(false);
+    assert.equal(h.controller.dropStrandedPermissionRequest(), false, 'nothing open');
     h.controller.dispose();
   });
 });

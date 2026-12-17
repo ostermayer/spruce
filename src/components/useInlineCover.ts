@@ -20,14 +20,15 @@ export function useInlineCover(active: boolean): void {
 
 /**
  * `Alert.alert` for the player screen: the dialog covers the player until a button closes it,
- * so a YouTube video playing inline pauses under it.
+ * so a YouTube video playing inline pauses under it. Returns the cover's release, for a caller
+ * that settles the dialog another way (Android can drop it without a callback).
  */
 export function alertOverPlayer(
   title: string,
   message?: string,
   buttons?: AlertButton[],
   options?: AlertOptions
-): void {
+): () => void {
   const release = coverInlinePlayer();
   const shown = buttons && buttons.length > 0 ? buttons : [{ text: 'OK' }];
   Alert.alert(
@@ -48,4 +49,5 @@ export function alertOverPlayer(
       },
     }
   );
+  return release;
 }

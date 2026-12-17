@@ -230,6 +230,12 @@
 | Speed | Audio is capped at 2.0x (`AUDIO_MAX_SPEED`), video at 3.0x. |
 | Volume | Volume Adjustment offers -3 to 0 only; native output cannot go above 1.0. |
 | Android Voice Boost | Attaches only to the playing player's audio session. Without a known session, or after an attach failure, the JS leveler runs instead. |
+| Android Smart Speed access | Rare sequence: when the permission check keeps throwing, the last known answer stays until a check answers again (review round 2, Astra F3, GLM F1). |
+| Android Smart Speed access | Rare sequence: a duplicate tap delayed until after Not Now can open the explanation again (review round 2, Astra F5). |
+| Android Smart Speed access | Rare sequence, older than this flow: a restore or an episode load that finishes out of order can leave the player's Smart Speed state behind the saved setting until the next settings write (review round 2, Astra F7). |
+| Android Smart Speed access | Rare sequence: a restore that lands during a switch tap's save can show a stale "Smart Speed enabled" or "disabled" HUD (review round 2, Astra F8, DeepSeek F2). |
+| Android Smart Speed access | The speed sheet's pacing example stops when audio access changes, not only when the setting changes (review round 2, DeepSeek F3). |
+| Android Smart Speed access | Rare sequence: a quick trip to the background while a Watch Video lookup is still running clears the player covers (`clearInlineCovers()`), so the inline video can start under a Smart Speed question that is still open (final check, Carbon F3). |
 | CarPlay | iOS only. Not visible in the car until the entitlement is enabled. |
 | Priority levels | Update every device. Reordering shows on an older version resets their priority levels to Normal (ADR-042). |
 | iPhone Duo | Layouts follow the window and its side insets (ADR-022) and were checked in the Duo simulator; the fold (reserved regions) is not handled, and nothing has run on a real iPhone Duo yet. |

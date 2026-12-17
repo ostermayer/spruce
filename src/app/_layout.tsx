@@ -784,6 +784,16 @@ export default function RootLayout() {
     };
   }, [initialized]);
 
+  // Android split screen: Settings in the other window can allow audio access while Spruce
+  // stays active, and only the window regaining focus tells. Check again (never ask).
+  useEffect(() => {
+    if (!initialized || Platform.OS !== 'android') return;
+    const focusSub = AppState.addEventListener('focus', () => {
+      audioController.refreshAudioAccessIfUsed();
+    });
+    return () => focusSub.remove();
+  }, [initialized]);
+
   const headerOpts = {
     headerStyle: { backgroundColor: theme.colors.headerBackground },
     headerTintColor: theme.colors.accent,

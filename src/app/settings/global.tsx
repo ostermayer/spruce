@@ -32,6 +32,7 @@ import {
 } from '../../components/DowncastUI';
 import { notificationsSettingsGuidance } from '../../engine/utils/confirmationCopy';
 import { SmartSpeedSheet } from '../../components/SmartSpeedSheet';
+import { useSmartSpeedSwitch } from '../../components/useSmartSpeedSwitch';
 import { SpeedPickerModal } from '../../components/SpeedPicker';
 import { SMART_SPEED_DESCRIPTIONS } from '../../engine/playback/smartSpeedPreview';
 import { formatSpeedLabel } from '../../engine/playback/speedSteps';
@@ -235,6 +236,7 @@ export default function GlobalSettingsScreen() {
   const [picker, setPicker] = useState<SettingsPicker>(null);
   const [speedPickerVisible, setSpeedPickerVisible] = useState(false);
   const [smartSpeedSheetVisible, setSmartSpeedSheetVisible] = useState(false);
+  const smartSpeed = useSmartSpeedSwitch();
   const [notificationsAllowed, setNotificationsAllowed] = useState<boolean | null>(null);
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
 
@@ -758,8 +760,10 @@ export default function GlobalSettingsScreen() {
               ? `Shortens dead air dynamically • Saved ${formatSavedShort(smartSpeedSavedSeconds)}`
               : 'Automatically shortens dead air without changing voices'
           }
-          switchValue={settings.smartSpeed}
-          onSwitchChange={(v) => updateGlobalSettings({ smartSpeed: v })}
+          switchValue={smartSpeed.value}
+          onSwitchChange={(v) => {
+            smartSpeed.onChange(v).catch(() => {});
+          }}
           theme={theme}
         />
         <SettingsRow

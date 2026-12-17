@@ -8380,10 +8380,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Only now, after the commit: the new current episode and its queue are in the shield.
       cleanupReplacedEpisode(replacedId, episodeId, options?.automatic === true);
       if (startPaused) return;
-      if (state.settings.smartSpeed) {
-        // First foreground playback is the moment to ask; initialize() never asks.
-        audioController.requestSmartSpeedPermission().catch(() => {});
-      }
 
       if (episode.chaptersUrl && episode.chapters.length === 0) {
         get().loadExternalChaptersForEpisode(episodeId).catch(() => {});
@@ -9912,9 +9908,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       if (patch.smartSpeed !== undefined) {
+        // Checks only: Android's audio access is asked from the Smart Speed switch alone.
         audioController.setSmartSpeed(next.smartSpeed);
-        // The user just turned it on: the right moment to ask for the Android permission.
-        if (next.smartSpeed) audioController.requestSmartSpeedPermission().catch(() => {});
         if (!next.smartSpeed) {
           latestSmartSpeedTrimming = false;
           set((s) => ({ playback: { ...s.playback, smartSpeedTrimming: false } }));
