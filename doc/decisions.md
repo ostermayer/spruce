@@ -788,6 +788,7 @@ Date: 2026-12-16.
 - The poster replaces the artwork stage, so `playerArtworkSize` and the stage's padding constant are gone with the Artwork tab.
 - The "Switch to Video" pill under the artwork is gone; the Notes banner keeps "Watch Video" for any known video.
 - The player's toasts never cover YouTube's player: while it is on screen they show in a row below the video (`hudPlacement`), and the Smart Skip pill is hidden.
+- The inline video never plays unseen (review of f866ea1): the player's sheets and iOS's `inactive` pause it, another screen over the player hands back to the podcast, and CarPlay's and Siri's Play mean the podcast. Its place counts only once the main video played at its start second, so a loading player or an ad never moves the podcast.
 - A video plays inline only while the player is on screen and the app is in front; Spotify links still open Spotify.
 - Spruce's site is named as the embedding origin, but nothing is loaded from it and no request goes to it.
 

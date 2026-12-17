@@ -74,9 +74,26 @@ export function isValidSpotifyEpisodeId(id: string | undefined | null): id is st
   return typeof id === 'string' && SPOTIFY_EPISODE_ID_RE.test(id);
 }
 
+const ESCAPED_AMPERSAND_RE = /&(?:amp|#0*38|#x0*26);/gi;
+
+/** A URL's path words, percent escapes decoded (`youtu.be/<id>` written with `%51`). */
+function pathSegments(parsed: URL): string[] {
+  return parsed.pathname
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    });
+}
+
 function parseSafeWebUrl(raw: string): URL | null {
   if (!raw || CONTROL_CHAR_RE.test(raw)) return null;
-  const cleaned = raw.trim().replace(/&amp;/gi, '&').replace(TRAILING_PUNCT_RE, '');
+  // An ampersand escaped as `&amp;`, `&#038;` or `&#x26;` (WordPress writes `&#038;`).
+  const cleaned = raw.trim().replace(ESCAPED_AMPERSAND_RE, '&').replace(TRAILING_PUNCT_RE, '');
   if (!cleaned || !/^https?:\/\//i.test(cleaned)) return null;
   try {
     const parsed = new URL(cleaned);
@@ -98,7 +115,7 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
   const parsed = parseSafeWebUrl(rawUrl);
   if (!parsed) return null;
   const host = parsed.hostname.toLowerCase();
-  const segments = parsed.pathname.split('/').filter(Boolean);
+  const segments = pathSegments(parsed);
 
   if (YOUTUBE_SHORT_HOSTS.has(host)) {
     const id = segments[0] ?? '';
@@ -159,12 +176,16 @@ export function hasNativeAlternateMedia(episode: Pick<Episode, 'alternateMediaUr
   return Boolean(parseSafeWebUrl(url)) && !isVideoWatchPageUrl(url);
 }
 
-/** Extracts and strictly validates a 22-char Spotify episode ID from `open.spotify.com/episode/<id>`. */
+/**
+ * Extracts and strictly validates a 22-char Spotify episode ID from `open.spotify.com/episode/<id>`
+ * (also `/intl-xx/episode/` and the player's `/embed/episode/`, as the server reads them).
+ */
 export function extractSpotifyEpisodeId(rawUrl: string): string | null {
   const parsed = parseSafeWebUrl(rawUrl);
   if (!parsed || parsed.hostname.toLowerCase() !== SPOTIFY_OPEN_HOST) return null;
-  const segments = parsed.pathname.split('/').filter(Boolean);
-  const idx = segments[0]?.startsWith('intl-') ? 1 : 0;
+  const segments = pathSegments(parsed);
+  let idx = segments[0]?.startsWith('intl-') ? 1 : 0;
+  if (segments[idx] === 'embed') idx += 1;
   if (segments[idx] !== 'episode') return null;
   const id = segments[idx + 1] ?? '';
   return isValidSpotifyEpisodeId(id) ? id : null;

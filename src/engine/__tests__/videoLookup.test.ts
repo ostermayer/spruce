@@ -589,3 +589,34 @@ describe('Watch Video: review of fix/video-notes, app side (2026-12-16)', () => 
     assert.equal(declared.kind === 'discover' && Boolean(declared.fallbackFromServer), false);
   });
 });
+
+describe('Watch Video: review of feat/inline-youtube f866ea1 (agy swarm F10, F11)', () => {
+  const ep = (id: string, notes: string) => ({ id, mediaType: 'audio' as const, descriptionHtml: notes });
+
+  it('F10: a GUID the parser took from an entity-escaped item link never goes in the background', () => {
+    const rawLink = 'https://show.example.com/ep?id=1&#038;ref=rss';
+    const episode = { ...publicEp, guid: rawLink, link: 'https://show.example.com/ep?id=1&ref=rss' };
+    const gate = canRequestVideoAlignment({ episode, podcast: publicPod });
+    assert.equal(gate.allowed, true);
+    if (!gate.allowed) return;
+    assert.equal(backgroundAlignRequest(episode, gate), null);
+  });
+
+  it('F11: a link escaped with a numeric entity, a percent-encoded id or a Spotify embed names its video', () => {
+    const sources = (notes: string) =>
+      planEpisodeWatchVideo({ episode: ep('a', notes), isVideo: false, canAskServer: false });
+    const wp = `<a href="https://www.youtube.com/watch?feature=share&#038;v=${YT_ID}">Watch</a>`;
+    assert.deepEqual(sources(wp), { kind: 'youtube', source: youtubeVideoSource(YT_ID) });
+    const escapedPath = `https://youtu.be/${YT_ID.slice(0, -1)}%51`;
+    assert.deepEqual(sources(escapedPath), { kind: 'youtube', source: youtubeVideoSource(YT_ID) });
+    const embed = `<iframe src="https://open.spotify.com/embed/episode/${SP_ID}"></iframe> https://open.spotify.com/embed/episode/${SP_ID}`;
+    const spotify = sources(embed);
+    assert.equal(spotify.kind === 'open' && spotify.source.spotifyEpisodeId, SP_ID);
+  });
+
+  it('F11: a sibling linking the same promo through an escaped address makes it the show\'s', () => {
+    const own = ep('a', `Watch https://youtu.be/${YT_ID}`);
+    const sibling = ep('b', `<a href="https://www.youtube.com/watch?feature=share&#038;v=${YT_ID}">promo</a>`);
+    assert.equal(planEpisodeWatchVideo({ episode: own, siblings: [sibling], isVideo: false, canAskServer: false }).kind, 'none');
+  });
+});

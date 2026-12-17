@@ -140,6 +140,7 @@ import {
   videoSourceLabel,
   videoTabStage,
   hudPlacement,
+  inlineVisibility,
 } from '../engine/playback/playerTabs';
 
 const PLAYER_TAB_LABELS: Record<PlayerViewTab, string> = {
@@ -1407,7 +1408,8 @@ export default function PlayerScreen() {
   }>({ episodeId: null, tab: null, frozenDefault: null });
   const tabFactsRef = useRef<PlayerTabFacts>({ hasVideo: false, hasNotes: false, hasChapters: false });
   const [artworkViewerVisible, setArtworkViewerVisible] = useState(false);
-  const [videoOpening, setVideoOpening] = useState(false);
+  // The episode whose video a Watch video tap is opening: another episode's poster stays free.
+  const [videoOpeningEpisodeId, setVideoOpeningEpisodeId] = useState<string | null>(null);
   const [switchingVariant, setSwitchingVariant] = useState(false);
 
   const episodeId = episode?.id ?? null;
@@ -1817,20 +1819,39 @@ export default function PlayerScreen() {
   const launchWatchVideoAction = watchVideo.launchWatchVideo;
   // The poster's play control (and the Notes banner): the feed's video in Spruce's player, or
   // YouTube inline, from the same moment.
+  const videoOpening = videoOpeningEpisodeId !== null && videoOpeningEpisodeId === episodeId;
   const watchKnownVideo = useCallback(async () => {
-    if (videoOpening) return;
+    clearTapSeekCombo();
+    if (videoOpening || !episodeId) return;
     setViewTab('video');
     if (knownVideoKind === 'feed') {
       await switchMediaVariant();
       return;
     }
-    setVideoOpening(true);
+    setVideoOpeningEpisodeId(episodeId);
     try {
       await launchWatchVideoAction();
     } finally {
-      setVideoOpening(false);
+      setVideoOpeningEpisodeId((current) => (current === episodeId ? null : current));
     }
-  }, [videoOpening, setViewTab, knownVideoKind, switchMediaVariant, launchWatchVideoAction]);
+  }, [clearTapSeekCombo, videoOpening, episodeId, setViewTab, knownVideoKind, switchMediaVariant, launchWatchVideoAction]);
+  // YouTube's terms: the inline video never plays unseen or under one of the player's sheets. A
+  // sheet or iOS over the app pauses it; another screen pushed over the player hands back to the
+  // podcast, as leaving the player does.
+  const sheetOpen =
+    artworkViewerVisible ||
+    speedSheetVisible ||
+    sleepSheetVisible ||
+    moreSheetVisible ||
+    episodeActionsVisible ||
+    zapModalVisible ||
+    notesCreditsVisible;
+  const inlineView = inlineVisibility({ focused: isFocused, appActive, sheetOpen });
+  const inlineSession = watchVideo.inlineSession;
+  useEffect(() => {
+    if (inlineView === 'hidden') inlineSession.backToAudio('leave').catch(() => {});
+    else inlineSession.setCovered(inlineView === 'covered');
+  }, [inlineView, inlineSession]);
   // Primitive integer selector: only changes when playback crosses a chapter boundary.
   const liveActiveChapterIdx = usePineStore((s) =>
     sortedChapters.length === 0
@@ -2847,7 +2868,9 @@ export default function PlayerScreen() {
         ) : null}
 
         {/* YouTube-style Cumulative Escalating Tap-to-Seek Side Overlay */}
-        <TapSeekOverlay state={activeTapSeekState} playerAccent={playerAccent} />
+        {hudSpot === 'over_stage' ? (
+          <TapSeekOverlay state={activeTapSeekState} playerAccent={playerAccent} />
+        ) : null}
 
         {/* Center HUD toast over the stage; below the video while YouTube plays inline (hudPlacement). */}
         {hudMessage && hudSpot === 'over_stage' ? (

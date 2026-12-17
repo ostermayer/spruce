@@ -24,6 +24,7 @@ import {
 } from '../engine/playback/videoLookup';
 import {
   createInlineVideoSession,
+  currentInlineTransport,
   InlineVideoSession,
   InlineVideoSnapshot,
 } from '../engine/playback/inlineYoutube';
@@ -64,14 +65,14 @@ const inlineSession = createInlineVideoSession({
     const store = usePineStore.getState();
     if (store.playback.currentEpisodeId !== sessionEpisodeId) return;
     await store.seekToMs(audioSec * 1000);
-    if (play) await usePineStore.getState().resumeAtPosition();
+    // The seek waited: play only the same episode, and only while no other video plays inline.
+    const after = usePineStore.getState();
+    if (play && after.playback.currentEpisodeId === sessionEpisodeId && !currentInlineTransport()) {
+      await after.resumeAtPosition();
+    }
   },
   showAudioPosition: (sessionEpisodeId, audioSec) =>
-    usePineStore.setState((s) =>
-      s.playback.isPlaying || s.playback.currentEpisodeId !== sessionEpisodeId
-        ? {}
-        : { playback: { ...s.playback, positionMs: Math.round(audioSec * 1000) } }
-    ),
+    usePineStore.getState().showInlineVideoPosition(sessionEpisodeId, Math.round(audioSec * 1000)),
   openExternally: (target) => inlineBinding.openExternally(target),
   showHud: (message) => inlineBinding.showHud(message),
   now: () => Date.now(),
@@ -328,11 +329,13 @@ export function useWatchVideoAction(params: {
   }, [nudgeLaunch, claims, depsFor]);
 
   const dismissNudge = useCallback(() => setNudgeLaunch(null), []);
+  const inlineHere = inline.episodeId !== null && inline.episodeId === episodeId;
 
   return {
-    menuVisible: plan.kind !== 'none',
+    // The video already plays inline: the menu offers no second start of it.
+    menuVisible: plan.kind !== 'none' && !inlineHere,
     menuSubtitle: subtitleForPlan(plan),
-    knownVideo: knownVideoKind({ isVideo, hasFeedVideo, plan }),
+    knownVideo: knownVideoKind({ isVideo, hasFeedVideo, plan, inlineActive: inlineHere }),
     answersLoaded: lookupLoaded,
     inline,
     inlineSession,

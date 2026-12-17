@@ -2216,6 +2216,51 @@ describe('Inline YouTube: the store hands play, pause and seek to the video play
   });
 });
 
+describe('Inline YouTube review F4: the podcast\'s live place follows the video', () => {
+  it('a skip while the video plays counts from the video\'s place, not where the podcast paused', async () => {
+    const [, storeModule, playerModule, downloadsModule, inlineModule] = loadInOrder([
+      NOTES,
+      STORE,
+      'engine/playback/audioController.ts',
+      'engine/downloads/downloadManager.ts',
+      'engine/playback/inlineYoutube.ts',
+    ]);
+    downloadsModule.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    const store = storeModule.usePineStore as StoreLike;
+    const player = playerModule.audioController as Player;
+    player.pause = () => {};
+    player.play = () => {};
+    player.seekToMs = async () => true;
+    player.loadAndPlay = async () => ({ generation: 1, effectiveRate: 1, superseded: false, playingLocal: false });
+    store.setState({ episodes: [episodeFixture('A')], podcasts: [podcastFixture('show')] });
+    const state = () => store.getState();
+    await (state().playEpisode as (id: string) => Promise<void>)('A');
+    (state().pausePlayback as () => void)();
+    const video: string[] = [];
+    const create = inlineModule.createInlineVideoSession as (deps: Record<string, unknown>) => Record<string, (...args: unknown[]) => unknown>;
+    const session = create({
+      pauseAudio: () => {},
+      returnToAudio: async () => {},
+      showAudioPosition: (episodeId: string, audioSec: number) =>
+        (state().showInlineVideoPosition as (id: string, ms: number) => void)(episodeId, audioSec * 1000),
+      openExternally: async () => {},
+      showHud: () => {},
+      now: () => 0,
+      schedule: () => () => {},
+      onChange: () => {},
+    });
+    const source = { kind: 'youtube', url: 'https://youtu.be/dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ' };
+    session.start({ episodeId: 'A', podcastId: 'show', source, timing: { chapterOffsets: [], nudgeSec: 0, savesShowOffset: false }, audioPositionSec: 0 });
+    session.attach({ play: () => {}, pause: () => {}, seekTo: (sec: number) => video.push(`seek ${sec}`) });
+    session.handle({ type: 'time', time: 0, state: 1, vid: 'dQw4w9WgXcQ' });
+    session.handle({ type: 'time', time: 1500, state: 1, vid: 'dQw4w9WgXcQ' });
+    assert.equal((state().playback as { positionMs: number }).positionMs, 1_500_000);
+    await (state().skipForward as () => Promise<void>)();
+    assert.deepEqual(video, ['seek 1530'], 'from the video\'s 25:00, not the podcast\'s 0:00');
+    session.abandon();
+  });
+});
+
 describe('The store harness reaches no server and leaves nothing running', () => {
   const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
 

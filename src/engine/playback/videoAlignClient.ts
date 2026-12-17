@@ -13,6 +13,7 @@ import { isArchivePlaybackEpisode } from '../notes/archivePlayback';
 import { isDerivedGuid } from '../notes/adTimesAsk';
 import { computeEpisodeKey, getNotesApiUrl, isPrivateEpisodeForNotes } from '../notes/notesModel';
 import { isFeedEpisodeGuid } from '../parser/episodeGuid';
+import { decodeHtmlEntities } from '../utils/formatters';
 import { identifierCarriesToken, isPublicWebMediaUrl } from '../utils/mediaAccess';
 import { isPublicHostname } from '../utils/publicHost';
 import { isValidYoutubeVideoId } from './videoSources';
@@ -154,7 +155,8 @@ export function backgroundAlignRequest(
   request: VideoAlignRequest
 ): VideoAlignRequest | null {
   const link = episode.link?.trim();
-  if (link && link === episode.guid.trim()) return null;
+  // The parser keeps a link-made GUID as written (`&#038;`) but decodes the link itself.
+  if (link && (link === episode.guid.trim() || link === decodeHtmlEntities(episode.guid.trim()))) return null;
   return { episodeKey: request.episodeKey, feedUrl: request.feedUrl, guid: request.guid, discoverOnly: true };
 }
 

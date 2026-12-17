@@ -72,7 +72,7 @@ describe('Inline video: the embed page', () => {
   });
 
   it('reads only well-formed messages and sends only known commands', () => {
-    assert.deepEqual(parseInlinePlayerMessage('{"type":"state","time":12.5,"state":1}'), { type: 'state', time: 12.5, state: 1 });
+    assert.deepEqual(parseInlinePlayerMessage('{"type":"state","time":12.5,"state":1}'), { type: 'state', time: 12.5, state: 1, vid: '' });
     assert.deepEqual(parseInlinePlayerMessage('{"type":"error","code":150}'), { type: 'error', code: 150 });
     assert.deepEqual(parseInlinePlayerMessage('{"type":"ready"}'), { type: 'ready' });
     for (const bad of ['', 'nope', '{"type":"time"}', '{"type":"state","time":"x","state":1}', 42, 'x'.repeat(600)]) {
@@ -151,6 +151,7 @@ describe('Inline video: audio -> video -> audio', () => {
   it('Audio Only returns the podcast to the video\'s mapped time and plays it', async () => {
     const h = harness();
     h.session.start(h.target);
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
     h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING });
     h.clock.now += 4_000;
     await h.session.backToAudio('user');
@@ -165,12 +166,14 @@ describe('Inline video: audio -> video -> audio', () => {
     for (const reason of ['background', 'leave'] as const) {
       const playing = harness();
       playing.session.start(playing.target);
+      playing.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING });
       playing.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING });
       await playing.session.backToAudio(reason);
       assert.deepEqual(playing.calls.returned, [{ episodeId: 'A', audioSec: 1020, play: true }], reason);
 
       const paused = harness();
       paused.session.start(paused.target);
+      paused.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING });
       paused.session.handle({ type: 'state', time: 960, state: YT_STATE.PAUSED });
       paused.clock.now += 60_000;
       await paused.session.backToAudio(reason);
@@ -181,6 +184,7 @@ describe('Inline video: audio -> video -> audio', () => {
   it('the podcast resumed from elsewhere (lock screen, CarPlay) takes over at the video\'s time', async () => {
     const h = harness();
     h.session.start(h.target);
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
     h.session.handle({ type: 'state', time: 960, state: YT_STATE.PAUSED });
     await h.session.backToAudio('audio_resumed');
     assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 1020, play: true }]);
@@ -189,6 +193,7 @@ describe('Inline video: audio -> video -> audio', () => {
   it('following YouTube\'s own link out returns the podcast to the video\'s time, paused', async () => {
     const h = harness();
     h.session.start(h.target);
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
     h.session.handle({ type: 'time', time: 960, state: YT_STATE.PLAYING });
     await h.session.backToAudio('handoff');
     assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 1020, play: false }]);
@@ -205,6 +210,7 @@ describe('Inline video: audio -> video -> audio', () => {
   it('the video\'s end returns to the podcast there, paused', () => {
     const h = harness();
     h.session.start(h.target);
+    h.session.handle({ type: 'state', time: 837, state: YT_STATE.PLAYING }); // the main video at its start
     h.session.handle({ type: 'state', time: 2400, state: YT_STATE.ENDED });
     assert.deepEqual(h.calls.returned, [{ episodeId: 'A', audioSec: 2550, play: false }]);
   });
@@ -277,13 +283,13 @@ describe('Inline video: fallbacks', () => {
 describe('Player tabs: no Artwork tab, a Video tab only for a known video (Dan, 2026-12-16)', () => {
   const none: WatchVideoPlan = { kind: 'none' };
   it('names a video the feed plays or the plan names on YouTube; Spotify is none', () => {
-    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: true, plan: none }), 'feed');
-    assert.equal(knownVideoKind({ isVideo: true, hasFeedVideo: false, plan: none }), 'feed');
-    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: { kind: 'youtube', source: youtube } }), 'youtube');
-    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: { kind: 'discover', fallback: youtube } }), 'youtube');
+    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: true, plan: none, inlineActive: false }), 'feed');
+    assert.equal(knownVideoKind({ isVideo: true, hasFeedVideo: false, plan: none, inlineActive: false }), 'feed');
+    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: { kind: 'youtube', source: youtube }, inlineActive: false }), 'youtube');
+    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: { kind: 'discover', fallback: youtube }, inlineActive: false }), 'youtube');
     const spotify = { kind: 'spotify' as const, url: 'https://open.spotify.com/episode/x' };
-    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: { kind: 'open', source: spotify } }), null);
-    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: none }), null);
+    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: { kind: 'open', source: spotify }, inlineActive: false }), null);
+    assert.equal(knownVideoKind({ isVideo: false, hasFeedVideo: false, plan: none, inlineActive: false }), null);
   });
 
   it('shows Video where Artwork was, only with a video, and opens on the most useful tab', () => {

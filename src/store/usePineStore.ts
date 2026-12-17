@@ -691,6 +691,11 @@ export interface PineStoreState {
   /** Plays the paused current episode exactly where it is: a note's or link's time, no Resume-Back. */
   resumeAtPosition: () => Promise<void>;
   pausePlayback: () => void;
+  /**
+   * While YouTube plays inline, the paused podcast's place follows the video (its mapped time):
+   * the live marker skips, chapter jumps and saves read, and the shown position.
+   */
+  showInlineVideoPosition: (episodeId: string, positionMs: number) => void;
   seekToMs: (positionMs: number) => Promise<void>;
   skipForward: () => Promise<void>;
   skipBackward: () => Promise<void>;
@@ -3977,6 +3982,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // A play from the lock screen, a headset, CarPlay or Android Auto plays it again (round 17).
     releaseGPodderMark(ep.id);
     stickyPlaybackError = false;
+    // While YouTube plays inline, the handback seeks the podcast to the video's time: no
+    // Resume-Back or switch to a local file races it.
+    if (currentInlineTransport()) {
+      pausedAtMs = null;
+      return;
+    }
     const target = resolveResumeBackTargetMs({
       pausedAtMs,
       nowMs: Date.now(),
@@ -8470,6 +8481,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           clipEndMs: resumeClipEndMs(s.playback.clipEndMs, targetResumePosMs),
         },
       }));
+    },
+
+    showInlineVideoPosition: (episodeId, positionMs) => {
+      const pb = get().playback;
+      if (pb.isPlaying || pb.currentEpisodeId !== episodeId || !Number.isFinite(positionMs)) return;
+      const clamped = Math.max(0, positionMs);
+      if (latestPlaybackEpisodeId === episodeId) moveLiveMarker(clamped);
+      set((s) => ({ playback: { ...s.playback, positionMs: clamped } }));
     },
 
     resumeAtPosition: async () => {

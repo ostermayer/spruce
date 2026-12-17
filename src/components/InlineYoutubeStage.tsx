@@ -2,17 +2,17 @@ import React, { useEffect, useMemo, useRef } from 'react';
 import { AccessibilityInfo, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
+import { InlineVideoSession } from '../engine/playback/inlineYoutube';
 import {
   buildYoutubeEmbedHtml,
   INLINE_PLAYER_ORIGIN,
+  inlineNavigation,
   inlinePlayerCommand,
-  InlineVideoSession,
   parseInlinePlayerMessage,
-} from '../engine/playback/inlineYoutube';
+} from '../engine/playback/inlineYoutubePage';
 import { usePineStore } from '../store/usePineStore';
 import { getAccentTintOption } from '../theme/theme';
 
-const ABOUT_BLANK = 'about:blank';
 /** Room for one toast line under the video. */
 const NOTICE_ROW_HEIGHT = 32;
 // The package types its class as `WebView<P = undefined>`, whose props TypeScript reads as none.
@@ -24,11 +24,6 @@ interface InlineYoutubeStageProps {
   startSec: number;
   /** The player's toast, shown below the video: nothing may cover YouTube's player. */
   notice: string | null;
-}
-
-/** Whether a top-frame load is the embed page itself (its base URL), never a page YouTube links to. */
-function isEmbedPage(url: string): boolean {
-  return url === ABOUT_BLANK || url.startsWith(INLINE_PLAYER_ORIGIN);
 }
 
 /**
@@ -69,9 +64,15 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
     if (notice) AccessibilityInfo.announceForAccessibility(notice);
   }, [notice]);
 
-  const openOutside = (url: string) => {
-    session.backToAudio('handoff').catch(() => {});
-    Linking.openURL(url).catch(() => {});
+  // A web page YouTube's player links to opens outside Spruce, with the podcast at the video's
+  // time; the embed page and YouTube's frames load in place; other schemes open nowhere.
+  const routeNavigation = (url: string, isTopFrame: boolean | undefined): boolean => {
+    const action = inlineNavigation({ url, isTopFrame });
+    if (action === 'open_outside') {
+      session.backToAudio('handoff').catch(() => {});
+      Linking.openURL(url).catch(() => {});
+    }
+    return action === 'load';
   };
 
   return (
@@ -81,7 +82,9 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
           ref={webViewRef}
           source={{ html, baseUrl: INLINE_PLAYER_ORIGIN }}
           style={styles.video}
-          originWhitelist={['https://*', ABOUT_BLANK]}
+          // Every address reaches `routeNavigation`: the web view's own list would open other
+          // schemes outside Spruce itself, without the handback.
+          originWhitelist={['*']}
           allowsInlineMediaPlayback
           mediaPlaybackRequiresUserAction={false}
           allowsPictureInPictureMediaPlayback={false}
@@ -92,12 +95,12 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
           setSupportMultipleWindows
           javaScriptCanOpenWindowsAutomatically={false}
           onMessage={(event: WebViewMessageEvent) => session.handle(parseInlinePlayerMessage(event.nativeEvent.data))}
-          onShouldStartLoadWithRequest={(request) => {
-            if (request.isTopFrame === false || isEmbedPage(request.url)) return true;
-            openOutside(request.url);
-            return false;
+          onShouldStartLoadWithRequest={(request) =>
+            routeNavigation(request.url, (request as { isTopFrame?: boolean }).isTopFrame)
+          }
+          onOpenWindow={(event) => {
+            routeNavigation(event.nativeEvent.targetUrl, true);
           }}
-          onOpenWindow={(event) => openOutside(event.nativeEvent.targetUrl)}
           onError={() => session.pageFailed().catch(() => {})}
           onContentProcessDidTerminate={() => session.pageFailed().catch(() => {})}
           onRenderProcessGone={() => session.pageFailed().catch(() => {})}

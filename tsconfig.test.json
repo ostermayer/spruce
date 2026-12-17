@@ -161,6 +161,7 @@
     "src/engine/__tests__/adTimes.test.ts",
     "src/engine/playback/inlineYoutube.ts",
     "src/engine/playback/playerTabs.ts",
-    "src/engine/__tests__/inlineYoutube.test.ts"
+    "src/engine/__tests__/inlineYoutube.test.ts",
+    "src/engine/__tests__/inlineYoutubeReview.test.ts"
   ]
 }
