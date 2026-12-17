@@ -482,6 +482,27 @@ async function searchProxyDirectory(
   }
 }
 
+// Rows a title search reads for listing evidence: a show is near the top of its own title's results.
+const LISTING_SEARCH_MAX_ROWS = 40;
+
+/**
+ * The feed addresses a Podcast Index search by a show's title returns (through the server's
+ * search proxy; the title only), for listing evidence (ADR-047); null when the search failed.
+ * Each row's own address, never the one it was first added under.
+ */
+export async function searchDirectoryFeedUrls(title: string, signal?: AbortSignal): Promise<string[] | null> {
+  const trimmed = title.trim();
+  if (!trimmed) return [];
+  try {
+    const url = `${getNotesApiUrl()}/directory/search?q=${encodeURIComponent(trimmed)}&max=${LISTING_SEARCH_MAX_ROWS}`;
+    const res = await fetchJsonWithTimeout<ProxyFeedsBody>(url, { headers: { Accept: 'application/json' } }, 6_000, signal);
+    if (!res.ok || res.data.available === false || !Array.isArray(res.data.feeds)) return null;
+    return res.data.feeds.map((feed) => (typeof feed?.url === 'string' ? feed.url : '')).filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
 async function fetchProxyTrending(options?: {
   max?: number;
   cat?: string;
@@ -851,6 +872,11 @@ export async function fetchTopPodcastsChart(
  * `/private/` paths, token-like path segments, non-allowlisted query keys).
  * Private feed URLs must NEVER be sent to external third-party directories.
  */
+/** A feed address as a directory may see it: trimmed, without the listener's own fragment. */
+export function withoutFragment(feedUrl: string): string {
+  return feedUrl.trim().split('#')[0];
+}
+
 export function isPrivateFeedUrl(
   feedUrl: string,
   settings?: { username?: string; hasPassword?: boolean }
@@ -876,17 +902,19 @@ export async function lookupFreshPodcastArtwork(
   }
   const normTarget = normalizeFeedUrl(feedUrl);
   const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
+  // A fragment is the listener's own (a bookmark): no directory ever sees it (review: Astra F7).
+  const address = withoutFragment(feedUrl);
 
   // 1. Podcast Index direct feed URL lookup (or zero-key server proxy)
   if (creds) {
     try {
-      const pi = await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal);
+      const pi = await lookupPodcastIndexByFeedUrl(address, creds, options?.signal);
       if (pi?.artworkUrl) return upgradeArtworkResolution(pi.artworkUrl);
     } catch {
       // fall through
     }
   } else {
-    const proxyHit = await lookupProxyByFeedUrl(feedUrl, options?.signal);
+    const proxyHit = await lookupProxyByFeedUrl(address, options?.signal);
     if (proxyHit?.artworkUrl) return upgradeArtworkResolution(proxyHit.artworkUrl);
   }
 
@@ -1018,12 +1046,14 @@ export async function lookupPodcastIndexValueBlockDetailed(
   }
 
   const creds = options?.podcastIndexCreds ?? getEnvPodcastIndexCredentials();
+  // A fragment is the listener's own (a bookmark): no directory ever sees it (review: Astra F7).
+  const address = withoutFragment(feedUrl);
   if (!creds) {
-    const res = await lookupProxyByFeedUrlDetailed(feedUrl, options?.signal);
+    const res = await lookupProxyByFeedUrlDetailed(address, options?.signal);
     return res.ok ? v4vResultOfAnswer(res.feed, norm, nowMs) : UNANSWERED_V4V_LOOKUP;
   }
   try {
-    return v4vResultOfAnswer(await lookupPodcastIndexByFeedUrl(feedUrl, creds, options?.signal), norm, nowMs);
+    return v4vResultOfAnswer(await lookupPodcastIndexByFeedUrl(address, creds, options?.signal), norm, nowMs);
   } catch {
     return UNANSWERED_V4V_LOOKUP;
   }

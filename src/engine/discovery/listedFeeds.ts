@@ -10,31 +10,67 @@
  * Zero React Native / Expo imports so the rules stay testable in Node.
  */
 
-// A web address as given: scheme, authority, path, optional query; no spaces or controls.
-const LISTING_URL_RE = /^(https?):\/\/([^/?#\s]*)([^?#\s]*)(\?[^#\s]*)?$/i;
-const DEFAULT_PORT: Readonly<Record<string, string>> = { http: ':80', https: ':443' };
+const WEB_ADDRESS_RE = /^(https?):\/\/([^/?#\s]*)([^?#\s]*)(\?[^#\s]*)?$/i;
+const ASCII_HOST_RE = /^[a-z0-9.-]+$/;
+const PORT_RE = /^\d{1,5}$/;
+const DEFAULT_PORT: Readonly<Record<string, number>> = { http: 80, https: 443 };
+const MAX_PORT = 65_535;
+// Characters `new URL` rewrites or refuses in a path or query; an address holding one is not listable.
+const REWRITTEN_CHAR_RE = /[\\"<>`{}|^\u0000-\u001f\u007f]/;
+const DOT_SEGMENT_RE = /^(?:\.|%2e){1,2}$/i;
+const NON_ASCII_RE = /[^\u0000-\u007f]+/g;
 const TRAILING_SLASHES = /\/+$/;
 
 let listedAddresses: ReadonlySet<string> = new Set();
 let changeListener: ((addresses: ReadonlySet<string>) => void) | null = null;
 
+/** The host and port as `new URL` keeps them, or '' when they are not plain ASCII and a valid port. */
+function listingHost(scheme: string, hostPort: string): string {
+  const colon = hostPort.lastIndexOf(':');
+  const host = (colon === -1 ? hostPort : hostPort.slice(0, colon)).toLowerCase();
+  if (!host || !ASCII_HOST_RE.test(host)) return '';
+  if (colon === -1) return host;
+  const portText = hostPort.slice(colon + 1);
+  if (portText === '') return host;
+  if (!PORT_RE.test(portText)) return '';
+  const port = Number(portText);
+  if (port > MAX_PORT) return '';
+  return port === DEFAULT_PORT[scheme] ? host : `${host}:${port}`;
+}
+
+/** Non-ASCII text percent-encoded as UTF-8, as `new URL` does; null for a lone surrogate. */
+function encodeNonAscii(text: string): string | null {
+  try {
+    return text.replace(NON_ASCII_RE, (run) => encodeURIComponent(run));
+  } catch {
+    return null;
+  }
+}
+
 /**
- * The address a listing names, the same on the server (`listingAddress`): scheme and host
- * lowercased, a default port, the fragment and trailing path slashes dropped. The login, the
- * path (dot segments and escapes included) and the query stay exactly as given: a secret there
- * makes another address, never a listed one. '' for anything that is not a web address.
+ * The address a listing names, the same on the server (`listingAddress`, with the same test
+ * rows): the address as `new URL` would spell it (scheme and host lowercased, a default port and
+ * the fragment dropped, non-ASCII text as UTF-8 escapes, `'` in the query as `%27`), without
+ * trailing path slashes. The login, the path and the query otherwise stay as given: a secret
+ * there makes another address, never a listed one. '' when no listing can make it public: a dot
+ * segment (`new URL` would resolve it away and could hide a token), a non-ASCII host, a character
+ * `new URL` would rewrite, a bad port, anything that is not an http(s) address.
  */
 export function listedFeedAddress(feedUrl: string): string {
-  const match = LISTING_URL_RE.exec(feedUrl.trim().split('#')[0]);
+  const match = WEB_ADDRESS_RE.exec(feedUrl.trim().split('#')[0]);
   if (!match) return '';
-  const [, rawScheme, authority, rawPath, query = ''] = match;
+  const [, rawScheme, authority, rawPath, rawQuery = ''] = match;
   const scheme = rawScheme.toLowerCase();
   const hostStart = authority.lastIndexOf('@') + 1;
-  let host = authority.slice(hostStart).toLowerCase();
-  const defaultPort = DEFAULT_PORT[scheme];
-  if (host.endsWith(defaultPort)) host = host.slice(0, -defaultPort.length);
+  const host = listingHost(scheme, authority.slice(hostStart));
   if (!host) return '';
-  return `${scheme}://${authority.slice(0, hostStart)}${host}${rawPath.replace(TRAILING_SLASHES, '')}${query}`;
+  if (REWRITTEN_CHAR_RE.test(rawPath) || REWRITTEN_CHAR_RE.test(rawQuery)) return '';
+  if (rawPath.split('/').some((segment) => DOT_SEGMENT_RE.test(segment))) return '';
+  const path = encodeNonAscii(rawPath);
+  const query = encodeNonAscii(rawQuery);
+  if (path === null || query === null) return '';
+  const login = authority.slice(0, hostStart);
+  return `${scheme}://${login}${host}${path.replace(TRAILING_SLASHES, '')}${query.replace(/'/g, '%27')}`;
 }
 
 /** Replaces the listed addresses (each in its `listedFeedAddress` form); the listener hears a change. */

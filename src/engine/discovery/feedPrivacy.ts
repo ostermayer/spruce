@@ -147,11 +147,10 @@ function queryPairRevealsAccess([key, value]: [string, string]): boolean {
 }
 
 /** Why a feed is private; with `readListings`, a token path at a listed address is no reason. */
-function classify(
-  feedUrl: string,
-  settings: FeedAuthSettings | undefined,
-  readListings: boolean
-): FeedPrivacyReason | null {
+/** How a token-shaped path is read: as a secret, by the listed set, or as listed (a pinned key). */
+type TokenPathRule = 'shape' | 'listings' | 'listed';
+
+function classify(feedUrl: string, settings: FeedAuthSettings | undefined, rule: TokenPathRule): FeedPrivacyReason | null {
   if (settings?.username?.trim() || settings?.hasPassword) return 'credentials';
   const url = parseWebUrl(feedUrl);
   if (!url) return 'not-web-url';
@@ -163,7 +162,8 @@ function classify(
   // Before the path: a query that may carry access is final, listed or not (as on the server).
   if (url.query.some(queryPairRevealsAccess)) return 'query';
   const tokenPath = !hasPublicPathIds(url) && url.segments.some(looksLikeToken);
-  if (tokenPath && !(readListings && isListedFeedAddress(feedUrl))) return 'path-token';
+  const listed = rule === 'listed' || (rule === 'listings' && isListedFeedAddress(feedUrl));
+  if (tokenPath && !listed) return 'path-token';
   return null;
 }
 
@@ -172,15 +172,20 @@ function classify(
  * means the token-shaped path is its only private sign, the one a listing can clear.
  */
 export function classifyFeedShape(feedUrl: string, settings?: FeedAuthSettings): FeedPrivacyReason | null {
-  return classify(feedUrl, settings, false);
+  return classify(feedUrl, settings, 'shape');
 }
 
 /**
  * Why a feed is private, or null when its URL is safe to send to public directories: the shape
  * rule, except that a token-shaped path is no secret where Podcast Index lists the feed at this
  * exact address. Its other signs (a login, a query, a membership host, a `private` segment)
- * stay, listed or not.
+ * stay, listed or not. `tokenPathListed` reads the path as listed whatever the set says now: a
+ * note keyed while its feed was listed keeps that key (ADR-047).
  */
-export function classifyFeedPrivacy(feedUrl: string, settings?: FeedAuthSettings): FeedPrivacyReason | null {
-  return classify(feedUrl, settings, true);
+export function classifyFeedPrivacy(
+  feedUrl: string,
+  settings?: FeedAuthSettings,
+  options: { tokenPathListed?: boolean } = {}
+): FeedPrivacyReason | null {
+  return classify(feedUrl, settings, options.tokenPathListed ? 'listed' : 'listings');
 }

@@ -2002,15 +2002,21 @@ export const PineDatabase = {
 
   /**
    * What Podcast Index answered about the feed addresses of shows added from a directory
-   * (ADR-047), by canonical address. Kept on this device only; read raw, as the caller
-   * validates it (`parseStoredFeedListings`). Damaged JSON throws, as a failed read.
+   * (ADR-047), by listing address. Kept on this device only; read raw, as the caller validates
+   * it (`parseStoredFeedListings`). Damaged JSON reads as none, so it is replaced.
    */
   async loadFeedListings(): Promise<unknown> {
     const db = await getDb();
     const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM kv_store WHERE key = ?', [
       FEED_LISTINGS_KEY,
     ]);
-    return row?.value == null ? undefined : JSON.parse(row.value);
+    if (row?.value == null) return undefined;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      // Damaged text is no answer: the next save replaces it (review: Neon F7). A failed read still throws.
+      return undefined;
+    }
   },
 
   async saveFeedListings(listings: FeedListings): Promise<void> {

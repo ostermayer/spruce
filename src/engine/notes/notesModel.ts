@@ -1154,6 +1154,8 @@ export function isPrivateEpisodeForNotes(input: {
   username?: string;
   hasPassword?: boolean;
   isImportedMedia?: boolean;
+  /** A note keyed while its feed was listed keeps that key: its token path reads as listed (ADR-047). */
+  tokenPathListed?: boolean;
 }): boolean {
   if (input.isImportedMedia) return true;
   if (input.username?.trim() || input.hasPassword) return true;
@@ -1176,7 +1178,8 @@ export function isPrivateEpisodeForNotes(input: {
     return true;
   }
   // The shared rules also catch membership hosts, `/private/` paths and tokens in the path.
-  if (classifyFeedPrivacy(feed, { username: input.username, hasPassword: input.hasPassword })) {
+  const auth = { username: input.username, hasPassword: input.hasPassword };
+  if (classifyFeedPrivacy(feed, auth, { tokenPathListed: input.tokenPathListed })) {
     return true;
   }
 
