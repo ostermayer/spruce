@@ -135,7 +135,7 @@
     },
     "android": {
       "package": "com.spruceapp.player",
-      "versionCode": 10,
+      "versionCode": 11,
       "adaptiveIcon": {
         "backgroundColor": "#0D2B1D",
         "foregroundImage": "./assets/android-icon-foreground.png",
