@@ -7,39 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- **YouTube videos play in Spruce**: When an episode's video is on YouTube, Watch Video now plays it right in the player, at the same moment in the show, the same way a video version from the feed plays. "Audio Only" switches back to the podcast at the video's moment. A video whose owner does not allow playing it in other apps still opens in YouTube. Before the first video, Spruce asks you to agree to YouTube's terms and Google's privacy policy; nothing loads from YouTube until you do.
-
-### Changed
-
-- **A Video tab in place of the Artwork tab**: The player shows a Video tab only when the episode has a video, and opens on it. Tap the artwork at the top right to see the full artwork.
-
-- **Smart Speed on Android asks first**: Android no longer asks for audio access when you press Play. Spruce asks only when you turn Smart Speed on, and explains why first. Smart Speed stays off until you allow it.
-
-- **Watch Video shows only when there is a video**: The Watch Video item appears when the feed names the episode's video, or when Spruce's server has found one, which it checks quietly when the player opens a public episode. It no longer appears just to look and then say it is still looking. The quiet check sends only the feed's own episode ID, and it never starts paid work on the server.
-
-### Fixed
-
-- **Android: Spruce opens again**: Spruce 1.0.4 for Android closed as soon as it opened, on every launch. The release build had removed a part that Android's background-task service needs when the app starts. The build now keeps it.
-
-- **Wrong videos from show notes**: A video or Spotify episode that a show links in the notes of several episodes, such as its music video or a trailer, is no longer offered as the video of each episode.
-
 ## [1.0.4] - 2026-12-16
 
 ### Added
 
+- **YouTube videos play in Spruce**: When an episode's video is on YouTube, Watch Video now plays it right in the player, at the same moment in the show, the same way a video version from the feed plays. "Audio Only" switches back to the podcast at the video's moment. A video whose owner does not allow playing it in other apps still opens in YouTube. Before the first video, Spruce asks you to agree to YouTube's terms and Google's privacy policy; nothing loads from YouTube until you do.
 - **Watch Video**: When an episode has a video version, Watch Video opens it at the same moment in the show. A video file the feed provides plays inside Spruce. A YouTube or Spotify video that the feed or the episode's own page names opens there, lined up by the episode's chapters when they match, with a "Video ahead / behind" nudge that Spruce remembers for each show.
 - **Ads found for new downloads**: When you download an episode of a public show with Smart Skip on, Spruce asks its server to find the ads, for free. The first ten minutes are ready in about half a minute and the rest soon after, and an ad found while it plays is skipped from where you are. Each episode is checked once and the result is shared with every listener. Shows that insert different ads for each listener keep the Skip Ad button until their ad times can be matched to your copy.
 - **Share a clip as a link**: Share Link makes a web page (spruceapp.fm/clip) that plays your clip, up to 3 minutes, straight from the podcast's own audio, with the show's art. Anyone can open it, and it opens the episode in Spruce when Spruce is installed. For shows with Value for Value splits, the page lets the listener Zap the show's recipients with a Lightning wallet.
 
 ### Changed
 
+- **A Video tab in place of the Artwork tab**: The player shows a Video tab only when the episode has a video, and opens on it. Tap the artwork at the top right to see the full artwork.
+- **Smart Speed on Android asks first**: Android no longer asks for audio access when you press Play. Spruce asks only when you turn Smart Speed on, and explains why first. Smart Speed stays off until you allow it.
+- **Watch Video shows only when there is a video**: The Watch Video item appears when the feed names the episode's video, or when Spruce's server has found one, which it checks quietly when the player opens a public episode. It no longer appears just to look and then say it is still looking. The quiet check sends only the feed's own episode ID, and it never starts paid work on the server.
+- **Public shows with private-looking feed addresses**: Some public shows give every listener a feed address that looks like a private one. When the public podcast directory lists that exact address, Spruce now treats the show as public, so it gets free ad finding, Watch Video and clip links.
 - **Show notes with run-together timestamps**: Some podcast hosts remove every line break, so a chapter list ran together ("0:00 — Intro2:25 — Market Update…"). Spruce now puts each entry on its own line when the list is unmistakable; anything less clear shows as before.
 - **Links open the episode**: A shared Spruce link opens the episode at its moment; it never opens a Zap sheet by itself.
 
 ### Fixed
 
+- **Android: Spruce opens again**: Spruce 1.0.4 for Android closed as soon as it opened, on every launch. The release build had removed a part that Android's background-task service needs when the app starts. The build now keeps it.
+- **Wrong videos from show notes**: A video or Spotify episode that a show links in the notes of several episodes, such as its music video or a trailer, is no longer offered as the video of each episode.
 - **Switching to a shorter video**: Switching from audio to a video version that is shorter than your place no longer jumps past the video's end.
 - **Feed links with encoded characters**: Audio and video links that a feed writes with encoded characters (common in WordPress feeds) now open the right address.
 
