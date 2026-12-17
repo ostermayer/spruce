@@ -31,6 +31,8 @@ import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
 export { deriveFallbackGuid } from './episodeGuid';
 
 export interface ParsedFeedResult {
+  /** Transient alert identity. Only these items may inherit a GUID from a matching enclosure. */
+  fallbackGuids: ReadonlySet<string>;
   podcast: Podcast;
   episodes: Episode[];
   /** `<itunes:new-feed-url>`: the publisher moved the feed permanently. */
@@ -736,6 +738,7 @@ function parseRssFeed(
   const rawItems = asArray(channel.item);
   const episodes: Episode[] = [];
   const seenGuids = new Set<string>();
+  const fallbackGuids = new Set<string>();
   const linkCounts = countItemLinks(rawItems);
   const mediaPathCounts = countMediaPaths(
     rawItems.map((it) =>
@@ -765,8 +768,9 @@ function parseRssFeed(
     const epTitle =
       getPlainText(item['itunes:title']) || getPlainText(item.title) || 'Untitled Episode';
     const itemLink = getText(item.link);
+    const suppliedGuid = getText(item.guid);
     const guid =
-      getText(item.guid) ||
+      suppliedGuid ||
       deriveFallbackGuid({
         link: (linkCounts.get(itemLink) ?? 0) === 1 ? itemLink : '',
         title: epTitle,
@@ -777,6 +781,7 @@ function parseRssFeed(
       });
     if (seenGuids.has(guid)) continue;
     seenGuids.add(guid);
+    if (!suppliedGuid) fallbackGuids.add(guid);
 
     const descriptionHtml =
       getText(item['content:encoded']) ||
@@ -857,7 +862,7 @@ function parseRssFeed(
     });
   }
 
-  return { podcast, episodes, newFeedUrl: readNewFeedUrl(channel, feedUrl) };
+  return { podcast, episodes, fallbackGuids, newFeedUrl: readNewFeedUrl(channel, feedUrl) };
 }
 
 function countItemLinks(items: unknown[]): Map<string, number> {
@@ -930,6 +935,7 @@ function parseAtomFeed(
 
   const episodes: Episode[] = [];
   const seenGuids = new Set<string>();
+  const fallbackGuids = new Set<string>();
   const entries = asArray(feed.entry).filter(
     (e): e is Record<string, unknown> => Boolean(e) && typeof e === 'object'
   );
@@ -943,8 +949,9 @@ function parseAtomFeed(
     const { mediaUrl, mimeType, fileSizeBytes } = enclosure;
 
     const epTitle = getPlainText(entry.title) || 'Untitled Episode';
+    const suppliedGuid = getText(entry.id);
     const guid =
-      getText(entry.id) ||
+      suppliedGuid ||
       deriveFallbackGuid({
         link: '',
         title: epTitle,
@@ -955,6 +962,7 @@ function parseAtomFeed(
       });
     if (seenGuids.has(guid)) continue;
     seenGuids.add(guid);
+    if (!suppliedGuid) fallbackGuids.add(guid);
 
     const descriptionHtml = getText(entry.content) || getText(entry.summary) || '';
     const plainDescription = stripHtmlToText(descriptionHtml);
@@ -1006,7 +1014,7 @@ function parseAtomFeed(
     });
   }
 
-  return { podcast, episodes };
+  return { podcast, episodes, fallbackGuids };
 }
 
 /**

@@ -99,6 +99,20 @@ function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+const CREATE_COLD_REFRESH = `CREATE TABLE IF NOT EXISTS cold_refresh (
+  podcast_id TEXT PRIMARY KEY NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
+  state TEXT NOT NULL
+);`;
+
+let connection: Promise<SQLite.SQLiteDatabase> | undefined;
+
+function openLibrary(): Promise<SQLite.SQLiteDatabase> {
+  return connection ??= SQLite.openDatabaseAsync(DB_NAME).catch((error) => {
+    connection = undefined;
+    throw error;
+  });
+}
+
 async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
   const verRow = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   let version = verRow?.user_version ?? 0;
@@ -327,18 +341,8 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 8;
   }
 
-  if (version < 9) {
-    // Independent of the real refresh validators. Unsubscribing forgets this show's alerts.
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS cold_refresh (
-        podcast_id TEXT PRIMARY KEY NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
-        state TEXT NOT NULL
-      );
-      PRAGMA user_version = 9;
-    `);
-    version = 9;
-  }
-
+  // Recreate the optional cache even when the library is already current.
+  if (version <= SCHEMA_VERSION) await db.execAsync(CREATE_COLD_REFRESH);
   if (version < SCHEMA_VERSION) {
     await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
@@ -376,7 +380,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (dbInstance) return dbInstance;
   if (!initPromise) {
     initPromise = (async () => {
-      const db = await SQLite.openDatabaseAsync(DB_NAME);
+      const db = await openLibrary();
       await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
       await runMigrations(db);
       excludePodcastDatabaseFromICloudBackup();
@@ -721,29 +725,53 @@ function mapPlaylistRow(row: PlaylistRow): Playlist {
   };
 }
 
-interface ColdCheck {
-  snapshot: string;
+export interface ColdCheck {
+  snapshot?: string;
   etag?: string;
   lastModified?: string;
   notified: string[];
+  mediaHashes?: Record<string, string>;
+  cursor?: number;
 }
 
-/** A cold wake can read the library but can only publish its own notification state. */
+/** Same connection as the UI. A worker never runs getDb's library migrations. */
 export const ColdRefreshDatabase = {
+  async ready(): Promise<boolean> {
+    const db = await openLibrary();
+    const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+    if (row?.user_version !== SCHEMA_VERSION) return false;
+    await db.execAsync('PRAGMA foreign_keys = ON; ' + CREATE_COLD_REFRESH);
+    return true;
+  },
+
   async settings() {
-    const db = await getDb();
-    const row = await db.getFirstAsync<{ value: string }>(
-      "SELECT value FROM kv_store WHERE key = 'global_settings'"
+    const db = await openLibrary();
+    const rows = await db.getAllAsync<{ key: string; value: string }>(
+      'SELECT key, value FROM kv_store WHERE key IN (?, ?, ?)',
+      ['global_settings', 'sync_tombstones', GPODDER_PENDING_ADDS_KEY]
     );
-    const saved: Partial<GlobalSettings> = row ? JSON.parse(row.value) : {};
+    const values = new Map(rows.map(({ key, value }) => [key, JSON.parse(value)]));
+    const saved: Partial<GlobalSettings> = values.get('global_settings') ?? {};
+    const removed: Record<string, number> = values.get('sync_tombstones')?.unsubscribedFeeds ?? {};
+    // Every subscribe writes a delta, even on a device that has never enabled gPodder.
+    // Only an enabled sync can have pending work in that outbox.
+    const pending = Boolean(values.get(GPODDER_PENDING_ADDS_KEY)?.urls?.length) ||
+      Boolean(await db.getFirstAsync(
+        `SELECT 1 WHERE EXISTS (SELECT 1 FROM pending_episode_states)
+           OR EXISTS (SELECT 1 FROM podcasts WHERE awaiting_first_episodes = 1)
+           OR EXISTS (SELECT 1 FROM sync_actions WHERE synced = 0)
+           OR (? AND EXISTS (SELECT 1 FROM subscription_deltas))`,
+        [saved.gpodder?.enabled ? 1 : 0]
+      ));
     return {
-      interval: saved.autoRefreshIntervalMinutes ?? DEFAULT_GLOBAL_SETTINGS.autoRefreshIntervalMinutes,
+      interval: pending ? 0 : saved.autoRefreshIntervalMinutes ?? DEFAULT_GLOBAL_SETTINGS.autoRefreshIntervalMinutes,
       wifiOnly: saved.wifiOnlyRefresh ?? DEFAULT_GLOBAL_SETTINGS.wifiOnlyRefresh,
+      removed,
     };
   },
 
   async podcasts(id?: string) {
-    const db = await getDb();
+    const db = await openLibrary();
     const rows = id === undefined
       ? await db.getAllAsync<PodcastRow>('SELECT * FROM podcasts')
       : await db.getAllAsync<PodcastRow>('SELECT * FROM podcasts WHERE id = ?', [id]);
@@ -751,28 +779,39 @@ export const ColdRefreshDatabase = {
   },
 
   async episodes(podcastId: string) {
-    const db = await getDb();
-    return db.getAllAsync<{ guid: string; media_url: string }>(
-      'SELECT guid, media_url FROM episodes WHERE podcast_id = ?', [podcastId]
+    const db = await openLibrary();
+    // Match loadAll's order when several episodes use the same enclosure.
+    return db.getAllAsync<{ id: string; guid: string; media_url: string }>(
+      'SELECT id, guid, media_url FROM episodes WHERE podcast_id = ? ORDER BY pub_date DESC, added_at DESC',
+      [podcastId]
     );
   },
 
   async read(podcastId: string): Promise<ColdCheck | undefined> {
-    const db = await getDb();
+    const db = await openLibrary();
     const row = await db.getFirstAsync<{ state: string }>(
       'SELECT state FROM cold_refresh WHERE podcast_id = ?', [podcastId]
     );
-    return safeJsonParse(row?.state, undefined);
+    if (!row) return undefined;
+    const state: ColdCheck = JSON.parse(row.state);
+    if (!Array.isArray(state.notified)) throw new Error('Unreadable cold alert state');
+    return state;
   },
 
-  async save(podcastId: string, state: ColdCheck, signal: AbortSignal) {
-    await runSerialized(async () => {
-      const db = await getDb();
-      if (signal.aborted) return;
-      await db.runAsync(
-        'INSERT OR REPLACE INTO cold_refresh (podcast_id, state) VALUES (?, ?)',
-        [podcastId, JSON.stringify(state)]
+  async save(show: Podcast, previous: ColdCheck | undefined, state: ColdCheck, signal: AbortSignal) {
+    return runSerialized(async () => {
+      const db = await openLibrary();
+      if (signal.aborted) return false;
+      // Compare and swap. A late writer cannot erase a newer reservation or
+      // attach its alerts to a replacement subscription with the same ID.
+      const result = await db.runAsync(
+        `INSERT OR REPLACE INTO cold_refresh (podcast_id, state)
+         SELECT id, ? FROM podcasts WHERE id = ? AND subscribed_at = ? AND feed_url = ?
+         AND (SELECT state FROM cold_refresh WHERE podcast_id = ?) IS ?`,
+        [JSON.stringify(state), show.id, show.subscribedAt, show.feedUrl, show.id,
+          previous ? JSON.stringify(previous) : null]
       );
+      return result.changes === 1;
     });
   },
 };

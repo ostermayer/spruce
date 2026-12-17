@@ -4,6 +4,7 @@
  * `expo-task-manager`, and `expo-notifications`.
  */
 
+import type { Episode, Podcast } from '../../models/types';
 import { Platform } from 'react-native';
 import * as BackgroundTask from 'expo-background-task';
 import * as TaskManager from 'expo-task-manager';
@@ -72,27 +73,26 @@ function androidAlerts(): typeof import('./coldRefresh') {
 }
 
 export async function notifyNewEpisodes(
-  podcastTitle: string,
-  newEpisodeTitles: string[],
-  podcastId: string,
-  newEpisodeIds: ReadonlySet<string>
+  show: Podcast,
+  episodes: readonly Episode[],
+  fallbackGuids: ReadonlySet<string>,
+  isCurrent: () => boolean
 ): Promise<void> {
-  if (!newEpisodeTitles.length) return;
-  let titles = newEpisodeTitles;
+  if (!episodes.length) return;
+  let fresh = episodes;
   if (Platform.OS === 'android') {
     try {
-      // The refresh appends the title alongside each ID, in feed order.
-      const notified = await androidAlerts().alreadyNotified(podcastId);
-      if (notified.size) {
-        const ids = [...newEpisodeIds];
-        titles = titles.filter((_, index) => !notified.has(ids[index]));
-      }
+      const alerts = androidAlerts();
+      const notified = await alerts.alreadyNotified(show, episodes, fallbackGuids);
+      fresh = episodes.filter((ep) => !notified.has(ep.id));
+      if (!fresh.length || !await alerts.currentSubscription(show, false)) return;
     } catch {
-      // A missing optional cache must not silence normal alerts.
+      // If the reservation cannot be read, another delivery is unsafe.
+      return;
     }
   }
-  if (titles.length && await getNotificationPermissionGranted()) {
-    await scheduleNewEpisodes(podcastTitle, titles).catch(() => {});
+  if (await getNotificationPermissionGranted() && isCurrent()) {
+    await scheduleNewEpisodes(show.title, fresh.map((e) => e.title)).catch(() => {});
   }
 }
 

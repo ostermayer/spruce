@@ -1,9 +1,12 @@
 import * as Network from 'expo-network';
-import type { Podcast } from '../../models/types';
+import type { Episode, Podcast } from '../../models/types';
+import { libraryEpisodeKey, ownsAudioOnlyCopy, restoredCopyArchiveKey } from '../notes/archiveIdentity';
+import { computePrivateEpisodeKey, privateSourceUrl, sha256Hex } from '../notes/notesModel';
 import { fetchAndParseFeed } from '../parser/feedParser';
-import { ColdRefreshDatabase as db } from '../storage/database';
+import { ColdRefreshDatabase as db, type ColdCheck } from '../storage/database';
 import { SecureSecrets } from '../storage/secureSecrets';
-import { stableId } from '../utils/formatters';
+import { membershipSubscribedAt } from '../sync/pearSyncModel';
+import { normalizeFeedUrl, stableId } from '../utils/formatters';
 import { selectDuePodcasts } from './adaptiveScheduler';
 
 const TASK_BUDGET_MS = 20_000;
@@ -23,13 +26,45 @@ type Alerts = {
 const pendingAlerts = new Map<string, Promise<void>>();
 let running: Promise<void> | undefined;
 
-export async function alreadyNotified(podcastId: string): Promise<Set<string>> {
-  await pendingAlerts.get(podcastId);
-  return new Set((await db.read(podcastId))?.notified);
+type Rows = Awaited<ReturnType<typeof db.episodes>>;
+
+function mediaHash(ep: Episode): string {
+  return sha256Hex(JSON.stringify([ep.podcastId, ep.mediaUrl]));
 }
 
-// Once the UI has refreshed, use its newer validators. Never forward the old
-// subscription's conditional headers to a moved feed or a different login.
+// A downloaded-back copy can have only its archive key and a local file URI.
+// Use the same feed, private and unambiguous legacy audio keys as Archive.
+function restoredMatch(rows: Rows, show: Podcast) {
+  const keys = new Set(rows.map(restoredCopyArchiveKey));
+  keys.delete(null);
+  return (ep: Episode) => {
+    if (!keys.size) return false;
+    if (keys.has(libraryEpisodeKey(ep, show))) return true;
+    const { guid, mediaUrl } = ep;
+    const sourceUrl = privateSourceUrl(show.feedUrl, mediaUrl, show.settings.username);
+    return keys.has(computePrivateEpisodeKey({ guid, mediaUrl, sourceUrl }).episodeKey) ||
+      (ownsAudioOnlyCopy({}, ep) && keys.has(libraryEpisodeKey(ep)));
+  };
+}
+
+function reservedMatch(state: ColdCheck | undefined, fallbackGuids: ReadonlySet<string>) {
+  const ids = new Set(state?.notified);
+  const media = new Set(Object.values(state?.mediaHashes ?? {}));
+  // guidByMediaUrl applies only to items without a publisher-supplied GUID.
+  return (ep: Episode) => ids.has(ep.id) || (fallbackGuids.has(ep.guid) && media.has(mediaHash(ep)));
+}
+
+export async function alreadyNotified(
+  show: Podcast, episodes: readonly Episode[], fallbackGuids: ReadonlySet<string>
+): Promise<Set<string>> {
+  // Even a rejected decision may have committed its IDs, or older ones.
+  await pendingAlerts.get(show.id)?.catch(() => {});
+  const reserved = reservedMatch(await db.read(show.id), fallbackGuids);
+  const restored = restoredMatch(await db.episodes(show.id), show);
+  return new Set(episodes.filter((e) => reserved(e) || restored(e)).map((e) => e.id));
+}
+
+// Once the UI has refreshed, use its newer validators.
 function snapshot(p: Podcast): string {
   return stableId('feed', JSON.stringify([
     p.feedUrl, p.subscribedAt, p.settings.username, p.settings.hasPassword,
@@ -37,9 +72,20 @@ function snapshot(p: Podcast): string {
   ]));
 }
 
-function alertsEnabled(p: Podcast): boolean {
-  // ADR-040: the first store of an offline restore is a back catalogue.
-  return p.settings.notificationsEnabled === true && !p.awaitingFirstEpisodes;
+function subscribed(p: Podcast, removed: Record<string, number>): boolean {
+  const deletedAt = removed[normalizeFeedUrl(p.feedUrl)];
+  return !p.isImportedMedia && !p.awaitingFirstEpisodes && p.settings.notificationsEnabled === true &&
+    (deletedAt === undefined || membershipSubscribedAt(p) > deletedAt);
+}
+
+export async function currentSubscription(
+  show: Podcast, cold: boolean, settings?: Awaited<ReturnType<typeof db.settings>>
+): Promise<Podcast | undefined> {
+  const { interval, removed } = settings ?? await db.settings();
+  const [live] = await db.podcasts(show.id);
+  if (!live || live.subscribedAt !== show.subscribedAt || !subscribed(live, removed)) return;
+  if (cold && (snapshot(live) !== snapshot(show) || !selectDuePodcasts([live], interval).length)) return;
+  return live;
 }
 
 async function checkFeed(
@@ -54,9 +100,8 @@ async function checkFeed(
     : undefined;
   if (!active()) return;
   const settings = await db.settings();
-  const [live] = selectDuePodcasts(await db.podcasts(id), settings.interval);
+  if (!await currentSubscription(show, true, settings) || !active()) return;
   const base = snapshot(show);
-  if (!live || !alertsEnabled(live) || snapshot(live) !== base || !active()) return;
   const validators = previous?.snapshot === base ? previous : show;
   const guidByMediaUrl = new Map(stored.map((e) => [e.media_url, e.guid]));
   if (settings.wifiOnly) {
@@ -80,34 +125,45 @@ async function checkFeed(
   if (!active() || result.notModified || !parsed) return;
 
   const publish = async () => {
-    // Recheck after the GET. The UI may have stored the episodes, switched
-    // alerts off, or removed the subscription while the feed was loading.
-    const known = new Set((await db.episodes(id)).map((e) => e.guid));
-    const notified = new Set(previous?.notified);
-    // Both parsers already hash (podcastId, GUID) into episode.id. Bound the
-    // window BEFORE filtering so large validator-less feeds do not cycle.
-    const candidates = parsed.episodes
-      .filter((e) => !known.has(e.guid))
-      .slice(0, MAX_NOTIFIED_PER_SHOW);
-    const unseen = candidates.filter((e) => !notified.has(e.id));
-    if (!active() || !await alerts.permitted()) return;
-    const { interval } = await db.settings();
-    const [latest] = selectDuePodcasts(await db.podcasts(id), interval);
-    if (!latest || !alertsEnabled(latest) || snapshot(latest) !== base || !active()) return;
-    if (unseen.length) {
-      await alerts.schedule(latest.title, unseen.map((e) => e.title));
+    const rows = await db.episodes(id);
+    const known = new Set(rows.map((e) => e.id));
+    const restored = restoredMatch(rows, show);
+    const reserved = reservedMatch(previous, parsed.fallbackGuids);
+    // Keep outstanding IDs even when they disappear from the feed. Only the
+    // real refresh can retire them by storing the corresponding episodes.
+    const notified = new Set(previous?.notified.filter((key) => !known.has(key)));
+    const mediaHashes: Record<string, string> = {};
+    for (const key of notified) {
+      const hash = previous?.mediaHashes?.[key];
+      if (hash) mediaHashes[key] = hash;
     }
-    if (signal.aborted) return;
-    // Keep the current feed first, then older alerts that have rolled out of it.
-    const ids = new Set([...candidates.map((e) => e.id), ...notified]);
-    const state = {
+    const unseen: string[] = [];
+    for (const ep of parsed.episodes) {
+      if (known.has(ep.id) || restored(ep)) continue;
+      if (!reserved(ep)) {
+        if (notified.size >= MAX_NOTIFIED_PER_SHOW) return;
+        notified.add(ep.id);
+        unseen.push(ep.title);
+      }
+      if (notified.has(ep.id)) mediaHashes[ep.id] ??= mediaHash(ep);
+    }
+    if (!active() || !await currentSubscription(show, true) || !active()) return;
+    const state: ColdCheck = {
+      cursor: previous?.cursor,
       snapshot: base,
       etag: result.etag && result.etag.length <= MAX_VALIDATOR_LENGTH ? result.etag : undefined,
       lastModified: result.lastModified && result.lastModified.length <= MAX_VALIDATOR_LENGTH
         ? result.lastModified : undefined,
-      notified: [...ids].slice(0, MAX_NOTIFIED_PER_SHOW),
+      notified: [...notified],
+      mediaHashes,
     };
-    if (JSON.stringify(previous) !== JSON.stringify(state)) await db.save(id, state, signal);
+    // Reserve before calling native code. A rejection or timeout there has an
+    // unknown outcome, so a reservation is never rolled back or retried.
+    if (JSON.stringify(previous) === JSON.stringify(state)) return;
+    if (!await db.save(show, previous, state, signal) || !unseen.length || !active()) return;
+    if (!await alerts.permitted()) return;
+    const latest = await currentSubscription(show, true);
+    if (latest && active()) await alerts.schedule(latest.title, unseen);
   };
   const decision = Promise.race([publish(), deadline]);
   pendingAlerts.set(id, decision);
@@ -119,10 +175,27 @@ async function checkFeed(
 }
 
 async function sweep(alerts: Alerts, signal: AbortSignal, deadline: Promise<void>) {
-  if (!await alerts.permitted() || signal.aborted) return;
-  const { interval } = await db.settings();
+  if (!await alerts.permitted() || signal.aborted || !await db.ready()) return;
+  const { interval, removed } = await db.settings();
   if (interval <= 0 || signal.aborted) return;
-  const due = selectDuePodcasts(await db.podcasts(), interval).filter(alertsEnabled);
+  const due = selectDuePodcasts(await db.podcasts(), interval).filter((p) => subscribed(p, removed));
+  // Rotate by a full worker group before any request can stall. Keep the cursor
+  // on the first eligible show's cold row so it survives process death.
+  if (due.length > MAX_CONCURRENT_FEEDS) {
+    for (const first of due) {
+      if (signal.aborted || alerts.isWarm()) return;
+      try {
+        const previous = await db.read(first.id);
+        const start = (previous?.cursor ?? 0) % due.length;
+        const cursor = (start + MAX_CONCURRENT_FEEDS) % due.length;
+        if (!await db.save(first, previous, { notified: [], ...previous, cursor }, signal)) return;
+        due.push(...due.splice(0, start));
+        break;
+      } catch {
+        // One unreadable row must not prevent the other shows from rotating.
+      }
+    }
+  }
   let next = 0;
   const worker = async () => {
     while (next < due.length && !signal.aborted && !alerts.isWarm()) {

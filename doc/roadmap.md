@@ -126,6 +126,8 @@
 
 | Area | Item |
 |---|---|
+| Client | Private feeds (cold refresh review, Astra F1). Review cross-host redirects for every feed refresh. Keep credentials and subscriber-specific conditional headers on the original HTTPS origin. |
+| Client | Wi-Fi Only (cold refresh review, Astra F2). Feed refresh checks connectivity before dispatch. Bind requests and redirects to an eligible network or cancel on handoff so a switch to cellular cannot carry the transfer. |
 | Client | Google Play gating is decided at run time from the installer (ADR-037). A build installed without the Play installer (a pre-launch test device, `adb`, `bundletool`) shows Lightning top-ups and hides Google Play Billing, and `isInstalledFromPlayStore()` returns `false` if `reactContext` is not ready when `notesService.ts` loads. Fix: a build-time distribution flag for the Play `.aab`, and no memoized `false` before the context exists. (1.0.2 audit F2.) |
 | Client | `normalizeCreditTopupMethod` (`spending.ts`) maps an unknown stored method to `'lightning'`, so Credits & Spending can label a top-up "Lightning" on iOS or a Google Play install. Fix: a neutral label for unknown methods. (1.0.2 audit F7.) |
 | Tooling | `package-lock.json` is out of step with `package.json` (`npm ci` refuses it: missing `react-native-reanimated`, `react-native-worklets`, `@react-native/*` 0.89 entries). Release builds use the installed `node_modules`. Fix: regenerate the lock file with `npm install`, rebuild, and test before the next release. |
