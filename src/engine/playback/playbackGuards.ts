@@ -22,6 +22,15 @@ export function isStaleAudioStatus(
   return status.didJustFinish || (status.isLoaded && !readLiveLoaded());
 }
 
+/** Video buffering retains Play intent until a pause, error or completion. */
+export function wantsPlayback(playback: {
+  isPlaying: boolean;
+  activeMediaType?: MediaType;
+  isBuffering?: boolean;
+}): boolean {
+  return playback.isPlaying || (playback.activeMediaType === 'video' && playback.isBuffering === true);
+}
+
 export interface VideoEventGate {
   generation: number;
   /** Generation whose replaceAsync resolved. */

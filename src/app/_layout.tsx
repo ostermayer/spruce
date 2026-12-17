@@ -42,6 +42,7 @@ import {
   resolveInitialLaunchRoutes,
 } from '../engine/navigation/launchRoute';
 import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
+import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { audioController } from '../engine/playback/audioController';
 import { pearSyncClient } from '../engine/sync/pearSyncClient';
 import { removeLegacyUnlockReceipt } from '../engine/storage/legacyUnlockCleanup';
@@ -109,7 +110,7 @@ function handleCustomSchemeLink(url: string) {
         if (firstUnplayed) {
           store.playEpisode(firstUnplayed.id).catch(alertShortcutFailure);
         }
-      } else if (!store.playback.isPlaying) {
+      } else if (!wantsPlayback(store.playback)) {
         store.togglePlayPause().catch(alertShortcutFailure);
       }
       return;

@@ -1007,6 +1007,7 @@ class PinePlaybackController {
   /** Keep one native player, media session and Android service binding across item changes. */
   private createSessionPlayer(session: FeedVideoStart): VideoPlayer {
     this.detachVideoEvents();
+    const replacingItem = this.videoHasMediaItem;
     const vp = this.videoPlayer ?? createVideoPlayer(null);
     if (!this.videoPlayer) {
       vp.preservesPitch = true;
@@ -1032,7 +1033,9 @@ class PinePlaybackController {
       if (late) {
         session.setSeekTarget(late.startMs);
         session.playSent = false;
-        session.wantsPlay = late.play && !this.seekCancelled;
+        // Play or Pause may have arrived since the original seek was checked.
+        session.wantsPlay = (session.wantsPlay || late.play) && !this.seekCancelled;
+        if (!session.wantsPlay && vp.playing) vp.pause();
         this.advanceVideoStart(session, vp);
         return;
       }
@@ -1101,8 +1104,8 @@ class PinePlaybackController {
         pauseEcho = false;
         if (held && !isPlaying) return;
         if (!session.ready) {
-          if (isPlaying) vp.pause();
-          if (!isPlaying && session.swapGeneration) {
+          if (isPlaying) return holdPlay();
+          if (session.swapGeneration) {
             session.wantsPlay = this.intendsToPlay = false;
             this.seekCancelled = true;
           }
@@ -1112,12 +1115,15 @@ class PinePlaybackController {
           if (session.streaming && this.checkNativePlay(holdPlay)) return;
           // Native controls must also wait for the initial seek and apply the chosen rate.
           this.play();
-          if (!session.playSent) return holdPlay();
         }
-        emit({ playing: isPlaying && session.playSent });
+        // Native Play can race autoplay while the saved seek still needs metadata.
+        if (isPlaying && !session.playSent) return holdPlay();
+        emit({ playing: isPlaying });
       }),
       vp.addListener('statusChange', ({ status, error }) => {
         if (status === 'error' && current() && session.uri) {
+          // A status has no item id. Until the swap it can still describe the old item.
+          if (replacingItem && !session.ready && !session.swapGeneration) return;
           session.loadError = error?.message ?? 'Video playback error';
           emit({ error: session.loadError });
         } else emit();
@@ -1160,6 +1166,7 @@ class PinePlaybackController {
         session.positionMs = duration > 0 ? Math.min(checked, duration) : checked;
         session.seekPhase = ready ? 'ready' : 'metadata';
         session.seekAt = performance.now();
+        session.seekFromSeconds = vp.currentTime;
         try {
           vp.currentTime = session.positionMs / 1000;
         } catch {
@@ -1540,7 +1547,18 @@ class PinePlaybackController {
         this.onVideoReload?.(session.generation);
         return;
       }
-      if (!session.wantsPlay) session.restart();
+      if (!session.wantsPlay) {
+        session.restart();
+        // Paused native controls can seek without a single timeUpdate.
+        if (session.seekPending && session.seekPhase === 'ready') {
+          const seconds = this.videoPlayer.currentTime;
+          if (Number.isFinite(seconds) && seconds > 0 && seconds !== session.seekFromSeconds) {
+            session.seekPending = false;
+            session.measured = true;
+            session.positionMs = msOf(seconds);
+          }
+        }
+      }
       session.wantsPlay = true;
       if (session.sourceGeneration) this.watchVideoStart(session);
       this.advanceVideoStart(session, this.videoPlayer);
@@ -1641,6 +1659,7 @@ class PinePlaybackController {
       if (!this.isCurrentVideo(session) || session.failed) return false;
       session.setSeekTarget(Math.max(0, positionMs));
       session.restart();
+      this.watchVideoStart(session);
       if (this.videoPlayer && session.ready) return this.advanceVideoStart(session, this.videoPlayer);
       return true;
     }

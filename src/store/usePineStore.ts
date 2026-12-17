@@ -200,6 +200,7 @@ import {
   liveMarkDurations,
   markHoldsPlayActions,
 } from '../engine/playback/gpodderMarkHold';
+import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { canSeekInPlace, PendingPlaySlot } from '../engine/playback/pendingPlays';
 import {
   AdvanceTarget,
@@ -772,6 +773,9 @@ const pendingDownloadClaims = new Set<string>();
 let downloadOpCounter = 1;
 let drainingQueueInFlight = false;
 let pendingDrainRequested = false;
+// Allocate an order for preflight without taking playback away from an accepted load.
+// Pause and other immediate actions take a newer order, invalidating older checks.
+let playOrder = 0;
 let playRequestCounter = 0;
 /** The request whose controller load started last. Pause bumps `playRequestCounter` only. */
 let lastLoadStartReqId = 0;
@@ -935,9 +939,15 @@ export function beginListenerTap(): ListenerTap {
 }
 
 /** Claims the next play request; the listener's own requests also move the play-intent mark. */
-function claimPlayRequest(origin: 'listener' | 'automatic'): number {
+function claimPlayRequest(reqId: number, origin: 'listener' | 'automatic'): void {
   if (origin === 'listener') listenerPlayCounter++;
-  return ++playRequestCounter;
+  playRequestCounter = reqId;
+  pendingPlay.accept(reqId);
+}
+
+function supersedePendingPlays(): number {
+  playRequestCounter = ++playOrder;
+  return playRequestCounter;
 }
 let clipOpSeq = 0;
 let lastKnownNetworkState: SimpleNetworkState | null = null;
@@ -1648,7 +1658,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return {
       feedUrlByPodcastId: new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
       markPlayedThresholdPercent: s.settings.markPlayedThresholdPercent,
-      playingEpisodeId: s.playback.isPlaying ? s.playback.currentEpisodeId : null,
+      playingEpisodeId: wantsPlayback(s.playback) ? s.playback.currentEpisodeId : null,
       nowMs,
     };
   };
@@ -2186,7 +2196,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     };
     const hasFile = ep.downloadStatus === 'downloaded' && localFileExists(ep.localFileUri);
     if (!isArchivePlaybackEpisode(ep) || hasFile) return replay();
-    const reqId = ++playRequestCounter;
+    const reqId = supersedePendingPlays();
     archiveStreamReqId = reqId;
     const link = currentArchiveLink(
       await usePineNotesStore.getState().getArchivedMediaUrl(archiveKeyOf(ep), { ownKey: true })
@@ -2377,7 +2387,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const clearCurrentEpisode = (supersedeLoads = true) => {
     if (supersedeLoads) {
       noteListenerAction();
-      playRequestCounter++;
+      supersedePendingPlays();
     }
     if (shouldStopControllerForClear(supersedeLoads)) {
       clipOpSeq++;
@@ -2764,7 +2774,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           st,
         ])
       ),
-      playingEpisodeId: s.playback.isPlaying ? s.playback.currentEpisodeId : null,
+      playingEpisodeId: wantsPlayback(s.playback) ? s.playback.currentEpisodeId : null,
       deletedBookmarks: s.tombstones.deletedBookmarks,
     });
     await commitSyncedEpisodeStates(changed);
@@ -3151,7 +3161,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       !isActiveSourceLocal() &&
       !playback.usingAlternateMedia
     ) {
-      const switchResult = await trySwitchCurrentToLocalFile(clamped, playback.isPlaying);
+      const switchResult = await trySwitchCurrentToLocalFile(clamped, wantsPlayback(playback));
       if (switchResult === 'superseded') return;
       switchedToLocal = switchResult === 'switched';
     }
@@ -3318,7 +3328,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const opening = audioController.isOpeningRemoteVideo();
     if (!opening && (!st.playback.currentEpisodeId || isActiveSourceLocal() ||
         (!st.playback.isPlaying && !st.playback.isBuffering))) return;
-    playRequestCounter++;
+    supersedePendingPlays();
     if (opening) clearDroppedLoad(lastLoadStartReqId);
     else audioController.pause();
     set((s) => ({
@@ -3363,7 +3373,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
     const podcast = st.podcasts.find((p) => p.id === ep.podcastId);
     const rules = resolveEffectivePlaybackRules(podcast, st.settings, st.playback.activeMediaType);
-    const reqId = ++playRequestCounter;
+    const reqId = supersedePendingPlays();
     lastLoadStartReqId = reqId;
     localSwitchInFlight = true;
     try {
@@ -3534,10 +3544,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
   /** Marks a play request as loading until it settles, so completion and retention yield. */
   const trackPendingPlay = async <T>(episodeId: string, play: () => Promise<T>): Promise<T> => {
-    const before = playRequestCounter;
+    const before = playOrder;
     const run = play();
-    // A request claims its number synchronously, before its first await, or returned early.
-    const reqId = pendingPlay.take(before, playRequestCounter, episodeId);
+    const reqId = pendingPlay.take(before, playOrder, episodeId);
     try {
       return await run;
     } finally {
@@ -3567,8 +3576,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       automatic: how.automatic,
       stillWanted: how.stillWanted,
     });
-    // playEpisode claims its request number before its first await.
-    return { done, reqId: playRequestCounter };
+    return { done, reqId: playOrder };
   };
 
   /** A failed advance pauses and says why, unless a newer request already owns playback. */
@@ -3611,15 +3619,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return true;
   };
 
-  /**
-   * A dropped load that reached the native player (a Next, an auto-advance or a Notes play no
-   * longer wanted): the player and the lock screen are cleared, unless a newer load owns them
-   * by now. The store keeps its episode, paused at its live position, and the next Play loads
-   * it cold.
-   */
-  const clearDroppedLoad = (reqId: number) => {
-    if (lastLoadStartReqId !== reqId) return;
-    audioController.stopAndClear();
+  const saveAndClearPlaybackGeneration = () => {
     const { playback } = get();
     if (playback.currentEpisodeId) {
       const live = getLivePlaybackPosition(playback);
@@ -3631,6 +3631,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       );
     }
     clearPlaybackGeneration();
+  };
+
+  /**
+   * A dropped load that reached the native player (a Next, an auto-advance or a Notes play no
+   * longer wanted): the player and the lock screen are cleared, unless a newer load owns them
+   * by now. The store keeps its episode, paused at its live position, and the next Play loads
+   * it cold.
+   */
+  const clearDroppedLoad = (reqId: number) => {
+    if (lastLoadStartReqId !== reqId) return;
+    audioController.stopAndClear();
+    saveAndClearPlaybackGeneration();
     set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
   };
 
@@ -7816,43 +7828,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const episode = state.episodes.find((e) => e.id === episodeId);
       // Gone from the library: no request is claimed, so nothing in flight is cancelled.
       if (!episode) return;
-      const reqId = claimPlayRequest(options?.automatic ? 'automatic' : 'listener');
-      // An Archive row's choice of copy holds only while its episode plays.
-      if (preferredArchiveCopy?.episodeId !== episodeId) preferredArchiveCopy = null;
-      if (isArchivePlaybackEpisode(episode)) archiveStreamReqId = reqId;
-      clipOpSeq++;
-      stickyPlaybackError = false;
-      // Superseded by a newer request, or a load (an advance, a Notes play) no longer wanted.
-      const dropped = () => reqId !== playRequestCounter || options?.stillWanted?.() === false;
+      const reqId = ++playOrder;
+      const dropped = () => reqId < playRequestCounter || options?.stillWanted?.() === false;
       // The queue is built now; queue edits made during the load are replayed at commit.
       const queueEditMark = queueEditMarkForLoad(queueEditLog, options?.queueEditsSince);
       const podcast = state.podcasts.find((p) => p.id === episode.podcastId);
-
-      // Flush outgoing episode progress, listening stats & Smart Speed time saved before switching!
-      flushSmartSpeedSaved(true);
-      if (state.playback.currentEpisodeId && state.playback.currentEpisodeId !== episodeId) {
-        const outgoingId = state.playback.currentEpisodeId;
-        if (pendingLocalSwitchEpisodeId === outgoingId) {
-          pendingLocalSwitchEpisodeId = null;
-        }
-        // Cancel unfinished silent stream-cache download if user switches away early
-        if (state.silentStreamCacheById[outgoingId]) {
-          get().cancelDownload(outgoingId);
-        }
-        const outgoing = state.episodes.find((e) => e.id === outgoingId);
-        if (outgoing) {
-          const outLive = getLivePlaybackPosition(state.playback);
-          flushListeningStats(outgoing.podcastId, true);
-          commitCurrentPositionToEpisodesList(
-            outgoing.id,
-            outLive.positionMs,
-            outLive.durationMs
-          );
-          const outPod = state.podcasts.find((p) => p.id === outgoing.podcastId);
-          const outDuration = outLive.durationMs || outgoing.durationMs;
-          enqueueGPodderPlay(outPod, outgoing, outLive.positionMs, outDuration);
-        }
-      }
 
       const variant = clearedPlayerVariant(state, episode);
       const mediaType = variant?.type ?? episode.mediaType;
@@ -7961,6 +7941,42 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (dropped()) return;
       if (restored && currentArchiveLink(restored).kind === 'stale') return;
 
+      // Only an eligible request may interrupt the outgoing item or its download.
+      if (isArchivePlaybackEpisode(episode) && !get().episodes.some((e) => e.id === episodeId)) return;
+      claimPlayRequest(reqId, options?.automatic ? 'automatic' : 'listener');
+      // An Archive row's choice of copy holds only while its episode plays.
+      if (preferredArchiveCopy?.episodeId !== episodeId) preferredArchiveCopy = null;
+      if (isArchivePlaybackEpisode(episode)) archiveStreamReqId = reqId;
+      clipOpSeq++;
+      stickyPlaybackError = false;
+
+      // Flush outgoing episode progress, listening stats & Smart Speed time saved before switching!
+      const outgoingState = get();
+      flushSmartSpeedSaved(true);
+      if (outgoingState.playback.currentEpisodeId && outgoingState.playback.currentEpisodeId !== episodeId) {
+        const outgoingId = outgoingState.playback.currentEpisodeId;
+        if (pendingLocalSwitchEpisodeId === outgoingId) {
+          pendingLocalSwitchEpisodeId = null;
+        }
+        // Cancel unfinished silent stream-cache download if user switches away early
+        if (outgoingState.silentStreamCacheById[outgoingId]) {
+          get().cancelDownload(outgoingId);
+        }
+        const outgoing = outgoingState.episodes.find((e) => e.id === outgoingId);
+        if (outgoing) {
+          const outLive = getLivePlaybackPosition(outgoingState.playback);
+          flushListeningStats(outgoing.podcastId, true);
+          commitCurrentPositionToEpisodesList(
+            outgoing.id,
+            outLive.positionMs,
+            outLive.durationMs
+          );
+          const outPod = outgoingState.podcasts.find((p) => p.id === outgoing.podcastId);
+          const outDuration = outLive.durationMs || outgoing.durationMs;
+          enqueueGPodderPlay(outPod, outgoing, outLive.positionMs, outDuration);
+        }
+      }
+
       // Load native controller FIRST to get the authoritative generation token!
       let loadRes: Awaited<ReturnType<typeof audioController.loadAndPlay>> | null = null;
       let usedArchivedFallback = false;
@@ -8041,8 +8057,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             currentRequestId: playRequestCounter,
           });
           if (failureOwner === 'newer_load') return;
-          // The controller dropped the failed load, so the next Play must load cold.
-          clearPlaybackGeneration();
+          // Save the live position before the next Play has to load cold.
+          saveAndClearPlaybackGeneration();
           // A load no longer wanted stops quietly: no message, no alert, and the player is
           // cleared, so it never holds an episode the store does not show.
           const unwanted = options?.stillWanted?.() === false;
@@ -8327,22 +8343,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playArchivedEpisode: async (item) => {
-      // Reserve a request now: any play or pause while the link loads wins over this tap.
-      const reqId = claimPlayRequest('listener');
-      archiveStreamReqId = reqId;
+      // An unavailable Archive link must not take over the current playback.
+      const reqId = ++playOrder;
+      const epoch = walletEpoch.current();
       // Play Next or Add to Queue tapped while the link loads must survive the new queue.
       const queueEditsSince = queueEditLog.lastSeq;
       const link = await usePineNotesStore
         .getState()
         .getArchivedMediaUrl(item.episodeKey, { ownKey: true });
       // A link for a replaced recovery key ends the tap quietly (checked again before use).
-      if (reqId !== playRequestCounter || currentArchiveLink(link).kind === 'stale') return;
+      if (reqId < playRequestCounter || !walletEpoch.isCurrent(epoch) || currentArchiveLink(link).kind === 'stale') return;
       const mediaUrl = requireArchiveLink(link);
       const episodeId = archivePlaybackEpisodeId(item.episodeKey);
       archiveLinkFetchedAtById.set(episodeId, Date.now());
       // This session's progress wins; the first play after a launch resumes from the saved map.
       const saved = await archiveProgress.saved(item.episodeKey);
-      if (reqId !== playRequestCounter || currentArchiveLink(link).kind === 'stale') return;
+      if (reqId < playRequestCounter || !walletEpoch.isCurrent(epoch) || currentArchiveLink(link).kind === 'stale') return;
       set((s) => ({
         episodes: withArchivePlaybackEpisode(s.episodes, item, mediaUrl, Date.now(), saved),
       }));
@@ -8362,7 +8378,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     clearArchiveProgress: async () => {
       // A stream's play in flight belongs to the old key; a library play does not. The
       // archive answers of other plays are dropped by the wallet epoch.
-      if (archiveStreamReqId === playRequestCounter) playRequestCounter++;
+      // A newer library request can still be checking Wi-Fi. Its order survives
+      // this key change. Removed streams also fail the membership check before load.
+      if (archiveStreamReqId === playRequestCounter && playOrder === playRequestCounter) {
+        supersedePendingPlays();
+      }
       preferredArchiveCopy = null;
       heldEnd = null;
       const streams = get().episodes.filter(isArchivePlaybackEpisode);
@@ -8420,12 +8440,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       const ep = state.episodes.find((e) => e.id === epId);
       if (!ep) return;
-      // A pause or resume while an episode's completion runs wins over its auto-advance.
-      noteListenerAction();
-
-      if (state.playback.isPlaying || (state.playback.activeMediaType === 'video' && state.playback.isBuffering)) {
+      if (wantsPlayback(state.playback)) {
+        noteListenerAction();
         const livePos = getLivePlaybackPosition(state.playback);
-        playRequestCounter++;
+        supersedePendingPlays();
         clipOpSeq++;
         lastStatusPlaying = false;
         audioController.pause();
@@ -8456,15 +8474,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         return;
       }
 
-      stickyPlaybackError = false;
-      const retryVideo = audioController.needsVideoReload();
-      if (activePlaybackGen === 0 || retryVideo) {
-        // playEpisode resolves the start: a threshold-marked episode resumes, not restarts.
+      if (!playerHoldsLiveItem(epId, false)) {
+        // The displayed episode can differ from the native item while a replacement opens.
+        // A cold restore still uses the normal finished-episode restart rules.
         await get().playEpisode(epId, {
           playlistId: state.playback.activePlaylistId,
           queueIds: state.playback.queueEpisodeIds,
           keepQueueEdits: true,
-          ...(retryVideo ? {
+          ...(latestPlaybackEpisodeId === epId ? {
             startPositionMs: getLivePlaybackPosition(state.playback).positionMs,
             clipEndMs: state.playback.clipEndMs ?? undefined,
           } : {}),
@@ -8494,20 +8511,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         !state.playback.usingAlternateMedia
       ) {
         const switchResult = await trySwitchCurrentToLocalFile(targetResumePosMs, true);
-        if (switchResult === 'switched' || switchResult === 'superseded') return;
+        if (switchResult === 'switched') noteListenerAction();
+        if (switchResult !== 'fallback') return;
       }
 
-      const resumeReqId = ++playRequestCounter;
-      if (isArchivePlaybackEpisode(ep)) archiveStreamReqId = resumeReqId;
+      const resumeReqId = ++playOrder;
       const resumeGen = activePlaybackGen;
-
-      if (!isActiveSourceLocal()) {
-        const net = await canStreamOnCurrentNetwork(state.settings.wifiOnlyStreaming);
-        if (resumeReqId !== playRequestCounter || activePlaybackGen !== resumeGen) return;
-        if (!net.allowed) {
-          throw new Error(net.reason || STREAM_BLOCKED_MESSAGE);
-        }
-      }
+      const stale = () => resumeReqId < playRequestCounter || activePlaybackGen !== resumeGen;
+      if (!isActiveSourceLocal() && !(await streamAllowedNow(stale))) return;
+      if (stale()) return;
+      noteListenerAction();
+      playRequestCounter = resumeReqId;
+      stickyPlaybackError = false;
+      if (isArchivePlaybackEpisode(ep)) archiveStreamReqId = resumeReqId;
 
       if (resumeBackMs !== null) {
         moveLiveMarker(resumeBackMs);
@@ -8536,14 +8552,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     resumeAtPosition: async () => {
       const { playback } = get();
-      if (playback.isPlaying || (playback.activeMediaType === 'video' && playback.isBuffering)) return;
+      if (wantsPlayback(playback)) return;
       // Resume-Back reads the pause time as the resume starts: with none, the time stays exact.
       pausedAtMs = null;
       await get().togglePlayPause();
     },
 
     pausePlayback: () => {
-      playRequestCounter++;
+      supersedePendingPlays();
       noteListenerAction();
       clipOpSeq++;
       const state = get();
@@ -9023,11 +9039,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episode.downloadStatus === 'downloaded' &&
         localFileExists(episode.localFileUri);
 
-      const reqId = claimPlayRequest('listener');
-      clipOpSeq++;
+      const reqId = ++playOrder;
       if (!willUseLocal) {
         const net = await canStreamOnCurrentNetwork(state.settings.wifiOnlyStreaming);
-        if (reqId !== playRequestCounter) return null;
+        if (reqId < playRequestCounter) return null;
         if (!net.allowed) {
           throw new Error(net.reason || STREAM_BLOCKED_MESSAGE);
         }
@@ -9041,13 +9056,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         explicitStartMs: startPosMs,
         episode,
       });
-      const wasPlaying = state.playback.isPlaying;
+      const wasPlaying = wantsPlayback(state.playback);
       const rules = resolveEffectivePlaybackRules(podcast, state.settings, nextMediaType);
       const feedPassword = podcast?.settings.hasPassword
         ? await SecureSecrets.getPodcastPassword(podcast.id)
         : undefined;
-      if (reqId !== playRequestCounter) return null;
+      if (reqId < playRequestCounter || get().playback.currentEpisodeId !== episode.id) return null;
 
+      claimPlayRequest(reqId, 'listener');
+      clipOpSeq++;
       lastLoadStartReqId = reqId;
       const loadRes = await audioController
         .loadAndPlay({
@@ -9074,7 +9091,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           // The controller dropped the failed load; the next Play must load cold. A Pause
           // during the switch does not hand the player over; only a newer load does.
           if (reqId === lastLoadStartReqId) {
-            clearPlaybackGeneration();
+            saveAndClearPlaybackGeneration();
             set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
           }
           throw err;

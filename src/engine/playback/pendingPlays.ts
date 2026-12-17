@@ -8,7 +8,8 @@
  * Zero React Native / Expo imports so the rule stays unit-testable in Node.
  */
 export class PendingPlaySlot {
-  private slot: { reqId: number; episodeId: string } | null = null;
+  // An ineligible selection can finish before a load that is still opening.
+  private readonly requests = new Map<number, string>();
   private heldTaps = 0;
 
   /**
@@ -17,12 +18,19 @@ export class PendingPlaySlot {
    */
   take(counterBefore: number, counterAfter: number, episodeId: string): number | null {
     if (counterAfter === counterBefore) return null;
-    this.slot = { reqId: counterAfter, episodeId };
+    this.requests.set(counterAfter, episodeId);
     return counterAfter;
   }
 
+  /** Once a load takes the player, older preflights cannot return to the slot. */
+  accept(reqId: number): void {
+    for (const order of this.requests.keys()) {
+      if (order < reqId) this.requests.delete(order);
+    }
+  }
+
   release(reqId: number | null): void {
-    if (reqId !== null && this.slot?.reqId === reqId) this.slot = null;
+    if (reqId !== null) this.requests.delete(reqId);
   }
 
   /**
@@ -39,16 +47,16 @@ export class PendingPlaySlot {
   }
 
   get episodeId(): string | null {
-    return this.slot?.episodeId ?? null;
+    return [...this.requests.values()].at(-1) ?? null;
   }
 
   get isLoading(): boolean {
-    return this.slot !== null || this.heldTaps > 0;
+    return this.requests.size > 0 || this.heldTaps > 0;
   }
 
   /** A play request is loading; a tap still waiting for its own request does not count. */
   get hasRequest(): boolean {
-    return this.slot !== null;
+    return this.requests.size > 0;
   }
 }
 

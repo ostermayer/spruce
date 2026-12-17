@@ -84,6 +84,7 @@ export class FeedVideoStart {
   seekPending: boolean;
   seekPhase: 'waiting' | 'metadata' | 'ready' | 'refused' = 'waiting';
   seekAt = 0;
+  seekFromSeconds = 0;
   started = false;
   measured = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -137,15 +138,20 @@ export class FeedVideoStart {
 
   /** A measured position can drive a clip end long before startup is proven. */
   sample(seconds: number, rate: number): void {
-    if (this.seekPending || !Number.isFinite(seconds)) return;
-    this.measured = true;
+    if (!Number.isFinite(seconds)) return;
+    // A wide keyframe snap or a native scrub can skip the requested time entirely.
+    // Measure progress independently, keeping the saved target until playback is proven.
+    if (this.seekPending && (this.seekPhase === 'waiting' || this.seekPhase === 'refused')) return;
+    if (!this.seekPending) this.measured = true;
     if (this.started) return;
     const at = performance.now();
+    // Allow one second of jitter between the native clock and JS delivery.
+    const possibleAdvance = (elapsedMs: number) => (elapsedMs / 1000) * Math.max(1, rate) + 1;
     const previous = this.previous;
     if (previous) {
       const delta = seconds - previous.seconds;
       const elapsed = at - previous.at;
-      if (delta < -0.5 || delta > (elapsed / 1000) * Math.max(1, rate) + 1) {
+      if (delta < -0.5 || delta > possibleAdvance(elapsed)) {
         // A native scrub moves the baseline just like a seek from Spruce.
         this.restart();
       } else if (delta <= 0 || elapsed <= 0) {
@@ -154,6 +160,12 @@ export class FeedVideoStart {
         this.advances++;
         this.advancingMs += Math.min(elapsed, delta * 1000 / Math.min(1, rate || 1));
         if (this.advances >= 2 && this.advancingMs >= MIN_PLAYBACK_SPAN_MS) {
+          // An ignored pre-ready seek can still be playing from zero. Preserve its
+          // one retry only while the clock could plausibly have started there.
+          if (this.seekPhase === 'ready' || seconds > possibleAdvance(at - this.seekAt)) {
+            this.seekPending = false;
+          }
+          this.measured = !this.seekPending;
           this.started = true;
           this.stopWatch();
           return;

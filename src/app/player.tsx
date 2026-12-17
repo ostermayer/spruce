@@ -130,6 +130,7 @@ import {
 import { fullScreenTopPadding, horizontalSafePadding } from '../components/layoutMath';
 import { SpeedPicker } from '../components/SpeedPicker';
 import { clampSpeed, formatSpeedLabel } from '../engine/playback/speedSteps';
+import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
 
 type PlayerViewTab = 'notes' | 'artwork' | 'chapters' | 'queue' | 'marks';
@@ -193,7 +194,9 @@ function togglePlayPauseWithHud(
   togglePlayPause: () => Promise<void>,
   showHud: (msg: string) => void
 ): void {
-  const { isPlaying, playbackError } = usePineStore.getState().playback;
+  const playback = usePineStore.getState().playback;
+  const isPlaying = wantsPlayback(playback);
+  const { playbackError } = playback;
   const toggled = togglePlayPause();
   if (isPlaying || !playbackError) {
     toggled.catch(() => {});
@@ -202,7 +205,7 @@ function togglePlayPauseWithHud(
   }
   toggled
     .then(() => {
-      if (usePineStore.getState().playback.isPlaying) showHud('Playing');
+      if (wantsPlayback(usePineStore.getState().playback)) showHud('Playing');
     })
     .catch(() => {});
 }
@@ -1282,7 +1285,7 @@ export default function PlayerScreen() {
       queueEpisodeIds: s.playback.queueEpisodeIds,
       activePlaylistId: s.playback.activePlaylistId,
       activeMediaType: s.playback.activeMediaType,
-      isPlaying: s.playback.isPlaying,
+      isPlaying: wantsPlayback(s.playback),
       isBuffering: s.playback.isBuffering,
       playbackSpeed: s.playback.playbackSpeed,
       volume: s.playback.volume,
