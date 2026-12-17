@@ -5998,7 +5998,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               mergedPodcast.settings.notificationsEnabled
             );
             if (effects.notify) {
-              notifyNewEpisodes(mergedPodcast.title, newEpisodeTitles).catch(() => {});
+              notifyNewEpisodes(mergedPodcast.title, newEpisodeTitles, podcastId, newEpisodeIds).catch(() => {});
             }
 
             // Combine per-podcast Auto-Download + Smart Playlist `autoDownloadMatching` rules!

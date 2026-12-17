@@ -2413,7 +2413,262 @@ function openPineDatabase(sqlite: DatabaseSync): PineDatabaseUnderTest {
   return mod.PineDatabase;
 }
 
-/** The v5 layout: rows are written, then the columns v6, v7 and v8 add are taken away again. */
+describe('Android notification-only cold check', () => {
+  async function fixture() {
+    const sqlite = new DatabaseSync(':memory:');
+    const db = openPineDatabase(sqlite);
+    const show = makePodcast({
+      settings: { ...DEFAULT_PODCAST_SETTINGS, notificationsEnabled: true },
+      etag: '"ui"', lastModified: 'ui-date',
+    });
+    await db.upsertPodcast(show);
+    await db.upsertEpisodesBatch([makeEpisode()]);
+    const writes: string[] = [];
+    const native = expoSqliteOver(sqlite);
+    const options = {
+      granted: true,
+      network: async () => ({ type: 'WIFI', isConnected: true, isInternetReachable: true }),
+      schedule: async () => {},
+    };
+    const sent: { title: string; body: string }[] = [];
+    const requests: Request[] = [];
+    const episodeId = (guid: string) => stableId('ep', show.id + '::' + guid);
+    const feed = (...guids: string[]) => new Response(
+      '<rss version="2.0"><channel><title>Show</title>' +
+        guids.map((guid) => '<item><title>Same title</title><guid>' + guid +
+          '</guid><enclosure url="https://example.com/' + guid + '.mp3" type="audio/mpeg"/></item>').join('') +
+        '</channel></rss>',
+      { headers: { etag: '"cold"', 'last-modified': 'cold-date' } }
+    );
+    let respond: () => Promise<Response> = async () => feed('g1', 'g2');
+    const orig = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      requests.push(new Request(url, init));
+      return respond();
+    };
+    let wake!: () => Promise<string>;
+    function boot() {
+      const background = loadRuntimeTsModule('src/engine/refresh/backgroundTask.ts', {
+        'react-native': { Platform: { OS: 'android' } },
+        'expo-task-manager': {
+          isTaskDefined: () => false,
+          defineTask: (_name: string, task: typeof wake) => { wake = task; },
+        },
+        'expo-background-task': { BackgroundTaskResult: { Success: 'success', Failed: 'failed' } },
+        'expo-notifications': {
+          setNotificationHandler: () => {},
+          getPermissionsAsync: async () => ({ granted: options.granted }),
+          scheduleNotificationAsync: async ({ content }: { content: typeof sent[number] }) => {
+            await options.schedule();
+            sent.push(content);
+          },
+        },
+        'expo-network': { getNetworkStateAsync: () => options.network() },
+        'expo-secure-store': { getItemAsync: async () => 'test-password' },
+        'suffix:modules/pine-system-volume': { excludePodcastDatabaseFromICloudBackup: () => {} },
+        'expo-sqlite': { openDatabaseAsync: async () => ({
+          ...native,
+          execAsync: async (sql: string) => {
+            if (!sql.startsWith('PRAGMA journal_mode')) writes.push(sql);
+            return native.execAsync(sql);
+          },
+          runAsync: async (sql: string, params: SqlParam[]) => {
+            writes.push(sql);
+            return native.runAsync(sql, params);
+          },
+        }) },
+      });
+      return background.notifyNewEpisodes as (
+        title: string, titles: string[], podcastId: string, ids: Set<string>
+      ) => Promise<void>;
+    }
+    boot();
+    const settings = (mins: number, wifi = false) => {
+      sqlite.prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run(
+        'global_settings', JSON.stringify({ autoRefreshIntervalMinutes: mins, wifiOnlyRefresh: wifi })
+      );
+    };
+    return {
+      show, db, sqlite, feed, sent, requests, writes, settings, options, boot, episodeId,
+      respondWith: (fn: typeof respond) => { respond = fn; },
+      run: async () => assert.equal(await wake(), 'success'),
+      close: () => { globalThis.fetch = orig; sqlite.close(); },
+    };
+  }
+
+  it('keeps validators and GUID hashes across wakes and filters only those IDs in the UI', async () => {
+    const f = await fixture();
+    try {
+      await f.run();
+      assert.deepEqual(f.sent, [{ title: 'Show', body: 'Same title' }]);
+      assert.equal(f.requests[0].headers.get('if-none-match'), '"ui"');
+      assert.equal(f.requests[0].headers.get('if-modified-since'), 'ui-date');
+      assert.equal(f.writes.length, 1);
+      assert.match(f.writes[0], /INSERT .*cold_refresh/i);
+      f.boot();
+      f.respondWith(async () => new Response(null, { status: 304 }));
+      await f.run();
+      assert.equal(f.requests[1].headers.get('if-none-match'), '"cold"');
+      assert.equal(f.requests[1].headers.get('if-modified-since'), 'cold-date');
+      assert.equal(f.writes.length, 1);
+      f.respondWith(async () => f.feed('g1', 'g2'));
+      await f.run();
+      assert.equal(f.sent.length, 1);
+      assert.ok(f.writes.every((sql) => /INSERT .*cold_refresh/i.test(sql)));
+      assert.equal(f.sqlite.prepare('SELECT etag FROM podcasts').get()?.etag, '"ui"');
+      assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM episodes').get()?.n, 1);
+      const notify = f.boot();
+      await notify('Show', ['Same title'], f.show.id, new Set([f.episodeId('g2')]));
+      assert.equal(f.sent.length, 1);
+      await notify('Show', ['Same title', 'Same title'], f.show.id,
+        new Set([f.episodeId('g2'), f.episodeId('g3')]));
+      assert.deepEqual(f.sent[1], { title: 'Show', body: 'Same title' });
+      await f.db.upsertPodcast({ ...f.show, lastRefreshedAt: 1, etag: '"new-ui"' });
+      await f.run();
+      assert.equal(f.requests.at(-1)?.headers.get('if-none-match'), '"new-ui"');
+      f.sqlite.exec('DELETE FROM podcasts');
+      assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM cold_refresh').get()?.n, 0);
+    } finally { f.close(); }
+  });
+
+  it('checks manual mode, due dates, first store, permission, show switch and fresh Wi-Fi for each GET', async () => {
+    const f = await fixture();
+    try {
+      f.settings(0);
+      await f.run();
+      f.settings(30, true);
+      f.options.granted = false;
+      await f.run();
+      f.options.granted = true;
+      // The restore marker is insert-only. An upsert cannot set it on a live row.
+      f.sqlite.exec('UPDATE podcasts SET awaiting_first_episodes = 1');
+      await f.run();
+      f.sqlite.exec('UPDATE podcasts SET awaiting_first_episodes = 0');
+      for (const override of [
+        { nextRefreshAt: Date.now() + 60000 },
+        { settings: DEFAULT_PODCAST_SETTINGS }, { isImportedMedia: true },
+      ]) {
+        await f.db.upsertPodcast({ ...f.show, ...override });
+        await f.run();
+      }
+      await f.db.upsertPodcast({ ...f.show,
+        settings: { ...f.show.settings, username: 'user', hasPassword: true } });
+      let reads = 0;
+      for (const type of ['UNKNOWN', 'VPN', 'CELLULAR', 'NONE']) {
+        f.options.network = async () => ({ type, isConnected: true, isInternetReachable: true });
+        await f.run();
+      }
+      f.options.network = async () => { throw new Error('no network state'); };
+      await f.run();
+      assert.equal(f.requests.length, 0);
+      assert.equal(f.writes.length, 0);
+      await f.db.upsertPodcast({ ...f.show, id: 'b', feedUrl: FEED + '?b' });
+      f.options.network = async () => {
+        reads++;
+        return { type: 'WIFI', isConnected: true, isInternetReachable: true };
+      };
+      await f.run();
+      assert.equal(reads, 2);
+      assert.equal(f.requests.length, 2);
+      const auth = f.requests.find((r) => r.url === FEED)?.headers.get('authorization');
+      assert.equal(auth, 'Basic ' + Buffer.from('user:test-password').toString('base64'));
+      assert.equal(f.requests.find((r) => r.url !== FEED)?.headers.get('authorization'), null);
+      assert.ok(f.sent.some((s) => s.body === '2 new episodes, including "Same title"'));
+    } finally { f.close(); }
+  });
+
+  it('does not advance validators on HTTP error, refused alert or a subscription change mid-request', async () => {
+    const f = await fixture();
+    try {
+      f.respondWith(async () => new Response(null, { status: 503 }));
+      await f.run();
+      f.respondWith(async () => f.feed('g2'));
+      f.options.schedule = async () => { throw new Error('denied'); };
+      await f.run();
+      f.options.schedule = async () => {};
+      f.respondWith(async () => {
+        await f.db.upsertPodcast({ ...f.show, settings: DEFAULT_PODCAST_SETTINGS });
+        return f.feed('g2');
+      });
+      await f.run();
+      assert.equal(f.requests.length, 3);
+      assert.equal(f.writes.length, 0);
+      assert.equal(f.sent.length, 0);
+    } finally { f.close(); }
+  });
+
+  it('waits only for the overlapping alert, including when the UI starts during delivery', async () => {
+    const f = await fixture();
+    try {
+      const notify = f.boot();
+      let started!: () => void;
+      const delivering = new Promise<void>((resolve) => { started = resolve; });
+      let finish!: () => void;
+      const scheduled = new Promise<void>((resolve) => { finish = resolve; });
+      f.options.schedule = () => { started(); return scheduled; };
+      const cold = f.run();
+      await delivering;
+      const ui = notify('Show', ['Same title'], f.show.id, new Set([f.episodeId('g2')]));
+      finish();
+      await Promise.all([cold, ui]);
+      assert.equal(f.sent.length, 1);
+      f.respondWith(async () => {
+        await f.db.upsertEpisodesBatch([makeEpisode({ id: f.episodeId('g3'), guid: 'g3' })]);
+        return f.feed('g3');
+      });
+      await f.run();
+      assert.equal(f.sent.length, 1, 'a foreground insert won the second race');
+    } finally { f.close(); }
+  });
+
+  it('aborts a slow GET before the overall deadline without backoff or a late alert', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = await fixture();
+    try {
+      let signal!: () => void;
+      const fetching = new Promise<void>((resolve) => { signal = resolve; });
+      let complete!: (response: Response) => void;
+      const late = new Promise<Response>((resolve) => { complete = resolve; });
+      f.respondWith(() => { signal(); return late; });
+      const wake = f.run();
+      await fetching;
+      t.mock.timers.tick(12_000);
+      assert.ok(f.requests[0].signal.aborted);
+      await wake;
+      complete(f.feed('g2'));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(f.writes.length, 0);
+      assert.equal(f.sent.length, 0);
+    } finally { f.close(); }
+  });
+
+  it('bounds a stuck native call, ignores its late completion and lets the next wake run', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = await fixture();
+    try {
+      f.settings(30, true);
+      let signal!: () => void;
+      const ready = new Promise<void>((resolve) => { signal = resolve; });
+      const network = f.options.network;
+      let resume!: (state: Awaited<ReturnType<typeof network>>) => void;
+      const stalled = new Promise<Awaited<ReturnType<typeof network>>>((resolve) => { resume = resolve; });
+      f.options.network = () => { signal(); return stalled; };
+      const wake = f.run();
+      await ready;
+      t.mock.timers.tick(20_000);
+      await wake;
+      resume(await network());
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(f.requests.length, 0);
+      assert.equal(f.writes.length, 0);
+      f.options.network = network;
+      await f.run();
+      assert.equal(f.sent.length, 1);
+    } finally { f.close(); }
+  });
+});
+
+/** The v5 layout: rows are written, then the additions from v6 through v9 are taken away again. */
 async function createV5Database(
   sqlite: DatabaseSync,
   seed: (db: PineDatabaseUnderTest) => Promise<void>
@@ -2422,6 +2677,7 @@ async function createV5Database(
   await db.loadAll();
   await seed(db);
   sqlite.exec(`
+    DROP TABLE cold_refresh;
     ALTER TABLE episodes DROP COLUMN listener_touched_at;
     ALTER TABLE episodes DROP COLUMN content_links_json;
     ALTER TABLE podcasts DROP COLUMN peer_subscribed_at;
@@ -2433,7 +2689,7 @@ async function createV5Database(
 const userVersion = (sqlite: DatabaseSync) =>
   Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 
-describe('Schema v6, v7 and v8: local queue touch, peer subscribe time and content links', () => {
+describe('Schema v6–v9: queue touch, peer subscribe time, content links and cold alerts', () => {
   it('a v5 database upgrades in place, keeping every row', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
@@ -2442,7 +2698,7 @@ describe('Schema v6, v7 and v8: local queue touch, peer subscribe time and conte
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 8);
+      assert.equal(userVersion(sqlite), 9);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
       // A row from an older build is not marked, so it refreshes normally.
@@ -2462,7 +2718,7 @@ describe('Schema v6, v7 and v8: local queue touch, peer subscribe time and conte
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 8);
+      assert.equal(userVersion(sqlite), 9);
     } finally {
       sqlite.close();
     }

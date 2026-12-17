@@ -59,29 +59,40 @@ export async function requestBadgePermissionIfNeeded(): Promise<boolean> {
   }
 }
 
+async function scheduleNewEpisodes(title: string, titles: string[]): Promise<void> {
+  const body = titles.length === 1
+    ? titles[0]
+    : `${titles.length} new episodes, including "${titles[0]}"`;
+  await Notifications.scheduleNotificationAsync({ content: { title, body }, trigger: null });
+}
+
+function androidAlerts(): typeof import('./coldRefresh') {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('./coldRefresh');
+}
+
 export async function notifyNewEpisodes(
   podcastTitle: string,
-  newEpisodeTitles: string[]
+  newEpisodeTitles: string[],
+  podcastId: string,
+  newEpisodeIds: ReadonlySet<string>
 ): Promise<void> {
-  if (newEpisodeTitles.length === 0) return;
-  try {
-    const perms = await Notifications.getPermissionsAsync();
-    if (!perms.granted) return;
-
-    const body =
-      newEpisodeTitles.length === 1
-        ? newEpisodeTitles[0]
-        : `${newEpisodeTitles.length} new episodes, including "${newEpisodeTitles[0]}"`;
-
-    await Notifications.scheduleNotificationAsync({
-      content: {
-        title: podcastTitle,
-        body,
-      },
-      trigger: null,
-    });
-  } catch {
-    // Ignore notification errors in headless/unsupported runtimes
+  if (!newEpisodeTitles.length) return;
+  let titles = newEpisodeTitles;
+  if (Platform.OS === 'android') {
+    try {
+      // The refresh appends the title alongside each ID, in feed order.
+      const notified = await androidAlerts().alreadyNotified(podcastId);
+      if (notified.size) {
+        const ids = [...newEpisodeIds];
+        titles = titles.filter((_, index) => !notified.has(ids[index]));
+      }
+    } catch {
+      // A missing optional cache must not silence normal alerts.
+    }
+  }
+  if (titles.length && await getNotificationPermissionGranted()) {
+    await scheduleNewEpisodes(podcastTitle, titles).catch(() => {});
   }
 }
 
@@ -105,13 +116,19 @@ export function setBackgroundRefreshExecutor(executor: () => Promise<void>): voi
 }
 
 // Must be defined at global module scope per expo-task-manager contract.
-// Bootstraps usePineStore directly on cold headless wakes even when React root never mounted!
+// Only a cold Android worker runs without the normal store.
 try {
   if (!TaskManager.isTaskDefined(PINE_BACKGROUND_REFRESH_TASK)) {
     TaskManager.defineTask(PINE_BACKGROUND_REFRESH_TASK, async () => {
       try {
         if (registeredExecutor) {
           await registeredExecutor();
+        } else if (Platform.OS === 'android') {
+          await androidAlerts().runColdRefresh({
+            permitted: getNotificationPermissionGranted,
+            schedule: scheduleNewEpisodes,
+            isWarm: () => registeredExecutor !== null,
+          });
         } else {
           // Cold headless wake: lazily bootstrap Zustand store without requiring UI mount
           // eslint-disable-next-line @typescript-eslint/no-require-imports

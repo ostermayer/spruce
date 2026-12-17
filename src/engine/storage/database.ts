@@ -48,7 +48,7 @@ import {
 import { generateUid } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -325,6 +325,18 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     await tryAlter('ALTER TABLE episodes ADD COLUMN content_links_json TEXT');
     await db.execAsync('PRAGMA user_version = 8;');
     version = 8;
+  }
+
+  if (version < 9) {
+    // Independent of the real refresh validators. Unsubscribing forgets this show's alerts.
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS cold_refresh (
+        podcast_id TEXT PRIMARY KEY NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
+        state TEXT NOT NULL
+      );
+      PRAGMA user_version = 9;
+    `);
+    version = 9;
   }
 
   if (version < SCHEMA_VERSION) {
@@ -708,6 +720,62 @@ function mapPlaylistRow(row: PlaylistRow): Playlist {
     updatedAt: row.updated_at,
   };
 }
+
+interface ColdCheck {
+  snapshot: string;
+  etag?: string;
+  lastModified?: string;
+  notified: string[];
+}
+
+/** A cold wake can read the library but can only publish its own notification state. */
+export const ColdRefreshDatabase = {
+  async settings() {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      "SELECT value FROM kv_store WHERE key = 'global_settings'"
+    );
+    const saved: Partial<GlobalSettings> = row ? JSON.parse(row.value) : {};
+    return {
+      interval: saved.autoRefreshIntervalMinutes ?? DEFAULT_GLOBAL_SETTINGS.autoRefreshIntervalMinutes,
+      wifiOnly: saved.wifiOnlyRefresh ?? DEFAULT_GLOBAL_SETTINGS.wifiOnlyRefresh,
+    };
+  },
+
+  async podcasts(id?: string) {
+    const db = await getDb();
+    const rows = id === undefined
+      ? await db.getAllAsync<PodcastRow>('SELECT * FROM podcasts')
+      : await db.getAllAsync<PodcastRow>('SELECT * FROM podcasts WHERE id = ?', [id]);
+    return rows.map(mapPodcastRow);
+  },
+
+  async episodes(podcastId: string) {
+    const db = await getDb();
+    return db.getAllAsync<{ guid: string; media_url: string }>(
+      'SELECT guid, media_url FROM episodes WHERE podcast_id = ?', [podcastId]
+    );
+  },
+
+  async read(podcastId: string): Promise<ColdCheck | undefined> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ state: string }>(
+      'SELECT state FROM cold_refresh WHERE podcast_id = ?', [podcastId]
+    );
+    return safeJsonParse(row?.state, undefined);
+  },
+
+  async save(podcastId: string, state: ColdCheck, signal: AbortSignal) {
+    await runSerialized(async () => {
+      const db = await getDb();
+      if (signal.aborted) return;
+      await db.runAsync(
+        'INSERT OR REPLACE INTO cold_refresh (podcast_id, state) VALUES (?, ?)',
+        [podcastId, JSON.stringify(state)]
+      );
+    });
+  },
+};
 
 export const PineDatabase = {
   async loadAll(): Promise<{

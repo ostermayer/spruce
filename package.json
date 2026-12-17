@@ -2,7 +2,7 @@
   "name": "pine",
   "version": "1.0.4",
   "license": "GPL-3.0-or-later",
-  "main": "expo-router/entry",
+  "main": "index.js",
   "dependencies": {
     "@expo/metro-runtime": "~58.0.19",
     "@expo/vector-icons": "^15.0.2",
