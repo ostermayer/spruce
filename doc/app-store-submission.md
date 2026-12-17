@@ -79,7 +79,7 @@ Test the three packs in the App Store sandbox before submission. Confirm the exp
 
 ## 5. App Privacy questionnaire
 
-**Decision (Dan, 2026-12-17):** add Advertising Data, Coarse Location and Performance Data, all Not Linked and Not Tracking, for the embedded YouTube player; leave Product Interaction at App Functionality only (Note D). `app.json` `ios.privacyManifests` carries the same three entries since build 2.
+**Decision (Dan, 2026-12-17):** no change to the App Privacy answers or to `app.json` `ios.privacyManifests` for the embedded YouTube player. Spruce serves no advertising; Dan accepts the risk that App Review asks for the YouTube player's data to be declared. If it does, add the three rows marked "New in 1.0.4 (build 2)" below (all Not Linked, Not Tracking) in App Store Connect and the same three entries in `ios.privacyManifests`.
 
 Apple's definitions ([App Privacy Details](https://developer.apple.com/app-store/app-privacy-details/)):
 - **Collect:** *"transmitting data off the device in a way that allows you and/or your third-party partners to access it for a period longer than what is necessary to service the transmitted request in real time."*
