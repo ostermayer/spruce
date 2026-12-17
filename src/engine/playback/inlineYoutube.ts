@@ -57,10 +57,10 @@ export type InlineReturnReason = 'user' | 'background' | 'leave' | 'audio_resume
 
 /**
  * What the player screen lets the inline video do (YouTube's terms: it never plays unseen, and
- * nothing covers it): play while the player is on screen with nothing over it (`visible`);
- * pause under a sheet, a dialog or iOS over the app (`covered`); hand back to the podcast when
- * the player is not on screen at all (`hidden`: another screen pushed over it, or a stage too
- * small for YouTube's player).
+ * nothing covers it): play while the player is on screen with nothing over it, or in YouTube's
+ * own fullscreen (`visible`); pause under a sheet, a dialog, iOS over the app or on a stage too
+ * small for it (`covered`); hand back to the podcast when the player is not on screen at all
+ * (`hidden`: another screen pushed over it, or the background).
  */
 export type InlineVisibility = 'visible' | 'covered' | 'hidden';
 
@@ -70,6 +70,8 @@ export interface InlineVideoSnapshot {
   videoId: string | null;
   startVideoSec: number;
   playing: boolean;
+  /** YouTube's own fullscreen is on: the video is seen, whatever the player's stage. */
+  fullscreen: boolean;
 }
 
 export interface InlinePlayerBridge {
@@ -93,7 +95,14 @@ export interface InlineVideoDeps {
   onChange(snapshot: InlineVideoSnapshot): void;
 }
 
-const IDLE: InlineVideoSnapshot = { phase: 'idle', episodeId: null, videoId: null, startVideoSec: 0, playing: false };
+const IDLE: InlineVideoSnapshot = {
+  phase: 'idle',
+  episodeId: null,
+  videoId: null,
+  startVideoSec: 0,
+  playing: false,
+  fullscreen: false,
+};
 
 /**
  * One player screen's inline video. `start` pauses the podcast and loads the video at the mapped
@@ -122,6 +131,8 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
   /** A seek the listener made before the main video started: the place to hand back to. */
   let seekedBeforeStart = false;
   let ready = false;
+  let fullscreen = false;
+  let startedAtMs = 0;
   let visibility: InlineVisibility = 'visible';
   /** The video should play once it may (the listener's intent): before it started, or under a cover. */
   let wantsPlay = false;
@@ -130,7 +141,14 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
 
   const snapshot = (): InlineVideoSnapshot =>
     target
-      ? { phase, episodeId: target.episodeId, videoId: target.source.youtubeVideoId ?? null, startVideoSec, playing }
+      ? {
+          phase,
+          episodeId: target.episodeId,
+          videoId: target.source.youtubeVideoId ?? null,
+          startVideoSec,
+          playing,
+          fullscreen,
+        }
       : IDLE;
   const emit = () => deps.onChange(snapshot());
   const videoNowSec = () => lastVideoSec + (mainPlaying ? Math.max(0, deps.now() - lastAt) / 1000 : 0);
@@ -172,6 +190,7 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     seekToAudioMs,
     handBack: (reason) => backToAudio(reason),
     stop: () => abandon(),
+    startedAt: () => startedAtMs,
   };
 
   function end(): InlineVideoTarget | null {
@@ -188,6 +207,7 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     started = false;
     seekedBeforeStart = false;
     ready = false;
+    fullscreen = false;
     wantsPlay = false;
     emit();
     return ended;
@@ -228,6 +248,7 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     if (isSameVideo(next)) return true;
     if (target) end();
     deps.pauseAudio();
+    startedAtMs = deps.now();
     target = next;
     phase = 'loading';
     startVideoSec = mapAudioToVideoSec({ audioPositionSec: next.audioPositionSec, ...next.timing });
@@ -246,16 +267,23 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
    * named or not, never moves or ends anything). Anything playing while the player is covered
    * pauses at once.
    */
-  function onPlayerReport(event: { time: number; state: number; vid?: string }, current: InlineVideoTarget): void {
+  function onPlayerReport(
+    event: { type: 'state' | 'time'; time: number; state: number; vid?: string },
+    current: InlineVideoTarget
+  ): void {
     const isMain = event.vid === current.source.youtubeVideoId;
+    const wasPlaying = playing;
     if (event.state === YT_STATE.PLAYING && visibility !== 'visible') {
       wantsPlay = true;
       bridge?.pause();
     }
     playing = event.state === YT_STATE.PLAYING;
-    // Seen and settled: playing needs no more wanting; paused by the listener (YouTube's own
-    // control) wants nothing. A cover's pause keeps the wish.
-    if (visibility === 'visible' && (playing || (isMain && event.state === YT_STATE.PAUSED))) wantsPlay = false;
+    // Seen and settled: playing needs no more wanting. The listener pausing with YouTube's own
+    // control (a change to paused, seen, with no uncover pending) wants nothing; a paused
+    // heartbeat while a cover's pause waits to lift keeps the wish (final check, Neon F1).
+    const listenerPaused =
+      isMain && event.type === 'state' && event.state === YT_STATE.PAUSED && wasPlaying && !cancelUncover;
+    if (visibility === 'visible' && (playing || listenerPaused)) wantsPlay = false;
     if (isMain && (playing || event.state === YT_STATE.PAUSED)) {
       if (!started) {
         started = true;
@@ -288,6 +316,11 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     if (event.type === 'ready') {
       ready = true;
       if (wantsPlay) playIfVisible();
+      return;
+    }
+    if (event.type === 'fullscreen') {
+      fullscreen = event.on;
+      emit();
       return;
     }
     if (event.state === YT_STATE.ENDED) {

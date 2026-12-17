@@ -77,6 +77,11 @@ export function buildYoutubeEmbedHtml(input: { videoId: string; startSec: number
     if (name === 'pause') { player.pauseVideo(); report('state'); }
     if (name === 'seek') player.seekTo(arg, true);
   };
+  function onFullscreen() {
+    send({ type: 'fullscreen', on: Boolean(document.fullscreenElement || document.webkitFullscreenElement) });
+  }
+  document.addEventListener('fullscreenchange', onFullscreen);
+  document.addEventListener('webkitfullscreenchange', onFullscreen);
   window.onYouTubeIframeAPIReady = function () {
     player = new YT.Player('player', {
       width: '100%', height: '100%', videoId: config.videoId, host: config.host, playerVars: config.playerVars,
@@ -111,7 +116,9 @@ export type InlinePlayerEvent =
   | { type: 'ready' }
   /** `vid`: the video the player plays now (an ad's id during an ad); '' when the page cannot tell. */
   | { type: 'state' | 'time'; time: number; state: number; vid?: string }
-  | { type: 'error'; code: number };
+  | { type: 'error'; code: number }
+  /** YouTube's own fullscreen began or ended (Android's web view reports it to the page). */
+  | { type: 'fullscreen'; on: boolean };
 
 /** One message from this page (its `nonce`), checked; anything else is null. */
 export function parseInlinePlayerMessage(raw: unknown, nonce: string): InlinePlayerEvent | null {
@@ -127,6 +134,7 @@ export function parseInlinePlayerMessage(raw: unknown, nonce: string): InlinePla
   if (!nonce || msg.n !== nonce) return null;
   if (msg.type === 'ready') return { type: 'ready' };
   if (msg.type === 'error') return { type: 'error', code: Number.isFinite(msg.code) ? Number(msg.code) : 0 };
+  if (msg.type === 'fullscreen') return { type: 'fullscreen', on: msg.on === true };
   if ((msg.type === 'state' || msg.type === 'time') && Number.isFinite(msg.time) && Number.isFinite(msg.state)) {
     const vid = typeof msg.vid === 'string' && isValidYoutubeVideoId(msg.vid) ? msg.vid : '';
     return { type: msg.type, time: Math.max(0, Number(msg.time)), state: Number(msg.state), vid };

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Share } from 'react-native';
+import { Share } from 'react-native';
 import { router } from 'expo-router';
 import { PineTheme } from '../theme/theme';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../store/usePineStore';
@@ -13,7 +13,7 @@ import { formatDurationCompact, formatRelativeDate } from '../engine/utils/forma
 import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
 import { isArchivePlaybackEpisode } from '../engine/notes/archivePlayback';
 import { openMyNotesForEpisode } from './notes/myNotesNavigation';
-import { useInlineCover } from './useInlineCover';
+import { useInlineCover, alertOverPlayer } from './useInlineCover';
 import { whileCoveringPlayer } from '../engine/playback/inlineCovers';
 import {
   getBacklogIndex,
@@ -72,7 +72,7 @@ function EpisodeActionSheetBody({
           .getState()
           .playEpisode(episode.id)
           .catch((err) =>
-            Alert.alert(
+            alertOverPlayer(
               'Playback Error',
               err instanceof Error ? err.message : String(err)
             )
@@ -100,7 +100,7 @@ function EpisodeActionSheetBody({
           icon: 'trash-outline',
           destructive: true,
           onPress: () => {
-            Alert.alert(
+            alertOverPlayer(
               'Delete Imported Media',
               `Permanently remove "${episode.title}" from Spruce? Imported local files cannot be re-downloaded.`,
               [
@@ -136,7 +136,7 @@ function EpisodeActionSheetBody({
               icon: 'trash-outline',
               destructive: true,
               onPress: () => {
-                Alert.alert(
+                alertOverPlayer(
                   'Delete Download',
                   `Remove local media for "${episode.title}"?`,
                   [
@@ -149,7 +149,7 @@ function EpisodeActionSheetBody({
                           .getState()
                           .deleteDownload(episode.id)
                           .catch((err) =>
-                            Alert.alert(
+                            alertOverPlayer(
                               'Cannot Delete',
                               err instanceof Error ? err.message : String(err)
                             )
@@ -169,7 +169,7 @@ function EpisodeActionSheetBody({
                   .catch((err) => {
                     const msg = err instanceof Error ? err.message : String(err);
                     if (msg.toLowerCase().includes('wi-fi')) {
-                      Alert.alert('Wi-Fi Only Downloads', msg, [
+                      alertOverPlayer('Wi-Fi Only Downloads', msg, [
                         { text: 'Cancel', style: 'cancel' },
                         {
                           text: 'Download Anyway',
@@ -184,7 +184,7 @@ function EpisodeActionSheetBody({
                         },
                       ]);
                     } else {
-                      Alert.alert('Download Error', msg);
+                      alertOverPlayer('Download Error', msg);
                     }
                   });
               },
@@ -223,7 +223,7 @@ function EpisodeActionSheetBody({
                 .getState()
                 .playlists.some((p) => !p.isSmart);
               if (!hasManual) {
-                Alert.alert(
+                alertOverPlayer(
                   'No Manual Playlists',
                   'Create a Manual Playlist in the Playlists tab first, or use Smart Playlists for automatic rules.'
                 );

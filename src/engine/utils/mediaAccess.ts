@@ -85,11 +85,18 @@ export function identifierCarriesToken(id: string): boolean {
   if (text.length > MAX_IDENTIFIER_CHARS) return true;
   for (let pass = 0; pass <= MAX_ENTITY_DECODE_PASSES; pass++) {
     if (carriesTokenAsWritten(text)) return true;
-    const decoded = decodeHtmlEntities(text);
+    // Escaped spaces around it (`&#10;`) read as a browser would: trimmed.
+    const decoded = decodeHtmlEntities(text).trim();
     if (decoded === text) return false;
     text = decoded;
   }
   return true;
+}
+
+/** A fragment's own keys, and a hash route's query (`#/episodes/42?access_token=`). */
+function fragmentCarriesToken(fragment: string): boolean {
+  const routeQuery = fragment.indexOf('?');
+  return hasAccessQueryKey(fragment) || (routeQuery !== -1 && hasAccessQueryKey(fragment.slice(routeQuery + 1)));
 }
 
 function carriesTokenAsWritten(text: string): boolean {
@@ -97,7 +104,7 @@ function carriesTokenAsWritten(text: string): boolean {
   const beforeHash = hash === -1 ? text : text.slice(0, hash);
   const queryStart = beforeHash.indexOf('?');
   if (queryStart !== -1 && hasAccessQueryKey(beforeHash.slice(queryStart + 1))) return true;
-  if (hash !== -1 && hasAccessQueryKey(text.slice(hash + 1))) return true;
+  if (hash !== -1 && fragmentCarriesToken(text.slice(hash + 1))) return true;
   if (!WEB_URL_PREFIX.test(text)) return false;
   try {
     const parsed = new URL(text);

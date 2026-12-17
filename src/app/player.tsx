@@ -140,9 +140,10 @@ import {
   videoTabStage,
   hudPlacement,
   inlineVisibility,
+  posterFrameSize,
   videoFrameSize,
 } from '../engine/playback/playerTabs';
-import { whileCoveringPlayer } from '../engine/playback/inlineCovers';
+import { clearInlineCovers, whileCoveringPlayer } from '../engine/playback/inlineCovers';
 import { PineDatabase } from '../engine/storage/database';
 import { YoutubeNoticeCard } from '../components/YoutubeNoticeCard';
 import {
@@ -1419,6 +1420,9 @@ export default function PlayerScreen() {
   }>({ episodeId: null, tab: null, frozenDefault: null });
   const tabFactsRef = useRef<PlayerTabFacts>({ hasVideo: false, hasNotes: false, hasChapters: false });
   const [artworkViewerVisible, setArtworkViewerVisible] = useState(false);
+  // The notice before a first YouTube video belongs to the episode that asked for it.
+  const [youtubeNoticeVisible, setYoutubeNoticeVisible] = useState(false);
+  const [termsSheetVisible, setTermsSheetVisible] = useState(false);
   // The episode whose video a Watch video tap is opening: another episode's poster stays free.
   const [videoOpeningEpisodeId, setVideoOpeningEpisodeId] = useState<string | null>(null);
   const [switchingVariant, setSwitchingVariant] = useState(false);
@@ -1461,6 +1465,7 @@ export default function PlayerScreen() {
     setIsScrubbingUi(false);
     setTapSeekState(null);
     setArtworkViewerVisible(false);
+    setYoutubeNoticeVisible(false);
   }
   // A scrub, tap-seek combo, or chapter retry belongs to the episode it started on.
   useEffect(() => {
@@ -1500,35 +1505,24 @@ export default function PlayerScreen() {
   const [appState, setAppState] = useState<string>(() => AppState.currentState ?? 'active');
   const appActive = appState === 'active';
   // Before the first YouTube video plays inline, the Video tab says it plays through YouTube.
-  const [youtubeNoticeVisible, setYoutubeNoticeVisible] = useState(false);
   useEffect(() => {
     PineDatabase.loadYoutubeAgreement()
       .then((stored) => isCurrentYoutubeAgreement(stored) && markYoutubeNoticeRead())
       .catch(() => {});
   }, []);
   // The terms stay one tap away after the agreement: a dialog (it covers the player) of links.
-  const showYoutubeTerms = useCallback(() => {
-    alertOverPlayer(
-      YOUTUBE_TERMS_INFO_LABEL,
-      'Videos here play in YouTube\'s own player, under these terms and policies.',
-      [
-        ...YOUTUBE_TERMS_LINKS.map((link) => ({
-          text: link.label,
-          onPress: () => {
-            Linking.openURL(link.url).catch(() => {});
-          },
-        })),
-        { text: 'Close', style: 'cancel' as const },
-      ]
-    );
-  }, []);
+  // The terms stay one tap away after the agreement: an in-app sheet of the four links (a
+  // sheet, so it covers the player; never a dialog, which Android cuts to three buttons).
+  const showYoutubeTerms = useCallback(() => setTermsSheetVisible(true), [setTermsSheetVisible]);
   const showYoutubeNotice = useCallback(() => {
     setViewTab('video');
     setYoutubeNoticeVisible(true);
   }, [setViewTab, setYoutubeNoticeVisible]);
-  // The Video tab's stage, measured: YouTube's player and the poster fit it (`videoFrameSize`).
+  // The Video tab's stage, measured: YouTube's player fits it (`videoFrameSize`); the poster
+  // matches the player, or takes the full width when the player does not fit (`posterFrameSize`).
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const videoFrame = useMemo(() => videoFrameSize(stageSize), [stageSize]);
+  const posterFrame = useMemo(() => posterFrameSize(videoFrame), [videoFrame]);
   const isScreenFocusedRef = useRef(false);
   useFocusEffect(
     useCallback(() => {
@@ -1543,8 +1537,13 @@ export default function PlayerScreen() {
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       setAppState(nextState);
+      // Android drops a dialog shown as the app leaves without telling it: no cover outlives that.
+      if (nextState === 'background') clearInlineCovers();
     });
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      clearInlineCovers();
+    };
   }, []);
   const spinnersActive = isFocused && appActive;
 
@@ -1864,6 +1863,8 @@ export default function PlayerScreen() {
   const inlinePlaying = watchVideo.inline.episodeId === episodeId && watchVideo.inline.playing;
   // While YouTube plays inline, toasts go below it: nothing may cover its player.
   const hudSpot = hudPlacement({ viewTab, videoStage });
+  // The notice has the whole Video tab to itself (it scrolls), its links included.
+  const noticeShown = youtubeNoticeVisible && watchVideo.knownVideo !== 'feed' && videoStage === 'poster';
   const shownPlaying = watchVideo.inline.episodeId === episodeId ? inlinePlaying : isPlaying;
   const knownVideoKind = watchVideo.knownVideo;
   const launchWatchVideoAction = watchVideo.launchWatchVideo;
@@ -1892,6 +1893,7 @@ export default function PlayerScreen() {
   const otherCover = useInlineCovered();
   const sheetOpen =
     artworkViewerVisible ||
+    termsSheetVisible ||
     speedSheetVisible ||
     sleepSheetVisible ||
     moreSheetVisible ||
@@ -1903,6 +1905,7 @@ export default function PlayerScreen() {
     appState,
     covered: sheetOpen || otherCover,
     fits: videoFrame?.fits ?? true,
+    fullscreen: watchVideo.inline.fullscreen,
   });
   const inlineSession = watchVideo.inlineSession;
   useEffect(() => {
@@ -1928,6 +1931,28 @@ export default function PlayerScreen() {
   );
   const activeChapter =
     activeChapterIdx >= 0 ? sortedChapters[activeChapterIdx] : undefined;
+  // YouTube's player while it plays here; otherwise the poster (or the notice) holds the stage.
+  const inlineVideoId = videoStage === 'youtube_inline' ? watchVideo.inline.videoId : null;
+  // The rows under the video: the chapter line and the terms link (the notice carries its own).
+  const videoLabels = (
+    <>
+      {activeChapter && !noticeShown ? (
+        <Text numberOfLines={1} style={styles.videoChapterLabel}>
+          Chapter {activeChapterIdx + 1}: {activeChapter.title}
+        </Text>
+      ) : null}
+      {knownVideoKind === 'youtube' && videoStage !== 'feed_video' && !noticeShown ? (
+        <Text
+          accessibilityRole="link"
+          accessibilityLabel={YOUTUBE_TERMS_INFO_LABEL}
+          onPress={showYoutubeTerms}
+          style={[styles.videoTermsLink, { color: playerAccent }]}
+        >
+          {YOUTUBE_TERMS_INFO_LABEL}
+        </Text>
+      ) : null}
+    </>
+  );
 
   // Reset user scroll pause & pending retry timers when switching to/from Chapters tab
   useEffect(() => {
@@ -2483,62 +2508,55 @@ export default function PlayerScreen() {
                 canSwitchToAudio={hasOppositeVariant && !switchingVariant}
                 onSwitchToAudio={handleSwitchMediaVariant}
               />
-            ) : videoStage === 'youtube_inline' && watchVideo.inline.videoId ? (
+            ) : inlineVideoId ? (
               <InlineYoutubeStage
                 session={watchVideo.inlineSession}
-                videoId={watchVideo.inline.videoId}
+                videoId={inlineVideoId}
                 startSec={watchVideo.inline.startVideoSec}
                 notice={hudSpot === 'below_video' ? hudMessage : null}
                 frame={videoFrame}
               />
-            ) : youtubeNoticeVisible ? (
-              <YoutubeNoticeCard
-                accent={playerAccent}
-                frame={videoFrame}
-                onClose={() => setYoutubeNoticeVisible(false)}
-                onWatchOutside={() => {
-                  setYoutubeNoticeVisible(false);
-                  watchVideo.launchWatchVideoOutside().catch(() => {});
-                }}
-                onAgree={() => {
-                  setYoutubeNoticeVisible(false);
-                  markYoutubeNoticeRead();
-                  PineDatabase.saveYoutubeAgreement(YOUTUBE_NOTICE_VERSION).catch(() => {});
-                  watchKnownVideo().catch(() => {});
-                }}
-              />
             ) : (
-              <VideoPosterStage
-                artworkUri={artworkUri}
-                fallbackArtworkUri={podcastArtworkUri}
-                title={podcast?.title ?? episode.title}
-                theme={theme}
-                isImportedMedia={podcast?.isImportedMedia}
-                accent={playerAccent}
-                sourceLabel={knownVideoKind ? videoSourceLabel(knownVideoKind) : null}
-                busy={switchingVariant || videoOpening}
-                frame={videoFrame}
-                onWatch={() => {
-                  markInteractivePress();
-                  watchKnownVideo().catch(() => {});
-                }}
-              />
+              // Scrolls when the stage is short or the text is large: the poster, every notice
+              // button and the links stay reachable.
+              <ScrollView style={styles.posterScroll} contentContainerStyle={styles.posterScrollContent}>
+                {noticeShown ? (
+                  <YoutubeNoticeCard
+                    accent={playerAccent}
+                    frame={posterFrame}
+                    onClose={() => setYoutubeNoticeVisible(false)}
+                    onWatchOutside={() => {
+                      setYoutubeNoticeVisible(false);
+                      watchVideo.launchWatchVideoOutside().catch(() => {});
+                    }}
+                    onAgree={() => {
+                      setYoutubeNoticeVisible(false);
+                      markYoutubeNoticeRead();
+                      PineDatabase.saveYoutubeAgreement(YOUTUBE_NOTICE_VERSION).catch(() => {});
+                      watchKnownVideo().catch(() => {});
+                    }}
+                  />
+                ) : (
+                  <VideoPosterStage
+                    artworkUri={artworkUri}
+                    fallbackArtworkUri={podcastArtworkUri}
+                    title={podcast?.title ?? episode.title}
+                    theme={theme}
+                    isImportedMedia={podcast?.isImportedMedia}
+                    accent={playerAccent}
+                    sourceLabel={knownVideoKind ? videoSourceLabel(knownVideoKind) : null}
+                    busy={switchingVariant || videoOpening}
+                    frame={posterFrame}
+                    onWatch={() => {
+                      markInteractivePress();
+                      watchKnownVideo().catch(() => {});
+                    }}
+                  />
+                )}
+                {videoLabels}
+              </ScrollView>
             )}
-            {activeChapter ? (
-              <Text numberOfLines={1} style={styles.videoChapterLabel}>
-                Chapter {activeChapterIdx + 1}: {activeChapter.title}
-              </Text>
-            ) : null}
-            {knownVideoKind === 'youtube' && videoStage !== 'feed_video' ? (
-              <Text
-                accessibilityRole="link"
-                accessibilityLabel={YOUTUBE_TERMS_INFO_LABEL}
-                onPress={showYoutubeTerms}
-                style={[styles.videoTermsLink, { color: playerAccent }]}
-              >
-                {YOUTUBE_TERMS_INFO_LABEL}
-              </Text>
-            ) : null}
+            {videoStage === 'feed_video' || inlineVideoId ? videoLabels : null}
           </View>
         ) : null}
 
@@ -3527,6 +3545,21 @@ export default function PlayerScreen() {
         theme={theme}
       />
 
+      <ActionSheetModal
+        visible={termsSheetVisible}
+        title={YOUTUBE_TERMS_INFO_LABEL}
+        subtitle="Videos here play in YouTube's own player, under these terms and policies."
+        items={YOUTUBE_TERMS_LINKS.map((link) => ({
+          label: link.label,
+          icon: 'document-text-outline' as const,
+          onPress: () => {
+            Linking.openURL(link.url).catch(() => {});
+          },
+        }))}
+        onClose={() => setTermsSheetVisible(false)}
+        theme={theme}
+      />
+
       <ArtworkViewerModal
         visible={artworkViewerVisible}
         onClose={() => setArtworkViewerVisible(false)}
@@ -3833,6 +3866,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     // Nothing in the Video tab ever spills over the pills or the controls (`videoFrameSize`).
     overflow: 'hidden',
+  },
+  posterScroll: {
+    flex: 1,
+    alignSelf: 'stretch',
+  },
+  posterScrollContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingVertical: 8,
   },
   videoTermsLink: {
     fontSize: 12,

@@ -3303,8 +3303,8 @@ describe('a mark never guesses a duration or undoes a resume (round 18 I48)', ()
     assert.ok(mark.slice(0, 5600).includes(commit));
     const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
     const inUse = 'status.durationMs > 0 ? status.durationMs : ep.durationMs;';
-    // 1400: the inline YouTube gate (a native status moves nothing while a video plays inline) comes first.
-    assert.ok(listener.slice(0, 1400).includes(inUse));
+    // 1500: the inline YouTube gate (a native status moves nothing while a video plays inline) comes first.
+    assert.ok(listener.slice(0, 1500).includes(inUse));
     assert.ok(listener.includes('durationMs: effectiveDuration,\n        skipOutroSeconds:'));
   });
 });

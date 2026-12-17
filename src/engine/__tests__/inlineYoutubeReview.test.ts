@@ -22,7 +22,9 @@ import {
   YT_STATE,
 } from '../playback/inlineYoutube';
 import { buildYoutubeEmbedHtml } from '../playback/inlineYoutubePage';
-import { inlineVisibility, knownVideoKind, videoFrameSize } from '../playback/playerTabs';
+import { clearInlineCovers, coverInlinePlayer, inlineCoverCount, subscribeInlineCovers } from '../playback/inlineCovers';
+import { identifierCarriesToken } from '../utils/mediaAccess';
+import { inlineVisibility, knownVideoKind, posterFrameSize, videoFrameSize } from '../playback/playerTabs';
 import { youtubeVideoSource } from '../playback/videoSources';
 import { mapAudioToVideoSec, mapVideoToAudioSec } from '../playback/videoTimeMap';
 import {
@@ -230,7 +232,7 @@ describe('Round 2, one visibility gate: the video loads, starts or plays only wh
     assert.equal(inlineVisibility({ ...base, appState: 'inactive' }), 'covered', 'iOS over the app');
     assert.equal(inlineVisibility({ ...base, appState: 'background' }), 'hidden');
     assert.equal(inlineVisibility({ ...base, focused: false }), 'hidden', 'a pushed screen');
-    assert.equal(inlineVisibility({ ...base, fits: false }), 'hidden', 'a stage too small');
+    assert.equal(inlineVisibility({ ...base, fits: false }), 'covered', 'a stage too small pauses it (final check)');
   });
 
   it('never starts while hidden: a pending tap starts nothing (Astra F3, Neon F2)', () => {
@@ -329,9 +331,10 @@ describe('Round 2, one transport while inline: other podcast actions hand back f
     const h = harness();
     h.session.start(h.target);
     h.ready();
-    h.report(837, YT_STATE.PAUSED);
+    h.report(837, YT_STATE.PLAYING);
+    h.session.handle({ type: 'state', time: 838, state: YT_STATE.PAUSED, vid: YT_ID });
     await leaveInlineVideo();
-    assert.deepEqual(h.calls.returned, [{ audioSec: 897, play: false }], 'a paused video leaves the podcast paused');
+    assert.deepEqual(h.calls.returned, [{ audioSec: 898, play: false }], 'a paused video leaves the podcast paused');
     const playing = harness();
     playing.session.start(playing.target);
     playing.report(837, YT_STATE.PLAYING);
@@ -352,15 +355,16 @@ describe('Round 2, one transport while inline: other podcast actions hand back f
     ]) {
       assert.match(at(action), /leaveInlineVideo\(\)/, action);
     }
-    // These set the podcast's place themselves: the video stops, with no handback seek to race.
+    // These set the podcast's place themselves: the video stops, keeping its place, with no
+    // handback seek to race (final check, Neon F6, Carbon F5).
     for (const action of [
       'playEpisodeClip: async (episodeId, startMs, endMs) => {',
       'setEpisodePlayed: async (episodeId, played, options) => {',
       'playEpisode: async (episodeId, options) => {',
     ]) {
-      assert.match(at(action).split('\n')[1], /stopInlineVideo\(\);/, action);
+      assert.match(at(action).split('\n')[1], /stopInlineVideoHere\(\);/, action);
     }
-    assert.match(at('resumeAtPosition: async () => {'), /if \(handBackInlineVideo\(\)\) return;/);
+    assert.match(at('resumeAtPosition: async () => {'), /await inline\.handBack\('audio_resumed'\);/);
   });
 
   it('a native player\'s status moves nothing while YouTube plays inline; its Play hands back (Neon F6, Astra F24)', () => {
@@ -368,7 +372,7 @@ describe('Round 2, one transport while inline: other podcast actions hand back f
     const listener = store.indexOf('audioController.setStatusListener((rawStatus) => {');
     const gate = store.indexOf('const inline = currentInlineTransport();', listener);
     assert.ok(gate > listener && gate < store.indexOf('takeStartCorrection(rawStatus.generation);', listener));
-    assert.match(store.slice(gate, gate + 300), /if \(rawStatus\.isPlaying\) inline\.handBack\('audio_resumed'\)[^\n]*\n\s*return;/);
+    assert.match(store.slice(gate, gate + 400), /if \(rawStatus\.isPlaying && !inlinePauseEcho\(inline\)\) inline\.handBack\('audio_resumed'\)[\s\S]{0,120}return;/);
   });
 
   it('a handback plays only if no newer listener action came during its seek (Astra F12), and says why it could not (Carbon F10)', () => {
@@ -480,5 +484,158 @@ describe('Review F14 (agy): the artwork viewer reads well with VoiceOver', () =>
     assert.match(viewer, /accessibilityViewIsModal onAccessibilityEscape=\{onClose\}/);
     assert.match(viewer, /<Pressable style=\{StyleSheet\.absoluteFill\} onPress=\{onClose\} accessible=\{false\}/);
     assert.match(viewer, /accessibilityRole="button" accessibilityLabel="Close artwork"/);
+  });
+});
+
+/** Files the player screen reaches (its own imports, components and screens, followed). */
+function playerReachableFiles(): string[] {
+  const seen = new Set<string>();
+  const stack = [path.join(ROOT, 'src/app/player.tsx')];
+  const resolve = (from: string, spec: string) => {
+    const base = path.normalize(path.join(path.dirname(from), spec));
+    return ['', '.ts', '.tsx', '/index.ts', '/index.tsx'].map((ext) => base + ext).find((file) => fs.existsSync(file) && fs.statSync(file).isFile());
+  };
+  while (stack.length > 0) {
+    const file = stack.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const match of fs.readFileSync(file, 'utf8').matchAll(/from '(\.[^']+)'/g)) {
+      const next = resolve(file, match[1]);
+      if (next && /\/src\/(components|app)\//.test(next)) stack.push(next);
+    }
+  }
+  return [...seen];
+}
+
+describe('Final check (Neon + Carbon on dfe16bd)', () => {
+  it('Neon F1: a paused heartbeat during the uncover wait keeps the wish to play', () => {
+    const h = harness();
+    h.session.start(h.target);
+    h.ready();
+    h.report(837, YT_STATE.PLAYING);
+    h.session.setVisibility('covered');
+    h.session.handle({ type: 'state', time: 838, state: YT_STATE.PAUSED, vid: YT_ID });
+    h.session.setVisibility('visible');
+    h.report(838, YT_STATE.PAUSED);
+    h.liveTimers().find((timer) => timer.ms === UNCOVER_SETTLE_MS)!.fn();
+    assert.deepEqual(h.calls.bridge, ['play', 'pause', 'play'], 'it plays on after the cover');
+  });
+
+  it('Neon F1: the listener\'s own pause in YouTube (a state change) still wants nothing', async () => {
+    const h = harness();
+    h.session.start(h.target);
+    h.ready();
+    h.report(837, YT_STATE.PLAYING);
+    h.session.handle({ type: 'state', time: 840, state: YT_STATE.PAUSED, vid: YT_ID });
+    await leaveInlineVideo();
+    assert.equal(h.calls.returned[0].play, false);
+  });
+
+  it('Neon F2, Carbon F1: the terms are an in-app sheet of the four links and Close, never a dialog', () => {
+    const player = read('src/app/player.tsx');
+    assert.match(player, /const showYoutubeTerms = useCallback\(\(\) => setTermsSheetVisible\(true\), \[setTermsSheetVisible\]\);/);
+    assert.match(player, /visible=\{termsSheetVisible\}[\s\S]{0,400}YOUTUBE_TERMS_LINKS\.map/);
+    assert.match(player, /const sheetOpen =[^;]*\btermsSheetVisible\b/);
+  });
+
+  it('Neon F4, Carbon F3: no dialog in code the player reaches bypasses the cover', () => {
+    const raw = playerReachableFiles()
+      .filter((file) => !file.endsWith('useInlineCover.ts'))
+      .filter((file) => /\bAlert\.alert\(/.test(fs.readFileSync(file, 'utf8')))
+      .map((file) => path.relative(ROOT, file));
+    assert.deepEqual(raw, []);
+  });
+
+  it('Neon F8, Carbon F8: the poster and the notice scroll on a short stage or with large text', () => {
+    const player = read('src/app/player.tsx');
+    assert.match(
+      player,
+      /<ScrollView[^>]*contentContainerStyle=\{styles\.posterScrollContent\}[^>]*>\s*\{noticeShown \? \(\s*<YoutubeNoticeCard[\s\S]*?<VideoPosterStage[\s\S]*?\{videoLabels\}\s*<\/ScrollView>/,
+    );
+    assert.match(player, /const posterFrame = useMemo\(\(\) => posterFrameSize\(videoFrame\), \[videoFrame\]\);/);
+    assert.equal((player.match(/frame=\{posterFrame\}/g) ?? []).length, 2, 'the notice and the poster both');
+  });
+
+  it('Neon F8, Carbon F8: a stage too small for the player gives the poster and the notice the full width', () => {
+    const fits = videoFrameSize({ width: 402, height: 440 });
+    assert.equal(posterFrameSize(fits), fits, 'the poster matches the player when the player fits');
+    const largeText = videoFrameSize({ width: 402, height: 170 });
+    assert.equal(largeText?.fits, false);
+    assert.equal(posterFrameSize(largeText), null, 'never a 60-point poster');
+    assert.equal(posterFrameSize(null), null, 'not measured yet');
+  });
+
+  it('Neon F7, Carbon F9: the notice belongs to its episode, and never to a feed video', () => {
+    const player = read('src/app/player.tsx');
+    assert.match(player, /setArtworkViewerVisible\(false\);\s*setYoutubeNoticeVisible\(false\);/);
+    assert.match(player, /const noticeShown = youtubeNoticeVisible && watchVideo\.knownVideo !== 'feed' && videoStage === 'poster';/);
+    assert.match(player, /\{noticeShown \? \(\s*<YoutubeNoticeCard/);
+  });
+
+  it('Neon F6, Carbon F5: a play, the next episode, a mark or a clip keeps the video\'s place for the podcast', () => {
+    const store = read('src/store/usePineStore.ts');
+    const at = (marker: string) => store.slice(store.indexOf(marker), store.indexOf(marker) + 300);
+    for (const action of [
+      'playEpisode: async (episodeId, options) => {',
+      'playNextEpisode: async () => {',
+      'setEpisodePlayed: async (episodeId, played, options) => {',
+      'playEpisodeClip: async (episodeId, startMs, endMs) => {',
+    ]) {
+      assert.match(at(action), /stopInlineVideoHere\(\)/, action);
+    }
+    const service = read('src/engine/notes/notesService.ts');
+    for (const helper of ['async function resumeCurrentNoteEpisode', 'async function seekCurrentNoteEpisode']) {
+      assert.match(service.slice(service.indexOf(helper), service.indexOf(helper) + 500), /stopInlineVideoHere\(\)/, helper);
+    }
+  });
+
+  it('Neon F3: a playing status from before the podcast\'s pause never ends the video it made room for', () => {
+    const store = read('src/store/usePineStore.ts');
+    assert.match(store, /if \(rawStatus\.isPlaying && !inlinePauseEcho\(inline\)\) inline\.handBack\('audio_resumed'\)/);
+  });
+
+  it('Carbon F2: YouTube\'s fullscreen counts as seen; a stage too small pauses, never tears down', () => {
+    const base = { focused: true, appState: 'active', covered: false, fits: true, fullscreen: false };
+    assert.equal(inlineVisibility({ ...base, fits: false }), 'covered');
+    assert.equal(inlineVisibility({ ...base, fits: false, fullscreen: true }), 'visible');
+    assert.equal(inlineVisibility({ ...base, focused: false, fullscreen: true }), 'hidden');
+    const html = buildYoutubeEmbedHtml({ videoId: YT_ID, startSec: 0, nonce: NONCE });
+    assert.match(html, /document\.addEventListener\('fullscreenchange', onFullscreen\);/);
+    assert.deepEqual(parseInlinePlayerMessage(JSON.stringify({ type: 'fullscreen', on: true, n: NONCE }), NONCE), { type: 'fullscreen', on: true });
+    const h = harness();
+    h.session.start(h.target);
+    h.session.handle({ type: 'fullscreen', on: true });
+    assert.equal(h.session.snapshot().fullscreen, true);
+  });
+
+  it('Carbon F4: a token after a hash route, or a login padded with escaped spaces, never leaves', () => {
+    assert.equal(identifierCarriesToken('https://show.example.com/#/episodes/42?access_token=SECRET'), true);
+    assert.equal(identifierCarriesToken('&#10;https://user:secret@show.example.com/ep/42&#10;'), true);
+    assert.equal(identifierCarriesToken('https://show.example.com/#/episodes/42'), false);
+  });
+
+  it('Carbon F6: a note\'s clip or a link\'s time while the video plays uses podcast time and keeps its end', () => {
+    const store = read('src/store/usePineStore.ts');
+    const resume = store.slice(store.indexOf('resumeAtPosition: async () => {'));
+    assert.match(resume.slice(0, 400), /const inline = currentInlineTransport\(\);\s*if \(inline\) \{\s*await inline\.handBack\('audio_resumed'\);/);
+  });
+
+  it('Carbon F7: covers are live tokens, cleared when the app leaves or the player goes', () => {
+    clearInlineCovers();
+    const release = coverInlinePlayer();
+    coverInlinePlayer();
+    assert.equal(inlineCoverCount(), 2);
+    clearInlineCovers();
+    assert.equal(inlineCoverCount(), 0);
+    let changes = 0;
+    const unsubscribe = subscribeInlineCovers(() => {
+      changes += 1;
+    });
+    release();
+    unsubscribe();
+    assert.equal(inlineCoverCount(), 0, 'a release after the clear takes nothing below zero');
+    assert.equal(changes, 0, 'and changes nothing');
+    const player = read('src/app/player.tsx');
+    assert.match(player, /if \(nextState === 'background'\) clearInlineCovers\(\);/);
   });
 });

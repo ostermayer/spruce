@@ -7,7 +7,8 @@
 
 type Listener = () => void;
 
-let count = 0;
+/** The covers up now: each a token, so a clear takes all down and a late release takes none. */
+const live = new Set<symbol>();
 const listeners = new Set<Listener>();
 
 function notify(): void {
@@ -16,19 +17,26 @@ function notify(): void {
 
 /** Marks a cover as up; the returned release takes it down (once). */
 export function coverInlinePlayer(): () => void {
-  count += 1;
+  const token = Symbol('cover');
+  live.add(token);
   notify();
-  let released = false;
   return () => {
-    if (released) return;
-    released = true;
-    count -= 1;
-    notify();
+    if (live.delete(token)) notify();
   };
 }
 
 export function inlineCoverCount(): number {
-  return count;
+  return live.size;
+}
+
+/**
+ * Takes every cover down: the app went to the background (Android drops a dialog shown then
+ * without telling it) or the player went away. No video plays inline across either.
+ */
+export function clearInlineCovers(): void {
+  if (live.size === 0) return;
+  live.clear();
+  notify();
 }
 
 export function subscribeInlineCovers(listener: Listener): () => void {

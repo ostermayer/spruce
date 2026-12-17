@@ -72,19 +72,24 @@ export function videoTabStage(input: { isVideo: boolean; inlineVideoEpisodeId: s
 
 /**
  * The one gate for an inline YouTube video (YouTube's terms: it never plays unseen, and nothing
- * covers it): `visible` while the player screen is on screen, in front, with nothing over it;
- * `covered` under a sheet, a picker, the share sheet, a dialog or iOS over the app (`inactive`);
- * `hidden` when another screen is pushed over the player, the app is in the background, or the
- * stage is too small for YouTube's player (`videoFrameSize`).
+ * covers it): `visible` while the player screen is on screen, in front, with nothing over it, or
+ * YouTube's own fullscreen is on; `covered` under a sheet, a picker, the share sheet, a dialog,
+ * iOS over the app (`inactive`) or on a stage too small for YouTube's player (`videoFrameSize`);
+ * `hidden` when another screen is pushed over the player or the app is in the background.
  */
 export function inlineVisibility(input: {
   focused: boolean;
   appState: string;
   covered: boolean;
   fits: boolean;
+  /** YouTube's own fullscreen is on (`InlineVideoSnapshot.fullscreen`). */
+  fullscreen?: boolean;
 }): InlineVisibility {
-  if (!input.focused || !input.fits || input.appState === 'background') return 'hidden';
-  return input.appState === 'active' && !input.covered ? 'visible' : 'covered';
+  if (!input.focused || input.appState === 'background') return 'hidden';
+  if (input.appState !== 'active' || input.covered) return 'covered';
+  // Fullscreen is the player, seen, whatever the stage under it (Android rotates it, final
+  // check Carbon F2); a stage too small for it pauses it (a start opens YouTube instead).
+  return input.fits || input.fullscreen ? 'visible' : 'covered';
 }
 
 /** The Video tab's side padding (`styles.videoContainer`). */
@@ -113,6 +118,15 @@ export function videoFrameSize(stage: { width: number; height: number }): VideoF
   const width = Math.max(0, Math.floor(Math.min(roomAcross, (roomAbove * 16) / 9)));
   const height = Math.floor((width * 9) / 16);
   return { width, height, fits: width >= YOUTUBE_MIN_PLAYER_PT && height >= YOUTUBE_MIN_PLAYER_PT };
+}
+
+/**
+ * The poster's and the notice's frame: the player's while the player fits, so the poster becomes
+ * the video in place. On a stage too small for the player (large text, a short screen) they take
+ * the full width instead and the tab scrolls; a frame of a few points would hide their buttons.
+ */
+export function posterFrameSize(frame: VideoFrame | null): VideoFrame | null {
+  return frame?.fits ? frame : null;
 }
 
 /**

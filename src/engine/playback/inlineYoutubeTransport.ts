@@ -15,6 +15,8 @@ export interface InlineTransport {
   handBack(reason: 'audio_resumed' | 'leave'): Promise<void>;
   /** The video stops; the podcast keeps the video's place (the live marker) and is left alone. */
   stop(): void;
+  /** When this video started (the session's clock): a podcast status from before its pause is stale. */
+  startedAt(): number;
 }
 
 let activeTransport: InlineTransport | null = null;

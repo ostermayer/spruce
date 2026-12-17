@@ -526,6 +526,8 @@ export function playLibraryEpisodeAt(
 /** The current episode plays on where it is (a paused one resumes, with Resume-Back). */
 async function resumeCurrentNoteEpisode(): Promise<boolean> {
   const store = usePineStore.getState();
+  // A YouTube video playing inline stops; the podcast plays on from the video's place.
+  store.stopInlineVideoHere();
   if (!store.playback.isPlaying) await store.togglePlayPause();
   return true;
 }
@@ -543,6 +545,9 @@ async function seekCurrentNoteEpisode(
   clipEndMs: number | undefined
 ): Promise<boolean> {
   const store = usePineStore.getState();
+  // A note's time is the podcast's: a YouTube video playing inline stops first, so the seek
+  // and the clip end are podcast time (final check, Carbon F6).
+  store.stopInlineVideoHere();
   const generation = getPlaybackGeneration();
   // The seek clears any older clip end and counts itself before its first await.
   const seek = store.seekToMs(startMs);
