@@ -53,6 +53,11 @@ const WATCH_PAGE_DOMAINS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', '
 const SPOTIFY_OPEN_HOST = 'open.spotify.com';
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const HREF_ATTR_RE = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+/** A YouTube or Spotify address written without its scheme (`//open.spotify.com/embed/…`). */
+const SCHEME_RELATIVE_VIDEO_RE =
+  /(?<![:\w/])\/\/(?:www\.|m\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com|open\.spotify\.com)\/[^\s<>"'`)\]}]+/gi;
+/** A Spotify app link to an episode (`spotify:episode:<id>`). */
+const SPOTIFY_EPISODE_URI_RE = /\bspotify:episode:([A-Za-z0-9]{22})\b/g;
 const PLAIN_URL_RE = /\bhttps?:\/\/[^\s<>"'`)\]}]+/gi;
 const TRAILING_PUNCT_RE = /[.,;:!?]+$/;
 const MAX_SHOW_NOTES_SCAN_CHARS = 65_536;
@@ -74,9 +79,26 @@ export function isValidSpotifyEpisodeId(id: string | undefined | null): id is st
   return typeof id === 'string' && SPOTIFY_EPISODE_ID_RE.test(id);
 }
 
+const ESCAPED_AMPERSAND_RE = /&(?:amp|#0*38|#x0*26);/gi;
+
+/** A URL's path words, percent escapes decoded (`youtu.be/<id>` written with `%51`). */
+function pathSegments(parsed: URL): string[] {
+  return parsed.pathname
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    });
+}
+
 function parseSafeWebUrl(raw: string): URL | null {
   if (!raw || CONTROL_CHAR_RE.test(raw)) return null;
-  const cleaned = raw.trim().replace(/&amp;/gi, '&').replace(TRAILING_PUNCT_RE, '');
+  // An ampersand escaped as `&amp;`, `&#038;` or `&#x26;` (WordPress writes `&#038;`).
+  const cleaned = raw.trim().replace(ESCAPED_AMPERSAND_RE, '&').replace(TRAILING_PUNCT_RE, '');
   if (!cleaned || !/^https?:\/\//i.test(cleaned)) return null;
   try {
     const parsed = new URL(cleaned);
@@ -98,7 +120,7 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
   const parsed = parseSafeWebUrl(rawUrl);
   if (!parsed) return null;
   const host = parsed.hostname.toLowerCase();
-  const segments = parsed.pathname.split('/').filter(Boolean);
+  const segments = pathSegments(parsed);
 
   if (YOUTUBE_SHORT_HOSTS.has(host)) {
     const id = segments[0] ?? '';
@@ -159,12 +181,16 @@ export function hasNativeAlternateMedia(episode: Pick<Episode, 'alternateMediaUr
   return Boolean(parseSafeWebUrl(url)) && !isVideoWatchPageUrl(url);
 }
 
-/** Extracts and strictly validates a 22-char Spotify episode ID from `open.spotify.com/episode/<id>`. */
+/**
+ * Extracts and strictly validates a 22-char Spotify episode ID from `open.spotify.com/episode/<id>`
+ * (also `/intl-xx/episode/` and the player's `/embed/episode/`, as the server reads them).
+ */
 export function extractSpotifyEpisodeId(rawUrl: string): string | null {
   const parsed = parseSafeWebUrl(rawUrl);
   if (!parsed || parsed.hostname.toLowerCase() !== SPOTIFY_OPEN_HOST) return null;
-  const segments = parsed.pathname.split('/').filter(Boolean);
-  const idx = segments[0]?.startsWith('intl-') ? 1 : 0;
+  const segments = pathSegments(parsed);
+  let idx = segments[0]?.startsWith('intl-') ? 1 : 0;
+  if (segments[idx] === 'embed') idx += 1;
   if (segments[idx] !== 'episode') return null;
   const id = segments[idx + 1] ?? '';
   return isValidSpotifyEpisodeId(id) ? id : null;
@@ -204,20 +230,31 @@ function collectRawUrls(text: string): string[] {
   while ((m = PLAIN_URL_RE.exec(bounded)) !== null) {
     found.push({ at: m.index, url: m[0] });
   }
+  // The server reads these forms too (notes-server `findYoutubeVideoIds`, Spotify ids).
+  SCHEME_RELATIVE_VIDEO_RE.lastIndex = 0;
+  while ((m = SCHEME_RELATIVE_VIDEO_RE.exec(bounded)) !== null) {
+    found.push({ at: m.index, url: `https:${m[0]}` });
+  }
+  SPOTIFY_EPISODE_URI_RE.lastIndex = 0;
+  while ((m = SPOTIFY_EPISODE_URI_RE.exec(bounded)) !== null) {
+    found.push({ at: m.index, url: `https://open.spotify.com/episode/${m[1]}` });
+  }
   // A stable sort: an href's own address (found again as plain text) keeps its place.
   return found.sort((a, b) => a.at - b.at).map((entry) => entry.url);
+}
+
+/** A source's identity: one YouTube video (`yt:`), one Spotify episode (`sp:`) or one stream. */
+export function videoSourceKey(src: EpisodeVideoSource): string {
+  if (src.kind === 'youtube') return `yt:${src.youtubeVideoId}`;
+  if (src.kind === 'spotify') return `sp:${src.spotifyEpisodeId}`;
+  return `rss:${src.url}`;
 }
 
 function dedupeSources(sources: readonly EpisodeVideoSource[]): EpisodeVideoSource[] {
   const seen = new Set<string>();
   const out: EpisodeVideoSource[] = [];
   for (const src of sources) {
-    const key =
-      src.kind === 'youtube'
-        ? `yt:${src.youtubeVideoId}`
-        : src.kind === 'spotify'
-          ? `sp:${src.spotifyEpisodeId}`
-          : `rss:${src.url}`;
+    const key = videoSourceKey(src);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(src);
@@ -255,6 +292,62 @@ export function extractVideoLinksFromShowNotes(
   showNotesMemo.set(memoKey, { html, plain, sources: result });
   return result;
 }
+
+/** A link whose id is percent-encoded still names its video: such text skips the quick test. */
+const ESCAPED_VIDEO_LINK_RE = /(?:youtu|spotify)[^\s"'<>]*%[0-9a-f]{2}/i;
+
+const mayName = (text: string, id: string): boolean => text.includes(id) || ESCAPED_VIDEO_LINK_RE.test(text);
+
+/** The id a source key names (`yt:<id>` or `sp:<id>`). */
+const keyId = (key: string): string => key.slice(key.indexOf(':') + 1);
+
+/** Whether the episode's show notes link the source `key` names (its id alone is no link). */
+function notesNameSource(episode: EpisodeVideoSourceInput, key: string): boolean {
+  const html = episode.descriptionHtml ?? '';
+  const plain = episode.description ?? '';
+  const id = keyId(key);
+  if (!mayName(html, id) && !mayName(plain, id)) return false;
+  return extractVideoLinksFromShowNotes(html, plain).some((source) => videoSourceKey(source) === key);
+}
+
+/** Counts per sibling list: the player asks again on each render, never reading the notes twice. */
+const siblingCounts = new WeakMap<readonly EpisodeVideoSourceInput[], Map<string, number>>();
+
+/** How many of `siblings` link the source `key` in their notes, counted up to two. */
+function siblingsNaming(siblings: readonly EpisodeVideoSourceInput[], key: string): number {
+  let counts = siblingCounts.get(siblings);
+  if (!counts) {
+    counts = new Map();
+    siblingCounts.set(siblings, counts);
+  }
+  const known = counts.get(key);
+  if (known !== undefined) return known;
+  let count = 0;
+  for (const other of siblings) {
+    if (notesNameSource(other, key) && ++count >= 2) break;
+  }
+  counts.set(key, count);
+  return count;
+}
+
+/**
+ * The videos and Spotify episodes (source keys) the episode's show notes name that another
+ * episode of the feed (`siblings`) names in its notes too: the show's music video, trailer or
+ * promo, no one episode's video (Dan, 2026-12-16). The server drops them the same way within
+ * the items it reads.
+ */
+export function showNotesVideosSharedInFeed(
+  episode: EpisodeVideoSourceInput,
+  siblings: readonly EpisodeVideoSourceInput[]
+): Set<string> {
+  const shared = new Set<string>();
+  for (const source of extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description)) {
+    const key = videoSourceKey(source);
+    if (source.kind !== 'rss_video' && siblingsNaming(siblings, key) > 0) shared.add(key);
+  }
+  return shared;
+}
+
 
 function extractFromContentLinks(links?: readonly EpisodeContentLink[]): EpisodeVideoSource[] {
   if (!Array.isArray(links) || links.length === 0) return [];
@@ -305,9 +398,26 @@ function legacyAlternateSource(episode: EpisodeVideoSourceInput): EpisodeVideoSo
  *    (2, 3 and 5 only when they name one video, never a playlist: `isYoutubePlaylistUrl`)
  * 4. `podcast:contentLink` YouTube / Spotify links (and pages other media sources named)
  * 5. A watch-page alternate a 1.0.3 parse stored (`legacyAlternateSource`)
- * 6. Show notes YouTube / Spotify links, which may name other episodes
+ * 6. Show notes YouTube / Spotify links, which may name other episodes; never a video or
+ *    Spotify episode the feed's other episodes name in their notes too (`sharedNotesSources`)
  */
-export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
+export function findEpisodeVideoSources(
+  episode: EpisodeVideoSourceInput,
+  options: { sharedNotesSources?: ReadonlySet<string> } = {}
+): EpisodeVideoSource[] {
+  const out = declaredVideoSources(episode);
+  const shared = options.sharedNotesSources;
+  const notes = extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description);
+  out.push(...notes.filter((source) => !shared?.has(videoSourceKey(source))));
+  return dedupeSources(out);
+}
+
+/**
+ * The sources the feed declares for the episode (1-5 of `findEpisodeVideoSources`): its own
+ * stream, alternates, item link, content links, a 1.0.3 alternate. Not show notes, which may
+ * name other episodes.
+ */
+export function declaredVideoSources(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
   const out: EpisodeVideoSource[] = [];
   const own = feedVideoSource(episode);
   if (own) out.push(own);
@@ -319,8 +429,7 @@ export function findEpisodeVideoSources(episode: EpisodeVideoSourceInput): Episo
   out.push(...extractFromContentLinks(links.filter((link) => !link.alternate)));
   const legacy = legacyAlternateSource(episode);
   if (legacy) out.push(legacy);
-  out.push(...extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description));
-  return dedupeSources(out);
+  return out;
 }
 
 /**

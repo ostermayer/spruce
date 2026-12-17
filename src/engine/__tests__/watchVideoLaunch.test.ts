@@ -9,6 +9,8 @@ import { nudgeVideoLaunchTiming } from '../playback/videoTimeMap';
 import {
   createLaunchClaims,
   FINDING_VIDEO_NOTICE,
+  NO_VIDEO_NOTICE,
+  VIDEO_NOT_READY_NOTICE,
   openExternalVideo,
   PendingExternalLaunch,
   runWatchVideoTap,
@@ -18,7 +20,10 @@ import {
 } from '../playback/watchVideoLaunch';
 
 const YT_ID = 'dQw4w9WgXcQ';
+const YT_ID_2 = 'abc123XYZ_-';
 const youtube = youtubeVideoSource(YT_ID)!;
+/** The video the menu already knows: a Spotify link, or a video the server named before. */
+const knownVideo = youtubeVideoSource(YT_ID_2)!;
 const request: VideoAlignRequest = { episodeKey: 'a'.repeat(64), feedUrl: 'https://f.example.com/rss', guid: 'g' };
 
 function deferred<T>() {
@@ -80,7 +85,7 @@ function harness(startEpisodeId = 'A') {
 }
 
 const discoverTap = (episodeId = 'A'): WatchVideoTap => ({
-  plan: { kind: 'discover', fallback: null },
+  plan: { kind: 'discover', fallback: knownVideo },
   request,
   episodeId,
   podcastId: 'pod',
@@ -160,20 +165,30 @@ describe('Watch Video launch: a waiting tap never touches a newer episode', () =
     assert.equal(h.calls.scheduled.length, 0, 'the notice is cancelled once the answer is in');
   });
 
-  it('says why nothing opened only while the tap holds', async () => {
+  it('opens the video the menu knew when the server names none now, only while the tap holds', async () => {
     const retry: VideoLookupAnswer = { offsets: [], youtubeChapters: [], retryLater: true };
     const h = harness();
     const run = runWatchVideoTap(discoverTap(), h.depsFor('A'));
     h.lookupAnswer.resolve(retry);
     await run;
-    assert.deepEqual(h.calls.notices, ['retry']);
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID_2}?t=397`]);
+    assert.deepEqual(h.calls.notices, [], 'no "Still Looking"');
 
     const moved = harness();
     const stale = runWatchVideoTap(discoverTap(), moved.depsFor('A'));
     moved.store.current = 'B';
     moved.lookupAnswer.resolve(retry);
     await stale;
-    assert.deepEqual(moved.calls.notices, [], 'no alert about A over B');
+    assert.deepEqual([moved.calls.opened, moved.calls.notices], [[], []], 'nothing about A over B');
+  });
+
+  it('never opens a video the feed\'s notes share, though the server names it', async () => {
+    const h = harness();
+    const tap = { ...discoverTap(), plan: { kind: 'discover' as const, fallback: knownVideo, excludedVideoIds: [YT_ID] } };
+    const run = runWatchVideoTap(tap, h.depsFor('A'));
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID_2}?t=397`]);
   });
 
   it('checks the claim again after the stored offsets load, right before the pause', async () => {
@@ -320,7 +335,10 @@ describe('Watch Video round 4: the player\'s own plan while its feed video plays
       },
     };
     const plan = planEpisodeWatchVideo({ episode, isVideo: true, canAskServer: true });
+    // The feed player owns the stage, even on a device that can play YouTube inline.
+    deps.openInline = async () => assert.fail('cannot put YouTube behind a feed video');
     await runWatchVideoTap({ plan, request, episodeId: 'A', podcastId: 'pod', chapters: [] }, deps);
+    assert.equal(h.calls.paused, 1);
     assert.equal(lookups, 0);
     assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID}?t=397`]);
   });
@@ -328,5 +346,144 @@ describe('Watch Video round 4: the player\'s own plan while its feed video plays
   it('offers the feed\'s video while the audio plays', () => {
     assert.equal(planEpisodeWatchVideo({ episode, isVideo: false, canAskServer: true }).kind, 'rss_video');
     assert.equal(planEpisodeWatchVideo({ episode: undefined, isVideo: false, canAskServer: false }).kind, 'none');
+  });
+});
+
+describe('Watch Video launch: YouTube plays inline in the player (inline YouTube)', () => {
+  const inlineDeps = (h: ReturnType<typeof harness>, started: unknown[], accept = true): WatchVideoLaunchDeps => ({
+    ...h.depsFor('A'),
+    openInline: async (launch) => {
+      started.push(launch);
+      return accept;
+    },
+  });
+
+  it('plays a YouTube video inline from the mapped second; nothing opens outside', async () => {
+    const h = harness();
+    const started: unknown[] = [];
+    const run = runWatchVideoTap(discoverTap(), inlineDeps(h, started));
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.deepEqual(started, [
+      {
+        episodeId: 'A',
+        podcastId: 'pod',
+        source: youtube,
+        timing: { chapterOffsets: [], nudgeSec: 0, savesShowOffset: true },
+        audioPositionSec: 400,
+      },
+    ]);
+    assert.deepEqual([h.calls.opened, h.calls.paused], [[], 0], 'the inline session pauses the podcast itself');
+  });
+
+  it('opens YouTube at the time when the player cannot play it inline', async () => {
+    const h = harness();
+    const run = runWatchVideoTap(discoverTap(), inlineDeps(h, [], false));
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID}?t=397`]);
+  });
+
+  it('never plays a Spotify link inline, nor anything once the tap lost its claim', async () => {
+    const spotify: EpisodeVideoSource = { kind: 'spotify', url: 'https://open.spotify.com/episode/4rOoJ6Egrf8K2IrywzwOMk', spotifyEpisodeId: '4rOoJ6Egrf8K2IrywzwOMk' };
+    const h = harness();
+    const started: unknown[] = [];
+    await runWatchVideoTap({ ...discoverTap(), plan: { kind: 'open', source: spotify } }, inlineDeps(h, started));
+    assert.deepEqual(started, []);
+    assert.equal(h.calls.opened.length, 1);
+
+    const moved = harness();
+    const late: unknown[] = [];
+    const run = runWatchVideoTap(discoverTap(), inlineDeps(moved, late));
+    moved.store.current = 'B';
+    moved.lookupAnswer.resolve(found);
+    await run;
+    assert.deepEqual(late, []);
+  });
+});
+
+describe('Watch Video launch: review of fix/video-notes (2026-12-16)', () => {
+  const miss: VideoLookupAnswer = { offsets: [], youtubeChapters: [], retryLater: false };
+  const serverOnly = (): WatchVideoTap => ({
+    ...discoverTap(),
+    plan: { kind: 'discover', fallback: knownVideo, fallbackFromServer: true },
+  });
+
+  it('Astra F13: a definite miss opens no video only the server named before', async () => {
+    const h = harness();
+    const run = runWatchVideoTap(serverOnly(), h.depsFor('A'));
+    h.lookupAnswer.resolve(miss);
+    await run;
+    assert.equal(h.calls.paused, 0);
+    assert.deepEqual(h.calls.opened, []);
+    assert.deepEqual(h.calls.hud, [NO_VIDEO_NOTICE]);
+  });
+
+  it('says why nothing opened only while the tap holds', async () => {
+    for (const current of ['A', 'B']) {
+      const h = harness();
+      const run = runWatchVideoTap(serverOnly(), h.depsFor('A'));
+      h.store.current = current;
+      h.lookupAnswer.resolve(miss);
+      await run;
+      assert.deepEqual(h.calls.hud, current === 'A' ? [NO_VIDEO_NOTICE] : []);
+      assert.deepEqual(h.calls.notices, []);
+    }
+  });
+
+  it('Astra F13: an answer still pending opens the video the server named, unaligned', async () => {
+    const h = harness();
+    const run = runWatchVideoTap(serverOnly(), h.depsFor('A'));
+    h.lookupAnswer.resolve({ ...miss, retryLater: true });
+    await run;
+    assert.deepEqual(h.calls.opened, [`https://youtu.be/${YT_ID_2}?t=397`]);
+  });
+
+  it('Astra F13: a found video the plan excludes opens nothing where only the server named one', async () => {
+    const h = harness();
+    const tap: WatchVideoTap = { ...serverOnly(), plan: { kind: 'discover', fallback: knownVideo, fallbackFromServer: true, excludedVideoIds: [YT_ID] } };
+    const run = runWatchVideoTap(tap, h.depsFor('A'));
+    h.lookupAnswer.resolve(found);
+    await run;
+    assert.deepEqual(h.calls.opened, []);
+  });
+
+  it('GLM F1, Astra F5: a proposal the server refused as shared opens nothing', async () => {
+    const h = harness();
+    const tap: WatchVideoTap = { ...discoverTap(), plan: { kind: 'youtube', source: youtube } };
+    const run = runWatchVideoTap(tap, h.depsFor('A'));
+    h.lookupAnswer.resolve({ ...miss, shared: true });
+    await run;
+    assert.equal(h.calls.paused, 0);
+    assert.deepEqual(h.calls.opened, []);
+    assert.deepEqual(h.calls.hud, [NO_VIDEO_NOTICE]);
+  });
+});
+
+describe('Watch Video launch: round 2 review (Astra F14)', () => {
+  const pending: VideoLookupAnswer = { offsets: [], youtubeChapters: [], retryLater: true, pending: true };
+
+  it('a video only the notes name waits while the server, still working, has not named it', async () => {
+    const h = harness();
+    const tap: WatchVideoTap = { ...discoverTap(), plan: { kind: 'youtube', source: youtube, fromNotes: true } };
+    const run = runWatchVideoTap(tap, h.depsFor('A'));
+    h.lookupAnswer.resolve(pending);
+    await run;
+    assert.deepEqual([h.calls.paused, h.calls.opened, h.calls.hud], [0, [], [VIDEO_NOT_READY_NOTICE]]);
+  });
+
+  it('opens it when the server named it, when the request failed, or when the feed declares it', async () => {
+    const cases: [WatchVideoPlan, VideoLookupAnswer][] = [
+      [{ kind: 'youtube', source: youtube, fromNotes: true }, { ...pending, videoId: YT_ID }],
+      [{ kind: 'youtube', source: youtube, fromNotes: true }, { offsets: [], youtubeChapters: [], retryLater: true }],
+      [{ kind: 'youtube', source: youtube }, pending],
+    ];
+    for (const [plan, answer] of cases) {
+      const h = harness();
+      const run = runWatchVideoTap({ ...discoverTap(), plan }, h.depsFor('A'));
+      h.lookupAnswer.resolve(answer);
+      await run;
+      assert.equal(h.calls.opened.length, 1, JSON.stringify(answer));
+    }
   });
 });

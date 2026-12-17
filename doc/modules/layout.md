@@ -52,7 +52,7 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | `DismissUndoHud` | `left` / `right` include the insets |
 | Bottom sheets | The sheet's background spans the window; its content is padded |
 | Player (`fullScreenModal`) | `SafeAreaView edges={['bottom', 'left', 'right']}`; top bar from `fullScreenTopPadding` with `useVerticalBarEdgeIOS()` from `expo-status-bar` |
-| Player Artwork tab | `playerArtworkSize(stageWidth, stageHeight, captionHeight)` (`playbackDisplay.ts`): the preferred size (262 pt on a phone, 80% of the shorter side on a tablet), shrunk to the room above the measured pills and hint on a short stage (iPhone Duo's outer display, iPhone SE) and to the width inside the stage's side padding on a narrow one (`ARTWORK_STAGE_PADDING_X`, 22 pt, shared with `styles.artworkStage`), never below 120 pt. The stage clips (`overflow: 'hidden'`), so it never paints over the tab strip. Wherever the stage has room the size is exactly as before. |
+| Player Video tab | The player has no Artwork tab since ADR-048 (the top-right artwork opens the full artwork). The poster (`VideoPosterStage`) and the inline YouTube player (`InlineYoutubeStage`) are 16:9 across the tab's width and at least 200 pt tall (YouTube's minimum player size), centered in the tab (`styles.videoContainer`); the feed's video keeps `VideoPodcastStage`'s own layout. |
 | Player speed sheet | Preset cells are a third of the row each, with half a gap of padding and a negative grid margin, so the chips line up with the slider and cards at any width |
 | Podcasts tab welcome (no shows) | `READABLE_COLUMN` on the logo, text and buttons |
 | `SwipeToDeleteRow` | Measures the row with `onLayout`; the window width stands in until the first layout |

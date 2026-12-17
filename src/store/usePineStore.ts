@@ -76,6 +76,8 @@ import {
 } from '../engine/notes/notesService';
 import { PodcastIndexCredentials } from '../engine/discovery/podcastIndexClient';
 import {
+  askFeedListings,
+  searchDirectoryFeedUrls,
   getEnvPodcastIndexCredentials,
   isPrivateFeedUrl,
   lookupFreshPodcastArtwork,
@@ -85,6 +87,10 @@ import {
   V4V_NEGATIVE_CACHE_TTL_MS,
 } from '../engine/discovery/directoryService';
 import { DirectoryShowIdentity } from '../engine/discovery/showIdentity';
+import { createFeedListingService } from '../engine/discovery/feedListingService';
+import type { ListingShow } from '../engine/discovery/feedListing';
+import { onListedFeedsChange } from '../engine/discovery/listedFeeds';
+
 import {
   exceedsStoredIdentityLimit,
   MAX_STORED_IDENTITIES,
@@ -177,6 +183,12 @@ import {
 } from '../engine/playback/showContinuation';
 import { buildShowQueueIds } from '../engine/playback/showQueue';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
+import {
+  currentInlineTransport,
+  InlineTransport,
+  leaveInlineVideo,
+  stopInlineVideo,
+} from '../engine/playback/inlineYoutube';
 import { planPlaylistStart } from '../engine/playback/playlistQueue';
 import { NextEpisodeInput, upNextQueue } from '../engine/playback/queueSelection';
 import {
@@ -377,6 +389,9 @@ import {
   stableId,
 } from '../engine/utils/formatters';
 
+// How long a new show waits for its listing answer before its first downloads (ADR-047).
+const FEED_LISTING_SUBSCRIBE_WAIT_MS = 4_000;
+
 export const IMPORTED_MEDIA_PODCAST_ID = 'pod_imported_local_media';
 /** Names no feed: logs stay free of the listener's library. */
 const MEMBERSHIP_NOT_RESTORED_LOG =
@@ -439,6 +454,8 @@ export interface PineStoreState {
    * Add tab still reads "Added" for a row under another feed URL. Device-only.
    */
   directoryIdentities: Record<string, DirectoryShowIdentity>;
+  /** Bumped when the listed feed addresses change (ADR-047): screens that read feed privacy re-read it. */
+  listedFeedsEpoch: number;
 
   // Dedicated high-frequency progress maps so downloads NEVER clone the episodes array
   downloadProgressById: Record<string, number>;
@@ -479,6 +496,15 @@ export interface PineStoreState {
        * or before it (`anchoredSubscribeTimes`); membership stays at the subscribe time.
        */
       backlogAnchor?: number;
+      /**
+       * A backup's or a peer's saved login for the show, set before anything reads its privacy:
+       * a feed whose login is still being restored is never classified as public (ADR-047).
+       */
+      restoredLogin?: { username?: string; hasPassword?: boolean };
+      /** The directory row the show was added from: evidence its exact address is listed (ADR-047). */
+      directoryIdentity?: DirectoryShowIdentity;
+      /** A bulk add: its listing questions are asked once for the batch, by the caller (ADR-047). */
+      deferListing?: boolean;
     }
   ) => Promise<Podcast>;
   unsubscribeFromPodcast: (
@@ -493,6 +519,8 @@ export interface PineStoreState {
    * Add tab calls it before matching rows, so a failed read never offers a duplicate.
    */
   ensureDirectoryIdentitiesLoaded: () => Promise<boolean>;
+  /** Asks the server, by hash, about every due token-shaped library feed (ADR-047). */
+  refreshFeedListings: () => void;
   refreshPodcast: (
     podcastId: string,
     force?: boolean,
@@ -690,6 +718,17 @@ export interface PineStoreState {
   /** Plays the paused current episode exactly where it is: a note's or link's time, no Resume-Back. */
   resumeAtPosition: () => Promise<void>;
   pausePlayback: () => void;
+  /**
+   * While YouTube plays inline, the paused podcast's place follows the video (its mapped time):
+   * the live marker skips, chapter jumps and saves read, and the shown position.
+   */
+  showInlineVideoPosition: (episodeId: string, positionMs: number) => void;
+  /**
+   * Stops a YouTube video playing inline before an action that sets the podcast's place itself
+   * (a play, the next episode, a mark, a clip, a note): the episode keeps the video's place,
+   * saved, and the paused podcast moves there, with no handback seek to race the action's own.
+   */
+  stopInlineVideoHere: () => void;
   seekToMs: (positionMs: number) => Promise<void>;
   skipForward: () => Promise<void>;
   skipBackward: () => Promise<void>;
@@ -973,6 +1012,22 @@ let smartSpeedSavedDirty = false;
 let activePlaybackGen = 0;
 let latestPlaybackEpisodeId: string | null = null;
 let latestPlaybackPosMs = 0;
+/** How often a YouTube video playing inline saves the podcast's place (`showInlineVideoPosition`). */
+const INLINE_PROGRESS_SAVE_MS = 10_000;
+let lastInlineCommitAt = 0;
+/**
+ * A video started inline pauses the podcast, and a playing status already on its way reads as
+ * the listener's play: until a paused status lands, or this long, it is that echo (final check,
+ * Neon F3), never a play that hands the video back.
+ */
+const INLINE_PAUSE_ECHO_MS = 2_000;
+/** The inline start (`InlineTransport.startedAt`) whose pause a status confirmed. */
+let inlinePauseSeenFor = -1;
+
+function inlinePauseEcho(inline: InlineTransport): boolean {
+  const startedAt = inline.startedAt();
+  return inlinePauseSeenFor !== startedAt && Date.now() - startedAt < INLINE_PAUSE_ECHO_MS;
+}
 /** A completion's saved end for the live load: no position write of that load undercuts it. */
 let savedEndHold: SavedEndHold | null = null;
 /**
@@ -2458,6 +2513,40 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (!resubscribed()) await dropPendingStatesForFeed(podcast.feedUrl);
   };
 
+  // The feed addresses Podcast Index lists (ADR-047): saved answers go into the privacy rule at
+  // launch, before any episode key is made; every token-shaped library feed is asked about by hash
+  // when due. A change bumps `listedFeedsEpoch`, so screens that read the rule update.
+  const feedListings = createFeedListingService({
+    load: () => PineDatabase.loadFeedListings(),
+    save: (listings) => PineDatabase.saveFeedListings(listings),
+    ask: (hashes) => askFeedListings(hashes),
+    search: (title) => searchDirectoryFeedUrls(title),
+    now: () => Date.now(),
+  });
+  onListedFeedsChange(() => {
+    set((s) => ({ listedFeedsEpoch: s.listedFeedsEpoch + 1 }));
+    // A show that turned public while it plays gets its free ad lookup and ask now (review: Astra F17).
+    syncSmartSkipPlaybackState();
+  });
+  /** Asks about the library's due candidates in the background (launch, foreground, network back, refreshes). */
+  const refreshFeedListings = () => {
+    feedListings.refresh(get().podcasts, get().directoryIdentities, { wholeLibrary: true }).catch(() => {});
+  };
+  /**
+   * New shows' listings decide their keys, so they are asked about (in one batch) before their
+   * first downloads, ad asks and backfills; past FEED_LISTING_SUBSCRIBE_WAIT_MS those go on
+   * under the shape rule.
+   */
+  const waitForFeedListings = (podcasts: readonly ListingShow[]) =>
+    Promise.race([
+      feedListings.refresh(podcasts, get().directoryIdentities).catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, FEED_LISTING_SUBSCRIBE_WAIT_MS)),
+    ]);
+  /** A directory row's identity for a show just added, in memory at once (saved by `rememberDirectoryIdentity`). */
+  const noteDirectoryIdentity = (podcastId: string, identity: DirectoryShowIdentity) => {
+    set((s) => ({ directoryIdentities: { ...s.directoryIdentities, [podcastId]: identity } }));
+  };
+
   // False until the saved identities were read. A map saved before that would hold only this
   // session's entries and erase every saved one, so nothing is saved until a read succeeds.
   let directoryIdentitiesLoaded = false;
@@ -2629,6 +2718,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           : p
       ),
     }));
+    // The new address has its own listing answer (review: Carbon F9).
+    refreshFeedListings();
     await PineDatabase.patchPodcastFeedUrl(podcastId, newFeedUrl);
     forgetOldFeedAddress(podcastId, podcast.feedUrl);
     await movePendingStates(podcast.feedUrl, newFeedUrl);
@@ -2681,11 +2772,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return get().podcasts.find((p) => normalizeFeedUrl(p.feedUrl) === norm);
   };
 
-  const subscribeFromPeer = async (sub: PearMergeResult['feedsToSubscribe'][number]) => {
+  /** A peer's new show, its saved login set first; returns its id, or null when it could not be added. */
+  const subscribeFromPeer = async (sub: PearMergeResult['feedsToSubscribe'][number]): Promise<string | null> => {
     try {
       const pod = await get().subscribeToFeed(sub.feedUrl, undefined, {
         suppressSyncDelta: true,
         remoteSubscribedAt: sub.subscribedAt || undefined,
+        restoredLogin: { username: sub.settings?.username, hasPassword: sub.settings?.hasPassword },
+        // Asked once for the whole merge, before any of these shows downloads (ADR-047).
+        skipAutoDownload: true,
+        deferListing: true,
       });
       // Revision 0: the peer never edited these, so its defaults must not replace ours.
       if (sub.settings && sub.updatedAt > 0) {
@@ -2694,8 +2790,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           remoteUpdatedAt: sub.updatedAt,
         });
       }
+      return pod.id;
     } catch {
       // Offline or feed unreachable right now
+      return null;
     }
   };
 
@@ -2749,7 +2847,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     );
 
   const applyMergedSubscriptions = async (merged: PearMergeResult, local: PearSyncSnapshot) => {
-    for (const sub of merged.feedsToSubscribe) await subscribeFromPeer(sub);
+    const fromPeer: string[] = [];
+    for (const sub of merged.feedsToSubscribe) {
+      const id = await subscribeFromPeer(sub);
+      if (id) fromPeer.push(id);
+    }
+    if (fromPeer.length > 0) {
+      await waitForFeedListings(get().podcasts.filter((p) => fromPeer.includes(p.id)));
+      for (const id of fromPeer) startInitialSubscribeDownloads(id);
+    }
     for (const gone of merged.feedsToUnsubscribe) {
       const pod = findPodcastByFeedUrl(gone.feedUrl);
       if (!pod || pod.isImportedMedia) continue;
@@ -4002,6 +4108,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // A play from the lock screen, a headset, CarPlay or Android Auto plays it again (round 17).
     releaseGPodderMark(ep.id);
     stickyPlaybackError = false;
+    // While YouTube plays inline, the handback seeks the podcast to the video's time: no
+    // Resume-Back or switch to a local file races it.
+    if (currentInlineTransport()) {
+      pausedAtMs = null;
+      return;
+    }
     const target = resolveResumeBackTargetMs({
       pausedAtMs,
       nowMs: Date.now(),
@@ -4093,6 +4205,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       !state.playback.currentEpisodeId ||
       rawStatus.episodeId !== state.playback.currentEpisodeId
     ) {
+      return;
+    }
+    // YouTube inline: a native status moves nothing (no Smart Skip, Skip Outro); a Play hands back.
+    const inline = currentInlineTransport();
+    if (inline) {
+      if (rawStatus.isPlaying && !inlinePauseEcho(inline)) inline.handBack('audio_resumed').catch(() => {});
+      else if (!rawStatus.isPlaying) inlinePauseSeenFor = inline.startedAt();
       return;
     }
     if (rawStatus.isLoaded) loadedGen = rawStatus.generation;
@@ -4770,6 +4889,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} },
     logs: [],
     directoryIdentities: {},
+    listedFeedsEpoch: 0,
     downloadProgressById: {},
     downloadMetricsById: {},
     silentStreamCacheById: {},
@@ -4839,6 +4959,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               .getState()
               .pollPendingJobs({ silent: true })
               .catch(() => {});
+            refreshFeedListings();
           }
           if (get().settings.wifiOnlyStreaming && isNetworkDefinitelyCellular(netState)) {
             pauseActiveStreamForWifiPolicy(
@@ -4852,6 +4973,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         if (uiStartupMaintenanceRan) return;
         uiStartupMaintenanceRan = true;
         ensureNetworkSubscription();
+        // A launch the OS began in the background asked nothing on screen's behalf yet.
+        refreshFeedListings();
 
         // Defer non-blocking startup maintenance after first paint!
         setTimeout(() => {
@@ -4959,6 +5082,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       initInFlightPromise = (async () => {
         try {
           const data = await PineDatabase.loadAll();
+          // Before any episode key is made: a listed feed's episodes are keyed as public.
+          await feedListings.load();
           await loadPendingEpisodeStates();
           // A failed read is tried again before the first write (the keeper never writes unmerged).
           await archiveProgress.load();
@@ -5087,6 +5212,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           if (directoryIdentitiesLoaded || storedIdentities.loaded) {
             installSavedIdentities(directoryIdentitiesLoaded ? {} : storedIdentities.saved, installedPodcastIds());
           }
+          // In the background the feed refresh asks, after its Wi-Fi rule (review: Carbon F9).
+          if (!headless) refreshFeedListings();
 
           syncAppIconBadge();
 
@@ -5336,8 +5463,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         podcast.settings = {
           ...podcast.settings,
           priority: DEFAULT_PRIORITY_VALUE,
-          username,
-          hasPassword: Boolean(password),
+          username: username ?? options?.restoredLogin?.username,
+          hasPassword: Boolean(password) || Boolean(options?.restoredLogin?.hasPassword),
         };
 
         if (password) {
@@ -5392,6 +5519,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           `Subscribed to "${podcast.title}" (${episodes.length} episodes).`
         );
 
+        if (options?.directoryIdentity) noteDirectoryIdentity(podcast.id, options.directoryIdentity);
+        if (!options?.deferListing) await waitForFeedListings([podcast]);
         if (!options?.skipAutoDownload) startInitialSubscribeDownloads(podcast.id);
 
         schedulePearSnapshotPush();
@@ -5477,12 +5606,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (await ensureDirectoryIdentitiesLoaded()) await saveDirectoryIdentities();
     },
 
+    refreshFeedListings,
+
     ensureDirectoryIdentitiesLoaded,
 
     refreshPodcast: async (podcastId, force = false, options) => {
       const headless = Boolean(options?.headless);
       const existingJob = inFlightRefreshByPodcast.get(podcastId);
       if (existingJob) return existingJob;
+      // A show refreshed by hand asks due and failed listing answers again (review: Astra F16).
+      if (force && !headless) refreshFeedListings();
 
       const podcastAtStart = get().podcasts.find((p) => p.id === podcastId);
       if (!podcastAtStart || podcastAtStart.isImportedMedia) return { newCount: 0 };
@@ -5941,6 +6074,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             return { updatedShows: 0, newEpisodes: 0 };
           }
         }
+        // Due and failed listing answers are asked again with every refresh (ADR-047).
+        refreshFeedListings();
         const due = selectDuePodcasts(get().podcasts, settings.autoRefreshIntervalMinutes);
         for (let i = 0; i < due.length; i += 6) {
           const batch = due.slice(i, i + 6);
@@ -5967,6 +6102,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       set({ isRefreshingAll: true });
       let updatedShows = 0;
       let newEpisodes = 0;
+      // A pull to refresh asks due and failed listing answers again (review: Astra F16).
+      refreshFeedListings();
 
       try {
         const targets = podcasts.filter((p) => !p.isImportedMedia);
@@ -6433,6 +6570,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     setEpisodePlayed: async (episodeId, played, options) => {
+      if (get().playback.currentEpisodeId === episodeId) get().stopInlineVideoHere(); // keeps its place
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep) return [];
       // A stream's state is saved after the seek below: not if the recovery key changed meanwhile.
@@ -7824,6 +7962,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playEpisode: async (episodeId, options) => {
+      get().stopInlineVideoHere(); // the outgoing episode keeps the inline video's place
       const state = get();
       const episode = state.episodes.find((e) => e.id === episodeId);
       // Gone from the library: no request is claimed, so nothing in flight is cancelled.
@@ -8246,6 +8385,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playEpisodeClip: async (episodeId, startMs, endMs) => {
+      get().stopInlineVideoHere(); // A clip is the podcast's: an inline video stops.
       const safeStart = Math.max(0, Math.round(startMs));
       const safeEnd = Math.max(safeStart + 1000, Math.round(endMs));
       const state = get();
@@ -8434,6 +8574,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     removeFromQueue: (episodeId) => editQueue({ kind: 'remove', episodeId }),
 
     togglePlayPause: async () => {
+      // A YouTube video playing inline in the player takes the player's controls (inlineYoutube.ts).
+      const inline = currentInlineTransport();
+      if (inline) {
+        inline.togglePlay();
+        return;
+      }
       const state = get();
       const epId = state.playback.currentEpisodeId;
       if (!epId) return;
@@ -8550,7 +8696,38 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     },
 
+    stopInlineVideoHere: () => {
+      if (!currentInlineTransport()) return;
+      stopInlineVideo();
+      const pb = get().playback;
+      if (!pb.currentEpisodeId) return;
+      const live = getLivePlaybackPosition(pb);
+      commitCurrentPositionToEpisodesList(pb.currentEpisodeId, live.positionMs, live.durationMs);
+      if (latestPlaybackEpisodeId === pb.currentEpisodeId) seekPlayer(live.positionMs).catch(() => {});
+    },
+
+    showInlineVideoPosition: (episodeId, positionMs) => {
+      const pb = get().playback;
+      if (pb.isPlaying || pb.currentEpisodeId !== episodeId || !Number.isFinite(positionMs)) return;
+      const clamped = Math.max(0, positionMs);
+      if (latestPlaybackEpisodeId === episodeId) moveLiveMarker(clamped);
+      set((s) => ({ playback: { ...s.playback, positionMs: clamped } }));
+      // Watched progress is saved as it goes, as a playing podcast's is, so a crash or a swipe
+      // from the app switcher keeps it.
+      const now = Date.now();
+      if (now - lastInlineCommitAt >= INLINE_PROGRESS_SAVE_MS) {
+        lastInlineCommitAt = now;
+        commitCurrentPositionToEpisodesList(episodeId, clamped, pb.durationMs);
+      }
+    },
+
     resumeAtPosition: async () => {
+      // A link's or a note's time while YouTube plays inline: the podcast takes over there.
+      const inline = currentInlineTransport();
+      if (inline) {
+        await inline.handBack('audio_resumed');
+        return;
+      }
       const { playback } = get();
       if (wantsPlayback(playback)) return;
       // Resume-Back reads the pause time as the resume starts: with none, the time stays exact.
@@ -8559,6 +8736,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     pausePlayback: () => {
+      const inline = currentInlineTransport();
+      if (inline) {
+        inline.pause();
+        return;
+      }
       supersedePendingPlays();
       noteListenerAction();
       clipOpSeq++;
@@ -8596,7 +8778,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     },
 
-    seekToMs: (positionMs) => seekCurrentTo(positionMs, false),
+    seekToMs: (positionMs) => {
+      const inline = currentInlineTransport();
+      if (inline) {
+        inline.seekToAudioMs(positionMs);
+        return Promise.resolve();
+      }
+      return seekCurrentTo(positionMs, false);
+    },
 
     skipForward: async () => {
       const state = get();
@@ -8664,6 +8853,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     playNextEpisode: async () => {
+      get().stopInlineVideoHere(); // the next episode, or none: an inline video stops either way
       const state = get();
       const currentId = state.playback.currentEpisodeId;
       const current = currentId ? state.episodes.find((e) => e.id === currentId) : undefined;
@@ -8718,6 +8908,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     setPlaybackSpeed: async (rate, saveToCurrentPodcast = false) => {
+      // A speed is the podcast's (YouTube's player has its own): an inline video hands back first.
+      await leaveInlineVideo();
       const ep = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
       const mediaType: MediaType = get().playback.activeMediaType;
       const clamped = clampSpeedForMediaType(rate, mediaType);
@@ -8752,6 +8944,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     cyclePlaybackSpeed: async () => {
+      await leaveInlineVideo();
       const { settings, playback, episodes } = get();
       const ep = episodes.find((e) => e.id === playback.currentEpisodeId);
       const basePresets =
@@ -8957,6 +9150,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     setSleepTimer: (mode) => {
       // A timer set while an episode ends wins over its auto-advance.
       if (mode.type !== 'off') noteListenerAction();
+      // A sleep timer counts the podcast: a YouTube video playing inline hands back first.
+      leaveInlineVideo().catch(() => {});
       audioController.restoreBaseVolume();
       chapterSleepArmed = false;
       lastChapterIdxForSleep = -1;
@@ -9015,6 +9210,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     switchCurrentEpisodeMediaVariant: async (expectedEpisodeId) => {
+      // A stale feed control cannot replace the podcast under an inline video.
+      if (currentInlineTransport()) return null;
       const state = get();
       const epId = state.playback.currentEpisodeId;
       if (!epId || (expectedEpisodeId !== undefined && epId !== expectedEpisodeId)) return null;
@@ -9306,6 +9503,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                     skipAutoDownload: true,
                     remoteSubscribedAt: anchors.remoteSubscribedAt,
                     remotePeerSubscribedAt: anchors.remotePeerSubscribedAt,
+                    restoredLogin: { username: mergedSettings.username, hasPassword: mergedSettings.hasPassword },
+                    deferListing: true,
                   });
                   if (!existingPod) newlySubscribedIds.add(subscribed.id);
                   await get().updatePodcastSettings(subscribed.id, mergedSettings, undefined, {
@@ -9373,6 +9572,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
         commitRefreshedQueue();
         // A played episode is not downloaded, and one in progress counts as listened to.
+        // One batch of listing questions before any restored show downloads (ADR-047).
+        await waitForFeedListings(get().podcasts.filter((p) => newlySubscribedIds.has(p.id)));
         for (const podcastId of newlySubscribedIds) startInitialSubscribeDownloads(podcastId);
 
         // Stamp lastRestoredAt on all restored categories
@@ -9800,6 +10001,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           // Skip auto-downloading on bulk OPML import so importing dozens of shows never floods storage.
           await get().subscribeToFeed(entry.xmlUrl, undefined, {
             skipAutoDownload: true,
+            // Asked once for the whole import (review: Astra F18).
+            deferListing: true,
           });
           existingUrls.add(norm);
           imported++;
@@ -9814,6 +10017,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         'OPML',
         `OPML import complete: ${imported} added, ${skipped} skipped, ${failed} failed.`
       );
+      refreshFeedListings();
       return { imported, skipped, failed };
     },
 
@@ -9917,6 +10121,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               skipAutoDownload: true,
               remoteSubscribedAt: anchors.remoteSubscribedAt,
               remotePeerSubscribedAt: anchors.remotePeerSubscribedAt,
+              restoredLogin: { username: mergedSettings.username, hasPassword: mergedSettings.hasPassword },
+              deferListing: true,
             });
             await get().updatePodcastSettings(subscribed.id, mergedSettings, undefined, {
               fromRemote: true,
@@ -10014,6 +10220,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           'Backup',
           `Restored ${podcastsRestored} shows (${podcastsSkipped} skipped) and ${playlistsRestored} playlists from backup.`
         );
+        // One batch of listing questions for the restored shows, their logins already set (ADR-047).
+        refreshFeedListings();
         return { podcastsRestored, podcastsSkipped, playlistsRestored };
       } finally {
         cloudBackupRestoreInFlight = false;

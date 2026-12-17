@@ -15,6 +15,10 @@ import { mapAudioToVideoSec, RssChapterLike, startVideoLaunchTiming, VideoLaunch
 /** A slow lookup says what Spruce is doing after this long; a quick (cached) one says nothing. */
 export const FINDING_VIDEO_NOTICE_DELAY_MS = 400;
 export const FINDING_VIDEO_NOTICE = 'Finding video…';
+/** The video the menu offered turned out to be none of this episode's. */
+export const NO_VIDEO_NOTICE = 'No Video for This Episode';
+/** The server is still checking the video the notes name: try again shortly. */
+export const VIDEO_NOT_READY_NOTICE = 'Video Not Ready Yet';
 
 /** A video opened outside Spruce: where the nudge bar and Reopen start from. */
 export interface PendingExternalLaunch {
@@ -66,7 +70,7 @@ export function createLaunchClaims(probe: LaunchProbe) {
 
 export type LaunchClaims = ReturnType<typeof createLaunchClaims>;
 
-export type WatchVideoNotice = 'none' | 'retry' | 'open_failed';
+export type WatchVideoNotice = 'open_failed';
 
 /** Everything a tap touches; `holds` is this tap's claim. */
 export interface WatchVideoLaunchDeps {
@@ -85,6 +89,11 @@ export interface WatchVideoLaunchDeps {
   /** Runs `show` after `delayMs`; returns its cancel. */
   scheduleNotice: (show: () => void, delayMs: number) => () => void;
   onLookupSettled?: () => void;
+  /**
+   * Plays a YouTube video inline in the player from `launch.audioPositionSec`; false when it
+   * cannot, and the video opens in YouTube instead. The inline session pauses the podcast.
+   */
+  openInline?: (launch: PendingExternalLaunch) => Promise<boolean>;
 }
 
 export interface WatchVideoTap {
@@ -95,9 +104,10 @@ export interface WatchVideoTap {
   chapters: readonly RssChapterLike[];
 }
 
-type LaunchTarget =
-  | { source: EpisodeVideoSource; chapterOffsets: ReturnType<typeof chapterOffsetsFor> }
-  | { notice: 'none' | 'retry' };
+interface LaunchTarget {
+  source: EpisodeVideoSource;
+  chapterOffsets: ReturnType<typeof chapterOffsetsFor>;
+}
 
 async function lookupWithNotice(request: VideoAlignRequest, deps: WatchVideoLaunchDeps): Promise<VideoLookupAnswer> {
   const cancel = deps.scheduleNotice(() => {
@@ -110,24 +120,34 @@ async function lookupWithNotice(request: VideoAlignRequest, deps: WatchVideoLaun
   }
 }
 
-/** Where a tap opens: the plan's source with chapter offsets, or why nothing opens. */
+/**
+ * Where a tap opens: the plan's source with chapter offsets; a found video, else the known one.
+ * Null when the server's answer shows the offered video is none of the episode's: it refused the
+ * proposal as the show's, or definitely found none where only it had named one before.
+ */
 async function resolveLaunchTarget(
   plan: Exclude<WatchVideoPlan, { kind: 'none' } | { kind: 'rss_video' }>,
   tap: WatchVideoTap,
   deps: WatchVideoLaunchDeps
-): Promise<LaunchTarget> {
+): Promise<LaunchTarget | null | 'pending'> {
   if (plan.kind === 'open') return { source: plan.source, chapterOffsets: [] };
   const chapters = [...tap.chapters];
   if (plan.kind === 'youtube') {
     if (!tap.request) return { source: plan.source, chapterOffsets: [] };
     const answer = await lookupWithNotice({ ...tap.request, videoId: plan.source.youtubeVideoId }, deps);
+    if (answer.shared) return null;
+    // Only the notes name it, and the server, still working, has not confirmed it yet: it may be
+    // the show's promo (review F14). A failed request opens it as before.
+    if (plan.fromNotes && answer.pending && answer.videoId !== plan.source.youtubeVideoId) return 'pending';
     return { source: plan.source, chapterOffsets: chapterOffsetsFor(answer, chapters) };
   }
   const answer = tap.request ? await lookupWithNotice(tap.request, deps) : null;
-  const found = answer?.videoId ? youtubeVideoSource(answer.videoId) : null;
+  const id = answer?.videoId;
+  const named = id && !plan.excludedVideoIds?.includes(id) ? id : null;
+  const found = named ? youtubeVideoSource(named) : null;
   if (found && answer) return { source: found, chapterOffsets: chapterOffsetsFor(answer, chapters) };
-  if (plan.fallback) return { source: plan.fallback, chapterOffsets: [] };
-  return { notice: answer?.retryLater ? 'retry' : 'none' };
+  if (plan.fallbackFromServer && answer && !answer.retryLater) return null;
+  return { source: plan.fallback, chapterOffsets: [] };
 }
 
 /**
@@ -161,16 +181,19 @@ export async function runWatchVideoTap(tap: WatchVideoTap, deps: WatchVideoLaunc
     return;
   }
   const target = await resolveLaunchTarget(plan, tap, deps);
-  if (plan.kind === 'discover') deps.onLookupSettled?.();
+  if (plan.kind !== 'open') deps.onLookupSettled?.();
   if (!deps.holds()) return;
-  if ('notice' in target) {
-    deps.notify(target.notice);
+  if (!target || target === 'pending') {
+    deps.showHud(target === 'pending' ? VIDEO_NOT_READY_NOTICE : NO_VIDEO_NOTICE);
     return;
   }
   const showOffset = await deps.loadShowOffset(tap.podcastId);
   const timing = startVideoLaunchTiming(target.chapterOffsets, showOffset);
-  await openExternalVideo(
-    { episodeId: tap.episodeId, podcastId: tap.podcastId, source: target.source, timing },
-    deps
-  );
+  const launch = { episodeId: tap.episodeId, podcastId: tap.podcastId, source: target.source, timing };
+  // An 'open' YouTube link belongs to an episode whose feed video already owns the stage.
+  if (plan.kind !== 'open' && target.source.kind === 'youtube' && deps.openInline) {
+    if (!deps.holds()) return;
+    if (await deps.openInline({ ...launch, audioPositionSec: deps.audioPositionSec() })) return;
+  }
+  await openExternalVideo(launch, deps);
 }

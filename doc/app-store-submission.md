@@ -36,7 +36,7 @@ What's New in Spruce 1.0.2:
 | Privacy Policy URL (App Privacy) | `https://spruceapp.fm/privacy/` |
 | Support URL (version page) | `https://spruceapp.fm/support/` |
 
-The privacy page is `website/privacy/index.html` in the private server repo. Server step: deploy the website; see the private server repo's `doc/app-release-ops.md`, section 1. Then open both URLs before you submit. The policy describes the data flows checked in section 5; update both together.
+Open the privacy and support URLs before submission. Check the public policy against the data flows in section 5 and update both together.
 
 ## 2. Agreements, tax and banking
 
@@ -53,20 +53,15 @@ In **Business**, the Paid Apps Agreement must be **Active**, with the tax forms 
 | `com.spruceapp.player.credits.large` | Large Credit Pack | Large Credit Pack | Credits for Notes, Transcripts and Archive | 24.99 | 25 |
 
 - Never put a currency symbol or amount in a display name or description. Apple rejected the developer's other app for that under guideline 1.1.6.
-- The product IDs must match exactly. The server sets the credit from its own product table, never from the client.
-- **Deploy the server before the app.** Before you release an app build that sells new product IDs (none since 1.0.0; see ADR-045), deploy a notes server whose product table has them. A server from 1.0.3 on answers a pack it does not sell with `IAP_UNKNOWN_PRODUCT`, and the app keeps that purchase to try again later. An older server answers `IAP_VERIFICATION_FAILED`, and the app then finishes the purchase without credits.
+- Match the product IDs to `APP_STORE_CREDIT_PRODUCT_IDS`. Before offering a new pack, verify that checkout adds the expected wallet credit. An unknown product stays unfinished for retry (ADR-029, ADR-045).
 - **Review screenshot:** each purchase needs one. Use a screenshot of the in-app credits sheet that shows the three packs (More → Notes & Transcripts → Add Credits). One screenshot can serve all three.
 - Availability: the same countries as the app (France stays off, see section 6).
 - When all three show **Ready to Submit**, open the 1.0.0 version page and select them under **In-App Purchases and Subscriptions**. The first purchases must go out with an app version.
-- **Refund notifications:** in **App Information → App Store Server Notifications**, set both the **Production Server URL** and the **Sandbox Server URL** to `https://spruceapp.fm/api/notes/iap/apple/notifications`, and choose **Version 2 Notifications**. Server step: deploy the notes server first; see the private server repo's `doc/app-release-ops.md`, section 3. No In-App Purchase key is needed: Apple signs each notification like a purchase. Until the URLs are set, a refunded pack keeps its credit (ADR-033). Sandbox notifications are acted on only while the sandbox switch in section 4 is on; otherwise the server answers `200` and ignores them.
+- Test a refund and confirm the wallet adjustment appears once (ADR-033).
 
-## 4. Server during App Review
+## 4. Purchase checks for App Review
 
-App Review and TestFlight buy in the sandbox. The server refuses sandbox transactions unless its sandbox switch is on (ADR-029).
-
-Server step: before you submit, turn the sandbox switch on; after approval, turn it off. See the private server repo's `doc/app-release-ops.md`, section 2.
-
-While the switch is on, any sandbox account (TestFlight testers included) can get real credits without paying. Keep the window short, and do not open a public TestFlight link while it is on: only builds signed by your team can make these purchases, so invited testers are the only other way in. Turn it on again for each later review in which App Review may buy credits.
+Test the three packs in the App Store sandbox before submission. Confirm the expected credit, retry an interrupted purchase and verify the resulting balance. Limit testing to invited testers and close the test window after review.
 
 ## 5. App Privacy questionnaire
 
@@ -75,14 +70,14 @@ Apple's definitions:
 - **Linked to the user:** tied to the user's identity, "such as via their account, device, or other details".
 - **Tracking:** linking with other companies' data for ads, or sharing with data brokers.
 
-Answer **Yes, we collect data**. Every type below: purpose **App Functionality** only, **not used for tracking**. The server-side evidence (file and code names) is in the private server repo's `doc/app-release-ops.md`, section 7.
+Answer **Yes, we collect data**. Select **App Functionality** for each type below. None is used for tracking. Verify these answers against the published privacy policy.
 
 | Data type | Collected | Linked | Evidence | Sure? |
 |---|---|---|---|---|
 | Identifiers → User ID | Yes | Yes | The server keeps a SHA-256 hash of the recovery key while it holds credit or archive items. | **Unsure (A)** |
-| Purchases → Purchase History | Yes | Yes | Each top-up leaves a record on the wallet: a hashed payment reference, and a marker with kind, amount, date and wallet-hash prefix. Lightning invoices on BTCPay hold the amount and the wallet-hash prefix. | **Unsure (A)** |
-| Usage Data → Product Interaction | Yes | Yes | Archive Mode keeps, per wallet, the archived episodes with titles, dates, size and, for public feeds, feed address, guid and artwork. Notes job files link a wallet-hash prefix to an episode key for about a day. | **Unsure (A, B)** |
-| Search History | Yes | No | The Podcast Index proxy keeps search URLs (with the typed words) as RAM cache keys, reused for 10 min, evicted only by size or restart. Super Search keeps an HMAC of the words plus the related words in RAM. The AI services' own retention of Super Search and AI-Enhanced Search input is not known from the code. | **Unsure (C)** |
+| Purchases → Purchase History | Yes | Yes | Top-ups retain a hashed payment reference, method, amount and date associated with the wallet. Lightning invoices include an amount and a pseudonymous wallet reference. | **Unsure (A)** |
+| Usage Data → Product Interaction | Yes | Yes | Archive Mode keeps episode titles, dates and sizes with each wallet. Public episodes can include feed address, GUID and artwork. Notes jobs associate a pseudonymous wallet reference with an episode for about a day. | **Unsure (A, B)** |
+| Search History | Yes | No | Directory requests include typed words and can be reused for up to ten minutes. Super Search retains a derived identifier and related terms in memory. Confirm third-party retention of search inputs. | **Unsure (C)** |
 
 Not collected:
 
@@ -91,7 +86,7 @@ Not collected:
 | Contact Info (name, email, phone, address, other) | No account and no in-app form that reaches us. Help & Feedback only links to spruceapp.fm. Email to support happens outside the app. The optional "Your name or @handle" field in the zap sheet (`BoostZapModal.tsx`) goes only to the creator's Lightning service, is not saved, and never reaches our server. |
 | Health & Fitness, Sensitive Info, Contacts, Browsing History | None used. |
 | Financial Info (payment, credit, other) | Apple handles In-App Purchase payments. Lightning payments come from the user's own wallet app. The server never receives card or bank data. |
-| Location | Not used. IP addresses are not stored: the web server's access logs are off, and so are the error logs that would write the client IP and URI. The notes server never logs IPs. Rate limits use an in-RAM HMAC. Deployed 2026-12-09. |
+| Location | Spruce does not use location or store IP addresses. |
 | User Content (audio, photos, emails, other) | Voice search is on-device only. Bookmark labels are never sent. Note excerpts for AI-Enhanced Search are not stored by the server. Episode audio and transcripts are podcast content, not user content. |
 | Identifiers → Device ID | No advertising ID, no vendor ID sent. The Pear device ID goes only to the user's own devices. |
 | Diagnostics | No crash or analytics SDK. The diagnostic log stays on the device unless the user shares it. |
@@ -99,7 +94,7 @@ Not collected:
 Notes on the unsure answers:
 - **A. Linked or not.** The recovery key is random and tied to no real-world identity. But Apple counts an account-level ID as identity ("via their account"), and the wallet is that account. "Linked" is the safe answer. Answer "Not linked" only if you read identity as a real-world identity.
 - **B. Product Interaction or Other User Content.** Apple lists "music listening data, video views" under Product Interaction, which fits archived episodes best. "Other User Content" is the other possible fit.
-- **C. Search History.** Super Search words are answered in real time and never stored as text, so they may count as not collected. But the directory proxy keeps the raw words as a RAM cache key, and the AI services' retention is unknown. Declaring it (not linked) is the safe answer. If you confirm each AI service keeps no input and you drop the directory cache keys' raw text, you can answer "not collected".
+- **C. Search History.** The directory service can retain typed words in memory. Super Search discards the raw text after answering. Confirm service-provider retention and the current disclosure before changing this answer.
 
 Direct requests from the phone to podcast hosts, Apple's iTunes Search API and charts, and fyyd.de are not third-party partners in Apple's sense (no SDK, no data sent on our behalf). They are named in the privacy policy.
 
@@ -163,14 +158,13 @@ On 2026-12-12 Apple's automated scan stopped review of 1.0.0 (build 4). It said 
 
 ## 10. Open items
 
-- **Purchase code landed while this list was written** (2026-12-05). Checked then: the app sends `platform`, `productId`, the signed transaction (`receipt`) and a nominal `amountUsd` (`src/engine/notes/appStoreService.ts`); it sets no `appAccountToken` (`modules/spruce-storekit`). The server takes the credit from its own product table, stores only `sha256("iap:ios:<transactionId>")` and a marker, and logs only a fixed failure reason. Since 2026-12-09 it also takes Apple's refund notifications: it keeps only the refund state on that marker and the ref hash and amount taken on the wallet, and logs only a fixed reason. If this changes, update the privacy policy and section 5.
-- **Service provider terms.** The policy says providers may use data only to do the work for us and protect it at least as well as the policy. Confirm this against each speech-to-text, AI, hosting and storage provider's API terms (retention, no training). What the server code checks: the private server repo's `doc/app-release-ops.md`, section 10.
+- **Purchase data.** Confirm that the disclosure covers the platform, product ID, signed transaction, nominal credit, payment history and refunds. See `src/engine/notes/notesService.ts` and `modules/spruce-storekit`.
+- **Service provider terms.** The policy says providers may use data only to do the work for us and protect it at least as well as the policy. Confirm this against each speech-to-text, AI, hosting and storage provider's API terms (retention, no training).
 - **Who we are.** The policy names "the developer who makes Spruce". Add a legal name (the App Store seller) if you want it for GDPR.
-- **Server-side items.** Who hosts BTCPay, the web server's log settings (live since 2026-12-09) and log retention: the private server repo's `doc/app-release-ops.md`, section 10. The policy says the server's logs have a size limit and no time limit.
+- **Service providers and logs.** Confirm that the policy accurately describes payment handling and how long logs are kept.
 - **Backups ignore the in-app switches for notes.** `plugins/withCloudBackup.js` always includes `SQLite/pine_notes.db*`, `pine_notes/` and `pine_notes_credit_key_v1.json` in the OS backup. On iOS the recovery key is also a non-`ThisDeviceOnly` keychain item (`AFTER_FIRST_UNLOCK`, `notesStorage.ts`), so the keychain backup carries it too, and it can survive deleting the app. The policy says both, and how to opt out.
-- **Retention set on the server.** The policy says job records last "about one day" and unpaid archives stay "7 more days". Both are server settings. Keep them at their defaults, or update the policy (the private server repo's `doc/app-release-ops.md`, section 8).
-- **Retention without an end.** Funded wallets and top-up markers have no expiry in the code. The policy says so. A time limit needs code.
-- **Deleting a wallet by hand.** There is no delete endpoint. With the user's key: first remove every archived episode (the user can tap Delete Entire Archive, or call `POST /api/notes/archive/remove` per episode), so the stored copies are released. Then the operator deletes the wallet record on the server (the private server repo's `doc/app-release-ops.md`, section 9). Deleting the wallet record first would leave its archive copies held forever.
-- **Rate-limit and cache memory.** Expired rate-limit buckets and Super Search and directory cache entries stay in RAM until evicted or the server restarts (no timer prunes them). The policy words this as "reused for up to 10 minutes" and "lost when the server restarts". `doc/modules/search.md` says "in RAM for up to 10 minutes"; that is the reuse window, not a deletion time.
+- **Retention.** Check the policy against actual retention for job records (about one day), unpaid archives (seven days of grace), funded wallets and payment history (no expiry).
+- **Wallet deletion.** Verify the published deletion instructions and the app’s Delete Entire Archive flow.
+- **Search privacy.** A ten-minute reuse window for related terms and directory results is not a guarantee of deletion at ten minutes.
 - **AI-Enhanced Search default.** `aiSearchEnabled` defaults to on; it runs only with credits. The policy says "It runs only when you have credits".
 - **Lightning in the app.** The app shows Lightning in the credits sheet and in zaps. The metadata rule covers only the description and review notes.

@@ -7,7 +7,13 @@
  * Zero React Native / Expo imports.
  */
 
+import { decodeHtmlEntities } from './formatters';
 import { isPublicHostname } from './publicHost';
+
+/** An episode id longer than this is no id Spruce sends anywhere. */
+const MAX_IDENTIFIER_CHARS = 2048;
+/** Feeds escape a link once, now and then twice; more than this is not a link. */
+const MAX_ENTITY_DECODE_PASSES = 3;
 
 const PRIVATE_MEDIA_HOSTS = ['patreon.com', 'memberful.com', 'supercast.com', 'supportingcast.fm'];
 /** Query keys that carry a subscriber's access (signed CDN links, tokens), read decoded. */
@@ -68,19 +74,40 @@ export function isPublicWebMediaUrl(raw: string | undefined): boolean {
 }
 
 /**
- * True when an identifier (an episode GUID) carries a token: a query with a token key, or a
- * web address with a login. A GUID Spruce took from an item's link can be such an address.
- * Its host is not judged: a feed's own GUID often names an old or local site.
+ * True when an identifier (an episode GUID) carries a token: a query or a fragment with a token
+ * key, or a web address with a login. A GUID Spruce took from an item's link can be such an
+ * address. Its host is not judged: a feed's own GUID often names an old or local site. A feed
+ * that escapes its text (`&amp;token=`, even twice) is read as a browser would, a few layers at
+ * most; one still escaped after that, or too long to be an id, counts as carrying a token.
  */
 export function identifierCarriesToken(id: string): boolean {
-  const trimmed = id.trim();
-  const queryStart = trimmed.indexOf('?');
-  if (queryStart !== -1 && hasAccessQueryKey(trimmed.slice(queryStart + 1).split('#')[0])) {
-    return true;
+  let text = id.trim();
+  if (text.length > MAX_IDENTIFIER_CHARS) return true;
+  for (let pass = 0; pass <= MAX_ENTITY_DECODE_PASSES; pass++) {
+    if (carriesTokenAsWritten(text)) return true;
+    // Escaped spaces around it (`&#10;`) read as a browser would: trimmed.
+    const decoded = decodeHtmlEntities(text).trim();
+    if (decoded === text) return false;
+    text = decoded;
   }
-  if (!WEB_URL_PREFIX.test(trimmed)) return false;
+  return true;
+}
+
+/** A fragment's own keys, and a hash route's query (`#/episodes/42?access_token=`). */
+function fragmentCarriesToken(fragment: string): boolean {
+  const routeQuery = fragment.indexOf('?');
+  return hasAccessQueryKey(fragment) || (routeQuery !== -1 && hasAccessQueryKey(fragment.slice(routeQuery + 1)));
+}
+
+function carriesTokenAsWritten(text: string): boolean {
+  const hash = text.indexOf('#');
+  const beforeHash = hash === -1 ? text : text.slice(0, hash);
+  const queryStart = beforeHash.indexOf('?');
+  if (queryStart !== -1 && hasAccessQueryKey(beforeHash.slice(queryStart + 1))) return true;
+  if (hash !== -1 && fragmentCarriesToken(text.slice(hash + 1))) return true;
+  if (!WEB_URL_PREFIX.test(text)) return false;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(text);
     return Boolean(parsed.username || parsed.password);
   } catch {
     return false;

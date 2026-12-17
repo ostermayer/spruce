@@ -29,6 +29,7 @@ import {
   shouldApplyChapterCommand,
 } from './carplayModel';
 import { createRefCountedLifecycle } from './carplayLifecycle';
+import { handBackInlineVideo } from '../playback/inlineYoutube';
 import { formatTimeMs } from '../utils/formatters';
 
 let cleanupFns: (() => void)[] = [];
@@ -134,7 +135,8 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
       case 'play_playlist': {
         if (cmd.playlistId && cmd.episodeId) {
           if (live.playback.currentEpisodeId === cmd.episodeId) {
-            if (!live.playback.isPlaying) {
+            // A YouTube video playing inline hands back to the podcast: CarPlay plays audio.
+            if (!handBackInlineVideo() && !live.playback.isPlaying) {
               await live.togglePlayPause();
             }
           } else {
@@ -148,7 +150,8 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
       case 'play_episode': {
         if (cmd.episodeId) {
           if (live.playback.currentEpisodeId === cmd.episodeId) {
-            if (!live.playback.isPlaying) {
+            // A YouTube video playing inline hands back to the podcast: CarPlay plays audio.
+            if (!handBackInlineVideo() && !live.playback.isPlaying) {
               await live.togglePlayPause();
             }
           } else if (

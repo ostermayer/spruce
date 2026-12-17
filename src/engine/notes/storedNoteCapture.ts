@@ -10,7 +10,9 @@ import { captureEpisodeKey, exactCaptureKey } from './archiveIdentity';
 import {
   CaptureAccess,
   FeedAccess,
+  isPrivateEpisodeCapture,
   isPrivateFeedCapture,
+  isPrivateNote,
   isWebUrl,
   KeyedNote,
   queuedTranscriptUrl,
@@ -119,9 +121,21 @@ type CaptureDetails = Pick<EpisodeNote, 'episodeId' | 'podcastId' | 'artworkUrl'
 /** A live capture of a note already on this device: its feed, audio link, access and source. */
 type LiveCapture = FreshLinkCapture & Partial<CaptureDetails> & Pick<EpisodeNote, 'privateSourceHash'>;
 
-/** The note was private before this capture: by its record, its recorded source, or its own address. */
+/** The note was private before this capture: by its record, its recorded source, or (no record) its own address. */
 function wasPrivateNote(note: KeyedNote): boolean {
-  return Boolean(note.isPrivateFeed || note.privateSourceHash) || isPrivateFeedCapture({ feedUrl: note.feedUrl });
+  return isPrivateNote(note, {});
+}
+
+/**
+ * Whether this capture of the note is private. A note recorded public keeps its listing
+ * (ADR-047): its own subscription is private now only by a login, a query or a membership
+ * address, never because a listing went away.
+ */
+function isPrivateLiveCapture(note: KeyedNote, input: LiveCapture): boolean {
+  if (note.isPrivateFeed === false && isSameFeedSubscription(note.feedUrl, input.feedUrl)) {
+    return isPrivateFeedCapture(input, { tokenPathListed: true });
+  }
+  return isPrivateEpisodeCapture({ ...input, episodeGuid: note.episodeGuid, mediaUrl: input.mediaUrl || note.mediaUrl });
 }
 
 /**
@@ -153,7 +167,7 @@ function turnedPrivate<T extends KeyedNote>(note: T, input: LiveCapture): T {
  */
 function recapturedFeed<T extends KeyedNote>(note: T, input: LiveCapture): T {
   const wasPrivate = wasPrivateNote(note);
-  const isPrivateCapture = isPrivateFeedCapture(input);
+  const isPrivateCapture = isPrivateLiveCapture(note, input);
   if (!wasPrivate && isPrivateCapture) return turnedPrivate(note, input);
   const sourceFeed = isPrivateCapture ? input.feedUrl || note.feedUrl : note.feedUrl;
   const sourced = withPrivateSource({ ...note, isPrivateFeed: wasPrivate, feedUrl: sourceFeed }, input);

@@ -1,0 +1,198 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AccessibilityInfo, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
+import { Ionicons } from '@expo/vector-icons';
+import { InlineVideoSession } from '../engine/playback/inlineYoutube';
+import {
+  buildYoutubeEmbedHtml,
+  INLINE_PLAYER_ORIGIN,
+  inlineNavigation,
+  inlinePlayerCommand,
+  makeInlineNonce,
+  parseInlinePlayerMessage,
+} from '../engine/playback/inlineYoutubePage';
+import { VideoFrame } from '../engine/playback/playerTabs';
+import { usePineStore } from '../store/usePineStore';
+import { getAccentTintOption } from '../theme/theme';
+
+/** Room for one toast line under the video. */
+const NOTICE_ROW_HEIGHT = 32;
+// The package types its class as `WebView<P = undefined>`, whose props TypeScript reads as none.
+const EmbedWebView = WebView as unknown as new (props: WebViewProps) => WebView<object>;
+
+interface InlineYoutubeStageProps {
+  session: InlineVideoSession;
+  videoId: string;
+  startSec: number;
+  /** The player's toast, shown below the video: nothing may cover YouTube's player. */
+  notice: string | null;
+  /** The frame that fits the stage (`videoFrameSize`); null until it is measured. */
+  frame: VideoFrame | null;
+}
+
+/**
+ * YouTube's own embedded player inline in the player's Video tab, in place of a feed video's
+ * stage: YouTube's controls, branding and ads as YouTube shows them, nothing drawn over it, no
+ * picture in picture (YouTube's audio never plays without its player on screen). Below it, the
+ * same "Audio Only" chip a feed video has, and under it the player's toasts ("Switched to
+ * Video"), which elsewhere sit over the stage. Leaving the tab hands back to the podcast. A link
+ * YouTube's player opens (its logo, the title) opens in YouTube, with the podcast at the
+ * video's time.
+ */
+export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
+  session,
+  videoId,
+  startSec,
+  notice,
+  frame,
+}: InlineYoutubeStageProps) {
+  const webViewRef = useRef<WebView<object> | null>(null);
+  const accentTint = usePineStore((s) => s.settings.accentTint);
+  const videoAccent = getAccentTintOption(accentTint).dark.accent;
+  // One secret per mounted player: a message without it (an ad's frame) is ignored.
+  const [nonce] = useState(makeInlineNonce);
+  // Built once per video: a new start second while it plays must not reload the player.
+  const html = useMemo(() => buildYoutubeEmbedHtml({ videoId, startSec, nonce }), [videoId, nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    session.attach({
+      play: () => webViewRef.current?.injectJavaScript(inlinePlayerCommand('play')),
+      pause: () => webViewRef.current?.injectJavaScript(inlinePlayerCommand('pause')),
+      seekTo: (videoSec) => webViewRef.current?.injectJavaScript(inlinePlayerCommand('seek', videoSec)),
+    });
+    return () => {
+      session.backToAudio('leave').catch(() => {});
+      session.attach(null);
+    };
+  }, [session]);
+
+  // VoiceOver hears the toast, as it would over the stage.
+  useEffect(() => {
+    if (notice) AccessibilityInfo.announceForAccessibility(notice);
+  }, [notice]);
+
+  // A web page YouTube's player links to opens outside Spruce, with the podcast at the video's
+  // time; the embed page and YouTube's frames load in place; other schemes open nowhere.
+  const routeNavigation = (url: string, isTopFrame: boolean | undefined, newWindow = false): boolean => {
+    const action = inlineNavigation({ url, isTopFrame, newWindow });
+    if (action === 'open_outside') {
+      session.backToAudio('handoff').catch(() => {});
+      Linking.openURL(url).catch(() => {});
+    }
+    return action === 'load';
+  };
+
+  return (
+    <View style={[styles.outer, frame ? { width: frame.width } : null]}>
+      <View style={[styles.wrap, frame ? { width: frame.width, height: frame.height } : null]}>
+        <EmbedWebView
+          ref={webViewRef}
+          source={{ html, baseUrl: INLINE_PLAYER_ORIGIN }}
+          style={styles.video}
+          // Every address reaches `routeNavigation`: the web view's own list would open other
+          // schemes outside Spruce itself, without the handback.
+          originWhitelist={['*']}
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          allowsPictureInPictureMediaPlayback={false}
+          allowsFullscreenVideo
+          incognito
+          scrollEnabled={false}
+          bounces={false}
+          setSupportMultipleWindows
+          javaScriptCanOpenWindowsAutomatically={false}
+          onMessage={(event: WebViewMessageEvent) => session.handle(parseInlinePlayerMessage(event.nativeEvent.data, nonce))}
+          onShouldStartLoadWithRequest={(request) =>
+            routeNavigation(request.url, (request as { isTopFrame?: boolean }).isTopFrame)
+          }
+          onOpenWindow={(event) => {
+            routeNavigation(event.nativeEvent.targetUrl, true, true);
+          }}
+          onError={() => session.pageFailed().catch(() => {})}
+          onContentProcessDidTerminate={() => session.pageFailed().catch(() => {})}
+          onRenderProcessGone={() => session.pageFailed().catch(() => {})}
+          accessibilityLabel="YouTube video"
+        />
+      </View>
+
+      <View style={styles.controlsBar}>
+        <TouchableOpacity
+          onPress={() => session.backToAudio('user').catch(() => {})}
+          style={[styles.ctrlChip, { borderWidth: StyleSheet.hairlineWidth, borderColor: videoAccent }]}
+          accessibilityRole="button"
+          accessibilityLabel="Switch to Audio Stream"
+        >
+          <Ionicons name="headset-outline" size={15} color={videoAccent} />
+          <Text style={styles.ctrlLabel}>Audio Only</Text>
+        </TouchableOpacity>
+      </View>
+      {/* Its height is kept when empty, so a toast never moves the video. */}
+      <View style={styles.noticeRow} pointerEvents="none" importantForAccessibility="no-hide-descendants">
+        {notice ? (
+          <View style={styles.noticeBox}>
+            <Text numberOfLines={1} style={styles.noticeText}>
+              {notice}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+});
+
+const styles = StyleSheet.create({
+  outer: {
+    width: '100%',
+  },
+  wrap: {
+    width: '100%',
+    aspectRatio: 16 / 9,
+    // YouTube's embed terms: a player at least 200 x 200 points.
+    minHeight: 200,
+    backgroundColor: '#000000',
+    borderRadius: 10,
+    overflow: 'hidden',
+  },
+  video: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  controlsBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 10,
+  },
+  ctrlChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  ctrlLabel: {
+    color: '#F5F5F7',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  noticeRow: {
+    height: NOTICE_ROW_HEIGHT,
+    marginTop: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  noticeBox: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255,255,255,0.88)',
+  },
+  noticeText: {
+    color: '#111113',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+});

@@ -24,29 +24,29 @@ Each record has context, decision and consequences. Status is "Accepted" unless 
 - A test in `engine.test.ts` asserts that `PINE_TYPOGRAPHY` styles have no `fontFamily`.
 - Android looks native rather than identical to iOS.
 
-## ADR-003: Zero-key Podcast Index proxy on notes-server
+## ADR-003: Podcast Index access without bundled credentials
 
 **Context.** Podcast Index has the best open catalog, but its API needs a key and secret. The app is open source, so a key in the bundle is public. Asking users for their own key adds friction; the settings UI no longer has a field for one.
 
-**Decision.** notes-server signs Podcast Index requests with its own key and secret and exposes `GET /api/notes/directory/{search,trending,byfeedurl,byitunesid}` without auth, rate-limited per source and cached in RAM for 10 minutes. The client uses direct calls only when a build-time key exists (`EXPO_PUBLIC_PODCAST_INDEX_KEY` / `_SECRET`, `getEnvPodcastIndexCredentials`); otherwise it uses the proxy. Every proxy call returns an empty result on failure.
+**Decision.** Without build-time Podcast Index credentials (`EXPO_PUBLIC_PODCAST_INDEX_KEY` and `EXPO_PUBLIC_PODCAST_INDEX_SECRET`), the client uses the notes server’s public `GET /api/notes/directory/{search,trending,byfeedurl,byitunesid}` routes. With credentials, it calls Podcast Index directly. If a proxy call fails, the app treats it as an empty result.
 
 **Consequences.**
 - Keys never ship in official builds and never reach clients.
 - Private feeds (`isPrivateFeedUrl`) are never sent to the proxy or other directories.
 - When the server has no key or is down, discovery still works through Apple and fyyd.
-- The proxy is shared by all users, so its rate limits and cache size matter. Batch calls are limited per source. Server limits and cache sizes: private server repo.
+- A throttled proxy request falls back to the other directories.
 
 ## ADR-004: Anonymous prepaid Lightning credits for Notes & Transcripts
 
 **Context.** Transcription and LLM notes cost money per episode. Subscriptions need accounts and tie identity to listening history.
 
-**Decision.** The app is free. Notes & Transcripts uses prepaid credits in micro-dollars, held by an anonymous bearer key `pine_<64hex>`. Top-ups are BTCPay Lightning invoices (`/api/notes/topup/invoice`). The server stores only a SHA-256 hash of the key and keeps no link between wallets and episodes. The key lives in SecureStore with a Documents fallback file and rides in the cloud backup snapshot.
+**Decision.** The app is free. Notes & Transcripts uses prepaid credits in micro-dollars. An anonymous bearer key identifies the wallet. Listeners can top up over Lightning where available (`/api/notes/topup/invoice`). The app saves the key in SecureStore with a Documents fallback and includes it in the cloud backup snapshot.
 
 **Consequences.**
 - No account, email or device id. Losing the key loses the balance; the recovery key can be shown and restored (`restoreCreditKey`).
 - At a zero balance nothing is sent. Automatic capture skips the episode (ADR-012); a manual capture waits as `pending_backfill` and is offered with its cost after a top-up.
 - Notes are stored on the device and never expire.
-- Store purchase top-ups (`/topup/iap`) exist on the server but are off (`501`).
+- Store purchases now fund the same wallet. See ADR-029 for iOS and ADR-037 for Android.
 
 ## ADR-005: Pear (Holepunch) P2P sync instead of a sync server
 
@@ -76,11 +76,11 @@ Each record has context, decision and consequences. Status is "Accepted" unless 
 
 **Context.** Apple's per-region and per-genre charts rank better than Podcast Index trending. Podcast Index has richer, open data per show (feed URL, artwork, video medium, value blocks, dead-feed flags).
 
-**Decision.** `fetchTopPodcastsChart` takes Apple's rank order (`fetchAppleChartRanking`: v2 marketing API for the overall chart, iTunes RSS for genres and as fallback). It resolves each Apple id through Podcast Index `/podcasts/byitunesid`, via the notes-server endpoint `GET /api/notes/directory/byitunesid?ids=…` or directly with a build-time key (`resolvePodcastIndexByItunesIds`). It shows the Podcast Index row for each show. iTunes Lookup data (`lookupITunesFeedsById`) and Apple's chart metadata fill gaps (`buildRankedChart`). Podcast Index trending is used only when Apple's chart is unreachable or resolves to nothing. The video genre keeps its own path because Apple has no video chart. ADR-017 adds the deadlines and replaces the old `STARTER_PODCASTS` fallback with an error state.
+**Decision.** `fetchTopPodcastsChart` takes Apple's rank order (`fetchAppleChartRanking`: v2 marketing API for the overall chart, iTunes RSS for genres and as fallback). It resolves each Apple id through Podcast Index `/podcasts/byitunesid`, via the notes API endpoint `GET /api/notes/directory/byitunesid?ids=…` or directly with a build-time key (`resolvePodcastIndexByItunesIds`). It shows the Podcast Index row for each show. iTunes Lookup data (`lookupITunesFeedsById`) and Apple's chart metadata fill gaps (`buildRankedChart`). Podcast Index trending is used only when Apple's chart is unreachable or resolves to nothing. The video genre keeps its own path because Apple has no video chart. ADR-017 adds the deadlines and replaces the old `STARTER_PODCASTS` fallback with an error state.
 
 **Consequences.**
 - Rank order is Apple's; row data is Podcast Index's where it exists.
-- One chart load makes up to 2 proxy calls for 100 ids (batches of 50). The server caches each lookup for 10 minutes and limits batch calls to 20 per minute per source.
+- The app resolves 100 chart entries in up to two proxy calls of 50 IDs each.
 - A show unknown to Podcast Index still appears, with iTunes data.
 - The Add tab shows a "Top Podcasts" row and a "Browse by Category" list instead of a "Trending" shelf.
 
@@ -206,7 +206,7 @@ Date: 2026-12-04.
 
 **Context.** ADR-007 set the data sources. A slow Apple or Podcast Index answer could hold the chart for a long time, and when every source failed, the app showed hard-coded starter shows as if they were the live chart.
 
-**Decision.** The whole chart has one 12 s deadline (`TOP_CHART_DEADLINE_MS`). If Apple has not answered after 2.5 s (`TRENDING_PREFETCH_DELAY_MS`), Podcast Index trending is prefetched, but it answers only when Apple is still silent after 6 s (`APPLE_CHART_PATIENCE_MS`) or Apple's chart is empty: a correct chart a little later beats a fast wrong one. Trending is filtered to the region's language (`storefrontLanguageFilter`), so a US chart never shows a global mix. Podcast Index enrichment has one 6 s budget (`PODCAST_INDEX_DEADLINE_MS`); the server's batch route answers within 4.5 s. Fields merge Podcast Index, then iTunes Lookup, then Apple's chart entry. When nothing answers, the chart is empty and the Add tab shows "Couldn't load charts. Check your connection." with Retry.
+**Decision.** The whole chart has one 12 s deadline (`TOP_CHART_DEADLINE_MS`). If Apple has not answered after 2.5 s (`TRENDING_PREFETCH_DELAY_MS`), Podcast Index trending is prefetched, but it answers only when Apple is still silent after 6 s (`APPLE_CHART_PATIENCE_MS`) or Apple's chart is empty: a correct chart a little later beats a fast wrong one. Trending is filtered to the region's language (`storefrontLanguageFilter`), so a US chart never shows a global mix. Podcast Index enrichment has one 6 s budget (`PODCAST_INDEX_DEADLINE_MS`). Fields merge Podcast Index, then iTunes Lookup, then Apple's chart entry. When nothing answers, the chart is empty and the Add tab shows "Couldn't load charts. Check your connection." with Retry.
 
 **Consequences.**
 - The chart appears within 12 s or shows an honest error.
@@ -254,14 +254,14 @@ Date: 2026-12-04.
 
 Date: 2026-12-04. Supersedes the one-time Zapstore unlock. Closes D01 / UI-50.
 
-**Context.** The code held a one-time $2.99 Lightning unlock for Zapstore builds: `src/engine/unlock/`, `ZapstoreUnlockModal.tsx`, an `unlock-server` BTCPay proxy, and an `unlockReceipt` in the cloud backup. No route mounted the modal, no build set the Zapstore channel, and the server had no `/api/unlock/*` route. The owner decided: "the app is always free. The only charges are Notes and Archive."
+**Context.** The app contained an unused $2.99 Lightning unlock for Zapstore builds. No route opened the modal. Spruce is free to use, with optional credits for Notes and Archive.
 
-**Decision.** The unlock is removed. The client unlock module, the modal, `unlock.test.ts`, `EXPO_PUBLIC_UNLOCK_API_URL` and `EXPO_PUBLIC_DISTRIBUTION_CHANNEL` are gone. `unlock-server/` (git-ignored, so never in history) moved out of the repo folder to a private archive on the owner's machine (`~/spruce-retired/unlock-server-2026-12-04/`). The Lightning display helpers the Notes top-up sheet uses moved to `src/engine/v4v/lightningPayment.ts`. New cloud snapshots carry no `unlockReceipt`, and a restore ignores one. The Android backup rules no longer include `pine_zapstore_unlock_receipt_v1.json`. At each launch, `removeLegacyUnlockReceipt` (`src/engine/storage/legacyUnlockCleanup.ts`) deletes the old SecureStore key and its Documents fallback file, best effort. The only paid features are Notes & Transcripts credits (ADR-004) and Archive Mode, which spends the same credits.
+**Decision.** The unlock is removed. The client unlock module, the modal, `unlock.test.ts`, `EXPO_PUBLIC_UNLOCK_API_URL` and `EXPO_PUBLIC_DISTRIBUTION_CHANNEL` are gone. The Lightning display helpers the Notes top-up sheet uses moved to `src/engine/v4v/lightningPayment.ts`. New cloud snapshots carry no `unlockReceipt`, and a restore ignores one. The Android backup rules no longer include `pine_zapstore_unlock_receipt_v1.json`. At each launch, `removeLegacyUnlockReceipt` (`src/engine/storage/legacyUnlockCleanup.ts`) deletes the old SecureStore key and its Documents fallback file, best effort. The only paid features are Notes & Transcripts credits (ADR-004) and Archive Mode, which spends the same credits.
 
 **Consequences.**
 - Old snapshots that contain `unlockReceipt` still parse and restore everything else. A snapshot whose only content was the receipt no longer triggers an automatic restore.
 - Zapstore stays a free distribution channel (`zapstore.yaml`).
-- Nothing in the app checks a purchase, so there is no paid-app path to test.
+- Starting the app never requires a purchase. Optional credits follow ADR-029 and ADR-037.
 
 ## ADR-022: Layouts follow the window, not the device
 
@@ -304,31 +304,27 @@ Date: 2026-12-04.
 
 Date: 2026-12-04.
 
-**Context.** Search boxes each had their own `toLowerCase().includes()` filter: no accent folding, one substring for the whole query, and the Add tab showed an error alert offline. The owner decided: "All search should work offline, but if online be augmented" by a hosted language model. Only the typed text may leave the device (never library, notes, archive or titles). Augmentation is free for everyone (the owner pays), rate-limited per IP, queries are never logged or stored on disk, and it is on by default with a Settings switch. The paid "Ask Your Notes" AI answer stays unchanged. User-facing copy calls the feature **Super Search** and never names a model or provider.
+**Context.** Search boxes each had their own `toLowerCase().includes()` filter: no accent folding, one substring for the whole query, and the Add tab showed an error alert offline. The owner decided: "All search should work offline, but if online be augmented" by a hosted language model. Only the typed text may leave the device (never library, notes, archive or titles). Super Search is free, defaults to on and can be disabled in Settings. Queries are never logged or stored on disk. The paid "Ask Your Notes" AI answer stays unchanged. User-facing copy calls the feature **Super Search** and never names a model or provider.
 
 **Decision.** See [modules/search.md](modules/search.md).
 - One pure offline matcher (`src/engine/search/localSearch.ts`) for every search box: accent, case, quote and dash folding; every word must match; title over author/show over description; related matches always after direct ones.
 - Super Search: `POST /api/notes/search/expand {q}` returns up to 8 related terms. The app debounces (350 ms), aborts superseded requests, times out at 2.5 s, caches per query in memory, and treats every failure (offline, 404 from an older server, 429, 5xx) as "no related terms". Local results never wait.
-- Which hosted language model answers is server configuration. Super Search failures never move paid notes onto another model. Details: private server repo.
-- Limits: 30 requests per minute per network (IPv6 /64); server-wide, a cap on model calls per minute (above it `429 RATE_LIMITED`) and a daily model budget (when spent, `503 SEARCH_UNAVAILABLE` until the next UTC day). Cache hits are free. 100-character queries, 1 KB bodies, terms of letters, numbers and spaces only (at most 40 characters).
+- The app treats `429 RATE_LIMITED` and `503 SEARCH_UNAVAILABLE` as temporary failures. It still ranks local matches.
 - Settings → Search → Super Search, default on; older settings load as on.
 - The Notes list skips Super Search while the paid AI search can run, so one query never goes to two expansion services.
 
 **Consequences.**
-- The route needs a notes-server deploy. Until then the app gets 404, pauses Super Search for 10 minutes at a time, and shows local results only.
-- The free route costs money per uncached query; the per-minute cap and the daily budget bound it. When the budget is spent, search stays local until the next UTC day.
+- If the route is unavailable (for example, a `404`), the app pauses Super Search for 10 minutes and continues with local results.
 - The Add tab sends the top related term to the same public directories as the typed text.
-- Search text is not "collected" for the App Store privacy label (answered in real time, not stored, not linked); see the privacy section of [modules/search.md](modules/search.md).
+- Review the [search privacy notes](modules/search.md) and the [App Store checklist](app-store-submission.md) together when data handling changes.
 
-## ADR-025: Hosts and models are configuration, named in one table
+## ADR-025: Keep provider details out of the app
 
 Date: 2026-12-04.
 
-**Context.** The owner expects to swap language models. Model ids, host URLs and vendor names were spread over the server code, comments, tests and API responses (a served note carried `provider.llmModel`).
+**Context.** Changes to the service that generates notes should leave listener-facing text and stored notes usable.
 
-**Decision.** Hosts and models are server configuration, named in one table on the server. Details: private server repo.
-- Responses name no host or model: a note's `provider` is `speech-to-text` or `podcast-transcript` plus `language-model`; job and paid search responses name only the slot (`primary`, `fallback` or `backup`), and a job label stored before the change reads `speech-to-text+language-model`.
-- Server error copy is fixed text that names no host or model. As a second guard, the app replaces any server message with technical words, including "model", "provider", "LLM", "speech-to-text", a URL and the known host names (`TECHNICAL_MESSAGE_RE`). A message naming some other host alone would still show, so the server copy is the real guarantee. User-facing copy says "Super Search" or "Notes & Transcripts".
+**Decision.** The app uses feature names such as “Super Search” and “Notes & Transcripts”. It treats provider labels as metadata and replaces technical error messages with listener-facing copy (`TECHNICAL_MESSAGE_RE`).
 
 **Consequences.**
 - Swapping a model is a server change only; the app needs no update.
@@ -365,9 +361,9 @@ Date: 2026-12-04.
 - The app checks the same date, duration, length and guid bounds (it also accepts http and userinfo addresses, which only its own saved list can hold). It prefers listed details, then what this device recorded, then the archive date. It uses the guid to find a copy after its feed moved (`findArchivedCopy`). A show title ties a copy only when one episode's copies and one library show have it, and the copy's feed is no library show's feed; the app never chooses between two copies, two shows or two episodes that only a title ties together.
 
 **Consequences.**
-- Needs a notes-server deploy. Older apps keep working against the new server: they read `feedUrl`, `artworkUrl` and `publishedAtMs` already and ignore the rest. The new app against an older server gets no details and falls back to what the device recorded.
-- Copies archived before the deploy, and copies of private feeds, still group by title on another device and may come back with their archive date.
-- The server's copy of the subscriber-feed rules must change with `feedPrivacy.ts`.
+- Older apps ignore unfamiliar fields. If an archive response omits details, the app uses what the device recorded.
+- On another device, older or private copies may group by title and use their archive date.
+- Keep private feed details out of archive requests using `feedPrivacy.ts`.
 - Wallet records now also hold public feed addresses, guids, publish dates, durations and artwork for archived episodes (titles were already there). Removing or expiring the copy removes them.
 
 ## ADR-028: Bare Kit runs on V8 on iOS
@@ -388,20 +384,15 @@ Date: 2026-12-05.
 
 Date: 2026-12-05.
 
-**Context.** App Review guideline 3.1.1 requires In-App Purchase for features unlocked inside the app, and 3.1.3(b) lets an app honor credits bought elsewhere only when the same items are also sold as In-App Purchases. Notes & Transcripts and Archive credits were sold only over Lightning. The owner's rule: "lightning payments and in app purchases are just credits", as in K.ai, which sells In-App Purchase packs and also offers Lightning top-ups.
+**Status.** Updated 2026-12-16. The iOS decision stands. [ADR-037](#adr-037-google-play-billing--play-installer-payments-policy-gating) supersedes the original Android behavior. [ADR-045](#adr-045-the-store-credit-packs-keep-crediting-their-face-value) confirms the pack values.
 
-**Decision.**
-- iOS sells three StoreKit 2 consumables: `com.spruceapp.player.credits.small`, `.medium` and `.large` ("Small/Medium/Large Credit Pack", $4.99, $9.99 and $24.99). Each adds its face value ($5, $10, $25) to the same anonymous wallet that Lightning tops up.
-- The server sets the amount from its own product table and checks Apple's signed transaction against the pinned Apple Root CA - G3. Crediting is idempotent on the transaction id.
-- The app finishes a transaction only after the server credits it, and replays unfinished transactions at launch and when the credits sheet opens.
-- The Lightning flow stays in the iOS credits sheet, below the App Store packs.
-- Sandbox transactions are refused unless the server's sandbox switch is on, which is only during App Review.
+**Context.** A listener should be able to spend credits on Notes & Transcripts and Archive regardless of how they added them.
 
-**Consequences.**
-- Apple keeps its commission on App Store packs. Credits are the same either way.
-- Pack names never carry a currency amount (K.ai was rejected for that under guideline 1.1.6).
-- Android has no Play Billing; `/topup/iap` answers 501 for Android.
-- The Lightning option inside the iOS app relies on Apple's current rules for other purchase methods. If review objects, the fallback is to limit it to the US storefront or move it to a web page, as K.ai does.
+**Decision.** On iOS, Add Credits offers StoreKit 2 consumables and Lightning for the same anonymous wallet. The app shows the store’s localized price alongside the credit amount. The three products `com.spruceapp.player.credits.small`, `.medium` and `.large` add US$5, US$10 and US$25 respectively. Android installs from Google Play offer Play Billing only. Other Android installs offer Lightning only.
+
+**Consequences.** The app submits the signed iOS transaction to `/topup/iap`. It finishes a credited transaction or a final rejection (refunded, claimed elsewhere or failed verification). It keeps an unknown product, a pending claim or a temporary failure unfinished for retry. Without an active Recovery Key, the purchase waits for the listener to restore a key or choose a new one.
+
+`appStoreService.ts` replays unfinished purchases at startup, when Add Credits opens and when the wallet key changes. See `appStorePurchases.ts` for the finish rules, `notesService.ts` for platform selection and ADR-033 for refunds.
 
 ## ADR-030: France waits for its encryption declaration
 
@@ -427,7 +418,7 @@ Date: 2026-12-05.
 
 Date: 2026-12-07.
 
-**Context.** A private feed's episode key (ADR-031) hashed only the episode's audio address, without its query, and its GUID hash. Both are often public: a show that moved behind a paywall keeps its old GUIDs, and a CDN path is reused across tiers. Anyone holding the audio path and GUID could compute the key, then `POST /archive/store` it (the server links an existing catalog object to the caller's wallet with no provenance check) and `GET /archive/download-url` another listener's private copy, or buy that listener's cached transcript and notes through `/lookup` or `/queue` at half price. Two shows on one private host that share GUIDs also collided. Nothing about these keys had shipped, so the contract could change with no migration.
+**Context.** An audio path and GUID can be shared across subscription tiers. They do not reliably distinguish private copies. A private episode key must also depend on the subscription while keeping the feed address and credentials on the device.
 
 **Decision.**
 - Every private episode key carries a source hash: `sha256("pine-ep-v2|src:" + sourceHash + "|media:" + canonical audio URL + "|gid:" + episodeIdHash)`, the `|gid:` part only when the episode has a GUID (`computePrivateEpisodeKey`; the server computes the same key).
@@ -451,23 +442,15 @@ Date: 2026-12-07.
 
 Date: 2026-12-09.
 
-**Context.** Three gaps remained in the Notes server before App Store release. A buyer could get a refund from Apple and keep the credit, or submit the saved JWS after the refund, because a JWS signed before the refund carries no `revocationDate`. A top-up claim cut by a crash before its marker was applied blocked every other wallet with `503 TOPUP_CLAIM_PENDING` for good when its owner key never came back. And app 1.0.0 sent private feeds to `/archive/store` with their raw address under the v1 feed key, which anyone can compute from the address without its token and the guid.
+**Context.** A refund can arrive after a purchase credits the wallet. A claim can also be pending when Spruce retries.
 
-**Decision.**
-- Refunds arrive as App Store Server Notifications V2 at a public route, `POST /api/notes/iap/apple/notifications`. The server verifies each notification as strictly as a purchase. `/topup/iap` still refuses a revoked transaction. No In-App Purchase key and no App Store Server API call is needed.
-- `REFUND` and `REVOKE` refund, `REFUND_REVERSED` reverses. A notification the server does not act on (another type, another bundle, sandbox while the switch is off, a transaction that is not a credit pack) answers `200`, so Apple stops retrying it.
-- Refund events of one purchase apply in the order Apple signed them, so a `REFUND` retried after its `REFUND_REVERSED` does not refund again, and a repeated notification never debits twice.
-- A refund debits the owner wallet by the credit, never below 0; a reversal credits back exactly what was taken. Every later claim of a refunded purchase gets `409 TOPUP_REFUNDED`, which the app treats as final. Lightning top-ups are never touched.
-- Claims of one top-up run one at a time. Another wallet's claim that a crash left unfinished for 15 minutes is settled before the new claim retries once: if the first wallet holds the credit, the new claim gets `409 TOPUP_ALREADY_CLAIMED`; otherwise the new claim is credited. Until then the answer stays `503 TOPUP_CLAIM_PENDING`.
-- `/queue` and `/archive/store` refuse `feedUrl` + `guid` when the app's own rule (`classifyFeedPrivacy`) calls the feed private: `400 PRIVATE_FEED_NEEDS_UPDATE`. The current app sends such feeds with `sourceHash` and no feed (ADR-032), so the server rule is kept narrower than the app's: it must never refuse what the current app sends. A wallet that already holds such an archive keeps it.
-- How the server stores, orders and locks these events: private server repo.
+**Decision.** A refund removes the pack’s credit from the wallet up to the available balance. A reversed App Store refund returns the amount removed. Lightning top-ups are unaffected.
 
-**Consequences.**
-- The owner must set the Production and Sandbox notification URLs (Version 2) in App Store Connect; until then nothing is refunded. Sandbox notifications are acted on only while the sandbox switch is on.
-- A refund takes only what the balance holds. Credit held by a running job's reservation at refund time can come back to the wallet when the job releases it.
-- A purchase refunded before any claim is finished by the app on `409`; if Apple later reverses that refund, the purchase is claimable but the app no longer holds its JWS. A sandbox refund that arrives while the sandbox switch is off is ignored for good.
-- An orphaned claim costs a waiting wallet at most 15 minutes. A claim cut by a crash and settled to another wallet leaves its original owner with `409`, as if the other wallet had claimed first.
-- The v1 gate stops new v1 entries only. Notes 1.0.0 already stored under a private feed's v1 key stay readable by key through `/lookup` and the `/queue` cache hit; 1.0.0's media-only private keys, feeds whose only secret is a query token on a plain address, and login-only feeds cannot be told apart. The server sees only the canonical address the current app sends, so an app-public raw address that `new URL` rewrites into a private one (a backslash, a tab, a percent-encoded host) would be refused; no real feed has such an address.
+- `409 TOPUP_REFUNDED` and `409 TOPUP_ALREADY_CLAIMED` are final for the current wallet. Spruce finishes the transaction.
+- `503 TOPUP_CLAIM_PENDING` is temporary. Keep the transaction available for replay (ADR-029).
+- Older private-feed requests can receive `400 PRIVATE_FEED_NEEDS_UPDATE`. The app uses `sourceHash` and omits the private feed address (ADR-032).
+
+**Consequences.** A reversal after the app has finished a purchase may require support if the wallet never received the credit. Existing archives remain accessible to their owners. The new private-feed identity applies to new entries. It does not retroactively change the privacy of legacy keys.
 
 ## ADR-034: A stored note takes a link that changes its server key only after a definite miss
 
@@ -487,15 +470,13 @@ Date: 2026-12-09.
 - A note whose own key changes with the path still keeps its old link: a private note without a GUID or without a feed is keyed locally by its audio path, so a new path is another note. The listener deletes it and captures the episode again, which never charges twice.
 - An automatic capture turned off during the first lookup stops before the second, as a hit there is billed.
 
-## ADR-035: Feed verification streams the feed and stops at the episode
+## ADR-035: Verify public episodes for Notes and Archive
 
 Date: 2026-12-09.
 
-**Summary.** Before the server transcribes or archives an episode under a feed key, it confirms the episode in the show's public RSS or Atom feed, so nobody can poison the shared cache. It used to read the whole feed with a 5 MB cap, so every larger feed failed with `FEED_VERIFICATION_FAILED` ("Could not confirm this episode in the podcast's public feed."); 11 of the top 39 US shows have feeds over 5 MB. Now it streams the feed and stops at the episode, reading at most 64 MB of feed and 2 MB per entry.
+**Decision.** For episodes identified by a public feed and GUID, submit audio and transcript links from the matching feed item. If the episode cannot be confirmed, Notes or Archive can return `FEED_VERIFICATION_FAILED` (“Could not confirm this episode in the podcast's public feed.”).
 
-**Effect on the app.** Notes and archives work for large feeds. An episode past 64 MB of feed, or in an entry over 2 MB, still fails verification (roadmap D04). `/archive/store` can answer `503 ARCHIVE_BUSY` with `Retry-After: 10` while the server runs many feed checks. A stranger still cannot make the server download feeds for free: `/queue` and `/archive/store` check the wallet balance before the feed is fetched.
-
-Details: private server repo.
+**Effect on the app.** Verification may fail for an unusually large feed or entry. A busy Archive service can return `503 ARCHIVE_BUSY` with `Retry-After`. Treat this as temporary.
 
 ## ADR-036: iOS, Android and Zapstore ship in sync
 
@@ -517,18 +498,14 @@ Date: 2026-12-09.
 
 Date: 2026-12-11.
 
-**Context.** ADR-029 added StoreKit 2 In-App Purchases for credit packs on iOS while leaving Android on Lightning top-ups only (`/api/notes/topup/iap` answered `501` for Android). Distributing Spruce on Google Play requires selling optional digital credit packs through Google Play Billing and prohibits offering alternative in-app billing rails (such as Lightning top-ups) inside Play-installed Android builds under Google Play's Payments Policy. At the same time, direct GitHub release APKs and Zapstore installs (ADR-036) — including de-Googled / GrapheneOS devices without Google Play Services — still need Lightning credit top-ups.
+**Context.** Android users install Spruce from Google Play, direct APKs and other stores. The installer determines the available payment method. This replaces the Android behavior described in the original ADR-029.
 
-**Decision.**
-- **Native Play Billing module (`modules/spruce-play-billing`):** A local Expo module (`SprucePlayBillingModule.kt`, Google Play Billing Library v7 `com.android.billingclient:billing-ktx:8.0.0`) implements the same consumable transaction contract as `modules/spruce-storekit` (`loadProducts`, `purchase`, `finishTransaction`, `unfinishedTransactions`, `addTransactionUpdateListener`) plus `isPlayBillingAvailable()` and `isInstalledFromGooglePlay()` (`PackageManager.getInstallSourceInfo(...).installingPackageName == "com.android.vending"` on API 30+, `getInstallerPackageName` fallback on API 29). Purchases are consumed (`consumePurchase`) only after the server confirms credit, and unfinished purchases replay automatically on launch, foreground resume, wallet refresh, and recovery key changes. Transaction IDs use `purchase.orderId` (trimmed and validated against `^[\x21-\x7e]{1,64}$`), falling back deterministically to `gp_` + first 32 hex characters of `sha256(purchaseToken)`.
-- **Server verification & RTDN refund clawback:** The server verifies Android purchases with Google Play for `com.spruceapp.player`. Credited value always comes from the server's own product table (`com.spruceapp.player.credits.{small,medium,large}` → `$5`, `$10`, `$25`). Transient Google API failures and `PENDING` purchases return `503` (`Retry-After: 5`) so the client keeps the purchase unconsumed and retries; `CANCELED` purchases return `409 TOPUP_REFUNDED`; Play test purchases are refused unless the server's test-purchase switch is on. Real-Time Developer Notifications arrive via Cloud Pub/Sub push at `POST /api/notes/iap/google/notifications`, authenticated by a shared token, and take the credit back once for a voided or canceled one-time product. Details: private server repo.
-- **Play-installer Payments Policy gating:** On Android, `notesService.ts` memoizes `IS_GOOGLE_PLAY_INSTALL` (`PlayBilling.isInstalledFromGooglePlay()`) and enables Google Play Billing only when `IS_GOOGLE_PLAY_INSTALL` is `true`, recording top-ups under method `'google_play'`. `shouldShowLightningTopups` hides the Lightning top-up section and skips Lightning invoice polling/reconciliation when `Platform.OS === 'android'` and `isInstalledFromGooglePlay()` is `true`. Direct APK and Zapstore installs (even on stock Play-enabled Android devices whose APKs are not signed with Play App Signing) keep a clean Lightning-only credits sheet without a broken Play Billing box, and de-Googled devices work identically. iOS keeps both StoreKit 2 and Lightning unchanged (ADR-029).
+**Decision.** The local `modules/spruce-play-billing` module uses Google Play Billing Library 8.0.0 and implements the same purchase, update, replay and finish interface as `modules/spruce-storekit`. `notesService.ts` checks `PlayBilling.isInstalledFromGooglePlay()` once at startup.
 
-**Consequences.**
-- One Android build satisfies Google Play's Payments Policy when installed from Google Play while keeping Lightning top-ups on direct GitHub APKs, Zapstore, and de-Googled devices, with no separate Android build flavor.
-- Google keeps its Play commission on Google Play credit packs; credited face value lands in the same anonymous hashed wallet as App Store and Lightning top-ups.
-- Production Play Billing requires creating the Google Cloud service account, granting `Financial data` and `Orders` access in Play Console, installing the key and the notification token on the server, and connecting the Cloud Pub/Sub RTDN push subscription ([google-play-submission.md](google-play-submission.md)). Keep the server's test-purchase switch on only during active review and license-tester windows.
-- `billing-ktx:7.1.1` merges `com.android.vending.BILLING` into the Android manifest automatically via Gradle; regenerating the native Android project requires `npx expo prebuild --clean`.
+- Google Play (`com.android.vending`) installs enable Play Billing, record purchases as `google_play` and hide Lightning top-ups. The app skips Lightning invoice reconciliation on those installs.
+- Other Android installs, including direct APKs and Zapstore, offer Lightning top-ups only. Having Google Play Services installed does not select Play Billing.
+
+**Consequences.** One Android build supports both paths. A Play purchase credits the same anonymous wallet as the other payment methods. Consumption follows the finish rules in ADR-029. Pending purchases stay unconsumed for retry. See [Google Play submission](google-play-submission.md) for release checks and ADR-045 for pack values.
 
 ## ADR-038: The now-playing bar lives inside each detail screen
 
@@ -743,31 +720,89 @@ Date: 2026-12-15.
 
 Date: 2026-12-16.
 
-**Context.** The App Store and Google Play packs ($4.99, $9.99, $24.99) credit $5, $10 and $25. The stores keep 30%, so a $4.99 pack brings Spruce about $3.49 for $5 of credit: about 66% margin at the 4.2× Notes multiplier, below the 75% target of 2026-12-14. The 1.0.3 plan (`doc/plans/2026-12-14-v2-packs.md`) added three v2 products that credit the store's net ($3.45, $6.95, $17.45). They were never created in App Store Connect or Play Console.
+**Context.** The [v2 pack proposal](plans/2026-12-14-v2-packs.md) would have changed how much credit listeners receive. Those products never went on sale.
 
-**Decision.** Dan, 2026-12-16: keep the existing products. The app offers and credits only `com.spruceapp.player.credits.small`, `.medium` and `.large` at their face value; it neither offers nor credits a v2 product. The server keeps the v2 entries in its product tables, so a later switch needs only the store products and an app release.
+**Decision.** Keep `com.spruceapp.player.credits.small`, `.medium` and `.large`. The app offers and recognizes only these three packs.
 
-**Consequences.** Store sales run at about 66% margin; Lightning top-ups keep the full margin. Nothing changes for listeners: every app version shows and credits the same amounts.
+**Consequences.** The packs add US$5, US$10 and US$25 on both stores. The credit amount stays the same for listeners on earlier app versions.
 
 ## ADR-046: Free ad times for every download, asked for as the download starts
 
 Date: 2026-12-16.
 
-**Context.** Smart Skip had ad times only as a side product of a paid Notes job, or of the free lookup after a download finished. Nobody had made Notes for any recent Coin Stories episode, so the server had no ad times and the app skipped nothing. Dan (2026-12-15): ad skipping is a priority; a listener who refreshes a show and starts to listen as soon as the episode downloads must have its ads skipped; it is free, and Spruce pays once per episode for everyone. The server side (a job that finds the first 10 minutes' ads first, a $5 daily cap, `POST /api/notes/ad-timestamps/request`, a `partial` field on the lookup) is in the private server repo. Plan: `doc/plans/2026-12-15-ads-every-download.md`.
+**Context.** Looking up ad times only after a download finishes can leave Smart Skip without results when playback starts. Spruce requests free ad times as soon as a public episode starts downloading. The app can use a partial result while it waits for the full episode. See the [download plan](plans/2026-12-15-ads-every-download.md).
 
 **Decision.**
 - The app asks at the start, not the end: when a download's transfer starts (not while it is only queued: offline, paused or Wi-Fi-blocked), and when an episode plays (or Smart Skip is turned on) with no final ad times after the free lookup. Every download path goes through `downloadEpisode`, so one call covers manual, automatic, smart playlist and stream-cache downloads. It also asks for an episode downloaded before this release when it plays.
 - It sends only a public episode's identity (`episodeKey`, `feedUrl` as subscribed without its fragment, the feed's own `guid`), never a credit key, an audio link or a length (review round 1: either can carry the listener's own cut; the server reads the enclosure from the feed), and never a GUID the parser made for an item without one (review round 2: it can be the audio address with the listener's query). Episodes keep no record of where a GUID came from, so the app goes by its shape (`isDerivedGuid`). Smart Skip off for the show, a private feed, imported media and a local file never ask (`planAdTimesAsk`, the stricter Notes privacy rule). The server verifies the key, and the store keeps ad times under the capture key, so the app sends only when the two are the same key.
-- Once per episode and session, held by the answer: until the server's `retryAfterSec` when it gives one; else `capped` until 00:00 UTC, `failed` for the server's 24 h, `unverified` and unknown reasons for 10 minutes; only `too_long` and a `400` for the session. A `429` holds new asks only, for its wait, then asks for every episode it held; a busy server holds the episode for its wait; a failure in transit is asked again a minute later. Every unprompted ask reads the episode as the library holds it now and is dropped if it may no longer ask. At most four asks per episode and session count, whatever their cause (review round 2: a job that keeps vanishing cannot loop); a `429` or a busy answer does not count, but comes back at most six times per episode, each wait twice the last, and only while someone is about to hear the episode (final check: no retry storm in the background or for unheard episodes). The record lives in memory only: a relaunch may ask once more, and the server answers from its cache.
+- Once per episode and session, held by the answer: until the server's `retryAfterSec` when it gives one; else `capped` until 00:00 UTC, `failed` for 24 h, `unverified` and unknown reasons for 10 minutes; only `too_long` and a `400` for the session. A `429` holds new asks only, for its wait, then asks for every episode it held; a busy server holds the episode for its wait; a failure in transit is asked again a minute later. Every unprompted ask reads the episode as the library holds it now and is dropped if it may no longer ask. At most four asks per episode and session count, whatever their cause (review round 2: a job that keeps vanishing cannot loop); a `429` or a busy answer does not count, but comes back at most six times per episode, each wait twice the last, and only while someone is about to hear the episode (final check: no retry storm in the background or for unheard episodes). The record lives in memory only: a relaunch may ask once more, and the server answers from its cache.
 - A pending job is polled through the lookup by its episode key alone, with `acceptsPartial: true` (5 s, 10 s, then 20 s; at most 10 minutes from when it was first seen pending; one poller per episode), only while the episode plays (not paused), downloads or is what Next would play, and in the background only while it plays. One subscription to the player store starts and stops polls for every path that changes the audience (review round 2); a job whose window passed gets one lookup when it matters again, and the server's wait is kept across a pause. Android runs no JS timers in the background, so the player's status ticks run polls that are due. The job's status decides over any ads that come with it; a job gone (partials live only in the server's running job, so a restart loses them) is asked for again, which restarts it.
 - Partial and final answers go straight into the maps the player reads on every tick. A final is saved as before; a partial stays in memory, under the episode key, so the 1.0.3 length rule still decides between auto-skip and the Skip Ad button until the DAI alignment (phase C). A partial never replaces a final, an ad-free one too. An exact final fits one file and never removes the episode's own ad times, which a stream uses. A skip of a first-minutes ad does not stop the rest of it from being skipped once the final extends it.
 - The lookup after a download stays as the fallback. While a free job runs, the download-time Automatic Notes capture waits for listening, so the episode is not transcribed twice at once.
 - The rules are pure (`adTimesAsk.ts`, `adTimesPolling.ts`, `adTimesMaps.ts`) and the service takes its clock, timers, network and store as dependencies (`adTimesService.ts`), so Node tests run the whole flow on a fake clock.
 
 **Consequences.**
-- Every public episode with Smart Skip on asks once when it downloads, whoever listens: the server's cap and rate limits bound the cost, and a capped day leaves the episode to the next trigger after 00:00 UTC.
+- If a public episode gets a `capped` response, the next eligible trigger retries after the indicated wait or, by default, after 00:00 UTC.
 - A partial answer auto-skips only when it carries the server's measured length (`durationSec`) and the playing file matches it within 2 s. A partial without a length only offers the Skip Ad button.
 - An Automatic Notes listener whose download starts a free job gets Notes at 120 s of listening instead of at download time.
 - A job that fails without the lookup saying so is polled until the 10-minute limit.
 - No new text in the app; nothing names a vendor or a model.
 
+## ADR-047: A public directory listing makes a token-shaped feed path public
+
+Date: 2026-12-16 (redesigned the same day after review: "Local list", Dan; keys pinned and evidence required after the second review round).
+
+**Context.** The shape rule (ADR-016) calls a feed private when a path segment looks like a token. Many hosts give every public show such an id: Diary of a CEO (`rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn`), MeidasTouch and 48 Hours (`rss.amperwave.net/v2/feed/audacynetwork/<32 hex>`), The Toast (`feeds.megaphone.fm/DEARMEDIALLC7892434789`). Spruce kept their episodes on private keys (ADR-032), so they got no free ad times (ADR-046), no shared Notes cache, no Watch Video and no share links. Free ad times for everyone is the owner's first priority.
+
+**Why a listing proves a feed public.** A subscriber feed's address is its secret, and its host keeps it out of public directories, which list an address for anyone to follow. An address anyone can download from Podcast Index's public catalog grants nothing a listener does not already have.
+
+**Decision.**
+- A feed whose only private sign is a token-shaped path is public when a public directory lists it at that exact address. Every other sign (a login in the address or saved, a query that may carry a token, a membership host, a `private` segment) stays final, listed or not; the query rule is read before the path rule, as on the server.
+- "Exact" is `listedFeedAddress` (`listedFeeds.ts`; the server's `listingAddress` is the same rule, with the same test rows in both repos): the address as `new URL` spells it (scheme and host lowercased, a default port and the fragment dropped, non-ASCII text as UTF-8 escapes, `'` in the query as `%27`), without trailing path slashes; the login, path and query otherwise as given. An address with a dot segment, a non-ASCII host, a character `new URL` would rewrite or a bad port has no listing address and stays private.
+- The app calls such a feed public only with two answers that agree (review round 2: GLM F3):
+  - its own directory evidence of the exact address: the show was added from a directory row listing it (the row's identity is noted before the show's first download), or a directory search by the show's title (through the server's search proxy; only the title is sent) returns it. At most five title searches a refresh; a search that found nothing is tried again after a week;
+  - the server's answer, by hash: `POST /directory/listed` with sha256 of the address (`askFeedListings`), up to 100 a request. The server keeps its own weekly copy of Podcast Index's catalog (private server repo, ADR-047). The server's word alone never makes a feed public, so a server that lied could not make the app send an address.
+- Answers are kept on this device (`feed_listings_v1`): a listing is asked again after a week, a miss after a day, a failed question or search after 5 minutes. A failed question changes nothing. An unsubscribed show's answers are forgotten (review round 2: Astra F14). A save that fails is tried again with the next refresh (Astra F15); damaged saved text reads as none and is replaced (Neon F7); a read that fails is tried again before the next question and nothing is saved over it.
+- Due answers are asked at launch (in the foreground; a background launch asks with its feed refresh, after the Wi-Fi rule), on a foreground return, when the network comes back, with every feed refresh, a pull to refresh, a show refreshed by hand and a feed move (review round 2: Astra F16, Carbon F9). A refresh with nothing to ask never waits for another (Astra F19).
+- A new show is asked about before its first downloads, ad asks and backfills (`subscribeToFeed` waits up to 4 s). A backup restore, a Pear merge and an OPML import set each show's saved login before anything reads its privacy, and ask once for the whole batch before the restored shows download (review round 2: Carbon F5, Astra F18).
+- One set of listed addresses (`listedFeeds.ts`) is read by `classifyFeedPrivacy`, so every rule built on it agrees: Notes and Archive keys, free ad times, Watch Video, share links, directory lookups. A change bumps `listedFeedsEpoch`, so Watch Video and Share Link update on screen, and runs the free ad lookup and ask for the episode playing (review round 2: Astra F17).
+- A feed's fragment is the listener's own: it never goes to a directory or into a share (Astra F7). Notes and Archive send the feed as subscribed, without its fragment, so the server checks the address the app reads; the key is its canonical form either way (Astra F13).
+- An episode of a feed public only by a listing, with a GUID the app made up (`isDerivedGuid`), keeps its private key: the server could never find that GUID in the feed (Astra F6).
+
+**Keys are pinned.** Once an episode has a note, an archive copy or a paid or queued job, its server key never changes, whatever the listing says later; a listing change decides keys only for episodes with no paid record (review round 2: Astra F1–F5, Neon F4, Carbon F4, DeepSeek F1).
+- A note records at its first capture whether it is private (`isPrivateFeed`, and its source hash). A note recorded private stays on its private key. A note recorded public reads its token path as listed from then on (`isPrivateNote`, `classifyFeedPrivacy(..., { tokenPathListed })`), so a listing that goes away never re-keys it, through Retry, backfill and a fresh audio link; only a login, a query or a membership address can still make it private (ADR-032). An older note without a record follows today's rule once and records it.
+- An archived copy is found under the private key and the feed key (`findArchivedCopy`), so Archive Now never buys an episode twice. Asks in flight are held by the episode, not its server key, so a listing answer between two asks cannot start a second upload, and an upload whose answer was lost refreshes the Archive list before another ask (review round 2: Astra F3).
+- The earlier lookup under both keys is gone: pinning keeps each note on the one key it was sent under.
+
+**Old data.** Nothing is migrated. Notes, ad times and archive matching on the device are keyed by the capture key (`captureEpisodeKey`), the same whether or not the feed is private. Notes made while their feed was private recorded it and keep their keys; archive copies under either key are found.
+
+**Consequences.**
+- The four shows above, and every show like them, get free ad times, the shared Notes cache, Watch Video and share links once both answers agree, on every device, however the show was added.
+- The server learns the hash of each token-shaped feed with directory evidence, and Spruce's search proxy (then Podcast Index) learns the titles of token-shaped shows without a saved directory row. For a subscriber's address the hash names nothing the server can read.
+- A show whose title search does not find its exact address (some subscriptions made long ago, renamed shows, a title too common to rank) stays private until a search finds it.
+- App and server read one list, so they agree, except for up to a week after the catalog changes: a feed delisted after a "listed" answer is refused by the server for new keys until the next answer; notes and copies already made keep theirs.
+- A subscriber who submits their own token feed to Podcast Index makes it public: the token is public then anyway.
+- Server side: private server repo.
+
+## ADR-048: YouTube plays inline in the player's Video tab, through YouTube's own embed
+
+**Status.** Accepted, 2026-12-16 (Dan: "we want the app to have the video in the area it would actually play"; "we don't need an artwork tab at all just make the artwork tapable as the artwork which it already is").
+
+**Context.** Watch Video opened a YouTube video in the YouTube app at the mapped second. The feed's own video stream already plays inside Spruce, in the player's Artwork tab, with a switch and "Audio Only". YouTube's terms allow an app to play a video only through its embedded player, unchanged (branding, controls, ads), with no background playback and no download, and its Required Minimum Functionality asks an embedding app to identify itself through the HTTP Referer, at a player size of at least 200 × 200. Expo's DOM components serve their page from `file://` in a release build and take only a `uri`, so their requests carry no Referer: YouTube's player then fails with error 153.
+
+**Decision.**
+- A YouTube video plays inline through YouTube's IFrame Player API on `youtube-nocookie.com`, in `react-native-webview` (14.0.1, the version Expo SDK 58 names), loaded as an HTML page with `baseUrl: https://spruceapp.fm`, so its requests carry Spruce's site as the Referer. Nothing overlays the player; links in it open outside Spruce; picture-in-picture is off; the app going to the background hands back to the podcast.
+- The player has no Artwork tab. The top-right artwork opens the full artwork. A Video tab takes its place only when the episode has a known video (the feed's or YouTube); it shows the artwork as a poster with one "Watch video" control until the video plays. The default tab is Video, else Notes, else Chapters, else Queue, fixed for the episode once the device's answers have loaded.
+- The switch matches the feed's video: "Switched to Video", "Audio Only", "Switched to Audio Only", the podcast paused while the video plays and resumed at the video's mapped second. The player's controls, the lock screen and CarPlay act on the video while it plays inline; the podcast resumed from elsewhere takes over.
+- A video its owner does not let other sites embed (errors 101, 150), any other embed error, a page that fails, or no answer within 15 s opens in YouTube at the mapped second, as before.
+
+**Consequences.**
+- A new native module: the release needs a new build (no over-the-air update), and Android and iOS both use the system web view.
+- The poster replaces the artwork stage, so `playerArtworkSize` and the stage's padding constant are gone with the Artwork tab.
+- The "Switch to Video" pill under the artwork is gone; the Notes banner keeps "Watch Video" for any known video.
+- The player's toasts never cover YouTube's player: while it is on screen they show in a row below the video (`hudPlacement`), and the Smart Skip pill is hidden.
+- The inline video never plays unseen (reviews of f866ea1 and a52d38d): one gate (`inlineVisibility`) pauses it under any cover (sheets, pickers, the share sheet, dialogs, iOS `inactive`) and hands back when the player is hidden; it never starts itself. Only the main video's own reports move the podcast, and only this page's messages (a nonce) count. While it plays, play, pause and seek are the video's, and any other podcast action hands back or stops it first.
+- Spruce identifies itself to YouTube by its registered app id (`https://com.spruceapp.player` as the page's base URL and `origin`), as YouTube's Required Minimum Functionality asks of apps; the privacy page must name that Referer instead of spruceapp.fm.
+- Before the first inline video loads, the listener agrees ("Agree and Watch" / "Not Now") to YouTube's Terms of Service, Google's Privacy Policy and Spruce's Privacy Policy and Terms (https://spruceapp.fm/privacy/, https://spruceapp.fm/terms/); nothing loads from YouTube before that. The agreement is stored by version; the links stay under the Video tab and in Settings → About. Dan reviews whether the policy needs assent earlier than the first video.
+- A video plays inline only while the player is on screen and the app is in front; Spotify links still open Spotify.
+- Spruce's site is named as the embedding origin, but nothing is loaded from it and no request goes to it.

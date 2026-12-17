@@ -40,7 +40,7 @@ import {
   hasJobInFlight,
   opensNoteAsIs,
 } from './noteCapture';
-import { buildArchiveStoreInput, isPrivateFeedCapture, queueNoteKeys, withPrivateSource } from './captureKeys';
+import { buildArchiveStoreInput, isPrivateEpisodeCapture, queueNoteKeys, withPrivateSource } from './captureKeys';
 import { findCopyBeforeArchiving, LibraryCapture } from './captureArchiveMatch';
 import {
   backfillEstimateInput,
@@ -526,6 +526,8 @@ export function playLibraryEpisodeAt(
 /** The current episode plays on where it is (a paused one resumes, with Resume-Back). */
 async function resumeCurrentNoteEpisode(): Promise<boolean> {
   const store = usePineStore.getState();
+  // A YouTube video playing inline stops; the podcast plays on from the video's place.
+  store.stopInlineVideoHere();
   if (!store.playback.isPlaying) await store.togglePlayPause();
   return true;
 }
@@ -543,6 +545,9 @@ async function seekCurrentNoteEpisode(
   clipEndMs: number | undefined
 ): Promise<boolean> {
   const store = usePineStore.getState();
+  // A note's time is the podcast's: a YouTube video playing inline stops first, so the seek
+  // and the clip end are podcast time (final check, Carbon F6).
+  store.stopInlineVideoHere();
   const generation = getPlaybackGeneration();
   // The seek clears any older clip end and counts itself before its first await.
   const seek = store.seekToMs(startMs);
@@ -2365,7 +2370,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (already) return already;
       // A private feed sends no feed, guid or artwork: it is keyed by audio address and guid hash.
       const body = buildArchiveStoreInput({ ...input, mediaUrl });
-      const inFlightKey = `${epoch}:${body.episodeKey}`;
+      // By the episode, not its server key: a listing answer between two asks changes the key, and
+      // both would buy a copy (ADR-047, review: Astra F3).
+      const inFlightKey = `${epoch}:${captureEpisodeKey({ feedUrl: input.feedUrl, episodeGuid: input.episodeGuid, mediaUrl })}`;
       if (archiveInFlight.has(inFlightKey)) return null;
       archiveInFlight.add(inFlightKey);
       const sent = walletRequest(creditKey);
@@ -2402,6 +2409,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         if (!walletEpoch.isCurrent(epoch)) return null;
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
           await persistBalanceUpdate(sent, 0);
+        } else {
+          // The copy may exist though the answer was lost: the list shows it, under either key,
+          // before another ask could buy a second (`findCopyBeforeArchiving`).
+          get()
+            .refreshArchiveList()
+            .catch(() => {});
         }
         throw err;
       } finally {
@@ -2809,7 +2822,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 ...input,
                 status: 'pending_backfill',
               }),
-              isPrivateFeed: isPrivateFeedCapture(input),
+              // Recorded now, the key is pinned: a listing that comes or goes later never re-keys it (ADR-047).
+              isPrivateFeed: isPrivateEpisodeCapture(input),
               privateSourceHash: input.privateSourceHash,
               audioHash: resolvedAudioHash,
             },

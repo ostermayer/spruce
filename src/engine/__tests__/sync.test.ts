@@ -1047,8 +1047,9 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     const states = cloud.indexOf('await applyRestoredEpisodeStates(snap.episodeStates, skippedShows);');
     const pick = cloud.indexOf('for (const podcastId of newlySubscribedIds) startInitialSubscribeDownloads(podcastId);');
     assert.ok(states !== -1 && pick > states);
-    // Two callers only, subscribeToFeed and the cloud restore: the JSON restore downloads nothing.
-    assert.equal(storeSrc.split('startInitialSubscribeDownloads(').length - 1, 2);
+    // Three callers only: subscribeToFeed, the cloud restore, and a Pear merge after one batch of
+    // listing questions (ADR-047). The JSON restore downloads nothing.
+    assert.equal(storeSrc.split('startInitialSubscribeDownloads(').length - 1, 3);
   });
 
   it('an empty successful refresh ends the wait; the next releases refresh normally', () => {

@@ -1951,7 +1951,10 @@ describe('store wiring for round 6 (I13, I15, I17, I18)', () => {
     const seek = sliceFrom(notesSrc, 'async function seekCurrentNoteEpisode(', 1400);
     const armed = seek.indexOf('store.armClipEnd(episodeId, mark)');
     assert.ok(armed !== -1 && seek.indexOf('await seek;') < armed);
-    const clip = sliceFrom(storeSrc, 'playEpisodeClip: async', 1400);
+    const start = storeSrc.indexOf('playEpisodeClip: async');
+    const end = storeSrc.indexOf('armClipEnd: (episodeId, intent)', start);
+    assert.ok(start >= 0 && end > start);
+    const clip = storeSrc.slice(start, end);
     const seeked = clip.indexOf('await seekPlayer(safeStart);');
     assert.ok(seeked !== -1 && seeked < clip.indexOf('clipEndArmed = true;'));
     const commit = sliceFrom(storeSrc, 'clipEpisodeId = episodeId;\n      clipWindowSeq++;', 200);
@@ -2809,7 +2812,8 @@ describe('a saved end holds for saving, not for the live marker (rounds 12, 13)'
     const flushed = save.indexOf('commitCurrentPositionToEpisodesList(');
     assert.ok(flushed !== -1 && flushed < save.indexOf('clearPlaybackGeneration();'));
     assert.ok(from('  const seekCurrentTo = async', 900).includes('moveLiveMarker(clamped);'));
-    assert.ok(storeSrc.includes('seekToMs: (positionMs) => seekCurrentTo(positionMs, false),'));
+    // A seek of the podcast goes through seekCurrentTo; one while YouTube plays inline goes to the video.
+    assert.ok(from('    seekToMs: (positionMs) => {', 300).includes('return seekCurrentTo(positionMs, false);'));
   });
 });
 
@@ -3321,7 +3325,8 @@ describe('a mark never guesses a duration or undoes a resume (round 18 I48)', ()
     assert.ok(mark.slice(0, 5600).includes(commit));
     const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
     const inUse = 'status.durationMs > 0 ? status.durationMs : ep.durationMs;';
-    assert.ok(listener.slice(0, 1200).includes(inUse));
+    // 1500: the inline YouTube gate (a native status moves nothing while a video plays inline) comes first.
+    assert.ok(listener.slice(0, 1500).includes(inUse));
     assert.ok(listener.includes('durationMs: effectiveDuration,\n        skipOutroSeconds:'));
   });
 });

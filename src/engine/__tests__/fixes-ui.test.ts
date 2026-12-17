@@ -4,14 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseTranscript } from '../parser/feedParser';
 import { createIncomingUrlBus } from '../utils/incomingFileBus';
-import {
-  isUntimedTranscript,
-  ARTWORK_STAGE_PADDING_X,
-  MIN_ARTWORK_SIZE,
-  PHONE_ARTWORK_SIZE,
-  playerArtworkSize,
-  resolveScrubberDurationMs,
-} from '../utils/playbackDisplay';
+import { isUntimedTranscript, resolveScrubberDurationMs } from '../utils/playbackDisplay';
+import { posterFrameSize, videoFrameSize } from '../playback/playerTabs';
 import { appendShareUrl, shareableEpisodeUrl, shareableFeedUrl } from '../utils/shareUrls';
 import {
   countEpisodesToMark,
@@ -1611,67 +1605,25 @@ describe('Y04 Device Sync speaks plainly', () => {
   });
 });
 
-// Measured heights of what sits under the artwork: the gesture hint alone, the chapter pill and
-// the hint, and the video switch, chapter pill and hint.
-const HINT_ONLY = 28;
-const CHAPTER_AND_HINT = 71;
-const EVERY_CAPTION = 115;
-
-describe('Y11 player artwork fills a large stage', () => {
-  it('keeps the phone size on every regular iPhone stage, whatever sits under it', () => {
-    assert.equal(PHONE_ARTWORK_SIZE, 262);
-    for (const caption of [0, HINT_ONLY, CHAPTER_AND_HINT, EVERY_CAPTION]) {
-      assert.equal(playerArtworkSize(402, 384, caption), PHONE_ARTWORK_SIZE);
-      assert.equal(playerArtworkSize(440, 470, caption), PHONE_ARTWORK_SIZE);
-    }
-  });
-
-  it('shrinks to fit a short phone stage, so it never covers the tab strip', () => {
-    // iPhone Duo's outer display: a 466 pt wide stage about 230 pt tall.
-    assert.equal(playerArtworkSize(466, 230, HINT_ONLY), 202);
-    assert.equal(playerArtworkSize(466, 230, CHAPTER_AND_HINT), 159);
-    assert.equal(playerArtworkSize(466, 230.6, CHAPTER_AND_HINT), 159, 'whole points');
-    // A landscape phone's stage is wide but very short.
-    assert.equal(playerArtworkSize(956, 150, HINT_ONLY), 122);
-  });
-
-  it('stops at the minimum size on a stage too short for it', () => {
-    assert.equal(playerArtworkSize(466, 200, EVERY_CAPTION), MIN_ARTWORK_SIZE);
-    assert.equal(playerArtworkSize(466, 40, 0), MIN_ARTWORK_SIZE);
-  });
-
-  it('scales to 80% of the shorter side on a tablet stage, leaving room for the hint below', () => {
-    assert.equal(playerArtworkSize(744, 800, EVERY_CAPTION), 544);
-    assert.equal(playerArtworkSize(1366, 560, EVERY_CAPTION), 352);
-  });
-
-  it('caps the size on the largest stages and keeps the phone size while it fits', () => {
-    assert.equal(playerArtworkSize(1032, 1100, EVERY_CAPTION), 720);
-    assert.equal(playerArtworkSize(1024, 300, HINT_ONLY), PHONE_ARTWORK_SIZE);
-    assert.equal(playerArtworkSize(1024, 300, EVERY_CAPTION), 185);
-  });
-
-  it('uses the phone size before the stage is measured', () => {
-    assert.equal(playerArtworkSize(0, 0, 0), PHONE_ARTWORK_SIZE);
-    assert.equal(playerArtworkSize(0, 600, HINT_ONLY), PHONE_ARTWORK_SIZE);
-    assert.equal(playerArtworkSize(300, 0, HINT_ONLY), PHONE_ARTWORK_SIZE);
-  });
-
-  it('never grows wider than the stage inside its padding (Split View, Slide Over)', () => {
-    const insideOf = (stageWidth: number) => stageWidth - 2 * ARTWORK_STAGE_PADDING_X;
-    // A 290 pt wide, tall stage: the phone size would spill past the padding.
-    assert.equal(playerArtworkSize(290, 700, HINT_ONLY), insideOf(290));
-    assert.equal(playerArtworkSize(290.8, 700, HINT_ONLY), Math.floor(insideOf(290.8)), 'whole points');
-    // Narrow and short: the tighter of the two wins.
-    assert.equal(playerArtworkSize(320, 260, CHAPTER_AND_HINT), 189);
-    // Exactly the phone size across still fits.
-    assert.equal(playerArtworkSize(PHONE_ARTWORK_SIZE + 2 * ARTWORK_STAGE_PADDING_X, 700, 0), PHONE_ARTWORK_SIZE);
-  });
-
-  it('stops at the minimum size on a stage too narrow for it', () => {
-    assert.equal(playerArtworkSize(150, 700, HINT_ONLY), MIN_ARTWORK_SIZE);
-    assert.equal(playerArtworkSize(MIN_ARTWORK_SIZE + 2 * ARTWORK_STAGE_PADDING_X + 1, 700, 0), MIN_ARTWORK_SIZE + 1);
-  });
+// Y11's artwork stage is now the Video tab. Its poster follows the 16:9 frame when it fits
+// and takes the full scrollable width on a stage too small for inline playback.
+describe('Y11 player poster fits the video stage', () => {
+  for (const [device, width, height, expected] of [
+    ['regular phone', 402, 384, { width: 378, height: 212, fits: true }],
+    ['short outer display', 466, 230.6, { width: 168, height: 94, fits: false }],
+    ['shorter than the controls', 466, 40, { width: 0, height: 0, fits: false }],
+    ['landscape tablet', 1366, 560, { width: 753, height: 423, fits: true }],
+    ['large tablet', 1032, 1100, { width: 1008, height: 567, fits: true }],
+    ['before measurement', 0, 600, null],
+    ['fractional Split View width', 290.8, 700, { width: 266, height: 149, fits: false }],
+    ['narrower than the player minimum', 150, 700, { width: 126, height: 70, fits: false }],
+  ] as const) {
+    it(device, () => {
+      const frame = videoFrameSize({ width, height });
+      assert.deepEqual(frame, expected);
+      assert.deepEqual(posterFrameSize(frame), expected?.fits ? expected : null);
+    });
+  }
 });
 
 // iPhone Duo: the window resizes between an outer display with a side camera and a near-square
