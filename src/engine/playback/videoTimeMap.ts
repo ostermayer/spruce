@@ -85,6 +85,33 @@ export function mapAudioToVideoSec(params: {
   return Math.max(0, Math.floor(audioPos + deltaSec - lead));
 }
 
+/** The chapter delta (video minus audio) around a video second: the inverse of `chapterDeltaSec`. */
+function videoChapterDeltaSec(offsets: readonly VideoChapterOffset[], videoPos: number): number {
+  if (offsets.length === 0) return 0;
+  const sorted = [...offsets].sort((a, b) => a.videoStartSec - b.videoStartSec);
+  let active = sorted[0];
+  for (const entry of sorted) {
+    if (entry.videoStartSec <= videoPos) active = entry;
+    else break;
+  }
+  return active.videoStartSec - active.audioStartSec;
+}
+
+/**
+ * Maps a video second back to the audio second it plays (seconds, >= 0): the inverse of
+ * `mapAudioToVideoSec` without its lead, which only opens the video a little early. Leaving a
+ * video returns the podcast to the moment the video reached.
+ */
+export function mapVideoToAudioSec(params: {
+  videoPositionSec: number;
+  chapterOffsets?: readonly VideoChapterOffset[] | null;
+  nudgeSec?: number;
+}): number {
+  const videoPos = Number.isFinite(params.videoPositionSec) ? Math.max(0, params.videoPositionSec) : 0;
+  const unnudged = videoPos - clampShowVideoOffsetSec(params.nudgeSec ?? 0);
+  return Math.max(0, Math.round(unnudged - videoChapterDeltaSec(params.chapterOffsets ?? [], unnudged)));
+}
+
 /**
  * How one Watch Video launch maps time. With chapter offsets the chapters already correct
  * the show's offset, so the nudge starts at 0 and stays with this launch; without them the

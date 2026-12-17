@@ -61,7 +61,9 @@ const V4V_CHECK_CACHE_KEY = 'v4v_check_cache';
 const ARCHIVE_PLAYBACK_PROGRESS_KEY = 'archive_playback_progress_v1';
 const DIRECTORY_IDENTITIES_KEY = 'directory_show_identities_v1';
 const SHOW_VIDEO_OFFSETS_KEY = 'video_show_offsets_v1';
-const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
+// v2: answers stored before the shared notes rule (2026-12-16) may name a show's promo.
+const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v2';
+const LEGACY_VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
 const LOG_PRUNE_BATCH_SIZE = 25;
 
 export interface V4vCheckCache {
@@ -2035,6 +2037,7 @@ export const PineDatabase = {
         VIDEO_ALIGN_CACHE_KEY,
         JSON.stringify(pruneVideoAlignCache(cache)),
       ]);
+      await db.runAsync('DELETE FROM kv_store WHERE key = ?', [LEGACY_VIDEO_ALIGN_CACHE_KEY]);
     });
   },
 

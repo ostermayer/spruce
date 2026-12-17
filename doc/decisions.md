@@ -771,3 +771,23 @@ Date: 2026-12-16.
 - A job that fails without the lookup saying so is polled until the 10-minute limit.
 - No new text in the app; nothing names a vendor or a model.
 
+## ADR-048: YouTube plays inline in the player's Video tab, through YouTube's own embed
+
+**Status.** Accepted, 2026-12-16 (Dan: "we want the app to have the video in the area it would actually play"; "we don't need an artwork tab at all just make the artwork tapable as the artwork which it already is").
+
+**Context.** Watch Video opened a YouTube video in the YouTube app at the mapped second. The feed's own video stream already plays inside Spruce, in the player's Artwork tab, with a switch and "Audio Only". YouTube's terms allow an app to play a video only through its embedded player, unchanged (branding, controls, ads), with no background playback and no download, and its Required Minimum Functionality asks an embedding app to identify itself through the HTTP Referer, at a player size of at least 200 × 200. Expo's DOM components serve their page from `file://` in a release build and take only a `uri`, so their requests carry no Referer: YouTube's player then fails with error 153.
+
+**Decision.**
+- A YouTube video plays inline through YouTube's IFrame Player API on `youtube-nocookie.com`, in `react-native-webview` (14.0.1, the version Expo SDK 58 names), loaded as an HTML page with `baseUrl: https://spruceapp.fm`, so its requests carry Spruce's site as the Referer. Nothing overlays the player; links in it open outside Spruce; picture-in-picture is off; the app going to the background hands back to the podcast.
+- The player has no Artwork tab. The top-right artwork opens the full artwork. A Video tab takes its place only when the episode has a known video (the feed's or YouTube); it shows the artwork as a poster with one "Watch video" control until the video plays. The default tab is Video, else Notes, else Chapters, else Queue, fixed for the episode once the device's answers have loaded.
+- The switch matches the feed's video: "Switched to Video", "Audio Only", "Switched to Audio Only", the podcast paused while the video plays and resumed at the video's mapped second. The player's controls, the lock screen and CarPlay act on the video while it plays inline; the podcast resumed from elsewhere takes over.
+- A video its owner does not let other sites embed (errors 101, 150), any other embed error, a page that fails, or no answer within 15 s opens in YouTube at the mapped second, as before.
+
+**Consequences.**
+- A new native module: the release needs a new build (no over-the-air update), and Android and iOS both use the system web view.
+- The poster replaces the artwork stage, so `playerArtworkSize` and the stage's padding constant are gone with the Artwork tab.
+- The "Switch to Video" pill under the artwork is gone; the Notes banner keeps "Watch Video" for any known video.
+- The player's toasts never cover YouTube's player: while it is on screen they show in a row below the video (`hudPlacement`), and the Smart Skip pill is hidden.
+- A video plays inline only while the player is on screen and the app is in front; Spotify links still open Spotify.
+- Spruce's site is named as the embedding origin, but nothing is loaded from it and no request goes to it.
+

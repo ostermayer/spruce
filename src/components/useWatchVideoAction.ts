@@ -10,6 +10,7 @@ import {
   VideoNudgeDirection,
 } from '../engine/playback/videoTimeMap';
 import {
+  backgroundAlignRequest,
   canRequestVideoAlignment,
   fetchVideoAlignment,
   ShowVideoOffsetsMap,
@@ -21,6 +22,12 @@ import {
   shouldAskInBackground,
   WatchVideoPlan,
 } from '../engine/playback/videoLookup';
+import {
+  createInlineVideoSession,
+  InlineVideoSession,
+  InlineVideoSnapshot,
+} from '../engine/playback/inlineYoutube';
+import { KnownVideoKind, knownVideoKind } from '../engine/playback/playerTabs';
 import {
   createLaunchClaims,
   LaunchProbe,
@@ -40,6 +47,41 @@ const videoLookup = createVideoLookup({
   now: () => Date.now(),
 });
 
+/** What the inline session asks of the player screen showing it, bound while one is mounted. */
+const inlineBinding: {
+  onChange: (snapshot: InlineVideoSnapshot) => void;
+  showHud: (message: string) => void;
+  openExternally: (launch: PendingExternalLaunch) => Promise<void>;
+} = { onChange: () => {}, showHud: () => {}, openExternally: async () => {} };
+
+/**
+ * The one inline video of the app's one player screen (module level, as the device cache
+ * above): the podcast is the store's, the screen's parts come through `inlineBinding`.
+ */
+const inlineSession = createInlineVideoSession({
+  pauseAudio: () => usePineStore.getState().pausePlayback(),
+  returnToAudio: async (sessionEpisodeId, audioSec, play) => {
+    const store = usePineStore.getState();
+    if (store.playback.currentEpisodeId !== sessionEpisodeId) return;
+    await store.seekToMs(audioSec * 1000);
+    if (play) await usePineStore.getState().resumeAtPosition();
+  },
+  showAudioPosition: (sessionEpisodeId, audioSec) =>
+    usePineStore.setState((s) =>
+      s.playback.isPlaying || s.playback.currentEpisodeId !== sessionEpisodeId
+        ? {}
+        : { playback: { ...s.playback, positionMs: Math.round(audioSec * 1000) } }
+    ),
+  openExternally: (target) => inlineBinding.openExternally(target),
+  showHud: (message) => inlineBinding.showHud(message),
+  now: () => Date.now(),
+  schedule: (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    return () => clearTimeout(timer);
+  },
+  onChange: (snapshot) => inlineBinding.onChange(snapshot),
+});
+
 /** What a tap's claim reads from the store. */
 const STORE_PROBE: LaunchProbe = {
   currentEpisodeId: () => usePineStore.getState().playback.currentEpisodeId,
@@ -50,6 +92,13 @@ const STORE_PROBE: LaunchProbe = {
 export interface WatchVideoActionState {
   menuVisible: boolean;
   menuSubtitle: string | undefined;
+  /** The episode's known video, for the Video tab: the feed's own, or YouTube; null without one. */
+  knownVideo: KnownVideoKind | null;
+  /** The device's answers are loaded: a video it already knows is in `knownVideo`. */
+  answersLoaded: boolean;
+  /** YouTube playing inline in the Video tab (idle when none). */
+  inline: InlineVideoSnapshot;
+  inlineSession: InlineVideoSession;
   nudgeVisible: boolean;
   syncOffsetSec: number;
   launchWatchVideo: () => Promise<void>;
@@ -60,11 +109,13 @@ export interface WatchVideoActionState {
 
 function subtitleForPlan(plan: WatchVideoPlan): string | undefined {
   if (plan.kind === 'rss_video') return 'Switch to video stream in Spruce';
-  if (plan.kind === 'youtube') return 'Open on YouTube at current time';
+  if (plan.kind === 'youtube') return 'Watch the video at current time';
   if (plan.kind === 'open') {
     return plan.source.kind === 'youtube' ? 'Open on YouTube at current time' : 'Open on Spotify at current time';
   }
-  if (plan.kind === 'discover') return 'Open the video at current time';
+  if (plan.kind === 'discover') {
+    return plan.fallback.kind === 'youtube' ? 'Watch the video at current time' : 'Open the video at current time';
+  }
   return undefined;
 }
 
@@ -89,9 +140,13 @@ export function useWatchVideoAction(params: {
   isVideo: boolean;
   /** Switches the named episode to its video stream; nothing when another episode plays. */
   onSwitchRssVideo: (episodeId: string) => Promise<void>;
+  /** The feed's stream can be switched to (a video variant). */
+  hasFeedVideo: boolean;
+  /** A YouTube video starts inline: the player shows its Video tab. */
+  onInlineStart: () => void;
   showHud: (msg: string) => void;
 }): WatchVideoActionState {
-  const { episode, podcast, isVideo, onSwitchRssVideo, showHud } = params;
+  const { episode, podcast, isVideo, onSwitchRssVideo, hasFeedVideo, onInlineStart, showHud } = params;
   const eligibility = useMemo(() => canRequestVideoAlignment({ episode, podcast }), [episode, podcast]);
   const request = useMemo((): VideoAlignRequest | null => {
     if (!eligibility.allowed) return null;
@@ -106,14 +161,25 @@ export function useWatchVideoAction(params: {
   const [, setLookupVersion] = useState(0);
   const [lookupLoaded, setLookupLoaded] = useState(false);
   const serverVideoId = eligibility.allowed && lookupLoaded ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
+  // A string, so the plan is worked out again only when the refusals change.
+  const refused = eligibility.allowed && lookupLoaded ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
   const plan = useMemo(
-    () => planEpisodeWatchVideo({ episode, siblings, isVideo, canAskServer: eligibility.allowed, serverVideoId }),
-    [episode, siblings, isVideo, eligibility.allowed, serverVideoId]
+    () =>
+      planEpisodeWatchVideo({
+        episode,
+        siblings,
+        isVideo,
+        canAskServer: eligibility.allowed,
+        serverVideoId,
+        refusedVideoIds: refused ? refused.split(',') : [],
+      }),
+    [episode, siblings, isVideo, eligibility.allowed, serverVideoId, refused]
   );
 
   const offsetsRef = useRef<ShowVideoOffsetsMap | null>(null);
   const awaitingReturnRef = useRef<PendingExternalLaunch | null>(null);
   const claims = useMemo(() => createLaunchClaims(STORE_PROBE), []);
+  const [inline, setInline] = useState<InlineVideoSnapshot>(() => inlineSession.snapshot());
   const [nudgeLaunch, setNudgeLaunch] = useState<PendingExternalLaunch | null>(null);
   const episodeId = episode?.id ?? null;
 
@@ -125,12 +191,14 @@ export function useWatchVideoAction(params: {
     };
   }, []);
 
-  // Once each time the player shows a public episode with no known video: a pending answer is
-  // asked again the next time, never in a loop.
+  // Once each time the player shows a public episode with no known video, with the app on
+  // screen: an unanswered question waits a while before it is asked again, never in a loop.
   useEffect(() => {
-    if (!lookupLoaded || !request || !shouldAskInBackground({ plan, request, playingVideo: isVideo }, videoLookup)) return;
+    const background = episode && request ? backgroundAlignRequest(episode, request) : null;
+    if (!lookupLoaded || AppState.currentState !== 'active') return;
+    if (!shouldAskInBackground({ plan, request: background, playingVideo: isVideo }, videoLookup) || !background) return;
     let active = true;
-    videoLookup.lookup(request).then(
+    videoLookup.lookup(background).then(
       () => active && setLookupVersion((v) => v + 1),
       () => {}
     );
@@ -149,6 +217,8 @@ export function useWatchVideoAction(params: {
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (next) => {
+      // YouTube's audio never plays without its player on screen: the podcast takes over.
+      if (next === 'background') inlineSession.backToAudio('background').catch(() => {});
       if (next === 'active' && awaitingReturnRef.current) {
         setNudgeLaunch(awaitingReturnRef.current);
         awaitingReturnRef.current = null;
@@ -156,6 +226,22 @@ export function useWatchVideoAction(params: {
     });
     return () => sub.remove();
   }, []);
+
+  // While YouTube plays inline: the podcast resumed from elsewhere (the lock screen, CarPlay)
+  // takes over at the video's time; another episode in the player stops the video.
+  useEffect(() => {
+    if (!inline.episodeId) return undefined;
+    const sessionEpisodeId = inline.episodeId;
+    return usePineStore.subscribe((state, prev) => {
+      if (state.playback.currentEpisodeId !== sessionEpisodeId) inlineSession.abandon();
+      else if (state.playback.isPlaying && !prev.playback.isPlaying) {
+        inlineSession.backToAudio('audio_resumed').catch(() => {});
+      }
+    });
+  }, [inline.episodeId]);
+
+  // Leaving the player hands back to the podcast.
+  useEffect(() => () => void inlineSession.backToAudio('leave').catch(() => {}), []);
 
   const loadShowOffset = useCallback(async (podcastId: string): Promise<number> => {
     offsetsRef.current ??= await PineDatabase.loadShowVideoOffsets().catch((): ShowVideoOffsetsMap => ({}));
@@ -180,9 +266,26 @@ export function useWatchVideoAction(params: {
       },
       scheduleNotice,
       onLookupSettled: () => setLookupVersion((v) => v + 1),
+      openInline: async (launch) => {
+        const started = inlineSession.start(launch);
+        if (started) onInlineStart();
+        return started;
+      },
     }),
-    [claims, onSwitchRssVideo, loadShowOffset, showHud]
+    [claims, onSwitchRssVideo, loadShowOffset, showHud, onInlineStart]
   );
+  // The inline session reaches this screen while it is mounted: its state, its HUD, and the
+  // YouTube launch a video that cannot play inline falls back to.
+  useEffect(() => {
+    inlineBinding.onChange = setInline;
+    inlineBinding.showHud = showHud;
+    inlineBinding.openExternally = (launch) => openExternalVideo(launch, depsFor(claims.begin(launch.episodeId)));
+    return () => {
+      inlineBinding.onChange = () => {};
+      inlineBinding.showHud = () => {};
+      inlineBinding.openExternally = async () => {};
+    };
+  }, [showHud, depsFor, claims]);
 
   const launchWatchVideo = useCallback(async () => {
     if (!episode || plan.kind === 'none') return;
@@ -229,6 +332,10 @@ export function useWatchVideoAction(params: {
   return {
     menuVisible: plan.kind !== 'none',
     menuSubtitle: subtitleForPlan(plan),
+    knownVideo: knownVideoKind({ isVideo, hasFeedVideo, plan }),
+    answersLoaded: lookupLoaded,
+    inline,
+    inlineSession,
     nudgeVisible: Boolean(nudgeLaunch && nudgeLaunch.episodeId === episodeId),
     syncOffsetSec: nudgeLaunch?.timing.nudgeSec ?? 0,
     launchWatchVideo,

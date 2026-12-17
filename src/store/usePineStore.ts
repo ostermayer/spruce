@@ -177,6 +177,7 @@ import {
 } from '../engine/playback/showContinuation';
 import { buildShowQueueIds } from '../engine/playback/showQueue';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
+import { currentInlineTransport } from '../engine/playback/inlineYoutube';
 import { planPlaylistStart } from '../engine/playback/playlistQueue';
 import { NextEpisodeInput, upNextQueue } from '../engine/playback/queueSelection';
 import {
@@ -8350,6 +8351,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     removeFromQueue: (episodeId) => editQueue({ kind: 'remove', episodeId }),
 
     togglePlayPause: async () => {
+      // A YouTube video playing inline in the player takes the player's controls (inlineYoutube.ts).
+      const inline = currentInlineTransport();
+      if (inline) {
+        inline.togglePlay();
+        return;
+      }
       const state = get();
       const epId = state.playback.currentEpisodeId;
       if (!epId) return;
@@ -8473,6 +8480,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     pausePlayback: () => {
+      const inline = currentInlineTransport();
+      if (inline) {
+        inline.pause();
+        return;
+      }
       playRequestCounter++;
       noteListenerAction();
       clipOpSeq++;
@@ -8509,7 +8521,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     },
 
-    seekToMs: (positionMs) => seekCurrentTo(positionMs, false),
+    seekToMs: (positionMs) => {
+      const inline = currentInlineTransport();
+      if (inline) {
+        inline.seekToAudioMs(positionMs);
+        return Promise.resolve();
+      }
+      return seekCurrentTo(positionMs, false);
+    },
 
     skipForward: async () => {
       const state = get();

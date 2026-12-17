@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { deriveFallbackGuid } from '../parser/feedParser';
 import { computeEpisodeKey } from '../notes/notesModel';
 import {
+  backgroundAlignRequest,
   canRequestVideoAlignment,
   FOUND_ALIGN_TTL_MS,
   fetchVideoAlignment,
@@ -13,6 +14,7 @@ import {
   VideoAlignRequest,
 } from '../playback/videoAlignClient';
 import {
+  BACKGROUND_RETRY_MS,
   chapterOffsetsFor,
   createVideoLookup,
   planEpisodeWatchVideo,
@@ -377,6 +379,7 @@ describe('Watch Video: the item shows only for a known video (Dan, 2026-12-16)',
     assert.deepEqual(planEpisodeWatchVideo({ episode: plain, isVideo: false, canAskServer: true, serverVideoId: YT_ID }), {
       kind: 'discover',
       fallback: youtube,
+      fallbackFromServer: true,
     });
     const declared = ep('a', `Watch: https://youtu.be/${YT_ID_2}`);
     assert.equal(planEpisodeWatchVideo({ episode: declared, isVideo: false, canAskServer: true }).kind, 'youtube');
@@ -426,5 +429,163 @@ describe('Watch Video: the item shows only for a known video (Dan, 2026-12-16)',
     assert.equal(shouldAskInBackground({ plan: declared, request: allowedRequest(), playingVideo: false }, lookup), false);
     const playing = planEpisodeWatchVideo({ episode: ep('a', 'No links.'), isVideo: true, canAskServer: true });
     assert.equal(shouldAskInBackground({ plan: playing, request: allowedRequest(), playingVideo: true }, lookup), false);
+  });
+});
+
+describe('Watch Video: review of fix/video-notes, app side (2026-12-16)', () => {
+  const none = { available: false, offsets: [], youtubeChapters: [] };
+  const offsets = [
+    { audioStartSec: 340, videoStartSec: 300 },
+    { audioStartSec: 1245, videoStartSec: 1200 },
+  ];
+  const promo = `Our music video: https://youtu.be/${YT_ID}`;
+  const ep = (id: string, notes: string) => ({ id, mediaType: 'audio' as const, description: notes });
+
+  function lookupWith(answers: VideoAlignmentResult[]) {
+    const state = { now: Date.UTC(2026, 11, 16), fetches: 0, saved: {} as VideoAlignCacheMap, asked: [] as VideoAlignRequest[] };
+    const lookup = createVideoLookup({
+      loadCache: async () => state.saved,
+      saveCache: async (cache) => {
+        state.saved = cache;
+      },
+      fetchAlignment: async (request) => {
+        state.asked.push(request);
+        return answers[Math.min(state.fetches++, answers.length - 1)];
+      },
+      now: () => state.now,
+    });
+    return { state, lookup };
+  }
+
+  it('Astra F1: an escaped token in a GUID taken from the item link never leaves the device', () => {
+    const link = 'https://show.example.com/ep?episode=1&amp;token=demo';
+    const guid = deriveFallbackGuid({ link, title: 'Ep 1', pubDate: publicEp.pubDate, mediaUrl: publicEp.mediaUrl });
+    assert.equal(guid, link, 'the parser takes the item link as the GUID');
+    assert.equal(canRequestVideoAlignment({ episode: { ...publicEp, guid }, podcast: publicPod }).allowed, false);
+    const numeric = 'https://show.example.com/ep?episode=1&#38;access_token=demo';
+    assert.equal(canRequestVideoAlignment({ episode: { ...publicEp, guid: numeric }, podcast: publicPod }).allowed, false);
+  });
+
+  it('Astra F1: a GUID that is the audio address never leaves the device, dated or not (the ads rule)', () => {
+    const episode = { ...publicEp, guid: 'https://cdn.example.com/ep1.mp3' };
+    assert.equal(canRequestVideoAlignment({ episode, podcast: publicPod }).allowed, false);
+  });
+
+  it('Astra F1: the background lookup sends only a feed\'s own GUID, never one equal to the item link', () => {
+    const page = 'https://show.example.com/ep/1';
+    const linkGuid = { ...publicEp, guid: page, link: page };
+    const gate = canRequestVideoAlignment({ episode: linkGuid, podcast: publicPod });
+    assert.equal(gate.allowed, true, 'a tap may still send it: the listener asked');
+    if (!gate.allowed) return;
+    assert.equal(backgroundAlignRequest(linkGuid, gate), null, 'the background lookup never does');
+    const own = allowedRequest();
+    assert.deepEqual(backgroundAlignRequest({ ...publicEp, link: page }, own), { ...own, discoverOnly: true });
+  });
+
+  it('DeepSeek F3: the background request carries discoverOnly; a tap\'s never does', async () => {
+    const seen: unknown[] = [];
+    const request = allowedRequest();
+    await fetchVideoAlignment({ ...request, discoverOnly: true, fetchImpl: fetchReturning({}, 200, seen) });
+    await fetchVideoAlignment({ ...request, fetchImpl: fetchReturning({}, 200, seen) });
+    assert.deepEqual(seen, [{ ...request, discoverOnly: true }, request]);
+  });
+
+  it('DeepSeek F3: a background answer that names a video unaligned is not kept, so a tap still asks to align', async () => {
+    const { state, lookup } = lookupWith([{ ...none, videoId: YT_ID }, { available: true, videoId: YT_ID, offsets, youtubeChapters: [] }]);
+    const request = allowedRequest();
+    await lookup.lookup({ ...request, discoverOnly: true });
+    assert.equal(lookup.knownVideoId(request.episodeKey), YT_ID, 'a known video');
+    assert.deepEqual(state.saved, {}, 'not kept as the episode\'s answer');
+    const tap = await lookup.lookup(request);
+    assert.equal(state.fetches, 2, 'the tap asks the server, which may align');
+    assert.equal(tap.offsets.length, 2);
+  });
+
+  it('DeepSeek F3: a background miss and a background alignment are kept as any answer', async () => {
+    const request = allowedRequest();
+    const missed = lookupWith([none]);
+    await missed.lookup.lookup({ ...request, discoverOnly: true });
+    assert.equal(missed.lookup.hasFreshMiss(request.episodeKey), true);
+    const aligned = lookupWith([{ available: true, videoId: YT_ID, offsets, youtubeChapters: [] }, none]);
+    await aligned.lookup.lookup({ ...request, discoverOnly: true });
+    assert.equal((await aligned.lookup.lookup(request)).offsets.length, 2);
+    assert.equal(aligned.state.fetches, 1, 'the tap reads the kept alignment');
+  });
+
+  it('Neon F1, Carbon F1: a pending answer that names a video makes it known; the item shows', async () => {
+    const { lookup } = lookupWith([{ ...none, videoId: YT_ID, pending: true }]);
+    const request = allowedRequest();
+    await lookup.lookup({ ...request, discoverOnly: true });
+    assert.equal(lookup.knownVideoId(request.episodeKey), YT_ID);
+    const plan = planEpisodeWatchVideo({ episode: ep('a', 'No links.'), isVideo: false, canAskServer: true });
+    assert.equal(shouldAskInBackground({ plan, request, playingVideo: false }, lookup), false);
+    const shown = planEpisodeWatchVideo({
+      episode: ep('a', 'No links.'),
+      isVideo: false,
+      canAskServer: true,
+      serverVideoId: lookup.knownVideoId(request.episodeKey),
+    });
+    assert.equal(shown.kind, 'discover');
+  });
+
+  it('Astra F10: a pending or failed background answer is not asked again for a while', async () => {
+    for (const answer of [{ ...none, pending: true }, { ...none, transientFailure: true }]) {
+      const { state, lookup } = lookupWith([answer]);
+      const request = allowedRequest();
+      const plan = planEpisodeWatchVideo({ episode: ep('a', 'No links.'), isVideo: false, canAskServer: true });
+      await lookup.lookup({ ...request, discoverOnly: true });
+      assert.equal(shouldAskInBackground({ plan, request, playingVideo: false }, lookup), false);
+      state.now += BACKGROUND_RETRY_MS;
+      assert.equal(shouldAskInBackground({ plan, request, playingVideo: false }, lookup), true);
+    }
+  });
+
+  it('Astra F2 / F7: a video only the server named is its call, though other episodes link it (a page\'s own player)', () => {
+    const own = ep('a', 'No links.');
+    const twice = [ep('b', promo), ep('c', promo)];
+    const plan = planEpisodeWatchVideo({ episode: own, siblings: twice, isVideo: false, canAskServer: true, serverVideoId: YT_ID });
+    assert.equal(plan.kind, 'discover', 'the server drops shared notes links itself and keeps a page\'s own player');
+    const linked = planEpisodeWatchVideo({ episode: ep('a', promo), siblings: twice, isVideo: false, canAskServer: true, serverVideoId: YT_ID });
+    assert.equal(linked.kind, 'none', 'its own notes and another episode\'s link it: the show\'s');
+  });
+
+  it('Neon F4, Carbon F4: a Spotify episode the feed\'s notes share is no episode\'s video', () => {
+    const spotifyLink = `Listen on Spotify: https://open.spotify.com/episode/${SP_ID}`;
+    const own = ep('a', spotifyLink);
+    assert.equal(planEpisodeWatchVideo({ episode: own, isVideo: false, canAskServer: false }).kind, 'open', 'alone, it is its video');
+    assert.equal(planEpisodeWatchVideo({ episode: own, siblings: [ep('b', spotifyLink)], isVideo: false, canAskServer: false }).kind, 'none');
+  });
+
+  it('Astra F8: a sibling\'s percent-encoded link to the same video counts', () => {
+    const own = ep('a', `Watch: https://youtu.be/${YT_ID}`);
+    const escaped = ep('b', `Watch: https://www.youtube.com/watch?v=${YT_ID.slice(0, -1)}%51`);
+    assert.equal(planEpisodeWatchVideo({ episode: own, siblings: [escaped], isVideo: false, canAskServer: false }).kind, 'none');
+  });
+
+  it('GLM F1, Astra F5: a proposal the server refused as shared is kept, and the item drops that video', async () => {
+    const refused = await fetchVideoAlignment({
+      ...allowedRequest(),
+      videoId: YT_ID,
+      fetchImpl: fetchReturning({ available: false, shared: true }),
+    });
+    assert.equal(refused.shared, true);
+    const { lookup } = lookupWith([refused]);
+    const request = allowedRequest();
+    const answer = await lookup.lookup({ ...request, videoId: YT_ID });
+    assert.equal(answer.shared, true);
+    assert.deepEqual(lookup.refusedVideoIds(request.episodeKey), [YT_ID]);
+    const own = ep('a', promo);
+    assert.equal(planEpisodeWatchVideo({ episode: own, isVideo: false, canAskServer: true }).kind, 'youtube');
+    const plan = planEpisodeWatchVideo({ episode: own, isVideo: false, canAskServer: true, refusedVideoIds: [YT_ID] });
+    assert.equal(plan.kind, 'none');
+  });
+
+  it('Astra F13: a discover plan marks a video only the server named', () => {
+    const plan = planEpisodeWatchVideo({ episode: ep('a', 'No links.'), isVideo: false, canAskServer: true, serverVideoId: YT_ID });
+    assert.equal(plan.kind === 'discover' && plan.fallbackFromServer, true);
+    const spotify = ep('a', `https://open.spotify.com/episode/${SP_ID}`);
+    const declared = planEpisodeWatchVideo({ episode: spotify, isVideo: false, canAskServer: true });
+    assert.equal(declared.kind, 'discover');
+    assert.equal(declared.kind === 'discover' && Boolean(declared.fallbackFromServer), false);
   });
 });

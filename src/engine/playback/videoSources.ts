@@ -208,16 +208,18 @@ function collectRawUrls(text: string): string[] {
   return found.sort((a, b) => a.at - b.at).map((entry) => entry.url);
 }
 
+/** A source's identity: one YouTube video (`yt:`), one Spotify episode (`sp:`) or one stream. */
+export function videoSourceKey(src: EpisodeVideoSource): string {
+  if (src.kind === 'youtube') return `yt:${src.youtubeVideoId}`;
+  if (src.kind === 'spotify') return `sp:${src.spotifyEpisodeId}`;
+  return `rss:${src.url}`;
+}
+
 function dedupeSources(sources: readonly EpisodeVideoSource[]): EpisodeVideoSource[] {
   const seen = new Set<string>();
   const out: EpisodeVideoSource[] = [];
   for (const src of sources) {
-    const key =
-      src.kind === 'youtube'
-        ? `yt:${src.youtubeVideoId}`
-        : src.kind === 'spotify'
-          ? `sp:${src.spotifyEpisodeId}`
-          : `rss:${src.url}`;
+    const key = videoSourceKey(src);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(src);
@@ -256,18 +258,48 @@ export function extractVideoLinksFromShowNotes(
   return result;
 }
 
-/** Whether the episode's show notes link the YouTube video `videoId` (its id alone is no link). */
-function notesNameVideo(episode: EpisodeVideoSourceInput, videoId: string): boolean {
+/** A link whose id is percent-encoded still names its video: such text skips the quick test. */
+const ESCAPED_VIDEO_LINK_RE = /(?:youtu|spotify)[^\s"'<>]*%[0-9a-f]{2}/i;
+
+const mayName = (text: string, id: string): boolean => text.includes(id) || ESCAPED_VIDEO_LINK_RE.test(text);
+
+/** The id a source key names (`yt:<id>` or `sp:<id>`). */
+const keyId = (key: string): string => key.slice(key.indexOf(':') + 1);
+
+/** Whether the episode's show notes link the source `key` names (its id alone is no link). */
+function notesNameSource(episode: EpisodeVideoSourceInput, key: string): boolean {
   const html = episode.descriptionHtml ?? '';
   const plain = episode.description ?? '';
-  if (!html.includes(videoId) && !plain.includes(videoId)) return false;
-  return extractVideoLinksFromShowNotes(html, plain).some((source) => source.youtubeVideoId === videoId);
+  const id = keyId(key);
+  if (!mayName(html, id) && !mayName(plain, id)) return false;
+  return extractVideoLinksFromShowNotes(html, plain).some((source) => videoSourceKey(source) === key);
+}
+
+/** Counts per sibling list: the player asks again on each render, never reading the notes twice. */
+const siblingCounts = new WeakMap<readonly EpisodeVideoSourceInput[], Map<string, number>>();
+
+/** How many of `siblings` link the source `key` in their notes, counted up to two. */
+function siblingsNaming(siblings: readonly EpisodeVideoSourceInput[], key: string): number {
+  let counts = siblingCounts.get(siblings);
+  if (!counts) {
+    counts = new Map();
+    siblingCounts.set(siblings, counts);
+  }
+  const known = counts.get(key);
+  if (known !== undefined) return known;
+  let count = 0;
+  for (const other of siblings) {
+    if (notesNameSource(other, key) && ++count >= 2) break;
+  }
+  counts.set(key, count);
+  return count;
 }
 
 /**
- * The YouTube videos the episode's show notes name that another episode of the feed (`siblings`)
- * names in its notes too: the show's music video, trailer or promo, no one episode's video
- * (Dan, 2026-12-16). The server drops them the same way within the items it reads.
+ * The videos and Spotify episodes (source keys) the episode's show notes name that another
+ * episode of the feed (`siblings`) names in its notes too: the show's music video, trailer or
+ * promo, no one episode's video (Dan, 2026-12-16). The server drops them the same way within
+ * the items it reads.
  */
 export function showNotesVideosSharedInFeed(
   episode: EpisodeVideoSourceInput,
@@ -275,11 +307,12 @@ export function showNotesVideosSharedInFeed(
 ): Set<string> {
   const shared = new Set<string>();
   for (const source of extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description)) {
-    const id = source.youtubeVideoId;
-    if (id && siblings.some((other) => notesNameVideo(other, id))) shared.add(id);
+    const key = videoSourceKey(source);
+    if (source.kind !== 'rss_video' && siblingsNaming(siblings, key) > 0) shared.add(key);
   }
   return shared;
 }
+
 
 function extractFromContentLinks(links?: readonly EpisodeContentLink[]): EpisodeVideoSource[] {
   if (!Array.isArray(links) || links.length === 0) return [];
@@ -330,12 +363,12 @@ function legacyAlternateSource(episode: EpisodeVideoSourceInput): EpisodeVideoSo
  *    (2, 3 and 5 only when they name one video, never a playlist: `isYoutubePlaylistUrl`)
  * 4. `podcast:contentLink` YouTube / Spotify links (and pages other media sources named)
  * 5. A watch-page alternate a 1.0.3 parse stored (`legacyAlternateSource`)
- * 6. Show notes YouTube / Spotify links, which may name other episodes; never a YouTube video
- *    the feed's other episodes name in their notes too (`sharedNotesVideoIds`)
+ * 6. Show notes YouTube / Spotify links, which may name other episodes; never a video or
+ *    Spotify episode the feed's other episodes name in their notes too (`sharedNotesSources`)
  */
 export function findEpisodeVideoSources(
   episode: EpisodeVideoSourceInput,
-  options: { sharedNotesVideoIds?: ReadonlySet<string> } = {}
+  options: { sharedNotesSources?: ReadonlySet<string> } = {}
 ): EpisodeVideoSource[] {
   const out: EpisodeVideoSource[] = [];
   const own = feedVideoSource(episode);
@@ -348,9 +381,9 @@ export function findEpisodeVideoSources(
   out.push(...extractFromContentLinks(links.filter((link) => !link.alternate)));
   const legacy = legacyAlternateSource(episode);
   if (legacy) out.push(legacy);
-  const shared = options.sharedNotesVideoIds;
+  const shared = options.sharedNotesSources;
   const notes = extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description);
-  out.push(...notes.filter((source) => !(source.youtubeVideoId && shared?.has(source.youtubeVideoId))));
+  out.push(...notes.filter((source) => !shared?.has(videoSourceKey(source))));
   return dedupeSources(out);
 }
 

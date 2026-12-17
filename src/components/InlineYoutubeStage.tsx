@@ -1,0 +1,188 @@
+import React, { useEffect, useMemo, useRef } from 'react';
+import { AccessibilityInfo, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
+import { Ionicons } from '@expo/vector-icons';
+import {
+  buildYoutubeEmbedHtml,
+  INLINE_PLAYER_ORIGIN,
+  inlinePlayerCommand,
+  InlineVideoSession,
+  parseInlinePlayerMessage,
+} from '../engine/playback/inlineYoutube';
+import { usePineStore } from '../store/usePineStore';
+import { getAccentTintOption } from '../theme/theme';
+
+const ABOUT_BLANK = 'about:blank';
+/** Room for one toast line under the video. */
+const NOTICE_ROW_HEIGHT = 32;
+// The package types its class as `WebView<P = undefined>`, whose props TypeScript reads as none.
+const EmbedWebView = WebView as unknown as new (props: WebViewProps) => WebView<object>;
+
+interface InlineYoutubeStageProps {
+  session: InlineVideoSession;
+  videoId: string;
+  startSec: number;
+  /** The player's toast, shown below the video: nothing may cover YouTube's player. */
+  notice: string | null;
+}
+
+/** Whether a top-frame load is the embed page itself (its base URL), never a page YouTube links to. */
+function isEmbedPage(url: string): boolean {
+  return url === ABOUT_BLANK || url.startsWith(INLINE_PLAYER_ORIGIN);
+}
+
+/**
+ * YouTube's own embedded player inline in the player's Video tab, in place of a feed video's
+ * stage: YouTube's controls, branding and ads as YouTube shows them, nothing drawn over it, no
+ * picture in picture (YouTube's audio never plays without its player on screen). Below it, the
+ * same "Audio Only" chip a feed video has, and under it the player's toasts ("Switched to
+ * Video"), which elsewhere sit over the stage. Leaving the tab hands back to the podcast. A link
+ * YouTube's player opens (its logo, the title) opens in YouTube, with the podcast at the
+ * video's time.
+ */
+export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
+  session,
+  videoId,
+  startSec,
+  notice,
+}: InlineYoutubeStageProps) {
+  const webViewRef = useRef<WebView<object> | null>(null);
+  const accentTint = usePineStore((s) => s.settings.accentTint);
+  const videoAccent = getAccentTintOption(accentTint).dark.accent;
+  // Built once per video: a new start second while it plays must not reload the player.
+  const html = useMemo(() => buildYoutubeEmbedHtml({ videoId, startSec }), [videoId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    session.attach({
+      play: () => webViewRef.current?.injectJavaScript(inlinePlayerCommand('play')),
+      pause: () => webViewRef.current?.injectJavaScript(inlinePlayerCommand('pause')),
+      seekTo: (videoSec) => webViewRef.current?.injectJavaScript(inlinePlayerCommand('seek', videoSec)),
+    });
+    return () => {
+      session.backToAudio('leave').catch(() => {});
+      session.attach(null);
+    };
+  }, [session]);
+
+  // VoiceOver hears the toast, as it would over the stage.
+  useEffect(() => {
+    if (notice) AccessibilityInfo.announceForAccessibility(notice);
+  }, [notice]);
+
+  const openOutside = (url: string) => {
+    session.backToAudio('handoff').catch(() => {});
+    Linking.openURL(url).catch(() => {});
+  };
+
+  return (
+    <View style={styles.outer}>
+      <View style={styles.wrap}>
+        <EmbedWebView
+          ref={webViewRef}
+          source={{ html, baseUrl: INLINE_PLAYER_ORIGIN }}
+          style={styles.video}
+          originWhitelist={['https://*', ABOUT_BLANK]}
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          allowsPictureInPictureMediaPlayback={false}
+          allowsFullscreenVideo
+          incognito
+          scrollEnabled={false}
+          bounces={false}
+          setSupportMultipleWindows
+          javaScriptCanOpenWindowsAutomatically={false}
+          onMessage={(event: WebViewMessageEvent) => session.handle(parseInlinePlayerMessage(event.nativeEvent.data))}
+          onShouldStartLoadWithRequest={(request) => {
+            if (request.isTopFrame === false || isEmbedPage(request.url)) return true;
+            openOutside(request.url);
+            return false;
+          }}
+          onOpenWindow={(event) => openOutside(event.nativeEvent.targetUrl)}
+          onError={() => session.pageFailed().catch(() => {})}
+          onContentProcessDidTerminate={() => session.pageFailed().catch(() => {})}
+          onRenderProcessGone={() => session.pageFailed().catch(() => {})}
+          accessibilityLabel="YouTube video"
+        />
+      </View>
+
+      <View style={styles.controlsBar}>
+        <TouchableOpacity
+          onPress={() => session.backToAudio('user').catch(() => {})}
+          style={[styles.ctrlChip, { borderWidth: StyleSheet.hairlineWidth, borderColor: videoAccent }]}
+          accessibilityRole="button"
+          accessibilityLabel="Switch to Audio Stream"
+        >
+          <Ionicons name="headset-outline" size={15} color={videoAccent} />
+          <Text style={styles.ctrlLabel}>Audio Only</Text>
+        </TouchableOpacity>
+      </View>
+      {/* Its height is kept when empty, so a toast never moves the video. */}
+      <View style={styles.noticeRow} pointerEvents="none" importantForAccessibility="no-hide-descendants">
+        {notice ? (
+          <View style={styles.noticeBox}>
+            <Text numberOfLines={1} style={styles.noticeText}>
+              {notice}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+});
+
+const styles = StyleSheet.create({
+  outer: {
+    width: '100%',
+  },
+  wrap: {
+    width: '100%',
+    aspectRatio: 16 / 9,
+    // YouTube's embed terms: a player at least 200 x 200 points.
+    minHeight: 200,
+    backgroundColor: '#000000',
+    borderRadius: 10,
+    overflow: 'hidden',
+  },
+  video: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  controlsBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 10,
+  },
+  ctrlChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  ctrlLabel: {
+    color: '#F5F5F7',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  noticeRow: {
+    height: NOTICE_ROW_HEIGHT,
+    marginTop: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  noticeBox: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255,255,255,0.88)',
+  },
+  noticeText: {
+    color: '#111113',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+});

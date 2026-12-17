@@ -789,8 +789,8 @@ describe('Watch Video: a show-notes video other episodes of the feed name is no 
   it('drops a music video every episode links (This Past Weekend), keeps one only this episode names', () => {
     const own = ep('a', `${promo} Clip: https://youtu.be/${YT_ID_2}`);
     const shared = showNotesVideosSharedInFeed(own, [ep('b', promo), ep('c', 'No links.')]);
-    assert.deepEqual([...shared], [YT_ID]);
-    assert.deepEqual(ids(findEpisodeVideoSources(own, { sharedNotesVideoIds: shared })), [YT_ID_2]);
+    assert.deepEqual([...shared], [`yt:${YT_ID}`]);
+    assert.deepEqual(ids(findEpisodeVideoSources(own, { sharedNotesSources: shared })), [YT_ID_2]);
     assert.equal(showNotesVideosSharedInFeed(own, [ep('c', 'No links.')]).size, 0, 'one episode alone shares nothing');
   });
 
@@ -803,6 +803,6 @@ describe('Watch Video: a show-notes video other episodes of the feed name is no 
   it('a declared link stands, though other episodes\' notes name the same video', () => {
     const own = ep('a', promo, { contentLinks: [{ href: `https://youtu.be/${YT_ID}`, label: 'Watch' }] });
     const shared = showNotesVideosSharedInFeed(own, [ep('b', promo)]);
-    assert.deepEqual(ids(findEpisodeVideoSources(own, { sharedNotesVideoIds: shared })), [YT_ID]);
+    assert.deepEqual(ids(findEpisodeVideoSources(own, { sharedNotesSources: shared })), [YT_ID]);
   });
 });

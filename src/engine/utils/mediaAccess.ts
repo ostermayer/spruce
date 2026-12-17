@@ -7,6 +7,7 @@
  * Zero React Native / Expo imports.
  */
 
+import { decodeHtmlEntities } from './formatters';
 import { isPublicHostname } from './publicHost';
 
 const PRIVATE_MEDIA_HOSTS = ['patreon.com', 'memberful.com', 'supercast.com', 'supportingcast.fm'];
@@ -74,6 +75,9 @@ export function isPublicWebMediaUrl(raw: string | undefined): boolean {
  */
 export function identifierCarriesToken(id: string): boolean {
   const trimmed = id.trim();
+  // A feed that escapes its link twice keeps `&amp;token=` in the text: read it as a browser would.
+  const decoded = decodeHtmlEntities(trimmed);
+  if (decoded !== trimmed && identifierCarriesToken(decoded)) return true;
   const queryStart = trimmed.indexOf('?');
   if (queryStart !== -1 && hasAccessQueryKey(trimmed.slice(queryStart + 1).split('#')[0])) {
     return true;

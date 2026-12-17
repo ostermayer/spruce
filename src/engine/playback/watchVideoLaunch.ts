@@ -15,6 +15,8 @@ import { mapAudioToVideoSec, RssChapterLike, startVideoLaunchTiming, VideoLaunch
 /** A slow lookup says what Spruce is doing after this long; a quick (cached) one says nothing. */
 export const FINDING_VIDEO_NOTICE_DELAY_MS = 400;
 export const FINDING_VIDEO_NOTICE = 'Finding video…';
+/** The video the menu offered turned out to be none of this episode's. */
+export const NO_VIDEO_NOTICE = 'No Video for This Episode';
 
 /** A video opened outside Spruce: where the nudge bar and Reopen start from. */
 export interface PendingExternalLaunch {
@@ -85,6 +87,11 @@ export interface WatchVideoLaunchDeps {
   /** Runs `show` after `delayMs`; returns its cancel. */
   scheduleNotice: (show: () => void, delayMs: number) => () => void;
   onLookupSettled?: () => void;
+  /**
+   * Plays a YouTube video inline in the player from `launch.audioPositionSec`; false when it
+   * cannot, and the video opens in YouTube instead. The inline session pauses the podcast.
+   */
+  openInline?: (launch: PendingExternalLaunch) => Promise<boolean>;
 }
 
 export interface WatchVideoTap {
@@ -111,23 +118,30 @@ async function lookupWithNotice(request: VideoAlignRequest, deps: WatchVideoLaun
   }
 }
 
-/** Where a tap opens: the plan's source with chapter offsets; a found video, else the known one. */
+/**
+ * Where a tap opens: the plan's source with chapter offsets; a found video, else the known one.
+ * Null when the server's answer shows the offered video is none of the episode's: it refused the
+ * proposal as the show's, or definitely found none where only it had named one before.
+ */
 async function resolveLaunchTarget(
   plan: Exclude<WatchVideoPlan, { kind: 'none' } | { kind: 'rss_video' }>,
   tap: WatchVideoTap,
   deps: WatchVideoLaunchDeps
-): Promise<LaunchTarget> {
+): Promise<LaunchTarget | null> {
   if (plan.kind === 'open') return { source: plan.source, chapterOffsets: [] };
   const chapters = [...tap.chapters];
   if (plan.kind === 'youtube') {
     if (!tap.request) return { source: plan.source, chapterOffsets: [] };
     const answer = await lookupWithNotice({ ...tap.request, videoId: plan.source.youtubeVideoId }, deps);
+    if (answer.shared) return null;
     return { source: plan.source, chapterOffsets: chapterOffsetsFor(answer, chapters) };
   }
   const answer = tap.request ? await lookupWithNotice(tap.request, deps) : null;
-  const named = answer?.videoId && !plan.excludedVideoIds?.includes(answer.videoId) ? answer.videoId : null;
+  const id = answer?.videoId;
+  const named = id && !plan.excludedVideoIds?.includes(id) ? id : null;
   const found = named ? youtubeVideoSource(named) : null;
   if (found && answer) return { source: found, chapterOffsets: chapterOffsetsFor(answer, chapters) };
+  if (plan.fallbackFromServer && answer && !answer.retryLater) return null;
   return { source: plan.fallback, chapterOffsets: [] };
 }
 
@@ -162,12 +176,18 @@ export async function runWatchVideoTap(tap: WatchVideoTap, deps: WatchVideoLaunc
     return;
   }
   const target = await resolveLaunchTarget(plan, tap, deps);
-  if (plan.kind === 'discover') deps.onLookupSettled?.();
+  if (plan.kind !== 'open') deps.onLookupSettled?.();
   if (!deps.holds()) return;
+  if (!target) {
+    deps.showHud(NO_VIDEO_NOTICE);
+    return;
+  }
   const showOffset = await deps.loadShowOffset(tap.podcastId);
   const timing = startVideoLaunchTiming(target.chapterOffsets, showOffset);
-  await openExternalVideo(
-    { episodeId: tap.episodeId, podcastId: tap.podcastId, source: target.source, timing },
-    deps
-  );
+  const launch = { episodeId: tap.episodeId, podcastId: tap.podcastId, source: target.source, timing };
+  if (target.source.kind === 'youtube' && deps.openInline) {
+    if (!deps.holds()) return;
+    if (await deps.openInline({ ...launch, audioPositionSec: deps.audioPositionSec() })) return;
+  }
+  await openExternalVideo(launch, deps);
 }

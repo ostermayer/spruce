@@ -2167,6 +2167,55 @@ describe('1.0.4 final check: a switch to a shorter video never starts past its e
   });
 });
 
+describe('Inline YouTube: the store hands play, pause and seek to the video playing inline', () => {
+  it('routes the player\'s, lock screen\'s and CarPlay\'s controls to the video, never the podcast', async () => {
+    const [, storeModule, playerModule, inlineModule] = loadInOrder([
+      NOTES,
+      STORE,
+      'engine/playback/audioController.ts',
+      'engine/playback/inlineYoutube.ts',
+    ]);
+    const store = storeModule.usePineStore as StoreLike;
+    const player = playerModule.audioController as Player;
+    const podcastCalls: string[] = [];
+    player.pause = () => podcastCalls.push('pause');
+    player.play = () => podcastCalls.push('play');
+    player.seekToMs = async (ms: number) => {
+      podcastCalls.push(`seek ${ms}`);
+      return true;
+    };
+    store.setState({ episodes: [episodeFixture('A')], podcasts: [podcastFixture('show')] });
+    const video: string[] = [];
+    const create = inlineModule.createInlineVideoSession as (deps: Record<string, unknown>) => Record<string, (...args: unknown[]) => unknown>;
+    const session = create({
+      pauseAudio: () => {},
+      returnToAudio: async () => {},
+      showAudioPosition: () => {},
+      openExternally: async () => {},
+      showHud: () => {},
+      now: () => 0,
+      schedule: () => () => {},
+      onChange: () => {},
+    });
+    const source = { kind: 'youtube', url: 'https://youtu.be/dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ' };
+    const timing = { chapterOffsets: [], nudgeSec: 0, savesShowOffset: false };
+    assert.equal(session.start({ episodeId: 'A', podcastId: 'show', source, timing, audioPositionSec: 600 }), true);
+    session.attach({
+      play: () => video.push('play'),
+      pause: () => video.push('pause'),
+      seekTo: (sec: number) => video.push(`seek ${sec}`),
+    });
+    const state = () => store.getState();
+    await (state().togglePlayPause as () => Promise<void>)();
+    (state().pausePlayback as () => void)();
+    await (state().seekToMs as (ms: number) => Promise<void>)(120_000);
+    assert.deepEqual(video, ['play', 'pause', 'seek 120']);
+    assert.deepEqual(podcastCalls, [], 'the podcast player is untouched while the video plays');
+    session.abandon();
+    assert.equal((inlineModule.currentInlineTransport as () => unknown)(), null, 'the podcast takes its controls back');
+  });
+});
+
 describe('The store harness reaches no server and leaves nothing running', () => {
   const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
 

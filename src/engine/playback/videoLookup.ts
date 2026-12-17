@@ -9,6 +9,7 @@ import {
   CachedVideoAlignmentEntry,
   isCacheableAlignment,
   isFreshAlignEntry,
+  NEGATIVE_ALIGN_TTL_MS,
   pruneVideoAlignCache,
   VideoAlignCacheMap,
   VideoAlignmentResult,
@@ -33,6 +34,8 @@ import {
 const MIN_SERVER_OFFSETS = 2;
 const MIN_YOUTUBE_CHAPTERS_FOR_LOCAL_MATCH = 3;
 const MIN_RSS_CHAPTERS_FOR_LOCAL_MATCH = 2;
+/** A background question the server could not answer yet is asked again after this long. */
+export const BACKGROUND_RETRY_MS = 10 * 60 * 1000;
 
 /** What a Watch Video tap does; `none` hides the menu item: no video is known. */
 export type WatchVideoPlan =
@@ -49,9 +52,15 @@ export type WatchVideoPlan =
   /**
    * No local YouTube link but a known video (`fallback`: a Spotify link, or the video the server
    * named before): ask the server for the episode's aligned video, else open `fallback`. A video
-   * in `excludedVideoIds` (one the feed's notes share) is never opened.
+   * in `excludedVideoIds` (one the feed's notes share) is never opened. `fallbackFromServer`: only
+   * the server named `fallback`, so its definite miss now opens nothing.
    */
-  | { kind: 'discover'; fallback: EpisodeVideoSource; excludedVideoIds?: readonly string[] };
+  | {
+      kind: 'discover';
+      fallback: EpisodeVideoSource;
+      excludedVideoIds?: readonly string[];
+      fallbackFromServer?: boolean;
+    };
 
 export function planWatchVideo(input: {
   sources: readonly EpisodeVideoSource[];
@@ -73,16 +82,23 @@ export function planWatchVideo(input: {
   const hasLocalYoutube = sources.some((source) => source.kind === 'youtube');
   const known = primary ?? serverVideo;
   if (!hasLocalYoutube && canAskServer && !playingVideo && known) {
-    return { kind: 'discover', fallback: known, ...(excludedVideoIds.length > 0 ? { excludedVideoIds } : {}) };
+    return {
+      kind: 'discover',
+      fallback: known,
+      ...(excludedVideoIds.length > 0 ? { excludedVideoIds } : {}),
+      ...(primary ? {} : { fallbackFromServer: true }),
+    };
   }
   return primary ? { kind: 'open', source: primary } : { kind: 'none' };
 }
 
 /**
  * The plan for the player's episode, as its menu offers it: the episode's sources (without a
- * show-notes video the feed's other episodes name too), the link a tap opens (not the feed's
- * video while that plays), the server's video when it named one, and no lookup while the video
- * plays.
+ * show-notes video the feed's other episodes name too, or one the server refused as the show's),
+ * the link a tap opens (not the feed's video while that plays), the server's video when it named
+ * one, and no lookup while the video plays. A video only the server named is the server's call:
+ * it already drops links the feed's notes share, but keeps an episode page's own player that
+ * other episodes link back to (server review, Astra F7).
  */
 export function planEpisodeWatchVideo(input: {
   episode: EpisodeVideoSourceInput | undefined;
@@ -91,17 +107,22 @@ export function planEpisodeWatchVideo(input: {
   isVideo: boolean;
   canAskServer: boolean;
   serverVideoId?: string | null;
+  /** Videos the server refused for the episode as the show's (`VideoLookup.refusedVideoIds`). */
+  refusedVideoIds?: readonly string[];
 }): WatchVideoPlan {
-  const shared = input.episode ? showNotesVideosSharedInFeed(input.episode, input.siblings ?? []) : new Set<string>();
-  const sources = input.episode ? findEpisodeVideoSources(input.episode, { sharedNotesVideoIds: shared }) : [];
-  const serverVideoId = input.serverVideoId && !shared.has(input.serverVideoId) ? input.serverVideoId : null;
+  const { episode, siblings = [] } = input;
+  const shared = episode ? showNotesVideosSharedInFeed(episode, siblings) : new Set<string>();
+  for (const id of input.refusedVideoIds ?? []) shared.add(`yt:${id}`);
+  const sources = episode ? findEpisodeVideoSources(episode, { sharedNotesSources: shared }) : [];
+  const serverId = input.serverVideoId;
+  const serverVideoId = serverId && !shared.has(`yt:${serverId}`) ? serverId : null;
   return planWatchVideo({
     sources,
     primary: pickPrimaryFromSources(sources, input.isVideo),
     canAskServer: input.canAskServer,
     playingVideo: input.isVideo,
     serverVideo: serverVideoId ? youtubeVideoSource(serverVideoId) : null,
-    excludedVideoIds: [...shared],
+    excludedVideoIds: [...shared].filter((key) => key.startsWith('yt:')).map((key) => key.slice(3)),
   });
 }
 
@@ -114,11 +135,12 @@ export function planEpisodeWatchVideo(input: {
  */
 export function shouldAskInBackground(
   input: { plan: WatchVideoPlan; request: VideoAlignRequest | null; playingVideo: boolean },
-  lookup: Pick<VideoLookup, 'hasFreshMiss' | 'knownVideoId'>
+  lookup: Pick<VideoLookup, 'hasFreshMiss' | 'knownVideoId' | 'askedRecently'>
 ): boolean {
   const { plan, request, playingVideo } = input;
   if (plan.kind !== 'none' || !request || playingVideo) return false;
-  return !lookup.hasFreshMiss(request.episodeKey) && !lookup.knownVideoId(request.episodeKey);
+  const key = request.episodeKey;
+  return !lookup.hasFreshMiss(key) && !lookup.knownVideoId(key) && !lookup.askedRecently(key);
 }
 
 /** The server's offsets, else the device's own match of RSS chapters to the video's chapters. */
@@ -149,6 +171,8 @@ export interface VideoLookupAnswer {
   youtubeChapters: YoutubeChapterLike[];
   /** The server is still working, or could not be reached: ask again on the next tap. */
   retryLater: boolean;
+  /** The server refused the proposed video: the feed's other items link it too. */
+  shared?: boolean;
 }
 
 function answerFrom(result: CachedVideoAlignmentEntry | VideoAlignmentResult, retryLater: boolean): VideoLookupAnswer {
@@ -157,6 +181,7 @@ function answerFrom(result: CachedVideoAlignmentEntry | VideoAlignmentResult, re
     offsets: result.available ? result.offsets : [],
     youtubeChapters: result.youtubeChapters,
     retryLater,
+    ...(result.shared ? { shared: true } : {}),
   };
 }
 
@@ -164,6 +189,7 @@ function entryFrom(result: VideoAlignmentResult, cachedAt: number): CachedVideoA
   return {
     available: result.available,
     ...(result.videoId ? { videoId: result.videoId } : {}),
+    ...(result.shared ? { shared: true } : {}),
     offsets: result.offsets,
     youtubeChapters: result.youtubeChapters,
     cachedAt,
@@ -171,11 +197,24 @@ function entryFrom(result: VideoAlignmentResult, cachedAt: number): CachedVideoA
 }
 
 /**
+ * Whether an answer is kept as the episode's: never a pending or failed one, and never one a
+ * background question got that names a video unaligned, since a tap may still buy its alignment.
+ */
+function isKeptAnswer(request: VideoAlignRequest, result: VideoAlignmentResult): boolean {
+  if (!isCacheableAlignment(result)) return false;
+  return !(request.discoverOnly && result.videoId && !result.available);
+}
+
+/**
  * The server lookup behind the device cache. An alignment is kept; a miss is kept for a day;
- * a pending or failed answer is never kept, so the next tap asks again.
+ * a pending or failed answer is never kept, so the next tap asks again. A video an answer named
+ * that is not kept (pending, or found in the background) stays known in memory for a day, and
+ * a background question left unanswered waits `BACKGROUND_RETRY_MS` before it is asked again.
  */
 export function createVideoLookup(deps: VideoLookupDeps) {
   let cache: VideoAlignCacheMap | null = null;
+  const named = new Map<string, { videoId: string; at: number }>();
+  const unanswered = new Map<string, number>();
 
   async function load(): Promise<VideoAlignCacheMap> {
     if (!cache) cache = await deps.loadCache().catch((): VideoAlignCacheMap => ({}));
@@ -193,7 +232,13 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     const hit = current[key];
     if (hit && isFreshAlignEntry(hit, deps.now())) return answerFrom(hit, false);
     const result = await deps.fetchAlignment(request);
-    if (isCacheableAlignment(result)) remember(key, result, cache ?? current);
+    const kept = isKeptAnswer(request, result);
+    if (kept) remember(key, result, cache ?? current);
+    // A kept answer outranks this memory (`knownVideoId`); a busy server's empty answer forgets none.
+    if (!kept && result.videoId && !request.videoId) {
+      named.set(request.episodeKey, { videoId: result.videoId, at: deps.now() });
+    }
+    if (request.discoverOnly && !isCacheableAlignment(result)) unanswered.set(request.episodeKey, deps.now());
     return answerFrom(result, !isCacheableAlignment(result));
   }
 
@@ -206,10 +251,29 @@ export function createVideoLookup(deps: VideoLookupDeps) {
   /** The video the server named for the episode, while the device's answer is fresh, else null. */
   function knownVideoId(episodeKey: string): string | null {
     const entry = cache?.[videoAlignCacheKey(episodeKey)];
-    return entry?.videoId && isFreshAlignEntry(entry, deps.now()) ? entry.videoId : null;
+    if (entry && isFreshAlignEntry(entry, deps.now())) return entry.videoId ?? null;
+    const recent = named.get(episodeKey);
+    const age = recent ? deps.now() - recent.at : -1;
+    return recent && age >= 0 && age < NEGATIVE_ALIGN_TTL_MS ? recent.videoId : null;
   }
 
-  return { load, lookup, hasFreshMiss, knownVideoId };
+  /** True while a background question the server left unanswered waits to be asked again. */
+  function askedRecently(episodeKey: string): boolean {
+    const at = unanswered.get(episodeKey);
+    if (at === undefined) return false;
+    const age = deps.now() - at;
+    return age >= 0 && age < BACKGROUND_RETRY_MS;
+  }
+
+  /** The videos the server refused for the episode as the show's, while those answers are fresh. */
+  function refusedVideoIds(episodeKey: string): string[] {
+    const prefix = `${episodeKey}:`;
+    return Object.entries(cache ?? {})
+      .filter(([key, entry]) => key.startsWith(prefix) && entry.shared && isFreshAlignEntry(entry, deps.now()))
+      .map(([key]) => key.slice(prefix.length));
+  }
+
+  return { load, lookup, hasFreshMiss, knownVideoId, askedRecently, refusedVideoIds };
 }
 
 export type VideoLookup = ReturnType<typeof createVideoLookup>;

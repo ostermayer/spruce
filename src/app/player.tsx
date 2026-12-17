@@ -63,6 +63,10 @@ import {
   resumeCaptureAfterSheetClosed,
 } from '../components/confirmNotesCapture';
 import { VideoPodcastStage } from '../components/VideoPodcastStage';
+import { InlineYoutubeStage } from '../components/InlineYoutubeStage';
+import { currentInlineTransport } from '../engine/playback/inlineYoutube';
+import { VideoPosterStage } from '../components/VideoPosterStage';
+import { ArtworkViewerModal } from '../components/ArtworkViewerModal';
 import { VideoSyncNudgeBar } from '../components/WatchVideoControl';
 import { useWatchVideoAction } from '../components/useWatchVideoAction';
 import { BoostZapModal } from '../components/BoostZapModal';
@@ -116,11 +120,7 @@ import {
   formatTimeMs,
 } from '../engine/utils/formatters';
 import { deleteBookmarkConfirmation } from '../engine/utils/confirmationCopy';
-import {
-  ARTWORK_STAGE_PADDING_X,
-  playerArtworkSize,
-  resolveScrubberDurationMs,
-} from '../engine/utils/playbackDisplay';
+import { resolveScrubberDurationMs } from '../engine/utils/playbackDisplay';
 import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
 import {
   percentValueText,
@@ -131,8 +131,24 @@ import { fullScreenTopPadding, horizontalSafePadding } from '../components/layou
 import { SpeedPicker } from '../components/SpeedPicker';
 import { clampSpeed, formatSpeedLabel } from '../engine/playback/speedSteps';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
+import {
+  defaultPlayerTab,
+  keepPlayerTab,
+  PlayerTabFacts,
+  PlayerViewTab,
+  playerTabsFor,
+  videoSourceLabel,
+  videoTabStage,
+  hudPlacement,
+} from '../engine/playback/playerTabs';
 
-type PlayerViewTab = 'notes' | 'artwork' | 'chapters' | 'queue' | 'marks';
+const PLAYER_TAB_LABELS: Record<PlayerViewTab, string> = {
+  notes: 'Notes',
+  video: 'Video',
+  chapters: 'Chapters',
+  queue: 'Queue',
+  marks: 'Marks',
+};
 
 // One VoiceOver swipe up or down on the seek and volume sliders.
 const SEEK_A11Y_STEP_MS = 30_000;
@@ -193,6 +209,14 @@ function togglePlayPauseWithHud(
   togglePlayPause: () => Promise<void>,
   showHud: (msg: string) => void
 ): void {
+  const inline = currentInlineTransport();
+  if (inline) {
+    // The store hands the toggle to the video playing inline.
+    const wasPlaying = inline.isPlaying();
+    togglePlayPause().catch(() => {});
+    showHud(wasPlaying ? 'Paused' : 'Playing');
+    return;
+  }
   const { isPlaying, playbackError } = usePineStore.getState().playback;
   const toggled = togglePlayPause();
   if (isPlaying || !playbackError) {
@@ -1374,20 +1398,38 @@ export default function PlayerScreen() {
       episode.alternateMediaType !== episode.mediaType &&
       hasNativeAlternateMedia(episode)
   );
-  const [viewTab, setViewTab] = useState<PlayerViewTab>(isVideo ? 'artwork' : 'notes');
+  // The tab the listener picked for this episode, and the default frozen once the device's
+  // answers are in (a video found later by the server adds the tab, never switches to it).
+  const [tabChoice, setTabChoice] = useState<{
+    episodeId: string | null;
+    tab: PlayerViewTab | null;
+    frozenDefault: PlayerViewTab | null;
+  }>({ episodeId: null, tab: null, frozenDefault: null });
+  const tabFactsRef = useRef<PlayerTabFacts>({ hasVideo: false, hasNotes: false, hasChapters: false });
+  const [artworkViewerVisible, setArtworkViewerVisible] = useState(false);
+  const [videoOpening, setVideoOpening] = useState(false);
   const [switchingVariant, setSwitchingVariant] = useState(false);
 
-  // Auto-switch to video stage whenever a video episode loads, and notes for audio
   const episodeId = episode?.id ?? null;
+  // A tab the listener picks stays for this episode; until then the default shows.
+  const setViewTab = useCallback(
+    (next: PlayerViewTab | ((prev: PlayerViewTab) => PlayerViewTab)) => {
+      setTabChoice((prev) => {
+        const facts = tabFactsRef.current;
+        const current = prev.episodeId === episodeId ? prev : { episodeId, tab: null, frozenDefault: null };
+        const frozenDefault = current.frozenDefault ?? defaultPlayerTab(facts);
+        const shown = keepPlayerTab(current.tab ?? frozenDefault, facts);
+        return { episodeId, tab: typeof next === 'function' ? next(shown) : next, frozenDefault };
+      });
+    },
+    [episodeId]
+  );
   const [lastEpisodeId, setLastEpisodeId] = useState(episodeId);
   const [isScrubbingUi, setIsScrubbingUi] = useState(false);
   const isScrubbingRef = useRef(false);
   const [tapSeekState, setTapSeekState] = useState<TapSeekState | null>(null);
   const tapSeekStateRef = useRef<TapSeekState | null>(null);
   const tapSeekExpiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [artworkStageLayout, setArtworkStageLayout] = useState({ width: 0, height: 0 });
-  // The pills and hint under the artwork, measured: a short stage shrinks the artwork to fit them.
-  const [artworkCaptionHeight, setArtworkCaptionHeight] = useState(0);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
   const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Set by the stage's onLayout on every resize; taps before the first layout count as center.
@@ -1405,9 +1447,7 @@ export default function PlayerScreen() {
     setLastEpisodeId(episodeId);
     setIsScrubbingUi(false);
     setTapSeekState(null);
-    if (episodeId) {
-      setViewTab(activeMediaType === 'video' ? 'artwork' : 'notes');
-    }
+    setArtworkViewerVisible(false);
   }
   // A scrub, tap-seek combo, or chapter retry belongs to the episode it started on.
   useEffect(() => {
@@ -1649,7 +1689,7 @@ export default function PlayerScreen() {
     try {
       const nextType = await switchCurrentEpisodeMediaVariant(expectedEpisodeId);
       if (nextType === 'video') {
-        setViewTab('artwork');
+        setViewTab('video');
         showHud('Switched to Video');
       } else if (nextType === 'audio') {
         showHud('Switched to Audio Only');
@@ -1674,11 +1714,14 @@ export default function PlayerScreen() {
   // Buttons pass their press event: never read as the expected episode.
   const handleSwitchMediaVariant = useCallback(() => switchMediaVariant(), [switchMediaVariant]);
 
+  const showVideoTab = useCallback(() => setViewTab('video'), [setViewTab]);
   const watchVideo = useWatchVideoAction({
     episode,
     podcast,
     isVideo,
     onSwitchRssVideo: switchMediaVariant,
+    hasFeedVideo: hasOppositeVariant,
+    onInlineStart: showVideoTab,
     showHud,
   });
 
@@ -1712,6 +1755,82 @@ export default function PlayerScreen() {
     () => sortChaptersByStart(episode?.chapters ?? []),
     [episode?.chapters]
   );
+
+  // Only fall back to playback.durationMs (quantized to whole seconds) when RSS duration is 0.
+  const episodeDurationMs = episode?.durationMs ?? 0;
+  const showNotesMaxDurationMs = usePineStore((s) => {
+    if (episodeDurationMs > 0) return episodeDurationMs;
+    const d = s.playback.durationMs;
+    return d > 0 ? Math.floor(d / 1000) * 1000 : 0;
+  });
+  const parsedShowNotes = useMemo(
+    () =>
+      parseShowNotes(
+        episode?.descriptionHtml,
+        episode?.description ?? '',
+        showNotesMaxDurationMs || undefined
+      ),
+    [episode?.descriptionHtml, episode?.description, showNotesMaxDurationMs]
+  );
+  const showNoteTimestampsList = useMemo(
+    () => showNoteTimestamps(parsedShowNotes),
+    [parsedShowNotes]
+  );
+
+  // The tabs (no Artwork tab: the top-right artwork opens it): a Video tab only with a known video.
+  const tabFacts: PlayerTabFacts = {
+    hasVideo: watchVideo.knownVideo !== null,
+    hasNotes: parsedShowNotes.blocks.length > 0,
+    hasChapters: sortedChapters.length > 0,
+  };
+  const currentTabChoice = tabChoice.episodeId === episodeId ? tabChoice : null;
+  const viewTab = keepPlayerTab(
+    currentTabChoice?.tab ?? currentTabChoice?.frozenDefault ?? defaultPlayerTab(tabFacts),
+    tabFacts
+  );
+  useEffect(() => {
+    tabFactsRef.current = tabFacts;
+  });
+  // Once the device's answers are in, the default stays: a video the server finds later adds
+  // the Video tab without moving the listener off what they read.
+  const answersLoaded = watchVideo.answersLoaded;
+  useEffect(() => {
+    if (!answersLoaded || !episodeId) return;
+    setTabChoice((prev) =>
+      prev.episodeId === episodeId && prev.frozenDefault
+        ? prev
+        : {
+            episodeId,
+            tab: prev.episodeId === episodeId ? prev.tab : null,
+            frozenDefault: defaultPlayerTab(tabFactsRef.current),
+          }
+    );
+  }, [answersLoaded, episodeId]);
+  const videoStage = episode
+    ? videoTabStage({ isVideo, inlineVideoEpisodeId: watchVideo.inline.episodeId, episodeId: episode.id })
+    : 'poster';
+  const inlinePlaying = watchVideo.inline.episodeId === episodeId && watchVideo.inline.playing;
+  // While YouTube plays inline, toasts go below it: nothing may cover its player.
+  const hudSpot = hudPlacement({ viewTab, videoStage });
+  const shownPlaying = watchVideo.inline.episodeId === episodeId ? inlinePlaying : isPlaying;
+  const knownVideoKind = watchVideo.knownVideo;
+  const launchWatchVideoAction = watchVideo.launchWatchVideo;
+  // The poster's play control (and the Notes banner): the feed's video in Spruce's player, or
+  // YouTube inline, from the same moment.
+  const watchKnownVideo = useCallback(async () => {
+    if (videoOpening) return;
+    setViewTab('video');
+    if (knownVideoKind === 'feed') {
+      await switchMediaVariant();
+      return;
+    }
+    setVideoOpening(true);
+    try {
+      await launchWatchVideoAction();
+    } finally {
+      setVideoOpening(false);
+    }
+  }, [videoOpening, setViewTab, knownVideoKind, switchMediaVariant, launchWatchVideoAction]);
   // Primitive integer selector: only changes when playback crosses a chapter boundary.
   const liveActiveChapterIdx = usePineStore((s) =>
     sortedChapters.length === 0
@@ -1799,26 +1918,6 @@ export default function PlayerScreen() {
     };
   }, []);
 
-  // Only fall back to playback.durationMs (quantized to whole seconds) when RSS duration is 0.
-  const episodeDurationMs = episode?.durationMs ?? 0;
-  const showNotesMaxDurationMs = usePineStore((s) => {
-    if (episodeDurationMs > 0) return episodeDurationMs;
-    const d = s.playback.durationMs;
-    return d > 0 ? Math.floor(d / 1000) * 1000 : 0;
-  });
-  const parsedShowNotes = useMemo(
-    () =>
-      parseShowNotes(
-        episode?.descriptionHtml,
-        episode?.description ?? '',
-        showNotesMaxDurationMs || undefined
-      ),
-    [episode?.descriptionHtml, episode?.description, showNotesMaxDurationMs]
-  );
-  const showNoteTimestampsList = useMemo(
-    () => showNoteTimestamps(parsedShowNotes),
-    [parsedShowNotes]
-  );
 
   const markInteractivePress = useCallback(() => {
     lastInteractivePressAtRef.current = Date.now();
@@ -2151,9 +2250,9 @@ export default function PlayerScreen() {
           activeOpacity={0.8}
           onPress={() => {
             haptic();
-            setViewTab((prev) => (prev === 'artwork' ? 'notes' : 'artwork'));
+            setArtworkViewerVisible(true);
           }}
-          accessibilityLabel="Toggle Artwork or Video View"
+          accessibilityLabel="Show Artwork"
           style={styles.metaArtworkBtn}
         >
           <PodcastArtwork
@@ -2179,34 +2278,21 @@ export default function PlayerScreen() {
         </Text>
       </View>
 
-      {/* 4. Subtle Compact View Pills (Notes | Artwork/Video | Chapters | Queue | Marks) */}
+      {/* 4. Subtle Compact View Pills (Notes | Video, only with a known video | Chapters | Queue | Marks) */}
       <View style={[styles.pillBar, { backgroundColor: DC.stripBg, borderBottomColor: DC.divider }]}>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.pillRow}
         >
-          {(
-            [
-              { key: 'notes', label: 'Notes' },
-              { key: 'artwork', label: isVideo ? 'Video' : 'Artwork' },
-              {
-                key: 'chapters',
-                label:
-                  sortedChapters.length > 0
-                    ? `Chapters (${sortedChapters.length})`
-                    : 'Chapters',
-              },
-              { key: 'queue', label: `Queue (${queueLen})` },
-              {
-                key: 'marks',
-                label:
-                  episode.bookmarks.length > 0
-                    ? `Marks (${episode.bookmarks.length})`
-                    : 'Marks',
-              },
-            ] as Array<{ key: PlayerViewTab; label: string }>
-          ).map((tab) => {
+          {playerTabsFor(tabFacts.hasVideo)
+            .map((key) => {
+              if (key === 'chapters' && sortedChapters.length > 0) return { key, label: `Chapters (${sortedChapters.length})` };
+              if (key === 'queue') return { key, label: `Queue (${queueLen})` };
+              if (key === 'marks' && episode.bookmarks.length > 0) return { key, label: `Marks (${episode.bookmarks.length})` };
+              return { key, label: PLAYER_TAB_LABELS[key] };
+            })
+            .map((tab) => {
             const active = viewTab === tab.key;
             return (
               <TouchableOpacity
@@ -2214,6 +2300,7 @@ export default function PlayerScreen() {
                 onPress={() => setViewTab(tab.key)}
                 hitSlop={PILL_HIT_SLOP}
                 accessibilityRole="tab"
+                accessibilityLabel={`${tab.label} tab`}
                 accessibilityState={{ selected: active }}
                 style={[
                   styles.pillBtn,
@@ -2250,19 +2337,20 @@ export default function PlayerScreen() {
               contentContainerStyle={styles.notesContent}
               showsVerticalScrollIndicator
             >
-              {hasOppositeVariant && !isVideo ? (
+              {knownVideoKind && videoStage === 'poster' ? (
                 <TouchableOpacity
                   accessibilityRole="button"
+                  accessibilityLabel="Watch video"
                   onPress={() => {
                     markInteractivePress();
-                    handleSwitchMediaVariant();
+                    watchKnownVideo().catch(() => {});
                   }}
-                  disabled={switchingVariant}
+                  disabled={switchingVariant || videoOpening}
                   style={[styles.switchVideoBanner, { backgroundColor: DC.bannerBg }]}
                 >
                   <Ionicons name="videocam-outline" size={14} color={playerAccent} />
                   <Text style={styles.activeChapterText}>
-                    {switchingVariant ? 'Switching to Video…' : 'Switch to Video Stream'}
+                    {switchingVariant || videoOpening ? 'Switching to Video…' : 'Watch Video'}
                   </Text>
                 </TouchableOpacity>
               ) : null}
@@ -2310,105 +2398,42 @@ export default function PlayerScreen() {
           </GestureDetector>
         ) : null}
 
-        {viewTab === 'artwork' ? (
-          isVideo ? (
-            <View style={styles.videoContainer}>
+        {viewTab === 'video' ? (
+          <View style={styles.videoContainer}>
+            {videoStage === 'feed_video' ? (
               <VideoPodcastStage
                 canSwitchToAudio={hasOppositeVariant && !switchingVariant}
                 onSwitchToAudio={handleSwitchMediaVariant}
               />
-              {activeChapter ? (
-                <Text numberOfLines={1} style={styles.videoChapterLabel}>
-                  Chapter {activeChapterIdx + 1}: {activeChapter.title}
-                </Text>
-              ) : null}
-            </View>
-          ) : (
-            <GestureDetector gesture={playerGesture}>
-              <View
-                style={styles.artworkStage}
-                onLayout={(e) => {
-                  const { width, height } = e.nativeEvent.layout;
-                  setArtworkStageLayout({ width, height });
+            ) : videoStage === 'youtube_inline' && watchVideo.inline.videoId ? (
+              <InlineYoutubeStage
+                session={watchVideo.inlineSession}
+                videoId={watchVideo.inline.videoId}
+                startSec={watchVideo.inline.startVideoSec}
+                notice={hudSpot === 'below_video' ? hudMessage : null}
+              />
+            ) : (
+              <VideoPosterStage
+                artworkUri={artworkUri}
+                fallbackArtworkUri={podcastArtworkUri}
+                title={podcast?.title ?? episode.title}
+                theme={theme}
+                isImportedMedia={podcast?.isImportedMedia}
+                accent={playerAccent}
+                sourceLabel={knownVideoKind ? videoSourceLabel(knownVideoKind) : null}
+                busy={switchingVariant || videoOpening}
+                onWatch={() => {
+                  markInteractivePress();
+                  watchKnownVideo().catch(() => {});
                 }}
-              >
-                <View style={styles.artworkShadow}>
-                  <PodcastArtwork
-                    uri={artworkUri}
-                    fallbackUri={podcastArtworkUri}
-                    title={podcast?.title ?? episode.title}
-                    size={playerArtworkSize(
-                      artworkStageLayout.width,
-                      artworkStageLayout.height,
-                      artworkCaptionHeight
-                    )}
-                    radius={12}
-                    theme={theme}
-                    isImportedMedia={podcast?.isImportedMedia}
-                  />
-                </View>
-                <View
-                  style={styles.artworkCaption}
-                  onLayout={(e) => setArtworkCaptionHeight(e.nativeEvent.layout.height)}
-                >
-                  {hasOppositeVariant ? (
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      onPress={() => {
-                        markInteractivePress();
-                        handleSwitchMediaVariant();
-                      }}
-                      disabled={switchingVariant}
-                      style={[
-                        styles.switchVideoPill,
-                        { backgroundColor: DC.bannerBg, borderColor: playerAccent },
-                      ]}
-                      accessibilityLabel="Switch to Video Stream"
-                    >
-                      {switchingVariant ? (
-                        <ActivityIndicator
-                          size="small"
-                          color={playerAccent}
-                          animating={spinnersActive}
-                        />
-                      ) : (
-                        <Ionicons name="videocam-outline" size={15} color={playerAccent} />
-                      )}
-                      <Text style={styles.switchVideoPillText}>
-                        {switchingVariant ? 'Switching…' : 'Switch to Video'}
-                      </Text>
-                    </TouchableOpacity>
-                  ) : null}
-                  {activeChapter ? (
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      onPress={() => {
-                        markInteractivePress();
-                        setViewTab('chapters');
-                      }}
-                      style={[
-                        styles.artworkChapterPill,
-                        { backgroundColor: DC.bannerBg, borderColor: DC.divider },
-                      ]}
-                    >
-                      <Ionicons name="list" size={13} color={playerAccent} />
-                      <Text
-                        numberOfLines={1}
-                        style={styles.artworkChapterText}
-                      >
-                        {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
-                      </Text>
-                    </TouchableOpacity>
-                  ) : null}
-                  {settings.gesturesEnabled ? (
-                    <Text style={styles.gestureHint}>
-                      Tap sides to seek (keep tapping to escalate) • Double-tap center: Play/Pause
-                    </Text>
-                  ) : null}
-                </View>
-              </View>
-            </GestureDetector>
-          )
+              />
+            )}
+            {activeChapter ? (
+              <Text numberOfLines={1} style={styles.videoChapterLabel}>
+                Chapter {activeChapterIdx + 1}: {activeChapter.title}
+              </Text>
+            ) : null}
+          </View>
         ) : null}
 
         {viewTab === 'chapters' ? (
@@ -2771,8 +2796,9 @@ export default function PlayerScreen() {
           />
         ) : null}
 
-        {/* Smart Skip Floating Controls: Manual "Skip Ad" button OR Auto "Skipped Ad · Undo" pill */}
-        {effectiveRules.smartSkipMode === 'manual' &&
+        {/* Smart Skip Floating Controls: Manual "Skip Ad" button OR Auto "Skipped Ad · Undo" pill.
+            None while YouTube plays inline: the podcast is paused, and nothing may cover the video. */}
+        {hudSpot === 'below_video' ? null : effectiveRules.smartSkipMode === 'manual' &&
         activeAdSegment &&
         !isScrubbingUi ? (
           <SmartSkipAdOverlay
@@ -2823,8 +2849,8 @@ export default function PlayerScreen() {
         {/* YouTube-style Cumulative Escalating Tap-to-Seek Side Overlay */}
         <TapSeekOverlay state={activeTapSeekState} playerAccent={playerAccent} />
 
-        {/* Exact Downcast Center Translucent HUD Toast (works across Notes, Artwork & Video!) */}
-        {hudMessage ? (
+        {/* Center HUD toast over the stage; below the video while YouTube plays inline (hudPlacement). */}
+        {hudMessage && hudSpot === 'over_stage' ? (
           <View pointerEvents="none" style={styles.hudCenterOverlay}>
             <View style={styles.hudBox}>
               <Text style={styles.hudBoxText}>{hudMessage}</Text>
@@ -2936,16 +2962,16 @@ export default function PlayerScreen() {
             }}
             hitSlop={8}
             style={styles.playPauseBtn}
-            accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
+            accessibilityLabel={shownPlaying ? 'Pause' : 'Play'}
           >
-            {isBuffering ? (
+            {isBuffering && !inlinePlaying ? (
               <ActivityIndicator size="large" color={DC.text} animating={spinnersActive} />
             ) : (
               <Ionicons
-                name={isPlaying ? 'pause' : 'play'}
+                name={shownPlaying ? 'pause' : 'play'}
                 size={42}
                 color={DC.text}
-                style={!isPlaying ? { marginLeft: 4 } : undefined}
+                style={!shownPlaying ? { marginLeft: 4 } : undefined}
               />
             )}
           </TouchableOpacity>
@@ -3390,6 +3416,16 @@ export default function PlayerScreen() {
         theme={theme}
       />
 
+      <ArtworkViewerModal
+        visible={artworkViewerVisible}
+        onClose={() => setArtworkViewerVisible(false)}
+        artworkUri={artworkUri}
+        fallbackArtworkUri={podcastArtworkUri}
+        title={podcast?.title ?? episode.title}
+        theme={theme}
+        isImportedMedia={podcast?.isImportedMedia}
+      />
+
       {effectiveValueBlock ? (
         <BoostZapModal
           visible={zapModalVisible}
@@ -3634,23 +3670,6 @@ const styles = StyleSheet.create({
     backgroundColor: DC.bannerBg,
     marginBottom: 10,
   },
-  switchVideoPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginTop: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 16,
-    backgroundColor: DC.bannerBg,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: DC.divider,
-  },
-  switchVideoPillText: {
-    color: DC.text,
-    fontSize: 13,
-    fontWeight: '700',
-  },
   zapIconBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3695,47 +3714,6 @@ const styles = StyleSheet.create({
   notesTimestamp: {
     color: DC.text,
     fontWeight: '700',
-  },
-  artworkStage: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    // `playerArtworkSize` keeps the artwork inside this padding.
-    paddingHorizontal: ARTWORK_STAGE_PADDING_X,
-    // Below the smallest artwork a stage cannot fit everything; it then clips rather than
-    // spreading over the tab strip above it or the scrubber below it.
-    overflow: 'hidden',
-  },
-  artworkCaption: { alignItems: 'center' },
-  artworkShadow: {
-    shadowColor: '#000',
-    shadowOpacity: 0.35,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 8 },
-    elevation: 6,
-  },
-  artworkChapterPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginTop: 16,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 14,
-    backgroundColor: DC.bannerBg,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: DC.divider,
-  },
-  artworkChapterText: {
-    color: DC.text,
-    fontSize: 12.5,
-    fontWeight: '600',
-    maxWidth: 260,
-  },
-  gestureHint: {
-    color: DC.textSubtle,
-    fontSize: 11.5,
-    marginTop: 14,
   },
   videoContainer: {
     flex: 1,
