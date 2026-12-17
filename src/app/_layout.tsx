@@ -43,6 +43,7 @@ import {
 } from '../engine/navigation/launchRoute';
 import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
 import { audioController } from '../engine/playback/audioController';
+import { handBackInlineVideo } from '../engine/playback/inlineYoutube';
 import { pearSyncClient } from '../engine/sync/pearSyncClient';
 import { removeLegacyUnlockReceipt } from '../engine/storage/legacyUnlockCleanup';
 import { DismissUndoHud } from '../components/DismissUndoHud';
@@ -109,7 +110,8 @@ function handleCustomSchemeLink(url: string) {
         if (firstUnplayed) {
           store.playEpisode(firstUnplayed.id).catch(alertShortcutFailure);
         }
-      } else if (!store.playback.isPlaying) {
+      } else if (!handBackInlineVideo() && !store.playback.isPlaying) {
+        // A YouTube video playing inline hands back to the podcast instead (Play means audio).
         store.togglePlayPause().catch(alertShortcutFailure);
       }
       return;
@@ -748,6 +750,8 @@ export default function RootLayout() {
         }
         state.drainQueuedDownloads().catch(() => {});
         usePineNotesStore.getState().resumeAdTimesPolling();
+        // Failed or due feed listing answers (ADR-047), whatever the refresh setting.
+        state.refreshFeedListings();
 
         const now = Date.now();
         if (now - lastRetentionCleanupAt >= FOREGROUND_MAINTENANCE_COOLDOWN_MS) {

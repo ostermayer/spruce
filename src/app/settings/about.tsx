@@ -7,6 +7,8 @@ import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { PineLogo } from '../../components/PineLogo';
 import { shareTextAsFile } from '../../engine/downloads/downloadManager';
 import { useReadableContentStyle } from '../../components/safeLayout';
+import { YOUTUBE_TERMS_LINKS } from '../../engine/playback/youtubeTerms';
+
 
 const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
 
@@ -130,6 +132,23 @@ export default function AboutDiagnosticsScreen() {
           isLast
           theme={theme}
         />
+      </GroupedSection>
+
+      <GroupedSection
+        title="Videos From YouTube"
+        footer="Watch Video plays YouTube videos in YouTube's own player. YouTube's terms and Google's privacy policy apply to them, as do Spruce's terms."
+        theme={theme}
+      >
+        {YOUTUBE_TERMS_LINKS.map((link, index) => (
+          <SettingsRow
+            key={link.url}
+            icon="document-text-outline"
+            title={link.label}
+            onPress={() => Linking.openURL(link.url).catch(() => {})}
+            isLast={index === YOUTUBE_TERMS_LINKS.length - 1}
+            theme={theme}
+          />
+        ))}
       </GroupedSection>
 
       <GroupedSection

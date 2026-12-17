@@ -6,8 +6,15 @@
  * of these makes a feed private. The rules fail closed: a URL they cannot read is private,
  * and only a short allowlist of query keys counts as harmless.
  *
- * Pure and dependency-free, so any module that guards a feed URL can share it.
+ * One sign is often public: many hosts give every show a token-shaped id (Flightcast,
+ * Amperwave, Megaphone). A feed that only such a path segment makes private is public where
+ * Podcast Index lists it at that exact address (ADR-047, `listedFeeds.ts`).
+ *
+ * Any module that guards a feed URL shares these rules; `classifyFeedShape` reads the address
+ * alone, `classifyFeedPrivacy` adds the listings.
  */
+
+import { isListedFeedAddress } from './listedFeeds';
 
 /** The rule that made a feed private. */
 export type FeedPrivacyReason =
@@ -139,11 +146,11 @@ function queryPairRevealsAccess([key, value]: [string, string]): boolean {
   return !HARMLESS_QUERY_KEYS.has(safeDecode(key).toLowerCase()) || looksLikeToken(safeDecode(value));
 }
 
-/** Why a feed is private, or null when its URL is safe to send to public directories. */
-export function classifyFeedPrivacy(
-  feedUrl: string,
-  settings?: FeedAuthSettings
-): FeedPrivacyReason | null {
+/** Why a feed is private; with `readListings`, a token path at a listed address is no reason. */
+/** How a token-shaped path is read: as a secret, by the listed set, or as listed (a pinned key). */
+type TokenPathRule = 'shape' | 'listings' | 'listed';
+
+function classify(feedUrl: string, settings: FeedAuthSettings | undefined, rule: TokenPathRule): FeedPrivacyReason | null {
   if (settings?.username?.trim() || settings?.hasPassword) return 'credentials';
   const url = parseWebUrl(feedUrl);
   if (!url) return 'not-web-url';
@@ -152,7 +159,33 @@ export function classifyFeedPrivacy(
   if (url.segments.some((segment) => segment.toLowerCase() === PRIVATE_PATH_SEGMENT)) {
     return 'private-path';
   }
-  if (!hasPublicPathIds(url) && url.segments.some(looksLikeToken)) return 'path-token';
+  // Before the path: a query that may carry access is final, listed or not (as on the server).
   if (url.query.some(queryPairRevealsAccess)) return 'query';
+  const tokenPath = !hasPublicPathIds(url) && url.segments.some(looksLikeToken);
+  const listed = rule === 'listed' || (rule === 'listings' && isListedFeedAddress(feedUrl));
+  if (tokenPath && !listed) return 'path-token';
   return null;
+}
+
+/**
+ * Why a feed's address and settings alone make it private, or null; listings aside. `path-token`
+ * means the token-shaped path is its only private sign, the one a listing can clear.
+ */
+export function classifyFeedShape(feedUrl: string, settings?: FeedAuthSettings): FeedPrivacyReason | null {
+  return classify(feedUrl, settings, 'shape');
+}
+
+/**
+ * Why a feed is private, or null when its URL is safe to send to public directories: the shape
+ * rule, except that a token-shaped path is no secret where Podcast Index lists the feed at this
+ * exact address. Its other signs (a login, a query, a membership host, a `private` segment)
+ * stay, listed or not. `tokenPathListed` reads the path as listed whatever the set says now: a
+ * note keyed while its feed was listed keeps that key (ADR-047).
+ */
+export function classifyFeedPrivacy(
+  feedUrl: string,
+  settings?: FeedAuthSettings,
+  options: { tokenPathListed?: boolean } = {}
+): FeedPrivacyReason | null {
+  return classify(feedUrl, settings, options.tokenPathListed ? 'listed' : 'listings');
 }

@@ -1,6 +1,6 @@
 # Google Play Store submission checklist (Android 1.0.2, `versionCode` 8)
 
-The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.2`, `android.versionCode` `8` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and `website/privacy/index.html`. Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
+The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.2`, `android.versionCode` `8` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
 
 ---
 
@@ -26,8 +26,7 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 |---|---|
 | Privacy policy URL | `https://spruceapp.fm/privacy/` |
 
-- The policy lives in the private server repo (`website/privacy/index.html`, deployed alongside `website/support/index.html`).
-- Server step: deploy the updated website so Google Play billing & refund disclosures are live at `https://spruceapp.fm/privacy/` and `https://spruceapp.fm/support/` before submitting; see the private server repo's `doc/app-release-ops.md`, section 1. Verify both URLs return HTTP `200`.
+- Open the [privacy policy](https://spruceapp.fm/privacy/) and [support page](https://spruceapp.fm/support/) before submitting. Verify that both load and the Play billing and refund disclosures are current.
 
 ### 2.2 App Access
 
@@ -59,7 +58,7 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 ### 2.5 Target Audience and Content
 
 - **Target age group:** Tick **`18 and over`** ONLY.
-  - Do **not** select age groups under 13 or 13–17. Spruce is not designed for children (consistent with `website/privacy/index.html` and third-party podcast feeds that may contain explicit language), and keeping the target audience `18 and over` avoids Google Play's Families Policy and Teacher Approved obligations.
+  - Do **not** select age groups under 13 or 13–17. Spruce is not designed for children (consistent with the [privacy policy](https://spruceapp.fm/privacy/) and third-party podcast feeds that may contain explicit language), and keeping the target audience `18 and over` avoids Google Play's Families Policy and Teacher Approved obligations.
 - **Could your store listing unintentionally appeal to children?** **No.**
 
 ### 2.6 App Content Declarations (News, COVID-19, Government, Health, Financial, Permissions)
@@ -76,7 +75,7 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 
 ### 2.7 Data Safety Questionnaire
 
-These answers match [app-store-submission.md](app-store-submission.md) §5 and `website/privacy/index.html` identically. Update both checklists and `website/privacy/index.html` together if server data flows ever change. The server-side evidence (file and code names) is in the private server repo's `doc/app-release-ops.md`, section 7.
+Check these answers against section 5 of the [App Store checklist](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Update all three when data flows change.
 
 #### Overview Questions
 
@@ -94,15 +93,15 @@ Select **Collected = Yes**, **Shared = No**, **Processed ephemerally = No**, **D
 | Google Play Data Safety Category | Collected | Shared | Optional | Purpose | Evidence (matches `app-store-submission.md` §5) |
 |---|---|---|---|---|---|
 | **Personal info → User IDs** | **Yes** | No | Yes *(only if user buys credits)* | App functionality | Server stores a SHA-256 hash of the anonymous recovery key while the wallet holds credit or archived episodes. Keys that never held credit are pruned after 7 days. |
-| **Financial info → Purchase history** | **Yes** | No | Yes *(only if user buys credits)* | App functionality | Server verifies Google Play purchases via Android Publisher v3 and stores a one-way hash of `iap:android:<transactionId>`, amount, date, and refund/voided state on the wallet and top-up marker so no purchase credits twice and refunds deduct accurately. Google Play handles payment cards; Spruce never sees name, email, card, or bank data. |
-| **App activity → App interactions** | **Yes** | No | Yes *(only if user uses Notes or Archive)* | App functionality | Archive Mode stores per-wallet archived episode metadata (titles, dates, size, and — for public feeds only — feed URL, GUID, and artwork). Notes job records link a wallet-hash prefix to an episode key for ~24 hours before automatic deletion. |
-| **App activity → In-app search history** | **Yes** *(conservative)* | No *(service-provider processing only)* | Yes *(Super Search toggleable in Settings → Search)* | App functionality | The Podcast Index directory proxy caches search URLs in RAM (reused up to 10 min, never written to disk, lost on restart). Super Search sends only the typed words (no ID, no library) to suggest related terms and keeps an HMAC + related terms in RAM only. |
+| **Financial info → Purchase history** | **Yes** | No | Yes *(only if user buys credits)* | App functionality | Spruce verifies Play purchases and retains a hashed payment reference, amount, date and refund status with the wallet. Google Play handles payment details. Spruce receives no name, email, card or bank data. |
+| **App activity → App interactions** | **Yes** | No | Yes *(only if user uses Notes or Archive)* | App functionality | Archive Mode keeps episode titles, dates and sizes per wallet. Public episodes can include feed URL, GUID and artwork. Notes jobs associate a pseudonymous wallet reference with an episode for about a day. |
+| **App activity → In-app search history** | **Yes** *(conservative)* | No *(service-provider processing only)* | Yes *(Super Search toggleable in Settings → Search)* | App functionality | Directory search URLs include typed words and may be reused in memory for up to ten minutes. Super Search sends only the typed words and keeps a derived identifier and related terms in memory. |
 
 #### Data Types NOT Collected (leave unchecked)
 
 | Google Play Data Safety Category | Why not collected |
 |---|---|
-| **Location** (Approximate or Precise) | Never requested. The web server's access logs and error request logs are off, and `notes-server` never logs IP addresses (rate limits use an in-RAM per-boot HMAC). |
+| **Location** (Approximate or Precise) | The app never requests location. Spruce does not store IP addresses. |
 | **Personal info → Name, Email address, Address, Phone number, Race/ethnicity, Political/religious beliefs, Sexual orientation, Other info** | No Spruce account or in-app contact form. Support emails to `hi@spruceapp.fm` happen outside the app. |
 | **Financial info → User payment info, Credit score, Other financial info** | Google Play handles billing and payment instruments; Spruce never receives card or bank details. |
 | **Health and fitness, Messages, Photos and videos, Files and docs, Calendar, Contacts, Web browsing** | Not accessed or collected. (OPML/JSON/Markdown imports & exports stay strictly local or wherever the user shares them.) |
@@ -227,79 +226,26 @@ All Google Play graphics are pre-rendered in authentic Apple San Francisco (`SF 
 
 Go to **Monetize with Play → Products → In-app products → Create product** and create all three products, then **Activate** each one:
 
-| Product ID | Name | Description | Default price (USD) | Credit added (server table) |
+| Product ID | Name | Description | Default price (USD) | Wallet credit |
 |---|---|---|---|---|
 | `com.spruceapp.player.credits.small` | `Small Credit Pack` | `Credits for Notes, Transcripts and Archive` | `4.99` | `5` |
 | `com.spruceapp.player.credits.medium` | `Medium Credit Pack` | `Credits for Notes, Transcripts and Archive` | `9.99` | `10` |
 | `com.spruceapp.player.credits.large` | `Large Credit Pack` | `Credits for Notes, Transcripts and Archive` | `24.99` | `25` |
 
-- **Deploy the server before the app.** Before you release an app build that sells new product IDs (none since 1.0.0; see ADR-045), deploy a notes server whose product table has them. A server from 1.0.3 on answers a pack it does not sell with `IAP_UNKNOWN_PRODUCT`, and the app keeps that purchase to try again later. An older server answers `IAP_VERIFICATION_FAILED`, and the app then finishes the purchase without credits.
+- Verify each product credits the expected amount before release. Keep an unknown product for retry (ADR-029 and ADR-045).
 
 - **Zero currency symbols or amounts** in the Name or Description fields.
 - **Leave "Multi-quantity" unchecked** for all three products (each pack is purchased as a single consumable unit).
-- Product IDs must match the server's product table exactly; the server always determines credited value from its own table, never from client input.
-- All three packs are consumable: `SprucePlayBillingModule.finishTransaction` calls `consumePurchase` only after the server confirms credit, and replays unconsumed purchases automatically on launch, foreground resume, and recovery key changes.
+- Match all three product IDs to `APP_STORE_CREDIT_PRODUCT_IDS`.
+- `SprucePlayBillingModule.finishTransaction` consumes a pack after credit or a final rejection. Test that interrupted purchases replay when Spruce reopens or the Recovery Key changes.
 
 ---
 
-## 6. Server & Google Cloud Console Setup for Google Play Billing & RTDN
+## 6. Google Play Billing readiness
 
-Follow these steps in order before testing or submitting Google Play purchases.
+Before review, use a license tester to complete the purchase and refund checks in section 8.2. Check that a Play install offers only Google Play for credits. Install the direct APK separately and confirm that it offers Lightning only (ADR-037).
 
-### 6.1 Create Google Cloud Service Account
-
-1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a dedicated project (for example, `spruce-play-billing`).
-2. Enable both APIs under **APIs & Services → Library**:
-   - **Google Play Android Developer API** (`androidpublisher.googleapis.com`)
-   - **Cloud Pub/Sub API** (`pubsub.googleapis.com`)
-3. Open **IAM & Admin → Service Accounts → Create Service Account**:
-   - Name: `spruce-play-iap-verifier` (no GCP project IAM roles are needed for Android Publisher API verification).
-   - Click **Done**.
-4. Click the new service account → **Keys → Add Key → Create new key → JSON** and save the downloaded file locally (never commit it to git). Copy its `client_email` (`spruce-play-iap-verifier@<project-id>.iam.gserviceaccount.com`).
-
-### 6.2 Grant Play Console Permissions
-
-1. In **Google Play Console**, open **Users and permissions → Invite new users**.
-2. Paste the service account's `client_email`.
-3. Under **App permissions**, click **Add app** → select **Spruce Podcast Player** (`com.spruceapp.player`) → **Apply**.
-4. Grant ONLY these two permissions (least privilege):
-   - **View financial data, orders, and cancellation survey responses** (`Financial data`)
-   - **Manage orders and subscriptions** (`Orders`)
-5. Click **Apply** → **Invite user** → **Send invite**.
-   - *Note:* Google Play API permission propagation can occasionally take up to 24 hours. If verification returns `403` right after inviting, wait briefly or trigger a metadata refresh by saving a minor edit on an in-app product description.
-
-### 6.3 Install the Service Account Key on the Server
-
-Server step: install the downloaded JSON key on the server, generate the RTDN token, turn on the test-purchase switch, deploy and verify. See the private server repo's `doc/app-release-ops.md`, section 4. The RTDN token from that step goes into the push endpoint in 6.4.
-
-### 6.4 Configure Real-Time Developer Notifications (Pub/Sub RTDN for Refunds)
-
-1. In Google Cloud Console → **Pub/Sub → Topics → Create topic**, create a topic (for example, `spruce-play-rtdn`) and note its full resource name:
-   `projects/<project-id>/topics/spruce-play-rtdn`
-2. Open the topic → **Permissions** (or **Info Panel → Add Principal**):
-   - Principal: `google-play-developer-notifications@system.gserviceaccount.com`
-   - Role: **Pub/Sub Publisher** (`roles/pubsub.publisher`)
-3. Open **Pub/Sub → Subscriptions → Create subscription** attached to `spruce-play-rtdn`:
-   - Delivery type: **Push**
-   - Endpoint URL:
-     ```text
-     https://spruceapp.fm/api/notes/iap/google/notifications?token=<RTDN token>
-     ```
-   - **Enable authentication:** leave **unchecked** when authenticating via `?token=<RTDN token>` (valid pushes are also accepted if Pub/Sub OIDC authentication is enabled alongside `?token=`; see the private server repo's `doc/app-release-ops.md`, section 5).
-   - Acknowledgement deadline: `20` seconds.
-   - Retry policy: **Retry after exponential backoff delay** (min `10s`, max `600s`).
-   - *Log hygiene:* the server never writes the `?token=` query string to its logs (the private server repo's `doc/app-release-ops.md`, section 5).
-4. In **Google Play Console → Monetize with Play → Monetization setup**:
-   - Under **Google Play Billing → Real-time developer notifications**, tick **Enable real-time notifications**.
-   - Paste `projects/<project-id>/topics/spruce-play-rtdn` into **Topic name**.
-   - Click **Send test notification** and verify Play Console reports success. Server step: check that the server logged no error (the private server repo's `doc/app-release-ops.md`, section 5).
-   - Click **Save changes**.
-
-### 6.5 Post-Review Production Hardening
-
-As soon as Play Review and internal license-tester purchase verification are complete, turn the server's test-purchase switch off. Server step: see the private server repo's `doc/app-release-ops.md`, section 6.
-
-While the switch is on, any Play Console license tester can mint real credits without paying. Keep this window as short as possible, and re-enable it only during future reviews that test purchases.
+Coordinate the test window with the service owner. Close it after review.
 
 ---
 
@@ -339,18 +285,19 @@ Use this text if Play Console prompts for reviewer instructions (no AI vendor na
 4. Build the signed release `.aab`:
    - **EAS Cloud Build (recommended):** `npx eas-cli@latest build --platform android --profile production`
    - **Or local Gradle release bundle:** `npx expo prebuild --clean --platform android` followed by `./gradlew bundleRelease` inside `android/` (requires release signing config).
+   - **R8 keep rules:** release builds are minified (`android.enableMinifyInReleaseBuilds=true`, the Expo default). Classes Android or a library builds by reflection need keep rules, set in `app.json` under `expo-build-properties` → `android.extraProguardRules` (never by hand in `android/`). Room databases (WorkManager's, which starts at every launch) and WorkManager workers are kept there; 1.0.4 shipped without them and crashed at launch. Before a release, cold-launch the minified APK and check `adb logcat -b crash`.
 
 ### 8.2 Internal Testing & Billing End-to-End Verification
 
 1. Upload the signed `.aab` to **Testing → Internal testing** and add yourself as an internal tester.
 2. Add your Google account under **Play Console → Setup → License testing** (with response `RESPOND_NORMALLY`).
-3. Server step: confirm the server's test-purchase switch is temporarily on (the private server repo's `doc/app-release-ops.md`, section 6).
+3. Confirm that test purchases are ready for the review window.
 4. Install Spruce **via the Google Play Internal Testing opt-in link** (so `installingPackageName === "com.android.vending"`):
    - Open **More → Notes & Transcripts → Add Credits**.
    - Verify the Google Play credit packs (`Small Credit Pack`, `Medium Credit Pack`, `Large Credit Pack`) load with localized Play prices, and confirm no alternative top-up section is displayed.
    - Purchase `Small Credit Pack` with a Google Play test card → confirm `+5` credits appear, history logs method **Google Play**, and purchase is consumed cleanly.
    - Kill the app immediately after Play checkout on a second test (or simulate offline) → relaunch → verify automatic unfinished-transaction replay credits the wallet and consumes the token.
-   - Refund the test order in **Play Console → Order management** → verify RTDN hits `POST /api/notes/iap/google/notifications`, deducts the refunded credits idempotently, and blocks re-claiming that order.
+   - Refund the test order in **Play Console → Order management**. Verify that the wallet reflects the refund once and that reopening Spruce does not restore the credits.
 5. Verify a direct sideloaded release APK (non-Play install) still keeps its normal non-Play top-up behavior and works on devices without Google Play Services.
 
 ### 8.3 Closed Testing (12 Testers × 14 Days) → Production Launch
@@ -362,4 +309,4 @@ For personal Google Play developer accounts (created after November 13, 2023), G
 - [ ] Share the Play Console **Join on Android / Join on the web** opt-in link and verify at least **12 testers actively opt in and stay opted in for 14 consecutive days**.
 - [ ] Collect real feedback from testers (playback, downloads, Smart Speed, Smart Skip, Notes, sync) and ship at least one small polish update if needed during the 14-day window — Play Console asks what feedback you gathered and what changes you made when applying for Production.
 - [ ] After Day 14, click **Apply for production** in Play Console and answer the closed-testing questionnaire concisely and truthfully.
-- [ ] Once Production access is approved, turn the server's test-purchase switch off (server step: the private server repo's `doc/app-release-ops.md`, section 6), roll out the verified release to **Production**, and publish the matching version on the iOS App Store, GitHub Releases APK, and Zapstore on the same day (ADR-036).
+- [ ] After Production approval, close the test window and roll out the verified release to **Production**. Publish the matching version on the iOS App Store, GitHub Releases and Zapstore the same day (ADR-036).

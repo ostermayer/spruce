@@ -2245,7 +2245,7 @@ describe('store wiring for round 8 (I24, I26, I27)', () => {
     assert.ok(seek.includes(`if (!usePineStore.getState().${resume}`));
     const variant = sliceFrom(storeSrc, 'const clearedPlayerVariant = (', 500);
     assert.ok(variant.includes('if (playerHoldsLiveItem(episode.id, false)) return null;'));
-    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 17000);
+    const play = sliceFrom(storeSrc, 'playEpisode: async (episodeId, options) => {', 18000);
     assert.ok(play.includes('const variant = clearedPlayerVariant(state, episode);'));
     assert.ok(play.includes('!state.silentStreamCacheById[episodeId] &&'));
     assert.ok(play.includes('overrideMediaUrl: archiveLink ?? variant?.url,'));
@@ -2791,7 +2791,8 @@ describe('a saved end holds for saving, not for the live marker (rounds 12, 13)'
     const flushed = dropped.indexOf('commitCurrentPositionToEpisodesList(');
     assert.ok(flushed !== -1 && flushed < dropped.indexOf('clearPlaybackGeneration();'));
     assert.ok(from('  const seekCurrentTo = async', 900).includes('moveLiveMarker(clamped);'));
-    assert.ok(storeSrc.includes('seekToMs: (positionMs) => seekCurrentTo(positionMs, false),'));
+    // A seek of the podcast goes through seekCurrentTo; one while YouTube plays inline goes to the video.
+    assert.ok(from('    seekToMs: (positionMs) => {', 300).includes('return seekCurrentTo(positionMs, false);'));
   });
 });
 
@@ -3302,7 +3303,8 @@ describe('a mark never guesses a duration or undoes a resume (round 18 I48)', ()
     assert.ok(mark.slice(0, 5600).includes(commit));
     const listener = storeSrc.slice(storeSrc.indexOf('audioController.setStatusListener('));
     const inUse = 'status.durationMs > 0 ? status.durationMs : ep.durationMs;';
-    assert.ok(listener.slice(0, 1200).includes(inUse));
+    // 1500: the inline YouTube gate (a native status moves nothing while a video plays inline) comes first.
+    assert.ok(listener.slice(0, 1500).includes(inUse));
     assert.ok(listener.includes('durationMs: effectiveDuration,\n        skipOutroSeconds:'));
   });
 });

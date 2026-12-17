@@ -264,6 +264,21 @@ function podcastFixture(id: string): Record<string, unknown> {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+describe('Listed feeds reach the screens (ADR-047, review: Carbon F5)', () => {
+  it('bumps listedFeedsEpoch when the listed set changes, and offers the refresh the app shell calls', () => {
+    const [storeModule, listedModule] = loadInOrder([STORE, 'engine/discovery/listedFeeds.ts']);
+    const store = storeModule.usePineStore as StoreLike;
+    const setListed = listedModule.setListedFeedAddresses as (addresses: string[]) => void;
+    assert.equal(store.getState().listedFeedsEpoch, 0);
+    setListed(['https://rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn']);
+    assert.equal(store.getState().listedFeedsEpoch, 1);
+    setListed(['https://rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn']);
+    assert.equal(store.getState().listedFeedsEpoch, 1, 'the same set is no change');
+    assert.equal(typeof store.getState().refreshFeedListings, 'function');
+    setListed([]);
+  });
+});
+
 describe('Both stores start in either import order', () => {
   for (const entries of [[NOTES, STORE], [STORE, NOTES]]) {
     it(`starts with ${path.basename(entries[0])} loaded first`, () => {
@@ -2164,6 +2179,204 @@ describe('1.0.4 final check: a switch to a shorter video never starts past its e
   it('keeps the audio position exactly when the video is long enough', async () => {
     const load = await switchedAt(AUDIO_AT_MS);
     assert.equal(startSeek(load, AUDIO_MS), AUDIO_AT_MS);
+  });
+});
+
+describe('Inline YouTube: the store hands play, pause and seek to the video playing inline', () => {
+  it('routes the player\'s, lock screen\'s and CarPlay\'s controls to the video, never the podcast', async () => {
+    const [, storeModule, playerModule, inlineModule] = loadInOrder([
+      NOTES,
+      STORE,
+      'engine/playback/audioController.ts',
+      'engine/playback/inlineYoutube.ts',
+    ]);
+    const store = storeModule.usePineStore as StoreLike;
+    const player = playerModule.audioController as Player;
+    const podcastCalls: string[] = [];
+    player.pause = () => podcastCalls.push('pause');
+    player.play = () => podcastCalls.push('play');
+    player.seekToMs = async (ms: number) => {
+      podcastCalls.push(`seek ${ms}`);
+      return true;
+    };
+    store.setState({ episodes: [episodeFixture('A')], podcasts: [podcastFixture('show')] });
+    const video: string[] = [];
+    const create = inlineModule.createInlineVideoSession as (deps: Record<string, unknown>) => Record<string, (...args: unknown[]) => unknown>;
+    const session = create({
+      pauseAudio: () => {},
+      returnToAudio: async () => {},
+      showAudioPosition: () => {},
+      openExternally: async () => {},
+      showHud: () => {},
+      now: () => 0,
+      schedule: () => () => {},
+      onChange: () => {},
+    });
+    const source = { kind: 'youtube', url: 'https://youtu.be/dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ' };
+    const timing = { chapterOffsets: [], nudgeSec: 0, savesShowOffset: false };
+    assert.equal(session.start({ episodeId: 'A', podcastId: 'show', source, timing, audioPositionSec: 600 }), true);
+    session.attach({
+      play: () => video.push('play'),
+      pause: () => video.push('pause'),
+      seekTo: (sec: number) => video.push(`seek ${sec}`),
+    });
+    // Ready, it plays; the listener paused it with YouTube's own control: Play plays it again.
+    session.handle({ type: 'ready' });
+    session.handle({ type: 'state', time: 597, state: 1, vid: 'dQw4w9WgXcQ' });
+    session.handle({ type: 'state', time: 597, state: 2, vid: 'dQw4w9WgXcQ' });
+    const state = () => store.getState();
+    await (state().togglePlayPause as () => Promise<void>)();
+    (state().pausePlayback as () => void)();
+    await (state().seekToMs as (ms: number) => Promise<void>)(120_000);
+    assert.deepEqual(video, ['play', 'play', 'pause', 'seek 120']);
+    assert.deepEqual(podcastCalls, [], 'the podcast player is untouched while the video plays');
+    session.abandon();
+    assert.equal((inlineModule.currentInlineTransport as () => unknown)(), null, 'the podcast takes its controls back');
+  });
+});
+
+describe('Inline YouTube review F4: the podcast\'s live place follows the video', () => {
+  it('a skip while the video plays counts from the video\'s place, not where the podcast paused', async () => {
+    const [, storeModule, playerModule, downloadsModule, inlineModule] = loadInOrder([
+      NOTES,
+      STORE,
+      'engine/playback/audioController.ts',
+      'engine/downloads/downloadManager.ts',
+      'engine/playback/inlineYoutube.ts',
+    ]);
+    downloadsModule.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    const store = storeModule.usePineStore as StoreLike;
+    const player = playerModule.audioController as Player;
+    player.pause = () => {};
+    player.play = () => {};
+    player.seekToMs = async () => true;
+    player.loadAndPlay = async () => ({ generation: 1, effectiveRate: 1, superseded: false, playingLocal: false });
+    store.setState({ episodes: [episodeFixture('A')], podcasts: [podcastFixture('show')] });
+    const state = () => store.getState();
+    await (state().playEpisode as (id: string) => Promise<void>)('A');
+    (state().pausePlayback as () => void)();
+    const video: string[] = [];
+    const create = inlineModule.createInlineVideoSession as (deps: Record<string, unknown>) => Record<string, (...args: unknown[]) => unknown>;
+    const session = create({
+      pauseAudio: () => {},
+      returnToAudio: async () => {},
+      showAudioPosition: (episodeId: string, audioSec: number) =>
+        (state().showInlineVideoPosition as (id: string, ms: number) => void)(episodeId, audioSec * 1000),
+      openExternally: async () => {},
+      showHud: () => {},
+      now: () => 0,
+      schedule: () => () => {},
+      onChange: () => {},
+    });
+    const source = { kind: 'youtube', url: 'https://youtu.be/dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ' };
+    session.start({ episodeId: 'A', podcastId: 'show', source, timing: { chapterOffsets: [], nudgeSec: 0, savesShowOffset: false }, audioPositionSec: 0 });
+    session.attach({ play: () => {}, pause: () => {}, seekTo: (sec: number) => video.push(`seek ${sec}`) });
+    session.handle({ type: 'time', time: 0, state: 1, vid: 'dQw4w9WgXcQ' });
+    session.handle({ type: 'time', time: 1500, state: 1, vid: 'dQw4w9WgXcQ' });
+    assert.equal((state().playback as { positionMs: number }).positionMs, 1_500_000);
+    await (state().skipForward as () => Promise<void>)();
+    assert.deepEqual(video, ['seek 1530'], 'from the video\'s 25:00, not the podcast\'s 0:00');
+    session.abandon();
+  });
+});
+
+describe('Inline YouTube final check: stopping the video keeps its place for the podcast (Neon F6, Carbon F5)', () => {
+  it('commits the video\'s place and moves the paused podcast there', async () => {
+    const [, storeModule, playerModule, downloadsModule, inlineModule] = loadInOrder([
+      NOTES,
+      STORE,
+      'engine/playback/audioController.ts',
+      'engine/downloads/downloadManager.ts',
+      'engine/playback/inlineYoutube.ts',
+    ]);
+    downloadsModule.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    const store = storeModule.usePineStore as StoreLike;
+    const player = playerModule.audioController as Player;
+    const seeks: number[] = [];
+    player.pause = () => {};
+    player.play = () => {};
+    player.seekToMs = async (ms: number) => {
+      seeks.push(ms);
+      return true;
+    };
+    player.loadAndPlay = async () => ({ generation: 1, effectiveRate: 1, superseded: false, playingLocal: false });
+    store.setState({ episodes: [episodeFixture('A')], podcasts: [podcastFixture('show')] });
+    const state = () => store.getState();
+    await (state().playEpisode as (id: string) => Promise<void>)('A');
+    (state().pausePlayback as () => void)();
+    const create = inlineModule.createInlineVideoSession as (deps: Record<string, unknown>) => Record<string, (...args: unknown[]) => unknown>;
+    const session = create({
+      pauseAudio: () => {},
+      returnToAudio: async () => {},
+      showAudioPosition: (episodeId: string, audioSec: number) =>
+        (state().showInlineVideoPosition as (id: string, ms: number) => void)(episodeId, audioSec * 1000),
+      openExternally: async () => {},
+      showHud: () => {},
+      now: () => 0,
+      schedule: () => () => {},
+      onChange: () => {},
+    });
+    const source = { kind: 'youtube', url: 'https://youtu.be/dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ' };
+    session.start({ episodeId: 'A', podcastId: 'show', source, timing: { chapterOffsets: [], nudgeSec: 0, savesShowOffset: false }, audioPositionSec: 0 });
+    session.attach({ play: () => {}, pause: () => {}, seekTo: () => {} });
+    // The first report saves the place; the next within 10 s only shows it.
+    session.handle({ type: 'time', time: 600, state: 1, vid: 'dQw4w9WgXcQ' });
+    session.handle({ type: 'time', time: 1500, state: 1, vid: 'dQw4w9WgXcQ' });
+    seeks.length = 0;
+    (state().stopInlineVideoHere as () => void)();
+    await flush();
+    const episodes = state().episodes as { id: string; positionMs: number }[];
+    assert.equal((inlineModule.currentInlineTransport as () => unknown)(), null);
+    assert.equal(episodes.find((e) => e.id === 'A')?.positionMs, 1_500_000);
+    assert.deepEqual(seeks, [1_500_000]);
+  });
+
+  it('a playing status from before the pause never ends a video just started (Neon F3)', async () => {
+    const [, storeModule, playerModule, downloadsModule, inlineModule] = loadInOrder([
+      NOTES,
+      STORE,
+      'engine/playback/audioController.ts',
+      'engine/downloads/downloadManager.ts',
+      'engine/playback/inlineYoutube.ts',
+    ]);
+    downloadsModule.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    const store = storeModule.usePineStore as StoreLike;
+    const player = playerModule.audioController as Player;
+    player.pause = () => {};
+    player.play = () => {};
+    player.seekToMs = async () => true;
+    player.loadAndPlay = async () => ({ generation: 1, effectiveRate: 1, superseded: false, playingLocal: false });
+    store.setState({ episodes: [episodeFixture('A')], podcasts: [podcastFixture('show')] });
+    const state = () => store.getState();
+    await (state().playEpisode as (id: string) => Promise<void>)('A');
+    const create = inlineModule.createInlineVideoSession as (deps: Record<string, unknown>) => Record<string, (...args: unknown[]) => unknown>;
+    let handedBack = 0;
+    const session = create({
+      pauseAudio: () => (state().pausePlayback as () => void)(),
+      returnToAudio: async () => {
+        handedBack += 1;
+      },
+      showAudioPosition: () => {},
+      openExternally: async () => {},
+      showHud: () => {},
+      now: () => Date.now(),
+      schedule: () => () => {},
+      onChange: () => {},
+    });
+    const source = { kind: 'youtube', url: 'https://youtu.be/dQw4w9WgXcQ', youtubeVideoId: 'dQw4w9WgXcQ' };
+    session.start({ episodeId: 'A', podcastId: 'show', source, timing: { chapterOffsets: [], nudgeSec: 0, savesShowOffset: false }, audioPositionSec: 0 });
+    const status = (isPlaying: boolean) => ({
+      generation: 1, episodeId: 'A', mediaType: 'audio', positionMs: 60_000, durationMs: 3_600_000,
+      isPlaying, isBuffering: false, isLoaded: true, didJustFinish: false, effectivePlaybackRate: 1, error: null,
+    });
+    player.onStatusCallback?.(status(true));
+    await flush();
+    assert.equal(handedBack, 0, 'the echo of the play before the pause');
+    player.onStatusCallback?.(status(false));
+    player.onStatusCallback?.(status(true));
+    await flush();
+    assert.equal(handedBack, 1, 'a play after the pause landed is the listener\'s');
+    session.abandon();
   });
 });
 

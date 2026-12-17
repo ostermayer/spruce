@@ -10,8 +10,10 @@ import { Episode, Podcast } from '../../models/types';
 import { FeedAuthSettings } from '../discovery/feedPrivacy';
 import { isRestoredCopy } from '../notes/archiveIdentity';
 import { isArchivePlaybackEpisode } from '../notes/archivePlayback';
+import { isDerivedGuid } from '../notes/adTimesAsk';
 import { computeEpisodeKey, getNotesApiUrl, isPrivateEpisodeForNotes } from '../notes/notesModel';
 import { isFeedEpisodeGuid } from '../parser/episodeGuid';
+import { decodeHtmlEntities } from '../utils/formatters';
 import { identifierCarriesToken, isPublicWebMediaUrl } from '../utils/mediaAccess';
 import { isPublicHostname } from '../utils/publicHost';
 import { isValidYoutubeVideoId } from './videoSources';
@@ -47,6 +49,11 @@ export interface VideoAlignRequest {
   feedUrl: string;
   guid: string;
   videoId?: string;
+  /**
+   * The player's own background question (does the episode have a video?): the server finds
+   * the video but never buys an alignment for it. Only a listener's tap may.
+   */
+  discoverOnly?: true;
 }
 
 export interface VideoAlignmentResult {
@@ -58,11 +65,14 @@ export interface VideoAlignmentResult {
   /** The server is still working: ask again later, and never cache this answer. */
   pending?: boolean;
   transientFailure?: boolean;
+  /** The proposed video is the show's, not the episode's: the feed's other items link it too. */
+  shared?: boolean;
 }
 
 export interface CachedVideoAlignmentEntry {
   available: boolean;
   videoId?: string;
+  shared?: boolean;
   offsets: VideoChapterOffset[];
   youtubeChapters: YoutubeChapterLike[];
   cachedAt: number;
@@ -124,13 +134,32 @@ function isPrivateForAlignment(
 export function canRequestVideoAlignment(input: VideoAlignEligibilityInput): VideoAlignEligibility {
   const { episode, podcast, videoId } = input;
   if (!episode || !podcast || isPrivateForAlignment(episode, podcast)) return { allowed: false };
-  // A GUID taken from an item link can carry that link's token: it never leaves the device.
+  // A GUID taken from an item link can carry that link's token, and one that is the audio
+  // address its listener's query (the ads rule): neither leaves the device.
   if (!isFeedEpisodeGuid(episode) || identifierCarriesToken(episode.guid)) return { allowed: false };
+  if (isDerivedGuid(episode.guid.trim(), episode.mediaUrl ?? '')) return { allowed: false };
   if (videoId != null && !isValidYoutubeVideoId(videoId)) return { allowed: false };
-  const feedUrl = podcast.feedUrl.trim();
+  // A fragment never reaches a feed's server, so it never goes to Spruce's either (the ads rule).
+  const feedUrl = podcast.feedUrl.split('#')[0].trim();
   const guid = episode.guid.trim();
   const episodeKey = computeEpisodeKey({ feedUrl, guid });
   return { allowed: true, episodeKey, feedUrl, guid, ...(videoId ? { videoId } : {}) };
+}
+
+/**
+ * The player's background question for an episode a tap may ask about (`request`), or null. It
+ * goes with the feed's own GUID only: one equal to the item link may be the link the parser took
+ * in its place, and the listener asked nothing. Never a paid alignment (`discoverOnly`).
+ */
+export function backgroundAlignRequest(
+  episode: Pick<Episode, 'guid'> & Partial<Pick<Episode, 'link'>>,
+  request: VideoAlignRequest
+): VideoAlignRequest | null {
+  const link = episode.link?.trim();
+  // The parser keeps a link-made GUID as written (`&#038;`) but decodes the link itself.
+  const guid = episode.guid.trim();
+  if (link && (link === guid || link === decodeHtmlEntities(guid).trim())) return null;
+  return { episodeKey: request.episodeKey, feedUrl: request.feedUrl, guid: request.guid, discoverOnly: true };
 }
 
 /** The device cache's key: the episode and the proposed video, or `auto` for the server's pick. */
@@ -184,6 +213,7 @@ function readAlignmentAnswer(body: Record<string, unknown>, proposedVideoId?: st
     offsets,
     youtubeChapters: sanitizeYoutubeChapters(body.youtubeChapters),
     ...(body.pending === true ? { pending: true } : {}),
+    ...(proposedVideoId && body.shared === true && !videoId ? { shared: true } : {}),
   };
 }
 
@@ -196,7 +226,7 @@ function isValidAlignRequest(request: VideoAlignRequest): boolean {
 export async function fetchVideoAlignment(
   params: VideoAlignRequest & { apiBaseUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number }
 ): Promise<VideoAlignmentResult> {
-  const { episodeKey, feedUrl, guid, videoId } = params;
+  const { episodeKey, feedUrl, guid, videoId, discoverOnly } = params;
   if (!isValidAlignRequest(params)) return NO_ALIGNMENT;
   const doFetch = params.fetchImpl ?? fetch;
   const controller = new AbortController();
@@ -205,7 +235,13 @@ export async function fetchVideoAlignment(
     const res = await doFetch(`${getNotesApiUrl(params.apiBaseUrl)}/video/align`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ episodeKey, feedUrl, guid, ...(videoId ? { videoId } : {}) }),
+      body: JSON.stringify({
+        episodeKey,
+        feedUrl,
+        guid,
+        ...(videoId ? { videoId } : {}),
+        ...(discoverOnly ? { discoverOnly: true } : {}),
+      }),
       signal: controller.signal,
     });
     if (res.status === BAD_REQUEST_STATUS) return NO_ALIGNMENT;
@@ -250,6 +286,7 @@ function parseStoredEntry(obj: Record<string, unknown>): CachedVideoAlignmentEnt
   return {
     available: obj.available === true && offsets.length >= 2,
     ...(videoId ? { videoId } : {}),
+    ...(obj.shared === true ? { shared: true } : {}),
     offsets,
     youtubeChapters: sanitizeYoutubeChapters(obj.youtubeChapters),
     cachedAt: typeof obj.cachedAt === 'number' && Number.isFinite(obj.cachedAt) ? obj.cachedAt : 0,

@@ -40,7 +40,8 @@ function isPublicSource(podcast: ShareSourcePodcast | undefined): podcast is Sha
 
 /** The show's public feed URL, or null when the feed is private or local. */
 export function shareableFeedUrl(podcast: ShareSourcePodcast | undefined): string | null {
-  return isPublicSource(podcast) ? asWebUrl(podcast.feedUrl) : null;
+  // The fragment is the listener's own (a bookmark): it never goes into a share (review: Astra F7).
+  return isPublicSource(podcast) ? asWebUrl(podcast.feedUrl.split('#')[0]) : null;
 }
 
 /** The episode web page (or public enclosure) URL, or null when sharing it would leak access. */

@@ -240,7 +240,15 @@
         }
       ],
       "expo-font",
-      "expo-asset"
+      "expo-asset",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "extraProguardRules": "# Room builds each database by reflection on its generated _Impl class; WorkManager's runs at\n# every launch (App Startup), so without this R8 strips the constructor and the app crashes.\n-keep class * extends androidx.room.RoomDatabase { <init>(); }\n# WorkManager creates workers and input mergers by reflection too.\n-keep class * extends androidx.work.ListenableWorker { public <init>(android.content.Context, androidx.work.WorkerParameters); }\n-keep class * extends androidx.work.InputMerger { public <init>(); }"
+          }
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

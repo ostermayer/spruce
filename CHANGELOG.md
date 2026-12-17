@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **YouTube videos play in Spruce**: When an episode's video is on YouTube, Watch Video now plays it right in the player, at the same moment in the show, the same way a video version from the feed plays. "Audio Only" switches back to the podcast at the video's moment. A video whose owner does not allow playing it in other apps still opens in YouTube. Before the first video, Spruce asks you to agree to YouTube's terms and Google's privacy policy; nothing loads from YouTube until you do.
+
+### Changed
+
+- **A Video tab in place of the Artwork tab**: The player shows a Video tab only when the episode has a video, and opens on it. Tap the artwork at the top right to see the full artwork.
+
+- **Watch Video shows only when there is a video**: The Watch Video item appears when the feed names the episode's video, or when Spruce's server has found one, which it checks quietly when the player opens a public episode. It no longer appears just to look and then say it is still looking. The quiet check sends only the feed's own episode ID, and it never starts paid work on the server.
+
+### Fixed
+
+- **Android: Spruce opens again**: Spruce 1.0.4 for Android closed as soon as it opened, on every launch. The release build had removed a part that Android's background-task service needs when the app starts. The build now keeps it.
+
+- **Wrong videos from show notes**: A video or Spotify episode that a show links in the notes of several episodes, such as its music video or a trailer, is no longer offered as the video of each episode.
+
 ## [1.0.4] - 2026-12-16
 
 ### Added
