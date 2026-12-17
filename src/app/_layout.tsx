@@ -750,6 +750,8 @@ export default function RootLayout() {
         }
         state.drainQueuedDownloads().catch(() => {});
         usePineNotesStore.getState().resumeAdTimesPolling();
+        // Failed or due feed listing answers (ADR-047), whatever the refresh setting.
+        state.refreshFeedListings();
 
         const now = Date.now();
         if (now - lastRetentionCleanupAt >= FOREGROUND_MAINTENANCE_COOLDOWN_MS) {

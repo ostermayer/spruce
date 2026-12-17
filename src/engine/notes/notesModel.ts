@@ -17,6 +17,7 @@
  */
 
 import { classifyFeedPrivacy } from '../discovery/feedPrivacy';
+import { canonicalizeUrlWithoutQuery } from '../utils/canonicalUrl';
 import { formatTopupLimitUsd } from './topupAmount';
 import { foldCharacters } from '../search/localSearch';
 
@@ -922,35 +923,7 @@ export function sha256Hex(input: string): string {
 // Canonical Episode Key & Privacy Guards
 // ---------------------------------------------------------------------------
 
-/**
- * Normalizes a URL for global cache deduplication:
- *  - Lowercases scheme & hostname
- *  - Strips userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`)
- *  - Optionally trims trailing path slashes (keeping `/` for root)
- */
-export function canonicalizeUrlWithoutQuery(
-  rawUrl: string,
-  trimTrailingSlash = true
-): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    const scheme = parsed.protocol.toLowerCase();
-    const host = parsed.hostname.toLowerCase();
-    const port = parsed.port ? `:${parsed.port}` : '';
-    let pathname = parsed.pathname || '/';
-    if (trimTrailingSlash && pathname.length > 1) {
-      pathname = pathname.replace(/\/+$/, '') || '/';
-    }
-    return `${scheme}//${host}${port}${pathname}`;
-  } catch {
-    const noQuery = trimmed.split('#')[0].split('?')[0];
-    return trimTrailingSlash && noQuery.length > 1
-      ? noQuery.replace(/\/+$/, '')
-      : noQuery;
-  }
-}
+export { canonicalizeUrlWithoutQuery };
 
 /**
  * What a private feed's episode sends in place of its guid, which never leaves the device:
@@ -1181,6 +1154,8 @@ export function isPrivateEpisodeForNotes(input: {
   username?: string;
   hasPassword?: boolean;
   isImportedMedia?: boolean;
+  /** A note keyed while its feed was listed keeps that key: its token path reads as listed (ADR-047). */
+  tokenPathListed?: boolean;
 }): boolean {
   if (input.isImportedMedia) return true;
   if (input.username?.trim() || input.hasPassword) return true;
@@ -1203,7 +1178,8 @@ export function isPrivateEpisodeForNotes(input: {
     return true;
   }
   // The shared rules also catch membership hosts, `/private/` paths and tokens in the path.
-  if (classifyFeedPrivacy(feed, { username: input.username, hasPassword: input.hasPassword })) {
+  const auth = { username: input.username, hasPassword: input.hasPassword };
+  if (classifyFeedPrivacy(feed, auth, { tokenPathListed: input.tokenPathListed })) {
     return true;
   }
 

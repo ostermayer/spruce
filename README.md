@@ -7,7 +7,7 @@ Spruce combines a clean, utilitarian power-user mobile interface with **Smart Sp
 - **Website**: [https://spruceapp.fm](https://spruceapp.fm)
 - **Source**: [https://github.com/ostermayer/spruce](https://github.com/ostermayer/spruce)
 - **Android FOSS Release (Zapstore)**: [Zapstore](https://zapstore.dev) (`zapstore.yaml`)
-- **Pricing**: **100% Free & Open-Source** on iOS App Store, Google Play, and Zapstore (no upfront fee, no unlock, no subscriptions, no ads, no tracking). The only charges are the optional **Notes & Transcripts** and **Archive Mode**, paid from anonymous pay-as-you-go Bitcoin Lightning top-up credits (keep 100% of your notes forever even at `$0.00` balance).
+- **Pricing.** Spruce is free and open source on iOS, Google Play and Zapstore, with no upfront fee, unlock, subscriptions, ads or tracking. Only **Notes & Transcripts** and **Archive Mode** use prepaid credits. Add credits through the App Store or Lightning on iOS, Google Play Billing on Play installs, or Lightning on other Android installs. Your existing notes remain available at a zero balance.
 - **Changelog**: [`CHANGELOG.md`](./CHANGELOG.md)
 
 ---

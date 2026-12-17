@@ -173,7 +173,13 @@ export function useWatchVideoAction(params: {
   useEffect(() => {
     screenRef.current = { shown: screenShown, fits: fitsInline };
   }, [screenShown, fitsInline]);
-  const eligibility = useMemo(() => canRequestVideoAlignment({ episode, podcast }), [episode, podcast]);
+  // A listing answer can make the show public (ADR-047): eligibility is read again when it does.
+  const listedFeedsEpoch = usePineStore((s) => s.listedFeedsEpoch);
+  const eligibility = useMemo(() => {
+    // Read for its change alone: the listed set it stands for is read inside the rule.
+    void listedFeedsEpoch;
+    return canRequestVideoAlignment({ episode, podcast });
+  }, [episode, podcast, listedFeedsEpoch]);
   const request = useMemo((): VideoAlignRequest | null => {
     if (!eligibility.allowed) return null;
     return { episodeKey: eligibility.episodeKey, feedUrl: eligibility.feedUrl, guid: eligibility.guid };

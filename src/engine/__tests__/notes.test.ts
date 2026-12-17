@@ -3906,7 +3906,9 @@ describe('/archive/store sends feed and guid by the rule /queue uses', () => {
     const archiveBody = buildArchiveStoreInput(capture);
     const note = makeSampleNote(capture);
     const queueBody = buildQueueNotePayload(note, queueNoteKeys(note, {}));
-    assert.equal(archiveBody.feedUrl, 'https://feeds.example.com/show.xml');
+    // The feed as subscribed (trimmed, no fragment), so the server checks the address the app
+    // reads; the key is its canonical form either way (ADR-047, review: Astra F13).
+    assert.equal(archiveBody.feedUrl, 'HTTPS://Feeds.Example.com/show.xml/');
     assert.equal(archiveBody.guid, 'g1');
     assert.equal(queueBody.feedUrl, archiveBody.feedUrl);
     assert.equal(queueBody.guid, archiveBody.guid);
@@ -3922,6 +3924,8 @@ describe('/archive/store sends feed and guid by the rule /queue uses', () => {
 
 interface NotesRuntimeHarness {
   tmpRoot: string;
+  /** A module of the app as the notes service sees it (the same instance), by path from the repo root. */
+  loadModule: (relPath: string) => Record<string, unknown>;
   /** Writes a raw `notes_kv` row, as an earlier build stored it. */
   writeKv: (key: string, value: string) => void;
   /** A raw `notes_kv` value, null when there is no row. */
@@ -4336,6 +4340,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
 
   return {
     tmpRoot,
+    loadModule: (relPath) => loadTsModule(path.join(repoRoot, relPath)),
     writeKv: (key, value) => {
       sqliteDb
         .prepare('INSERT INTO notes_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
@@ -4982,6 +4987,51 @@ describe('A recovery key change leaves nothing of the old Archive behind', () =>
       }
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('buys one copy when a listing answer changes the key while the first upload runs (ADR-047, review: Astra F3)', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const listed = h.loadModule('src/engine/discovery/listedFeeds.ts') as { setListedFeedAddresses: (a: string[]) => void };
+    const feedUrl = 'https://rss2.flightcast.com/xmsftuzjjykcmqwolaqn6mdn';
+    try {
+      const { store } = withWallet(h, KEY_A);
+      store.setState({ wallet: { ...store.getState().wallet, balanceMicros: 5_000_000, balanceUsd: 5 } });
+      const uploads: unknown[] = [];
+      let answerUpload: ((res: Response) => void) | null = null;
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith('/archive/store')) {
+          uploads.push(JSON.parse(String(init?.body)));
+          return new Promise<Response>((resolve) => (answerUpload = resolve));
+        }
+        return json(listOf(EP_B));
+      }) as typeof fetch;
+      const input = {
+        podcastTitle: 'Show',
+        episodeTitle: 'Episode',
+        feedUrl,
+        episodeGuid: 'episode-1',
+        mediaUrl: 'https://cdn.example.com/episode-1.mp3',
+      };
+      // Private by shape: keyed by its source hash.
+      const first = store.getState().archiveEpisodeNow(input);
+      await settle(() => answerUpload === null);
+      // The listing answer arrives: the same episode now has its feed key.
+      listed.setListedFeedAddresses([feedUrl]);
+      const second = await Promise.race([
+        store.getState().archiveEpisodeNow(input),
+        new Promise((resolve) => setTimeout(() => resolve('still uploading'), 1_000)),
+      ]);
+      assert.equal(second, null);
+      assert.equal(uploads.length, 1, 'the second ask is held by the first, whatever its key');
+      answerUpload!(json({ item: { sizeBytes: 1_000, monthlyCostMicros: 1, inGrace: false }, balanceMicros: 4_000_000 }));
+      await first;
+      await settle(() => store.getState().isRefreshingArchive);
+    } finally {
+      listed.setListedFeedAddresses([]);
+      globalThis.fetch = origFetch;
+      h.cleanup();
     }
   });
 

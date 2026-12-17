@@ -60,7 +60,7 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
 - **Native Hardware Volume & AirPlay (`modules/pine-system-volume/`)**: Real system volume slider (iOS `MPVolumeView` / Android `AudioManager.STREAM_MUSIC`) + native `AVRoutePickerView` AirPlay route picker.
 
 ### Notes & Transcripts (`src/engine/notes/`, `src/app/(tabs)/notes.tsx`, `src/app/note/[id].tsx`, `src/app/settings/notes.tsx`)
-- **Optional Pay-As-You-Go Service**: Connects to `EXPO_PUBLIC_NOTES_API_URL` (default `https://spruceapp.fm/api/notes`) with anonymous pay-as-you-go Bitcoin Lightning top-up credits (`Add Credits` — zero accounts, zero tracking, zero listening logs, 100% ad-free served transcripts).
+- **Optional pay-as-you-go service.** Notes uses `EXPO_PUBLIC_NOTES_API_URL` (default `https://spruceapp.fm/api/notes`). Add Credits funds the same anonymous wallet via the App Store or Lightning on iOS, Google Play Billing on Play installs, and Lightning on other Android installs. See [Store packs](modules/notes.md#store-packs).
 - **Per-Podcast Exclusions (`/settings/notes` & `/podcast/[id]/settings`)**: Toggle `Transcribe Episodes` off for any podcast you never want transcribed; excluded shows are never auto-transcribed or queued while keeping already-completed notes.
 - **Permanent On-Device Ownership & Markdown Export**: Generated notes & transcripts stay on-device forever even at `$0.00` balance, with `/note/[id]` segmented `Notes | Transcript` views, tappable `[MM:SS]` clip playback (`playEpisodeClip`), audio clip export, **Redownload MP3**, **Share `.md`**, and **Copy Markdown** (with remote image beacons stripped).
 
@@ -80,7 +80,7 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
 - **Player**: `Stream On Wi-Fi Only`, `Continuous Play`, `Loop Lists`, `Priority Play`, `Playback Speed`, `Trim Silence (Smart Speed)` + strength (`Gentle | Balanced | Strong`), `Smart Skip` (`Auto | Manual | Off`), `Voice Boost`, `Resume-Back on Unpause`, `Mark Played Threshold`, `Start at` (Skip Intro), `Finish early` (Skip Outro), `Force Landscape Video`, `Lock Screen Artwork`, `Show Actions Button`, `Gestures`, `Single-Finger Swipe Skip`, `Media-Skip Intervals`, `Remote Media Skip`.
 - **Volume Adjustment**: `-3` to `+3` slider with live readout (`0` = unity `1.0`).
 - **Local Episodes Sort**: `Sort by Date Ascending` / `Descending`.
-- **Miscellaneous**: `Appearance & Style`, `List Density`, `Show Episode Descriptions`, `Show Remaining Time`, `Local Notifications`, `Icon Badge`, `Podcast Discovery Region`, `Haptic Feedback`. There is no Podcast Index key setting; the app uses the notes-server directory proxy or a build-time key.
+- **Miscellaneous**: `Appearance & Style`, `List Density`, `Show Episode Descriptions`, `Show Remaining Time`, `Local Notifications`, `Icon Badge`, `Podcast Discovery Region`, `Haptic Feedback`. There is no Podcast Index key setting; the app uses the notes server directory proxy or a build-time key.
 - **Search**: `Super Search` (default on): when online, only the typed words go to spruceapp.fm for related words, and related shows, episodes and notes appear below the direct matches. All search works offline ([modules/search.md](modules/search.md)).
 
 ---
@@ -90,7 +90,7 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
 Spruce uses **Apple San Francisco (`SF Pro`)** as its sole brand typeface across the app, website, and marketing assets. Do not substitute Inter, Helvetica, Arial, Roboto, Google Fonts, or custom third-party display fonts.
 
 - **Mobile App (`src/theme/themeModel.ts`)**: Zero bundled custom fonts — standard UI text leaves `fontFamily` unset so iOS renders native **San Francisco (`SF Pro`)** through CoreText and Android falls back cleanly to its native system sans. `PINE_TYPOGRAPHY` defines iOS HIG sizes/weights (`screenHeader`, `sectionHeading`, `rowTitle`, `displayTitle`) with `tabular-nums` for timers/durations/counts and zero manual negative `letterSpacing` so CoreText preserves San Francisco's optical tracking tables. Monospace (`Menlo` on iOS / `monospace` on Android) is reserved for invoices, keys, and code.
-- **Website (`website/styles.css`)**: `--font: -apple-system, system-ui, "SF Pro Text", "Segoe UI", Verdana, sans-serif` (Apple San Francisco on Apple devices with native system fallbacks elsewhere; zero external webfont loads).
+- **Website**: `--font: -apple-system, system-ui, "SF Pro Text", "Segoe UI", Verdana, sans-serif` (Apple San Francisco on Apple devices with native system fallbacks elsewhere; zero external webfont loads).
 - **App Store Connect & Marketing Graphics (`assets/app-store/`)**: Render all creative text with authentic Apple **San Francisco** (`SF Pro Display` / `SF Pro Text` via macOS `/System/Library/Fonts/SFNS.ttf` or `-apple-system` in WebKit/Safari/CoreText).
 
 ---

@@ -36,7 +36,7 @@ The Notes search keeps its own BM25 ranking (`searchNotesLocally` in `notesModel
 | Timeout | 2.5 s (`SUPER_SEARCH_TIMEOUT_MS`); local results never wait for it |
 | Cache | in memory, 50 queries (LRU), shared by every search box; keyed with case and accents folded but punctuation kept ("C++" and "C#" differ) |
 | Answer check | at most 8 distinct terms of at most 40 characters, none equal to the query |
-| 404, 405, 501, 503 | no more requests for 10 minutes (an older server without the route, or no model configured) |
+| 404, 405, 501, 503 | pause requests for 10 minutes while the service is unavailable |
 | 429 | no more requests for `Retry-After` (default 60 s) |
 | Anything else | no related terms this time; nothing shown to the user |
 
@@ -63,14 +63,14 @@ Settings → Search → **Super Search** (`GlobalSettings.superSearch`, default 
 ## Privacy and the App Store privacy label
 
 - The app sends only the typed search text. Never library contents, notes, archive items, titles, device ids or the credit key.
-- The server never logs the text or writes it to disk. Error logs carry only the error class. To answer repeats cheaply it keeps, in RAM for up to 10 minutes (1,000 entries), an HMAC of the lower-cased text (secret made at process start) and the related terms it returned. The raw text is not kept after the answer.
-- The text is not linked to an identity (no account, no credential; rate-limit keys are an HMAC of the network with a per-boot secret) and not used for tracking.
+- The service does not log search text or write it to disk. It discards raw text after responding and can reuse related terms from memory for up to 10 minutes.
+- Searches carry no account or credential and are never used for tracking.
 - Apple counts data as "collected" only when it is kept longer than needed to answer the request in real time. Super Search text is answered in real time and not stored, so it is not "collected" for the App Privacy label. The short answer cache holds terms related to the text, not the text; the owner should confirm this reading when filling in the label. The privacy policy should still say that search words go to spruceapp.fm when Super Search is on, and how to turn it off.
 - The Add tab's second directory search sends the top related term to the same directories as the typed text (Apple, fyyd, the Spruce directory proxy). It is derived only from the typed words.
 
 ## Tests
 
-`src/engine/__tests__/search.test.ts`: normalization, matching and ranking, related tiering, markup and length limits, per-item caching, `appendRelated`; Super Search request rules, answer validation, the request body (only `q`), 404/429/5xx/network/timeout outcomes, cache LRU and pauses, debounce and abort; Add tab offline results and merge; notes related hits and accent folding; Archive tiering. The server route is tested in the private server repo.
+`src/engine/__tests__/search.test.ts`: normalization, matching and ranking, related tiering, markup and length limits, per-item caching, `appendRelated`; Super Search request rules, answer validation, the request body (only `q`), 404/429/5xx/network/timeout outcomes, cache LRU and pauses, debounce and abort; Add tab offline results and merge; notes related hits and accent folding; Archive tiering.
 
 ## Limits
 
