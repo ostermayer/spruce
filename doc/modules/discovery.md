@@ -9,11 +9,11 @@ Find podcasts and return them as `DirectoryPodcast` rows (`src/models/types.ts`)
 
 | Source | Used for | Auth |
 |---|---|---|
-| Podcast Index API v1.0 (`https://api.podcastindex.org/api/1.0`) | Search, Top Podcasts data, trending, artwork, value blocks | Build-time key (`EXPO_PUBLIC_PODCAST_INDEX_KEY` / `_SECRET`), else the notes-server proxy |
+| Podcast Index API v1.0 (`https://api.podcastindex.org/api/1.0`) | Search, Top Podcasts data, trending, artwork, value blocks | Build-time key (`EXPO_PUBLIC_PODCAST_INDEX_KEY` / `_SECRET`), else the notes server proxy |
 | Apple chart APIs (`rss.marketingtools.apple.com` v2, `itunes.apple.com/.../rss/toppodcasts`) | Top Podcasts rank order | None |
 | iTunes Search and Lookup APIs | Search, chart gap filling, artwork | None |
 | fyyd.de (`api.fyyd.de/0.2`) | Search, artwork fallback | None |
-| notes-server proxy (`<notes API>/directory/*`) | Podcast Index without a key on the device | None (rate-limited) |
+| Notes server proxy (`<notes API>/directory/*`) | Podcast Index without a key on the device | None (rate-limited) |
 
 The proxy base URL is `getNotesApiUrl()` from `notesModel.ts` (default `https://spruceapp.fm/api/notes`).
 
@@ -134,7 +134,7 @@ The Add tab calls it with `limit = 30` and `settings.discoveryRegion` (default `
 - `searchProxyDirectory`, `fetchProxyTrending`, `lookupProxyByFeedUrl` call `/directory/search`, `/directory/trending` and `/directory/byfeedurl` with a 6 s timeout. They return empty results on any error or when the server answers `{ available: false }`.
 - The proxy is used only when no credentials exist (`creds ?? getEnvPodcastIndexCredentials()`). The Add tab never passes `podcastIndexCreds`, so the build-time key or the proxy decides.
 - Timeouts: Apple and iTunes calls 10 s, proxy calls 6 s, direct Podcast Index calls 10 s (`DISCOVERY_TIMEOUT_MS`), chart enrichment (Podcast Index and iTunes Lookup) 6 s, whole chart 12 s. `fetchJsonWithTimeout` keeps the deadline running through the body read, so a server that stalls mid-body cannot hold a request.
-- The notes-server batch route answers within its own 4.5 s budget, below the client's 6 s deadline, so partial results arrive. See [backend.md](backend.md).
+- For partial proxy results, fill missing fields from Apple within the client deadline. See [backend.md](backend.md).
 
 ## Edge cases
 
@@ -151,5 +151,5 @@ The Add tab calls it with `limit = 30` and `settings.discoveryRegion` (default `
 - `src/engine/__tests__/discovery.test.ts`: field-by-field chart merge, the direct enrichment deadline, feed privacy (E66/E67), Apple-first chart with the patience rule and the language-filtered trending fallback under one deadline (E76, D2), the JSON body deadline (E77), display dedupe of feed URL variants (E78), "Added" matching by show (X12 follow-up), ids that keep two shows apart (merge, match, saved identity, chart GUID), stepper labels.
 - `src/engine/__tests__/engine.test.ts` ("Podcast Index API Client, Multi-Source Directory, ..."): `sha1Hex`, `buildPodcastIndexHeaders`, `mapPodcastIndexFeed`, `mergeDirectoryResults`, `upgradeArtworkResolution`, `isPrivateFeedUrl`, `lookupFreshPodcastArtwork`, `buildRankedChart`, and `fetchTopPodcastsChart` with a fake `fetch`.
 - `src/engine/__tests__/fixes-ui.test.ts`: "X12 search lists a show once when directories give different feeds".
-- The `/api/notes/directory/*` proxy is tested with the server, in the private server repo.
+- Exercise the app with partial and unavailable directory responses.
 - `topChart.ts`, `appleDirectory.ts` and `feedPrivacy.ts` are not listed in `tsconfig.test.json`; `tsc` compiles them because the tests and `directoryService.ts` import them.

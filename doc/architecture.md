@@ -1,6 +1,6 @@
 # Architecture
 
-Spruce is an Expo SDK 58 / React Native 0.88 app (`package.json`). All app code is TypeScript under `src/`. Two local Expo native modules live under `modules/`. Two config plugins live under `plugins/`. One Bare worklet lives under `workers/`. A separate Node service (`notes-server/`) backs the optional Notes & Transcripts feature and the Podcast Index proxy.
+Spruce is an Expo SDK 58 / React Native 0.88 app (`package.json`). All app code is TypeScript under `src/`. Two local Expo native modules live under `modules/`. Two config plugins live under `plugins/`. One Bare worklet lives under `workers/`. The notes server backs the optional Notes & Transcripts feature and the Podcast Index proxy.
 
 The design has four layers:
 
@@ -33,7 +33,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | CarPlay | `src/engine/carplay/*`, `modules/spruce-carplay/` | Apple CarPlay Audio bridge | [modules/carplay.md](modules/carplay.md) |
 | Native | `modules/`, `plugins/`, `scripts/patch-*`, `scripts/lib/anchoredPatch.js` | Native modules, config plugins, anchored postinstall patches | [modules/native-modules.md](modules/native-modules.md) |
 | Theme | `src/theme/theme.ts`, `src/theme/themeModel.ts` | Colors, style combos, `PINE_TYPOGRAPHY` | [decisions.md](decisions.md) |
-| Backend | `notes-server/`, `website/` in the private `spruce-server` repo | Closed-source server and website, not in this repo; the doc covers the API the app calls | [modules/backend.md](modules/backend.md) |
+| Backend | Notes API | App requests, responses and offline behavior | [modules/backend.md](modules/backend.md) |
 
 ## App startup
 
@@ -117,7 +117,7 @@ Archive playback: a tap in the Archive view plays the library episode when it is
 
 ## Data flow: discovery
 
-The Add tab (`src/app/(tabs)/add.tsx`) calls `searchPodcastsDirectory()` for search and `fetchTopPodcastsChart()` for "Top Podcasts" and the "Browse by Category" genre charts. Results are `DirectoryPodcast` rows, one per show (`mergeDirectoryResults` always joins rows at one feed address, and joins rows at other feeds by Podcasting 2.0 GUID or iTunes id unless their Apple ids differ). The Add tab marks a row "Added" with `findSubscribedPodcastId` (`showIdentity.ts`), using the identities saved for shows added from a directory (`savedShowIdentities.ts`). Tapping Subscribe calls `subscribeToFeed(feedUrl)`. Without a build-time Podcast Index key, Podcast Index calls go through the notes-server proxy (`/api/notes/directory/*`). See [modules/discovery.md](modules/discovery.md).
+The Add tab (`src/app/(tabs)/add.tsx`) calls `searchPodcastsDirectory()` for search and `fetchTopPodcastsChart()` for "Top Podcasts" and the "Browse by Category" genre charts. Results are `DirectoryPodcast` rows, one per show (`mergeDirectoryResults` always joins rows at one feed address, and joins rows at other feeds by Podcasting 2.0 GUID or iTunes id unless their Apple ids differ). The Add tab marks a row "Added" with `findSubscribedPodcastId` (`showIdentity.ts`), using the identities saved for shows added from a directory (`savedShowIdentities.ts`). Tapping Subscribe calls `subscribeToFeed(feedUrl)`. Without a build-time Podcast Index key, Podcast Index calls go through the notes server proxy (`/api/notes/directory/*`). See [modules/discovery.md](modules/discovery.md).
 
 ### Top Podcasts
 
@@ -129,7 +129,7 @@ fetchTopPodcastsChart(genre)                         one 12 s deadline (TOP_CHAR
 resolvePodcastIndexByItunesIds()   ‖   lookupITunesFeedsById()
    │  PI direct (6 in flight) or proxy batches of 50,      iTunes Lookup batches of 50
    │  one 6 s budget (PODCAST_INDEX_DEADLINE_MS)
-   │  server: answers within 4.5 s
+   │  Apple data fills gaps in partial results
    ▼
 buildRankedChart()  ── Apple order; each field from Podcast Index, else iTunes, else Apple's entry
    ▼
@@ -161,13 +161,13 @@ The window can change size while the app runs (iPhone Duo, iPad windows, iPhone 
 usePineStore (120 s listened, or finished) ──> usePineNotesStore.onEpisodeListened()
    │ shouldAutoQueueEpisodeForNotes: Automatic Notes on, credits, not private, not excluded
    ▼
-lookupEpisodeNoteApi / queueEpisodeNoteApi ──HTTPS──> notes-server /api/notes/lookup, /queue
+lookupEpisodeNoteApi / queueEpisodeNoteApi ──HTTPS──> notes server /api/notes/lookup, /queue
    ▼
 pollNoteJobApi (/jobs/:jobId) ──> applyServerNoteToLocal ──> NotesStorage (pine_notes.db)
                                                    └──> writeNoteMarkdownFile (Documents/pine_notes/<Show>/*.md)
 ```
 
-The client authenticates only with an anonymous bearer credit key (`pine_...`). Automatic Notes is opt-in (ADR-012). Nothing is queued without credits, and a manual Mark Played or swipe Delete never starts paid capture (ADR-015). A manual capture without credits is kept locally as pending backfill with no server request. Smart Skip reads ad segments from notes and from `/api/notes/ad-timestamps/lookup`. For a public episode with Smart Skip on, the store also asks `/api/notes/ad-timestamps/request` (free, no credit key) when its download is queued or starts and when it plays with none, then polls the lookup while the episode is about to be heard (ADR-046). See [modules/notes.md](modules/notes.md) and [modules/backend.md](modules/backend.md).
+The client authenticates only with an anonymous bearer credit key (`pine_...`). Automatic Notes is opt-in (ADR-012). Nothing is queued without credits, and a manual Mark Played or swipe Delete never starts paid capture (ADR-015). A manual capture without credits is kept locally as pending backfill with no server request. Smart Skip reads ad segments from notes and from `/api/notes/ad-timestamps/lookup`. For a public episode with Smart Skip on, the store also asks `/api/notes/ad-timestamps/request` (free, no credit key) when its download transfer starts and when it plays with none, then polls the lookup while the episode is about to be heard (ADR-046). See [modules/notes.md](modules/notes.md) and [modules/backend.md](modules/backend.md).
 
 ## Data flow: Pear P2P sync
 
