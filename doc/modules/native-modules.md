@@ -44,7 +44,7 @@ iOS-only CarPlay Audio module. See [carplay.md](carplay.md).
 
 ## `modules/spruce-storekit/`
 
-iOS-only Expo module `SpruceStoreKit` (StoreKit 2) for the App Store credit packs. The rules and the runtime live in `src/engine/notes/` (see [notes.md](notes.md#app-store-packs-ios)). TS wrapper: `modules/spruce-storekit/index.ts`. On Android, in Expo Go and in tests the module is missing and every wrapper returns a safe default.
+iOS-only Expo module `SpruceStoreKit` (StoreKit 2) for the App Store credit packs. The rules and the runtime live in `src/engine/notes/` (see [notes.md](notes.md#store-packs)). TS wrapper: `modules/spruce-storekit/index.ts`. On Android, in Expo Go and in tests the module is missing and every wrapper returns a safe default.
 
 | Export (`index.ts`) | Native (`SpruceStoreKitModule.swift`) |
 |---|---|
@@ -56,7 +56,7 @@ iOS-only Expo module `SpruceStoreKit` (StoreKit 2) for the App Store credit pack
 | `addTransactionUpdateListener(listener)` | Event `onTransactionUpdate` (`StoreTransaction`). The first JS listener starts one `Transaction.updates` task (`OnStartObserving`); the last one, or `OnDestroy`, cancels it |
 
 - Only verified transactions reach JS. An unverified one is never sent to the server or finished.
-- A refunded or revoked transaction (`revocationDate` set) is finished natively and never sent to JS, from `unfinishedTransactions` and from the updates task. The server refuses it (400), so it would otherwise replay forever. Credit it already gave is taken back by the server when Apple's refund notification arrives (ADR-033).
+- StoreKit finishes revoked transactions found in unfinished purchases or updates before they reach JavaScript. The app handles a refund reported during a credit exchange as a final rejection (ADR-033).
 - Transaction ids cross the bridge as strings (`UInt64` does not fit a JS number exactly).
 - The Swift names `StoreKit.Transaction` in full: a bare `Transaction` is ambiguous with ExpoModulesCore and does not compile.
 - The podspec follows the other local modules: iOS 16.4, `swift_version` 5.9 (Swift 5 language mode), frameworks `StoreKit` and `UIKit`. The async functions use Expo's Swift-concurrency `AsyncFunction` closures; the closures do not capture the module, and the listener task is guarded by a lock because Expo calls the observing hooks off the main thread.

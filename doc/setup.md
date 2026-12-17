@@ -31,7 +31,7 @@ Tests never reach the network. `npm test` preloads `scripts/test-network-guard.j
 
 To add a TypeScript suite, add the source file to `tsconfig.test.json` `include` and the compiled path to the `test` script in `package.json`. Only pure modules (no Expo or React Native imports) can be tested this way.
 
-Server tests live in the private server repo (a sibling folder, `spruce podcast server`), with the server. A public clone cannot run them.
+The app test suite runs independently of the notes server.
 
 Lint baseline: `npx expo lint` reports 0 errors and 56 warnings on 2026-12-07 (mostly `@typescript-eslint/array-type` and `react-hooks/exhaustive-deps`). Check that a change adds no new ones.
 
@@ -58,7 +58,7 @@ App variables are read at build time; Metro inlines `EXPO_PUBLIC_*` values. The 
 | `EXPO_PUBLIC_PODCAST_INDEX_KEY`, `EXPO_PUBLIC_PODCAST_INDEX_SECRET` | `directoryService.ts` `getEnvPodcastIndexCredentials` | unset | Direct Podcast Index calls instead of the proxy. Anything set here is public in the app bundle. |
 | `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT` | `plugins/withCarPlay.js` (prebuild) | unset | `1` adds the CarPlay Audio entitlement. |
 
-Server settings live in the private server repo. The app needs none of them; `EXPO_PUBLIC_NOTES_API_URL` (above) picks the server.
+Use `EXPO_PUBLIC_NOTES_API_URL` to select the notes API. The app needs no server credentials.
 
 ## Release
 
@@ -66,7 +66,7 @@ Before a release:
 
 1. Bump `expo.version`, `expo.ios.buildNumber` and `expo.android.versionCode` in `app.json`.
 2. Add a `CHANGELOG.md` entry (Keep a Changelog format).
-3. Run `npm run typecheck`, `npm test`, `npx expo lint` (no new problems over the baseline), and the server tests in the private server repo if server code changed.
+3. Run `npm run typecheck`, `npm test` and `npx expo lint`. Check for new problems against the baseline.
 4. Update the docs in `doc/` (see `/Users/Dan/AGENTS.md`, "Documentation (/doc)").
 
 ### EAS (App Store and Google Play)
@@ -111,9 +111,9 @@ xcrun simctl io <UDID> screenshot --display=primary-1 <file>   # inner display, 
 
 Unfold and fold with `axe hinge`, not `simctl io … screenConfig … power`: switching display power by hand leaves the inner display black and confuses the simulator's screen layout until a reboot.
 
-### Server and website
+### Service compatibility
 
-The server and the website are deployed from the private server repo. See its `README.md` and `doc/backend.md`. What the app needs from the server: [modules/backend.md](modules/backend.md).
+Check the app’s requests and fallback behavior against the [notes API](modules/backend.md).
 
 ## Contributing
 

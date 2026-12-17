@@ -46,7 +46,7 @@
 
 ### Task 0: Branch and worktree
 
-- [ ] **Step 1:** In `/Users/Dan/spruce podcast player`, on `release/1.0.0-app-store`, run `git status`. Commit the pending changes as one local commit, "Move server docs to spruce-server; add 1.0.1 specs and plans". The pending changes are: the doc updates, `AGENTS.md`, `package.json`, the og-image and favicon fix, `workers/__tests__/pear-sync.test.mjs`, `doc/specs/` and `doc/plans/`. Do not push. If `git status` shows anything else, stop and ask the owner.
+- [ ] **Step 1:** In `/Users/Dan/spruce podcast player`, on `release/1.0.0-app-store`, run `git status`. Commit the pending changes as one local commit, "Update app docs and add 1.0.1 specs and plans". The pending changes are: the doc updates, `AGENTS.md`, `package.json`, the og-image and favicon fix, `workers/__tests__/pear-sync.test.mjs`, `doc/specs/` and `doc/plans/`. Do not push. If `git status` shows anything else, stop and ask the owner.
 - [ ] **Step 1b:** Run `git worktree add /Volumes/WT/worktrees/spruce/release-1.0.1 -b release/1.0.1 HEAD`. Check that `doc/specs/2026-12-09-notes-library-design.md` is in the worktree.
 - [ ] **Step 2:** In the worktree, run `npm ci`. Then run `npm test`. Expected: all pass (817 tests on 2026-12-10).
 
