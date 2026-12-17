@@ -1375,4 +1375,63 @@ describe('Watch Video v2: review round 2 fixes', () => {
     assert.match(hook, /const serverVideoId = eligibility\.allowed \? videoLookup\.knownVideoId\(eligibility\.episodeKey\) : null;/);
     assert.match(hook, /const refused = eligibility\.allowed \? videoLookup\.refusedVideoIds\(eligibility\.episodeKey\)\.join\(','\) : '';/);
   });
+
+  it('final check (Neon F1, F2; Carbon F1, F2): settles tab freeze on failed read, retries load on episode/foreground change, and guards Watch Video taps against backgrounding', () => {
+    const root = path.resolve(__dirname, '../../..');
+    const hook = fs.readFileSync(path.join(root, 'src/components/useWatchVideoAction.ts'), 'utf8');
+    // Neon F1 + Carbon F2: freeze tab once mount load settles, while keeping lookupLoaded strictly isLoaded().
+    assert.match(hook, /const \[loadSettled, setLoadSettled\] = useState\(\(\) => videoLookup\.isLoaded\(\)\);/);
+    assert.match(hook, /answersLoaded: lookupLoaded \|\| loadSettled,/);
+    assert.match(hook, /if \(!lookupLoaded \|\| !screenActive\) return;/);
+    // Neon F2: retry disk load on episode change or foreground return while unread (never when backgrounding after settle).
+    assert.match(hook, /if \(loadSettledRef\.current && !screenActive\) return;/);
+    assert.match(hook, /videoLookup\s*\.load\(\)[\s\S]{0,180}setLoadSettled\(true\);[\s\S]{0,120}\[episodeId, screenActive\]/);
+    // Carbon F1: direct AppState !== 'background' check in holds and openInline so aborted taps never pause or launch unseen.
+    assert.match(hook, /holds: \(\) => claims\.holds\(ticket\) && screenRef\.current\.shown && AppState\.currentState !== 'background',/);
+    assert.match(hook, /openInline: async \(launch\) => \{\s*\/\/[^\n]*\n\s*if \(!claims\.holds\(ticket\) \|\| !screenRef\.current\.shown \|\| AppState\.currentState === 'background'\) \{\s*return true;/);
+  });
+
+  it('final check (Neon F3): a joined caller\'s passing beforeFetch still dispatches when the first caller\'s predicate turns false', async () => {
+    let fetches = 0;
+    let releaseLoad: (cache: VideoAlignCacheMap) => void = () => {};
+    let warmAllowed = true;
+    let playerAllowed = true;
+    const lookup = createVideoLookup({
+      loadCache: () =>
+        new Promise<VideoAlignCacheMap>((resolve) => {
+          releaseLoad = resolve;
+        }),
+      saveCache: async () => {},
+      fetchAlignment: async () => {
+        fetches += 1;
+        return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+      },
+      now: () => now,
+    });
+    const req = { ...allowedRequest(), discoverOnly: true as const };
+
+    // Play-time warm-up starts first, then playback pauses (warmAllowed -> false) while active player joins.
+    const warmPromise = lookup.lookup(req, { reserveRetry: false, beforeFetch: () => warmAllowed });
+    warmAllowed = false;
+    const playerPromise = lookup.lookup(req, { beforeFetch: () => playerAllowed });
+
+    releaseLoad({});
+    const [warmRes, playerRes] = await Promise.all([warmPromise, playerPromise]);
+    assert.equal(fetches, 1, 'player caller authorized dispatch even though warm-up caller paused');
+    assert.equal(warmRes.videoId, YT_ID);
+    assert.equal(playerRes.videoId, YT_ID);
+
+    // When ALL joined callers return false, dispatch still aborts and rolls back unanswered.
+    const req2: VideoAlignRequest = {
+      episodeKey: computeEpisodeKey({ feedUrl: publicPod.feedUrl, guid: 'ep-both-denied' }),
+      feedUrl: publicPod.feedUrl,
+      guid: 'ep-both-denied',
+      discoverOnly: true,
+    };
+    const p1 = lookup.lookup(req2, { reserveRetry: false, beforeFetch: () => false });
+    const p2 = lookup.lookup(req2, { beforeFetch: () => false });
+    await Promise.all([p1, p2]);
+    assert.equal(fetches, 1, 'no fetch when every joined caller declines');
+    assert.equal(lookup.askedRecently(req2.episodeKey), false, 'aborted joined call rolls back retry reservation');
+  });
 });

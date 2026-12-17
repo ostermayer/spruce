@@ -445,7 +445,13 @@ export function createVideoLookup(deps: VideoLookupDeps) {
   /** Background questions in flight, by episode: a second one waits for the first (review F21). */
   const asking = new Map<
     string,
-    { promise: Promise<VideoLookupAnswer>; reserveRetry: boolean; reservedAt: number | null }
+    {
+      promise: Promise<VideoLookupAnswer>;
+      reserveRetry: boolean;
+      reservedAt: number | null;
+      /** Caller predicates: dispatch if any joined caller authorizes it (or passed none) (Neon F3). */
+      beforeFetchers: (((() => boolean) | undefined))[];
+    }
   >();
 
   function isAsking(episodeKey: string): boolean {
@@ -461,6 +467,7 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     if (!request.discoverOnly) return ask(request, () => false, beforeFetch);
     const inFlight = asking.get(request.episodeKey);
     if (inFlight) {
+      inFlight.beforeFetchers.push(beforeFetch);
       // If the player screen joins a play-time discovery, upgrade it to reserve the retry window.
       if (reserveRetry && !inFlight.reserveRetry) {
         inFlight.reserveRetry = true;
@@ -478,11 +485,12 @@ export function createVideoLookup(deps: VideoLookupDeps) {
       promise: null as unknown as Promise<VideoLookupAnswer>,
       reserveRetry,
       reservedAt,
+      beforeFetchers: [beforeFetch] as (((() => boolean) | undefined))[],
     };
     entry.promise = ask(
       request,
       () => entry.reserveRetry,
-      beforeFetch,
+      () => entry.beforeFetchers.some((check) => !check || check()),
       () => {
         if (entry.reservedAt !== null && unanswered.get(request.episodeKey) === entry.reservedAt) {
           unanswered.delete(request.episodeKey);

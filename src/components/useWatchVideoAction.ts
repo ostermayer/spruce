@@ -184,9 +184,12 @@ export function useWatchVideoAction(params: {
   // open, and any in-flight lookup settling after open updates the tabs without switching them.
   const lookupVersion = useSyncExternalStore(videoLookup.subscribe, videoLookup.getVersion);
   void lookupVersion;
-  // Never report answers loaded after a failed disk read (DeepSeek F1); still surface any
-  // already-known in-memory answer on render 1 so it never switches tabs after open (Astra F9).
+  // `lookupLoaded` stays strictly false after a failed disk read (preserving write protection and
+  // blocking uncached background asks), while `loadSettled` lets the player freeze its default tab
+  // once the mount load settles (Neon F1, Carbon F2). In-memory answers still surface on render 1.
   const lookupLoaded = videoLookup.isLoaded();
+  const [loadSettled, setLoadSettled] = useState(() => videoLookup.isLoaded());
+  const loadSettledRef = useRef(loadSettled);
   const serverVideoId = eligibility.allowed ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
   // A string, so the plan is worked out again only when the refusals change.
   const refused = eligibility.allowed ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
@@ -210,10 +213,28 @@ export function useWatchVideoAction(params: {
   const [nudgeLaunch, setNudgeLaunch] = useState<PendingExternalLaunch | null>(null);
   const episodeId = episode?.id ?? null;
 
+  // Settle initial mount load to freeze the default tab, and retry disk reads on later episode
+  // changes or foreground return if a transient failure left the cache unread (Neon F1, F2).
   useEffect(() => {
-    if (videoLookup.isLoaded()) return;
-    videoLookup.load().catch(() => {});
-  }, []);
+    if (videoLookup.isLoaded()) {
+      loadSettledRef.current = true;
+      return;
+    }
+    if (loadSettledRef.current && !screenActive) return;
+    let active = true;
+    videoLookup
+      .load()
+      .catch(() => {})
+      .finally(() => {
+        if (active) {
+          loadSettledRef.current = true;
+          setLoadSettled(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [episodeId, screenActive]);
 
   /** Live foreground & privacy check immediately before any server call (Astra F1, Neon F1). */
   const canDispatchToServer = useCallback(
@@ -295,8 +316,8 @@ export function useWatchVideoAction(params: {
   const depsFor = useCallback(
     (ticket: LaunchTicket): WatchVideoLaunchDeps => ({
       // Another screen over the player, or the background, ends a tap still waiting: nothing
-      // starts or opens unseen (a sheet only pauses what starts).
-      holds: () => claims.holds(ticket) && screenRef.current.shown,
+      // starts or opens unseen (check AppState directly too before passive effects flush; Carbon F1).
+      holds: () => claims.holds(ticket) && screenRef.current.shown && AppState.currentState !== 'background',
       switchRssVideo: onSwitchRssVideo,
       lookup: (lookupRequest) =>
         videoLookup.lookup(lookupRequest, {
@@ -320,6 +341,10 @@ export function useWatchVideoAction(params: {
       },
       scheduleNotice,
       openInline: async (launch) => {
+        // Abort unseen launches if backgrounded before passive visibility effects flush (Carbon F1).
+        if (!claims.holds(ticket) || !screenRef.current.shown || AppState.currentState === 'background') {
+          return true;
+        }
         // A stage too small for YouTube's player opens the video in YouTube.
         if (!screenRef.current.fits) return false;
         // The first video waits for the notice that videos play through YouTube.
@@ -412,7 +437,7 @@ export function useWatchVideoAction(params: {
     menuVisible: plan.kind !== 'none' && !inlineHere,
     menuSubtitle: subtitleForPlan(plan),
     knownVideo: knownVideoKind({ isVideo, hasFeedVideo, plan, inlineActive: inlineHere }),
-    answersLoaded: lookupLoaded,
+    answersLoaded: lookupLoaded || loadSettled,
     inline,
     inlineSession,
     // The sync bar belongs to a video opened in YouTube, never to one playing here.

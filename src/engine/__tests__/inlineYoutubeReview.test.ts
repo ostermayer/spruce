@@ -303,7 +303,7 @@ describe('Round 2, one visibility gate: the video loads, starts or plays only wh
 
   it('a tap still waiting ends when the player is no longer seen; the background question waits for it (Astra F3, F20)', () => {
     const hook = read('src/components/useWatchVideoAction.ts');
-    assert.match(hook, /holds: \(\) => claims\.holds\(ticket\) && screenRef\.current\.shown,/);
+    assert.match(hook, /holds: \(\) => claims\.holds\(ticket\) && screenRef\.current\.shown && AppState\.currentState !== 'background',/);
     assert.match(hook, /if \(!lookupLoaded \|\| !screenActive\) return;/);
     assert.match(hook, /\[episodeId, request\?\.episodeKey, lookupLoaded, screenActive\]/);
   });
