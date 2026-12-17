@@ -118,7 +118,8 @@ export default function AboutDiagnosticsScreen() {
         <SettingsRow
           icon="speedometer-outline"
           title="Speed (1¼X) & Smart Speed (⚡)"
-          subtitle={`Tap for ${formatSpeedRange('audio')} audio or ${formatSpeedRange('video')} feed video (YouTube uses its own speed control). Hold for presets. Tap ⚡ to trim silence.`}
+          subtitle={`${formatSpeedRange('audio')} audio, ${formatSpeedRange('video')} feed video (YouTube uses its own speed control). Hold for presets. ⚡ trims silence.`}
+          subtitleNumberOfLines={0}
           isLast
           theme={theme}
         />

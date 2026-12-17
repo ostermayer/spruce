@@ -465,7 +465,7 @@ export default function NoteDetailScreen() {
       if (isPlaying) {
         await pausePlayback();
       } else {
-        await togglePlayPause();
+        await togglePlayPause({ warmVideoLookup: true });
       }
       return;
     }

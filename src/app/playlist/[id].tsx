@@ -244,11 +244,11 @@ export default function PlaylistDetailScreen() {
     (epId: string) => {
       const state = usePineStore.getState();
       if (state.playback.currentEpisodeId === epId) {
-        state.togglePlayPause().catch(() => {});
+        state.togglePlayPause({ warmVideoLookup: true }).catch(() => {});
         return;
       }
       if (!activePlaylistId) return;
-      state.playPlaylist(activePlaylistId, epId).catch((err) =>
+      state.playPlaylist(activePlaylistId, epId, { warmVideoLookup: true }).catch((err) =>
         Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
       );
     },

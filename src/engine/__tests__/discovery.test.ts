@@ -26,6 +26,7 @@ import { storefrontLanguageFilter } from '../discovery/storefrontLanguages';
 import { getNotesApiUrl } from '../notes/notesModel';
 import {
   buildSubscribedShowIndex,
+  directoryRowsMatchShow,
   findSubscribedPodcastId,
   IdentifiedDirectoryPodcast,
   podcastGuidForFeedUrl,
@@ -1524,6 +1525,46 @@ it('search results handle the first tap with the keyboard up and dismiss it on d
   assert.match(lists[0], /keyboardShouldPersistTaps="handled"/);
   assert.match(lists[0], /keyboardDismissMode="on-drag"/);
   assert.match(add, /onPreview=\{\(\) => \{\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(item\);\s*\}\}/);
-  assert.match(add, /if \(existingId\) \{\s*\/\/[^\n]*\n\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(null\);\s*router\.push\(/);
+  assert.match(add, /if \(existingId\) \{\s*if \(navigatingShowIdRef\.current === existingId\) return;[\s\S]{0,400}Keyboard\.dismiss\(\);\s*setPreviewShow\(null\);\s*router\.push\(/);
   assert.match(preview, /if \(show !== null\) Keyboard\.dismiss\(\);/);
+});
+
+it('item 11 (Carbon F2): search uses a synchronous in-flight lock matching alternate feed URLs and strong show IDs', () => {
+  const base: IdentifiedDirectoryPodcast = {
+    id: 'dir-1',
+    title: 'Show',
+    author: 'Host',
+    artworkUrl: '',
+    genres: [],
+    feedUrl: 'https://feeds.example.com/show.xml',
+    itunesId: '123456',
+    podcastGuid: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    alternateFeedUrls: ['https://old.example.com/show.xml'],
+  };
+  assert.equal(
+    directoryRowsMatchShow(base, { ...base, feedUrl: 'http://feeds.example.com/show.xml/', itunesId: undefined, podcastGuid: undefined, alternateFeedUrls: undefined }),
+    true,
+    'matches scheme-less normalized feed URL'
+  );
+  assert.equal(
+    directoryRowsMatchShow(base, { ...base, feedUrl: 'https://old.example.com/show.xml', itunesId: undefined, podcastGuid: undefined, alternateFeedUrls: undefined }),
+    true,
+    'matches alternate feed URL'
+  );
+  assert.equal(
+    directoryRowsMatchShow(base, { ...base, feedUrl: 'https://moved.example.com/rss.xml', podcastGuid: undefined, alternateFeedUrls: undefined }),
+    true,
+    'matches strong itunesId across moved feed URLs'
+  );
+  assert.equal(
+    directoryRowsMatchShow(base, { ...base, feedUrl: 'https://moved.example.com/rss.xml', itunesId: '999999', alternateFeedUrls: undefined }),
+    false,
+    'conflicting Apple IDs never match'
+  );
+
+  const add = fs.readFileSync(path.resolve(__dirname, '../../../src/app/(tabs)/add.tsx'), 'utf8');
+  const lockPos = add.indexOf('inFlightDirectoryOpsRef.current.some((active) => directoryRowsMatchShow(active, item))');
+  const setPos = add.indexOf('inFlightDirectoryOpsRef.current = [...inFlightDirectoryOpsRef.current, item]');
+  const awaitPos = add.indexOf('await ensureDirectoryIdentitiesLoaded()');
+  assert.ok(lockPos > 0 && setPos > lockPos && awaitPos > setPos, 'synchronous lock is checked and acquired before first await');
 });

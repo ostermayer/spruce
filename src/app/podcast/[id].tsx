@@ -303,7 +303,7 @@ export default function PodcastDetailScreen() {
   const handlePlayEpisodeById = useCallback((epId: string) => {
     const state = usePineStore.getState();
     if (state.playback.currentEpisodeId === epId) {
-      state.togglePlayPause().catch(() => {});
+      state.togglePlayPause({ warmVideoLookup: true }).catch(() => {});
       return;
     }
     const queueIds = buildShowQueueIds(
@@ -311,7 +311,7 @@ export default function PodcastDetailScreen() {
       epId,
       getBacklogIndex(state.podcasts, state.episodes)
     );
-    state.playEpisode(epId, { playlistId: null, queueIds }).catch((err) =>
+    state.playEpisode(epId, { playlistId: null, queueIds, warmVideoLookup: true }).catch((err) =>
       Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
     );
   }, []);

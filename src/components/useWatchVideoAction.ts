@@ -184,7 +184,8 @@ export function useWatchVideoAction(params: {
   // open, and any in-flight lookup settling after open updates the tabs without switching them.
   const lookupVersion = useSyncExternalStore(videoLookup.subscribe, videoLookup.getVersion);
   void lookupVersion;
-  const lookupLoaded = videoLookup.isLoaded();
+  const [loadAttempted, setLoadAttempted] = useState(() => videoLookup.isLoaded());
+  const lookupLoaded = videoLookup.isLoaded() || loadAttempted;
   const serverVideoId = eligibility.allowed && lookupLoaded ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
   // A string, so the plan is worked out again only when the refusals change.
   const refused = eligibility.allowed && lookupLoaded ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
@@ -209,9 +210,14 @@ export function useWatchVideoAction(params: {
   const episodeId = episode?.id ?? null;
 
   useEffect(() => {
-    if (!videoLookup.isLoaded()) {
-      videoLookup.load().catch(() => {});
-    }
+    if (videoLookup.isLoaded()) return;
+    let active = true;
+    videoLookup.load().finally(() => {
+      if (active) setLoadAttempted(true);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Once each time the player shows a public episode with no known video, with the app on

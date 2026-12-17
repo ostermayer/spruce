@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Video on first open**: When you start playing a public episode while Spruce is open, Spruce now checks quietly for its video right away, so opening the player usually starts on the Video tab without ever switching tabs while you read.
+- **Video on first open**: When you tap Play or Resume on a public episode in Spruce, Spruce now checks quietly for its video right away (after playback starts, never from CarPlay, lock-screen controls, or auto-advance), so opening the player usually starts on the Video tab without ever switching tabs while you read.
 - **Adding a podcast from search**: One tap on a search result or its Add button now works even with the keyboard open, and opening a show preview or subscribed show dismisses the keyboard.
 - **Playback speeds in Help & Feedback**: Help now shows the ranges for audio (0.5x–2x) and feed video (0.5x–3x), noting that YouTube uses its own speed control.
 

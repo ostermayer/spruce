@@ -625,9 +625,9 @@ export default function OfflineStorageScreen() {
               swipeMode="download_only"
               onPressPlay={() => {
                 if (playback.currentEpisodeId === item.id) {
-                  togglePlayPause().catch(() => {});
+                  togglePlayPause({ warmVideoLookup: true }).catch(() => {});
                 } else {
-                  playEpisode(item.id).catch((err) =>
+                  playEpisode(item.id, { warmVideoLookup: true }).catch((err) =>
                     Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
                   );
                 }

@@ -644,7 +644,7 @@ export default function EpisodeDetailScreen() {
           await seekToMs(ms);
           router.push('/player');
         } else {
-          await playEpisode(resolvedEpisodeId, { startPositionMs: ms });
+          await playEpisode(resolvedEpisodeId, { startPositionMs: ms, warmVideoLookup: true });
           router.push('/player');
         }
       } catch (err) {
@@ -670,9 +670,9 @@ export default function EpisodeDetailScreen() {
 
   const handlePlay = () => {
     if (isCurrent) {
-      togglePlayPause().catch(() => {});
+      togglePlayPause({ warmVideoLookup: true }).catch(() => {});
     } else {
-      playEpisode(episode.id)
+      playEpisode(episode.id, { warmVideoLookup: true })
         .then(() => router.push('/player'))
         .catch((err) =>
           Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))

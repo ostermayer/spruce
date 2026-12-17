@@ -40,16 +40,20 @@ describe('speedSteps', () => {
     assert.equal(clampSpeed(1.224, 'audio'), 1.2);
   });
 
-  it('derives Help and picker speed ranges from SPEED_LIMITS and clarifies feed video vs YouTube', () => {
+  it('derives Help and picker speed ranges from SPEED_LIMITS and clarifies feed video vs YouTube without truncating', () => {
     assert.equal(formatSpeedRange('audio'), '0.5x–2x');
     assert.equal(formatSpeedRange('video'), '0.5x–3x');
     const picker = fs.readFileSync(path.resolve(__dirname, '../../../src/components/SpeedPicker.tsx'), 'utf8');
     const about = fs.readFileSync(path.resolve(__dirname, '../../../src/app/settings/about.tsx'), 'utf8');
+    const ui = fs.readFileSync(path.resolve(__dirname, '../../../src/components/DowncastUI.tsx'), 'utf8');
     assert.match(picker, /formatSpeedRange\(media\)/);
     assert.match(
       about,
-      /formatSpeedRange\('audio'\)[\s\S]*formatSpeedRange\('video'\)\} feed video \(YouTube uses its own speed control\)/
+      /formatSpeedRange\('audio'\)\} audio, \$\{formatSpeedRange\('video'\)\} feed video \(YouTube uses its own speed control\)\. Hold for presets\. ⚡ trims silence\./
     );
+    assert.match(about, /title="Speed \(1¼X\) & Smart Speed \(⚡\)"[\s\S]{0,260}subtitleNumberOfLines=\{0\}/);
+    assert.match(ui, /subtitleNumberOfLines\?: number;/);
+    assert.match(ui, /numberOfLines=\{subtitleNumberOfLines > 0 \? subtitleNumberOfLines : undefined\}/);
   });
 
   it('labels drop trailing zeros', () => {

@@ -466,6 +466,7 @@ export function SettingsRow({
   theme,
   rightElement,
   disabled = false,
+  subtitleNumberOfLines = 2,
 }: {
   icon?: keyof typeof Ionicons.glyphMap;
   iconColor?: string;
@@ -483,6 +484,8 @@ export function SettingsRow({
   theme: PineTheme;
   rightElement?: React.ReactNode;
   disabled?: boolean;
+  /** Maximum lines for `subtitle` (defaults to 2; pass 0 for unrestricted wrapping). */
+  subtitleNumberOfLines?: number;
 }) {
   const isInteractive = Boolean(onPress);
   // Only the row's contents dim: the row background stays solid, like a native table cell.
@@ -538,7 +541,7 @@ export function SettingsRow({
         </Text>
         {subtitle ? (
           <Text
-            numberOfLines={2}
+            numberOfLines={subtitleNumberOfLines > 0 ? subtitleNumberOfLines : undefined}
             style={[styles.settingsSubtitle, { color: theme.colors.textSecondary }]}
           >
             {subtitle}
