@@ -92,6 +92,9 @@ import {
   prunePendingStates,
   resolvePendingStates,
   MAX_PENDING_GPODDER_ROWS,
+  PENDING_GPODDER_MAX_AGE_MS,
+  PENDING_RESTORE_MAX_AGE_MS,
+  PendingEpisodeState,
   feedUrlsOfRestoredShows,
   skippedShowStatesTarget,
   statesOfSkippedShows,
@@ -986,7 +989,7 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     assert.ok(pending !== -1 && pick > pending);
     const helper = storeSrc.slice(
       storeSrc.indexOf('const startInitialSubscribeDownloads = (podcastId: string) => {'),
-      storeSrc.indexOf('const gpodderIdentityKey =')
+      storeSrc.indexOf('const applyGPodderRemoteAdds =')
     );
     assert.ok(helper.includes('const liveEpisodes = s.episodes.filter((e) => e.podcastId === podcastId);'));
     assert.ok(helper.includes('selectInitialSubscribeDownloads(podcast, liveEpisodes, s.settings)'));
@@ -2501,6 +2504,12 @@ describe('Android notification-only cold check', () => {
     };
     return {
       show, db, sqlite, feed, sent, requests, writes, settings, options, boot, episodeId,
+      set: (key: string, value: unknown) => sqlite.prepare(
+        'INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)'
+      ).run(key, JSON.stringify(value)),
+      pending: (state: PendingEpisodeState) => sqlite.prepare(
+        'INSERT OR REPLACE INTO pending_episode_states VALUES (?,?,?,?,?)'
+      ).run(state.key, state.source, state.podcastFeedUrl, state.createdAt, JSON.stringify(state)),
       episode: (guid: string, title = 'Same title') => makeEpisode({ id: episodeId(guid), title, guid }),
       notified: (): string[] => {
         const row = sqlite.prepare('SELECT state FROM cold_refresh WHERE podcast_id = ?').get(show.id);
@@ -2682,7 +2691,8 @@ describe('Android notification-only cold check', () => {
     const f = await fixture();
     try {
       f.respondWith(async () => {
-        f.sqlite.exec("INSERT INTO pending_episode_states VALUES ('p','gpodder','other',1,'{}')");
+        f.set('global_settings', { gpodder: { ...DEFAULT_GLOBAL_SETTINGS.gpodder, enabled: true } });
+        f.pending(pendingFromGPodderActions([remoteAction({ guid: 'g2' })], [], Date.now())[0]);
         return f.feed('g2');
       });
       await f.run();
@@ -2747,7 +2757,7 @@ describe('Android notification-only cold check', () => {
     } finally { finish.release(); f.close(); }
   });
 
-  it('treats rejected scheduling as spent, and unreadable alert state never authorizes replay', async () => {
+  it('keeps the reservation after a rejected schedule', async () => {
     const f = await fixture();
     try {
       const notify = f.boot();
@@ -2757,7 +2767,6 @@ describe('Android notification-only cold check', () => {
       await f.run();
       assert.equal(calls, 1);
       assert.deepEqual(f.notified(), [f.episodeId('g2')]);
-      f.sqlite.exec("UPDATE cold_refresh SET state = 'bad'");
       f.options.schedule = async () => {};
       await notify([f.episode('g2', 'Old')]);
       await f.run();
@@ -2776,6 +2785,8 @@ describe('Android notification-only cold check', () => {
         const cold = f.run();
         await Promise.race([entered.waiting, cold.then(() => assert.fail('did not reach reservation'))]);
         const warm = notify([f.episode('new', 'Different')]);
+        // The store changes synchronously, before its SQLite write.
+        if (change !== 'permission') f.options.current = false;
         if (change === 'mute') await f.db.upsertPodcast({ ...f.show, settings: DEFAULT_PODCAST_SETTINGS });
         if (change === 'permission') f.options.granted = false;
         if (change === 'remove' || change === 'resubscribe') f.sqlite.exec('DELETE FROM podcasts');
@@ -2873,37 +2884,132 @@ describe('Android notification-only cold check', () => {
     } finally { f.close(); }
   });
 
-  it('defers every show for pending restore or sync and ignores a defeated unsubscribe tombstone', async () => {
+  it('ignores outgoing work even when sync is on, and old or disabled accounts cannot defer checks', async () => {
+    const f = await fixture();
+    try {
+      f.sqlite.exec("INSERT INTO sync_actions (id, podcast_url, episode_url, action, timestamp) VALUES ('a','p','e','play','t')");
+      f.sqlite.prepare("INSERT INTO subscription_deltas VALUES (?,'add',1)").run(FEED);
+      const account = { serverUrl: 'https://SYNC.example.com/', username: ' user ' };
+      f.set('gpodder_pending_adds', { identity: 'https://sync.example.com|user', urls: [FEED] });
+      f.set('global_settings', { gpodder: { ...account, enabled: false } });
+      await f.run();
+      assert.equal(f.requests.length, 1);
+      f.set('global_settings', { gpodder: { ...account, username: 'other', enabled: true } });
+      await f.run();
+      assert.equal(f.requests.length, 2);
+      f.set('global_settings', { gpodder: { ...account, enabled: true } });
+      await f.db.upsertPodcast({ ...f.show, id: 'other', feedUrl: FEED + '?other' });
+      await f.run();
+      assert.deepEqual(f.requests.map((r) => r.url), [FEED, FEED, FEED + '?other']);
+      f.set('gpodder_pending_adds', { identity: 'https://sync.example.com|user', urls: [] });
+      await f.run();
+      assert.equal(f.requests.length, 5);
+      assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM sync_actions').get()?.n, 1);
+      assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM subscription_deltas').get()?.n, 1);
+    } finally { f.close(); }
+  });
+
+  it('limits first-store and fresh restore deferrals to their shows, ignoring stale or invalid rows', async () => {
     const f = await fixture();
     try {
       await f.db.upsertPodcast({ ...f.show, id: 'partial', feedUrl: FEED + '?partial', awaitingFirstEpisodes: true });
+      await f.db.upsertPodcast({ ...f.show, id: 'other', feedUrl: FEED + '?other' });
+      const restore = (at: number) => pendingFromRestoreStates([{
+        podcastFeedUrl: FEED, guid: 'rolled-off', positionMs: 0, isPlayed: true, isStarred: false, bookmarks: [],
+      }], at, at)[0];
+      f.pending(restore(Date.now()));
       await f.run();
-      f.sqlite.exec("DELETE FROM podcasts WHERE id = 'partial'");
-      for (const source of ['restore', 'gpodder']) {
-        f.sqlite.prepare("INSERT INTO pending_episode_states VALUES ('p', ?, 'other', 1, '{}')").run(source);
-        await f.run();
-        f.sqlite.exec('DELETE FROM pending_episode_states');
-      }
-      f.sqlite.exec("INSERT INTO sync_actions (id, podcast_url, episode_url, action, timestamp) VALUES ('a','p','e','play','t')");
+      assert.deepEqual(f.requests.map((r) => r.url), [FEED + '?other']);
+      f.pending(restore(Date.now() - PENDING_RESTORE_MAX_AGE_MS - 1));
+      f.sqlite.prepare("INSERT INTO pending_episode_states VALUES ('bad','restore',?,?,'{')").run(FEED, Date.now());
       await f.run();
-      f.sqlite.exec('DELETE FROM sync_actions');
-      const set = (key: string, value: unknown) => f.sqlite.prepare(
-        'INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)'
-      ).run(key, JSON.stringify(value));
-      set('gpodder_pending_adds', { urls: [FEED] });
+      assert.deepEqual(f.requests.slice(1).map((r) => r.url).sort(), [FEED, FEED + '?other']);
+      assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM pending_episode_states').get()?.n, 2);
+    } finally { f.close(); }
+  });
+
+  it('only enabled, fresh inbound episode sync defers a matching feed and applies the store row cap', async () => {
+    const f = await fixture();
+    try {
+      const now = Date.now();
+      const action = (at: number) => pendingFromGPodderActions([remoteAction({ guid: 'g2' })], [], at)[0];
+      f.pending(action(now));
       await f.run();
-      set('gpodder_pending_adds', { urls: [] });
-      set('global_settings', { gpodder: { enabled: true } });
-      f.sqlite.prepare("INSERT INTO subscription_deltas VALUES (?,'add',1)").run(FEED);
+      assert.equal(f.requests.length, 1);
+      f.set('global_settings', { gpodder: { ...DEFAULT_GLOBAL_SETTINGS.gpodder, enabled: true } });
+      await f.db.upsertPodcast({ ...f.show, id: 'other', feedUrl: FEED + '?other' });
       await f.run();
-      set('global_settings', { gpodder: { enabled: false } });
-      set('sync_tombstones', { unsubscribedFeeds: { [normalizeFeedUrl(FEED)]: T0 + 1 } });
+      assert.deepEqual(f.requests.slice(1).map((r) => r.url), [FEED + '?other']);
+      f.pending(action(now - PENDING_GPODDER_MAX_AGE_MS - 1));
       await f.run();
-      assert.equal(f.requests.length, 0);
-      assert.equal(f.writes.length, 0);
-      f.sqlite.exec('UPDATE podcasts SET peer_subscribed_at = subscribed_at + 2');
+      assert.equal(f.requests.length, 4);
+      f.pending(action(now - 1000));
+      const unrelated = pendingFromGPodderActions([remoteAction({ podcast: FEED + '?missing' })], [], now)[0];
+      for (let i = 0; i < MAX_PENDING_GPODDER_ROWS; i++) f.pending({ ...unrelated, key: 'newer' + i });
+      await f.run();
+      assert.equal(f.requests.length, 6);
+    } finally { f.close(); }
+  });
+
+  it('uses the live warm subscription after a restore or retry, regardless of stale SQLite settings or tombstones', async () => {
+    const f = await fixture();
+    try {
+      f.set('sync_tombstones', { unsubscribedFeeds: { [normalizeFeedUrl(FEED)]: T0 + 1 } });
+      await f.db.upsertPodcast({ ...f.show, updatedAt: T0 + 2 });
+      const notify = f.boot();
+      await notify([f.episode('restored', 'Fresh')]);
+      assert.deepEqual(f.sent, [{ title: 'Show', body: 'Fresh' }]);
+      await f.run();
+      assert.equal(f.requests.length, 1, 'active restored subscriptions also get cold checks');
+      f.sqlite.exec('UPDATE podcasts SET subscribed_at = 1');
+      await notify([f.episode('g2'), f.episode('retry', 'Retry')]);
+      assert.equal(f.sent[2].body, 'Retry');
+      await f.db.upsertPodcast({ ...f.show, settings: DEFAULT_PODCAST_SETTINGS });
+      f.sqlite.exec("UPDATE kv_store SET value = '{'; INSERT OR REPLACE INTO kv_store VALUES ('global_settings','{'),('gpodder_pending_adds','{')");
+      await notify([f.episode('a', 'One'), f.episode('b', 'Two')]);
+      assert.equal(f.sent[3].body, '2 new episodes, including "One"');
+      f.options.current = false;
+      await notify([f.episode('c')]);
+      assert.equal(f.sent.length, 4);
+    } finally { f.close(); }
+  });
+
+  it('recovers a broken reservation without overwriting a concurrent repair', async () => {
+    const f = await fixture();
+    try {
+      f.sqlite.prepare("INSERT INTO cold_refresh VALUES (?, 'broken')").run(f.show.id);
+      await f.run();
+      assert.deepEqual(f.notified(), [f.episodeId('g2')]);
       await f.run();
       assert.equal(f.sent.length, 1);
+      f.sqlite.exec(`UPDATE cold_refresh SET state = '{"notified":false}'`);
+      await f.boot()([f.episode('warm', 'New')]);
+      assert.equal(f.sent[1].body, 'New');
+      f.sqlite.exec("UPDATE cold_refresh SET state = '{'");
+      const repaired = JSON.stringify({ notified: [f.episodeId('g2')] });
+      f.options.beforeWrite = async () => {
+        f.sqlite.prepare('UPDATE cold_refresh SET state = ?').run(repaired);
+      };
+      await f.run();
+      assert.equal(f.sent.length, 2);
+      assert.deepEqual(f.notified(), [f.episodeId('g2')]);
+    } finally { f.close(); }
+  });
+
+  it('checks other due feeds after a lost rotation write or a cursor error', async () => {
+    const f = await fixture();
+    try {
+      for (let i = 1; i <= 3; i++) {
+        await f.db.upsertPodcast({ ...f.show, id: 's' + i, feedUrl: FEED + '?' + i, lastRefreshedAt: i });
+      }
+      let writes = 0;
+      f.options.beforeWrite = async () => {
+        if (++writes === 1) f.sqlite.prepare('UPDATE podcasts SET feed_url = ? WHERE id = ?').run(FEED + '?moved', f.show.id);
+        if (writes === 2) throw new Error('cursor busy');
+      };
+      await f.run();
+      assert.deepEqual(f.requests.map((r) => r.url).sort(), [1, 2, 3].map((i) => FEED + '?' + i));
+      assert.equal(f.sent.length, 3);
     } finally { f.close(); }
   });
 
@@ -2919,7 +3025,65 @@ describe('Android notification-only cold check', () => {
       await f.run();
       assert.deepEqual(f.sent.map((s) => s.body), ['Same title']);
       assert.deepEqual(f.notified(), [f.episodeId('fresh')]);
-      await f.boot()([f.episode('back')]);
+      // Like main, a warm refresh only suppresses IDs already announced cold.
+      await f.boot()([f.episode('back', 'Relisted'), f.episode('fresh')]);
+      assert.equal(f.sent[1].body, 'Relisted');
+    } finally { f.close(); }
+  });
+
+  function noGuidFeed(count: number, title: string, token: number, extra = '') {
+    const items = Array.from({ length: count }, (_, i) =>
+      '<item><title>' + title + i + '</title><pubDate>Fri, 01 May 2026 00:00:00 GMT</pubDate>' +
+      '<enclosure url="https://example.com/' + i + '.mp3?token=' + token + '" type="audio/mpeg"/></item>'
+    );
+    return '<rss version="2.0"><channel><title>Show</title>' + items.join('') + extra + '</channel></rss>';
+  }
+
+  it('refreshes the enclosure digest as tokens rotate and the next title edit keeps one reservation', async () => {
+    const f = await fixture();
+    try {
+      for (const [title, token] of [['Draft', 1], ['Draft', 2], ['Final', 2], ['Final', 3], ['Fixed', 3]] as const) {
+        f.respondWith(async () => new Response(noGuidFeed(1, title, token)));
+        await f.run();
+        assert.equal(f.sent.length, 1);
+        assert.equal(f.notified().length, 1);
+      }
+      const parsed = parsePodcastFeedXml(noGuidFeed(1, 'Fixed', 3), FEED, f.show.id);
+      await f.boot()(parsed.episodes, parsed.fallbackGuids);
+      assert.equal(f.sent.length, 1);
+    } finally { f.close(); }
+  });
+
+  it('retires all 512 corrected fallback identities once stored, leaving room for a new alert', async () => {
+    const f = await fixture();
+    try {
+      f.respondWith(async () => new Response(noGuidFeed(512, 'Draft', 1)));
+      await f.run();
+      assert.equal(f.notified().length, 512);
+      const parsed = parsePodcastFeedXml(noGuidFeed(512, 'Final', 1), FEED, f.show.id);
+      await f.db.upsertEpisodesBatch(parsed.episodes);
+      await f.boot()(parsed.episodes, parsed.fallbackGuids);
+      assert.equal(f.sent.length, 1);
+      const fresh = '<item><guid>brand-new</guid><title>Fresh</title><enclosure url="https://example.com/new.mp3" type="audio/mpeg"/></item>';
+      f.respondWith(async () => new Response(noGuidFeed(512, 'Final', 1, fresh)));
+      await f.run();
+      assert.deepEqual(f.notified(), [f.episodeId('brand-new')]);
+      assert.equal(f.sent[1].body, 'Fresh');
+    } finally { f.close(); }
+  });
+
+  it('retires absent reservations after a real refresh but preserves different explicit GUIDs on shared media', async () => {
+    const f = await fixture();
+    try {
+      f.respondWith(async () => f.feed('absent', 'present'));
+      await f.run();
+      await f.db.upsertEpisodesBatch([{ ...f.episode('other'), mediaUrl: 'https://example.com/present.mp3' }]);
+      f.respondWith(async () => f.feed('present'));
+      await f.run();
+      assert.equal(f.notified().length, 2);
+      await f.db.upsertPodcast({ ...f.show, lastRefreshedAt: 42 });
+      await f.run();
+      assert.deepEqual(f.notified(), [f.episodeId('present')]);
       assert.equal(f.sent.length, 1);
     } finally { f.close(); }
   });

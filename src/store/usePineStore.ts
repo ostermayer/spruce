@@ -333,6 +333,7 @@ import {
   canonicalizeGPodderServerUrl,
   createSingleFlight,
   gpodderAddSubscribedAt,
+  gpodderIdentityKey,
   GPodderPendingAdd,
   GPodderRemoteEpisodeAction,
   GPodderSyncResult,
@@ -1914,9 +1915,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         .catch(() => {});
     }
   };
-
-  const gpodderIdentityKey = (g: GlobalSettings['gpodder']): string =>
-    `${canonicalizeGPodderServerUrl(g.serverUrl)}|${(g.username ?? '').trim()}`;
 
   /** Remote adds that fail stay pending until they succeed or either side removes them. */
   const applyGPodderRemoteAdds = async (

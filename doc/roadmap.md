@@ -126,6 +126,10 @@
 
 | Area | Item |
 |---|---|
+| Client | Android cold alerts (v3 round 2, Astra F1, Carbon F3). Opening the UI, hitting the deadline or losing the worker between reserving an alert and scheduling it can lose that alert. Spruce keeps the reservation to prevent duplicate delivery. |
+| Client | Archive alerts (v3 round 2, Astra F4, Carbon F6, DeepSeek F2). A cold check can announce an episode downloaded back before its feed moved from HTTP to HTTPS. Match restored copies across feed address changes. |
+| Client | Archive alerts (v3 round 2, Astra F3, Carbon F6). A restored copy in Imported Media can be announced again when the original show relists it. Check imported archive keys too. |
+| Client | Archive alerts (v3 round 2, GLM F4). A legacy audio-only archive key can hide a genuinely new episode when a publisher reuses one query-free media URL. Distinguish publisher GUIDs in that case. |
 | Client | Private feeds (cold refresh review, Astra F1). Review cross-host redirects for every feed refresh. Keep credentials and subscriber-specific conditional headers on the original HTTPS origin. |
 | Client | Wi-Fi Only (cold refresh review, Astra F2). Feed refresh checks connectivity before dispatch. Bind requests and redirects to an eligible network or cancel on handoff so a switch to cellular cannot carry the transfer. |
 | Client | Google Play gating is decided at run time from the installer (ADR-037). A build installed without the Play installer (a pre-launch test device, `adb`, `bundletool`) shows Lightning top-ups and hides Google Play Billing, and `isInstalledFromPlayStore()` returns `false` if `reactContext` is not ready when `notesService.ts` loads. Fix: a build-time distribution flag for the Play `.aab`, and no memoized `false` before the context exists. (1.0.2 audit F2.) |

@@ -82,10 +82,11 @@ export async function notifyNewEpisodes(
   let fresh = episodes;
   if (Platform.OS === 'android') {
     try {
-      const alerts = androidAlerts();
-      const notified = await alerts.alreadyNotified(show, episodes, fallbackGuids);
+      // The store owns membership and mute state. SQLite only tells us which
+      // alerts a cold worker already reserved.
+      const notified = await androidAlerts().alreadyNotified(show, episodes, fallbackGuids);
       fresh = episodes.filter((ep) => !notified.has(ep.id));
-      if (!fresh.length || !await alerts.currentSubscription(show, false)) return;
+      if (!fresh.length) return;
     } catch {
       // If the reservation cannot be read, another delivery is unsafe.
       return;

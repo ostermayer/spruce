@@ -34,10 +34,11 @@ import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
 import {
   GPodderPendingAdd,
+  gpodderIdentityKey,
   parseGPodderPendingAdds,
   serializeGPodderPendingAdds,
 } from '../sync/gpodderSync';
-import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
+import { PendingEpisodeState, prunePendingStates } from '../sync/pendingEpisodeStates';
 import {
   parseStoredShowVideoOffsets,
   parseStoredVideoAlignCache,
@@ -45,7 +46,7 @@ import {
   ShowVideoOffsetsMap,
   VideoAlignCacheMap,
 } from '../playback/videoAlignClient';
-import { generateUid } from '../utils/formatters';
+import { generateUid, normalizeFeedUrl } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
 const SCHEMA_VERSION = 9;
@@ -725,7 +726,17 @@ function mapPlaylistRow(row: PlaylistRow): Playlist {
   };
 }
 
+async function readPendingEpisodeStates(db: SQLite.SQLiteDatabase): Promise<PendingEpisodeState[]> {
+  const rows = await db.getAllAsync<{ payload_json: string }>(
+    'SELECT payload_json FROM pending_episode_states'
+  );
+  return rows
+    .map((r) => safeJsonParse<PendingEpisodeState | null>(r.payload_json, null))
+    .filter((p): p is PendingEpisodeState => Boolean(p?.key));
+}
+
 export interface ColdCheck {
+  libraryRefreshedAt?: number;
   snapshot?: string;
   etag?: string;
   lastModified?: string;
@@ -744,29 +755,38 @@ export const ColdRefreshDatabase = {
     return true;
   },
 
-  async settings() {
+  async settings(feedUrl?: string) {
     const db = await openLibrary();
     const rows = await db.getAllAsync<{ key: string; value: string }>(
-      'SELECT key, value FROM kv_store WHERE key IN (?, ?, ?)',
-      ['global_settings', 'sync_tombstones', GPODDER_PENDING_ADDS_KEY]
+      'SELECT key, value FROM kv_store WHERE key IN (?, ?)',
+      ['global_settings', GPODDER_PENDING_ADDS_KEY]
     );
-    const values = new Map(rows.map(({ key, value }) => [key, JSON.parse(value)]));
-    const saved: Partial<GlobalSettings> = values.get('global_settings') ?? {};
-    const removed: Record<string, number> = values.get('sync_tombstones')?.unsubscribedFeeds ?? {};
-    // Every subscribe writes a delta, even on a device that has never enabled gPodder.
-    // Only an enabled sync can have pending work in that outbox.
-    const pending = Boolean(values.get(GPODDER_PENDING_ADDS_KEY)?.urls?.length) ||
-      Boolean(await db.getFirstAsync(
-        `SELECT 1 WHERE EXISTS (SELECT 1 FROM pending_episode_states)
-           OR EXISTS (SELECT 1 FROM podcasts WHERE awaiting_first_episodes = 1)
-           OR EXISTS (SELECT 1 FROM sync_actions WHERE synced = 0)
-           OR (? AND EXISTS (SELECT 1 FROM subscription_deltas))`,
-        [saved.gpodder?.enabled ? 1 : 0]
-      ));
+    const values = new Map(rows.map(({ key, value }) => [key, value]));
+    const saved = safeJsonParse<Partial<GlobalSettings>>(values.get('global_settings'), {}) ?? {};
+    const sync = saved.gpodder;
+    const deferred = new Set<string>();
+    // Outgoing plays and subscription changes already belong to the library.
+    // Only incoming work for this account can defer a feed.
+    if (sync?.enabled && typeof sync.serverUrl === 'string' && typeof sync.username === 'string') {
+      const adds = safeJsonParse<unknown>(values.get(GPODDER_PENDING_ADDS_KEY), null);
+      for (const add of parseGPodderPendingAdds(adds, gpodderIdentityKey(sync))) {
+        deferred.add(normalizeFeedUrl(add.feedUrl));
+      }
+    }
+
+    // Skip decoding unrelated pending states on per-feed rechecks.
+    // When there is a match, use the store's global age and row limits.
+    if (!feedUrl || await db.getFirstAsync(
+      'SELECT 1 FROM pending_episode_states WHERE feed_url = ? LIMIT 1', [normalizeFeedUrl(feedUrl)]
+    )) {
+      for (const pending of prunePendingStates(await readPendingEpisodeStates(db), Date.now())) {
+        if (pending.source === 'restore' || sync?.enabled) deferred.add(pending.podcastFeedUrl);
+      }
+    }
     return {
-      interval: pending ? 0 : saved.autoRefreshIntervalMinutes ?? DEFAULT_GLOBAL_SETTINGS.autoRefreshIntervalMinutes,
+      interval: saved.autoRefreshIntervalMinutes ?? DEFAULT_GLOBAL_SETTINGS.autoRefreshIntervalMinutes,
       wifiOnly: saved.wifiOnlyRefresh ?? DEFAULT_GLOBAL_SETTINGS.wifiOnlyRefresh,
-      removed,
+      deferred,
     };
   },
 
@@ -787,18 +807,25 @@ export const ColdRefreshDatabase = {
     );
   },
 
-  async read(podcastId: string): Promise<ColdCheck | undefined> {
+  async read(podcastId: string) {
     const db = await openLibrary();
     const row = await db.getFirstAsync<{ state: string }>(
       'SELECT state FROM cold_refresh WHERE podcast_id = ?', [podcastId]
     );
-    if (!row) return undefined;
-    const state: ColdCheck = JSON.parse(row.state);
-    if (!Array.isArray(state.notified)) throw new Error('Unreadable cold alert state');
-    return state;
+    // A damaged row behaves like an empty cache. Keep the exact text for the
+    // conditional write so a concurrent repair wins over this reader.
+    const raw = row?.state ?? null;
+    const state = safeJsonParse<ColdCheck | undefined>(raw, undefined);
+    const valid = state && Array.isArray(state.notified) &&
+      state.notified.every((id) => typeof id === 'string') &&
+      (state.cursor === undefined || (Number.isSafeInteger(state.cursor) && state.cursor >= 0)) &&
+      (state.mediaHashes === undefined || (state.mediaHashes !== null &&
+        typeof state.mediaHashes === 'object' && !Array.isArray(state.mediaHashes) &&
+        Object.values(state.mediaHashes).every((hash) => typeof hash === 'string')));
+    return { raw, state: valid ? state : undefined };
   },
 
-  async save(show: Podcast, previous: ColdCheck | undefined, state: ColdCheck, signal: AbortSignal) {
+  async save(show: Podcast, previousRaw: string | null, state: ColdCheck, signal: AbortSignal) {
     return runSerialized(async () => {
       const db = await openLibrary();
       if (signal.aborted) return false;
@@ -808,8 +835,7 @@ export const ColdRefreshDatabase = {
         `INSERT OR REPLACE INTO cold_refresh (podcast_id, state)
          SELECT id, ? FROM podcasts WHERE id = ? AND subscribed_at = ? AND feed_url = ?
          AND (SELECT state FROM cold_refresh WHERE podcast_id = ?) IS ?`,
-        [JSON.stringify(state), show.id, show.subscribedAt, show.feedUrl, show.id,
-          previous ? JSON.stringify(previous) : null]
+        [JSON.stringify(state), show.id, show.subscribedAt, show.feedUrl, show.id, previousRaw]
       );
       return result.changes === 1;
     });
@@ -2008,12 +2034,7 @@ export const PineDatabase = {
 
   async loadPendingEpisodeStates(): Promise<PendingEpisodeState[]> {
     const db = await getDb();
-    const rows = await db.getAllAsync<{ payload_json: string }>(
-      'SELECT payload_json FROM pending_episode_states'
-    );
-    return rows
-      .map((r) => safeJsonParse<PendingEpisodeState | null>(r.payload_json, null))
-      .filter((p): p is PendingEpisodeState => Boolean(p?.key));
+    return readPendingEpisodeStates(db);
   },
 
   async upsertPendingEpisodeStates(states: PendingEpisodeState[]): Promise<void> {
