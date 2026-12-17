@@ -160,7 +160,7 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 > Spruce is a free podcast player. No account, login, demo credentials, or special hardware are needed. Core podcast playback, offline downloads, smart playlists, OPML import/export, Super Search, free Smart Skip ad finding for downloaded public episodes, clip sharing, and Watch Video work immediately with no purchase required.
 >
 > To try Watch Video and the in-app YouTube player:
-> 1. Subscribe to and play an episode that has a YouTube video: [Dan: pick an episode with a YouTube video].
+> 1. Open the Add tab, search for "David Senra", add the show, and play the episode "Why Ambition & High Pain Tolerance Are Critical | Karim Atiyeh, Ramp" (it has a YouTube video).
 > 2. Open the full player. Because this episode has a known video, the player opens on the Video tab (which replaces the Artwork tab only when a video is available; full artwork is always available by tapping the artwork thumbnail in the top-right header). Watch Video is also listed in the player's share/options menu.
 > 3. Tap "Watch video" on the Video tab poster (or "Watch Video" in the options menu).
 > 4. Before the first YouTube video loads, Spruce shows the "Videos Play Through YouTube" notice with links to YouTube's Terms of Service, Google's Privacy Policy, Spruce's Privacy Policy, and Spruce's Terms. Nothing loads from YouTube until the listener taps "Agree and Watch". Tapping "Not Now" stays on podcast audio, and tapping "Watch on YouTube Instead" opens the video directly in YouTube without loading anything inside Spruce.
