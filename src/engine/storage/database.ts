@@ -37,7 +37,7 @@ import {
   parseGPodderPendingAdds,
   serializeGPodderPendingAdds,
 } from '../sync/gpodderSync';
-import { PendingEpisodeState } from '../sync/pendingEpisodeStates';
+import { PendingEpisodeState, prunePendingStates } from '../sync/pendingEpisodeStates';
 import {
   parseStoredShowVideoOffsets,
   parseStoredVideoAlignCache,
@@ -45,10 +45,10 @@ import {
   ShowVideoOffsetsMap,
   VideoAlignCacheMap,
 } from '../playback/videoAlignClient';
-import { generateUid } from '../utils/formatters';
+import { generateUid, normalizeFeedUrl } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -97,6 +97,20 @@ function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
     () => undefined
   );
   return next;
+}
+
+const CREATE_COLD_REFRESH = `CREATE TABLE IF NOT EXISTS cold_refresh (
+  podcast_id TEXT PRIMARY KEY NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
+  state TEXT NOT NULL
+);`;
+
+let connection: Promise<SQLite.SQLiteDatabase> | undefined;
+
+function openLibrary(): Promise<SQLite.SQLiteDatabase> {
+  return connection ??= SQLite.openDatabaseAsync(DB_NAME).catch((error) => {
+    connection = undefined;
+    throw error;
+  });
 }
 
 async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
@@ -327,6 +341,8 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 8;
   }
 
+  // Recreate the optional cache even when the library is already current.
+  if (version <= SCHEMA_VERSION) await db.execAsync(CREATE_COLD_REFRESH);
   if (version < SCHEMA_VERSION) {
     await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
@@ -364,7 +380,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (dbInstance) return dbInstance;
   if (!initPromise) {
     initPromise = (async () => {
-      const db = await SQLite.openDatabaseAsync(DB_NAME);
+      const db = await openLibrary();
       await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
       await runMigrations(db);
       excludePodcastDatabaseFromICloudBackup();
@@ -708,6 +724,119 @@ function mapPlaylistRow(row: PlaylistRow): Playlist {
     updatedAt: row.updated_at,
   };
 }
+
+async function readPendingEpisodeStates(db: SQLite.SQLiteDatabase): Promise<PendingEpisodeState[]> {
+  const rows = await db.getAllAsync<{ payload_json: string }>(
+    'SELECT payload_json FROM pending_episode_states'
+  );
+  return rows
+    .map((r) => safeJsonParse<PendingEpisodeState | null>(r.payload_json, null))
+    .filter((p): p is PendingEpisodeState => Boolean(p?.key));
+}
+
+export interface ColdCheck {
+  libraryRefreshedAt?: number;
+  snapshot?: string;
+  etag?: string;
+  lastModified?: string;
+  notified: string[];
+  mediaHashes?: Record<string, string>;
+  cursor?: number;
+}
+
+/** Same connection as the UI. A worker never runs getDb's library migrations. */
+export const ColdRefreshDatabase = {
+  async ready(): Promise<boolean> {
+    const db = await openLibrary();
+    const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+    if (row?.user_version !== SCHEMA_VERSION) return false;
+    await db.execAsync('PRAGMA foreign_keys = ON; ' + CREATE_COLD_REFRESH);
+    return true;
+  },
+
+  async settings(feedUrl?: string) {
+    const db = await openLibrary();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?', ['global_settings']
+    );
+    const saved = safeJsonParse<Partial<GlobalSettings>>(row?.value, {}) ?? {};
+    // Pending subscription adds cannot affect a completed local subscription.
+    // Index only pending episode identities from this feed.
+    const guids = new Set<string>();
+    const media = new Set<string>();
+    const feed = feedUrl && normalizeFeedUrl(feedUrl);
+    if (feed && await db.getFirstAsync(
+      'SELECT 1 FROM pending_episode_states WHERE feed_url = ? LIMIT 1', [feed]
+    )) {
+      // Apply the store's global gPodder cap before selecting this feed.
+      for (const pending of prunePendingStates(await readPendingEpisodeStates(db), Date.now())) {
+        if (pending.podcastFeedUrl !== feed) continue;
+        if (pending.restore?.guid) guids.add(pending.restore.guid);
+        if (saved.gpodder?.enabled === true && pending.action) {
+          if (pending.action.guid) guids.add(pending.action.guid);
+          if (typeof pending.action.episode === 'string') media.add(normalizeFeedUrl(pending.action.episode));
+        }
+      }
+    }
+    return {
+      interval: saved.autoRefreshIntervalMinutes ?? DEFAULT_GLOBAL_SETTINGS.autoRefreshIntervalMinutes,
+      wifiOnly: saved.wifiOnlyRefresh ?? DEFAULT_GLOBAL_SETTINGS.wifiOnlyRefresh,
+      hasPendingState: (ep: Episode) => guids.has(ep.guid) ||
+        (media.size > 0 && media.has(normalizeFeedUrl(ep.mediaUrl))),
+    };
+  },
+
+  async podcasts(id?: string) {
+    const db = await openLibrary();
+    const rows = id === undefined
+      ? await db.getAllAsync<PodcastRow>('SELECT * FROM podcasts')
+      : await db.getAllAsync<PodcastRow>('SELECT * FROM podcasts WHERE id = ?', [id]);
+    return rows.map(mapPodcastRow);
+  },
+
+  async episodes(podcastId: string) {
+    const db = await openLibrary();
+    // Match loadAll's order when several episodes use the same enclosure.
+    return db.getAllAsync<{ id: string; guid: string; media_url: string }>(
+      'SELECT id, guid, media_url FROM episodes WHERE podcast_id = ? ORDER BY pub_date DESC, added_at DESC',
+      [podcastId]
+    );
+  },
+
+  async read(podcastId: string) {
+    const db = await openLibrary();
+    const row = await db.getFirstAsync<{ state: string }>(
+      'SELECT state FROM cold_refresh WHERE podcast_id = ?', [podcastId]
+    );
+    // A damaged row behaves like an empty cache. Keep the exact text for the
+    // conditional write so a concurrent repair wins over this reader.
+    const raw = row?.state ?? null;
+    const state = safeJsonParse<ColdCheck | undefined>(raw, undefined);
+    const valid = state && Array.isArray(state.notified) &&
+      state.notified.every((id) => typeof id === 'string') &&
+      (state.cursor === undefined || (Number.isSafeInteger(state.cursor) && state.cursor >= 0)) &&
+      (state.mediaHashes === undefined || (state.mediaHashes !== null &&
+        typeof state.mediaHashes === 'object' && !Array.isArray(state.mediaHashes) &&
+        Object.values(state.mediaHashes).every((hash) => typeof hash === 'string')));
+    return { raw, state: valid ? state : undefined };
+  },
+
+  async save(show: Podcast, previousRaw: string | null, state: ColdCheck, signal: AbortSignal) {
+    return runSerialized(async () => {
+      const db = await openLibrary();
+      if (signal.aborted) return false;
+      // Compare and swap. A late writer cannot erase a newer reservation or
+      // attach its alerts to a replacement subscription with the same ID.
+      const result = await db.runAsync(
+        `INSERT OR REPLACE INTO cold_refresh (podcast_id, state)
+         SELECT id, ? FROM podcasts WHERE id = ? AND subscribed_at = ? AND feed_url = ?
+         AND (SELECT state FROM cold_refresh WHERE podcast_id = ?) IS ?`,
+        [JSON.stringify(state), show.id, show.subscribedAt, show.feedUrl, show.id, previousRaw]
+      );
+      return result.changes === 1;
+    });
+  },
+};
 
 export const PineDatabase = {
   async loadAll(): Promise<{
@@ -1901,12 +2030,7 @@ export const PineDatabase = {
 
   async loadPendingEpisodeStates(): Promise<PendingEpisodeState[]> {
     const db = await getDb();
-    const rows = await db.getAllAsync<{ payload_json: string }>(
-      'SELECT payload_json FROM pending_episode_states'
-    );
-    return rows
-      .map((r) => safeJsonParse<PendingEpisodeState | null>(r.payload_json, null))
-      .filter((p): p is PendingEpisodeState => Boolean(p?.key));
+    return readPendingEpisodeStates(db);
   },
 
   async upsertPendingEpisodeStates(states: PendingEpisodeState[]): Promise<void> {

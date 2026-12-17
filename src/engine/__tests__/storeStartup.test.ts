@@ -264,6 +264,38 @@ function podcastFixture(id: string): Record<string, unknown> {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+describe('background task entry', () => {
+  for (const os of ['android', 'ios']) {
+    it(`loads the task before Router only on Android (${os}) and prefers the registered executor`, async () => {
+      const { main } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+      assert.equal(main, 'index.js');
+      const calls: string[] = [];
+      let task!: () => Promise<string>;
+      const [, background] = loadInOrder([path.join('..', main), 'engine/refresh/backgroundTask.ts'], {
+        'react-native': { Platform: { OS: os } },
+        'expo-task-manager': {
+          isTaskDefined: () => false,
+          defineTask: (name: string, run: typeof task) => {
+            calls.push(name);
+            task = run;
+          },
+        },
+        'expo-background-task': { BackgroundTaskResult: { Success: 'success' } },
+        get 'expo-router/entry'() {
+          calls.push('router');
+          return {};
+        },
+      });
+      const early = ['PINE_BACKGROUND_FEED_REFRESH', 'router'];
+      assert.deepEqual(calls, os === 'android' ? early : early.reverse());
+      const register = background.setBackgroundRefreshExecutor as (fn: () => Promise<void>) => void;
+      register(async () => { calls.push('executor'); });
+      assert.equal(await task(), 'success');
+      assert.equal(calls.at(-1), 'executor');
+    });
+  }
+});
+
 describe('Listed feeds reach the screens (ADR-047, review: Carbon F5)', () => {
   it('bumps listedFeedsEpoch when the listed set changes, and offers the refresh the app shell calls', () => {
     const [storeModule, listedModule] = loadInOrder([STORE, 'engine/discovery/listedFeeds.ts']);

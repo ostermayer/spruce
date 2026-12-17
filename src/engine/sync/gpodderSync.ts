@@ -96,6 +96,9 @@ export function canonicalizeGPodderServerUrl(rawUrl: string): string {
   }
 }
 
+export const gpodderIdentityKey = (g: GPodderSyncConfig): string =>
+  `${canonicalizeGPodderServerUrl(g.serverUrl)}|${(g.username ?? '').trim()}`;
+
 function normalizeServerBase(serverUrl: string): string {
   const trimmed = serverUrl.trim().replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(trimmed)) {

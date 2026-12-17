@@ -333,6 +333,7 @@ import {
   canonicalizeGPodderServerUrl,
   createSingleFlight,
   gpodderAddSubscribedAt,
+  gpodderIdentityKey,
   GPodderPendingAdd,
   GPodderRemoteEpisodeAction,
   GPodderSyncResult,
@@ -1914,9 +1915,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         .catch(() => {});
     }
   };
-
-  const gpodderIdentityKey = (g: GlobalSettings['gpodder']): string =>
-    `${canonicalizeGPodderServerUrl(g.serverUrl)}|${(g.username ?? '').trim()}`;
 
   /** Remote adds that fail stay pending until they succeed or either side removes them. */
   const applyGPodderRemoteAdds = async (
@@ -5766,7 +5764,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const isFirstEpisodeStore = latestPodcast.awaitingFirstEpisodes === true;
 
           const newEpisodeIds = new Set<string>();
-          const newEpisodeTitles: string[] = [];
           const upserts: Episode[] = [];
           /** Downloads a media change re-queued or reset; all others keep live download state. */
           const downloadResetIds = new Set<string>();
@@ -5809,7 +5806,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               latestById.set(existing.id, merged);
             } else {
               newEpisodeIds.add(incoming.id);
-              newEpisodeTitles.push(incoming.title);
               upserts.push(incoming);
               latestById.set(incoming.id, incoming);
             }
@@ -5998,7 +5994,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               mergedPodcast.settings.notificationsEnabled
             );
             if (effects.notify) {
-              notifyNewEpisodes(mergedPodcast.title, newEpisodeTitles).catch(() => {});
+              notifyNewEpisodes(mergedPodcast, effects.archive, res.parsed.fallbackGuids, () =>
+                !isStaleOrRemoved() &&
+                get().podcasts.some((p) => p.id === podcastId && p.settings.notificationsEnabled)
+              ).catch(() => {});
             }
 
             // Combine per-podcast Auto-Download + Smart Playlist `autoDownloadMatching` rules!
