@@ -1,4 +1,3 @@
-import { Alert } from 'react-native';
 import {
   EpisodeCaptureInput,
   estimateEpisodeCostMicros,
@@ -8,6 +7,7 @@ import {
   usePineNotesStore,
 } from '../engine/notes/notesService';
 import { notesCaptureCostConfirmation } from '../engine/utils/confirmationCopy';
+import { alertOverPlayer } from './useInlineCover';
 
 /**
  * Shows the estimated cost before the first manual "Capture notes" and remembers the
@@ -33,7 +33,7 @@ export async function confirmNotesCaptureCost(
   );
   const copy = notesCaptureCostConfirmation(formatUsdFromMicros(estimate, { showSubCent: true }));
   return new Promise((resolve) => {
-    Alert.alert(
+    alertOverPlayer(
       copy.title,
       copy.message,
       [

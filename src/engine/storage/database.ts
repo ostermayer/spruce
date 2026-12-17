@@ -63,7 +63,11 @@ const ARCHIVE_PLAYBACK_PROGRESS_KEY = 'archive_playback_progress_v1';
 const DIRECTORY_IDENTITIES_KEY = 'directory_show_identities_v1';
 const FEED_LISTINGS_KEY = 'feed_listings_v1';
 const SHOW_VIDEO_OFFSETS_KEY = 'video_show_offsets_v1';
-const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
+// v2: answers stored before the shared notes rule (2026-12-16) may name a show's promo.
+const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v2';
+const LEGACY_VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
+/** The version of the YouTube terms the listener agreed to (`YoutubeNoticeCard`). */
+const YOUTUBE_NOTICE_KEY = 'youtube_notice_agreement';
 const LOG_PRUNE_BATCH_SIZE = 25;
 
 export interface V4vCheckCache {
@@ -2000,6 +2004,22 @@ export const PineDatabase = {
     });
   },
 
+  /** The version of the YouTube terms the listener agreed to, or null. */
+  async loadYoutubeAgreement(): Promise<string | null> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM kv_store WHERE key = ?', [
+      YOUTUBE_NOTICE_KEY,
+    ]);
+    return row?.value ?? null;
+  },
+
+  async saveYoutubeAgreement(version: string): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [YOUTUBE_NOTICE_KEY, version]);
+    });
+  },
+
   /**
    * What Podcast Index answered about the feed addresses of shows added from a directory
    * (ADR-047), by listing address. Kept on this device only; read raw, as the caller validates
@@ -2066,6 +2086,7 @@ export const PineDatabase = {
         VIDEO_ALIGN_CACHE_KEY,
         JSON.stringify(pruneVideoAlignCache(cache)),
       ]);
+      await db.runAsync('DELETE FROM kv_store WHERE key = ?', [LEGACY_VIDEO_ALIGN_CACHE_KEY]);
     });
   },
 

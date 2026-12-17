@@ -85,6 +85,40 @@ export function mapAudioToVideoSec(params: {
   return Math.max(0, Math.floor(audioPos + deltaSec - lead));
 }
 
+/** The chapter delta (video minus audio) around a video second: the inverse of `chapterDeltaSec`. */
+/**
+ * The audio second of `videoPos` through the video's chapter it falls in, never past where the
+ * next chapter starts in the audio: a stretch only the video has (an insert) maps to the audio
+ * where the next chapter starts, so leaving the video there skips no podcast (review F13).
+ */
+function audioThroughVideoChapter(offsets: readonly VideoChapterOffset[], videoPos: number): number {
+  if (offsets.length === 0) return videoPos;
+  const sorted = [...offsets].sort((a, b) => a.videoStartSec - b.videoStartSec);
+  let index = 0;
+  sorted.forEach((entry, i) => {
+    if (entry.videoStartSec <= videoPos) index = i;
+  });
+  const active = sorted[index];
+  const audio = videoPos - (active.videoStartSec - active.audioStartSec);
+  const next = sorted[index + 1];
+  return next && next.audioStartSec > active.audioStartSec ? Math.min(audio, next.audioStartSec) : audio;
+}
+
+/**
+ * Maps a video second back to the audio second it plays (seconds, >= 0): the inverse of
+ * `mapAudioToVideoSec` without its lead, which only opens the video a little early. Leaving a
+ * video returns the podcast to the moment the video reached.
+ */
+export function mapVideoToAudioSec(params: {
+  videoPositionSec: number;
+  chapterOffsets?: readonly VideoChapterOffset[] | null;
+  nudgeSec?: number;
+}): number {
+  const videoPos = Number.isFinite(params.videoPositionSec) ? Math.max(0, params.videoPositionSec) : 0;
+  const unnudged = videoPos - clampShowVideoOffsetSec(params.nudgeSec ?? 0);
+  return Math.max(0, Math.round(audioThroughVideoChapter(params.chapterOffsets ?? [], unnudged)));
+}
+
 /**
  * How one Watch Video launch maps time. With chapter offsets the chapters already correct
  * the show's offset, so the nudge starts at 0 and stays with this launch; without them the

@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Alert,
   AppState,
   Modal,
   Pressable,
@@ -23,6 +22,7 @@ import {
   markEpisodesConfirmation,
 } from '../engine/utils/confirmationCopy';
 import { horizontalSafePadding } from './layoutMath';
+import { alertOverPlayer } from './useInlineCover';
 
 const episodeIndexCache = new WeakMap<readonly Episode[], Map<string, Episode>>();
 const podcastIndexCache = new WeakMap<readonly Podcast[], Map<string, Podcast>>();
@@ -115,7 +115,7 @@ export function useAppActive(): boolean {
  * Native Cancel / confirm alert for actions that change or remove user data.
  */
 export function confirmAction(copy: ConfirmationCopy, onConfirm: () => void): void {
-  Alert.alert(copy.title, copy.message, [
+  alertOverPlayer(copy.title, copy.message, [
     { text: 'Cancel', style: 'cancel' },
     {
       text: copy.confirmLabel,
@@ -138,7 +138,7 @@ export function confirmMarkEpisodes<T extends Pick<Episode, 'isPlayed' | 'positi
   const count = countEpisodesToMark(episodes, played, isBacklog);
   if (count === 0) {
     const notice = alreadyMarkedNotice(played);
-    Alert.alert(notice.title, notice.message);
+    alertOverPlayer(notice.title, notice.message);
     return;
   }
   confirmAction(markEpisodesConfirmation(count, played), () => {

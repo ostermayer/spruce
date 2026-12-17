@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   AppState,
   Clipboard,
   KeyboardAvoidingView,
@@ -68,6 +67,7 @@ import {
   KeyReplacementRisk,
   paidKeyBackInUse,
 } from '../engine/notes/creditsDisplay';
+import { alertOverPlayer } from './useInlineCover';
 
 const HERO_CARD_BG = '#1C1C1E';
 const HERO_CARD_BORDER = '#2C2C30';
@@ -743,7 +743,7 @@ function NotesCreditsModalBody({
         if (!mountedRef.current) return;
         setRestoreKeyInput('');
         hapticNotification(Haptics.NotificationFeedbackType.Success);
-        Alert.alert(
+        alertOverPlayer(
           'Credits Restored',
           `Your balance is ${formatUsdFromMicros(restored.balanceMicros)}.`
         );
@@ -787,7 +787,7 @@ function NotesCreditsModalBody({
       const risk = keyReplacementRisk(current, hasPendingForCurrent);
       if (risk) {
         const currentKey = current.creditKey;
-        Alert.alert(
+        alertOverPlayer(
           'Replace Your Current Credits?',
           keyReplacementMessage(risk, current.balanceMicros),
           [
@@ -815,11 +815,11 @@ function NotesCreditsModalBody({
 
   const handleDisconnectKey = useCallback(() => {
     if (appStoreCredits.isPurchaseInFlight()) {
-      Alert.alert(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
+      alertOverPlayer(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
       return;
     }
     const keyToCopy = usePineNotesStore.getState().wallet.creditKey;
-    Alert.alert(
+    alertOverPlayer(
       'Remove Recovery Key from This Device?',
       'Make sure you copied your Recovery Key first so you never lose remaining credits.\n\nAll your existing notes and transcripts stay saved on this device.',
       [
@@ -839,11 +839,11 @@ function NotesCreditsModalBody({
           style: 'destructive' as const,
           onPress: () => {
             if (appStoreCredits.isPurchaseInFlight()) {
-              Alert.alert(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
+              alertOverPlayer(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
               return;
             }
             disconnectCreditKey().catch(() => {
-              Alert.alert("Couldn't Remove Recovery Key", 'Please try again.');
+              alertOverPlayer("Couldn't Remove Recovery Key", 'Please try again.');
             });
           },
         },
