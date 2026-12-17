@@ -144,7 +144,6 @@ export default function AddTabScreen() {
   const [chartReloadKey, setChartReloadKey] = useState(0);
   const [inFlightShows, setInFlightShows] = useState<IdentifiedDirectoryPodcast[]>([]);
   const inFlightDirectoryOpsRef = useRef<IdentifiedDirectoryPodcast[]>([]);
-  const navigatingShowIdRef = useRef<string | null>(null);
   const [previewShow, setPreviewShow] = useState<IdentifiedDirectoryPodcast | null>(null);
   // Search only: why results are local, and where Super Search rows start.
   const [searchNotice, setSearchNotice] = useState<string | null>(null);
@@ -400,11 +399,6 @@ export default function AddTabScreen() {
         const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
         const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(library, saved));
         if (existingId) {
-          if (navigatingShowIdRef.current === existingId) return;
-          navigatingShowIdRef.current = existingId;
-          setTimeout(() => {
-            if (navigatingShowIdRef.current === existingId) navigatingShowIdRef.current = null;
-          }, 600);
           // An added show opens its page; dismiss the keyboard and close the preview first.
           Keyboard.dismiss();
           setPreviewShow(null);

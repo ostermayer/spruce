@@ -1525,7 +1525,8 @@ it('search results handle the first tap with the keyboard up and dismiss it on d
   assert.match(lists[0], /keyboardShouldPersistTaps="handled"/);
   assert.match(lists[0], /keyboardDismissMode="on-drag"/);
   assert.match(add, /onPreview=\{\(\) => \{\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(item\);\s*\}\}/);
-  assert.match(add, /if \(existingId\) \{\s*if \(navigatingShowIdRef\.current === existingId\) return;[\s\S]{0,400}Keyboard\.dismiss\(\);\s*setPreviewShow\(null\);\s*router\.push\(/);
+  assert.match(add, /if \(existingId\) \{\s*\/\/[^\n]*\n\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(null\);\s*router\.push\(/);
+  assert.doesNotMatch(add, /navigatingShowIdRef/, 'GLM F2: lock only in-flight subscribe, never throttle re-opening an added show');
   assert.match(preview, /if \(show !== null\) Keyboard\.dismiss\(\);/);
 });
 

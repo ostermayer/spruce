@@ -159,11 +159,11 @@ export function useWatchVideoAction(params: {
 }): WatchVideoActionState {
   const { episode, podcast, isVideo, onSwitchRssVideo, hasFeedVideo, onInlineStart, showHud } = params;
   const { screenShown, screenActive, fitsInline, onYoutubeNoticeNeeded } = params;
-  // Read by a tap after its waits: the screen as it is then, not as it was at the tap.
-  const screenRef = useRef({ shown: screenShown, fits: fitsInline });
+  // Read by taps and background asks right before dispatch: live screen state, not stale closure state.
+  const screenRef = useRef({ shown: screenShown, active: screenActive, fits: fitsInline });
   useEffect(() => {
-    screenRef.current = { shown: screenShown, fits: fitsInline };
-  }, [screenShown, fitsInline]);
+    screenRef.current = { shown: screenShown, active: screenActive, fits: fitsInline };
+  }, [screenShown, screenActive, fitsInline]);
   // A listing answer can make the show public (ADR-047): eligibility is read again when it does.
   const listedFeedsEpoch = usePineStore((s) => s.listedFeedsEpoch);
   const eligibility = useMemo(() => {
@@ -184,11 +184,12 @@ export function useWatchVideoAction(params: {
   // open, and any in-flight lookup settling after open updates the tabs without switching them.
   const lookupVersion = useSyncExternalStore(videoLookup.subscribe, videoLookup.getVersion);
   void lookupVersion;
-  const [loadAttempted, setLoadAttempted] = useState(() => videoLookup.isLoaded());
-  const lookupLoaded = videoLookup.isLoaded() || loadAttempted;
-  const serverVideoId = eligibility.allowed && lookupLoaded ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
+  // Never report answers loaded after a failed disk read (DeepSeek F1); still surface any
+  // already-known in-memory answer on render 1 so it never switches tabs after open (Astra F9).
+  const lookupLoaded = videoLookup.isLoaded();
+  const serverVideoId = eligibility.allowed ? videoLookup.knownVideoId(eligibility.episodeKey) : null;
   // A string, so the plan is worked out again only when the refusals change.
-  const refused = eligibility.allowed && lookupLoaded ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
+  const refused = eligibility.allowed ? videoLookup.refusedVideoIds(eligibility.episodeKey).join(',') : '';
   const plan = useMemo(
     () =>
       planEpisodeWatchVideo({
@@ -211,14 +212,31 @@ export function useWatchVideoAction(params: {
 
   useEffect(() => {
     if (videoLookup.isLoaded()) return;
-    let active = true;
-    videoLookup.load().finally(() => {
-      if (active) setLoadAttempted(true);
-    });
-    return () => {
-      active = false;
-    };
+    videoLookup.load().catch(() => {});
   }, []);
+
+  /** Live foreground & privacy check immediately before any server call (Astra F1, Neon F1). */
+  const canDispatchToServer = useCallback(
+    (expectedEpisodeKey: string, opts: { background: boolean; videoId?: string }): boolean => {
+      if (opts.background) {
+        if (!screenRef.current.active || AppState.currentState !== 'active') return false;
+      } else if (!screenRef.current.shown || AppState.currentState === 'background') {
+        return false;
+      }
+      const live = usePineStore.getState();
+      const liveEpId = live.playback.currentEpisodeId;
+      if (!liveEpId || liveEpId !== episodeId) return false;
+      if (opts.background && live.playback.activeMediaType === 'video') return false;
+      const liveEp = live.episodes.find((e) => e.id === liveEpId);
+      if (!liveEp) return false;
+      const livePod = live.podcasts.find((p) => p.id === liveEp.podcastId);
+      const gate = canRequestVideoAlignment({ episode: liveEp, podcast: livePod, videoId: opts.videoId });
+      if (!gate.allowed || gate.episodeKey !== expectedEpisodeKey) return false;
+      if (opts.background && !backgroundAlignRequest(liveEp, gate)) return false;
+      return true;
+    },
+    [episodeId]
+  );
 
   // Once each time the player shows a public episode with no known video, with the app on
   // screen: an unanswered question waits a while before it is asked again, never in a loop.
@@ -226,7 +244,11 @@ export function useWatchVideoAction(params: {
     const background = episode && request ? backgroundAlignRequest(episode, request) : null;
     if (!lookupLoaded || !screenActive) return;
     if (!shouldAskInBackground({ plan, request: background, playingVideo: isVideo }, videoLookup) || !background) return;
-    videoLookup.lookup(background).catch(() => {});
+    videoLookup
+      .lookup(background, {
+        beforeFetch: () => canDispatchToServer(background.episodeKey, { background: true }),
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodeId, request?.episodeKey, lookupLoaded, screenActive]);
 
@@ -276,7 +298,15 @@ export function useWatchVideoAction(params: {
       // starts or opens unseen (a sheet only pauses what starts).
       holds: () => claims.holds(ticket) && screenRef.current.shown,
       switchRssVideo: onSwitchRssVideo,
-      lookup: (lookupRequest) => videoLookup.lookup(lookupRequest),
+      lookup: (lookupRequest) =>
+        videoLookup.lookup(lookupRequest, {
+          beforeFetch: () =>
+            claims.holds(ticket) &&
+            canDispatchToServer(lookupRequest.episodeKey, {
+              background: false,
+              videoId: lookupRequest.videoId,
+            }),
+        }),
       loadShowOffset,
       audioPositionSec: () => Math.floor(usePineStore.getState().playback.positionMs / 1000),
       pausePlayback: () => usePineStore.getState().pausePlayback(),
@@ -307,7 +337,7 @@ export function useWatchVideoAction(params: {
         return started;
       },
     }),
-    [claims, onSwitchRssVideo, loadShowOffset, showHud, onInlineStart, onYoutubeNoticeNeeded]
+    [claims, canDispatchToServer, onSwitchRssVideo, loadShowOffset, showHud, onInlineStart, onYoutubeNoticeNeeded]
   );
   // The inline session reaches this screen while it is mounted: its state, its HUD, and the
   // YouTube launch a video that cannot play inline falls back to.

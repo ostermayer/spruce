@@ -181,10 +181,11 @@ export interface BackgroundVideoLookupSnapshot {
 
 /**
  * Quiet background Watch Video check when the listener starts or resumes playback from in-app UI:
- * uses the exact same privacy, eligibility, refusal, cache, and retry rules as the player screen,
- * re-verifies eligibility after awaiting cache load, short-circuits before scanning sibling notes,
- * and does not consume the player's open-time retry cooldown on transient failures.
- * Returns true when this call started a server lookup.
+ * uses the exact same privacy, eligibility, refusal, cache, and retry rules as the player screen.
+ * Awaits the single shared cache load and stops immediately if the disk read failed (no retry or
+ * server ask). Re-verifies foreground and eligibility right before dispatching the request,
+ * short-circuits before scanning sibling notes, and applies a per-episode play-time cooldown
+ * without consuming the player's open-time retry. Returns true when a server request ran.
  */
 export async function requestBackgroundVideoLookup(
   input: {
@@ -194,56 +195,72 @@ export async function requestBackgroundVideoLookup(
   lookup: VideoLookup
 ): Promise<boolean> {
   const { readCurrent, isForeground } = input;
-  if (!isForeground()) return false;
-  const before = readCurrent();
-  if (!before?.episode || before.isVideo) return false;
-  const beforeEligibility = canRequestVideoAlignment({ episode: before.episode, podcast: before.podcast });
-  if (!beforeEligibility.allowed) return false;
-  const beforeRequest = backgroundAlignRequest(before.episode, beforeEligibility);
-  if (!beforeRequest) return false;
+  const resolveLive = (
+    expectedEpisodeKey?: string
+  ): { snapshot: BackgroundVideoLookupSnapshot; request: VideoAlignRequest } | null => {
+    if (!isForeground()) return null;
+    const snapshot = readCurrent();
+    if (!snapshot?.episode || snapshot.isVideo) return null;
+    const eligibility = canRequestVideoAlignment({ episode: snapshot.episode, podcast: snapshot.podcast });
+    if (!eligibility.allowed) return null;
+    if (expectedEpisodeKey !== undefined && eligibility.episodeKey !== expectedEpisodeKey) return null;
+    const request = backgroundAlignRequest(snapshot.episode, eligibility);
+    return request ? { snapshot, request } : null;
+  };
+
+  const before = resolveLive();
+  if (!before) return false;
+  const beforeKey = before.request.episodeKey;
   // Fast exit when cache is loaded and the episode is already known, missed, in flight, or cooling down.
   if (
     lookup.isLoaded() &&
-    (lookup.isAsking(beforeEligibility.episodeKey) ||
-      lookup.hasFreshMiss(beforeEligibility.episodeKey) ||
-      lookup.knownVideoId(beforeEligibility.episodeKey) !== null ||
-      lookup.askedRecently(beforeEligibility.episodeKey))
+    (lookup.isAsking(beforeKey) ||
+      lookup.hasFreshMiss(beforeKey) ||
+      lookup.knownVideoId(beforeKey) !== null ||
+      lookup.askedRecently(beforeKey) ||
+      lookup.warmedRecently(beforeKey))
   ) {
     return false;
   }
   await lookup.load();
-  // Re-read current episode/podcast and re-check full eligibility after awaiting disk cache (Astra F1).
-  if (!isForeground()) return false;
-  const after = readCurrent();
-  if (!after?.episode || after.isVideo) return false;
-  const afterEligibility = canRequestVideoAlignment({ episode: after.episode, podcast: after.podcast });
-  if (!afterEligibility.allowed || afterEligibility.episodeKey !== beforeEligibility.episodeKey) return false;
-  const request = backgroundAlignRequest(after.episode, afterEligibility);
-  if (!request) return false;
+  // Stop quietly if the shared disk read failed: never start a second read or ask uncached (Astra F1, Neon F1).
+  if (!lookup.isLoaded()) return false;
+  const after = resolveLive(beforeKey);
+  if (!after) return false;
+  const { snapshot, request } = after;
   const key = request.episodeKey;
   if (
     lookup.isAsking(key) ||
     lookup.hasFreshMiss(key) ||
     lookup.knownVideoId(key) !== null ||
-    lookup.askedRecently(key)
+    lookup.askedRecently(key) ||
+    lookup.warmedRecently(key)
   ) {
     return false;
   }
   // Only scan sibling show notes when this episode's own notes contain a video link (Astra F6, Neon F2).
   const hasNotesLinks =
-    extractVideoLinksFromShowNotes(after.episode.descriptionHtml, after.episode.description).length > 0;
-  const siblings = hasNotesLinks ? (after.siblings?.() ?? []) : [];
+    extractVideoLinksFromShowNotes(snapshot.episode!.descriptionHtml, snapshot.episode!.description).length > 0;
+  const siblings = hasNotesLinks ? (snapshot.siblings?.() ?? []) : [];
   const plan = planEpisodeWatchVideo({
-    episode: after.episode,
+    episode: snapshot.episode,
     siblings,
-    isVideo: after.isVideo,
+    isVideo: snapshot.isVideo,
     canAskServer: true,
     serverVideoId: null,
     refusedVideoIds: lookup.refusedVideoIds(key),
   });
-  if (!shouldAskInBackground({ plan, request, playingVideo: after.isVideo }, lookup)) return false;
-  await lookup.lookup(request, { reserveRetry: false });
-  return true;
+  if (!shouldAskInBackground({ plan, request, playingVideo: snapshot.isVideo }, lookup)) return false;
+  let dispatched = false;
+  await lookup.lookup(request, {
+    reserveRetry: false,
+    beforeFetch: () => {
+      const ok = resolveLive(key) !== null;
+      if (ok) dispatched = true;
+      return ok;
+    },
+  });
+  return dispatched;
 }
 
 /** The server's offsets, else the device's own match of RSS chapters to the video's chapters. */
@@ -327,6 +344,8 @@ export function createVideoLookup(deps: VideoLookupDeps) {
   const listeners = new Set<() => void>();
   const named = new Map<string, { videoId: string; at: number; ttlMs: number }>();
   const unanswered = new Map<string, number>();
+  /** Per-episode play-time retry cooldown (same `BACKGROUND_RETRY_MS`, separate from open-time `unanswered`). */
+  const playTimeUnanswered = new Map<string, number>();
   const latestSeqByKey = new Map<string, number>();
   const latestExplicitSeqByKey = new Map<string, number>();
   const explicitInFlightByKey = new Map<string, number>();
@@ -370,17 +389,40 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     }
   }
 
+  /**
+   * Reconciles in-memory entries learned during a transient disk failure with the recovered disk
+   * cache: keeps fresh disk alignments over unaligned/miss in-memory entries (Astra F6).
+   */
+  function mergeRecoveredCache(
+    disk: VideoAlignCacheMap,
+    inMemory: VideoAlignCacheMap,
+    now: number
+  ): VideoAlignCacheMap {
+    const merged: VideoAlignCacheMap = { ...disk };
+    for (const [entryKey, memEntry] of Object.entries(inMemory)) {
+      const diskEntry = disk[entryKey];
+      if (diskEntry?.available && isFreshAlignEntry(diskEntry, now) && !memEntry.available) {
+        continue;
+      }
+      merged[entryKey] = memEntry;
+    }
+    return merged;
+  }
+
   async function load(): Promise<VideoAlignCacheMap> {
     if (loadedFromDisk && cache) return cache;
     if (!loading) {
       loading = deps
         .loadCache()
         .then((loaded) => {
-          const merged = cache ? { ...loaded, ...cache } : loaded;
+          const hadUnsaved = cache !== null;
+          const merged = cache ? mergeRecoveredCache(loaded, cache, deps.now()) : loaded;
           const pruned = cache ? pruneVideoAlignCache(merged) : loaded;
           if (cache) retainEvictedVideos(merged, pruned);
           cache = pruned;
           loadedFromDisk = true;
+          // Persist answers learned in memory while disk was unavailable (Carbon F2).
+          if (hadUnsaved) deps.saveCache(pruned).catch(() => {});
           notify();
           return pruned;
         })
@@ -401,7 +443,10 @@ export function createVideoLookup(deps: VideoLookupDeps) {
   }
 
   /** Background questions in flight, by episode: a second one waits for the first (review F21). */
-  const asking = new Map<string, { promise: Promise<VideoLookupAnswer>; reserveRetry: boolean }>();
+  const asking = new Map<
+    string,
+    { promise: Promise<VideoLookupAnswer>; reserveRetry: boolean; reservedAt: number | null }
+  >();
 
   function isAsking(episodeKey: string): boolean {
     return asking.has(episodeKey);
@@ -409,37 +454,60 @@ export function createVideoLookup(deps: VideoLookupDeps) {
 
   async function lookup(
     request: VideoAlignRequest,
-    options?: { reserveRetry?: boolean }
+    options?: { reserveRetry?: boolean; beforeFetch?: () => boolean }
   ): Promise<VideoLookupAnswer> {
     const reserveRetry = options?.reserveRetry ?? true;
-    if (!request.discoverOnly) return ask(request, () => false);
+    const beforeFetch = options?.beforeFetch;
+    if (!request.discoverOnly) return ask(request, () => false, beforeFetch);
     const inFlight = asking.get(request.episodeKey);
     if (inFlight) {
       // If the player screen joins a play-time discovery, upgrade it to reserve the retry window.
       if (reserveRetry && !inFlight.reserveRetry) {
         inFlight.reserveRetry = true;
-        unanswered.set(request.episodeKey, deps.now());
+        inFlight.reservedAt = deps.now();
+        unanswered.set(request.episodeKey, inFlight.reservedAt);
       }
       return inFlight.promise;
     }
-    if (reserveRetry) {
+    const reservedAt = reserveRetry ? deps.now() : null;
+    if (reservedAt !== null) {
       // Reserved before the wait: the episode is not asked again while this question is out.
-      unanswered.set(request.episodeKey, deps.now());
+      unanswered.set(request.episodeKey, reservedAt);
     }
-    const entry = { promise: null as unknown as Promise<VideoLookupAnswer>, reserveRetry };
-    entry.promise = ask(request, () => entry.reserveRetry).finally(() => asking.delete(request.episodeKey));
+    const entry = {
+      promise: null as unknown as Promise<VideoLookupAnswer>,
+      reserveRetry,
+      reservedAt,
+    };
+    entry.promise = ask(
+      request,
+      () => entry.reserveRetry,
+      beforeFetch,
+      () => {
+        if (entry.reservedAt !== null && unanswered.get(request.episodeKey) === entry.reservedAt) {
+          unanswered.delete(request.episodeKey);
+        }
+      }
+    ).finally(() => asking.delete(request.episodeKey));
     asking.set(request.episodeKey, entry);
     return entry.promise;
   }
 
   async function ask(
     request: VideoAlignRequest,
-    shouldReserveRetry: () => boolean
+    shouldReserveRetry: () => boolean,
+    beforeFetch?: () => boolean,
+    onAbortedBeforeFetch?: () => void
   ): Promise<VideoLookupAnswer> {
     const current = await load();
     const key = videoAlignCacheKey(request.episodeKey, request.videoId);
     const hit = current[key];
     if (hit && isFreshAlignEntry(hit, deps.now())) return answerFrom(hit, false);
+    // Final live foreground & eligibility check immediately before hitting the server (Astra F1, Neon F1).
+    if (beforeFetch && !beforeFetch()) {
+      onAbortedBeforeFetch?.();
+      return { offsets: [], youtubeChapters: [], retryLater: true };
+    }
     const reqSeq = ++nextAskSeq;
     latestSeqByKey.set(key, reqSeq);
     if (!request.discoverOnly) {
@@ -484,8 +552,12 @@ export function createVideoLookup(deps: VideoLookupDeps) {
       });
       changed = true;
     }
-    if (request.discoverOnly && !isCacheableAlignment(result) && shouldReserveRetry()) {
-      unanswered.set(request.episodeKey, deps.now());
+    if (request.discoverOnly && !isCacheableAlignment(result)) {
+      if (shouldReserveRetry()) {
+        unanswered.set(request.episodeKey, deps.now());
+      } else {
+        playTimeUnanswered.set(request.episodeKey, deps.now());
+      }
     }
     if (changed) notify();
     return answerFrom(result, !isCacheableAlignment(result));
@@ -514,6 +586,14 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     return age >= 0 && age < BACKGROUND_RETRY_MS;
   }
 
+  /** True while a play-time warm-up that failed or was pending cools down (reuses `BACKGROUND_RETRY_MS`). */
+  function warmedRecently(episodeKey: string): boolean {
+    const at = playTimeUnanswered.get(episodeKey);
+    if (at === undefined) return false;
+    const age = deps.now() - at;
+    return age >= 0 && age < BACKGROUND_RETRY_MS;
+  }
+
   /** The videos the server refused for the episode as the show's, while those answers are fresh. */
   function refusedVideoIds(episodeKey: string): string[] {
     const prefix = `${episodeKey}:`;
@@ -532,6 +612,7 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     hasFreshMiss,
     knownVideoId,
     askedRecently,
+    warmedRecently,
     refusedVideoIds,
   };
 }
