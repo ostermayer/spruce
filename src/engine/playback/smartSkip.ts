@@ -58,6 +58,11 @@ export interface ResolvedEpisodeAdSegments {
   possible: SmartSkipSegment[];
 }
 
+export interface SmartSkipShowRun {
+  startSec: number;
+  endSec: number;
+}
+
 const MIN_AD_SEC = 10;
 const MAX_AD_SEC = 360;
 /**
@@ -75,6 +80,8 @@ const WEAK_CHAPTER_CONFIDENCE = 0.6;
 /** Ads closer than this are one break; a wider gap is content the listener should hear. */
 const AD_MERGE_GAP_SEC = 0.5;
 const MAX_SEGMENTS = 12;
+/** Aligned full-track downloads on long shows (e.g. 3+ hours) can carry more than 12 breaks. */
+const MAX_ALIGNED_SEGMENTS = 24;
 
 const SOURCE_PRIORITY: Record<SmartSkipSource, number> = {
   ai: 3,
@@ -358,9 +365,21 @@ function segmentsOverlap(
   return a.startSec < b.endSec && b.startSec < a.endSec;
 }
 
+/** True when a positive gap between adjacent segments contains verified show content that must not be bridged. */
+function gapCrossesProtectedShow(
+  prevEndSec: number,
+  nextStartSec: number,
+  protectedShowRuns: readonly SmartSkipShowRun[] | undefined
+): boolean {
+  if (!protectedShowRuns || protectedShowRuns.length === 0 || nextStartSec <= prevEndSec) return false;
+  return protectedShowRuns.some((run) => run.startSec < nextStartSec && run.endSec > prevEndSec);
+}
+
 function normalizePossibleSegments(
   possibleAiSegments: SmartSkipRawSegment[] | undefined,
-  durationSec: number
+  durationSec: number,
+  protectedShowRuns?: readonly SmartSkipShowRun[],
+  mergeGapSec = AD_MERGE_GAP_SEC
 ): SmartSkipSegment[] {
   if (!Array.isArray(possibleAiSegments) || possibleAiSegments.length === 0) return [];
   const candidates: SmartSkipSegment[] = [];
@@ -386,7 +405,11 @@ function normalizePossibleSegments(
   const merged: SmartSkipSegment[] = [];
   for (const seg of candidates) {
     const prev = merged[merged.length - 1];
-    if (!prev || seg.startSec > prev.endSec + AD_MERGE_GAP_SEC) {
+    if (
+      !prev ||
+      seg.startSec > prev.endSec + mergeGapSec ||
+      gapCrossesProtectedShow(prev.endSec, seg.startSec, protectedShowRuns)
+    ) {
       merged.push({ ...seg });
       continue;
     }
@@ -463,10 +486,18 @@ export function resolveEpisodeAdSegments(params: {
   durationSec: number;
   /** Where an open last sponsor chapter ends; defaults to `durationSec`. */
   chapterEndSec?: number;
+  /** Maximum segments kept per bucket (`autoSkip` and `possible`); defaults to `MAX_SEGMENTS` (12). */
+  maxSegments?: number;
+  /** Verified continuous show spans that adjacent-ad merges must never bridge across. */
+  protectedShowRuns?: readonly SmartSkipShowRun[];
+  /** Adjacent-segment join tolerance (defaults to `AD_MERGE_GAP_SEC = 2`; aligned files pass `0` to preserve positive editorial gaps). */
+  mergeGapSec?: number;
 }): ResolvedEpisodeAdSegments {
-  const { aiSegments, possibleAiSegments, chapters, transcript, durationSec } = params;
+  const { aiSegments, possibleAiSegments, chapters, transcript, durationSec, protectedShowRuns } = params;
+  const maxSegments = params.maxSegments ?? MAX_SEGMENTS;
+  const mergeGapSec = params.mergeGapSec ?? AD_MERGE_GAP_SEC;
   const chapterEndSec = params.chapterEndSec ?? durationSec;
-  const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec);
+  const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec, protectedShowRuns, mergeGapSec);
   const candidates: SmartSkipSegment[] = [];
 
   if (Array.isArray(aiSegments)) {
@@ -514,15 +545,16 @@ export function resolveEpisodeAdSegments(params: {
       const prev = merged[merged.length - 1];
       if (
         !prev ||
-        seg.startSec > prev.endSec + AD_MERGE_GAP_SEC ||
-        splitsAutoSkipRange(prev, seg)
+        seg.startSec > prev.endSec + mergeGapSec ||
+        splitsAutoSkipRange(prev, seg) ||
+        gapCrossesProtectedShow(prev.endSec, seg.startSec, protectedShowRuns)
       ) {
         merged.push({ ...seg });
         continue;
       }
       mergeOverlappingSegment(prev, seg);
     }
-    autoSkip = merged.slice(0, MAX_SEGMENTS);
+    autoSkip = merged.slice(0, maxSegments);
   }
 
   if (rawPossible.length === 0) {
@@ -537,7 +569,7 @@ export function resolveEpisodeAdSegments(params: {
 
   return {
     autoSkip,
-    possible: possible.slice(0, MAX_SEGMENTS),
+    possible: possible.slice(0, maxSegments),
   };
 }
 
@@ -680,6 +712,65 @@ export function resolveExactAudioHash(params: {
 /** The aligned maps' key: an episode and its file's content (two episodes may share one file). */
 export const alignedFileKey = (episodeKey: string, contentHash: string) => `${episodeKey}|${contentHash}`;
 
+function hasEpisodePrefix(map: Readonly<Record<string, unknown>> | undefined, prefix: string): boolean {
+  if (!map) return false;
+  for (const key in map) {
+    if (Object.prototype.hasOwnProperty.call(map, key) && key.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type DownloadDaiState = 'known' | 'pending' | 'divergent';
+
+/**
+ * Classifies a playing download's DAI alignment state (Round 1 Astra F4; Round 2 Astra F6, F7, Carbon F1):
+ * - `'known'`: streaming, or local download with loaded alignment rows and no conflicting/divergent verdict.
+ * - `'pending'`: local download whose alignment rows have not loaded yet (`alignmentsLoaded === false`)
+ *   OR whose `contentHash` is unresolved while ANY persisted alignment row (aligned or divergent)
+ *   exists for `episodeKey`. Blocks server-derived fallback times, transcript auto-skips, sampled-hash
+ *   exact matches, and feed sponsor chapters, without demoting file-exact embedded chapters.
+ * - `'divergent'`: local download proven by alignment to be a different cut than the server's.
+ */
+export function resolveDownloadDaiState(params: {
+  episodeKey: string;
+  contentHash?: string;
+  playingLocalFile: boolean;
+  divergentFiles: Readonly<Record<string, true>>;
+  alignedAdSegmentsByFile?: Readonly<Record<string, unknown>>;
+  alignedVersionByFile?: Readonly<Record<string, number>>;
+  alignmentsLoaded?: boolean;
+}): DownloadDaiState {
+  if (!params.playingLocalFile) return 'known';
+  if (params.alignmentsLoaded === false) return 'pending';
+  if (params.contentHash) {
+    return params.divergentFiles[alignedFileKey(params.episodeKey, params.contentHash)] ? 'divergent' : 'known';
+  }
+  const prefix = `${params.episodeKey}|`;
+  return hasEpisodePrefix(params.divergentFiles, prefix) ||
+    hasEpisodePrefix(params.alignedAdSegmentsByFile, prefix) ||
+    hasEpisodePrefix(params.alignedVersionByFile, prefix)
+    ? 'pending'
+    : 'known';
+}
+
+/**
+ * Whether a playing download must withhold server-derived fallback and sampled-hash auto-skips
+ * (`resolveDownloadDaiState(params) !== 'known'`).
+ */
+export function isPlayingDownloadDivergent(params: {
+  episodeKey: string;
+  contentHash?: string;
+  playingLocalFile: boolean;
+  divergentFiles: Readonly<Record<string, true>>;
+  alignedAdSegmentsByFile?: Readonly<Record<string, unknown>>;
+  alignedVersionByFile?: Readonly<Record<string, number>>;
+  alignmentsLoaded?: boolean;
+}): boolean {
+  return resolveDownloadDaiState(params) !== 'known';
+}
+
 /** A download's content hash, as found for the download made at `downloadedAt`. */
 export interface DownloadContentHash {
   contentHash: string;
@@ -706,23 +797,33 @@ export function resolveAlignedContentHash(params: {
  * and a chapter never auto-skips over show the alignment placed (review round 2, Carbon F1, Astra
  * F7). A chapter the alignment's spans touch is dropped: joined to the alignment's button it would
  * widen it, and past an auto-skip it would offer a button over the show the skip lands on (final
- * check, Carbon F4).
+ * check, Carbon F4). When v2 full-track alignment supplies `verifiedShowRuns`, any chapter falling
+ * on verified show audio is suppressed too (Revision 2 / F14).
  */
 export function resolveAlignedAdSegments(params: {
   adSegments: SmartSkipRawSegment[];
   possibleAdSegments?: SmartSkipRawSegment[];
+  verifiedShowRuns?: readonly SmartSkipShowRun[];
   chapters?: Chapter[];
   durationSec: number;
   chapterEndSec?: number;
 }): ResolvedEpisodeAdSegments {
   const aligned = [...params.adSegments, ...(params.possibleAdSegments ?? [])];
+  const verifiedShowRuns = params.verifiedShowRuns;
   const chapters = chapterButtons(params.chapters, params.chapterEndSec ?? params.durationSec).filter(
-    (chapter) => !aligned.some((span) => wouldJoin(chapter, span))
+    (chapter) =>
+      !aligned.some((span) => wouldJoin(chapter, span)) &&
+      !(verifiedShowRuns && verifiedShowRuns.some((run) => segmentsOverlap(chapter, run)))
   );
   return resolveEpisodeAdSegments({
     aiSegments: params.adSegments.length > 0 ? params.adSegments : undefined,
     possibleAiSegments: [...(params.possibleAdSegments ?? []), ...chapters],
     durationSec: params.durationSec,
+    maxSegments: MAX_ALIGNED_SEGMENTS,
+    protectedShowRuns: verifiedShowRuns,
+    // Aligned outputs are already finalized at 0.1 s precision; never bridge positive gaps
+    // (such as short editorial speech between two matched spots; Round 2, Astra F4).
+    mergeGapSec: 0,
   });
 }
 
@@ -812,6 +913,24 @@ export interface EpisodeFallbackAdInput {
    * alternate video): their sponsor chapters offer the Skip Ad button only.
    */
   chaptersButtonsOnly?: boolean;
+  /**
+   * True only when `chapters` are embedded ID3 chapters verified against the exact playing file
+   * (`chapterSkipRule === 'auto'` on embedded chapters, ADR-050). Those timestamps belong to the
+   * playing file itself, so pending/unknown DAI alignment state must not demote them.
+   */
+  chaptersExactToFile?: boolean;
+  /**
+   * True when audio alignment proved the downloaded file is a different cut than the server's:
+   * vetoes same-length auto-skip fallback and keeps feed chapters as buttons only (Revision 2 / F14).
+   */
+  divergent?: boolean;
+  /**
+   * True when DAI alignment state is still unknown or pending (cold start before alignment rows
+   * hydrate, failed v2 query, or unresolved `contentHash` with a persisted row): blocks
+   * server-derived fallback times, transcript auto-skips, and feed sponsor chapters without
+   * demoting file-exact embedded chapters.
+   */
+  daiStatePending?: boolean;
   transcript?: SmartSkipTranscriptCue[];
 }
 
@@ -864,16 +983,25 @@ export function resolveFallbackEpisodeAdSegments(
 ): ResolvedEpisodeAdSegments {
   const out: FallbackSplit = { autoAi: [], manualPossible: [] };
   const { playingDurationSec } = params;
-  const cachedMatches = doesEpisodeAdDurationMatch(playingDurationSec, params.cachedDurationSec);
+  const divergent = params.divergent === true;
+  const blockServerFallback = divergent || params.daiStatePending === true;
+  const cachedMatches = !blockServerFallback && doesEpisodeAdDurationMatch(playingDurationSec, params.cachedDurationSec);
   splitByLengthMatch(params.cachedAdSegments, params.cachedPossibleAdSegments, cachedMatches, out);
-  const noteMatches = doesEpisodeAdDurationMatch(playingDurationSec, params.noteDurationSec);
+  const noteMatches = !blockServerFallback && doesEpisodeAdDurationMatch(playingDurationSec, params.noteDurationSec);
   splitByLengthMatch(params.noteAdSegments, params.notePossibleAdSegments, noteMatches, out);
   // Transcript cues share the note's cut: scanned for auto-skip only on its length.
   if (!noteMatches) out.manualPossible.push(...transcriptReadsForButton(params));
-  // A file known to be another cut (a DAI variant): its sponsor chapters are buttons only (review
-  // round 2, Carbon F1).
-  const otherCut = isOtherCut(playingDurationSec, params.cachedDurationSec) || isOtherCut(playingDurationSec, params.noteDurationSec);
-  const chaptersManual = otherCut || params.chaptersButtonsOnly === true;
+  // A file known to be another cut (a DAI variant, or proven divergent by alignment), or a download
+  // whose DAI state is still pending/unknown: feed sponsor chapters are buttons only (review round 2,
+  // Carbon F1; Revision 2 / F14; Astra F7). Embedded chapters verified against the exact file playing
+  // (`chaptersExactToFile`) stay on their own file's timeline and keep auto-skipping (ADR-050).
+  const otherCut =
+    divergent ||
+    isOtherCut(playingDurationSec, params.cachedDurationSec) ||
+    isOtherCut(playingDurationSec, params.noteDurationSec);
+  const chaptersManual =
+    params.chaptersButtonsOnly === true ||
+    (!params.chaptersExactToFile && (otherCut || params.daiStatePending === true));
   if (chaptersManual) out.manualPossible.push(...chapterButtons(params.chapters, params.chapterEndSec ?? params.clampDurationSec));
 
   return resolveEpisodeAdSegments({

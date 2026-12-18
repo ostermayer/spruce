@@ -134,12 +134,20 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 11);
+    assert.equal(NOTES_SCHEMA_VERSION, 12);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
     const adCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
     assert.ok(adCols.includes('duration_sec'));
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
-    assert.deepEqual(tables.sort(), ['ad_timestamps_cache', 'credit_topups', 'dai_alignments', 'episode_notes', 'notes_kv', 'personal_notes']);
+    assert.deepEqual(tables.sort(), [
+      'ad_timestamps_cache',
+      'credit_topups',
+      'dai_alignments',
+      'dai_track_alignments',
+      'episode_notes',
+      'notes_kv',
+      'personal_notes',
+    ]);
   });
 
   for (const version of [1, 2, 3, 4, 5]) {
@@ -261,6 +269,39 @@ describe('Notes database: schema and migrations', () => {
     const loaded = await selectAllPersonalNotes(db);
     assert.equal(loaded.length, 1);
     assert.equal(loaded[0].isPrivateFeed, true);
+  });
+
+  it('schema step 12 adds dai_track_alignments while preserving existing schema-11 dai_alignments rows', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    raw.exec(`
+      INSERT INTO dai_alignments (episode_key, content_hash, anchors_id, version, status, coverage, ad_segments_json, possible_ad_segments_json, attempts, updated_at)
+      VALUES ('${KEY(1)}', '${KEY(2)}', 'anchors-v1', 1, 'aligned', 0.92, '[{"startSec":0,"endSec":30}]', '[]', 1, 1700000000000);
+      DROP TABLE dai_track_alignments;
+      PRAGMA user_version = 11;
+    `);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), 12);
+    const v1Rows = raw.prepare('SELECT episode_key, anchors_id, status FROM dai_alignments').all() as {
+      episode_key: string;
+      anchors_id: string;
+      status: string;
+    }[];
+    assert.deepEqual(
+      v1Rows.map((r) => ({ ...r })),
+      [{ episode_key: KEY(1), anchors_id: 'anchors-v1', status: 'aligned' }]
+    );
+    const v2Cols = (raw.prepare('PRAGMA table_info(dai_track_alignments)').all() as { name: string }[]).map((c) => c.name);
+    assert.ok(v2Cols.includes('track_sha256'));
+    assert.ok(v2Cols.includes('timeline_digest'));
+    assert.ok(v2Cols.includes('ad_library_sha256'));
+    assert.ok(v2Cols.includes('show_runs_json'));
+    // Idempotent if version 11 runs again after the table already exists.
+    raw.exec('PRAGMA user_version = 11;');
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), 12);
+    assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM dai_alignments').get() as { n: number }).n, 1);
   });
 
   it('a current database is left as it is', async () => {

@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 11;
+export const NOTES_SCHEMA_VERSION = 12;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -134,6 +134,31 @@ const DAI_ALIGNMENTS_TABLE_SQL = `
   );
 `;
 
+/**
+ * Full-track DAI alignment verdicts (Revision 2 / ADR-051), kept apart from ADR-049 v1 rows so
+ * existing v1 results reload intact and a failed v2 attempt can never overwrite a working v1 row.
+ */
+const DAI_TRACK_ALIGNMENTS_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS dai_track_alignments (
+    episode_key TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    track_sha256 TEXT NOT NULL,
+    timeline_digest TEXT NOT NULL,
+    ad_library_sha256 TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL,
+    tier TEXT NOT NULL DEFAULT 'A',
+    status TEXT NOT NULL,
+    reason TEXT,
+    coverage REAL NOT NULL DEFAULT 0,
+    ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
+    show_runs_json TEXT NOT NULL DEFAULT '[]',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (episode_key, content_hash)
+  );
+`;
+
 const setVersionSql = (version: number) => `PRAGMA user_version = ${version};`;
 
 /** Every table at the current schema; a table already there keeps its shape. */
@@ -144,7 +169,8 @@ async function createNotesTables(db: NotesDatabase): Promise<void> {
       AD_TIMESTAMPS_CACHE_TABLE_SQL +
       PERSONAL_NOTES_TABLE_SQL +
       CREDIT_TOPUPS_TABLE_SQL +
-      DAI_ALIGNMENTS_TABLE_SQL
+      DAI_ALIGNMENTS_TABLE_SQL +
+      DAI_TRACK_ALIGNMENTS_TABLE_SQL
   );
 }
 
@@ -218,6 +244,8 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
   // A test build's schema 10 keyed alignments by the sampled audio hash: that table is dropped and
   // made anew (its rows are only a cache: each file aligns again; review round 2, Astra F15).
   { version: 11, migrate: rebuildSampledHashAlignments },
+  // Full-track DAI alignments (v2) stored beside v1 so failed v2 runs never erase valid v1 rows.
+  { version: 12, migrate: (db) => db.execAsync(DAI_TRACK_ALIGNMENTS_TABLE_SQL) },
 ];
 
 async function rebuildSampledHashAlignments(db: NotesDatabase): Promise<void> {

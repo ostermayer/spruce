@@ -4,6 +4,9 @@ import {
   doesEpisodeAdDurationMatch,
   EPISODE_AD_DURATION_TOLERANCE_SEC,
   findSmartSkipTarget,
+  isPlayingDownloadDivergent,
+  resolveAlignedAdSegments,
+  resolveDownloadDaiState,
   resolveEpisodeAdSegments,
   resolveFallbackEpisodeAdSegments,
   SmartSkipTranscriptCue,
@@ -448,5 +451,271 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
     assert.deepEqual(bounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3600]]);
     const unbounded = await lookupAdTimestampsApi({ episodeKey: SAMPLE_EPISODE_KEY, fetchImpl: answer() });
     assert.deepEqual(unbounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3700]]);
+  });
+
+  it('vetoes same-length auto-skip fallback and sponsor chapters when audio alignment marks a file divergent (F14)', () => {
+    const transcript: SmartSkipTranscriptCue[] = [
+      { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
+      { startSec: 212, endSec: 235, text: 'Use promo code SPRUCE for 20% off your first month.' },
+      { startSec: 246, endSec: 254, text: 'And now back to the show!' },
+    ];
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3600,
+      clampDurationSec: 3600,
+      cachedAdSegments: [{ startSec: 600, endSec: 660, sponsor: 'CachedCo', confidence: 0.95 }],
+      cachedDurationSec: 3600,
+      noteAdSegments: [{ startSec: 1200, endSec: 1260, sponsor: 'NoteCo', confidence: 0.94 }],
+      noteDurationSec: 3600,
+      chapters: [
+        { id: 'c1', startMs: 0, title: 'Intro' },
+        { id: 'c2', startMs: 2_000_000, title: 'Sponsor: ChapterCo' },
+        { id: 'c3', startMs: 2_060_000, title: 'Back' },
+      ],
+      divergent: true,
+    });
+    assert.deepEqual(resolved.autoSkip, [], 'divergent file never auto-skips on same-length match');
+    assert.deepEqual(
+      resolved.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [
+        [600, 660, 'ai'],
+        [1200, 1260, 'ai'],
+        [2000, 2060, 'chapter'],
+      ]
+    );
+
+    const transcriptOnly = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1800,
+      clampDurationSec: 1800,
+      noteDurationSec: 1800,
+      transcript,
+      divergent: true,
+    });
+    assert.deepEqual(transcriptOnly.autoSkip, [], 'divergent file never auto-skips transcript scan either');
+    assert.deepEqual(
+      transcriptOnly.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [[200, 246, 'transcript']]
+    );
+  });
+
+  it('suppresses feed chapters over verified v2 show runs, keeps >12 aligned breaks, and never merges across verified show (F14)', () => {
+    const adSegments = Array.from({ length: 15 }, (_, i) => ({
+      startSec: 100 + i * 200,
+      endSec: 130 + i * 200,
+      confidence: 0.95,
+      source: 'ai' as const,
+    }));
+    const verifiedShowRuns = [
+      { startSec: 0, endSec: 100 },
+      { startSec: 130, endSec: 300 },
+      { startSec: 330, endSec: 3600 },
+    ];
+    const resolved = resolveAlignedAdSegments({
+      adSegments,
+      verifiedShowRuns,
+      chapters: [
+        { id: 'c1', startMs: 0, title: 'Intro' },
+        // Falls inside verified show run [130..300] -> must be suppressed.
+        { id: 'c2', startMs: 180_000, title: 'Sponsor: StaleChapter' },
+        { id: 'c3', startMs: 240_000, title: 'Main' },
+        // Outside verified show runs (past 3600) -> still offered as button.
+        { id: 'c4', startMs: 3_620_000, title: 'Sponsor: PostRoll' },
+        { id: 'c5', startMs: 3_680_000, title: 'Outro' },
+      ],
+      durationSec: 3700,
+    });
+    assert.equal(resolved.autoSkip.length, 15, 'aligned breaks are not truncated at 12');
+    assert.deepEqual(
+      resolved.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [[3620, 3680, 'chapter']]
+    );
+
+    // Adjacent aligned segments separated by a 0.3 s verified show span are NOT merged across show.
+    const unmerged = resolveAlignedAdSegments({
+      adSegments: [
+        { startSec: 100, endSec: 130, confidence: 0.95, source: 'ai' },
+        { startSec: 130.3, endSec: 160, confidence: 0.95, source: 'ai' },
+      ],
+      verifiedShowRuns: [{ startSec: 130, endSec: 130.3 }],
+      durationSec: 500,
+    });
+    assert.deepEqual(
+      unmerged.autoSkip.map((s) => [s.startSec, s.endSec]),
+      [
+        [100, 130],
+        [130.3, 160],
+      ]
+    );
+  });
+
+  it('Round 1 Astra F4: cold-startup download with unresolved contentHash stays protected when a persisted divergent verdict exists for its episode', () => {
+    const divergentFiles: Record<string, true> = {
+      [`${SAMPLE_EPISODE_KEY}|${'1'.repeat(64)}`]: true,
+    };
+    // Cold startup: playing local download before async contentHash resolves -> fail closed as divergent!
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: true,
+        divergentFiles,
+      }),
+      true
+    );
+    // Streaming does not inherit a downloaded file's divergent verdict.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: false,
+        divergentFiles,
+      }),
+      false
+    );
+    // Once contentHash resolves to the divergent file -> true; to a newly downloaded different file -> false.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '1'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles,
+      }),
+      true
+    );
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '2'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles,
+      }),
+      false
+    );
+  });
+
+  it('Round 2 Astra F4 / F6 / F7 / Carbon F1: aligned mergeGapSec=0, pending-hash aligned protection, and cold-start hydration fail-closed', () => {
+    // Astra F4: resolveAlignedAdSegments never merges adjacent segments separated by a 0.8 s gap even without verifiedShowRuns.
+    const unmerged = resolveAlignedAdSegments({
+      adSegments: [
+        { startSec: 100, endSec: 130, confidence: 0.95, source: 'ai' },
+        { startSec: 130.8, endSec: 160, confidence: 0.95, source: 'ai' },
+      ],
+      durationSec: 500,
+    });
+    assert.deepEqual(
+      unmerged.autoSkip.map((s) => [s.startSec, s.endSec]),
+      [
+        [100, 130],
+        [130.8, 160],
+      ]
+    );
+
+    // Astra F6 / Carbon F1: pending contentHash with an ALIGNED row for this episode fails closed (blocks fallback & sampled-hash auto-skip).
+    const alignedKey = `${SAMPLE_EPISODE_KEY}|${'3'.repeat(64)}`;
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignedAdSegmentsByFile: { [alignedKey]: [] },
+        alignmentsLoaded: true,
+      }),
+      true
+    );
+    // Once contentHash resolves to another file (no divergent row), it is no longer blocked.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '4'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignedAdSegmentsByFile: { [alignedKey]: [] },
+        alignmentsLoaded: true,
+      }),
+      false
+    );
+
+    // Astra F7: before v2 alignments hydrate (`alignmentsLoaded: false`), local downloads fail closed while streams stay unaffected.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '4'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignmentsLoaded: false,
+      }),
+      true
+    );
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: false,
+        divergentFiles: {},
+        alignmentsLoaded: false,
+      }),
+      false
+    );
+
+    // Separate pending/unknown DAI state from proven divergent: file-exact embedded chapters keep
+    // auto-skipping while server fallback times, transcript scans, and feed sponsor chapters stay blocked.
+    assert.equal(
+      resolveDownloadDaiState({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignmentsLoaded: false,
+      }),
+      'pending'
+    );
+    assert.equal(
+      resolveDownloadDaiState({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '5'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles: { [`${SAMPLE_EPISODE_KEY}|${'5'.repeat(64)}`]: true },
+        alignmentsLoaded: true,
+      }),
+      'divergent'
+    );
+    const pendingWithEmbedded = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3600,
+      clampDurationSec: 3600,
+      cachedAdSegments: [{ startSec: 600, endSec: 660, sponsor: 'ServerCo', confidence: 0.95 }],
+      cachedDurationSec: 3600,
+      chapters: [
+        { id: 'id3:ad', startMs: 120_000, title: 'Sponsor: EmbeddedCo' },
+        { id: 'id3:show', startMs: 165_000, title: 'Main Topic' },
+      ],
+      chaptersExactToFile: true,
+      daiStatePending: true,
+    });
+    assert.deepEqual(
+      pendingWithEmbedded.autoSkip.map((s) => [s.source, s.startSec, s.endSec]),
+      [['chapter', 120, 165]],
+      'embedded chapter on its own file still auto-skips when DAI state is pending'
+    );
+    assert.deepEqual(
+      pendingWithEmbedded.possible.map((s) => [s.source, s.startSec, s.endSec]),
+      [['ai', 600, 660]],
+      'server fallback times stay button-only while DAI state is pending'
+    );
+
+    const pendingWithFeedChapter = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3600,
+      clampDurationSec: 3600,
+      chapters: [
+        { id: 'feed:ad', startMs: 120_000, title: 'Sponsor: FeedCo' },
+        { id: 'feed:show', startMs: 165_000, title: 'Main Topic' },
+      ],
+      chaptersExactToFile: false,
+      daiStatePending: true,
+    });
+    assert.deepEqual(pendingWithFeedChapter.autoSkip, [], 'feed chapter must not auto-skip while DAI state is pending (Astra F7)');
+    assert.deepEqual(
+      pendingWithFeedChapter.possible.map((s) => [s.source, s.startSec, s.endSec]),
+      [['chapter', 120, 165]]
+    );
   });
 });

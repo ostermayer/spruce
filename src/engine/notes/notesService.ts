@@ -139,7 +139,8 @@ import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
 import { createDaiAlignStore } from './daiAlignStore';
-import { DaiAlignmentRecord, withAlignedRecords } from './daiAlignmentRows';
+import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
+import { AnyDaiAlignmentRecord, DaiShowRunSpan, withAlignedRecords } from './daiAlignmentRows';
 import type { DownloadContentHash } from '../playback/smartSkip';
 import { isArchivePlaybackEpisode } from './archivePlayback';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
@@ -1132,8 +1133,18 @@ export interface PineNotesStoreState {
    */
   alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
   alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
-  /** Downloads (`alignedFileKey`) found to be another cut: no sampled-hash exact match answers for them. */
+  /** Downloads (`alignedFileKey`) found to be another cut: no sampled-hash exact match or same-length fallback auto-skip answers for them. */
   divergentFiles: Record<string, true>;
+  /** Verified continuous show runs from v2 full-track alignment (suppresses feed chapter buttons over verified show). */
+  alignedShowRunsByFile: Record<string, DaiShowRunSpan[]>;
+  /** Highest settled alignment version applied for each file key (1 or 2). */
+  alignedVersionByFile: Record<string, number>;
+  /**
+   * True only after startup SQLite hydration of settled DAI alignment rows (`dai_alignments` and
+   * `dai_track_alignments`) succeeded. While false (pre-hydration or after a transient v2 query
+   * error), local downloads fail closed against fallback auto-skip (Round 2, Astra F7).
+   */
+  daiAlignmentsLoaded: boolean;
   /** `episodeId -> content hash` of its downloaded file, found again at each play and download. */
   episodeContentHashById: Record<string, DownloadContentHash>;
   /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
@@ -1284,6 +1295,9 @@ export interface PineNotesStoreState {
   pauseAdTimesPolling: () => void;
   /** The app is back: polls again every pending job someone is about to hear. */
   resumeAdTimesPolling: () => void;
+
+  /** Retries loading settled DAI alignment rows if startup hydration failed (Round 2, Astra F7). */
+  retryLoadDaiAlignments: () => Promise<void>;
 
   /**
    * Explicit user action to generate/fetch notes for an episode immediately.
@@ -1563,22 +1577,40 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   // DAI alignment (ADR-049): an episode final's anchors meet the downloaded file a lookup hashed.
   const daiAlign = createDaiAlignStore(get, (patch) => set(patch));
   const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor, daiAlign.onEpisodeFinal);
+  let daiAlignmentsRetryInFlight: Promise<void> | null = null;
+  let daiAlignmentsRetryAfterMs = 0;
 
   /**
    * A ready note's ad times, kept for its episode with the length the server measured on its cut.
    * Its episode's lookups are no longer misses, ad-free or not: the server now has its final (with
-   * anchors for a downloaded file, review Carbon F8). Every way a note becomes ready comes here.
+   * anchors / full track for a downloaded file, review Carbon F8, Revision 2 F15). Every way a
+   * note becomes ready comes here.
    */
   const putNoteAdTimes = async (saved: EpisodeNote): Promise<void> => {
     clearAdLookupMisses(saved.episodeKey);
-    if (!saved.adSegments?.length && !saved.possibleAdSegments?.length) return;
-    await adTimes.put({
-      episodeKey: saved.episodeKey,
-      adSegments: saved.adSegments ?? [],
-      possibleAdSegments: saved.possibleAdSegments ?? [],
-      durationSec: saved.measuredDurationSec,
-      partial: false,
-    });
+    if (saved.adSegments?.length || saved.possibleAdSegments?.length) {
+      await adTimes.put({
+        episodeKey: saved.episodeKey,
+        adSegments: saved.adSegments ?? [],
+        possibleAdSegments: saved.possibleAdSegments ?? [],
+        durationSec: saved.measuredDurationSec,
+        partial: false,
+      });
+    }
+    if (!isPrivateSourceForSharing(saved)) {
+      const { episode } = findLibraryEpisodeForNote(saved);
+      if (episode && episode.downloadStatus === 'downloaded' && episode.localFileUri) {
+        const adEp = adTimesEpisodeFor(episode.id);
+        if (adEp && adEp.smartSkipMode !== 'off') {
+          void daiAlign.noteLocalFile({
+            episodeKey: saved.episodeKey,
+            episodeId: episode.id,
+            localFilePath: episode.localFileUri,
+          });
+          adTimes.service.fetchAnchorsOnce(saved.episodeKey);
+        }
+      }
+    }
   };
 
   /**
@@ -1902,6 +1934,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     alignedAdSegmentsByFile: {},
     alignedPossibleAdSegmentsByFile: {},
     divergentFiles: {},
+    alignedShowRunsByFile: {},
+    alignedVersionByFile: {},
+    daiAlignmentsLoaded: false,
     episodeContentHashById: {},
     adSegmentsByKey: {},
     possibleAdSegmentsByKey: {},
@@ -1956,8 +1991,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               durationSecByEpisodeKey: {} as Record<string, number>,
             })),
             // Kept alignments of downloaded files, before the store counts as ready (no
-            // alignment runs at launch): a play right after launch finds them.
-            NotesStorage.loadSettledDaiAlignments().catch(() => [] as DaiAlignmentRecord[]),
+            // alignment runs at launch): a play right after launch finds them. Track load
+            // failure explicitly so a failed v2 query never authorizes unsafe fallback skips (Astra F7).
+            NotesStorage.loadSettledDaiAlignments().then(
+              (records) => ({ ok: true as const, records }),
+              () => ({ ok: false as const, records: [] as AnyDaiAlignmentRecord[] })
+            ),
           ]);
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
           const archivedCache = itemsForWallet(storedArchive, wallet.creditKey);
@@ -1993,7 +2032,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             adSegmentsByKey: cachedSplit.byEpisodeKey,
             possibleAdSegmentsByKey: cachedSplit.possibleByEpisodeKey,
             adDurationSecByKey: cachedSplit.durationSecByEpisodeKey,
-            ...withAlignedRecords(get(), alignedRecords),
+            ...withAlignedRecords(get(), alignedRecords.records),
+            daiAlignmentsLoaded: alignedRecords.ok,
             wallet,
             preferences,
             archivePreferences,
@@ -2635,6 +2675,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           audioHash: resolvedAudioHash,
           episodeKey,
           includeAnchors: hashedFile,
+          ...(hashedFile && DAI_TRACK_V2_ENABLED ? { includeTrack: true } : {}),
+          ...(hashedFile && DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {}),
         });
         const taken = await takeLookupAnswer(res, {
           episodeKey,
@@ -2674,6 +2716,29 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     refreshAdTimesAudience() {
       adTimes.service.refresh();
+    },
+
+    async retryLoadDaiAlignments() {
+      if (get().daiAlignmentsLoaded) return;
+      if (daiAlignmentsRetryInFlight) return daiAlignmentsRetryInFlight;
+      if (Date.now() < daiAlignmentsRetryAfterMs) return;
+      const run = (async () => {
+        try {
+          const records = await NotesStorage.loadSettledDaiAlignments();
+          set({
+            ...withAlignedRecords(get(), records),
+            daiAlignmentsLoaded: true,
+          });
+          daiAlignmentsRetryAfterMs = 0;
+        } catch {
+          // Back off 5 s while keeping `daiAlignmentsLoaded` false so downloads stay fail-closed.
+          daiAlignmentsRetryAfterMs = Date.now() + 5_000;
+        } finally {
+          daiAlignmentsRetryInFlight = null;
+        }
+      })();
+      daiAlignmentsRetryInFlight = run;
+      return run;
     },
 
     async onEpisodeDownloaded(input, options) {
@@ -2734,6 +2799,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               audioHash: resolvedAudioHash,
               episodeKey,
               includeAnchors: hashedFile,
+              ...(hashedFile && DAI_TRACK_V2_ENABLED ? { includeTrack: true } : {}),
+              ...(hashedFile && DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {}),
             });
             ({ hit, adSegments } = await takeLookupAnswer(lookup, {
               episodeKey,

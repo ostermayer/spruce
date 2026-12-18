@@ -1,0 +1,709 @@
+/**
+ * Serial low-priority v2 full-track DAI alignment worker (Revision 2 / ADR-051).
+ *
+ * Pure over injected dependencies (storage, decoder, binary track fetch/cache, clock, policy
+ * checks, optional shared native lock) so Node tests run every path deterministically.
+ *
+ * Key guarantees:
+ *  - Never overwrites a working v1 `dai_alignments` row: v2 writes exclusively to
+ *    `dai_track_alignments`, and failed runs never publish partial verdicts.
+ *  - Re-checks Smart Skip enabled, public feed, local file, app state, and network/Wi-Fi policy
+ *    before EVERY binary fetch and before decoding.
+ *  - Deletes the cached binary track after a durable v2 save (or terminal invalidation).
+ *  - Monitors native decode speed and aborts early on slow codecs (e.g. Android AAC) so the
+ *    caller can fall back cleanly to v1 anchors.
+ *  - Re-checks if a newer edition arrived while a job was actively running.
+ */
+
+import { alignDaiTrack, InsertionEvidenceInput, TrackResult } from '../playback/daiTrack';
+import {
+  canonicalTimelineDigest,
+  DaiAdLibraryDescriptor,
+  DaiTrackDescriptor,
+  DecodedDaiTrack,
+} from '../playback/daiTrackFormat';
+import { ReferenceTrack, Span, TrackAnchorScanner } from '../playback/daiTrackReader';
+import { DaiAlignStop, DaiFailReason, DecodedWindow } from '../playback/daiSearch';
+import { DAI_MAX_ATTEMPTS, DaiLocalFile } from './daiAlignService';
+import {
+  DAI_TRACK_ALIGN_VERSION,
+  DaiShowRunSpan,
+  DaiTrackAlignmentRecord,
+  DaiTrackTier,
+} from './daiAlignmentRows';
+import { DaiTrackFetchOutcome } from './daiTrackClient';
+import { NoteAdSegment } from './notesModel';
+
+/** Server ad timeline & full-track descriptor for one episode edition. */
+export interface DaiTrackEdition {
+  episodeKey: string;
+  daiTrack: DaiTrackDescriptor;
+  adLibrary?: DaiAdLibraryDescriptor;
+  serverAds: {
+    adSegments: NoteAdSegment[];
+    possibleAdSegments: NoteAdSegment[];
+  };
+  serverDurationSec: number;
+}
+
+export type DaiTrackLoadResult =
+  | { status: 'ok'; track: DecodedDaiTrack }
+  | { status: 'unavailable' | 'retryable' | 'invalid' | 'cancelled' | 'deferred'; retryAfterSec?: number };
+
+export type TierBVerifierResult =
+  | {
+      status?: 'ok';
+      adLibrarySha256: string;
+      verify: (input: InsertionEvidenceInput) => Promise<Span[]>;
+    }
+  | {
+      status: 'unavailable' | 'invalid' | 'deferred' | 'cancelled';
+    }
+  | {
+      status: 'retryable';
+      retryAfterSec?: number;
+    };
+
+export interface DaiTrackServiceDeps {
+  now(): number;
+  /** Feature off-switch for Tier A v2 full-track alignment. */
+  enabled(): boolean;
+  /** Feature off-switch for Tier B ad-library verification (default false until gate passes). */
+  tierBEnabled?(): boolean;
+  /** The native decoder is available in this build. */
+  available(): boolean;
+  decode(
+    fileUri: string,
+    startSec: number,
+    durationSec: number,
+    deadlineMs: number,
+    jobId?: string
+  ): Promise<DecodedWindow>;
+  contentHash(fileUri: string): Promise<string | null>;
+  load(episodeKey: string, contentHash: string): Promise<DaiTrackAlignmentRecord | null>;
+  save(record: DaiTrackAlignmentRecord): Promise<void>;
+  apply(record: DaiTrackAlignmentRecord): void;
+  /** Loads (from cache or network) and verifies the `dai-track-v1` binary payload. */
+  loadTrack(params: {
+    episodeKey: string;
+    descriptor: DaiTrackDescriptor;
+    expectedTimelineDigest: string;
+    mayFetchNetwork: () => boolean;
+    shouldStop: () => boolean;
+  }): Promise<DaiTrackLoadResult | DaiTrackFetchOutcome>;
+  /** Deletes any cached binary track after durable v2 persistence or terminal failure. */
+  deleteCachedTrack?(episodeKey: string, sha256: string): Promise<void>;
+  /** Optional Tier B verifier seam; invoked only when `tierBEnabled()` is true and `adLibrary` exists. */
+  createTierBVerifier?(params: {
+    episodeKey: string;
+    adLibrary: DaiAdLibraryDescriptor;
+    mayFetchNetwork: () => boolean;
+    shouldStop: () => boolean;
+  }): Promise<TierBVerifierResult | null>;
+  /** File is still the episode's downloaded file. */
+  isStillLocal(file: DaiLocalFile): boolean;
+  /** Smart Skip is still enabled and the episode's feed is still public (not private/imported). */
+  isEligible(file: DaiLocalFile): boolean;
+  /** App may run background alignment now (foreground or playing in background). */
+  mayRun(): boolean;
+  /** Network policy permits fetching a binary track now (online + respects Wi-Fi preference). */
+  mayFetchNetwork(file: DaiLocalFile): boolean;
+  /** Frees native decoder caches after a job finishes. */
+  releaseDecoder(): void;
+  /** Cancels in-flight native work for one job without disturbing `fileContentHash` or other jobs. */
+  abandonDecode?(jobId?: string): void;
+  /** Optional native Hamming anchor scanner opened once per job and freed in `finally`. */
+  openScanner?(jobId: string, ref: ReferenceTrack, refEligible: Uint8Array): Promise<TrackAnchorScanner | null>;
+  /** Optional exclusive execution wrapper shared with v1 so native decodes never overlap. */
+  runExclusive?<T>(fn: () => Promise<T>): Promise<T>;
+  /** Called when v2 cannot align (disabled, unavailable, deferred, or failed) so v1 may cover the file. */
+  onFallbackToV1?(episodeKey: string): void;
+  /** Cooperative turn yield between probe/edge batches. */
+  yieldTurn?(): Promise<void>;
+  /** Maximum decoded listener audio seconds per run (default 3600 s). */
+  maxDecodedSec?: number;
+  /** Maximum wall-clock ms per run (default 120,000 ms). */
+  maxWallMs?: number;
+  /**
+   * Optional slow-codec early abort threshold (ms of decode wall time per decoded audio second).
+   * Once at least `minRateSampleSec` audio seconds have been decoded, exceeding this rate aborts
+   * v2 with `reason: 'budget'` so slow Android AAC files fall back cleanly to v1.
+   */
+  maxDecodeMsPerAudioSec?: number;
+  minRateSampleSec?: number;
+}
+
+export interface DaiTrackService {
+  noteFile(file: DaiLocalFile): void;
+  noteEdition(edition: DaiTrackEdition): void;
+  idle(): Promise<void>;
+}
+
+const DEFAULT_MAX_DECODED_SEC = 3600;
+const DEFAULT_MAX_WALL_MS = 120_000;
+const DEFAULT_MIN_RATE_SAMPLE_SEC = 32;
+const MAX_REMEMBERED = 64;
+const AUTO_CONFIDENCE = 0.92;
+const BUTTON_CONFIDENCE = 0.6;
+const TENTHS = 10;
+
+function remember<T>(map: Map<string, T>, key: string, value: T): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value as string);
+}
+
+function roundTenth(sec: number): number {
+  return Math.round(sec * TENTHS) / TENTHS;
+}
+
+function editionIdentity(edition: DaiTrackEdition, expectedAdLibSha: string): string {
+  return `${edition.daiTrack.sha256}|${edition.daiTrack.timelineDigest}|${expectedAdLibSha}`;
+}
+
+/** Whether a stored v2 row already settles this file for the current track, timeline, and Tier B library. */
+export function isTrackSettled(
+  record: DaiTrackAlignmentRecord,
+  edition: DaiTrackEdition,
+  expectedAdLibrarySha256 = ''
+): boolean {
+  if (record.version !== DAI_TRACK_ALIGN_VERSION) return false;
+  if (record.trackSha256 !== edition.daiTrack.sha256) return false;
+  if (record.timelineDigest !== edition.daiTrack.timelineDigest) return false;
+  if (record.adLibrarySha256 !== expectedAdLibrarySha256) return false;
+  return !(record.status === 'failed' && record.reason === 'timeout' && record.attempts < DAI_MAX_ATTEMPTS);
+}
+
+function extractShowRuns(result: TrackResult): DaiShowRunSpan[] {
+  if (result.status !== 'aligned') return [];
+  const runs: DaiShowRunSpan[] = [];
+  for (const r of result.runs) {
+    const startSec = roundTenth(r.start.latestSec);
+    const endSec = roundTenth(r.end.earliestSec);
+    if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
+      runs.push({ startSec, endSec });
+    }
+  }
+  // Persist vetoed interior show matches as protected intervals so feed sponsor chapters cannot
+  // restore a Skip Ad button over a replayed show segment, including after restart (Astra F8).
+  for (const g of result.gaps) {
+    if (g.withheld !== 'showMatch') continue;
+    const startSec = roundTenth(g.startSec);
+    const endSec = roundTenth(g.endSec);
+    if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
+      runs.push({ startSec, endSec });
+    }
+  }
+  runs.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  return runs;
+}
+
+function extractAdSegments(result: TrackResult): {
+  adSegments: NoteAdSegment[];
+  possibleAdSegments: NoteAdSegment[];
+} {
+  if (result.status !== 'aligned') return { adSegments: [], possibleAdSegments: [] };
+  const adSegments: NoteAdSegment[] = [];
+  const possibleAdSegments: NoteAdSegment[] = [];
+  for (const gap of result.gaps) {
+    if (gap.action === 'auto') {
+      adSegments.push({
+        startSec: gap.startSec,
+        endSec: gap.endSec,
+        confidence: AUTO_CONFIDENCE,
+        source: 'ai',
+        ...(gap.sponsor ? { sponsor: gap.sponsor } : {}),
+      });
+    } else if (gap.action === 'button') {
+      possibleAdSegments.push({
+        startSec: gap.startSec,
+        endSec: gap.endSec,
+        confidence: BUTTON_CONFIDENCE,
+        source: 'ai',
+      });
+    }
+  }
+  return { adSegments, possibleAdSegments };
+}
+
+function recordOf(params: {
+  file: DaiLocalFile;
+  edition: DaiTrackEdition;
+  adLibrarySha256: string;
+  tier: DaiTrackTier;
+  result: TrackResult;
+  previous: DaiTrackAlignmentRecord | null;
+  now: number;
+}): DaiTrackAlignmentRecord {
+  const { file, edition, adLibrarySha256, tier, result, previous, now } = params;
+  const sameInputs =
+    previous !== null &&
+    previous.trackSha256 === edition.daiTrack.sha256 &&
+    previous.timelineDigest === edition.daiTrack.timelineDigest &&
+    previous.adLibrarySha256 === adLibrarySha256;
+  const attempts = (sameInputs ? previous.attempts : 0) + 1;
+  const { adSegments, possibleAdSegments } = extractAdSegments(result);
+  return {
+    episodeKey: file.episodeKey,
+    contentHash: file.contentHash,
+    trackSha256: edition.daiTrack.sha256,
+    timelineDigest: edition.daiTrack.timelineDigest,
+    adLibrarySha256,
+    version: DAI_TRACK_ALIGN_VERSION,
+    tier,
+    status: result.status,
+    ...(result.status === 'failed' && result.reason ? { reason: result.reason } : {}),
+    coverage: result.status === 'failed' ? 0 : result.coverage,
+    adSegments,
+    possibleAdSegments,
+    showRuns: extractShowRuns(result),
+    attempts,
+    updatedAt: now,
+  };
+}
+
+function adLibKeyFor(adLibrary: DaiAdLibraryDescriptor): string {
+  return `${adLibrary.bucketId}|${adLibrary.sha256}`;
+}
+
+export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackService {
+  const files = new Map<string, DaiLocalFile>();
+  const editions = new Map<string, DaiTrackEdition>();
+  /**
+   * Currently active/applied edition identity per `${episodeKey}|${contentHash}` (Astra F6):
+   * replacing a single current identity instead of an append-only set guarantees returning to an
+   * earlier descriptor (e.g. after a Tier B library is withdrawn) re-runs and replaces it.
+   */
+  const activeIdentityByFile = new Map<string, string>();
+  /** Tracks terminally unavailable (`400`/`404`/`405`/`410`/disabled `503`) or invalid this session. */
+  const unavailableTracks = new Set<string>();
+  /** Per-track cooldown from server `Retry-After` on retryable `503`/`429` responses (Astra F11/GLM F2/DeepSeek F3). */
+  const trackRetryAfterMs = new Map<string, number>();
+  /** Tier B ad libraries terminally unavailable/invalid this session: fall back to Tier A once without looping (Carbon F3/Neon F8). */
+  const unavailableAdLibraries = new Set<string>();
+  /** Per-library cooldown from server `Retry-After` on retryable `503`/`429` responses. */
+  const adLibraryRetryAfterMs = new Map<string, number>();
+  /** Session-only failure tracking for editions that must not overwrite an already-settled SQLite v2 row (GLM F1). */
+  const failedSessionById = new Map<string, { attempts: number; permanent: boolean }>();
+  const queued = new Set<string>();
+  let chain: Promise<void> = Promise.resolve();
+  let jobSeq = 0;
+
+  const expectedAdLibShaFor = (edition: DaiTrackEdition): string => {
+    if (!deps.tierBEnabled?.() || !edition.adLibrary) return '';
+    if (unavailableAdLibraries.has(adLibKeyFor(edition.adLibrary))) return '';
+    return edition.adLibrary.sha256;
+  };
+
+  const exclusive = <T>(fn: () => Promise<T>): Promise<T> =>
+    deps.runExclusive ? deps.runExclusive(fn) : fn();
+
+  const runJob = async (episodeKey: string): Promise<string | null> => {
+    const file = files.get(episodeKey);
+    const edition = editions.get(episodeKey);
+    if (!file || !edition) return null;
+    if (!deps.enabled() || !deps.available()) {
+      deps.onFallbackToV1?.(episodeKey);
+      return null;
+    }
+
+    const fileKey = `${episodeKey}|${file.contentHash}`;
+    const expectedAdLibSha = expectedAdLibShaFor(edition);
+    const targetIdentity = editionIdentity(edition, expectedAdLibSha);
+    const tierAIdentity = editionIdentity(edition, '');
+    const fullTargetKey = `${fileKey}|${targetIdentity}`;
+
+    await executeRunJob(episodeKey, file, edition, fileKey, expectedAdLibSha, targetIdentity, tierAIdentity, fullTargetKey);
+    return fullTargetKey;
+  };
+
+  const executeRunJob = async (
+    episodeKey: string,
+    file: DaiLocalFile,
+    edition: DaiTrackEdition,
+    fileKey: string,
+    expectedAdLibSha: string,
+    targetIdentity: string,
+    tierAIdentity: string,
+    fullTargetKey: string
+  ): Promise<void> => {
+
+    if (activeIdentityByFile.get(fileKey) === targetIdentity) return;
+    if (failedSessionById.get(fullTargetKey)?.permanent) return;
+
+    // Distinguish transient SQLite read errors from missing rows so a read failure can never
+    // bypass settled-row preservation (Round 2, Astra F8).
+    let stored: DaiTrackAlignmentRecord | null;
+    try {
+      stored = await deps.load(episodeKey, file.contentHash);
+    } catch {
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+    if (stored && isTrackSettled(stored, edition, expectedAdLibSha)) {
+      activeIdentityByFile.set(fileKey, targetIdentity);
+      if (stored.status !== 'failed') deps.apply(stored);
+      else deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+
+    const storedSettlesTierA = Boolean(
+      stored && stored.status !== 'failed' && isTrackSettled(stored, edition, '')
+    );
+
+    const trackKey = `${episodeKey}|${edition.daiTrack.sha256}`;
+    if (unavailableTracks.has(trackKey)) {
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+    const retryUntil = trackRetryAfterMs.get(trackKey) ?? 0;
+    if (retryUntil > deps.now()) {
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+
+    const mayGoOn = () => deps.mayRun() && deps.isStillLocal(file) && deps.isEligible(file);
+    if (!mayGoOn()) return;
+
+    // Verify the lookup descriptor's timelineDigest matches the edition's actual server timeline.
+    const expectedTimelineDigest = canonicalTimelineDigest({
+      measuredDurationSec: edition.serverDurationSec,
+      adSegments: edition.serverAds.adSegments,
+      possibleAdSegments: edition.serverAds.possibleAdSegments,
+    });
+    if (expectedTimelineDigest !== edition.daiTrack.timelineDigest) {
+      unavailableTracks.add(trackKey);
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+
+    // Optional Tier B verifier (strictly gated by `tierBEnabled()`). Resolve before decoding when
+    // Tier A is already settled so a deferred/unavailable ad library never causes a redundant
+    // full-track download or decode loop (Carbon F3, Neon F8, DeepSeek F5).
+    let activeTier: DaiTrackTier = 'A';
+    let activeAdLibSha = '';
+    let verifyInsertionAds: ((input: InsertionEvidenceInput) => Promise<Span[]>) | undefined;
+    let tierBDeferredOrRetryable = false;
+
+    const resolveTierB = async (): Promise<'ok' | 'skip' | 'cancelled'> => {
+      if (!expectedAdLibSha || !edition.adLibrary || !deps.createTierBVerifier) return 'skip';
+      const libKey = adLibKeyFor(edition.adLibrary);
+      const libRetryUntil = adLibraryRetryAfterMs.get(libKey) ?? 0;
+      if (libRetryUntil > deps.now()) {
+        tierBDeferredOrRetryable = true;
+        return 'skip';
+      }
+      const outcome = await deps
+        .createTierBVerifier({
+          episodeKey,
+          adLibrary: edition.adLibrary,
+          mayFetchNetwork: () => mayGoOn() && deps.mayFetchNetwork(file),
+          shouldStop: () => !mayGoOn(),
+        })
+        .catch(() => null);
+      if (!outcome) {
+        unavailableAdLibraries.add(libKey);
+        return 'skip';
+      }
+      if ('verify' in outcome) {
+        activeTier = 'B';
+        activeAdLibSha = outcome.adLibrarySha256;
+        verifyInsertionAds = outcome.verify;
+        return 'ok';
+      }
+      if (outcome.status === 'cancelled') return 'cancelled';
+      if (outcome.status === 'unavailable' || outcome.status === 'invalid') {
+        unavailableAdLibraries.add(libKey);
+        return 'skip';
+      }
+      if (outcome.status === 'retryable' && outcome.retryAfterSec && outcome.retryAfterSec > 0) {
+        adLibraryRetryAfterMs.set(libKey, deps.now() + outcome.retryAfterSec * 1000);
+      }
+      tierBDeferredOrRetryable = true;
+      return 'skip';
+    };
+
+    if (storedSettlesTierA && expectedAdLibSha) {
+      const tierBState = await resolveTierB();
+      if (tierBState === 'cancelled') return;
+      if (!verifyInsertionAds) {
+        // Tier A is already settled on disk; apply it without re-downloading or re-decoding.
+        if (stored) deps.apply(stored);
+        if (!tierBDeferredOrRetryable) {
+          activeIdentityByFile.set(fileKey, tierAIdentity);
+          await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
+        }
+        return;
+      }
+    }
+
+    const loaded = await deps.loadTrack({
+      episodeKey,
+      descriptor: edition.daiTrack,
+      expectedTimelineDigest,
+      mayFetchNetwork: () => mayGoOn() && deps.mayFetchNetwork(file),
+      shouldStop: () => !mayGoOn(),
+    });
+
+    if (loaded.status === 'cancelled') return;
+    if (loaded.status === 'deferred' || loaded.status === 'retryable') {
+      if (loaded.status === 'retryable' && 'retryAfterSec' in loaded && loaded.retryAfterSec && loaded.retryAfterSec > 0) {
+        trackRetryAfterMs.set(trackKey, deps.now() + loaded.retryAfterSec * 1000);
+      }
+      // Network offline / Wi-Fi blocked / transient outage: let v1 cover the file for now,
+      // and leave v2 retryable at the next trigger.
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+    if (loaded.status === 'unavailable' || loaded.status === 'invalid') {
+      unavailableTracks.add(trackKey);
+      await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+    if (loaded.status !== 'ok') return;
+    const decodedTrack = loaded.track;
+
+    if (!mayGoOn()) return;
+
+    if (!storedSettlesTierA && expectedAdLibSha) {
+      const tierBState = await resolveTierB();
+      if (tierBState === 'cancelled') return;
+    }
+
+    if (!mayGoOn()) return;
+
+    const maxDecodeRate = deps.maxDecodeMsPerAudioSec ?? 0;
+    const minRateSampleSec = deps.minRateSampleSec ?? DEFAULT_MIN_RATE_SAMPLE_SEC;
+    const jobId = `dai-v2-${++jobSeq}`;
+    let decodeCallCount = 0;
+    let steadyDecodeMs = 0;
+    let steadyDecodeAudioSec = 0;
+    let slowCodecAbort = false;
+
+    const result = await exclusive(async () => {
+      if (!mayGoOn()) {
+        return {
+          status: 'failed' as const,
+          reason: 'cancelled' as DaiFailReason,
+          runs: [],
+          gaps: [],
+          coverage: 0,
+          decodedSec: 0,
+          elapsedMs: 0,
+        };
+      }
+      try {
+        return await alignDaiTrack({
+          reference: {
+            words: decodedTrack.words,
+            quiet: decodedTrack.quiet,
+            active: decodedTrack.active,
+            durationSec: edition.serverDurationSec,
+            trackDurationSec: decodedTrack.trackDurationSec,
+            ads: edition.serverAds.adSegments.map((s) => ({
+              startSec: s.startSec,
+              endSec: s.endSec,
+              ...(s.sponsor ? { sponsor: s.sponsor } : {}),
+            })),
+            possibleAds: edition.serverAds.possibleAdSegments.map((s) => ({
+              startSec: s.startSec,
+              endSec: s.endSec,
+            })),
+          },
+          decode: async (startSec, durationSec, deadlineMs) => {
+            if (slowCodecAbort) throw new DaiAlignStop('budget');
+            const callIndex = decodeCallCount++;
+            const t0 = deps.now();
+            const win = await deps.decode(file.fileUri, startSec, durationSec, deadlineMs, jobId);
+            const dt = Math.max(0, deps.now() - t0);
+            // Exclude the first (cold-open) decode call from the steady-state codec rate so
+            // Android's one-time full-file Mp3FrameIndex header scan never aborts a fast MP3 (Neon F7).
+            if (callIndex > 0) {
+              steadyDecodeMs += dt;
+              steadyDecodeAudioSec += Math.max(0, durationSec);
+              if (
+                maxDecodeRate > 0 &&
+                steadyDecodeAudioSec >= minRateSampleSec &&
+                steadyDecodeMs / steadyDecodeAudioSec > maxDecodeRate
+              ) {
+                slowCodecAbort = true;
+                throw new DaiAlignStop('budget');
+              }
+            }
+            return win;
+          },
+          maxDecodedSec: deps.maxDecodedSec ?? DEFAULT_MAX_DECODED_SEC,
+          maxWallMs: deps.maxWallMs ?? DEFAULT_MAX_WALL_MS,
+          now: deps.now,
+          shouldStop: () => !mayGoOn(),
+          abandon: () => deps.abandonDecode?.(jobId),
+          ...(deps.openScanner
+            ? { openScanner: (ref, refEligible) => deps.openScanner!(jobId, ref, refEligible) }
+            : {}),
+          yieldTurn: deps.yieldTurn,
+          ...(verifyInsertionAds ? { verifyInsertionAds } : {}),
+        });
+      } finally {
+        deps.releaseDecoder();
+      }
+    });
+
+    if (result.status === 'failed' && result.reason === 'cancelled') return;
+
+    const currentHash = await deps.contentHash(file.fileUri).catch(() => null);
+    if (currentHash !== file.contentHash || !deps.isStillLocal(file)) return;
+
+    // Re-check current edition & file identity both before AND after async SQLite persistence so
+    // an older in-flight job can never overwrite or activate a stale edition (Round 2, Astra F9).
+    const isRunStillCurrent = (): boolean => {
+      if (!deps.isStillLocal(file)) return false;
+      const latestFile = files.get(episodeKey);
+      const latestEdition = editions.get(episodeKey);
+      if (!latestFile || latestFile.contentHash !== file.contentHash) return false;
+      if (latestEdition) {
+        const latestExpectedId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
+        const runExpectedId = editionIdentity(edition, expectedAdLibShaFor(edition));
+        if (latestExpectedId !== runExpectedId) return false;
+      }
+      return true;
+    };
+
+    if (!isRunStillCurrent()) return;
+
+    const record = recordOf({
+      file,
+      edition,
+      adLibrarySha256: activeAdLibSha,
+      tier: activeTier,
+      result,
+      previous: stored,
+      now: deps.now(),
+    });
+
+    // Never overwrite a previously settled aligned/divergent v2 row in SQLite with a failed re-run
+    // for a newer edition (GLM F1); keep the durable verdict on disk and track failure in session memory.
+    // Separate durable-row preservation from runtime eligibility: if the preserved row belongs to
+    // disabled Tier B, fall back to v1 instead of leaving no active alignment (Round 2, Astra F18).
+    const settledPrevious =
+      stored !== null &&
+      stored.version === DAI_TRACK_ALIGN_VERSION &&
+      (stored.status === 'aligned' || stored.status === 'divergent')
+        ? stored
+        : null;
+    const previousEligible =
+      settledPrevious !== null &&
+      (Boolean(deps.tierBEnabled?.()) || (settledPrevious.tier !== 'B' && !settledPrevious.adLibrarySha256));
+
+    if (record.status === 'failed' && settledPrevious !== null) {
+      const prevSession = failedSessionById.get(fullTargetKey);
+      const attempts = (prevSession?.attempts ?? 0) + 1;
+      const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
+      failedSessionById.set(fullTargetKey, { attempts, permanent });
+      if (previousEligible) {
+        deps.apply(settledPrevious);
+      } else {
+        deps.onFallbackToV1?.(episodeKey);
+      }
+      return;
+    }
+
+    let savedOk = false;
+    try {
+      await deps.save(record);
+      savedOk = true;
+    } catch {
+      savedOk = false;
+    }
+
+    // Re-check after async SQLite write: if a newer edition arrived during save, do NOT activate
+    // or memoize this obsolete result (`consider` will run the newer edition immediately; Astra F9).
+    if (!isRunStillCurrent()) return;
+
+    if (record.status !== 'failed') {
+      deps.apply(record);
+    } else {
+      deps.onFallbackToV1?.(episodeKey);
+    }
+
+    const doneIdentity = editionIdentity(edition, activeAdLibSha);
+    if (isTrackSettled(record, edition, activeAdLibSha)) {
+      if (!tierBDeferredOrRetryable) {
+        activeIdentityByFile.set(fileKey, doneIdentity);
+        // Delete temporary cached track only after durable SQLite persistence settles the full
+        // requested tier; retain the track when Tier B was transiently deferred so upgrade needs
+        // no re-download (Carbon F3).
+        if (savedOk) {
+          await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
+        }
+      } else {
+        activeIdentityByFile.set(fileKey, tierAIdentity);
+      }
+    }
+  };
+
+  const consider = (episodeKey: string) => {
+    const file = files.get(episodeKey);
+    const edition = editions.get(episodeKey);
+    if (!file || !edition || !deps.available()) return;
+    if (!deps.enabled()) {
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+    const fileKey = `${episodeKey}|${file.contentHash}`;
+    const expectedAdLibSha = expectedAdLibShaFor(edition);
+    const targetIdentity = editionIdentity(edition, expectedAdLibSha);
+    if (activeIdentityByFile.get(fileKey) === targetIdentity) return;
+    if (failedSessionById.get(`${fileKey}|${targetIdentity}`)?.permanent) return;
+    // If Tier A is already settled and only a deferred Tier B upgrade remains while network is
+    // still blocked or cooling down, avoid queueing a no-op job on every play (DeepSeek F5).
+    if (expectedAdLibSha && activeIdentityByFile.get(fileKey) === editionIdentity(edition, '')) {
+      const libKey = edition.adLibrary ? adLibKeyFor(edition.adLibrary) : '';
+      const libRetryUntil = libKey ? (adLibraryRetryAfterMs.get(libKey) ?? 0) : 0;
+      if (!deps.mayFetchNetwork(file) || libRetryUntil > deps.now()) return;
+    }
+    const queueKey = fileKey;
+    if (queued.has(queueKey)) return;
+    queued.add(queueKey);
+    chain = chain
+      .then(() => runJob(episodeKey))
+      .catch(() => null)
+      .then((executedFullKey) => {
+        queued.delete(queueKey);
+        // Re-check against the identity `runJob` actually executed (handles ABA edition races
+        // where E1 -> E2 -> E1 happens while queued/running; final check, Carbon F3).
+        const latestFile = files.get(episodeKey);
+        const latestEdition = editions.get(episodeKey);
+        if (latestFile && latestEdition && executedFullKey !== null) {
+          const latestFileKey = `${episodeKey}|${latestFile.contentHash}`;
+          const latestTargetId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
+          const latestFullKey = `${latestFileKey}|${latestTargetId}`;
+          if (
+            latestFullKey !== executedFullKey &&
+            activeIdentityByFile.get(latestFileKey) !== latestTargetId &&
+            !failedSessionById.get(latestFullKey)?.permanent
+          ) {
+            consider(episodeKey);
+          }
+        }
+      });
+  };
+
+  return {
+    noteFile(file) {
+      remember(files, file.episodeKey, file);
+      consider(file.episodeKey);
+    },
+    noteEdition(edition) {
+      remember(editions, edition.episodeKey, edition);
+      consider(edition.episodeKey);
+    },
+    idle: async () => {
+      let seen: Promise<void> | null = null;
+      while (seen !== chain) {
+        seen = chain;
+        await chain;
+      }
+    },
+  };
+}
