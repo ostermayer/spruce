@@ -1841,8 +1841,8 @@ export default function PlayerScreen() {
     () => videoFrameSize(stageSize, videoTextScale),
     [stageSize, videoTextScale]
   );
-  const { height: windowHeight } = useWindowDimensions();
-  const stageMinHeight = playerStageMinHeight(windowHeight);
+  const { height: windowHeight, fontScale: phoneFontScale } = useWindowDimensions();
+  const stageMinHeight = playerStageMinHeight(windowHeight, phoneFontScale);
   const posterFrame = useMemo(() => posterFrameSize(videoFrame), [videoFrame]);
   const isScreenFocusedRef = useRef(false);
   useFocusEffect(

@@ -8,6 +8,7 @@
 
 import type { InlineVisibility } from './inlineYoutube';
 import { WatchVideoPlan } from './videoLookup';
+import { CHROME_TEXT_MAX_SCALE } from '../../theme/textScale';
 
 export type PlayerViewTab = 'notes' | 'video' | 'chapters' | 'queue' | 'marks';
 
@@ -99,7 +100,7 @@ export const VIDEO_STAGE_RESERVED_PT = 136;
 /**
  * The part of that room that is text at 100%: one line each of the Audio Only label (12 pt),
  * the toast (14 pt), the chapter line (13 pt) and the terms link (12 pt). It grows with their
- * chrome text scale (`chromeTextScale`, capped), so the rows never push into the video.
+ * chrome text scale (`chromeTextScale`), so the rows never push into the video.
  */
 export const VIDEO_STAGE_TEXT_PT = 62;
 /** The toast row under the video, at 100%: its height is kept when empty. */
@@ -108,13 +109,19 @@ export const VIDEO_NOTICE_ROW_PT = 32;
 export const VIDEO_NOTICE_TEXT_PT = 17;
 /**
  * The player's stage (notes, chapters, queue, marks, video) keeps at least this share of the
- * window's height, whatever the text size; the header and controls never squeeze it to 0.
+ * window's height, so Text Size never lets the header and controls squeeze it to 0.
  */
 export const PLAYER_MIN_STAGE_FRACTION = 0.35;
 
-/** The stage's minimum height for a window of this height. */
-export function playerStageMinHeight(windowHeight: number): number {
-  return windowHeight > 0 ? Math.round(windowHeight * PLAYER_MIN_STAGE_FRACTION) : 0;
+/**
+ * The stage's minimum height. From a phone text size of `CHROME_TEXT_MAX_SCALE` up, Text Size
+ * no longer grows the player's bars (`chromeTextScale`): they are exactly the phone's, so the
+ * player lays out as it did before Text Size, and a minimum would only push the controls off
+ * a small screen.
+ */
+export function playerStageMinHeight(windowHeight: number, phoneScale = 1): number {
+  if (!(windowHeight > 0) || phoneScale >= CHROME_TEXT_MAX_SCALE) return 0;
+  return Math.round(windowHeight * PLAYER_MIN_STAGE_FRACTION);
 }
 
 /** The room under the video at this chrome text scale (never less than at 100%). */

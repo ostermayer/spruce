@@ -161,37 +161,51 @@ export function scaleTextStyle(
 export const LARGE_TEXT_SCALE = 1.35;
 
 /**
- * Chrome is text inside fixed-size or single-row controls: navigation and tab bars, the
- * player's rows, pills, badges, segmented controls, sheet buttons. Its whole scale (the
- * phone's text size x All x the area) stops here, so the control keeps its shape. Content
- * text (lists, notes, chapters, transcripts) scales without a cap and wraps.
+ * Chrome is text inside fixed-size or single-row controls: the player's rows, pills, badges,
+ * chips, segmented controls, button labels, sheet and swipe buttons. Text Size may raise it
+ * only to this scale in total, so the control keeps its shape; the phone's own text size is
+ * never reduced. Content text (lists, notes, chapters, transcripts) scales without a cap.
  */
 export const CHROME_TEXT_MAX_SCALE = LARGE_TEXT_SCALE;
 
-/** The `maxFontSizeMultiplier` for chrome text: its own when smaller, else the chrome cap. */
-export function chromeMaxFontSizeMultiplier(own: number | null | undefined): number {
-  return typeof own === 'number' && own >= 1
-    ? Math.min(own, CHROME_TEXT_MAX_SCALE)
-    : CHROME_TEXT_MAX_SCALE;
+/**
+ * How large chrome text ends up over its authored size: phone x All x area, but Text Size
+ * raises it no further than `CHROME_TEXT_MAX_SCALE` or what the phone alone gives, whichever
+ * is larger. At 100% that is exactly the phone's size, as before Text Size.
+ */
+export function chromeTextScale(appFactor: number, phoneScale: number): number {
+  return Math.min(appFactor * phoneScale, Math.max(CHROME_TEXT_MAX_SCALE, phoneScale));
 }
 
-/** How large chrome text ends up over its authored size: app factor x phone, capped. */
-export function chromeTextScale(appFactor: number, phoneScale: number): number {
+/**
+ * The app's factor for chrome text that React Native then scales by the phone's size, so the
+ * product is `chromeTextScale`. Never above the setting's own factor.
+ */
+export function chromeAppFactor(appFactor: number, phoneScale: number): number {
+  if (!(phoneScale > 0)) return Math.min(appFactor, CHROME_TEXT_MAX_SCALE);
+  return Math.min(appFactor, Math.max(1, CHROME_TEXT_MAX_SCALE / phoneScale));
+}
+
+/**
+ * Navigation bar titles and tab bar labels are tighter, as iOS's own bars are: their whole
+ * scale (phone x All x area) stops at `CHROME_TEXT_MAX_SCALE`, also for the phone alone.
+ */
+export function barTextScale(appFactor: number, phoneScale: number): number {
   return Math.min(appFactor * phoneScale, CHROME_TEXT_MAX_SCALE);
 }
 
 /**
- * A chrome font size for text the app's `Text` does not draw (navigation bar titles). A
- * renderer that applies the phone's text size itself (Android's native bar) gets the size
- * before it, so every bar ends at the same capped size.
+ * A navigation bar title's font size (`barTextScale`), for titles the app's `Text` does not
+ * draw. A renderer that applies the phone's text size itself (Android's native bar) gets the
+ * size before it, so every bar ends at the same size.
  */
-export function chromeFontSize(
+export function barTitleFontSize(
   baseFontSize: number,
   appFactor: number,
   phoneScale: number,
   rendererScales: boolean
 ): number {
-  const scale = chromeTextScale(appFactor, phoneScale);
+  const scale = barTextScale(appFactor, phoneScale);
   return baseFontSize * (rendererScales && phoneScale > 0 ? scale / phoneScale : scale);
 }
 
@@ -199,7 +213,7 @@ export function chromeFontSize(
 export const TAB_LABEL_WIDEST_EM = 5;
 
 /**
- * Tab labels: the chrome cap, lowered to where the widest label still fills its tab.
+ * Tab labels: the bar cap (`barTextScale`), lowered to where the widest label still fills its tab.
  * Android cannot shrink a label to fit (`adjustsFontSizeToFit` is iOS only), so this keeps
  * whole words there too. Never under 1: at 100% the labels are as they always were.
  */

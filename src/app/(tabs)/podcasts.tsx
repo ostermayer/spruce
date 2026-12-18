@@ -10,7 +10,8 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
-import { useChromeTextScale } from '../../theme/textSizeContext';
+import { useBarTextScale } from '../../theme/textSizeContext';
+import { CHROME_TEXT_MAX_SCALE } from '../../theme/textScale';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -275,17 +276,27 @@ export default function PodcastsTabScreen() {
   }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder]);
 
   const refreshSpinnerAnimating = isRefreshingAll && isFocused && appActive;
-  const headerTextScale = useChromeTextScale('menus');
+  const headerTextScale = useBarTextScale('menus');
 
   useLayoutEffect(() => {
     navigation.setOptions({
       headerTitle: () => (
         <View style={styles.headerTitleWrap}>
-          <Text chrome style={[styles.headerTitleMain, { color: theme.colors.text }]}>
+          {/* A navigation bar title: the bar cap, as the other titles. */}
+          <Text
+            chrome
+            maxFontSizeMultiplier={CHROME_TEXT_MAX_SCALE}
+            style={[styles.headerTitleMain, { color: theme.colors.text }]}
+          >
             Podcasts
           </Text>
           {podcasts.length > 0 && headerTextScale <= TWO_LINE_TITLE_MAX_SCALE ? (
-            <Text chrome numberOfLines={1} style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
+            <Text
+              chrome
+              maxFontSizeMultiplier={CHROME_TEXT_MAX_SCALE}
+              numberOfLines={1}
+              style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}
+            >
               {refreshedText}
             </Text>
           ) : null}

@@ -5,9 +5,10 @@ import { describe, it } from 'node:test';
 import {
   canDecreaseTextSize,
   canIncreaseTextSize,
+  barTextScale,
+  barTitleFontSize,
   CHROME_TEXT_MAX_SCALE,
-  chromeFontSize,
-  chromeMaxFontSizeMultiplier,
+  chromeAppFactor,
   chromeTextScale,
   DEFAULT_TEXT_SIZES,
   isDefaultTextSizes,
@@ -151,36 +152,46 @@ describe('limitTextScale: a cap covers the app size and the phone size together'
 
 });
 
-describe('Chrome: text in fixed-size or single-row controls has one cap', () => {
-  it('caps the phone x All x area scale at 135%, the large-text threshold', () => {
+describe('Chrome: Text Size raises it only so far, and never below the phone', () => {
+  it('renders exactly as before Text Size at 100%, for every phone text size', () => {
     assert.equal(CHROME_TEXT_MAX_SCALE, 1.35);
     assert.equal(CHROME_TEXT_MAX_SCALE, LARGE_TEXT_SCALE);
-    assert.equal(chromeTextScale(1, 1), 1);
+    for (const phone of [0.8, 1, 1.5, 3.1]) {
+      assert.equal(chromeTextScale(1, phone), phone, `phone ${phone}`);
+      assert.equal(chromeAppFactor(1, phone), 1, `phone ${phone}: no app factor at all`);
+    }
+  });
+
+  it('lets Text Size raise chrome to 135% in total, or to what the phone alone gives', () => {
+    assert.equal(chromeTextScale(2, 1), 1.35);
+    assert.equal(chromeTextScale(2, 2), 2);
     assert.equal(chromeTextScale(1.2, 1), 1.2);
-    assert.equal(chromeTextScale(2, 3.1), 1.35);
-    assert.equal(chromeTextScale(1, 2), 1.35, 'the phone alone is capped too');
-    assert.equal(chromeTextScale(0.8, 1), 0.8, 'smaller text is never raised');
+    assert.equal(chromeTextScale(2, 3.1), 3.1, 'never below the phone');
+    assert.equal(chromeTextScale(0.8, 1), 0.8, 'smaller is the listener\'s own choice');
   });
 
-  it('gives chrome text a multiplier that never exceeds the cap', () => {
-    assert.equal(chromeMaxFontSizeMultiplier(undefined), 1.35);
-    assert.equal(chromeMaxFontSizeMultiplier(0), 1.35, "React Native's 0 means no limit");
-    assert.equal(chromeMaxFontSizeMultiplier(1.15), 1.15, 'a smaller own cap stays');
-    assert.equal(chromeMaxFontSizeMultiplier(2), 1.35);
-    // Through limitTextScale: at All 200% the app takes the whole cap and the phone nothing.
-    assert.deepEqual(limitTextScale(2, chromeMaxFontSizeMultiplier(undefined)), {
-      factor: 1.35,
-      maxFontSizeMultiplier: 1,
-    });
+  it('gives React Native an app factor whose product with the phone is that scale', () => {
+    for (const [app, phone] of [[2, 1], [2, 2], [1.5, 1.2], [2, 3.1], [0.8, 1.5], [1.1, 1]]) {
+      const total = chromeAppFactor(app, phone) * phone;
+      assert.ok(Math.abs(total - chromeTextScale(app, phone)) < 1e-9, `${app} x ${phone}`);
+    }
+    assert.equal(chromeAppFactor(2, 1), 1.35);
+    assert.equal(chromeAppFactor(2, 2), 1);
+    // The app's Text never caps the phone's size for chrome: only explicit caps do.
+    const scaled = read('src/components/ScaledText.tsx');
+    assert.match(scaled, /chromeAppFactor\(scale, phoneScale\)/);
+    assert.doesNotMatch(scaled, /CHROME_TEXT_MAX_SCALE/);
   });
 
-  it('sizes navigation bar titles to the same cap, whoever applies the phone size', () => {
+  it('keeps navigation bar titles at the tighter bar cap, whoever applies the phone size', () => {
+    assert.equal(barTextScale(1, 3.1), 1.35, "iOS's own bars cap the phone too");
+    assert.equal(barTextScale(1.2, 1), 1.2);
     // iOS native bar and the JS header (no font scaling): the whole size.
-    assert.equal(chromeFontSize(17, 1.2, 1, false), 17 * 1.2);
-    assert.equal(chromeFontSize(17, 2, 2, false), 17 * 1.35);
+    assert.equal(barTitleFontSize(17, 1.2, 1, false), 17 * 1.2);
+    assert.equal(barTitleFontSize(17, 2, 2, false), 17 * 1.35);
     // Android's native bar scales by the phone itself: it gets the size before that.
-    assert.ok(Math.abs(chromeFontSize(17, 2, 2, true) * 2 - 17 * 1.35) < 1e-9);
-    assert.equal(chromeFontSize(17, 1, 1, true), 17);
+    assert.ok(Math.abs(barTitleFontSize(17, 2, 2, true) * 2 - 17 * 1.35) < 1e-9);
+    assert.equal(barTitleFontSize(17, 1, 1, true), 17);
   });
 
   it('keeps tab labels inside their tab, also on Android', () => {
@@ -194,8 +205,12 @@ describe('Chrome: text in fixed-size or single-row controls has one cap', () => 
 });
 
 describe('Large text keeps every screen usable', () => {
-  it('keeps the player stage at least 35% of the window', () => {
+  it('keeps the player stage at least 35% of the window while Text Size grows the bars', () => {
     assert.equal(playerStageMinHeight(852), 298);
+    assert.equal(playerStageMinHeight(852, 1.2), 298);
+    // From 135% the phone's size alone sets the bars, as before Text Size: no minimum.
+    assert.equal(playerStageMinHeight(852, 1.35), 0);
+    assert.equal(playerStageMinHeight(852, 3.1), 0);
     assert.equal(playerStageMinHeight(0), 0);
   });
 
@@ -341,6 +356,7 @@ describe('Text Size reaches every text in the app', () => {
     const player = read('src/app/player.tsx');
     assert.equal((player.match(/<TextChrome>/g) ?? []).length, 3, 'header, stage overlays, dock');
     assert.match(player, /minHeight: stageMinHeight/);
+    assert.match(player, /playerStageMinHeight\(windowHeight, phoneFontScale\)/);
     assert.match(player, /videoFrameSize\(stageSize, videoTextScale\)/);
     assert.match(read('src/components/InlineYoutubeStage.tsx'), /<Text chrome style=\{\[styles\.ctrlLabel/);
     const tabs = read('src/app/(tabs)/_layout.tsx');

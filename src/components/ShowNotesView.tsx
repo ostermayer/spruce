@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { StyleProp, StyleSheet, TextStyle, useWindowDimensions, View } from 'react-native';
+import { StyleProp, StyleSheet, TextStyle, View } from 'react-native';
 import { Text } from './ScaledText';
 import {
   ShowNoteBlock,
@@ -7,7 +7,7 @@ import {
   ShowNotesDocument,
 } from '../engine/utils/showNotesDocument';
 import { PINE_TYPOGRAPHY } from '../theme/themeModel';
-import { useTextScale } from '../theme/textSizeContext';
+import { usePhoneFontScale, useTextScale } from '../theme/textSizeContext';
 import { chromeTextScale } from '../theme/textScale';
 import { listItemIndent } from './layoutMath';
 
@@ -40,7 +40,7 @@ interface BlockProps extends ShowNotesViewProps {
   block: ShowNoteBlock;
   /** The authored body size; `Text` applies the Text Size to it. */
   fontSize: number;
-  /** The list markers' scale: chrome, so their column stays narrow (app x phone, capped). */
+  /** The list markers' scale: chrome (`chromeTextScale`), so their column stays narrow. */
   markerScale: number;
   /** The view's measured width (0 until laid out), which bounds a list's indent. */
   contentWidth: number;
@@ -49,7 +49,7 @@ interface BlockProps extends ShowNotesViewProps {
 /** Show notes as paragraphs, headings and nested lists with hanging indents. */
 export const ShowNotesView = React.memo(function ShowNotesView(props: ShowNotesViewProps) {
   const fontSize = StyleSheet.flatten(props.textStyle)?.fontSize ?? FALLBACK_FONT_SIZE;
-  const markerScale = chromeTextScale(useTextScale(), useWindowDimensions().fontScale);
+  const markerScale = chromeTextScale(useTextScale(), usePhoneFontScale());
   const [contentWidth, setContentWidth] = useState(0);
   const { blocks } = props.notes;
   const layout = { fontSize, markerScale, contentWidth };
