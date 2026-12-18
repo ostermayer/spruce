@@ -3,23 +3,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  ANDROID_SCRUB_THUMB_HIDE_RADIUS,
+  ANDROID_SLIDER_MAX_STEPS,
+  ANDROID_SLIDER_MIN_STEPS,
+  ANDROID_SLIDER_TARGET_STEP_MS,
+  ANDROID_THUMB_HIDE_RADIUS,
   ANDROID_THUMB_TRAVEL_INSET,
-  ANDROID_TRACK_EDGE_INSET,
+  ANDROID_TRACK_HEIGHT,
   CHAPTER_MARKER_MAX_COUNT,
   CHAPTER_MARKER_MIN_GAP_PX,
   chapterIndexAtPosition,
   chapterTitleAtIndex,
   computeChapterMarkerOffsets,
+  DEFAULT_THUMB_HIDE_RADIUS,
   DEFAULT_THUMB_TRAVEL_INSET,
   DEFAULT_TRACK_HEIGHT,
+  EMPTY_HIDDEN_MARKER_RANGE,
+  findHiddenMarkerRange,
   hasInteriorChapter,
+  IOS_CLASSIC_THUMB_HIDE_RADIUS,
   IOS_CLASSIC_THUMB_TRAVEL_INSET,
+  IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS,
+  IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS,
   IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET,
   IOS_LIQUID_GLASS_TRACK_HEIGHT,
-  IOS_TRACK_EDGE_INSET,
+  markerPhysicalCenterX,
+  sliderStepMs,
   sliderThumbCenterX,
+  sliderThumbHideRadius,
   sliderThumbTravelInset,
-  sliderTrackEdgeInset,
   sliderTrackHeight,
 } from '../playback/chapterMarkers';
 import { findActiveChapterIndex, sortChaptersByStart } from '../playback/chapterNavigation';
@@ -141,19 +153,154 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     );
   });
 
-  it('resolves platform-specific thumb travel inset, track edge inset, and track height', () => {
+  it('resolves platform-specific thumb travel inset, track height, and thumb hide radius', () => {
     assert.equal(sliderThumbTravelInset('ios', '18.4'), IOS_CLASSIC_THUMB_TRAVEL_INSET);
     assert.equal(sliderThumbTravelInset('ios', '26.0'), IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET);
     assert.equal(sliderThumbTravelInset('ios', '27.2'), IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET);
     assert.equal(sliderThumbTravelInset('android', 36), ANDROID_THUMB_TRAVEL_INSET);
     assert.equal(sliderThumbTravelInset('web'), DEFAULT_THUMB_TRAVEL_INSET);
 
-    assert.equal(sliderTrackEdgeInset('ios'), IOS_TRACK_EDGE_INSET);
-    assert.equal(sliderTrackEdgeInset('android'), ANDROID_TRACK_EDGE_INSET);
-
     assert.equal(sliderTrackHeight('ios', '18.4'), DEFAULT_TRACK_HEIGHT);
     assert.equal(sliderTrackHeight('ios', '27.2'), IOS_LIQUID_GLASS_TRACK_HEIGHT);
-    assert.equal(sliderTrackHeight('android', 36), DEFAULT_TRACK_HEIGHT);
+    assert.equal(sliderTrackHeight('android', 36), ANDROID_TRACK_HEIGHT);
+    assert.equal(sliderTrackHeight('web'), DEFAULT_TRACK_HEIGHT);
+
+    assert.equal(sliderThumbHideRadius('ios', '18.4', false), IOS_CLASSIC_THUMB_HIDE_RADIUS);
+    assert.equal(sliderThumbHideRadius('ios', '18.4', true), IOS_CLASSIC_THUMB_HIDE_RADIUS);
+    assert.equal(sliderThumbHideRadius('ios', '27.2', false), IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS);
+    assert.equal(sliderThumbHideRadius('ios', '27.2', true), IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS);
+    assert.equal(sliderThumbHideRadius('android', 36, false), ANDROID_THUMB_HIDE_RADIUS);
+    assert.equal(sliderThumbHideRadius('android', 36, true), ANDROID_SCRUB_THUMB_HIDE_RADIUS);
+    assert.equal(sliderThumbHideRadius('web'), DEFAULT_THUMB_HIDE_RADIUS);
+  });
+
+  it('hides exactly the markers within the thumb hide radius in O(log N)', () => {
+    const markers = [
+      { startMs: 10_000, x: 40 },
+      { startMs: 20_000, x: 90 },
+      { startMs: 30_000, x: 100 },
+      { startMs: 40_000, x: 110 },
+      { startMs: 50_000, x: 123 },
+      { startMs: 60_000, x: 124 },
+      { startMs: 70_000, x: 250 },
+    ];
+
+    assert.deepEqual(findHiddenMarkerRange([], 100, 23), EMPTY_HIDDEN_MARKER_RANGE);
+    assert.deepEqual(findHiddenMarkerRange(markers, Number.NaN, 23), EMPTY_HIDDEN_MARKER_RANGE);
+    assert.deepEqual(findHiddenMarkerRange(markers, 100, 0), EMPTY_HIDDEN_MARKER_RANGE);
+    // Thumb far from any mark.
+    assert.deepEqual(findHiddenMarkerRange(markers, 180, 23), EMPTY_HIDDEN_MARKER_RANGE);
+    // Thumb at 100 with radius 23 covers [77, 123] -> indices 1..4 (inclusive boundary at 123, excludes 124).
+    assert.deepEqual(findHiddenMarkerRange(markers, 100, 23), { startIdx: 1, endIdx: 4 });
+    // Wider scrub radius 32 covers [68, 132] -> indices 1..5 (now includes 124 too).
+    assert.deepEqual(findHiddenMarkerRange(markers, 100, 32), { startIdx: 1, endIdx: 5 });
+    // Thumb at start edge (19) with radius 23 covers [0, 42] -> index 0.
+    assert.deepEqual(findHiddenMarkerRange(markers, 19, 23), { startIdx: 0, endIdx: 0 });
+    // Thumb near last mark (260) with radius 23 covers [237, 283] -> index 6.
+    assert.deepEqual(findHiddenMarkerRange(markers, 260, 23), { startIdx: 6, endIdx: 6 });
+  });
+
+  it('computes bounded fine Android slider steps while leaving iOS continuous (step = 0)', () => {
+    // iOS and non-Android remain unchanged (continuous step = 0).
+    assert.equal(sliderStepMs('ios', 3_600_000), 0);
+    assert.equal(sliderStepMs('ios', 10_800_000), 0);
+    assert.equal(sliderStepMs('web', 3_600_000), 0);
+    assert.equal(sliderStepMs('android', 0), 0);
+    assert.equal(sliderStepMs('android', Number.NaN), 0);
+
+    // Short Android episode (60s): clamped up to ANDROID_SLIDER_MIN_STEPS (256) for smooth scrubbing.
+    const shortStep = sliderStepMs('android', 60_000);
+    assert.equal(Math.round(60_000 / shortStep), ANDROID_SLIDER_MIN_STEPS);
+
+    // Medium Android episode (20 min = 1,200s): exact 1,000 ms steps.
+    assert.equal(sliderStepMs('android', 1_200_000), ANDROID_SLIDER_TARGET_STEP_MS);
+
+    // Long Android episodes (1h, 3h, 12h): bounded at ANDROID_SLIDER_MAX_STEPS (2048) so Slider.tsx
+    // never allocates unbounded `options` arrays while staying 16x finer than Android's 128 default.
+    for (const dur of [3_600_000, 10_800_000, 43_200_000]) {
+      const step = sliderStepMs('android', dur);
+      const totalSteps = Math.ceil(dur / step);
+      assert.ok(totalSteps >= ANDROID_SLIDER_MIN_STEPS && totalSteps <= ANDROID_SLIDER_MAX_STEPS + 1);
+    }
+
+    // Verify Astra F1 (1h show with 10s chapter at 48:00..48:10) and Carbon F1 (3h show with
+    // 80s chapter at 510s..590s on a 900 dp tablet) are both selectable with Android SeekBar math.
+    const simulateAndroidReachable = (
+      durationMs: number,
+      chapters: { id: string; startMs: number; title: string }[],
+      targetIdx: number,
+      trackWidthDp: number
+    ) => {
+      const step = sliderStepMs('android', durationMs);
+      const totalSteps = Math.ceil(durationMs / step);
+      const targetStart = chapters[targetIdx].startMs;
+      let hitChapter = false;
+      let minLineErrorDp = Number.POSITIVE_INFINITY;
+      for (let progress = 0; progress <= totalSteps; progress += 1) {
+        const realMs = progress === totalSteps ? durationMs : progress * step;
+        if (chapterIndexAtPosition(chapters, realMs) === targetIdx) {
+          hitChapter = true;
+          const thumbX = sliderThumbCenterX(realMs, durationMs, trackWidthDp, ANDROID_THUMB_TRAVEL_INSET);
+          const lineX = sliderThumbCenterX(targetStart, durationMs, trackWidthDp, ANDROID_THUMB_TRAVEL_INSET);
+          minLineErrorDp = Math.min(minLineErrorDp, Math.abs(thumbX - lineX));
+        }
+      }
+      assert.equal(hitChapter, true, `chapter ${chapters[targetIdx].title} must be reachable`);
+      assert.ok(minLineErrorDp < 1, `thumb should land within 1 dp of line, got ${minLineErrorDp}`);
+    };
+
+    simulateAndroidReachable(
+      3_600_000,
+      [
+        { id: '1', startMs: 0, title: 'Intro' },
+        { id: '2', startMs: 2_880_000, title: 'Short Chapter' },
+        { id: '3', startMs: 2_890_000, title: 'Next Chapter' },
+      ],
+      1,
+      352
+    );
+
+    simulateAndroidReachable(
+      10_800_000,
+      [
+        { id: '1', startMs: 0, title: 'Intro' },
+        { id: '2', startMs: 510_000, title: 'Sponsor: Zocdoc' },
+        { id: '3', startMs: 590_000, title: 'Main Topic' },
+      ],
+      1,
+      900
+    );
+  });
+
+  it('mirrors physical x coordinates cleanly in RTL while keeping start-edge hide distance invariant', () => {
+    const durationMs = 1_000_000;
+    const trackWidth = 382;
+    const thumbInset = IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET;
+    const markers = computeChapterMarkerOffsets({
+      chapters: [{ startMs: 0 }, { startMs: 200_000 }, { startMs: 750_000 }],
+      durationMs,
+      trackWidth,
+      thumbInset,
+    });
+    // Start-edge coordinate equals physical x in LTR and mirrors around trackWidth in RTL.
+    assert.equal(markerPhysicalCenterX(markers[0].x, trackWidth, false), markers[0].x);
+    assert.equal(markerPhysicalCenterX(markers[0].x, trackWidth, true), trackWidth - markers[0].x);
+    assert.ok(
+      markerPhysicalCenterX(markers[0].x, trackWidth, true) >
+        markerPhysicalCenterX(markers[1].x, trackWidth, true),
+      'earlier chapters sit further right in RTL'
+    );
+    // Distance between thumb and marker is identical in physical LTR and physical RTL.
+    const thumbStart = sliderThumbCenterX(210_000, durationMs, trackWidth, thumbInset);
+    const distLTR = Math.abs(
+      markerPhysicalCenterX(markers[0].x, trackWidth, false) -
+        markerPhysicalCenterX(thumbStart, trackWidth, false)
+    );
+    const distRTL = Math.abs(
+      markerPhysicalCenterX(markers[0].x, trackWidth, true) -
+        markerPhysicalCenterX(thumbStart, trackWidth, true)
+    );
+    assert.ok(Math.abs(distLTR - distRTL) < 1e-9);
   });
 
   it('detects whether an episode has any interior chapter markers', () => {
@@ -178,7 +325,7 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     );
   });
 
-  it('keeps ChapterScrubberMarks decorative, memoized without positionMs, and under the native thumb in player.tsx', () => {
+  it('keeps native slider track, RTL logical start positioning, keyed slider, accessible-hidden scrub pill, and boundary-only tick work', () => {
     const root = path.resolve(__dirname, '../../..');
     const marksSrc = fs.readFileSync(path.join(root, 'src/components/ChapterScrubberMarks.tsx'), 'utf8');
     const playerSrc = fs.readFileSync(path.join(root, 'src/app/player.tsx'), 'utf8');
@@ -187,30 +334,54 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     assert.match(marksSrc, /pointerEvents="none"/);
     assert.match(marksSrc, /accessibilityElementsHidden/);
     assert.match(marksSrc, /importantForAccessibility="no-hide-descendants"/);
+    assert.match(marksSrc, /start:\s*marker\.x - MARK_CUTOUT_WIDTH \/ 2/);
+    assert.doesNotMatch(marksSrc, /\bleft:\s*marker\.x/);
     assert.doesNotMatch(marksSrc, /positionMs/);
 
-    // PlayerScrubberDock passes the exact Chapters tab list (`sortedChapters`) without re-rendering PlayerScreen on ticks.
-    assert.match(playerSrc, /<PlayerScrubberDock[\s\S]{0,160}chapters=\{sortedChapters\}/);
-    // ChapterScrubberMarks renders before Slider so the native thumb always paints on top.
-    const marksIdx = playerSrc.indexOf('<ChapterScrubberMarks');
-    const sliderIdx = playerSrc.indexOf('<Slider', marksIdx);
-    assert.ok(marksIdx > 0 && sliderIdx > marksIdx, 'chapter lines render underneath the native Slider thumb');
-    // Accessibility value text includes activeChapterTitle.
-    assert.match(playerSrc, /playbackPositionValueText\(displayPosMs, knownDurationMs, activeChapterTitle\)/);
+    // Native track stays intact (no JS replacement track overlay or transparent track tints).
+    assert.doesNotMatch(playerSrc, /ScrubberTrackOverlay/);
+    assert.doesNotMatch(playerSrc, /minimumTrackTintColor=\{[^}]*transparent/);
+    assert.doesNotMatch(playerSrc, /maximumTrackTintColor=\{[^}]*transparent/);
 
-    // Scrub chapter title floats above the scrubber while scrubbing (zero layout shift, never
-    // overlaps timestamps or the expanded thumb), truncates to one line, updates only on chapter
-    // boundaries, and resets when drag ends.
-    assert.match(playerSrc, /const ScrubChapterLabel = React\.memo\(/);
-    assert.match(playerSrc, /pointerEvents="none" style=\{styles\.scrubChapterPillWrap\}/);
-    assert.match(playerSrc, /numberOfLines=\{1\}\s+ellipsizeMode="tail"/);
-    assert.match(playerSrc, /scrubChapterPillWrap:\s*\{[\s\S]*?position:\s*'absolute',[\s\S]*?bottom:\s*'100%',/);
-    assert.match(playerSrc, /timeText:\s*\{[\s\S]*?flexShrink:\s*0,/);
+    // PlayerScrubberDock receives sortedChapters and PlayerScreen's boundary-only activeChapterTitle.
+    assert.match(playerSrc, /<PlayerScrubberDock[\s\S]{0,220}chapters=\{sortedChapters\}[\s\S]{0,120}activeChapterTitle=\{activeChapterTitle\}/);
+    // Slider and ChapterScrubberMarks are both keyed by episodeId, Slider passes explicit step,
+    // and ChapterScrubberMarks renders AFTER Slider (over the native track) with thumb-hide range props.
+    const dockStart = playerSrc.indexOf('const PlayerScrubberDock = React.memo(');
+    const dockEnd = playerSrc.indexOf('const SleepTimerUtilityButton = React.memo(', dockStart);
+    const dockSrc = playerSrc.slice(dockStart, dockEnd);
+    const sliderIdx = dockSrc.indexOf('<Slider');
+    const marksIdx = dockSrc.indexOf('<ChapterScrubberMarks');
+    assert.ok(sliderIdx > 0 && marksIdx > sliderIdx, 'chapter lines render over the native Slider track');
+    assert.match(dockSrc, /<Slider[\s\S]{0,120}key=\{episodeId\}/);
+    assert.match(dockSrc, /<Slider[\s\S]{0,260}step=\{sliderStep\}/);
+    assert.match(dockSrc, /<ChapterScrubberMarks[\s\S]{0,120}key=\{episodeId\}/);
+    assert.match(dockSrc, /hiddenStartIdx=\{hiddenRange\.startIdx\}/);
+    assert.match(dockSrc, /hiddenEndIdx=\{hiddenRange\.endIdx\}/);
+    // Duration freezes for the lifetime of a drag (Android setMaxValue guard) and reconciles on release.
+    assert.match(dockSrc, /setScrubDurationMs\(knownDurationMs\)/);
+    assert.match(dockSrc, /const sliderDurationMs =\s*isScrubbing && scrubDurationMs > 0 \? scrubDurationMs : knownDurationMs;/);
+    // Non-scrubbing ticks reuse activeChapterTitle without calling chapterIndexAtPosition in render.
+    assert.match(dockSrc, /const spokenChapterTitle = isScrubbing \? scrubChapterTitle : activeChapterTitle;/);
+    assert.match(dockSrc, /playbackPositionValueText\(\s*displayPosMs,\s*sliderDurationMs,\s*spokenChapterTitle \?\? undefined\s*\)/);
+
+    // Scrub chapter pill lives in stageArea's bottom stack (above errorBar, VideoSyncNudgeBar, and
+    // Smart Skip Undo pill), uses useSyncExternalStore (zero PlayerScreen re-renders), truncates to
+    // one line, and is hidden from assistive technology.
+    assert.match(playerSrc, /const ScrubChapterOverlay = React\.memo\(/);
+    assert.match(playerSrc, /useSyncExternalStore\(channel\.subscribe/);
     assert.match(
       playerSrc,
+      /const ScrubChapterOverlay[\s\S]{0,600}pointerEvents="none"\s+accessibilityElementsHidden\s+importantForAccessibility="no-hide-descendants"/
+    );
+    assert.match(playerSrc, /numberOfLines=\{1\}\s+ellipsizeMode="tail"/);
+    assert.match(playerSrc, /stageBottomFloatingStack[\s\S]{0,240}<ScrubChapterOverlay/);
+    assert.match(playerSrc, /timeText:\s*\{[\s\S]*?flexShrink:\s*0,/);
+    assert.match(
+      dockSrc,
       /const next = chapterIndexAtPosition\(chapters, val, prev\);\s*return next === prev \? prev : next;/
     );
-    assert.match(playerSrc, /onSlidingComplete=\{[\s\S]*?setIsScrubbing\(false\);\s*setScrubChapterIdx\(-1\);/);
+    assert.match(dockSrc, /onSlidingComplete=\{[\s\S]*?setIsScrubbing\(false\);\s*setScrubDurationMs\(0\);\s*setScrubChapterIdx\(-1\);/);
   });
 
   it('resolves scrub chapter index and title identically to findActiveChapterIndex across boundaries and edge cases', () => {

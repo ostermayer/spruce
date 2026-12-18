@@ -1,4 +1,12 @@
-import React, { ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  ComponentRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   AccessibilityActionEvent,
   AccessibilityActionInfo,
@@ -60,12 +68,16 @@ import { PodcastArtwork } from '../components/PodcastArtwork';
 import { AdjustableControl } from '../components/AdjustableControl';
 import { ChapterScrubberMarks } from '../components/ChapterScrubberMarks';
 import {
+  ChapterMarker,
   chapterIndexAtPosition,
   chapterTitleAtIndex,
-  hasInteriorChapter,
+  computeChapterMarkerOffsets,
+  EMPTY_HIDDEN_MARKER_RANGE,
+  findHiddenMarkerRange,
+  sliderStepMs,
   sliderThumbCenterX,
+  sliderThumbHideRadius,
   sliderThumbTravelInset,
-  sliderTrackEdgeInset,
   sliderTrackHeight,
 } from '../engine/playback/chapterMarkers';
 import { useArchivePlaybackShowTitle } from '../components/useArchivePlayback';
@@ -514,90 +526,69 @@ const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
 });
 
 const SCRUBBER_THUMB_INSET = sliderThumbTravelInset(Platform.OS, Platform.Version);
-const SCRUBBER_TRACK_EDGE_INSET = sliderTrackEdgeInset(Platform.OS);
 const SCRUBBER_TRACK_HEIGHT = sliderTrackHeight(Platform.OS, Platform.Version);
+const SCRUBBER_THUMB_HIDE_RADIUS_REST = sliderThumbHideRadius(Platform.OS, Platform.Version, false);
+const SCRUBBER_THUMB_HIDE_RADIUS_SCRUB = sliderThumbHideRadius(Platform.OS, Platform.Version, true);
+const EMPTY_CHAPTER_MARKERS: readonly ChapterMarker[] = Object.freeze([]);
 
-/** Drawn track sitting under a transparent native slider track so chapter marks sit below the thumb. */
-function ScrubberTrackOverlay({
-  sliderWidth,
-  positionMs,
-  durationMs,
-  playedColor,
-  unplayedColor,
+interface ScrubChapterBannerState {
+  episodeId: string;
+  title: string | null;
+}
+
+interface ScrubChapterChannel {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => ScrubChapterBannerState;
+  publish: (episodeId: string, title: string | null) => void;
+}
+
+function createScrubChapterChannel(): ScrubChapterChannel {
+  let state: ScrubChapterBannerState = { episodeId: '', title: null };
+  const listeners = new Set<() => void>();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return state;
+    },
+    publish(episodeId, title) {
+      if (state.episodeId === episodeId && state.title === title) return;
+      state = { episodeId, title };
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+/**
+ * Floating single-line chapter pill rendered inside `stageArea`'s bottom stack only while
+ * dragging the scrubber. Subscribes via `useSyncExternalStore` so crossing chapter boundaries
+ * re-renders only this pill (zero `PlayerScreen` re-renders, zero layout shift, stays cleanly
+ * above Smart Skip Undo, `errorBar`, and `VideoSyncNudgeBar`, and hidden from assistive tech
+ * because `playbackPositionValueText` already announces the active chapter).
+ */
+const ScrubChapterOverlay = React.memo(function ScrubChapterOverlay({
+  episodeId,
+  channel,
+  palette,
 }: {
-  sliderWidth: number;
-  positionMs: number;
-  durationMs: number;
-  playedColor: string;
-  unplayedColor: string;
+  episodeId: string;
+  channel: ScrubChapterChannel;
+  palette: PlayerPalette;
 }) {
-  const fullWidth = Math.max(0, sliderWidth - 2 * SCRUBBER_TRACK_EDGE_INSET);
-  const clampedMs = durationMs > 0 ? Math.max(0, Math.min(positionMs, durationMs)) : 0;
-  const playedWidth =
-    clampedMs <= 0
-      ? 0
-      : clampedMs >= durationMs
-        ? fullWidth
-        : Math.max(
-            0,
-            Math.min(
-              fullWidth,
-              sliderThumbCenterX(clampedMs, durationMs, sliderWidth, SCRUBBER_THUMB_INSET) -
-                SCRUBBER_TRACK_EDGE_INSET
-            )
-          );
-
+  const state = useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
+  const title = state.episodeId === episodeId ? state.title : null;
+  if (!title) return null;
   return (
     <View
       pointerEvents="none"
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={styles.scrubberTrackLayer}
+      style={styles.scrubChapterPillWrap}
     >
-      <View
-        style={[
-          styles.scrubberTrackBar,
-          {
-            left: SCRUBBER_TRACK_EDGE_INSET,
-            right: SCRUBBER_TRACK_EDGE_INSET,
-            height: SCRUBBER_TRACK_HEIGHT,
-            borderRadius: SCRUBBER_TRACK_HEIGHT / 2,
-            backgroundColor: unplayedColor,
-          },
-        ]}
-      />
-      {playedWidth > 0 ? (
-        <View
-          style={[
-            styles.scrubberTrackBar,
-            {
-              left: SCRUBBER_TRACK_EDGE_INSET,
-              width: playedWidth,
-              height: SCRUBBER_TRACK_HEIGHT,
-              borderRadius: SCRUBBER_TRACK_HEIGHT / 2,
-              backgroundColor: playedColor,
-            },
-          ]}
-        />
-      ) : null}
-    </View>
-  );
-}
-
-/**
- * Floating single-line chapter pill shown above the scrubber only while dragging so it clears
- * both the expanded iOS Liquid Glass thumb and the listener's finger without shifting layout.
- * Memoized on `title` so it only re-renders when the drag crosses a chapter boundary.
- */
-const ScrubChapterLabel = React.memo(function ScrubChapterLabel({
-  title,
-  palette,
-}: {
-  title: string;
-  palette: PlayerPalette;
-}) {
-  return (
-    <View pointerEvents="none" style={styles.scrubChapterPillWrap}>
       <View
         style={[
           styles.scrubChapterPill,
@@ -628,6 +619,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   episodeId,
   episodeDurationMs,
   chapters,
+  activeChapterTitle,
   playbackSpeed,
   isBuffering,
   smartSpeedEnabled,
@@ -636,12 +628,14 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   tapSeekTargetMs,
   onScrubStart,
   onScrubEnd,
+  onScrubChapterTitleChange,
   onClearTapSeek,
   seekToMs,
 }: {
   episodeId: string;
   episodeDurationMs: number;
   chapters: readonly Chapter[];
+  activeChapterTitle: string | null;
   playbackSpeed: number;
   isBuffering: boolean;
   smartSpeedEnabled: boolean;
@@ -650,6 +644,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   tapSeekTargetMs: number | null;
   onScrubStart: () => void;
   onScrubEnd: () => void;
+  onScrubChapterTitleChange: (episodeId: string, title: string | null) => void;
   onClearTapSeek: () => void;
   seekToMs: (ms: number) => Promise<void>;
 }) {
@@ -661,6 +656,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   const [lastChapters, setLastChapters] = useState(chapters);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubValueMs, setScrubValueMs] = useState(0);
+  const [scrubDurationMs, setScrubDurationMs] = useState(0);
   const [scrubChapterIdx, setScrubChapterIdx] = useState(-1);
   const [sliderWidth, setSliderWidth] = useState(0);
   const scrubEpisodeIdRef = useRef<string | null>(null);
@@ -670,6 +666,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
     setLastChapters(chapters);
     setIsScrubbing(false);
     setScrubValueMs(0);
+    setScrubDurationMs(0);
     setScrubChapterIdx(-1);
   } else if (chapters !== lastChapters) {
     setLastChapters(chapters);
@@ -679,8 +676,20 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   }
 
   useEffect(() => {
-    scrubEpisodeIdRef.current = null;
-  }, [episodeId]);
+    if (scrubEpisodeIdRef.current !== null && scrubEpisodeIdRef.current !== episodeId) {
+      scrubEpisodeIdRef.current = null;
+      onScrubEnd();
+    }
+  }, [episodeId, onScrubEnd]);
+
+  useEffect(() => {
+    return () => {
+      if (scrubEpisodeIdRef.current !== null) {
+        scrubEpisodeIdRef.current = null;
+        onScrubEnd();
+      }
+    };
+  }, [onScrubEnd]);
 
   const handleSliderLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = event.nativeEvent.layout.width;
@@ -689,27 +698,66 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
 
   const knownDurationMs = resolveScrubberDurationMs(playbackDurationMs, episodeDurationMs);
   const hasDuration = knownDurationMs > 0;
+  // Freeze slider maximum and marker scale for the lifetime of a drag so Android's
+  // `ReactSlider.setMaxValue` does not snap the native thumb back to pre-drag `mValue`.
+  const sliderDurationMs =
+    isScrubbing && scrubDurationMs > 0 ? scrubDurationMs : knownDurationMs;
+  const sliderHasDuration = sliderDurationMs > 0;
   const displayPosMs = isScrubbing
     ? scrubValueMs
     : tapSeekTargetMs !== null
       ? tapSeekTargetMs
       : positionMs;
-  const rawRemainingMs = hasDuration ? Math.max(0, knownDurationMs - displayPosMs) : 0;
+  const rawRemainingMs = sliderHasDuration
+    ? Math.max(0, sliderDurationMs - displayPosMs)
+    : 0;
   const effectiveSpeed = Math.max(0.5, playbackSpeed || 1);
   const remainingMs = Math.round(rawRemainingMs / effectiveSpeed);
-  const hasChapterMarks = useMemo(
-    () => hasInteriorChapter(chapters, knownDurationMs),
-    [chapters, knownDurationMs]
+  const sliderStep = useMemo(
+    () => sliderStepMs(Platform.OS, sliderDurationMs),
+    [sliderDurationMs]
   );
-  const useCustomTrack = hasChapterMarks && sliderWidth > 0;
+  const markers = useMemo(
+    () =>
+      sliderHasDuration && sliderWidth > 0 && chapters.length > 0
+        ? computeChapterMarkerOffsets({
+            chapters,
+            durationMs: sliderDurationMs,
+            trackWidth: sliderWidth,
+            thumbInset: SCRUBBER_THUMB_INSET,
+          })
+        : EMPTY_CHAPTER_MARKERS,
+    [chapters, sliderDurationMs, sliderHasDuration, sliderWidth]
+  );
+  const hiddenRange =
+    markers.length > 0
+      ? findHiddenMarkerRange(
+          markers,
+          sliderThumbCenterX(
+            displayPosMs,
+            sliderDurationMs,
+            sliderWidth,
+            SCRUBBER_THUMB_INSET
+          ),
+          isScrubbing ? SCRUBBER_THUMB_HIDE_RADIUS_SCRUB : SCRUBBER_THUMB_HIDE_RADIUS_REST
+        )
+      : EMPTY_HIDDEN_MARKER_RANGE;
   const scrubChapterTitle = isScrubbing
     ? chapterTitleAtIndex(chapters, scrubChapterIdx)
     : null;
-  const activeChapterIdx = isScrubbing
-    ? scrubChapterIdx
-    : chapterIndexAtPosition(chapters, displayPosMs);
-  const activeChapterTitle =
-    chapterTitleAtIndex(chapters, activeChapterIdx) ?? undefined;
+  // Reuse PlayerScreen's boundary-only activeChapterTitle on playback ticks; only look up
+  // scrubChapterIdx while dragging.
+  const spokenChapterTitle = isScrubbing ? scrubChapterTitle : activeChapterTitle;
+
+  useEffect(() => {
+    onScrubChapterTitleChange(episodeId, scrubChapterTitle);
+  }, [episodeId, scrubChapterTitle, onScrubChapterTitleChange]);
+
+  useEffect(() => {
+    return () => {
+      onScrubChapterTitleChange(episodeId, null);
+    };
+  }, [episodeId, onScrubChapterTitleChange]);
 
   const seekByA11yStep = useCallback(
     (deltaMs: number) => {
@@ -722,50 +770,34 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
 
   return (
     <View style={styles.scrubberWrap}>
-      {scrubChapterTitle ? (
-        <ScrubChapterLabel title={scrubChapterTitle} palette={palette} />
-      ) : null}
       <AdjustableControl
         label="Playback position"
-        valueText={playbackPositionValueText(displayPosMs, knownDurationMs, activeChapterTitle)}
-        disabled={!hasDuration}
+        valueText={playbackPositionValueText(
+          displayPosMs,
+          sliderDurationMs,
+          spokenChapterTitle ?? undefined
+        )}
+        disabled={!sliderHasDuration}
         onIncrement={() => seekByA11yStep(SEEK_A11Y_STEP_MS)}
         onDecrement={() => seekByA11yStep(-SEEK_A11Y_STEP_MS)}
       >
         <View style={styles.scrubberTrackBox} onLayout={handleSliderLayout}>
-          {useCustomTrack ? (
-            <>
-              <ScrubberTrackOverlay
-                sliderWidth={sliderWidth}
-                positionMs={displayPosMs}
-                durationMs={knownDurationMs}
-                playedColor={palette.accent}
-                unplayedColor={palette.scrubberTrack}
-              />
-              <ChapterScrubberMarks
-                chapters={chapters}
-                durationMs={knownDurationMs}
-                trackWidth={sliderWidth}
-                thumbInset={SCRUBBER_THUMB_INSET}
-                trackHeight={SCRUBBER_TRACK_HEIGHT}
-                cutoutColor={palette.chapterMarkCutout}
-                lineColor={palette.chapterMarkLine}
-              />
-            </>
-          ) : null}
           <Slider
+            key={episodeId}
             style={styles.edgeSlider}
-            disabled={!hasDuration}
+            disabled={!sliderHasDuration}
             minimumValue={0}
-            maximumValue={hasDuration ? knownDurationMs : 1}
-            value={hasDuration ? Math.min(displayPosMs, knownDurationMs) : 0}
-            minimumTrackTintColor={useCustomTrack ? 'transparent' : palette.accent}
-            maximumTrackTintColor={useCustomTrack ? 'transparent' : palette.scrubberTrack}
+            maximumValue={sliderHasDuration ? sliderDurationMs : 1}
+            step={sliderStep}
+            value={sliderHasDuration ? Math.min(displayPosMs, sliderDurationMs) : 0}
+            minimumTrackTintColor={palette.accent}
+            maximumTrackTintColor={palette.scrubberTrack}
             thumbTintColor={palette.accent}
             onSlidingStart={(val) => {
               if (!hasDuration) return;
               scrubEpisodeIdRef.current = episodeId;
               setIsScrubbing(true);
+              setScrubDurationMs(knownDurationMs);
               setScrubValueMs(val);
               setScrubChapterIdx(
                 chapters.length > 0 ? chapterIndexAtPosition(chapters, val) : -1
@@ -773,7 +805,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
               onScrubStart();
             }}
             onValueChange={(val) => {
-              if (hasDuration && scrubEpisodeIdRef.current === episodeId) {
+              if (sliderHasDuration && scrubEpisodeIdRef.current === episodeId) {
                 setScrubValueMs(val);
                 if (chapters.length > 0) {
                   setScrubChapterIdx((prev) => {
@@ -785,14 +817,28 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
             }}
             onSlidingComplete={(val) => {
               const startedForId = scrubEpisodeIdRef.current;
+              if (startedForId !== episodeId) return;
               scrubEpisodeIdRef.current = null;
               setIsScrubbing(false);
+              setScrubDurationMs(0);
               setScrubChapterIdx(-1);
               onScrubEnd();
-              if (!hasDuration || startedForId !== episodeId) return;
-              seekToMs(Math.round(val)).catch(() => {});
+              if (!hasDuration) return;
+              const targetMs = Math.max(0, Math.min(Math.round(val), knownDurationMs));
+              seekToMs(targetMs).catch(() => {});
             }}
           />
+          {markers.length > 0 ? (
+            <ChapterScrubberMarks
+              key={episodeId}
+              markers={markers}
+              trackHeight={SCRUBBER_TRACK_HEIGHT}
+              cutoutColor={palette.chapterMarkCutout}
+              lineColor={palette.chapterMarkLine}
+              hiddenStartIdx={hiddenRange.startIdx}
+              hiddenEndIdx={hiddenRange.endIdx}
+            />
+          ) : null}
         </View>
       </AdjustableControl>
       <View style={styles.timeRow}>
@@ -812,10 +858,10 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
           </View>
         ) : null}
         <Text style={[styles.timeText, { color: palette.text }]} numberOfLines={1}>
-          {hasDuration
+          {sliderHasDuration
             ? showRemainingTime
               ? `-${formatTimeMs(remainingMs)}`
-              : formatTimeMs(knownDurationMs)
+              : formatTimeMs(sliderDurationMs)
             : '--:--'}
         </Text>
       </View>
@@ -1652,6 +1698,7 @@ export default function PlayerScreen() {
   );
   const [lastEpisodeId, setLastEpisodeId] = useState(episodeId);
   const [isScrubbingUi, setIsScrubbingUi] = useState(false);
+  const [scrubChapterChannel] = useState(createScrubChapterChannel);
   const isScrubbingRef = useRef(false);
   const [tapSeekState, setTapSeekState] = useState<TapSeekState | null>(null);
   const tapSeekStateRef = useRef<TapSeekState | null>(null);
@@ -2140,6 +2187,7 @@ export default function PlayerScreen() {
   );
   const activeChapter =
     activeChapterIdx >= 0 ? sortedChapters[activeChapterIdx] : undefined;
+  const activeChapterTitle = chapterTitleAtIndex(sortedChapters, activeChapterIdx);
   // YouTube's player while it plays here; otherwise the poster (or the notice) holds the stage.
   const inlineVideoId = videoStage === 'youtube_inline' ? watchVideo.inline.videoId : null;
   // The rows under the video: the chapter line and the terms link (the notice carries its own).
@@ -3124,7 +3172,7 @@ export default function PlayerScreen() {
           />
         ) : null}
 
-        {/* Smart Skip Floating Controls: Manual "Skip Ad" button OR Auto "Skipped Ad · Undo" pill.
+        {/* Smart Skip Floating Controls: Manual "Skip Ad" button.
             None while YouTube plays inline: the podcast is paused, and nothing may cover the video. */}
         {hudSpot === 'below_video' ? null : effectiveRules.smartSkipMode === 'manual' &&
         activeAdSegment &&
@@ -3144,33 +3192,55 @@ export default function PlayerScreen() {
             palette={palette}
             onSkip={handleSkipActivePossibleAd}
           />
-        ) : lastSmartSkipNotice ? (
-          <View pointerEvents="box-none" style={styles.smartSkipFloatingWrap}>
-            <View style={[styles.smartSkipUndoPill, themeStyles.floatingPill]}>
-              <Ionicons name="play-skip-forward" size={14} color={palette.accent} />
-              <Text numberOfLines={1} style={[styles.smartSkipUndoLabel, themeStyles.text]}>
-                {lastSmartSkipNotice.sponsor
-                  ? `Skipped ${lastSmartSkipNotice.sponsor} Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`
-                  : `Skipped Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`}
-              </Text>
-              <TouchableOpacity
-                onPress={() => {
-                  clearTapSeekCombo();
-                  haptic();
-                  undoLastSmartSkip().catch(() => {});
-                }}
-                hitSlop={8}
-                style={[styles.smartSkipUndoBtn, themeStyles.smartSkipUndoBtnBg]}
-                accessibilityRole="button"
-                accessibilityLabel="Undo skipped ad"
-              >
-                <Text style={[styles.smartSkipUndoBtnText, themeStyles.accentOnBannerText]}>
-                  Undo
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
         ) : null}
+
+        {/* Bottom-of-stage floating stack: keeps ScrubChapterOverlay cleanly above the Smart Skip
+            Undo pill and above `errorBar` / `VideoSyncNudgeBar` (which live below `stageArea`).
+            Hidden while YouTube plays inline (`hudSpot === 'below_video'`) so nothing covers it. */}
+        {hudSpot === 'below_video' ? null : (
+          <View pointerEvents="box-none" style={styles.stageBottomFloatingStack}>
+            <ScrubChapterOverlay
+              episodeId={episode.id}
+              channel={scrubChapterChannel}
+              palette={palette}
+            />
+            {lastSmartSkipNotice &&
+            !(
+              effectiveRules.smartSkipMode === 'manual' &&
+              activeAdSegment &&
+              !isScrubbingUi
+            ) &&
+            !(
+              effectiveRules.smartSkipMode !== 'off' &&
+              activePossibleAdSegment &&
+              !isScrubbingUi
+            ) ? (
+              <View style={[styles.smartSkipUndoPill, themeStyles.floatingPill]}>
+                <Ionicons name="play-skip-forward" size={14} color={palette.accent} />
+                <Text numberOfLines={1} style={[styles.smartSkipUndoLabel, themeStyles.text]}>
+                  {lastSmartSkipNotice.sponsor
+                    ? `Skipped ${lastSmartSkipNotice.sponsor} Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`
+                    : `Skipped Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    clearTapSeekCombo();
+                    haptic();
+                    undoLastSmartSkip().catch(() => {});
+                  }}
+                  hitSlop={8}
+                  style={[styles.smartSkipUndoBtn, themeStyles.smartSkipUndoBtnBg]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Undo skipped ad"
+                >
+                  <Text style={[styles.smartSkipUndoBtnText, themeStyles.accentOnBannerText]}>
+                    Undo
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
+          </View>
+        )}
 
         {/* YouTube-style Cumulative Escalating Tap-to-Seek Side Overlay */}
         {hudSpot === 'over_stage' ? (
@@ -3215,6 +3285,7 @@ export default function PlayerScreen() {
           episodeId={episode.id}
           episodeDurationMs={episode.durationMs}
           chapters={sortedChapters}
+          activeChapterTitle={activeChapterTitle}
           playbackSpeed={playbackSpeed}
           isBuffering={isBuffering}
           smartSpeedEnabled={smartSpeed.value}
@@ -3223,6 +3294,7 @@ export default function PlayerScreen() {
           tapSeekTargetMs={tapSeekTargetMs}
           onScrubStart={handleScrubStart}
           onScrubEnd={handleScrubEnd}
+          onScrubChapterTitleChange={scrubChapterChannel.publish}
           onClearTapSeek={clearTapSeekCombo}
           seekToMs={seekToMs}
         />
@@ -4122,6 +4194,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     zIndex: 18,
   },
+  stageBottomFloatingStack: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 12,
+    alignItems: 'center',
+    gap: 8,
+    zIndex: 18,
+  },
   manualSkipAdBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -4205,13 +4286,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
   },
   scrubChapterPillWrap: {
-    position: 'absolute',
-    left: 14,
-    right: 14,
-    bottom: '100%',
-    marginBottom: 14,
+    maxWidth: '100%',
     alignItems: 'center',
-    zIndex: 25,
   },
   scrubChapterPill: {
     maxWidth: '100%',
@@ -4228,13 +4304,6 @@ const styles = StyleSheet.create({
   scrubberTrackBox: {
     position: 'relative',
     justifyContent: 'center',
-  },
-  scrubberTrackLayer: {
-    ...StyleSheet.absoluteFill,
-    justifyContent: 'center',
-  },
-  scrubberTrackBar: {
-    position: 'absolute',
   },
   edgeSlider: {
     width: '100%',

@@ -12,8 +12,7 @@ export const CHAPTER_MARKER_MIN_GAP_PX = 6;
 /** Hard cap on rendered chapter marker views so pathological feeds cannot bloat the scrubber tree. */
 export const CHAPTER_MARKER_MAX_COUNT = 80;
 
-/**
- * Horizontal inset (pt/dp) from each edge of the native slider bounds to the thumb center at 0% and 100%.
+/** Horizontal inset (pt/dp) from each edge of the native slider bounds to the thumb center at 0% and 100%.
  * - iOS < 26: classic UISlider default 31 pt thumb rect (`thumbRectForBounds` inset 15.5 pt).
  * - iOS 26+: Liquid Glass UISlider 38 pt capsule thumb (verified live at 19.0 pt on iOS 27.2).
  * - Android: `Widget.Material.SeekBar` `paddingStart`/`paddingEnd` (`16dip` in AOSP `styles_material.xml`).
@@ -24,20 +23,51 @@ export const IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET = 19;
 export const ANDROID_THUMB_TRAVEL_INSET = 16;
 export const DEFAULT_THUMB_TRAVEL_INSET = 16;
 
-/** Horizontal inset (pt/dp) from slider bounds to the visual track ends (`0` on iOS UISlider, `16` on Android SeekBar). */
-export const IOS_TRACK_EDGE_INSET = 0;
-export const ANDROID_TRACK_EDGE_INSET = ANDROID_THUMB_TRAVEL_INSET;
-
 /** Visual track height (pt/dp) matching each platform's native slider track. */
 export const IOS_LIQUID_GLASS_TRACK_HEIGHT = 6;
+export const ANDROID_TRACK_HEIGHT = 2;
 export const DEFAULT_TRACK_HEIGHT = 4;
+
+/**
+ * Horizontal clearance radius (pt/dp) around the native thumb center within which overlaid chapter
+ * lines hide so no line ever paints on top of the thumb (includes half cutout width + margin).
+ * iOS 26+ Liquid Glass expands its capsule thumb while scrubbing, so dragging uses a wider radius.
+ */
+export const IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS = 23;
+export const IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS = 32;
+export const IOS_CLASSIC_THUMB_HIDE_RADIUS = 20;
+export const ANDROID_THUMB_HIDE_RADIUS = 14;
+export const ANDROID_SCRUB_THUMB_HIDE_RADIUS = 20;
+export const DEFAULT_THUMB_HIDE_RADIUS = 20;
+
+/**
+ * Android `@react-native-community/slider` (`ReactSlider.java`) defaults to `DEFAULT_TOTAL_STEPS = 128`
+ * when `step` is 0, which skips short chapters on long episodes. Passing an explicit step bounded
+ * between `ANDROID_SLIDER_MIN_STEPS` and `ANDROID_SLIDER_MAX_STEPS` keeps every chapter mark
+ * selectable while capping `Slider.tsx`'s per-render `options` array allocation.
+ */
+export const ANDROID_SLIDER_TARGET_STEP_MS = 1_000;
+export const ANDROID_SLIDER_MIN_STEPS = 256;
+export const ANDROID_SLIDER_MAX_STEPS = 2_048;
 
 export interface ChapterMarker {
   /** Start timestamp (ms) of the chapter this line marks (the earliest chapter when close marks merge). */
   startMs: number;
-  /** Horizontal center x-coordinate in slider-local logical pixels, aligned with the native thumb center. */
+  /** Horizontal center offset (pt/dp) from the slider start edge (left in LTR, right in RTL). */
   x: number;
 }
+
+export interface HiddenMarkerRange {
+  /** Inclusive start index in the sorted markers array (`-1` when no marker is hidden). */
+  startIdx: number;
+  /** Inclusive end index in the sorted markers array (`-1` when no marker is hidden). */
+  endIdx: number;
+}
+
+export const EMPTY_HIDDEN_MARKER_RANGE: HiddenMarkerRange = Object.freeze({
+  startIdx: -1,
+  endIdx: -1,
+});
 
 export interface ChapterMarkerInput {
   chapters: readonly Pick<Chapter, 'startMs'>[];
@@ -69,11 +99,6 @@ export function sliderThumbTravelInset(
   return DEFAULT_THUMB_TRAVEL_INSET;
 }
 
-/** Returns the horizontal inset (pt/dp) of the drawn track bar inside the slider bounds. */
-export function sliderTrackEdgeInset(platformOs: string): number {
-  return platformOs === 'android' ? ANDROID_TRACK_EDGE_INSET : IOS_TRACK_EDGE_INSET;
-}
-
 /** Returns the visual track height (pt/dp) matching the platform's native slider track. */
 export function sliderTrackHeight(
   platformOs: string,
@@ -82,10 +107,53 @@ export function sliderTrackHeight(
   if (platformOs === 'ios' && parseIosMajorVersion(platformVersion) >= IOS_LIQUID_GLASS_MAJOR_VERSION) {
     return IOS_LIQUID_GLASS_TRACK_HEIGHT;
   }
+  if (platformOs === 'android') return ANDROID_TRACK_HEIGHT;
   return DEFAULT_TRACK_HEIGHT;
 }
 
-/** Returns the horizontal x-coordinate of the native thumb center for `positionMs` within `durationMs`. */
+/**
+ * Returns the horizontal clearance radius (pt/dp) from the native thumb center within which
+ * overlaid chapter lines hide so they never draw on top of the thumb.
+ */
+export function sliderThumbHideRadius(
+  platformOs: string,
+  platformVersion?: string | number,
+  isScrubbing = false
+): number {
+  if (platformOs === 'ios') {
+    if (parseIosMajorVersion(platformVersion) >= IOS_LIQUID_GLASS_MAJOR_VERSION) {
+      return isScrubbing
+        ? IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS
+        : IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS;
+    }
+    return IOS_CLASSIC_THUMB_HIDE_RADIUS;
+  }
+  if (platformOs === 'android') {
+    return isScrubbing ? ANDROID_SCRUB_THUMB_HIDE_RADIUS : ANDROID_THUMB_HIDE_RADIUS;
+  }
+  return DEFAULT_THUMB_HIDE_RADIUS;
+}
+
+/**
+ * Returns the explicit `step` (ms) passed to `<Slider>`.
+ * - iOS / other platforms: `0` (continuous native `UISlider`, unchanged).
+ * - Android: targets 1,000 ms steps clamped to `[256, 2048]` total steps so short episodes stay
+ *   smooth, every chapter start is selectable on long shows, and `Slider.tsx` never allocates a
+ *   huge `options` array.
+ */
+export function sliderStepMs(platformOs: string, durationMs: number): number {
+  if (platformOs !== 'android' || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return 0;
+  }
+  const desiredSteps = Math.round(durationMs / ANDROID_SLIDER_TARGET_STEP_MS);
+  const clampedSteps = Math.max(
+    ANDROID_SLIDER_MIN_STEPS,
+    Math.min(ANDROID_SLIDER_MAX_STEPS, desiredSteps)
+  );
+  return durationMs / clampedSteps;
+}
+
+/** Returns the horizontal offset of the native thumb center from the slider start edge. */
 export function sliderThumbCenterX(
   positionMs: number,
   durationMs: number,
@@ -101,6 +169,66 @@ export function sliderThumbCenterX(
   }
   const fraction = Math.max(0, Math.min(1, positionMs / durationMs));
   return safeInset + fraction * travelWidth;
+}
+
+/**
+ * Converts a start-edge marker offset into a physical left-edge x coordinate for the given layout
+ * direction (`left = x` in LTR; `left = trackWidth - x` in RTL). Useful for testing and geometry
+ * verification alongside Yoga's logical `start` (`Edge::Start`) positioning.
+ */
+export function markerPhysicalCenterX(
+  startOffsetX: number,
+  trackWidth: number,
+  isRTL: boolean
+): number {
+  if (!Number.isFinite(startOffsetX) || !Number.isFinite(trackWidth)) return 0;
+  return isRTL ? trackWidth - startOffsetX : startOffsetX;
+}
+
+/**
+ * Finds the contiguous index range `[startIdx, endIdx]` of sorted `markers` whose center `x`
+ * lies within `hideRadius` of `thumbCenterX` (inclusive), or `EMPTY_HIDDEN_MARKER_RANGE`.
+ * Runs in O(log N) over at most `CHAPTER_MARKER_MAX_COUNT` marks.
+ */
+export function findHiddenMarkerRange(
+  markers: readonly ChapterMarker[],
+  thumbCenterX: number,
+  hideRadius: number
+): HiddenMarkerRange {
+  if (
+    !Array.isArray(markers) ||
+    markers.length === 0 ||
+    !Number.isFinite(thumbCenterX) ||
+    !Number.isFinite(hideRadius) ||
+    hideRadius <= 0
+  ) {
+    return EMPTY_HIDDEN_MARKER_RANGE;
+  }
+  const minX = thumbCenterX - hideRadius;
+  const maxX = thumbCenterX + hideRadius;
+
+  // Lower bound: first index with markers[i].x >= minX.
+  let lo = 0;
+  let hi = markers.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (markers[mid].x < minX) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo >= markers.length || markers[lo].x > maxX) {
+    return EMPTY_HIDDEN_MARKER_RANGE;
+  }
+
+  // Upper bound: last index with markers[j].x <= maxX.
+  let upperLo = lo;
+  let upperHi = markers.length - 1;
+  while (upperLo < upperHi) {
+    const mid = (upperLo + upperHi + 1) >> 1;
+    if (markers[mid].x <= maxX) upperLo = mid;
+    else upperHi = mid - 1;
+  }
+
+  return { startIdx: lo, endIdx: upperLo };
 }
 
 /** True when at least one chapter has a finite interior start strictly between `0` and `durationMs`. */
