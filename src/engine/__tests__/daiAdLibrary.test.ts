@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   DaiAdLibraryCacheStore,
@@ -352,8 +354,51 @@ describe('daiAdLibraryClient & Tier B off switch', () => {
     });
     assert.equal(tooBig.status, 'invalid');
 
-    const unavail = await fetchDaiAdLibraryBlob({ descriptor, fetchImpl: fetchFor(503, new Uint8Array(0)) });
-    assert.equal(unavail.status, 'unavailable');
+    const busy503 = await fetchDaiAdLibraryBlob({ descriptor, fetchImpl: fetchFor(503, new Uint8Array(0)) });
+    assert.equal(busy503.status, 'retryable');
+
+    const disabled503 = await fetchDaiAdLibraryBlob({
+      descriptor,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 503,
+        headers: { get: (n) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ code: 'DAI_AD_LIBRARY_DISABLED' })).buffer,
+      }),
+    });
+    assert.equal(disabled503.status, 'unavailable');
+
+    const notFound = await fetchDaiAdLibraryBlob({ descriptor, fetchImpl: fetchFor(404, new Uint8Array(0)) });
+    assert.equal(notFound.status, 'unavailable');
+
+    // Round 1 Astra F14 / DeepSeek F2: streaming oversized chunked response aborts without calling arrayBuffer.
+    let chunksRead = 0;
+    let streamCancelled = false;
+    const streamOver = await fetchDaiAdLibraryBlob({
+      descriptor,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        body: {
+          getReader: () => ({
+            async read() {
+              chunksRead += 1;
+              return { done: false, value: new Uint8Array(descriptor.bytes + 64) };
+            },
+            async cancel() {
+              streamCancelled = true;
+            },
+          }),
+        },
+        async arrayBuffer() {
+          throw new Error('must not allocate full arrayBuffer when body reader is available');
+        },
+      }),
+    });
+    assert.equal(streamOver.status, 'invalid');
+    assert.equal(chunksRead, 1);
+    assert.equal(streamCancelled, true);
 
     const map = new Map<string, Uint8Array>();
     const cache: DaiAdLibraryCacheStore = {
@@ -483,5 +528,27 @@ describe('daiAdLibraryClient & Tier B off switch', () => {
         assert.equal(saved[0].buttons, 1);
       }
     }
+  });
+
+  it('Round 1 zero-Tier-B-when-off contract: default build does zero Tier B allocation, lookup, fetch, scan, or persisted row loading', () => {
+    assert.equal(DAI_TIER_B_ENABLED, false);
+    const root = path.resolve(__dirname, '../../../src/engine/notes');
+    const alignStoreSrc = fs.readFileSync(path.join(root, 'daiAlignStore.ts'), 'utf8');
+    assert.ok(
+      alignStoreSrc.includes('const adLibraryCache = DAI_TIER_B_ENABLED ? createExpoDaiAdLibraryCache() : null;'),
+      'adLibraryCache must not be allocated when DAI_TIER_B_ENABLED is false'
+    );
+    assert.ok(
+      alignStoreSrc.includes('...(DAI_TIER_B_ENABLED && adLibraryCache'),
+      'createTierBVerifier must not be wired when DAI_TIER_B_ENABLED is false'
+    );
+    assert.ok(
+      alignStoreSrc.includes('...(DAI_TIER_B_ENABLED && update.adLibrary ? { adLibrary: update.adLibrary } : {})'),
+      'adLibrary descriptor must not be forwarded when DAI_TIER_B_ENABLED is false'
+    );
+    const adTimesStoreSrc = fs.readFileSync(path.join(root, 'adTimesStore.ts'), 'utf8');
+    assert.ok(adTimesStoreSrc.includes('...(DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {})'));
+    const notesServiceSrc = fs.readFileSync(path.join(root, 'notesService.ts'), 'utf8');
+    assert.ok(notesServiceSrc.includes('...(hashedFile && DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {})'));
   });
 });

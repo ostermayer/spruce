@@ -38,6 +38,9 @@ export interface AdTimesUpdate {
   daiAnchors?: DaiAnchors;
   /** The server cut's full-track descriptor, with an episode's final only (ADR-051). */
   daiTrack?: DaiTrackDescriptor;
+  /** Un-merged server ad spans carried with `daiTrack` for exact `timelineDigest` and alignment. */
+  rawServerAdSegments?: NoteAdSegment[];
+  rawServerPossibleAdSegments?: NoteAdSegment[];
   /** Tier B confirmed-ad library descriptor, with an episode's final only (ADR-051). */
   adLibrary?: DaiAdLibraryDescriptor;
 }
@@ -160,7 +163,17 @@ export function lookupUpdate(
     ...(result.durationSec !== undefined ? { durationSec: result.durationSec } : {}),
     partial,
     ...(episodeFinal && result.daiAnchors ? { daiAnchors: result.daiAnchors } : {}),
-    ...(episodeFinal && result.daiTrack ? { daiTrack: result.daiTrack } : {}),
+    ...(episodeFinal && result.daiTrack
+      ? {
+          daiTrack: result.daiTrack,
+          ...(result.rawServerAdSegments !== undefined
+            ? { rawServerAdSegments: result.rawServerAdSegments }
+            : {}),
+          ...(result.rawServerPossibleAdSegments !== undefined
+            ? { rawServerPossibleAdSegments: result.rawServerPossibleAdSegments }
+            : {}),
+        }
+      : {}),
     ...(episodeFinal && result.adLibrary ? { adLibrary: result.adLibrary } : {}),
   };
 }

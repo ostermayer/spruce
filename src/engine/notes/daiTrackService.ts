@@ -48,7 +48,21 @@ export interface DaiTrackEdition {
 
 export type DaiTrackLoadResult =
   | { status: 'ok'; track: DecodedDaiTrack }
-  | { status: 'unavailable' | 'retryable' | 'invalid' | 'cancelled' | 'deferred' };
+  | { status: 'unavailable' | 'retryable' | 'invalid' | 'cancelled' | 'deferred'; retryAfterSec?: number };
+
+export type TierBVerifierResult =
+  | {
+      status?: 'ok';
+      adLibrarySha256: string;
+      verify: (input: InsertionEvidenceInput) => Promise<Span[]>;
+    }
+  | {
+      status: 'unavailable' | 'invalid' | 'deferred' | 'cancelled';
+    }
+  | {
+      status: 'retryable';
+      retryAfterSec?: number;
+    };
 
 export interface DaiTrackServiceDeps {
   now(): number;
@@ -85,10 +99,7 @@ export interface DaiTrackServiceDeps {
     adLibrary: DaiAdLibraryDescriptor;
     mayFetchNetwork: () => boolean;
     shouldStop: () => boolean;
-  }): Promise<{
-    adLibrarySha256: string;
-    verify: (input: InsertionEvidenceInput) => Promise<Span[]>;
-  } | null>;
+  }): Promise<TierBVerifierResult | null>;
   /** File is still the episode's downloaded file. */
   isStillLocal(file: DaiLocalFile): boolean;
   /** Smart Skip is still enabled and the episode's feed is still public (not private/imported). */
@@ -109,7 +120,7 @@ export interface DaiTrackServiceDeps {
   onFallbackToV1?(episodeKey: string): void;
   /** Cooperative turn yield between probe/edge batches. */
   yieldTurn?(): Promise<void>;
-  /** Maximum decoded listener audio seconds per run (default 3000 s). */
+  /** Maximum decoded listener audio seconds per run (default 3600 s). */
   maxDecodedSec?: number;
   /** Maximum wall-clock ms per run (default 120,000 ms). */
   maxWallMs?: number;
@@ -128,7 +139,7 @@ export interface DaiTrackService {
   idle(): Promise<void>;
 }
 
-const DEFAULT_MAX_DECODED_SEC = 3000;
+const DEFAULT_MAX_DECODED_SEC = 3600;
 const DEFAULT_MAX_WALL_MS = 120_000;
 const DEFAULT_MIN_RATE_SAMPLE_SEC = 32;
 const MAX_REMEMBERED = 64;
@@ -173,6 +184,17 @@ function extractShowRuns(result: TrackResult): DaiShowRunSpan[] {
       runs.push({ startSec, endSec });
     }
   }
+  // Persist vetoed interior show matches as protected intervals so feed sponsor chapters cannot
+  // restore a Skip Ad button over a replayed show segment, including after restart (Astra F8).
+  for (const g of result.gaps) {
+    if (g.withheld !== 'showMatch') continue;
+    const startSec = roundTenth(g.startSec);
+    const endSec = roundTenth(g.endSec);
+    if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
+      runs.push({ startSec, endSec });
+    }
+  }
+  runs.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
   return runs;
 }
 
@@ -240,19 +262,38 @@ function recordOf(params: {
   };
 }
 
+function adLibKeyFor(adLibrary: DaiAdLibraryDescriptor): string {
+  return `${adLibrary.bucketId}|${adLibrary.sha256}`;
+}
+
 export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackService {
   const files = new Map<string, DaiLocalFile>();
   const editions = new Map<string, DaiTrackEdition>();
-  /** `episodeKey|contentHash|trackSha|timelineDigest|adLibSha` settled this session. */
-  const settled = new Set<string>();
-  /** Tracks terminally unavailable (`404`/`410`/`503`) or invalid this session: never re-fetched. */
+  /**
+   * Currently active/applied edition identity per `${episodeKey}|${contentHash}` (Astra F6):
+   * replacing a single current identity instead of an append-only set guarantees returning to an
+   * earlier descriptor (e.g. after a Tier B library is withdrawn) re-runs and replaces it.
+   */
+  const activeIdentityByFile = new Map<string, string>();
+  /** Tracks terminally unavailable (`400`/`404`/`405`/`410`/disabled `503`) or invalid this session. */
   const unavailableTracks = new Set<string>();
+  /** Per-track cooldown from server `Retry-After` on retryable `503`/`429` responses (Astra F11/GLM F2/DeepSeek F3). */
+  const trackRetryAfterMs = new Map<string, number>();
+  /** Tier B ad libraries terminally unavailable/invalid this session: fall back to Tier A once without looping (Carbon F3/Neon F8). */
+  const unavailableAdLibraries = new Set<string>();
+  /** Per-library cooldown from server `Retry-After` on retryable `503`/`429` responses. */
+  const adLibraryRetryAfterMs = new Map<string, number>();
+  /** Session-only failure tracking for editions that must not overwrite an already-settled SQLite v2 row (GLM F1). */
+  const failedSessionById = new Map<string, { attempts: number; permanent: boolean }>();
   const queued = new Set<string>();
   let chain: Promise<void> = Promise.resolve();
   let jobSeq = 0;
 
-  const expectedAdLibShaFor = (edition: DaiTrackEdition): string =>
-    deps.tierBEnabled?.() && edition.adLibrary ? edition.adLibrary.sha256 : '';
+  const expectedAdLibShaFor = (edition: DaiTrackEdition): string => {
+    if (!deps.tierBEnabled?.() || !edition.adLibrary) return '';
+    if (unavailableAdLibraries.has(adLibKeyFor(edition.adLibrary))) return '';
+    return edition.adLibrary.sha256;
+  };
 
   const exclusive = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.runExclusive ? deps.runExclusive(fn) : fn();
@@ -266,20 +307,34 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       return;
     }
 
+    const fileKey = `${episodeKey}|${file.contentHash}`;
     const expectedAdLibSha = expectedAdLibShaFor(edition);
-    const idKey = `${episodeKey}|${file.contentHash}|${editionIdentity(edition, expectedAdLibSha)}`;
-    if (settled.has(idKey)) return;
+    const targetIdentity = editionIdentity(edition, expectedAdLibSha);
+    const tierAIdentity = editionIdentity(edition, '');
+    const fullTargetKey = `${fileKey}|${targetIdentity}`;
+
+    if (activeIdentityByFile.get(fileKey) === targetIdentity) return;
+    if (failedSessionById.get(fullTargetKey)?.permanent) return;
 
     const stored = await deps.load(episodeKey, file.contentHash).catch(() => null);
     if (stored && isTrackSettled(stored, edition, expectedAdLibSha)) {
-      settled.add(idKey);
+      activeIdentityByFile.set(fileKey, targetIdentity);
       if (stored.status !== 'failed') deps.apply(stored);
       else deps.onFallbackToV1?.(episodeKey);
       return;
     }
 
+    const storedSettlesTierA = Boolean(
+      stored && stored.status !== 'failed' && isTrackSettled(stored, edition, '')
+    );
+
     const trackKey = `${episodeKey}|${edition.daiTrack.sha256}`;
     if (unavailableTracks.has(trackKey)) {
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
+    const retryUntil = trackRetryAfterMs.get(trackKey) ?? 0;
+    if (retryUntil > deps.now()) {
       deps.onFallbackToV1?.(episodeKey);
       return;
     }
@@ -299,6 +354,66 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       return;
     }
 
+    // Optional Tier B verifier (strictly gated by `tierBEnabled()`). Resolve before decoding when
+    // Tier A is already settled so a deferred/unavailable ad library never causes a redundant
+    // full-track download or decode loop (Carbon F3, Neon F8, DeepSeek F5).
+    let activeTier: DaiTrackTier = 'A';
+    let activeAdLibSha = '';
+    let verifyInsertionAds: ((input: InsertionEvidenceInput) => Promise<Span[]>) | undefined;
+    let tierBDeferredOrRetryable = false;
+
+    const resolveTierB = async (): Promise<'ok' | 'skip' | 'cancelled'> => {
+      if (!expectedAdLibSha || !edition.adLibrary || !deps.createTierBVerifier) return 'skip';
+      const libKey = adLibKeyFor(edition.adLibrary);
+      const libRetryUntil = adLibraryRetryAfterMs.get(libKey) ?? 0;
+      if (libRetryUntil > deps.now()) {
+        tierBDeferredOrRetryable = true;
+        return 'skip';
+      }
+      const outcome = await deps
+        .createTierBVerifier({
+          episodeKey,
+          adLibrary: edition.adLibrary,
+          mayFetchNetwork: () => mayGoOn() && deps.mayFetchNetwork(file),
+          shouldStop: () => !mayGoOn(),
+        })
+        .catch(() => null);
+      if (!outcome) {
+        unavailableAdLibraries.add(libKey);
+        return 'skip';
+      }
+      if ('verify' in outcome) {
+        activeTier = 'B';
+        activeAdLibSha = outcome.adLibrarySha256;
+        verifyInsertionAds = outcome.verify;
+        return 'ok';
+      }
+      if (outcome.status === 'cancelled') return 'cancelled';
+      if (outcome.status === 'unavailable' || outcome.status === 'invalid') {
+        unavailableAdLibraries.add(libKey);
+        return 'skip';
+      }
+      if (outcome.status === 'retryable' && outcome.retryAfterSec && outcome.retryAfterSec > 0) {
+        adLibraryRetryAfterMs.set(libKey, deps.now() + outcome.retryAfterSec * 1000);
+      }
+      tierBDeferredOrRetryable = true;
+      return 'skip';
+    };
+
+    if (storedSettlesTierA && expectedAdLibSha) {
+      const tierBState = await resolveTierB();
+      if (tierBState === 'cancelled') return;
+      if (!verifyInsertionAds) {
+        // Tier A is already settled on disk; apply it without re-downloading or re-decoding.
+        if (stored) deps.apply(stored);
+        if (!tierBDeferredOrRetryable) {
+          activeIdentityByFile.set(fileKey, tierAIdentity);
+          await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
+        }
+        return;
+      }
+    }
+
     const loaded = await deps.loadTrack({
       episodeKey,
       descriptor: edition.daiTrack,
@@ -309,6 +424,9 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
 
     if (loaded.status === 'cancelled') return;
     if (loaded.status === 'deferred' || loaded.status === 'retryable') {
+      if (loaded.status === 'retryable' && 'retryAfterSec' in loaded && loaded.retryAfterSec && loaded.retryAfterSec > 0) {
+        trackRetryAfterMs.set(trackKey, deps.now() + loaded.retryAfterSec * 1000);
+      }
       // Network offline / Wi-Fi blocked / transient outage: let v1 cover the file for now,
       // and leave v2 retryable at the next trigger.
       deps.onFallbackToV1?.(episodeKey);
@@ -325,24 +443,9 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
 
     if (!mayGoOn()) return;
 
-    // Optional Tier B verifier (strictly gated by `tierBEnabled()`).
-    let activeTier: DaiTrackTier = 'A';
-    let activeAdLibSha = '';
-    let verifyInsertionAds: ((input: InsertionEvidenceInput) => Promise<Span[]>) | undefined;
-    if (deps.tierBEnabled?.() && edition.adLibrary && deps.createTierBVerifier) {
-      const verifier = await deps
-        .createTierBVerifier({
-          episodeKey,
-          adLibrary: edition.adLibrary,
-          mayFetchNetwork: () => mayGoOn() && deps.mayFetchNetwork(file),
-          shouldStop: () => !mayGoOn(),
-        })
-        .catch(() => null);
-      if (verifier) {
-        activeTier = 'B';
-        activeAdLibSha = verifier.adLibrarySha256;
-        verifyInsertionAds = verifier.verify;
-      }
+    if (!storedSettlesTierA && expectedAdLibSha) {
+      const tierBState = await resolveTierB();
+      if (tierBState === 'cancelled') return;
     }
 
     if (!mayGoOn()) return;
@@ -350,8 +453,9 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     const maxDecodeRate = deps.maxDecodeMsPerAudioSec ?? 0;
     const minRateSampleSec = deps.minRateSampleSec ?? DEFAULT_MIN_RATE_SAMPLE_SEC;
     const jobId = `dai-v2-${++jobSeq}`;
-    let totalDecodeMs = 0;
-    let totalDecodeAudioSec = 0;
+    let decodeCallCount = 0;
+    let steadyDecodeMs = 0;
+    let steadyDecodeAudioSec = 0;
     let slowCodecAbort = false;
 
     const result = await exclusive(async () => {
@@ -386,18 +490,23 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
           },
           decode: async (startSec, durationSec, deadlineMs) => {
             if (slowCodecAbort) throw new DaiAlignStop('budget');
+            const callIndex = decodeCallCount++;
             const t0 = deps.now();
             const win = await deps.decode(file.fileUri, startSec, durationSec, deadlineMs, jobId);
             const dt = Math.max(0, deps.now() - t0);
-            totalDecodeMs += dt;
-            totalDecodeAudioSec += Math.max(0, durationSec);
-            if (
-              maxDecodeRate > 0 &&
-              totalDecodeAudioSec >= minRateSampleSec &&
-              totalDecodeMs / totalDecodeAudioSec > maxDecodeRate
-            ) {
-              slowCodecAbort = true;
-              throw new DaiAlignStop('budget');
+            // Exclude the first (cold-open) decode call from the steady-state codec rate so
+            // Android's one-time full-file Mp3FrameIndex header scan never aborts a fast MP3 (Neon F7).
+            if (callIndex > 0) {
+              steadyDecodeMs += dt;
+              steadyDecodeAudioSec += Math.max(0, durationSec);
+              if (
+                maxDecodeRate > 0 &&
+                steadyDecodeAudioSec >= minRateSampleSec &&
+                steadyDecodeMs / steadyDecodeAudioSec > maxDecodeRate
+              ) {
+                slowCodecAbort = true;
+                throw new DaiAlignStop('budget');
+              }
             }
             return win;
           },
@@ -422,6 +531,17 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     const currentHash = await deps.contentHash(file.fileUri).catch(() => null);
     if (currentHash !== file.contentHash || !deps.isStillLocal(file)) return;
 
+    // Re-check current edition identity before saving or applying so an older in-flight job can
+    // never overwrite a newer or withdrawn edition (Astra F6).
+    const latestFile = files.get(episodeKey);
+    const latestEdition = editions.get(episodeKey);
+    if (!latestFile || latestFile.contentHash !== file.contentHash) return;
+    if (latestEdition) {
+      const latestExpectedId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
+      const runExpectedId = editionIdentity(edition, expectedAdLibShaFor(edition));
+      if (latestExpectedId !== runExpectedId) return;
+    }
+
     const record = recordOf({
       file,
       edition,
@@ -431,6 +551,22 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       previous: stored,
       now: deps.now(),
     });
+
+    // Never overwrite a previously settled aligned/divergent v2 row in SQLite with a failed re-run
+    // for a newer edition (GLM F1); keep the durable verdict on disk and track failure in session memory.
+    const hasSettledPrevious =
+      stored !== null &&
+      stored.version === DAI_TRACK_ALIGN_VERSION &&
+      (stored.status === 'aligned' || stored.status === 'divergent');
+
+    if (record.status === 'failed' && hasSettledPrevious) {
+      const prevSession = failedSessionById.get(fullTargetKey);
+      const attempts = (prevSession?.attempts ?? 0) + 1;
+      const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
+      failedSessionById.set(fullTargetKey, { attempts, permanent });
+      deps.apply(stored);
+      return;
+    }
 
     let savedOk = false;
     try {
@@ -446,12 +582,18 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       deps.onFallbackToV1?.(episodeKey);
     }
 
-    const doneKey = `${episodeKey}|${file.contentHash}|${editionIdentity(edition, activeAdLibSha)}`;
+    const doneIdentity = editionIdentity(edition, activeAdLibSha);
     if (isTrackSettled(record, edition, activeAdLibSha)) {
-      settled.add(doneKey);
-      // Delete temporary cached track only after durable SQLite persistence succeeds.
-      if (savedOk) {
-        await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
+      if (!tierBDeferredOrRetryable) {
+        activeIdentityByFile.set(fileKey, doneIdentity);
+        // Delete temporary cached track only after durable SQLite persistence settles the full
+        // requested tier; retain the track when Tier B was transiently deferred so upgrade needs
+        // no re-download (Carbon F3).
+        if (savedOk) {
+          await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
+        }
+      } else {
+        activeIdentityByFile.set(fileKey, tierAIdentity);
       }
     }
   };
@@ -464,9 +606,19 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       deps.onFallbackToV1?.(episodeKey);
       return;
     }
-    const idKey = `${episodeKey}|${file.contentHash}|${editionIdentity(edition, expectedAdLibShaFor(edition))}`;
-    if (settled.has(idKey)) return;
-    const queueKey = `${episodeKey}|${file.contentHash}`;
+    const fileKey = `${episodeKey}|${file.contentHash}`;
+    const expectedAdLibSha = expectedAdLibShaFor(edition);
+    const targetIdentity = editionIdentity(edition, expectedAdLibSha);
+    if (activeIdentityByFile.get(fileKey) === targetIdentity) return;
+    if (failedSessionById.get(`${fileKey}|${targetIdentity}`)?.permanent) return;
+    // If Tier A is already settled and only a deferred Tier B upgrade remains while network is
+    // still blocked or cooling down, avoid queueing a no-op job on every play (DeepSeek F5).
+    if (expectedAdLibSha && activeIdentityByFile.get(fileKey) === editionIdentity(edition, '')) {
+      const libKey = edition.adLibrary ? adLibKeyFor(edition.adLibrary) : '';
+      const libRetryUntil = libKey ? (adLibraryRetryAfterMs.get(libKey) ?? 0) : 0;
+      if (!deps.mayFetchNetwork(file) || libRetryUntil > deps.now()) return;
+    }
+    const queueKey = fileKey;
     if (queued.has(queueKey)) return;
     queued.add(queueKey);
     chain = chain
@@ -478,11 +630,13 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
         const latestFile = files.get(episodeKey);
         const latestEdition = editions.get(episodeKey);
         if (latestFile && latestEdition) {
-          const latestId = `${episodeKey}|${latestFile.contentHash}|${editionIdentity(
-            latestEdition,
-            expectedAdLibShaFor(latestEdition)
-          )}`;
-          if (latestId !== idKey && !settled.has(latestId)) {
+          const latestFileKey = `${episodeKey}|${latestFile.contentHash}`;
+          const latestTargetId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
+          if (
+            latestTargetId !== targetIdentity &&
+            activeIdentityByFile.get(latestFileKey) !== latestTargetId &&
+            !failedSessionById.get(`${latestFileKey}|${latestTargetId}`)?.permanent
+          ) {
             consider(episodeKey);
           }
         }

@@ -4,6 +4,7 @@ import {
   doesEpisodeAdDurationMatch,
   EPISODE_AD_DURATION_TOLERANCE_SEC,
   findSmartSkipTarget,
+  isPlayingDownloadDivergent,
   resolveAlignedAdSegments,
   resolveEpisodeAdSegments,
   resolveFallbackEpisodeAdSegments,
@@ -542,6 +543,51 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
         [100, 130],
         [130.3, 160],
       ]
+    );
+  });
+
+  it('Round 1 Astra F4: cold-startup download with unresolved contentHash stays protected when a persisted divergent verdict exists for its episode', () => {
+    const divergentFiles: Record<string, true> = {
+      [`${SAMPLE_EPISODE_KEY}|${'1'.repeat(64)}`]: true,
+    };
+    // Cold startup: playing local download before async contentHash resolves -> fail closed as divergent!
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: true,
+        divergentFiles,
+      }),
+      true
+    );
+    // Streaming does not inherit a downloaded file's divergent verdict.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: false,
+        divergentFiles,
+      }),
+      false
+    );
+    // Once contentHash resolves to the divergent file -> true; to a newly downloaded different file -> false.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '1'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles,
+      }),
+      true
+    );
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '2'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles,
+      }),
+      false
     );
   });
 });

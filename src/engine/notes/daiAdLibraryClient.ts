@@ -17,7 +17,11 @@ import {
   DaiAdLibraryDescriptor,
   parseDaiAdLibraryDescriptor,
 } from '../playback/daiTrackDescriptors';
-import { BinaryFetchLike } from './daiTrackClient';
+import {
+  BinaryFetchLike,
+  classifyBinaryErrorResponse,
+  readBoundedBinaryBody,
+} from './daiTrackClient';
 import { getNotesApiUrl } from './notesModel';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -26,7 +30,7 @@ export const DAI_AD_LIBRARY_FETCH_TIMEOUT_MS = 15_000;
 export type DaiAdLibraryFetchOutcome =
   | { status: 'ok'; library: DecodedDaiAdLibrary; bytes: Uint8Array }
   | { status: 'unavailable'; httpStatus: number }
-  | { status: 'retryable'; httpStatus?: number }
+  | { status: 'retryable'; httpStatus?: number; retryAfterSec?: number }
   | { status: 'invalid' }
   | { status: 'cancelled' };
 
@@ -35,8 +39,6 @@ export interface DaiAdLibraryCacheStore {
   write(bucketId: string, sha256: string, bytes: Uint8Array): Promise<void>;
   remove(bucketId: string, sha256: string): Promise<void>;
 }
-
-const TERMINAL_UNAVAILABLE_STATUSES: ReadonlySet<number> = new Set([400, 404, 405, 410, 503]);
 
 /** Builds the canonical binary ad-library URL, or null when either parameter is invalid. */
 export function daiAdLibraryUrl(bucketId: string, sha256: string, apiBaseUrl?: string): string | null {
@@ -82,26 +84,18 @@ export async function fetchDaiAdLibraryBlob(params: {
     if (params.shouldStop?.()) return { status: 'cancelled' };
 
     if (!res.ok) {
-      if (TERMINAL_UNAVAILABLE_STATUSES.has(res.status)) {
-        return { status: 'unavailable', httpStatus: res.status };
-      }
-      return { status: 'retryable', httpStatus: res.status };
+      return classifyBinaryErrorResponse(res, 'DAI_AD_LIBRARY_DISABLED', controller);
     }
 
-    const contentLenHeader = res.headers?.get('content-length');
-    if (contentLenHeader) {
-      const parsedLen = Number(contentLenHeader.trim());
-      if (!Number.isInteger(parsedLen) || parsedLen <= 0 || parsedLen > DAI_AD_LIBRARY_MAX_BYTES || parsedLen !== valid.bytes) {
-        return { status: 'invalid' };
-      }
-    }
-
-    const buf = await res.arrayBuffer();
-    if (params.shouldStop?.()) return { status: 'cancelled' };
-    const bytes = new Uint8Array(buf);
-    if (bytes.byteLength > DAI_AD_LIBRARY_MAX_BYTES || bytes.byteLength !== valid.bytes) {
-      return { status: 'invalid' };
-    }
+    const body = await readBoundedBinaryBody({
+      res,
+      maxBytes: DAI_AD_LIBRARY_MAX_BYTES,
+      expectedBytes: valid.bytes,
+      controller,
+      shouldStop: params.shouldStop,
+    });
+    if (body.status !== 'ok') return body;
+    const bytes = body.bytes;
 
     const decoded = decodeDaiAdLibrary(bytes, {
       bucketId: valid.bucketId,

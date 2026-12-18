@@ -492,6 +492,13 @@ export interface AdTimestampsLookupResult {
    */
   daiTrack?: DaiTrackDescriptor;
   /**
+   * Exact server ad spans (un-merged, preserving any 1–2 s gaps) carried with `daiTrack` so
+   * `canonicalTimelineDigest` verification and full-track alignment match the server's timeline
+   * verbatim instead of `normalizeAdSegments`'s 2 s display merge.
+   */
+  rawServerAdSegments?: NoteAdSegment[];
+  rawServerPossibleAdSegments?: NoteAdSegment[];
+  /**
    * Tier B confirmed-ad library bucket descriptor, asked for with `includeAdLibrary`:
    * only with an episode's final, never with a partial or an exact (audio-hash) match.
    */
@@ -3466,6 +3473,53 @@ export function normalizeAdSegments(
 }
 
 /**
+ * Parses server ad spans verbatim (without rounding to whole seconds, dropping short/long spans,
+ * capping at 20, or merging 1–2 s gaps) so `canonicalTimelineDigest` verification and full-track
+ * alignment see the exact spans the server hashed into `dai-track-v1` (Round 1: Astra F7, Neon F1,
+ * DeepSeek F1). Clamps to `[0, durationSec]` and sorts by `(startSec, endSec)` to match
+ * `canonicalSpans` and `daiTrackReader.validate`.
+ */
+export function parseRawServerAdSegments(
+  raw: unknown,
+  durationSec?: number
+): NoteAdSegment[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const maxDur =
+    typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : undefined;
+  const out: NoteAdSegment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Record<string, unknown>;
+    const rawStart = Number(o.startSec ?? o.start);
+    const rawEnd = Number(o.endSec ?? o.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+    const startSec = Math.max(0, maxDur !== undefined ? Math.min(rawStart, maxDur) : rawStart);
+    const endSec = maxDur !== undefined ? Math.min(rawEnd, maxDur) : rawEnd;
+    if (endSec <= startSec) continue;
+    const rawSponsor = o.sponsor ?? o.advertiser ?? o.brand;
+    const sponsor =
+      typeof rawSponsor === 'string' && rawSponsor.trim()
+        ? rawSponsor.trim().slice(0, 80)
+        : undefined;
+    const confidence =
+      typeof o.confidence === 'number' && Number.isFinite(o.confidence)
+        ? Math.max(0, Math.min(1, Number(o.confidence.toFixed(3))))
+        : undefined;
+    out.push({
+      startSec,
+      endSec,
+      source: 'ai',
+      ...(sponsor ? { sponsor } : {}),
+      ...(confidence !== undefined ? { confidence } : {}),
+    });
+  }
+  out.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  return out;
+}
+
+/**
  * Strips any transcript cues that fall inside (midpoint or >50% duration overlap)
  * any validated ad/sponsor segment so ads NEVER appear in served transcripts,
  * Markdown `.md` exports, or note search results.
@@ -4363,6 +4417,12 @@ export async function lookupAdTimestampsApi(params: {
   const daiAnchors = params.includeAnchors && isEpisodeFinal ? parseDaiAnchors(j.daiAnchors) : null;
   const daiTrack = params.includeTrack && isEpisodeFinal ? parseDaiTrackDescriptor(j.daiTrack) : null;
   const adLibrary = params.includeAdLibrary && isEpisodeFinal ? parseDaiAdLibraryDescriptor(j.adLibrary) : null;
+  const rawServerAdSegments = daiTrack
+    ? parseRawServerAdSegments(j.adSegments ?? j.ad_segments, durationSec)
+    : undefined;
+  const rawServerPossibleAdSegments = daiTrack
+    ? parseRawServerAdSegments(rawPossibleAdSegments, durationSec)
+    : undefined;
 
   return {
     hit: Boolean(j.hit),
@@ -4374,7 +4434,7 @@ export async function lookupAdTimestampsApi(params: {
     ...(j.partial === true ? { partial: true } : {}),
     ...adJobStatus(j, res.retryAfterSec),
     ...(daiAnchors ? { daiAnchors } : {}),
-    ...(daiTrack ? { daiTrack } : {}),
+    ...(daiTrack ? { daiTrack, rawServerAdSegments, rawServerPossibleAdSegments } : {}),
     ...(adLibrary ? { adLibrary } : {}),
   };
 }

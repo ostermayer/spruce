@@ -261,7 +261,7 @@ describe('DAI full-track: daiTrackClient binary fetch, integrity & cache', () =>
     });
     assert.equal(badDigest.status, 'invalid');
 
-    for (const status of [404, 410, 503]) {
+    for (const status of [400, 404, 405, 410]) {
       const unavail = await fetchDaiTrackBlob({
         episodeKey: EP_KEY,
         descriptor: encodedServer.descriptor,
@@ -271,7 +271,41 @@ describe('DAI full-track: daiTrackClient binary fetch, integrity & cache', () =>
       assert.equal(unavail.status, 'unavailable', `HTTP ${status}`);
     }
 
-    for (const status of [429, 500, 502]) {
+    // Explicit 503 DAI_TRACK_DISABLED JSON -> terminal unavailable; busy/transient 503 -> retryable with Retry-After (Astra F11 / GLM F2 / DeepSeek F3).
+    const disabled503 = await fetchDaiTrackBlob({
+      episodeKey: EP_KEY,
+      descriptor: encodedServer.descriptor,
+      expectedTimelineDigest: encodedServer.descriptor.timelineDigest,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 503,
+        headers: { get: (n) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ code: 'DAI_TRACK_DISABLED' })).buffer,
+      }),
+    });
+    assert.equal(disabled503.status, 'unavailable');
+
+    const busy503 = await fetchDaiTrackBlob({
+      episodeKey: EP_KEY,
+      descriptor: encodedServer.descriptor,
+      expectedTimelineDigest: encodedServer.descriptor.timelineDigest,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 503,
+        headers: {
+          get: (n) => {
+            if (n.toLowerCase() === 'retry-after') return '5';
+            if (n.toLowerCase() === 'content-type') return 'application/json';
+            return null;
+          },
+        },
+        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ code: 'DAI_TRACK_BUSY' })).buffer,
+      }),
+    });
+    assert.equal(busy503.status, 'retryable');
+    assert.equal(busy503.retryAfterSec, 5);
+
+    for (const status of [429, 500, 502, 503]) {
       const retryable = await fetchDaiTrackBlob({
         episodeKey: EP_KEY,
         descriptor: encodedServer.descriptor,
@@ -280,6 +314,48 @@ describe('DAI full-track: daiTrackClient binary fetch, integrity & cache', () =>
       });
       assert.equal(retryable.status, 'retryable', `HTTP ${status}`);
     }
+  });
+
+  it('Round 1 Astra F14 / DeepSeek F2: aborts chunked stream immediately when bytes exceed descriptor cap without full allocation', async () => {
+    let chunksRead = 0;
+    let cancelled = false;
+    let signalAborted = false;
+    const out = await fetchDaiTrackBlob({
+      episodeKey: EP_KEY,
+      descriptor: encodedServer.descriptor,
+      expectedTimelineDigest: encodedServer.descriptor.timelineDigest,
+      fetchImpl: async (_url, init) => {
+        init?.signal?.addEventListener('abort', () => {
+          signalAborted = true;
+        });
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null }, // chunked response: no Content-Length!
+          body: {
+            getReader: () => ({
+              async read() {
+                chunksRead += 1;
+                if (chunksRead <= 100) {
+                  return { done: false, value: new Uint8Array(Math.ceil(encodedServer.descriptor.bytes / 2) + 10) };
+                }
+                return { done: true, value: undefined };
+              },
+              async cancel() {
+                cancelled = true;
+              },
+            }),
+          },
+          async arrayBuffer() {
+            throw new Error('must not call arrayBuffer when streaming body reader is available');
+          },
+        };
+      },
+    });
+    assert.equal(out.status, 'invalid');
+    assert.equal(chunksRead, 2, 'must stop immediately on the chunk that overflows descriptor.bytes');
+    assert.equal(cancelled, true);
+    assert.equal(signalAborted, true);
   });
 
   it('reads verified cache offline, purges corrupt cache, and defers network fetch when blocked', async () => {
@@ -611,10 +687,10 @@ describe('DAI full-track: daiTrackService worker', () => {
     service.noteEdition(makeEdition());
     await service.idle();
 
-    assert.equal(h.saved.length, 2, 'newer edition queued while job ran is processed immediately after');
-    assert.equal(h.saved[1].trackSha256, encoded2.descriptor.sha256);
+    assert.equal(h.saved.length, 1, 'stale in-flight job 1 discarded without saving; newer edition 2 saved (Astra F6)');
+    assert.equal(h.saved[0].trackSha256, encoded2.descriptor.sha256);
     assert.equal(
-      h.saved[1].timelineDigest,
+      h.saved[0].timelineDigest,
       canonicalTimelineDigest({
         measuredDurationSec: encoded2.durationSec,
         adSegments: [{ startSec: 0, endSec: 15 }],
@@ -622,5 +698,250 @@ describe('DAI full-track: daiTrackService worker', () => {
       })
     );
     assert.ok(H > 0);
+  });
+
+  it('Round 1 Astra F7 / Neon F1 / DeepSeek F1: preserves raw server spans with 1–2 s gaps for timelineDigest verification', async () => {
+    const rawAds = [
+      { startSec: 100, endSec: 130, confidence: 0.95 },
+      { startSec: 131, endSec: 161, confidence: 0.95 },
+    ];
+    const track = makeEncodedTrack(serverCut, rawAds);
+    const res = await lookupAdTimestampsApi({
+      episodeKey: EP_KEY,
+      includeTrack: true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () =>
+          JSON.stringify({
+            hit: true,
+            matchType: 'episodeKey',
+            durationSec: track.durationSec,
+            adSegments: rawAds,
+            possibleAdSegments: [],
+            daiTrack: track.descriptor,
+          }),
+      }),
+    });
+    // Legacy display normalization merges 1 s gap, while rawServerAdSegments preserves exact server spans.
+    assert.equal(res.adSegments.length, 1);
+    assert.equal(res.rawServerAdSegments?.length, 2);
+    const upd = lookupUpdate(EP_KEY, res);
+    assert.equal(upd?.rawServerAdSegments?.length, 2);
+    const digest = canonicalTimelineDigest({
+      measuredDurationSec: track.durationSec,
+      adSegments: upd!.rawServerAdSegments!,
+      possibleAdSegments: upd!.rawServerPossibleAdSegments ?? [],
+    });
+    assert.equal(digest, track.descriptor.timelineDigest);
+  });
+
+  it('Round 1 Astra F6: returning to an earlier descriptor after Tier B withdrawal re-aligns and replaces the Tier B verdict', async () => {
+    const stored = new Map<string, DaiTrackAlignmentRecord>();
+    const h = makeTrackHarness(listenerCut, stored);
+    h.deps.tierBEnabled = () => true;
+    h.deps.createTierBVerifier = async () => ({
+      status: 'ok' as const,
+      adLibrarySha256: AD_LIB_SHA,
+      verify: async ({ trimmed }) => [{ startSec: trimmed.startSec, endSec: trimmed.endSec }],
+    });
+    const service = createDaiTrackService(h.deps);
+    const libDesc = { v: 1 as const, bucketId: BUCKET_ID, sha256: AD_LIB_SHA, spots: 1, bytes: 2048 };
+
+    // 1. Edition without library -> Tier A manual button.
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.applied[h.applied.length - 1].tier, 'A');
+    assert.equal(h.applied[h.applied.length - 1].adSegments.length, 0);
+    assert.equal(h.applied[h.applied.length - 1].possibleAdSegments.length, 1);
+
+    // 2. Edition with library -> Tier B auto-skip.
+    service.noteEdition(makeEdition({ adLibrary: libDesc }));
+    await service.idle();
+    assert.equal(h.applied[h.applied.length - 1].tier, 'B');
+    assert.equal(h.applied[h.applied.length - 1].adSegments.length, 1);
+
+    // 3. Edition withdraws library (back to identity 1!) -> must re-align and replace Tier B with Tier A!
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.applied[h.applied.length - 1].tier, 'A');
+    assert.equal(h.applied[h.applied.length - 1].adSegments.length, 0);
+    assert.equal(h.applied[h.applied.length - 1].possibleAdSegments.length, 1);
+    assert.equal(stored.get(`${EP_KEY}|${HASH}`)?.tier, 'A');
+  });
+
+  it('Round 1 Astra F8: persists vetoed showMatch intervals in showRuns so feed sponsor chapters cannot cover replayed show', async () => {
+    const replayCutRaw = buildCut(
+      blocks,
+      [{ block: 0 }, { adSec: 14 }, { block: 0, fromSec: 48, toSec: 76 }, { adSec: 23 }, { block: 1 }],
+      rng(77)
+    );
+    const replayCut: Cut = { ...replayCutRaw, frames: noisy(replayCutRaw.frames, 0.06, rng(78)) };
+    const h = makeTrackHarness(replayCut);
+    const service = createDaiTrackService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.saved.length, 1);
+    const rec = h.saved[0];
+    assert.equal(rec.status, 'aligned');
+    assert.equal(rec.adSegments.length + rec.possibleAdSegments.length, 0);
+    // The replay span (~206..234 s) must be covered by persisted `showRuns`.
+    const replayMid = blocks[0].length * H + 14 + 14;
+    assert.ok(
+      rec.showRuns.some((r) => r.startSec <= replayMid && r.endSec >= replayMid),
+      `expected vetoed replay around ${replayMid.toFixed(1)} s in showRuns: ${JSON.stringify(rec.showRuns)}`
+    );
+  });
+
+  it('Round 1 GLM F1: failed v2 re-run for a newer edition never overwrites an existing settled v2 row in SQLite', async () => {
+    const stored = new Map<string, DaiTrackAlignmentRecord>();
+    const h = makeTrackHarness(listenerCut, stored);
+    const service = createDaiTrackService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(stored.get(`${EP_KEY}|${HASH}`)?.status, 'aligned');
+    const originalTrackSha = stored.get(`${EP_KEY}|${HASH}`)!.trackSha256;
+
+    // Newer edition arrives and fails with budget (slow codec).
+    const serverCut2 = buildCut(blocks, [{ adSec: 15 }, { block: 0 }, { block: 1 }], rng(79));
+    const encoded2 = makeEncodedTrack(serverCut2, [{ startSec: 0, endSec: 15 }]);
+    const origLoad = h.deps.loadTrack;
+    h.deps.loadTrack = async (params) =>
+      params.descriptor.sha256 === encoded2.descriptor.sha256
+        ? loadOrFetchDaiTrack({ ...params, fetchImpl: binaryFetchFor(200, encoded2.bytes) })
+        : origLoad(params);
+    h.state.decodeClockStepMs = 300;
+    h.deps.maxDecodeMsPerAudioSec = 18;
+    h.deps.minRateSampleSec = 16;
+
+    service.noteEdition(
+      makeEdition({
+        daiTrack: encoded2.descriptor,
+        serverAds: { adSegments: [{ startSec: 0, endSec: 15, confidence: 0.95, source: 'ai' }], possibleAdSegments: [] },
+        serverDurationSec: encoded2.durationSec,
+      })
+    );
+    await service.idle();
+    assert.equal(stored.get(`${EP_KEY}|${HASH}`)?.status, 'aligned', 'settled v2 row survives failed re-run');
+    assert.equal(stored.get(`${EP_KEY}|${HASH}`)?.trackSha256, originalTrackSha);
+  });
+
+  it('Round 1 Neon F7: excludes cold-open first decode (Mp3FrameIndex scan) from Android slow-codec abort', async () => {
+    const h = makeTrackHarness();
+    let clock = 1_700_000_000_000;
+    let calls = 0;
+    const realDecode = h.deps.decode;
+    h.deps.now = () => clock;
+    h.deps.maxDecodeMsPerAudioSec = 18;
+    h.deps.minRateSampleSec = 24;
+    h.deps.decode = async (...args) => {
+      calls += 1;
+      // Cold-open first decode pays 800 ms Mp3FrameIndex scan; steady-state probes are 20 ms (~2.4 ms/audio-s).
+      clock += calls === 1 ? 800 : 20;
+      return realDecode(...args);
+    };
+    const service = createDaiTrackService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.saved.length, 1);
+    assert.equal(h.saved[0].status, 'aligned', 'fast MP3 with slow cold-open index scan must align cleanly');
+  });
+
+  it('Round 1 Astra F11 / GLM F2 / DeepSeek F3: retryable 503 honors Retry-After cooldown and succeeds on later retry', async () => {
+    const h = makeTrackHarness();
+    let clock = 1_700_000_000_000;
+    let first = true;
+    const realLoad = h.deps.loadTrack;
+    h.deps.now = () => clock;
+    h.deps.loadTrack = async (params) => {
+      if (first) {
+        first = false;
+        h.fetchCalls += 1;
+        return { status: 'retryable', retryAfterSec: 5 };
+      }
+      return realLoad(params);
+    };
+    const service = createDaiTrackService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.fetchCalls, 1);
+    assert.equal(h.saved.length, 0);
+
+    // Within 5 s cooldown -> does not hammer server.
+    clock += 2000;
+    service.noteFile(FILE);
+    await service.idle();
+    assert.equal(h.fetchCalls, 1);
+
+    // Past cooldown -> retries and aligns!
+    clock += 4000;
+    service.noteFile(FILE);
+    await service.idle();
+    assert.equal(h.fetchCalls, 2);
+    assert.equal(h.saved.length, 1);
+    assert.equal(h.saved[0].status, 'aligned');
+  });
+
+  it('Round 1 Carbon F3 / Neon F8 / DeepSeek F5: unavailable or deferred adLibrary does not cause re-download or re-decode loops', async () => {
+    const libDesc = { v: 1 as const, bucketId: BUCKET_ID, sha256: AD_LIB_SHA, spots: 1, bytes: 2048 };
+
+    // Case 1: adLibrary returns terminal unavailable -> falls back to Tier A once, never re-downloads/re-decodes.
+    const unavail = makeTrackHarness();
+    unavail.deps.tierBEnabled = () => true;
+    unavail.deps.createTierBVerifier = async () => ({ status: 'unavailable' });
+    const s1 = createDaiTrackService(unavail.deps);
+    s1.noteFile(FILE);
+    s1.noteEdition(makeEdition({ adLibrary: libDesc }));
+    await s1.idle();
+    const decodes1 = unavail.decodeCalls;
+    assert.equal(unavail.fetchCalls, 1);
+    assert.equal(unavail.saved.length, 1);
+    assert.equal(unavail.saved[0].tier, 'A');
+    s1.noteFile(FILE);
+    s1.noteEdition(makeEdition({ adLibrary: libDesc }));
+    await s1.idle();
+    assert.equal(unavail.fetchCalls, 1, 'must not re-fetch track after terminal adLibrary 404');
+    assert.equal(unavail.decodeCalls, decodes1, 'must not re-decode after terminal adLibrary 404');
+
+    // Case 2: adLibrary deferred (e.g. cellular) -> settles Tier A, retains cached track, 0 decodes on repeated plays, upgrades when online.
+    const def = makeTrackHarness();
+    def.deps.tierBEnabled = () => true;
+    let libOnline = false;
+    def.deps.createTierBVerifier = async () =>
+      libOnline
+        ? {
+            status: 'ok' as const,
+            adLibrarySha256: AD_LIB_SHA,
+            verify: async ({ trimmed }) => [{ startSec: trimmed.startSec, endSec: trimmed.endSec }],
+          }
+        : { status: 'deferred' };
+    const s2 = createDaiTrackService(def.deps);
+    s2.noteFile(FILE);
+    s2.noteEdition(makeEdition({ adLibrary: libDesc }));
+    await s2.idle();
+    const decodesAfterTierA = def.decodeCalls;
+    assert.equal(def.deletedTracks.length, 0, 'retains cached track while Tier B is deferred');
+    assert.equal(def.saved.length, 1);
+    assert.equal(def.saved[0].tier, 'A');
+
+    // Repeated play while still deferred -> 0 fetches, 0 decodes!
+    s2.noteFile(FILE);
+    await s2.idle();
+    assert.equal(def.fetchCalls, 1);
+    assert.equal(def.decodeCalls, decodesAfterTierA);
+
+    // Network returns -> upgrades to Tier B using cached track (0 extra track fetches) and then deletes cached track.
+    libOnline = true;
+    s2.noteFile(FILE);
+    await s2.idle();
+    assert.equal(def.fetchCalls, 1, 'upgrades to Tier B from retained track cache without re-downloading');
+    assert.equal(def.saved[def.saved.length - 1].tier, 'B');
+    assert.equal(def.deletedTracks.length, 1);
   });
 });

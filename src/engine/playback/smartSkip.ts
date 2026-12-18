@@ -708,6 +708,32 @@ export function resolveExactAudioHash(params: {
 /** The aligned maps' key: an episode and its file's content (two episodes may share one file). */
 export const alignedFileKey = (episodeKey: string, contentHash: string) => `${episodeKey}|${contentHash}`;
 
+/**
+ * Whether a playing download must be treated as divergent:
+ * - Once `contentHash` is resolved, checks that exact `(episodeKey, contentHash)` entry.
+ * - During cold startup while the async full-file hash is still pending (`contentHash` undefined),
+ *   fails closed whenever ANY persisted `divergent` verdict exists for `episodeKey` so fallback
+ *   auto-skip cannot skip an introduction before the file hash resolves (Round 1, Astra F4).
+ */
+export function isPlayingDownloadDivergent(params: {
+  episodeKey: string;
+  contentHash?: string;
+  playingLocalFile: boolean;
+  divergentFiles: Readonly<Record<string, true>>;
+}): boolean {
+  if (!params.playingLocalFile) return false;
+  if (params.contentHash) {
+    return Boolean(params.divergentFiles[alignedFileKey(params.episodeKey, params.contentHash)]);
+  }
+  const prefix = `${params.episodeKey}|`;
+  for (const key in params.divergentFiles) {
+    if (Object.prototype.hasOwnProperty.call(params.divergentFiles, key) && key.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** A download's content hash, as found for the download made at `downloadedAt`. */
 export interface DownloadContentHash {
   contentHash: string;

@@ -206,6 +206,49 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
     const afterLateV1OnDiv = withAlignedRecords(v2Div, [v1]);
     assert.equal(afterLateV1OnDiv.divergentFiles[k1], true);
     assert.equal(afterLateV1OnDiv.alignedAdSegmentsByFile[k1], undefined);
+
+    // Round 1 Astra F5 / Neon F2 / DeepSeek F4: off switches gate persisted v2 and Tier B rows on load & apply.
+    const HASH_3 = 'c'.repeat(64);
+    const k3 = alignedFileKey(KEY, HASH_3);
+    const v1ForTierB = record({ contentHash: HASH_3, adSegments: [{ startSec: 10, endSec: 40, confidence: 0.9, source: 'ai' }] });
+    const v2TierB = trackRecord({
+      contentHash: HASH_3,
+      tier: 'B',
+      adLibrarySha256: 'e'.repeat(64),
+      adSegments: [{ startSec: 100, endSec: 160, confidence: 0.92, source: 'ai' }],
+    });
+    await upsertDaiAlignmentRow(db, v1ForTierB);
+    await upsertDaiTrackAlignmentRow(db, v2TierB);
+
+    // Default policy (`v2Enabled: true, tierBEnabled: false`): Tier B row is excluded on load and apply; v1 stands.
+    const defaultLoaded = await selectAllSettledDaiRows(db);
+    assert.equal(defaultLoaded.some((r) => 'tier' in r && r.tier === 'B'), false, 'Tier B rows excluded when tierBEnabled=false');
+    const defaultMaps = withAlignedRecords(
+      { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} },
+      [v1ForTierB, v2TierB]
+    );
+    assert.deepEqual(defaultMaps.alignedAdSegmentsByFile[k3], v1ForTierB.adSegments, 'Tier B row ignored when off, keeping v1');
+
+    // Disabling v2 (`v2Enabled: false`): ALL v2 rows are excluded on load and apply; v1 stands for k1 too.
+    const v2OffLoaded = await selectAllSettledDaiRows(db, { v2Enabled: false, tierBEnabled: false });
+    assert.equal(v2OffLoaded.some((r) => 'trackSha256' in r), false, 'all v2 rows excluded when v2Enabled=false');
+    const v2OffMaps = withAlignedRecords(
+      { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} },
+      [v1, v2],
+      { v2Enabled: false, tierBEnabled: false }
+    );
+    assert.deepEqual(v2OffMaps.alignedAdSegmentsByFile[k1], v1.adSegments);
+    assert.equal(v2OffMaps.alignedVersionByFile?.[k1], DAI_ALIGN_VERSION);
+
+    // Enabling both (`v2Enabled: true, tierBEnabled: true`): Tier B row loads and applies cleanly.
+    const tierBOnLoaded = await selectAllSettledDaiRows(db, { v2Enabled: true, tierBEnabled: true });
+    assert.equal(tierBOnLoaded.some((r) => 'tier' in r && r.tier === 'B'), true);
+    const tierBOnMaps = withAlignedRecords(
+      { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} },
+      [v1ForTierB, v2TierB],
+      { v2Enabled: true, tierBEnabled: true }
+    );
+    assert.deepEqual(tierBOnMaps.alignedAdSegmentsByFile[k3], v2TierB.adSegments);
   });
 });
 

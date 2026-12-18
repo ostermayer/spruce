@@ -9,6 +9,7 @@
 import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
 import { alignedFileKey } from '../playback/smartSkip';
 import type { DaiFailReason } from '../playback/daiSearch';
+import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
 import type { NoteAdSegment } from './notesModel';
 import { safeJsonParse } from './noteRows';
 import { NotesDatabase } from './notesSchema';
@@ -288,13 +289,32 @@ export async function selectSettledDaiTrackRows(db: NotesDatabase): Promise<DaiT
   return rows.map(toTrackRecord).filter((r): r is DaiTrackAlignmentRecord => r !== null);
 }
 
-/** Loads both v1 and v2 settled verdicts for launch (v1 first, v2 second). */
-export async function selectAllSettledDaiRows(db: NotesDatabase): Promise<AnyDaiAlignmentRecord[]> {
-  const [v1, v2] = await Promise.all([
-    selectSettledDaiRows(db),
-    selectSettledDaiTrackRows(db).catch(() => [] as DaiTrackAlignmentRecord[]),
-  ]);
-  return [...v1, ...v2];
+/** Feature-flag policy gating which persisted alignment versions/tiers may take effect. */
+export interface DaiAlignmentPolicy {
+  v2Enabled?: boolean;
+  tierBEnabled?: boolean;
+}
+
+function isTierBRecord(r: DaiTrackAlignmentRecord): boolean {
+  return r.tier === 'B' || r.adLibrarySha256.length > 0;
+}
+
+/**
+ * Loads settled verdicts for launch (v1 first, v2 second), strictly respecting the v2 and Tier B
+ * off switches so disabling either tier immediately stops previously saved rows from activating
+ * (Round 1: Astra F5, Neon F2, DeepSeek F4).
+ */
+export async function selectAllSettledDaiRows(
+  db: NotesDatabase,
+  policy: DaiAlignmentPolicy = {}
+): Promise<AnyDaiAlignmentRecord[]> {
+  const v2Enabled = policy.v2Enabled ?? DAI_TRACK_V2_ENABLED;
+  const tierBEnabled = policy.tierBEnabled ?? DAI_TIER_B_ENABLED;
+  const v1 = await selectSettledDaiRows(db);
+  if (!v2Enabled) return v1;
+  const v2 = await selectSettledDaiTrackRows(db).catch(() => [] as DaiTrackAlignmentRecord[]);
+  const allowedV2 = tierBEnabled ? v2 : v2.filter((r) => !isTierBRecord(r));
+  return [...v1, ...allowedV2];
 }
 
 /**
@@ -320,10 +340,18 @@ function isSupportedVersion(r: AnyDaiAlignmentRecord): boolean {
 /**
  * Applies settled verdicts in one pass with deterministic version precedence:
  * - A `failed` or unsupported-version record changes nothing (never erases v1).
+ * - Disabled v2 (`v2Enabled: false`) or disabled Tier B (`tierBEnabled: false`) records are
+ *   ignored so off switches immediately stop previously saved rows from taking effect.
  * - A settled v2 (`aligned` or `divergent`) record supersedes v1 for the same file.
  * - A v1 record never downgrades a file that already holds a settled v2 verdict.
  */
-export function withAlignedRecords(maps: AlignedAdTimes, records: readonly AnyDaiAlignmentRecord[]): AlignedAdTimes {
+export function withAlignedRecords(
+  maps: AlignedAdTimes,
+  records: readonly AnyDaiAlignmentRecord[],
+  policy: DaiAlignmentPolicy = {}
+): AlignedAdTimes {
+  const v2Enabled = policy.v2Enabled ?? DAI_TRACK_V2_ENABLED;
+  const tierBEnabled = policy.tierBEnabled ?? DAI_TIER_B_ENABLED;
   const ads = { ...maps.alignedAdSegmentsByFile };
   const possible = { ...maps.alignedPossibleAdSegmentsByFile };
   const divergent = { ...maps.divergentFiles };
@@ -332,6 +360,10 @@ export function withAlignedRecords(maps: AlignedAdTimes, records: readonly AnyDa
 
   for (const r of records) {
     if (r.status === 'failed' || !isSupportedVersion(r)) continue;
+    if (isTrackAlignmentRecord(r)) {
+      if (!v2Enabled) continue;
+      if (!tierBEnabled && isTierBRecord(r)) continue;
+    }
     const key = alignedFileKey(r.episodeKey, r.contentHash);
     const currentVersion = versions[key] ?? 0;
     if (r.version < currentVersion) continue;

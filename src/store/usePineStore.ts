@@ -314,6 +314,7 @@ import {
   resolveEpisodeAdSegments,
   alignedFileKey,
   exactMatchApplies,
+  isPlayingDownloadDivergent,
   resolveAlignedAdSegments,
   resolveAlignedContentHash,
   resolveExactAudioHash,
@@ -3178,7 +3179,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const alignedAdSegs = alignedKey ? notesState.alignedAdSegmentsByFile[alignedKey] : undefined;
     const alignedPossibleAdSegs = alignedAdSegs ? notesState.alignedPossibleAdSegmentsByFile[alignedKey!] : undefined;
     const alignedShowRuns = alignedAdSegs ? notesState.alignedShowRunsByFile[alignedKey!] : undefined;
-    const isDivergentFile = Boolean(alignedKey && notesState.divergentFiles[alignedKey]);
+    const isDivergentFile = isPlayingDownloadDivergent({
+      episodeKey: epKey,
+      contentHash,
+      playingLocalFile,
+      divergentFiles: notesState.divergentFiles,
+    });
     // Exact (audio-hash) segments fit only the downloaded file; a stream can carry other ads.
     const resolvedAudioHash = resolveExactAudioHash({
       hashByEpisodeId: notesState.episodeAudioHashById[episode.id],
@@ -3188,7 +3194,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const hasExactAudioMatch = exactMatchApplies({
       hasExact: Boolean(resolvedAudioHash && Object.prototype.hasOwnProperty.call(notesState.exactAdSegmentsByAudioHash, resolvedAudioHash)),
       aligned: Boolean(alignedAdSegs),
-      divergent: Boolean(alignedKey && notesState.divergentFiles[alignedKey]),
+      divergent: Boolean(alignedKey && notesState.divergentFiles[alignedKey]) || isDivergentFile,
     });
     const exactAdSegs = hasExactAudioMatch
       ? notesState.exactAdSegmentsByAudioHash[resolvedAudioHash!]

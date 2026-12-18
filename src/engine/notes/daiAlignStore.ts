@@ -123,7 +123,8 @@ async function contentHashOf(fileUri: string): Promise<string | null> {
 export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Partial<DaiAlignState>) => void): DaiAlignStore {
   const apply = (record: AnyDaiAlignmentRecord) => set(withAlignedRecords(get(), [record]));
   const trackCache = createExpoDaiTrackCache();
-  const adLibraryCache = createExpoDaiAdLibraryCache();
+  // Do not allocate any Tier B cache or verifier work while Tier B is disabled.
+  const adLibraryCache = DAI_TIER_B_ENABLED ? createExpoDaiAdLibraryCache() : null;
   const v1FallbackEditions = new Map<string, DaiEdition>();
 
   // Serial execution lock shared by v1 and v2 so native decode calls never contend.
@@ -189,20 +190,31 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
         shouldStop,
       }),
     deleteCachedTrack: (episodeKey, sha256) => trackCache.remove(episodeKey, sha256),
-    createTierBVerifier: async ({ adLibrary, mayFetchNetwork: mayNet, shouldStop }) => {
-      if (!DAI_TIER_B_ENABLED) return null;
-      const loaded = await loadOrFetchDaiAdLibrary({
-        descriptor: adLibrary,
-        cache: adLibraryCache,
-        mayFetchNetwork: mayNet,
-        shouldStop,
-      });
-      if (loaded.status !== 'ok') return null;
-      return {
-        adLibrarySha256: loaded.library.sha256,
-        verify: createInsertionAdVerifier(loaded.library),
-      };
-    },
+    ...(DAI_TIER_B_ENABLED && adLibraryCache
+      ? {
+          createTierBVerifier: async ({ adLibrary, mayFetchNetwork: mayNet, shouldStop }) => {
+            const loaded = await loadOrFetchDaiAdLibrary({
+              descriptor: adLibrary,
+              cache: adLibraryCache,
+              mayFetchNetwork: mayNet,
+              shouldStop,
+            });
+            if (loaded.status !== 'ok') {
+              return {
+                status: loaded.status,
+                ...(loaded.status === 'retryable' && loaded.retryAfterSec !== undefined
+                  ? { retryAfterSec: loaded.retryAfterSec }
+                  : {}),
+              };
+            }
+            return {
+              status: 'ok' as const,
+              adLibrarySha256: loaded.library.sha256,
+              verify: createInsertionAdVerifier(loaded.library),
+            };
+          },
+        }
+      : {}),
     isStillLocal,
     isEligible: isEligibleForDaiTrack,
     mayRun,
@@ -304,11 +316,17 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
         Number.isFinite(update.durationSec) &&
         update.durationSec > 0
       ) {
+        // Use raw un-merged server spans when present so `canonicalTimelineDigest` and alignment
+        // preserve any 1–2 s gaps between server ad slots (Round 1: Astra F7, Neon F1, DeepSeek F1).
+        const trackServerAds = {
+          adSegments: update.rawServerAdSegments ?? update.adSegments,
+          possibleAdSegments: update.rawServerPossibleAdSegments ?? update.possibleAdSegments,
+        };
         trackService.noteEdition({
           episodeKey: update.episodeKey,
           daiTrack: update.daiTrack,
-          ...(update.adLibrary ? { adLibrary: update.adLibrary } : {}),
-          serverAds,
+          ...(DAI_TIER_B_ENABLED && update.adLibrary ? { adLibrary: update.adLibrary } : {}),
+          serverAds: trackServerAds,
           serverDurationSec: update.durationSec,
         });
         return;
