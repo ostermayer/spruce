@@ -20,10 +20,13 @@ import {
 } from '../../../modules/spruce-audio-align';
 import { usePineStore } from '../../store/usePineStore';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
+import { createInsertionAdVerifier } from '../playback/daiAdLibrary';
 import { DAI_SEARCH_PHASES, decodedWindowFrom } from '../playback/daiSearch';
 import { DownloadContentHash } from '../playback/smartSkip';
 import { AdTimesUpdate } from './adTimesMaps';
 import { isArchivePlaybackEpisode } from './archivePlayback';
+import { createExpoDaiAdLibraryCache } from './daiAdLibraryCache';
+import { loadOrFetchDaiAdLibrary } from './daiAdLibraryClient';
 import { createDaiAlignService, DaiAlignService, DaiEdition, DaiLocalFile } from './daiAlignService';
 import {
   AlignedAdTimes,
@@ -114,6 +117,7 @@ async function contentHashOf(fileUri: string): Promise<string | null> {
 export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Partial<DaiAlignState>) => void): DaiAlignStore {
   const apply = (record: AnyDaiAlignmentRecord) => set(withAlignedRecords(get(), [record]));
   const trackCache = createExpoDaiTrackCache();
+  const adLibraryCache = createExpoDaiAdLibraryCache();
   const v1FallbackEditions = new Map<string, DaiEdition>();
 
   // Serial execution lock shared by v1 and v2 so native decode calls never contend.
@@ -173,6 +177,20 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
         shouldStop,
       }),
     deleteCachedTrack: (episodeKey, sha256) => trackCache.remove(episodeKey, sha256),
+    createTierBVerifier: async ({ adLibrary, mayFetchNetwork: mayNet, shouldStop }) => {
+      if (!DAI_TIER_B_ENABLED) return null;
+      const loaded = await loadOrFetchDaiAdLibrary({
+        descriptor: adLibrary,
+        cache: adLibraryCache,
+        mayFetchNetwork: mayNet,
+        shouldStop,
+      });
+      if (loaded.status !== 'ok') return null;
+      return {
+        adLibrarySha256: loaded.library.sha256,
+        verify: createInsertionAdVerifier(loaded.library),
+      };
+    },
     isStillLocal,
     isEligible: isEligibleForDaiTrack,
     mayRun,

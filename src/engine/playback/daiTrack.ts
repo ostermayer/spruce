@@ -179,7 +179,26 @@ async function gapsBetween(reader: TrackReader, left?: ShowRun, right?: ShowRun)
         if (e - s < DAI_MIN_AD_SEC || e - s > DAI_MAX_AUTO_AD_SEC) continue;
         clamped.push({ ...base, startSec: s, endSec: e, kind: 'listenerOnlyInsertion', action: 'auto' });
       }
-      if (clamped.length > 0) return clamped;
+      if (clamped.length > 0) {
+        // Keep unmatched >= 10 s leading, interior, or trailing pieces of the insertion as manual
+        // Skip Ad buttons only — never auto-skip unmatched audio (Revision 2 §2).
+        clamped.sort((x, y) => x.startSec - y.startSec || x.endSec - y.endSec);
+        const combined: TrackGap[] = [];
+        let cursor = start;
+        for (const autoSpan of clamped) {
+          const pieceStart = Math.max(cursor, start);
+          const pieceEnd = autoSpan.startSec;
+          if (pieceEnd - pieceStart >= DAI_MIN_AD_SEC) {
+            combined.push({ ...base, startSec: pieceStart, endSec: pieceEnd, kind: 'listenerOnlyInsertion', action: 'button' });
+          }
+          combined.push(autoSpan);
+          cursor = Math.max(cursor, autoSpan.endSec);
+        }
+        if (end - cursor >= DAI_MIN_AD_SEC) {
+          combined.push({ ...base, startSec: cursor, endSec: end, kind: 'listenerOnlyInsertion', action: 'button' });
+        }
+        return combined;
+      }
     }
     const auto = small && Boolean(reader.input.adEvidence?.({ ...raw }));
     return [{ ...base, startSec: start, endSec: end, kind: 'listenerOnlyInsertion', action: auto ? 'auto' : 'button' }];
