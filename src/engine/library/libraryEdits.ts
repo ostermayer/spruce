@@ -21,17 +21,30 @@ import { normalizeFeedUrl } from '../utils/formatters';
 /** How long the swipe-Delete Undo stays on screen before the file is deleted. */
 export const DISMISS_UNDO_WINDOW_MS = 5_000;
 
+/** The player's point can be newer than the row. An absent kept point means reset. */
+export interface LiveUnmark {
+  id: string;
+  positionMs: number;
+  kept?: Pick<Episode, 'positionMs' | 'durationMs'>;
+}
+
 /**
  * Marking unplayed must also reset an unplayed episode that has a saved position, and
  * brings a backlog episode (older than the subscription) into Unplayed.
  */
 export function needsPlayedStateChange(
-  episode: Pick<Episode, 'isPlayed' | 'positionMs'>,
+  episode: Pick<Episode, 'isPlayed' | 'positionMs'> & { id?: string },
   played: boolean,
-  isBacklog = false
+  isBacklog = false,
+  live?: LiveUnmark
 ): boolean {
   if (played) return !episode.isPlayed;
-  return episode.isPlayed || episode.positionMs > 0 || isBacklog;
+  if (episode.isPlayed || isBacklog) return true;
+  // A reset also clears the saved row when the player itself already sits at 0.
+  if (live && live.id === episode.id) {
+    return !live.kept && (live.positionMs > 0 || episode.positionMs > 0);
+  }
+  return episode.positionMs > 0;
 }
 
 export function withPlayedState(episode: Episode, played: boolean, nowMs: number): Episode {
@@ -49,12 +62,14 @@ export function applyBulkPlayedState(
   isTarget: (episode: Episode) => boolean,
   played: boolean,
   nowMs: number,
-  isBacklog: (episode: Episode) => boolean = () => false
+  isBacklog: (episode: Episode) => boolean = () => false,
+  live?: LiveUnmark
 ): { episodes: Episode[]; changed: Episode[] } {
   const changed: Episode[] = [];
   const next = episodes.map((ep) => {
-    if (!isTarget(ep) || !needsPlayedStateChange(ep, played, isBacklog(ep))) return ep;
+    if (!isTarget(ep) || !needsPlayedStateChange(ep, played, isBacklog(ep), live)) return ep;
     const updated = withPlayedState(ep, played, nowMs);
+    if (!played && live?.id === ep.id && live.kept) Object.assign(updated, live.kept);
     changed.push(updated);
     return updated;
   });

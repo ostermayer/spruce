@@ -18,6 +18,7 @@ import { chapterSkipRule, PlayingFile } from '../engine/parser/chapterSource';
 import { readLocalId3Chapters } from '../engine/parser/id3Readers';
 import {
   AUDIO_MAX_SPEED,
+  VIDEO_MAX_SPEED,
   CloudBackupCategory,
   CloudBackupConfig,
   DEFAULT_GLOBAL_SETTINGS,
@@ -172,6 +173,7 @@ import {
 } from '../engine/playback/queueEdits';
 import { normalizeSmartSpeedLevel } from '../engine/playback/smartSpeedProfiles';
 import {
+  APP_SEEK_LANDING_LIMIT_MS,
   AppSeekMarker,
   consumeAppSeekForStatus,
   HeldEnd,
@@ -203,11 +205,13 @@ import {
   flushedProgress,
   holdAfterStatus,
   holdForClearedLoad,
+  keepOnUnmark,
   PendingStart,
   pendingStartAfterSeek,
   pendingStartOf,
   playedMarkPosition,
   progressForSave,
+  reachesPlayedThreshold,
   reachesSkipOutro,
   resolveStartPositionMs,
   SavedEndHold,
@@ -220,7 +224,7 @@ import {
   liveMarkDurations,
   markHoldsPlayActions,
 } from '../engine/playback/gpodderMarkHold';
-import { wantsPlayback } from '../engine/playback/playbackGuards';
+import { AUDIO_UPDATE_INTERVAL_MS, wantsPlayback } from '../engine/playback/playbackGuards';
 import { canSeekInPlace, PendingPlaySlot } from '../engine/playback/pendingPlays';
 import {
   AdvanceTarget,
@@ -261,6 +265,7 @@ import {
   isReusedFeedAddress,
   isReusedFeedAddressError,
   learnedMembershipTime,
+  LiveUnmark,
   raiseMembershipRowFirst,
   refreshNewEpisodeEffects,
   restoredArtworkPatch,
@@ -558,6 +563,7 @@ export interface PineStoreState {
   ) => Promise<void>;
   setPodcastPriorityLevel: (podcastId: string, level: PodcastPriorityLevel) => Promise<void>;
   markAllEpisodesPlayed: (podcastId: string, played: boolean) => Promise<void>;
+  liveUnmark: () => LiveUnmark | undefined;
   batchMarkEpisodesPlayed: (episodeIds: string[], played: boolean) => Promise<void>;
   batchSetEpisodesLocked: (episodeIds: string[], locked: boolean) => Promise<void>;
   batchDeleteEpisodeDownloads: (episodeIds: string[]) => Promise<number>;
@@ -750,8 +756,9 @@ export interface PineStoreState {
    * Stops a YouTube video playing inline before an action that sets the podcast's place itself
    * (a play, the next episode, a mark, a clip, a note): the episode keeps the video's place,
    * saved, and the paused podcast moves there, with no handback seek to race the action's own.
+   * Returns true when an inline session handed its position back.
    */
-  stopInlineVideoHere: () => void;
+  stopInlineVideoHere: () => boolean;
   seekToMs: (positionMs: number) => Promise<void>;
   skipForward: () => Promise<void>;
   skipBackward: () => Promise<void>;
@@ -1179,7 +1186,7 @@ let unappliedStart: PendingStart | null = null;
 // a jump a status shows), Mark Unplayed or a new play of that episode.
 let heldEnd: HeldEnd | null = null;
 /** Where the app itself last seeked: a status landing there is no listener seek. */
-let lastAppSeek: AppSeekMarker | null = null;
+let lastAppSeek: (AppSeekMarker & { handback?: boolean }) | null = null;
 /** The last status of the loaded player, for telling a seek outside the app from playback. */
 let lastStatus: (LastStatus & { episodeId: string; gen: number }) | null = null;
 /** The newest player generation that has reported a loaded status. */
@@ -1281,6 +1288,31 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return { positionMs: pb.positionMs, durationMs: pb.durationMs };
   };
 
+  // Read before a bulk edit has any side effects. The row may still be at zero.
+  const planUnmark = (ep: Episode, inline: boolean): LiveUnmark | undefined => {
+    if (!inline && !playerHoldsLiveItem(ep.id, false)) return undefined;
+    const { playback, podcasts, settings } = get();
+    const live = getLivePlaybackPosition(playback);
+    const show = podcasts.find(p => p.id === ep.podcastId);
+    const rules = resolveEffectivePlaybackRules(show, settings, playback.activeMediaType);
+    const maxRate = playback.activeMediaType === 'video' ? VIDEO_MAX_SPEED : AUDIO_MAX_SPEED;
+    const kept = keepOnUnmark(live, ep.durationMs, settings.markPlayedThresholdPercent, {
+      skipOutroSeconds: rules.skipOutroSeconds,
+      endHeld: heldEnd?.episodeId === ep.id ||
+        (savedEndHold?.episodeId === ep.id && savedEndHold.generation === activePlaybackGen),
+      advanceMs: playback.isPlaying && !inline ? AUDIO_UPDATE_INTERVAL_MS * maxRate : 0,
+      gpodder: settings.gpodder.enabled,
+    });
+    return { id: ep.id, positionMs: live.positionMs, kept };
+  };
+
+  const unmarkCurrent = (live?: LiveUnmark) => {
+    thresholdFiredForEpisodeId = null;
+    lastPersistedPosMs = live?.kept?.positionMs ?? 0;
+    moveLiveMarker(lastPersistedPosMs);
+    return live?.kept;
+  };
+
   /** Where a reload of `ep` starts: the live position, a real 0 included, else the saved one. */
   const livePositionOr = (ep: Episode): number => {
     const live = getLivePlaybackPosition(get().playback).positionMs;
@@ -1307,10 +1339,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
    * Before the player has loaded, or while a start has not landed yet, the seek target is
    * the new start to protect (`pendingStartAfterSeek`).
    */
-  const seekPlayer = (positionMs: number, generation = activePlaybackGen): Promise<void> => {
+  const seekPlayer = (positionMs: number, generation = activePlaybackGen, handback = false): Promise<void> => {
     // A dead source can't seek; its reload starts there, even when it is already on its way.
     if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
-    const marker: AppSeekMarker = { gen: activePlaybackGen, positionMs, atMs: Date.now() };
+    const marker = { gen: activePlaybackGen, positionMs, atMs: Date.now(), handback };
     lastAppSeek = marker;
     unappliedStart = pendingStartAfterSeek(
       unappliedStart,
@@ -1324,7 +1356,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     };
     return audioController.seekToMs(positionMs, generation).then(
       (accepted) => {
-        if (!accepted) dropMarker();
+        if (!accepted || handback) dropMarker();
       },
       (err: unknown) => {
         dropMarker();
@@ -1731,10 +1763,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     for (const action of actions) PineDatabase.enqueueSyncAction(action).catch(() => {});
   };
 
-  const queueBulkPlayedActions = (changed: Episode[], played: boolean) => {
-    if (!get().settings.gpodder.enabled) return;
+  const queuePlayedActions = (changed: Episode[], played: boolean) => {
+    if (!get().settings.gpodder.enabled) return [];
     const podcastById = new Map(get().podcasts.map((p) => [p.id, p]));
-    queueGPodderActions(buildPlayedStateActions(changed, podcastById, played, Date.now()));
+    const actions = buildPlayedStateActions(changed, podcastById, played, Date.now());
+    queueGPodderActions(actions);
+    return actions;
   };
 
   const syncedStateContext = (nowMs: number): RemoteActionContext => {
@@ -4382,6 +4416,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     get().resumeAtPosition().catch(() => {});
   });
 
+  // Until the handback seek settles, a paused native status may still name the old point.
+  const staleHandbackStatus = (status: PlaybackStatusCallbackPayload) =>
+    lastAppSeek?.handback && lastAppSeek.gen === status.generation && !status.error &&
+    !status.isPlaying && Date.now() - lastAppSeek.atMs < APP_SEEK_LANDING_LIMIT_MS;
+
   // Wire unified native audio + video playback status updates
   audioController.setStatusListener((rawStatus) => {
     const state = get();
@@ -4400,10 +4439,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       else if (!rawStatus.isPlaying) inlinePauseSeenFor = inline.startedAt();
       return;
     }
+    if (staleHandbackStatus(rawStatus)) return;
     if (rawStatus.isLoaded) loadedGen = rawStatus.generation;
     takeStartCorrection(rawStatus.generation);
-    // Every position below (saves, commits, pauses, sleep timer) is the resume point until
-    // the resume seek lands: the player's early 0 would erase it.
+    // Keep the resume point through early zeros until the seek lands.
     const status = { ...rawStatus, positionMs: settleStartSeek(rawStatus) };
     // Thresholds wait for a real position: the resume point is not listening.
     const startPending = isStartSeekPending(status.generation);
@@ -5000,14 +5039,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
 
     // Check mark-played threshold once per episode independently of the 12s DB write throttle
-    const pct =
-      effectiveDuration > 0 ? (status.positionMs / effectiveDuration) * 100 : 0;
     if (
       status.isLoaded &&
       !startPending &&
       !ep.isPlayed &&
-      effectiveDuration > 15_000 &&
-      pct >= state.settings.markPlayedThresholdPercent &&
+      reachesPlayedThreshold(status.positionMs, effectiveDuration, state.settings.markPlayedThresholdPercent) &&
+      // A shorter copy can put the saved point over the threshold before any new listening.
+      (!reachesPlayedThreshold(ep.positionMs, effectiveDuration, state.settings.markPlayedThresholdPercent) ||
+        (status.isPlaying && status.positionMs > ep.positionMs)) &&
       thresholdFiredForEpisodeId !== ep.id
     ) {
       thresholdFiredForEpisodeId = ep.id;
@@ -6572,49 +6611,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     markAllEpisodesPlayed: async (podcastId, played) => {
-      const now = Date.now();
-      const isBacklogNow = (ep: Episode) =>
-        isBacklogEpisode(ep, getBacklogIndex(get().podcasts, get().episodes));
-      // Mark Unplayed also resets started episodes and brings back-catalogue ones in.
-      const { changed } = applyBulkPlayedState(
-        get().episodes,
-        (ep) => ep.podcastId === podcastId,
-        played,
-        now,
-        isBacklogNow
-      );
-      if (changed.length === 0) return;
-      const changedIds = new Set(changed.map((e) => e.id));
-      if (!played && heldEnd && changedIds.has(heldEnd.episodeId)) heldEnd = null;
+      const ids = get().episodes.filter((ep) => ep.podcastId === podcastId).map((ep) => ep.id);
+      await get().batchMarkEpisodesPlayed(ids, played);
+    },
 
-      const curEpId = get().playback.currentEpisodeId;
-      if (curEpId && changedIds.has(curEpId)) noteListenerAction();
-      if (!played && curEpId && changed.some((e) => e.id === curEpId)) {
-        thresholdFiredForEpisodeId = null;
-        lastPersistedPosMs = 0;
-        moveLiveMarker(0);
-        await seekPlayer(0);
-        set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
-      }
-
-      // Apply to the latest list: a download may have finished during the seek above.
-      set((s) => ({
-        episodes: applyBulkPlayedState(
-          s.episodes,
-          (ep) => changedIds.has(ep.id),
-          played,
-          now,
-          isBacklogNow
-        ).episodes,
-      }));
-      syncAppIconBadge();
-      queueBulkPlayedActions(changed, played);
-      await PineDatabase.upsertEpisodesBatch(get().episodes.filter((e) => changedIds.has(e.id)));
-      if (played) {
-        await get().runRetentionCleanupForPodcast(podcastId);
-      }
-      schedulePearSnapshotPush();
-      scheduleCloudBackupSnapshot();
+    liveUnmark: () => {
+      const { episodes, playback } = get();
+      const ep = episodes.find(e => e.id === playback.currentEpisodeId);
+      return ep && planUnmark(ep, !!currentInlineTransport());
     },
 
     batchMarkEpisodesPlayed: async (episodeIds, played) => {
@@ -6623,13 +6627,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const now = Date.now();
       const isBacklogNow = (ep: Episode) =>
         isBacklogEpisode(ep, getBacklogIndex(get().podcasts, get().episodes));
-      // Mark Unplayed also resets started episodes and brings back-catalogue ones in.
+      const live = played ? undefined : get().liveUnmark();
       const { changed } = applyBulkPlayedState(
         get().episodes,
         (ep) => targetSet.has(ep.id),
         played,
         now,
-        isBacklogNow
+        isBacklogNow,
+        live
       );
       const affectedPodcastIds = new Set(changed.map((e) => e.podcastId));
 
@@ -6638,11 +6643,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!played && heldEnd && changedIds.has(heldEnd.episodeId)) heldEnd = null;
 
       const currentId = get().playback.currentEpisodeId;
-      if (currentId && changedIds.has(currentId)) noteListenerAction();
-      if (!played && get().playback.currentEpisodeId && targetSet.has(get().playback.currentEpisodeId!)) {
-        thresholdFiredForEpisodeId = null;
-        lastPersistedPosMs = 0;
-        moveLiveMarker(0);
+      const current = changed.find((ep) => ep.id === currentId);
+      if (current) noteListenerAction();
+      if (!played && current) get().stopInlineVideoHere();
+      const kept = !played && current ? unmarkCurrent(live) : undefined;
+      if (!played && current && !kept) {
         await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       }
@@ -6654,11 +6659,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           (ep) => changedIds.has(ep.id),
           played,
           now,
-          isBacklogNow
+          isBacklogNow,
+          live
         ).episodes,
       }));
       syncAppIconBadge();
-      queueBulkPlayedActions(changed, played);
+      queuePlayedActions(changed, played);
       await PineDatabase.upsertEpisodesBatch(get().episodes.filter((e) => changedIds.has(e.id)));
       if (played) {
         for (const podId of affectedPodcastIds) {
@@ -6766,7 +6772,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     setEpisodePlayed: async (episodeId, played, options) => {
-      if (get().playback.currentEpisodeId === episodeId) get().stopInlineVideoHere(); // keeps its place
+      const wasInline = get().playback.currentEpisodeId === episodeId && get().stopInlineVideoHere();
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep) return [];
       // A stream's state is saved after the seek below: not if the recovery key changed meanwhile.
@@ -6801,16 +6807,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         preservePosition: Boolean(options?.preservePositionMs),
         trigger,
       });
-      const nextPosition = played ? mark.positionMs : 0;
+      const kept = !played && wasCurrent ? unmarkCurrent(planUnmark(known, wasInline)) : undefined;
+      const nextPosition = played ? mark.positionMs : kept?.positionMs ?? 0;
 
-      // Unplayed is saved at 0, loaded or not: no held end keeps it at the end.
       if (!played && heldEnd?.episodeId === episodeId) heldEnd = null;
-      // If manually marking the currently loaded episode UNPLAYED, reset player to 0 so
-      // the next status tick won't immediately re-mark it played!
-      if (!played && get().playback.currentEpisodeId === episodeId) {
-        thresholdFiredForEpisodeId = null;
-        lastPersistedPosMs = 0;
-        moveLiveMarker(0);
+      if (!played && wasCurrent && !kept) {
         await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       } else if (
@@ -6831,7 +6832,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         isPlayed: played,
         playedAt: played ? now : undefined,
         positionMs: nextPosition,
-        durationMs: played ? mark.durationMs : knownDurationMs,
+        durationMs: played ? mark.durationMs : kept?.durationMs ?? knownDurationMs,
         updatedAt: now,
       };
       set((s) => ({
@@ -6840,6 +6841,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       syncAppIconBadge();
       // Marked on purpose: an archive stream opened before its save could be read saves this as is.
       if (isArchivePlaybackEpisode(updated)) archiveProgress.confirm(updated.guid, epoch);
+      // Queue before the write so a later pause can replace the kept point.
+      const keptActions = kept ? queuePlayedActions([updated], false) : null;
       await persistEpisodePosition(
         updated,
         updated.positionMs,
@@ -6861,7 +6864,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ? Math.round(nextPosition / 1000)
           : totalSec
         : 0;
-      const queued = enqueueGPodderAction(
+      const queued = keptActions ? null : enqueueGPodderAction(
         podcast,
         updated,
         played ? 'play' : 'new',
@@ -6888,7 +6891,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
-      return queued ? [queued] : [];
+      return keptActions ?? (queued ? [queued] : []);
     },
 
     dismissEpisode: async (episodeId) => {
@@ -8894,13 +8897,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     stopInlineVideoHere: () => {
-      if (!currentInlineTransport()) return;
+      if (!currentInlineTransport()) return false;
       stopInlineVideo();
       const pb = get().playback;
-      if (!pb.currentEpisodeId) return;
+      if (!pb.currentEpisodeId) return false;
       const live = getLivePlaybackPosition(pb);
       commitCurrentPositionToEpisodesList(pb.currentEpisodeId, live.positionMs, live.durationMs);
-      if (latestPlaybackEpisodeId === pb.currentEpisodeId) seekPlayer(live.positionMs).catch(() => {});
+      if (latestPlaybackEpisodeId === pb.currentEpisodeId) seekPlayer(live.positionMs, activePlaybackGen, true).catch(() => {});
+      return true;
     },
 
     showInlineVideoPosition: (episodeId, positionMs) => {

@@ -21,6 +21,7 @@ import {
   countEpisodesToMark,
   markEpisodesConfirmation,
 } from '../engine/utils/confirmationCopy';
+import { usePineStore } from '../store/usePineStore';
 import { horizontalSafePadding } from './layoutMath';
 import { alertOverPlayer } from './useInlineCover';
 
@@ -135,7 +136,8 @@ export function confirmMarkEpisodes<T extends Pick<Episode, 'isPlayed' | 'positi
   apply: () => Promise<void>,
   isBacklog?: (episode: T) => boolean
 ): void {
-  const count = countEpisodesToMark(episodes, played, isBacklog);
+  const live = played ? undefined : usePineStore.getState().liveUnmark();
+  const count = countEpisodesToMark(episodes, played, isBacklog, live);
   if (count === 0) {
     const notice = alreadyMarkedNotice(played);
     alertOverPlayer(notice.title, notice.message);
