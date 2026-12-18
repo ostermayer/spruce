@@ -11,7 +11,7 @@ import {
   View,
 } from 'react-native';
 import { Text } from './ScaledText';
-import { usePhoneFontScale, useTextScale } from '../theme/textSizeContext';
+import { useChromeRaise, useContentAppFactor, usePhoneFontScale } from '../theme/textSizeContext';
 import { LARGE_TEXT_SCALE } from '../theme/textScale';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -361,6 +361,9 @@ export function SegmentedBar<T extends string>({
   /** Segments share the width by the length of their labels, not equally (UIKit's apportioning). */
   sizeToLabels?: boolean;
 }) {
+  // While Text Size raises the labels, each keeps one line and shrinks to fit its segment,
+  // so a word never breaks; at 100% they are exactly as before Text Size.
+  const fitLabels = useChromeRaise() > 1;
   return (
     <View
       accessibilityRole="tablist"
@@ -396,6 +399,9 @@ export function SegmentedBar<T extends string>({
           >
             <Text
               chrome
+              numberOfLines={fitLabels ? 1 : undefined}
+              adjustsFontSizeToFit={fitLabels}
+              minimumFontScale={fitLabels ? MIN_FIT_FONT_SCALE : undefined}
               style={[
                 styles.segmentedLabel,
                 {
@@ -500,11 +506,26 @@ export function SettingsRow({
   subtitleNumberOfLines?: number;
 }) {
   const isInteractive = Boolean(onPress);
-  // When Text Size makes the text large, the title and value wrap instead of cutting off. At
-  // 100% they keep one line, as before Text Size.
-  const textScale = useTextScale();
+  // While Text Size raises the text, the value moves under the title (the title gets the
+  // row's width), and from large sizes both wrap instead of cutting off. At 100% the row is
+  // exactly as before Text Size.
+  const contentPart = useContentAppFactor();
   const phoneScale = usePhoneFontScale();
-  const titleLines = textScale > 1 && textScale * phoneScale >= LARGE_TEXT_SCALE ? undefined : 1;
+  const raised = contentPart > 1;
+  const titleLines = raised && contentPart * phoneScale >= LARGE_TEXT_SCALE ? undefined : 1;
+  const stackValue = raised && Boolean(value || rightElement);
+  const valueText = value ? (
+    <Text
+      numberOfLines={titleLines}
+      style={[
+        styles.settingsValue,
+        stackValue && styles.settingsValueStacked,
+        { color: theme.colors.textSecondary },
+      ]}
+    >
+      {value}
+    </Text>
+  ) : null;
   // Only the row's contents dim: the row background stays solid, like a native table cell.
   const dimmed = disabled ? styles.settingsRowDisabled : null;
   const content = (
@@ -564,21 +585,20 @@ export function SettingsRow({
             {subtitle}
           </Text>
         ) : null}
+        {stackValue ? (
+          <View style={styles.settingsStackedValue}>
+            {valueText}
+            {rightElement}
+          </View>
+        ) : null}
       </View>
 
       <View style={[styles.settingsRight, dimmed]}>
-        {value ? (
-          <Text
-            numberOfLines={titleLines}
-            style={[styles.settingsValue, { color: theme.colors.textSecondary }]}
-          >
-            {value}
-          </Text>
-        ) : null}
+        {stackValue ? null : valueText}
         {badge !== undefined && badge > 0 ? (
           <CountBadge count={badge} theme={theme} />
         ) : null}
-        {rightElement}
+        {stackValue ? null : rightElement}
         {onSwitchChange !== undefined ? (
           <Switch
             accessibilityLabel={title}
@@ -837,6 +857,9 @@ export function ActionSheetModal({
   );
 }
 
+/** A label shrunk to fit keeps at least this share of its size. */
+export const MIN_FIT_FONT_SCALE = 0.5;
+
 /** An action sheet's title takes at most this share of the window, then scrolls. */
 const SHEET_HEADER_MAX_FRACTION = 0.3;
 
@@ -955,6 +978,16 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '400',
     maxWidth: 145,
+  },
+  settingsValueStacked: {
+    maxWidth: '100%',
+  },
+  settingsStackedValue: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
   },
   sheetBackdrop: {
     flex: 1,

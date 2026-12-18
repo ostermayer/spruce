@@ -4,6 +4,7 @@ import { usePineStore } from '../store/usePineStore';
 import {
   chromeAppFactor,
   chromeTextScale,
+  contentAppFactor,
   headerTitleFontSize,
   DEFAULT_TEXT_SIZES,
   normalizeTextSizes,
@@ -101,7 +102,26 @@ export function useTextSizes(): TextSizes {
  * (fewer grid columns, more lines) where they used the window's `fontScale` alone.
  */
 export function useEffectiveFontScale(): number {
-  return usePhoneFontScale() * useTextScale();
+  const phoneScale = usePhoneFontScale();
+  return phoneScale * contentAppFactor(useTextScale(), phoneScale);
+}
+
+/**
+ * The app's part of content text right here (`contentAppFactor`): exactly 1 at 100%, and
+ * above 1 only while Text Size raises it. Layout guards for content read this.
+ */
+export function useContentAppFactor(): number {
+  return contentAppFactor(useTextScale(), usePhoneFontScale());
+}
+
+/** The same for an area, wherever the caller sits. */
+export function useAreaContentAppFactor(area: TextSizeKey): number {
+  return contentAppFactor(useAreaTextScale(area), usePhoneFontScale());
+}
+
+/** The app's part of chrome text right here (`chromeAppFactor`): above 1 only while raised. */
+export function useChromeRaise(): number {
+  return chromeAppFactor(useTextScale(), usePhoneFontScale());
 }
 
 /**

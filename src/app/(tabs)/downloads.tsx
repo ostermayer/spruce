@@ -709,7 +709,7 @@ export default function DownloadsTabScreen() {
               hitSlop={8}
               accessibilityRole="button"
             >
-              <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: '600' }}>
+              <Text chrome style={{ color: theme.colors.accent, fontSize: 13, fontWeight: '600' }}>
                 Manage Storage
               </Text>
             </TouchableOpacity>
@@ -841,15 +841,20 @@ const styles = StyleSheet.create({
     marginTop: 22,
     fontVariant: ['tabular-nums'],
   },
+  // Wraps: at large text Manage Storage moves under the heading instead of off the screen.
   downloadedHeaderRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
+    columnGap: 8,
+    rowGap: 4,
     paddingHorizontal: 16,
     marginBottom: 6,
   },
   downloadedHeaderTitle: {
     ...PINE_TYPOGRAPHY.sectionHeading,
     fontVariant: ['tabular-nums'],
+    flexShrink: 1,
   },
 });

@@ -42,7 +42,8 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  // Wraps: at large sizes the stepper moves under its label instead of squeezing it.
+  // Wraps: when label and stepper do not fit one line, the stepper moves under its label
+  // instead of breaking a word.
   line: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -74,8 +75,14 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     paddingHorizontal: 6,
   },
-  preview: {
-    marginTop: 4,
+  previewRow: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+  },
+  previewCaption: {
+    fontSize: 13,
+    fontWeight: '600',
+    marginBottom: 2,
   },
   menusPreview: { ...PINE_TYPOGRAPHY.rowTitle },
   chaptersPreview: { fontSize: 16, fontWeight: '500' },
@@ -168,7 +175,8 @@ function TextSizeStepper({
   percent: number;
   theme: PineTheme;
 }) {
-  // The value is chrome: capped, so the stepper always fits beside or under its label.
+  // Label and value are chrome: they barely move as sizes change, so the stepper being
+  // tapped stays where it is.
   const valueScale = useChromeTextScale('menus');
   const canDecrease = canDecreaseTextSize(percent);
   const canIncrease = canIncreaseTextSize(percent);
@@ -183,7 +191,9 @@ function TextSizeStepper({
         onDecrement={decrease}
       >
         <View style={styles.line}>
-          <Text style={[styles.label, { color: theme.colors.text }]}>{control.label}</Text>
+          <Text chrome style={[styles.label, { color: theme.colors.text }]}>
+            {control.label}
+          </Text>
           <View style={styles.stepper}>
             <StepButton icon="remove" disabled={!canDecrease} onPress={decrease} theme={theme} />
             <Text
@@ -200,20 +210,12 @@ function TextSizeStepper({
           </View>
         </View>
       </AdjustableControl>
-      {/* A sample only: the stepper already speaks the size. */}
-      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-        <TextArea area={control.key}>
-          <Text style={[control.previewStyle, styles.preview, { color: theme.colors.textSecondary }]}>
-            {control.preview}
-          </Text>
-        </TextArea>
-      </View>
     </View>
   );
 }
 
-/** Settings > Appearance > Text Size: All Text, then one size per area, and Reset. */
-export function TextSizeSection({ theme }: { theme: PineTheme }) {
+/** The five steppers and Reset: first on the Text Size screen, above the samples. */
+export function TextSizeControls({ theme }: { theme: PineTheme }) {
   const sizes = useTextSizes();
   const allDefault = isDefaultTextSizes(sizes);
   return (
@@ -246,5 +248,39 @@ export function TextSizeSection({ theme }: { theme: PineTheme }) {
         theme={theme}
       />
     </GroupedSection>
+  );
+}
+
+/**
+ * One sample line per control, in its area's own size and base style. Below the steppers, so
+ * a growing sample never moves the stepper being tapped.
+ */
+export function TextSizePreviews({ theme }: { theme: PineTheme }) {
+  return (
+    <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      <GroupedSection title="Preview" theme={theme}>
+        {TEXT_SIZE_CONTROLS.map((control, idx) => (
+          <View
+            key={control.key}
+            style={[
+              styles.previewRow,
+              idx < TEXT_SIZE_CONTROLS.length - 1 && {
+                borderBottomWidth: StyleSheet.hairlineWidth,
+                borderBottomColor: theme.colors.separator,
+              },
+            ]}
+          >
+            <Text chrome style={[styles.previewCaption, { color: theme.colors.textTertiary }]}>
+              {control.label}
+            </Text>
+            <TextArea area={control.key}>
+              <Text style={[control.previewStyle, { color: theme.colors.text }]}>
+                {control.preview}
+              </Text>
+            </TextArea>
+          </View>
+        ))}
+      </GroupedSection>
+    </View>
   );
 }

@@ -10,6 +10,7 @@ import { useIsTextChrome, usePhoneFontScale, useTextScale } from '../theme/textS
 import {
   CHROME_TEXT_MAX_SCALE,
   chromeAppFactor,
+  CONTENT_MAX_SCALE,
   limitTextScale,
   scaleTextStyle,
 } from '../theme/textScale';
@@ -77,9 +78,12 @@ function useScaledProps(
   const chrome = chromeCapOf(chromeProp, chromeHere, parent);
   const given = ownCap ?? (parent?.cap || undefined);
   const capped = typeof given === 'number' && given >= 1;
-  // An explicit cap bounds the whole scale, as React Native does; otherwise the phone's size
-  // is React Native's, untouched, and chrome gets only the app's part of the chrome rule.
-  const factor = capped || chrome === false ? scale : chromeAppFactor(scale, phoneScale, chrome);
+  // An explicit cap bounds the whole scale, as React Native does. Otherwise the phone's size is
+  // React Native's, untouched, and the app applies only its part: up to `CONTENT_MAX_SCALE`
+  // in total for content, up to the chrome cap for chrome.
+  const factor = capped
+    ? scale
+    : chromeAppFactor(scale, phoneScale, chrome === false ? CONTENT_MAX_SCALE : chrome);
   if (factor === 1 || allowFontScaling === false) {
     return { style, cap: given, chrome, maxFontSizeMultiplier: given };
   }

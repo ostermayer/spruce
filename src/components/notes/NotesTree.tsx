@@ -144,7 +144,8 @@ export function NotesTree({
                 { backgroundColor: theme.colors.surfaceHighlight },
               ]}
             >
-              <Text chrome
+              <Text
+                chrome
                 style={[
                   styles.countText,
                   PINE_TYPOGRAPHY.tabular,

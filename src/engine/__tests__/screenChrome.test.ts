@@ -80,7 +80,10 @@ describe('Episode page tabs: "Chapters (13)" shows in full', () => {
     assert.match(episode, /<SegmentedBar<DetailSection>[\s\S]{0,160}sizeToLabels\n/);
     const ui = read('src/components/DowncastUI.tsx');
     const bar = ui.slice(ui.indexOf('export function SegmentedBar'), ui.indexOf('export function GroupedSection'));
-    assert.doesNotMatch(bar, /numberOfLines/);
+    // One line only while Text Size raises the labels, and then they shrink to fit, never cut;
+    // at 100% a label wraps as before.
+    assert.deepEqual(bar.match(/numberOfLines=\{[^}]*\}/g), ['numberOfLines={fitLabels ? 1 : undefined}']);
+    assert.match(bar, /adjustsFontSizeToFit=\{fitLabels\}/);
     assert.match(bar, /sizeToLabels \? styles\.segmentedItemSizedToLabel : styles\.segmentedItemEqual/);
     // Yoga reads `flex: 1` as a 0 basis whatever flexBasis says, so the sized style has none.
     const sized = ui.slice(ui.indexOf('segmentedItemSizedToLabel: {'), ui.indexOf('segmentedLabel: {'));

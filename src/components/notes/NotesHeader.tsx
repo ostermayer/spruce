@@ -7,7 +7,7 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../ScaledText';
-import { useTextScale } from '../../theme/textSizeContext';
+import { useContentAppFactor } from '../../theme/textSizeContext';
 import { Ionicons } from '@expo/vector-icons';
 import {
   describeAiSearchPill,
@@ -86,7 +86,7 @@ export function NotesHeader({
   // so the library under this header always keeps most of the screen.
   const { height: windowHeight } = useWindowDimensions();
   // Only while Text Size raises this text: at 100% the header is laid out as before.
-  const raised = useTextScale() > 1;
+  const raised = useContentAppFactor() > 1;
 
   return (
     <View style={styles.stack}>

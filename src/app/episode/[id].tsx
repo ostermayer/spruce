@@ -10,7 +10,7 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
-import { TextArea, useAreaTextScale } from '../../theme/textSizeContext';
+import { TextArea, useAreaContentAppFactor } from '../../theme/textSizeContext';
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -179,7 +179,7 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
   const chapterRowOffsetsRef = useRef<Record<number, number>>({});
   // Only when Text Size raises chapters does the title keep half the row; at 100% the row is
   // laid out exactly as before Text Size.
-  const titleMinWidth = useAreaTextScale('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
+  const titleMinWidth = useAreaContentAppFactor('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
 
   const activeChapterIdx = usePineStore((s) => {
     if (sortedChapters.length === 0) return -1;

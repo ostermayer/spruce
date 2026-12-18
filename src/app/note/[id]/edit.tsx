@@ -13,7 +13,8 @@ import {
   View,
 } from 'react-native';
 import { Text } from '../../../components/ScaledText';
-import { useAreaTextScale } from '../../../theme/textSizeContext';
+import { useAreaContentAppFactor, useChromeRaise } from '../../../theme/textSizeContext';
+import { MIN_FIT_FONT_SCALE } from '../../../components/DowncastUI';
 import type { DOMProps } from 'expo/dom';
 import {
   type NativeStackNavigationProp,
@@ -124,7 +125,10 @@ function HydratedPersonalNotesEditor({
     useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
   const insets = useSafeAreaInsets();
   const { fontScale } = useWindowDimensions();
-  const notesTextScale = useAreaTextScale('notes');
+  // Text Size's part only (up to the content cap): the editor applies the phone's size itself.
+  const notesTextScale = useAreaContentAppFactor('notes');
+  // While Text Size raises them, the mode labels keep one line and shrink to fit.
+  const fitModeLabels = useChromeRaise() > 1;
   const savePersonalNote = usePineNotesStore((s) => s.savePersonalNote);
 
   const [mode, setMode] = useState<NotesEditorMode>(() =>
@@ -479,7 +483,11 @@ function HydratedPersonalNotesEditor({
                 accessibilityState={{ selected: active }}
                 style={[styles.modeBtn, active && { backgroundColor: theme.colors.surface }]}
               >
-                <Text chrome
+                <Text
+                  chrome
+                  numberOfLines={fitModeLabels ? 1 : undefined}
+                  adjustsFontSizeToFit={fitModeLabels}
+                  minimumFontScale={fitModeLabels ? MIN_FIT_FONT_SCALE : undefined}
                   style={[
                     styles.modeLabel,
                     {

@@ -30,7 +30,7 @@ import { Text } from '../components/ScaledText';
 import {
   TextArea,
   TextChrome,
-  useAreaTextScale,
+  useAreaContentAppFactor,
   useChromeAppFactor,
 } from '../theme/textSizeContext';
 import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -1146,16 +1146,16 @@ function PlayerSpeedSheetBody({
       animationType="fade"
       onRequestClose={handleClose}
     >
-      {/* Not accessibility elements: an accessible Pressable merges the sheet into one label. */}
-      <Pressable
-        accessible={false}
-        importantForAccessibility="no"
-        style={styles.modalBackdrop}
-        onPress={handleClose}
-      >
+      {/* The tap-to-close backdrop sits behind the sheet, not around it: no touch handler
+          wraps the sheet's scroll view, so its body scrolls on iOS and Android. */}
+      <View style={styles.modalBackdrop}>
         <Pressable
           accessible={false}
           importantForAccessibility="no"
+          style={StyleSheet.absoluteFill}
+          onPress={handleClose}
+        />
+        <View
           accessibilityViewIsModal
           onAccessibilityEscape={handleClose}
           style={[
@@ -1168,7 +1168,6 @@ function PlayerSpeedSheetBody({
               paddingBottom: Math.max(14, insets.bottom + 8),
             },
           ]}
-          onPress={(e) => e.stopPropagation()}
         >
           <ScrollView
             ref={speedScrollRef}
@@ -1569,8 +1568,8 @@ function PlayerSpeedSheetBody({
               Done
             </Text>
           </TouchableOpacity>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }
@@ -1849,7 +1848,8 @@ export default function PlayerScreen() {
   const chaptersChromePart = useChromeAppFactor('chapters');
   const videoTextScale = Math.max(menusChromePart, chaptersChromePart);
   // Only when Text Size raises chapters does a chapter title keep half its row.
-  const chapterTitleMinWidth = useAreaTextScale('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
+  const chapterTitleMinWidth =
+    useAreaContentAppFactor('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
   const videoFrame = useMemo(
     () => videoFrameSize(stageSize, videoTextScale),
     [stageSize, videoTextScale]

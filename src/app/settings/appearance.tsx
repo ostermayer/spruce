@@ -18,8 +18,10 @@ import {
   STYLE_COMBO_PRESETS,
   usePineTheme,
 } from '../../theme/theme';
-import { GroupedSection } from '../../components/DowncastUI';
-import { TextSizeSection } from '../../components/TextSizeSettings';
+import { router } from 'expo-router';
+import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { useTextSizes } from '../../theme/textSizeContext';
+import { textSizeSummary } from '../../theme/textScale';
 import { AccentTintId, ThemePreference } from '../../models/types';
 import { useReadableContentStyle } from '../../components/safeLayout';
 
@@ -29,13 +31,14 @@ import { useReadableContentStyle } from '../../components/safeLayout';
  *    Nordic Slate, Warm Sepia, Crisp Light)
  *  - Independent Base Surface Theme selector (System, Light, Dark, OLED Black, Pine Forest, Sepia)
  *  - Independent Accent Tint swatches (8 curated colors) updating every screen & player live!
- *  - Text Size for all text, and for menus, chapters, notes and transcripts on their own
+ *  - A Text Size row opening the Text Size screen (all text, menus, chapters, notes, transcripts)
  */
 export default function AppearanceSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const theme = usePineTheme();
   const readableContent = useReadableContentStyle();
+  const textSizes = useTextSizes();
 
   const currentAccent: AccentTintId = settings.accentTint ?? 'slate';
   const currentBase: ThemePreference = settings.theme ?? 'system';
@@ -113,6 +116,18 @@ export default function AppearanceSettingsScreen() {
           />
         </View>
       </View>
+
+      {/* Text Size: its own screen, so its steppers stay put while the text grows. */}
+      <GroupedSection theme={theme}>
+        <SettingsRow
+          icon="text"
+          title="Text Size"
+          value={textSizeSummary(textSizes)}
+          onPress={() => router.push('/settings/text-size')}
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
 
       {/* 1. Curated One-Tap Style Combos */}
       <GroupedSection
@@ -312,9 +327,6 @@ export default function AppearanceSettingsScreen() {
           );
         })}
       </GroupedSection>
-
-      {/* 4. Text Size: All Text, then menus, chapters, notes and transcripts on their own */}
-      <TextSizeSection theme={theme} />
     </ScrollView>
   );
 }

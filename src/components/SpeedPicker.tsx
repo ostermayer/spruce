@@ -278,18 +278,18 @@ export function SpeedPickerModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <Pressable
-        accessible={false}
-        importantForAccessibility="no"
-        style={styles.backdrop}
-        onPress={onClose}
-      >
+      {/* The tap-to-close backdrop sits behind the sheet, not around it, so the sheet's
+          body scrolls on iOS and Android. */}
+      <View style={styles.backdrop}>
         <Pressable
           accessible={false}
           importantForAccessibility="no"
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+        />
+        <View
           accessibilityViewIsModal
           onAccessibilityEscape={onClose}
-          onPress={(e) => e.stopPropagation()}
           style={[
             styles.sheet,
             {
@@ -315,8 +315,8 @@ export function SpeedPickerModal({
               Done
             </Text>
           </TouchableOpacity>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }

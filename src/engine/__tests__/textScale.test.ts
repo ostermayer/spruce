@@ -8,6 +8,9 @@ import {
   CHROME_TEXT_MAX_SCALE,
   chromeAppFactor,
   chromeTextScale,
+  CONTENT_MAX_SCALE,
+  contentAppFactor,
+  contentTextScale,
   DEFAULT_TEXT_SIZES,
   headerTitleFontSize,
   isDefaultTextSizes,
@@ -26,6 +29,7 @@ import {
   textScaleFactor,
   textSizeLabel,
   textSizeSpokenValue,
+  textSizeSummary,
 } from '../../theme/textScale';
 import { DEFAULT_GLOBAL_SETTINGS } from '../../models/types';
 import { bottomSheetMaxHeight, listItemIndent } from '../../components/layoutMath';
@@ -79,6 +83,13 @@ describe('Text Size steps', () => {
     // A value off the grid steps from its snapped step.
     assert.equal(nextTextSizeStep(128), 150);
     assert.equal(previousTextSizeStep(128), 120);
+  });
+
+  it('sums up the sizes for the Appearance row', () => {
+    assert.equal(textSizeSummary(DEFAULT_TEXT_SIZES), '100%');
+    assert.equal(textSizeSummary({ ...DEFAULT_TEXT_SIZES, all: 120 }), 'All 120%');
+    assert.equal(textSizeSummary({ ...DEFAULT_TEXT_SIZES, all: 120, notes: 150 }), 'All 120%, Notes 150%');
+    assert.equal(textSizeSummary({ ...DEFAULT_TEXT_SIZES, all: 120, notes: 150, menus: 90 }), 'Custom');
   });
 
   it('labels the value for the screen and for VoiceOver', () => {
@@ -153,6 +164,30 @@ describe('limitTextScale: an explicit cap covers the app size and the phone size
   });
 });
 
+describe('Content: Text Size raises it to 200% in total, never past the phone', () => {
+  it('renders exactly as before Text Size at 100%, for every phone text size', () => {
+    assert.equal(CONTENT_MAX_SCALE, 2);
+    for (const phone of [0.8, 1, 1.5, 2.35, 3.1]) {
+      assert.equal(contentTextScale(1, phone), phone, `phone ${phone}`);
+      assert.equal(contentAppFactor(1, phone), 1, `phone ${phone}`);
+    }
+  });
+
+  it('caps the whole content scale at 2.0, or the phone alone when larger', () => {
+    assert.equal(contentTextScale(2, 1), 2);
+    assert.equal(contentTextScale(4, 1), 2);
+    assert.equal(contentTextScale(2, 2.35), 2.35, 'never below the phone');
+    assert.equal(contentAppFactor(2, 2.35), 1, 'the phone already gives more than the cap');
+    assert.ok(Math.abs(contentTextScale(1.5, 1.2) - 1.8) < 1e-9);
+    for (const [app, phone] of [[2, 1], [4, 1.5], [1.2, 0.8], [2, 2.35]]) {
+      const total = contentAppFactor(app, phone) * phone;
+      assert.ok(Math.abs(total - contentTextScale(app, phone)) < 1e-9, `${app} x ${phone}`);
+    }
+    // The app's Text applies it to every content text.
+    assert.match(read('src/components/ScaledText.tsx'), /chrome === false \? CONTENT_MAX_SCALE : chrome/);
+  });
+});
+
 describe('Chrome: Text Size raises it only so far, and never below the phone', () => {
   it('renders exactly as before Text Size at 100%, for every phone text size', () => {
     assert.equal(CHROME_TEXT_MAX_SCALE, 1.35);
@@ -184,7 +219,7 @@ describe('Chrome: Text Size raises it only so far, and never below the phone', (
     assert.equal(chromeTextScale(2, 1.5, 1.2), 1.5);
     // The app's Text never caps the phone's size for chrome: only explicit caps do.
     const scaled = read('src/components/ScaledText.tsx');
-    assert.match(scaled, /chromeAppFactor\(scale, phoneScale, chrome\)/);
+    assert.match(scaled, /chromeAppFactor\(scale, phoneScale, chrome === false \? CONTENT_MAX_SCALE : chrome\)/);
     assert.doesNotMatch(scaled, /maxFontSizeMultiplier:\s*CHROME_TEXT_MAX_SCALE/);
   });
 
@@ -418,10 +453,16 @@ describe('Text Size reaches every text in the app', () => {
     assert.match(artwork, /<UnscaledText/);
     assert.doesNotMatch(artwork, /allowFontScaling/);
     // Settings rows keep one line at 100%.
-    assert.match(read('src/components/DowncastUI.tsx'), /const titleLines = textScale > 1 && textScale \* phoneScale >= LARGE_TEXT_SCALE \? undefined : 1;/);
+    const downcast = read('src/components/DowncastUI.tsx');
+    assert.match(downcast, /const raised = contentPart > 1;/);
+    assert.match(downcast, /const titleLines = raised && contentPart \* phoneScale >= LARGE_TEXT_SCALE \? undefined : 1;/);
+    // Raised: the value moves under the title; segmented labels keep one line and shrink.
+    assert.match(downcast, /const stackValue = raised && Boolean\(value \|\| rightElement\);/);
+    assert.match(downcast, /const fitLabels = useChromeRaise\(\) > 1;/);
+    assert.match(downcast, /adjustsFontSizeToFit=\{fitLabels\}/);
     // Chapter titles keep half the row only when Text Size raises chapters.
     for (const file of ['src/app/episode/[id].tsx', 'src/app/player.tsx']) {
-      assert.match(read(file), /useAreaTextScale\('chapters'\) > 1 \? CHAPTER_TITLE_MIN_SHARE : undefined/, file);
+      assert.match(read(file), /useAreaContentAppFactor\('chapters'\) > 1 \? CHAPTER_TITLE_MIN_SHARE : undefined/, file);
     }
     // The Notes header's bounds and the search field's minimum wait for Text Size.
     const notesHeader = read('src/components/notes/NotesHeader.tsx');
@@ -435,6 +476,21 @@ describe('Text Size reaches every text in the app', () => {
     assert.match(showNotes, /const measure = markerScale > 1 &&/);
     // The tab badge keeps main's fixed height.
     assert.match(read('src/app/(tabs)/_layout.tsx'), /minWidth: 18,\n    height: 16,/);
+  });
+
+  it('gives Text Size its own screen with the steppers above the samples', () => {
+    const screen = read('src/app/settings/text-size.tsx');
+    assert.ok(screen.indexOf('<TextSizeControls') < screen.indexOf('<TextSizePreviews'));
+    assert.match(read('src/app/settings/appearance.tsx'), /router\.push\('\/settings\/text-size'\)/);
+    assert.match(read('src/app/_layout.tsx'), /name="settings\/text-size"/);
+  });
+
+  it('keeps the speed sheets scrolling: the backdrop sits behind the sheet', () => {
+    for (const file of ['src/app/player.tsx', 'src/components/SpeedPicker.tsx']) {
+      const src = read(file);
+      assert.match(src, /style=\{StyleSheet\.absoluteFill\}\s*onPress=\{(handleClose|onClose)\}\s*\/>/, file);
+      assert.doesNotMatch(src, /onPress=\{\(e\) => e\.stopPropagation\(\)\}\s*>\s*(\{\/\*[^]*?\*\/\}\s*)?<ScrollView/, file);
+    }
   });
 
   it('sizes the rich notes editor through its CSS, not a reload', () => {

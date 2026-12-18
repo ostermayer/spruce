@@ -110,6 +110,25 @@ export function isDefaultTextSizes(sizes: TextSizes): boolean {
   return TEXT_SIZE_KEYS.every((key) => sizes[key] === DEFAULT_TEXT_SIZE);
 }
 
+/** Short names for the Appearance row's summary. */
+const TEXT_SIZE_SHORT_NAMES: Record<TextSizeKey, string> = {
+  all: 'All',
+  menus: 'Menus',
+  chapters: 'Chapters',
+  notes: 'Notes',
+  transcripts: 'Transcripts',
+};
+/** More changed sizes than this read as "Custom". */
+const SUMMARY_MAX_PARTS = 2;
+
+/** The Appearance row's value: "100%", "All 120%", "All 120%, Notes 150%" or "Custom". */
+export function textSizeSummary(sizes: TextSizes): string {
+  const changed = TEXT_SIZE_KEYS.filter((key) => sizes[key] !== DEFAULT_TEXT_SIZE);
+  if (changed.length === 0) return textSizeLabel(DEFAULT_TEXT_SIZE);
+  if (changed.length > SUMMARY_MAX_PARTS) return 'Custom';
+  return changed.map((key) => `${TEXT_SIZE_SHORT_NAMES[key]} ${textSizeLabel(sizes[key])}`).join(', ');
+}
+
 /**
  * How much the app scales text of a key: All x the area. `all` alone is All's own factor,
  * which the All Text preview shows.
@@ -195,6 +214,23 @@ export function chromeAppFactor(
 ): number {
   if (!(phoneScale > 0)) return Math.min(appFactor, cap);
   return Math.min(appFactor, Math.max(1, cap / phoneScale));
+}
+
+/**
+ * Content text (lists, notes, chapters, transcripts, show notes) may be raised by Text Size
+ * to this scale in total, phone included: past it, words no longer fit a phone's width.
+ * Like chrome, it never changes what the phone's own text size gives.
+ */
+export const CONTENT_MAX_SCALE = 2;
+
+/** How large content text ends up: min(phone x All x area, max(`CONTENT_MAX_SCALE`, phone)). */
+export function contentTextScale(appFactor: number, phoneScale: number): number {
+  return chromeTextScale(appFactor, phoneScale, CONTENT_MAX_SCALE);
+}
+
+/** The app's part of `contentTextScale`: exactly 1 at 100%. */
+export function contentAppFactor(appFactor: number, phoneScale: number): number {
+  return chromeAppFactor(appFactor, phoneScale, CONTENT_MAX_SCALE);
 }
 
 /**
