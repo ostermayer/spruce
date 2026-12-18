@@ -139,33 +139,65 @@ interface RgbTuple {
   b: number;
 }
 
-function parseHexRgb(hex: string): RgbTuple {
-  const clean = hex.trim().replace(/^#/, '');
-  const full =
-    clean.length === 3
-      ? `${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`
-      : clean;
-  const num = parseInt(full, 16);
-  return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+interface RgbaTuple extends RgbTuple {
+  a: number;
 }
 
-function compositeOver(color: string, underHex?: string): RgbTuple {
+function parseHexRgba(color: string): RgbaTuple | null {
   const trimmed = color.trim();
-  if (trimmed.startsWith('#')) return parseHexRgb(trimmed);
+  if (!trimmed.startsWith('#')) return null;
+  const hex = trimmed.slice(1);
+  if (!/^[0-9a-f]+$/i.test(hex)) return null;
+  if (hex.length === 3 || hex.length === 4) {
+    const r = parseInt(hex[0] + hex[0], 16);
+    const g = parseInt(hex[1] + hex[1], 16);
+    const b = parseInt(hex[2] + hex[2], 16);
+    const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
+    return { r, g, b, a };
+  }
+  if (hex.length === 6 || hex.length === 8) {
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+    return { r, g, b, a };
+  }
+  return null;
+}
+
+function parseRgbaColor(color: string): RgbaTuple | null {
+  const trimmed = color.trim();
+  if (trimmed.startsWith('#')) return parseHexRgba(trimmed);
   const match = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(
     trimmed
   );
-  if (!match) return { r: 0, g: 0, b: 0 };
+  if (!match) return null;
   const r = Number(match[1]);
   const g = Number(match[2]);
   const b = Number(match[3]);
-  const alpha = match[4] !== undefined ? Math.max(0, Math.min(1, Number(match[4]))) : 1;
-  if (alpha >= 1 || !underHex) return { r, g, b };
-  const bg = parseHexRgb(underHex);
+  const a = match[4] !== undefined ? Number(match[4]) : 1;
+  if (
+    !Number.isFinite(r) || r < 0 || r > 255 ||
+    !Number.isFinite(g) || g < 0 || g > 255 ||
+    !Number.isFinite(b) || b < 0 || b > 255 ||
+    !Number.isFinite(a) || a < 0 || a > 1
+  ) {
+    return null;
+  }
+  return { r, g, b, a };
+}
+
+function compositeOver(color: string, underColor?: string): RgbTuple | null {
+  const parsed = parseRgbaColor(color);
+  if (!parsed) return null;
+  if (parsed.a >= 1) return { r: parsed.r, g: parsed.g, b: parsed.b };
+  if (!underColor) return null;
+  const under = parseRgbaColor(underColor);
+  if (!under || under.a < 1) return null;
   return {
-    r: r * alpha + bg.r * (1 - alpha),
-    g: g * alpha + bg.g * (1 - alpha),
-    b: b * alpha + bg.b * (1 - alpha),
+    r: parsed.r * parsed.a + under.r * (1 - parsed.a),
+    g: parsed.g * parsed.a + under.g * (1 - parsed.a),
+    b: parsed.b * parsed.a + under.b * (1 - parsed.a),
   };
 }
 
@@ -183,8 +215,22 @@ function relativeLuminance(rgb: RgbTuple): number {
 }
 
 /**
+ * Composites `foreground` over an opaque `underColor` and returns `#RRGGBB`, or `null` on invalid
+ * input. Used to verify multi-layer native tints (such as Android's 26%-alpha SeekBar track over
+ * our opaque underlay).
+ */
+export function compositeColorHex(foreground: string, underColor: string): string | null {
+  const rgb = compositeOver(foreground, underColor);
+  if (!rgb) return null;
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${toHex(rgb.r)}${toHex(rgb.g)}${toHex(rgb.b)}`;
+}
+
+/**
  * Computes WCAG 2.1 contrast ratio between `foreground` and `background`.
- * Supports `#RGB`, `#RRGGBB`, and `rgba(...)` composited over `backdropHex`.
+ * Supports `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, and `rgb(...)`/`rgba(...)` composited over
+ * an opaque `backdropHex`. Fails closed (returns `0`) on any unparseable color or translucent
+ * color missing an opaque backdrop so contrast tests never pass silently on bad tokens.
  */
 export function contrastRatio(
   foreground: string,
@@ -192,8 +238,17 @@ export function contrastRatio(
   backdropHex?: string
 ): number {
   const bgRgb = compositeOver(background, backdropHex);
-  const fgUnder = background.trim().startsWith('#') ? background : backdropHex;
-  const fgRgb = compositeOver(foreground, fgUnder);
+  if (!bgRgb) return 0;
+  const fgParsed = parseRgbaColor(foreground);
+  if (!fgParsed) return 0;
+  const fgRgb: RgbTuple =
+    fgParsed.a >= 1
+      ? { r: fgParsed.r, g: fgParsed.g, b: fgParsed.b }
+      : {
+          r: fgParsed.r * fgParsed.a + bgRgb.r * (1 - fgParsed.a),
+          g: fgParsed.g * fgParsed.a + bgRgb.g * (1 - fgParsed.a),
+          b: fgParsed.b * fgParsed.a + bgRgb.b * (1 - fgParsed.a),
+        };
   const l1 = relativeLuminance(fgRgb);
   const l2 = relativeLuminance(bgRgb);
   const lighter = Math.max(l1, l2);

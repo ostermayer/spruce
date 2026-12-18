@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AccessibilityInfo, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
@@ -11,6 +11,7 @@ import {
   makeInlineNonce,
   parseInlinePlayerMessage,
 } from '../engine/playback/inlineYoutubePage';
+import { ScrubChapterChannel } from '../engine/playback/chapterMarkers';
 import { VideoFrame } from '../engine/playback/playerTabs';
 import { PlayerPalette } from '../theme/playerPalette';
 
@@ -25,10 +26,17 @@ interface InlineYoutubeStageProps {
   startSec: number;
   /** The player's toast, shown below the video: nothing may cover YouTube's player. */
   notice: string | null;
+  /** Optional episode + scrub channel so dragging the scrubber previews chapters below the video. */
+  episodeId?: string;
+  scrubChapterChannel?: ScrubChapterChannel;
   /** The frame that fits the stage (`videoFrameSize`); null until it is measured. */
   frame: VideoFrame | null;
   palette: PlayerPalette;
 }
+
+const NOOP_SUBSCRIBE = () => () => {};
+const EMPTY_SCRUB_STATE = Object.freeze({ episodeId: '', title: null as string | null });
+const GET_EMPTY_SCRUB_STATE = () => EMPTY_SCRUB_STATE;
 
 /**
  * YouTube's own embedded player inline in the player's Video tab, in place of a feed video's
@@ -44,6 +52,8 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
   videoId,
   startSec,
   notice,
+  episodeId,
+  scrubChapterChannel,
   frame,
   palette,
 }: InlineYoutubeStageProps) {
@@ -128,16 +138,74 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
           <Text style={[styles.ctrlLabel, { color: palette.text }]}>Audio Only</Text>
         </TouchableOpacity>
       </View>
-      {/* Its height is kept when empty, so a toast never moves the video. */}
-      <View style={styles.noticeRow} pointerEvents="none" importantForAccessibility="no-hide-descendants">
-        {notice ? (
-          <View style={[styles.noticeBox, { backgroundColor: palette.hudBg }]}>
-            <Text numberOfLines={1} style={[styles.noticeText, { color: palette.hudText }]}>
-              {notice}
-            </Text>
-          </View>
-        ) : null}
-      </View>
+      {/* Its height is kept when empty, so a toast or scrub chapter preview never moves the video. */}
+      <InlineYoutubeNoticeRow
+        notice={notice}
+        episodeId={episodeId}
+        scrubChapterChannel={scrubChapterChannel}
+        palette={palette}
+      />
+    </View>
+  );
+});
+
+/**
+ * Isolated below-video notice row: subscribes to `scrubChapterChannel` so scrubbing chapters
+ * during inline YouTube previews the chapter title below the video without covering the WebView,
+ * without re-rendering `InlineYoutubeStage`/`EmbedWebView`, and without duplicating VoiceOver
+ * announcements (the scrubber's own value text already speaks the chapter).
+ */
+const InlineYoutubeNoticeRow = React.memo(function InlineYoutubeNoticeRow({
+  notice,
+  episodeId,
+  scrubChapterChannel,
+  palette,
+}: {
+  notice: string | null;
+  episodeId?: string;
+  scrubChapterChannel?: ScrubChapterChannel;
+  palette: PlayerPalette;
+}) {
+  const scrubState = useSyncExternalStore(
+    scrubChapterChannel ? scrubChapterChannel.subscribe : NOOP_SUBSCRIBE,
+    scrubChapterChannel ? scrubChapterChannel.getSnapshot : GET_EMPTY_SCRUB_STATE,
+    scrubChapterChannel ? scrubChapterChannel.getSnapshot : GET_EMPTY_SCRUB_STATE
+  );
+  const scrubTitle =
+    episodeId && scrubState.episodeId === episodeId ? scrubState.title : null;
+
+  return (
+    <View
+      style={styles.noticeRow}
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
+      {scrubTitle ? (
+        <View
+          style={[
+            styles.scrubChapterBox,
+            {
+              backgroundColor: palette.floatingPillBg,
+              borderColor: palette.floatingPillBorder,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={[styles.scrubChapterText, { color: palette.text }]}
+          >
+            {scrubTitle}
+          </Text>
+        </View>
+      ) : notice ? (
+        <View style={[styles.noticeBox, { backgroundColor: palette.hudBg }]}>
+          <Text numberOfLines={1} style={[styles.noticeText, { color: palette.hudText }]}>
+            {notice}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -193,5 +261,17 @@ const styles = StyleSheet.create({
   noticeText: {
     fontSize: 14,
     fontWeight: '600',
+  },
+  scrubChapterBox: {
+    maxWidth: '100%',
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  scrubChapterText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    textAlign: 'center',
   },
 });

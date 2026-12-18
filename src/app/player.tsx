@@ -28,7 +28,7 @@ import {
 } from 'react-native';
 import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar, useVerticalBarEdgeIOS } from 'expo-status-bar';
-import { router, useFocusEffect } from 'expo-router';
+import { router, useFocusEffect, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import Slider from '@react-native-community/slider';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -68,12 +68,17 @@ import { PodcastArtwork } from '../components/PodcastArtwork';
 import { AdjustableControl } from '../components/AdjustableControl';
 import { ChapterScrubberMarks } from '../components/ChapterScrubberMarks';
 import {
+  ANDROID_THUMB_TRAVEL_INSET,
+  ANDROID_TRACK_HEIGHT,
   ChapterMarker,
   chapterIndexAtPosition,
   chapterTitleAtIndex,
   computeChapterMarkerOffsets,
+  createScrubChapterChannel,
   EMPTY_HIDDEN_MARKER_RANGE,
   findHiddenMarkerRange,
+  hasInteriorChapter,
+  ScrubChapterChannel,
   sliderStepMs,
   sliderThumbCenterX,
   sliderThumbHideRadius,
@@ -531,38 +536,6 @@ const SCRUBBER_THUMB_HIDE_RADIUS_REST = sliderThumbHideRadius(Platform.OS, Platf
 const SCRUBBER_THUMB_HIDE_RADIUS_SCRUB = sliderThumbHideRadius(Platform.OS, Platform.Version, true);
 const EMPTY_CHAPTER_MARKERS: readonly ChapterMarker[] = Object.freeze([]);
 
-interface ScrubChapterBannerState {
-  episodeId: string;
-  title: string | null;
-}
-
-interface ScrubChapterChannel {
-  subscribe: (listener: () => void) => () => void;
-  getSnapshot: () => ScrubChapterBannerState;
-  publish: (episodeId: string, title: string | null) => void;
-}
-
-function createScrubChapterChannel(): ScrubChapterChannel {
-  let state: ScrubChapterBannerState = { episodeId: '', title: null };
-  const listeners = new Set<() => void>();
-  return {
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    getSnapshot() {
-      return state;
-    },
-    publish(episodeId, title) {
-      if (state.episodeId === episodeId && state.title === title) return;
-      state = { episodeId, title };
-      listeners.forEach((listener) => listener());
-    },
-  };
-}
-
 /**
  * Floating single-line chapter pill rendered inside `stageArea`'s bottom stack only while
  * dragging the scrubber. Subscribes via `useSyncExternalStore` so crossing chapter boundaries
@@ -656,6 +629,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   const [lastChapters, setLastChapters] = useState(chapters);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubValueMs, setScrubValueMs] = useState(0);
+  const [scrubStartValueMs, setScrubStartValueMs] = useState(0);
   const [scrubDurationMs, setScrubDurationMs] = useState(0);
   const [scrubChapterIdx, setScrubChapterIdx] = useState(-1);
   const [sliderWidth, setSliderWidth] = useState(0);
@@ -666,6 +640,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
     setLastChapters(chapters);
     setIsScrubbing(false);
     setScrubValueMs(0);
+    setScrubStartValueMs(0);
     setScrubDurationMs(0);
     setScrubChapterIdx(-1);
   } else if (chapters !== lastChapters) {
@@ -698,28 +673,36 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
 
   const knownDurationMs = resolveScrubberDurationMs(playbackDurationMs, episodeDurationMs);
   const hasDuration = knownDurationMs > 0;
-  // Freeze slider maximum and marker scale for the lifetime of a drag so Android's
-  // `ReactSlider.setMaxValue` does not snap the native thumb back to pre-drag `mValue`.
+  // Freeze slider maximum and native `value` prop for the lifetime of a drag:
+  // 1) Keeping `maximumValue` frozen prevents Android's `ReactSlider.setMaxValue` from firing
+  //    mid-drag and snapping the thumb back to pre-drag `mValue`.
+  // 2) Keeping `<Slider value>` frozen at `scrubStartValueMs` (both platforms ignore `value`
+  //    while sliding) ensures release commits `oldProps.value !== newProps.value` so Android
+  //    always sends `setValue(targetMs)` alongside any updated `maximumValue`.
   const sliderDurationMs =
     isScrubbing && scrubDurationMs > 0 ? scrubDurationMs : knownDurationMs;
   const sliderHasDuration = sliderDurationMs > 0;
-  const displayPosMs = isScrubbing
-    ? scrubValueMs
-    : tapSeekTargetMs !== null
-      ? tapSeekTargetMs
-      : positionMs;
+  const livePosMs = tapSeekTargetMs !== null ? tapSeekTargetMs : positionMs;
+  const displayPosMs = isScrubbing ? scrubValueMs : livePosMs;
+  const sliderValueMs = sliderHasDuration
+    ? Math.max(0, Math.min(isScrubbing ? scrubStartValueMs : livePosMs, sliderDurationMs))
+    : 0;
   const rawRemainingMs = sliderHasDuration
     ? Math.max(0, sliderDurationMs - displayPosMs)
     : 0;
   const effectiveSpeed = Math.max(0.5, playbackSpeed || 1);
   const remainingMs = Math.round(rawRemainingMs / effectiveSpeed);
+  const hasChapterMarks = useMemo(
+    () => sliderHasDuration && hasInteriorChapter(chapters, sliderDurationMs),
+    [chapters, sliderDurationMs, sliderHasDuration]
+  );
   const sliderStep = useMemo(
-    () => sliderStepMs(Platform.OS, sliderDurationMs),
-    [sliderDurationMs]
+    () => sliderStepMs(Platform.OS, sliderDurationMs, hasChapterMarks),
+    [sliderDurationMs, hasChapterMarks]
   );
   const markers = useMemo(
     () =>
-      sliderHasDuration && sliderWidth > 0 && chapters.length > 0
+      hasChapterMarks && sliderWidth > 0
         ? computeChapterMarkerOffsets({
             chapters,
             durationMs: sliderDurationMs,
@@ -727,7 +710,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
             thumbInset: SCRUBBER_THUMB_INSET,
           })
         : EMPTY_CHAPTER_MARKERS,
-    [chapters, sliderDurationMs, sliderHasDuration, sliderWidth]
+    [chapters, hasChapterMarks, sliderDurationMs, sliderWidth]
   );
   const hiddenRange =
     markers.length > 0
@@ -782,20 +765,39 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
         onDecrement={() => seekByA11yStep(-SEEK_A11Y_STEP_MS)}
       >
         <View style={styles.scrubberTrackBox} onLayout={handleSliderLayout}>
+          {/* Android's stock Material SeekBar applies `disabledAlpha` (26-30%) to its unplayed
+              background drawable before `SRC_IN` tinting, washing out `#8B8B91` to `1.29:1`.
+              A static 2 dp underlay of identical `palette.scrubberTrack` composites `0.26*C + 0.74*C = C`
+              for exact WCAG AA unplayed contrast while leaving the native played track untouched. */}
+          {Platform.OS === 'android' ? (
+            <View
+              pointerEvents="none"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+              style={[
+                styles.androidUnplayedTrack,
+                {
+                  backgroundColor: palette.scrubberTrack,
+                  opacity: sliderHasDuration ? 1 : 0.4,
+                },
+              ]}
+            />
+          ) : null}
           <Slider
-            key={episodeId}
+            key={`slider:${episodeId}`}
             style={styles.edgeSlider}
             disabled={!sliderHasDuration}
             minimumValue={0}
             maximumValue={sliderHasDuration ? sliderDurationMs : 1}
             step={sliderStep}
-            value={sliderHasDuration ? Math.min(displayPosMs, sliderDurationMs) : 0}
+            value={sliderValueMs}
             minimumTrackTintColor={palette.accent}
             maximumTrackTintColor={palette.scrubberTrack}
             thumbTintColor={palette.accent}
             onSlidingStart={(val) => {
               if (!hasDuration) return;
               scrubEpisodeIdRef.current = episodeId;
+              setScrubStartValueMs(Math.max(0, Math.min(livePosMs, knownDurationMs)));
               setIsScrubbing(true);
               setScrubDurationMs(knownDurationMs);
               setScrubValueMs(val);
@@ -819,18 +821,20 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
               const startedForId = scrubEpisodeIdRef.current;
               if (startedForId !== episodeId) return;
               scrubEpisodeIdRef.current = null;
+              if (hasDuration) {
+                const targetMs = Math.max(0, Math.min(Math.round(val), knownDurationMs));
+                seekToMs(targetMs).catch(() => {});
+              }
               setIsScrubbing(false);
               setScrubDurationMs(0);
+              setScrubStartValueMs(0);
               setScrubChapterIdx(-1);
               onScrubEnd();
-              if (!hasDuration) return;
-              const targetMs = Math.max(0, Math.min(Math.round(val), knownDurationMs));
-              seekToMs(targetMs).catch(() => {});
             }}
           />
           {markers.length > 0 ? (
             <ChapterScrubberMarks
-              key={episodeId}
+              key={`marks:${episodeId}`}
               markers={markers}
               trackHeight={SCRUBBER_TRACK_HEIGHT}
               cutoutColor={palette.chapterMarkCutout}
@@ -846,13 +850,21 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
           {formatTimeMs(displayPosMs)}
         </Text>
         {isBuffering ? (
-          <Text style={[styles.centerStatusText, { color: palette.accent }]}>
+          <Text
+            style={[styles.centerStatusText, { color: palette.accent }]}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+          >
             Buffering…
           </Text>
         ) : smartSpeedEnabled && smartSpeedTrimming ? (
           <View style={styles.trimPulseBadge}>
             <Ionicons name="flash" size={11} color={palette.accent} />
-            <Text style={[styles.centerStatusText, { color: palette.accent }]}>
+            <Text
+              style={[styles.centerStatusText, { color: palette.accent }]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
               Trimming silence
             </Text>
           </View>
@@ -1630,6 +1642,7 @@ export default function PlayerScreen() {
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
   const insets = useSafeAreaInsets();
+  const navigation = useNavigation();
   const verticalBarEdge = useVerticalBarEdgeIOS();
   const topSafePad = fullScreenTopPadding(
     insets.top,
@@ -1639,6 +1652,19 @@ export default function PlayerScreen() {
   const theme = usePineTheme(settings.theme);
   const palette = resolvePlayerPalette(theme);
   const themeStyles = useMemo(() => createPlayerThemeStyles(palette), [palette]);
+  const sheetTheme = useMemo(
+    () =>
+      palette.accent === theme.colors.accent
+        ? theme
+        : {
+            ...theme,
+            colors: {
+              ...theme.colors,
+              accent: palette.accent,
+            },
+          },
+    [palette.accent, theme]
+  );
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
   const episodesById = useMemo(
@@ -1675,6 +1701,17 @@ export default function PlayerScreen() {
   }>({ episodeId: null, tab: null, frozenDefault: null });
   const tabFactsRef = useRef<PlayerTabFacts>({ hasVideo: false, hasNotes: false, hasChapters: false });
   const [artworkViewerVisible, setArtworkViewerVisible] = useState(false);
+
+  // On iOS, ArtworkViewerModal is a transparent UIModalPresentationOverFullScreen modal whose
+  // status bar style is still owned by this fullScreenModal's RNSScreen view controller. Flip
+  // the iOS screen option to 'light' over the black backdrop (never on Android, where setting
+  // react-native-screens statusBarStyle latches process-wide appearance overrides).
+  useEffect(() => {
+    if (Platform.OS !== 'ios') return;
+    navigation.setOptions({
+      statusBarStyle: artworkViewerVisible ? 'light' : palette.statusBarStyle,
+    });
+  }, [navigation, artworkViewerVisible, palette.statusBarStyle]);
   // The notice before a first YouTube video belongs to the episode that asked for it.
   const [youtubeNoticeVisible, setYoutubeNoticeVisible] = useState(false);
   const [termsSheetVisible, setTermsSheetVisible] = useState(false);
@@ -2765,6 +2802,8 @@ export default function PlayerScreen() {
                 videoId={inlineVideoId}
                 startSec={watchVideo.inline.startVideoSec}
                 notice={hudSpot === 'below_video' ? hudMessage : null}
+                episodeId={episode.id}
+                scrubChapterChannel={scrubChapterChannel}
                 frame={videoFrame}
                 palette={palette}
               />
@@ -3489,40 +3528,53 @@ export default function PlayerScreen() {
               onDecrement={() => stepVolumeByA11y(-VOLUME_A11Y_STEP)}
               style={styles.volumeControl}
             >
-              {useAndroidHardwareVolume ? (
-                <Slider
-                  style={styles.volumeTrack}
-                  minimumValue={0}
-                  maximumValue={1}
-                  value={hardwareVolume}
-                  minimumTrackTintColor={palette.accent}
-                  maximumTrackTintColor={palette.scrubberTrack}
-                  thumbTintColor={palette.volumeThumb}
-                  onSlidingStart={() => {
-                    isDraggingVolumeRef.current = true;
-                  }}
-                  onValueChange={(val) => {
-                    setHardwareVolume(val);
-                    setSystemVolume(val);
-                  }}
-                  onSlidingComplete={(val) => {
-                    isDraggingVolumeRef.current = false;
-                    setHardwareVolume(val);
-                    setSystemVolume(val);
-                  }}
-                />
-              ) : (
-                <Slider
-                  style={styles.volumeTrack}
-                  minimumValue={0}
-                  maximumValue={1}
-                  value={volume}
-                  minimumTrackTintColor={palette.accent}
-                  maximumTrackTintColor={palette.scrubberTrack}
-                  thumbTintColor={palette.volumeThumb}
-                  onValueChange={(val) => setPlayerVolume(val)}
-                />
-              )}
+              <View style={styles.scrubberTrackBox}>
+                {Platform.OS === 'android' ? (
+                  <View
+                    pointerEvents="none"
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                    style={[
+                      styles.androidUnplayedTrack,
+                      { backgroundColor: palette.scrubberTrack },
+                    ]}
+                  />
+                ) : null}
+                {useAndroidHardwareVolume ? (
+                  <Slider
+                    style={styles.volumeTrack}
+                    minimumValue={0}
+                    maximumValue={1}
+                    value={hardwareVolume}
+                    minimumTrackTintColor={palette.accent}
+                    maximumTrackTintColor={palette.scrubberTrack}
+                    thumbTintColor={palette.volumeThumb}
+                    onSlidingStart={() => {
+                      isDraggingVolumeRef.current = true;
+                    }}
+                    onValueChange={(val) => {
+                      setHardwareVolume(val);
+                      setSystemVolume(val);
+                    }}
+                    onSlidingComplete={(val) => {
+                      isDraggingVolumeRef.current = false;
+                      setHardwareVolume(val);
+                      setSystemVolume(val);
+                    }}
+                  />
+                ) : (
+                  <Slider
+                    style={styles.volumeTrack}
+                    minimumValue={0}
+                    maximumValue={1}
+                    value={volume}
+                    minimumTrackTintColor={palette.accent}
+                    maximumTrackTintColor={palette.scrubberTrack}
+                    thumbTintColor={palette.volumeThumb}
+                    onValueChange={(val) => setPlayerVolume(val)}
+                  />
+                )}
+              </View>
             </AdjustableControl>
           )}
           <Ionicons name="volume-high" size={18} color={palette.textSubtle} />
@@ -3675,7 +3727,7 @@ export default function PlayerScreen() {
         effectiveSmartSkipMode={effectiveRules.smartSkipMode}
         saveSpeedPerPodcast={saveSpeedPerPodcast}
         setSaveSpeedPerPodcast={setSaveSpeedPerPodcast}
-        theme={theme}
+        theme={sheetTheme}
         insets={insets}
         onCommitSpeed={commitSpeed}
         onClose={closeSpeedSheet}
@@ -3692,7 +3744,7 @@ export default function PlayerScreen() {
         visible={sleepSheetVisible}
         sleepTimer={sleepTimer}
         hasChapters={episode.chapters.length > 0}
-        theme={theme}
+        theme={sheetTheme}
         extendSleepTimer={extendSleepTimer}
         setSleepTimer={setSleepTimer}
         showHud={showHud}
@@ -3812,14 +3864,14 @@ export default function PlayerScreen() {
           },
         ]}
         onClose={() => setMoreSheetVisible(false)}
-        theme={theme}
+        theme={sheetTheme}
       />
 
       <EpisodeActionSheet
         episodeId={episode.id}
         visible={episodeActionsVisible}
         onClose={() => setEpisodeActionsVisible(false)}
-        theme={theme}
+        theme={sheetTheme}
       />
 
       <ActionSheetModal
@@ -3834,7 +3886,7 @@ export default function PlayerScreen() {
           },
         }))}
         onClose={() => setTermsSheetVisible(false)}
-        theme={theme}
+        theme={sheetTheme}
       />
 
       <ArtworkViewerModal
@@ -3857,7 +3909,7 @@ export default function PlayerScreen() {
           episodeTitle={episode.title}
           episodeGuid={episode.guid}
           zapTarget="episode"
-          theme={theme}
+          theme={sheetTheme}
         />
       ) : null}
       {notesCreditsSheet}
@@ -4305,6 +4357,13 @@ const styles = StyleSheet.create({
     position: 'relative',
     justifyContent: 'center',
   },
+  androidUnplayedTrack: {
+    position: 'absolute',
+    left: ANDROID_THUMB_TRAVEL_INSET,
+    right: ANDROID_THUMB_TRAVEL_INSET,
+    height: ANDROID_TRACK_HEIGHT,
+    borderRadius: ANDROID_TRACK_HEIGHT / 2,
+  },
   edgeSlider: {
     width: '100%',
     height: 28,
@@ -4313,6 +4372,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 6,
     paddingHorizontal: 4,
     marginTop: -4,
   },
@@ -4330,11 +4390,13 @@ const styles = StyleSheet.create({
   centerStatusText: {
     fontSize: 11.5,
     fontWeight: '600',
+    flexShrink: 1,
   },
   trimPulseBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
+    flexShrink: 1,
   },
   transportRow: {
     flexDirection: 'row',

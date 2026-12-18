@@ -830,7 +830,12 @@ export default function RootLayout() {
                 animation: launchRouteReady ? 'slide_from_bottom' : 'none',
                 // On iOS a full-screen modal's own view controller sets the status bar, so
                 // expo-status-bar (root controller) alone cannot flip it when switching themes.
-                statusBarStyle: theme.isDark ? 'light' : 'dark',
+                // Keep this iOS-only: on Android, setting statusBarStyle on one Screen latches
+                // react-native-screens's process-wide didSetStatusBarAppearance flag and resets
+                // every other screen without an explicit statusBarStyle to "light".
+                ...(Platform.OS === 'ios'
+                  ? { statusBarStyle: theme.isDark ? 'light' : 'dark' }
+                  : {}),
               }}
             />
             <Stack.Screen

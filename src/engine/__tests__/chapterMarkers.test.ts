@@ -15,6 +15,7 @@ import {
   chapterIndexAtPosition,
   chapterTitleAtIndex,
   computeChapterMarkerOffsets,
+  createScrubChapterChannel,
   DEFAULT_THUMB_HIDE_RADIUS,
   DEFAULT_THUMB_TRAVEL_INSET,
   DEFAULT_TRACK_HEIGHT,
@@ -200,38 +201,42 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     assert.deepEqual(findHiddenMarkerRange(markers, 260, 23), { startIdx: 6, endIdx: 6 });
   });
 
-  it('computes bounded fine Android slider steps while leaving iOS continuous (step = 0)', () => {
-    // iOS and non-Android remain unchanged (continuous step = 0).
-    assert.equal(sliderStepMs('ios', 3_600_000), 0);
-    assert.equal(sliderStepMs('ios', 10_800_000), 0);
-    assert.equal(sliderStepMs('web', 3_600_000), 0);
-    assert.equal(sliderStepMs('android', 0), 0);
-    assert.equal(sliderStepMs('android', Number.NaN), 0);
+  it('computes bounded Android slider steps only for chaptered shows while leaving iOS continuous', () => {
+    // iOS, non-Android, invalid durations, and chapterless Android episodes stay at step = 0
+    // (zero extra Slider.tsx options-array allocation on chapterless playback ticks).
+    assert.equal(sliderStepMs('ios', 3_600_000, true), 0);
+    assert.equal(sliderStepMs('ios', 10_800_000, true), 0);
+    assert.equal(sliderStepMs('web', 3_600_000, true), 0);
+    assert.equal(sliderStepMs('android', 0, true), 0);
+    assert.equal(sliderStepMs('android', Number.NaN, true), 0);
+    assert.equal(sliderStepMs('android', 3_600_000, false), 0);
+    assert.equal(sliderStepMs('android', 10_800_000, false), 0);
 
-    // Short Android episode (60s): clamped up to ANDROID_SLIDER_MIN_STEPS (256) for smooth scrubbing.
-    const shortStep = sliderStepMs('android', 60_000);
+    // Short chaptered Android episode (60s): clamped up to ANDROID_SLIDER_MIN_STEPS (256).
+    const shortStep = sliderStepMs('android', 60_000, true);
     assert.equal(Math.round(60_000 / shortStep), ANDROID_SLIDER_MIN_STEPS);
 
-    // Medium Android episode (20 min = 1,200s): exact 1,000 ms steps.
-    assert.equal(sliderStepMs('android', 1_200_000), ANDROID_SLIDER_TARGET_STEP_MS);
+    // 5-minute chaptered Android episode (300s): exact 1,000 ms steps (within [256, 512]).
+    assert.equal(sliderStepMs('android', 300_000, true), ANDROID_SLIDER_TARGET_STEP_MS);
 
-    // Long Android episodes (1h, 3h, 12h): bounded at ANDROID_SLIDER_MAX_STEPS (2048) so Slider.tsx
-    // never allocates unbounded `options` arrays while staying 16x finer than Android's 128 default.
+    // Long chaptered Android episodes (1h, 3h, 12h): bounded at ANDROID_SLIDER_MAX_STEPS (512)
+    // so Slider.tsx's per-render options array stays small (half of iOS's 1,000-entry default).
     for (const dur of [3_600_000, 10_800_000, 43_200_000]) {
-      const step = sliderStepMs('android', dur);
+      const step = sliderStepMs('android', dur, true);
       const totalSteps = Math.ceil(dur / step);
       assert.ok(totalSteps >= ANDROID_SLIDER_MIN_STEPS && totalSteps <= ANDROID_SLIDER_MAX_STEPS + 1);
     }
 
-    // Verify Astra F1 (1h show with 10s chapter at 48:00..48:10) and Carbon F1 (3h show with
-    // 80s chapter at 510s..590s on a 900 dp tablet) are both selectable with Android SeekBar math.
+    // Verify 1h show with 10s chapter (48:00..48:10) and 3h show with 80s sponsor (510s..590s on a
+    // 900 dp tablet) remain selectable with Android SeekBar math.
     const simulateAndroidReachable = (
       durationMs: number,
       chapters: { id: string; startMs: number; title: string }[],
       targetIdx: number,
-      trackWidthDp: number
+      trackWidthDp: number,
+      maxLineErrorDp: number
     ) => {
-      const step = sliderStepMs('android', durationMs);
+      const step = sliderStepMs('android', durationMs, true);
       const totalSteps = Math.ceil(durationMs / step);
       const targetStart = chapters[targetIdx].startMs;
       let hitChapter = false;
@@ -246,7 +251,10 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
         }
       }
       assert.equal(hitChapter, true, `chapter ${chapters[targetIdx].title} must be reachable`);
-      assert.ok(minLineErrorDp < 1, `thumb should land within 1 dp of line, got ${minLineErrorDp}`);
+      assert.ok(
+        minLineErrorDp < maxLineErrorDp,
+        `thumb should land within ${maxLineErrorDp} dp of line, got ${minLineErrorDp}`
+      );
     };
 
     simulateAndroidReachable(
@@ -257,7 +265,8 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
         { id: '3', startMs: 2_890_000, title: 'Next Chapter' },
       ],
       1,
-      352
+      352,
+      1
     );
 
     simulateAndroidReachable(
@@ -268,8 +277,35 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
         { id: '3', startMs: 590_000, title: 'Main Topic' },
       ],
       1,
-      900
+      900,
+      1.5
     );
+  });
+
+  it('publishes and deduplicates episode-scoped scrub chapter titles via createScrubChapterChannel', () => {
+    const channel = createScrubChapterChannel();
+    let calls = 0;
+    const unsub = channel.subscribe(() => {
+      calls += 1;
+    });
+    assert.deepEqual(channel.getSnapshot(), { episodeId: '', title: null });
+
+    channel.publish('ep1', 'Intro');
+    assert.equal(calls, 1);
+    assert.deepEqual(channel.getSnapshot(), { episodeId: 'ep1', title: 'Intro' });
+
+    // Identical publish is a no-op (no duplicate renders).
+    channel.publish('ep1', 'Intro');
+    assert.equal(calls, 1);
+
+    channel.publish('ep1', 'Main Topic');
+    assert.equal(calls, 2);
+    assert.deepEqual(channel.getSnapshot(), { episodeId: 'ep1', title: 'Main Topic' });
+
+    unsub();
+    channel.publish('ep2', null);
+    assert.equal(calls, 2);
+    assert.deepEqual(channel.getSnapshot(), { episodeId: 'ep2', title: null });
   });
 
   it('mirrors physical x coordinates cleanly in RTL while keeping start-edge hide distance invariant', () => {
@@ -325,9 +361,10 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     );
   });
 
-  it('keeps native slider track, RTL logical start positioning, keyed slider, accessible-hidden scrub pill, and boundary-only tick work', () => {
+  it('keeps native slider track, RTL logical start positioning, distinct sibling keys, drag value freeze, inline YouTube scrub preview, accessible-hidden pill, and boundary-only tick work', () => {
     const root = path.resolve(__dirname, '../../..');
     const marksSrc = fs.readFileSync(path.join(root, 'src/components/ChapterScrubberMarks.tsx'), 'utf8');
+    const inlineYtSrc = fs.readFileSync(path.join(root, 'src/components/InlineYoutubeStage.tsx'), 'utf8');
     const playerSrc = fs.readFileSync(path.join(root, 'src/app/player.tsx'), 'utf8');
 
     assert.match(marksSrc, /export const ChapterScrubberMarks = React\.memo\(/);
@@ -345,25 +382,37 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
 
     // PlayerScrubberDock receives sortedChapters and PlayerScreen's boundary-only activeChapterTitle.
     assert.match(playerSrc, /<PlayerScrubberDock[\s\S]{0,220}chapters=\{sortedChapters\}[\s\S]{0,120}activeChapterTitle=\{activeChapterTitle\}/);
-    // Slider and ChapterScrubberMarks are both keyed by episodeId, Slider passes explicit step,
-    // and ChapterScrubberMarks renders AFTER Slider (over the native track) with thumb-hide range props.
+    // Slider and ChapterScrubberMarks use DISTINCT prefixed keys (no duplicate sibling keys!),
+    // Slider passes explicit step only when marked, freezes value during drag for Android release
+    // consistency, and ChapterScrubberMarks renders AFTER Slider with thumb-hide range props.
     const dockStart = playerSrc.indexOf('const PlayerScrubberDock = React.memo(');
     const dockEnd = playerSrc.indexOf('const SleepTimerUtilityButton = React.memo(', dockStart);
     const dockSrc = playerSrc.slice(dockStart, dockEnd);
     const sliderIdx = dockSrc.indexOf('<Slider');
     const marksIdx = dockSrc.indexOf('<ChapterScrubberMarks');
     assert.ok(sliderIdx > 0 && marksIdx > sliderIdx, 'chapter lines render over the native Slider track');
-    assert.match(dockSrc, /<Slider[\s\S]{0,120}key=\{episodeId\}/);
+    assert.match(dockSrc, /<Slider[\s\S]{0,120}key=\{`slider:\$\{episodeId\}`\}/);
     assert.match(dockSrc, /<Slider[\s\S]{0,260}step=\{sliderStep\}/);
-    assert.match(dockSrc, /<ChapterScrubberMarks[\s\S]{0,120}key=\{episodeId\}/);
+    assert.match(dockSrc, /<Slider[\s\S]{0,300}value=\{sliderValueMs\}/);
+    assert.match(dockSrc, /<ChapterScrubberMarks[\s\S]{0,120}key=\{`marks:\$\{episodeId\}`\}/);
     assert.match(dockSrc, /hiddenStartIdx=\{hiddenRange\.startIdx\}/);
     assert.match(dockSrc, /hiddenEndIdx=\{hiddenRange\.endIdx\}/);
-    // Duration freezes for the lifetime of a drag (Android setMaxValue guard) and reconciles on release.
+    // Duration and native Slider `value` freeze during a drag so Android's `setMaxValue` cannot
+    // snap the thumb back on mid-drag updates or release.
+    assert.match(dockSrc, /setScrubStartValueMs\(/);
     assert.match(dockSrc, /setScrubDurationMs\(knownDurationMs\)/);
     assert.match(dockSrc, /const sliderDurationMs =\s*isScrubbing && scrubDurationMs > 0 \? scrubDurationMs : knownDurationMs;/);
+    assert.match(dockSrc, /const sliderValueMs = sliderHasDuration[\s\S]{0,90}isScrubbing \? scrubStartValueMs : livePosMs/);
+    assert.match(dockSrc, /sliderStepMs\(Platform\.OS, sliderDurationMs, hasChapterMarks\)/);
     // Non-scrubbing ticks reuse activeChapterTitle without calling chapterIndexAtPosition in render.
     assert.match(dockSrc, /const spokenChapterTitle = isScrubbing \? scrubChapterTitle : activeChapterTitle;/);
     assert.match(dockSrc, /playbackPositionValueText\(\s*displayPosMs,\s*sliderDurationMs,\s*spokenChapterTitle \?\? undefined\s*\)/);
+
+    // Inline YouTube previews the scrubbed chapter title inside its reserved below-video notice row
+    // without covering the WebView or duplicating accessibility announcements.
+    assert.match(playerSrc, /<InlineYoutubeStage[\s\S]{0,280}episodeId=\{episode\.id\}[\s\S]{0,80}scrubChapterChannel=\{scrubChapterChannel\}/);
+    assert.match(inlineYtSrc, /const InlineYoutubeNoticeRow = React\.memo\(/);
+    assert.match(inlineYtSrc, /accessibilityElementsHidden\s+importantForAccessibility="no-hide-descendants"/);
 
     // Scrub chapter pill lives in stageArea's bottom stack (above errorBar, VideoSyncNudgeBar, and
     // Smart Skip Undo pill), uses useSyncExternalStore (zero PlayerScreen re-renders), truncates to
@@ -376,12 +425,15 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     );
     assert.match(playerSrc, /numberOfLines=\{1\}\s+ellipsizeMode="tail"/);
     assert.match(playerSrc, /stageBottomFloatingStack[\s\S]{0,240}<ScrubChapterOverlay/);
+    // Large font scaling: timeRow protects timestamps while letting center status truncate cleanly.
     assert.match(playerSrc, /timeText:\s*\{[\s\S]*?flexShrink:\s*0,/);
+    assert.match(playerSrc, /centerStatusText:\s*\{[\s\S]*?flexShrink:\s*1,/);
+    assert.match(playerSrc, /trimPulseBadge:\s*\{[\s\S]*?flexShrink:\s*1,/);
     assert.match(
       dockSrc,
       /const next = chapterIndexAtPosition\(chapters, val, prev\);\s*return next === prev \? prev : next;/
     );
-    assert.match(dockSrc, /onSlidingComplete=\{[\s\S]*?setIsScrubbing\(false\);\s*setScrubDurationMs\(0\);\s*setScrubChapterIdx\(-1\);/);
+    assert.match(dockSrc, /onSlidingComplete=\{[\s\S]*?seekToMs\(targetMs\)[\s\S]{0,140}setIsScrubbing\(false\);\s*setScrubDurationMs\(0\);\s*setScrubStartValueMs\(0\);\s*setScrubChapterIdx\(-1\);/);
   });
 
   it('resolves scrub chapter index and title identically to findActiveChapterIndex across boundaries and edge cases', () => {

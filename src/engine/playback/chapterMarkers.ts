@@ -42,13 +42,16 @@ export const DEFAULT_THUMB_HIDE_RADIUS = 20;
 
 /**
  * Android `@react-native-community/slider` (`ReactSlider.java`) defaults to `DEFAULT_TOTAL_STEPS = 128`
- * when `step` is 0, which skips short chapters on long episodes. Passing an explicit step bounded
- * between `ANDROID_SLIDER_MIN_STEPS` and `ANDROID_SLIDER_MAX_STEPS` keeps every chapter mark
- * selectable while capping `Slider.tsx`'s per-render `options` array allocation.
+ * when `step` is 0, while `Slider.tsx` allocates an `options` array of `(max - min) / step + 1`
+ * entries on every render. Chapterless episodes keep `step = 0` (stock 128 steps, zero extra
+ * allocation). Chaptered Android episodes cap total steps at `ANDROID_SLIDER_MAX_STEPS = 512`
+ * (half of iOS's built-in 1,000-entry default, keeping every visible mark cleanly separated on
+ * phones and tablets while ultra-short sub-step chapters on multi-hour episodes remain reachable
+ * directly from the Chapters tab).
  */
 export const ANDROID_SLIDER_TARGET_STEP_MS = 1_000;
 export const ANDROID_SLIDER_MIN_STEPS = 256;
-export const ANDROID_SLIDER_MAX_STEPS = 2_048;
+export const ANDROID_SLIDER_MAX_STEPS = 512;
 
 export interface ChapterMarker {
   /** Start timestamp (ms) of the chapter this line marks (the earliest chapter when close marks merge). */
@@ -137,12 +140,24 @@ export function sliderThumbHideRadius(
 /**
  * Returns the explicit `step` (ms) passed to `<Slider>`.
  * - iOS / other platforms: `0` (continuous native `UISlider`, unchanged).
- * - Android: targets 1,000 ms steps clamped to `[256, 2048]` total steps so short episodes stay
- *   smooth, every chapter start is selectable on long shows, and `Slider.tsx` never allocates a
- *   huge `options` array.
+ * - Android without interior chapters (`hasChapterMarks === false`): `0` (stock 128 steps, zero
+ *   extra per-tick `Slider.tsx` array allocation).
+ * - Android with interior chapters: targets 1,000 ms clamped to `[256, 512]` total steps so marks
+ *   stay sub-dp aligned on phones and ~1 dp on tablets while keeping `Slider.tsx`'s per-render
+ *   `options` array small; chapters shorter than one step on multi-hour shows stay reachable in
+ *   the Chapters tab.
  */
-export function sliderStepMs(platformOs: string, durationMs: number): number {
-  if (platformOs !== 'android' || !Number.isFinite(durationMs) || durationMs <= 0) {
+export function sliderStepMs(
+  platformOs: string,
+  durationMs: number,
+  hasChapterMarks = true
+): number {
+  if (
+    platformOs !== 'android' ||
+    !hasChapterMarks ||
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0
+  ) {
     return 0;
   }
   const desiredSteps = Math.round(durationMs / ANDROID_SLIDER_TARGET_STEP_MS);
@@ -396,4 +411,41 @@ export function chapterTitleAtIndex(
   if (!Array.isArray(chapters) || index < 0 || index >= chapters.length) return null;
   const trimmed = chapters[index]?.title?.trim();
   return trimmed ? trimmed : null;
+}
+
+export interface ScrubChapterBannerState {
+  episodeId: string;
+  title: string | null;
+}
+
+export interface ScrubChapterChannel {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => ScrubChapterBannerState;
+  publish: (episodeId: string, title: string | null) => void;
+}
+
+/**
+ * Tiny episode-scoped pub/sub channel connecting `PlayerScrubberDock` to floating scrub chapter
+ * previews (`ScrubChapterOverlay` and `InlineYoutubeStage`'s reserved below-video notice row)
+ * without re-rendering `PlayerScreen` or the YouTube `WebView` during dragging.
+ */
+export function createScrubChapterChannel(): ScrubChapterChannel {
+  let state: ScrubChapterBannerState = { episodeId: '', title: null };
+  const listeners = new Set<() => void>();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return state;
+    },
+    publish(episodeId, title) {
+      if (state.episodeId === episodeId && state.title === title) return;
+      state = { episodeId, title };
+      listeners.forEach((listener) => listener());
+    },
+  };
 }

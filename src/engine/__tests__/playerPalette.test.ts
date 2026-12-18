@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { ThemePreference } from '../../models/types';
 import {
+  compositeColorHex,
   contrastRatio,
   resolvePlayerPalette,
   VIDEO_LETTERBOX_BG,
@@ -83,11 +84,18 @@ describe('playerPalette: full player follows the active app theme', () => {
           ['textSubtle on chromeBg', contrastRatio(p.textSubtle, p.chromeBg), WCAG_AA_TEXT_RATIO],
           ['accent on notesBg', contrastRatio(p.accent, p.notesBg), WCAG_AA_TEXT_RATIO],
           ['accent on chromeBg', contrastRatio(p.accent, p.chromeBg), WCAG_AA_TEXT_RATIO],
-          ['accent on headerBg', contrastRatio(p.accent, p.headerBg), WCAG_AA_TEXT_RATIO],
+          ['accent on headerBg (and sheets surfaceElevated)', contrastRatio(p.accent, p.headerBg), WCAG_AA_TEXT_RATIO],
           ['accent on stripBg', contrastRatio(p.accent, p.stripBg), WCAG_AA_TEXT_RATIO],
           ['accentOnBanner on bannerBg', contrastRatio(p.accentOnBanner, p.bannerBg), WCAG_AA_TEXT_RATIO],
           ['accentText on accent', contrastRatio(p.accentText, p.accent), WCAG_AA_TEXT_RATIO],
           ['scrubberTrack on chromeBg', contrastRatio(p.scrubberTrack, p.chromeBg), WCAG_AA_UI_RATIO],
+          // Android stock SeekBar applies 26% disabledAlpha via SRC_IN over our opaque 2 dp underlay
+          // of identical `p.scrubberTrack` (`0.26 * C + 0.74 * C = C`).
+          [
+            'android composited scrubberTrack on chromeBg',
+            contrastRatio(compositeColorHex(`${p.scrubberTrack}42`, p.scrubberTrack) ?? '', p.chromeBg),
+            WCAG_AA_UI_RATIO,
+          ],
           ['volumeThumb on chromeBg', contrastRatio(p.volumeThumb, p.chromeBg), WCAG_AA_UI_RATIO],
           ['chapterMarkLine on cutout', contrastRatio(p.chapterMarkLine, p.chapterMarkCutout), WCAG_AA_TEXT_RATIO],
           ['chapterMarkLine on scrubberTrack', contrastRatio(p.chapterMarkLine, p.scrubberTrack), WCAG_AA_UI_RATIO],
@@ -110,7 +118,30 @@ describe('playerPalette: full player follows the active app theme', () => {
         }
       }
     }
-    assert.equal(checked, 5 * 9 * 30);
+    assert.equal(checked, 5 * 9 * 31);
+  });
+
+  it('fails closed on unparseable colors and parses 4-digit/8-digit hex alpha accurately', () => {
+    // Named colors, transparent, malformed hex, out-of-range channels, and translucent values
+    // without an opaque backdrop must return 0 (never silently pass as opaque black).
+    assert.equal(contrastRatio('#FFFFFF', 'white'), 0);
+    assert.equal(contrastRatio('black', '#FFFFFF'), 0);
+    assert.equal(contrastRatio('#FFFFFF', 'transparent'), 0);
+    assert.equal(contrastRatio('#12', '#FFFFFF'), 0);
+    assert.equal(contrastRatio('#ZZZZZZ', '#FFFFFF'), 0);
+    assert.equal(contrastRatio('rgb(300, 0, 0)', '#FFFFFF'), 0);
+    assert.equal(contrastRatio('rgba(0, 0, 0, 1.5)', '#FFFFFF'), 0);
+    assert.equal(contrastRatio('#FFFFFF', 'rgba(0, 0, 0, 0.5)'), 0);
+    assert.equal(contrastRatio('#FFFFFF', '#00000080'), 0);
+
+    // 8-digit #RRGGBBAA and 4-digit #RGBA composite alpha cleanly over opaque backdrops.
+    const halfRedOnBlack = contrastRatio('#FF000080', '#000000');
+    const halfRedRgbaOnBlack = contrastRatio('rgba(255, 0, 0, 0.50196)', '#000000');
+    assert.ok(Math.abs(halfRedOnBlack - halfRedRgbaOnBlack) < 0.05);
+    assert.ok(halfRedOnBlack > 1.5 && halfRedOnBlack < 3.0);
+
+    const shortAlpha = contrastRatio('#FFF8', '#000000');
+    assert.ok(shortAlpha > 4.0 && shortAlpha < 7.0);
   });
 
   it('wires player.tsx and player subcomponents to resolvePlayerPalette with memoized theme styles', () => {
@@ -118,6 +149,7 @@ describe('playerPalette: full player follows the active app theme', () => {
     const read = (rel: string) => fs.readFileSync(path.join(root, rel), 'utf8');
     const playerSrc = read('src/app/player.tsx');
     const layoutSrc = read('src/app/_layout.tsx');
+    const artworkModalSrc = read('src/components/ArtworkViewerModal.tsx');
     const marksSrc = read('src/components/ChapterScrubberMarks.tsx');
     const videoStageSrc = read('src/components/VideoPodcastStage.tsx');
     const inlineYtSrc = read('src/components/InlineYoutubeStage.tsx');
@@ -129,16 +161,33 @@ describe('playerPalette: full player follows the active app theme', () => {
     assert.doesNotMatch(playerSrc, /\bDC\./);
     assert.doesNotMatch(playerSrc, /<StatusBar\s+style="light"\s*\/>/);
     assert.doesNotMatch(playerSrc, /getAccentTintOption\(settings\.accentTint\)\.dark/);
+    // Player modal statusBarStyle is scoped strictly to iOS so Android react-native-screens never
+    // latches didSetStatusBarAppearance and leaks light status bar icons onto non-player screens.
+    const playerScreenMatch = layoutSrc.match(/<Stack\.Screen[\s\S]{0,60}name="player"[\s\S]*?\/>/);
+    assert.ok(playerScreenMatch, 'found player Stack.Screen in _layout.tsx');
     assert.match(
-      layoutSrc,
-      /name="player"[\s\S]{0,400}statusBarStyle:\s*theme\.isDark\s*\?\s*'light'\s*:\s*'dark'/
+      playerScreenMatch[0],
+      /Platform\.OS === 'ios'[\s\S]{0,80}statusBarStyle:\s*theme\.isDark\s*\?\s*'light'\s*:\s*'dark'/
+    );
+    // Black artwork viewer always requests light status bar icons while open (expo-status-bar on
+    // Android, plus iOS fullScreenModal navigation option because transparent Modal defers to it).
+    assert.match(artworkModalSrc, /\{visible \? <StatusBar style="light" \/> : null\}/);
+    assert.match(
+      playerSrc,
+      /Platform\.OS !== 'ios'[\s\S]{0,120}navigation\.setOptions\(\{\s*statusBarStyle:\s*artworkViewerVisible \? 'light' : palette\.statusBarStyle/
     );
 
     // Both StatusBar instances follow palette.statusBarStyle.
     assert.equal((playerSrc.match(/<StatusBar\s+style=\{palette\.statusBarStyle\}\s*\/>/g) ?? []).length, 2);
-    // Theme-dependent styles are memoized strictly on palette.
+    // Theme-dependent styles and accessible sheetTheme are memoized strictly on palette/theme.
     assert.match(playerSrc, /const palette = resolvePlayerPalette\(theme\);/);
     assert.match(playerSrc, /const themeStyles = useMemo\(\(\) => createPlayerThemeStyles\(palette\), \[palette\]\);/);
+    assert.match(playerSrc, /const sheetTheme = useMemo\(/);
+    assert.match(playerSrc, /<PlayerSleepTimerSheet[\s\S]{0,200}theme=\{sheetTheme\}/);
+    assert.match(playerSrc, /<PlayerSpeedSheet[\s\S]{0,420}theme=\{sheetTheme\}/);
+    assert.match(playerSrc, /<EpisodeActionSheet[\s\S]{0,160}theme=\{sheetTheme\}/);
+    // Android unplayed track underlay fixes stock SeekBar disabledAlpha contrast on scrubber & volume.
+    assert.equal((playerSrc.match(/styles\.androidUnplayedTrack/g) ?? []).length, 2);
 
     // Chapter marks receive themed lineColor and cutoutColor without positionMs.
     assert.match(marksSrc, /lineColor\?: string;/);
