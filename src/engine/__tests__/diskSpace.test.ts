@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   chooseFreeDiskBytes,
+  FreeSpaceReadings,
   FreeSpaceSources,
   isKnownByteCount,
   readFreeDiskBytes,
@@ -96,5 +97,112 @@ describe('readFreeDiskBytes', () => {
 
   it('is 0 when both figures are invalid', async () => {
     assert.equal(await readFreeDiskBytes(sources(async () => NaN, () => 0)), 0);
+  });
+});
+
+/** A read the test settles by hand, to finish reads out of order. */
+function deferredRead(): {
+  read: () => Promise<number>;
+  resolve: (bytes: number) => void;
+  reject: (err: Error) => void;
+} {
+  let resolve: (bytes: number) => void = () => {};
+  let reject: (err: Error) => void = () => {};
+  const promise = new Promise<number>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { read: () => promise, resolve, reject };
+}
+
+describe('FreeSpaceReadings', () => {
+  it('starts unknown and shows a finished read', async () => {
+    const readings = new FreeSpaceReadings();
+    assert.equal(readings.getSnapshot(), 0);
+    await readings.refresh(async () => SETTINGS_FREE);
+    assert.equal(readings.getSnapshot(), SETTINGS_FREE);
+  });
+
+  it('keeps the shown figure while a read is in flight', async () => {
+    const readings = new FreeSpaceReadings();
+    await readings.refresh(async () => SETTINGS_FREE);
+    const pending = deferredRead();
+    const done = readings.refresh(pending.read);
+    assert.equal(readings.getSnapshot(), SETTINGS_FREE);
+    pending.resolve(STRICT_FREE);
+    await done;
+    assert.equal(readings.getSnapshot(), STRICT_FREE);
+  });
+
+  it('drops an older read that finishes after a newer one', async () => {
+    const readings = new FreeSpaceReadings();
+    const older = deferredRead();
+    const newer = deferredRead();
+    const olderDone = readings.refresh(older.read);
+    const newerDone = readings.refresh(newer.read);
+    newer.resolve(48 * GB);
+    await newerDone;
+    older.resolve(58 * GB);
+    await olderDone;
+    assert.equal(readings.getSnapshot(), 48 * GB);
+  });
+
+  it('shows an older read that finishes first, then the newer one', async () => {
+    const readings = new FreeSpaceReadings();
+    const older = deferredRead();
+    const newer = deferredRead();
+    const olderDone = readings.refresh(older.read);
+    const newerDone = readings.refresh(newer.read);
+    older.resolve(58 * GB);
+    await olderDone;
+    assert.equal(readings.getSnapshot(), 58 * GB);
+    newer.resolve(48 * GB);
+    await newerDone;
+    assert.equal(readings.getSnapshot(), 48 * GB);
+  });
+
+  it('clears the figure when a finished read is unknown, rejects or throws', async () => {
+    const unknownReads: (() => Promise<number>)[] = [
+      async () => 0,
+      async () => NaN,
+      () => Promise.reject(new Error('no disk info')),
+      () => {
+        throw new Error('no module');
+      },
+    ];
+    for (const read of unknownReads) {
+      const readings = new FreeSpaceReadings();
+      await readings.refresh(async () => SETTINGS_FREE);
+      await readings.refresh(read);
+      assert.equal(readings.getSnapshot(), 0);
+    }
+  });
+
+  it('a late unknown read from before a newer known one does not clear it', async () => {
+    const readings = new FreeSpaceReadings();
+    const older = deferredRead();
+    const olderDone = readings.refresh(older.read);
+    await readings.refresh(async () => SETTINGS_FREE);
+    older.reject(new Error('late failure'));
+    await olderDone;
+    assert.equal(readings.getSnapshot(), SETTINGS_FREE);
+  });
+
+  it('tells every subscriber about a change, once, and none after unsubscribe', async () => {
+    const readings = new FreeSpaceReadings();
+    let more = 0;
+    let storage = 0;
+    const stopMore = readings.subscribe(() => {
+      more += 1;
+    });
+    readings.subscribe(() => {
+      storage += 1;
+    });
+    await readings.refresh(async () => SETTINGS_FREE);
+    await readings.refresh(async () => SETTINGS_FREE);
+    assert.deepEqual([more, storage], [1, 1]);
+    stopMore();
+    await readings.refresh(async () => STRICT_FREE);
+    assert.deepEqual([more, storage], [1, 2]);
   });
 });

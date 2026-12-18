@@ -1,32 +1,50 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useFocusEffect } from 'expo-router';
 import { getDeviceDiskInfo } from '../engine/downloads/downloadManager';
-import { isKnownByteCount } from '../engine/downloads/diskSpace';
+import { FreeSpaceReadings } from '../engine/downloads/diskSpace';
 
-/** The last reading on any screen, so a screen opened again shows its row at once. */
-let lastFreeBytes = 0;
+/** What a screen knows about its downloads; a change in any of them moves free space. */
+export interface DownloadFootprint {
+  downloadedCount: number;
+  downloadedBytes: number;
+  /** Queued, downloading and failed episodes: a cancel deletes a partial file. */
+  unfinishedCount: number;
+}
+
+const freeSpace = new FreeSpaceReadings();
+
+const readFreeBytes = async (): Promise<number> =>
+  (await getDeviceDiskInfo()).availableDiskBytes;
+
+/** Stable, so `useFocusEffect` runs it once per focus. */
+const refreshFreeSpace = (): void => {
+  void freeSpace.refresh(readFreeBytes);
+};
 
 /**
- * Free device space in bytes, as the phone's Settings shows it; 0 until the first reading.
- * Reads again when the downloaded count or size changes, since downloads and deletes move
- * free space. Keeps the last value while it reads, so the row never blinks out. A reading
- * that lands after unmount, or after a newer read started, is dropped.
+ * Free device space in bytes, as the phone's Settings shows it; 0 while unknown, and the row
+ * hides. One shared reading for every screen (`FreeSpaceReadings`). Reads again when the screen
+ * gains focus, and when its downloads change, so space freed elsewhere or by a cancel shows.
  */
-export function useDeviceFreeSpace(downloadedCount: number, downloadedBytes: number): number {
-  const [freeBytes, setFreeBytes] = useState(lastFreeBytes);
+export function useDeviceFreeSpace({
+  downloadedCount,
+  downloadedBytes,
+  unfinishedCount,
+}: DownloadFootprint): number {
+  const freeBytes = useSyncExternalStore(
+    freeSpace.subscribe,
+    freeSpace.getSnapshot,
+    freeSpace.getSnapshot
+  );
 
+  useFocusEffect(refreshFreeSpace);
+
+  // The focus read covers the first render; this one reads again only on a later change.
+  const sawFirstFootprint = useRef(false);
   useEffect(() => {
-    let current = true;
-    getDeviceDiskInfo()
-      .then(({ availableDiskBytes }) => {
-        if (!current || !isKnownByteCount(availableDiskBytes)) return;
-        lastFreeBytes = availableDiskBytes;
-        setFreeBytes(availableDiskBytes);
-      })
-      .catch(() => {});
-    return () => {
-      current = false;
-    };
-  }, [downloadedCount, downloadedBytes]);
+    if (sawFirstFootprint.current) refreshFreeSpace();
+    sawFirstFootprint.current = true;
+  }, [downloadedCount, downloadedBytes, unfinishedCount]);
 
   return freeBytes;
 }

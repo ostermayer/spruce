@@ -112,15 +112,39 @@ export function formatRemainingCompact(
 /** Decimal units, as iOS and Android Settings and Files show sizes: 1 KB is 1,000 bytes. */
 const BYTES_PER_KB = 1000;
 
+interface SizeUnit {
+  label: string;
+  bytes: number;
+  decimals: number;
+}
+
+const SIZE_UNITS: readonly SizeUnit[] = [
+  { label: 'B', bytes: 1, decimals: 0 },
+  { label: 'KB', bytes: BYTES_PER_KB, decimals: 0 },
+  { label: 'MB', bytes: BYTES_PER_KB ** 2, decimals: 1 },
+  { label: 'GB', bytes: BYTES_PER_KB ** 3, decimals: 2 },
+  { label: 'TB', bytes: BYTES_PER_KB ** 4, decimals: 2 },
+];
+
+/**
+ * The first byte count that rounds to 1,000 of `unit` at its decimals (999,500 bytes for KB),
+ * so it shows as 1 of the next unit, never "1000 KB". Exact integer math: no float rounding.
+ */
+function promotionBytes({ bytes, decimals }: SizeUnit): number {
+  const steps = 10 ** decimals;
+  return (bytes * (2 * BYTES_PER_KB * steps - 1)) / (2 * steps);
+}
+
+function sizeUnitFor(bytes: number): SizeUnit {
+  const largest = SIZE_UNITS[SIZE_UNITS.length - 1];
+  return SIZE_UNITS.find((unit) => unit !== largest && bytes < promotionBytes(unit)) ?? largest;
+}
+
+/** "999 B", "12 KB", "1.5 MB", "59.00 GB", "1.20 TB"; empty for 0 or an invalid size. */
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < BYTES_PER_KB) return `${bytes} B`;
-  const kb = bytes / BYTES_PER_KB;
-  if (kb < BYTES_PER_KB) return `${kb.toFixed(0)} KB`;
-  const mb = kb / BYTES_PER_KB;
-  if (mb < BYTES_PER_KB) return `${mb.toFixed(1)} MB`;
-  const gb = mb / BYTES_PER_KB;
-  return `${gb.toFixed(2)} GB`;
+  const unit = sizeUnitFor(bytes);
+  return `${(bytes / unit.bytes).toFixed(unit.decimals)} ${unit.label}`;
 }
 
 /** Whole kilobytes, at least 1 KB, for small files such as the backup snapshot ("12 KB"). */

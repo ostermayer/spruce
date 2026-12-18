@@ -4,9 +4,10 @@
  * iOS counts space it can free on demand (purgeable caches, offloadable iCloud files) as
  * available. `Paths.availableDiskSpace` (`systemFreeSize`) leaves that space out, so it can
  * read 11 GB on a phone whose Settings reads 59 GB. The legacy `getFreeDiskStorageAsync()`
- * reads the Settings figure (iOS `volumeAvailableCapacityForImportantUsage`; Android `StatFs`
- * on the data partition). The strict figure stays as the fallback.
- * Zero React Native / Expo imports so the choice stays unit-testable in Node.
+ * reads the Settings figure on iOS (`volumeAvailableCapacityForImportantUsage`). On Android it
+ * reads `StatFs` on the data partition, which leaves out cache Android can clear, so it can
+ * read below Settings (roadmap, review round 1 Astra F1). The strict figure stays as the
+ * fallback. Zero React Native / Expo imports so the choice stays unit-testable in Node.
  */
 
 export interface FreeSpaceSources {
@@ -43,4 +44,49 @@ export async function readFreeDiskBytes(sources: FreeSpaceSources): Promise<numb
     strictBytes = undefined;
   }
   return chooseFreeDiskBytes(settingsBytes, strictBytes);
+}
+
+type Listener = () => void;
+
+/**
+ * The free-space figure every screen shows, shared so More and Storage never disagree.
+ * Reads can finish out of order (two screens, a focus, a finished download): each gets a
+ * rising request id, and a read may write only if it started after the read now shown.
+ * The figure stays while a read is in flight, so the row never blinks; a finished read that
+ * is unknown (0) clears it, so the row hides.
+ */
+export class FreeSpaceReadings {
+  private bytes = 0;
+  private lastRequest = 0;
+  private shownRequest = 0;
+  private readonly listeners = new Set<Listener>();
+
+  readonly getSnapshot = (): number => this.bytes;
+
+  readonly subscribe = (listener: Listener): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  /** Never rejects: a failed read counts as unknown. */
+  async refresh(read: () => Promise<number>): Promise<void> {
+    const request = ++this.lastRequest;
+    let reading: unknown;
+    try {
+      reading = await read();
+    } catch {
+      reading = 0;
+    }
+    if (request < this.shownRequest) return;
+    this.shownRequest = request;
+    this.show(isKnownByteCount(reading) ? reading : 0);
+  }
+
+  private show(bytes: number): void {
+    if (bytes === this.bytes) return;
+    this.bytes = bytes;
+    for (const listener of [...this.listeners]) listener();
+  }
 }

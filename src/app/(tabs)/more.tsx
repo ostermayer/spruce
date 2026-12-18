@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { router } from 'expo-router';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
+import { DownloadStatus } from '../../models/types';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import { isAnyCloudBackupEnabled } from '../../engine/storage/cloudBackup';
@@ -24,6 +25,11 @@ import { useHorizontalSafeArea } from '../../components/safeLayout';
 import { useDeviceFreeSpace } from '../../components/useDeviceFreeSpace';
 
 const SHORTCUTS_TITLE = Platform.OS === 'ios' ? 'Siri Shortcuts' : 'Shortcuts';
+const UNFINISHED_DOWNLOAD_STATUSES: ReadonlySet<DownloadStatus> = new Set([
+  'queued',
+  'downloading',
+  'failed',
+]);
 
 /**
  * Exact Downcast `More` Tab (Screenshot 9):
@@ -73,8 +79,10 @@ export default function MoreTabScreen() {
     let mediaBytes = 0;
     let importedBytes = 0;
     let downloadedCount = 0;
+    let unfinishedCount = 0;
 
     for (const ep of episodes) {
+      if (UNFINISHED_DOWNLOAD_STATUSES.has(ep.downloadStatus)) unfinishedCount++;
       if (ep.downloadStatus === 'downloaded') {
         downloadedCount++;
         const sz = ep.fileSizeBytes || 0;
@@ -91,13 +99,15 @@ export default function MoreTabScreen() {
       episodeCount: downloadedCount,
       mediaBytes,
       importedBytes,
+      unfinishedCount,
     };
   }, [episodes, podcasts]);
 
-  const availableBytes = useDeviceFreeSpace(
-    summary.episodeCount,
-    summary.mediaBytes + summary.importedBytes
-  );
+  const availableBytes = useDeviceFreeSpace({
+    downloadedCount: summary.episodeCount,
+    downloadedBytes: summary.mediaBytes + summary.importedBytes,
+    unfinishedCount: summary.unfinishedCount,
+  });
 
   const syncValue = useMemo(() => {
     if (!pearSyncEnabled) {

@@ -117,10 +117,11 @@ export default function OfflineStorageScreen() {
     return { totalBytes, breakdown };
   }, [downloadedEpisodes, podcastsById, playback.currentEpisodeId]);
 
-  const availableDiskBytes = useDeviceFreeSpace(
-    downloadedEpisodes.length,
-    storageByPodcast.totalBytes
-  );
+  const availableDiskBytes = useDeviceFreeSpace({
+    downloadedCount: downloadedEpisodes.length,
+    downloadedBytes: storageByPodcast.totalBytes,
+    unfinishedCount: activeDownloads.length + queuedDownloads.length + failedDownloads.length,
+  });
 
   const deletableDownloadedCount = useMemo(
     () =>

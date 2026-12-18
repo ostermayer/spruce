@@ -53,11 +53,13 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 
 ### `diskSpace.ts` (pure)
 
-`readFreeDiskBytes({ readSettingsFreeBytes, readStrictFreeBytes })`, `chooseFreeDiskBytes(settings, strict)`, `isKnownByteCount(n)`.
+`readFreeDiskBytes({ readSettingsFreeBytes, readStrictFreeBytes })`, `chooseFreeDiskBytes(settings, strict)`, `isKnownByteCount(n)`, `FreeSpaceReadings`.
 
-Free space comes from the legacy `getFreeDiskStorageAsync()` (`expo-file-system/legacy`). On iOS that is `volumeAvailableCapacityForImportantUsage`, the figure Settings shows, which counts space iOS frees on demand (purgeable caches, offloadable iCloud files). On Android it is `StatFs` on the data partition. `Paths.availableDiskSpace` (iOS `systemFreeSize`) leaves the purgeable space out and can read 11 GB where Settings reads 59 GB, so it is only the fallback: used when the legacy read throws, or returns 0, a negative or a non-finite number. Both invalid gives 0, and the screens hide the row. Sizes show in decimal units (`formatFileSize`, `formatKilobytes` in `formatters.ts`: 1 KB is 1,000 bytes), as the phone's Settings and Files do, so the figure reads the same in both.
+Free space comes from the legacy `getFreeDiskStorageAsync()` (`expo-file-system/legacy`). On iOS that is `volumeAvailableCapacityForImportantUsage`, the figure Settings shows, which counts space iOS frees on demand (purgeable caches, offloadable iCloud files). On Android it is `StatFs` on the data partition: the space free right now, without the app cache Android clears when space runs low. Android's Settings adds that cache (`StorageStatsManager.getFreeBytes`), so on Android Spruce can show less than Settings; matching it needs a native module (roadmap, Known limitations). `Paths.availableDiskSpace` (iOS `systemFreeSize`) leaves the purgeable space out and can read 11 GB where Settings reads 59 GB, so it is only the fallback: used when the legacy read throws, or returns 0, a negative or a non-finite number. Both invalid gives 0, and the screens hide the row. Sizes show in decimal units (`formatFileSize`, `formatKilobytes` in `formatters.ts`: 1 KB is 1,000 bytes, up to TB), as the phone's Settings and Files do, so the figure reads the same in both. `formatFileSize` picks the unit after rounding, so 999,500 bytes reads "1.0 MB", never "1000 KB".
 
-`useDeviceFreeSpace(downloadedCount, downloadedBytes)` feeds the More tab's Storage Summary and the Storage screen. It reads again when the downloaded count or size changes, keeps the last value while it reads (and across screens), and drops a reading that lands after unmount or after a newer read started.
+`FreeSpaceReadings` holds the one figure both screens show (`useSyncExternalStore`). Each read gets a rising request id; a read writes only if it started after the read now shown, so a late older read never overwrites a newer one. The figure stays while a read is in flight (no blink); a finished read that is unknown (0, a rejection or a throw) clears it, and the row hides.
+
+`useDeviceFreeSpace({ downloadedCount, downloadedBytes, unfinishedCount })` feeds the More tab's Storage Summary and the Storage screen. It reads when the screen gains focus (`useFocusEffect`), so space freed in another app or another screen shows, and again when the screen's downloads change: a finished or deleted download, or a cancel (the unfinished count drops after the partial file is deleted). No polling.
 
 ### `networkPolicy.ts` (pure)
 
@@ -125,5 +127,6 @@ Rule: with Wi-Fi-only on, block only `CELLULAR` and offline. `UNKNOWN` and `VPN`
 
 - `src/engine/__tests__/playback.test.ts`: "transfers: network changes and queue pause", "transfers: refreshed enclosure URLs", "transfers: partial files, container moves, payload checks", "transfers: concurrency gate", "retention (E36, UI-16)".
 - `src/engine/__tests__/engine.test.ts`: "Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules", network policy cases, and URL import helpers.
-- `src/engine/__tests__/diskSpace.test.ts`: the free-space choice and its fallback for invalid, rejected and thrown readings.
+- `src/engine/__tests__/diskSpace.test.ts`: the free-space choice and its fallback for invalid, rejected and thrown readings; `FreeSpaceReadings` ordering (late older reads dropped), no blink in flight, unknown clears, subscribers.
+- `src/engine/__tests__/fileSize.test.ts`: decimal units, unit after rounding at every boundary, TB.
 - `downloadManager.ts` has no automated tests.
