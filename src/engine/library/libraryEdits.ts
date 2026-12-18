@@ -49,12 +49,17 @@ export function applyBulkPlayedState(
   isTarget: (episode: Episode) => boolean,
   played: boolean,
   nowMs: number,
-  isBacklog: (episode: Episode) => boolean = () => false
+  isBacklog: (episode: Episode) => boolean = () => false,
+  kept?: Pick<Episode, 'id' | 'positionMs' | 'durationMs'>
 ): { episodes: Episode[]; changed: Episode[] } {
   const changed: Episode[] = [];
   const next = episodes.map((ep) => {
     if (!isTarget(ep) || !needsPlayedStateChange(ep, played, isBacklog(ep))) return ep;
     const updated = withPlayedState(ep, played, nowMs);
+    if (!played && kept?.id === ep.id) {
+      updated.positionMs = kept.positionMs;
+      updated.durationMs = kept.durationMs;
+    }
     changed.push(updated);
     return updated;
   });

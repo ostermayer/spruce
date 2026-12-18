@@ -133,6 +133,23 @@ export function flushedProgress(
   return { positionMs, durationMs: durationMs > 0 ? Math.max(durationMs, positionMs) : 0 };
 }
 
+/** The status tick and Mark Unplayed must agree, including the short-episode exception. */
+export function reachesPlayedThreshold(positionMs: number, durationMs: number, percent: number): boolean {
+  return durationMs > 15_000 && (positionMs / durationMs) * 100 >= percent;
+}
+
+/** Undefined means use the normal reset. A live item of unknown length keeps its place. */
+export function keepOnUnmark(
+  live: Pick<Episode, 'positionMs' | 'durationMs'> | undefined,
+  knownDurationMs: number,
+  percent: number
+) {
+  if (!live) return undefined;
+  const durationMs = live.durationMs > 0 ? live.durationMs : knownDurationMs;
+  if (reachesPlayedThreshold(live.positionMs, durationMs, percent)) return undefined;
+  return flushedProgress(live.positionMs, durationMs);
+}
+
 export interface StartPosition {
   startMs: number;
   /** True when Skip Intro chose the start; it must be re-checked once the real duration loads. */

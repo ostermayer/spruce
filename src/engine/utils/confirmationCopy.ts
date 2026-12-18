@@ -63,7 +63,7 @@ export function markEpisodesConfirmation(count: number, played: boolean): Confir
       }
     : {
         title: `Mark ${episodes} unplayed?`,
-        message: 'Resume positions reset, so these episodes start from the beginning.',
+        message: 'Episodes start over, except the one you’re listening to if it hasn’t reached the played threshold.',
         confirmLabel: 'Mark Unplayed',
         destructive: false,
       };

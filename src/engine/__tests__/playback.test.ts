@@ -95,6 +95,7 @@ import {
   flushedProgress,
   holdAfterStatus,
   holdForClearedLoad,
+  keepOnUnmark,
   progressForSave,
   playedMarkPosition,
   reachesSkipOutro,
@@ -4154,6 +4155,17 @@ describe('played state edits (E51, E65, E64)', () => {
   const played = makeEpisode({ id: 'played', isPlayed: true, playedAt: NOW, positionMs: 20 * MIN });
   const started = makeEpisode({ id: 'started', positionMs: 5000 });
   const fresh = makeEpisode({ id: 'fresh' });
+
+  it('Mark Unplayed keeps only a live point below the configured threshold', () => {
+    const live = { positionMs: 90_000, durationMs: 100_000 };
+    assert.deepEqual(keepOnUnmark(live, 80_000, 95), live);
+    assert.equal(keepOnUnmark(live, 120_000, 90), undefined);
+    assert.equal(keepOnUnmark(undefined, 100_000, 95), undefined);
+    assert.equal(keepOnUnmark({ ...live, durationMs: 0 }, 100_000, 90), undefined);
+    assert.deepEqual(keepOnUnmark({ ...live, durationMs: 0 }, 0, 95), { ...live, durationMs: 0 });
+    const short = { positionMs: 15_000, durationMs: 15_000 };
+    assert.deepEqual(keepOnUnmark(short, 0, 95), short);
+  });
 
   it('Mark Unplayed also resets an unplayed episode that has a saved position', () => {
     const result = applyBulkPlayedState([played, started, fresh], () => true, false, NOW);

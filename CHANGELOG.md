@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Mark Unplayed keeps your place**: marking the episode you are listening to as unplayed no longer restarts it, unless you were already near its end.
 - **Video on first open**: When you tap Play or Resume on a public episode in Spruce, Spruce now checks quietly for its video right away (after playback starts, never from CarPlay, lock-screen controls, or auto-advance), so opening the player usually starts on the Video tab without ever switching tabs while you read.
 - **Adding a podcast from search**: One tap on a search result or its Add button now works even with the keyboard open, and opening a show preview or subscribed show dismisses the keyboard.
 - **Playback speeds in Help & Feedback**: Help now shows the ranges for audio (0.5x–2x) and feed video (0.5x–3x), noting that YouTube uses its own speed control.

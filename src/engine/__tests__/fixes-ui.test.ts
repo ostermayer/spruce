@@ -605,7 +605,11 @@ describe('X07 Newest only: a new subscription counts only its newest episode as 
   it('counts back-catalogue episodes in the Mark Unplayed confirmation', () => {
     const isBacklog = (ep: Episode) => isBacklogEpisode(ep, index);
     assert.equal(countEpisodesToMark(library, false), 0);
-    assert.equal(countEpisodesToMark(library, false, isBacklog), 2);
+    const kept = { id: older.id, positionMs: 1200, durationMs: 90_000 };
+    const edit = applyBulkPlayedState(library, () => true, false, SUBSCRIBED_AT + DAY_MS, isBacklog, kept);
+    assert.equal(countEpisodesToMark(library, false, isBacklog), edit.changed.length);
+    assert.equal(edit.changed.length, 2);
+    assert.equal(edit.changed.find(ep => ep.id === older.id)?.positionMs, kept.positionMs);
     assert.equal(countEpisodesToMark(library, true, isBacklog), 4);
   });
 });
