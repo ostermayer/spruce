@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Free space on your phone**: More and Storage showed much less free space than the phone has, for example 11 GB when Settings showed 59 GB. They now count the space the phone frees by itself when needed, as Settings does.
 - **Mark Unplayed keeps your place**: marking the episode you are listening to as unplayed no longer restarts it, unless you were already near its end. The same goes for another episode you marked played by mistake with its check box: tap the check box again before you close Spruce, and it keeps its place instead of starting over.
 - **Status bar on light themes**: with a light Spruce theme on a phone set to dark mode (or a dark theme on a light phone), the time and battery at the top of the screen were hard to read on every screen except the player. They now follow your Spruce theme everywhere.
 - **Artwork for Relay FM shows**: Upgrade and other Relay FM shows showed a letter in place of their artwork, and so did other shows whose feeds link pictures without a secure address. Spruce now loads those pictures securely, also for shows you already follow.

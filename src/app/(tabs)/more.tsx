@@ -12,7 +12,6 @@ import { router } from 'expo-router';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
-import { getDeviceDiskInfo } from '../../engine/downloads/downloadManager';
 import { isAnyCloudBackupEnabled } from '../../engine/storage/cloudBackup';
 import {
   formatUsdFromMicros,
@@ -22,6 +21,7 @@ import {
 import { APP_VERSION_LABEL } from '../../engine/utils/installedAppVersion';
 import { formatFileSize } from '../../engine/utils/formatters';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
+import { useDeviceFreeSpace } from '../../components/useDeviceFreeSpace';
 
 const SHORTCUTS_TITLE = Platform.OS === 'ios' ? 'Siri Shortcuts' : 'Shortcuts';
 
@@ -86,15 +86,18 @@ export default function MoreTabScreen() {
       }
     }
 
-    const disk = getDeviceDiskInfo();
     return {
       podcastCount: podcasts.filter((p) => !p.isImportedMedia).length,
       episodeCount: downloadedCount,
       mediaBytes,
       importedBytes,
-      availableBytes: disk.availableDiskBytes,
     };
   }, [episodes, podcasts]);
+
+  const availableBytes = useDeviceFreeSpace(
+    summary.episodeCount,
+    summary.mediaBytes + summary.importedBytes
+  );
 
   const syncValue = useMemo(() => {
     if (!pearSyncEnabled) {
@@ -267,13 +270,13 @@ export default function MoreTabScreen() {
               {formatFileSize(summary.importedBytes) || '0 bytes'}
             </Text>
           </View>
-          {summary.availableBytes > 0 ? (
+          {availableBytes > 0 ? (
             <View style={styles.storageRow}>
               <Text style={[styles.storageLabel, { color: theme.colors.textSecondary }]}>
                 Available:
               </Text>
               <Text style={[styles.storageVal, { color: theme.colors.text }]}>
-                {formatFileSize(summary.availableBytes)}
+                {formatFileSize(availableBytes)}
               </Text>
             </View>
           ) : null}

@@ -1,6 +1,6 @@
 # Module: downloads
 
-Files: `src/engine/downloads/downloadManager.ts`, `downloadSlots.ts`, `transferPolicy.ts`, `networkPolicy.ts`, `retentionRules.ts`, `urlImportUtils.ts`. UI helper: `src/components/downloadNow.ts`.
+Files: `src/engine/downloads/downloadManager.ts`, `downloadSlots.ts`, `transferPolicy.ts`, `networkPolicy.ts`, `retentionRules.ts`, `urlImportUtils.ts`, `diskSpace.ts`. UI helpers: `src/components/downloadNow.ts`, `src/components/useDeviceFreeSpace.ts`.
 Orchestration: `downloadEpisode`, `drainQueuedDownloads`, `toggleDownloadQueuePaused`, `cancelDownload`, `deleteDownload`, `runRetentionCleanupForPodcast`, `runRetentionCleanupAll`, `importMediaFromUrl`, `importLocalMediaFile` in `src/store/usePineStore.ts`.
 
 ## Purpose
@@ -23,7 +23,8 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 | `canDownloadOnCurrentNetwork(wifiOnly)`, `canStreamOnCurrentNetwork(wifiOnly)`, `getCachedNetworkDownloadBlock(wifiOnly)`, `subscribeToNetworkState(cb)` | Network checks. State is cached for 2.5 s (`NETWORK_CACHE_TTL_MS`). |
 | `deleteLocalMediaFile(uri)`, `localFileExists(uri)` | File helpers. |
 | `copyImportedMediaFile(...)`, `downloadDirectMediaToLibrary({ rawUrl, customTitle, episodeId, onProgress })` | Local file import and direct-URL import into `pine_media/`. Direct import rejects HTML pages. |
-| `getDeviceDiskInfo()`, `getPearStoragePath()`, `deletePearStorageDirectory()` | Disk usage and the Pear store directory (`pine_pear_store`). |
+| `getDeviceDiskInfo()` | Async. `{ availableDiskBytes, totalDiskBytes }`, 0 when unknown. Free space is the figure the phone's Settings shows (see `diskSpace.ts`); total space is `Paths.totalDiskSpace`. |
+| `getPearStoragePath()`, `deletePearStorageDirectory()` | The Pear store directory (`pine_pear_store`). |
 | `shareTextAsFile(...)`, `readTextFileFromUri(uri)` | Export through the share sheet (cache `pine_exports/`) and file reads, including Android `content://`. |
 | `isHlsStreamUrl` | Re-export from `networkPolicy.ts`. |
 
@@ -49,6 +50,14 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 | `rebaseMediaUri(stored, mediaDirUri)` | Rebuilds a `pine_media/` path when iOS moves the app container on update or restore. |
 | `mediaFileBaseName`, `partFileName`, `resumeStateFileName`, `selectStalePartFiles` | File naming and the stale-partial rule. |
 | `HTML_SNIFF_MAX_BYTES` (512 KB), `shouldSniffDownloadForHtml`, `validateDownloadedPayload` | Captive portals answer 200 with a small HTML page; such bodies and empty bodies fail with a plain message. |
+
+### `diskSpace.ts` (pure)
+
+`readFreeDiskBytes({ readSettingsFreeBytes, readStrictFreeBytes })`, `chooseFreeDiskBytes(settings, strict)`, `isKnownByteCount(n)`.
+
+Free space comes from the legacy `getFreeDiskStorageAsync()` (`expo-file-system/legacy`). On iOS that is `volumeAvailableCapacityForImportantUsage`, the figure Settings shows, which counts space iOS frees on demand (purgeable caches, offloadable iCloud files). On Android it is `StatFs` on the data partition. `Paths.availableDiskSpace` (iOS `systemFreeSize`) leaves the purgeable space out and can read 11 GB where Settings reads 59 GB, so it is only the fallback: used when the legacy read throws, or returns 0, a negative or a non-finite number. Both invalid gives 0, and the screens hide the row.
+
+`useDeviceFreeSpace(downloadedCount, downloadedBytes)` feeds the More tab's Storage Summary and the Storage screen. It reads again when the downloaded count or size changes, keeps the last value while it reads (and across screens), and drops a reading that lands after unmount or after a newer read started.
 
 ### `networkPolicy.ts` (pure)
 
@@ -116,4 +125,5 @@ Rule: with Wi-Fi-only on, block only `CELLULAR` and offline. `UNKNOWN` and `VPN`
 
 - `src/engine/__tests__/playback.test.ts`: "transfers: network changes and queue pause", "transfers: refreshed enclosure URLs", "transfers: partial files, container moves, payload checks", "transfers: concurrency gate", "retention (E36, UI-16)".
 - `src/engine/__tests__/engine.test.ts`: "Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules", network policy cases, and URL import helpers.
+- `src/engine/__tests__/diskSpace.test.ts`: the free-space choice and its fallback for invalid, rejected and thrown readings.
 - `downloadManager.ts` has no automated tests.

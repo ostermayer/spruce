@@ -1,7 +1,7 @@
 /**
  * AntennaPod & Downcast-inspired Offline Download & Local Media File Manager.
- * Uses Expo SDK 58 `expo-file-system` (`Paths`, `Directory`, `File`, `DownloadTask`)
- * and `expo-network` with:
+ * Uses Expo SDK 58 `expo-file-system` (`Paths`, `Directory`, `File`, `DownloadTask`; the legacy
+ * `getFreeDiskStorageAsync` for free space) and `expo-network` with:
  *  - Coalesced, cached network state (never stampedes iOS NWPathMonitor)
  *  - Configurable bounded download concurrency (`1..3`) with episode-keyed cancellable waiters
  *  - Slot-leak-proof try/finally around every post-acquire operation
@@ -21,6 +21,7 @@ import {
   File,
   Paths,
 } from 'expo-file-system';
+import { getFreeDiskStorageAsync } from 'expo-file-system/legacy';
 import * as Network from 'expo-network';
 import * as Sharing from 'expo-sharing';
 import { Episode, MediaType, Podcast } from '../../models/types';
@@ -41,6 +42,7 @@ import {
   SimpleNetworkState,
 } from './networkPolicy';
 import { DownloadSlotGate } from './downloadSlots';
+import { isKnownByteCount, readFreeDiskBytes } from './diskSpace';
 import {
   mediaFileBaseName,
   partFileName,
@@ -806,19 +808,28 @@ export async function downloadDirectMediaToLibrary(params: {
   }
 }
 
-export function getDeviceDiskInfo(): {
+export interface DeviceDiskInfo {
+  /** Free space as the phone's Settings shows it (`diskSpace.ts`); 0 when unknown. */
   availableDiskBytes: number;
+  /** 0 when unknown. */
   totalDiskBytes: number;
-} {
-  let availableDiskBytes = 0;
-  let totalDiskBytes = 0;
+}
+
+export async function getDeviceDiskInfo(): Promise<DeviceDiskInfo> {
+  const availableDiskBytes = await readFreeDiskBytes({
+    readSettingsFreeBytes: getFreeDiskStorageAsync,
+    readStrictFreeBytes: () => Paths.availableDiskSpace,
+  });
+  return { availableDiskBytes, totalDiskBytes: readTotalDiskBytes() };
+}
+
+function readTotalDiskBytes(): number {
   try {
-    availableDiskBytes = Paths.availableDiskSpace;
-    totalDiskBytes = Paths.totalDiskSpace;
+    const total = Paths.totalDiskSpace;
+    return isKnownByteCount(total) ? total : 0;
   } catch {
-    // ignore
+    return 0;
   }
-  return { availableDiskBytes, totalDiskBytes };
 }
 
 export function getPearStoragePath(): string {

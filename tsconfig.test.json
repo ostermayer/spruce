@@ -43,6 +43,7 @@
     "src/engine/downloads/urlImportUtils.ts",
     "src/engine/downloads/transferPolicy.ts",
     "src/engine/downloads/downloadSlots.ts",
+    "src/engine/downloads/diskSpace.ts",
     "src/engine/playback/queueSelection.ts",
     "src/engine/playback/queueEdits.ts",
     "src/engine/playback/pendingPlays.ts",
@@ -197,6 +198,7 @@
     "src/engine/__tests__/daiTrackScanner.test.ts",
     "src/engine/__tests__/markedPlaces.test.ts",
     "src/engine/__tests__/secureImageUrl.test.ts",
-    "src/engine/__tests__/screenChrome.test.ts"
+    "src/engine/__tests__/screenChrome.test.ts",
+    "src/engine/__tests__/diskSpace.test.ts"
   ]
 }

@@ -3699,6 +3699,7 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
           DownloadTask: class {},
           Paths: { document: 'file:///tmp', cache: 'file:///tmp' },
         },
+        'expo-file-system/legacy': { getFreeDiskStorageAsync: async () => 0 },
         'expo-network': {
           getNetworkStateAsync: async () => ({ isConnected: true, isInternetReachable: true }),
           addNetworkStateListener: () => ({ remove: () => {} }),
