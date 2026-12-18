@@ -59,7 +59,16 @@ import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
 import { CachedAdTimestamps, selectCachedAdTimestamps, upsertAdTimestampsRow } from './adTimestampRows';
-import { DaiAlignmentRecord, selectDaiAlignmentRow, selectSettledDaiRows, upsertDaiAlignmentRow } from './daiAlignmentRows';
+import {
+  AnyDaiAlignmentRecord,
+  DaiAlignmentRecord,
+  DaiTrackAlignmentRecord,
+  selectAllSettledDaiRows,
+  selectDaiAlignmentRow,
+  selectDaiTrackAlignmentRow,
+  upsertDaiAlignmentRow,
+  upsertDaiTrackAlignmentRow,
+} from './daiAlignmentRows';
 import { archiveWalletTag, parseWalletTag, WalletTagged } from './walletTag';
 import { hasKeyCopyFile, keepConflictingKey, readKeyCopy, removeKeyCopy, writeKeyCopy } from './creditKeyFiles';
 import {
@@ -1301,9 +1310,18 @@ export const NotesStorage = {
     await runSerialized(async () => upsertDaiAlignmentRow(await getNotesDb(), record));
   },
 
-  /** Every aligned file's ad times, for the player's maps at launch. */
-  async loadSettledDaiAlignments(): Promise<DaiAlignmentRecord[]> {
-    return selectSettledDaiRows(await getNotesDb());
+  /** The v2 full-track DAI alignment of one downloaded file of an episode (ADR-051), or null. */
+  async loadDaiTrackAlignment(episodeKey: string, contentHash: string): Promise<DaiTrackAlignmentRecord | null> {
+    return selectDaiTrackAlignmentRow(await getNotesDb(), episodeKey, contentHash);
+  },
+
+  async saveDaiTrackAlignment(record: DaiTrackAlignmentRecord): Promise<void> {
+    await runSerialized(async () => upsertDaiTrackAlignmentRow(await getNotesDb(), record));
+  },
+
+  /** Every aligned file's ad times (v1 and v2), for the player's maps at launch. */
+  async loadSettledDaiAlignments(): Promise<AnyDaiAlignmentRecord[]> {
+    return selectAllSettledDaiRows(await getNotesDb());
   },
 
   async getCachedAdSegments(keys: {

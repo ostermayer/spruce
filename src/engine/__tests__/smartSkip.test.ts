@@ -4,6 +4,7 @@ import {
   doesEpisodeAdDurationMatch,
   EPISODE_AD_DURATION_TOLERANCE_SEC,
   findSmartSkipTarget,
+  resolveAlignedAdSegments,
   resolveEpisodeAdSegments,
   resolveFallbackEpisodeAdSegments,
   SmartSkipTranscriptCue,
@@ -448,5 +449,99 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
     assert.deepEqual(bounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3600]]);
     const unbounded = await lookupAdTimestampsApi({ episodeKey: SAMPLE_EPISODE_KEY, fetchImpl: answer() });
     assert.deepEqual(unbounded.adSegments.map((seg) => [seg.startSec, seg.endSec]), [[3520, 3550], [3590, 3700]]);
+  });
+
+  it('vetoes same-length auto-skip fallback and sponsor chapters when audio alignment marks a file divergent (F14)', () => {
+    const transcript: SmartSkipTranscriptCue[] = [
+      { startSec: 200, endSec: 212, text: 'This episode is brought to you by Acme Cloud.' },
+      { startSec: 212, endSec: 235, text: 'Use promo code SPRUCE for 20% off your first month.' },
+      { startSec: 246, endSec: 254, text: 'And now back to the show!' },
+    ];
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3600,
+      clampDurationSec: 3600,
+      cachedAdSegments: [{ startSec: 600, endSec: 660, sponsor: 'CachedCo', confidence: 0.95 }],
+      cachedDurationSec: 3600,
+      noteAdSegments: [{ startSec: 1200, endSec: 1260, sponsor: 'NoteCo', confidence: 0.94 }],
+      noteDurationSec: 3600,
+      chapters: [
+        { id: 'c1', startMs: 0, title: 'Intro' },
+        { id: 'c2', startMs: 2_000_000, title: 'Sponsor: ChapterCo' },
+        { id: 'c3', startMs: 2_060_000, title: 'Back' },
+      ],
+      divergent: true,
+    });
+    assert.deepEqual(resolved.autoSkip, [], 'divergent file never auto-skips on same-length match');
+    assert.deepEqual(
+      resolved.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [
+        [600, 660, 'ai'],
+        [1200, 1260, 'ai'],
+        [2000, 2060, 'chapter'],
+      ]
+    );
+
+    const transcriptOnly = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1800,
+      clampDurationSec: 1800,
+      noteDurationSec: 1800,
+      transcript,
+      divergent: true,
+    });
+    assert.deepEqual(transcriptOnly.autoSkip, [], 'divergent file never auto-skips transcript scan either');
+    assert.deepEqual(
+      transcriptOnly.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [[200, 246, 'transcript']]
+    );
+  });
+
+  it('suppresses feed chapters over verified v2 show runs, keeps >12 aligned breaks, and never merges across verified show (F14)', () => {
+    const adSegments = Array.from({ length: 15 }, (_, i) => ({
+      startSec: 100 + i * 200,
+      endSec: 130 + i * 200,
+      confidence: 0.95,
+      source: 'ai' as const,
+    }));
+    const verifiedShowRuns = [
+      { startSec: 0, endSec: 100 },
+      { startSec: 130, endSec: 300 },
+      { startSec: 330, endSec: 3600 },
+    ];
+    const resolved = resolveAlignedAdSegments({
+      adSegments,
+      verifiedShowRuns,
+      chapters: [
+        { id: 'c1', startMs: 0, title: 'Intro' },
+        // Falls inside verified show run [130..300] -> must be suppressed.
+        { id: 'c2', startMs: 180_000, title: 'Sponsor: StaleChapter' },
+        { id: 'c3', startMs: 240_000, title: 'Main' },
+        // Outside verified show runs (past 3600) -> still offered as button.
+        { id: 'c4', startMs: 3_620_000, title: 'Sponsor: PostRoll' },
+        { id: 'c5', startMs: 3_680_000, title: 'Outro' },
+      ],
+      durationSec: 3700,
+    });
+    assert.equal(resolved.autoSkip.length, 15, 'aligned breaks are not truncated at 12');
+    assert.deepEqual(
+      resolved.possible.map((seg) => [seg.startSec, seg.endSec, seg.source]),
+      [[3620, 3680, 'chapter']]
+    );
+
+    // Adjacent aligned segments separated by a 0.3 s verified show span are NOT merged across show.
+    const unmerged = resolveAlignedAdSegments({
+      adSegments: [
+        { startSec: 100, endSec: 130, confidence: 0.95, source: 'ai' },
+        { startSec: 130.3, endSec: 160, confidence: 0.95, source: 'ai' },
+      ],
+      verifiedShowRuns: [{ startSec: 130, endSec: 130.3 }],
+      durationSec: 500,
+    });
+    assert.deepEqual(
+      unmerged.autoSkip.map((s) => [s.startSec, s.endSec]),
+      [
+        [100, 130],
+        [130.3, 160],
+      ]
+    );
   });
 });

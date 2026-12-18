@@ -139,7 +139,7 @@ import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
 import { createDaiAlignStore } from './daiAlignStore';
-import { DaiAlignmentRecord, withAlignedRecords } from './daiAlignmentRows';
+import { AnyDaiAlignmentRecord, DaiShowRunSpan, withAlignedRecords } from './daiAlignmentRows';
 import type { DownloadContentHash } from '../playback/smartSkip';
 import { isArchivePlaybackEpisode } from './archivePlayback';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
@@ -1132,8 +1132,12 @@ export interface PineNotesStoreState {
    */
   alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
   alignedPossibleAdSegmentsByFile: Record<string, NoteAdSegment[]>;
-  /** Downloads (`alignedFileKey`) found to be another cut: no sampled-hash exact match answers for them. */
+  /** Downloads (`alignedFileKey`) found to be another cut: no sampled-hash exact match or same-length fallback auto-skip answers for them. */
   divergentFiles: Record<string, true>;
+  /** Verified continuous show runs from v2 full-track alignment (suppresses feed chapter buttons over verified show). */
+  alignedShowRunsByFile: Record<string, DaiShowRunSpan[]>;
+  /** Highest settled alignment version applied for each file key (1 or 2). */
+  alignedVersionByFile: Record<string, number>;
   /** `episodeId -> content hash` of its downloaded file, found again at each play and download. */
   episodeContentHashById: Record<string, DownloadContentHash>;
   /** O(1) cache of episode-level (`episodeKey`) Smart Skip fallback ad segments. */
@@ -1902,6 +1906,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     alignedAdSegmentsByFile: {},
     alignedPossibleAdSegmentsByFile: {},
     divergentFiles: {},
+    alignedShowRunsByFile: {},
+    alignedVersionByFile: {},
     episodeContentHashById: {},
     adSegmentsByKey: {},
     possibleAdSegmentsByKey: {},
@@ -1957,7 +1963,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             })),
             // Kept alignments of downloaded files, before the store counts as ready (no
             // alignment runs at launch): a play right after launch finds them.
-            NotesStorage.loadSettledDaiAlignments().catch(() => [] as DaiAlignmentRecord[]),
+            NotesStorage.loadSettledDaiAlignments().catch(() => [] as AnyDaiAlignmentRecord[]),
           ]);
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
           const archivedCache = itemsForWallet(storedArchive, wallet.creditKey);

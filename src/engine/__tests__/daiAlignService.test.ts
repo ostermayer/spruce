@@ -7,10 +7,16 @@ import { upsertAdTimestampsRow } from '../notes/adTimestampRows';
 import { createDaiAlignService, DAI_MAX_ATTEMPTS, DaiAlignServiceDeps, DaiLocalFile } from '../notes/daiAlignService';
 import {
   DAI_ALIGNMENT_ROWS_KEPT,
+  DAI_TRACK_ALIGN_VERSION,
   DaiAlignmentRecord,
+  DaiTrackAlignmentRecord,
+  selectAllSettledDaiRows,
   selectSettledDaiRows,
+  selectSettledDaiTrackRows,
   selectDaiAlignmentRow,
+  selectDaiTrackAlignmentRow,
   upsertDaiAlignmentRow,
+  upsertDaiTrackAlignmentRow,
   withAlignedRecords,
 } from '../notes/daiAlignmentRows';
 import { computeEpisodeKey, lookupAdTimestampsApi, NotesFetchLike } from '../notes/notesModel';
@@ -54,7 +60,30 @@ function record(overrides: Partial<DaiAlignmentRecord> = {}): DaiAlignmentRecord
   };
 }
 
-describe('Notes database: DAI alignments (schemas 10 and 11)', () => {
+function trackRecord(overrides: Partial<DaiTrackAlignmentRecord> = {}): DaiTrackAlignmentRecord {
+  return {
+    episodeKey: KEY,
+    contentHash: HASH,
+    trackSha256: '1'.repeat(64),
+    timelineDigest: '2'.repeat(64),
+    adLibrarySha256: '',
+    version: DAI_TRACK_ALIGN_VERSION,
+    tier: 'A',
+    status: 'aligned',
+    coverage: 0.97,
+    adSegments: [{ startSec: 12.3, endSec: 72.8, confidence: 0.94, source: 'ai', sponsor: 'SponsorCo' }],
+    possibleAdSegments: [{ startSec: 1800.4, endSec: 1862.1, confidence: 0.6, source: 'ai' }],
+    showRuns: [
+      { startSec: 72.8, endSec: 1800.4 },
+      { startSec: 1862.1, endSec: 3600 },
+    ],
+    attempts: 1,
+    updatedAt: 1_700_000_000_500,
+    ...overrides,
+  };
+}
+
+describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
   it('rebuilds a test build’s schema-10 table keyed by the sampled audio hash (review round 2, Astra F15)', async () => {
     const raw = new DatabaseSync(':memory:');
     const db = nodeNotesDatabase(raw);
@@ -67,7 +96,7 @@ describe('Notes database: DAI alignments (schemas 10 and 11)', () => {
       INSERT INTO dai_alignments (episode_key, audio_hash, anchors_id, version, status, updated_at) VALUES ('k', 'h', 'a', 1, 'aligned', 1);
       PRAGMA user_version = 10;`);
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 11);
+    assert.equal(await notesSchemaVersion(db), 12);
     await upsertDaiAlignmentRow(db, record());
     assert.deepEqual(await selectDaiAlignmentRow(db, KEY, HASH), record());
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM dai_alignments').get() as { n: number }).n, 1, 'the old rows are gone');
@@ -76,17 +105,18 @@ describe('Notes database: DAI alignments (schemas 10 and 11)', () => {
   it('a new database has the table; a schema-9 one gets it and keeps its rows', async () => {
     const fresh = new DatabaseSync(':memory:');
     await migrateNotesDatabase(nodeNotesDatabase(fresh));
-    assert.equal(NOTES_SCHEMA_VERSION, 11);
+    assert.equal(NOTES_SCHEMA_VERSION, 12);
     const tables = (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
     assert.ok(tables.includes('dai_alignments'));
+    assert.ok(tables.includes('dai_track_alignments'));
 
     const raw = new DatabaseSync(':memory:');
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     await upsertAdTimestampsRow(db, { key: KEY, type: 'episodeKey', adSegments: [{ startSec: 1, endSec: 30 }], possibleAdSegments: [], durationSec: 3600, updatedAt: 5 });
-    raw.exec('DROP TABLE dai_alignments; PRAGMA user_version = 9;');
+    raw.exec('DROP TABLE dai_alignments; DROP TABLE dai_track_alignments; PRAGMA user_version = 9;');
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 11);
+    assert.equal(await notesSchemaVersion(db), 12);
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM ad_timestamps_cache').get() as { n: number }).n, 1);
     await upsertDaiAlignmentRow(db, record());
     assert.ok(await selectDaiAlignmentRow(db, KEY, HASH));
@@ -125,6 +155,57 @@ describe('Notes database: DAI alignments (schemas 10 and 11)', () => {
     }
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM dai_alignments').get() as { n: number }).n, DAI_ALIGNMENT_ROWS_KEPT);
     assert.equal(await selectDaiAlignmentRow(db, KEY, HASH), null);
+  });
+
+  it('stores v2 dai_track_alignments apart from v1 rows and loads both for deterministic precedence (F13)', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+
+    const v1 = record();
+    const v2 = trackRecord();
+    await upsertDaiAlignmentRow(db, v1);
+    await upsertDaiTrackAlignmentRow(db, v2);
+    assert.deepEqual(await selectDaiAlignmentRow(db, KEY, HASH), v1, 'v1 row stays intact');
+    assert.deepEqual(await selectDaiTrackAlignmentRow(db, KEY, HASH), v2, 'v2 row round-trips with showRuns');
+
+    // A failed v2 run for another file does not erase v1 and is excluded from settled rows.
+    await upsertDaiAlignmentRow(db, record({ contentHash: HASH_2 }));
+    await upsertDaiTrackAlignmentRow(
+      db,
+      trackRecord({ contentHash: HASH_2, status: 'failed', reason: 'budget', adSegments: [], possibleAdSegments: [], showRuns: [] })
+    );
+    assert.equal((await selectSettledDaiTrackRows(db)).length, 1);
+
+    const allSettled = await selectAllSettledDaiRows(db);
+    const maps = withAlignedRecords(
+      { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} },
+      allSettled
+    );
+    const k1 = alignedFileKey(KEY, HASH);
+    const k2 = alignedFileKey(KEY, HASH_2);
+    assert.deepEqual(maps.alignedAdSegmentsByFile[k1], v2.adSegments, 'settled v2 supersedes v1');
+    assert.deepEqual(maps.alignedShowRunsByFile?.[k1], v2.showRuns);
+    assert.equal(maps.alignedVersionByFile?.[k1], DAI_TRACK_ALIGN_VERSION);
+    assert.deepEqual(maps.alignedAdSegmentsByFile[k2], v1.adSegments, 'failed v2 keeps working v1 row');
+    assert.equal(maps.alignedShowRunsByFile?.[k2], undefined);
+    assert.equal(maps.alignedVersionByFile?.[k2], DAI_ALIGN_VERSION);
+
+    // A late v1 verdict never downgrades a settled v2 verdict (aligned or divergent).
+    const afterLateV1 = withAlignedRecords(maps, [v1]);
+    assert.deepEqual(afterLateV1.alignedAdSegmentsByFile[k1], v2.adSegments);
+    assert.equal(afterLateV1.alignedVersionByFile?.[k1], DAI_TRACK_ALIGN_VERSION);
+
+    // A settled v2 divergent verdict supersedes v1 and clears showRuns; late v1 still cannot undo it.
+    const v2Div = withAlignedRecords(maps, [
+      trackRecord({ status: 'divergent', adSegments: [], possibleAdSegments: [], showRuns: [] }),
+    ]);
+    assert.equal(v2Div.divergentFiles[k1], true);
+    assert.equal(v2Div.alignedAdSegmentsByFile[k1], undefined);
+    assert.equal(v2Div.alignedShowRunsByFile?.[k1], undefined);
+    const afterLateV1OnDiv = withAlignedRecords(v2Div, [v1]);
+    assert.equal(afterLateV1OnDiv.divergentFiles[k1], true);
+    assert.equal(afterLateV1OnDiv.alignedAdSegmentsByFile[k1], undefined);
   });
 });
 
