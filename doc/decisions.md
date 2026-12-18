@@ -868,3 +868,17 @@ Date: 2026-12-17. Review rounds 1 and 2 of `feat/embedded-chapters` (Astra, Neon
 - Pictures are saved as `chapter-image:<sha256>.<ext>` (kept even when the write fails) and resolved in the cache where shown, only for an `id3:` chapter with a file source; feed pictures must be HTTP(S) URLs. A missing picture shows the episode artwork, and one more read of the same file per session restores it.
 
 **Consequences.** Streaming listeners see no ID3 chapters until they download the episode. Each download is read once per session when it first plays or shows. Pictures of deleted episodes stay in the cache until the OS clears it (roadmap).
+
+## ADR-051: Mark Unplayed gives back a place a Mark Played took, for the session only
+
+Date: 2026-12-18. Simulator walkthrough of main at ed4ea2c (B2).
+
+**Context.** A manual Mark Played of an episode the player does not hold saves its end as the position, so the row no longer knows the listener's place. 1.0.6 kept the place on Mark Unplayed only for the episode in the player. Dan: "marking the check box on this page shouldn't restart the episode just keep it unread."
+
+**Decision.**
+- A manual Mark Played (single, bulk, Mark Played & Play Next, swipe Delete) that changes an unplayed episode with a place remembers that place in memory (`MarkedPlaces`, `markedPlaces.ts`): the player's for the current episode, the saved one for any other. While the episode stays loaded the place follows the player's.
+- A later Mark Unplayed (single, toggle, bulk, Mark All) of a played episode the player does not hold gives the place back when the live path's near-end rules keep it (`restoredPlaceOnUnmark` over `keepOnUnmark`); otherwise the episode starts over. gPodder gets `new`, then `play` at the place.
+- The place is forgotten once used, at a new load of the episode, at a completion or threshold mark, at an Undo of its swipe Delete, when a sync or a restore changes the episode, and for an Archive copy restored in its place (`fromStart`).
+- No schema, backup or sync change: the place is never saved and never leaves the device.
+
+**Consequences.** A restart between the two taps starts the episode over (roadmap, known limitations). Saving the place in the episode row would survive a restart but needs a migration and a rule for synced peers, which a mis-tap undone in the same session does not justify.

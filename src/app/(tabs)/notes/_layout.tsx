@@ -1,6 +1,8 @@
 import React from 'react';
+import { Platform } from 'react-native';
 import { Stack } from 'expo-router';
 import { usePineStore } from '../../../store/usePineStore';
+import { screenStatusBarOptions } from '../../../theme/screenStatusBar';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../../theme/theme';
 
 export const unstable_settings = {
@@ -30,6 +32,8 @@ export default function NotesTabStackLayout() {
         contentStyle: {
           backgroundColor: theme.colors.groupedBackground,
         },
+        // Its own screens ask too, as the root stack's do (iOS only).
+        ...screenStatusBarOptions(Platform.OS, theme.isDark),
       }}
     >
       <Stack.Screen name="index" options={{ title: 'Notes' }} />

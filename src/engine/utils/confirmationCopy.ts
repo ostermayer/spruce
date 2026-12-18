@@ -64,7 +64,9 @@ export function markEpisodesConfirmation(count: number, played: boolean): Confir
       }
     : {
         title: `Mark ${episodes} unplayed?`,
-        message: "Episodes start over. The one you're listening to keeps its place unless it's nearly finished.",
+        // Mark Unplayed gives back the places a Mark Played took since Spruce opened (`markedPlaces.ts`).
+        message:
+          "The one you're listening to, and episodes you marked played since opening Spruce, keep their place unless nearly finished. Others start over.",
         confirmLabel: 'Mark Unplayed',
         destructive: false,
       };

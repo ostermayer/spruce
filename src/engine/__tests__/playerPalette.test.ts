@@ -168,14 +168,17 @@ describe('playerPalette: full player follows the active app theme', () => {
     assert.doesNotMatch(playerSrc, /\bDC\./);
     assert.doesNotMatch(playerSrc, /<StatusBar\s+style="light"\s*\/>/);
     assert.doesNotMatch(playerSrc, /getAccentTintOption\(settings\.accentTint\)\.dark/);
-    // Player modal statusBarStyle is scoped strictly to iOS so Android react-native-screens never
-    // latches didSetStatusBarAppearance and leaks light status bar icons onto non-player screens.
+    // Every root screen, the player included, takes its iOS statusBarStyle from the shared
+    // screenOptions (`screenStatusBarOptions`, iOS only so Android react-native-screens never
+    // latches didSetStatusBarAppearance); the player screen sets none of its own.
     const playerScreenMatch = layoutSrc.match(/<Stack\.Screen[\s\S]{0,60}name="player"[\s\S]*?\/>/);
     assert.ok(playerScreenMatch, 'found player Stack.Screen in _layout.tsx');
+    assert.doesNotMatch(playerScreenMatch[0], /statusBarStyle:/);
     assert.match(
-      playerScreenMatch[0],
-      /Platform\.OS === 'ios'[\s\S]{0,80}statusBarStyle:\s*theme\.isDark\s*\?\s*'light'\s*:\s*'dark'/
+      layoutSrc,
+      /const headerOpts = \{[\s\S]{0,400}\.\.\.screenStatusBarOptions\(Platform\.OS, theme\.isDark\),\n {2}\};/
     );
+    assert.match(layoutSrc, /<Stack screenOptions=\{headerOpts\}/);
     // Black artwork viewer always requests light status bar icons while open (expo-status-bar on
     // Android, plus iOS fullScreenModal navigation option because transparent Modal defers to it).
     assert.match(artworkModalSrc, /\{visible \? <StatusBar style="light" \/> : null\}/);

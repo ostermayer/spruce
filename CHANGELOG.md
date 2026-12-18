@@ -23,7 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Mark Unplayed keeps your place**: marking the episode you are listening to as unplayed no longer restarts it, unless you were already near its end.
+- **Mark Unplayed keeps your place**: marking the episode you are listening to as unplayed no longer restarts it, unless you were already near its end. The same goes for any episode you marked played by mistake: tap the check box again before you close Spruce, and the episode keeps its place instead of starting over.
+- **Status bar on light themes**: with a light Spruce theme on a phone set to dark mode (or a dark theme on a light phone), the time and battery at the top of the screen were hard to read on every screen except the player. They now follow your Spruce theme everywhere.
+- **Artwork for Relay FM shows**: Upgrade and other Relay FM shows showed a letter in place of their artwork, and so did other shows whose feeds link pictures without a secure address. Spruce now loads those pictures securely, also for shows you already follow.
+- **Chapter tab on the episode page**: the tab now reads "Chapters (13)" in full instead of "Chapters…", also with larger text sizes.
+- **Switches on light themes**: switches that are off, such as "This show only" in the speed settings, were nearly invisible with a light Spruce theme on a phone set to dark mode. They now show clearly on every theme.
 - **Video on first open**: When you tap Play or Resume on a public episode in Spruce, Spruce now checks quietly for its video right away (after playback starts, never from CarPlay, lock-screen controls, or auto-advance), so opening the player usually starts on the Video tab without ever switching tabs while you read.
 - **Adding a podcast from search**: One tap on a search result or its Add button now works even with the keyboard open, and opening a show preview or subscribed show dismisses the keyboard.
 - **Playback speeds in Help & Feedback**: Help now shows the ranges for audio (0.5x–2x) and feed video (0.5x–3x), noting that YouTube uses its own speed control.

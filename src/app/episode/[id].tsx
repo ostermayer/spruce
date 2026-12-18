@@ -969,6 +969,7 @@ export default function EpisodeDetailScreen() {
           value={section}
           onChange={setSection}
           theme={theme}
+          sizeToLabels
           options={[
             { value: 'notes', label: 'Notes' },
             { value: 'chapters', label: `Chapters (${episode.chapters.length})` },
