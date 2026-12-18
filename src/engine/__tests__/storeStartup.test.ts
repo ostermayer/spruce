@@ -798,6 +798,17 @@ describe('A refused archive play says why, and only for the newest play', () => 
     return { ...runtime, state, report, saved };
   }
 
+  it('Mark Unplayed resets a live Archive stream with a held end', async () => {
+    const { player, state, saved, calls } = await heldStreamAt(520_000, []);
+    const id = (state().playback as { currentEpisodeId: string }).currentEpisodeId;
+    player.getActiveEpisodeId = () => id;
+    player.getGeneration = () => 1;
+    player.seekToMs = async (ms: number) => { calls.push('seek ' + ms); return true; };
+    await (state().setEpisodePlayed as (id: string, played: boolean) => Promise<void>)(id, false);
+    assert.equal(saved(), 0);
+    assert.equal(calls.at(-1), 'seek 0');
+  });
+
   it("keeps a played stream's held end through a failed load and a later switch", async () => {
     const { notes, player, state, saved } = await heldStreamAt(520_000, ['broken', 'next']);
     (state().pausePlayback as () => void)();
@@ -1018,6 +1029,35 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
   }
 
   describe('Mark Unplayed on the current episode', () => {
+    it('bulk resets a pending start above threshold even when the row is still at zero', async () => {
+      const r = recordingRuntime();
+      r.store.setState({ episodes: [episodeFixture('A')] });
+      r.database.upsertEpisodesBatch = async () => {};
+      r.player.loadAndPlay = async () => loadedAt(1);
+      await r.playEpisode('A', { startPositionMs: HOUR - 60_000 });
+      r.player.getGeneration = () => 1;
+      r.player.getActiveEpisodeId = () => 'A';
+      r.player.seekToMs = async (ms: number) => { r.calls.push('seek ' + ms); return true; };
+      assert.equal(r.saved('A')?.positionMs, 0);
+      await r.action<[string[], boolean]>('batchMarkEpisodesPlayed')(['A'], false);
+      assert.ok(r.calls.includes('seek 0'));
+    });
+
+    it('landing at the saved point on a shorter copy is not new listening', async () => {
+      const r = recordingRuntime();
+      r.store.setState({ episodes: [episodeFixture('A', { durationMs: 110_000, positionMs: 96_000 })] });
+      r.player.loadAndPlay = async () => loadedAt(1);
+      await r.playEpisode('A');
+      const tick = (at: number, isPlaying = true) =>
+        r.player.onStatusCallback?.(statusOf('A', at, { durationMs: 100_000, isPlaying }));
+      tick(96_100, false);
+      tick(95_950);
+      tick(96_000);
+      assert.equal(r.saved('A')?.isPlayed, false);
+      tick(96_500);
+      assert.equal(r.saved('A')?.isPlayed, true);
+    });
+
     for (const [kind, at, length, kept] of [
       ['single', 600_000, 4_000_000, true],
       ['single', 3_420_000, HOUR, false], // exactly 95%
@@ -1027,11 +1067,20 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       ['all', 600_000, HOUR, true],
       ['batch', 3_420_000, HOUR, false],
       ['cold', 600_000, HOUR, false],
+      ['outro', 3_200_000, HOUR, false],
+      ['finished', 600_000, HOUR, false],
+      ['margin', 3_419_800, HOUR, false],
+      ['sync', 3_059_800, HOUR, false],
     ] as const) {
       it(`${kind} at ${at} of ${length}`, async () => {
         const r = recordingRuntime();
         const ep = episodeFixture('A', { durationMs: length ? HOUR : 0 });
-        r.store.setState({ episodes: [ep], podcasts: [podcastFixture('show')] });
+        const settings = r.state().settings as { gpodder: object };
+        r.store.setState({ episodes: [ep], podcasts: [podcastFixture('show')], settings: {
+          ...settings, defaultSkipOutroSeconds: kind === 'outro' ? 450 : 0,
+          gpodder: { ...settings.gpodder, enabled: kind === 'sync' || kind === 'batch' || kind === 'single' },
+        } });
+        r.database.enqueueSyncAction = async () => {};
         let written: unknown[] = [];
         r.database.updateEpisodePlaybackPosition = async (...args: unknown[]) => { written = args.slice(1, 4); };
         r.database.upsertEpisodesBatch = async ([row]: typeof ep[]) => {
@@ -1044,10 +1093,13 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
           await r.playEpisode('A');
           r.player.getGeneration = () => 1;
           r.player.getActiveEpisodeId = () => 'A';
-          r.player.onStatusCallback?.(statusOf('A', at, { durationMs: length }));
+          // Pause inside the outro so a completion hold cannot mask the window check.
+          r.player.onStatusCallback?.(statusOf('A', at, { durationMs: length, isPlaying: kind !== 'outro' }));
         }
         const mark = r.action<[string, boolean]>('setEpisodePlayed');
-        await mark('A', true);
+        if (kind === 'finished') {
+          await r.action<[string, boolean, object]>('setEpisodePlayed')('A', true, { trigger: 'finished' });
+        } else await mark('A', true);
         const before = r.state().playback;
         r.calls.length = 0;
         r.player.seekToMs = async (ms: number) => { r.calls.push('seek ' + ms); return true; };
@@ -1058,6 +1110,14 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
         if (kept) assert.equal(r.state().playback, before);
         assert.deepEqual(written, [kept ? at : 0, length, false]);
         assert.deepEqual([r.saved('A')?.positionMs, r.saved('A')?.durationMs, r.saved('A')?.isPlayed], written);
+        const outbox = () => r.state().syncActions as { action: string; position?: number }[];
+        if (kept && (kind === 'batch' || kind === 'single')) {
+          assert.deepEqual(outbox().slice(-2).map(a => [a.action, a.position]), [['new', undefined], ['play', 600]]);
+        }
+        if (kind === 'sync') {
+          await r.action<[]>('togglePlayPause')();
+          assert.equal(outbox().at(-1)?.position, 0);
+        }
       });
     }
   });
@@ -2687,7 +2747,7 @@ describe('Inline YouTube review F4: the podcast\'s live place follows the video'
 });
 
 describe('Inline YouTube final check: stopping the video keeps its place for the podcast (Neon F6, Carbon F5)', () => {
-  async function checkVideoPlace(unmark: boolean) {
+  async function checkVideoPlace(unmark: boolean | 'bulk' | 'unchanged') {
     const [, storeModule, playerModule, downloadsModule, inlineModule] = loadInOrder([
       NOTES,
       STORE,
@@ -2729,8 +2789,28 @@ describe('Inline YouTube final check: stopping the video keeps its place for the
     session.handle({ type: 'time', time: 600, state: 1, vid: 'dQw4w9WgXcQ' });
     session.handle({ type: 'time', time: 1500, state: 1, vid: 'dQw4w9WgXcQ' });
     seeks.length = 0;
-    if (unmark) await (state().setEpisodePlayed as (id: string, played: boolean) => Promise<void>)('A', false);
+    let land!: (ok: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { land = resolve; });
+    player.seekToMs = (ms: number) => { seeks.push(ms); return pending; };
+    if (typeof unmark === 'string') {
+      const before = state().episodes;
+      if (unmark === 'bulk') store.setState({ episodes: [{ ...(before as object[])[0], isPlayed: true }] });
+      await (state().batchMarkEpisodesPlayed as (ids: string[], played: boolean) => Promise<void>)(['A'], false);
+      if (unmark === 'unchanged') {
+        assert.equal(state().episodes, before);
+        assert.ok((inlineModule.currentInlineTransport as () => unknown)());
+        assert.deepEqual(seeks, []);
+        return;
+      }
+    } else if (unmark) await (state().setEpisodePlayed as (id: string, played: boolean) => Promise<void>)('A', false);
     else (state().stopInlineVideoHere as () => void)();
+    if (unmark) {
+      player.onStatusCallback?.({ episodeId: 'A', generation: 1, isLoaded: true, isPlaying: false,
+        positionMs: 3_500_000, durationMs: 3_600_000, mediaType: 'audio' });
+      assert.equal((state().episodes as { isPlayed: boolean }[])[0].isPlayed, false);
+      assert.equal((state().playback as { positionMs: number }).positionMs, 1_500_000);
+    }
+    land(true);
     await flush();
     const episodes = state().episodes as { id: string; positionMs: number }[];
     assert.equal((inlineModule.currentInlineTransport as () => unknown)(), null);
@@ -2740,6 +2820,8 @@ describe('Inline YouTube final check: stopping the video keeps its place for the
 
   it("commits the video's place and moves the paused podcast there", () => checkVideoPlace(false));
   it('Mark Unplayed hands back inline video and keeps the mapped point', () => checkVideoPlace(true));
+  it('bulk unmark ignores stale native time during handback', () => checkVideoPlace('bulk'));
+  it('bulk unmark leaves an unplayed inline episode alone', () => checkVideoPlace('unchanged'));
 
   it('a stale variant tap cannot load behind YouTube, and a fresh episode stops it before loading', async () => {
     const [, storeModule, playerModule, downloads, transport] = loadInOrder([

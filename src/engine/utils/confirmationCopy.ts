@@ -4,7 +4,7 @@
  */
 
 import { Episode } from '../../models/types';
-import { needsPlayedStateChange } from '../library/libraryEdits';
+import { LiveUnmark, needsPlayedStateChange } from '../library/libraryEdits';
 import { formatTimeMs } from './formatters';
 
 export interface ConfirmationCopy {
@@ -46,9 +46,10 @@ function countLabel(count: number, singular: string, plural = `${singular}s`): s
 export function countEpisodesToMark<T extends Pick<Episode, 'isPlayed' | 'positionMs'>>(
   episodes: readonly T[],
   played: boolean,
-  isBacklog: (episode: T) => boolean = () => false
+  isBacklog: (episode: T) => boolean = () => false,
+  live?: LiveUnmark
 ): number {
-  return episodes.filter((ep) => needsPlayedStateChange(ep, played, isBacklog(ep))).length;
+  return episodes.filter((ep) => needsPlayedStateChange(ep, played, isBacklog(ep), live)).length;
 }
 
 export function markEpisodesConfirmation(count: number, played: boolean): ConfirmationCopy {
@@ -63,7 +64,7 @@ export function markEpisodesConfirmation(count: number, played: boolean): Confir
       }
     : {
         title: `Mark ${episodes} unplayed?`,
-        message: 'Episodes start over, except the one you’re listening to if it hasn’t reached the played threshold.',
+        message: "Episodes start over. The one you're listening to keeps its place unless it's nearly finished.",
         confirmLabel: 'Mark Unplayed',
         destructive: false,
       };

@@ -503,7 +503,7 @@ export function buildGPodderStateAction(params: {
   };
 }
 
-/** One state action per changed episode for bulk mark played / unplayed. */
+/** A kept point follows new, so a pull (including our own echo) sees the position last. */
 export function buildPlayedStateActions(
   changed: Episode[],
   podcastById: Map<string, Podcast>,
@@ -527,6 +527,12 @@ export function buildPlayedStateActions(
         totalSec,
       })
     );
+    if (!played && episode.positionMs > 0) {
+      actions.push(buildGPodderStateAction({
+        podcast, episode, action: 'play', id: `sync_play_${episode.id}`, nowMs, startedSec: 0,
+        positionSec: Math.round(episode.positionMs / MS_PER_SECOND), totalSec,
+      }));
+    }
   }
   return actions;
 }

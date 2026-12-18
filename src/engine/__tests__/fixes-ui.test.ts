@@ -605,12 +605,20 @@ describe('X07 Newest only: a new subscription counts only its newest episode as 
   it('counts back-catalogue episodes in the Mark Unplayed confirmation', () => {
     const isBacklog = (ep: Episode) => isBacklogEpisode(ep, index);
     assert.equal(countEpisodesToMark(library, false), 0);
-    const kept = { id: older.id, positionMs: 1200, durationMs: 90_000 };
-    const edit = applyBulkPlayedState(library, () => true, false, SUBSCRIBED_AT + DAY_MS, isBacklog, kept);
-    assert.equal(countEpisodesToMark(library, false, isBacklog), edit.changed.length);
+    const kept = { positionMs: 1200, durationMs: 90_000 };
+    const live = { id: older.id, positionMs: kept.positionMs, kept };
+    const edit = applyBulkPlayedState(library, () => true, false, SUBSCRIBED_AT + DAY_MS, isBacklog, live);
+    assert.equal(countEpisodesToMark(library, false, isBacklog, live), edit.changed.length);
     assert.equal(edit.changed.length, 2);
     assert.equal(edit.changed.find(ep => ep.id === older.id)?.positionMs, kept.positionMs);
     assert.equal(countEpisodesToMark(library, true, isBacklog), 4);
+    for (const [row, point, expected] of [
+      [{ ...newest, positionMs: 1000 }, { ...live, id: newest.id }, 0],
+      [newest, { id: newest.id, positionMs: 89_000 }, 1],
+    ] as const) {
+      assert.equal(countEpisodesToMark([row], false, isBacklog, point), expected);
+      assert.equal(applyBulkPlayedState([row], () => true, false, 1, isBacklog, point).changed.length, expected);
+    }
   });
 });
 

@@ -1418,6 +1418,16 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     assert.equal(played[0].position, 3600);
   });
 
+  it('Mark Unplayed survives a same-device echo and the lowest peer threshold', () => {
+    const ep = makeEpisode({ positionMs: 3_059_000, updatedAt: T0 - 10 });
+    const actions = buildPlayedStateActions([ep], new Map([['pod_1', makePodcast()]]), false, T0);
+    const echo = actions.map(a => toGPodderPayload(a, 'this-device'));
+    for (const markPlayedThresholdPercent of [85, 90, 95, 98, 100]) {
+      const { changed } = applyRemoteActions([ep], echo, { ...actionCtx, markPlayedThresholdPercent });
+      assert.deepEqual(changed.map(e => [e.positionMs, e.isPlayed]), [[ep.positionMs, false]]);
+    }
+  });
+
   it('E15: the payload carries play-only fields only for play', () => {
     const action: SyncEpisodeAction = {
       id: 'x',

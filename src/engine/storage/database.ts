@@ -1060,7 +1060,7 @@ export const PineDatabase = {
       position: number | null;
       total: number | null;
       synced: number;
-    }>('SELECT * FROM sync_actions WHERE synced = 0 ORDER BY timestamp ASC');
+    }>('SELECT * FROM sync_actions WHERE synced = 0 ORDER BY timestamp ASC, rowid ASC');
 
     const syncActions: SyncEpisodeAction[] = syncRows.map((r) => ({
       id: r.id,

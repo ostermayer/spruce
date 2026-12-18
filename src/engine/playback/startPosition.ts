@@ -142,12 +142,24 @@ export function reachesPlayedThreshold(positionMs: number, durationMs: number, p
 export function keepOnUnmark(
   live: Pick<Episode, 'positionMs' | 'durationMs'> | undefined,
   knownDurationMs: number,
-  percent: number
+  percent: number,
+  { skipOutroSeconds = 0, endHeld = false, advanceMs = 0, gpodder = false } = {}
 ) {
-  if (!live) return undefined;
-  const durationMs = live.durationMs > 0 ? live.durationMs : knownDurationMs;
-  if (reachesPlayedThreshold(live.positionMs, durationMs, percent)) return undefined;
-  return flushedProgress(live.positionMs, durationMs);
+  if (!live || endHeld) return undefined;
+  const save = flushedProgress(live.positionMs, live.durationMs > 0 ? live.durationMs : knownDurationMs);
+  const { durationMs } = save;
+  if (!durationMs) return save;
+  // Allow one playing status interval, but save the actual point.
+  const positionMs = save.positionMs + advanceMs;
+  if (reachesPlayedThreshold(positionMs, durationMs, percent) ||
+      durationMs - positionMs <= FINISHED_TAIL_MS ||
+      reachesSkipOutro({ positionMs, durationMs, skipOutroSeconds })) return undefined;
+  // gPodder peers infer played from whole seconds, even on short items. The lowest
+  // threshold offered by Settings is 85%. A peer can choose it independently.
+  if (gpodder && Math.round(positionMs / 1000) / Math.round(durationMs / 1000) >= Math.min(85, percent) / 100) {
+    return undefined;
+  }
+  return save;
 }
 
 export interface StartPosition {
