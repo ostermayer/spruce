@@ -42,6 +42,15 @@ export interface ScanTrackAnchorParams {
   deadlineMs: number;
 }
 
+export interface VetoTrackGapParams {
+  handleId: string;
+  jobId: string;
+  gapPhasesBase64: string[];
+  gapQuietBase64: string[];
+  gapWordCount: number;
+  deadlineMs: number;
+}
+
 interface SpruceAudioAlignNativeModule {
   fingerprintWindow(
     fileUri: string,
@@ -54,6 +63,7 @@ interface SpruceAudioAlignNativeModule {
   loadTrackReference?(options: LoadTrackReferenceParams): Promise<string>;
   releaseTrackReference?(handleId: string): void;
   scanTrackAnchor?(options: ScanTrackAnchorParams): Promise<unknown>;
+  vetoTrackGap?(options: VetoTrackGapParams): Promise<unknown>;
   fileContentHash(fileUri: string): Promise<string>;
   cancelJob?(jobId: string): void;
   cancelAll(): void;
@@ -82,6 +92,11 @@ export function isNativeAnchorScanAvailable(): boolean {
     typeof nativeModule.releaseTrackReference === 'function' &&
     typeof nativeModule.scanTrackAnchor === 'function'
   );
+}
+
+/** True when this native build includes the native 31-word pigeonhole interior show veto. */
+export function isNativeGapVetoAvailable(): boolean {
+  return isNativeAnchorScanAvailable() && typeof nativeModule?.vetoTrackGap === 'function';
 }
 
 function toWindow(raw: unknown): FingerprintWindow {
@@ -171,6 +186,21 @@ export async function scanTrackAnchor(params: ScanTrackAnchorParams): Promise<Na
     deadlineMs: Math.max(0, Math.round(params.deadlineMs)),
   });
   return toScanHit(raw);
+}
+
+/** Runs an exact 31-word pigeonhole interior show veto over a candidate gap on a background thread. */
+export async function vetoTrackGap(params: VetoTrackGapParams): Promise<boolean> {
+  if (!nativeModule?.vetoTrackGap) throw new Error('The native gap veto scanner is not in this build.');
+  const raw = await nativeModule.vetoTrackGap({
+    handleId: params.handleId,
+    jobId: params.jobId,
+    gapPhasesBase64: params.gapPhasesBase64,
+    gapQuietBase64: params.gapQuietBase64,
+    gapWordCount: Math.round(params.gapWordCount),
+    deadlineMs: Math.max(0, Math.round(params.deadlineMs)),
+  });
+  if (typeof raw !== 'boolean') throw new Error('The native gap veto scanner returned an unexpected result.');
+  return raw;
 }
 
 /**

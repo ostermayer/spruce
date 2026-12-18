@@ -45,8 +45,15 @@ export interface TrackAnchorScanHit {
   errors: number;
 }
 
+export interface TrackGapVetoRequest {
+  gapPhases: readonly Uint16Array[];
+  gapQuiet: readonly Uint8Array[];
+  deadlineMs: number;
+}
+
 export interface TrackAnchorScanner {
   scan(req: TrackAnchorScanRequest): Promise<TrackAnchorScanHit | null>;
+  vetoGap?(req: TrackGapVetoRequest): Promise<boolean>;
   release(): void;
 }
 
@@ -88,6 +95,7 @@ const DURATION_EPSILON_SEC = 0.05;
 const PAD_HOPS = 5;
 const EPSILON = 1e-6;
 const ACTIVE_SHARE = 0.6;
+const MIN_REF_DISTINCT = 32;
 
 function validSpans(spans: readonly Span[], duration: number) {
   return Array.isArray(spans) && spans.every(({ startSec, endSec }, i) =>
@@ -156,7 +164,11 @@ function checkWindow(w: DecodedWindow, at: number, count: number, duration: numb
     throw new DaiAlignStop('decode');
   }
   const actualAt = Math.max(0, Math.round(w.startSec / H));
-  const needed = Math.min(count, Math.floor(w.fileDurationSec / H) - actualAt - PAD_HOPS);
+  // Fixed-end decoders whose start drifts late lose up to `actualAt - at` leading words on the
+  // initial unpadded read; allow `tile()` to catch the drift and run its padded retry (Round 2, Astra F12).
+  const lateWords = Math.max(0, actualAt - at);
+  const minCount = Math.max(0, count - lateWords);
+  const needed = Math.min(minCount, Math.floor(w.fileDurationSec / H) - actualAt - PAD_HOPS);
   for (const [p, phase] of w.phases.entries()) {
     const mask = w.quiet[p];
     if (phase.length < needed || !(mask instanceof Uint8Array) || mask.length !== phase.length) {
@@ -188,16 +200,16 @@ async function timedDecode(input: TrackInput, start: number, length: number, ms:
   }
 }
 
-/** Precomputes which reference anchor starts are non-ad and >= 60% active (O(N), once per run). */
+/**
+ * Precomputes which reference anchor starts are non-ad, >= 60% active, and hold >= 32 distinct
+ * active words (O(N), once per run). Pre-filtering distinctness here eliminates periodic-waveform
+ * blowups in both TS and native interior veto scans (Round 2, Astra F14).
+ */
 export function buildRefEligible(ref: ReferenceTrack): Uint8Array {
   const n = ref.words.length;
   const maxStart = n - DAI_ANCHOR_WORDS;
   const out = new Uint8Array(n);
   if (maxStart < 0) return out;
-  const prefix = new Int32Array(n + 1);
-  for (let i = 0; i < n; i += 1) {
-    prefix[i + 1] = prefix[i] + (ref.active[i] === 1 && !ref.quiet[i] ? 1 : 0);
-  }
   const blocked = new Uint8Array(n);
   for (const span of [...ref.ads, ...ref.possibleAds]) {
     const first = Math.max(0, Math.floor(span.startSec / H) - DAI_ANCHOR_WORDS + 1);
@@ -205,8 +217,28 @@ export function buildRefEligible(ref: ReferenceTrack): Uint8Array {
     if (first <= last) blocked.fill(1, first, last + 1);
   }
   const minActive = ACTIVE_SHARE * DAI_ANCHOR_WORDS;
-  for (let r = 0; r <= maxStart; r += 1) {
-    if (!blocked[r] && prefix[r + DAI_ANCHOR_WORDS] - prefix[r] >= minActive) out[r] = 1;
+  const counts = new Int32Array(65536);
+  let activeInWin = 0;
+  let distinct = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (ref.active[i] === 1 && !ref.quiet[i]) {
+      activeInWin += 1;
+      const w = ref.words[i];
+      if (counts[w] === 0) distinct += 1;
+      counts[w] += 1;
+    }
+    const r = i - DAI_ANCHOR_WORDS + 1;
+    if (r >= 0) {
+      if (!blocked[r] && activeInWin >= minActive && distinct >= MIN_REF_DISTINCT) {
+        out[r] = 1;
+      }
+      if (ref.active[r] === 1 && !ref.quiet[r]) {
+        activeInWin -= 1;
+        const wOut = ref.words[r];
+        counts[wOut] -= 1;
+        if (counts[wOut] === 0) distinct -= 1;
+      }
+    }
   }
   return out;
 }
@@ -220,6 +252,8 @@ export class TrackReader {
   private nextTileId = 1;
   private driftLead = 0;
   private driftTrail = 0;
+  /** First readable word index at `t = 0` when decoder priming shifts the initial buffer slightly > 0 (Neon F5). */
+  firstReadyWord = 0;
   fileSec = 0;
   decodedSec = 0;
   // Sparse positions stay on one grid. A missing word must never look like digital silence.
@@ -279,8 +313,11 @@ export class TrackReader {
     checkWindow(w, reqAt, reqCount, this.fileSec);
     if (!this.fileSec) this.allocate(w.fileDurationSec);
     const actualAt = Math.max(0, Math.min(this.ready.length, Math.round(w.startSec / H)));
+    if (reqAt === 0 && actualAt > 0 && actualAt <= DRIFT_LEAD_WORDS) {
+      this.firstReadyWord = Math.max(this.firstReadyWord, actualAt);
+    }
     const avail = Math.min(w.phases[0].length, w.phases[1].length);
-    const take = Math.min(this.ready.length - actualAt, reqCount, avail);
+    const take = Math.min(this.ready.length - actualAt, avail);
     if (take <= 0) return { actualAt, take: 0 };
     const id = this.nextTileId++;
     for (const [p, phase] of w.phases.entries()) {
@@ -296,13 +333,17 @@ export class TrackReader {
   /**
    * Decodes a fresh contiguous tile covering `[at, at + n)`. Adapts lead/trail padding if the
    * native decoder exhibits start-time seek drift (`|w.startSec - at * H| <= 0.5 s`) and retries
-   * once with full drift padding when the first drifted call leaves an uncovered edge (Carbon F1 / Neon F5).
+   * once with full drift padding when the first drifted call leaves an uncovered edge (Carbon F1 /
+   * Neon F5 / Carbon F2). Allows trailing drift headroom past `ready.length - reqAt` at EOF so
+   * negative seek drift still fills `ready` to the end of the file.
    */
   private async tile(at: number, n: number) {
     const lead = at > 0 ? Math.min(at, this.driftLead) : 0;
     const trail = this.fileSec > 0 ? this.driftTrail : 0;
     const reqAt = at - lead;
-    const maxWords = this.fileSec > 0 ? Math.max(0, this.ready.length - reqAt) : n + lead + trail;
+    const maxWords = this.fileSec > 0
+      ? Math.max(0, this.ready.length - reqAt + trail)
+      : n + lead + trail;
     const reqCount = Math.min(maxWords, n + lead + trail);
     if (reqCount <= 0) return;
     const { actualAt, take } = await this.tileOnce(reqAt, reqCount);
@@ -318,7 +359,8 @@ export class TrackReader {
     if (missingStart || missingEnd) {
       const retryLead = at > 0 ? Math.min(at, Math.max(this.driftLead, DRIFT_LEAD_WORDS)) : 0;
       const retryAt = at - retryLead;
-      const retryCount = Math.min(this.ready.length - retryAt, n + retryLead + DRIFT_LEAD_WORDS);
+      const retryMaxWords = Math.max(0, this.ready.length - retryAt + DRIFT_LEAD_WORDS);
+      const retryCount = Math.min(retryMaxWords, n + retryLead + DRIFT_LEAD_WORDS);
       if (retryCount > 0) await this.tileOnce(retryAt, retryCount);
     }
   }
@@ -372,6 +414,34 @@ export class TrackReader {
       const hit = await Promise.race([work, expired]);
       this.checkpoint();
       return hit;
+    } catch (error) {
+      if (error instanceof DaiAlignStop) throw error;
+      const code = (error as { code?: string })?.code;
+      if (code === 'ERR_AUDIO_WINDOW_TIMEOUT') throw new DaiAlignStop('timeout');
+      if (code === 'ERR_AUDIO_WINDOW_CANCELLED') throw new DaiAlignStop('cancelled');
+      throw new DaiAlignStop('decode');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Dispatches a whole-gap 31-word pigeonhole interior show veto to the loaded native handle (Round 2, Astra F14 / Neon F2 / GLM F2 / DeepSeek F3). */
+  async vetoGapNative(gapPhases: readonly Uint16Array[], gapQuiet: readonly Uint8Array[]): Promise<boolean | null> {
+    if (!this.scanner?.vetoGap) return null;
+    const ms = this.checkpoint();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const work = this.scanner.vetoGap({ gapPhases, gapQuiet, deadlineMs: ms });
+    work.catch(() => {});
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        this.input.abandon?.();
+        reject(new DaiAlignStop('timeout'));
+      }, ms + ABANDON_AFTER_MS);
+    });
+    try {
+      const matched = await Promise.race([work, expired]);
+      this.checkpoint();
+      return matched;
     } catch (error) {
       if (error instanceof DaiAlignStop) throw error;
       const code = (error as { code?: string })?.code;

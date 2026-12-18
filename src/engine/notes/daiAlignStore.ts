@@ -18,10 +18,12 @@ import {
   fingerprintWindow,
   isAudioAlignAvailable,
   isNativeAnchorScanAvailable,
+  isNativeGapVetoAvailable,
   loadTrackReference,
   releaseDecoder,
   releaseTrackReference,
   scanTrackAnchor,
+  vetoTrackGap,
 } from '../../../modules/spruce-audio-align';
 import { usePineStore } from '../../store/usePineStore';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
@@ -247,6 +249,19 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
             hintR: req.hintR,
             deadlineMs: req.deadlineMs,
           }),
+        ...(isNativeGapVetoAvailable()
+          ? {
+              vetoGap: (req) =>
+                vetoTrackGap({
+                  handleId,
+                  jobId,
+                  gapPhasesBase64: req.gapPhases.map(encodeFrames),
+                  gapQuietBase64: req.gapQuiet.map(encodeQuietMask),
+                  gapWordCount: req.gapPhases[0]?.length ?? 0,
+                  deadlineMs: req.deadlineMs,
+                }),
+            }
+          : {}),
         release: () => releaseTrackReference(handleId),
       };
     },

@@ -26,6 +26,7 @@ const MAX_TOP = 16;
  */
 const VETO_SUB_WORDS = 31;
 const VETO_SUB_MAX_BITS = Math.floor(MAX_BEST_BITS / 3);
+const QUIET_PROBE_SHARE = 0.4;
 const BRIDGE_WORDS = 16;
 const BRIDGE_BER = 0.28;
 /** Tolerate up to ~4.1 s (4 * 16 words) of matching BOTH-quiet conversational silence in `follows()`. */
@@ -529,25 +530,11 @@ function scoreSubAt(probe: Uint16Array, k: number, refWords: Uint16Array, r: num
   return errors;
 }
 
-/**
- * Missing tiles or an out-of-order replay of the show both veto a proposed gap (whole gap required).
- * Uses an exact pigeonhole 31-word screen (3 disjoint blocks inside every 124-word window) followed
- * by exact 124-word verification so qualifying 8 s show replays are caught at every insertion offset (Astra F3).
- */
-export async function interiorVeto(reader: TrackReader, gap: Span): Promise<'unread' | 'showMatch' | undefined> {
-  const first = Math.ceil(gap.startSec / H);
-  const last = Math.min(reader.lastStart, Math.floor((gap.endSec - SPAN) / H));
-  if (first > last) return undefined;
-  if (reader.ready.subarray(first, last + N).includes(0)) return 'unread';
-
-  const refWords = reader.ref.words;
-  const refEligible = reader.refEligible;
-  const phases = reader.phases;
-  const maxRefSub = refWords.length - VETO_SUB_WORDS;
-  if (maxRefSub < 0) return undefined;
-
-  // Build O(R) mask of ref sub-block starts that fall inside at least one eligible 124-word anchor.
-  const maxAnchorR = refWords.length - N;
+/** O(R) mask of ref 31-word sub-block starts falling inside at least one eligible 124-word anchor. */
+export function buildVetoSubEligible(refEligible: Uint8Array, refWordCount: number): Uint8Array {
+  const maxRefSub = refWordCount - VETO_SUB_WORDS;
+  if (maxRefSub < 0) return new Uint8Array(0);
+  const maxAnchorR = refWordCount - N;
   const subElig = new Uint8Array(maxRefSub + 1);
   let activeWindow = 0;
   const maxShift = N - VETO_SUB_WORDS; // 93 words
@@ -557,31 +544,166 @@ export async function interiorVeto(reader: TrackReader, gap: Span): Promise<'unr
     if (leaving >= 0 && leaving <= maxAnchorR && refEligible[leaving]) activeWindow -= 1;
     if (activeWindow > 0) subElig[r] = 1;
   }
+  return subElig;
+}
 
-  const gapEnd = last + N;
-  for (let kb = first; kb + VETO_SUB_WORDS <= gapEnd; kb += VETO_SUB_WORDS) {
+/** O(G) sliding-window mask marking gap anchor starts where both phases are quiet on > 49/124 words. */
+function buildGapQuietAnchors(gapQuiet: readonly Uint8Array[], gapWordCount: number): Uint8Array {
+  const anchorCount = gapWordCount - N + 1;
+  if (anchorCount <= 0) return new Uint8Array(0);
+  const out = new Uint8Array(anchorCount);
+  const q0 = gapQuiet[0];
+  const q1 = gapQuiet[1];
+  let quietCount = 0;
+  for (let i = 0; i < gapWordCount; i += 1) {
+    if (q0[i] && q1[i]) quietCount += 1;
+    const k0 = i - N + 1;
+    if (k0 >= 0) {
+      if (quietCount > Math.floor(QUIET_PROBE_SHARE * N)) out[k0] = 1;
+      if (q0[k0] && q1[k0]) quietCount -= 1;
+    }
+  }
+  return out;
+}
+
+function isGapAnchorEligible(
+  refWords: Uint16Array,
+  refQuiet: Uint8Array,
+  refActive: Uint8Array,
+  refEligible: Uint8Array,
+  gapQuietPhase: Uint8Array,
+  k0: number,
+  r0: number
+): boolean {
+  if (!refEligible[r0]) return false;
+  let activeCount = 0;
+  const seen = new Set<number>();
+  for (let i = 0; i < N; i += 1) {
+    if (refActive[r0 + i] !== 1 || refQuiet[r0 + i] || gapQuietPhase[k0 + i]) continue;
+    activeCount += 1;
+    if (seen.size < MIN_DISTINCT) seen.add(refWords[r0 + i]);
+  }
+  return activeCount >= Math.ceil(ACTIVE_SHARE * N) && seen.size >= MIN_DISTINCT;
+}
+
+/**
+ * Pure synchronous reference implementation of the exact 31-word pigeonhole interior show veto.
+ * Native Swift/Kotlin `vetoTrackGap` implements this exact algorithm bit for bit (parity tested).
+ */
+export function vetoTrackGapReference(input: {
+  refWords: Uint16Array;
+  refQuiet: Uint8Array;
+  refActive: Uint8Array;
+  refEligible: Uint8Array;
+  gapPhases: readonly Uint16Array[];
+  gapQuiet: readonly Uint8Array[];
+}): boolean {
+  const { refWords, refQuiet, refActive, refEligible, gapPhases, gapQuiet } = input;
+  const gapWordCount = gapPhases[0]?.length ?? 0;
+  if (gapWordCount < N || refWords.length < N || gapPhases.length !== 2 || gapQuiet.length !== 2) {
+    return false;
+  }
+  const maxRefSub = refWords.length - VETO_SUB_WORDS;
+  const maxAnchorR = refWords.length - N;
+  const lastK = gapWordCount - N;
+  const maxShift = N - VETO_SUB_WORDS;
+  const subElig = buildVetoSubEligible(refEligible, refWords.length);
+  const gapQuietAnchors = buildGapQuietAnchors(gapQuiet, gapWordCount);
+
+  for (let kb = 0; kb + VETO_SUB_WORDS <= gapWordCount; kb += VETO_SUB_WORDS) {
     for (let chunkStart = 0; chunkStart <= maxRefSub; chunkStart += CHUNK) {
       const chunkEnd = Math.min(maxRefSub, chunkStart + CHUNK - 1);
-      for (let p = 0; p < phases.length; p += 1) {
-        const probe = phases[p];
+      for (let p = 0; p < 2; p += 1) {
+        const probe = gapPhases[p];
+        const lq = gapQuiet[p];
         for (let rb = chunkStart; rb <= chunkEnd; rb += 1) {
           if (!subElig[rb]) continue;
-          const subErr = scoreSubAt(probe, kb, refWords, rb, VETO_SUB_MAX_BITS);
-          if (subErr > VETO_SUB_MAX_BITS) continue;
-          // Candidate sub-block passed pigeonhole screen: verify every enclosing 124-word alignment.
-          const minOff = Math.max(-maxShift, first - kb, -rb);
-          const maxOff = Math.min(0, last - kb, maxAnchorR - rb);
+          if (scoreSubAt(probe, kb, refWords, rb, VETO_SUB_MAX_BITS) > VETO_SUB_MAX_BITS) continue;
+          const minOff = Math.max(-maxShift, -kb, -rb);
+          const maxOff = Math.min(0, lastK - kb, maxAnchorR - rb);
           for (let off = minOff; off <= maxOff; off += 1) {
             const k0 = kb + off;
             const r0 = rb + off;
-            if (!refEligible[r0] || listenerProbeQuiet(reader, k0)) continue;
+            if (!refEligible[r0] || gapQuietAnchors[k0]) continue;
             const errors = scoreAt(probe, k0, refWords, r0, MAX_BEST_BITS);
-            if (errors <= MAX_BEST_BITS && eligible(reader, { k: k0, p, r: r0, errors })) {
+            if (errors <= MAX_BEST_BITS && isGapAnchorEligible(refWords, refQuiet, refActive, refEligible, lq, k0, r0)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const VETO_VERIFY_YIELD_INTERVAL = 256;
+
+/**
+ * Missing tiles or an out-of-order replay of the show both veto a proposed gap (whole gap required).
+ * Uses an exact pigeonhole 31-word screen (3 disjoint blocks inside every 124-word window) followed
+ * by exact 124-word verification so qualifying 8 s show replays are caught at every insertion offset
+ * (Round 1 Astra F3). Dispatches to the native `TrackAnchorScanner.vetoGap` when available; pure-TS
+ * remains the reference and automatic fallback with bounded yields (Round 2: Astra F14, Neon F2, GLM F2, DeepSeek F3).
+ */
+export async function interiorVeto(reader: TrackReader, gap: Span): Promise<'unread' | 'showMatch' | undefined> {
+  let first = Math.ceil(gap.startSec / H);
+  // Leading decoder priming silence at t = 0 shifts word 0 by <= DRIFT_LEAD_WORDS (Neon F5).
+  if (gap.startSec === 0 && reader.firstReadyWord > 0 && first < reader.firstReadyWord) {
+    first = reader.firstReadyWord;
+  }
+  const last = Math.min(reader.lastStart, Math.floor((gap.endSec - SPAN) / H));
+  if (first > last) return undefined;
+  const gapEnd = last + N;
+  if (reader.ready.subarray(first, gapEnd).includes(0)) return 'unread';
+
+  const gapPhases = reader.phases.map(p => p.subarray(first, gapEnd));
+  const gapQuiet = reader.quiet.map(q => q.subarray(first, gapEnd));
+  const nativeMatch = await reader.vetoGapNative(gapPhases, gapQuiet);
+  if (nativeMatch !== null) return nativeMatch ? 'showMatch' : undefined;
+
+  const refWords = reader.ref.words;
+  const refQuiet = reader.ref.quiet;
+  const refActive = reader.ref.active;
+  const refEligible = reader.refEligible;
+  const gapWordCount = gapEnd - first;
+  const maxRefSub = refWords.length - VETO_SUB_WORDS;
+  if (maxRefSub < 0) return undefined;
+
+  const maxAnchorR = refWords.length - N;
+  const lastK = gapWordCount - N;
+  const maxShift = N - VETO_SUB_WORDS; // 93 words
+  const subElig = buildVetoSubEligible(refEligible, refWords.length);
+  const gapQuietAnchors = buildGapQuietAnchors(gapQuiet, gapWordCount);
+
+  let verificationsSinceYield = 0;
+  for (let kb = 0; kb + VETO_SUB_WORDS <= gapWordCount; kb += VETO_SUB_WORDS) {
+    for (let chunkStart = 0; chunkStart <= maxRefSub; chunkStart += CHUNK) {
+      const chunkEnd = Math.min(maxRefSub, chunkStart + CHUNK - 1);
+      for (let p = 0; p < gapPhases.length; p += 1) {
+        const probe = gapPhases[p];
+        const lq = gapQuiet[p];
+        for (let rb = chunkStart; rb <= chunkEnd; rb += 1) {
+          if (!subElig[rb]) continue;
+          if (scoreSubAt(probe, kb, refWords, rb, VETO_SUB_MAX_BITS) > VETO_SUB_MAX_BITS) continue;
+          const minOff = Math.max(-maxShift, -kb, -rb);
+          const maxOff = Math.min(0, lastK - kb, maxAnchorR - rb);
+          for (let off = minOff; off <= maxOff; off += 1) {
+            if (++verificationsSinceYield >= VETO_VERIFY_YIELD_INTERVAL) {
+              verificationsSinceYield = 0;
+              await reader.turn();
+            }
+            const k0 = kb + off;
+            const r0 = rb + off;
+            if (!refEligible[r0] || gapQuietAnchors[k0]) continue;
+            const errors = scoreAt(probe, k0, refWords, r0, MAX_BEST_BITS);
+            if (errors <= MAX_BEST_BITS && isGapAnchorEligible(refWords, refQuiet, refActive, refEligible, lq, k0, r0)) {
               return 'showMatch';
             }
           }
         }
       }
+      verificationsSinceYield = 0;
       await reader.turn();
     }
   }

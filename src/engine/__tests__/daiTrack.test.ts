@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { alignDaiTrack, TrackInput } from '../playback/daiTrack';
+import { alignDaiTrack, DAI_V2_SLOT_SLACK_SEC, TrackInput } from '../playback/daiTrack';
 import { DAI_FP_HOP_SEC as H, fingerprintPcm } from '../playback/daiFingerprint';
 import { resolveAlignedAdSegments } from '../playback/smartSkip';
 import { buildCut, Cut, CutPart, framesFor, noisy, randomFrames, rng } from './daiFixtures';
@@ -69,9 +69,11 @@ it('checks both ends and keeps an added cold open and extra credits manual', asy
   assert.equal(actions(result)[0].startSec, 0);
 });
 
-it('keeps the outer +15 ceiling and the 360/900 limits on raw spans', async () => {
+it('enforces the single per-slot 2 s slack (no 15 s outer ceiling) and the 360/900 limits on raw spans', async () => {
+  assert.equal(DAI_V2_SLOT_SLACK_SEC, 2.0);
   const ref = cut(ad(20), a, ad(40), b, ad(20));
-  const result = await aligned(fixture(ref, cut(ad(30, 5), a, ad(361, 7), b, ad(38, 9))));
+  // Pre-roll +1.5 s (<= 2 s slack) -> auto; mid-roll > 360 s -> button; post-roll +5 s (> 2 s slack) -> button.
+  const result = await aligned(fixture(ref, cut(ad(21.5, 5), a, ad(361, 7), b, ad(25, 9))));
   assert.deepEqual(actions(result).map(g => g.action), ['auto', 'button', 'button']);
   const long = await aligned(fixture(cut(a, b), cut(a, ad(901), b)));
   assert.equal(actions(long).length, 0);
@@ -86,8 +88,8 @@ it('no promotion from possible ads or short gaps', async () => {
 });
 
 it('handles more than one splice and keeps the player inside each ad', async () => {
-  // Swapped ads within the +15 s owner-rule tolerance auto-skip cleanly inside each ad.
-  const local = cut(a, ad(40, 55), c, ad(35, 77), b);
+  // Swapped ads within the +2.0 s single-slot slack auto-skip cleanly inside each ad.
+  const local = cut(a, ad(31.5, 55), c, ad(26.5, 77), b);
   const result = await aligned(fixture(cut(a, ad(30), c, ad(25), b), local));
   const adSegments = actions(result).filter(g => g.action === 'auto').map(g => ({ ...g, confidence: 0.9 }));
   const player = resolveAlignedAdSegments({ adSegments, durationSec: local.durationSec });
@@ -95,8 +97,8 @@ it('handles more than one splice and keeps the player inside each ad', async () 
   player.autoSkip.forEach((s, i) => {
     assert.ok(s.startSec >= local.ads[i].startSec && s.endSec <= local.ads[i].endSec);
   });
-  // Swapped ads exceeding slot + 15 s degrade to manual buttons so extra audio cannot auto-skip (Astra F2).
-  const expanded = cut(a, ad(62, 55), c, ad(45, 77), b);
+  // Swapped ads exceeding slot + 2.0 s degrade to manual buttons so extra audio cannot auto-skip (Round 2 Astra F1/F2).
+  const expanded = cut(a, ad(34, 55), c, ad(29, 77), b);
   const expandedResult = await aligned(fixture(cut(a, ad(30), c, ad(25), b), expanded));
   assert.deepEqual(actions(expandedResult).map(g => g.action), ['button', 'button']);
 });
@@ -176,11 +178,11 @@ it('ad evidence is opt-in and receives only the raw reliable insertion', async (
 it('keeps the last manual seconds and the last automatic seconds inside their respective ceilings', async () => {
   const local = cut(a, ad(899), b);
   assert.equal(actions(await aligned(fixture(cut(a, b), local)))[0].action, 'button');
-  // Within 360 s auto ceiling AND within slot + 15 s tolerance -> auto; expanded far past slot -> button (Astra F2).
-  const refNear = cut(a, ad(350), b);
-  const shared = await aligned(fixture(refNear, cut(a, ad(359, 10), b)));
+  // Within 360 s auto ceiling AND within slot + 2.0 s slack -> auto; expanded past slot + 2.0 s -> button (Round 2 Astra F1).
+  const refNear = cut(a, ad(358), b);
+  const shared = await aligned(fixture(refNear, cut(a, ad(359.5, 10), b)));
   assert.equal(actions(shared)[0].action, 'auto');
-  const refSmall = cut(a, ad(28), b);
+  const refSmall = cut(a, ad(350), b);
   const expanded = await aligned(fixture(refSmall, cut(a, ad(359, 10), b)));
   assert.equal(actions(expanded)[0].action, 'button');
 });
@@ -271,7 +273,7 @@ it('joins touching confirmed labels without rewriting the reference or absorbing
   const ref = cut(a, ad(60), b);
   const [slot] = ref.ads;
   for (const island of [0, 0.3]) {
-    const input = fixture(ref, cut(a, ad(70, 80), b));
+    const input = fixture(ref, cut(a, ad(61, 80), b));
     const split = slot.startSec + 20;
     input.reference.ads = [{ ...slot, endSec: split }, { ...slot, startSec: split + island }];
     const result = await aligned(input);
@@ -403,14 +405,14 @@ it('F3: accepts whole-second post-roll rounding (up and down) and valid <= 1 s t
 it('F4: handles 0.25 s splice silence, 0.8 s early cue into known ad, and degrades doubtful known slots to button', async () => {
   // 0.256 s stitcher silence at both sides of a known break
   const refSilent = cut(a, { quietSec: 0.256 }, ad(30, 210), { quietSec: 0.256 }, b);
-  const locSilent = cut(a, { quietSec: 0.256 }, ad(35, 220), { quietSec: 0.256 }, b);
+  const locSilent = cut(a, { quietSec: 0.256 }, ad(31, 221), { quietSec: 0.256 }, b);
   const resSilent = await aligned(fixture(refSilent, locSilent));
   assert.equal(actions(resSilent)[0].kind, 'knownSlotAd');
   assert.equal(actions(resSilent)[0].action, 'auto');
 
   // 0.8 s early cue (both cuts agree 0.8 s past server cue then diverge)
   const refCue = cut(a, ad(30, 210), b);
-  const locCue = cut(a, ad(35, 220), b);
+  const locCue = cut(a, ad(31, 220), b);
   const adStartW = framesFor(180);
   locCue.frames.set(refCue.frames.subarray(adStartW, adStartW + 13), adStartW);
   const resCue = await aligned(fixture(refCue, locCue));
@@ -420,7 +422,7 @@ it('F4: handles 0.25 s splice silence, 0.8 s early cue into known ad, and degrad
 
   // Known slot with 6 s quiet plateau at its edge degrades to button (never auto, never dropped)
   const refDoubt = cut(a, { quietSec: 6 }, ad(30, 210), b);
-  const locDoubt = cut(a, { quietSec: 6 }, ad(35, 220), b);
+  const locDoubt = cut(a, { quietSec: 6 }, ad(31, 220), b);
   const resDoubt = await aligned(fixture(refDoubt, locDoubt));
   assert.equal(actions(resDoubt)[0].kind, 'knownSlotAd');
   assert.equal(actions(resDoubt)[0].action, 'button');
@@ -451,7 +453,7 @@ it('F5: preserves server possibleAds inside unbroken runs and propagates sponsor
 
 it('X2: known-slot auto-skip tolerates whole-second cue errors from -1.5 s early to +0.4 s late and degrades +0.7 s late to button', async () => {
   const ref = cut(a, ad(30, 210), b);
-  const loc = cut(a, ad(35, 220), b);
+  const loc = cut(a, ad(30.5, 220), b);
   const truthStart = loc.ads[0].startSec;
   const truthEnd = loc.ads[0].endSec;
   // Positive offset moves server cue into the ad (server cue late at start / early at end -> missing show if > 0.6 s);
@@ -820,7 +822,7 @@ it('Round 1 Astra F9: suppresses relocated possibleAd when listener replaced it 
 
 it('Round 1 Carbon F1 / Neon F5: positive and negative native seek start drift (up to +/-0.256 s) leaves zero unread holes', async () => {
   for (const driftSec of [0.256, -0.256]) {
-    const base = fixture(cut(a, ad(30), b), cut(a, ad(35, 42), b));
+    const base = fixture(cut(a, ad(30), b), cut(a, ad(31, 42), b));
     const origDecode = base.decode;
     const res = await aligned({
       ...base,
@@ -923,4 +925,217 @@ it('Round 1 Neon F4: unreliable edge stopping early inside show shifts known-slo
   for (const g of acts) {
     assert.ok(g.startSec >= showEndSec, `button/skip start ${g.startSec} must not cover show before ${showEndSec}`);
   }
+});
+
+// Round 2 cross-repo review regression tests
+
+function concatWords(...arrs: Uint16Array[]): Uint16Array {
+  const out = new Uint16Array(arrs.reduce((s, x) => s + x.length, 0));
+  let o = 0;
+  for (const x of arrs) { out.set(x, o); o += x.length; }
+  return out;
+}
+
+function directFixture(refWords: Uint16Array, locWords: Uint16Array, opts: {
+  ads?: { startSec: number; endSec: number; sponsor?: string }[];
+  possibleAds?: { startSec: number; endSec: number }[];
+  noise?: number;
+  seed?: number;
+} = {}): TrackInput {
+  const localGood = noisy(locWords, opts.noise ?? 0.05, rng(opts.seed ?? 901));
+  const localOther = randomFrames(locWords.length, rng((opts.seed ?? 901) + 1));
+  const refDur = refWords.length * H;
+  const locDur = locWords.length * H;
+  return {
+    reference: {
+      words: refWords,
+      quiet: new Uint8Array(refWords.length),
+      active: new Uint8Array(refWords.length).fill(1),
+      durationSec: refDur,
+      ads: opts.ads ?? [],
+      possibleAds: opts.possibleAds ?? [],
+    },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: locDur, phases, quiet: [mask, mask] };
+    },
+  };
+}
+
+it('Round 2 Astra F1/F2 (C10-C13): strict 2 s single-per-slot slack protects cold opens, mid-roll inserts, split slots, and empty pre-rolls', async () => {
+  const s1 = randomFrames(framesFor(180), rng(910));
+  const s2 = randomFrames(framesFor(180), rng(911));
+
+  // C10: 10 s new cold open + swapped 30 s pre-roll (server had 30 s pre-roll) -> button only, zero auto-skip.
+  const c10Ref = concatWords(randomFrames(framesFor(30), rng(912)), s1, s2);
+  const c10Loc = concatWords(randomFrames(framesFor(10), rng(913)), randomFrames(framesFor(30), rng(914)), s1, s2);
+  const c10Res = await aligned(directFixture(c10Ref, c10Loc, { ads: [{ startSec: 0, endSec: framesFor(30) * H }] }));
+  assert.deepEqual(actions(c10Res).map(g => g.action), ['button'], 'C10 cold open + swapped pre-roll stays manual');
+
+  // C11: mid-roll server 60 s ad; listener 8 s new show + swapped 60 s ad -> button only, zero auto-skip.
+  const c11Ref = concatWords(s1, randomFrames(framesFor(60), rng(915)), s2);
+  const c11Loc = concatWords(s1, randomFrames(framesFor(8), rng(916)), randomFrames(framesFor(60), rng(917)), s2);
+  const c11Res = await aligned(directFixture(c11Ref, c11Loc, {
+    ads: [{ startSec: s1.length * H, endSec: (s1.length + framesFor(60)) * H }],
+  }));
+  assert.deepEqual(actions(c11Res).map(g => g.action), ['button'], 'C11 8 s new show + swapped 60 s ad stays manual');
+
+  // C12: server slot has 20 s adA + 20 s verbatim adM + 20 s adB; listener has 21.5 s swapA + 20 s adM + 21.5 s swapB.
+  // Each unmatched piece is +1.5 s (<= 2 s), but total unmatched excess is +3.0 s (> 2 s single slot slack) -> ONLY adM auto-skips!
+  const adM = randomFrames(framesFor(20), rng(918));
+  const c12Ref = concatWords(s1, randomFrames(framesFor(20), rng(919)), adM, randomFrames(framesFor(20), rng(920)), s2);
+  const c12Loc = concatWords(s1, randomFrames(framesFor(21.5), rng(921)), adM, randomFrames(framesFor(21.5), rng(922)), s2);
+  const c12Res = await aligned(directFixture(c12Ref, c12Loc, {
+    ads: [{ startSec: s1.length * H, endSec: (s1.length + framesFor(20) * 3) * H }],
+  }));
+  const c12Acts = actions(c12Res);
+  assert.deepEqual(c12Acts.map(g => g.action), ['button', 'auto', 'button'], `C12 slack must not multiply across sub-gaps: ${JSON.stringify(c12Acts)}`);
+
+  // C13: server pre-roll empty; listener 30 s pre-roll -> button only.
+  const c13Ref = concatWords(s1, s2);
+  const c13Loc = concatWords(randomFrames(framesFor(30), rng(923)), s1, s2);
+  const c13Res = await aligned(directFixture(c13Ref, c13Loc));
+  assert.deepEqual(actions(c13Res).map(g => g.action), ['button'], 'C13 empty server pre-roll stays manual');
+});
+
+it('Round 2 Astra F3/F4/F5: trims/splits verbatim slot matches on editorial inserts and never snaps across > 1 hop raw gaps', async () => {
+  const s1 = randomFrames(framesFor(180), rng(930));
+  const s2 = randomFrames(framesFor(180), rng(931));
+  const adA = randomFrames(framesFor(25), rng(932));
+  const adB = randomFrames(framesFor(25), rng(933));
+  const editorialMid = randomFrames(framesFor(4), rng(934));
+
+  // Astra F3 & F4: 4 s editorial speech inserted inside a 50 s verbatim ad (server had 25 s + 25 s = 50 s;
+  // listener has 25 s adA + 4 s editorialMid + 25 s adB). Total unmatched = 4 s > 2 s slack -> split into TWO
+  // auto-skips separated by the 4 s gap, never bridged by authorizeKnownSlot or resolveAlignedAdSegments!
+  const refWords = concatWords(s1, adA, adB, s2);
+  const locWords = concatWords(s1, adA, editorialMid, adB, s2);
+  const res = await aligned(directFixture(refWords, locWords, {
+    ads: [{ startSec: s1.length * H, endSec: (s1.length + adA.length + adB.length) * H }],
+  }));
+  const autos = actions(res).filter(g => g.action === 'auto');
+  assert.equal(autos.length, 2, `expected 2 split auto-skips around 4 s editorial insert, got ${JSON.stringify(autos)}`);
+  const edStart = (s1.length + adA.length) * H;
+  const edEnd = (s1.length + adA.length + editorialMid.length) * H;
+  assert.ok(autos[0].endSec <= edStart + 0.15, `first auto ${autos[0].endSec} must stop before editorial ${edStart}`);
+  assert.ok(autos[1].startSec >= edEnd - 0.15, `second auto ${autos[1].startSec} must start after editorial ${edEnd}`);
+
+  // Player-side resolveAlignedAdSegments keeps mergeGapSec: 0 so a short gap between auto pieces is never bridged.
+  const player = resolveAlignedAdSegments({
+    adSegments: autos.map(g => ({ ...g, confidence: 0.9 })),
+    durationSec: locWords.length * H,
+  });
+  assert.equal(player.autoSkip.length, 2);
+
+  // Astra F5: 0.5 s new audio right before an unchanged 30 s pre-roll must NOT snap back to 0.
+  const lead05 = randomFrames(framesFor(0.5), rng(935));
+  const pre30 = randomFrames(framesFor(30), rng(936));
+  const preRes = await aligned(directFixture(concatWords(pre30, s1, s2), concatWords(lead05, pre30, s1, s2), {
+    ads: [{ startSec: 0, endSec: pre30.length * H }],
+  }));
+  const preAutos = actions(preRes).filter(g => g.action === 'auto');
+  assert.equal(preAutos.length, 1);
+  assert.ok(preAutos[0].startSec >= lead05.length * H, `auto-skip start ${preAutos[0].startSec} must not snap over 0.5 s lead`);
+});
+
+it('Round 2 Astra F13: adjacent authorized slot auto pieces never merge past DAI_MAX_AUTO_AD_SEC (360 s)', async () => {
+  const s1 = randomFrames(framesFor(180), rng(940));
+  const s2 = randomFrames(framesFor(180), rng(941));
+  const adVerb = randomFrames(framesFor(200), rng(942));
+  const adRef2 = randomFrames(framesFor(180), rng(943));
+  const adLoc2 = randomFrames(framesFor(180), rng(944));
+  // Server slot is 380 s (200 s verbatim + 180 s swapped); each piece is <= 360 s, combined 380 s > 360 s.
+  const refWords = concatWords(s1, adVerb, adRef2, s2);
+  const locWords = concatWords(s1, adVerb, adLoc2, s2);
+  const res = await aligned(directFixture(refWords, locWords, {
+    ads: [{ startSec: s1.length * H, endSec: (s1.length + adVerb.length + adRef2.length) * H }],
+  }));
+  const autos = actions(res).filter(g => g.action === 'auto');
+  assert.ok(autos.length >= 1);
+  for (const g of autos) {
+    assert.ok(g.endSec - g.startSec <= 360, `auto-skip span ${g.endSec - g.startSec} s must stay <= 360 s`);
+  }
+});
+
+it('Round 2 Astra F10/F11 / Neon F4 / Carbon F3: movedPossibleAds trims short <8 s edits and tolerates minor run shift lag', async () => {
+  const s1 = randomFrames(framesFor(420), rng(950));
+  // Reference has a 30 s possibleAd at 150..180 s.
+  // Case 1 (Astra F10): listener replaces a 4 s chunk in the middle (163..167 s) with different speech.
+  // Local 32-word continuity windows must keep the 4 s edited speech out of the relocated possibleAd button!
+  const editedLoc = new Uint16Array(s1);
+  const editStartW = framesFor(163);
+  const editWords = randomFrames(framesFor(4), rng(951));
+  editedLoc.set(editWords, editStartW);
+  const editedRes = await aligned(directFixture(s1, editedLoc, {
+    possibleAds: [{ startSec: 150, endSec: 180 }],
+  }));
+  const editButtons = actions(editedRes).filter(g => g.kind === 'serverPossibleAd');
+  const editMidSec = 165;
+  for (const b of editButtons) {
+    assert.ok(
+      b.endSec <= 163.2 || b.startSec >= 166.8,
+      `relocated possibleAd [${b.startSec}..${b.endSec}] must not cover 4 s edited audio around ${editMidSec} s`
+    );
+  }
+
+  // Case 2 (Astra F11 / Neon F4 / Carbon F3): 1-word (64 ms) local codec lag inside an intact possibleAd still relocates cleanly.
+  const preAd = randomFrames(framesFor(20), rng(952));
+  const shiftedLoc = concatWords(preAd, s1);
+  const shiftedRes = await aligned(directFixture(s1, shiftedLoc, {
+    possibleAds: [{ startSec: 150, endSec: 180 }],
+  }));
+  const moved = actions(shiftedRes).filter(g => g.kind === 'serverPossibleAd');
+  assert.equal(moved.length, 1, 'intact shifted possibleAd still relocates cleanly');
+  assert.ok(moved[0].startSec >= 170.5 && moved[0].endSec <= 199.5);
+});
+
+it('Round 2 Neon F1: unreliable outer edge with unanchored reference slack withholds outer button', async () => {
+  // Server has 30 s pre-roll + 200 s show. Listener damages the first 6 s of show (replacing with noise)
+  // right after the 30 s pre-roll -> run[0].start stops ~6 s late into server show (leftSlack > 0, unreliable).
+  const pre = randomFrames(framesFor(30), rng(960));
+  const s1 = randomFrames(framesFor(200), rng(961));
+  const s2 = randomFrames(framesFor(180), rng(962));
+  const damaged = randomFrames(framesFor(6), rng(963));
+  const refWords = concatWords(pre, s1, s2);
+  const locWords = concatWords(pre, damaged, s1.slice(damaged.length), s2);
+  const res = await aligned(directFixture(refWords, locWords, {
+    ads: [{ startSec: 0, endSec: pre.length * H }],
+  }));
+  const acts = actions(res);
+  // Every emitted action must stop strictly before the server show start (30 s); outer unreliable gap with slack is withheld.
+  const showStart = pre.length * H;
+  for (const g of acts) {
+    assert.ok(g.endSec <= showStart + 0.1, `action [${g.startSec}..${g.endSec}] must not cover unanchored show past ${showStart}`);
+  }
+});
+
+it('Round 2 Astra F12 / Neon F5 / Carbon F2: handles t=0 priming drift, late fixed-end window start, and trailing EOF drift', async () => {
+  const pre = randomFrames(framesFor(25), rng(970));
+  const s1 = randomFrames(framesFor(180), rng(971));
+  const s2 = randomFrames(framesFor(180), rng(972));
+  const post = randomFrames(framesFor(25), rng(973));
+  const refWords = concatWords(s1, s2);
+  const locWords = concatWords(pre, s1, s2, post);
+  const base = directFixture(refWords, locWords);
+  const origDecode = base.decode;
+
+  // Simulate +0.128 s (2-word) decoder priming drift on every decode including t=0 and EOF!
+  const res = await aligned({
+    ...base,
+    decode: async (startSec, durSec, deadlineMs) => {
+      const actualStart = startSec + 0.128;
+      const w = await origDecode(actualStart, durSec, deadlineMs);
+      return { ...w, startSec: actualStart };
+    },
+  });
+  const acts = actions(res);
+  assert.equal(acts.length, 2, `both pre-roll and post-roll buttons survive t=0 and EOF drift: ${JSON.stringify(res.gaps)}`);
+  assert.deepEqual(acts.map(g => g.action), ['button', 'button']);
 });

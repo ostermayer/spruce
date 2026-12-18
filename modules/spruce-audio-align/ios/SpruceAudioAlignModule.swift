@@ -21,6 +21,15 @@ internal struct ScanTrackAnchorOptions: Record {
   @Field var deadlineMs: Double = 0
 }
 
+internal struct VetoTrackGapOptions: Record {
+  @Field var handleId: String = ""
+  @Field var jobId: String = ""
+  @Field var gapPhasesBase64: [String] = []
+  @Field var gapQuietBase64: [String] = []
+  @Field var gapWordCount: Int = 0
+  @Field var deadlineMs: Double = 0
+}
+
 /// DAI alignment's decoder (ADR-049): the `dai-fp-v1` descriptors of one window of a downloaded
 /// file, and the file's content hash. Decoding and hashing run off the JS and main threads at
 /// utility priority; JS runs one job at a time and can stop them (`cancelAll`).
@@ -100,6 +109,30 @@ public final class SpruceAudioAlignModule: Module {
         }.value
         guard let hit else { return nil }
         return ["p": hit.p, "r": hit.r, "errors": hit.errors]
+      } catch {
+        throw audioWindowException(error)
+      }
+    }
+
+    AsyncFunction("vetoTrackGap") { (options: VetoTrackGapOptions) async throws -> Bool in
+      let handleId = options.handleId
+      let jobId = options.jobId
+      let gapPhasesBase64 = options.gapPhasesBase64
+      let gapQuietBase64 = options.gapQuietBase64
+      let gapWordCount = options.gapWordCount
+      let deadlineMs = options.deadlineMs
+      let started = AudioWindowReader.shared.currentGeneration()
+      let stop = AudioWindowReader.shared.makeStop(started: started, jobId: jobId, deadlineMs: deadlineMs)
+      do {
+        return try await Task.detached(priority: .utility) {
+          try TrackAnchorScanner.shared.vetoGap(
+            handleId: handleId,
+            gapPhasesBase64: gapPhasesBase64,
+            gapQuietBase64: gapQuietBase64,
+            gapWordCount: gapWordCount,
+            stop: stop
+          )
+        }.value
       } catch {
         throw audioWindowException(error)
       }

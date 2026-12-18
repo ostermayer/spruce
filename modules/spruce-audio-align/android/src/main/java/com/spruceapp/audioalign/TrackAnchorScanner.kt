@@ -26,14 +26,18 @@ object TrackAnchorScanner {
     val words: IntArray,
     val quiet: ByteArray,
     val active: ByteArray,
-    val eligible: ByteArray
+    val eligible: ByteArray,
+    val subEligible: ByteArray
   )
 
   const val ANCHOR_WORDS = 124
+  const val VETO_SUB_WORDS = 31
   const val MAX_TRACK_WORDS = 281_250
   const val MAX_TRACK_BYTES = 700_000
+  const val MAX_VETO_GAP_WORDS = 16_000
   private const val HEADER_BYTES = 80
   private const val MAX_BEST_BITS = 476     // floor(0.24 * 124 * 16)
+  private const val VETO_SUB_MAX_BITS = 158 // floor(476 / 3)
   private const val MARGIN_BITS = 159       // ceil(0.08 * 124 * 16)
   private const val MAX_RIVAL_CAP = 635     // 476 + 159
   private const val MAX_TOP = 16
@@ -73,11 +77,12 @@ object TrackAnchorScanner {
     val quiet = unpackMask(quietRaw, wordCount)
     val active = unpackMask(activeRaw, wordCount)
     val eligible = unpackMask(eligibleRaw, wordCount)
+    val subEligible = buildSubEligible(eligible, wordCount)
 
     synchronized(lock) {
       nextHandleSeq += 1
       val handleId = "ref-$nextHandleSeq"
-      activeRef = Reference(handleId, jobId, words, quiet, active, eligible)
+      activeRef = Reference(handleId, jobId, words, quiet, active, eligible, subEligible)
       return handleId
     }
   }
@@ -268,6 +273,162 @@ object TrackAnchorScanner {
       if (!same && c.errors - best.errors < MARGIN_BITS) return null
     }
     return if (isEligible(best.p, best.r)) best else null
+  }
+
+  /**
+   * Exact 31-word pigeonhole screen + 124-word verification over a candidate gap against the full
+   * loaded reference track. Bit-for-bit match to `vetoTrackGapReference` in `daiTrackProbes.ts`.
+   */
+  fun vetoGap(
+    handleId: String,
+    gapPhasesBase64: List<String>,
+    gapQuietBase64: List<String>,
+    gapWordCount: Int,
+    deadlineMs: Long,
+    cancelled: () -> Boolean
+  ): Boolean {
+    val deadlineAt = SystemClock.elapsedRealtime() + max(0L, deadlineMs)
+    val checkStop = {
+      if (cancelled()) throw AudioWindowDecoder.Stopped("cancelled")
+      if (SystemClock.elapsedRealtime() > deadlineAt) throw AudioWindowDecoder.Stopped("timeout")
+    }
+    checkStop()
+
+    val ref = synchronized(lock) { activeRef }
+    if (ref == null || ref.handleId != handleId) throw AudioWindowDecoder.Stopped("cancelled")
+
+    require(gapWordCount in ANCHOR_WORDS..MAX_VETO_GAP_WORDS) { "Veto gap word count out of range." }
+    val phaseCount = gapPhasesBase64.size
+    require(phaseCount == 2 && gapQuietBase64.size == phaseCount) { "Expected 2 gap phases." }
+    val maskBytes = (gapWordCount + 7) / 8
+    val gapWords = Array(phaseCount) { p ->
+      val raw = Base64.decode(gapPhasesBase64[p], Base64.DEFAULT)
+      require(raw.size == gapWordCount * 2) { "Malformed gap veto words." }
+      unpackWords(raw, gapWordCount)
+    }
+    val gapQuiet = Array(phaseCount) { p ->
+      val raw = Base64.decode(gapQuietBase64[p], Base64.DEFAULT)
+      require(raw.size == maskBytes) { "Malformed gap veto quiet mask." }
+      unpackMask(raw, gapWordCount)
+    }
+
+    val refWords = ref.words
+    val refQuiet = ref.quiet
+    val refActive = ref.active
+    val refEligible = ref.eligible
+    val subElig = ref.subEligible
+    val maxRefSub = refWords.size - VETO_SUB_WORDS
+    val maxAnchorR = refWords.size - ANCHOR_WORDS
+    if (maxRefSub < 0 || maxAnchorR < 0) return false
+    val lastK = gapWordCount - ANCHOR_WORDS
+    val maxShift = ANCHOR_WORDS - VETO_SUB_WORDS // 93
+
+    val gapQuietAnchors = ByteArray(lastK + 1)
+    val q0 = gapQuiet[0]
+    val q1 = gapQuiet[1]
+    var quietCount = 0
+    for (i in 0 until gapWordCount) {
+      if (q0[i].toInt() != 0 && q1[i].toInt() != 0) quietCount += 1
+      val k0 = i - ANCHOR_WORDS + 1
+      if (k0 >= 0) {
+        if (quietCount > QUIET_PROBE_LIMIT) gapQuietAnchors[k0] = 1
+        if (q0[k0].toInt() != 0 && q1[k0].toInt() != 0) quietCount -= 1
+      }
+    }
+
+    fun scoreSubAt(probe: IntArray, kb: Int, rb: Int): Int {
+      var errors = 0
+      for (j in 0 until VETO_SUB_WORDS) {
+        errors += Integer.bitCount(probe[kb + j] xor refWords[rb + j])
+        if (errors > VETO_SUB_MAX_BITS) return errors
+      }
+      return errors
+    }
+
+    fun scoreFullAt(probe: IntArray, k0: Int, r0: Int): Int {
+      var errors = 0
+      for (j in 0 until ANCHOR_WORDS) {
+        errors += Integer.bitCount(probe[k0 + j] xor refWords[r0 + j])
+        if (errors > MAX_BEST_BITS) return errors
+      }
+      return errors
+    }
+
+    fun isGapEligible(p: Int, k0: Int, r0: Int): Boolean {
+      if (refEligible[r0].toInt() == 0) return false
+      var activeCount = 0
+      var seenCount = 0
+      val seen = IntArray(MIN_DISTINCT)
+      val lq = gapQuiet[p]
+      for (i in 0 until ANCHOR_WORDS) {
+        if (refActive[r0 + i].toInt() != 1 || refQuiet[r0 + i].toInt() != 0 || lq[k0 + i].toInt() != 0) continue
+        activeCount += 1
+        if (seenCount < MIN_DISTINCT) {
+          val w = refWords[r0 + i]
+          var found = false
+          for (s in 0 until seenCount) {
+            if (seen[s] == w) {
+              found = true
+              break
+            }
+          }
+          if (!found) {
+            seen[seenCount] = w
+            seenCount += 1
+          }
+        }
+      }
+      return activeCount >= MIN_ACTIVE_WORDS && seenCount >= MIN_DISTINCT
+    }
+
+    var verifs = 0
+    var kb = 0
+    while (kb + VETO_SUB_WORDS <= gapWordCount) {
+      var chunkStart = 0
+      while (chunkStart <= maxRefSub) {
+        checkStop()
+        val chunkEnd = min(maxRefSub, chunkStart + CHUNK_SIZE - 1)
+        for (p in 0 until phaseCount) {
+          val probe = gapWords[p]
+          for (rb in chunkStart..chunkEnd) {
+            if (subElig[rb].toInt() == 0) continue
+            if (scoreSubAt(probe, kb, rb) > VETO_SUB_MAX_BITS) continue
+            val minOff = max(-maxShift, max(-kb, -rb))
+            val maxOff = min(0, min(lastK - kb, maxAnchorR - rb))
+            if (minOff <= maxOff) {
+              for (off in minOff..maxOff) {
+                verifs += 1
+                if ((verifs and 63) == 0) checkStop()
+                val k0 = kb + off
+                val r0 = rb + off
+                if (refEligible[r0].toInt() == 0 || gapQuietAnchors[k0].toInt() != 0) continue
+                val errors = scoreFullAt(probe, k0, r0)
+                if (errors <= MAX_BEST_BITS && isGapEligible(p, k0, r0)) return true
+              }
+            }
+          }
+        }
+        chunkStart += CHUNK_SIZE
+      }
+      kb += VETO_SUB_WORDS
+    }
+    return false
+  }
+
+  private fun buildSubEligible(eligible: ByteArray, wordCount: Int): ByteArray {
+    val maxRefSub = wordCount - VETO_SUB_WORDS
+    if (maxRefSub < 0) return ByteArray(0)
+    val maxAnchorR = wordCount - ANCHOR_WORDS
+    val maxShift = ANCHOR_WORDS - VETO_SUB_WORDS
+    val subElig = ByteArray(maxRefSub + 1)
+    var activeWindow = 0
+    for (r in 0..maxRefSub) {
+      if (r <= maxAnchorR && eligible[r].toInt() != 0) activeWindow += 1
+      val leaving = r - maxShift - 1
+      if (leaving >= 0 && leaving <= maxAnchorR && eligible[leaving].toInt() != 0) activeWindow -= 1
+      if (activeWindow > 0) subElig[r] = 1
+    }
+    return subElig
   }
 
   private fun unpackWords(raw: ByteArray, count: Int): IntArray {

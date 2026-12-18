@@ -49,6 +49,15 @@ internal class ScanTrackAnchorOptions : Record {
   @Field var deadlineMs: Double = 0.0
 }
 
+internal class VetoTrackGapOptions : Record {
+  @Field var handleId: String = ""
+  @Field var jobId: String = ""
+  @Field var gapPhasesBase64: List<String> = emptyList()
+  @Field var gapQuietBase64: List<String> = emptyList()
+  @Field var gapWordCount: Int = 0
+  @Field var deadlineMs: Double = 0.0
+}
+
 /**
  * DAI alignment's decoder & anchor scanner (ADR-049 / ADR-051): `dai-fp-v1` descriptors of one
  * window of a downloaded file, native Hamming anchor scanning on a loaded reference track, and
@@ -156,6 +165,23 @@ class SpruceAudioAlignModule : Module() {
           throw AudioWindowException(error.message ?: "The anchor scan failed.", error)
         }
         hit?.let { mapOf("p" to it.p, "r" to it.r, "errors" to it.errors) }
+      }
+    }
+
+    AsyncFunction("vetoTrackGap") Coroutine { options: VetoTrackGapOptions ->
+      val started = generation.get()
+      withContext(decoderThread) {
+        try {
+          TrackAnchorScanner.vetoGap(
+            options.handleId,
+            options.gapPhasesBase64,
+            options.gapQuietBase64,
+            options.gapWordCount,
+            options.deadlineMs.toLong()
+          ) { generation.get() != started || isJobCancelled(options.jobId) }
+        } catch (error: Throwable) {
+          throw AudioWindowException(error.message ?: "The gap veto scan failed.", error)
+        }
       }
     }
 

@@ -17,6 +17,10 @@ export interface ShowRun {
   start: Splice;
   end: Splice;
   probes: number;
+  /** True physical anchor shift `(listener - reference)` from matched probes (not boundary-snapped; Round 2, Astra F11 / Neon F4 / Carbon F3). */
+  anchorShiftSec?: number;
+  /** Drift between first and last matched probe shifts in this run. */
+  anchorShiftDriftSec?: number;
 }
 
 const CONTEXT = 14;
@@ -206,9 +210,15 @@ async function splice(reader: TrackReader, side: Side): Promise<Splice> {
 }
 
 export async function showRun(reader: TrackReader, group: Group): Promise<ShowRun> {
+  const start = await splice(reader, sideOf(reader, group.first, -1));
+  const end = await splice(reader, sideOf(reader, group.last, 1));
+  const firstShift = shift(group.first) + reader.clockOffset(group.first.k);
+  const lastShift = shift(group.last) + reader.clockOffset(group.last.k);
   return {
-    start: await splice(reader, sideOf(reader, group.first, -1)),
-    end: await splice(reader, sideOf(reader, group.last, 1)),
+    start,
+    end,
     probes: group.count,
+    anchorShiftSec: (firstShift + lastShift) / 2,
+    anchorShiftDriftSec: Math.abs(firstShift - lastShift),
   };
 }

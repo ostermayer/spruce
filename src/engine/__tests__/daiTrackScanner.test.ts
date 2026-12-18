@@ -16,8 +16,8 @@ import {
 } from '../playback/daiFingerprint';
 import { alignDaiTrack } from '../playback/daiTrack';
 import { encodeDaiTrack } from '../playback/daiTrackFormat';
-import { scanAnchorReference } from '../playback/daiTrackProbes';
-import { buildRefEligible, ReferenceTrack, TrackAnchorScanRequest } from '../playback/daiTrackReader';
+import { scanAnchorReference, vetoTrackGapReference } from '../playback/daiTrackProbes';
+import { buildRefEligible, ReferenceTrack, TrackAnchorScanRequest, TrackGapVetoRequest } from '../playback/daiTrackReader';
 import { buildCut, Cut, fakeDecoder, noisy, randomFrames, rng } from './daiFixtures';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -131,6 +131,34 @@ function createWireNativeScannerMock() {
         lastR: params.lastR,
         veto: params.veto,
         hintR: params.hintR,
+      });
+    },
+    vetoTrackGap(params: {
+      handleId: string;
+      jobId: string;
+      gapPhasesBase64: string[];
+      gapQuietBase64: string[];
+      gapWordCount: number;
+    }): boolean {
+      if (cancelledJobs.has(params.jobId) || !activeHandle || activeHandle.handleId !== params.handleId) {
+        const err = new Error('cancelled') as Error & { code?: string };
+        err.code = 'ERR_AUDIO_WINDOW_CANCELLED';
+        throw err;
+      }
+      const p0 = decodeFrames(params.gapPhasesBase64[0]);
+      const p1 = decodeFrames(params.gapPhasesBase64[1]);
+      const q0 = decodeQuietMask(params.gapQuietBase64[0], params.gapWordCount);
+      const q1 = decodeQuietMask(params.gapQuietBase64[1], params.gapWordCount);
+      if (!p0 || !p1 || p0.length !== params.gapWordCount || p1.length !== params.gapWordCount || !q0 || !q1) {
+        throw new Error('malformed gap veto payload');
+      }
+      return vetoTrackGapReference({
+        refWords: activeHandle.words,
+        refQuiet: activeHandle.quiet,
+        refActive: activeHandle.active,
+        refEligible: activeHandle.eligible,
+        gapPhases: [p0, p1],
+        gapQuiet: [q0, q1],
       });
     },
   };
@@ -406,6 +434,7 @@ describe('A2 native anchor scanner: golden parity & invariants', () => {
 
     const mock = createWireNativeScannerMock();
     let scanCalls = 0;
+    let vetoCalls = 0;
     const nativeResult = await alignDaiTrack({
       reference: ref,
       decode: makeDec(),
@@ -437,12 +466,23 @@ describe('A2 native anchor scanner: golden parity & invariants', () => {
               hintR: req.hintR,
             });
           },
+          vetoGap: async (req: TrackGapVetoRequest) => {
+            vetoCalls += 1;
+            return mock.vetoTrackGap({
+              handleId,
+              jobId: 'job-e2e',
+              gapPhasesBase64: req.gapPhases.map(encodeFrames),
+              gapQuietBase64: req.gapQuiet.map(encodeQuietMask),
+              gapWordCount: req.gapPhases[0].length,
+            });
+          },
           release: () => mock.releaseTrackReference(handleId),
         };
       },
     });
 
     assert.ok(scanCalls > 0, 'native scanner seam was invoked');
+    assert.ok(vetoCalls > 0, 'native gap veto seam was invoked');
     assert.equal(mock.activeHandleId, null, 'native reference handle freed on job end');
     assert.deepEqual(nativeResult.status, tsResult.status);
     assert.deepEqual(nativeResult.coverage, tsResult.coverage);
@@ -580,8 +620,14 @@ describe('A2 native anchor scanner: golden parity & invariants', () => {
     // Off-main utility/background execution, Expo Record argument shapes (<= 8 arity), and separate Android hash executor.
     assert.ok(swiftModule.includes('AsyncFunction("loadTrackReference") { (options: LoadTrackReferenceOptions)'));
     assert.ok(swiftModule.includes('AsyncFunction("scanTrackAnchor") { (options: ScanTrackAnchorOptions)'));
+    assert.ok(swiftModule.includes('AsyncFunction("vetoTrackGap") { (options: VetoTrackGapOptions)'));
     assert.ok(ktModule.includes('AsyncFunction("loadTrackReference") Coroutine { options: LoadTrackReferenceOptions'));
     assert.ok(ktModule.includes('AsyncFunction("scanTrackAnchor") Coroutine { options: ScanTrackAnchorOptions'));
+    assert.ok(ktModule.includes('AsyncFunction("vetoTrackGap") Coroutine { options: VetoTrackGapOptions'));
+    assert.ok(swiftScanner.includes('func vetoGap('));
+    assert.ok(swiftScanner.includes('let subEligible: [UInt8]'));
+    assert.ok(ktScanner.includes('fun vetoGap('));
+    assert.ok(ktScanner.includes('val subEligible: ByteArray'));
     assert.ok(swiftModule.includes('Task.detached(priority: .utility)'));
     assert.ok(ktModule.includes('private val hashExecutor = Executors.newSingleThreadExecutor'));
     assert.ok(ktModule.includes('withContext(hashThread)'));
@@ -594,5 +640,101 @@ describe('A2 native anchor scanner: golden parity & invariants', () => {
     assert.ok(ktModule.includes('Function("cancelJob")'));
     assert.ok(ktModule.includes('TrackAnchorScanner.releaseForJob(jobId)'));
     assert.ok(ktModule.includes('TrackAnchorScanner.releaseAll()'));
+  });
+
+  it('Round 2 Astra F14 / Neon F2 / GLM F2 / DeepSeek F3: buildRefEligible filters periodic beds and vetoTrackGapReference matches exact golden vectors', () => {
+    // 1. Periodic low-entropy bed (< 32 distinct words) rejected in O(N) by buildRefEligible!
+    const periodicWords = new Uint16Array(600);
+    for (let i = 0; i < periodicWords.length; i += 1) periodicWords[i] = (i % 12) * 100 + 7;
+    const periodicRef: ReferenceTrack = {
+      words: periodicWords,
+      quiet: new Uint8Array(600),
+      active: new Uint8Array(600).fill(1),
+      durationSec: 600 * H,
+      ads: [],
+      possibleAds: [],
+    };
+    const periodicElig = buildRefEligible(periodicRef);
+    assert.equal(periodicElig.includes(1), false, 'periodic <32 distinct bed must have zero eligible ref anchors');
+    assert.equal(
+      vetoTrackGapReference({
+        refWords: periodicRef.words,
+        refQuiet: periodicRef.quiet,
+        refActive: periodicRef.active,
+        refEligible: periodicElig,
+        gapPhases: [periodicWords.slice(0, 260), periodicWords.slice(0, 260)],
+        gapQuiet: [new Uint8Array(260), new Uint8Array(260)],
+      }),
+      false,
+      'periodic bed must not trigger showMatch veto or catastrophic O(G*R) verification'
+    );
+
+    // 2. High-entropy reference: 8 s replay at off-grid offset +17 (phase 0 & phase 1), random ad (false), quiet replay (false).
+    const ref = makeRef(2500, 88);
+    const refElig = buildRefEligible(ref);
+    const gapLen = 300;
+    const randGap = randomFrames(gapLen, rng(89));
+    const randGap2 = randomFrames(gapLen, rng(90));
+    const zeroQ = [new Uint8Array(gapLen), new Uint8Array(gapLen)] as const;
+    assert.equal(
+      vetoTrackGapReference({
+        refWords: ref.words,
+        refQuiet: ref.quiet,
+        refActive: ref.active,
+        refEligible: refElig,
+        gapPhases: [randGap, randGap2],
+        gapQuiet: zeroQ,
+      }),
+      false,
+      'pure random ad does not veto'
+    );
+
+    // Off-grid replay at offset +17 in phase 0 (noisy 12%) -> true!
+    const p0Replay = new Uint16Array(randGap);
+    p0Replay.set(noisy(ref.words.slice(1200, 1200 + N), 0.12, rng(91)), 17);
+    assert.equal(
+      vetoTrackGapReference({
+        refWords: ref.words,
+        refQuiet: ref.quiet,
+        refActive: ref.active,
+        refEligible: refElig,
+        gapPhases: [p0Replay, randGap2],
+        gapQuiet: zeroQ,
+      }),
+      true,
+      'off-grid +17 phase-0 8 s replay caught'
+    );
+
+    // Off-grid replay at end of gap in phase 1 (half-hop) -> true!
+    const p1Replay = new Uint16Array(randGap2);
+    p1Replay.set(noisy(ref.words.slice(900, 900 + N), 0.12, rng(92)), gapLen - N);
+    assert.equal(
+      vetoTrackGapReference({
+        refWords: ref.words,
+        refQuiet: ref.quiet,
+        refActive: ref.active,
+        refEligible: refElig,
+        gapPhases: [randGap, p1Replay],
+        gapQuiet: zeroQ,
+      }),
+      true,
+      'end-of-gap phase-1 8 s replay caught'
+    );
+
+    // Replay where both phases are quiet across the replay -> rejected (false).
+    const quietReplay = new Uint8Array(gapLen);
+    quietReplay.fill(1, 17, 17 + N);
+    assert.equal(
+      vetoTrackGapReference({
+        refWords: ref.words,
+        refQuiet: ref.quiet,
+        refActive: ref.active,
+        refEligible: refElig,
+        gapPhases: [p0Replay, randGap2],
+        gapQuiet: [quietReplay, quietReplay],
+      }),
+      false,
+      'quiet replay (> 49/124 both-quiet) is not vetoed'
+    );
   });
 });
