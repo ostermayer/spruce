@@ -6,10 +6,10 @@ import {
   Platform,
   ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { router } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Slider from '@react-native-community/slider';
@@ -1151,11 +1151,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: 8,
     overflow: 'hidden',
-    height: 30,
+    minHeight: 30,
   },
   stepperBtn: {
     width: 42,
-    height: 30,
+    minHeight: 30,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1179,7 +1179,7 @@ const styles = StyleSheet.create({
   volumeBound: {
     fontSize: 15,
     fontVariant: ['tabular-nums'],
-    width: 24,
+    minWidth: 24,
     textAlign: 'center',
   },
   volumeValue: {

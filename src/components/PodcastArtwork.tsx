@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Image, StyleSheet, Text, View } from 'react-native';
+import { Image, StyleSheet, View } from 'react-native';
+import { Text } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { PineLogo } from './PineLogo';
 import { PineTheme } from '../theme/theme';
@@ -144,7 +145,9 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
         </View>
       ) : (
         <View style={styles.fallbackCenter}>
+          {/* Part of the artwork, sized to its box like an icon: no text size applies. */}
           <Text
+            allowFontScaling={false}
             style={[
               styles.initialText,
               {

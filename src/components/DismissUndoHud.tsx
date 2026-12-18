@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
-import { AccessibilityInfo, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { AccessibilityInfo, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../store/usePineStore';
 import { usePineTheme } from '../theme/theme';

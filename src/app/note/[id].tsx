@@ -5,11 +5,11 @@ import {
   Linking,
   ScrollView,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
+import { TextArea } from '../../theme/textSizeContext';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { hapticNotification } from '../../engine/utils/haptics';
@@ -1117,498 +1117,500 @@ export default function NoteDetailScreen() {
 
         {/* READY -> NOTES TAB */}
         {note.status === 'ready' && activeTab === 'notes' ? (
-          <View style={styles.sectionsWrap}>
-            {/* MY NOTES (always first above Spruce's sections) */}
-            <View
-              style={[
-                styles.sectionCard,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            >
-              <View style={styles.myNotesHeaderRow}>
-                <SectionHeading icon="create-outline" title="My Notes" theme={theme} />
-                <TouchableOpacity
-                  onPress={handleOpenMyNotes}
-                  accessibilityRole="button"
-                  accessibilityLabel={personalNote?.markdown.trim() ? 'Edit My Notes' : 'Add your own notes'}
-                  style={styles.myNotesEditBtn}
-                >
-                  <Text style={[styles.myNotesEditText, { color: theme.colors.accent }]}>
-                    {personalNote?.markdown.trim() ? 'Edit' : 'Add'}
+          <TextArea area="notes">
+            <View style={styles.sectionsWrap}>
+              {/* MY NOTES (always first above Spruce's sections) */}
+              <View
+                style={[
+                  styles.sectionCard,
+                  {
+                    backgroundColor: theme.colors.surface,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.myNotesHeaderRow}>
+                  <SectionHeading icon="create-outline" title="My Notes" theme={theme} />
+                  <TouchableOpacity
+                    onPress={handleOpenMyNotes}
+                    accessibilityRole="button"
+                    accessibilityLabel={personalNote?.markdown.trim() ? 'Edit My Notes' : 'Add your own notes'}
+                    style={styles.myNotesEditBtn}
+                  >
+                    <Text style={[styles.myNotesEditText, { color: theme.colors.accent }]}>
+                      {personalNote?.markdown.trim() ? 'Edit' : 'Add'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+                {personalNote?.markdown.trim() ? (
+                  <Text style={[styles.bodyText, { color: theme.colors.text }]}>
+                    {personalNote.markdown}
                   </Text>
-                </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity
+                    onPress={handleOpenMyNotes}
+                    accessibilityRole="button"
+                    accessibilityLabel="Add your own notes"
+                    style={styles.myNotesPromptBtn}
+                  >
+                    <Text style={{ color: theme.colors.textSecondary, fontSize: 14 }}>
+                      Add your own notes
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
-              {personalNote?.markdown.trim() ? (
+
+              {/* TL;DR */}
+              <View
+                style={[
+                  styles.sectionCard,
+                  {
+                    backgroundColor: theme.colors.surface,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <SectionHeading icon="flash-outline" title="TL;DR" theme={theme} />
                 <Text style={[styles.bodyText, { color: theme.colors.text }]}>
-                  {personalNote.markdown}
+                  {note.summary || 'No summary extracted for this episode.'}
                 </Text>
-              ) : (
-                <TouchableOpacity
-                  onPress={handleOpenMyNotes}
-                  accessibilityRole="button"
-                  accessibilityLabel="Add your own notes"
-                  style={styles.myNotesPromptBtn}
+              </View>
+
+              {/* YOUR BOOKMARKS (100% On-Device Correlation!) */}
+              {correlatedBookmarks.length > 0 ? (
+                <View
+                  style={[
+                    styles.sectionCard,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.starred,
+                      borderWidth: 1,
+                    },
+                  ]}
                 >
-                  <Text style={{ color: theme.colors.textSecondary, fontSize: 14 }}>
-                    Add your own notes
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
+                  <SectionHeading
+                    icon="bookmark"
+                    iconColor={theme.colors.starred}
+                    title={`Your Bookmarks (${correlatedBookmarks.length})`}
+                    subtitle="Matched from your own bookmarks"
+                    theme={theme}
+                  />
 
-            {/* TL;DR */}
-            <View
-              style={[
-                styles.sectionCard,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            >
-              <SectionHeading icon="flash-outline" title="TL;DR" theme={theme} />
-              <Text style={[styles.bodyText, { color: theme.colors.text }]}>
-                {note.summary || 'No summary extracted for this episode.'}
-              </Text>
-            </View>
-
-            {/* YOUR BOOKMARKS (100% On-Device Correlation!) */}
-            {correlatedBookmarks.length > 0 ? (
-              <View
-                style={[
-                  styles.sectionCard,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.starred,
-                    borderWidth: 1,
-                  },
-                ]}
-              >
-                <SectionHeading
-                  icon="bookmark"
-                  iconColor={theme.colors.starred}
-                  title={`Your Bookmarks (${correlatedBookmarks.length})`}
-                  subtitle="Matched from your own bookmarks"
-                  theme={theme}
-                />
-
-                {correlatedBookmarks.map((cb) => (
-                  <View
-                    key={cb.bookmark.id}
-                    style={[
-                      styles.bookmarkCorrCard,
-                      {
-                        backgroundColor: theme.colors.surfaceElevated,
-                        borderColor: theme.colors.separator,
-                      },
-                    ]}
-                  >
-                    <View style={styles.bookmarkCorrTop}>
-                      <TouchableOpacity
-                        onPress={() => handlePlayOrRedownload('play', cb.positionSec)}
-                        style={[
-                          styles.tsPill,
-                          { backgroundColor: 'rgba(240, 178, 58, 0.18)' },
-                        ]}
-                      >
-                        <Ionicons name="play" size={10} color={theme.colors.starred} />
-                        <Text style={[styles.tsPillText, { color: theme.colors.starred }]}>
-                          {formatTimestampSec(cb.positionSec)}
-                        </Text>
-                      </TouchableOpacity>
-                      <Text
-                        style={[styles.bookmarkCorrLabel, { color: theme.colors.text }]}
-                      >
-                        {cb.displayLabel}
-                      </Text>
-                    </View>
-
-                    {cb.contextQuote ? (
-                      <Text
-                        style={[
-                          styles.bookmarkCorrQuote,
-                          {
-                            color: theme.colors.textSecondary,
-                            borderLeftColor: theme.colors.starred,
-                          },
-                        ]}
-                      >
-                        “{cb.contextQuote}”
-                      </Text>
-                    ) : null}
-
-                    {cb.nearestHighlight ? (
-                      <Text
-                        style={[
-                          styles.bookmarkHighlightLink,
-                          { color: theme.colors.accent },
-                        ]}
-                      >
-                        Related highlight [{formatTimestampSec(cb.nearestHighlight.timeSec)}]:{' '}
-                        {cb.nearestHighlight.text}
-                      </Text>
-                    ) : null}
-
-                    <View style={styles.bookmarkCorrActions}>
-                      <TouchableOpacity
-                        onPress={() => handlePlayOrRedownload('play', cb.positionSec)}
-                        style={[
-                          styles.smallPillBtn,
-                          {
-                            backgroundColor: theme.colors.accentSubtle,
-                          },
-                        ]}
-                      >
-                        <Ionicons name="play" size={12} color={theme.colors.accent} />
-                        <Text
-                          style={{
-                            color: theme.colors.accent,
-                            fontSize: 12,
-                            fontWeight: '700',
-                          }}
-                        >
-                          Play {formatTimestampSec(cb.positionSec)}
-                        </Text>
-                      </TouchableOpacity>
-
-                      {cb.matchedSegmentIndex !== null ? (
-                        <TouchableOpacity
-                          onPress={() => jumpToTranscriptSecond(cb.positionSec)}
-                          style={[
-                            styles.smallPillBtn,
-                            {
-                              backgroundColor: theme.colors.surface,
-                              borderWidth: StyleSheet.hairlineWidth,
-                              borderColor: theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Ionicons
-                            name="chatbox-ellipses-outline"
-                            size={12}
-                            color={theme.colors.text}
-                          />
-                          <Text
-                            style={{
-                              color: theme.colors.text,
-                              fontSize: 12,
-                              fontWeight: '600',
-                            }}
-                          >
-                            Jump to Transcript
-                          </Text>
-                        </TouchableOpacity>
-                      ) : null}
-                    </View>
-                  </View>
-                ))}
-              </View>
-            ) : null}
-
-            {/* KEY HIGHLIGHTS */}
-            {note.highlights.length > 0 ? (
-              <View
-                style={[
-                  styles.sectionCard,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <SectionHeading
-                  icon="list-outline"
-                  title="Key Highlights"
-                  subtitle="Tap a timestamp to play"
-                  theme={theme}
-                />
-                {note.highlights.map((hl, idx) => (
-                  <TouchableOpacity
-                    key={`${hl.timeSec}-${idx}`}
-                    activeOpacity={0.7}
-                    onPress={() => handlePlayOrRedownload('play', hl.timeSec)}
-                    style={[
-                      styles.highlightRow,
-                      idx < note.highlights.length - 1 && {
-                        borderBottomWidth: StyleSheet.hairlineWidth,
-                        borderBottomColor: theme.colors.separator,
-                      },
-                    ]}
-                  >
+                  {correlatedBookmarks.map((cb) => (
                     <View
+                      key={cb.bookmark.id}
                       style={[
-                        styles.tsPill,
-                        { backgroundColor: theme.colors.accentSubtle },
-                      ]}
-                    >
-                      <Ionicons name="play" size={10} color={theme.colors.accent} />
-                      <Text style={[styles.tsPillText, { color: theme.colors.accent }]}>
-                        {formatTimestampSec(hl.timeSec)}
-                      </Text>
-                    </View>
-                    <Text style={[styles.highlightText, { color: theme.colors.text }]}>
-                      {hl.text}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            ) : null}
-
-            {/* BOOKS, TOOLS & PEOPLE MENTIONED */}
-            {note.booksAndTools.length > 0 || note.peopleAndOrgs.length > 0 ? (
-              <View
-                style={[
-                  styles.sectionCard,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <SectionHeading
-                  icon="book-outline"
-                  title="Books, Tools & People Mentioned"
-                  theme={theme}
-                />
-
-                {note.booksAndTools.length > 0 ? (
-                  <View style={{ gap: 6 }}>
-                    <Text style={[styles.subLabel, { color: theme.colors.textSecondary }]}>
-                      BOOKS & TOOLS
-                    </Text>
-                    <View style={styles.chipsWrap}>
-                      {note.booksAndTools.map((item, idx) => (
-                        <View
-                          key={`bt-${idx}`}
-                          style={[
-                            styles.entityChip,
-                            {
-                              backgroundColor: theme.colors.accentSubtle,
-                              borderColor: theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[styles.entityChipText, { color: theme.colors.accent }]}
-                          >
-                            {item}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                  </View>
-                ) : null}
-
-                {note.peopleAndOrgs.length > 0 ? (
-                  <View style={{ gap: 6, marginTop: note.booksAndTools.length > 0 ? 10 : 0 }}>
-                    <Text style={[styles.subLabel, { color: theme.colors.textSecondary }]}>
-                      PEOPLE & ORGANIZATIONS
-                    </Text>
-                    <View style={styles.chipsWrap}>
-                      {note.peopleAndOrgs.map((person, idx) => (
-                        <View
-                          key={`po-${idx}`}
-                          style={[
-                            styles.entityChip,
-                            {
-                              backgroundColor: theme.colors.surfaceElevated,
-                              borderColor: theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Text style={[styles.entityChipText, { color: theme.colors.text }]}>
-                            {person}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                  </View>
-                ) : null}
-              </View>
-            ) : null}
-
-            {/* IMPORTANT LINKS & RESOURCES */}
-            {note.links.length > 0 ? (
-              <View
-                style={[
-                  styles.sectionCard,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <SectionHeading
-                  icon="link-outline"
-                  title="Important Links & Resources"
-                  theme={theme}
-                />
-                {note.links.map((link, idx) => (
-                  <TouchableOpacity
-                    key={`${link.url}-${idx}`}
-                    onPress={() => Linking.openURL(link.url).catch(() => {})}
-                    style={[
-                      styles.linkRow,
-                      idx < note.links.length - 1 && {
-                        borderBottomWidth: StyleSheet.hairlineWidth,
-                        borderBottomColor: theme.colors.separator,
-                      },
-                    ]}
-                  >
-                    <View style={{ flex: 1 }}>
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: theme.colors.accent,
-                          fontSize: 14,
-                          fontWeight: '600',
-                        }}
-                      >
-                        {link.label}
-                      </Text>
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: theme.colors.textTertiary,
-                          fontSize: 11.5,
-                          marginTop: 2,
-                        }}
-                      >
-                        {link.url}
-                      </Text>
-                    </View>
-                    <Ionicons
-                      name="open-outline"
-                      size={16}
-                      color={theme.colors.textTertiary}
-                    />
-                  </TouchableOpacity>
-                ))}
-              </View>
-            ) : null}
-
-            {/* FIGURES, STATS & NOTABLE QUOTES */}
-            {note.figuresAndQuotes.length > 0 ? (
-              <View
-                style={[
-                  styles.sectionCard,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <SectionHeading
-                  icon="chatbubble-outline"
-                  title="Figures, Stats & Notable Quotes"
-                  theme={theme}
-                />
-                {note.figuresAndQuotes.map((q, idx) => (
-                  <TouchableOpacity
-                    key={`q-${idx}`}
-                    disabled={q.timeSec === undefined}
-                    onPress={() =>
-                      q.timeSec !== undefined && handlePlayOrRedownload('play', q.timeSec)
-                    }
-                    style={[
-                      styles.quoteCard,
-                      {
-                        backgroundColor: theme.colors.surfaceElevated,
-                        borderLeftColor: theme.colors.accent,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.quoteText, { color: theme.colors.text }]}>
-                      “{q.text}”
-                    </Text>
-                    <View style={styles.quoteFooter}>
-                      {q.speaker ? (
-                        <Text
-                          style={{
-                            color: theme.colors.textSecondary,
-                            fontSize: 12,
-                            fontWeight: '600',
-                          }}
-                        >
-                          — {q.speaker}
-                        </Text>
-                      ) : (
-                        <View />
-                      )}
-                      {q.timeSec !== undefined ? (
-                        <Text
-                          style={{
-                            color: theme.colors.accent,
-                            fontSize: 12,
-                            fontWeight: '700',
-                            fontVariant: ['tabular-nums'],
-                          }}
-                        >
-                          [{formatTimestampSec(q.timeSec)}]
-                        </Text>
-                      ) : null}
-                    </View>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            ) : null}
-
-            {/* TAGS & PERMANENT LOCAL STORAGE FOOTER */}
-            <View
-              style={[
-                styles.storageFooterCard,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            >
-              {note.tags.length > 0 ? (
-                <View style={[styles.chipsWrap, { marginBottom: 10 }]}>
-                  {note.tags.map((tag, idx) => (
-                    <Text
-                      key={`tag-${idx}`}
-                      style={[
-                        styles.tagPill,
+                        styles.bookmarkCorrCard,
                         {
-                          color: theme.colors.textSecondary,
                           backgroundColor: theme.colors.surfaceElevated,
+                          borderColor: theme.colors.separator,
                         },
                       ]}
                     >
-                      #{tag.replace(/^#+/, '')}
-                    </Text>
+                      <View style={styles.bookmarkCorrTop}>
+                        <TouchableOpacity
+                          onPress={() => handlePlayOrRedownload('play', cb.positionSec)}
+                          style={[
+                            styles.tsPill,
+                            { backgroundColor: 'rgba(240, 178, 58, 0.18)' },
+                          ]}
+                        >
+                          <Ionicons name="play" size={10} color={theme.colors.starred} />
+                          <Text style={[styles.tsPillText, { color: theme.colors.starred }]}>
+                            {formatTimestampSec(cb.positionSec)}
+                          </Text>
+                        </TouchableOpacity>
+                        <Text
+                          style={[styles.bookmarkCorrLabel, { color: theme.colors.text }]}
+                        >
+                          {cb.displayLabel}
+                        </Text>
+                      </View>
+
+                      {cb.contextQuote ? (
+                        <Text
+                          style={[
+                            styles.bookmarkCorrQuote,
+                            {
+                              color: theme.colors.textSecondary,
+                              borderLeftColor: theme.colors.starred,
+                            },
+                          ]}
+                        >
+                          “{cb.contextQuote}”
+                        </Text>
+                      ) : null}
+
+                      {cb.nearestHighlight ? (
+                        <Text
+                          style={[
+                            styles.bookmarkHighlightLink,
+                            { color: theme.colors.accent },
+                          ]}
+                        >
+                          Related highlight [{formatTimestampSec(cb.nearestHighlight.timeSec)}]:{' '}
+                          {cb.nearestHighlight.text}
+                        </Text>
+                      ) : null}
+
+                      <View style={styles.bookmarkCorrActions}>
+                        <TouchableOpacity
+                          onPress={() => handlePlayOrRedownload('play', cb.positionSec)}
+                          style={[
+                            styles.smallPillBtn,
+                            {
+                              backgroundColor: theme.colors.accentSubtle,
+                            },
+                          ]}
+                        >
+                          <Ionicons name="play" size={12} color={theme.colors.accent} />
+                          <Text
+                            style={{
+                              color: theme.colors.accent,
+                              fontSize: 12,
+                              fontWeight: '700',
+                            }}
+                          >
+                            Play {formatTimestampSec(cb.positionSec)}
+                          </Text>
+                        </TouchableOpacity>
+
+                        {cb.matchedSegmentIndex !== null ? (
+                          <TouchableOpacity
+                            onPress={() => jumpToTranscriptSecond(cb.positionSec)}
+                            style={[
+                              styles.smallPillBtn,
+                              {
+                                backgroundColor: theme.colors.surface,
+                                borderWidth: StyleSheet.hairlineWidth,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name="chatbox-ellipses-outline"
+                              size={12}
+                              color={theme.colors.text}
+                            />
+                            <Text
+                              style={{
+                                color: theme.colors.text,
+                                fontSize: 12,
+                                fontWeight: '600',
+                              }}
+                            >
+                              Jump to Transcript
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    </View>
                   ))}
                 </View>
               ) : null}
 
-              <View style={styles.storageLine}>
-                <Ionicons
-                  name="shield-checkmark-outline"
-                  size={15}
-                  color={theme.colors.accent}
-                />
-                <Text
-                  style={{
-                    color: theme.colors.textSecondary,
-                    fontSize: 12,
-                    flex: 1,
-                    lineHeight: 17,
-                  }}
+              {/* KEY HIGHLIGHTS */}
+              {note.highlights.length > 0 ? (
+                <View
+                  style={[
+                    styles.sectionCard,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
                 >
-                  <Text style={{ color: theme.colors.text, fontWeight: '600' }}>
-                    Saved on this device
-                  </Text>{' '}
-                  — yours to keep, even with no credits left.
-                </Text>
-              </View>
+                  <SectionHeading
+                    icon="list-outline"
+                    title="Key Highlights"
+                    subtitle="Tap a timestamp to play"
+                    theme={theme}
+                  />
+                  {note.highlights.map((hl, idx) => (
+                    <TouchableOpacity
+                      key={`${hl.timeSec}-${idx}`}
+                      activeOpacity={0.7}
+                      onPress={() => handlePlayOrRedownload('play', hl.timeSec)}
+                      style={[
+                        styles.highlightRow,
+                        idx < note.highlights.length - 1 && {
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: theme.colors.separator,
+                        },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.tsPill,
+                          { backgroundColor: theme.colors.accentSubtle },
+                        ]}
+                      >
+                        <Ionicons name="play" size={10} color={theme.colors.accent} />
+                        <Text style={[styles.tsPillText, { color: theme.colors.accent }]}>
+                          {formatTimestampSec(hl.timeSec)}
+                        </Text>
+                      </View>
+                      <Text style={[styles.highlightText, { color: theme.colors.text }]}>
+                        {hl.text}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              ) : null}
 
-              {renderDeleteButton('flex-start')}
+              {/* BOOKS, TOOLS & PEOPLE MENTIONED */}
+              {note.booksAndTools.length > 0 || note.peopleAndOrgs.length > 0 ? (
+                <View
+                  style={[
+                    styles.sectionCard,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <SectionHeading
+                    icon="book-outline"
+                    title="Books, Tools & People Mentioned"
+                    theme={theme}
+                  />
+
+                  {note.booksAndTools.length > 0 ? (
+                    <View style={{ gap: 6 }}>
+                      <Text style={[styles.subLabel, { color: theme.colors.textSecondary }]}>
+                        BOOKS & TOOLS
+                      </Text>
+                      <View style={styles.chipsWrap}>
+                        {note.booksAndTools.map((item, idx) => (
+                          <View
+                            key={`bt-${idx}`}
+                            style={[
+                              styles.entityChip,
+                              {
+                                backgroundColor: theme.colors.accentSubtle,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[styles.entityChipText, { color: theme.colors.accent }]}
+                            >
+                              {item}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  ) : null}
+
+                  {note.peopleAndOrgs.length > 0 ? (
+                    <View style={{ gap: 6, marginTop: note.booksAndTools.length > 0 ? 10 : 0 }}>
+                      <Text style={[styles.subLabel, { color: theme.colors.textSecondary }]}>
+                        PEOPLE & ORGANIZATIONS
+                      </Text>
+                      <View style={styles.chipsWrap}>
+                        {note.peopleAndOrgs.map((person, idx) => (
+                          <View
+                            key={`po-${idx}`}
+                            style={[
+                              styles.entityChip,
+                              {
+                                backgroundColor: theme.colors.surfaceElevated,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.entityChipText, { color: theme.colors.text }]}>
+                              {person}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {/* IMPORTANT LINKS & RESOURCES */}
+              {note.links.length > 0 ? (
+                <View
+                  style={[
+                    styles.sectionCard,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <SectionHeading
+                    icon="link-outline"
+                    title="Important Links & Resources"
+                    theme={theme}
+                  />
+                  {note.links.map((link, idx) => (
+                    <TouchableOpacity
+                      key={`${link.url}-${idx}`}
+                      onPress={() => Linking.openURL(link.url).catch(() => {})}
+                      style={[
+                        styles.linkRow,
+                        idx < note.links.length - 1 && {
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: theme.colors.separator,
+                        },
+                      ]}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: theme.colors.accent,
+                            fontSize: 14,
+                            fontWeight: '600',
+                          }}
+                        >
+                          {link.label}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: theme.colors.textTertiary,
+                            fontSize: 11.5,
+                            marginTop: 2,
+                          }}
+                        >
+                          {link.url}
+                        </Text>
+                      </View>
+                      <Ionicons
+                        name="open-outline"
+                        size={16}
+                        color={theme.colors.textTertiary}
+                      />
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              ) : null}
+
+              {/* FIGURES, STATS & NOTABLE QUOTES */}
+              {note.figuresAndQuotes.length > 0 ? (
+                <View
+                  style={[
+                    styles.sectionCard,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <SectionHeading
+                    icon="chatbubble-outline"
+                    title="Figures, Stats & Notable Quotes"
+                    theme={theme}
+                  />
+                  {note.figuresAndQuotes.map((q, idx) => (
+                    <TouchableOpacity
+                      key={`q-${idx}`}
+                      disabled={q.timeSec === undefined}
+                      onPress={() =>
+                        q.timeSec !== undefined && handlePlayOrRedownload('play', q.timeSec)
+                      }
+                      style={[
+                        styles.quoteCard,
+                        {
+                          backgroundColor: theme.colors.surfaceElevated,
+                          borderLeftColor: theme.colors.accent,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.quoteText, { color: theme.colors.text }]}>
+                        “{q.text}”
+                      </Text>
+                      <View style={styles.quoteFooter}>
+                        {q.speaker ? (
+                          <Text
+                            style={{
+                              color: theme.colors.textSecondary,
+                              fontSize: 12,
+                              fontWeight: '600',
+                            }}
+                          >
+                            — {q.speaker}
+                          </Text>
+                        ) : (
+                          <View />
+                        )}
+                        {q.timeSec !== undefined ? (
+                          <Text
+                            style={{
+                              color: theme.colors.accent,
+                              fontSize: 12,
+                              fontWeight: '700',
+                              fontVariant: ['tabular-nums'],
+                            }}
+                          >
+                            [{formatTimestampSec(q.timeSec)}]
+                          </Text>
+                        ) : null}
+                      </View>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              ) : null}
+
+              {/* TAGS & PERMANENT LOCAL STORAGE FOOTER */}
+              <View
+                style={[
+                  styles.storageFooterCard,
+                  {
+                    backgroundColor: theme.colors.surface,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                {note.tags.length > 0 ? (
+                  <View style={[styles.chipsWrap, { marginBottom: 10 }]}>
+                    {note.tags.map((tag, idx) => (
+                      <Text
+                        key={`tag-${idx}`}
+                        style={[
+                          styles.tagPill,
+                          {
+                            color: theme.colors.textSecondary,
+                            backgroundColor: theme.colors.surfaceElevated,
+                          },
+                        ]}
+                      >
+                        #{tag.replace(/^#+/, '')}
+                      </Text>
+                    ))}
+                  </View>
+                ) : null}
+
+                <View style={styles.storageLine}>
+                  <Ionicons
+                    name="shield-checkmark-outline"
+                    size={15}
+                    color={theme.colors.accent}
+                  />
+                  <Text
+                    style={{
+                      color: theme.colors.textSecondary,
+                      fontSize: 12,
+                      flex: 1,
+                      lineHeight: 17,
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.text, fontWeight: '600' }}>
+                      Saved on this device
+                    </Text>{' '}
+                    — yours to keep, even with no credits left.
+                  </Text>
+                </View>
+
+                {renderDeleteButton('flex-start')}
+              </View>
             </View>
-          </View>
+          </TextArea>
         ) : null}
 
         {/* READY -> SEARCHABLE TRANSCRIPT TAB */}
@@ -1677,14 +1679,16 @@ export default function NoteDetailScreen() {
                 </Text>
               </View>
             ) : (
-              <NoteTranscriptList
-                segments={filteredTranscript}
-                bookmarksBySegmentIndex={bookmarksBySegmentIndex}
-                highlightedSec={highlightedSec}
-                theme={theme}
-                onSegmentLayout={handleSegmentLayout}
-                onPlayAtSec={handlePlaySegment}
-              />
+              <TextArea area="transcripts">
+                <NoteTranscriptList
+                  segments={filteredTranscript}
+                  bookmarksBySegmentIndex={bookmarksBySegmentIndex}
+                  highlightedSec={highlightedSec}
+                  theme={theme}
+                  onSegmentLayout={handleSegmentLayout}
+                  onPlayAtSec={handlePlaySegment}
+                />
+              </TextArea>
             )}
           </View>
         ) : null}
@@ -1745,7 +1749,8 @@ const styles = StyleSheet.create({
   },
   playBtn: {
     flex: 1,
-    height: 40,
+    minHeight: 40,
+    paddingVertical: 6,
     borderRadius: 10,
     flexDirection: 'row',
     alignItems: 'center',
@@ -1754,7 +1759,8 @@ const styles = StyleSheet.create({
   },
   playBtnText: { fontSize: 14.5, fontWeight: '700' },
   iconActionBtn: {
-    height: 40,
+    minHeight: 40,
+    paddingVertical: 6,
     paddingHorizontal: 13,
     borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
@@ -1770,7 +1776,8 @@ const styles = StyleSheet.create({
   },
   exportBtn: {
     flex: 1,
-    height: 36,
+    minHeight: 36,
+    paddingVertical: 6,
     borderRadius: 9,
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
@@ -1798,7 +1805,8 @@ const styles = StyleSheet.create({
   stateActionBtn: {
     marginTop: 6,
     paddingHorizontal: 18,
-    height: 40,
+    minHeight: 40,
+    paddingVertical: 6,
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1973,7 +1981,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    height: 40,
+    minHeight: 40,
     borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,

@@ -1,5 +1,6 @@
 import React from 'react';
-import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { PodcastArtwork } from './PodcastArtwork';
 import { VideoFrame, watchVideoAccessibilityLabel } from '../engine/playback/playerTabs';

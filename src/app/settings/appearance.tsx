@@ -2,10 +2,10 @@ import React from 'react';
 import {
   ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../../store/usePineStore';
@@ -19,6 +19,7 @@ import {
   usePineTheme,
 } from '../../theme/theme';
 import { GroupedSection } from '../../components/DowncastUI';
+import { TextSizeSection } from '../../components/TextSizeSettings';
 import { AccentTintId, ThemePreference } from '../../models/types';
 import { useReadableContentStyle } from '../../components/safeLayout';
 
@@ -28,6 +29,7 @@ import { useReadableContentStyle } from '../../components/safeLayout';
  *    Nordic Slate, Warm Sepia, Crisp Light)
  *  - Independent Base Surface Theme selector (System, Light, Dark, OLED Black, Pine Forest, Sepia)
  *  - Independent Accent Tint swatches (8 curated colors) updating every screen & player live!
+ *  - Text Size for all text, and for menus, chapters, notes and transcripts on their own
  */
 export default function AppearanceSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
@@ -309,6 +311,9 @@ export default function AppearanceSettingsScreen() {
           );
         })}
       </GroupedSection>
+
+      {/* 4. Text Size: All Text, then menus, chapters, notes and transcripts on their own */}
+      <TextSizeSection theme={theme} />
     </ScrollView>
   );
 }

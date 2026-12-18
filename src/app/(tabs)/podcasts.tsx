@@ -6,11 +6,10 @@ import {
   RefreshControl,
   SectionList,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -724,7 +723,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: 10,
     paddingHorizontal: 10,
-    height: 36,
+    minHeight: 36,
     gap: 6,
   },
   searchInput: {

@@ -6,10 +6,12 @@ import {
   ScrollView,
   StyleSheet,
   Switch,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
+import { useEffectiveFontScale } from '../theme/textSizeContext';
+import { LARGE_TEXT_SCALE } from '../theme/textScale';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
@@ -495,6 +497,8 @@ export function SettingsRow({
   subtitleNumberOfLines?: number;
 }) {
   const isInteractive = Boolean(onPress);
+  // Large text wraps the title and value instead of cutting them off.
+  const titleLines = useEffectiveFontScale() >= LARGE_TEXT_SCALE ? undefined : 1;
   // Only the row's contents dim: the row background stays solid, like a native table cell.
   const dimmed = disabled ? styles.settingsRowDisabled : null;
   const content = (
@@ -538,7 +542,7 @@ export function SettingsRow({
 
       <View style={[styles.settingsTextCol, dimmed]}>
         <Text
-          numberOfLines={1}
+          numberOfLines={titleLines}
           style={[
             styles.settingsTitle,
             { color: destructive ? theme.colors.destructive : theme.colors.text },
@@ -559,7 +563,7 @@ export function SettingsRow({
       <View style={[styles.settingsRight, dimmed]}>
         {value ? (
           <Text
-            numberOfLines={1}
+            numberOfLines={titleLines}
             style={[styles.settingsValue, { color: theme.colors.textSecondary }]}
           >
             {value}
@@ -821,7 +825,8 @@ export function ActionSheetModal({
 const styles = StyleSheet.create({
   badge: {
     minWidth: 24,
-    height: 21,
+    minHeight: 21,
+    paddingVertical: 2,
     borderRadius: 11,
     paddingHorizontal: 7,
     alignItems: 'center',

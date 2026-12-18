@@ -3,11 +3,11 @@ import {
   AccessibilityActionEvent,
   Pressable,
   StyleSheet,
-  Text,
   TouchableOpacity,
-  useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from '../ScaledText';
+import { useEffectiveFontScale } from '../../theme/textSizeContext';
 import { Ionicons } from '@expo/vector-icons';
 import { EpisodeNote } from '../../engine/notes/notesModel';
 import { LibraryDocument } from '../../engine/notes/notesLibrary';
@@ -67,7 +67,7 @@ export function NoteDocumentRow({
   onDelete,
   onRetry,
 }: NoteDocumentRowProps) {
-  const { fontScale } = useWindowDimensions();
+  const fontScale = useEffectiveFontScale();
   const doc: LibraryDocument = document ?? {
     episodeKey: directNote!.episodeKey,
     note: directNote,

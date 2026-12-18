@@ -1,5 +1,6 @@
 import React from 'react';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { Text } from '../ScaledText';
 import { useIsFocused } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { EpisodeNote } from '../../engine/notes/notesModel';

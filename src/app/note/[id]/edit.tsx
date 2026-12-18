@@ -8,11 +8,12 @@ import {
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
-  Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from '../../../components/ScaledText';
+import { useAreaTextScale } from '../../../theme/textSizeContext';
 import type { DOMProps } from 'expo/dom';
 import {
   type NativeStackNavigationProp,
@@ -63,6 +64,7 @@ interface RichEditorHostProps {
   borderColor: string;
   destructiveColor: string;
   fontScale: number;
+  textScale: number;
   onChange: (md: string) => Promise<void>;
   onBlur: () => Promise<void>;
   onFlushComplete: (md: string | null) => Promise<void>;
@@ -122,6 +124,7 @@ function HydratedPersonalNotesEditor({
     useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
   const insets = useSafeAreaInsets();
   const { fontScale } = useWindowDimensions();
+  const notesTextScale = useAreaTextScale('notes');
   const savePersonalNote = usePineNotesStore((s) => s.savePersonalNote);
 
   const [mode, setMode] = useState<NotesEditorMode>(() =>
@@ -509,6 +512,7 @@ function HydratedPersonalNotesEditor({
             borderColor={theme.colors.separator}
             destructiveColor={theme.colors.destructive}
             fontScale={fontScale}
+            textScale={notesTextScale}
             onChange={handleRichChange}
             onBlur={handleRichBlur}
             onFlushComplete={handleRichFlushComplete}

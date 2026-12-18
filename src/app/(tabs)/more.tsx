@@ -4,10 +4,10 @@ import {
   Platform,
   ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { router } from 'expo-router';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';

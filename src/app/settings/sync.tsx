@@ -5,11 +5,10 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { PINE_MONO_FONT, usePineTheme } from '../../theme/theme';
@@ -788,7 +787,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    height: 44,
+    minHeight: 44,
+    paddingVertical: 8,
     borderRadius: 10,
   },
   primaryBtnText: { fontSize: 15, fontWeight: '700' },
@@ -801,7 +801,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 8,
     paddingHorizontal: 10,
-    height: 40,
+    minHeight: 40,
     fontSize: 13.5,
   },
   secondaryBtn: {
@@ -809,7 +809,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    height: 40,
+    minHeight: 40,
+    paddingVertical: 6,
     borderRadius: 9,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -832,7 +833,8 @@ const styles = StyleSheet.create({
   },
   halfBtn: {
     flex: 1,
-    height: 40,
+    minHeight: 40,
+    paddingVertical: 6,
     borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',

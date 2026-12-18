@@ -4,11 +4,12 @@ import {
   Platform,
   RefreshControl,
   StyleSheet,
-  Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from '../ScaledText';
+import { useEffectiveFontScale } from '../../theme/textSizeContext';
 import { LibraryShow } from '../../engine/notes/notesLibrary';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../PodcastArtwork';
@@ -43,7 +44,8 @@ export function NotesFolderGrid({
   ListHeaderComponent,
   ListEmptyComponent,
 }: NotesFolderGridProps) {
-  const { width, fontScale } = useWindowDimensions();
+  const { width } = useWindowDimensions();
+  const fontScale = useEffectiveFontScale();
   const numColumns = folderGridColumns(width, fontScale);
   const usableWidth = Math.min(width, READABLE_CONTENT_MAX_WIDTH) - GRID_PADDING * 2;
   const cellWidth = Math.max(100, Math.floor((usableWidth - GRID_GAP * (numColumns - 1)) / numColumns));

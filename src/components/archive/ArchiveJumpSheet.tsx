@@ -1,5 +1,6 @@
 import React from 'react';
-import { FlatList, Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { FlatList, Modal, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from '../ScaledText';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { horizontalSafePadding } from '../layoutMath';

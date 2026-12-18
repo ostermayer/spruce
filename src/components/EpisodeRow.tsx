@@ -4,10 +4,10 @@ import {
   AccessibilityActionInfo,
   Alert,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import {
   Episode,

@@ -22,10 +22,11 @@ import {
   Share,
   StyleSheet,
   Switch,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../components/ScaledText';
+import { TextArea } from '../theme/textSizeContext';
 import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar, useVerticalBarEdgeIOS } from 'expo-status-bar';
 import { router, useFocusEffect, useNavigation } from 'expo-router';
@@ -441,17 +442,19 @@ const PlayerShowNotesContent = React.memo(function PlayerShowNotesContent({
     [palette.bannerBg, palette.text]
   );
   return (
-    <ShowNotesView
-      notes={notes}
-      activeTimestampIndex={activeTimestampIndex}
-      selectable
-      textStyle={textStyle}
-      linkStyle={linkStyle}
-      timestampStyle={timestampStyle}
-      activeTimestampStyle={activeTimestampStyle}
-      onOpenUrl={onOpenUrl}
-      onTimestampPress={onTimestampPress}
-    />
+    <TextArea area="notes">
+      <ShowNotesView
+        notes={notes}
+        activeTimestampIndex={activeTimestampIndex}
+        selectable
+        textStyle={textStyle}
+        linkStyle={linkStyle}
+        timestampStyle={timestampStyle}
+        activeTimestampStyle={activeTimestampStyle}
+        onOpenUrl={onOpenUrl}
+        onTimestampPress={onTimestampPress}
+      />
+    </TextArea>
   );
 });
 
@@ -578,13 +581,15 @@ const ScrubChapterOverlay = React.memo(function ScrubChapterOverlay({
           },
         ]}
       >
-        <Text
-          style={[styles.scrubChapterText, { color: palette.text }]}
-          numberOfLines={1}
-          ellipsizeMode="tail"
-        >
-          {title}
-        </Text>
+        <TextArea area="chapters">
+          <Text
+            style={[styles.scrubChapterText, { color: palette.text }]}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+          >
+            {title}
+          </Text>
+        </TextArea>
       </View>
     </View>
   );
@@ -2806,9 +2811,11 @@ export default function PlayerScreen() {
                     size={14}
                     color={palette.accentOnBanner}
                   />
-                  <Text numberOfLines={1} style={[styles.activeChapterText, themeStyles.text]}>
-                    Ch {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
-                  </Text>
+                  <TextArea area="chapters">
+                    <Text numberOfLines={1} style={[styles.activeChapterText, themeStyles.text]}>
+                      Ch {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
+                    </Text>
+                  </TextArea>
                 </TouchableOpacity>
               ) : null}
 
@@ -2896,155 +2903,157 @@ export default function PlayerScreen() {
         ) : null}
 
         {viewTab === 'chapters' ? (
-          <FlatList
-            ref={chaptersListRef}
-            style={styles.stageScroll}
-            data={sortedChapters}
-            extraData={`${activeChapterIdx}|${isPlaying}`}
-            keyExtractor={(ch, idx) => `${ch.id}_${idx}`}
-            windowSize={7}
-            maxToRenderPerBatch={8}
-            initialNumToRender={12}
-            removeClippedSubviews={Platform.OS === 'android'}
-            onScrollBeginDrag={() => {
-              chaptersDraggingRef.current = true;
-            }}
-            onScrollEndDrag={() => {
-              chaptersDraggingRef.current = false;
-              chaptersScrollPausedUntilRef.current = Date.now() + 4500;
-            }}
-            onMomentumScrollEnd={() => {
-              chaptersDraggingRef.current = false;
-            }}
-            onScrollToIndexFailed={(info) => {
-              if (
-                info.index < 0 ||
-                info.index >= sortedChapters.length ||
-                chaptersRetriedIndicesRef.current.has(info.index)
-              ) {
-                return;
-              }
-              chaptersRetriedIndicesRef.current.add(info.index);
-              const estOffset = Math.max(0, info.averageItemLength * info.index);
-              chaptersListRef.current?.scrollToOffset({
-                offset: estOffset,
-                animated: true,
-              });
-              if (chaptersRetryTimerRef.current) {
-                clearTimeout(chaptersRetryTimerRef.current);
-              }
-              chaptersRetryTimerRef.current = setTimeout(() => {
-                chaptersRetryTimerRef.current = null;
-                if (info.index < 0 || info.index >= sortedChapters.length) return;
-                try {
-                  chaptersListRef.current?.scrollToIndex({
-                    index: info.index,
-                    animated: true,
-                    viewPosition: 0.35,
-                  });
-                } catch {
-                  // ignore if list unmounted
+          <TextArea area="chapters">
+            <FlatList
+              ref={chaptersListRef}
+              style={styles.stageScroll}
+              data={sortedChapters}
+              extraData={`${activeChapterIdx}|${isPlaying}`}
+              keyExtractor={(ch, idx) => `${ch.id}_${idx}`}
+              windowSize={7}
+              maxToRenderPerBatch={8}
+              initialNumToRender={12}
+              removeClippedSubviews={Platform.OS === 'android'}
+              onScrollBeginDrag={() => {
+                chaptersDraggingRef.current = true;
+              }}
+              onScrollEndDrag={() => {
+                chaptersDraggingRef.current = false;
+                chaptersScrollPausedUntilRef.current = Date.now() + 4500;
+              }}
+              onMomentumScrollEnd={() => {
+                chaptersDraggingRef.current = false;
+              }}
+              onScrollToIndexFailed={(info) => {
+                if (
+                  info.index < 0 ||
+                  info.index >= sortedChapters.length ||
+                  chaptersRetriedIndicesRef.current.has(info.index)
+                ) {
+                  return;
                 }
-              }, 120);
-            }}
-            ListEmptyComponent={
-              <View style={styles.emptyCenter}>
-                <Ionicons name="list-outline" size={32} color={palette.textSubtle} />
-                <Text style={[themeStyles.textMuted, { marginTop: 8 }]}>
-                  No chapters found for this episode.
-                </Text>
-              </View>
-            }
-            renderItem={({ item: ch, index: idx }) => {
-              const isActive = idx === activeChapterIdx;
-              return (
-                <TouchableOpacity
-                  onPress={() => {
-                    clearTapSeekCombo();
-                    haptic();
-                    chaptersScrollPausedUntilRef.current = 0;
-                    seekToMs(ch.startMs).catch(() => {});
-                  }}
-                  style={[
-                    styles.listItemRow,
-                    themeStyles.dividerBottom,
-                    isActive && themeStyles.bannerSurface,
-                    {
-                      borderLeftWidth: 3,
-                      borderLeftColor: isActive ? palette.accentOnBanner : 'transparent',
-                      paddingLeft: 13,
-                    },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: isActive }}
-                  accessibilityLabel={`Chapter ${idx + 1}: ${ch.title}, starts at ${formatTimeMs(ch.startMs)}${isActive ? ', currently playing' : ''}`}
-                >
-                  <View style={{ width: 26, alignItems: 'flex-start', justifyContent: 'center' }}>
-                    {isActive ? (
-                      <Ionicons
-                        name={isPlaying ? 'volume-high' : 'play'}
-                        size={15}
-                        color={palette.accentOnBanner}
-                      />
-                    ) : (
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          fontWeight: '600',
-                          fontVariant: ['tabular-nums'],
-                          color: palette.textSubtle,
-                        }}
-                      >
-                        {idx + 1}
-                      </Text>
-                    )}
-                  </View>
-                  <View style={{ flex: 1, marginRight: 10 }}>
-                    <Text
-                      numberOfLines={2}
-                      style={{
-                        fontSize: 16,
-                        fontWeight: isActive ? '700' : '500',
-                        color: palette.text,
-                      }}
-                    >
-                      {ch.title}
-                    </Text>
-                    {ch.href ? (
-                      <TouchableOpacity
-                        accessibilityRole="button"
-                        onPress={(e) => {
-                          e.stopPropagation();
-                          Linking.openURL(ch.href!).catch(() => {});
-                        }}
-                      >
+                chaptersRetriedIndicesRef.current.add(info.index);
+                const estOffset = Math.max(0, info.averageItemLength * info.index);
+                chaptersListRef.current?.scrollToOffset({
+                  offset: estOffset,
+                  animated: true,
+                });
+                if (chaptersRetryTimerRef.current) {
+                  clearTimeout(chaptersRetryTimerRef.current);
+                }
+                chaptersRetryTimerRef.current = setTimeout(() => {
+                  chaptersRetryTimerRef.current = null;
+                  if (info.index < 0 || info.index >= sortedChapters.length) return;
+                  try {
+                    chaptersListRef.current?.scrollToIndex({
+                      index: info.index,
+                      animated: true,
+                      viewPosition: 0.35,
+                    });
+                  } catch {
+                    // ignore if list unmounted
+                  }
+                }, 120);
+              }}
+              ListEmptyComponent={
+                <View style={styles.emptyCenter}>
+                  <Ionicons name="list-outline" size={32} color={palette.textSubtle} />
+                  <Text style={[themeStyles.textMuted, { marginTop: 8 }]}>
+                    No chapters found for this episode.
+                  </Text>
+                </View>
+              }
+              renderItem={({ item: ch, index: idx }) => {
+                const isActive = idx === activeChapterIdx;
+                return (
+                  <TouchableOpacity
+                    onPress={() => {
+                      clearTapSeekCombo();
+                      haptic();
+                      chaptersScrollPausedUntilRef.current = 0;
+                      seekToMs(ch.startMs).catch(() => {});
+                    }}
+                    style={[
+                      styles.listItemRow,
+                      themeStyles.dividerBottom,
+                      isActive && themeStyles.bannerSurface,
+                      {
+                        borderLeftWidth: 3,
+                        borderLeftColor: isActive ? palette.accentOnBanner : 'transparent',
+                        paddingLeft: 13,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isActive }}
+                    accessibilityLabel={`Chapter ${idx + 1}: ${ch.title}, starts at ${formatTimeMs(ch.startMs)}${isActive ? ', currently playing' : ''}`}
+                  >
+                    <View style={{ minWidth: 26, alignItems: 'flex-start', justifyContent: 'center' }}>
+                      {isActive ? (
+                        <Ionicons
+                          name={isPlaying ? 'volume-high' : 'play'}
+                          size={15}
+                          color={palette.accentOnBanner}
+                        />
+                      ) : (
                         <Text
-                          numberOfLines={1}
                           style={{
                             fontSize: 12,
-                            color: isActive ? palette.accentOnBanner : palette.accent,
-                            marginTop: 2,
+                            fontWeight: '600',
+                            fontVariant: ['tabular-nums'],
+                            color: palette.textSubtle,
                           }}
                         >
-                          {ch.href}
+                          {idx + 1}
                         </Text>
-                      </TouchableOpacity>
-                    ) : null}
-                  </View>
-                  <Text
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: isActive ? '700' : '600',
-                      fontVariant: ['tabular-nums'],
-                      color: isActive ? palette.accentOnBanner : palette.textMuted,
-                    }}
-                  >
-                    {formatTimeMs(ch.startMs)}
-                  </Text>
-                </TouchableOpacity>
-              );
-            }}
-          />
+                      )}
+                    </View>
+                    <View style={{ flex: 1, marginRight: 10 }}>
+                      <Text
+                        numberOfLines={2}
+                        style={{
+                          fontSize: 16,
+                          fontWeight: isActive ? '700' : '500',
+                          color: palette.text,
+                        }}
+                      >
+                        {ch.title}
+                      </Text>
+                      {ch.href ? (
+                        <TouchableOpacity
+                          accessibilityRole="button"
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            Linking.openURL(ch.href!).catch(() => {});
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 12,
+                              color: isActive ? palette.accentOnBanner : palette.accent,
+                              marginTop: 2,
+                            }}
+                          >
+                            {ch.href}
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
+                    </View>
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: isActive ? '700' : '600',
+                        fontVariant: ['tabular-nums'],
+                        color: isActive ? palette.accentOnBanner : palette.textMuted,
+                      }}
+                    >
+                      {formatTimeMs(ch.startMs)}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              }}
+            />
+          </TextArea>
         ) : null}
 
         {viewTab === 'queue' ? (
@@ -3234,7 +3243,7 @@ export default function PlayerScreen() {
                     fontWeight: '700',
                     color: palette.accent,
                     fontVariant: ['tabular-nums'],
-                    width: 64,
+                    minWidth: 64,
                   }}
                 >
                   {formatTimeMs(bm.positionMs)}
@@ -4183,7 +4192,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 3,
     paddingHorizontal: 9,
-    height: 28,
+    minHeight: 28,
+    paddingVertical: 3,
     borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -4520,7 +4530,7 @@ const styles = StyleSheet.create({
   },
   bottomUtilBtn: {
     minWidth: 52,
-    height: 34,
+    minHeight: 34,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -4601,7 +4611,8 @@ const styles = StyleSheet.create({
   },
   doneBtn: {
     marginTop: 16,
-    height: 44,
+    minHeight: 44,
+    paddingVertical: 8,
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',

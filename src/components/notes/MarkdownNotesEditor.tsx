@@ -1,5 +1,7 @@
 import React from 'react';
-import { StyleSheet, TextInput, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
+import { TextInput } from '../ScaledText';
+import { TextArea } from '../../theme/textSizeContext';
 import { PineTheme } from '../../theme/theme';
 
 export interface MarkdownNotesEditorProps {
@@ -18,18 +20,20 @@ export function MarkdownNotesEditor({
 }: MarkdownNotesEditorProps) {
   return (
     <View style={[styles.wrap, { backgroundColor: theme.colors.background }]}>
-      <TextInput
-        value={markdown}
-        onChangeText={onChange}
-        onBlur={onBlur}
-        multiline
-        textAlignVertical="top"
-        placeholder="Add your own notes…"
-        placeholderTextColor={theme.colors.textTertiary}
-        accessibilityLabel="My Notes Markdown editor"
-        scrollEnabled
-        style={[styles.input, { color: theme.colors.text }]}
-      />
+      <TextArea area="notes">
+        <TextInput
+          value={markdown}
+          onChangeText={onChange}
+          onBlur={onBlur}
+          multiline
+          textAlignVertical="top"
+          placeholder="Add your own notes…"
+          placeholderTextColor={theme.colors.textTertiary}
+          accessibilityLabel="My Notes Markdown editor"
+          scrollEnabled
+          style={[styles.input, { color: theme.colors.text }]}
+        />
+      </TextArea>
     </View>
   );
 }

@@ -9,9 +9,9 @@ import {
   Modal,
   Platform,
   StyleSheet,
-  Text,
   View,
 } from 'react-native';
+import { Text } from '../components/ScaledText';
 import '../components/decorativeIcons';
 import { Stack, router, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -21,6 +21,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { usePineStore } from '../store/usePineStore';
 import { usePineNotesStore } from '../engine/notes/notesService';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
+import { TextSizeProvider, useSavedTextScale } from '../theme/textSizeContext';
+import { headerTitleFontSize } from '../theme/textScale';
 import { screenStatusBarOptions } from '../theme/screenStatusBar';
 import { renderDetailScreenLayout } from '../components/DetailMiniPlayer';
 import { safeDecodeParam } from '../engine/utils/formatters';
@@ -303,6 +305,8 @@ export default function RootLayout() {
   const initialize = usePineStore((s) => s.initialize);
   const themePref = usePineStore((s) => s.settings.theme);
   const theme = usePineTheme(themePref);
+  const menusTextScale = useSavedTextScale('menus');
+  const headerTitleSize = headerTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize, menusTextScale);
   const segments = useSegments();
   const segmentsRef = useRef<string[]>(segments as string[]);
   const launchRoutedRef = useRef(false);
@@ -803,6 +807,7 @@ export default function RootLayout() {
     headerTitleStyle: {
       color: theme.colors.text,
       ...PINE_TYPOGRAPHY.screenHeader,
+      fontSize: headerTitleSize,
     },
     headerShadowVisible: true,
     contentStyle: { backgroundColor: theme.colors.background },
@@ -811,142 +816,144 @@ export default function RootLayout() {
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <SafeAreaProvider>
-        <StatusBar style={theme.isDark ? 'light' : 'dark'} />
-        <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
-          {/* A pushed detail screen renders its own now-playing bar, so the bar moves with it. */}
-          <Stack screenOptions={headerOpts} screenLayout={renderDetailScreenLayout}>
-            <Stack.Screen
-              name="index"
-              options={{ headerShown: false, animation: 'none' }}
-            />
-            <Stack.Screen
-              name="(tabs)"
-              options={{ headerShown: false, title: 'Back' }}
-            />
-            <Stack.Screen
-              name="player"
-              options={{
-                headerShown: false,
-                presentation: 'fullScreenModal',
-                // Its iOS status bar starts from `headerOpts`; player.tsx then sets its
-                // palette's, and light under the artwork viewer.
-                animation: launchRouteReady ? 'slide_from_bottom' : 'none',
-              }}
-            />
-            <Stack.Screen
-              name="podcast/[id]"
-              options={{ title: 'Podcast', headerBackTitle: 'Podcasts' }}
-            />
-            <Stack.Screen
-              name="podcast/[id]/settings"
-              options={{ title: 'Podcast Settings', headerBackTitle: 'Podcast' }}
-            />
-            <Stack.Screen
-              name="episode/[id]"
-              options={{ title: 'Episode', headerBackTitle: 'Back' }}
-            />
-            <Stack.Screen
-              name="note/[id]"
-              options={{ title: 'Episode Note', headerBackTitle: 'Notes' }}
-            />
-            <Stack.Screen
-              name="note/[id]/edit"
-              options={{ title: 'My Notes', presentation: 'modal' }}
-            />
-            <Stack.Screen
-              name="playlist/[id]"
-              options={{
-                title: 'Playlist',
-                headerBackTitle: 'Playlists',
-                animation: launchRouteReady ? 'default' : 'none',
-              }}
-            />
-            <Stack.Screen
-              name="playlist/editor"
-              options={{
-                title: 'Edit Playlist',
-                presentation: 'modal',
-              }}
-            />
-            <Stack.Screen
-              name="storage"
-              options={{ title: 'Offline Storage', headerBackTitle: 'Back' }}
-            />
-            <Stack.Screen
-              name="credits"
-              options={{ title: 'Credits & Spending', headerBackTitle: 'Back' }}
-            />
-            <Stack.Screen
-              name="settings/global"
-              options={{ title: 'Settings', headerBackTitle: 'More' }}
-            />
-            <Stack.Screen
-              name="settings/appearance"
-              options={{ title: 'Appearance & Style', headerBackTitle: 'More' }}
-            />
-            <Stack.Screen
-              name="settings/notes"
-              options={{ title: 'Notes & Transcripts', headerBackTitle: 'Back' }}
-            />
-            <Stack.Screen
-              name="settings/archive"
-              options={{ title: 'Archive', headerBackTitle: 'Back' }}
-            />
-            <Stack.Screen
-              name="settings/tools"
-              options={{ title: 'Tools', headerBackTitle: 'More' }}
-            />
-            <Stack.Screen
-              name="settings/backup"
-              options={{
-                title: Platform.OS === 'ios' ? 'iCloud Backup' : 'Google Backup',
-                headerBackTitle: 'More',
-              }}
-            />
-            <Stack.Screen
-              name="settings/sync"
-              options={{ title: 'Device Sync', headerBackTitle: 'More' }}
-            />
-            <Stack.Screen
-              name="settings/shortcuts"
-              options={{ title: SHORTCUTS_SCREEN_TITLE, headerBackTitle: 'More' }}
-            />
-            <Stack.Screen
-              name="settings/stats"
-              options={{ title: 'Listening Statistics', headerBackTitle: 'Tools' }}
-            />
-            <Stack.Screen
-              name="settings/about"
-              options={{ title: 'Help & Feedback', headerBackTitle: 'More' }}
-            />
-          </Stack>
-          <DismissUndoHud />
-        </View>
-
-        {/* Live OPML / Backup / Media Import Progress Overlay */}
-        <Modal visible={Boolean(importProgress)} transparent animationType="fade">
-          <View style={styles.importBackdrop}>
-            <View
-              style={[
-                styles.importCard,
-                {
-                  backgroundColor: theme.colors.surfaceElevated,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            >
-              <ActivityIndicator size="large" color={theme.colors.accent} />
-              <Text style={[styles.importTitle, { color: theme.colors.text }]}>
-                {importProgress?.title}
-              </Text>
-              <Text style={[styles.importDetail, { color: theme.colors.textSecondary }]}>
-                {importProgress?.detail}
-              </Text>
-            </View>
+      <TextSizeProvider>
+        <SafeAreaProvider>
+          <StatusBar style={theme.isDark ? 'light' : 'dark'} />
+          <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
+            {/* A pushed detail screen renders its own now-playing bar, so the bar moves with it. */}
+            <Stack screenOptions={headerOpts} screenLayout={renderDetailScreenLayout}>
+              <Stack.Screen
+                name="index"
+                options={{ headerShown: false, animation: 'none' }}
+              />
+              <Stack.Screen
+                name="(tabs)"
+                options={{ headerShown: false, title: 'Back' }}
+              />
+              <Stack.Screen
+                name="player"
+                options={{
+                  headerShown: false,
+                  presentation: 'fullScreenModal',
+                  // Its iOS status bar starts from `headerOpts`; player.tsx then sets its
+                  // palette's, and light under the artwork viewer.
+                  animation: launchRouteReady ? 'slide_from_bottom' : 'none',
+                }}
+              />
+              <Stack.Screen
+                name="podcast/[id]"
+                options={{ title: 'Podcast', headerBackTitle: 'Podcasts' }}
+              />
+              <Stack.Screen
+                name="podcast/[id]/settings"
+                options={{ title: 'Podcast Settings', headerBackTitle: 'Podcast' }}
+              />
+              <Stack.Screen
+                name="episode/[id]"
+                options={{ title: 'Episode', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
+                name="note/[id]"
+                options={{ title: 'Episode Note', headerBackTitle: 'Notes' }}
+              />
+              <Stack.Screen
+                name="note/[id]/edit"
+                options={{ title: 'My Notes', presentation: 'modal' }}
+              />
+              <Stack.Screen
+                name="playlist/[id]"
+                options={{
+                  title: 'Playlist',
+                  headerBackTitle: 'Playlists',
+                  animation: launchRouteReady ? 'default' : 'none',
+                }}
+              />
+              <Stack.Screen
+                name="playlist/editor"
+                options={{
+                  title: 'Edit Playlist',
+                  presentation: 'modal',
+                }}
+              />
+              <Stack.Screen
+                name="storage"
+                options={{ title: 'Offline Storage', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
+                name="credits"
+                options={{ title: 'Credits & Spending', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
+                name="settings/global"
+                options={{ title: 'Settings', headerBackTitle: 'More' }}
+              />
+              <Stack.Screen
+                name="settings/appearance"
+                options={{ title: 'Appearance & Style', headerBackTitle: 'More' }}
+              />
+              <Stack.Screen
+                name="settings/notes"
+                options={{ title: 'Notes & Transcripts', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
+                name="settings/archive"
+                options={{ title: 'Archive', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
+                name="settings/tools"
+                options={{ title: 'Tools', headerBackTitle: 'More' }}
+              />
+              <Stack.Screen
+                name="settings/backup"
+                options={{
+                  title: Platform.OS === 'ios' ? 'iCloud Backup' : 'Google Backup',
+                  headerBackTitle: 'More',
+                }}
+              />
+              <Stack.Screen
+                name="settings/sync"
+                options={{ title: 'Device Sync', headerBackTitle: 'More' }}
+              />
+              <Stack.Screen
+                name="settings/shortcuts"
+                options={{ title: SHORTCUTS_SCREEN_TITLE, headerBackTitle: 'More' }}
+              />
+              <Stack.Screen
+                name="settings/stats"
+                options={{ title: 'Listening Statistics', headerBackTitle: 'Tools' }}
+              />
+              <Stack.Screen
+                name="settings/about"
+                options={{ title: 'Help & Feedback', headerBackTitle: 'More' }}
+              />
+            </Stack>
+            <DismissUndoHud />
           </View>
-        </Modal>
-      </SafeAreaProvider>
+
+          {/* Live OPML / Backup / Media Import Progress Overlay */}
+          <Modal visible={Boolean(importProgress)} transparent animationType="fade">
+            <View style={styles.importBackdrop}>
+              <View
+                style={[
+                  styles.importCard,
+                  {
+                    backgroundColor: theme.colors.surfaceElevated,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <ActivityIndicator size="large" color={theme.colors.accent} />
+                <Text style={[styles.importTitle, { color: theme.colors.text }]}>
+                  {importProgress?.title}
+                </Text>
+                <Text style={[styles.importDetail, { color: theme.colors.textSecondary }]}>
+                  {importProgress?.detail}
+                </Text>
+              </View>
+            </View>
+          </Modal>
+        </SafeAreaProvider>
+      </TextSizeProvider>
     </GestureHandlerRootView>
   );
 }

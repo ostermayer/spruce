@@ -117,6 +117,7 @@
     "src/theme/playerPalette.ts",
     "src/theme/screenStatusBar.ts",
     "src/theme/switchColors.ts",
+    "src/theme/textScale.ts",
     "src/components/swipeMath.ts",
     "src/components/tapSlop.ts",
     "src/components/layoutMath.ts",
@@ -197,6 +198,7 @@
     "src/engine/__tests__/daiTrackScanner.test.ts",
     "src/engine/__tests__/markedPlaces.test.ts",
     "src/engine/__tests__/secureImageUrl.test.ts",
-    "src/engine/__tests__/screenChrome.test.ts"
+    "src/engine/__tests__/screenChrome.test.ts",
+    "src/engine/__tests__/textScale.test.ts"
   ]
 }

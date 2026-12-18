@@ -172,6 +172,7 @@ import {
   sanitizeQueueEdits,
 } from '../engine/playback/queueEdits';
 import { normalizeSmartSpeedLevel } from '../engine/playback/smartSpeedProfiles';
+import { normalizeTextSizes } from '../theme/textScale';
 import {
   APP_SEEK_LANDING_LIMIT_MS,
   AppSeekMarker,
@@ -10048,6 +10049,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         smartSpeedSavedSeconds: nextSavedSec,
         // A cloud restore passes its stored settings through here unchecked.
         smartSpeedLevel: normalizeSmartSpeedLevel(patch.smartSpeedLevel ?? prev.smartSpeedLevel),
+        textSizes: patch.textSizes ? normalizeTextSizes(patch.textSizes) : prev.textSizes,
         cloudBackup: patch.cloudBackup
           ? {
               settings: {

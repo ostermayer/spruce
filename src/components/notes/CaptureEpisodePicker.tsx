@@ -6,11 +6,10 @@ import {
   Modal,
   Platform,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../ScaledText';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -259,7 +258,7 @@ const styles = StyleSheet.create({
   closeText: { fontSize: 16, fontWeight: '600' },
   searchWrap: { padding: 14 },
   searchInput: {
-    height: 38,
+    minHeight: 38,
     borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 12,

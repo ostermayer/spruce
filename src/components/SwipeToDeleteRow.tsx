@@ -5,11 +5,11 @@ import {
   type LayoutChangeEvent,
   Pressable,
   StyleSheet,
-  Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
 import {
   GestureDetector,
   type PanGestureConfig,

@@ -2,10 +2,10 @@ import React from "react";
 import {
   Linking,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from "react-native";
+import { Text } from "./ScaledText";
 import { VideoFrame } from "../engine/playback/playerTabs";
 import { PlayerPalette } from "../theme/playerPalette";
 import {

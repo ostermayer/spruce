@@ -1,5 +1,6 @@
 import React, { useCallback } from 'react';
-import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
+import { Text } from '../ScaledText';
 import { Podcast } from '../../models/types';
 import { PineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../DowncastUI';

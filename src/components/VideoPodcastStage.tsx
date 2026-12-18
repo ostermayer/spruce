@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
 import { isPictureInPictureSupported, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
 import { audioController } from '../engine/playback/audioController';

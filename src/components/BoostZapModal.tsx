@@ -18,11 +18,10 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { NotificationFeedbackType, ImpactFeedbackStyle } from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';

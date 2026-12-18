@@ -10,11 +10,10 @@ import {
   ScrollView,
   ScrollViewProps,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
@@ -1311,12 +1310,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: 9,
     paddingHorizontal: 10,
-    height: 36,
+    minHeight: 36,
     gap: 6,
   },
   searchInput: { flex: 1, fontSize: 15, paddingVertical: 0 },
   goBtn: {
-    height: 36,
+    minHeight: 36,
+    paddingVertical: 6,
     paddingHorizontal: 14,
     borderRadius: 9,
     alignItems: 'center',
@@ -1393,7 +1393,8 @@ const styles = StyleSheet.create({
   dirGenre: { fontSize: 11.5, marginTop: 2 },
   subBtn: {
     minWidth: 74,
-    height: 31,
+    minHeight: 31,
+    paddingVertical: 4,
     paddingHorizontal: 12,
     borderRadius: 8,
     alignItems: 'center',
@@ -1412,7 +1413,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    height: 44,
+    minHeight: 44,
+    paddingVertical: 8,
     borderRadius: 10,
   },
   bigActionText: { fontSize: 15, fontWeight: '700' },
@@ -1424,7 +1426,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   urlFieldInput: {
-    height: 40,
+    minHeight: 40,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,

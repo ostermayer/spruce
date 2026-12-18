@@ -35,6 +35,8 @@ export interface RichNotesEditorProps {
   borderColor: string;
   destructiveColor: string;
   fontScale: number;
+  /** Text Size for notes (All x Notes); scales the note text only, not the toolbar. */
+  textScale: number;
   onChange: (md: string) => Promise<void>;
   onBlur?: () => Promise<void>;
   onFlushComplete?: (md: string | null) => Promise<void>;
@@ -181,6 +183,7 @@ export default function RichNotesEditor({
   borderColor,
   destructiveColor,
   fontScale,
+  textScale,
   onChange,
   onBlur,
   onFlushComplete,
@@ -414,7 +417,10 @@ export default function RichNotesEditor({
   });
 
   const safeScale = Math.min(2.2, Math.max(0.85, fontScale || 1));
-  const bodyFontSizePx = Math.max(16, Math.round(16 * safeScale));
+  // A new Text Size only changes this CSS variable: no reload, the caret stays. Never under
+  // 16 px, or iOS zooms into the editor when it gets focus.
+  const noteScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
+  const bodyFontSizePx = Math.max(16, Math.round(16 * safeScale * noteScale));
 
   const openOrRemoveLink = () => {
     if (!editor || !isHydratedRef.current) return;

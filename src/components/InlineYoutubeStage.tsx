@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AccessibilityInfo, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { AccessibilityInfo, Linking, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
+import { TextArea } from '../theme/textSizeContext';
 import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 import { InlineVideoSession } from '../engine/playback/inlineYoutube';
@@ -17,6 +19,8 @@ import { PlayerPalette } from '../theme/playerPalette';
 
 /** Room for one toast line under the video. */
 const NOTICE_ROW_HEIGHT = 32;
+/** The row keeps its height (the stage's layout counts on it): its text grows only this far. */
+const NOTICE_TEXT_MAX_SCALE = 1.15;
 // The package types its class as `WebView<P = undefined>`, whose props TypeScript reads as none.
 const EmbedWebView = WebView as unknown as new (props: WebViewProps) => WebView<object>;
 
@@ -191,17 +195,24 @@ const InlineYoutubeNoticeRow = React.memo(function InlineYoutubeNoticeRow({
             },
           ]}
         >
-          <Text
-            numberOfLines={1}
-            ellipsizeMode="tail"
-            style={[styles.scrubChapterText, { color: palette.text }]}
-          >
-            {scrubTitle}
-          </Text>
+          <TextArea area="chapters">
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              maxFontSizeMultiplier={NOTICE_TEXT_MAX_SCALE}
+              style={[styles.scrubChapterText, { color: palette.text }]}
+            >
+              {scrubTitle}
+            </Text>
+          </TextArea>
         </View>
       ) : notice ? (
         <View style={[styles.noticeBox, { backgroundColor: palette.hudBg }]}>
-          <Text numberOfLines={1} style={[styles.noticeText, { color: palette.hudText }]}>
+          <Text
+            numberOfLines={1}
+            maxFontSizeMultiplier={NOTICE_TEXT_MAX_SCALE}
+            style={[styles.noticeText, { color: palette.hudText }]}
+          >
             {notice}
           </Text>
         </View>

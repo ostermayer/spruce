@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text, TextInput } from '../ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { Podcast } from '../../models/types';
 import { PineTheme } from '../../theme/theme';

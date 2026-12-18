@@ -5,11 +5,10 @@ import {
   Platform,
   ScrollView,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../../components/ScaledText';
 import { router, useLocalSearchParams } from 'expo-router';
 import { usePineStore } from '../../../store/usePineStore';
 import { usePineTheme } from '../../../theme/theme';

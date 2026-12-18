@@ -10,11 +10,10 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -2074,7 +2073,7 @@ const styles = StyleSheet.create({
   customLabel: { fontSize: 13, fontWeight: '500' },
   customInput: {
     flex: 1,
-    height: 38,
+    minHeight: 38,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,
@@ -2090,7 +2089,8 @@ const styles = StyleSheet.create({
   primaryBtn: {
     marginTop: 14,
     borderRadius: 11,
-    height: 46,
+    minHeight: 46,
+    paddingVertical: 8,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -2228,7 +2228,7 @@ const styles = StyleSheet.create({
   },
   restoreInput: {
     flex: 1,
-    height: 40,
+    minHeight: 40,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,

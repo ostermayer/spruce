@@ -5,10 +5,10 @@ import {
   Modal,
   Pressable,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -325,7 +325,7 @@ const styles = StyleSheet.create({
   noticeCard: { padding: 10, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, gap: 6 },
   noticeText: { fontSize: 13, lineHeight: 18 },
   retryLink: { alignSelf: 'flex-start' },
-  primaryBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, height: 46, borderRadius: 11 },
+  primaryBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 46, paddingVertical: 8, borderRadius: 11 },
   primaryText: { fontWeight: '800', fontSize: 15 },
   secondaryRow: { flexDirection: 'row', justifyContent: 'space-around', paddingTop: 4 },
   linkBtn: { paddingVertical: 8, paddingHorizontal: 14 },

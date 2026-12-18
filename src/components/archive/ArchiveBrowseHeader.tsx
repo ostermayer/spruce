@@ -1,5 +1,6 @@
 import React from 'react';
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text, TextInput } from '../ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../DowncastUI';

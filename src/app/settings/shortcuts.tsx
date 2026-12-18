@@ -6,9 +6,9 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { usePineStore } from '../../store/usePineStore';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';

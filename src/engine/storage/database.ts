@@ -34,6 +34,7 @@ import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
 import type { FeedListings } from '../discovery/feedListing';
 import { createBuiltInPlaylists } from '../playlists/smartPlaylistEngine';
 import { normalizeDefaultOpenScreen } from '../sync/backupValidation';
+import { normalizeTextSizes } from '../../theme/textScale';
 import {
   GPodderPendingAdd,
   parseGPodderPendingAdds,
@@ -974,6 +975,8 @@ export const PineDatabase = {
       defaultOpenScreen: normalizeDefaultOpenScreen(parsedSettings.defaultOpenScreen),
       smartSkipMode: normalizedSmartSkipMode,
       smartSpeedLevel: normalizeSmartSpeedLevel(parsedSettings.smartSpeedLevel),
+      // Installs from before Text Size have none: 100% everywhere.
+      textSizes: normalizeTextSizes(parsedSettings.textSizes),
       cloudBackup: {
         settings: {
           ...DEFAULT_GLOBAL_SETTINGS.cloudBackup.settings,

@@ -1,5 +1,6 @@
 import React from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { Tabs, useSegments } from 'expo-router';
 import type { BottomTabHeaderProps } from 'expo-router/js-tabs';
 import { Header, getHeaderTitle } from 'expo-router/react-navigation';
@@ -8,6 +9,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { Episode } from '../../models/types';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
+import { headerTitleFontSize } from '../../theme/textScale';
+import { useAreaTextScale } from '../../theme/textSizeContext';
 import { MiniPlayerBar } from '../../components/MiniPlayerBar';
 import { horizontalSafePadding } from '../../components/layoutMath';
 
@@ -50,6 +53,12 @@ const TAB_META: Record<
     iconFocused: 'ellipsis-horizontal',
   },
 };
+
+/**
+ * Six tabs share the bar's width, so their labels grow with Text Size and the phone's text
+ * size together only this far; past the tab's width a label shrinks to fit, never clips.
+ */
+const TAB_BAR_TEXT_MAX_SCALE = 1.3;
 
 // Bottom tabs hand every header the launch window (SafeAreaProviderCompat.initialMetrics),
 // which never updates; without `layout` the header measures its own frame, so its height and
@@ -101,6 +110,7 @@ export default function TabsLayout() {
   const insets = useSafeAreaInsets();
   const segments = useSegments();
   const theme = usePineTheme();
+  const menusTextScale = useAreaTextScale('menus');
   const activeDownloadsCount = usePineStore((s) =>
     s.settings.showTabBadges
       ? countActiveDownloadsCached(s.episodes, s.silentStreamCacheById)
@@ -181,6 +191,7 @@ export default function TabsLayout() {
                         ]}
                       >
                         <Text
+                          maxFontSizeMultiplier={TAB_BAR_TEXT_MAX_SCALE}
                           style={[
                             styles.badgeText,
                             { color: theme.colors.accentText },
@@ -191,7 +202,14 @@ export default function TabsLayout() {
                       </View>
                     ) : null}
                   </View>
-                  <Text style={[styles.tabLabel, { color }]}>{meta.label}</Text>
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    maxFontSizeMultiplier={TAB_BAR_TEXT_MAX_SCALE}
+                    style={[styles.tabLabel, { color }]}
+                  >
+                    {meta.label}
+                  </Text>
                 </TouchableOpacity>
               );
             })}
@@ -209,6 +227,7 @@ export default function TabsLayout() {
         headerTitleStyle: {
           color: theme.colors.text,
           ...PINE_TYPOGRAPHY.screenHeader,
+          fontSize: headerTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize, menusTextScale),
         },
         headerTintColor: theme.colors.accent,
         headerShadowVisible: true,
@@ -246,7 +265,7 @@ const styles = StyleSheet.create({
     top: -4,
     right: -14,
     minWidth: 18,
-    height: 16,
+    minHeight: 16,
     borderRadius: 8,
     paddingHorizontal: 4,
     alignItems: 'center',
