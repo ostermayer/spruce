@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **No volume slider in the player**: the phone's own volume buttons set the volume, so the player's slider and its two speaker icons are gone. The notes, chapters and queue above get the room.
 - **The player follows your theme**: in light mode the player is light, like every other screen.
 - **Easier-to-read chapter names**: chapter names in the player's and the episode page's chapter lists are larger.
 - **Smart Skip for shows that insert their own ads**: Some shows put different ads into each download. Spruce now finds the show's own audio in your downloaded file, so ads found on the server's copy are skipped in yours too. When a match is not certain, you get the Skip Ad button instead, so show content is never skipped.

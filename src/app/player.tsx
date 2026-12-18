@@ -36,14 +36,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { VideoAirPlayButton } from 'expo-video';
 import Svg, { Path } from 'react-native-svg';
 import { useShallow } from 'zustand/react/shallow';
-import {
-  addSystemVolumeListener,
-  getNativeAirPlayRoutePickerView,
-  getNativeSystemVolumeView,
-  getSystemVolume,
-  hasNativeSystemVolumeModule,
-  setSystemVolume,
-} from '../../modules/pine-system-volume';
+import { getNativeAirPlayRoutePickerView } from '../../modules/pine-system-volume';
 import {
   getPlayIntentMark,
   isPlayIntentCurrent,
@@ -158,11 +151,7 @@ import {
 import { deleteBookmarkConfirmation } from '../engine/utils/confirmationCopy';
 import { resolveScrubberDurationMs } from '../engine/utils/playbackDisplay';
 import { appendShareUrl, shareableEpisodeUrl } from '../engine/utils/shareUrls';
-import {
-  percentValueText,
-  playbackPositionValueText,
-  stepWithinRange,
-} from '../engine/utils/uiLabels';
+import { playbackPositionValueText, stepWithinRange } from '../engine/utils/uiLabels';
 import { fullScreenTopPadding, horizontalSafePadding } from '../components/layoutMath';
 import { SpeedPicker } from '../components/SpeedPicker';
 import { clampSpeed, formatSpeedLabel } from '../engine/playback/speedSteps';
@@ -202,9 +191,8 @@ const PLAYER_TAB_LABELS: Record<PlayerViewTab, string> = {
   marks: 'Marks',
 };
 
-// One VoiceOver swipe up or down on the seek and volume sliders.
+// One VoiceOver swipe up or down on the seek slider.
 const SEEK_A11Y_STEP_MS = 30_000;
-const VOLUME_A11Y_STEP = 0.1;
 // The player draws its own top bar, so only these edges come from the safe area. The sides
 // keep controls clear of iPhone Duo's side camera and vertical status bar.
 const PLAYER_SAFE_AREA_EDGES: Edge[] = ['bottom', 'left', 'right'];
@@ -213,9 +201,8 @@ const SLEEP_TIMER_MINUTES = [5, 10, 15, 30, 45, 60];
 /** Room between the status bar and the header row, now that the header is the top of the player. */
 const META_HEADER_TOP_GAP = 6;
 
-// Native hardware system volume and AirPlay views (iOS MPVolumeView, AVRoutePickerView).
-// Resolved once, so the views keep their identity across renders.
-const NativeSystemVolumeView = getNativeSystemVolumeView();
+// The native AirPlay view (iOS AVRoutePickerView), resolved once so it keeps its identity
+// across renders. The player has no volume control: the phone's buttons set the volume.
 const NativeAirPlayView = getNativeAirPlayRoutePickerView();
 
 // Pills sit 6 pt apart, so the horizontal slop stays under half the gap.
@@ -1590,7 +1577,7 @@ const PlayerSpeedSheet = React.memo(function PlayerSpeedSheet(
  *  - Isolated full-width slim scrubber + elapsed/remaining readout (`PlayerScrubberDock`)
  *  - Bottom transport: Continuous Play toggle, -30s / +30s (or chapter/episode skip when enabled),
  *    Play/Pause, 1¼X + ⚡ Smart Speed
- *  - Inline volume slider + Sleep Timer, Bookmark, My Notes, Notes & Transcripts, Share/More, AirPlay
+ *  - Sleep Timer, Bookmark, My Notes, Notes & Transcripts, Share/More, AirPlay (no volume control: the phone's buttons set it)
  */
 export default function PlayerScreen() {
   // Subscribe ONLY to non-tick playback primitives so 2-7 Hz positionMs/smartSpeedTrimming
@@ -1603,7 +1590,6 @@ export default function PlayerScreen() {
     isPlaying,
     isBuffering,
     playbackSpeed,
-    volume,
     sleepTimer,
     activeAdSegment,
     activePossibleAdSegment,
@@ -1618,7 +1604,6 @@ export default function PlayerScreen() {
       isPlaying: wantsPlayback(s.playback),
       isBuffering: s.playback.isBuffering,
       playbackSpeed: s.playback.playbackSpeed,
-      volume: s.playback.volume,
       sleepTimer: s.playback.sleepTimer,
       activeAdSegment: s.playback.activeAdSegment,
       activePossibleAdSegment: s.playback.activePossibleAdSegment,
@@ -1651,7 +1636,6 @@ export default function PlayerScreen() {
   const skipActivePossibleAdSegment = usePineStore((s) => s.skipActivePossibleAdSegment);
   const undoLastSmartSkip = usePineStore((s) => s.undoLastSmartSkip);
   const dismissSmartSkipNotice = usePineStore((s) => s.dismissSmartSkipNotice);
-  const setPlayerVolume = usePineStore((s) => s.setPlayerVolume);
   const toggleContinuousPlayForActiveContext = usePineStore(
     (s) => s.toggleContinuousPlayForActiveContext
   );
@@ -1869,31 +1853,6 @@ export default function PlayerScreen() {
     };
   }, []);
   const spinnersActive = isFocused && appActive;
-
-  // Native hardware system volume sync (iOS MPVolumeView + Android AudioManager STREAM_MUSIC)
-  const useAndroidHardwareVolume =
-    Platform.OS === 'android' && hasNativeSystemVolumeModule();
-  const [hardwareVolume, setHardwareVolume] = useState<number>(
-    () => getSystemVolume() ?? volume
-  );
-  const isDraggingVolumeRef = useRef(false);
-
-  useEffect(() => {
-    if (!useAndroidHardwareVolume) return;
-    const sub = addSystemVolumeListener(({ volume: nextVolume }) => {
-      if (!isDraggingVolumeRef.current) {
-        setHardwareVolume(nextVolume);
-      }
-    });
-    // The listener sends no first value: read once after subscribing, so a press since the
-    // first render is not lost.
-    const current = getSystemVolume();
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- one sync with the native volume after subscribing (an external system), as useSyncExternalStore does
-    if (current !== null) setHardwareVolume(current);
-    return () => {
-      sub?.remove();
-    };
-  }, [useAndroidHardwareVolume]);
 
   const effectiveValueBlock = useMemo(
     () => resolveEffectiveValueBlock(episode?.valueBlock, podcast?.valueBlock),
@@ -2594,17 +2553,6 @@ export default function PlayerScreen() {
       </SafeAreaView>
     );
   }
-
-  const volumeLevel = useAndroidHardwareVolume ? hardwareVolume : volume;
-  const stepVolumeByA11y = (delta: number) => {
-    const next = stepWithinRange(volumeLevel, delta, 0, 1);
-    if (useAndroidHardwareVolume) {
-      setHardwareVolume(next);
-      setSystemVolume(next);
-    } else {
-      setPlayerVolume(next);
-    }
-  };
 
   const episodeArtwork = resolveEpisodeArtwork(episode, podcast);
   const artworkUri = resolveChapterArtwork(chapterImage, episodeArtwork, chapterImageMissing);
@@ -3371,7 +3319,7 @@ export default function PlayerScreen() {
         onDismiss={watchVideo.dismissNudge}
       />
 
-      {/* 6. Bottom Dock: Isolated Scrubber + Transport + Volume + Utilities */}
+      {/* 6. Bottom Dock: Isolated Scrubber + Transport + Utilities */}
       <View style={[styles.bottomDock, themeStyles.bottomDockSurface]}>
         <PlayerScrubberDock
           episodeId={episode.id}
@@ -3561,76 +3509,6 @@ export default function PlayerScreen() {
               </TouchableOpacity>
             ) : null}
           </View>
-        </View>
-
-        {/* Inline Hardware-Synced System Volume Slider (iOS MPVolumeView / Android AudioManager) */}
-        <View style={styles.volumeRow}>
-          <Ionicons name="volume-low" size={16} color={palette.textSubtle} />
-          {NativeSystemVolumeView ? (
-            <NativeSystemVolumeView
-              style={styles.volumeSlider}
-              minimumTrackTintColor={palette.accent}
-              maximumTrackTintColor={palette.scrubberTrack}
-              thumbTintColor={palette.volumeThumb}
-            />
-          ) : (
-            <AdjustableControl
-              label="Volume"
-              valueText={percentValueText(volumeLevel)}
-              onIncrement={() => stepVolumeByA11y(VOLUME_A11Y_STEP)}
-              onDecrement={() => stepVolumeByA11y(-VOLUME_A11Y_STEP)}
-              style={styles.volumeControl}
-            >
-              <View style={styles.scrubberTrackBox}>
-                {Platform.OS === 'android' ? (
-                  <View
-                    pointerEvents="none"
-                    accessibilityElementsHidden
-                    importantForAccessibility="no-hide-descendants"
-                    style={[
-                      styles.androidUnplayedTrack,
-                      { backgroundColor: palette.scrubberTrack },
-                    ]}
-                  />
-                ) : null}
-                {useAndroidHardwareVolume ? (
-                  <Slider
-                    style={styles.volumeTrack}
-                    minimumValue={0}
-                    maximumValue={1}
-                    value={hardwareVolume}
-                    minimumTrackTintColor={palette.accent}
-                    maximumTrackTintColor={palette.scrubberTrack}
-                    thumbTintColor={palette.volumeThumb}
-                    onSlidingStart={() => {
-                      isDraggingVolumeRef.current = true;
-                    }}
-                    onValueChange={(val) => {
-                      setHardwareVolume(val);
-                      setSystemVolume(val);
-                    }}
-                    onSlidingComplete={(val) => {
-                      isDraggingVolumeRef.current = false;
-                      setHardwareVolume(val);
-                      setSystemVolume(val);
-                    }}
-                  />
-                ) : (
-                  <Slider
-                    style={styles.volumeTrack}
-                    minimumValue={0}
-                    maximumValue={1}
-                    value={volume}
-                    minimumTrackTintColor={palette.accent}
-                    maximumTrackTintColor={palette.scrubberTrack}
-                    thumbTintColor={palette.volumeThumb}
-                    onValueChange={(val) => setPlayerVolume(val)}
-                  />
-                )}
-              </View>
-            </AdjustableControl>
-          )}
-          <Ionicons name="volume-high" size={18} color={palette.textSubtle} />
         </View>
 
         {/* Downcast Bottom Utility Icons: Sleep Timer | Bookmark | Pine Notes | Share/More | AirPlay */}
@@ -4501,24 +4379,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  volumeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 18,
-    paddingVertical: 4,
-    gap: 10,
-  },
-  volumeSlider: {
-    flex: 1,
-    height: 30,
-  },
-  volumeControl: {
-    flex: 1,
-  },
-  volumeTrack: {
-    width: '100%',
-    height: 30,
   },
   bottomUtilityRow: {
     flexDirection: 'row',
