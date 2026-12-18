@@ -914,7 +914,7 @@ Date: 2026-12-18. Plan and frozen Revision 2 wire specification: `doc/plans/2026
 **Consequences.**
 - Downloaded episodes on under-filled server cuts recover listener-only ad breaks as exact Skip Ad buttons in Tier A with zero show content skipped, while keeping ADR-049 v1 intact as automatic fallback and off-switch target.
 - Tier B ships switched OFF (`DAI_TIER_B_ENABLED = false`, `NOTES_DAI_AD_LIBRARY_ENABLED = false`) until the real-cuts gate (8 DAI shows + same-show negative controls + paired editorial re-edit controls) passes.
-- Native A2 Hamming scanning is implemented with pure-TS fallback; real iOS/Android Hermes device timing and battery checks remain required before merge/shipping (`--jitless` numbers are a proxy only).
+- Native A2 Hamming scanning is implemented with pure-TS fallback. Real iOS/Android Hermes device timing and battery checks are a release gate for 1.0.6: merged after the review rounds (Dan, 2026-12-18), not shipped until a physical iPhone and Android phone pass them (`--jitless` and macOS Swift numbers are proxies only).
 - No new user-facing copy names a vendor or model.
 
 ## ADR-052: The check box's Mark Unplayed gives back the place its Mark Played took, for the session only
