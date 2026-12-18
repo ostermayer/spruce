@@ -113,9 +113,32 @@ const slotGate = new DownloadSlotGate();
 /** Partial files of URL imports in flight; the startup sweep must not touch them. */
 const activeImportPartNames = new Set<string>();
 let nextTransferToken = 1;
+const transferSettledListeners = new Set<() => void>();
 
 export function setMaxConcurrentDownloads(limit: number): void {
   slotGate.setLimit(limit);
+}
+
+/**
+ * Calls `listener` each time a transfer settles (finished, failed, cancelled or paused), after
+ * its partial file was moved, deleted or kept: the moment free space has really changed.
+ * Returns the unsubscribe.
+ */
+export function onTransferSettled(listener: () => void): () => void {
+  transferSettledListeners.add(listener);
+  return () => {
+    transferSettledListeners.delete(listener);
+  };
+}
+
+function announceTransferSettled(): void {
+  for (const listener of [...transferSettledListeners]) {
+    try {
+      listener();
+    } catch {
+      // A listener never breaks a transfer.
+    }
+  }
 }
 
 export function getActiveDownloadCount(): number {
@@ -511,6 +534,7 @@ export async function downloadEpisodeMedia(
     cancelledTokens.delete(entry.token);
     pausedTokens.delete(entry.token);
     markSettled();
+    announceTransferSettled();
   }
 }
 
@@ -805,6 +829,7 @@ export async function downloadDirectMediaToLibrary(params: {
     } catch {
       // ignore
     }
+    announceTransferSettled();
   }
 }
 

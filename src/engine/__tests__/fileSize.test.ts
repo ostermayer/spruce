@@ -42,6 +42,19 @@ describe('formatFileSize (decimal units, as the phone shows sizes)', () => {
     assert.equal(formatFileSize(999_995_000_000), '1.00 TB');
   });
 
+  it('rounds midpoints half up on the byte count, in every unit', () => {
+    assert.equal(formatFileSize(1_500), '2 KB');
+    assert.equal(formatFileSize(2_500), '3 KB');
+    assert.equal(formatFileSize(1_149_999), '1.1 MB');
+    assert.equal(formatFileSize(1_150_000), '1.2 MB');
+    assert.equal(formatFileSize(1_050_000), '1.1 MB');
+    assert.equal(formatFileSize(1_014_999_999), '1.01 GB');
+    assert.equal(formatFileSize(1_015_000_000), '1.02 GB');
+    assert.equal(formatFileSize(1_005_000_000), '1.01 GB');
+    assert.equal(formatFileSize(1_015_000_000_000), '1.02 TB');
+    assert.equal(formatFileSize(1_005_000_000_000), '1.01 TB');
+  });
+
   it('shows TB from 1,000 GB, with two decimals like GB', () => {
     assert.equal(formatFileSize(1_000_000_000_000), '1.00 TB');
     assert.equal(formatFileSize(1_200_000_000_000), '1.20 TB');

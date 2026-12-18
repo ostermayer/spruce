@@ -147,8 +147,9 @@ describe('FreeSpaceReadings', () => {
     assert.equal(readings.getSnapshot(), 48 * GB);
   });
 
-  it('shows an older read that finishes first, then the newer one', async () => {
+  it('shows an older known read that finishes first (newer than the shown one), then the newer', async () => {
     const readings = new FreeSpaceReadings();
+    await readings.refresh(async () => SETTINGS_FREE);
     const older = deferredRead();
     const newer = deferredRead();
     const olderDone = readings.refresh(older.read);
@@ -159,6 +160,43 @@ describe('FreeSpaceReadings', () => {
     newer.resolve(48 * GB);
     await newerDone;
     assert.equal(readings.getSnapshot(), 48 * GB);
+  });
+
+  it('a superseded unknown read never clears the figure while a newer read is pending', async () => {
+    const unknownEndings: ((read: ReturnType<typeof deferredRead>) => void)[] = [
+      (read) => read.resolve(0),
+      (read) => read.resolve(NaN),
+      (read) => read.reject(new Error('superseded failure')),
+    ];
+    for (const end of unknownEndings) {
+      const readings = new FreeSpaceReadings();
+      await readings.refresh(async () => SETTINGS_FREE);
+      const older = deferredRead();
+      const newer = deferredRead();
+      const olderDone = readings.refresh(older.read);
+      const newerDone = readings.refresh(newer.read);
+      end(older);
+      await olderDone;
+      assert.equal(readings.getSnapshot(), SETTINGS_FREE);
+      newer.resolve(58 * GB);
+      await newerDone;
+      assert.equal(readings.getSnapshot(), 58 * GB);
+    }
+  });
+
+  it('the newest read clears the figure when unknown, and a late older known read stays dropped', async () => {
+    const readings = new FreeSpaceReadings();
+    await readings.refresh(async () => SETTINGS_FREE);
+    const older = deferredRead();
+    const newer = deferredRead();
+    const olderDone = readings.refresh(older.read);
+    const newerDone = readings.refresh(newer.read);
+    newer.reject(new Error('no disk info'));
+    await newerDone;
+    assert.equal(readings.getSnapshot(), 0);
+    older.resolve(58 * GB);
+    await olderDone;
+    assert.equal(readings.getSnapshot(), 0);
   });
 
   it('clears the figure when a finished read is unknown, rejects or throws', async () => {

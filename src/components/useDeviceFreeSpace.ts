@@ -1,13 +1,14 @@
-import { useEffect, useRef, useSyncExternalStore } from 'react';
-import { useFocusEffect } from 'expo-router';
-import { getDeviceDiskInfo } from '../engine/downloads/downloadManager';
+import { useEffect, useSyncExternalStore } from 'react';
+import { AppState } from 'react-native';
+import { useIsFocused } from 'expo-router';
+import { getDeviceDiskInfo, onTransferSettled } from '../engine/downloads/downloadManager';
 import { FreeSpaceReadings } from '../engine/downloads/diskSpace';
 
 /** What a screen knows about its downloads; a change in any of them moves free space. */
 export interface DownloadFootprint {
   downloadedCount: number;
   downloadedBytes: number;
-  /** Queued, downloading and failed episodes: a cancel deletes a partial file. */
+  /** Queued, downloading and failed episodes: cancelling a paused one deletes its partial file. */
   unfinishedCount: number;
 }
 
@@ -16,15 +17,35 @@ const freeSpace = new FreeSpaceReadings();
 const readFreeBytes = async (): Promise<number> =>
   (await getDeviceDiskInfo()).availableDiskBytes;
 
-/** Stable, so `useFocusEffect` runs it once per focus. */
 const refreshFreeSpace = (): void => {
   void freeSpace.refresh(readFreeBytes);
 };
 
 /**
+ * While a screen is focused, reads again when Spruce comes back from the background (space
+ * freed in another app) and after each transfer settles (a cancelled, failed or paused
+ * download's partial file is handled only then). Returns the cleanup.
+ */
+function watchWhileFocused(): () => void {
+  let wasInBackground = false;
+  const appState = AppState.addEventListener('change', (next) => {
+    if (next === 'background') wasInBackground = true;
+    if (next !== 'active' || !wasInBackground) return;
+    wasInBackground = false;
+    refreshFreeSpace();
+  });
+  const stopSettled = onTransferSettled(refreshFreeSpace);
+  return () => {
+    appState.remove();
+    stopSettled();
+  };
+}
+
+/**
  * Free device space in bytes, as the phone's Settings shows it; 0 while unknown, and the row
- * hides. One shared reading for every screen (`FreeSpaceReadings`). Reads again when the screen
- * gains focus, and when its downloads change, so space freed elsewhere or by a cancel shows.
+ * hides. One shared reading for every screen (`FreeSpaceReadings`). Only the focused screen
+ * reads: when it gains focus, when its downloads change, when Spruce returns from the
+ * background, and after a transfer settles. A mounted screen behind another reads nothing.
  */
 export function useDeviceFreeSpace({
   downloadedCount,
@@ -36,15 +57,13 @@ export function useDeviceFreeSpace({
     freeSpace.getSnapshot,
     freeSpace.getSnapshot
   );
+  const isFocused = useIsFocused();
 
-  useFocusEffect(refreshFreeSpace);
-
-  // The focus read covers the first render; this one reads again only on a later change.
-  const sawFirstFootprint = useRef(false);
   useEffect(() => {
-    if (sawFirstFootprint.current) refreshFreeSpace();
-    sawFirstFootprint.current = true;
-  }, [downloadedCount, downloadedBytes, unfinishedCount]);
+    if (isFocused) refreshFreeSpace();
+  }, [isFocused, downloadedCount, downloadedBytes, unfinishedCount]);
+
+  useEffect(() => (isFocused ? watchWhileFocused() : undefined), [isFocused]);
 
   return freeBytes;
 }

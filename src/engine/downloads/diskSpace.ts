@@ -50,10 +50,11 @@ type Listener = () => void;
 
 /**
  * The free-space figure every screen shows, shared so More and Storage never disagree.
- * Reads can finish out of order (two screens, a focus, a finished download): each gets a
- * rising request id, and a read may write only if it started after the read now shown.
- * The figure stays while a read is in flight, so the row never blinks; a finished read that
- * is unknown (0) clears it, so the row hides.
+ * Reads can finish out of order (a focus, a finished download, a return to the app): each
+ * gets a rising request id. A known reading shows only if its read started after the read now
+ * shown. An unknown reading (0, a rejection or a throw) clears the figure, so the row hides,
+ * only if it comes from the newest read: a superseded failure never hides a figure that a
+ * newer read is about to replace. The figure stays while a read is in flight (no blink).
  */
 export class FreeSpaceReadings {
   private bytes = 0;
@@ -80,8 +81,10 @@ export class FreeSpaceReadings {
       reading = 0;
     }
     if (request < this.shownRequest) return;
+    const bytes = isKnownByteCount(reading) ? reading : 0;
+    if (bytes === 0 && request !== this.lastRequest) return;
     this.shownRequest = request;
-    this.show(isKnownByteCount(reading) ? reading : 0);
+    this.show(bytes);
   }
 
   private show(bytes: number): void {

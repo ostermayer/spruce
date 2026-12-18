@@ -17,6 +17,7 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 | `cancelEpisodeDownload(id)` | The user's Cancel or Delete: stops the transfer and deletes its partial file and resume state. |
 | `pauseEpisodeDownload(id)` | Network block or queue pause: stops the transfer but keeps the partial file and resume state, so the next attempt resumes. |
 | `isDownloadActive(id)`, `getActiveDownloadCount()` | Transfer state. |
+| `onTransferSettled(listener)` | Calls `listener` each time an episode transfer or URL import settles (finished, failed, cancelled or paused), after its partial file was moved, deleted or kept. Returns the unsubscribe. The free-space row rereads on it. |
 | `setMaxConcurrentDownloads(n)` | Slot count, from `settings.concurrentDownloads` (1 to 3). Default 2. |
 | `sweepStalePartFiles(resumableEpisodeIds)` | Deletes `.part` and `.resume.json` files of killed or abandoned transfers; keeps those of still-queued episodes. Runs from `initialize()`. |
 | `getMediaDirectoryUri()` | Current `pine_media/` URI, used to rebase stored paths. |
@@ -55,11 +56,18 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 
 `readFreeDiskBytes({ readSettingsFreeBytes, readStrictFreeBytes })`, `chooseFreeDiskBytes(settings, strict)`, `isKnownByteCount(n)`, `FreeSpaceReadings`.
 
-Free space comes from the legacy `getFreeDiskStorageAsync()` (`expo-file-system/legacy`). On iOS that is `volumeAvailableCapacityForImportantUsage`, the figure Settings shows, which counts space iOS frees on demand (purgeable caches, offloadable iCloud files). On Android it is `StatFs` on the data partition: the space free right now, without the app cache Android clears when space runs low. Android's Settings adds that cache (`StorageStatsManager.getFreeBytes`), so on Android Spruce can show less than Settings; matching it needs a native module (roadmap, Known limitations). `Paths.availableDiskSpace` (iOS `systemFreeSize`) leaves the purgeable space out and can read 11 GB where Settings reads 59 GB, so it is only the fallback: used when the legacy read throws, or returns 0, a negative or a non-finite number. Both invalid gives 0, and the screens hide the row. Sizes show in decimal units (`formatFileSize`, `formatKilobytes` in `formatters.ts`: 1 KB is 1,000 bytes, up to TB), as the phone's Settings and Files do, so the figure reads the same in both. `formatFileSize` picks the unit after rounding, so 999,500 bytes reads "1.0 MB", never "1000 KB".
+Free space comes from the legacy `getFreeDiskStorageAsync()` (`expo-file-system/legacy`). On iOS that is `volumeAvailableCapacityForImportantUsage`, the figure Settings shows, which counts space iOS frees on demand (purgeable caches, offloadable iCloud files). On Android it is `StatFs` on the data partition: the space free right now, without the app cache Android clears when space runs low. Android's Settings adds that cache (`StorageStatsManager.getFreeBytes`), so on Android Spruce can show less than Settings; matching it needs a native module (roadmap, Known limitations). `Paths.availableDiskSpace` (iOS `systemFreeSize`) leaves the purgeable space out and can read 11 GB where Settings reads 59 GB, so it is only the fallback: used when the legacy read throws, or returns 0, a negative or a non-finite number. Both invalid gives 0, and the screens hide the row. Sizes show in decimal units (`formatFileSize`, `formatKilobytes` in `formatters.ts`: 1 KB is 1,000 bytes, up to TB), as the phone's Settings and Files do, so the figure reads the same in both. `formatFileSize` rounds the byte count once, half up, to whole display steps (tenths of a MB, hundredths of a GB or TB) and picks the unit after rounding: 1,150,000 bytes reads "1.2 MB" (dividing into MB first gives 1.1499... and "1.1 MB"), and 999,500 bytes reads "1.0 MB", never "1000 KB".
 
-`FreeSpaceReadings` holds the one figure both screens show (`useSyncExternalStore`). Each read gets a rising request id; a read writes only if it started after the read now shown, so a late older read never overwrites a newer one. The figure stays while a read is in flight (no blink); a finished read that is unknown (0, a rejection or a throw) clears it, and the row hides.
+`FreeSpaceReadings` holds the one figure both screens show (`useSyncExternalStore`). Each read gets a rising request id. A known reading shows only if its read started after the read now shown, so a late older read never overwrites a newer one. An unknown reading (0, a rejection or a throw) clears the figure, and the row hides, only if it comes from the newest read: a superseded failure never hides a figure that a newer read is about to replace. The figure stays while a read is in flight (no blink).
 
-`useDeviceFreeSpace({ downloadedCount, downloadedBytes, unfinishedCount })` feeds the More tab's Storage Summary and the Storage screen. It reads when the screen gains focus (`useFocusEffect`), so space freed in another app or another screen shows, and again when the screen's downloads change: a finished or deleted download, or a cancel (the unfinished count drops after the partial file is deleted). No polling.
+`useDeviceFreeSpace({ downloadedCount, downloadedBytes, unfinishedCount })` feeds the More tab's Storage Summary and the Storage screen. Only the focused screen reads (`useIsFocused`); the More tab, still mounted behind a pushed Storage screen, reads nothing. The focused screen reads:
+
+- when it gains focus;
+- when its downloads change: a finished or deleted download, or a cancel of a paused or failed one (its partial file is deleted before the status changes);
+- when Spruce returns from the background (`AppState` `background` then `active`), for space freed in another app;
+- after each transfer settles (`onTransferSettled`): a cancelled active download or a failed one deletes its partial file only then, and a paused one keeps it, so a read at the status change alone would be early.
+
+No polling. A finished download can read twice (settle, then the status change); both reads are cheap and the shared store shows one figure.
 
 ### `networkPolicy.ts` (pure)
 
@@ -127,6 +135,6 @@ Rule: with Wi-Fi-only on, block only `CELLULAR` and offline. `UNKNOWN` and `VPN`
 
 - `src/engine/__tests__/playback.test.ts`: "transfers: network changes and queue pause", "transfers: refreshed enclosure URLs", "transfers: partial files, container moves, payload checks", "transfers: concurrency gate", "retention (E36, UI-16)".
 - `src/engine/__tests__/engine.test.ts`: "Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules", network policy cases, and URL import helpers.
-- `src/engine/__tests__/diskSpace.test.ts`: the free-space choice and its fallback for invalid, rejected and thrown readings; `FreeSpaceReadings` ordering (late older reads dropped), no blink in flight, unknown clears, subscribers.
-- `src/engine/__tests__/fileSize.test.ts`: decimal units, unit after rounding at every boundary, TB.
+- `src/engine/__tests__/diskSpace.test.ts`: the free-space choice and its fallback for invalid, rejected and thrown readings; `FreeSpaceReadings` ordering (late older reads dropped), no blink in flight, unknown clears only from the newest read (a superseded failure never clears), subscribers.
+- `src/engine/__tests__/fileSize.test.ts`: decimal units, unit after rounding at every boundary, midpoints rounded half up in every unit, TB.
 - `downloadManager.ts` has no automated tests.
