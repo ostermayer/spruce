@@ -51,6 +51,7 @@
     "src/engine/playback/showQueue.ts",
     "src/engine/playback/playlistQueue.ts",
     "src/engine/playback/startPosition.ts",
+    "src/engine/playback/markedPlaces.ts",
     "src/engine/playback/playbackTransitions.ts",
     "src/engine/playback/smartSpeedAccess.ts",
     "src/engine/utils/screenAlert.ts",
@@ -114,6 +115,8 @@
     "src/engine/notes/appStorePurchases.ts",
     "src/theme/themeModel.ts",
     "src/theme/playerPalette.ts",
+    "src/theme/screenStatusBar.ts",
+    "src/theme/switchColors.ts",
     "src/components/swipeMath.ts",
     "src/components/tapSlop.ts",
     "src/components/layoutMath.ts",
@@ -186,6 +189,9 @@
     "src/engine/__tests__/daiAlignment.test.ts",
     "src/engine/__tests__/daiAlignService.test.ts",
     "src/engine/__tests__/daiSkipRule.test.ts",
-    "src/engine/__tests__/daiSearch.test.ts"
+    "src/engine/__tests__/daiSearch.test.ts",
+    "src/engine/__tests__/markedPlaces.test.ts",
+    "src/engine/__tests__/secureImageUrl.test.ts",
+    "src/engine/__tests__/screenChrome.test.ts"
   ]
 }

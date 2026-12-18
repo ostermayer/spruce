@@ -224,6 +224,7 @@ import {
   liveMarkDurations,
   markHoldsPlayActions,
 } from '../engine/playback/gpodderMarkHold';
+import { KeptPlace, MarkedPlaces, restoredPlaceOnUnmark } from '../engine/playback/markedPlaces';
 import { AUDIO_UPDATE_INTERVAL_MS, wantsPlayback } from '../engine/playback/playbackGuards';
 import { canSeekInPlace, PendingPlaySlot } from '../engine/playback/pendingPlays';
 import {
@@ -585,6 +586,8 @@ export interface PineStoreState {
       trigger?: PlayedMarkTrigger;
       /** Completion runs one cleanup itself, once it knows the next episode. */
       skipRetention?: boolean;
+      /** The check box: its Mark Unplayed may give back the place its Mark Played took (`markedPlaces.ts`). */
+      fromCheckBox?: boolean;
     }
   ) => Promise<SyncEpisodeAction[]>;
   /**
@@ -1065,6 +1068,8 @@ let savedEndHold: SavedEndHold | null = null;
  * until the listener plays, moves, reloads or unmarks it (rounds 16–18, `gpodderMarkHold.ts`).
  */
 const gpodderMarkHold = new GPodderMarkHold();
+/** Places the check box's Mark Played took, for its Mark Unplayed this session (`markedPlaces.ts`). */
+const markedPlaces = new MarkedPlaces();
 
 /** The listener is back on this episode: its gPodder play actions report again. */
 function releaseGPodderMark(episodeId: string | null): void {
@@ -1311,6 +1316,41 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     lastPersistedPosMs = live?.kept?.positionMs ?? 0;
     moveLiveMarker(lastPersistedPosMs);
     return live?.kept;
+  };
+
+  /**
+   * Mark Played: the check box remembers the saved place of an unplayed episode that is not the
+   * current one (`markedPlaces.ts`); any other change to played forgets a place.
+   */
+  const markPlace = (ep: Episode, fromCheckBox: boolean) => {
+    if (ep.isPlayed) return;
+    const notCurrent = ep.id !== get().playback.currentEpisodeId;
+    if (fromCheckBox && notCurrent) markedPlaces.remember(ep.id, ep.positionMs);
+    else markedPlaces.forget(ep.id);
+  };
+
+  /**
+   * Mark Unplayed: the check box gives the remembered place back to a played episode that is not
+   * the current one, under the live path's near-end rules (`restoredPlaceOnUnmark`, with the
+   * show's Skip Outro). Any other Mark Unplayed only forgets the place.
+   */
+  const unmarkPlace = (ep: Episode, fromCheckBox: boolean): KeptPlace | undefined => {
+    const rememberedMs = markedPlaces.take(ep.id);
+    const { podcasts, settings, playback } = get();
+    if (!fromCheckBox || !ep.isPlayed || ep.id === playback.currentEpisodeId) return undefined;
+    const show = podcasts.find((p) => p.id === ep.podcastId);
+    const rules = resolveEffectivePlaybackRules(show, settings, ep.mediaType);
+    return restoredPlaceOnUnmark(rememberedMs, ep.durationMs, settings.markPlayedThresholdPercent, {
+      skipOutroSeconds: rules.skipOutroSeconds,
+      gpodder: settings.gpodder.enabled,
+    });
+  };
+
+  /** The place a mark of `ep` keeps: one the check box gives back on Mark Unplayed, else none. */
+  const checkBoxPlace = (ep: Episode, played: boolean, fromCheckBox = false): KeptPlace | undefined => {
+    if (!played) return unmarkPlace(ep, fromCheckBox);
+    markPlace(ep, fromCheckBox);
+    return undefined;
   };
 
   /** Where a reload of `ep` starts: the live position, a real 0 included, else the saved one. */
@@ -1799,6 +1839,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   /** Writes user-state changes that came from sync, pending states or a restore. */
   const commitSyncedEpisodeStates = async (changed: Episode[]) => {
     if (changed.length === 0) return;
+    // Another device's state, or a restored one, is newer than a place the check box took here.
+    markedPlaces.forgetAll(changed.map((e) => e.id));
     const previous = new Map(get().episodes.map((e) => [e.id, e]));
     const byId = new Map(changed.map((e) => [e.id, e]));
     set((s) => ({ episodes: s.episodes.map((e) => byId.get(e.id) ?? e) }));
@@ -6623,6 +6665,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     batchMarkEpisodesPlayed: async (episodeIds, played) => {
       if (episodeIds.length === 0) return;
+      // A bulk edit gives no place back: it ends any the check box took (`markedPlaces.ts`).
+      markedPlaces.forgetAll(episodeIds);
       const targetSet = new Set(episodeIds);
       const now = Date.now();
       const isBacklogNow = (ep: Episode) =>
@@ -6768,7 +6812,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep) return;
       const isBacklog = isBacklogEpisode(ep, getBacklogIndex(get().podcasts, get().episodes));
-      await get().setEpisodePlayed(episodeId, nextPlayedForToggle(ep, isBacklog));
+      await get().setEpisodePlayed(episodeId, nextPlayedForToggle(ep, isBacklog), { fromCheckBox: true });
     },
 
     setEpisodePlayed: async (episodeId, played, options) => {
@@ -6807,7 +6851,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         preservePosition: Boolean(options?.preservePositionMs),
         trigger,
       });
-      const kept = !played && wasCurrent ? unmarkCurrent(planUnmark(known, wasInline)) : undefined;
+      const restored = checkBoxPlace(known, played, options?.fromCheckBox);
+      const kept = !played && wasCurrent ? unmarkCurrent(planUnmark(known, wasInline)) : restored;
       const nextPosition = played ? mark.positionMs : kept?.positionMs ?? 0;
 
       if (!played && heldEnd?.episodeId === episodeId) heldEnd = null;
@@ -8435,6 +8480,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       activeSourceLocalGen = loadRes.playingLocal ? generation : 0;
       // A new play of a played stream is new listening: its saves follow the player again.
       if (heldEnd?.episodeId === episodeId) heldEnd = null;
+      // So is any new play: a place the check box took is the player's from now on.
+      markedPlaces.forget(episodeId);
       pendingLocalSwitchEpisodeId = null;
       streamCacheEpisodeId = episodeId;
       streamCacheAccumulatedMs = 0;

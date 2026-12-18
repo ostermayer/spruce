@@ -1,5 +1,6 @@
 import type { Chapter, ChapterSource } from '../../models/types';
 import { mediaPathInContainer } from '../downloads/transferPolicy';
+import { secureImageUrl } from '../utils/artwork';
 
 /** Ids of chapters read from the audio's own ID3 tag. Feed chapters never use it. */
 export const EMBEDDED_CHAPTER_PREFIX = 'id3:';
@@ -41,7 +42,8 @@ export function chapterSkipRule(
 
 /**
  * The picture to show for a chapter. A cache marker counts only for a chapter Spruce read from
- * this episode's own file, and a feed's picture only as a web URL.
+ * this episode's own file, and a feed's picture only as a web URL, over https as the episode's
+ * artwork is (`secureImageUrl`), so the player still tells the two apart (review round 1).
  */
 export function chapterPictureUrl(chapter: Chapter | undefined, source: ChapterSource | undefined): string | undefined {
   const url = chapter?.imageUrl;
@@ -49,7 +51,7 @@ export function chapterPictureUrl(chapter: Chapter | undefined, source: ChapterS
   if (isEmbeddedChapter(chapter)) {
     return source?.kind === 'file' && url.startsWith(CHAPTER_IMAGE_MARKER) ? url : undefined;
   }
-  return /^https?:\/\//i.test(url) ? url : undefined;
+  return /^https?:\/\//i.test(url) ? secureImageUrl(url) : undefined;
 }
 
 const isCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;

@@ -3701,12 +3701,12 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.equal(snap.unplayedPlaylistId, 'pl_unplayed');
     assert.deepEqual(snap.unplayedEpisodeIds, ['cp_ep_2', 'cp_ep_1']);
     assert.deepEqual(snap.downloadedEpisodeIds, ['cp_ep_1']);
-    // Podcasts sorted alphabetically; insecure http artwork filtered to null
+    // Podcasts sorted alphabetically; http artwork is asked for over https (`secureImageUrl`)
     assert.deepEqual(
       snap.podcasts.map((p) => p.title),
       ['Alpha Show', 'Beta Show']
     );
-    assert.equal(snap.podcasts[0].artworkUrl, null);
+    assert.equal(snap.podcasts[0].artworkUrl, 'https://insecure.example.com/alpha.jpg');
     assert.equal(snap.podcasts[1].artworkUrl, 'https://cdn.example.com/beta.jpg');
     assert.equal(snap.podcasts[1].subtitle, '1 unplayed');
 

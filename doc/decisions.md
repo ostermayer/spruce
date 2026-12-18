@@ -868,3 +868,19 @@ Date: 2026-12-17. Review rounds 1 and 2 of `feat/embedded-chapters` (Astra, Neon
 - Pictures are saved as `chapter-image:<sha256>.<ext>` (kept even when the write fails) and resolved in the cache where shown, only for an `id3:` chapter with a file source; feed pictures must be HTTP(S) URLs. A missing picture shows the episode artwork, and one more read of the same file per session restores it.
 
 **Consequences.** Streaming listeners see no ID3 chapters until they download the episode. Each download is read once per session when it first plays or shows. Pictures of deleted episodes stay in the cache until the OS clears it (roadmap).
+
+## ADR-052: The check box's Mark Unplayed gives back the place its Mark Played took, for the session only
+
+Date: 2026-12-18. Simulator walkthrough of main at ed4ea2c (B2); review rounds 1 and 2 of `fix/1.0.6-polish` (scratch `review-1.0.6-polish`, `review-1.0.6-polish-r2`).
+
+**Context.** A manual Mark Played of an episode the player does not hold saves its end as the position, so the row no longer knows the listener's place. 1.0.6 kept the place on Mark Unplayed only for the episode in the player. Dan: "marking the check box on this page shouldn't restart the episode just keep it unread." Round 1 widened the rule to bulk edits and the current episode and added a gPodder ordering check; round 2 found 15 more issues, all in that wider rule. Under the review cutoff rule the feature was cut down to the one case that was asked for.
+
+**Decision.**
+- Only the single check box (`toggleEpisodePlayed`, which passes `fromCheckBox`; the episode page and the action sheet) remembers. Its Mark Played of an unplayed episode that is not the current one keeps the saved place in memory (`MarkedPlaces`, `markedPlaces.ts`).
+- Its Mark Unplayed of that episode, still played and still not the current one, gives the place back when the live path's near-end rules keep it and the length is known (`restoredPlaceOnUnmark` over `keepOnUnmark`); otherwise the episode starts over. gPodder gets `new`, then `play` at the place, queued as main's live path queues a kept place.
+- Everything else only forgets, which is fail-safe (the episode starts over, as on main): any other change of the played state (bulk edits and Mark All, a swipe Delete of an unplayed episode, Mark Played & Play Next, a threshold mark, a completion, any Mark Unplayed not from the check box, such as an Archive restore), a new load of the episode, and every sync, restore or Pear merge that changes the episode (`commitSyncedEpisodeStates`). A swipe Delete of an episode already played changes nothing and leaves the place.
+- Bulk Mark Played/Unplayed, the bulk confirmation text and the gPodder side of `setEpisodePlayed` are main's again. The late-action race between two opposite marks (round 1 Astra F1, DeepSeek F1; round 2 Astra F2, Neon F2, Carbon F1, F3, DeepSeek F3) exists on main and is a deferred finding in the roadmap.
+- Accepted (round 2): a Pear merge that changes only bookmarks (DeepSeek F2), or that Pear rejects but still lists as changed (Astra F3), forgets the place. The episode then starts over, as on main.
+- No schema, backup or sync change: the place is never saved and never leaves the device.
+
+**Consequences.** A restart between the two taps starts the episode over (roadmap, known limitations). An episode marked played while it was the current one gets its place back only while it stays loaded (main's live path). Saving the place in the episode row would survive a restart but needs a migration and a rule for synced peers, which a mis-tap undone in the same session does not justify.
