@@ -12,8 +12,7 @@ import {
   parseInlinePlayerMessage,
 } from '../engine/playback/inlineYoutubePage';
 import { VideoFrame } from '../engine/playback/playerTabs';
-import { usePineStore } from '../store/usePineStore';
-import { getAccentTintOption } from '../theme/theme';
+import { PlayerPalette } from '../theme/playerPalette';
 
 /** Room for one toast line under the video. */
 const NOTICE_ROW_HEIGHT = 32;
@@ -28,6 +27,7 @@ interface InlineYoutubeStageProps {
   notice: string | null;
   /** The frame that fits the stage (`videoFrameSize`); null until it is measured. */
   frame: VideoFrame | null;
+  palette: PlayerPalette;
 }
 
 /**
@@ -45,10 +45,9 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
   startSec,
   notice,
   frame,
+  palette,
 }: InlineYoutubeStageProps) {
   const webViewRef = useRef<WebView<object> | null>(null);
-  const accentTint = usePineStore((s) => s.settings.accentTint);
-  const videoAccent = getAccentTintOption(accentTint).dark.accent;
   // One secret per mounted player: a message without it (an ad's frame) is ignored.
   const [nonce] = useState(makeInlineNonce);
   // Built once per video: a new start second while it plays must not reload the player.
@@ -118,19 +117,22 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
       <View style={styles.controlsBar}>
         <TouchableOpacity
           onPress={() => session.backToAudio('user').catch(() => {})}
-          style={[styles.ctrlChip, { borderWidth: StyleSheet.hairlineWidth, borderColor: videoAccent }]}
+          style={[
+            styles.ctrlChip,
+            { backgroundColor: palette.bannerBg, borderColor: palette.accentOnBanner },
+          ]}
           accessibilityRole="button"
           accessibilityLabel="Switch to Audio Stream"
         >
-          <Ionicons name="headset-outline" size={15} color={videoAccent} />
-          <Text style={styles.ctrlLabel}>Audio Only</Text>
+          <Ionicons name="headset-outline" size={15} color={palette.accentOnBanner} />
+          <Text style={[styles.ctrlLabel, { color: palette.text }]}>Audio Only</Text>
         </TouchableOpacity>
       </View>
       {/* Its height is kept when empty, so a toast never moves the video. */}
       <View style={styles.noticeRow} pointerEvents="none" importantForAccessibility="no-hide-descendants">
         {notice ? (
-          <View style={styles.noticeBox}>
-            <Text numberOfLines={1} style={styles.noticeText}>
+          <View style={[styles.noticeBox, { backgroundColor: palette.hudBg }]}>
+            <Text numberOfLines={1} style={[styles.noticeText, { color: palette.hudText }]}>
               {notice}
             </Text>
           </View>
@@ -171,10 +173,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,
-    backgroundColor: 'rgba(255,255,255,0.1)',
+    borderWidth: StyleSheet.hairlineWidth,
   },
   ctrlLabel: {
-    color: '#F5F5F7',
     fontSize: 12,
     fontWeight: '600',
   },
@@ -188,10 +189,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 6,
     borderRadius: 14,
-    backgroundColor: 'rgba(255,255,255,0.88)',
   },
   noticeText: {
-    color: '#111113',
     fontSize: 14,
     fontWeight: '600',
   },

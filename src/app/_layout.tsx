@@ -829,9 +829,8 @@ export default function RootLayout() {
                 presentation: 'fullScreenModal',
                 animation: launchRouteReady ? 'slide_from_bottom' : 'none',
                 // On iOS a full-screen modal's own view controller sets the status bar, so
-                // expo-status-bar (root controller) cannot lighten it over the dark player.
-                // Dismissing the modal hands control back, restoring the previous style.
-                statusBarStyle: 'light',
+                // expo-status-bar (root controller) alone cannot flip it when switching themes.
+                statusBarStyle: theme.isDark ? 'light' : 'dark',
               }}
             />
             <Stack.Screen

@@ -9,8 +9,8 @@ const MARK_CUTOUT_WIDTH = 3;
 const MARK_LINE_WIDTH = 1.5;
 /** Vertical overhang (pt/dp) above and below the track so marks read clearly without exceeding the thumb. */
 const MARK_VERTICAL_OVERHANG = 2;
-/** High-contrast neutral light ink that reads cleanly on #36363B unplayed track and dark chrome. */
-const MARK_LINE_COLOR = 'rgba(245, 245, 247, 0.78)';
+/** Default hairline ink when callers omit `lineColor`. */
+const DEFAULT_MARK_LINE_COLOR = 'rgba(245, 245, 247, 0.78)';
 
 export interface ChapterScrubberMarksProps {
   chapters: readonly Chapter[];
@@ -19,6 +19,7 @@ export interface ChapterScrubberMarksProps {
   thumbInset: number;
   trackHeight: number;
   cutoutColor: string;
+  lineColor?: string;
 }
 
 /**
@@ -33,6 +34,7 @@ export const ChapterScrubberMarks = React.memo(function ChapterScrubberMarks({
   thumbInset,
   trackHeight,
   cutoutColor,
+  lineColor = DEFAULT_MARK_LINE_COLOR,
 }: ChapterScrubberMarksProps) {
   const markers = useMemo(
     () =>
@@ -84,6 +86,7 @@ export const ChapterScrubberMarks = React.memo(function ChapterScrubberMarks({
               {
                 width: MARK_LINE_WIDTH,
                 height: lineHeight,
+                backgroundColor: lineColor,
               },
             ]}
           />
@@ -108,6 +111,5 @@ const styles = StyleSheet.create({
   },
   line: {
     borderRadius: MARK_LINE_WIDTH / 2,
-    backgroundColor: MARK_LINE_COLOR,
   },
 });
