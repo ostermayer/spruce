@@ -498,3 +498,142 @@ it('F12: accepts +20 ms native startSec packet offset and supports async verifyI
   assert.equal(gap.action, 'auto');
   assert.ok(gap.startSec >= 180.5 && gap.endSec <= 222);
 });
+
+it('gate-fix 1: trims a repeated intro/outro jingle flank instead of discarding the entire show run', async () => {
+  // 12 s theme jingle repeated at both the start and end of a 500 s episode (like The Economist)
+  const jingle = randomFrames(framesFor(12), rng(701));
+  const body = randomFrames(framesFor(476), rng(702));
+  const full = new Uint16Array(jingle.length + body.length + jingle.length);
+  full.set(jingle, 0);
+  full.set(body, jingle.length);
+  full.set(jingle, jingle.length + body.length);
+  const quiet = new Uint8Array(full.length);
+  const active = new Uint8Array(full.length).fill(1);
+  const durationSec = full.length * H;
+  const localGood = noisy(full, 0.04, rng(703));
+  const localOther = randomFrames(full.length, rng(704));
+  const res = await alignDaiTrack({
+    reference: { words: full, quiet, active, durationSec, ads: [], possibleAds: [] },
+    maxDecodedSec: 2000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: durationSec, phases, quiet: [mask, mask] };
+    },
+  });
+  assert.equal(res.status, 'aligned', JSON.stringify(res));
+  assert.ok(res.coverage > 0.9, `expected coverage > 0.9, got ${res.coverage}`);
+});
+
+it('gate-fix 2: bridges a 1.5 s both-quiet conversational pause without splitting into conflicting runs, while rejecting one-sided silence', async () => {
+  const words = randomFrames(framesFor(480), rng(710));
+  const quiet = new Uint8Array(words.length);
+  const active = new Uint8Array(words.length).fill(1);
+  // Place a 4.5 s quiet pause right over the 120 s coarse probe (causing refine + follows check),
+  // containing a 1.5 s both-quiet silent stretch inside it (24 words > BRIDGE_WORDS/2).
+  const pauseStart = framesFor(120);
+  const pauseEnd = framesFor(124.5);
+  for (let i = pauseStart; i < pauseEnd; i += 1) {
+    quiet[i] = 1;
+    active[i] = 0;
+    words[i] = 0;
+  }
+  const durationSec = words.length * H;
+  const localGood = noisy(words, 0.04, rng(711));
+  for (let i = pauseStart; i < pauseEnd; i += 1) localGood[i] = 0;
+  const localOther = randomFrames(words.length, rng(712));
+
+  const res = await alignDaiTrack({
+    reference: { words, quiet, active, durationSec, ads: [], possibleAds: [] },
+    maxDecodedSec: 2000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = quiet.slice(k, k + n);
+      return { startSec, fileDurationSec: durationSec, phases, quiet: [mask, mask] };
+    },
+  });
+  assert.equal(res.status, 'aligned', JSON.stringify(res));
+  assert.equal(res.runs.length, 1, 'should stay one continuous show run across brief both-quiet pause');
+  assert.equal(actions(res).length, 0);
+});
+
+it('gate-fix 3: unrelated long episode sharing one intro jingle returns divergent cleanly without exhausting decode budget', async () => {
+  // Two 4,000 s episodes of the same show sharing only a 12 s intro jingle at t=0.
+  const jingle = randomFrames(framesFor(12), rng(720));
+  const refWords = randomFrames(framesFor(4000), rng(721));
+  const locWords = randomFrames(framesFor(4000), rng(722));
+  refWords.set(jingle, 0);
+  locWords.set(noisy(jingle, 0.04, rng(723)), 0);
+  const quiet = new Uint8Array(refWords.length);
+  const active = new Uint8Array(refWords.length).fill(1);
+  const durationSec = refWords.length * H;
+  const localOther = randomFrames(locWords.length, rng(724));
+
+  const res = await alignDaiTrack({
+    reference: { words: refWords, quiet, active, durationSec, ads: [], possibleAds: [] },
+    maxDecodedSec: 1500,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [locWords.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: durationSec, phases, quiet: [mask, mask] };
+    },
+  });
+  assert.equal(res.status, 'divergent', `expected divergent, got ${res.status} (${res.reason}) dec=${res.decodedSec}`);
+  assert.equal(actions(res).length, 0);
+});
+
+it('gate-fix 4: a repeated pre-roll ad played again at mid-roll cannot hijack prediction and blind the rest of the episode', async () => {
+  // Server has Ad X at 0..30 s (pre-roll) and mid-roll at 210..240 s (Ad Y);
+  // Listener has Ad X at 0..30 s AND Ad X repeated at mid-roll 210..240 s, followed by 360 s of show!
+  // Without monotone prediction guard, the mid-roll repeat of Ad X matches r=0..30 (offset +210 s),
+  // hijacking prediction so later show (r > s + 360) falls outside locate()'s search window.
+  const adX = randomFrames(framesFor(30), rng(730));
+  const adY = randomFrames(framesFor(30), rng(731));
+  const show1 = randomFrames(framesFor(420), rng(732));
+  const show2 = randomFrames(framesFor(420), rng(733));
+  const concat = (arrs: Uint16Array[]) => {
+    const out = new Uint16Array(arrs.reduce((s, x) => s + x.length, 0));
+    let o = 0;
+    for (const x of arrs) { out.set(x, o); o += x.length; }
+    return out;
+  };
+  const refWords = concat([adX, show1, adY, show2]);
+  const locWords = concat([adX, show1, adX, show2]);
+  const quiet = new Uint8Array(refWords.length);
+  const active = new Uint8Array(refWords.length).fill(1);
+  const durationSec = refWords.length * H;
+  const localGood = noisy(locWords, 0.04, rng(734));
+  const localOther = randomFrames(locWords.length, rng(735));
+
+  const res = await alignDaiTrack({
+    reference: { words: refWords, quiet, active, durationSec, ads: [], possibleAds: [] },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: durationSec, phases, quiet: [mask, mask] };
+    },
+  });
+  assert.equal(res.status, 'aligned', JSON.stringify(res));
+  assert.ok(res.coverage > 0.85, `expected coverage > 0.85 across both halves, got ${res.coverage}`);
+});

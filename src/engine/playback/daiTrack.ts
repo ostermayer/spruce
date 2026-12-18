@@ -243,12 +243,33 @@ function movedPossibleAds(reader: TrackReader, runs: readonly ShowRun[]): TrackG
   return out;
 }
 
-/** Adjacent projections can disagree by a hop. Only reconcile inside the uncertainty
- * intervals. Two runs claiming the same audio beyond that are a conflicting path. */
-function reconcile(runs: ShowRun[]) {
+/**
+ * Adjacent projections can disagree by a hop. Only reconcile inside the uncertainty intervals.
+ * When two adjacent runs share the exact same physical offset with no server ad between them and
+ * both edge walks proved continuous agreeing show straight past each other (e.g. across a brief
+ * low-activity pause that split probe grouping), merge them into one continuous show run.
+ * Two runs at different offsets claiming the same audio beyond uncertainty remain a conflicting path.
+ */
+function reconcile(runs: ShowRun[], ads: readonly ServerAdSpan[]) {
+  const SAME_RUN_OFFSET_SEC = 0.25;
   for (let i = 1; i < runs.length; i += 1) {
     const left = runs[i - 1].end;
     const right = runs[i].start;
+    if (
+      left.listenerSec > right.listenerSec &&
+      left.referenceSec > right.referenceSec &&
+      Math.abs((left.listenerSec - left.referenceSec) - (right.listenerSec - right.referenceSec)) <= SAME_RUN_OFFSET_SEC &&
+      !overlaps(ads, right.referenceSec, left.referenceSec)
+    ) {
+      runs[i - 1] = {
+        start: runs[i - 1].start,
+        end: runs[i].end,
+        probes: runs[i - 1].probes + runs[i].probes,
+      };
+      runs.splice(i, 1);
+      i -= 1;
+      continue;
+    }
     if (left.listenerSec > right.listenerSec) {
       const join = (left.listenerSec + right.listenerSec) / 2;
       if (join < left.earliestSec || join > right.latestSec) return false;
@@ -267,7 +288,7 @@ async function match(reader: TrackReader) {
   const chain = reader.lastStart > 0 ? await findRuns(reader) : [];
   const runs: ShowRun[] = [];
   for (const group of chain) runs.push(await showRun(reader, group));
-  if (!reconcile(runs)) return { status: 'divergent' as const, runs: [], gaps: [], coverage: 0 };
+  if (!reconcile(runs, reader.ref.ads)) return { status: 'divergent' as const, runs: [], gaps: [], coverage: 0 };
   const share = coverage(reader.ref, runs);
   const gaps: TrackGap[] = [];
   const aligned = share >= DAI_COVERAGE_MIN && evidence(reader.ref, runs);

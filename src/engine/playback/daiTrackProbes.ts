@@ -21,6 +21,9 @@ const MAX_RIVAL_CAP = MAX_BEST_BITS + MARGIN_BITS;
 const MAX_TOP = 16;
 const BRIDGE_WORDS = 16;
 const BRIDGE_BER = 0.28;
+/** Tolerate up to ~4.1 s (4 * 16 words) of matching BOTH-quiet conversational silence in `follows()`. */
+const MAX_QUIET_BRIDGE_BLOCKS = 4;
+const MIN_BRIDGE_COMPARED_SHARE = 0.25;
 /** Integer half-hop units matching `1.5 * H` (3 half-hops = 96 ms), immune to float drift at large k. */
 const SHIFT_SLOP_HALF_HOPS = 3;
 /**
@@ -282,17 +285,25 @@ async function locate(reader: TrackReader, k: number, prediction: number) {
   return search(reader, k, s - MANUAL_SEC - NEAR_SEC, s + DAI_MAX_AUTO_AD_SEC + NEAR_SEC);
 }
 
-/** Do not steer later searches to a repeated clip on the strength of one observation. */
-async function probeList(reader: TrackReader, starts: number[], sparse: boolean) {
+/** Do not steer later searches to a repeated clip or backward-jumping ad on the strength of one observation. */
+async function probeList(reader: TrackReader, starts: number[], sparse: boolean, seed?: Map<number, Hit>) {
   const hits = new Map<number, Hit>();
   let prediction = 0;
   let last: Hit | undefined;
+  let maxConfirmedR = 0;
   for (const k of starts) {
-    if (sparse && k) await reader.read(k, k + N);
-    let hit = await locate(reader, k, prediction);
-    if (!hit && k === reader.lastStart) hit = await locate(reader, k, reader.fileSec - reader.ref.durationSec);
+    let hit = seed?.get(k);
+    if (!hit) {
+      if (sparse && k) await reader.read(k, k + N);
+      hit = await locate(reader, k, prediction);
+      if (!hit && k === reader.lastStart) hit = await locate(reader, k, reader.fileSec - reader.ref.durationSec);
+    }
     if (!hit) continue;
-    if (last && sameOffset(last, hit) && hit.r > last.r) prediction = shift(hit);
+    // Never let a backward-jumping repeated ad (e.g. mid-roll matching pre-roll at r=0) hijack prediction.
+    if (last && sameOffset(last, hit) && hit.r > last.r && hit.r >= maxConfirmedR) {
+      prediction = shift(hit);
+      maxConfirmedR = hit.r;
+    }
     hits.set(k, hit);
     last = hit;
   }
@@ -309,13 +320,36 @@ function inspect(reader: TrackReader, a?: Hit, b?: Hit) {
  * Fresh contiguous tiles around every transition, missed interval and known server slot
  * (keeping the whole gap decoded for `interiorVeto` and skipping only exact duplicate endpoint reads).
  */
-async function refine(reader: TrackReader, coarse: number[], hits: Map<number, Hit>) {
+async function refine(reader: TrackReader, coarse: number[], hits: Map<number, Hit>, step: number) {
   const starts = new Set(coarse);
+  const hitIndices: number[] = [];
+  for (let i = 0; i < coarse.length; i += 1) {
+    if (hits.has(coarse[i])) hitIndices.push(i);
+  }
+  const maxDeadGapWords = Math.ceil(MANUAL_SEC / H) + 2 * step;
+  const maxOuterDeadWords = Math.ceil(MANUAL_SEC / H) + step;
   let readUntil = 0;
+  let nextPtr = 0;
   for (let i = 0; i + 1 < coarse.length; i += 1) {
     const k = coarse[i];
     const end = coarse[i + 1];
-    if (!inspect(reader, hits.get(k), hits.get(end))) continue;
+    const a = hits.get(k);
+    const b = hits.get(end);
+    if (!inspect(reader, a, b)) continue;
+    // Skip interior double-miss dead zones (> MANUAL_SEC) so an unrelated long episode with a single
+    // shared intro jingle returns `divergent` cleanly instead of exhausting the decode budget,
+    // while keeping full-gap decoding intact for every plausible break/pre-roll/post-roll <= 900 s.
+    if (!a && !b) {
+      while (nextPtr < hitIndices.length && hitIndices[nextPtr] <= i + 1) nextPtr += 1;
+      const prevIdx = nextPtr > 0 ? hitIndices[nextPtr - 1] : -1;
+      const nextIdx = nextPtr < hitIndices.length ? hitIndices[nextPtr] : -1;
+      const prevK = prevIdx >= 0 && prevIdx < i ? coarse[prevIdx] : undefined;
+      const nextK = nextIdx >= 0 ? coarse[nextIdx] : undefined;
+      const insideBreak = prevK !== undefined && nextK !== undefined && nextK - prevK <= maxDeadGapWords;
+      const insidePreRoll = prevK === undefined && nextK !== undefined && nextK <= maxOuterDeadWords;
+      const insidePostRoll = prevK !== undefined && nextK === undefined && reader.ready.length - prevK <= maxOuterDeadWords;
+      if (!insideBreak && !insidePreRoll && !insidePostRoll) continue;
+    }
     await reader.read(Math.max(k, readUntil), end + N);
     readUntil = end + N;
     for (let at = k + FINE; at < end; at += FINE) starts.add(at);
@@ -323,25 +357,39 @@ async function refine(reader: TrackReader, coarse: number[], hits: Map<number, H
   return [...starts].sort((a, b) => a - b);
 }
 
-export interface Group { first: Hit; last: Hit; count: number }
+export interface Group { first: Hit; last: Hit; count: number; hits: Hit[] }
 
 /** A rejected probe may be too quiet for identity. Only join it if the fresh tile
- * still follows the established offset throughout, with no missing or silent stretch. */
+ * still follows the established offset throughout, allowing brief matching BOTH-quiet
+ * conversational pauses (<= ~4 s) while rejecting disagreement or one-sided silence. */
 function follows(reader: TrackReader, a: Hit, b: Hit) {
   if (b.k - a.k > STRIDE || !sameOffset(a, b)) return false;
+  let quietStreak = 0;
+  let totalCompared = 0;
+  let totalWords = 0;
   for (let k = a.k + FINE; k < b.k + FINE; k += BRIDGE_WORDS) {
+    const blockEnd = Math.min(b.k + FINE, k + BRIDGE_WORDS);
+    const blockTotal = blockEnd - k;
     let errors = 0;
     let compared = 0;
-    for (let i = k; i < k + BRIDGE_WORDS; i += 1) {
+    for (let i = k; i < blockEnd; i += 1) {
       const r = a.r + i - a.k;
       if (!reader.ready[i] || r >= reader.ref.words.length) return false;
       if (reader.ref.quiet[r] && reader.quiet[a.p][i]) continue;
       errors += wordErrors(reader.ref.words[r], reader.phases[a.p][i]);
       compared += 1;
     }
-    if (compared < BRIDGE_WORDS / 2 || errors > compared * DAI_FP_BITS_PER_FRAME * BRIDGE_BER) return false;
+    if (compared > 0 && errors > compared * DAI_FP_BITS_PER_FRAME * BRIDGE_BER) return false;
+    if (compared < Math.ceil(blockTotal / 2)) {
+      quietStreak += 1;
+      if (quietStreak > MAX_QUIET_BRIDGE_BLOCKS) return false;
+    } else {
+      quietStreak = 0;
+    }
+    totalCompared += compared;
+    totalWords += blockTotal;
   }
-  return true;
+  return totalWords > 0 && totalCompared >= totalWords * MIN_BRIDGE_COMPARED_SHARE;
 }
 
 function groups(reader: TrackReader, starts: number[], hits: Map<number, Hit>) {
@@ -352,22 +400,58 @@ function groups(reader: TrackReader, starts: number[], hits: Map<number, Hit>) {
     const group = out[out.length - 1];
     const prev = group?.last;
     const hole = prev && prev.k !== starts[i - 1] && k - prev.k > N;
-    if (!prev || inspect(reader, prev, hit) || (hole && !follows(reader, prev, hit))) out.push({ first: hit, last: hit, count: 1 });
-    else {
+    if (!prev || inspect(reader, prev, hit) || (hole && !follows(reader, prev, hit))) {
+      out.push({ first: hit, last: hit, count: 1, hits: [hit] });
+    } else {
       group.last = hit;
       group.count += 1;
+      group.hits.push(hit);
     }
   }
   return out;
 }
 
-async function verified(reader: TrackReader, group: Group) {
-  if ((group.last.k - group.first.k) * H < SPAN) return false;
-  for (const h of [group.first, group.last]) {
+function nearSlotEdge(reader: TrackReader, h: Hit, dir: -1 | 1): boolean {
+  const posSec = dir > 0 ? (h.r + N) * H : h.r * H;
+  return reader.ref.ads.some(s =>
+    dir > 0 ? Math.abs(s.startSec - posSec) <= SPAN * 2 : Math.abs(posSec - s.endSec) <= SPAN * 2
+  );
+}
+
+/**
+ * Verifies whole-reference uniqueness of both outermost flanks of a group.
+ * A repeated flank adjacent to a confirmed server ad slot still rejects the group (preserving the
+ * decision-flank rule), while an outer intro/outro jingle or unlabelled repeated bumper trims
+ * inward to the outermost whole-reference-unique probe rather than discarding an entire show run.
+ */
+async function verified(reader: TrackReader, group: Group): Promise<Group | undefined> {
+  const { hits } = group;
+  let lo = 0;
+  let hi = hits.length - 1;
+  if ((hits[hi].k - hits[lo].k) * H < SPAN) return undefined;
+
+  while (lo < hi && (hits[hi].k - hits[lo].k) * H >= SPAN) {
+    const h = hits[lo];
     const best = await search(reader, h.k, 0, reader.ref.durationSec, false, h.r);
-    if (!best || !sameOffset(best, h)) return false;
+    if (best && sameOffset(best, h)) break;
+    if (lo === 0 && nearSlotEdge(reader, h, -1)) return undefined;
+    lo += 1;
   }
-  return true;
+  if (lo >= hi || (hits[hi].k - hits[lo].k) * H < SPAN) return undefined;
+
+  while (hi > lo && (hits[hi].k - hits[lo].k) * H >= SPAN) {
+    const h = hits[hi];
+    const best = await search(reader, h.k, 0, reader.ref.durationSec, false, h.r);
+    if (best && sameOffset(best, h)) break;
+    if (hi === hits.length - 1 && nearSlotEdge(reader, h, 1)) return undefined;
+    hi -= 1;
+  }
+  if (hi <= lo || (hits[hi].k - hits[lo].k) * H < SPAN) return undefined;
+  // When an outer repeated jingle flank was trimmed, ensure the skipped prefix/suffix is decoded
+  // so `showRun()` can walk cleanly back to the real track boundary without hitting unread coarse gaps.
+  if (lo > 0) await reader.read(hits[0].k, hits[lo].k + N);
+  if (hi < hits.length - 1) await reader.read(hits[hi].k, hits[hits.length - 1].k + N);
+  return { first: hits[lo], last: hits[hi], count: hi - lo + 1, hits: hits.slice(lo, hi + 1) };
 }
 
 /** Distant quotations can be excellent fingerprint matches. They must not reverse the timeline. */
@@ -405,11 +489,12 @@ export async function findRuns(reader: TrackReader) {
   coarse.push(reader.lastStart);
   const initial = await probeList(reader, coarse, true);
   if (!initial.size) return [];
-  const starts = await refine(reader, coarse, initial);
-  const hits = await probeList(reader, starts, false);
+  const starts = await refine(reader, coarse, initial, step);
+  const hits = await probeList(reader, starts, false, initial);
   const valid: Group[] = [];
   for (const group of groups(reader, starts, hits)) {
-    if (await verified(reader, group)) valid.push(group);
+    const kept = await verified(reader, group);
+    if (kept) valid.push(kept);
   }
   return ordered(valid);
 }
