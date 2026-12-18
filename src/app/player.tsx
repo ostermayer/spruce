@@ -3005,7 +3005,7 @@ export default function PlayerScreen() {
                     <Text
                       numberOfLines={2}
                       style={{
-                        fontSize: 14.5,
+                        fontSize: 16,
                         fontWeight: isActive ? '700' : '500',
                         color: palette.text,
                       }}
