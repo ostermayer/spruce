@@ -14,6 +14,7 @@ import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
+import { switchColors } from '../../theme/switchColors';
 import { CloudBackupCategory } from '../../models/types';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
 import {
@@ -228,8 +229,7 @@ export default function CloudBackupScreen() {
                 onValueChange={(v) => {
                   setCloudBackupCategoryEnabled(cat.key, v).catch(() => {});
                 }}
-                trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                thumbColor={st.enabled ? theme.colors.accentText : '#FFFFFF'}
+                {...switchColors(theme, st.enabled)}
               />
             </View>
           );

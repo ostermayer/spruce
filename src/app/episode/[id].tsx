@@ -969,6 +969,7 @@ export default function EpisodeDetailScreen() {
           value={section}
           onChange={setSection}
           theme={theme}
+          sizeToLabels
           options={[
             { value: 'notes', label: 'Notes' },
             { value: 'chapters', label: `Chapters (${episode.chapters.length})` },
@@ -1268,7 +1269,7 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   chapterNum: { width: 22, fontSize: 12, fontWeight: '600', textAlign: 'center' },
-  chapterTitle: { fontSize: 14.5, fontWeight: '500' },
+  chapterTitle: { fontSize: 16, fontWeight: '500' },
   chapterTime: { fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
   cueRow: {
     paddingVertical: 10,

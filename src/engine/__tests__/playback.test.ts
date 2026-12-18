@@ -95,6 +95,7 @@ import {
   flushedProgress,
   holdAfterStatus,
   holdForClearedLoad,
+  keepOnUnmark,
   progressForSave,
   playedMarkPosition,
   reachesSkipOutro,
@@ -4154,6 +4155,24 @@ describe('played state edits (E51, E65, E64)', () => {
   const played = makeEpisode({ id: 'played', isPlayed: true, playedAt: NOW, positionMs: 20 * MIN });
   const started = makeEpisode({ id: 'started', positionMs: 5000 });
   const fresh = makeEpisode({ id: 'fresh' });
+
+  it('Mark Unplayed keeps only a live point below the configured threshold', () => {
+    const live = { positionMs: 90_000, durationMs: 120_000 };
+    assert.deepEqual(keepOnUnmark(live, 80_000, 95), live);
+    assert.equal(keepOnUnmark(live, 150_000, 75), undefined);
+    assert.equal(keepOnUnmark(undefined, 100_000, 95), undefined);
+    assert.equal(keepOnUnmark({ ...live, durationMs: 0 }, 100_000, 90), undefined);
+    assert.deepEqual(keepOnUnmark({ ...live, durationMs: 0 }, 0, 95), { ...live, durationMs: 0 });
+    const short = { positionMs: 15_000, durationMs: 15_000 };
+    assert.equal(keepOnUnmark(short, 0, 95), undefined);
+    assert.equal(keepOnUnmark({ ...short, positionMs: 20_000 }, 0, 95), undefined);
+    assert.equal(keepOnUnmark(live, 0, 95, { endHeld: true }), undefined);
+    assert.equal(keepOnUnmark(live, 0, 95, { skipOutroSeconds: 30 }), undefined);
+    assert.equal(keepOnUnmark({ ...live, positionMs: 110_000 }, 0, 100), undefined);
+    const edge = { positionMs: 3_059_600, durationMs: 3_600_000 };
+    assert.deepEqual(keepOnUnmark(edge, 0, 95), edge);
+    assert.equal(keepOnUnmark(edge, 0, 95, { gpodder: true }), undefined);
+  });
 
   it('Mark Unplayed also resets an unplayed episode that has a saved position', () => {
     const result = applyBulkPlayedState([played, started, fresh], () => true, false, NOW);

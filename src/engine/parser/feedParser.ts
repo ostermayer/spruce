@@ -27,6 +27,7 @@ import {
 import { parseValueBlockFromNode } from '../v4v/value4value';
 import { isVideoWatchPageUrl } from '../playback/videoSources';
 import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
+import { secureImageUrl } from '../utils/artwork';
 
 export { deriveFallbackGuid } from './episodeGuid';
 
@@ -207,7 +208,12 @@ function parsePubDate(raw: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+/** The node's picture, over https (`secureImageUrl`): iOS refuses a plain http image. */
 function extractImageUrl(node: Record<string, unknown>, baseFeedUrl = ''): string {
+  return secureImageUrl(findImageUrl(node, baseFeedUrl));
+}
+
+function findImageUrl(node: Record<string, unknown>, baseFeedUrl: string): string {
   // 1. Podcasting 2.0 <podcast:images srcset="..." /> (highest resolution first)
   const p20Images = node['podcast:images'];
   if (p20Images) {
@@ -565,10 +571,11 @@ export function extractChaptersFromShowNotes(
 
 /**
  * A publisher's chapter picture, only as a web URL: a feed must never name a picture Spruce
- * cached from another episode's file (`chapter-image:`) or a path on this device.
+ * cached from another episode's file (`chapter-image:`) or a path on this device. Over https,
+ * as iOS loads it (`secureImageUrl`).
  */
 function webImageUrl(value: unknown): string | undefined {
-  return typeof value === 'string' && /^https?:\/\//i.test(value.trim()) ? value.trim() : undefined;
+  return typeof value === 'string' && /^https?:\/\//i.test(value.trim()) ? secureImageUrl(value) : undefined;
 }
 
 function sortAndFinalizeChapters(chapters: Chapter[]): Chapter[] {

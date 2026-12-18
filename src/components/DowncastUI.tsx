@@ -14,6 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
 import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
+import { switchColors } from '../theme/switchColors';
 import { Episode, EpisodeListSize, PlayStatus, Podcast } from '../models/types';
 import {
   alreadyMarkedNotice,
@@ -21,6 +22,7 @@ import {
   countEpisodesToMark,
   markEpisodesConfirmation,
 } from '../engine/utils/confirmationCopy';
+import { usePineStore } from '../store/usePineStore';
 import { horizontalSafePadding } from './layoutMath';
 import { alertOverPlayer } from './useInlineCover';
 
@@ -135,7 +137,8 @@ export function confirmMarkEpisodes<T extends Pick<Episode, 'isPlayed' | 'positi
   apply: () => Promise<void>,
   isBacklog?: (episode: T) => boolean
 ): void {
-  const count = countEpisodesToMark(episodes, played, isBacklog);
+  const live = played ? undefined : usePineStore.getState().liveUnmark();
+  const count = countEpisodesToMark(episodes, played, isBacklog, live);
   if (count === 0) {
     const notice = alreadyMarkedNotice(played);
     alertOverPlayer(notice.title, notice.message);
@@ -337,18 +340,22 @@ export function DownloadProgressRing({
 }
 
 /**
- * Downcast iOS-style Segmented Control bar.
+ * Downcast iOS-style Segmented Control bar. A label never gets cut, which looked like loading
+ * ("Chapters…"): one that does not fit, as at a large text size, takes another line instead.
  */
 export function SegmentedBar<T extends string>({
   options,
   value,
   onChange,
   theme,
+  sizeToLabels = false,
 }: {
   options: { value: T; label: string }[];
   value: T;
   onChange: (next: T) => void;
   theme: PineTheme;
+  /** Segments share the width by the length of their labels, not equally (UIKit's apportioning). */
+  sizeToLabels?: boolean;
 }) {
   return (
     <View
@@ -372,6 +379,7 @@ export function SegmentedBar<T extends string>({
             onPress={() => onChange(opt.value)}
             style={[
               styles.segmentedItem,
+              sizeToLabels ? styles.segmentedItemSizedToLabel : styles.segmentedItemEqual,
               selected && {
                 backgroundColor: theme.colors.surface,
                 shadowColor: '#000',
@@ -383,7 +391,6 @@ export function SegmentedBar<T extends string>({
             ]}
           >
             <Text
-              numberOfLines={1}
               style={[
                 styles.segmentedLabel,
                 {
@@ -570,8 +577,7 @@ export function SettingsRow({
             onValueChange={(val) => {
               Promise.resolve(onSwitchChange(val)).catch(() => {});
             }}
-            trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-            thumbColor={switchValue ? theme.colors.accentText : '#FFFFFF'}
+            {...switchColors(theme, Boolean(switchValue))}
           />
         ) : null}
         {showChevron !== false &&
@@ -837,15 +843,24 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   segmentedItem: {
-    flex: 1,
     paddingVertical: 6,
     paddingHorizontal: 8,
     borderRadius: 7,
     alignItems: 'center',
     justifyContent: 'center',
   },
+  segmentedItemEqual: {
+    flex: 1,
+  },
+  // Not `flex: 1`: Yoga reads its basis as 0, whatever `flexBasis` says.
+  segmentedItemSizedToLabel: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 'auto',
+  },
   segmentedLabel: {
     fontSize: 13,
+    textAlign: 'center',
   },
   sectionWrap: {
     marginTop: 18,

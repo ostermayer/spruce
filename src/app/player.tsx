@@ -51,6 +51,7 @@ import {
 } from '../store/usePineStore';
 import { usePineTheme } from '../theme/theme';
 import { PlayerPalette, resolvePlayerPalette } from '../theme/playerPalette';
+import { switchColors } from '../theme/switchColors';
 import { isChapterImageMissing, resolveChapterImageUri } from '../engine/storage/chapterImages';
 import { useEpisodeChapters } from '../components/useEpisodeChapters';
 import { chapterPictureUrl } from '../engine/parser/chapterSource';
@@ -1206,8 +1207,7 @@ function PlayerSpeedSheetBody({
                     clearCurrentPodcastSpeedOverride().catch(() => {});
                   }
                 }}
-                trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                thumbColor={saveSpeedPerPodcast ? theme.colors.accentText : '#FFFFFF'}
+                {...switchColors(theme, saveSpeedPerPodcast)}
               />
             </View>
 
@@ -1254,8 +1254,7 @@ function PlayerSpeedSheetBody({
                     ).catch(() => {});
                     showHud(v ? 'Voice Boost & Leveling on' : 'Voice Boost & Leveling off');
                   }}
-                  trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                  thumbColor={effectiveVoiceBoost ? theme.colors.accentText : '#FFFFFF'}
+                  {...switchColors(theme, effectiveVoiceBoost)}
                 />
               </View>
             ) : null}
@@ -1315,8 +1314,7 @@ function PlayerSpeedSheetBody({
                         })
                         .catch(() => {});
                     }}
-                    trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                    thumbColor={smartSpeed.value ? theme.colors.accentText : '#FFFFFF'}
+                    {...switchColors(theme, smartSpeed.value)}
                   />
                 </View>
 
@@ -3005,7 +3003,7 @@ export default function PlayerScreen() {
                     <Text
                       numberOfLines={2}
                       style={{
-                        fontSize: 14.5,
+                        fontSize: 16,
                         fontWeight: isActive ? '700' : '500',
                         color: palette.text,
                       }}

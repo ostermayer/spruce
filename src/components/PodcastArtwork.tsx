@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { PineLogo } from './PineLogo';
 import { PineTheme } from '../theme/theme';
 import { usePineStore } from '../store/usePineStore';
+import { secureImageUrl } from '../engine/utils/artwork';
 
 // Tracks which URLs have already executed a single `cache: 'reload'` pass for a given
 // `artworkCacheEpoch` so refreshing artwork busts iOS NSURLCache ONCE per image without
@@ -51,8 +52,9 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
   const [primaryFailed, setPrimaryFailed] = useState(false);
   const [fallbackFailed, setFallbackFailed] = useState(false);
 
-  const cleanUri = uri?.trim() || undefined;
-  const cleanFallbackUri = fallbackUri?.trim() || undefined;
+  // Over https: iOS refuses a plain http picture, also one saved before feeds were read that way.
+  const cleanUri = secureImageUrl(uri) || undefined;
+  const cleanFallbackUri = secureImageUrl(fallbackUri) || undefined;
 
   // Reset latched error whenever artwork URLs or global artwork refresh epoch changes
   useEffect(() => {
