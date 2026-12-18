@@ -124,6 +124,14 @@ export interface Chapter {
   imageUrl?: string;
 }
 
+/**
+ * The audio embedded (ID3) chapters were read from. Their times belong to that cut only: a new
+ * download, a deleted one or a changed enclosure may carry other ad breaks.
+ */
+export type ChapterSource =
+  | { kind: 'file'; uri: string; sizeBytes: number; downloadedAt?: number }
+  | { kind: 'stream'; mediaUrl: string };
+
 export interface TranscriptCue {
   startMs: number;
   endMs: number;
@@ -243,6 +251,8 @@ export interface Episode {
   downloadError?: string;
   chaptersUrl?: string;
   chapters: Chapter[];
+  /** Set only for chapters read from the audio itself; feed chapters have none. */
+  chaptersSource?: ChapterSource;
   transcriptUrl?: string;
   transcriptType?: string;
   valueBlock?: ValueBlock;

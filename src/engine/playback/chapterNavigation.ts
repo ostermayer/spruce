@@ -5,13 +5,25 @@
 
 import { Chapter } from '../../models/types';
 
-// The previous chapter's artwork must never carry over when a chapter has no picture.
+/**
+ * The playhead has passed the chapter's own end: a gap before the next chapter, or the rest of
+ * the episode after the last one. Chapters without an end last until the next one starts.
+ */
+export function isPastChapterEnd(chapter: Chapter | undefined, positionMs: number): boolean {
+  const endMs = chapter?.endMs;
+  return typeof endMs === 'number' && Number.isFinite(endMs) && endMs > chapter!.startMs && positionMs >= endMs;
+}
+
+/**
+ * A chapter's picture shows only while that chapter plays. The previous chapter's picture never
+ * carries over, and after a chapter ends with no new picture the episode's artwork returns.
+ */
 export function resolveChapterArtwork(
-  activeChapter: Chapter | undefined,
+  chapterImage: string | undefined,
   episodeArtwork: string | undefined,
   imageMissing: boolean
 ): string | undefined {
-  return (!imageMissing && activeChapter?.imageUrl) || episodeArtwork;
+  return (!imageMissing && chapterImage) || episodeArtwork;
 }
 
 /**

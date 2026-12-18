@@ -40,7 +40,7 @@ import {
   selectPodcastsById,
   usePineStore,
 } from '../store/usePineStore';
-import { isChapterImageMissing } from '../engine/storage/chapterImages';
+import { isChapterImageMissing, resolveChapterImageUri } from '../engine/storage/chapterImages';
 import { useEpisodeChapters } from '../components/useEpisodeChapters';
 import { getAccentTintOption, usePineTheme } from '../theme/theme';
 import {
@@ -94,6 +94,7 @@ import {
 } from '../engine/playback/smartSpeedPreview';
 import {
   findActiveChapterIndex,
+  isPastChapterEnd,
   resolveChapterArtwork,
   sortChaptersByStart,
 } from '../engine/playback/chapterNavigation';
@@ -1941,15 +1942,23 @@ export default function PlayerScreen() {
   );
   const activeChapter =
     activeChapterIdx >= 0 ? sortedChapters[activeChapterIdx] : undefined;
+  // Primitive boolean selector: only changes when playback crosses the chapter's own end.
+  const livePastChapterEnd = usePineStore((s) => isPastChapterEnd(activeChapter, s.playback.positionMs));
+  const pastChapterEnd =
+    tapSeekTargetMs !== null ? isPastChapterEnd(activeChapter, tapSeekTargetMs) : livePastChapterEnd;
+  // After an explicit end the episode's artwork returns, even before the next chapter starts.
+  const pictureUrl = pastChapterEnd ? undefined : activeChapter?.imageUrl;
+  const chapterImage = useMemo(() => resolveChapterImageUri(pictureUrl), [pictureUrl]);
   // Recheck the cache on a new surface or chapter, never on playback ticks.
   const artworkSurface = !isFocused || !appActive ? null : artworkViewerVisible ? 'viewer' : viewTab;
   const chapterImageMissing = useMemo(
-    () => artworkSurface !== null && isChapterImageMissing(activeChapter?.imageUrl),
-    [activeChapter, artworkSurface]
+    // A new chapter object (a restored picture) is checked again, even at the same URL.
+    () => artworkSurface !== null && Boolean(activeChapter) && isChapterImageMissing(pictureUrl),
+    [activeChapter, pictureUrl, artworkSurface]
   );
   useEpisodeChapters(
     episode, isFocused && appActive, viewTab === 'chapters' || artworkViewerVisible,
-    chapterImageMissing ? activeChapter?.imageUrl : undefined
+    chapterImageMissing ? pictureUrl : undefined
   );
   // YouTube's player while it plays here; otherwise the poster (or the notice) holds the stage.
   const inlineVideoId = videoStage === 'youtube_inline' ? watchVideo.inline.videoId : null;
@@ -2287,7 +2296,7 @@ export default function PlayerScreen() {
   };
 
   const episodeArtwork = resolveEpisodeArtwork(episode, podcast);
-  const artworkUri = resolveChapterArtwork(activeChapter, episodeArtwork, chapterImageMissing);
+  const artworkUri = resolveChapterArtwork(chapterImage, episodeArtwork, chapterImageMissing);
   // The OS may purge a file between the existence check and the native image load.
   const fallbackArtwork = artworkUri === episodeArtwork ? resolvePodcastArtwork(podcast) : episodeArtwork;
 

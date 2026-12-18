@@ -12,6 +12,7 @@ import * as SQLite from 'expo-sqlite';
 import { excludePodcastDatabaseFromICloudBackup } from '../../../modules/pine-system-volume';
 import {
   Chapter,
+  ChapterSource,
   DEFAULT_GLOBAL_SETTINGS,
   DEFAULT_PODCAST_SETTINGS,
   DiagnosticLogEntry,
@@ -26,6 +27,7 @@ import {
   SyncEpisodeAction,
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
+import { parseChapterSource } from '../parser/chapterSource';
 import { parseStoredArchiveProgress, StoredArchiveProgress } from '../notes/archiveProgress';
 import type { DirectoryShowIdentity } from '../discovery/showIdentity';
 import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
@@ -48,7 +50,13 @@ import {
 import { generateUid, normalizeFeedUrl } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
-const SCHEMA_VERSION = 9;
+/**
+ * An empty feed list keeps the saved chapters and their source. A write that replaces them
+ * says nothing of where the new ones came from, so the old source goes with them.
+ */
+const KEEP_CHAPTERS = `chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
+          chapters_source_json = CASE WHEN excluded.chapters_json IN ('[]', episodes.chapters_json) THEN episodes.chapters_source_json END,`;
+const SCHEMA_VERSION = 10;
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -341,6 +349,13 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 8;
   }
 
+  if (version < 10) {
+    // v10: the audio embedded chapters were read from (ChapterSource), so other audio re-reads.
+    await tryAlter('ALTER TABLE episodes ADD COLUMN chapters_source_json TEXT');
+    await db.execAsync('PRAGMA user_version = 10;');
+    version = 10;
+  }
+
   // Recreate the optional cache even when the library is already current.
   if (version <= SCHEMA_VERSION) await db.execAsync(CREATE_COLD_REFRESH);
   if (version < SCHEMA_VERSION) {
@@ -584,6 +599,7 @@ interface EpisodeRow {
   download_error: string | null;
   chapters_url: string | null;
   chapters_json: string;
+  chapters_source_json: string | null;
   transcript_url: string | null;
   transcript_type: string | null;
   value_json: string | null;
@@ -695,6 +711,7 @@ function mapEpisodeRow(row: EpisodeRow): Episode {
     downloadError: row.download_error ?? undefined,
     chaptersUrl: row.chapters_url ?? undefined,
     chapters: safeJsonParse(row.chapters_json, []),
+    chaptersSource: parseChapterSource(row.chapters_source_json),
     transcriptUrl: row.transcript_url ?? undefined,
     transcriptType: row.transcript_type ?? undefined,
     valueBlock: row.value_json
@@ -1257,7 +1274,7 @@ export const PineDatabase = {
           downloaded_at = excluded.downloaded_at,
           download_error = excluded.download_error,
           chapters_url = excluded.chapters_url,
-          chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
+          ${KEEP_CHAPTERS}
           transcript_url = excluded.transcript_url,
           transcript_type = excluded.transcript_type,
           value_json = excluded.value_json,
@@ -1414,7 +1431,7 @@ export const PineDatabase = {
               downloaded_at = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_at ELSE NULL END,
               download_error = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_error ELSE NULL END,
               chapters_url = excluded.chapters_url,
-              chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
+              ${KEEP_CHAPTERS}
               transcript_url = excluded.transcript_url,
               transcript_type = excluded.transcript_type,
               value_json = excluded.value_json`,
@@ -1542,7 +1559,7 @@ export const PineDatabase = {
               downloaded_at = excluded.downloaded_at,
               download_error = excluded.download_error,
               chapters_url = excluded.chapters_url,
-              chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
+              ${KEEP_CHAPTERS}
               transcript_url = excluded.transcript_url,
               transcript_type = excluded.transcript_type,
               value_json = excluded.value_json,
@@ -1666,13 +1683,18 @@ export const PineDatabase = {
     });
   },
 
-  async updateEpisodeChapters(episodeId: string, chapters: Chapter[], previous: Chapter[]): Promise<void> {
+  async updateEpisodeChapters(
+    episodeId: string,
+    chapters: Chapter[],
+    source: ChapterSource | undefined,
+    previous: Chapter[]
+  ): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
       await db.runAsync(
         // A refresh can commit publisher chapters before its in-memory merge.
-        'UPDATE episodes SET chapters_json = ? WHERE id = ? AND chapters_json = ?',
-        [JSON.stringify(chapters), episodeId, JSON.stringify(previous)]
+        'UPDATE episodes SET chapters_json = ?, chapters_source_json = ? WHERE id = ? AND chapters_json = ?',
+        [JSON.stringify(chapters), source ? JSON.stringify(source) : null, episodeId, JSON.stringify(previous)]
       );
     });
   },

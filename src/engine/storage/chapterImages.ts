@@ -4,21 +4,40 @@ import type { Chapter } from '../../models/types';
 import type { ChapterPicture, Id3Chapter } from '../parser/id3Chapters';
 
 const CACHE_FOLDER = 'chapter-images';
+// Saved instead of a path: iOS can move the app's container, and with it the cache.
+const IMAGE_MARKER = 'chapter-image:';
+const MARKED_NAME = /^chapter-image:([0-9a-f]{64}\.(?:jpg|png))$/;
 const writes = new Map<string, Promise<string>>();
 
-export function isChapterImageMissing(uri?: string): boolean {
-  if (!uri?.startsWith('file://') || !uri.includes('/' + CACHE_FOLDER + '/')) return false;
+const cacheFolder = () => new Directory(Paths.cache, CACHE_FOLDER);
+
+function markedFile(uri?: string): File | undefined {
+  const name = uri ? MARKED_NAME.exec(uri)?.[1] : undefined;
+  return name ? new File(cacheFolder(), name) : undefined;
+}
+
+/** Where a saved chapter picture lives now; any other image URL is returned as it is. */
+export function resolveChapterImageUri(uri?: string): string | undefined {
   try {
-    return !new File(uri).exists;
+    return markedFile(uri)?.uri ?? uri;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isChapterImageMissing(uri?: string): boolean {
+  try {
+    const file = markedFile(uri);
+    return file ? !file.exists : false;
   } catch {
     return true;
   }
 }
 
 async function writeImage(name: string, bytes: Uint8Array): Promise<string> {
-  const directory = new Directory(Paths.cache, CACHE_FOLDER);
+  const directory = cacheFolder();
   const file = new File(directory, name);
-  if (file.exists && file.size === bytes.length) return file.uri;
+  if (file.exists && file.size === bytes.length) return IMAGE_MARKER + name;
   directory.create({ idempotent: true, intermediates: true });
   // A reader of a previously evicted URI must never see a partially written image.
   const pending = new File(directory, name + '.part');
@@ -30,7 +49,7 @@ async function writeImage(name: string, bytes: Uint8Array): Promise<string> {
     if (pending.exists) pending.delete();
     throw error;
   }
-  return file.uri;
+  return IMAGE_MARKER + name;
 }
 
 async function cacheImage(picture: ChapterPicture): Promise<string> {

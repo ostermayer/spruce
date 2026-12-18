@@ -1305,7 +1305,8 @@ export async function fetchExternalChapters(
   try {
     const { response, text } = await fetchTextWithDeadline(
       url,
-      { headers: { Accept: 'application/json+chapters, application/json' } },
+      // Expo's fetch sends its shared cookie jar unless told not to.
+      { headers: { Accept: 'application/json+chapters, application/json' }, credentials: 'omit' },
       { timeoutMs: CHAPTERS_TIMEOUT_MS, maxBytes: MAX_CHAPTERS_BYTES, signal }
     );
     if (!response.ok) return [];
