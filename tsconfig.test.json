@@ -176,6 +176,7 @@
     "src/engine/__tests__/daiAlignment.test.ts",
     "src/engine/__tests__/daiAlignService.test.ts",
     "src/engine/__tests__/daiSkipRule.test.ts",
-    "src/engine/__tests__/daiSearch.test.ts"
+    "src/engine/__tests__/daiSearch.test.ts",
+    "src/engine/__tests__/daiTrack.test.ts"
   ]
 }
