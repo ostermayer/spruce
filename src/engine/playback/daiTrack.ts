@@ -83,7 +83,9 @@ async function matchServerSlotAdWords(
   const { ref, phases, quiet, ready } = reader;
   const refS = Math.max(0, Math.floor(slot.startSec / H));
   const refE = Math.min(ref.words.length, Math.ceil(slot.endSec / H));
-  const locS = Math.max(0, Math.floor(raw.startSec / H));
+  // Leading decoder priming drift at t = 0 leaves ready[0..firstReadyWord-1] === 0 permanently;
+  // advance locS past leading unread priming hops just as interiorVeto does (Carbon F1, Neon F3).
+  const locS = Math.max(raw.startSec === 0 ? reader.firstReadyWord : 0, Math.floor(raw.startSec / H));
   const locE = Math.min(ready.length, Math.ceil(raw.endSec / H));
   if (refE - refS < SLOT_AD_MATCH_WORDS || locE - locS < SLOT_AD_MATCH_WORDS) return [];
   if (ready.subarray(locS, locE).includes(0)) return [];

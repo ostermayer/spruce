@@ -1139,3 +1139,59 @@ it('Round 2 Astra F12 / Neon F5 / Carbon F2: handles t=0 priming drift, late fix
   assert.equal(acts.length, 2, `both pre-roll and post-roll buttons survive t=0 and EOF drift: ${JSON.stringify(res.gaps)}`);
   assert.deepEqual(acts.map(g => g.action), ['button', 'button']);
 });
+
+it('Final check Carbon F1 / Neon F3: t=0 priming drift (1..8 words) matches verbatim pre-roll without skipping 1.5 s cold open or snapping to 0', async () => {
+  const coldOpen = randomFrames(framesFor(1.5), rng(980));
+  const pre30 = randomFrames(framesFor(30), rng(981));
+  const s1 = randomFrames(framesFor(180), rng(982));
+  const s2 = randomFrames(framesFor(180), rng(983));
+  const refWords = concatWords(pre30, s1, s2);
+  const locWithCold = concatWords(coldOpen, pre30, s1, s2);
+  const coldEndSec = coldOpen.length * H;
+
+  // Test every priming drift from 1 word (64 ms) up to DRIFT_LEAD_WORDS (8 words at the 0.5 s cap).
+  for (let driftWords = 1; driftWords <= 8; driftWords += 1) {
+    const driftSec = Math.min(0.5, driftWords * H);
+    // Case A: 1.5 s cold open + verbatim 30 s server pre-roll -> auto-skips ONLY after cold open, 0.000 s cold open skipped!
+    const baseCold = directFixture(refWords, locWithCold, {
+      ads: [{ startSec: 0, endSec: pre30.length * H }],
+    });
+    const origCold = baseCold.decode;
+    const resCold = await aligned({
+      ...baseCold,
+      decode: async (startSec, durSec, deadlineMs) => {
+        const actualStart = startSec === 0 ? driftSec : startSec;
+        const w = await origCold(actualStart, durSec, deadlineMs);
+        return { ...w, startSec: actualStart };
+      },
+    });
+    const coldAutos = actions(resCold).filter(g => g.action === 'auto');
+    assert.equal(coldAutos.length, 1, `drift=${driftWords}: expected 1 verbatim pre-roll auto-skip, got ${JSON.stringify(resCold.gaps)}`);
+    assert.ok(
+      coldAutos[0].startSec >= coldEndSec,
+      `drift=${driftWords}: auto-skip start ${coldAutos[0].startSec} must never enter cold open [0..${coldEndSec}]`
+    );
+
+    // Case B: verbatim 30 s pre-roll starting at t=0 with priming drift -> never snaps back over unread leading priming hops!
+    const baseNoCold = directFixture(refWords, refWords, {
+      ads: [{ startSec: 0, endSec: pre30.length * H }],
+    });
+    const origNoCold = baseNoCold.decode;
+    const resNoCold = await aligned({
+      ...baseNoCold,
+      decode: async (startSec, durSec, deadlineMs) => {
+        const actualStart = startSec === 0 ? driftSec : startSec;
+        const w = await origNoCold(actualStart, durSec, deadlineMs);
+        return { ...w, startSec: actualStart };
+      },
+    });
+    const noColdAutos = actions(resNoCold).filter(g => g.action === 'auto');
+    assert.equal(noColdAutos.length, 1, `drift=${driftWords} (no cold open): expected 1 auto-skip`);
+    if (driftWords > 1) {
+      assert.ok(
+        noColdAutos[0].startSec >= driftSec,
+        `drift=${driftWords}: must not snap unread priming hops [0..${driftSec}] back to 0 (got ${noColdAutos[0].startSec})`
+      );
+    }
+  }
+});

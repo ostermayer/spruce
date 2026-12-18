@@ -1090,4 +1090,71 @@ describe('DAI full-track: daiTrackService worker', () => {
     assert.equal(h.applied.length, 0, 'disabled Tier B row must NOT be applied');
     assert.deepEqual(h.fallbacks, [EP_KEY], 'must trigger v1 fallback instead of leaving zero alignment');
   });
+
+  it('Final check Carbon F3: ABA edition switch (E1 queued -> E2 runs -> reverts to E1 mid-run) re-queues and applies E1', async () => {
+    const epA = computeEpisodeKey({ feedUrl: 'https://feeds.example.com/show.xml', guid: 'ep-blocker-a' });
+    const fileA: DaiLocalFile = { episodeKey: epA, episodeId: 'ep-a', fileUri: 'file:///downloads/ep-a.mp3', contentHash: HASH_2 };
+
+    const serverCut2 = buildCut(blocks, [{ adSec: 15 }, { block: 0 }, { block: 1 }], rng(109));
+    const encoded2 = makeEncodedTrack(serverCut2, [{ startSec: 0, endSec: 15 }]);
+    const h = makeTrackHarness();
+    h.hashes[fileA.fileUri] = HASH_2;
+
+    let releaseEpA!: () => void;
+    const epABlocked = new Promise<void>((resolve) => {
+      releaseEpA = resolve;
+    });
+    let epAStarted!: () => void;
+    const epAWait = new Promise<void>((resolve) => {
+      epAStarted = resolve;
+    });
+
+    const origLoad = h.deps.loadTrack;
+    let serviceRef: ReturnType<typeof createDaiTrackService> | null = null;
+    let revertedToE1 = false;
+
+    h.deps.loadTrack = async (params) => {
+      if (params.episodeKey === epA) {
+        epAStarted();
+        await epABlocked;
+        return origLoad(params);
+      }
+      if (params.descriptor.sha256 === encoded2.descriptor.sha256) {
+        if (!revertedToE1) {
+          revertedToE1 = true;
+          // While runJob(EP_KEY) is executing E2, edition reverts back to E1!
+          serviceRef?.noteEdition(makeEdition());
+        }
+        return loadOrFetchDaiTrack({ ...params, fetchImpl: binaryFetchFor(200, encoded2.bytes) });
+      }
+      return origLoad(params);
+    };
+
+    const service = createDaiTrackService(h.deps);
+    serviceRef = service;
+
+    // 1. Start episode A so `chain` is busy.
+    service.noteFile(fileA);
+    service.noteEdition(makeEdition({ episodeKey: epA }));
+    await epAWait;
+
+    // 2. Queue EP_KEY with E1, then supersede to E2 BEFORE runJob(EP_KEY) starts!
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    service.noteEdition(
+      makeEdition({
+        daiTrack: encoded2.descriptor,
+        serverAds: { adSegments: [{ startSec: 0, endSec: 15, confidence: 0.95, source: 'ai' }], possibleAdSegments: [] },
+        serverDurationSec: encoded2.durationSec,
+      })
+    );
+
+    // 3. Unblock episode A; runJob(EP_KEY) executes E2, reverts to E1 mid-run, and must re-queue & apply E1!
+    releaseEpA();
+    await service.idle();
+
+    const appliedForB = h.applied.filter((r) => r.episodeKey === EP_KEY);
+    assert.equal(appliedForB.length, 1, `expected reverted E1 to run and apply, got ${JSON.stringify(appliedForB)}`);
+    assert.equal(appliedForB[0].trackSha256, encodedServer.descriptor.sha256);
+  });
 });

@@ -298,13 +298,13 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
   const exclusive = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.runExclusive ? deps.runExclusive(fn) : fn();
 
-  const runJob = async (episodeKey: string): Promise<void> => {
+  const runJob = async (episodeKey: string): Promise<string | null> => {
     const file = files.get(episodeKey);
     const edition = editions.get(episodeKey);
-    if (!file || !edition) return;
+    if (!file || !edition) return null;
     if (!deps.enabled() || !deps.available()) {
       deps.onFallbackToV1?.(episodeKey);
-      return;
+      return null;
     }
 
     const fileKey = `${episodeKey}|${file.contentHash}`;
@@ -312,6 +312,21 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     const targetIdentity = editionIdentity(edition, expectedAdLibSha);
     const tierAIdentity = editionIdentity(edition, '');
     const fullTargetKey = `${fileKey}|${targetIdentity}`;
+
+    await executeRunJob(episodeKey, file, edition, fileKey, expectedAdLibSha, targetIdentity, tierAIdentity, fullTargetKey);
+    return fullTargetKey;
+  };
+
+  const executeRunJob = async (
+    episodeKey: string,
+    file: DaiLocalFile,
+    edition: DaiTrackEdition,
+    fileKey: string,
+    expectedAdLibSha: string,
+    targetIdentity: string,
+    tierAIdentity: string,
+    fullTargetKey: string
+  ): Promise<void> => {
 
     if (activeIdentityByFile.get(fileKey) === targetIdentity) return;
     if (failedSessionById.get(fullTargetKey)?.permanent) return;
@@ -652,19 +667,21 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     queued.add(queueKey);
     chain = chain
       .then(() => runJob(episodeKey))
-      .catch(() => {})
-      .then(() => {
+      .catch(() => null)
+      .then((executedFullKey) => {
         queued.delete(queueKey);
-        // Re-check if a newer edition or replaced file arrived while this job was actively running.
+        // Re-check against the identity `runJob` actually executed (handles ABA edition races
+        // where E1 -> E2 -> E1 happens while queued/running; final check, Carbon F3).
         const latestFile = files.get(episodeKey);
         const latestEdition = editions.get(episodeKey);
-        if (latestFile && latestEdition) {
+        if (latestFile && latestEdition && executedFullKey !== null) {
           const latestFileKey = `${episodeKey}|${latestFile.contentHash}`;
           const latestTargetId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
+          const latestFullKey = `${latestFileKey}|${latestTargetId}`;
           if (
-            latestTargetId !== targetIdentity &&
+            latestFullKey !== executedFullKey &&
             activeIdentityByFile.get(latestFileKey) !== latestTargetId &&
-            !failedSessionById.get(`${latestFileKey}|${latestTargetId}`)?.permanent
+            !failedSessionById.get(latestFullKey)?.permanent
           ) {
             consider(episodeKey);
           }
