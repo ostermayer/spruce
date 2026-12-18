@@ -869,7 +869,7 @@ Date: 2026-12-17. Review rounds 1 and 2 of `feat/embedded-chapters` (Astra, Neon
 
 **Consequences.** Streaming listeners see no ID3 chapters until they download the episode. Each download is read once per session when it first plays or shows. Pictures of deleted episodes stay in the cache until the OS clears it (roadmap).
 
-## ADR-051: Mark Unplayed gives back a place a Mark Played took, for the session only
+## ADR-052: Mark Unplayed gives back a place a Mark Played took, for the session only
 
 Date: 2026-12-18. Simulator walkthrough of main at ed4ea2c (B2).
 
