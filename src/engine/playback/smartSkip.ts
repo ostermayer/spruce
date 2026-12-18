@@ -722,17 +722,42 @@ function hasEpisodePrefix(map: Readonly<Record<string, unknown>> | undefined, pr
   return false;
 }
 
+export type DownloadDaiState = 'known' | 'pending' | 'divergent';
+
 /**
- * Whether a playing download must withhold fallback and sampled-hash auto-skips (Round 1 Astra F4;
- * Round 2 Astra F6, F7, Carbon F1):
- * - Streaming (`playingLocalFile === false`): never affected.
- * - Before alignment rows have hydrated, or when the v2 alignment query failed
- *   (`alignmentsLoaded === false`): fails closed for all local downloads so fallback auto-skip
- *   cannot fire before stored verdicts are known (buttons still remain available).
- * - While `contentHash` is pending (`undefined`): fails closed if ANY stored alignment verdict
- *   (aligned OR divergent) exists for `episodeKey`, preventing conflicting fallback/sampled-hash
- *   auto-skips on previously aligned or divergent downloads.
- * - Once `contentHash` resolves: checks that exact `(episodeKey, contentHash)` in `divergentFiles`.
+ * Classifies a playing download's DAI alignment state (Round 1 Astra F4; Round 2 Astra F6, F7, Carbon F1):
+ * - `'known'`: streaming, or local download with loaded alignment rows and no conflicting/divergent verdict.
+ * - `'pending'`: local download whose alignment rows have not loaded yet (`alignmentsLoaded === false`)
+ *   OR whose `contentHash` is unresolved while ANY persisted alignment row (aligned or divergent)
+ *   exists for `episodeKey`. Blocks server-derived fallback times, transcript auto-skips, sampled-hash
+ *   exact matches, and feed sponsor chapters, without demoting file-exact embedded chapters.
+ * - `'divergent'`: local download proven by alignment to be a different cut than the server's.
+ */
+export function resolveDownloadDaiState(params: {
+  episodeKey: string;
+  contentHash?: string;
+  playingLocalFile: boolean;
+  divergentFiles: Readonly<Record<string, true>>;
+  alignedAdSegmentsByFile?: Readonly<Record<string, unknown>>;
+  alignedVersionByFile?: Readonly<Record<string, number>>;
+  alignmentsLoaded?: boolean;
+}): DownloadDaiState {
+  if (!params.playingLocalFile) return 'known';
+  if (params.alignmentsLoaded === false) return 'pending';
+  if (params.contentHash) {
+    return params.divergentFiles[alignedFileKey(params.episodeKey, params.contentHash)] ? 'divergent' : 'known';
+  }
+  const prefix = `${params.episodeKey}|`;
+  return hasEpisodePrefix(params.divergentFiles, prefix) ||
+    hasEpisodePrefix(params.alignedAdSegmentsByFile, prefix) ||
+    hasEpisodePrefix(params.alignedVersionByFile, prefix)
+    ? 'pending'
+    : 'known';
+}
+
+/**
+ * Whether a playing download must withhold server-derived fallback and sampled-hash auto-skips
+ * (`resolveDownloadDaiState(params) !== 'known'`).
  */
 export function isPlayingDownloadDivergent(params: {
   episodeKey: string;
@@ -743,17 +768,7 @@ export function isPlayingDownloadDivergent(params: {
   alignedVersionByFile?: Readonly<Record<string, number>>;
   alignmentsLoaded?: boolean;
 }): boolean {
-  if (!params.playingLocalFile) return false;
-  if (params.alignmentsLoaded === false) return true;
-  if (params.contentHash) {
-    return Boolean(params.divergentFiles[alignedFileKey(params.episodeKey, params.contentHash)]);
-  }
-  const prefix = `${params.episodeKey}|`;
-  return (
-    hasEpisodePrefix(params.divergentFiles, prefix) ||
-    hasEpisodePrefix(params.alignedAdSegmentsByFile, prefix) ||
-    hasEpisodePrefix(params.alignedVersionByFile, prefix)
-  );
+  return resolveDownloadDaiState(params) !== 'known';
 }
 
 /** A download's content hash, as found for the download made at `downloadedAt`. */
@@ -899,10 +914,23 @@ export interface EpisodeFallbackAdInput {
    */
   chaptersButtonsOnly?: boolean;
   /**
+   * True only when `chapters` are embedded ID3 chapters verified against the exact playing file
+   * (`chapterSkipRule === 'auto'` on embedded chapters, ADR-050). Those timestamps belong to the
+   * playing file itself, so pending/unknown DAI alignment state must not demote them.
+   */
+  chaptersExactToFile?: boolean;
+  /**
    * True when audio alignment proved the downloaded file is a different cut than the server's:
-   * vetoes same-length auto-skip fallback and keeps chapters as buttons only (Revision 2 / F14).
+   * vetoes same-length auto-skip fallback and keeps feed chapters as buttons only (Revision 2 / F14).
    */
   divergent?: boolean;
+  /**
+   * True when DAI alignment state is still unknown or pending (cold start before alignment rows
+   * hydrate, failed v2 query, or unresolved `contentHash` with a persisted row): blocks
+   * server-derived fallback times, transcript auto-skips, and feed sponsor chapters without
+   * demoting file-exact embedded chapters.
+   */
+  daiStatePending?: boolean;
   transcript?: SmartSkipTranscriptCue[];
 }
 
@@ -956,19 +984,24 @@ export function resolveFallbackEpisodeAdSegments(
   const out: FallbackSplit = { autoAi: [], manualPossible: [] };
   const { playingDurationSec } = params;
   const divergent = params.divergent === true;
-  const cachedMatches = !divergent && doesEpisodeAdDurationMatch(playingDurationSec, params.cachedDurationSec);
+  const blockServerFallback = divergent || params.daiStatePending === true;
+  const cachedMatches = !blockServerFallback && doesEpisodeAdDurationMatch(playingDurationSec, params.cachedDurationSec);
   splitByLengthMatch(params.cachedAdSegments, params.cachedPossibleAdSegments, cachedMatches, out);
-  const noteMatches = !divergent && doesEpisodeAdDurationMatch(playingDurationSec, params.noteDurationSec);
+  const noteMatches = !blockServerFallback && doesEpisodeAdDurationMatch(playingDurationSec, params.noteDurationSec);
   splitByLengthMatch(params.noteAdSegments, params.notePossibleAdSegments, noteMatches, out);
   // Transcript cues share the note's cut: scanned for auto-skip only on its length.
   if (!noteMatches) out.manualPossible.push(...transcriptReadsForButton(params));
-  // A file known to be another cut (a DAI variant, or proven divergent by alignment): its
-  // sponsor chapters are buttons only (review round 2, Carbon F1; Revision 2 / F14).
+  // A file known to be another cut (a DAI variant, or proven divergent by alignment), or a download
+  // whose DAI state is still pending/unknown: feed sponsor chapters are buttons only (review round 2,
+  // Carbon F1; Revision 2 / F14; Astra F7). Embedded chapters verified against the exact file playing
+  // (`chaptersExactToFile`) stay on their own file's timeline and keep auto-skipping (ADR-050).
   const otherCut =
     divergent ||
     isOtherCut(playingDurationSec, params.cachedDurationSec) ||
     isOtherCut(playingDurationSec, params.noteDurationSec);
-  const chaptersManual = otherCut || params.chaptersButtonsOnly === true;
+  const chaptersManual =
+    params.chaptersButtonsOnly === true ||
+    (!params.chaptersExactToFile && (otherCut || params.daiStatePending === true));
   if (chaptersManual) out.manualPossible.push(...chapterButtons(params.chapters, params.chapterEndSec ?? params.clampDurationSec));
 
   return resolveEpisodeAdSegments({

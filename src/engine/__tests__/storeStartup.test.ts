@@ -2489,6 +2489,48 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     assert.equal(possibleStart(store), undefined);
   });
 
+  it('auto-skips embedded sponsor chapters on their own file while DAI alignments are not loaded, but blocks server fallback times and feed chapters', async () => {
+    class File {
+      constructor(readonly uri: string) {}
+      get exists() { return true; }
+      get size() { return this.uri === fileUri ? 5000 : 0; }
+    }
+    const fsFake = new Proxy({}, { get: (_t, prop) => (prop === 'File' ? File : stub()) });
+
+    // Local download, daiAlignmentsLoaded: false, embedded sponsor chapter on its own file -> auto-skip.
+    const emb = await streaming(
+      () => ({ daiAlignmentsLoaded: false }),
+      { ...downloadedAt('x', 7), localFileUri: fileUri, chapters: chapterCut(120_000), chaptersSource: ownFile },
+      { packages: { 'expo-file-system': fsFake } }
+    );
+    emb.tick(125_000, 3_600_000);
+    assert.deepEqual(emb.seeks, [165_000]);
+
+    // Same state (daiAlignmentsLoaded: false) with server fallback times -> NO auto-skip (button only).
+    const fallback = await streaming(
+      (key) => ({ daiAlignmentsLoaded: false, ...lookupCut(3600)(key) }),
+      { ...downloadedAt('x', 7), localFileUri: fileUri },
+      { packages: { 'expo-file-system': fsFake } }
+    );
+    fallback.tick(125_000, 3_600_000);
+    assert.deepEqual(fallback.seeks, []);
+    assert.equal(possibleStart(fallback.store), 120);
+
+    // Same state (daiAlignmentsLoaded: false) with obsolete feed sponsor chapter -> NO auto-skip (Astra F7).
+    const feedChapters = [
+      { id: 'feed:ad', title: 'Sponsor: FeedCo', startMs: 120_000 },
+      { id: 'feed:show', title: 'Back to the show', startMs: 165_000 },
+    ];
+    const feed = await streaming(
+      () => ({ daiAlignmentsLoaded: false }),
+      { ...downloadedAt('x', 7), localFileUri: fileUri, chapters: feedChapters },
+      { packages: { 'expo-file-system': fsFake } }
+    );
+    feed.tick(125_000, 3_600_000);
+    assert.deepEqual(feed.seeks, []);
+    assert.equal(possibleStart(feed.store), 120);
+  });
+
   it('reads the download\'s chapters when the listener returns from alternate video to its file', async () => {
     const files = new Map([[fileUri, 5000]]);
     class File {

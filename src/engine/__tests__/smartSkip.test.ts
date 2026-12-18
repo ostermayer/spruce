@@ -6,6 +6,7 @@ import {
   findSmartSkipTarget,
   isPlayingDownloadDivergent,
   resolveAlignedAdSegments,
+  resolveDownloadDaiState,
   resolveEpisodeAdSegments,
   resolveFallbackEpisodeAdSegments,
   SmartSkipTranscriptCue,
@@ -654,6 +655,67 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
         alignmentsLoaded: false,
       }),
       false
+    );
+
+    // Separate pending/unknown DAI state from proven divergent: file-exact embedded chapters keep
+    // auto-skipping while server fallback times, transcript scans, and feed sponsor chapters stay blocked.
+    assert.equal(
+      resolveDownloadDaiState({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignmentsLoaded: false,
+      }),
+      'pending'
+    );
+    assert.equal(
+      resolveDownloadDaiState({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '5'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles: { [`${SAMPLE_EPISODE_KEY}|${'5'.repeat(64)}`]: true },
+        alignmentsLoaded: true,
+      }),
+      'divergent'
+    );
+    const pendingWithEmbedded = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3600,
+      clampDurationSec: 3600,
+      cachedAdSegments: [{ startSec: 600, endSec: 660, sponsor: 'ServerCo', confidence: 0.95 }],
+      cachedDurationSec: 3600,
+      chapters: [
+        { id: 'id3:ad', startMs: 120_000, title: 'Sponsor: EmbeddedCo' },
+        { id: 'id3:show', startMs: 165_000, title: 'Main Topic' },
+      ],
+      chaptersExactToFile: true,
+      daiStatePending: true,
+    });
+    assert.deepEqual(
+      pendingWithEmbedded.autoSkip.map((s) => [s.source, s.startSec, s.endSec]),
+      [['chapter', 120, 165]],
+      'embedded chapter on its own file still auto-skips when DAI state is pending'
+    );
+    assert.deepEqual(
+      pendingWithEmbedded.possible.map((s) => [s.source, s.startSec, s.endSec]),
+      [['ai', 600, 660]],
+      'server fallback times stay button-only while DAI state is pending'
+    );
+
+    const pendingWithFeedChapter = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 3600,
+      clampDurationSec: 3600,
+      chapters: [
+        { id: 'feed:ad', startMs: 120_000, title: 'Sponsor: FeedCo' },
+        { id: 'feed:show', startMs: 165_000, title: 'Main Topic' },
+      ],
+      chaptersExactToFile: false,
+      daiStatePending: true,
+    });
+    assert.deepEqual(pendingWithFeedChapter.autoSkip, [], 'feed chapter must not auto-skip while DAI state is pending (Astra F7)');
+    assert.deepEqual(
+      pendingWithFeedChapter.possible.map((s) => [s.source, s.startSec, s.endSec]),
+      [['chapter', 120, 165]]
     );
   });
 });

@@ -14,7 +14,7 @@ import { File, FileMode } from 'expo-file-system';
 import { cacheChapterImages, isChapterImageMissing } from '../engine/storage/chapterImages';
 import { localFileSize } from '../engine/storage/localFileSize';
 import { ChapterAudio, createChapterLoader } from '../engine/parser/embeddedChapters';
-import { chapterSkipRule, PlayingFile } from '../engine/parser/chapterSource';
+import { chapterSkipRule, isEmbeddedChapter, PlayingFile } from '../engine/parser/chapterSource';
 import { readLocalId3Chapters } from '../engine/parser/id3Readers';
 import {
   AUDIO_MAX_SPEED,
@@ -314,9 +314,9 @@ import {
   resolveEpisodeAdSegments,
   alignedFileKey,
   exactMatchApplies,
-  isPlayingDownloadDivergent,
   resolveAlignedAdSegments,
   resolveAlignedContentHash,
+  resolveDownloadDaiState,
   resolveExactAudioHash,
   resolveFallbackEpisodeAdSegments,
   SmartSkipDismissedRange,
@@ -3182,7 +3182,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (playingLocalFile && !notesState.daiAlignmentsLoaded) {
       void notesState.retryLoadDaiAlignments();
     }
-    const isDivergentFile = isPlayingDownloadDivergent({
+    const daiState = resolveDownloadDaiState({
       episodeKey: epKey,
       contentHash,
       playingLocalFile,
@@ -3200,7 +3200,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const hasExactAudioMatch = exactMatchApplies({
       hasExact: Boolean(resolvedAudioHash && Object.prototype.hasOwnProperty.call(notesState.exactAdSegmentsByAudioHash, resolvedAudioHash)),
       aligned: Boolean(alignedAdSegs),
-      divergent: Boolean(alignedKey && notesState.divergentFiles[alignedKey]) || isDivergentFile,
+      divergent: Boolean(alignedKey && notesState.divergentFiles[alignedKey]) || daiState !== 'known',
     });
     const exactAdSegs = hasExactAudioMatch
       ? notesState.exactAdSegmentsByAudioHash[resolvedAudioHash!]
@@ -3234,7 +3234,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       playingDownload(episode, playingLocalFile)
     );
     const skipChapters = chapterRule === 'none' ? [] : episode.chapters;
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterRule}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${contentHash ?? ''}|${notesState.daiAlignmentsLoaded ? 1 : 0}|${isDivergentFile ? 1 : 0}|${alignedAdSegs?.length ?? -1}|${alignedShowRuns?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    const chaptersExactToFile = chapterRule === 'auto' && skipChapters.some(isEmbeddedChapter);
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterRule}|${chaptersExactToFile ? 1 : 0}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${contentHash ?? ''}|${notesState.daiAlignmentsLoaded ? 1 : 0}|${daiState}|${alignedAdSegs?.length ?? -1}|${alignedShowRuns?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
       episode.chapters === smartSkipLastChapters &&
@@ -3295,7 +3296,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         noteDurationSec,
         chapters: skipChapters,
         chaptersButtonsOnly: chapterRule !== 'auto',
-        divergent: isDivergentFile,
+        chaptersExactToFile,
+        divergent: daiState === 'divergent',
+        daiStatePending: daiState === 'pending',
         transcript: matchingNote?.transcript,
       });
       smartSkipCachedSegments = resolved.autoSkip;
