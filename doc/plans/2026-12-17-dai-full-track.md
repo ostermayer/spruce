@@ -2,6 +2,20 @@
 
 Date: 2026-12-17. Decision: Dan approved "Yes, plan it for 1.0.6". To become ADR-050 here and in the server repo. Builds on ADR-049 (anchors, `dai-fp-v1`, edge words, the skip rule).
 
+## Revision 1 (after Codex's design review, 2026-12-17) — this section overrides the rest
+
+Review: `/Volumes/WT/scratch/spruce/dai-full-track/plan-review-codex.md` (verdict: redesign the auto-skip decision). Adopted:
+
+- **The original skip rule is unsafe.** A re-edit that adds 90 s of interview between unchanged audio passes it by construction, exactly like an inserted ad. Two fingerprints cannot tell an inserted ad from inserted show. Owner rule: never skip show content.
+- **Correction:** the server's 22 s "show" island (578–600 s) is in the server-UA home copy, shifted +60.4 s (`jre2598-serverua-locate.txt`). It is shared audio, not proven to be an ad. The 60 s "server-missed ad" exception is removed. The data-center address as the cause of the server's empty slots is likely, not proven.
+- **Two tiers replace the skip rule:**
+  - **Tier A, timing (1.0.6):** full-track matching locates the listener's show and every splice. The server's own known ads, in slots both copies share, are skipped on the listener's clock under ADR-049's authorization rules (known slot, slot length + 15 s outer ceiling). A listener-only insertion with reliable edges gets the **Skip Ad button** (exact edges, 900 s manual ceiling), never an auto-skip. No button across known show.
+  - **Tier B, ad evidence (1.0.6 if the gate passes):** the server keeps fingerprints of ads it has confirmed in its own copies: model-found ad segments with confidence ≥ 0.9, seen in at least 2 different episodes, never matching show in any of its copies. For a show, the lookup offers the library of ads seen in that show's and its host network's recent episodes, about 1–2 KB per spot. A listener-only insertion auto-skips only when known-ad matches cover it end to end. Each ad must match with ADR-049's thresholds, leaving no unmatched stretch longer than a named few seconds (fades, stings). Anything else stays the button.
+- **Engineering requirements adopted from the review, section by section:** §2's search contract (probes of at least 8.096 s; a narrow match is provisional; whole-domain rival checks for decision flanks; an ordered chain; coverage as a union of validated runs); §3's edge test at arbitrary splices (fresh tiles, intervals of uncertainty, the final player output checked); §4's server contract (both producers, atomic publication under the final's lock, a byte-capped disposable store, a binary GET with its own rate and byte budget, 90 days after creation or last origin fetch with a hard byte cap, full resolution first); §5's device budget (v1 budgets intact, a serial low-priority v2 worker, the limits to measure, AAC deferred to charging or left on v1); §6's compatibility (file identity, v1 rows kept until a complete v2 replaces them, lookup plumbing, fallback vetoes, privacy wording) and the gate changes (ground truth bound to the same bytes as each final, paired ad and editorial inserts, an off switch).
+- **Order:** offline replay of known cuts first (the server's real tracks plus home copies; no public endpoint), then the server half, the app's Tier A, the ad library and Tier B, the device gate and the review.
+
+The sections below are the first draft, kept for the record. Where they conflict with this revision, this revision wins.
+
 ## Problem (measured)
 
 Dan, on iOS 1.0.4: "some of my joe rogan ads were not fully skipped". Joe Rogan #2598 (Megaphone):
