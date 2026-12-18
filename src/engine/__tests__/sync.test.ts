@@ -1426,6 +1426,9 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
       const { changed } = applyRemoteActions([ep], echo, { ...actionCtx, markPlayedThresholdPercent });
       assert.deepEqual(changed.map(e => [e.positionMs, e.isPlayed]), [[ep.positionMs, false]]);
     }
+    const peer = makeEpisode({ isPlayed: true, playedAt: T0 - 20, updatedAt: T0 - 20 });
+    const { changed } = applyRemoteActions([peer], echo, actionCtx);
+    assert.deepEqual(changed.map(e => [e.isPlayed, e.playedAt]), [[false, undefined]]);
   });
 
   it('E15: the payload carries play-only fields only for play', () => {

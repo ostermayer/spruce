@@ -615,6 +615,7 @@ describe('X07 Newest only: a new subscription counts only its newest episode as 
     for (const [row, point, expected] of [
       [{ ...newest, positionMs: 1000 }, { ...live, id: newest.id }, 0],
       [newest, { id: newest.id, positionMs: 89_000 }, 1],
+      [{ ...newest, positionMs: 4000 }, { id: newest.id, positionMs: 0 }, 1],
     ] as const) {
       assert.equal(countEpisodesToMark([row], false, isBacklog, point), expected);
       assert.equal(applyBulkPlayedState([row], () => true, false, 1, isBacklog, point).changed.length, expected);

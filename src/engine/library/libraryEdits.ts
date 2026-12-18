@@ -40,7 +40,10 @@ export function needsPlayedStateChange(
 ): boolean {
   if (played) return !episode.isPlayed;
   if (episode.isPlayed || isBacklog) return true;
-  if (live && live.id === episode.id) return !live.kept && live.positionMs > 0;
+  // A reset also clears the saved row when the player itself already sits at 0.
+  if (live && live.id === episode.id) {
+    return !live.kept && (live.positionMs > 0 || episode.positionMs > 0);
+  }
   return episode.positionMs > 0;
 }
 

@@ -440,7 +440,8 @@ function stateFromRemoteAction(
     ...ep,
     positionMs,
     isPlayed,
-    playedAt: isPlayed ? revision : ep.playedAt,
+    // An unplayed episode has no played time, as a local Mark Unplayed leaves it.
+    playedAt: isPlayed ? revision : undefined,
     updatedAt: revision,
   };
 }
