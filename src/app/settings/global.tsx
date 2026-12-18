@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { router } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Slider from '@react-native-community/slider';
 import { usePineStore } from '../../store/usePineStore';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
@@ -54,6 +55,8 @@ import {
   isPodcastExcludedFromNotes,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { useDetailMiniPlayerShown } from '../../components/DetailMiniPlayer';
+import { settingsBottomPadding } from '../../components/layoutMath';
 import { useReadableContentStyle } from '../../components/safeLayout';
 import { UNPLAYED_PLAYLIST_ID } from '../../engine/navigation/launchRoute';
 import {
@@ -220,6 +223,9 @@ export default function GlobalSettingsScreen() {
   );
   const theme = usePineTheme(settings.theme);
   const readableContent = useReadableContentStyle();
+  const insets = useSafeAreaInsets();
+  const miniPlayerShown = useDetailMiniPlayerShown();
+  const paddingBottom = settingsBottomPadding(insets.bottom, miniPlayerShown);
 
   const notesExcludedCount = useMemo(
     () =>
@@ -567,7 +573,7 @@ export default function GlobalSettingsScreen() {
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.groupedBackground }}
-      contentContainerStyle={[{ paddingBottom: 48 }, readableContent]}
+      contentContainerStyle={[{ paddingBottom }, readableContent]}
     >
       {/* NOTES & TRANSCRIPTS */}
       <GroupedSection title="Notes & Transcripts" theme={theme}>
