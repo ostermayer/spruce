@@ -131,20 +131,22 @@ export function confirmAction(copy: ConfirmationCopy, onConfirm: () => void): vo
  * Confirms a bulk Mark Played / Unplayed with the number of episodes that change, or says
  * that none would. Marking played loses resume positions and can trigger auto-delete.
  */
-export function confirmMarkEpisodes<T extends Pick<Episode, 'isPlayed' | 'positionMs'>>(
+export function confirmMarkEpisodes<T extends Pick<Episode, 'id' | 'isPlayed' | 'positionMs'>>(
   episodes: readonly T[],
   played: boolean,
   apply: () => Promise<void>,
   isBacklog?: (episode: T) => boolean
 ): void {
-  const live = played ? undefined : usePineStore.getState().liveUnmark();
+  const store = usePineStore.getState();
+  const live = played ? undefined : store.liveUnmark();
   const count = countEpisodesToMark(episodes, played, isBacklog, live);
   if (count === 0) {
     const notice = alreadyMarkedNotice(played);
     alertOverPlayer(notice.title, notice.message);
     return;
   }
-  confirmAction(markEpisodesConfirmation(count, played), () => {
+  const placesKept = played ? 0 : episodes.filter((ep) => store.keepsMarkedPlace(ep.id)).length;
+  confirmAction(markEpisodesConfirmation(count, played, placesKept), () => {
     apply().catch(() => {});
   });
 }

@@ -1070,10 +1070,9 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       ['batch', 600_000, 4_000_000, true],
       ['all', 600_000, HOUR, true],
       ['batch', 3_420_000, HOUR, false],
-      // Not in the player (a cold start): the place the Mark Played took comes back (B2).
-      ['cold', 600_000, HOUR, true],
-      ['coldBatch', 600_000, HOUR, true],
-      ['cold', 3_500_000, HOUR, false],
+      // The current episode is never remembered (review round 1): a cold one starts over.
+      ['cold', 600_000, HOUR, false],
+      ['coldBatch', 600_000, HOUR, false],
       ['outro', 3_200_000, HOUR, false],
       ['finished', 600_000, HOUR, false],
       ['margin', 3_419_800, HOUR, false],
@@ -1103,10 +1102,10 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
           // Pause inside the outro so a completion hold cannot mask the window check.
           r.player.onStatusCallback?.(statusOf('A', at, { durationMs: length, isPlaying: kind !== 'outro' }));
         }
-        const mark = r.action<[string, boolean]>('setEpisodePlayed');
+        const mark = r.action<[string, boolean, object?]>('setEpisodePlayed');
         if (kind === 'finished') {
-          await r.action<[string, boolean, object]>('setEpisodePlayed')('A', true, { trigger: 'finished' });
-        } else await mark('A', true);
+          await mark('A', true, { trigger: 'finished' });
+        } else await mark('A', true, { rememberPlace: true }); // as the check box marks
         const before = r.state().playback;
         r.calls.length = 0;
         r.player.seekToMs = async (ms: number) => { r.calls.push('seek ' + ms); return true; };
@@ -1213,9 +1212,9 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       assert.deepEqual(r.calls, []);
     });
 
-    it('a new play of it, its completion or an Archive copy restored forgets the place', async () => {
+    it('a new play of it forgets the place; an Archive copy starts over, and its undo finds it again', async () => {
       const replayed = await besidePlayer();
-      await replayed.setPlayed('B', true);
+      await replayed.toggle('B');
       replayed.player.loadAndPlay = async () => loadedAt(2);
       await replayed.playEpisode('B');
       replayed.player.loadAndPlay = async () => loadedAt(3);
@@ -1223,38 +1222,120 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       await replayed.setPlayed('B', false);
       assert.deepEqual(replayed.placeOf('B'), [0, false]);
 
-      const finished = await besidePlayer();
-      await finished.setPlayed('B', true);
-      await finished.setPlayed('B', true, { trigger: 'finished', skipNotesCapture: true });
-      await finished.setPlayed('B', false);
-      assert.deepEqual(finished.placeOf('B'), [0, false]);
-
+      // Round 1, Astra F8: the restore starts B over, and a restore taken back (the played row
+      // put back, as `undoUnplayedMark` does) still gets the place back.
       const archived = await besidePlayer();
-      await archived.setPlayed('B', true);
+      await archived.toggle('B');
+      const played = archived.saved('B');
       await archived.setPlayed('B', false, { fromStart: true });
       assert.deepEqual(archived.placeOf('B'), [0, false]);
+      archived.store.setState({
+        episodes: (archived.state().episodes as Record<string, unknown>[]).map((ep) => (ep.id === 'B' ? { ...played } : ep)),
+      });
+      await archived.toggle('B');
+      assert.deepEqual(archived.placeOf('B'), [600_000, false]);
     });
 
-    it('marked played in the player, it keeps the place where it left the player', async () => {
+    it('the episode in the player is never remembered: once it left the player it starts over', async () => {
       const r = await besidePlayer();
       r.player.onStatusCallback?.(statusOf('A', 600_000));
-      await r.setPlayed('A', true);
-      // Played on after the mark, then the listener started B.
+      await r.toggle('A');
       r.player.onStatusCallback?.(statusOf('A', 660_000));
       r.player.loadAndPlay = async () => loadedAt(2);
       await r.playEpisode('B');
       assert.equal((r.state().playback as { currentEpisodeId: string }).currentEpisodeId, 'B');
       await r.setPlayed('A', false);
-      assert.deepEqual(r.placeOf('A'), [660_000, false]);
+      assert.deepEqual(r.placeOf('A'), [0, false]);
     });
 
-    it('a sync, a restore and an Undo of a delete forget the place', () => {
+    it('a swipe Delete remembers no place, and its Undo keeps one the check box took (round 1)', async () => {
+      // Astra F3, Carbon F2, Neon F1: the playing episode's row lags the player; its stale place
+      // must not come back.
+      const playing = await besidePlayer();
+      playing.store.setState({
+        episodes: (playing.state().episodes as Record<string, unknown>[]).map((ep) =>
+          ep.id === 'A' ? { ...ep, positionMs: 300_000 } : ep
+        ),
+      });
+      playing.player.onStatusCallback?.(statusOf('A', 330_000));
+      await playing.action<[string]>('dismissEpisode')('A');
+      await playing.setPlayed('A', false);
+      assert.deepEqual(playing.placeOf('A'), [0, false]);
+
+      // DeepSeek F2: the swipe of an episode the check box marked played, taken back by Undo.
+      const undone = await besidePlayer();
+      await undone.toggle('B');
+      await undone.action<[string]>('dismissEpisode')('B');
+      await undone.action<[]>('undoDismissEpisode')();
+      assert.deepEqual(undone.placeOf('B'), [HOUR, true]);
+      await undone.toggle('B');
+      assert.deepEqual(undone.placeOf('B'), [600_000, false]);
+    });
+
+    it("a quick second tap's gPodder actions stay the latest (round 1, Astra F1, DeepSeek F1)", async () => {
+      const r = await besidePlayer();
+      let release: () => void = () => {};
+      const saving = new Promise<void>((resolve) => (release = resolve));
+      let writes = 0;
+      r.database.updateEpisodePlaybackPosition = async () => {
+        writes += 1;
+        if (writes === 1) await saving;
+      };
+      const mark = r.toggle('B');
+      await flush();
+      const unmark = r.toggle('B');
+      await flush();
+      release();
+      await Promise.all([mark, unmark]);
+      assert.deepEqual(r.placeOf('B'), [600_000, false]);
+      assert.deepEqual(r.actionsOf('B'), [['new', undefined], ['play', 600]]);
+    });
+
+    it('a bulk Mark Unplayed tells gPodder what it applied after its seek (round 1, Astra F2)', async () => {
+      const r = await besidePlayer();
+      await r.toggle('B');
+      // A, in the player, nearly finished and marked played: the bulk edit seeks it to 0.
+      r.player.onStatusCallback?.(statusOf('A', 3_500_000));
+      await r.setPlayed('A', true);
+      let release: () => void = () => {};
+      const seeking = new Promise<void>((resolve) => (release = resolve));
+      r.player.seekToMs = async () => {
+        await seeking;
+        return true;
+      };
+      const bulk = r.action<[string[], boolean]>('batchMarkEpisodesPlayed')(['A', 'B'], false);
+      await flush();
+      // A restore lands meanwhile: B unplayed at 15:00.
+      r.store.setState({
+        episodes: (r.state().episodes as Record<string, unknown>[]).map((ep) =>
+          ep.id === 'B' ? { ...ep, isPlayed: false, playedAt: undefined, positionMs: 900_000 } : ep
+        ),
+      });
+      release();
+      await bulk;
+      assert.deepEqual(r.placeOf('B'), [0, false]);
+      assert.deepEqual(r.actionsOf('B').at(-1), ['new', undefined]);
+      assert.ok(!r.actionsOf('B').some(([action, at]) => action === 'play' && at === 600));
+    });
+
+    it('the bulk confirmation counts the places it would give back, without using them (round 1, Astra F10)', async () => {
+      const r = await besidePlayer();
+      const keeps = r.state().keepsMarkedPlace as (id: string) => boolean;
+      await r.toggle('B');
+      await r.toggle('A');
+      assert.deepEqual([keeps('A'), keeps('B'), keeps('C')], [false, true, false]);
+      assert.equal(keeps('B'), true, 'counting uses nothing up');
+      await r.toggle('B');
+      assert.equal(keeps('B'), false);
+      const ui = fs.readFileSync(path.join(ROOT, 'src/components/DowncastUI.tsx'), 'utf8');
+      assert.match(ui, /episodes\.filter\(\(ep\) => store\.keepsMarkedPlace\(ep\.id\)\)\.length/);
+      assert.match(ui, /markEpisodesConfirmation\(count, played, placesKept\)/);
+    });
+
+    it('every sync or restore that changes an episode forgets its place', () => {
       const storeSrc = fs.readFileSync(path.join(ROOT, 'src/store/usePineStore.ts'), 'utf8');
-      const from = (marker: string, length: number) => storeSrc.slice(storeSrc.indexOf(marker), storeSrc.indexOf(marker) + length);
-      const synced = from('const commitSyncedEpisodeStates = async', 600);
-      assert.match(synced, /before\?\.isPlayed !== e\.isPlayed \|\| before\?\.positionMs !== e\.positionMs/);
-      assert.match(synced, /markedPlaces\.forgetAll\(moved\.map\(\(e\) => e\.id\)\);/);
-      assert.match(from('undoDismissEpisode: async', 900), /markedPlaces\.forget\(restored\.id\);/);
+      const synced = storeSrc.slice(storeSrc.indexOf('const commitSyncedEpisodeStates = async'));
+      assert.match(synced.slice(0, 400), /markedPlaces\.forgetAll\(changed\.map\(\(e\) => e\.id\)\);/);
       const commitSrc = fs.readFileSync(path.join(ROOT, 'src/components/archive/archiveRestoreCommit.ts'), 'utf8');
       assert.ok(commitSrc.includes("store.setEpisodePlayed(episodeId, false, { fromStart: true })"));
     });
@@ -1948,6 +2029,19 @@ describe('1.0.2 review: a restore moves backup states only onto the show they be
       assert.equal(result.podcastsSkipped, 1, via);
       untouched(runtime.libraryEpisode());
     }
+  });
+
+  it('a restore of the same played end forgets a place the check box took (1.0.6 round 1: Astra F4, Carbon F1, Neon F2)', async () => {
+    const runtime = restoreRuntime(X_ID, X);
+    runtime.store.setState({
+      episodes: [episodeFixture(LIB_EP, { podcastId: X_ID, guid: '1', positionMs: 600_000 })],
+    });
+    const toggle = runtime.store.getState().toggleEpisodePlayed as (id: string) => Promise<void>;
+    await toggle(LIB_EP);
+    assert.deepEqual([runtime.libraryEpisode()?.positionMs, runtime.libraryEpisode()?.isPlayed], [3_600_000, true]);
+    await runtime.restoreCloud({ podcasts: [], episodeStates: [{ ...stateAt(X), positionMs: 3_600_000 }] });
+    await toggle(LIB_EP);
+    assert.deepEqual([runtime.libraryEpisode()?.positionMs, runtime.libraryEpisode()?.isPlayed], [0, false]);
   });
 
   it('a JSON record with a blank feed address never writes a show without one (Carbon F7)', async () => {

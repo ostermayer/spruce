@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Mark Unplayed keeps your place**: marking the episode you are listening to as unplayed no longer restarts it, unless you were already near its end. The same goes for any episode you marked played by mistake: tap the check box again before you close Spruce, and the episode keeps its place instead of starting over.
+- **Mark Unplayed keeps your place**: marking the episode you are listening to as unplayed no longer restarts it, unless you were already near its end. The same goes for another episode you marked played by mistake with its check box or Mark All Played: mark it unplayed again before you close Spruce, and it keeps its place instead of starting over.
 - **Status bar on light themes**: with a light Spruce theme on a phone set to dark mode (or a dark theme on a light phone), the time and battery at the top of the screen were hard to read on every screen except the player. They now follow your Spruce theme everywhere.
 - **Artwork for Relay FM shows**: Upgrade and other Relay FM shows showed a letter in place of their artwork, and so did other shows whose feeds link pictures without a secure address. Spruce now loads those pictures securely, also for shows you already follow.
 - **Chapter tab on the episode page**: the tab now reads "Chapters (13)" in full instead of "Chapters…", also with larger text sizes.

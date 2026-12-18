@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { parsePodcastFeedXml, parsePodcasting20JsonChapters } from '../parser/feedParser';
+import { chapterPictureUrl } from '../parser/chapterSource';
+import { resolveChapterArtwork } from '../playback/chapterNavigation';
 import { resolveEpisodeArtwork, resolvePodcastArtwork, secureImageUrl } from '../utils/artwork';
 
 /** A Relay FM-style feed: every address in plain http, as Upgrade's feed gives them. */
@@ -95,6 +97,24 @@ describe('Artwork over https (B3: Relay FM shows showed no artwork)', () => {
         [undefined, undefined],
         ['https://files.relay.fm/u/b.png', undefined],
       ]
+    );
+  });
+
+  it("a stored http chapter picture still matches the episode's artwork, so the show's cover stays the fallback (round 1)", () => {
+    // Astra F9, Carbon F3: the chapter and the episode share one http picture saved before 1.0.6.
+    const podcast = { artworkUrl: 'https://files.relay.fm/u/show.png', settings: {} };
+    const shared = 'http://files.relay.fm/u/ep_650.png';
+    const chapter = { id: 'p20_0_0', startMs: 0, title: 'Intro', imageUrl: shared };
+    const picture = chapterPictureUrl(chapter, undefined);
+    assert.equal(picture, 'https://files.relay.fm/u/ep_650.png');
+    const episodeArtwork = resolveEpisodeArtwork({ artworkUrl: shared }, podcast);
+    const artworkUri = resolveChapterArtwork(picture, episodeArtwork, false);
+    // player.tsx: the fallback is the show's cover only when the picture is the episode's artwork.
+    const fallback = artworkUri === episodeArtwork ? resolvePodcastArtwork(podcast) : episodeArtwork;
+    assert.equal(fallback, 'https://files.relay.fm/u/show.png');
+    const playerSrc = fs.readFileSync(path.resolve(__dirname, '../../../src/app/player.tsx'), 'utf8');
+    assert.ok(
+      playerSrc.includes('const fallbackArtwork = artworkUri === episodeArtwork ? resolvePodcastArtwork(podcast) : episodeArtwork;')
     );
   });
 

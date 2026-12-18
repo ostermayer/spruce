@@ -52,7 +52,11 @@ export function countEpisodesToMark<T extends Pick<Episode, 'isPlayed' | 'positi
   return episodes.filter((ep) => needsPlayedStateChange(ep, played, isBacklog(ep), live)).length;
 }
 
-export function markEpisodesConfirmation(count: number, played: boolean): ConfirmationCopy {
+/**
+ * `placesKept`: episodes a Mark Unplayed gives back a place a Mark Played took this session
+ * (`keepsMarkedPlace`); the message names them only when there are some (review round 1, F10).
+ */
+export function markEpisodesConfirmation(count: number, played: boolean, placesKept = 0): ConfirmationCopy {
   const episodes = countLabel(count, 'episode');
   return played
     ? {
@@ -64,12 +68,16 @@ export function markEpisodesConfirmation(count: number, played: boolean): Confir
       }
     : {
         title: `Mark ${episodes} unplayed?`,
-        // Mark Unplayed gives back the places a Mark Played took since Spruce opened (`markedPlaces.ts`).
-        message:
-          "The one you're listening to, and episodes you marked played since opening Spruce, keep their place unless nearly finished. Others start over.",
+        message: `${unmarkedStartOver(placesKept)} The one you're listening to keeps its place unless it's nearly finished.`,
         confirmLabel: 'Mark Unplayed',
         destructive: false,
       };
+}
+
+function unmarkedStartOver(placesKept: number): string {
+  if (placesKept <= 0) return 'Episodes start over.';
+  const getsBack = placesKept === 1 ? 'gets its place' : 'get their place';
+  return `Episodes start over, but ${placesKept} you marked played ${getsBack} back.`;
 }
 
 export function alreadyMarkedNotice(played: boolean): NoticeCopy {

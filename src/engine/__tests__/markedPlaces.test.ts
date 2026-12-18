@@ -50,27 +50,23 @@ const PODCAST: Podcast = {
 };
 
 describe('MarkedPlaces: the place a Mark Played took, for this session (B2)', () => {
-  it('remembers a place, follows the player while it holds it, and gives it once', () => {
+  it('remembers a place and gives it once; peek leaves it', () => {
     const places = new MarkedPlaces();
     places.remember('a', 600_000);
-    places.follow('a', 660_000);
-    // Follows only a place it remembers: playing an episode never starts one.
-    places.follow('b', 10_000);
+    assert.equal(places.peek('a'), 600_000);
     assert.equal(places.take('b'), undefined);
-    assert.equal(places.take('a'), 660_000);
+    assert.equal(places.take('a'), 600_000);
     assert.equal(places.take('a'), undefined);
+    assert.equal(places.peek('a'), undefined);
   });
 
-  it('no place, a place followed back to 0, forget and forgetAll leave nothing', () => {
+  it('no place, forget and forgetAll leave nothing', () => {
     const places = new MarkedPlaces();
     places.remember('a', 600_000);
     places.remember('a', 0);
     assert.equal(places.take('a'), undefined);
     places.remember('nan', Number.NaN);
     assert.equal(places.take('nan'), undefined);
-    places.remember('b', 600_000);
-    places.follow('b', 0);
-    assert.equal(places.take('b'), undefined);
     places.remember('c', 1);
     places.remember('d', 2);
     places.remember('e', 3);
@@ -95,11 +91,13 @@ describe('restoredPlaceOnUnmark: the near-end rules of the live path', () => {
     });
   });
 
-  it('keeps below what a gPodder peer reads as played, and a place of unknown length', () => {
+  it('keeps below what a gPodder peer reads as played, and none of unknown length (round 1, Astra F6)', () => {
     const edge = 3_059_600;
     assert.deepEqual(restoredPlaceOnUnmark(edge, HOUR, 95), { positionMs: edge, durationMs: HOUR });
     assert.equal(restoredPlaceOnUnmark(edge, HOUR, 95, { gpodder: true }), undefined);
-    assert.deepEqual(restoredPlaceOnUnmark(600_000, 0, 95), { positionMs: 600_000, durationMs: 0 });
+    // A peer would judge play(570, total 0) against its own length, and could read it as played.
+    assert.equal(restoredPlaceOnUnmark(570_000, 0, 95), undefined);
+    assert.equal(restoredPlaceOnUnmark(570_000, Number.NaN, 95), undefined);
     assert.equal(restoredPlaceOnUnmark(undefined, HOUR, 95), undefined);
     assert.equal(restoredPlaceOnUnmark(0, HOUR, 95), undefined);
   });
@@ -157,10 +155,18 @@ describe('Bulk Mark Unplayed gives back the places a Mark Played took', () => {
     );
   });
 
-  it('the confirmation says which episodes keep their place', () => {
-    const copy = markEpisodesConfirmation(3, false);
-    assert.equal(copy.title, 'Mark 3 episodes unplayed?');
-    assert.match(copy.message, /marked played since opening Spruce, keep their place unless nearly finished/);
-    assert.match(copy.message, /Others start over\.$/);
+  it('the confirmation names the places it gives back, and only when there are some (round 1, Astra F10)', () => {
+    const live = "The one you're listening to keeps its place unless it's nearly finished.";
+    assert.equal(markEpisodesConfirmation(3, false).message, `Episodes start over. ${live}`);
+    assert.equal(
+      markEpisodesConfirmation(3, false, 1).message,
+      `Episodes start over, but 1 you marked played gets its place back. ${live}`
+    );
+    assert.equal(
+      markEpisodesConfirmation(3, false, 2).message,
+      `Episodes start over, but 2 you marked played get their place back. ${live}`
+    );
+    assert.equal(markEpisodesConfirmation(3, false, 2).title, 'Mark 3 episodes unplayed?');
+    assert.match(markEpisodesConfirmation(3, true, 2).message, /^Resume positions reset/);
   });
 });
