@@ -577,9 +577,11 @@ describe('A2 native anchor scanner: golden parity & invariants', () => {
     assert.ok(ktScanner.includes('MAX_TRACK_WORDS = 281_250'));
     assert.ok(ktScanner.includes('abs((best.p - c.p) - 2 * (best.r - c.r)) <= 3'));
 
-    // Off-main utility/background execution and separate Android hash executor.
-    assert.ok(swiftModule.includes('AsyncFunction("loadTrackReference")'));
-    assert.ok(swiftModule.includes('AsyncFunction("scanTrackAnchor")'));
+    // Off-main utility/background execution, Expo Record argument shapes (<= 8 arity), and separate Android hash executor.
+    assert.ok(swiftModule.includes('AsyncFunction("loadTrackReference") { (options: LoadTrackReferenceOptions)'));
+    assert.ok(swiftModule.includes('AsyncFunction("scanTrackAnchor") { (options: ScanTrackAnchorOptions)'));
+    assert.ok(ktModule.includes('AsyncFunction("loadTrackReference") Coroutine { options: LoadTrackReferenceOptions'));
+    assert.ok(ktModule.includes('AsyncFunction("scanTrackAnchor") Coroutine { options: ScanTrackAnchorOptions'));
     assert.ok(swiftModule.includes('Task.detached(priority: .utility)'));
     assert.ok(ktModule.includes('private val hashExecutor = Executors.newSingleThreadExecutor'));
     assert.ok(ktModule.includes('withContext(hashThread)'));

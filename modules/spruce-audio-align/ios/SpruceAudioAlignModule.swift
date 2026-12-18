@@ -1,5 +1,26 @@
 import ExpoModulesCore
 
+internal struct LoadTrackReferenceOptions: Record {
+  @Field var jobId: String = ""
+  @Field var wordsBase64: String = ""
+  @Field var quietBase64: String = ""
+  @Field var activeBase64: String = ""
+  @Field var eligibleBase64: String = ""
+  @Field var wordCount: Int = 0
+}
+
+internal struct ScanTrackAnchorOptions: Record {
+  @Field var handleId: String = ""
+  @Field var jobId: String = ""
+  @Field var probePhasesBase64: [String] = []
+  @Field var probeQuietBase64: [String] = []
+  @Field var firstR: Int = 0
+  @Field var lastR: Int = 0
+  @Field var veto: Bool = false
+  @Field var hintR: Int = -1
+  @Field var deadlineMs: Double = 0
+}
+
 /// DAI alignment's decoder (ADR-049): the `dai-fp-v1` descriptors of one window of a downloaded
 /// file, and the file's content hash. Decoding and hashing run off the JS and main threads at
 /// utility priority; JS runs one job at a time and can stop them (`cancelAll`).
@@ -25,7 +46,13 @@ public final class SpruceAudioAlignModule: Module {
       ]
     }
 
-    AsyncFunction("loadTrackReference") { (jobId: String, wordsBase64: String, quietBase64: String, activeBase64: String, eligibleBase64: String, wordCount: Int) async throws -> String in
+    AsyncFunction("loadTrackReference") { (options: LoadTrackReferenceOptions) async throws -> String in
+      let jobId = options.jobId
+      let wordsBase64 = options.wordsBase64
+      let quietBase64 = options.quietBase64
+      let activeBase64 = options.activeBase64
+      let eligibleBase64 = options.eligibleBase64
+      let wordCount = options.wordCount
       do {
         return try await Task.detached(priority: .utility) {
           try TrackAnchorScanner.shared.loadReference(
@@ -46,7 +73,16 @@ public final class SpruceAudioAlignModule: Module {
       TrackAnchorScanner.shared.releaseReference(handleId)
     }
 
-    AsyncFunction("scanTrackAnchor") { (handleId: String, jobId: String, probePhasesBase64: [String], probeQuietBase64: [String], firstR: Int, lastR: Int, veto: Bool, hintR: Int, deadlineMs: Double) async throws -> [String: Int]? in
+    AsyncFunction("scanTrackAnchor") { (options: ScanTrackAnchorOptions) async throws -> [String: Int]? in
+      let handleId = options.handleId
+      let jobId = options.jobId
+      let probePhasesBase64 = options.probePhasesBase64
+      let probeQuietBase64 = options.probeQuietBase64
+      let firstR = options.firstR
+      let lastR = options.lastR
+      let veto = options.veto
+      let hintR = options.hintR
+      let deadlineMs = options.deadlineMs
       let started = AudioWindowReader.shared.currentGeneration()
       let stop = AudioWindowReader.shared.makeStop(started: started, jobId: jobId, deadlineMs: deadlineMs)
       do {

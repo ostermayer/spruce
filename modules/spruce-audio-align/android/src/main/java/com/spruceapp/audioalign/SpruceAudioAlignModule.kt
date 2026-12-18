@@ -6,6 +6,8 @@ import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.kotlin.records.Field
+import expo.modules.kotlin.records.Record
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -24,6 +26,27 @@ private fun codeOf(cause: Throwable?): String = when ((cause as? AudioWindowDeco
   "timeout" -> "ERR_AUDIO_WINDOW_TIMEOUT"
   "cancelled" -> "ERR_AUDIO_WINDOW_CANCELLED"
   else -> "ERR_AUDIO_WINDOW"
+}
+
+internal class LoadTrackReferenceOptions : Record {
+  @Field var jobId: String = ""
+  @Field var wordsBase64: String = ""
+  @Field var quietBase64: String = ""
+  @Field var activeBase64: String = ""
+  @Field var eligibleBase64: String = ""
+  @Field var wordCount: Int = 0
+}
+
+internal class ScanTrackAnchorOptions : Record {
+  @Field var handleId: String = ""
+  @Field var jobId: String = ""
+  @Field var probePhasesBase64: List<String> = emptyList()
+  @Field var probeQuietBase64: List<String> = emptyList()
+  @Field var firstR: Int = 0
+  @Field var lastR: Int = 0
+  @Field var veto: Boolean = false
+  @Field var hintR: Int = -1
+  @Field var deadlineMs: Double = 0.0
 }
 
 /**
@@ -94,10 +117,17 @@ class SpruceAudioAlignModule : Module() {
       }
     }
 
-    AsyncFunction("loadTrackReference") Coroutine { jobId: String, wordsBase64: String, quietBase64: String, activeBase64: String, eligibleBase64: String, wordCount: Int ->
+    AsyncFunction("loadTrackReference") Coroutine { options: LoadTrackReferenceOptions ->
       withContext(decoderThread) {
         try {
-          TrackAnchorScanner.loadReference(jobId, wordsBase64, quietBase64, activeBase64, eligibleBase64, wordCount)
+          TrackAnchorScanner.loadReference(
+            options.jobId,
+            options.wordsBase64,
+            options.quietBase64,
+            options.activeBase64,
+            options.eligibleBase64,
+            options.wordCount
+          )
         } catch (error: Throwable) {
           throw AudioWindowException(error.message ?: "The reference track could not be loaded.", error)
         }
@@ -108,20 +138,20 @@ class SpruceAudioAlignModule : Module() {
       TrackAnchorScanner.releaseReference(handleId)
     }
 
-    AsyncFunction("scanTrackAnchor") Coroutine { handleId: String, jobId: String, probePhasesBase64: List<String>, probeQuietBase64: List<String>, firstR: Int, lastR: Int, veto: Boolean, hintR: Int, deadlineMs: Double ->
+    AsyncFunction("scanTrackAnchor") Coroutine { options: ScanTrackAnchorOptions ->
       val started = generation.get()
       withContext(decoderThread) {
         val hit = try {
           TrackAnchorScanner.scan(
-            handleId,
-            probePhasesBase64,
-            probeQuietBase64,
-            firstR,
-            lastR,
-            veto,
-            hintR,
-            deadlineMs.toLong()
-          ) { generation.get() != started || isJobCancelled(jobId) }
+            options.handleId,
+            options.probePhasesBase64,
+            options.probeQuietBase64,
+            options.firstR,
+            options.lastR,
+            options.veto,
+            options.hintR,
+            options.deadlineMs.toLong()
+          ) { generation.get() != started || isJobCancelled(options.jobId) }
         } catch (error: Throwable) {
           throw AudioWindowException(error.message ?: "The anchor scan failed.", error)
         }

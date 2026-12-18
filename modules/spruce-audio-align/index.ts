@@ -21,6 +21,27 @@ export interface NativeAnchorScanHit {
   errors: number;
 }
 
+export interface LoadTrackReferenceParams {
+  jobId: string;
+  wordsBase64: string;
+  quietBase64: string;
+  activeBase64: string;
+  eligibleBase64: string;
+  wordCount: number;
+}
+
+export interface ScanTrackAnchorParams {
+  handleId: string;
+  jobId: string;
+  probePhasesBase64: string[];
+  probeQuietBase64: string[];
+  firstR: number;
+  lastR: number;
+  veto: boolean;
+  hintR: number;
+  deadlineMs: number;
+}
+
 interface SpruceAudioAlignNativeModule {
   fingerprintWindow(
     fileUri: string,
@@ -30,26 +51,9 @@ interface SpruceAudioAlignNativeModule {
     deadlineMs: number,
     jobId?: string | null
   ): Promise<unknown>;
-  loadTrackReference?(
-    jobId: string,
-    wordsBase64: string,
-    quietBase64: string,
-    activeBase64: string,
-    eligibleBase64: string,
-    wordCount: number
-  ): Promise<string>;
+  loadTrackReference?(options: LoadTrackReferenceParams): Promise<string>;
   releaseTrackReference?(handleId: string): void;
-  scanTrackAnchor?(
-    handleId: string,
-    jobId: string,
-    probePhasesBase64: string[],
-    probeQuietBase64: string[],
-    firstR: number,
-    lastR: number,
-    veto: boolean,
-    hintR: number,
-    deadlineMs: number
-  ): Promise<unknown>;
+  scanTrackAnchor?(options: ScanTrackAnchorParams): Promise<unknown>;
   fileContentHash(fileUri: string): Promise<string>;
   cancelJob?(jobId: string): void;
   cancelAll(): void;
@@ -133,23 +137,16 @@ export async function fingerprintWindow(
 }
 
 /** Loads a validated reference track into native memory once per job; returns its handle ID. */
-export async function loadTrackReference(params: {
-  jobId: string;
-  wordsBase64: string;
-  quietBase64: string;
-  activeBase64: string;
-  eligibleBase64: string;
-  wordCount: number;
-}): Promise<string> {
+export async function loadTrackReference(params: LoadTrackReferenceParams): Promise<string> {
   if (!nativeModule?.loadTrackReference) throw new Error('The native anchor scanner is not in this build.');
-  const handle = await nativeModule.loadTrackReference(
-    params.jobId,
-    params.wordsBase64,
-    params.quietBase64,
-    params.activeBase64,
-    params.eligibleBase64,
-    params.wordCount
-  );
+  const handle = await nativeModule.loadTrackReference({
+    jobId: params.jobId,
+    wordsBase64: params.wordsBase64,
+    quietBase64: params.quietBase64,
+    activeBase64: params.activeBase64,
+    eligibleBase64: params.eligibleBase64,
+    wordCount: Math.round(params.wordCount),
+  });
   if (typeof handle !== 'string' || !handle) throw new Error('The native anchor scanner returned no handle.');
   return handle;
 }
@@ -160,29 +157,19 @@ export function releaseTrackReference(handleId: string): void {
 }
 
 /** Runs one native Hamming anchor scan against a loaded reference handle on a background thread. */
-export async function scanTrackAnchor(params: {
-  handleId: string;
-  jobId: string;
-  probePhasesBase64: string[];
-  probeQuietBase64: string[];
-  firstR: number;
-  lastR: number;
-  veto: boolean;
-  hintR: number;
-  deadlineMs: number;
-}): Promise<NativeAnchorScanHit | null> {
+export async function scanTrackAnchor(params: ScanTrackAnchorParams): Promise<NativeAnchorScanHit | null> {
   if (!nativeModule?.scanTrackAnchor) throw new Error('The native anchor scanner is not in this build.');
-  const raw = await nativeModule.scanTrackAnchor(
-    params.handleId,
-    params.jobId,
-    params.probePhasesBase64,
-    params.probeQuietBase64,
-    Math.round(params.firstR),
-    Math.round(params.lastR),
-    params.veto,
-    Math.round(params.hintR),
-    Math.max(0, Math.round(params.deadlineMs))
-  );
+  const raw = await nativeModule.scanTrackAnchor({
+    handleId: params.handleId,
+    jobId: params.jobId,
+    probePhasesBase64: params.probePhasesBase64,
+    probeQuietBase64: params.probeQuietBase64,
+    firstR: Math.round(params.firstR),
+    lastR: Math.round(params.lastR),
+    veto: params.veto,
+    hintR: Math.round(params.hintR),
+    deadlineMs: Math.max(0, Math.round(params.deadlineMs)),
+  });
   return toScanHit(raw);
 }
 
