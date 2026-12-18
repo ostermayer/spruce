@@ -932,3 +932,20 @@ Date: 2026-12-18. Simulator walkthrough of main at ed4ea2c (B2); review rounds 1
 - No schema, backup or sync change: the place is never saved and never leaves the device.
 
 **Consequences.** A restart between the two taps starts the episode over (roadmap, known limitations). An episode marked played while it was the current one gets its place back only while it stays loaded (main's live path). Saving the place in the episode row would survive a restart but needs a migration and a rule for synced peers, which a mis-tap undone in the same session does not justify.
+
+## ADR-053: Text Size per area multiplies All, stays on this device, and reaches the WebView editor through CSS
+
+Date: 2026-12-18. Owner request: "some people will want bigger menu text, vs chapter text, vs notes text vs transcript text vs all text."
+
+**Context.** The phone's text size (Dynamic Type, Android font scale) grows every text in the app by the same amount. Listeners asked to size reading text (chapters, notes, transcripts) apart from menus. About 480 `fontSize` values sit in StyleSheets across 60 files, and the My Notes rich editor is a WebView.
+
+**Decision.**
+- Settings > Appearance > Text Size has five steppers: All Text, Menus & Lists, Chapters, Notes, Transcripts. Steps 80 to 200 percent; 100 by default.
+- Effective size = authored size x All x the area. The phone's text size still applies on top; Spruce never turns it off. Areas multiply All, so one control grows everything and the others fine-tune.
+- One app `Text` / `TextInput` (`src/components/ScaledText.tsx`) replaces React Native's everywhere in `src/`. It reads the nearest `TextArea` from context and scales the flattened `fontSize` and `lineHeight`. A test fails on any direct import from `react-native`. Icons render React Native's own `Text` and never scale.
+- Text outside a `TextArea` is menus. Chapters, notes (with show notes) and transcripts are marked where they show. The Notes tab's library lists and search results are lists, so they follow Menus & Lists.
+- Fixed-height chrome passes `maxFontSizeMultiplier`, which caps the app's factor and the phone's together. Navigation bar titles follow Menus & Lists up to 150%.
+- The rich notes editor gets the notes factor as a prop. Expo's DOM bridge sends new props without a reload, and the factor only changes a CSS variable, so the editor and its caret stay.
+- `textSizes` is a `GlobalSettings` field, normalized to steps on load, restore and update. It is backed up with the theme. Device Sync never carries global settings, so other devices keep their own sizes.
+
+**Consequences.** New screens must import `Text` from `ScaledText` (the test enforces it) and mark reading text with `TextArea`. A container that holds text uses `minHeight`, not `height`. Native-drawn text (alerts, back titles) does not follow Text Size. A global `Text.defaultProps` patch was rejected: React Native 0.88 function components ignore `defaultProps`, and a patch would scale icons too.
