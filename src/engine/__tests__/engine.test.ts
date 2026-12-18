@@ -37,6 +37,7 @@ import {
 } from '../playback/smartSkip';
 import {
   findActiveChapterIndex,
+  resolveChapterArtwork,
   findActiveTimestampIndex,
   getNextChapter,
   getPreviousChapter,
@@ -3529,6 +3530,24 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       dismissedRanges
     );
     assert.equal(secondTarget?.sponsor, 'CloudHost');
+  });
+
+  it('resolves chapter artwork only for the current chapter and falls back when its file disappears', () => {
+    const first = 'file:///cache/chapter-images/' + 'a'.repeat(64) + '.jpg';
+    const last = 'https://example.org/third.png';
+    const chapters = [
+      { id: 'id3:1', title: 'One', startMs: 0, imageUrl: first },
+      { id: 'id3:2', title: 'Two', startMs: 1000 },
+      { id: 'id3:3', title: 'Three', startMs: 2000, imageUrl: last },
+    ];
+    const podcast = { artworkUrl: 'show.jpg' };
+    const cover = resolveEpisodeArtwork({ artworkUrl: 'episode.jpg' }, podcast);
+    const at = (ms: number) => chapters[findActiveChapterIndex(chapters, ms)];
+    assert.deepEqual([0, 1000, 2000, 1000, 0].map((ms) => resolveChapterArtwork(at(ms), cover, false)),
+      [first, 'episode.jpg', last, 'episode.jpg', first]);
+    assert.equal(resolveChapterArtwork(at(0), cover, true), 'episode.jpg');
+    assert.equal(resolveChapterArtwork(at(0), resolveEpisodeArtwork({}, podcast), true), 'show.jpg');
+    assert.equal(resolveChapterArtwork(undefined, cover, false), 'episode.jpg');
   });
 
   it('resolves custom podcast artwork override above episode artwork and handles case-insensitive pairing links', () => {

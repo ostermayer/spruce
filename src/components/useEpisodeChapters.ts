@@ -6,14 +6,15 @@ import { usePineStore } from '../store/usePineStore';
 export function useEpisodeChapters(
   episode: Episode | undefined,
   visible: boolean,
-  chaptersOpen: boolean
+  chaptersOpen: boolean,
+  missingImage?: string
 ) {
   const load = usePineStore((s) => s.loadChaptersForEpisode);
   const id = episode?.id;
   useEffect(() => {
     if (visible && id) load(id).catch(() => {});
   }, [
-    id, visible, chaptersOpen, load, episode?.mediaUrl, episode?.chaptersUrl,
+    id, visible, chaptersOpen, missingImage, load, episode?.mediaUrl, episode?.chaptersUrl,
     episode?.localFileUri, episode?.downloadedAt, episode?.chapters.length,
   ]);
 }

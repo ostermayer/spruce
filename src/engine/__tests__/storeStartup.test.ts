@@ -8,6 +8,8 @@
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash, webcrypto } from 'node:crypto';
+import type { Chapter } from '../../models/types';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ARCHIVE_PAYMENT_DUE_MESSAGE } from '../notes/archiveLink';
@@ -2222,7 +2224,105 @@ describe('1.0.2 review round 2: an app seek that never lands never hides a liste
     }));
 });
 
+function chapterCacheFixture() {
+  const files = new Map<string, Uint8Array>();
+  const writes: string[] = [];
+  class Directory {
+    uri: string;
+    constructor(parent: { uri: string }, name: string) { this.uri = parent.uri + '/' + name; }
+    create() {}
+  }
+  class File {
+    uri: string;
+    constructor(dir: Directory | string, name?: string) {
+      this.uri = typeof dir === 'string' ? dir : dir.uri + '/' + name;
+    }
+    get exists() { return files.has(this.uri); }
+    get size() { return files.get(this.uri)?.length ?? 0; }
+    create() { files.set(this.uri, new Uint8Array()); }
+    delete() { files.delete(this.uri); }
+    async write(bytes: Uint8Array) { writes.push(this.uri); files.set(this.uri, bytes); }
+    async move(target: File) { files.set(target.uri, files.get(this.uri)!); this.delete(); this.uri = target.uri; }
+  }
+  const Paths = { cache: { uri: 'file:///cache' } };
+  return { files, writes, fs: { File, Directory, Paths } };
+}
+
+function chapterImageStore() {
+  const disk = chapterCacheFixture();
+  const [app, downloads, storage, readers, cache] = loadInOrder([
+    STORE, 'engine/downloads/downloadManager.ts', 'engine/storage/database.ts',
+    'engine/parser/id3Readers.ts', 'engine/storage/chapterImages.ts',
+  ], {
+    'expo-file-system': disk.fs,
+    'expo-crypto': { CryptoDigestAlgorithm: { SHA256: 'SHA-256' }, digest: webcrypto.subtle.digest.bind(webcrypto.subtle) },
+  });
+  const saved: Chapter[][] = [];
+  downloads.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+  (storage.PineDatabase as ModuleExports).updateEpisodeChapters = async (_id: string, list: Chapter[]) => { saved.push(list); };
+  const store = app.usePineStore as StoreLike;
+  store.setState({ episodes: [episodeFixture('a'), episodeFixture('b')] });
+  const load = store.getState().loadChaptersForEpisode as (id: string) => Promise<void>;
+  const list = () => (store.getState().episodes as { chapters: Chapter[] }[])[0].chapters;
+  const missing = cache.isChapterImageMissing as (uri: string) => boolean;
+  return { ...disk, saved, store, readers, load, list, missing };
+}
+
+function illustratedChapters(extension: 'jpg' | 'png', bytes: Uint8Array) {
+  return ['one', 'two'].map((title, index) => ({
+    id: 'id3:' + title, startMs: index * 10000, title, picture: { extension, bytes },
+  }));
+}
+
 describe('embedded chapters in the playback store', () => {
+  it('stores one copy by SHA-256 across chapters and episodes, then restores one purged file', async () => {
+    const f = chapterImageStore();
+    const jpeg = Uint8Array.of(0, 255, 216, 255, 224, 255, 217, 0).subarray(1, 7);
+    const uri = 'file:///cache/chapter-images/' + createHash('sha256').update(jpeg).digest('hex') + '.jpg';
+    f.readers.readRemoteId3Chapters = async () => illustratedChapters('jpg', jpeg);
+    await Promise.all([f.load('a'), f.load('b')]);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.files.get(uri), jpeg);
+    assert.equal(f.files.size, 1);
+    assert.equal(f.saved.length, 2);
+    for (const c of f.saved.flat()) {
+      assert.equal(c.imageUrl, uri);
+      assert.equal('picture' in c, false);
+    }
+    assert.equal(f.missing(uri), false);
+    assert.equal(f.missing('https://example.org/chapter-images/p.png'), false);
+    f.files.delete(uri);
+    assert.equal(f.missing(uri), true);
+    await f.load('a');
+    assert.equal(f.missing(uri), false);
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.list()[0].imageUrl, uri);
+    f.files.delete(uri);
+    await f.load('a');
+    assert.equal(f.writes.length, 2);
+  });
+
+  it('replaces streamed pictures with the downloaded cut and keeps chapter data if the cache is full', async () => {
+    const f = chapterImageStore();
+    f.readers.readRemoteId3Chapters = async () => illustratedChapters('jpg', Uint8Array.of(255, 216, 255));
+    await f.load('a');
+    const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+    const uri = 'file:///cache/chapter-images/' + createHash('sha256').update(png).digest('hex') + '.png';
+    f.readers.readLocalId3Chapters = async () => illustratedChapters('png', png);
+    const local = { downloadStatus: 'downloaded', localFileUri: 'file:///local.mp3', chapters: f.list() };
+    f.store.setState({ episodes: [episodeFixture('a', local)] });
+    await f.load('a');
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.list()[0].imageUrl, uri);
+    f.files.clear();
+    f.fs.File.prototype.write = async () => { throw new Error('full'); };
+    f.store.setState({ episodes: [episodeFixture('a', { ...local, downloadedAt: 2 })] });
+    await f.load('a');
+    assert.deepEqual(f.list()[0], { id: 'id3:one', startMs: 0, title: 'one' });
+    assert.equal(f.list().length, 2);
+    assert.equal(f.files.size, 0);
+  });
+
   it('passes a range through the streaming gate and persists the ATP tag just once', async () => {
     const tag = Buffer.from(fs.readFileSync(path.join(SRC, 'engine/__tests__/fixtures/atp722-id3.base64'), 'ascii'), 'base64');
     const ranges: string[] = [];

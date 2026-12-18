@@ -75,7 +75,7 @@
   4. Use automatic chapters if the other sources have none. Adjust the times to the listener’s audio where possible.
   - The Chapters tab marks made chapters as automatic; copy never names a model or vendor. Times snap to sentence starts in the transcript.
   - **Free chapters for downloaded episodes** (2026-12-15). For eligible public feeds, send only the episode identity and the downloaded file’s fingerprint. Exclude private and token feeds. Retry temporary failures later.
-- **More chapter formats.** Read MP4 and M4A chapters from Nero `chpl` atoms and QuickTime chapter tracks. Show chapter images from ID3 APIC frames.
+- **More chapter formats.** Read MP4 and M4A chapters from Nero `chpl` atoms and QuickTime chapter tracks.
 - **Reuse results across feed changes.** A moved feed, a new GUID or different ads should not force a listener to regenerate Notes, transcripts, chapters and ad times for the same recording. Match the content before reusing results and adjust times to the current file. A materially different edit needs new results.
 
 - **Android background refresh when Spruce is closed (2026-12-17):** a cold WorkManager wake never ran the refresh task (it was defined only after Expo Router mounted). Entry fix plus a smaller v2 design on `fix/android-headless-refresh-v2`: refresh feeds, notify, badge and queue automatic downloads; transfers and the free ad ask start when the UI opens. Background transfers were dropped after two review rounds (29 findings in round 2).

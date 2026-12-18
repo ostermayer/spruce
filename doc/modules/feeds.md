@@ -33,9 +33,11 @@ Supported tags: RSS 2.0, Atom 1.0, `itunes:*`, Podcasting 2.0 (`podcast:chapters
 
 `embeddedChapters.ts` tries each source once per episode per session, including empty results and failures. It serializes requests for an episode and checks the live source before saving. Inline chapters and show-notes timestamps take precedence. The feed's `podcast:chapters` JSON gets the next chance. With no answer, Spruce checks the downloaded or imported file, or the HTTP(S) audio enclosure under the streaming network policy.
 
-`id3Readers.ts` reads the ten-byte header first on disk. For a stream, it requests the first 64 KiB and, after a partial response, at most one more range for the rest of the tag. Both requests share ten seconds. Even when the server ignores Range, the reader cancels the stream after the required bytes. Both readers cap the tag at 2 MiB.
+`id3Readers.ts` reads the ten-byte header first on disk. For a stream, it requests the first 64 KiB and, after a partial response, at most one more range for the rest of the tag. Both requests share ten seconds. Even when the server ignores Range, the reader cancels the stream after the required bytes. Both readers cap the tag at 16 MiB and keep only complete frames.
 
 `id3Chapters.ts` reads complete ID3v2.3 and v2.4 CHAP frames. A top-level CTOC selects the members and breaks ties when sorting by start time. Spruce keeps up to 500 entries with `id3:` IDs, titles, times and HTTP(S) links. Empty feed refreshes preserve the chapter list.
+
+An APIC frame inside a chapter can supply one JPEG or PNG up to 2 MiB. Spruce checks the image signature and ignores cover art outside chapters. `chapterImages.ts` shares identical pictures by SHA-256 in `Paths.cache/chapter-images/`. Only file URIs reach the store and database. After eviction, one extra read per episode and source per session can restore the pictures without changing the saved timeline. The streaming policy still applies.
 
 ### `opml.ts`
 

@@ -1,7 +1,15 @@
 import type { Chapter } from '../../models/types';
 
 export const ID3_HEADER_BYTES = 10;
-export const ID3_BYTE_LIMIT = 2 * 1024 * 1024;
+export const ID3_BYTE_LIMIT = 16 * 1024 * 1024;
+const IMAGE_BYTE_LIMIT = 2 * 1024 * 1024;
+const JPEG = [0xff, 0xd8, 0xff];
+const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+// Views into the tag live only until the cache has replaced them with file URIs.
+export type ChapterPicture = { extension: 'jpg' | 'png'; bytes: Uint8Array };
+export type Id3Chapter = Chapter & { picture?: ChapterPicture };
+
 const MAX_CHAPTERS = 500;
 const UNKNOWN = 0xffffffff;
 const EXTENDED_HEADER = 0x40;
@@ -62,7 +70,13 @@ function tagFrames(tag: Uint8Array, total: number, v4: boolean): Uint8Array {
   return body.subarray(v4 ? size : size + SIZE_BYTES);
 }
 
-function* frames(bytes: Uint8Array, v4: boolean, allUnsynced = false) {
+// Only APIC inside a chapter belongs to it. At the tag level it is episode cover art.
+function wantedFrame(id: string, scope: 'tag' | 'chapter'): boolean {
+  if (scope === 'tag') return id === 'CHAP' || id === 'CTOC';
+  return id === 'TIT2' || id === 'APIC' || /^W[A-Z0-9]{3}$/.test(id);
+}
+
+function* frames(bytes: Uint8Array, v4: boolean, scope: 'tag' | 'chapter', allUnsynced = false) {
   let offset = 0;
   while (offset + FRAME_HEADER <= bytes.length && bytes[offset]) {
     const id = latin(bytes.subarray(offset, offset + 4));
@@ -73,7 +87,7 @@ function* frames(bytes: Uint8Array, v4: boolean, allUnsynced = false) {
     let data = bytes.subarray(offset, offset + length);
     offset += length;
     if (flags & (v4 ? V4_COMPRESSED_OR_ENCRYPTED : V3_COMPRESSED_OR_ENCRYPTED)) continue;
-    if (id !== 'CHAP' && id !== 'CTOC' && id !== 'TIT2' && !/^W[A-Z0-9]{3}$/.test(id)) continue;
+    if (!wantedFrame(id, scope)) continue;
     if (v4 && (allUnsynced || (flags & V4_UNSYNC))) data = unsync(data);
     if (flags & (v4 ? V4_GROUPED : V3_GROUPED)) data = data.subarray(1);
     if (v4 && (flags & V4_DATA_LENGTH)) data = data.subarray(SIZE_BYTES);
@@ -113,14 +127,27 @@ function title(data: Uint8Array): string {
   return text.replace(/\0/g, '').trim();
 }
 
+// UTF-16 terminators must align with the first code unit, including any BOM.
+function afterDescription(data: Uint8Array, start: number): Uint8Array {
+  const step = data[0] === 1 || data[0] === 2 ? 2 : 1;
+  let i = start;
+  while (i < data.length && (data[i] || (step === 2 && data[i + 1]))) i += step;
+  return data.subarray(i + step);
+}
+
+function picture(data: Uint8Array): ChapterPicture | undefined {
+  const mimeEnd = data.indexOf(0, 1);
+  if (data[0] > 3 || mimeEnd < 0) return;
+  // Skip the MIME terminator and picture type. Encoders can mislabel the payload.
+  const bytes = afterDescription(data, mimeEnd + 2);
+  if (bytes.length > IMAGE_BYTE_LIMIT) return;
+  if (JPEG.every((b, i) => bytes[i] === b)) return { extension: 'jpg', bytes };
+  if (PNG.every((b, i) => bytes[i] === b)) return { extension: 'png', bytes };
+}
+
 function link(id: string, data: Uint8Array): string | undefined {
   // WXXX encodes its description like TIT2, but its URL is always Latin-1.
-  if (id === 'WXXX') {
-    const step = data[0] === 1 || data[0] === 2 ? 2 : 1;
-    let i = 1;
-    while (i < data.length && (data[i] || (step === 2 && data[i + 1]))) i += step;
-    data = data.subarray(i + step);
-  }
+  if (id === 'WXXX') data = afterDescription(data, 1);
   const end = data.indexOf(0);
   const url = latin(end < 0 ? data : data.subarray(0, end)).trim();
   if (!/^https?:\/\//i.test(url)) return;
@@ -129,12 +156,16 @@ function link(id: string, data: Uint8Array): string | undefined {
   } catch { /* A malformed link should not hide the chapter. */ }
 }
 
-function chapter(key: string, bytes: Uint8Array, v4: boolean): Chapter {
+function chapter(key: string, bytes: Uint8Array, v4: boolean): Id3Chapter {
   const startMs = sizeAt(bytes, 0, false);
   const end = sizeAt(bytes, 4, false);
-  const item: Chapter = { id: 'id3:' + key, startMs, title: '' };
+  const item: Id3Chapter = { id: 'id3:' + key, startMs, title: '' };
   if (end !== UNKNOWN && end > startMs) item.endMs = end;
-  for (const { id, data } of frames(bytes.subarray(CHAPTER_FIELDS), v4)) {
+  for (const { id, data } of frames(bytes.subarray(CHAPTER_FIELDS), v4, 'chapter')) {
+    if (id === 'APIC' && !item.picture) {
+      const image = picture(data);
+      if (image) item.picture = image;
+    }
     if (id === 'TIT2' && !item.title) item.title = title(data);
     if (id.startsWith('W') && !item.href) item.href = link(id, data);
   }
@@ -159,8 +190,7 @@ function indexFrames(body: Uint8Array, v4: boolean, allUnsynced: boolean) {
   const items = new Map<string, Uint8Array>();
   const tables = new Map<string, string[]>();
   let root: string | undefined;
-  for (const { id, data } of frames(body, v4, allUnsynced)) {
-    if (id !== 'CHAP' && id !== 'CTOC') continue;
+  for (const { id, data } of frames(body, v4, 'tag', allUnsynced)) {
     const end = data.indexOf(0);
     if (end <= 0) continue;
     const key = latin(data.subarray(0, end));
@@ -196,7 +226,7 @@ function orderedIds({ items, tables, root }: ReturnType<typeof indexFrames>): It
   return result;
 }
 
-export function parseId3Chapters(tag: Uint8Array): Chapter[] {
+export function parseId3Chapters(tag: Uint8Array): Id3Chapter[] {
   try {
     const total = id3TagByteLength(tag);
     if (!total) return [];
@@ -206,7 +236,7 @@ export function parseId3Chapters(tag: Uint8Array): Chapter[] {
     // A stable sort keeps table order at equal timestamps.
     const start = (id: string) => sizeAt(index.items.get(id)!, 0, false);
     ids.sort((a, b) => start(a) - start(b));
-    const chapters: Chapter[] = [];
+    const chapters: Id3Chapter[] = [];
     for (const id of ids.slice(0, MAX_CHAPTERS)) {
       const item = chapter(id, index.items.get(id)!, v4);
       if (!item.title) item.title = 'Chapter ' + (chapters.length + 1);

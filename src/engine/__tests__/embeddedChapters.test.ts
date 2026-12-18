@@ -21,6 +21,8 @@ function fixture() {
   const deps = {
     episode: (): Episode | undefined => episode,
     canStream: async () => true,
+    missingImage: (_uri?: string) => false,
+    cacheImages: async (chapters: Chapter[]) => chapters,
     json: async (url: string): Promise<Chapter[]> => { calls.push(url); return []; },
     file: async (url: string): Promise<Chapter[]> => { calls.push(url); return downloaded; },
     stream: async (url: string): Promise<Chapter[]> => { calls.push(url); return streamed; },
@@ -136,4 +138,56 @@ it('episode chapter loading — reads imported content locally and never probes 
   f.episode.mediaUrl = 'content://media/3';
   await f.run();
   assert.deepEqual(f.calls, ['content://media/3']);
+});
+
+const art = 'file:///cache/chapter-images/' + 'a'.repeat(64) + '.jpg';
+const withArt = [{ ...streamed[0], imageUrl: art }];
+
+it('chapter image eviction — one repair per source and session, even with concurrent viewers and a second purge', async () => {
+  for (const file of [false, true]) {
+    const f = fixture();
+    if (file) Object.assign(f.episode, onDisk);
+    const src = file ? local : remote;
+    f.deps.file = f.deps.stream = async (uri) => { f.calls.push(uri); return withArt; };
+    await f.run();
+    await f.run();
+    assert.deepEqual(f.calls, [src]);
+    let purged = true;
+    f.deps.missingImage = (uri) => purged && uri === art;
+    f.deps.cacheImages = async (chapters) => { purged = false; return chapters; };
+    await Promise.all([f.run(), f.run()]);
+    assert.equal(purged, false);
+    purged = true;
+    await f.run();
+    assert.deepEqual(f.calls, [src, src]);
+    assert.equal(f.saved.length, 2);
+  }
+});
+
+it('chapter image eviction — a saved stream needs permission for repair and a failed read keeps chapters', async () => {
+  const f = fixture();
+  f.episode.chapters = withArt;
+  f.deps.missingImage = (uri) => uri === art;
+  f.deps.stream = async (uri) => { f.calls.push(uri); return []; };
+  f.deps.canStream = async () => false;
+  await f.run();
+  assert.deepEqual(f.calls, []);
+  f.deps.canStream = async () => true;
+  await f.run();
+  await f.run();
+  assert.deepEqual(f.calls, [remote]);
+  assert.equal(f.episode.chapters, withArt);
+  assert.deepEqual(f.saved, []);
+});
+
+it('chapter image eviction — re-reading for pictures cannot move a saved ad break or replace feed data', async () => {
+  const f = fixture();
+  f.episode.chapters = withArt;
+  f.deps.missingImage = () => true;
+  f.deps.stream = async () => [{ ...withArt[0], startMs: 5500 }];
+  await f.run();
+  assert.equal(f.episode.chapters[0].startMs, 0);
+  f.episode.chapters = [{ ...json[0], imageUrl: art }];
+  await createChapterLoader(f.deps)(f.episode.id);
+  assert.equal(f.episode.chapters[0].id, json[0].id);
 });

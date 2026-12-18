@@ -40,6 +40,7 @@ import {
   selectPodcastsById,
   usePineStore,
 } from '../store/usePineStore';
+import { isChapterImageMissing } from '../engine/storage/chapterImages';
 import { useEpisodeChapters } from '../components/useEpisodeChapters';
 import { getAccentTintOption, usePineTheme } from '../theme/theme';
 import {
@@ -93,6 +94,7 @@ import {
 } from '../engine/playback/smartSpeedPreview';
 import {
   findActiveChapterIndex,
+  resolveChapterArtwork,
   sortChaptersByStart,
 } from '../engine/playback/chapterNavigation';
 import { resolvePlayerTapZone } from '../engine/playback/playerGestures';
@@ -1847,7 +1849,6 @@ export default function PlayerScreen() {
     currentTabChoice?.tab ?? currentTabChoice?.frozenDefault ?? defaultPlayerTab(tabFacts),
     tabFacts
   );
-  useEpisodeChapters(episode, isFocused && appActive, viewTab === 'chapters');
   useEffect(() => {
     tabFactsRef.current = tabFacts;
   });
@@ -1940,6 +1941,16 @@ export default function PlayerScreen() {
   );
   const activeChapter =
     activeChapterIdx >= 0 ? sortedChapters[activeChapterIdx] : undefined;
+  // Recheck the cache on a new surface or chapter, never on playback ticks.
+  const artworkSurface = !isFocused || !appActive ? null : artworkViewerVisible ? 'viewer' : viewTab;
+  const chapterImageMissing = useMemo(
+    () => artworkSurface !== null && isChapterImageMissing(activeChapter?.imageUrl),
+    [activeChapter, artworkSurface]
+  );
+  useEpisodeChapters(
+    episode, isFocused && appActive, viewTab === 'chapters' || artworkViewerVisible,
+    chapterImageMissing ? activeChapter?.imageUrl : undefined
+  );
   // YouTube's player while it plays here; otherwise the poster (or the notice) holds the stage.
   const inlineVideoId = videoStage === 'youtube_inline' ? watchVideo.inline.videoId : null;
   // The rows under the video: the chapter line and the terms link (the notice carries its own).
@@ -2275,9 +2286,10 @@ export default function PlayerScreen() {
     }
   };
 
-  const podcastArtworkUri = resolvePodcastArtwork(podcast);
-  const artworkUri =
-    activeChapter?.imageUrl || resolveEpisodeArtwork(episode, podcast);
+  const episodeArtwork = resolveEpisodeArtwork(episode, podcast);
+  const artworkUri = resolveChapterArtwork(activeChapter, episodeArtwork, chapterImageMissing);
+  // The OS may purge a file between the existence check and the native image load.
+  const fallbackArtwork = artworkUri === episodeArtwork ? resolvePodcastArtwork(podcast) : episodeArtwork;
 
   const queueIdx = queueEpisodeIds.indexOf(episode.id);
   const queueLen = queueEpisodeIds.length;
@@ -2368,7 +2380,7 @@ export default function PlayerScreen() {
         >
           <PodcastArtwork
             uri={artworkUri}
-            fallbackUri={podcastArtworkUri}
+            fallbackUri={fallbackArtwork}
             title={podcast?.title ?? episode.title}
             size={56}
             radius={6}
@@ -2548,7 +2560,7 @@ export default function PlayerScreen() {
                 ) : (
                   <VideoPosterStage
                     artworkUri={artworkUri}
-                    fallbackArtworkUri={podcastArtworkUri}
+                    fallbackArtworkUri={fallbackArtwork}
                     title={podcast?.title ?? episode.title}
                     theme={theme}
                     isImportedMedia={podcast?.isImportedMedia}
@@ -3575,7 +3587,7 @@ export default function PlayerScreen() {
         visible={artworkViewerVisible}
         onClose={() => setArtworkViewerVisible(false)}
         artworkUri={artworkUri}
-        fallbackArtworkUri={podcastArtworkUri}
+        fallbackArtworkUri={fallbackArtwork}
         title={podcast?.title ?? episode.title}
         theme={theme}
         isImportedMedia={podcast?.isImportedMedia}

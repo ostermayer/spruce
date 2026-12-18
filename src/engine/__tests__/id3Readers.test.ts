@@ -115,13 +115,14 @@ it('streamed ID3 reads — asks only once for the missing tail, including when t
 });
 
 it('streamed ID3 reads — caps the second range and rejects mismatched offsets', async () => {
+  assert.equal(ID3_BYTE_LIMIT, 16 * 1024 * 1024);
   const file = largeTag(ID3_BYTE_LIMIT);
   const ranges: string[] = [];
   await readRemoteId3Chapters(url, async (_, { headers }) => {
     ranges.push(headers.Range);
     return stream(206, [file.subarray(0, rangeSize)]).response;
   });
-  assert.deepEqual(ranges, ['bytes=0-65535', 'bytes=65536-2097151']);
+  assert.deepEqual(ranges, ['bytes=0-65535', 'bytes=65536-16777215']);
   assert.deepEqual(await readRemoteId3Chapters(url, async () => stream(206, [tag], 12).response), []);
 });
 

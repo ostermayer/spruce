@@ -12,6 +12,7 @@ import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { File, FileMode } from 'expo-file-system';
 import { fetch as fetchAudio } from 'expo/fetch';
+import { cacheChapterImages, isChapterImageMissing } from '../engine/storage/chapterImages';
 import { createChapterLoader } from '../engine/parser/embeddedChapters';
 import { readLocalId3Chapters, readRemoteId3Chapters } from '../engine/parser/id3Readers';
 import {
@@ -7000,6 +7001,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       episode: (id) => get().episodes.find((e) => e.id === id),
       canStream: async () => (await canStreamOnCurrentNetwork(get().settings.wifiOnlyStreaming)).allowed,
       json: (url) => fetchExternalChapters(url),
+      cacheImages: cacheChapterImages,
+      missingImage: isChapterImageMissing,
       file: (uri) => readLocalId3Chapters(uri, (path) => new File(path).open(FileMode.ReadOnly)),
       stream: (url, allowed) => readRemoteId3Chapters(url, fetchAudio, allowed),
       save: async (id, chapters, previous) => {

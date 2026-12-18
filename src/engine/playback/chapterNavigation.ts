@@ -5,6 +5,15 @@
 
 import { Chapter } from '../../models/types';
 
+// The previous chapter's artwork must never carry over when a chapter has no picture.
+export function resolveChapterArtwork(
+  activeChapter: Chapter | undefined,
+  episodeArtwork: string | undefined,
+  imageMissing: boolean
+): string | undefined {
+  return (!imageMissing && activeChapter?.imageUrl) || episodeArtwork;
+}
+
 /**
  * Returns chapters in ascending chronological `startMs` order (preserving original
  * relative order for duplicate timestamps). Never mutates the input array.

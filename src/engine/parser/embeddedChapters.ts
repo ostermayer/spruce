@@ -1,14 +1,17 @@
 import type { Chapter, Episode } from '../../models/types';
+import type { Id3Chapter } from './id3Chapters';
 
 type ChapterEpisode = Pick<Episode, 'id' | 'guid' | 'chapters' | 'chaptersUrl' | 'mediaType' |
   'mediaUrl' | 'downloadStatus' | 'downloadedAt' | 'localFileUri'>;
-type Source = { kind: 'json' | 'file' | 'stream'; uri: string; key: string };
+type Source = { kind: 'json' | 'file' | 'stream'; uri: string; key: string; repair?: boolean };
 type Dependencies = {
   episode: (id: string) => ChapterEpisode | undefined;
   canStream: () => Promise<boolean>;
   json: (url: string) => Promise<Chapter[]>;
-  file: (uri: string) => Promise<Chapter[] | undefined>;
-  stream: (url: string, allowed: () => Promise<boolean>) => Promise<Chapter[]>;
+  file: (uri: string) => Promise<Id3Chapter[] | undefined>;
+  stream: (url: string, allowed: () => Promise<boolean>) => Promise<Id3Chapter[]>;
+  cacheImages: (chapters: Id3Chapter[]) => Promise<Chapter[]>;
+  missingImage: (uri?: string) => boolean;
   save: (id: string, chapters: Chapter[], previous: Chapter[]) => Promise<void>;
 };
 
@@ -28,20 +31,38 @@ function nextSource(ep: ChapterEpisode | undefined, tried: Set<string>): Source 
   const local = ep.downloadStatus === 'downloaded' && ep.localFileUri;
   const uri = local || ep.mediaUrl;
   const isFile = /^(?:file:\/\/|content:\/\/|\/)/i.test(uri);
-  if (!isFile && (!/^https?:\/\//i.test(uri) || ep.chapters.length)) return;
+  if (!isFile && !/^https?:\/\//i.test(uri)) return;
   const audio = source(ep, isFile ? 'file' : 'stream', uri);
-  if (!tried.has(audio.key)) return audio;
+  if ((isFile || !ep.chapters.length) && !tried.has(audio.key)) return audio;
+  const key = 'repair:' + audio.key;
+  if (!tried.has(key) && ep.chapters.some((ch) => ch.imageUrl)) return { ...audio, key, repair: true };
 }
 
 async function read(deps: Dependencies, input: Source, current: () => boolean) {
-  if (input.kind === 'file') return deps.file(input.uri);
   if (input.kind === 'json') return deps.json(input.uri);
-  return deps.stream(input.uri, async () => await deps.canStream() && current());
+  const parsed = input.kind === 'file'
+    ? await deps.file(input.uri)
+    : await deps.stream(input.uri, async () => await deps.canStream() && current());
+  return parsed && current() ? deps.cacheImages(parsed) : undefined;
+}
+
+// A range read for an evicted picture may come from a different ad cut.
+// A fresh array also tells the player to recheck a restored file at the same URI.
+function restorePictures(saved: Chapter[], fresh: Chapter[]): Chapter[] {
+  const byId = new Map(fresh.map((ch) => [ch.id, ch]));
+  return saved.map((ch) => {
+    const next = byId.get(ch.id);
+    return ch.imageUrl && next?.imageUrl && ch.title === next.title
+      ? { ...ch, imageUrl: next.imageUrl }
+      : { ...ch };
+  });
 }
 
 async function run(id: string, deps: Dependencies, tried: Set<string>) {
   const next = () => nextSource(deps.episode(id), tried);
   for (let input = next(); input; input = next()) {
+    // Check disk only on entry. A successful repair changes the result before save.
+    if (input.repair && !deps.episode(id)?.chapters.some((ch) => deps.missingImage(ch.imageUrl))) return;
     const chosen = input;
     const current = () => next()?.key === chosen.key;
     if (input.kind !== 'file') {
@@ -55,7 +76,9 @@ async function run(id: string, deps: Dependencies, tried: Set<string>) {
     const live = deps.episode(id);
     if (!matches || !live || !chapters) continue;
     // A saved stream timeline cannot authorize skips on a chapterless local cut.
-    if (chapters.length || (input.kind === 'file' && live.chapters.length)) {
+    if (input.repair) {
+      if (chapters.length) await deps.save(id, restorePictures(live.chapters, chapters), live.chapters);
+    } else if (chapters.length || (input.kind === 'file' && live.chapters.length)) {
       await deps.save(id, chapters, live.chapters);
     }
   }

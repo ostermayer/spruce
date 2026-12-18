@@ -1,4 +1,4 @@
-import type { Chapter } from '../../models/types';
+import type { Id3Chapter } from './id3Chapters';
 import { ID3_BYTE_LIMIT, ID3_HEADER_BYTES, id3TagByteLength, parseId3Chapters } from './id3Chapters';
 
 const FIRST_RANGE_BYTES = 64 * 1024;
@@ -50,7 +50,7 @@ class Prefix {
   }
 }
 
-export async function readLocalId3Chapters(uri: string, open: (uri: string) => Handle): Promise<Chapter[] | undefined> {
+export async function readLocalId3Chapters(uri: string, open: (uri: string) => Handle): Promise<Id3Chapter[] | undefined> {
   if (!/^(?:file:\/\/|content:\/\/|\/)/i.test(uri)) return [];
   let handle: Handle | undefined;
   try {
@@ -122,12 +122,12 @@ async function readRanges(url: string, fetch: Fetch, signal: AbortSignal, allowe
 
 export async function readRemoteId3Chapters(
   url: string, fetch: Fetch, allowed: () => Promise<boolean> = async () => true
-): Promise<Chapter[]> {
+): Promise<Id3Chapter[]> {
   if (!/^https?:\/\//i.test(url)) return [];
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
   // One deadline covers headers and both bodies, even if a native read ignores abort.
-  const timeout = new Promise<Chapter[]>((resolve) => {
+  const timeout = new Promise<Id3Chapter[]>((resolve) => {
     timer = setTimeout(() => { controller.abort(); resolve([]); }, DEADLINE_MS);
   });
   try {

@@ -322,6 +322,7 @@ Rules, all tested: search in server order from the last match plus the content b
 
 - `chapterNavigation.ts`: `sortChaptersByStart`, `findActiveChapterIndex`, `getNextChapter`, `getPreviousChapter`, `findActiveTimestampIndex`. Pure.
 - Spruce keeps chapters already parsed from Podlove or show-notes timestamps. If the list is empty, `loadChaptersForEpisode` tries the feed's Podcasting 2.0 JSON, then ID3 CHAP frames inside the audio file. A completed download replaces stream-derived ID3 times because ad insertion can change the timeline.
+- The player thumbnail, artwork viewer and video poster use the active chapter’s picture. A chapter with no picture or an evicted file shows the episode artwork, with podcast artwork as the fallback. The lock screen, CarPlay and Android notification keep their existing artwork.
 - Playback, the player and episode screens, opening Chapters, downloads and imports trigger the same loader. Smart Skip treats ID3 sponsor titles like other publisher chapters. In Auto, a strong title such as “Sponsor: Zocdoc” qualifies for skipping on the normal timeline. Manual mode offers Skip Ad. The existing rules for exact matches, aligned files and different cuts still apply.
 - `playerGestures.ts`: `resolvePlayerTapZone(x, stageWidth, edgeRatio = 0.35)` returns `'left' | 'center' | 'right'` (`PlayerTapZone`) for tap-to-skip and double-tap play/pause.
 - `src/engine/utils/playbackDisplay.ts`: `resolveScrubberDurationMs` (player scrubber) and `isUntimedTranscript` (episode screen).

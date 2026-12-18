@@ -106,7 +106,7 @@ it('ID3 chapter frames — filters by top-level CTOC, flattens cycles once, sort
   assert.deepEqual(parseId3Chapters(tag(join(chap('a', 1), table('empty', [])))), []);
 });
 
-it('ID3 chapter frames — ignores images and unsafe links, including a UTF-16 WXXX description', () => {
+it('ID3 chapter frames — ignores malformed pictures and unsafe links, including a UTF-16 WXXX description', () => {
   const extra = join(frame('APIC', str('image')), frame('WOAR', str('file:///private')),
     frame('WXXX', join(bytes(1, 255, 254, 65, 0, 0, 0), str('https://example.org/link\0'))));
   const other = frame('WOAR', str('http://example.org/music'));
@@ -138,4 +138,51 @@ it('ID3 chapter frames — rejects invalid headers and hostile lengths and caps 
   }
   const many = Array.from({ length: 503 }, (_, i) => chap(String(i), i));
   assert.equal(parseId3Chapters(tag(join(...many))).length, 500);
+});
+
+const jpeg = bytes(255, 216, 255, 224, 0, 0, 255, 217);
+const png = bytes(137, 80, 78, 71, 13, 10, 26, 10, 0);
+const imageLimit = 2 * 1024 * 1024;
+
+function picture(data: Buffer, encoding = 0, description = str('Photo\0'), v = 3) {
+  return frame('APIC', join(bytes(encoding), str('image/jpeg\0'), bytes(3), description, data), v);
+}
+
+it('ID3 pictures — takes only the nested image, skipping Latin-1 and aligned UTF-16 descriptions', () => {
+  const wide = join(bytes(255, 254), Buffer.from('Été\0', 'utf16le'));
+  const body = join(picture(png), chap('plain', 0), chap('a', 1, 2, picture(jpeg, 0, str('Étude\0'))),
+    chap('b', 2, 3, picture(jpeg, 1, wide)), chap('c', 3, 4, picture(jpeg, 2, bytes(0, 65, 0, 0))));
+  const chapters = parseId3Chapters(tag(body));
+  assert.equal(chapters.length, 4);
+  assert.equal('picture' in chapters[0], false);
+  for (const chapter of chapters.slice(1)) {
+    assert.ok('picture' in chapter);
+    assert.deepEqual(chapter.picture, { extension: 'jpg', bytes: jpeg });
+  }
+});
+
+it('ID3 pictures — trusts the PNG signature over the JPEG MIME field and handles v2.4 UTF-8 descriptions', () => {
+  const data = picture(png, 3, Buffer.from('猫\0'), 4);
+  const [c] = parseId3Chapters(tag(chap('a', 0, 50, data, 4), 4));
+  assert.ok('picture' in c);
+  assert.deepEqual(c.picture, { extension: 'png', bytes: png });
+});
+
+it('ID3 pictures — rejects unknown, truncated and over-limit images without losing their chapters', () => {
+  const full = join(jpeg, Buffer.alloc(imageLimit - jpeg.length));
+  const bad = [picture(str('GIF89a')), picture(png.subarray(0, 7)), picture(jpeg, 1, bytes(65, 0)),
+    picture(jpeg, 4), picture(join(full, bytes(0)))];
+  const body = join(...bad.map((pic, i) => chap(String(i), i, unknown, pic)), chap('ok', 10, 11, picture(full)));
+  const chapters = parseId3Chapters(tag(body));
+  assert.equal(chapters.length, bad.length + 1);
+  for (const c of chapters.slice(0, -1)) assert.equal('picture' in c, false);
+  assert.ok('picture' in chapters[bad.length]);
+});
+
+it('ID3 pictures — restores unsynchronised JPEG bytes without consuming the following title', () => {
+  const data = join(picture(jpeg), frame('TIT2', str('\0Inside')));
+  const [c] = parseId3Chapters(tag(unsync(chap('one', 0, 10, data)), 3, 128));
+  assert.equal(c.title, 'Inside');
+  assert.ok('picture' in c);
+  assert.deepEqual(c.picture, { extension: 'jpg', bytes: new Uint8Array(jpeg) });
 });
