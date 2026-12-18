@@ -109,15 +109,24 @@ export function formatRemainingCompact(
   return `${formatDurationCompact(remaining)} left`;
 }
 
+/** Decimal units, as iOS and Android Settings and Files show sizes: 1 KB is 1,000 bytes. */
+const BYTES_PER_KB = 1000;
+
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(0)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  const gb = mb / 1024;
+  if (bytes < BYTES_PER_KB) return `${bytes} B`;
+  const kb = bytes / BYTES_PER_KB;
+  if (kb < BYTES_PER_KB) return `${kb.toFixed(0)} KB`;
+  const mb = kb / BYTES_PER_KB;
+  if (mb < BYTES_PER_KB) return `${mb.toFixed(1)} MB`;
+  const gb = mb / BYTES_PER_KB;
   return `${gb.toFixed(2)} GB`;
+}
+
+/** Whole kilobytes, at least 1 KB, for small files such as the backup snapshot ("12 KB"). */
+export function formatKilobytes(bytes: number): string {
+  const kb = Number.isFinite(bytes) ? Math.round(bytes / BYTES_PER_KB) : 0;
+  return `${Math.max(1, kb)} KB`;
 }
 
 export function formatRelativeDate(timestampMs: number, nowMs = Date.now()): string {

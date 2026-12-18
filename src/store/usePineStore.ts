@@ -403,6 +403,7 @@ import { pearSyncClient, PearSwarmStatus } from '../engine/sync/pearSyncClient';
 import { registerHapticsEnabledGetter } from '../engine/utils/haptics';
 import {
   extractCredentialsFromUrl,
+  formatKilobytes,
   generateUid,
   IMPORTED_MEDIA_FEED_URL,
   normalizeFeedUrl,
@@ -9631,7 +9632,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         'info',
         'CloudBackup',
         res.written
-          ? `Updated OS cloud recovery snapshot (${Math.max(1, Math.round(res.sizeBytes / 1024))} KB).`
+          ? `Updated OS cloud recovery snapshot (${formatKilobytes(res.sizeBytes)}).`
           : 'All cloud backup categories are disabled.'
       );
       return res;

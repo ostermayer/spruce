@@ -24,6 +24,7 @@ import {
   isAnyCloudBackupEnabled,
 } from '../../engine/storage/cloudBackup';
 import { shareTextAsFile } from '../../engine/downloads/downloadManager';
+import { formatKilobytes } from '../../engine/utils/formatters';
 import { skippedRestoreShowsNote } from '../../engine/library/libraryEdits';
 import { runBackupRestoreFlow } from '../../components/backupRestoreFlow';
 import { useReadableContentStyle } from '../../components/safeLayout';
@@ -120,10 +121,9 @@ export default function CloudBackupScreen() {
     setBackingUp(true);
     try {
       const res = await runCloudBackupNow();
-      const kb = Math.max(1, Math.round(res.sizeBytes / 1024));
       Alert.alert(
         `${providerLabel} Updated`,
-        `Saved a compact ${kb} KB recovery snapshot for automatic ${providerLabel} lost-phone recovery. Large media downloads remain excluded.`
+        `Saved a compact ${formatKilobytes(res.sizeBytes)} recovery snapshot for automatic ${providerLabel} lost-phone recovery. Large media downloads remain excluded.`
       );
     } catch (err) {
       Alert.alert('Backup Error', err instanceof Error ? err.message : String(err));
@@ -276,7 +276,7 @@ export default function CloudBackupScreen() {
 
         {snapshotInfo.exists ? (
           <Text style={[styles.snapshotNote, { color: theme.colors.textTertiary }]}>
-            Recovery snapshot ready ({Math.max(1, Math.round(snapshotInfo.sizeBytes / 1024))} KB) • Media downloads excluded
+            Recovery snapshot ready ({formatKilobytes(snapshotInfo.sizeBytes)}) • Media downloads excluded
           </Text>
         ) : null}
       </View>
