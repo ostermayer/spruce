@@ -1,6 +1,6 @@
 # Module: Text Size
 
-Files: `src/theme/textScale.ts` (pure, compiled by `tsconfig.test.json`), `src/theme/textSizeContext.tsx` (provider, `TextArea`, `TextChrome`, hooks), `src/components/ScaledText.tsx` (the app's `Text` and `TextInput`), `src/components/TextSizeSettings.tsx` (Settings > Appearance > Text Size). Layout helpers: `bottomSheetMaxHeight`, `listItemIndent` (`src/components/layoutMath.ts`); `playerStageMinHeight`, `videoStageReservedPt`, `videoNoticeRowHeight` (`src/engine/playback/playerTabs.ts`).
+Files: `src/theme/textScale.ts` (pure, compiled by `tsconfig.test.json`), `src/theme/textSizeContext.tsx` (provider, `TextArea`, `TextChrome`, hooks), `src/components/ScaledText.tsx` (the app's `Text` and `TextInput`), `src/components/TextSizeSettings.tsx` (steppers and samples) on `src/app/settings/text-size.tsx` (Settings > Appearance > Text Size). Layout helpers: `bottomSheetMaxHeight`, `listItemIndent` (`src/components/layoutMath.ts`); `playerStageMinHeight`, `videoStageReservedPt`, `videoNoticeRowHeight` (`src/engine/playback/playerTabs.ts`).
 Tests: `src/engine/__tests__/textScale.test.ts`.
 Decision record: [ADR-053](../decisions.md).
 
@@ -11,7 +11,7 @@ Listeners pick how large text is: one size for all text, and one each for menus 
 ## Rules
 
 1. **Effective size = authored size x All x the area's size.** The phone's own text size (Dynamic Type, Android font scale) applies on top, as React Native does by default. `lineHeight` scales by the same factor.
-2. **Two kinds of text.** *Content* (list and row titles, settings labels, notes, transcripts, chapter titles, show notes, search results: anything in a scrolling view that can wrap) scales fully. *Chrome* (text inside fixed-size or single-row controls) follows `chromeTextScale`: min(phone x All x area, max(`CHROME_TEXT_MAX_SCALE`, phone)), with `CHROME_TEXT_MAX_SCALE` = 1.35 (the same as `LARGE_TEXT_SCALE`). So Text Size raises chrome to 135% in total at most, and never changes what the phone's own text size gives. The app's `Text` applies it as an app factor (`chromeAppFactor`, exactly 1 at 100%) and leaves the phone's size to React Native, uncapped. One mechanism: `<Text chrome>` for one text (`chrome={cap}` for a tighter cap, such as tab labels' `tabLabelMaxScale`) and `<TextChrome>` for a subtree; `headerTitleFontSize` for navigation titles the app's `Text` does not draw (the app's part only; each bar applies the phone's size as it always did). Chrome: navigation titles (also the custom Podcasts title), tab labels, header buttons, tab badges, the player's header, context strip, tab pills, scrubber times, transport row (speed label), utility row (sleep timer, Zap), stage pills and toasts, the rows under the video, the MiniPlayerBar, pills, badges, chips, segmented controls, sheet and modal buttons, swipe actions, the Text Size stepper's value, chapter numbers and start times, and show-notes list markers.
+2. **Two kinds of text.** *Content* (list and row titles, settings labels, notes, transcripts, chapter titles, show notes, search results: anything in a scrolling view that can wrap) follows `contentTextScale`: min(phone x All x area, max(`CONTENT_MAX_SCALE`, phone)), with `CONTENT_MAX_SCALE` = 2.0, so Text Size can raise it to twice its size in total and words keep fitting a phone's width; the phone's own size applies as before. *Chrome* (text inside fixed-size or single-row controls) follows `chromeTextScale`: min(phone x All x area, max(`CHROME_TEXT_MAX_SCALE`, phone)), with `CHROME_TEXT_MAX_SCALE` = 1.35 (the same as `LARGE_TEXT_SCALE`). So Text Size raises chrome to 135% in total at most, and never changes what the phone's own text size gives. The app's `Text` applies it as an app factor (`chromeAppFactor`, exactly 1 at 100%) and leaves the phone's size to React Native, uncapped. One mechanism: `<Text chrome>` for one text (`chrome={cap}` for a tighter cap, such as tab labels' `tabLabelMaxScale`) and `<TextChrome>` for a subtree; `headerTitleFontSize` for navigation titles the app's `Text` does not draw (the app's part only; each bar applies the phone's size as it always did). Chrome: navigation titles (also the custom Podcasts title), tab labels, header buttons, tab badges, the player's header, context strip, tab pills, scrubber times, transport row (speed label), utility row (sleep timer, Zap), stage pills and toasts, the rows under the video, the MiniPlayerBar, pills, badges, chips, segmented controls, sheet and modal buttons, swipe actions, the Text Size stepper's value, chapter numbers and start times, and show-notes list markers.
 3. **At 100% nothing changes (hard rule).** With every Text Size at 100%, every screen renders exactly as before Text Size for every phone text size (0.8x to 3.1x): no cap, no `allowFontScaling`, no line limit and no layout guard is added. Every guard waits for Text Size to raise text: it reads the app's part (`chromeAppFactor` or the area factor above 1), never the combined scale. Guards that change a layout only where the old one already broke (a `minHeight` where text overflowed a fixed height, a wrap where a row ran off the screen, a scroll where a sheet ran under the status bar) are kept at 100% too.
 4. **Steps.** 80, 90, 100, 110, 120, 135, 150, 175 and 200 percent. Default 100 for all five. A saved value is snapped to the nearest step (`normalizeTextSizes`), so old installs, backups and broken values all read as valid steps.
 5. **Areas.** Text outside any area is `menus`: headers, tabs, lists, settings, sheets, player labels. A subtree marks its area with `<TextArea area="...">`.
@@ -29,6 +29,8 @@ Listeners pick how large text is: one size for all text, and one each for menus 
 | `nearestTextSizeStep`, `nextTextSizeStep`, `previousTextSizeStep`, `canIncreaseTextSize`, `canDecreaseTextSize` | `textScale.ts` | Stepper math; the ends stay put |
 | `normalizeTextSizes(raw)` | `textScale.ts` | Any saved value to valid steps (past the ends: the end steps); used on load (`database.ts`) |
 | `patchedTextSizes(incoming, current)` | `textScale.ts` | The restore rule: undefined keeps `current`, anything else is normalized. `updateGlobalSettings` uses it for every patch, cloud restores included; `normalizeBackupSettings` leaves `textSizes` out when a file has none |
+| `CONTENT_MAX_SCALE`, `contentTextScale`, `contentAppFactor`, `textSizeSummary` | `textScale.ts` | The content rule (2.0 in total, never below the phone), and the Appearance row's summary |
+| `useContentAppFactor()`, `useAreaContentAppFactor(area)`, `useChromeRaise()` | `textSizeContext.tsx` | Text Size's part of content or chrome here (1 at 100%): what layout guards read |
 | `CHROME_TEXT_MAX_SCALE`, `chromeTextScale`, `chromeAppFactor` | `textScale.ts` | The chrome rule: the whole scale, and the app's factor under React Native's phone scaling |
 | `headerTitleFontSize`, `tabLabelMaxScale` | `textScale.ts` | Navigation titles (the app's part only) and the tab labels' tighter chrome cap |
 | `UnscaledText` | `ScaledText.tsx` | React Native's own `Text`, for text sized to a box like an icon |
@@ -40,6 +42,21 @@ Listeners pick how large text is: one size for all text, and one each for menus 
 | `TextArea`, `TextChrome` | `textSizeContext.tsx` | Mark a subtree's area, or mark it chrome; neither renders a view, so layout and `onLayout` offsets are unchanged |
 | `useTextScale()`, `useAreaTextScale(area)`, `useSavedTextScale(area)`, `usePhoneFontScale()`, `useEffectiveFontScale()`, `useChromeTextScale(area)`, `useChromeAppFactor(area)`, `useHeaderTitleFontSize(base)` | `textSizeContext.tsx` | The factor here; for an area anywhere; for code above the provider (it selects the number, so other areas do not re-render the root); the phone's text size, read once at the root; the phone's size x the factor; an area's chrome scale; its app part (1 at 100%); a navigation bar title's size |
 | `Text`, `TextInput` | `ScaledText.tsx` | React Native's, with the same props and refs, plus `chrome`. At 100% content text passes its props through untouched |
+
+## The Text Size screen
+
+Settings > Appearance shows a Text Size row with a short summary (`textSizeSummary`: "100%", "All 120%", "All 120%, Notes 150%" or "Custom"). It opens `settings/text-size`: the five steppers and Reset first, their labels and values chrome, then a Preview group with one sample line per control in its own area. A stepper never moves when sizes change, because the growing samples are below it. When label and stepper do not fit one line, the stepper moves under its label.
+
+## While Text Size raises text
+
+- Settings rows move their value (and a right-hand element such as the style swatch) under the title, so the title gets the row's width.
+- Segmented controls (the episode page's and note screen's tabs) and the My Notes editor's mode switch keep each label on one line and shrink it to fit (`adjustsFontSizeToFit`, `MIN_FIT_FONT_SCALE` 0.5, iOS and Android), so a word never breaks.
+- The Downloads heading's Manage Storage button wraps under the heading.
+- None of this applies at 100%.
+
+## Sheets
+
+The speed sheet and the speed override sheet keep their tap-to-close backdrop behind the sheet, as a sibling (`StyleSheet.absoluteFill`), not around it: no touch handler wraps the sheet's scroll view, so its body scrolls on iOS and Android.
 
 ## Where each area is wired
 

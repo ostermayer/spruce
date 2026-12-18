@@ -311,6 +311,9 @@ Deferred from review round 2 of `feat/text-size` (2026-12-18), by the owner's cu
 | Astra F15 | Playlist toolbar | Edit/Done is chrome; at phone 2.1x and above it can push the other toolbar buttons, as on main. Fix: reserve the icon buttons' width. |
 | Astra F16 | Notes tree | The note count is chrome; at phone 3.1x it can squeeze the show title, as on main. Fix: a minimum share for the title. |
 | DeepSeek F3 | Device Sync | The half-width gPodder button labels are chrome; at phone 2x "Connection" can overflow its half, as on main. Fix: stack the two buttons at large sizes. |
+| Simulator 2026-12-18 (main era) | Tab bar labels | With Text Size at 100% and the phone at AXL or AX3XL, tab labels break or overflow as on main (Text Size does not touch them at 100%). Fix: the tab labels' fit rule at every size, once 100% may differ from main. |
+| Simulator 2026-12-18 (main era) | Podcasts header | With Text Size at 100% and the phone at AXL or AX3XL, the two-line custom title overflows the bar as on main. Fix: drop the refresh line by measured height. |
+| Simulator 2026-12-18 (main era) | Player | With Text Size at 100% and the phone at AX3XL, the player's bars leave the stage almost no room, as on main; the player's tab pills scroll sideways. Fix: a compact player layout at the phone's largest sizes. |
 
 ## Legacy and unreachable code
 
