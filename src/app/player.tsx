@@ -51,6 +51,9 @@ import {
 } from '../store/usePineStore';
 import { usePineTheme } from '../theme/theme';
 import { PlayerPalette, resolvePlayerPalette } from '../theme/playerPalette';
+import { isChapterImageMissing, resolveChapterImageUri } from '../engine/storage/chapterImages';
+import { useEpisodeChapters } from '../components/useEpisodeChapters';
+import { chapterPictureUrl } from '../engine/parser/chapterSource';
 import {
   resolveEpisodeArtwork,
   resolvePodcastArtwork,
@@ -122,6 +125,8 @@ import {
 } from '../engine/playback/smartSpeedPreview';
 import {
   findActiveChapterIndex,
+  isPastChapterEnd,
+  resolveChapterArtwork,
   sortChaptersByStart,
 } from '../engine/playback/chapterNavigation';
 import { resolvePlayerTapZone } from '../engine/playback/playerGestures';
@@ -2247,6 +2252,24 @@ export default function PlayerScreen() {
   const activeChapter =
     activeChapterIdx >= 0 ? sortedChapters[activeChapterIdx] : undefined;
   const activeChapterTitle = chapterTitleAtIndex(sortedChapters, activeChapterIdx);
+  // Primitive boolean selector: only changes when playback crosses the chapter's own end.
+  const livePastChapterEnd = usePineStore((s) => isPastChapterEnd(activeChapter, s.playback.positionMs));
+  const pastChapterEnd =
+    tapSeekTargetMs !== null ? isPastChapterEnd(activeChapter, tapSeekTargetMs) : livePastChapterEnd;
+  // After an explicit end the episode's artwork returns, even before the next chapter starts.
+  const pictureUrl = pastChapterEnd ? undefined : chapterPictureUrl(activeChapter, episode?.chaptersSource);
+  const chapterImage = useMemo(() => resolveChapterImageUri(pictureUrl), [pictureUrl]);
+  // Recheck the cache on a new surface or chapter, never on playback ticks.
+  const artworkSurface = !isFocused || !appActive ? null : artworkViewerVisible ? 'viewer' : viewTab;
+  const chapterImageMissing = useMemo(
+    // A new chapter object (a restored picture) is checked again, even at the same URL.
+    () => artworkSurface !== null && Boolean(activeChapter) && isChapterImageMissing(pictureUrl),
+    [activeChapter, pictureUrl, artworkSurface]
+  );
+  useEpisodeChapters(
+    episode, isFocused && appActive, viewTab === 'chapters' || artworkViewerVisible,
+    chapterImageMissing ? pictureUrl : undefined
+  );
   // YouTube's player while it plays here; otherwise the poster (or the notice) holds the stage.
   const inlineVideoId = videoStage === 'youtube_inline' ? watchVideo.inline.videoId : null;
   // The rows under the video: the chapter line and the terms link (the notice carries its own).
@@ -2580,9 +2603,10 @@ export default function PlayerScreen() {
     }
   };
 
-  const podcastArtworkUri = resolvePodcastArtwork(podcast);
-  const artworkUri =
-    activeChapter?.imageUrl || resolveEpisodeArtwork(episode, podcast);
+  const episodeArtwork = resolveEpisodeArtwork(episode, podcast);
+  const artworkUri = resolveChapterArtwork(chapterImage, episodeArtwork, chapterImageMissing);
+  // The OS may purge a file between the existence check and the native image load.
+  const fallbackArtwork = artworkUri === episodeArtwork ? resolvePodcastArtwork(podcast) : episodeArtwork;
 
   const queueIdx = queueEpisodeIds.indexOf(episode.id);
   const queueLen = queueEpisodeIds.length;
@@ -2674,7 +2698,7 @@ export default function PlayerScreen() {
         >
           <PodcastArtwork
             uri={artworkUri}
-            fallbackUri={podcastArtworkUri}
+            fallbackUri={fallbackArtwork}
             title={podcast?.title ?? episode.title}
             size={56}
             radius={6}
@@ -2852,7 +2876,7 @@ export default function PlayerScreen() {
                 ) : (
                   <VideoPosterStage
                     artworkUri={artworkUri}
-                    fallbackArtworkUri={podcastArtworkUri}
+                    fallbackArtworkUri={fallbackArtwork}
                     title={podcast?.title ?? episode.title}
                     theme={theme}
                     isImportedMedia={podcast?.isImportedMedia}
@@ -3915,7 +3939,7 @@ export default function PlayerScreen() {
         visible={artworkViewerVisible}
         onClose={() => setArtworkViewerVisible(false)}
         artworkUri={artworkUri}
-        fallbackArtworkUri={podcastArtworkUri}
+        fallbackArtworkUri={fallbackArtwork}
         title={podcast?.title ?? episode.title}
         theme={theme}
         isImportedMedia={podcast?.isImportedMedia}

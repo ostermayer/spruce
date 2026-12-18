@@ -152,7 +152,17 @@ function clampSegmentBounds(
 }
 
 /**
- * Layer 2: Detects sponsor / commercial chapters from Podlove, Podcasting 2.0, or show-notes chapters.
+ * A chapter's own end, when it has one, never reaches past the next chapter: what lies between
+ * them (an ID3 CHAP may end before the next begins) is show, not ad.
+ */
+function sponsorChapterEndSec(chapter: Chapter, nextStartSec: number | undefined): number | undefined {
+  const endMs = chapter.endMs;
+  if (typeof endMs !== 'number' || !Number.isFinite(endMs) || endMs <= chapter.startMs) return nextStartSec;
+  return nextStartSec === undefined ? endMs / 1000 : Math.min(endMs / 1000, nextStartSec);
+}
+
+/**
+ * Layer 2: Detects sponsor / commercial chapters from Podlove, Podcasting 2.0, ID3 or show-notes chapters.
  */
 export function detectSponsorChapters(
   chapters: Chapter[],
@@ -170,14 +180,11 @@ export function detectSponsorChapters(
     if (confidence === null) continue;
 
     const startSec = ch.startMs / 1000;
-    const nextStartSec =
-      i + 1 < sorted.length
-        ? sorted[i + 1].startMs / 1000
-        : durationSec > startSec
-          ? durationSec
-          : startSec + 60;
+    const nextStartSec = i + 1 < sorted.length ? sorted[i + 1].startMs / 1000 : undefined;
+    const endSec =
+      sponsorChapterEndSec(ch, nextStartSec) ?? (durationSec > startSec ? durationSec : startSec + 60);
 
-    const bounds = clampSegmentBounds(startSec, nextStartSec, durationSec);
+    const bounds = clampSegmentBounds(startSec, endSec, durationSec);
     if (!bounds) continue;
 
     const sponsor = cleanSponsorName(title);
@@ -800,6 +807,11 @@ export interface EpisodeFallbackAdInput {
   /** Server-measured length of the cut `noteAdSegments` and `transcript` came from. */
   noteDurationSec?: number | null;
   chapters?: Chapter[];
+  /**
+   * The chapters were read from other audio than what plays (a stream, another download,
+   * alternate video): their sponsor chapters offer the Skip Ad button only.
+   */
+  chaptersButtonsOnly?: boolean;
   transcript?: SmartSkipTranscriptCue[];
 }
 
@@ -861,12 +873,13 @@ export function resolveFallbackEpisodeAdSegments(
   // A file known to be another cut (a DAI variant): its sponsor chapters are buttons only (review
   // round 2, Carbon F1).
   const otherCut = isOtherCut(playingDurationSec, params.cachedDurationSec) || isOtherCut(playingDurationSec, params.noteDurationSec);
-  if (otherCut) out.manualPossible.push(...chapterButtons(params.chapters, params.chapterEndSec ?? params.clampDurationSec));
+  const chaptersManual = otherCut || params.chaptersButtonsOnly === true;
+  if (chaptersManual) out.manualPossible.push(...chapterButtons(params.chapters, params.chapterEndSec ?? params.clampDurationSec));
 
   return resolveEpisodeAdSegments({
     aiSegments: out.autoAi.length > 0 ? out.autoAi : undefined,
     possibleAiSegments: out.manualPossible.length > 0 ? out.manualPossible : undefined,
-    chapters: otherCut ? undefined : params.chapters,
+    chapters: chaptersManual ? undefined : params.chapters,
     transcript: noteMatches ? params.transcript : undefined,
     durationSec: params.clampDurationSec,
     chapterEndSec: params.chapterEndSec,

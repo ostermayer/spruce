@@ -10,6 +10,12 @@
 
 import { AppState } from 'react-native';
 import { create } from 'zustand';
+import { File, FileMode } from 'expo-file-system';
+import { cacheChapterImages, isChapterImageMissing } from '../engine/storage/chapterImages';
+import { localFileSize } from '../engine/storage/localFileSize';
+import { ChapterAudio, createChapterLoader } from '../engine/parser/embeddedChapters';
+import { chapterSkipRule, PlayingFile } from '../engine/parser/chapterSource';
+import { readLocalId3Chapters } from '../engine/parser/id3Readers';
 import {
   AUDIO_MAX_SPEED,
   CloudBackupCategory,
@@ -598,7 +604,7 @@ export interface PineStoreState {
   toggleEpisodeStarred: (episodeId: string) => Promise<void>;
   addBookmark: (episodeId: string, positionMs: number, note: string) => Promise<void>;
   deleteBookmark: (episodeId: string, bookmarkId: string) => Promise<void>;
-  loadExternalChaptersForEpisode: (episodeId: string) => Promise<void>;
+  loadChaptersForEpisode: (episodeId: string) => Promise<void>;
 
   // Downloads, Queue & Retention
   downloadEpisode: (
@@ -1127,6 +1133,10 @@ let rewoundSmartSkipRanges: SmartSkipDismissedRange[] = [];
  */
 let autoSkippedSmartSkipRanges: SmartSkipDismissedRange[] = [];
 let smartSkipCacheKey = '';
+// Different cuts can carry the same number of chapters at different times.
+let smartSkipLastChapters: Episode['chapters'] | undefined;
+/** The playing download's size, read once per download: Smart Skip runs on every status tick. */
+let playingFileSize: { key: string; size: number | undefined } | null = null;
 let smartSkipLastExactAdRef: unknown = null;
 let smartSkipLastExactPossibleAdRef: unknown = null;
 let smartSkipLastAdCacheRef: unknown = null;
@@ -3128,6 +3138,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return measuredMs > 0 ? Math.min(measuredMs, rawTargetMs) : rawTargetMs;
   };
 
+  /** The download `episode` plays from now, on its primary audio; undefined for anything else. */
+  const playingDownload = (episode: Episode, playingLocalFile: boolean): PlayingFile | undefined => {
+    const current = get().playback.currentEpisodeId === episode.id;
+    const uri = episode.localFileUri;
+    if (!playingLocalFile || !uri || (current && get().playback.usingAlternateMedia)) return;
+    const key = uri + '|' + (episode.downloadedAt ?? '');
+    const sizeBytes = () => {
+      if (playingFileSize?.key !== key) playingFileSize = { key, size: localFileSize(uri) };
+      return playingFileSize.size;
+    };
+    return { uri, downloadedAt: episode.downloadedAt, sizeBytes };
+  };
+
   /** `chapterEndMs`: the player's length or the feed's; it ends an open last sponsor chapter only. */
   const getSmartSkipSegmentsForEpisode = (
     episode: Episode,
@@ -3190,9 +3213,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const lengthMatches = [cachedDurationSec, noteDurationSec]
       .map((source) => (doesEpisodeAdDurationMatch(playingDurationSec, source) ? 1 : 0))
       .join('');
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${contentHash ?? ''}|${alignedAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    const chapterRule = chapterSkipRule(
+      episode.chapters,
+      episode.chaptersSource,
+      playingDownload(episode, playingLocalFile)
+    );
+    const skipChapters = chapterRule === 'none' ? [] : episode.chapters;
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterRule}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${contentHash ?? ''}|${alignedAdSegs?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
+      episode.chapters === smartSkipLastChapters &&
       exactAdSegs === smartSkipLastExactAdRef &&
       exactPossibleAdSegs === smartSkipLastExactPossibleAdRef &&
       alignedAdSegs === smartSkipLastAlignedAdRef &&
@@ -3228,7 +3258,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const resolved = resolveAlignedAdSegments({
         adSegments: alignedAdSegs,
         possibleAdSegments: alignedPossibleAdSegs,
-        chapters: episode.chapters,
+        chapters: skipChapters,
         durationSec: adBoundSec,
         chapterEndSec: chapterEndMs / 1000,
       });
@@ -3245,7 +3275,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         noteAdSegments: noteAdSegs,
         notePossibleAdSegments: notePossibleAdSegs,
         noteDurationSec,
-        chapters: episode.chapters,
+        chapters: skipChapters,
+        chaptersButtonsOnly: chapterRule !== 'auto',
         transcript: matchingNote?.transcript,
       });
       smartSkipCachedSegments = resolved.autoSkip;
@@ -3253,6 +3284,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
 
     smartSkipCacheKey = cacheKey;
+    smartSkipLastChapters = episode.chapters;
     smartSkipLastExactAdRef = exactAdSegs;
     smartSkipLastExactPossibleAdRef = exactPossibleAdSegs;
     smartSkipLastAlignedAdRef = alignedAdSegs;
@@ -3575,6 +3607,35 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const isActiveSourceLocal = () =>
     activeSourceLocalGen !== 0 && activeSourceLocalGen === activePlaybackGen;
 
+  /** What the player does with `episodeId`, for reading its chapters (see `ChapterAudio`). */
+  const chapterAudioFor = (episodeId: string): ChapterAudio => {
+    const { playback } = get();
+    if (playback.currentEpisodeId !== episodeId || audioController.getActiveEpisodeId() !== episodeId) {
+      return 'idle';
+    }
+    return isActiveSourceLocal() && !playback.usingAlternateMedia ? 'file' : 'other';
+  };
+
+  const loadChapters = createChapterLoader({
+    episode: (id) => get().episodes.find((e) => e.id === id),
+    audio: chapterAudioFor,
+    fileSize: localFileSize,
+    json: (url) => fetchExternalChapters(url),
+    cacheImages: cacheChapterImages,
+    missingImage: isChapterImageMissing,
+    file: (uri) => readLocalId3Chapters(uri, (path) => new File(path).open(FileMode.ReadOnly)),
+    save: async (id, chapters, source, previous) => {
+      set((s) => ({
+        episodes: s.episodes.map((e) => e.id === id ? { ...e, chapters, chaptersSource: source } : e),
+      }));
+      if (get().playback.currentEpisodeId === id) {
+        const position = getLivePlaybackPosition(get().playback).positionMs;
+        lastChapterIdxForSleep = getActiveChapterIndex(chapters, position);
+      }
+      await PineDatabase.updateEpisodeChapters(id, chapters, source, previous);
+    },
+  });
+
   /**
    * When a silent stream cache finishes while the episode is still streaming remotely,
    * seamlessly hand off playback to the local file at `targetPosMs` on the next natural
@@ -3664,6 +3725,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         'Playback',
         `Switched "${ep.title}" to local file at ${Math.round(targetPosMs / 1000)}s.`
       );
+      // The file may carry other ad breaks than the stream: read its own chapters.
+      loadChapters(ep.id).catch(() => {});
       return 'switched';
     } catch {
       pendingLocalSwitchEpisodeId = null;
@@ -5861,6 +5924,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const downloadResetIds = new Set<string>();
           /** Downloads kept although the enclosure URL changed (same media, or protected). */
           const downloadKeptIds = new Set<string>();
+          // Only chapters this feed response carries replace the live ones; an episode it omits
+          // keeps whatever was read meanwhile.
+          const feedChapterIds = new Set(
+            res.parsed.episodes.filter((e) => e.chapters.length > 0).map((e) => e.id)
+          );
 
           for (const incoming of res.parsed.episodes) {
             const existing = latestById.get(incoming.id);
@@ -5883,6 +5951,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               const merged: Episode = {
                 ...incoming,
                 ...refreshedFeedFields(existing, incoming),
+                // An empty parse lets SQLite and the live merge each keep the latest read.
+                chapters: incoming.chapters,
                 positionMs: existing.positionMs,
                 isPlayed: existing.isPlayed,
                 playedAt: existing.playedAt,
@@ -6030,6 +6100,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   : live.positionMs,
                 durationMs:
                   live.durationMs > 0 && !sourceChanged ? live.durationMs : ep.durationMs,
+                chapters: feedChapterIds.has(ep.id) ? ep.chapters : live.chapters,
+                chaptersSource: feedChapterIds.has(ep.id) ? undefined : live.chaptersSource,
                 isPlayed: live.isPlayed,
                 playedAt: live.playedAt,
                 isStarred: live.isStarred,
@@ -6985,26 +7057,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       scheduleCloudBackupSnapshot();
     },
 
-    loadExternalChaptersForEpisode: async (episodeId) => {
-      const ep = get().episodes.find((e) => e.id === episodeId);
-      if (!ep || !ep.chaptersUrl) return;
-      const fetched = await fetchExternalChapters(ep.chaptersUrl);
-      if (fetched.length === 0) return;
-
-      // Merge ONLY chapters into LATEST state (never clobber stars/bookmarks/progress!)
-      set((s) => ({
-        episodes: s.episodes.map((e) =>
-          e.id === episodeId ? { ...e, chapters: fetched } : e
-        ),
-      }));
-      if (get().playback.currentEpisodeId === episodeId) {
-        lastChapterIdxForSleep = getActiveChapterIndex(
-          fetched,
-          getLivePlaybackPosition(get().playback).positionMs
-        );
-      }
-      await PineDatabase.updateEpisodeChapters(episodeId, fetched);
-    },
+    loadChaptersForEpisode: loadChapters,
 
     downloadEpisode: async (episodeId, options = {}) => {
       const {
@@ -7399,6 +7452,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
         const latestEp = get().episodes.find((e) => e.id === episodeId);
         if (latestEp) {
+          if (latestEp.downloadStatus === 'downloaded' && latestEp.localFileUri === outcome.localFileUri) {
+            get().loadChaptersForEpisode(episodeId).catch(() => {});
+          }
           enqueueGPodderAction(podcast, latestEp, 'download');
           const dlRules = resolveEffectivePlaybackRules(
             podcast,
@@ -7875,6 +7931,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       await PineDatabase.upsertEpisode(episode);
       set((s) => ({ episodes: [episode, ...s.episodes] }));
+      get().loadChaptersForEpisode(episode.id).catch(() => {});
       syncAppIconBadge();
       recordLog('info', 'Import', `Imported local media file "${name}".`);
       return episode;
@@ -7942,6 +7999,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       await PineDatabase.upsertEpisode(episode);
       set((s) => ({ episodes: [episode, ...s.episodes] }));
+      get().loadChaptersForEpisode(episode.id).catch(() => {});
       syncAppIconBadge();
       scheduleCloudBackupSnapshot();
       recordLog('info', 'Import', `Imported media from URL "${downloaded.title}".`);
@@ -8416,6 +8474,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       rewoundSmartSkipRanges = [];
       autoSkippedSmartSkipRanges = [];
       smartSkipCacheKey = '';
+      smartSkipLastChapters = undefined;
       smartSkipLastExactAdRef = null;
       smartSkipLastExactPossibleAdRef = null;
       smartSkipLastAdCacheRef = null;
@@ -8470,14 +8529,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       scheduleSessionSave();
       // Only now, after the commit: the new current episode and its queue are in the shield.
       cleanupReplacedEpisode(replacedId, episodeId, options?.automatic === true);
+      // Every load, also one committed paused: a downloaded file's own chapters may be new.
+      loadChapters(episodeId).catch(() => {});
       if (startPaused) return;
 
       if (options?.warmVideoLookup === true && !options?.automatic) {
         scheduleVideoLookupWarm(episodeId);
-      }
-
-      if (episode.chaptersUrl && episode.chapters.length === 0) {
-        get().loadExternalChaptersForEpisode(episodeId).catch(() => {});
       }
 
       // Silent stream-caching is delayed by 45s of continuous Wi-Fi playback inside
@@ -9470,6 +9527,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         'Playback',
         `Switched "${episode.title}" stream to ${nextMediaType.toUpperCase()} at ${Math.round(startPosMs / 1000)}s.`
       );
+      // Back on the primary audio, a download that finished meanwhile now plays: read it.
+      loadChapters(episode.id).catch(() => {});
       return nextMediaType;
     },
 
