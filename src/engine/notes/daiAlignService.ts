@@ -51,6 +51,8 @@ export interface DaiAlignServiceDeps {
   releaseDecoder(): void;
   /** Stops native work a run abandoned past its deadline. */
   abandonDecode?(): void;
+  /** Optional shared lock so v1 and v2 workers never overlap native decoder calls. */
+  runExclusive?<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 export interface DaiAlignService {
@@ -134,11 +136,14 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
       if (stored.status !== 'failed') deps.apply(stored);
       return;
     }
-    try {
-      await align(file, edition, stored);
-    } finally {
-      deps.releaseDecoder();
-    }
+    const execute = async () => {
+      try {
+        await align(file, edition, stored);
+      } finally {
+        deps.releaseDecoder();
+      }
+    };
+    await (deps.runExclusive ? deps.runExclusive(execute) : execute());
   };
 
   const consider = (episodeKey: string) => {

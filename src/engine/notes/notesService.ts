@@ -139,6 +139,7 @@ import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
 import { createDaiAlignStore } from './daiAlignStore';
+import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
 import { AnyDaiAlignmentRecord, DaiShowRunSpan, withAlignedRecords } from './daiAlignmentRows';
 import type { DownloadContentHash } from '../playback/smartSkip';
 import { isArchivePlaybackEpisode } from './archivePlayback';
@@ -1571,18 +1572,34 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   /**
    * A ready note's ad times, kept for its episode with the length the server measured on its cut.
    * Its episode's lookups are no longer misses, ad-free or not: the server now has its final (with
-   * anchors for a downloaded file, review Carbon F8). Every way a note becomes ready comes here.
+   * anchors / full track for a downloaded file, review Carbon F8, Revision 2 F15). Every way a
+   * note becomes ready comes here.
    */
   const putNoteAdTimes = async (saved: EpisodeNote): Promise<void> => {
     clearAdLookupMisses(saved.episodeKey);
-    if (!saved.adSegments?.length && !saved.possibleAdSegments?.length) return;
-    await adTimes.put({
-      episodeKey: saved.episodeKey,
-      adSegments: saved.adSegments ?? [],
-      possibleAdSegments: saved.possibleAdSegments ?? [],
-      durationSec: saved.measuredDurationSec,
-      partial: false,
-    });
+    if (saved.adSegments?.length || saved.possibleAdSegments?.length) {
+      await adTimes.put({
+        episodeKey: saved.episodeKey,
+        adSegments: saved.adSegments ?? [],
+        possibleAdSegments: saved.possibleAdSegments ?? [],
+        durationSec: saved.measuredDurationSec,
+        partial: false,
+      });
+    }
+    if (!isPrivateSourceForSharing(saved)) {
+      const { episode } = findLibraryEpisodeForNote(saved);
+      if (episode && episode.downloadStatus === 'downloaded' && episode.localFileUri) {
+        const adEp = adTimesEpisodeFor(episode.id);
+        if (adEp && adEp.smartSkipMode !== 'off') {
+          void daiAlign.noteLocalFile({
+            episodeKey: saved.episodeKey,
+            episodeId: episode.id,
+            localFilePath: episode.localFileUri,
+          });
+          adTimes.service.fetchAnchorsOnce(saved.episodeKey);
+        }
+      }
+    }
   };
 
   /**
@@ -2641,6 +2658,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           audioHash: resolvedAudioHash,
           episodeKey,
           includeAnchors: hashedFile,
+          ...(hashedFile && DAI_TRACK_V2_ENABLED ? { includeTrack: true } : {}),
+          ...(hashedFile && DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {}),
         });
         const taken = await takeLookupAnswer(res, {
           episodeKey,
@@ -2740,6 +2759,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               audioHash: resolvedAudioHash,
               episodeKey,
               includeAnchors: hashedFile,
+              ...(hashedFile && DAI_TRACK_V2_ENABLED ? { includeTrack: true } : {}),
+              ...(hashedFile && DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {}),
             });
             ({ hit, adSegments } = await takeLookupAnswer(lookup, {
               episodeKey,

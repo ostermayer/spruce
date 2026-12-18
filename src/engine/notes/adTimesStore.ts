@@ -11,6 +11,7 @@ import { AdTimesMaps, AdTimesUpdate, holdsEpisodeAdTimes, holdsFinalAdTimes, pla
 import { planAdTimesAsk } from './adTimesAsk';
 import { anyAdPollAudience } from './adTimesPolling';
 import { AdTimesEpisode, AdTimesService, createAdTimesService } from './adTimesService';
+import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
 import {
   EpisodeNote,
   isValidAudioHash,
@@ -135,8 +136,15 @@ export function createAdTimesStore(
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     request: (payload) => requestAdTimestampsApi({ payload }),
     // A free job's ad times are the episode's, never an exact match: polled by the key alone,
-    // with the anchors its final carries for a downloaded file (ADR-049).
-    lookup: async (episodeKey) => ({ result: await lookupAdTimestampsApi({ episodeKey, includeAnchors: true }) }),
+    // with the anchors and full-track descriptor its final carries for a downloaded file.
+    lookup: async (episodeKey) => ({
+      result: await lookupAdTimestampsApi({
+        episodeKey,
+        includeAnchors: true,
+        ...(DAI_TRACK_V2_ENABLED ? { includeTrack: true } : {}),
+        ...(DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {}),
+      }),
+    }),
     resolve,
     holdsFinal,
     apply: (update) => {

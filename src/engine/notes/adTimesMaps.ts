@@ -6,6 +6,7 @@
  */
 
 import type { DaiAnchors } from '../playback/daiAnchors';
+import type { DaiAdLibraryDescriptor, DaiTrackDescriptor } from '../playback/daiTrackDescriptors';
 import {
   AdTimesRequestAnswer,
   AdTimestampsLookupResult,
@@ -35,6 +36,10 @@ export interface AdTimesUpdate {
   partial: boolean;
   /** The server cut's anchors, with an episode's final only (DAI alignment, ADR-049). */
   daiAnchors?: DaiAnchors;
+  /** The server cut's full-track descriptor, with an episode's final only (ADR-051). */
+  daiTrack?: DaiTrackDescriptor;
+  /** Tier B confirmed-ad library descriptor, with an episode's final only (ADR-051). */
+  adLibrary?: DaiAdLibraryDescriptor;
 }
 
 /** What to do with an update: put it in the maps, and save it on the device too. */
@@ -155,6 +160,8 @@ export function lookupUpdate(
     ...(result.durationSec !== undefined ? { durationSec: result.durationSec } : {}),
     partial,
     ...(episodeFinal && result.daiAnchors ? { daiAnchors: result.daiAnchors } : {}),
+    ...(episodeFinal && result.daiTrack ? { daiTrack: result.daiTrack } : {}),
+    ...(episodeFinal && result.adLibrary ? { adLibrary: result.adLibrary } : {}),
   };
 }
 

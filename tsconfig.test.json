@@ -188,6 +188,7 @@
     "src/engine/__tests__/daiSkipRule.test.ts",
     "src/engine/__tests__/daiSearch.test.ts",
     "src/engine/__tests__/daiTrack.test.ts",
-    "src/engine/__tests__/daiTrackFormat.test.ts"
+    "src/engine/__tests__/daiTrackFormat.test.ts",
+    "src/engine/__tests__/daiTrackService.test.ts"
   ]
 }

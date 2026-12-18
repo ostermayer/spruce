@@ -199,11 +199,13 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (answer.status === 'ready') void fetchAnchors(episodeKey);
   };
 
-  /** The episode final's anchors, from one lookup; nothing else of its answer is taken. False when it failed. */
+  /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. False when it failed. */
   const fetchAnchors = async (episodeKey: string): Promise<boolean> => {
     try {
       const reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
-      if (reading.job === 'final' && reading.update?.daiAnchors) deps.apply(reading.update);
+      if (reading.job === 'final' && (reading.update?.daiAnchors || reading.update?.daiTrack)) {
+        deps.apply(reading.update);
+      }
       return true;
     } catch {
       // The download keeps the 1.0.3 rule until its next lookup.

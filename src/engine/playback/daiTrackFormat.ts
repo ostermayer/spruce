@@ -23,14 +23,42 @@
 import { sha256BytesHex, sha256Hex } from '../notes/notesModel';
 import { DAI_ANCHOR_WORDS } from './daiAnchors';
 import { DAI_FP_FRAME_SIZE, DAI_FP_HOP_SIZE, DAI_FP_SAMPLE_RATE, DAI_FP_VERSION } from './daiFingerprint';
+import {
+  DAI_AD_LIBRARY_HEADER_BYTES,
+  DAI_AD_LIBRARY_MAX_BYTES,
+  DAI_AD_LIBRARY_MAX_SPOTS,
+  DAI_AD_LIBRARY_VERSION,
+  DAI_TRACK_HEADER_BYTES,
+  DAI_TRACK_MAX_BYTES,
+  DAI_TRACK_MAX_SAMPLES,
+  DAI_TRACK_MAX_SEC,
+  DAI_TRACK_MAX_WORDS,
+  DAI_TRACK_VERSION,
+  DaiAdLibraryDescriptor,
+  DaiTrackDescriptor,
+  expectedDaiTrackBytes,
+  parseDaiAdLibraryDescriptor,
+  parseDaiTrackDescriptor,
+} from './daiTrackDescriptors';
 import type { Span } from './daiTrackReader';
 
-export const DAI_TRACK_VERSION = 1;
-export const DAI_TRACK_HEADER_BYTES = 80;
-export const DAI_TRACK_MAX_SEC = 5 * 3600;
-export const DAI_TRACK_MAX_SAMPLES = DAI_TRACK_MAX_SEC * DAI_FP_SAMPLE_RATE;
-export const DAI_TRACK_MAX_WORDS = Math.ceil(DAI_TRACK_MAX_SEC / (DAI_FP_HOP_SIZE / DAI_FP_SAMPLE_RATE));
-export const DAI_TRACK_MAX_BYTES = 700_000;
+export {
+  DAI_AD_LIBRARY_HEADER_BYTES,
+  DAI_AD_LIBRARY_MAX_BYTES,
+  DAI_AD_LIBRARY_MAX_SPOTS,
+  DAI_AD_LIBRARY_VERSION,
+  DAI_TRACK_HEADER_BYTES,
+  DAI_TRACK_MAX_BYTES,
+  DAI_TRACK_MAX_SAMPLES,
+  DAI_TRACK_MAX_SEC,
+  DAI_TRACK_MAX_WORDS,
+  DAI_TRACK_VERSION,
+  expectedDaiTrackBytes,
+  parseDaiAdLibraryDescriptor,
+  parseDaiTrackDescriptor,
+};
+export type { DaiAdLibraryDescriptor, DaiTrackDescriptor };
+
 export const DAI_TRACK_MAX_CLOCK_GAP_MS = 1000;
 export const DAI_TRACK_FLAG_QUIET = 0x01;
 export const DAI_TRACK_FLAG_ACTIVE = 0x02;
@@ -38,14 +66,6 @@ export const DAI_TRACK_REQUIRED_FLAGS = DAI_TRACK_FLAG_QUIET | DAI_TRACK_FLAG_AC
 
 const MAGIC = [0x53, 0x50, 0x52, 0x54] as const; // "SPRT"
 const HEX64_RE = /^[0-9a-f]{64}$/;
-
-export interface DaiTrackDescriptor {
-  v: 1;
-  sha256: string;
-  words: number;
-  bytes: number;
-  timelineDigest: string;
-}
 
 export interface DecodedDaiTrack {
   v: 1;
@@ -90,31 +110,6 @@ export function canonicalTimelineDigest(input: {
     possibleAds: canonicalSpans(input.possibleAdSegments, measuredDurationMs),
   });
   return sha256Hex(payload);
-}
-
-/** Validates a lookup/stored `daiTrack` descriptor, returning null if malformed. */
-export function parseDaiTrackDescriptor(raw: unknown): DaiTrackDescriptor | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  if (r.v !== DAI_TRACK_VERSION) return null;
-  if (typeof r.sha256 !== 'string' || !HEX64_RE.test(r.sha256)) return null;
-  if (typeof r.timelineDigest !== 'string' || !HEX64_RE.test(r.timelineDigest)) return null;
-  if (typeof r.words !== 'number' || !Number.isInteger(r.words) || r.words < DAI_ANCHOR_WORDS || r.words > DAI_TRACK_MAX_WORDS) {
-    return null;
-  }
-  const expectedBytes = expectedDaiTrackBytes(r.words);
-  if (typeof r.bytes !== 'number' || r.bytes !== expectedBytes || r.bytes > DAI_TRACK_MAX_BYTES) return null;
-  return {
-    v: 1,
-    sha256: r.sha256,
-    words: r.words,
-    bytes: r.bytes,
-    timelineDigest: r.timelineDigest,
-  };
-}
-
-export function expectedDaiTrackBytes(wordCount: number): number {
-  return DAI_TRACK_HEADER_BYTES + wordCount * 2 + 2 * Math.ceil(wordCount / 8);
 }
 
 function bytesToHex(bytes: Uint8Array): string {

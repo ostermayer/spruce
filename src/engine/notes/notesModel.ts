@@ -18,6 +18,12 @@
 
 import { classifyFeedPrivacy } from '../discovery/feedPrivacy';
 import { DaiAnchors, parseDaiAnchors } from '../playback/daiAnchors';
+import {
+  DaiAdLibraryDescriptor,
+  DaiTrackDescriptor,
+  parseDaiAdLibraryDescriptor,
+  parseDaiTrackDescriptor,
+} from '../playback/daiTrackDescriptors';
 import { canonicalizeUrlWithoutQuery } from '../utils/canonicalUrl';
 import { formatTopupLimitUsd } from './topupAmount';
 import { foldCharacters } from '../search/localSearch';
@@ -480,6 +486,16 @@ export interface AdTimestampsLookupResult {
    * episode's final, never with a partial or an exact (audio-hash) match.
    */
   daiAnchors?: DaiAnchors;
+  /**
+   * Full-track fingerprint descriptor (Revision 2 / ADR-051), asked for with `includeTrack`:
+   * only with an episode's final, never with a partial or an exact (audio-hash) match.
+   */
+  daiTrack?: DaiTrackDescriptor;
+  /**
+   * Tier B confirmed-ad library bucket descriptor, asked for with `includeAdLibrary`:
+   * only with an episode's final, never with a partial or an exact (audio-hash) match.
+   */
+  adLibrary?: DaiAdLibraryDescriptor;
 }
 
 /**
@@ -4279,6 +4295,10 @@ export async function lookupAdTimestampsApi(params: {
   episodeKey?: string;
   /** Asks for the server cut's anchors with an episode's final (a downloaded file may use them). */
   includeAnchors?: boolean;
+  /** Asks for the full-track descriptor with an episode's final (downloaded public files only). */
+  includeTrack?: boolean;
+  /** Asks for the Tier B ad-library descriptor with an episode's final (downloaded public files only). */
+  includeAdLibrary?: boolean;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
 }): Promise<AdTimestampsLookupResult> {
@@ -4298,6 +4318,8 @@ export async function lookupAdTimestampsApi(params: {
         // This build keeps a free job's first minutes in memory only, so it takes them.
         ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true } : {}),
         ...(validEpisodeKey && params.includeAnchors ? { includeAnchors: true } : {}),
+        ...(validEpisodeKey && params.includeTrack ? { includeTrack: true } : {}),
+        ...(validEpisodeKey && params.includeAdLibrary ? { includeAdLibrary: true } : {}),
       }),
     },
     params.fetchImpl
@@ -4335,9 +4357,12 @@ export async function lookupAdTimestampsApi(params: {
         ? Date.parse(j.updatedAt) || undefined
         : undefined;
 
-  // Anchors belong to the episode's final alone: never to a partial or an exact match.
+  // Anchors, full-track descriptors, and ad-library descriptors belong to the episode's final
+  // alone: never to a partial or an exact (audio-hash) match.
   const isEpisodeFinal = Boolean(j.hit) && matchType === 'episodeKey' && j.partial !== true;
   const daiAnchors = params.includeAnchors && isEpisodeFinal ? parseDaiAnchors(j.daiAnchors) : null;
+  const daiTrack = params.includeTrack && isEpisodeFinal ? parseDaiTrackDescriptor(j.daiTrack) : null;
+  const adLibrary = params.includeAdLibrary && isEpisodeFinal ? parseDaiAdLibraryDescriptor(j.adLibrary) : null;
 
   return {
     hit: Boolean(j.hit),
@@ -4349,6 +4374,8 @@ export async function lookupAdTimestampsApi(params: {
     ...(j.partial === true ? { partial: true } : {}),
     ...adJobStatus(j, res.retryAfterSec),
     ...(daiAnchors ? { daiAnchors } : {}),
+    ...(daiTrack ? { daiTrack } : {}),
+    ...(adLibrary ? { adLibrary } : {}),
   };
 }
 
