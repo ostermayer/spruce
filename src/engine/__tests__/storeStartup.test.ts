@@ -2222,6 +2222,35 @@ describe('1.0.2 review round 2: an app seek that never lands never hides a liste
     }));
 });
 
+describe('embedded chapters in the playback store', () => {
+  it('passes a range through the streaming gate and persists the ATP tag just once', async () => {
+    const tag = Buffer.from(fs.readFileSync(path.join(SRC, 'engine/__tests__/fixtures/atp722-id3.base64'), 'ascii'), 'base64');
+    const ranges: string[] = [];
+    const fetch = async (_url: string, init: { headers: Record<string, string> }) => {
+      ranges.push(init.headers.Range);
+      return new Response(tag, { status: 206 });
+    };
+    const [app, downloads, storage] = loadInOrder(
+      [STORE, 'engine/downloads/downloadManager.ts', 'engine/storage/database.ts'], { 'expo/fetch': { fetch } }
+    );
+    const store = app.usePineStore as StoreLike;
+    const saves: unknown[] = [];
+    (storage.PineDatabase as ModuleExports).updateEpisodeChapters = async (_id: string, list: unknown) => { saves.push(list); };
+    const settings = { ...store.getState().settings as object, wifiOnlyStreaming: true };
+    store.setState({ episodes: [episodeFixture('atp')], settings });
+    const load = store.getState().loadChaptersForEpisode as (id: string) => Promise<void>;
+    downloads.canStreamOnCurrentNetwork = async (wifi: boolean) => ({ allowed: !wifi });
+    await load('atp');
+    assert.deepEqual(ranges, []);
+    downloads.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    await Promise.all([load('atp'), load('atp')]);
+    const [episode] = store.getState().episodes as { chapters: unknown[] }[];
+    assert.deepEqual(ranges, ['bytes=0-65535']);
+    assert.equal(episode.chapters.length, 13);
+    assert.deepEqual(saves, [episode.chapters]);
+  });
+});
+
 describe('1.0.3 review: Smart Skip trusts only the measured length of the file playing now', () => {
   const EP = 'dai-episode';
   const AD = { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.95, source: 'ai' };
@@ -2267,6 +2296,21 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
   const lookupCut = (durationSec: number) => (key: string) => ({
     adSegmentsByKey: { [key]: [AD] },
     adDurationSecByKey: { [key]: durationSec },
+  });
+
+  it('recomputes Smart Skip when downloaded chapter times move without changing the count', async () => {
+    const chapters = (startMs: number) => [
+      { id: 'id3:ad', title: 'Sponsor: Zocdoc', startMs },
+      { id: 'id3:show', title: 'Back to the show', startMs: startMs + 45_000 },
+    ];
+    const { store, tick, seeks } = await streaming(() => ({}), { chapters: chapters(120_000) });
+    tick(119_000, 3_600_000);
+    const [episode] = store.getState().episodes as object[];
+    store.setState({ episodes: [{ ...episode, chapters: chapters(180_000) }] });
+    tick(125_000, 3_600_000);
+    assert.deepEqual(seeks, []);
+    tick(185_000, 3_600_000);
+    assert.deepEqual(seeks, [225_000]);
   });
 
   it('skips a fallback ad when the measured length matches the cut its times came from', async () => {

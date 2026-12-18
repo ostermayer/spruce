@@ -2397,6 +2397,8 @@ function expoSqliteOver(sqlite: DatabaseSync): ExpoSqliteDbStub {
 interface PineDatabaseUnderTest {
   loadAll: () => Promise<{ podcasts: Podcast[]; episodes: Episode[] }>;
   upsertPodcast: (p: Podcast) => Promise<void>;
+  upsertEpisode: (episode: Episode) => Promise<void>;
+  updateEpisodeChapters: (id: string, chapters: Episode['chapters'], previous: Episode['chapters']) => Promise<void>;
   upsertEpisodesBatch: (eps: Episode[], options?: { firstStoreOf?: string }) => Promise<void>;
   upsertRefreshedEpisodesBatch: (
     eps: Episode[],
@@ -3257,6 +3259,30 @@ describe('Schema v6–v9: queue touch, peer subscribe time, content links and co
     } finally {
       sqlite.close();
     }
+  });
+
+  it('keeps embedded chapters through empty single, batch and refresh writes and prefers feed chapters', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    const embedded = [{ id: 'id3:chp0', startMs: 0, title: 'Intro' }];
+    const feed = [{ id: 'psc_0', startMs: 50, title: 'Publisher' }];
+    const ep = makeEpisode({ chapters: [] });
+    const db = openPineDatabase(sqlite);
+    const stored = async () => (await db.loadAll()).episodes[0].chapters;
+    try {
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisode(ep);
+      await db.updateEpisodeChapters(ep.id, embedded, []);
+      await db.upsertEpisode(ep);
+      assert.deepEqual(await stored(), embedded);
+      await db.upsertEpisodesBatch([ep]);
+      assert.deepEqual(await stored(), embedded);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, title: 'Edited' }]);
+      assert.deepEqual(await stored(), embedded);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, chapters: feed }]);
+      await db.updateEpisodeChapters(ep.id, embedded, []);
+      assert.deepEqual(await stored(), feed);
+    } finally { sqlite.close(); }
   });
 
   it('content links survive every episode write and a feed refresh can change them', async () => {

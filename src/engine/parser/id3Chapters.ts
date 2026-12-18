@@ -1,0 +1,221 @@
+import type { Chapter } from '../../models/types';
+
+export const ID3_HEADER_BYTES = 10;
+export const ID3_BYTE_LIMIT = 2 * 1024 * 1024;
+const MAX_CHAPTERS = 500;
+const UNKNOWN = 0xffffffff;
+const EXTENDED_HEADER = 0x40;
+const TAG_UNSYNC = 0x80;
+const FOOTER = 0x10;
+const TOP_LEVEL = 0x02;
+const FRAME_HEADER = 10;
+const EXTENDED_HEADER_MIN = 6;
+const SIZE_BYTES = 4;
+const V3_COMPRESSED_OR_ENCRYPTED = 0xc0;
+const V4_COMPRESSED_OR_ENCRYPTED = 0x0c;
+const V3_GROUPED = 0x20;
+const V4_GROUPED = 0x40;
+const V4_UNSYNC = 0x02;
+const V4_DATA_LENGTH = 0x01;
+const CHAPTER_FIELDS = 16; // Two times and two byte offsets.
+const TEXT_CHUNK = 4096;
+
+function sizeAt(bytes: Uint8Array, offset: number, synchsafe: boolean): number {
+  if (offset + SIZE_BYTES > bytes.length) return -1;
+  let size = 0;
+  for (let i = offset; i < offset + SIZE_BYTES; i++) {
+    if (synchsafe && bytes[i] >= 0x80) return -1;
+    size = size * (synchsafe ? 128 : 256) + bytes[i];
+  }
+  return size;
+}
+
+function footerSize(header: Uint8Array): number {
+  return header[3] === 4 && (header[5] & FOOTER) ? ID3_HEADER_BYTES : 0;
+}
+
+export function id3TagByteLength(header: Uint8Array): number | null {
+  if (header.length < ID3_HEADER_BYTES || header[0] !== 0x49 || header[1] !== 0x44 ||
+      header[2] !== 0x33 || (header[3] !== 3 && header[3] !== 4)) return null;
+  const size = sizeAt(header, 6, true);
+  return size < 0 ? null : ID3_HEADER_BYTES + size + footerSize(header);
+}
+
+function unsync(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(bytes.length);
+  let count = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    out[count++] = bytes[i];
+    if (bytes[i] === 0xff && bytes[i + 1] === 0) i++;
+  }
+  return out.subarray(0, count);
+}
+
+function tagFrames(tag: Uint8Array, total: number, v4: boolean): Uint8Array {
+  let body = tag.subarray(ID3_HEADER_BYTES, Math.min(total - footerSize(tag), ID3_BYTE_LIMIT));
+  // In 2.3 even frame headers and sizes may have been escaped.
+  if (!v4 && (tag[5] & TAG_UNSYNC)) body = unsync(body);
+  if (!(tag[5] & EXTENDED_HEADER)) return body;
+  const size = sizeAt(body, 0, v4);
+  // Only 2.4 includes the size field itself in the extended header size.
+  if (size < EXTENDED_HEADER_MIN) return body.subarray(0, 0);
+  return body.subarray(v4 ? size : size + SIZE_BYTES);
+}
+
+function* frames(bytes: Uint8Array, v4: boolean, allUnsynced = false) {
+  let offset = 0;
+  while (offset + FRAME_HEADER <= bytes.length && bytes[offset]) {
+    const id = latin(bytes.subarray(offset, offset + 4));
+    const length = sizeAt(bytes, offset + 4, v4);
+    const flags = bytes[offset + 9];
+    offset += FRAME_HEADER;
+    if (length < 0 || length > bytes.length - offset) break;
+    let data = bytes.subarray(offset, offset + length);
+    offset += length;
+    if (flags & (v4 ? V4_COMPRESSED_OR_ENCRYPTED : V3_COMPRESSED_OR_ENCRYPTED)) continue;
+    if (id !== 'CHAP' && id !== 'CTOC' && id !== 'TIT2' && !/^W[A-Z0-9]{3}$/.test(id)) continue;
+    if (v4 && (allUnsynced || (flags & V4_UNSYNC))) data = unsync(data);
+    if (flags & (v4 ? V4_GROUPED : V3_GROUPED)) data = data.subarray(1);
+    if (v4 && (flags & V4_DATA_LENGTH)) data = data.subarray(SIZE_BYTES);
+    yield { id, data };
+  }
+}
+
+// Only UTF-8 is needed from the native TextDecoder. Latin-1 must preserve each byte.
+function latin(bytes: Uint8Array): string {
+  let result = '';
+  for (let i = 0; i < bytes.length; i += TEXT_CHUNK) {
+    result += String.fromCharCode(...bytes.subarray(i, i + TEXT_CHUNK));
+  }
+  return result;
+}
+
+function utf16(bytes: Uint8Array, bom: boolean): string {
+  const little = bom && bytes[0] === 0xff && bytes[1] === 0xfe;
+  const skip = little || (bytes[0] === 0xfe && bytes[1] === 0xff);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  let result = '';
+  for (let i = skip ? 2 : 0; i + 1 < bytes.length; i += 2) {
+    result += String.fromCharCode(view.getUint16(i, little));
+  }
+  return result;
+}
+
+function title(data: Uint8Array): string {
+  const bytes = data.subarray(1);
+  let text = '';
+  switch (data[0]) {
+    case 0: text = latin(bytes); break;
+    case 1: text = utf16(bytes, true); break;
+    case 2: text = utf16(bytes, false); break;
+    case 3: text = new TextDecoder().decode(bytes); break;
+  }
+  return text.replace(/\0/g, '').trim();
+}
+
+function link(id: string, data: Uint8Array): string | undefined {
+  // WXXX encodes its description like TIT2, but its URL is always Latin-1.
+  if (id === 'WXXX') {
+    const step = data[0] === 1 || data[0] === 2 ? 2 : 1;
+    let i = 1;
+    while (i < data.length && (data[i] || (step === 2 && data[i + 1]))) i += step;
+    data = data.subarray(i + step);
+  }
+  const end = data.indexOf(0);
+  const url = latin(end < 0 ? data : data.subarray(0, end)).trim();
+  if (!/^https?:\/\//i.test(url)) return;
+  try {
+    if (new URL(url).hostname) return url;
+  } catch { /* A malformed link should not hide the chapter. */ }
+}
+
+function chapter(key: string, bytes: Uint8Array, v4: boolean): Chapter {
+  const startMs = sizeAt(bytes, 0, false);
+  const end = sizeAt(bytes, 4, false);
+  const item: Chapter = { id: 'id3:' + key, startMs, title: '' };
+  if (end !== UNKNOWN && end > startMs) item.endMs = end;
+  for (const { id, data } of frames(bytes.subarray(CHAPTER_FIELDS), v4)) {
+    if (id === 'TIT2' && !item.title) item.title = title(data);
+    if (id.startsWith('W') && !item.href) item.href = link(id, data);
+  }
+  return item;
+}
+
+function children(bytes: Uint8Array): string[] | undefined {
+  if (bytes.length < 2) return;
+  const ids: string[] = [];
+  let pos = 2;
+  for (let i = 0; i < bytes[1]; i++) {
+    const end = bytes.indexOf(0, pos);
+    if (end < 0) return;
+    ids.push(latin(bytes.subarray(pos, end)));
+    pos = end + 1;
+  }
+  return ids;
+}
+
+// A table may follow its chapters. Keep slices until its membership is known.
+function indexFrames(body: Uint8Array, v4: boolean, allUnsynced: boolean) {
+  const items = new Map<string, Uint8Array>();
+  const tables = new Map<string, string[]>();
+  let root: string | undefined;
+  for (const { id, data } of frames(body, v4, allUnsynced)) {
+    if (id !== 'CHAP' && id !== 'CTOC') continue;
+    const end = data.indexOf(0);
+    if (end <= 0) continue;
+    const key = latin(data.subarray(0, end));
+    const rest = data.subarray(end + 1);
+    if (id === 'CHAP') {
+      if (!items.has(key) && rest.length >= CHAPTER_FIELDS && sizeAt(rest, 0, false) !== UNKNOWN) {
+        items.set(key, rest);
+      }
+    } else {
+      const ids = children(rest);
+      if (!ids || tables.has(key)) continue;
+      tables.set(key, ids);
+      if (rest[0] & TOP_LEVEL) root ??= key;
+    }
+  }
+  return { items, tables, root };
+}
+
+function orderedIds({ items, tables, root }: ReturnType<typeof indexFrames>): Iterable<string> {
+  if (!root) return items.keys();
+  // Flatten nested tables without recursion, even if two refer to each other.
+  const stack = [root];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const ids = tables.get(id);
+    if (ids) stack.push(...ids.slice().reverse());
+    else if (items.has(id)) result.push(id);
+  }
+  return result;
+}
+
+export function parseId3Chapters(tag: Uint8Array): Chapter[] {
+  try {
+    const total = id3TagByteLength(tag);
+    if (!total) return [];
+    const v4 = tag[3] === 4;
+    const index = indexFrames(tagFrames(tag, total, v4), v4, Boolean(tag[5] & TAG_UNSYNC));
+    const ids = Array.from(orderedIds(index));
+    // A stable sort keeps table order at equal timestamps.
+    const start = (id: string) => sizeAt(index.items.get(id)!, 0, false);
+    ids.sort((a, b) => start(a) - start(b));
+    const chapters: Chapter[] = [];
+    for (const id of ids.slice(0, MAX_CHAPTERS)) {
+      const item = chapter(id, index.items.get(id)!, v4);
+      if (!item.title) item.title = 'Chapter ' + (chapters.length + 1);
+      const previous = chapters[chapters.length - 1];
+      if (previous && previous.endMs === undefined) previous.endMs = item.startMs;
+      chapters.push(item);
+    }
+    return chapters;
+  } catch {
+    return [];
+  }
+}

@@ -29,6 +29,14 @@ Video alternates (`podcast:alternateEnclosure`, `media:content`) rank by the rea
 
 Supported tags: RSS 2.0, Atom 1.0, `itunes:*`, Podcasting 2.0 (`podcast:chapters`, `podcast:transcript`, `podcast:funding`, `podcast:alternateEnclosure`, `podcast:value` through `parseValueBlockFromNode`), Podlove `psc:chapters`, and `media:content` / `media:group` / `media:thumbnail` for video feeds.
 
+### Chapters in the audio file
+
+`embeddedChapters.ts` tries each source once per episode per session, including empty results and failures. It serializes requests for an episode and checks the live source before saving. Inline chapters and show-notes timestamps take precedence. The feed's `podcast:chapters` JSON gets the next chance. With no answer, Spruce checks the downloaded or imported file, or the HTTP(S) audio enclosure under the streaming network policy.
+
+`id3Readers.ts` reads the ten-byte header first on disk. For a stream, it requests the first 64 KiB and, after a partial response, at most one more range for the rest of the tag. Both requests share ten seconds. Even when the server ignores Range, the reader cancels the stream after the required bytes. Both readers cap the tag at 2 MiB.
+
+`id3Chapters.ts` reads complete ID3v2.3 and v2.4 CHAP frames. A top-level CTOC selects the members and breaks ties when sorting by start time. Spruce keeps up to 500 entries with `id3:` IDs, titles, times and HTTP(S) links. Empty feed refreshes preserve the chapter list.
+
 ### `opml.ts`
 
 `parseOpml(xml)` returns `OpmlFeedEntry[]`. It walks the tree iteratively, with `MAX_OPML_DEPTH = 32` and `MAX_OPML_ENTRIES = 2000`. `exportOpml(podcasts)` writes OPML and strips embedded credentials from URLs.

@@ -40,6 +40,7 @@ import {
   selectPodcastsById,
   usePineStore,
 } from '../store/usePineStore';
+import { useEpisodeChapters } from '../components/useEpisodeChapters';
 import { getAccentTintOption, usePineTheme } from '../theme/theme';
 import {
   resolveEpisodeArtwork,
@@ -1846,6 +1847,7 @@ export default function PlayerScreen() {
     currentTabChoice?.tab ?? currentTabChoice?.frozenDefault ?? defaultPlayerTab(tabFacts),
     tabFacts
   );
+  useEpisodeChapters(episode, isFocused && appActive, viewTab === 'chapters');
   useEffect(() => {
     tabFactsRef.current = tabFacts;
   });

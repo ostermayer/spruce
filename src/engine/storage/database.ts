@@ -1257,7 +1257,7 @@ export const PineDatabase = {
           downloaded_at = excluded.downloaded_at,
           download_error = excluded.download_error,
           chapters_url = excluded.chapters_url,
-          chapters_json = excluded.chapters_json,
+          chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
           transcript_url = excluded.transcript_url,
           transcript_type = excluded.transcript_type,
           value_json = excluded.value_json,
@@ -1542,7 +1542,7 @@ export const PineDatabase = {
               downloaded_at = excluded.downloaded_at,
               download_error = excluded.download_error,
               chapters_url = excluded.chapters_url,
-              chapters_json = excluded.chapters_json,
+              chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
               transcript_url = excluded.transcript_url,
               transcript_type = excluded.transcript_type,
               value_json = excluded.value_json,
@@ -1666,12 +1666,13 @@ export const PineDatabase = {
     });
   },
 
-  async updateEpisodeChapters(episodeId: string, chapters: Chapter[]): Promise<void> {
+  async updateEpisodeChapters(episodeId: string, chapters: Chapter[], previous: Chapter[]): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
       await db.runAsync(
-        'UPDATE episodes SET chapters_json = ? WHERE id = ?',
-        [JSON.stringify(chapters), episodeId]
+        // A refresh can commit publisher chapters before its in-memory merge.
+        'UPDATE episodes SET chapters_json = ? WHERE id = ? AND chapters_json = ?',
+        [JSON.stringify(chapters), episodeId, JSON.stringify(previous)]
       );
     });
   },
