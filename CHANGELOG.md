@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Chapter marks on the progress bar**: a thin line marks where each chapter starts, and dragging the scrubber shows the chapter title.
+- **Version in Settings**: the bottom of Settings shows which version and build of Spruce is installed. You can copy it for a bug report.
 - **New-episode alerts on Android when Spruce is closed**: Android's scheduled check now runs even after Android has closed Spruce. It looks for new episodes of the shows you get alerts for and tells you, once per episode. Downloads and ad finding start when you open Spruce.
 
 ### Changed

@@ -9,7 +9,6 @@ import {
   View,
 } from 'react-native';
 import { router } from 'expo-router';
-import Constants from 'expo-constants';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
@@ -20,11 +19,11 @@ import {
   isPodcastExcludedFromNotes,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
+import { APP_VERSION_LABEL } from '../../engine/utils/installedAppVersion';
 import { formatFileSize } from '../../engine/utils/formatters';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 
 const SHORTCUTS_TITLE = Platform.OS === 'ios' ? 'Siri Shortcuts' : 'Shortcuts';
-const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
 
 /**
  * Exact Downcast `More` Tab (Screenshot 9):
@@ -281,7 +280,7 @@ export default function MoreTabScreen() {
         </View>
 
         <Text style={[styles.versionText, { color: theme.colors.textTertiary }]}>
-          Spruce v{APP_VERSION} • Free &amp; Open-Source
+          Spruce v{APP_VERSION_LABEL} • Free &amp; Open-Source
         </Text>
       </View>
     </ScrollView>

@@ -125,6 +125,7 @@ import {
   horizontalSafePadding,
   READABLE_COLUMN,
   READABLE_CONTENT_MAX_WIDTH,
+  settingsBottomPadding,
 } from '../../components/layoutMath';
 import {
   clampSwipeTranslation,
@@ -1636,6 +1637,20 @@ describe('Y11 player poster fits the video stage', () => {
       assert.deepEqual(posterFrameSize(frame), expected?.fits ? expected : null);
     });
   }
+});
+
+describe('Settings footer', () => {
+  it('clears the home indicator, navigation buttons or taskbar when the player is absent', () => {
+    assert.equal(settingsBottomPadding(0, false), 48);
+    assert.equal(settingsBottomPadding(34, false), 82);
+    assert.equal(settingsBottomPadding(48, false), 96);
+    assert.equal(settingsBottomPadding(80, false), 128);
+  });
+
+  it('leaves the bottom inset to the mini player when it is shown', () => {
+    assert.equal(settingsBottomPadding(34, true), 48);
+    assert.equal(settingsBottomPadding(80, true), 48);
+  });
 });
 
 // iPhone Duo: the window resizes between an outer display with a side camera and a near-square

@@ -44,6 +44,13 @@ export function horizontalSafePadding(
   };
 }
 
+const SETTINGS_FOOTER_GAP = 48;
+
+/** The detail mini player covers the bottom inset itself when visible. */
+export function settingsBottomPadding(bottomInset: number, miniPlayerShown: boolean): number {
+  return SETTINGS_FOOTER_GAP + (miniPlayerShown ? 0 : Math.max(0, bottomInset));
+}
+
 // Space between the status bar and a full-screen modal's own top bar.
 const BELOW_STATUS_BAR_GAP = 4;
 // With the status bar in a vertical bar (iPhone Duo) the top inset is 0, while UIKit still keeps
