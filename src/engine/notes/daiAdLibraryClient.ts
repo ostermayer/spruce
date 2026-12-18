@@ -20,6 +20,7 @@ import {
 import {
   BinaryFetchLike,
   classifyBinaryErrorResponse,
+  discardUnusedBody,
   readBoundedBinaryBody,
 } from './daiTrackClient';
 import { getNotesApiUrl } from './notesModel';
@@ -81,10 +82,15 @@ export async function fetchDaiAdLibraryBlob(params: {
       redirect: 'error',
       ...(controller ? { signal: controller.signal } : {}),
     });
-    if (params.shouldStop?.()) return { status: 'cancelled' };
+    if (params.shouldStop?.()) {
+      await discardUnusedBody(res, controller);
+      return { status: 'cancelled' };
+    }
 
     if (!res.ok) {
-      return classifyBinaryErrorResponse(res, 'DAI_AD_LIBRARY_DISABLED', controller);
+      // Await inside `try` so the abort timeout stays armed while reading a 503 JSON error body (Round 2, Astra F15).
+      const classified = await classifyBinaryErrorResponse(res, 'DAI_AD_LIBRARY_DISABLED', controller, params.shouldStop);
+      return timedOut && classified.status === 'cancelled' ? { status: 'retryable', httpStatus: res.status } : classified;
     }
 
     const body = await readBoundedBinaryBody({

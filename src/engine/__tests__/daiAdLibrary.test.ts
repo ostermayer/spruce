@@ -357,19 +357,61 @@ describe('daiAdLibraryClient & Tier B off switch', () => {
     const busy503 = await fetchDaiAdLibraryBlob({ descriptor, fetchImpl: fetchFor(503, new Uint8Array(0)) });
     assert.equal(busy503.status, 'retryable');
 
-    const disabled503 = await fetchDaiAdLibraryBlob({
+    for (const payload of [{ error: 'DAI_AD_LIBRARY_DISABLED' }, { code: 'DAI_AD_LIBRARY_DISABLED' }]) {
+      const disabled503 = await fetchDaiAdLibraryBlob({
+        descriptor,
+        fetchImpl: async () => ({
+          ok: false,
+          status: 503,
+          headers: { get: (n) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+          arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(payload)).buffer,
+        }),
+      });
+      assert.equal(disabled503.status, 'unavailable', JSON.stringify(payload));
+    }
+
+    // Round 2 Astra F15: stalled 503 JSON body honors timeoutMs.
+    let stalledAborted = false;
+    const stalled503 = await fetchDaiAdLibraryBlob({
       descriptor,
-      fetchImpl: async () => ({
+      timeoutMs: 30,
+      fetchImpl: async (_url, init) => ({
         ok: false,
         status: 503,
         headers: { get: (n) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
-        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ code: 'DAI_AD_LIBRARY_DISABLED' })).buffer,
+        arrayBuffer: () =>
+          new Promise<ArrayBuffer>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              stalledAborted = true;
+              reject(new Error('aborted'));
+            });
+          }),
       }),
     });
-    assert.equal(disabled503.status, 'unavailable');
+    assert.equal(stalledAborted, true);
+    assert.equal(stalled503.status, 'retryable');
 
-    const notFound = await fetchDaiAdLibraryBlob({ descriptor, fetchImpl: fetchFor(404, new Uint8Array(0)) });
+    // Round 2 Astra F16: unused 404 body cancelled cleanly.
+    let notFoundCancelled = false;
+    const notFound = await fetchDaiAdLibraryBlob({
+      descriptor,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 404,
+        headers: { get: () => null },
+        body: {
+          cancel: async () => {
+            notFoundCancelled = true;
+          },
+          getReader: () => {
+            throw new Error('must not read 404 body');
+          },
+        },
+        arrayBuffer: async () => new ArrayBuffer(0),
+      }),
+    });
     assert.equal(notFound.status, 'unavailable');
+    assert.equal(notFoundCancelled, true);
 
     // Round 1 Astra F14 / DeepSeek F2: streaming oversized chunked response aborts without calling arrayBuffer.
     let chunksRead = 0;

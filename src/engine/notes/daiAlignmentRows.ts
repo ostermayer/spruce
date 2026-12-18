@@ -123,7 +123,12 @@ const UPSERT_TRACK_SQL = `INSERT INTO dai_track_alignments (${TRACK_COLUMNS}) VA
     ad_library_sha256 = excluded.ad_library_sha256, version = excluded.version, tier = excluded.tier,
     status = excluded.status, reason = excluded.reason, coverage = excluded.coverage,
     ad_segments_json = excluded.ad_segments_json, possible_ad_segments_json = excluded.possible_ad_segments_json,
-    show_runs_json = excluded.show_runs_json, attempts = excluded.attempts, updated_at = excluded.updated_at`;
+    show_runs_json = excluded.show_runs_json, attempts = excluded.attempts, updated_at = excluded.updated_at
+  WHERE NOT (
+    excluded.status = 'failed' AND
+    dai_track_alignments.version = excluded.version AND
+    dai_track_alignments.status IN ('aligned', 'divergent')
+  )`;
 
 const PRUNE_TRACK_SQL = `DELETE FROM dai_track_alignments WHERE rowid IN
   (SELECT rowid FROM dai_track_alignments ORDER BY updated_at DESC LIMIT -1 OFFSET ?)`;
@@ -312,7 +317,9 @@ export async function selectAllSettledDaiRows(
   const tierBEnabled = policy.tierBEnabled ?? DAI_TIER_B_ENABLED;
   const v1 = await selectSettledDaiRows(db);
   if (!v2Enabled) return v1;
-  const v2 = await selectSettledDaiTrackRows(db).catch(() => [] as DaiTrackAlignmentRecord[]);
+  // Let SQLite read failures propagate so startup does not mistake a failed v2 query for an empty
+  // table and authorize unsafe cold-start fallback auto-skips (Round 2, Astra F7).
+  const v2 = await selectSettledDaiTrackRows(db);
   const allowedV2 = tierBEnabled ? v2 : v2.filter((r) => !isTierBRecord(r));
   return [...v1, ...allowedV2];
 }

@@ -3179,11 +3179,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const alignedAdSegs = alignedKey ? notesState.alignedAdSegmentsByFile[alignedKey] : undefined;
     const alignedPossibleAdSegs = alignedAdSegs ? notesState.alignedPossibleAdSegmentsByFile[alignedKey!] : undefined;
     const alignedShowRuns = alignedAdSegs ? notesState.alignedShowRunsByFile[alignedKey!] : undefined;
+    if (playingLocalFile && !notesState.daiAlignmentsLoaded) {
+      void notesState.retryLoadDaiAlignments();
+    }
     const isDivergentFile = isPlayingDownloadDivergent({
       episodeKey: epKey,
       contentHash,
       playingLocalFile,
       divergentFiles: notesState.divergentFiles,
+      alignedAdSegmentsByFile: notesState.alignedAdSegmentsByFile,
+      alignedVersionByFile: notesState.alignedVersionByFile,
+      alignmentsLoaded: notesState.daiAlignmentsLoaded,
     });
     // Exact (audio-hash) segments fit only the downloaded file; a stream can carry other ads.
     const resolvedAudioHash = resolveExactAudioHash({
@@ -3228,7 +3234,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       playingDownload(episode, playingLocalFile)
     );
     const skipChapters = chapterRule === 'none' ? [] : episode.chapters;
-    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterRule}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${contentHash ?? ''}|${isDivergentFile ? 1 : 0}|${alignedAdSegs?.length ?? -1}|${alignedShowRuns?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
+    const cacheKey = `${episode.id}|${episode.chapters.length}|${chapterRule}|${chapterEndSec}|${measuredDurationMs}|${lengthMatches}|${resolvedAudioHash ?? ''}|${hasExactAudioMatch ? 1 : 0}|${exactAdSegs?.length ?? -1}|${exactPossibleAdSegs?.length ?? -1}|${contentHash ?? ''}|${notesState.daiAlignmentsLoaded ? 1 : 0}|${isDivergentFile ? 1 : 0}|${alignedAdSegs?.length ?? -1}|${alignedShowRuns?.length ?? -1}|${cachedAdSegs?.length ?? 0}|${cachedPossibleAdSegs?.length ?? 0}|${noteAdSegs?.length ?? 0}|${notePossibleAdSegs?.length ?? 0}|${matchingNote?.updatedAt ?? 0}|${matchingNote?.transcript?.length ?? 0}`;
     if (
       cacheKey === smartSkipCacheKey &&
       episode.chapters === smartSkipLastChapters &&

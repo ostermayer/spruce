@@ -271,19 +271,22 @@ describe('DAI full-track: daiTrackClient binary fetch, integrity & cache', () =>
       assert.equal(unavail.status, 'unavailable', `HTTP ${status}`);
     }
 
-    // Explicit 503 DAI_TRACK_DISABLED JSON -> terminal unavailable; busy/transient 503 -> retryable with Retry-After (Astra F11 / GLM F2 / DeepSeek F3).
-    const disabled503 = await fetchDaiTrackBlob({
-      episodeKey: EP_KEY,
-      descriptor: encodedServer.descriptor,
-      expectedTimelineDigest: encodedServer.descriptor.timelineDigest,
-      fetchImpl: async () => ({
-        ok: false,
-        status: 503,
-        headers: { get: (n) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
-        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ code: 'DAI_TRACK_DISABLED' })).buffer,
-      }),
-    });
-    assert.equal(disabled503.status, 'unavailable');
+    // Explicit 503 DAI_TRACK_DISABLED JSON (server's exact `error` field AND legacy `code` alias) -> terminal unavailable;
+    // busy/transient 503 -> retryable with Retry-After (Round 2: Astra F17 / Neon F3 / Carbon F4 / GLM F3 / DeepSeek F1).
+    for (const payload of [{ error: 'DAI_TRACK_DISABLED' }, { code: 'DAI_TRACK_DISABLED' }]) {
+      const disabled503 = await fetchDaiTrackBlob({
+        episodeKey: EP_KEY,
+        descriptor: encodedServer.descriptor,
+        expectedTimelineDigest: encodedServer.descriptor.timelineDigest,
+        fetchImpl: async () => ({
+          ok: false,
+          status: 503,
+          headers: { get: (n) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+          arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(payload)).buffer,
+        }),
+      });
+      assert.equal(disabled503.status, 'unavailable', JSON.stringify(payload));
+    }
 
     const busy503 = await fetchDaiTrackBlob({
       episodeKey: EP_KEY,
@@ -299,7 +302,7 @@ describe('DAI full-track: daiTrackClient binary fetch, integrity & cache', () =>
             return null;
           },
         },
-        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ code: 'DAI_TRACK_BUSY' })).buffer,
+        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ error: 'DAI_TRACK_BUSY' })).buffer,
       }),
     });
     assert.equal(busy503.status, 'retryable');
@@ -356,6 +359,58 @@ describe('DAI full-track: daiTrackClient binary fetch, integrity & cache', () =>
     assert.equal(chunksRead, 2, 'must stop immediately on the chunk that overflows descriptor.bytes');
     assert.equal(cancelled, true);
     assert.equal(signalAborted, true);
+  });
+
+  it('Round 2 Astra F15 & F16: stalled 503 JSON body honors fetch timeout and early non-2xx responses discard unused bodies', async () => {
+    // Astra F15: 503 response with hanging JSON body must abort cleanly on timeoutMs instead of stalling forever.
+    let aborted503 = false;
+    const stalled503 = await fetchDaiTrackBlob({
+      episodeKey: EP_KEY,
+      descriptor: encodedServer.descriptor,
+      expectedTimelineDigest: encodedServer.descriptor.timelineDigest,
+      timeoutMs: 30,
+      fetchImpl: async (_url, init) => ({
+        ok: false,
+        status: 503,
+        headers: { get: (n) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        arrayBuffer: () =>
+          new Promise<ArrayBuffer>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              aborted503 = true;
+              reject(new Error('aborted'));
+            });
+          }),
+      }),
+    });
+    assert.equal(aborted503, true, 'abort timer must stay armed while reading 503 JSON body');
+    assert.equal(stalled503.status, 'retryable');
+
+    // Astra F16: unused 429 response body is explicitly cancelled/discarded.
+    let bodyCancelled = false;
+    const rateLimited = await fetchDaiTrackBlob({
+      episodeKey: EP_KEY,
+      descriptor: encodedServer.descriptor,
+      expectedTimelineDigest: encodedServer.descriptor.timelineDigest,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 429,
+        headers: { get: (n) => (n.toLowerCase() === 'retry-after' ? '3' : null) },
+        body: {
+          cancel: async () => {
+            bodyCancelled = true;
+          },
+          getReader: () => {
+            throw new Error('must not read unused 429 body');
+          },
+        },
+        arrayBuffer: async () => {
+          throw new Error('must not buffer unused 429 body');
+        },
+      }),
+    });
+    assert.equal(rateLimited.status, 'retryable');
+    assert.equal(rateLimited.retryAfterSec, 3);
+    assert.equal(bodyCancelled, true, 'unused 429 body must be cancelled');
   });
 
   it('reads verified cache offline, purges corrupt cache, and defers network fetch when blocked', async () => {
@@ -943,5 +998,96 @@ describe('DAI full-track: daiTrackService worker', () => {
     assert.equal(def.fetchCalls, 1, 'upgrades to Tier B from retained track cache without re-downloading');
     assert.equal(def.saved[def.saved.length - 1].tier, 'B');
     assert.equal(def.deletedTracks.length, 1);
+  });
+
+  it('Round 2 Astra F8: SQLite deps.load() failure propagates into v1 fallback without fabricating stored=null or saving failed', async () => {
+    const h = makeTrackHarness();
+    h.deps.load = async () => {
+      throw new Error('sqlite I/O error');
+    };
+    const service = createDaiTrackService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.fetchCalls, 0, 'must not fetch when SQLite load failed');
+    assert.equal(h.decodeCalls, 0, 'must not decode when SQLite load failed');
+    assert.equal(h.saved.length, 0, 'must never write a row after load failure');
+    assert.deepEqual(h.fallbacks, [EP_KEY], 'must fall back to v1 on load error');
+  });
+
+  it('Round 2 Astra F9: edition arriving during async deps.save() drops stale apply and runs newer edition', async () => {
+    const serverCut2 = buildCut(blocks, [{ adSec: 15 }, { block: 0 }, { block: 1 }], rng(99));
+    const encoded2 = makeEncodedTrack(serverCut2, [{ startSec: 0, endSec: 15 }]);
+    const h = makeTrackHarness();
+    const origLoad = h.deps.loadTrack;
+    const origSave = h.deps.save;
+    let serviceRef: ReturnType<typeof createDaiTrackService> | null = null;
+    let firstSave = true;
+
+    h.deps.loadTrack = async (params) =>
+      params.descriptor.sha256 === encoded2.descriptor.sha256
+        ? loadOrFetchDaiTrack({ ...params, fetchImpl: binaryFetchFor(200, encoded2.bytes) })
+        : origLoad(params);
+
+    h.deps.save = async (rec) => {
+      await origSave(rec);
+      if (firstSave) {
+        firstSave = false;
+        // Newer edition arrives while job 1 is suspended inside save()!
+        serviceRef?.noteEdition(
+          makeEdition({
+            daiTrack: encoded2.descriptor,
+            serverAds: { adSegments: [{ startSec: 0, endSec: 15, confidence: 0.95, source: 'ai' }], possibleAdSegments: [] },
+            serverDurationSec: encoded2.durationSec,
+          })
+        );
+      }
+    };
+
+    const service = createDaiTrackService(h.deps);
+    serviceRef = service;
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+
+    assert.equal(h.applied.length, 1, 'obsolete edition 1 must NOT be applied after save');
+    assert.equal(h.applied[0].trackSha256, encoded2.descriptor.sha256, 'only newer edition 2 is applied');
+  });
+
+  it('Round 2 Astra F18: failed Tier A re-run over a preserved disabled Tier B disk row keeps disk row AND falls back to v1', async () => {
+    const stored = new Map<string, DaiTrackAlignmentRecord>();
+    const prevTierB: DaiTrackAlignmentRecord = {
+      episodeKey: EP_KEY,
+      contentHash: HASH,
+      trackSha256: '1'.repeat(64),
+      timelineDigest: '2'.repeat(64),
+      adLibrarySha256: AD_LIB_SHA,
+      version: DAI_TRACK_ALIGN_VERSION,
+      tier: 'B',
+      status: 'aligned',
+      coverage: 0.95,
+      adSegments: [{ startSec: 100, endSec: 145, confidence: 0.95, source: 'ai' }],
+      possibleAdSegments: [],
+      showRuns: [],
+      attempts: 1,
+      updatedAt: 1_700_000_000_000,
+    };
+    stored.set(`${EP_KEY}|${HASH}`, prevTierB);
+
+    const h = makeTrackHarness(listenerCut, stored);
+    h.deps.tierBEnabled = () => false;
+    // Force Tier A re-run to fail on slow codec budget.
+    h.state.decodeClockStepMs = 300;
+    h.deps.maxDecodeMsPerAudioSec = 18;
+    h.deps.minRateSampleSec = 16;
+
+    const service = createDaiTrackService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+
+    assert.equal(stored.get(`${EP_KEY}|${HASH}`)?.tier, 'B', 'disabled Tier B disk row preserved');
+    assert.equal(h.applied.length, 0, 'disabled Tier B row must NOT be applied');
+    assert.deepEqual(h.fallbacks, [EP_KEY], 'must trigger v1 fallback instead of leaving zero alignment');
   });
 });

@@ -590,4 +590,70 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
       false
     );
   });
+
+  it('Round 2 Astra F4 / F6 / F7 / Carbon F1: aligned mergeGapSec=0, pending-hash aligned protection, and cold-start hydration fail-closed', () => {
+    // Astra F4: resolveAlignedAdSegments never merges adjacent segments separated by a 0.8 s gap even without verifiedShowRuns.
+    const unmerged = resolveAlignedAdSegments({
+      adSegments: [
+        { startSec: 100, endSec: 130, confidence: 0.95, source: 'ai' },
+        { startSec: 130.8, endSec: 160, confidence: 0.95, source: 'ai' },
+      ],
+      durationSec: 500,
+    });
+    assert.deepEqual(
+      unmerged.autoSkip.map((s) => [s.startSec, s.endSec]),
+      [
+        [100, 130],
+        [130.8, 160],
+      ]
+    );
+
+    // Astra F6 / Carbon F1: pending contentHash with an ALIGNED row for this episode fails closed (blocks fallback & sampled-hash auto-skip).
+    const alignedKey = `${SAMPLE_EPISODE_KEY}|${'3'.repeat(64)}`;
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignedAdSegmentsByFile: { [alignedKey]: [] },
+        alignmentsLoaded: true,
+      }),
+      true
+    );
+    // Once contentHash resolves to another file (no divergent row), it is no longer blocked.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '4'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignedAdSegmentsByFile: { [alignedKey]: [] },
+        alignmentsLoaded: true,
+      }),
+      false
+    );
+
+    // Astra F7: before v2 alignments hydrate (`alignmentsLoaded: false`), local downloads fail closed while streams stay unaffected.
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: '4'.repeat(64),
+        playingLocalFile: true,
+        divergentFiles: {},
+        alignmentsLoaded: false,
+      }),
+      true
+    );
+    assert.equal(
+      isPlayingDownloadDivergent({
+        episodeKey: SAMPLE_EPISODE_KEY,
+        contentHash: undefined,
+        playingLocalFile: false,
+        divergentFiles: {},
+        alignmentsLoaded: false,
+      }),
+      false
+    );
+  });
 });

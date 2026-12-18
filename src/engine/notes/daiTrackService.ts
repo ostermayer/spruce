@@ -316,7 +316,15 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     if (activeIdentityByFile.get(fileKey) === targetIdentity) return;
     if (failedSessionById.get(fullTargetKey)?.permanent) return;
 
-    const stored = await deps.load(episodeKey, file.contentHash).catch(() => null);
+    // Distinguish transient SQLite read errors from missing rows so a read failure can never
+    // bypass settled-row preservation (Round 2, Astra F8).
+    let stored: DaiTrackAlignmentRecord | null;
+    try {
+      stored = await deps.load(episodeKey, file.contentHash);
+    } catch {
+      deps.onFallbackToV1?.(episodeKey);
+      return;
+    }
     if (stored && isTrackSettled(stored, edition, expectedAdLibSha)) {
       activeIdentityByFile.set(fileKey, targetIdentity);
       if (stored.status !== 'failed') deps.apply(stored);
@@ -531,16 +539,22 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     const currentHash = await deps.contentHash(file.fileUri).catch(() => null);
     if (currentHash !== file.contentHash || !deps.isStillLocal(file)) return;
 
-    // Re-check current edition identity before saving or applying so an older in-flight job can
-    // never overwrite a newer or withdrawn edition (Astra F6).
-    const latestFile = files.get(episodeKey);
-    const latestEdition = editions.get(episodeKey);
-    if (!latestFile || latestFile.contentHash !== file.contentHash) return;
-    if (latestEdition) {
-      const latestExpectedId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
-      const runExpectedId = editionIdentity(edition, expectedAdLibShaFor(edition));
-      if (latestExpectedId !== runExpectedId) return;
-    }
+    // Re-check current edition & file identity both before AND after async SQLite persistence so
+    // an older in-flight job can never overwrite or activate a stale edition (Round 2, Astra F9).
+    const isRunStillCurrent = (): boolean => {
+      if (!deps.isStillLocal(file)) return false;
+      const latestFile = files.get(episodeKey);
+      const latestEdition = editions.get(episodeKey);
+      if (!latestFile || latestFile.contentHash !== file.contentHash) return false;
+      if (latestEdition) {
+        const latestExpectedId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
+        const runExpectedId = editionIdentity(edition, expectedAdLibShaFor(edition));
+        if (latestExpectedId !== runExpectedId) return false;
+      }
+      return true;
+    };
+
+    if (!isRunStillCurrent()) return;
 
     const record = recordOf({
       file,
@@ -554,17 +568,28 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
 
     // Never overwrite a previously settled aligned/divergent v2 row in SQLite with a failed re-run
     // for a newer edition (GLM F1); keep the durable verdict on disk and track failure in session memory.
-    const hasSettledPrevious =
+    // Separate durable-row preservation from runtime eligibility: if the preserved row belongs to
+    // disabled Tier B, fall back to v1 instead of leaving no active alignment (Round 2, Astra F18).
+    const settledPrevious =
       stored !== null &&
       stored.version === DAI_TRACK_ALIGN_VERSION &&
-      (stored.status === 'aligned' || stored.status === 'divergent');
+      (stored.status === 'aligned' || stored.status === 'divergent')
+        ? stored
+        : null;
+    const previousEligible =
+      settledPrevious !== null &&
+      (Boolean(deps.tierBEnabled?.()) || (settledPrevious.tier !== 'B' && !settledPrevious.adLibrarySha256));
 
-    if (record.status === 'failed' && hasSettledPrevious) {
+    if (record.status === 'failed' && settledPrevious !== null) {
       const prevSession = failedSessionById.get(fullTargetKey);
       const attempts = (prevSession?.attempts ?? 0) + 1;
       const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
       failedSessionById.set(fullTargetKey, { attempts, permanent });
-      deps.apply(stored);
+      if (previousEligible) {
+        deps.apply(settledPrevious);
+      } else {
+        deps.onFallbackToV1?.(episodeKey);
+      }
       return;
     }
 
@@ -575,6 +600,10 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     } catch {
       savedOk = false;
     }
+
+    // Re-check after async SQLite write: if a newer edition arrived during save, do NOT activate
+    // or memoize this obsolete result (`consider` will run the newer edition immediately; Astra F9).
+    if (!isRunStillCurrent()) return;
 
     if (record.status !== 'failed') {
       deps.apply(record);

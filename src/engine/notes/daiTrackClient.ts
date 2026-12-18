@@ -34,7 +34,7 @@ export interface BinaryFetchResponseLike {
   ok: boolean;
   status: number;
   headers?: { get(name: string): string | null };
-  body?: { getReader(): BinaryBodyReaderLike } | null;
+  body?: { getReader(): BinaryBodyReaderLike; cancel?(reason?: unknown): Promise<void> } | null;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
@@ -86,17 +86,43 @@ export function parseRetryAfterSec(header: string | null | undefined, nowMs = Da
   return undefined;
 }
 
+/** Cancels any unread response body stream and aborts the controller so rejected responses cannot buffer uncapped payloads (Round 2, Astra F16). */
+export async function discardUnusedBody(
+  res: BinaryFetchResponseLike,
+  controller: AbortController | null
+): Promise<void> {
+  if (res.body) {
+    try {
+      if (typeof res.body.cancel === 'function') {
+        await res.body.cancel();
+      } else if (typeof res.body.getReader === 'function') {
+        await res.body.getReader().cancel();
+      }
+    } catch {
+      // ignore cancel error
+    }
+  }
+  controller?.abort();
+}
+
 /** Reads at most `maxBytes` from a small JSON error body without risking unbounded allocation. */
 async function readSmallErrorCode(
   res: BinaryFetchResponseLike,
-  controller: AbortController | null
+  controller: AbortController | null,
+  shouldStop?: () => boolean
 ): Promise<string | null> {
   const ct = res.headers?.get('content-type')?.toLowerCase() ?? '';
-  if (!ct.includes('json')) return null;
+  if (!ct.includes('json')) {
+    await discardUnusedBody(res, controller);
+    return null;
+  }
   const cl = res.headers?.get('content-length');
   if (cl) {
     const n = Number(cl.trim());
-    if (!Number.isInteger(n) || n <= 0 || n > MAX_ERROR_JSON_BYTES) return null;
+    if (!Number.isInteger(n) || n <= 0 || n > MAX_ERROR_JSON_BYTES) {
+      await discardUnusedBody(res, controller);
+      return null;
+    }
   }
   let bytes: Uint8Array | null = null;
   if (res.body && typeof res.body.getReader === 'function') {
@@ -105,6 +131,11 @@ async function readSmallErrorCode(
     let offset = 0;
     try {
       for (;;) {
+        if (shouldStop?.() || controller?.signal.aborted) {
+          await reader.cancel().catch(() => {});
+          controller?.abort();
+          return null;
+        }
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
@@ -118,6 +149,8 @@ async function readSmallErrorCode(
       }
       bytes = out.subarray(0, offset);
     } catch {
+      await reader.cancel().catch(() => {});
+      controller?.abort();
       return null;
     }
   } else {
@@ -133,8 +166,11 @@ async function readSmallErrorCode(
   try {
     let text = '';
     for (let i = 0; i < bytes.byteLength; i += 1) text += String.fromCharCode(bytes[i]);
-    const parsed = JSON.parse(text) as { code?: unknown } | null;
-    return typeof parsed?.code === 'string' ? parsed.code : null;
+    const parsed = JSON.parse(text) as { error?: unknown; code?: unknown } | null;
+    // Server sends `{ error: 'DAI_TRACK_DISABLED' }` / `{ error: 'DAI_AD_LIBRARY_DISABLED' }`; accept `code` too (Round 2, Astra F17 / Neon F3 / Carbon F4 / GLM F3 / DeepSeek F1).
+    if (typeof parsed?.error === 'string') return parsed.error;
+    if (typeof parsed?.code === 'string') return parsed.code;
+    return null;
   } catch {
     return null;
   }
@@ -143,23 +179,32 @@ async function readSmallErrorCode(
 /**
  * Classifies a non-2xx binary endpoint response: `400/404/405/410` (and explicit `503` feature-disabled
  * JSON codes) are terminal `unavailable`; `503` busy/transient, `429`, and other `5xx` are `retryable`
- * honoring `Retry-After` (Round 1: Astra F11, GLM F2, DeepSeek F3).
+ * honoring `Retry-After` (Round 1: Astra F11, GLM F2, DeepSeek F3; Round 2: Astra F15, F16, F17).
  */
 export async function classifyBinaryErrorResponse(
   res: BinaryFetchResponseLike,
   disabledCode: string,
-  controller: AbortController | null
-): Promise<{ status: 'unavailable'; httpStatus: number } | { status: 'retryable'; httpStatus: number; retryAfterSec?: number }> {
+  controller: AbortController | null,
+  shouldStop?: () => boolean
+): Promise<
+  | { status: 'unavailable'; httpStatus: number }
+  | { status: 'retryable'; httpStatus: number; retryAfterSec?: number }
+  | { status: 'cancelled' }
+> {
   if (TERMINAL_UNAVAILABLE_STATUSES.has(res.status)) {
+    await discardUnusedBody(res, controller);
     return { status: 'unavailable', httpStatus: res.status };
   }
+  const retryAfterSec = parseRetryAfterSec(res.headers?.get('retry-after'));
   if (res.status === 503) {
-    const code = await readSmallErrorCode(res, controller);
+    const code = await readSmallErrorCode(res, controller, shouldStop);
+    if (shouldStop?.()) return { status: 'cancelled' };
     if (code === disabledCode) {
       return { status: 'unavailable', httpStatus: 503 };
     }
+  } else {
+    await discardUnusedBody(res, controller);
   }
-  const retryAfterSec = parseRetryAfterSec(res.headers?.get('retry-after'));
   return {
     status: 'retryable',
     httpStatus: res.status,
@@ -284,10 +329,15 @@ export async function fetchDaiTrackBlob(params: {
       redirect: 'error',
       ...(controller ? { signal: controller.signal } : {}),
     });
-    if (params.shouldStop?.()) return { status: 'cancelled' };
+    if (params.shouldStop?.()) {
+      await discardUnusedBody(res, controller);
+      return { status: 'cancelled' };
+    }
 
     if (!res.ok) {
-      return classifyBinaryErrorResponse(res, 'DAI_TRACK_DISABLED', controller);
+      // Await inside `try` so the abort timeout stays armed while reading a 503 JSON error body (Round 2, Astra F15).
+      const classified = await classifyBinaryErrorResponse(res, 'DAI_TRACK_DISABLED', controller, params.shouldStop);
+      return timedOut && classified.status === 'cancelled' ? { status: 'retryable', httpStatus: res.status } : classified;
     }
 
     const body = await readBoundedBinaryBody({

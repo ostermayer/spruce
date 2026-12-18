@@ -250,6 +250,47 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
     );
     assert.deepEqual(tierBOnMaps.alignedAdSegmentsByFile[k3], v2TierB.adSegments);
   });
+
+  it('Round 2 Astra F7 & F8: selectAllSettledDaiRows propagates v2 query errors and UPSERT_TRACK_SQL never overwrites settled v2 rows with failed', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+
+    // Astra F8: SQLite WHERE guard blocks failed upsert over existing settled aligned or divergent v2 row.
+    const alignedRow = trackRecord({ status: 'aligned' });
+    await upsertDaiTrackAlignmentRow(db, alignedRow);
+    await upsertDaiTrackAlignmentRow(
+      db,
+      trackRecord({ status: 'failed', reason: 'budget', adSegments: [], possibleAdSegments: [], showRuns: [], updatedAt: alignedRow.updatedAt + 100 })
+    );
+    assert.deepEqual(await selectDaiTrackAlignmentRow(db, KEY, HASH), alignedRow, 'failed row must not overwrite aligned v2 row');
+
+    const divRow = trackRecord({ status: 'divergent', adSegments: [], possibleAdSegments: [], showRuns: [], updatedAt: alignedRow.updatedAt + 200 });
+    await upsertDaiTrackAlignmentRow(db, divRow);
+    assert.equal((await selectDaiTrackAlignmentRow(db, KEY, HASH))?.status, 'divergent', 'aligned -> divergent transition allowed');
+    await upsertDaiTrackAlignmentRow(
+      db,
+      trackRecord({ status: 'failed', reason: 'timeout', adSegments: [], possibleAdSegments: [], showRuns: [], updatedAt: alignedRow.updatedAt + 300 })
+    );
+    assert.equal((await selectDaiTrackAlignmentRow(db, KEY, HASH))?.status, 'divergent', 'failed row must not overwrite divergent v2 row');
+
+    // First-time failed insert for a fresh file still persists cleanly.
+    await upsertDaiTrackAlignmentRow(
+      db,
+      trackRecord({ contentHash: HASH_2, status: 'failed', reason: 'budget', adSegments: [], possibleAdSegments: [], showRuns: [] })
+    );
+    assert.equal((await selectDaiTrackAlignmentRow(db, KEY, HASH_2))?.status, 'failed');
+
+    // Astra F7: v2 query failure propagates instead of returning [] so cold-start hydration stays fail-closed.
+    const faultyDb: NotesDatabase = {
+      ...db,
+      getAllAsync: async <T>(sql: string, params: NotesBindValue[]) => {
+        if (sql.includes('dai_track_alignments')) throw new Error('disk read failure');
+        return db.getAllAsync<T>(sql, params);
+      },
+    };
+    await assert.rejects(() => selectAllSettledDaiRows(faultyDb), /disk read failure/);
+  });
 });
 
 // --- The service -----------------------------------------------------------------------------
