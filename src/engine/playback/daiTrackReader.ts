@@ -6,13 +6,26 @@ import { DecodedWindow, isWindow } from './daiWindows';
 
 export interface Span { startSec: number; endSec: number }
 
+export interface ServerAdSpan extends Span {
+  sponsor?: string;
+}
+
 export interface ReferenceTrack {
   words: Uint16Array;
   quiet: Uint8Array;
   active: Uint8Array;
+  /** The server's measured ad-timeline length (clock for `ads` and `possibleAds`). */
   durationSec: number;
-  ads: readonly Span[];
+  /** Exact decoded fingerprint track length (`sampleCount / 8000`); defaults to `durationSec`. */
+  trackDurationSec?: number;
+  ads: readonly ServerAdSpan[];
   possibleAds: readonly Span[];
+}
+
+export interface InsertionEvidenceInput {
+  reader: TrackReader;
+  raw: Readonly<Span>;
+  trimmed: Readonly<Span>;
 }
 
 export interface TrackInput {
@@ -25,51 +38,98 @@ export interface TrackInput {
   abandon?: () => void;
   /** A scheduler may yield to playback between batches of candidate starts. */
   yieldTurn?: () => Promise<void>;
-  /** Reserved for Tier B. Receives the untrimmed insertion, never an uncertain stretch. */
+  /** Legacy/test boolean hook for Tier B; receives the untrimmed reliable insertion. */
   adEvidence?: (insertion: Readonly<Span>) => boolean;
+  /** Tier B async verifier: returns confirmed auto-skip sub-spans strictly inside `trimmed`. */
+  verifyInsertionAds?: (input: InsertionEvidenceInput) => Promise<Span[]>;
 }
 
+export const DAI_EDGE_SNAP_SEC = 0.5;
+export const DAI_MAX_CLOCK_GAP_SEC = 1;
 const MAX_REFERENCE_SEC = 5 * 3600;
 const MAX_LISTENER_SEC = 6 * 3600;
-const TILE_WORDS = 240;
+/** ~76.8 s per contiguous fresh tile: covers an entire 60 s refined interval + anchor in one decode call. */
+const TILE_WORDS = 1200;
+const MAX_SINGLE_TILE_WORDS = 1600;
 const TURN_MS = 3;
+/** Grace past native deadline before JS abandons the decode (matches `daiSearch.ts`). */
+const ABANDON_AFTER_MS = 250;
+/** Max tolerated native seek offset from requested `startSec` (covers MP3/AAC packet framing). */
+const MAX_START_DRIFT_SEC = 0.5;
+const DURATION_EPSILON_SEC = 0.05;
 // Two extra hops for the FFT, half a hop for phase one and headroom for decoder rounding.
 const PAD_HOPS = 5;
 const EPSILON = 1e-6;
+const ACTIVE_SHARE = 0.6;
 
 function validSpans(spans: readonly Span[], duration: number) {
-  return Array.isArray(spans) && spans.every(({ startSec, endSec }, i) => startSec >= 0 && endSec > startSec && endSec <= duration &&
-    (!i || spans[i - 1].startSec <= startSec));
+  return Array.isArray(spans) && spans.every(({ startSec, endSec }, i) =>
+    Number.isFinite(startSec) && Number.isFinite(endSec) &&
+    startSec >= 0 && endSec > startSec && endSec <= duration + DAI_EDGE_SNAP_SEC + EPSILON &&
+    (!i || spans[i - 1].startSec <= startSec)
+  );
 }
 
-/** The server may label each spot separately. No rounding here, even a subsecond
- * interval of speech between two confirmed spots must stay outside both slots. */
-function confirmedSlots(ads: readonly Span[]) {
-  const slots: Span[] = [];
-  for (const spot of ads) {
+/**
+ * Normalizes server confirmed ad slots to `[0, durationSec]`: clamps whole-second rounding
+ * (`sanitizeAdSegments` rounds to nearest second), snaps outer residues within `DAI_EDGE_SNAP_SEC`
+ * (`daiAnchors.mjs`), and joins touching/overlapping spots without absorbing any positive island.
+ */
+function confirmedSlots(ads: readonly ServerAdSpan[], durationSec: number): ServerAdSpan[] {
+  const slots: ServerAdSpan[] = [];
+  for (const raw of ads) {
+    let startSec = Math.max(0, raw.startSec);
+    let endSec = Math.min(durationSec, raw.endSec);
+    if (endSec <= startSec) continue;
+    if (startSec <= DAI_EDGE_SNAP_SEC) startSec = 0;
+    if (endSec >= durationSec - DAI_EDGE_SNAP_SEC) endSec = durationSec;
     const previous = slots[slots.length - 1];
-    if (previous && previous.endSec >= spot.startSec) previous.endSec = Math.max(previous.endSec, spot.endSec);
-    else slots.push({ ...spot });
+    if (previous && previous.endSec >= startSec) {
+      previous.endSec = Math.max(previous.endSec, endSec);
+      if (previous.sponsor !== raw.sponsor) delete previous.sponsor;
+    } else {
+      slots.push({ startSec, endSec, ...(raw.sponsor ? { sponsor: raw.sponsor } : {}) });
+    }
   }
   return slots;
 }
 
+function clampPossible(spans: readonly Span[], durationSec: number): Span[] {
+  const out: Span[] = [];
+  for (const s of spans) {
+    const startSec = Math.max(0, s.startSec);
+    const endSec = Math.min(durationSec, s.endSec);
+    if (endSec > startSec) out.push({ startSec, endSec });
+  }
+  return out;
+}
+
 function validate(input: TrackInput) {
-  const { words, active, quiet, durationSec, ads, possibleAds } = input.reference;
-  const limits = [durationSec, input.maxWallMs, input.maxDecodedSec];
-  if (!limits.every(n => Number.isFinite(n) && n > 0) || durationSec > MAX_REFERENCE_SEC ||
+  const { words, active, quiet, durationSec, trackDurationSec, ads, possibleAds } = input.reference;
+  const trackSec = trackDurationSec ?? durationSec;
+  const limits = [durationSec, trackSec, input.maxWallMs, input.maxDecodedSec];
+  const expectedWords = Math.floor(trackSec / H + EPSILON);
+  if (!limits.every(n => Number.isFinite(n) && n > 0) ||
+      durationSec > MAX_REFERENCE_SEC || trackSec > MAX_REFERENCE_SEC ||
+      Math.abs(trackSec - durationSec) > DAI_MAX_CLOCK_GAP_SEC + EPSILON ||
       !(words instanceof Uint16Array) || !(active instanceof Uint8Array) || !(quiet instanceof Uint8Array) ||
+      words.length < DAI_ANCHOR_WORDS ||
       active.length !== words.length || quiet.length !== words.length ||
-      Math.abs(words.length - Math.floor(durationSec / H + EPSILON)) > 2 ||
-      !validSpans(ads, durationSec) || !validSpans(possibleAds, durationSec)) throw new DaiAlignStop('decode');
+      words.length < expectedWords - 3 || words.length > expectedWords + 2 ||
+      !validSpans(ads, durationSec) || !validSpans(possibleAds, durationSec)) {
+    throw new DaiAlignStop('decode');
+  }
 }
 
 function checkWindow(w: DecodedWindow, at: number, count: number, duration: number) {
-  if (!isWindow(w) || w.fileDurationSec > MAX_LISTENER_SEC || (duration && w.fileDurationSec !== duration) ||
-      Math.abs(w.startSec - at * H) > H / 4 || w.phases.length !== 2 || w.quiet?.length !== 2) {
+  if (!isWindow(w) || w.fileDurationSec > MAX_LISTENER_SEC ||
+      (duration && Math.abs(w.fileDurationSec - duration) > DURATION_EPSILON_SEC) ||
+      Math.abs(w.startSec - at * H) > MAX_START_DRIFT_SEC ||
+      w.phases.length !== 2 || w.quiet?.length !== 2) {
     throw new DaiAlignStop('decode');
   }
-  const needed = Math.min(count, Math.floor(w.fileDurationSec / H) - at - PAD_HOPS);
+  const actualAt = Math.max(0, Math.round(w.startSec / H));
+  const needed = Math.min(count, Math.floor(w.fileDurationSec / H) - actualAt - PAD_HOPS);
   for (const [p, phase] of w.phases.entries()) {
     const mask = w.quiet[p];
     if (phase.length < needed || !(mask instanceof Uint8Array) || mask.length !== phase.length) {
@@ -80,14 +140,16 @@ function checkWindow(w: DecodedWindow, at: number, count: number, duration: numb
 
 async function timedDecode(input: TrackInput, start: number, length: number, ms: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const work = input.decode(start, length, ms);
+  work.catch(() => {});
   const expired = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new DaiAlignStop('timeout'));
       input.abandon?.();
-    }, ms);
+      reject(new DaiAlignStop('timeout'));
+    }, ms + ABANDON_AFTER_MS);
   });
   try {
-    return await Promise.race([input.decode(start, length, ms), expired]);
+    return await Promise.race([work, expired]);
   } catch (error) {
     if (error instanceof DaiAlignStop) throw error;
     const code = (error as { code?: string })?.code;
@@ -99,16 +161,42 @@ async function timedDecode(input: TrackInput, start: number, length: number, ms:
   }
 }
 
+/** Precomputes which reference anchor starts are non-ad and >= 60% active (O(N), once per run). */
+function buildRefEligible(ref: ReferenceTrack): Uint8Array {
+  const n = ref.words.length;
+  const maxStart = n - DAI_ANCHOR_WORDS;
+  const out = new Uint8Array(n);
+  if (maxStart < 0) return out;
+  const prefix = new Int32Array(n + 1);
+  for (let i = 0; i < n; i += 1) {
+    prefix[i + 1] = prefix[i] + (ref.active[i] === 1 && !ref.quiet[i] ? 1 : 0);
+  }
+  const blocked = new Uint8Array(n);
+  for (const span of [...ref.ads, ...ref.possibleAds]) {
+    const first = Math.max(0, Math.floor(span.startSec / H) - DAI_ANCHOR_WORDS + 1);
+    const last = Math.min(maxStart, Math.ceil(span.endSec / H));
+    if (first <= last) blocked.fill(1, first, last + 1);
+  }
+  const minActive = ACTIVE_SHARE * DAI_ANCHOR_WORDS;
+  for (let r = 0; r <= maxStart; r += 1) {
+    if (!blocked[r] && prefix[r + DAI_ANCHOR_WORDS] - prefix[r] >= minActive) out[r] = 1;
+  }
+  return out;
+}
+
 export class TrackReader {
   readonly ref: ReferenceTrack;
+  refEligible: Uint8Array = new Uint8Array(0);
   private readonly started: number;
   private turnStart: number;
+  private nextTileId = 1;
   fileSec = 0;
   decodedSec = 0;
   // Sparse positions stay on one grid. A missing word must never look like digital silence.
   phases: Uint16Array[] = [];
   quiet: Uint8Array[] = [];
   ready = new Uint8Array(0);
+  tileIds = new Uint16Array(0);
   // Match in hops, but date the splice on the clock of the tile containing it.
   private offsets = new Float32Array(0);
 
@@ -144,6 +232,7 @@ export class TrackReader {
     this.fileSec = duration;
     const length = Math.max(0, Math.floor(duration / H) - PAD_HOPS);
     this.ready = new Uint8Array(length);
+    this.tileIds = new Uint16Array(length);
     this.offsets = new Float32Array(length);
     this.phases = [new Uint16Array(length), new Uint16Array(length)];
     this.quiet = [new Uint8Array(length), new Uint8Array(length)];
@@ -159,25 +248,57 @@ export class TrackReader {
     this.checkpoint();
     checkWindow(w, at, n, this.fileSec);
     if (!this.fileSec) this.allocate(w.fileDurationSec);
-    const take = Math.min(this.ready.length - at, n);
+    const actualAt = Math.max(0, Math.min(this.ready.length, Math.round(w.startSec / H)));
+    const avail = Math.min(w.phases[0].length, w.phases[1].length);
+    const take = Math.min(this.ready.length - actualAt, n, avail);
+    if (take <= 0) return;
+    const id = this.nextTileId++;
     for (const [p, phase] of w.phases.entries()) {
-      this.phases[p].set(phase.subarray(0, take), at);
-      this.quiet[p].set(w.quiet![p].subarray(0, take), at);
+      this.phases[p].set(phase.subarray(0, take), actualAt);
+      this.quiet[p].set(w.quiet![p].subarray(0, take), actualAt);
     }
-    this.ready.fill(1, at, at + take);
-    this.offsets.fill(w.startSec - at * H, at, at + take);
+    this.ready.fill(1, actualAt, actualAt + take);
+    this.tileIds.fill(id & 0xffff || 1, actualAt, actualAt + take);
+    this.offsets.fill(w.startSec - actualAt * H, actualAt, actualAt + take);
   }
 
+  /** True when every word in `[from, until)` was decoded in one contiguous native tile. */
+  isContiguous(from: number, until: number): boolean {
+    const lo = Math.max(0, from);
+    const hi = Math.min(this.ready.length, until);
+    if (lo >= hi || !this.ready[lo]) return false;
+    const id = this.tileIds[lo];
+    for (let k = lo; k < hi; k += 1) {
+      if (!this.ready[k] || this.tileIds[k] !== id) return false;
+    }
+    return true;
+  }
+
+  /** Guarantees `[from, until)` shares one native tile clock (for edge refinement); no-op if already contiguous. */
+  async ensureContiguous(from: number, until: number): Promise<void> {
+    const lo = Math.max(0, from);
+    const hi = Math.min(this.ready.length, until);
+    if (lo >= hi || this.isContiguous(lo, hi)) return;
+    const count = Math.min(MAX_SINGLE_TILE_WORDS, hi - lo);
+    await this.tile(lo, count);
+    await this.turn();
+  }
+
+  /** Reads fresh contiguous tiles covering `[at, until)` (preserves Revision 1 §3 fresh-tiles rule). */
   async read(at: number, until: number) {
-    for (let k = at; k < until; k += TILE_WORDS) {
-      await this.tile(k, Math.min(TILE_WORDS, until - k));
+    const lo = Math.max(0, at);
+    const hi = this.fileSec > 0 ? Math.min(this.ready.length, until) : until;
+    for (let k = lo; k < hi; k += TILE_WORDS) {
+      await this.tile(k, Math.min(TILE_WORDS, hi - k));
       await this.turn();
     }
   }
 
   async open() {
     validate(this.input);
-    this.ref.ads = confirmedSlots(this.ref.ads);
+    this.ref.ads = confirmedSlots(this.ref.ads, this.ref.durationSec);
+    this.ref.possibleAds = clampPossible(this.ref.possibleAds, this.ref.durationSec);
+    this.refEligible = buildRefEligible(this.ref);
     await this.read(0, DAI_ANCHOR_WORDS);
   }
 }

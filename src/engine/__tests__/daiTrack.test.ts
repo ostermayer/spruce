@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { alignDaiTrack, TrackInput } from '../playback/daiTrack';
-import { DAI_FP_HOP_SEC as H } from '../playback/daiFingerprint';
+import { DAI_FP_HOP_SEC as H, fingerprintPcm } from '../playback/daiFingerprint';
 import { resolveAlignedAdSegments } from '../playback/smartSkip';
 import { buildCut, Cut, CutPart, framesFor, noisy, randomFrames, rng } from './daiFixtures';
 
@@ -294,4 +294,207 @@ it('a file changing duration during the pass withholds the entire result', async
     return window;
   };
   assert.equal((await alignDaiTrack(input)).reason, 'decode');
+});
+
+// Hardened Tier A regressions (F1-F5, F11, F12)
+
+function speechLikePcm(sec: number, seed: number): Float32Array {
+  const next = rng(seed);
+  const n = Math.round(sec * 8000);
+  const out = new Float32Array(n);
+  let p1 = 0, p2 = 0, f1 = 420, f2 = 1350, env = 0.2;
+  for (let i = 0; i < n; i += 1) {
+    if (i % 640 === 0) {
+      f1 = 350 + next() * 500;
+      f2 = 1100 + next() * 1400;
+      env = 0.1 + next() * 0.3;
+    }
+    p1 += (2 * Math.PI * f1) / 8000;
+    p2 += (2 * Math.PI * f2) / 8000;
+    out[i] = env * (0.55 * Math.sin(p1) + 0.35 * Math.sin(p2) + 0.1 * (next() * 2 - 1));
+  }
+  return out;
+}
+
+function concatPcm(...parts: Float32Array[]): Float32Array {
+  const out = new Float32Array(parts.reduce((sum, p) => sum + p.length, 0));
+  let offset = 0;
+  for (const p of parts) { out.set(p, offset); offset += p.length; }
+  return out;
+}
+
+it('F1: sub-hop +48 ms real-PCM phase shifts do not self-veto in Ranking', async () => {
+  const s1 = speechLikePcm(140, 101);
+  const s2 = speechLikePcm(140, 202);
+  const adRef = speechLikePcm(30, 303);
+  const adLoc = speechLikePcm(30.048, 404);
+  const refPcm = concatPcm(s1, adRef, s2);
+  const locPcm = concatPcm(s1, adLoc, s2);
+  const refFp = fingerprintPcm(refPcm);
+  const result = await aligned({
+    reference: {
+      words: refFp,
+      quiet: refFp.quiet!,
+      active: refFp.quiet!.map(q => 1 - q),
+      durationSec: refPcm.length / 8000,
+      ads: [{ startSec: 140, endSec: 170 }],
+      possibleAds: [],
+    },
+    maxDecodedSec: 4000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durationSec) => {
+      const k = Math.round(startSec * 8000);
+      const block = locPcm.subarray(k, k + Math.round(durationSec * 8000));
+      const phases = [fingerprintPcm(block), fingerprintPcm(block.subarray(256))];
+      return { startSec: k / 8000, fileDurationSec: locPcm.length / 8000, phases, quiet: phases.map(p => p.quiet!) };
+    },
+  });
+  assert.equal(result.runs.length, 2);
+  assert.ok(result.coverage > 0.98);
+  assert.equal(actions(result)[0].action, 'auto');
+});
+
+it('F2 & X1: short episode sharing only intro and outro stays divergent for both shifted and equal-offset cold opens', async () => {
+  const blocks = [35, 50, 50, 35, 40, 30].map((sec, i) => randomFrames(framesFor(sec), rng(70 + i)));
+  const ref = buildCut(blocks, [{ adSec: 30, seed: 101 }, { block: 0 }, { block: 1 }, { block: 3 }], rng(1));
+  // F2: 40 s cold open shifts intro/outro (+10 s) into 2 runs
+  const locShifted = buildCut(blocks, [{ block: 4 }, { block: 0 }, { block: 2 }, { block: 3 }], rng(2));
+  const resShifted = await alignDaiTrack(fixture(ref, locShifted));
+  assert.equal(resShifted.status, 'divergent');
+  assert.deepEqual(resShifted.gaps, []);
+  // X1: 30 s cold open keeps intro/outro at the exact same offset (0) across a substituted 50 s middle
+  const locSameOffset = buildCut(blocks, [{ block: 5 }, { block: 0 }, { block: 2 }, { block: 3 }], rng(3));
+  const resSame = await alignDaiTrack(fixture(ref, locSameOffset));
+  assert.equal(resSame.status, 'divergent');
+  assert.deepEqual(resSame.gaps, []);
+});
+
+it('F3: accepts whole-second post-roll rounding (up and down) and valid <= 1 s track-vs-measured clock gap', async () => {
+  const ref = cut(a, b, ad(30.4, 11));
+  const loc = cut(a, b, ad(32, 12));
+  // Case A: whole-second ad end rounded down (390 vs 390.464)
+  const down = fixture(ref, loc);
+  down.reference.ads = [{ startSec: ref.ads[0].startSec, endSec: Math.floor(ref.durationSec) }];
+  const resDown = await aligned(down);
+  assert.equal(actions(resDown)[0].kind, 'knownSlotAd');
+  assert.equal(actions(resDown)[0].action, 'auto');
+
+  // Case B: whole-second ad end rounded up (> durationSec by <= 0.5 s) + 0.4 s clock gap
+  const up = fixture(ref, loc);
+  up.reference.trackDurationSec = ref.durationSec;
+  up.reference.durationSec = ref.durationSec + 0.4; // e.g. 390.864 -> Math.round = 391
+  up.reference.ads = [{ startSec: ref.ads[0].startSec, endSec: Math.round(up.reference.durationSec) }];
+  const resUp = await aligned(up);
+  assert.equal(actions(resUp)[0].kind, 'knownSlotAd');
+  assert.equal(actions(resUp)[0].action, 'auto');
+});
+
+it('F4: handles 0.25 s splice silence, 0.8 s early cue into known ad, and degrades doubtful known slots to button', async () => {
+  // 0.256 s stitcher silence at both sides of a known break
+  const refSilent = cut(a, { quietSec: 0.256 }, ad(30, 210), { quietSec: 0.256 }, b);
+  const locSilent = cut(a, { quietSec: 0.256 }, ad(35, 220), { quietSec: 0.256 }, b);
+  const resSilent = await aligned(fixture(refSilent, locSilent));
+  assert.equal(actions(resSilent)[0].kind, 'knownSlotAd');
+  assert.equal(actions(resSilent)[0].action, 'auto');
+
+  // 0.8 s early cue (both cuts agree 0.8 s past server cue then diverge)
+  const refCue = cut(a, ad(30, 210), b);
+  const locCue = cut(a, ad(35, 220), b);
+  const adStartW = framesFor(180);
+  locCue.frames.set(refCue.frames.subarray(adStartW, adStartW + 13), adStartW);
+  const resCue = await aligned(fixture(refCue, locCue));
+  assert.equal(actions(resCue)[0].kind, 'knownSlotAd');
+  assert.equal(actions(resCue)[0].action, 'auto');
+  assert.ok(actions(resCue)[0].startSec >= 180.8);
+
+  // Known slot with 6 s quiet plateau at its edge degrades to button (never auto, never dropped)
+  const refDoubt = cut(a, { quietSec: 6 }, ad(30, 210), b);
+  const locDoubt = cut(a, { quietSec: 6 }, ad(35, 220), b);
+  const resDoubt = await aligned(fixture(refDoubt, locDoubt));
+  assert.equal(actions(resDoubt)[0].kind, 'knownSlotAd');
+  assert.equal(actions(resDoubt)[0].action, 'button');
+});
+
+it('F5: preserves server possibleAds inside unbroken runs and propagates sponsor only on length-matched known slots', async () => {
+  const ref = cut(a, ad(30, 210), b);
+  const locSame = cut(ad(30, 310), a, ad(31, 220), b);
+  const input = fixture(ref, locSame);
+  input.reference.ads = [{ ...ref.ads[0], sponsor: 'AcmeVPN' }];
+  input.reference.possibleAds = [{ startSec: 40, endSec: 70 }];
+  const res = await aligned(input);
+  const movedPossible = actions(res).find(g => g.kind === 'serverPossibleAd');
+  assert.ok(movedPossible);
+  assert.equal(movedPossible.action, 'button');
+  assert.ok(movedPossible.startSec >= 70.9 && movedPossible.endSec <= 99.1);
+  const known = actions(res).find(g => g.kind === 'knownSlotAd');
+  assert.equal(known?.action, 'auto');
+  assert.equal(known?.sponsor, 'AcmeVPN');
+
+  // Sponsor suppressed when local replacement length differs by > 3 s
+  const locDiff = cut(ad(30, 310), a, ad(60, 230), b);
+  const diffInput = fixture(ref, locDiff);
+  diffInput.reference.ads = [{ ...ref.ads[0], sponsor: 'AcmeVPN' }];
+  const resDiff = await aligned(diffInput);
+  assert.equal(actions(resDiff).find(g => g.kind === 'knownSlotAd')?.sponsor, undefined);
+});
+
+it('X2: known-slot auto-skip tolerates whole-second cue errors from -1.5 s early to +0.4 s late and degrades +0.7 s late to button', async () => {
+  const ref = cut(a, ad(30, 210), b);
+  const loc = cut(a, ad(35, 220), b);
+  const truthStart = loc.ads[0].startSec;
+  const truthEnd = loc.ads[0].endSec;
+  // Positive offset moves server cue into the ad (server cue late at start / early at end -> missing show if > 0.6 s);
+  // negative offset labels show as ad (server cue early at start / late at end -> cuts still agree past cue).
+  for (const offsetSec of [-1.5, -0.8, -0.4, 0, 0.4]) {
+    const input = fixture(ref, loc);
+    input.reference.ads = [{ startSec: ref.ads[0].startSec + offsetSec, endSec: ref.ads[0].endSec - offsetSec }];
+    const res = await aligned(input);
+    const [gap] = actions(res);
+    assert.equal(gap.kind, 'knownSlotAd', `offset ${offsetSec}`);
+    assert.equal(gap.action, 'auto', `offset ${offsetSec}`);
+    assert.ok(gap.startSec >= truthStart, `offset ${offsetSec}: start ${gap.startSec} < ${truthStart}`);
+    assert.ok(gap.endSec <= truthEnd, `offset ${offsetSec}: end ${gap.endSec} > ${truthEnd}`);
+  }
+  const tooLate = fixture(ref, loc);
+  tooLate.reference.ads = [{ startSec: ref.ads[0].startSec + 0.7, endSec: ref.ads[0].endSec - 0.7 }];
+  const resLate = await aligned(tooLate);
+  const [lateGap] = actions(resLate);
+  assert.equal(lateGap.kind, 'knownSlotAd');
+  assert.equal(lateGap.action, 'button');
+  assert.ok(lateGap.startSec >= truthStart && lateGap.endSec <= truthEnd);
+});
+
+it('F11: skips exact duplicate endpoint reads and batches refined intervals into large fresh tiles', async () => {
+  const input = fixture(cut(a, b), cut(a, ad(300, 410), b));
+  let zeroReads = 0;
+  let calls = 0;
+  const orig = input.decode;
+  input.decode = async (s, d, m) => {
+    calls += 1;
+    if (s === 0) zeroReads += 1;
+    return orig(s, d, m);
+  };
+  const res = await aligned(input);
+  assert.equal(zeroReads, 1);
+  assert.ok(calls < 25, `expected <25 decode calls with large fresh tiles, got ${calls}`);
+  assert.equal(actions(res)[0].action, 'button');
+});
+
+it('F12: accepts +20 ms native startSec packet offset and supports async verifyInsertionAds clamping', async () => {
+  const input = fixture(cut(a, b), cut(a, ad(80, 51), b));
+  const orig = input.decode;
+  input.decode = async (s, d, m) => {
+    const w = await orig(s, d, m);
+    if (s > 0) w.startSec += 0.02;
+    return w;
+  };
+  // Tier B returns sub-span extending slightly past trimmed -> strictly clamped inside trimmed
+  input.verifyInsertionAds = async ({ trimmed }) => [{ startSec: trimmed.startSec - 5, endSec: trimmed.startSec + 40 }];
+  const res = await aligned(input);
+  const [gap] = actions(res);
+  assert.equal(gap.kind, 'listenerOnlyInsertion');
+  assert.equal(gap.action, 'auto');
+  assert.ok(gap.startSec >= 180.5 && gap.endSec <= 222);
 });

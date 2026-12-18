@@ -1,6 +1,6 @@
 /** Probes are provisional until both ends of their run survive a whole-reference search. */
 import { DAI_ANCHOR_WORDS as N, DAI_ANCHOR_SPAN_SEC as SPAN } from './daiAnchors';
-import { anchorCandidates, DAI_FP_BITS_PER_FRAME, DAI_FP_HOP_SEC as H, DAI_MATCH_MIN_MARGIN, wordErrors } from './daiFingerprint';
+import { DAI_FP_BITS_PER_FRAME, DAI_FP_HOP_SEC as H, DAI_MATCH_MIN_MARGIN, wordErrors } from './daiFingerprint';
 import { DAI_MAX_AUTO_AD_SEC } from './daiAds';
 import { Span, TrackReader } from './daiTrackReader';
 
@@ -8,15 +8,28 @@ export const MANUAL_SEC = 900;
 const NEAR_SEC = 2;
 const STRIDE = Math.floor(60 / H);
 const FINE = Math.floor(N / 2);
-const CHUNK = 256;
+const CHUNK = 2048;
 const ACTIVE_SHARE = 0.6;
 const MIN_DISTINCT = 32;
 const MAX_BER = 0.24;
 const MIN_MARGIN = Math.max(0.08, DAI_MATCH_MIN_MARGIN);
 const BITS = N * DAI_FP_BITS_PER_FRAME;
+const MAX_BEST_BITS = Math.floor(MAX_BER * BITS);
+const MARGIN_BITS = Math.ceil(MIN_MARGIN * BITS);
+const MAX_RIVAL_CAP = MAX_BEST_BITS + MARGIN_BITS;
+const MAX_TOP = 16;
 const BRIDGE_WORDS = 16;
 const BRIDGE_BER = 0.28;
 const SHIFT_SLOP = 1.5 * H;
+/**
+ * Short episodes (< ~7 min of show) use a tighter coarse stride (<= 15% of show) so two equal-offset
+ * coarse probes cannot silently bridge a substituted 50 s middle (verification X1).
+ */
+const SHORT_SHOW_STRIDE_SHARE = 0.15;
+
+// 256-byte L1-resident popcount table (avoids 64 KB cache thrashing on 3-hour scans).
+const POP8 = new Uint8Array(256);
+for (let i = 1; i < 256; i += 1) POP8[i] = POP8[i >> 1] + (i & 1);
 
 export interface Hit {
   k: number; // listener word
@@ -31,58 +44,131 @@ export const overlaps = (spans: readonly Span[], from: number, to: number) =>
   spans.some(s => s.startSec < to && s.endSec > from);
 
 function eligible(reader: TrackReader, h: Hit) {
+  if (!reader.refEligible[h.r]) return false;
   const ref = reader.ref;
-  const start = h.r * H;
-  if (overlaps(ref.ads, start, start + SPAN) || overlaps(ref.possibleAds, start, start + SPAN)) return false;
   const values = new Set<number>();
   let active = 0;
-  for (let i = 0; i < N; i++) {
+  for (let i = 0; i < N; i += 1) {
     if (ref.active[h.r + i] !== 1 || ref.quiet[h.r + i] || reader.quiet[h.p][h.k + i]) continue;
-    active++;
+    active += 1;
     values.add(ref.words[h.r + i]);
   }
   return active >= ACTIVE_SHARE * N && values.size >= MIN_DISTINCT;
 }
 
-// A rival a second away can change a splice. Collapse only the two phases at the same word.
-class Ranking {
-  best?: Hit;
-  rival?: Hit;
-
-  add(h: Hit) {
-    if (!this.best || h.errors < this.best.errors) {
-      if (this.best?.r !== h.r) this.rival = this.best;
-      this.best = h;
-    } else if (h.r !== this.best.r && (!this.rival || h.errors < this.rival.errors)) {
-      this.rival = h;
+function listenerProbeQuiet(reader: TrackReader, k: number): boolean {
+  let quietCount = 0;
+  const limit = Math.floor((1 - ACTIVE_SHARE) * N);
+  const q0 = reader.quiet[0];
+  const q1 = reader.quiet[1];
+  for (let i = 0; i < N; i += 1) {
+    if (q0[k + i] && q1[k + i]) {
+      quietCount += 1;
+      if (quietCount > limit) return true;
     }
   }
+  return false;
+}
 
-  unique() {
-    const h = this.best;
-    if (!h || h.errors > MAX_BER * BITS || (this.rival && this.rival.errors - h.errors < MIN_MARGIN * BITS)) return;
-    return h;
+/**
+ * Order-independent top-K ranking collapsing candidates within `SHIFT_SLOP` (96 ms) on the
+ * physical timeline so interleaved 32 ms phases at `r` and `r+1` never veto each other, while
+ * any distinct peak beyond `SHIFT_SLOP` still acts as a rival.
+ */
+class Ranking {
+  private readonly top: Hit[] = [];
+
+  get cap(): number {
+    if (this.top.length === 0 || this.top[0].errors > MAX_BEST_BITS) return MAX_RIVAL_CAP;
+    return Math.min(MAX_RIVAL_CAP, this.top[0].errors + MARGIN_BITS - 1);
+  }
+
+  add(h: Hit) {
+    for (let i = 0; i < this.top.length; i += 1) {
+      if (this.top[i].r === h.r && this.top[i].p === h.p) {
+        if (h.errors < this.top[i].errors) {
+          this.top[i] = h;
+          this.top.sort((a, b) => a.errors - b.errors);
+        }
+        return;
+      }
+    }
+    if (this.top.length === MAX_TOP && h.errors >= this.top[MAX_TOP - 1].errors) return;
+    let idx = this.top.length;
+    while (idx > 0 && h.errors < this.top[idx - 1].errors) idx -= 1;
+    this.top.splice(idx, 0, h);
+    if (this.top.length > MAX_TOP) this.top.length = MAX_TOP;
+  }
+
+  unique(): Hit | undefined {
+    const best = this.top[0];
+    if (!best || best.errors > MAX_BEST_BITS) return undefined;
+    for (let i = 1; i < this.top.length; i += 1) {
+      const c = this.top[i];
+      if (!sameOffset(best, c) && c.errors - best.errors < MARGIN_BITS) return undefined;
+    }
+    return best;
   }
 }
 
-async function search(reader: TrackReader, k: number, from: number, to: number, veto = false) {
-  const { words } = reader.ref;
-  const last = Math.min(words.length - N, Math.ceil(to / H));
+function scoreAt(probe: Uint16Array, k: number, refWords: Uint16Array, r: number, cap: number): number {
+  let errors = 0;
+  for (let j = 0; j < N; j += 1) {
+    const x = probe[k + j] ^ refWords[r + j];
+    errors += POP8[x & 0xff] + POP8[x >> 8];
+    if (errors > cap) return errors;
+  }
+  return errors;
+}
+
+async function search(reader: TrackReader, k: number, from: number, to: number, veto = false, hintR?: number) {
+  if (listenerProbeQuiet(reader, k)) return undefined;
+  const refWords = reader.ref.words;
+  const refEligible = reader.refEligible;
+  const phases = reader.phases;
+  const first = Math.max(0, Math.floor(from / H));
+  const last = Math.min(refWords.length - N, Math.ceil(to / H));
+  if (first > last) return undefined;
   const ranking = new Ranking();
-  for (let i = Math.max(0, Math.floor(from / H)); i <= last; i += CHUNK) {
-    const end = Math.min(last, i + CHUNK - 1);
-    for (const [p, phase] of reader.phases.entries()) {
-      const found = anchorCandidates(phase.subarray(k, k + N), words, 0, i * H, end * H);
-      for (const c of found) {
-        const h = { k, p, r: Math.round(c.sec / H), errors: c.errors };
-        if (veto && h.errors <= MAX_BER * BITS && eligible(reader, h)) return h;
-        ranking.add(h);
+
+  // Seed dynamic rival cap from known provisional offset before scanning the whole reference.
+  if (!veto && hintR !== undefined && hintR >= first && hintR <= last) {
+    for (let p = 0; p < phases.length; p += 1) {
+      const cap = ranking.cap;
+      const errors = scoreAt(phases[p], k, refWords, hintR, cap);
+      if (errors <= cap) ranking.add({ k, p, r: hintR, errors });
+    }
+  }
+
+  for (let chunkStart = first; chunkStart <= last; chunkStart += CHUNK) {
+    const chunkEnd = Math.min(last, chunkStart + CHUNK - 1);
+    for (let p = 0; p < phases.length; p += 1) {
+      const probe = phases[p];
+      if (veto) {
+        for (let r = chunkStart; r <= chunkEnd; r += 1) {
+          if (!refEligible[r]) continue;
+          const errors = scoreAt(probe, k, refWords, r, MAX_BEST_BITS);
+          if (errors <= MAX_BEST_BITS) {
+            const h = { k, p, r, errors };
+            if (eligible(reader, h)) return h;
+          }
+        }
+      } else {
+        let cap = ranking.cap;
+        for (let r = chunkStart; r <= chunkEnd; r += 1) {
+          const errors = scoreAt(probe, k, refWords, r, cap);
+          if (errors <= cap) {
+            ranking.add({ k, p, r, errors });
+            cap = ranking.cap;
+          }
+        }
       }
     }
     await reader.turn();
   }
+  if (veto) return undefined;
   const h = ranking.unique();
-  return !veto && h && eligible(reader, h) ? h : undefined;
+  return h && eligible(reader, h) ? h : undefined;
 }
 
 async function locate(reader: TrackReader, k: number, prediction: number) {
@@ -111,24 +197,25 @@ async function probeList(reader: TrackReader, starts: number[], sparse: boolean)
 
 function inspect(reader: TrackReader, a?: Hit, b?: Hit) {
   if (!a || !b || !sameOffset(a, b)) return true;
-  return overlaps(reader.ref.ads, a.r * H, b.r * H + SPAN) ||
-    overlaps(reader.ref.possibleAds, a.r * H, b.r * H + SPAN);
+  // Confirmed server ads split runs; possibleAds stay inside unbroken show runs (moved later).
+  return overlaps(reader.ref.ads, a.r * H, b.r * H + SPAN);
 }
 
-/** Fresh reads around every transition, even an identical replacement in a known slot. */
+/**
+ * Fresh contiguous tiles around every transition, missed interval and known server slot
+ * (keeping the whole gap decoded for `interiorVeto` and skipping only exact duplicate endpoint reads).
+ */
 async function refine(reader: TrackReader, coarse: number[], hits: Map<number, Hit>) {
   const starts = new Set(coarse);
   let readUntil = 0;
-  for (const [i, k] of coarse.entries()) {
+  for (let i = 0; i + 1 < coarse.length; i += 1) {
+    const k = coarse[i];
     const end = coarse[i + 1];
-    if (end === undefined || !inspect(reader, hits.get(k), hits.get(end))) continue;
+    if (!inspect(reader, hits.get(k), hits.get(end))) continue;
     await reader.read(Math.max(k, readUntil), end + N);
     readUntil = end + N;
     for (let at = k + FINE; at < end; at += FINE) starts.add(at);
   }
-  // Both outside boundaries also need fresh evidence on a single unbroken edition.
-  await reader.read(0, N);
-  await reader.read(reader.lastStart, reader.lastStart + N);
   return [...starts].sort((a, b) => a - b);
 }
 
@@ -141,12 +228,12 @@ function follows(reader: TrackReader, a: Hit, b: Hit) {
   for (let k = a.k + FINE; k < b.k + FINE; k += BRIDGE_WORDS) {
     let errors = 0;
     let compared = 0;
-    for (let i = k; i < k + BRIDGE_WORDS; i++) {
+    for (let i = k; i < k + BRIDGE_WORDS; i += 1) {
       const r = a.r + i - a.k;
       if (!reader.ready[i] || r >= reader.ref.words.length) return false;
       if (reader.ref.quiet[r] && reader.quiet[a.p][i]) continue;
       errors += wordErrors(reader.ref.words[r], reader.phases[a.p][i]);
-      compared++;
+      compared += 1;
     }
     if (compared < BRIDGE_WORDS / 2 || errors > compared * DAI_FP_BITS_PER_FRAME * BRIDGE_BER) return false;
   }
@@ -164,7 +251,7 @@ function groups(reader: TrackReader, starts: number[], hits: Map<number, Hit>) {
     if (!prev || inspect(reader, prev, hit) || (hole && !follows(reader, prev, hit))) out.push({ first: hit, last: hit, count: 1 });
     else {
       group.last = hit;
-      group.count++;
+      group.count += 1;
     }
   }
   return out;
@@ -173,8 +260,8 @@ function groups(reader: TrackReader, starts: number[], hits: Map<number, Hit>) {
 async function verified(reader: TrackReader, group: Group) {
   if ((group.last.k - group.first.k) * H < SPAN) return false;
   for (const h of [group.first, group.last]) {
-    const best = await search(reader, h.k, 0, reader.ref.durationSec);
-    if (!best || best.r !== h.r) return false;
+    const best = await search(reader, h.k, 0, reader.ref.durationSec, false, h.r);
+    if (!best || !sameOffset(best, h)) return false;
   }
   return true;
 }
@@ -186,7 +273,7 @@ function ordered(list: Group[]) {
   let best = -1;
   for (const [j, g] of list.entries()) {
     const weight = score[j];
-    for (let i = 0; i < j; i++) {
+    for (let i = 0; i < j; i += 1) {
       // A probe can straddle a change. Order its centre, then locate the precise splice on both sides.
       if (list[i].last.r >= g.first.r || list[i].last.k >= g.first.k) continue;
       if (score[i] + weight <= score[j]) continue;
@@ -200,9 +287,17 @@ function ordered(list: Group[]) {
   return path.reverse();
 }
 
+function coarseStrideOf(reader: TrackReader): number {
+  const adSec = reader.ref.ads.reduce((sum, s) => sum + (s.endSec - s.startSec), 0);
+  const showSec = Math.max(0, reader.ref.durationSec - adSec);
+  const adaptive = Math.floor((showSec * SHORT_SHOW_STRIDE_SHARE) / H);
+  return Math.max(2 * N, Math.min(STRIDE, adaptive));
+}
+
 export async function findRuns(reader: TrackReader) {
+  const step = coarseStrideOf(reader);
   const coarse: number[] = [];
-  for (let k = 0; k < reader.lastStart; k += STRIDE) coarse.push(k);
+  for (let k = 0; k < reader.lastStart; k += step) coarse.push(k);
   coarse.push(reader.lastStart);
   const initial = await probeList(reader, coarse, true);
   if (!initial.size) return [];
@@ -215,13 +310,15 @@ export async function findRuns(reader: TrackReader) {
   return ordered(valid);
 }
 
-/** Missing tiles or an out-of-order replay of the show both veto a proposed gap. */
+/** Missing tiles or an out-of-order replay of the show both veto a proposed gap (whole gap required). */
 export async function interiorVeto(reader: TrackReader, gap: Span): Promise<'unread' | 'showMatch' | undefined> {
   const first = Math.ceil(gap.startSec / H);
-  const last = Math.floor((gap.endSec - SPAN) / H);
+  const last = Math.min(reader.lastStart, Math.floor((gap.endSec - SPAN) / H));
+  if (first > last) return undefined;
   if (reader.ready.subarray(first, last + N).includes(0)) return 'unread';
   for (let k = first; k <= last; k = Math.min(last, k + FINE)) {
     if (await search(reader, k, 0, reader.ref.durationSec, true)) return 'showMatch';
     if (k === last) break;
   }
+  return undefined;
 }
