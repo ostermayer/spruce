@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
+import { useChromeTextScale } from '../../theme/textSizeContext';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -42,6 +43,12 @@ import {
   priorityLevelOf,
 } from '../../engine/library/podcastPriority';
 import { PriorityStepControls } from '../../components/PriorityStepControls';
+
+/**
+ * The title and the "Refreshed" line fill the 44 pt navigation bar at about this text scale;
+ * above it only the title shows, so neither line is cut off.
+ */
+const TWO_LINE_TITLE_MAX_SCALE = 1.2;
 
 const searchLibraryShows = createSearcher((p: Podcast) => ({ title: p.title, author: p.author }));
 
@@ -268,16 +275,17 @@ export default function PodcastsTabScreen() {
   }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder]);
 
   const refreshSpinnerAnimating = isRefreshingAll && isFocused && appActive;
+  const headerTextScale = useChromeTextScale('menus');
 
   useLayoutEffect(() => {
     navigation.setOptions({
       headerTitle: () => (
         <View style={styles.headerTitleWrap}>
-          <Text style={[styles.headerTitleMain, { color: theme.colors.text }]}>
+          <Text chrome style={[styles.headerTitleMain, { color: theme.colors.text }]}>
             Podcasts
           </Text>
-          {podcasts.length > 0 ? (
-            <Text numberOfLines={1} style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
+          {podcasts.length > 0 && headerTextScale <= TWO_LINE_TITLE_MAX_SCALE ? (
+            <Text chrome numberOfLines={1} style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
               {refreshedText}
             </Text>
           ) : null}
@@ -291,6 +299,7 @@ export default function PodcastsTabScreen() {
             accessibilityRole="button"
           >
             <Text
+              chrome
               style={[
                 styles.headerActionText,
                 {
@@ -312,7 +321,7 @@ export default function PodcastsTabScreen() {
               accessibilityRole="button"
               accessibilityLabel="Sort podcasts"
             >
-              <Text style={[styles.headerActionText, { color: theme.colors.textSecondary }]}>
+              <Text chrome style={[styles.headerActionText, { color: theme.colors.textSecondary }]}>
                 Sort
               </Text>
             </TouchableOpacity>
@@ -348,6 +357,7 @@ export default function PodcastsTabScreen() {
     isRefreshingAll,
     refreshSpinnerAnimating,
     refreshAllPodcasts,
+    headerTextScale,
   ]);
 
   const handleConfirmDeleteImportedMedia = (podcast: Podcast) => {
@@ -448,7 +458,7 @@ export default function PodcastsTabScreen() {
             style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
           >
             <Ionicons name="search" size={18} color={theme.colors.accentText} />
-            <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
               Add Podcasts or Import OPML
             </Text>
           </TouchableOpacity>
@@ -476,7 +486,7 @@ export default function PodcastsTabScreen() {
             ) : (
               <Ionicons name="sparkles-outline" size={18} color={theme.colors.accent} />
             )}
-            <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+            <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
               {addingStarters
                 ? 'Subscribing to Starter Shows…'
                 : 'Quick Start: Add 4 Popular Podcasts'}

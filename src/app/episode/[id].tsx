@@ -270,6 +270,7 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
                     />
                   ) : (
                     <Text
+                      chrome
                       style={[
                         styles.chapterNum,
                         {
@@ -282,7 +283,7 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
                     </Text>
                   )}
                 </View>
-                <View style={{ flex: 1 }}>
+                <View style={{ flex: 1, minWidth: '50%' }}>
                   <Text
                     style={[
                       styles.chapterTitle,
@@ -316,6 +317,7 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
                   ) : null}
                 </View>
                 <Text
+                  chrome
                   style={[
                     styles.chapterTime,
                     {
@@ -427,7 +429,7 @@ const EpisodeBookmarkComposer = React.memo(function EpisodeBookmarkComposer({
         onPress={handleAddBookmark}
         style={[styles.bookmarkAddBtn, { backgroundColor: theme.colors.accent }]}
       >
-        <Text style={{ color: theme.colors.accentText, fontWeight: '700' }}>
+        <Text chrome style={{ color: theme.colors.accentText, fontWeight: '700' }}>
           Save
         </Text>
       </TouchableOpacity>
@@ -908,7 +910,7 @@ export default function EpisodeDetailScreen() {
                 accessibilityLabel="Episode Zap via Lightning"
               >
                 <Ionicons name="flash" size={16} color="#F59E0B" />
-                <Text numberOfLines={1} style={styles.zapPillText}>
+                <Text chrome numberOfLines={1} style={styles.zapPillText}>
                   Zap
                 </Text>
               </TouchableOpacity>
@@ -1161,7 +1163,7 @@ export default function EpisodeDetailScreen() {
                   onPress={() => jumpToTimestamp(bm.positionMs)}
                   style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}
                 >
-                  <Text style={[styles.chapterTime, { color: theme.colors.accent }]}>
+                  <Text chrome style={[styles.chapterTime, { color: theme.colors.accent }]}>
                     {formatTimeMs(bm.positionMs)}
                   </Text>
                   <Text style={{ color: theme.colors.text, flex: 1, fontSize: 14 }}>

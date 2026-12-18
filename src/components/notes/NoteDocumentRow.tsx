@@ -164,7 +164,7 @@ export function NoteDocumentRow({
               ) : null}
               {isPersonalOnly ? (
                 <View style={[styles.myNotesPill, { backgroundColor: theme.colors.surfaceHighlight }]}>
-                  <Text style={[styles.myNotesPillText, { color: theme.colors.textSecondary }]}>
+                  <Text chrome style={[styles.myNotesPillText, { color: theme.colors.textSecondary }]}>
                     My Notes
                   </Text>
                 </View>

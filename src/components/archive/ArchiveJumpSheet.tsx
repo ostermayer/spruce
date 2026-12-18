@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { FlatList, Modal, StyleSheet, TouchableOpacity, View } from 'react-native';
 import { Text } from '../ScaledText';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -24,6 +24,8 @@ interface ArchiveJumpSheetProps {
  */
 export function ArchiveJumpSheet({ visible, shows, theme, onJump, onClose }: ArchiveJumpSheetProps) {
   const insets = useSafeAreaInsets();
+  // The centered title keeps clear of Done on both sides, whatever the text size.
+  const [doneWidth, setDoneWidth] = useState(0);
   return (
     <Modal
       visible={visible}
@@ -39,17 +41,22 @@ export function ArchiveJumpSheet({ visible, shows, theme, onJump, onClose }: Arc
         ]}
       >
         <View style={[styles.bar, { borderBottomColor: theme.colors.separator }]}>
-          <Text accessibilityRole="header" style={[styles.barTitle, { color: theme.colors.text }]}>
+          <Text
+            chrome
+            accessibilityRole="header"
+            style={[styles.barTitle, { color: theme.colors.text, paddingHorizontal: doneWidth }]}
+          >
             Jump to Show
           </Text>
           <TouchableOpacity
             onPress={onClose}
+            onLayout={(e) => setDoneWidth(Math.ceil(e.nativeEvent.layout.width))}
             style={styles.doneBtn}
             accessibilityRole="button"
             accessibilityLabel="Done"
             accessibilityHint="Closes Jump to Show"
           >
-            <Text style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
+            <Text chrome style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
           </TouchableOpacity>
         </View>
         <FlatList
@@ -94,7 +101,7 @@ const styles = StyleSheet.create({
     minHeight: 56,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  barTitle: { ...PINE_TYPOGRAPHY.screenHeader },
+  barTitle: { ...PINE_TYPOGRAPHY.screenHeader, flex: 1, textAlign: 'center' },
   doneBtn: { position: 'absolute', right: 0, paddingHorizontal: 16, minHeight: 44, justifyContent: 'center' },
   doneText: { fontSize: 17, fontWeight: '600' },
   row: {

@@ -13,7 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SmartSpeedLevel } from '../models/types';
 import { PineTheme } from '../theme/theme';
-import { horizontalSafePadding } from './layoutMath';
+import { bottomSheetMaxHeight, horizontalSafePadding } from './layoutMath';
 import {
   buildSmartSpeedPreviewTimeline,
   formatPreviewSeconds,
@@ -62,7 +62,6 @@ function SmartSpeedSheetContent({
     onClose();
   };
 
-  const maxScrollHeight = Math.max(220, Math.min(440, windowHeight - insets.top - 220));
 
   const renderPreviewButton = (mode: SmartSpeedPreviewMode, label: string) => {
     const isPlaying = playingMode === mode;
@@ -87,6 +86,7 @@ function SmartSpeedSheetContent({
           color={isPlaying ? theme.colors.accentText : theme.colors.text}
         />
         <Text
+          chrome
           style={[
             styles.previewBtnText,
             { color: isPlaying ? theme.colors.accentText : theme.colors.text },
@@ -116,7 +116,7 @@ function SmartSpeedSheetContent({
             {
               backgroundColor: theme.colors.surfaceElevated,
               borderColor: theme.colors.border,
-              maxHeight: windowHeight - insets.top - 16,
+              maxHeight: bottomSheetMaxHeight(windowHeight, insets.top),
               paddingBottom: Math.max(18, insets.bottom + 6),
               ...horizontalSafePadding(insets),
             },
@@ -127,21 +127,22 @@ function SmartSpeedSheetContent({
             <View style={[styles.handle, { backgroundColor: theme.colors.border }]} />
           </View>
 
-          <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
-            <Text accessibilityRole="header" style={[styles.title, { color: theme.colors.text }]}>
-              Smart Speed Strength
-            </Text>
-            <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
-              Only speeds up pauses, never voices. Tap Hear for a short pacing example.
-            </Text>
-            {previewError ? (
-              <Text style={[styles.errorText, { color: theme.colors.destructive }]}>
-                {previewError}
+          {/* The heading scrolls with the options, so large text never pushes Done away. */}
+          <ScrollView style={styles.scroll} bounces={false}>
+            <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
+              <Text accessibilityRole="header" style={[styles.title, { color: theme.colors.text }]}>
+                Smart Speed Strength
               </Text>
-            ) : null}
-          </View>
+              <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
+                Only speeds up pauses, never voices. Tap Hear for a short pacing example.
+              </Text>
+              {previewError ? (
+                <Text style={[styles.errorText, { color: theme.colors.destructive }]}>
+                  {previewError}
+                </Text>
+              ) : null}
+            </View>
 
-          <ScrollView style={{ maxHeight: maxScrollHeight }} bounces={false}>
             {/* Baseline comparison strip */}
             <View
               style={[
@@ -269,7 +270,7 @@ function SmartSpeedSheetContent({
             onPress={handleClose}
             style={[styles.cancelBtn, { borderTopColor: theme.colors.separator }]}
           >
-            <Text style={[styles.cancelText, { color: theme.colors.accent }]}>Done</Text>
+            <Text chrome style={[styles.cancelText, { color: theme.colors.accent }]}>Done</Text>
           </TouchableOpacity>
         </Pressable>
       </Pressable>
@@ -295,6 +296,9 @@ export function SmartSpeedSheet(props: SmartSpeedSheetProps) {
 }
 
 const styles = StyleSheet.create({
+  scroll: {
+    flexShrink: 1,
+  },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.45)',

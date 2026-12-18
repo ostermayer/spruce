@@ -898,7 +898,7 @@ function NotesCreditsModalBody({
               ]}
             >
               <Ionicons name="sparkles" size={13} color={theme.colors.accent} />
-              <Text style={[styles.channelBadgeText, { color: theme.colors.text }]}>
+              <Text chrome style={[styles.channelBadgeText, { color: theme.colors.text }]}>
                 Pay-As-You-Go Credits
               </Text>
             </View>
@@ -1045,7 +1045,7 @@ function NotesCreditsModalBody({
                     size={16}
                     color={theme.colors.accent}
                   />
-                  <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
+                  <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                     {copiedKey === 'backupKey'
                       ? 'Recovery Key Copied'
                       : 'Copy Recovery Key'}
@@ -1064,7 +1064,7 @@ function NotesCreditsModalBody({
                   ]}
                   onPress={resetToPackPicker}
                 >
-                  <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
+                  <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                     Add More
                   </Text>
                 </TouchableOpacity>
@@ -1076,7 +1076,7 @@ function NotesCreditsModalBody({
                   onPress={onClose}
                   activeOpacity={0.85}
                 >
-                  <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+                  <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
                     Done
                   </Text>
                 </TouchableOpacity>
@@ -1206,7 +1206,7 @@ function NotesCreditsModalBody({
                 accessibilityLabel={`Add ${formatUsd(effectiveAmountUsd)} in credits with Lightning`}
               >
                 <Ionicons name="flash" size={19} color={theme.colors.accentText} />
-                <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+                <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
                   Add {formatUsd(effectiveAmountUsd)} with Lightning
                 </Text>
               </TouchableOpacity>
@@ -1267,7 +1267,7 @@ function NotesCreditsModalBody({
                 activeOpacity={0.85}
               >
                 <Ionicons name="flash" size={19} color={theme.colors.accentText} />
-                <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+                <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
                   Pay with Lightning Wallet
                 </Text>
               </TouchableOpacity>
@@ -1334,7 +1334,7 @@ function NotesCreditsModalBody({
                     size={16}
                     color={theme.colors.accent}
                   />
-                  <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
+                  <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                     {copiedKey === 'bolt11' ? 'Copied Invoice' : 'Copy Invoice'}
                   </Text>
                 </TouchableOpacity>
@@ -1351,7 +1351,7 @@ function NotesCreditsModalBody({
                     onPress={handleOpenCheckoutQr}
                   >
                     <Ionicons name="qr-code-outline" size={16} color={theme.colors.accent} />
-                    <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
+                    <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                       Checkout QR
                     </Text>
                   </TouchableOpacity>
@@ -1435,7 +1435,7 @@ function NotesCreditsModalBody({
                   onPress={() => checkInvoiceStatus(true, false)}
                 >
                   <Ionicons name="refresh" size={16} color={theme.colors.accent} />
-                  <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
+                  <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                     {checkingNow ? 'Checking Settlement…' : 'Check Payment Status'}
                   </Text>
                 </TouchableOpacity>
@@ -1456,7 +1456,7 @@ function NotesCreditsModalBody({
                   ]}
                   onPress={resetToPackPicker}
                 >
-                  <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
+                  <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                     Back
                   </Text>
                 </TouchableOpacity>
@@ -1467,7 +1467,7 @@ function NotesCreditsModalBody({
                   ]}
                   onPress={startLightningTopup}
                 >
-                  <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+                  <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
                     Try Again
                   </Text>
                 </TouchableOpacity>
@@ -1594,7 +1594,7 @@ function NotesCreditsModalBody({
                           size={15}
                           color={theme.colors.accent}
                         />
-                        <Text style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
+                        <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.text }]}>
                           {copiedKey === 'walletKey' ? 'Copied' : 'Copy Key'}
                         </Text>
                       </TouchableOpacity>
@@ -1615,6 +1615,7 @@ function NotesCreditsModalBody({
                           color={theme.colors.destructive}
                         />
                         <Text
+                          chrome
                           style={[
                             styles.secondaryBtnText,
                             { color: theme.colors.destructive },
@@ -1836,7 +1837,7 @@ function AppStoreAwaitingKeyNotice({
         {creatingKey ? (
           <ActivityIndicator size="small" color={theme.colors.accentText} />
         ) : (
-          <Text style={[styles.storeBuyText, { color: theme.colors.accentText }]}>
+          <Text chrome style={[styles.storeBuyText, { color: theme.colors.accentText }]}>
             {storeLabels.newKeyAction}
           </Text>
         )}
@@ -1908,12 +1909,15 @@ function AppStorePackCard({
         {busy ? (
           <ActivityIndicator size="small" color={theme.colors.accentText} />
         ) : (
-          <Text style={[styles.storeBuyText, { color: theme.colors.accentText }]}>Add Credit</Text>
+          <Text chrome style={[styles.storeBuyText, { color: theme.colors.accentText }]}>Add Credit</Text>
         )}
       </TouchableOpacity>
     </View>
   );
 }
+
+/** A store card's product name, price and credit never get narrower than this. */
+const STORE_CARD_TEXT_MIN_WIDTH = 140;
 
 /** Backwards-compatible alias per #74. */
 export const NotesPaywallModal = NotesCreditsModal;
@@ -1934,8 +1938,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 12,
   },
+  // Shrinks before the close button can leave the screen.
   channelBadge: {
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -2249,8 +2256,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   storePanel: { gap: 10 },
+  // Wraps: the buy button moves under the product before its name and price get squeezed.
   storeCard: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 12,
     borderRadius: 12,
@@ -2258,7 +2267,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     paddingHorizontal: 14,
   },
-  storeCardText: { flex: 1 },
+  storeCardText: { flex: 1, minWidth: STORE_CARD_TEXT_MIN_WIDTH },
   storeCardAmounts: {
     flexDirection: 'row',
     flexWrap: 'wrap',

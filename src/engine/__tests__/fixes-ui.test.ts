@@ -107,7 +107,6 @@ import {
   NO_SHOW_DESCRIPTION,
   noteRowLabel,
   nowPlayingLabel,
-  percentValueText,
   playbackPositionValueText,
   showPreviewDescription,
   showPreviewMeta,
@@ -1502,10 +1501,7 @@ describe('Y07 player sliders speak their value', () => {
     );
   });
 
-  it('gives volume in whole percent and speed as a multiple', () => {
-    assert.equal(percentValueText(0.7), '70%');
-    assert.equal(percentValueText(0.004), '0%');
-    assert.equal(percentValueText(1.4), '100%');
+  it('gives speed as a multiple', () => {
     assert.equal(speedValueText(1), '1 times');
     assert.equal(speedValueText(1.25), '1.25 times');
     assert.equal(speedValueText(1.3000000000000003), '1.3 times');

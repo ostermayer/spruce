@@ -74,3 +74,33 @@ export function fullScreenTopPadding(
   if (hasVerticalBar) return VERTICAL_BAR_TOP_GAP;
   return isIOS ? IOS_MISSING_INSET_TOP : ANDROID_MISSING_INSET_TOP;
 }
+
+/** Room kept above a bottom sheet or dialog, so it never reaches under the status bar. */
+export const BOTTOM_SHEET_TOP_MARGIN = 16;
+
+/**
+ * A bottom sheet's tallest size: the window below the top inset and margin. Its body scrolls
+ * inside it (large text), and its dismiss buttons stay on screen below the body.
+ */
+export function bottomSheetMaxHeight(windowHeight: number, insetTop: number): number {
+  return Math.max(0, windowHeight - Math.max(0, insetTop) - BOTTOM_SHEET_TOP_MARGIN);
+}
+
+/** A list item's indent and marker together take at most this share of the width. */
+export const LIST_GUTTER_MAX_FRACTION = 0.4;
+
+/**
+ * A nested list item's left margin: depth x indent, cut back so the indent and the marker
+ * column stay within `LIST_GUTTER_MAX_FRACTION` of the width (0 until it is measured). Deep
+ * lists at large text keep most of the width for their text.
+ */
+export function listItemIndent(
+  depth: number,
+  indent: number,
+  markerWidth: number,
+  contentWidth: number
+): number {
+  const wanted = Math.max(0, depth) * indent;
+  if (!(contentWidth > 0)) return wanted;
+  return Math.max(0, Math.min(wanted, contentWidth * LIST_GUTTER_MAX_FRACTION - markerWidth));
+}

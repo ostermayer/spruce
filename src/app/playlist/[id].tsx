@@ -224,7 +224,7 @@ export default function PlaylistDetailScreen() {
           accessibilityLabel="Sort episodes"
           style={{ paddingHorizontal: 10, paddingVertical: 6 }}
         >
-          <Text style={{ color: theme.colors.textSecondary, fontSize: 16 }}>Sort</Text>
+          <Text chrome style={{ color: theme.colors.textSecondary, fontSize: 16 }}>Sort</Text>
         </TouchableOpacity>
       ),
     });

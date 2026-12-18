@@ -7,7 +7,7 @@ import { GroupedSection, SettingsRow } from './DowncastUI';
 import { usePineStore } from '../store/usePineStore';
 import { hapticSelection } from '../engine/utils/haptics';
 import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
-import { TextArea, useEffectiveFontScale, useTextSizes } from '../theme/textSizeContext';
+import { TextArea, useChromeTextScale, useTextSizes } from '../theme/textSizeContext';
 import {
   canDecreaseTextSize,
   canIncreaseTextSize,
@@ -168,7 +168,8 @@ function TextSizeStepper({
   percent: number;
   theme: PineTheme;
 }) {
-  const fontScale = useEffectiveFontScale();
+  // The value is chrome: capped, so the stepper always fits beside or under its label.
+  const valueScale = useChromeTextScale('menus');
   const canDecrease = canDecreaseTextSize(percent);
   const canIncrease = canIncreaseTextSize(percent);
   const decrease = () => stepTextSize(control.key, previousTextSizeStep);
@@ -186,9 +187,11 @@ function TextSizeStepper({
           <View style={styles.stepper}>
             <StepButton icon="remove" disabled={!canDecrease} onPress={decrease} theme={theme} />
             <Text
+              chrome
+              numberOfLines={1}
               style={[
                 styles.value,
-                { color: theme.colors.text, minWidth: VALUE_MIN_WIDTH * fontScale },
+                { color: theme.colors.text, minWidth: VALUE_MIN_WIDTH * valueScale },
               ]}
             >
               {textSizeLabel(percent)}

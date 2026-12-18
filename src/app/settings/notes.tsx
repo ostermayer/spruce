@@ -146,6 +146,7 @@ export default function NotesSettingsScreen() {
                 ]}
               >
                 <Text
+                  chrome
                   style={[
                     styles.addCreditsBtnText,
                     { color: theme.colors.accentText },

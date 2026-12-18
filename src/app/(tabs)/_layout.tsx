@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { Text } from '../../components/ScaledText';
 import { Tabs, useSegments } from 'expo-router';
 import type { BottomTabHeaderProps } from 'expo-router/js-tabs';
@@ -9,8 +9,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { Episode } from '../../models/types';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
-import { headerTitleFontSize } from '../../theme/textScale';
-import { useAreaTextScale } from '../../theme/textSizeContext';
+import { tabLabelMaxScale } from '../../theme/textScale';
+import { useHeaderTitleFontSize } from '../../theme/textSizeContext';
 import { MiniPlayerBar } from '../../components/MiniPlayerBar';
 import { horizontalSafePadding } from '../../components/layoutMath';
 
@@ -54,11 +54,7 @@ const TAB_META: Record<
   },
 };
 
-/**
- * Six tabs share the bar's width, so their labels grow with Text Size and the phone's text
- * size together only this far; past the tab's width a label shrinks to fit, never clips.
- */
-const TAB_BAR_TEXT_MAX_SCALE = 1.3;
+const TAB_LABEL_FONT_SIZE = 10;
 
 // Bottom tabs hand every header the launch window (SafeAreaProviderCompat.initialMetrics),
 // which never updates; without `layout` the header measures its own frame, so its height and
@@ -110,7 +106,10 @@ export default function TabsLayout() {
   const insets = useSafeAreaInsets();
   const segments = useSegments();
   const theme = usePineTheme();
-  const menusTextScale = useAreaTextScale('menus');
+  const { width: windowWidth } = useWindowDimensions();
+  // The JS header draws its title without the phone's text size (`headerTitleAllowFontScaling`),
+  // so this size is the whole chrome-capped size.
+  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize, false);
   const activeDownloadsCount = usePineStore((s) =>
     s.settings.showTabBadges
       ? countActiveDownloadsCached(s.episodes, s.silentStreamCacheById)
@@ -146,7 +145,7 @@ export default function TabsLayout() {
               },
             ]}
           >
-            {state.routes.map((route, index) => {
+            {state.routes.map((route, index, routes) => {
               const meta = TAB_META[route.name];
               if (!meta) return null;
               const isFocused = state.index === index;
@@ -155,6 +154,13 @@ export default function TabsLayout() {
                 : theme.colors.textSecondary;
 
               const badgeCount = route.name === 'downloads' ? activeDownloadsCount : 0;
+              // Chrome, and no larger than the widest label fits its tab (Android cannot
+              // shrink a label to fit; iOS also does with `adjustsFontSizeToFit`).
+              const tabCount = routes.filter((r) => TAB_META[r.name]).length;
+              const labelMaxScale = tabLabelMaxScale(
+                (windowWidth - insets.left - insets.right) / Math.max(1, tabCount),
+                TAB_LABEL_FONT_SIZE
+              );
 
               const onPress = () => {
                 const event = emitter.emit({
@@ -191,7 +197,7 @@ export default function TabsLayout() {
                         ]}
                       >
                         <Text
-                          maxFontSizeMultiplier={TAB_BAR_TEXT_MAX_SCALE}
+                          chrome
                           style={[
                             styles.badgeText,
                             { color: theme.colors.accentText },
@@ -203,9 +209,10 @@ export default function TabsLayout() {
                     ) : null}
                   </View>
                   <Text
+                    chrome
                     numberOfLines={1}
                     adjustsFontSizeToFit
-                    maxFontSizeMultiplier={TAB_BAR_TEXT_MAX_SCALE}
+                    maxFontSizeMultiplier={labelMaxScale}
                     style={[styles.tabLabel, { color }]}
                   >
                     {meta.label}
@@ -227,8 +234,9 @@ export default function TabsLayout() {
         headerTitleStyle: {
           color: theme.colors.text,
           ...PINE_TYPOGRAPHY.screenHeader,
-          fontSize: headerTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize, menusTextScale),
+          fontSize: headerTitleSize,
         },
+        headerTitleAllowFontScaling: false,
         headerTintColor: theme.colors.accent,
         headerShadowVisible: true,
       }}
@@ -277,7 +285,7 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   tabLabel: {
-    fontSize: 10,
+    fontSize: TAB_LABEL_FONT_SIZE,
     fontWeight: '500',
     marginTop: 2,
   },

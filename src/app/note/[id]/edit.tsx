@@ -392,7 +392,7 @@ function HydratedPersonalNotesEditor({
           accessibilityLabel="Done editing notes"
           style={styles.doneBtn}
         >
-          <Text style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
+          <Text chrome style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
         </TouchableOpacity>
       ),
     });
@@ -445,12 +445,12 @@ function HydratedPersonalNotesEditor({
               }}
               hitSlop={8}
             >
-              <Text style={[styles.statusText, { color: theme.colors.destructive }]}>
+              <Text chrome style={[styles.statusText, { color: theme.colors.destructive }]}>
                 Not saved · Retry
               </Text>
             </TouchableOpacity>
           ) : saveStatus !== 'idle' ? (
-            <Text style={[styles.statusText, { color: theme.colors.textSecondary }]}>
+            <Text chrome style={[styles.statusText, { color: theme.colors.textSecondary }]}>
               {saveStatus === 'saving' ? 'Saving…' : 'Saved'}
             </Text>
           ) : null}

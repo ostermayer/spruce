@@ -209,7 +209,7 @@ export default function CreditsSpendingScreen() {
             style={[styles.addCreditsBtn, { backgroundColor: theme.colors.accent }]}
           >
             <Ionicons name="add-circle-outline" size={18} color={theme.colors.accentText} />
-            <Text style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>
               Add Credits
             </Text>
           </TouchableOpacity>

@@ -21,8 +21,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { usePineStore } from '../store/usePineStore';
 import { usePineNotesStore } from '../engine/notes/notesService';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
-import { TextSizeProvider, useSavedTextScale } from '../theme/textSizeContext';
-import { headerTitleFontSize } from '../theme/textScale';
+import { TextSizeProvider, useHeaderTitleFontSize } from '../theme/textSizeContext';
 import { screenStatusBarOptions } from '../theme/screenStatusBar';
 import { renderDetailScreenLayout } from '../components/DetailMiniPlayer';
 import { safeDecodeParam } from '../engine/utils/formatters';
@@ -305,8 +304,11 @@ export default function RootLayout() {
   const initialize = usePineStore((s) => s.initialize);
   const themePref = usePineStore((s) => s.settings.theme);
   const theme = usePineTheme(themePref);
-  const menusTextScale = useSavedTextScale('menus');
-  const headerTitleSize = headerTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize, menusTextScale);
+  // Native bars: iOS draws the title at this size, Android scales it by the phone's text size.
+  const headerTitleSize = useHeaderTitleFontSize(
+    PINE_TYPOGRAPHY.screenHeader.fontSize,
+    Platform.OS === 'android'
+  );
   const segments = useSegments();
   const segmentsRef = useRef<string[]>(segments as string[]);
   const launchRoutedRef = useRef(false);

@@ -43,13 +43,18 @@ const PERCENT = 100;
 const MIN_STEP = TEXT_SIZE_STEPS[0];
 const MAX_STEP = TEXT_SIZE_STEPS[TEXT_SIZE_STEPS.length - 1];
 
-/** The step closest to `value`; anything that is not a finite number is 100%. */
+/**
+ * The step closest to `value`; past either end, the end step. Anything that is not a finite
+ * number is 100%.
+ */
 export function nearestTextSizeStep(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_TEXT_SIZE;
+  // Clamped first: at 1e20 every step is the same float distance away.
+  const clamped = Math.min(MAX_STEP, Math.max(MIN_STEP, value));
   let best = DEFAULT_TEXT_SIZE;
   let bestDistance = Infinity;
   for (const step of TEXT_SIZE_STEPS) {
-    const distance = Math.abs(step - value);
+    const distance = Math.abs(step - clamped);
     if (distance < bestDistance) {
       best = step;
       bestDistance = distance;
@@ -90,6 +95,15 @@ export function normalizeTextSizes(raw: unknown): TextSizes {
   const out = { ...DEFAULT_TEXT_SIZES };
   for (const key of TEXT_SIZE_KEYS) out[key] = nearestTextSizeStep(record[key]);
   return out;
+}
+
+/**
+ * The sizes after a settings patch or a restore. A patch without `textSizes` (a backup from
+ * before Text Size) keeps this device's sizes; any value it carries, a broken one too, is
+ * snapped to steps, so cloud and file restores agree.
+ */
+export function patchedTextSizes(incoming: unknown, current: TextSizes): TextSizes {
+  return incoming === undefined ? current : normalizeTextSizes(incoming);
 }
 
 export function isDefaultTextSizes(sizes: TextSizes): boolean {
@@ -146,11 +160,53 @@ export function scaleTextStyle(
  */
 export const LARGE_TEXT_SCALE = 1.35;
 
-/** Navigation bar titles sit in a fixed-height bar: they follow Menus & Lists up to this. */
-export const HEADER_TITLE_MAX_SCALE = 1.5;
+/**
+ * Chrome is text inside fixed-size or single-row controls: navigation and tab bars, the
+ * player's rows, pills, badges, segmented controls, sheet buttons. Its whole scale (the
+ * phone's text size x All x the area) stops here, so the control keeps its shape. Content
+ * text (lists, notes, chapters, transcripts) scales without a cap and wraps.
+ */
+export const CHROME_TEXT_MAX_SCALE = LARGE_TEXT_SCALE;
 
-export function headerTitleFontSize(baseFontSize: number, menusFactor: number): number {
-  return baseFontSize * Math.min(menusFactor, HEADER_TITLE_MAX_SCALE);
+/** The `maxFontSizeMultiplier` for chrome text: its own when smaller, else the chrome cap. */
+export function chromeMaxFontSizeMultiplier(own: number | null | undefined): number {
+  return typeof own === 'number' && own >= 1
+    ? Math.min(own, CHROME_TEXT_MAX_SCALE)
+    : CHROME_TEXT_MAX_SCALE;
+}
+
+/** How large chrome text ends up over its authored size: app factor x phone, capped. */
+export function chromeTextScale(appFactor: number, phoneScale: number): number {
+  return Math.min(appFactor * phoneScale, CHROME_TEXT_MAX_SCALE);
+}
+
+/**
+ * A chrome font size for text the app's `Text` does not draw (navigation bar titles). A
+ * renderer that applies the phone's text size itself (Android's native bar) gets the size
+ * before it, so every bar ends at the same capped size.
+ */
+export function chromeFontSize(
+  baseFontSize: number,
+  appFactor: number,
+  phoneScale: number,
+  rendererScales: boolean
+): number {
+  const scale = chromeTextScale(appFactor, phoneScale);
+  return baseFontSize * (rendererScales && phoneScale > 0 ? scale / phoneScale : scale);
+}
+
+/** The widest tab bar label ("Downloads") in ems, with a little room. */
+export const TAB_LABEL_WIDEST_EM = 5;
+
+/**
+ * Tab labels: the chrome cap, lowered to where the widest label still fills its tab.
+ * Android cannot shrink a label to fit (`adjustsFontSizeToFit` is iOS only), so this keeps
+ * whole words there too. Never under 1: at 100% the labels are as they always were.
+ */
+export function tabLabelMaxScale(tabWidth: number, baseFontSize: number): number {
+  if (!(tabWidth > 0) || !(baseFontSize > 0)) return CHROME_TEXT_MAX_SCALE;
+  const fit = tabWidth / (baseFontSize * TAB_LABEL_WIDEST_EM);
+  return Math.max(1, Math.min(CHROME_TEXT_MAX_SCALE, fit));
 }
 
 export interface LimitedTextScale {

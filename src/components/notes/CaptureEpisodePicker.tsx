@@ -134,13 +134,15 @@ function CaptureEpisodePickerContent({
       ]}
     >
       <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
-        <Text style={[styles.title, { color: theme.colors.text }]}>Capture Episode Notes</Text>
+        <Text chrome style={[styles.title, { color: theme.colors.text }]}>
+          Capture Episode Notes
+        </Text>
         <TouchableOpacity
           onPress={onClose}
           accessibilityRole="button"
           accessibilityLabel="Close episode picker"
         >
-          <Text style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
+          <Text chrome style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
         </TouchableOpacity>
       </View>
 
@@ -250,11 +252,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 12,
     paddingHorizontal: 16,
     paddingBottom: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  title: { fontSize: 17, fontWeight: '700' },
+  // Takes the room Close leaves, and wraps: Close always stays on screen.
+  title: { fontSize: 17, fontWeight: '700', flex: 1 },
   closeText: { fontSize: 16, fontWeight: '600' },
   searchWrap: { padding: 14 },
   searchInput: {

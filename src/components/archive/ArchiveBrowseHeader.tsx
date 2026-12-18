@@ -99,7 +99,7 @@ function HeadingButton({ label, a11yLabel, onPress, theme }: {
 }) {
   return (
     <TouchableOpacity onPress={onPress} style={styles.headingBtn} accessibilityRole="button" accessibilityLabel={a11yLabel}>
-      <Text style={[styles.headingBtnText, { color: theme.colors.accent }]}>{label}</Text>
+      <Text chrome style={[styles.headingBtnText, { color: theme.colors.accent }]}>{label}</Text>
     </TouchableOpacity>
   );
 }

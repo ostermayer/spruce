@@ -34,6 +34,7 @@ import {
   normalizeBackupPlaylist,
   normalizeBackupPodcast,
   normalizeBackupSettings,
+  type RestoredSettings,
 } from './backupValidation';
 import { hasUserEpisodeState } from './pearSyncModel';
 
@@ -778,7 +779,9 @@ export function serializePineBackup(
 }
 
 /** A parsed backup file, with the podcast ids as the file listed them. */
-export interface ParsedPineBackup extends PineBackupPayload {
+export interface ParsedPineBackup extends Omit<PineBackupPayload, 'settings'> {
+  /** Normalized; `textSizes` only when the file has them. */
+  settings: RestoredSettings;
   /**
    * Each podcast's id as its record listed it (`listedPodcastId`), else undefined. `podcasts`
    * fills a missing id from the feed, which names the show at that address now, not the
@@ -859,7 +862,9 @@ export interface PineBackupSummary {
 }
 
 /** What a restore would replace, for the confirmation prompt. Reads only. */
-export function summarizePineBackup(backup: PineBackupPayload): PineBackupSummary {
+export function summarizePineBackup(
+  backup: Pick<PineBackupPayload, 'exportedAt' | 'podcasts' | 'playlists' | 'episodeStates'>
+): PineBackupSummary {
   const exportedAtMs = Date.parse(backup.exportedAt);
   return {
     exportedAtMs: Number.isFinite(exportedAtMs) ? exportedAtMs : null,

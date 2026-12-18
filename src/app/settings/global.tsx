@@ -174,7 +174,7 @@ function StepperControl({
         accessibilityLabel={labels.decrease}
         accessibilityValue={{ text: valueLabel }}
       >
-        <Text style={[styles.stepperSymbol, { color: theme.colors.text }]}>−</Text>
+        <Text chrome style={[styles.stepperSymbol, { color: theme.colors.text }]}>−</Text>
       </TouchableOpacity>
       <View style={[styles.stepperSep, { backgroundColor: theme.colors.separator }]} />
       <TouchableOpacity
@@ -185,7 +185,7 @@ function StepperControl({
         accessibilityLabel={labels.increase}
         accessibilityValue={{ text: valueLabel }}
       >
-        <Text style={[styles.stepperSymbol, { color: theme.colors.text }]}>+</Text>
+        <Text chrome style={[styles.stepperSymbol, { color: theme.colors.text }]}>+</Text>
       </TouchableOpacity>
     </View>
   );

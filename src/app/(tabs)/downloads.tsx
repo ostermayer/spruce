@@ -252,6 +252,7 @@ export default function DownloadsTabScreen() {
           style={styles.headerBtnLeft}
         >
           <Text
+            chrome
             style={[
               styles.headerActionText,
               {

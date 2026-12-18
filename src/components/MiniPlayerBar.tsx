@@ -143,7 +143,7 @@ const MiniPlayerSubtitle = React.memo(function MiniPlayerSubtitle({
   const subtitleText = usePineStore((s) => selectSubtitle(s, active, showTitle));
 
   return (
-    <Text numberOfLines={1} style={[styles.epSub, { color }]}>
+    <Text chrome numberOfLines={1} style={[styles.epSub, { color }]}>
       {subtitleText}
     </Text>
   );
@@ -229,6 +229,7 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
 
           <View style={styles.textCol}>
             <Text
+              chrome
               numberOfLines={1}
               style={[styles.epTitle, { color: theme.colors.text }]}
             >

@@ -4,8 +4,10 @@ import {
   Alert,
   Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Text } from '../ScaledText';
@@ -18,9 +20,10 @@ import {
 } from '../../engine/notes/notesService';
 import { hapticNotification } from '../../engine/utils/haptics';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
-import { horizontalSafePadding } from '../layoutMath';
+import { bottomSheetMaxHeight, horizontalSafePadding } from '../layoutMath';
 
 const BACKFILL_DIALOG_PADDING = 18;
+
 const ESTIMATE_FALLBACK_NOTICE = "Couldn't check shared notes. Estimate assumes full price.";
 
 export interface BackfillPromptProps {
@@ -121,6 +124,7 @@ export function BackfillPrompt({
   );
 
   const needsTopup = Boolean(estimate && wallet.balanceMicros < estimate.totalEstimatedMicros);
+  const { height: windowHeight } = useWindowDimensions();
 
   return (
     <Modal
@@ -140,87 +144,91 @@ export function BackfillPrompt({
               borderColor: theme.colors.border,
               ...horizontalSafePadding(insets, BACKFILL_DIALOG_PADDING),
               paddingBottom: Math.max(18, insets.bottom + 8),
+              maxHeight: bottomSheetMaxHeight(windowHeight, insets.top),
             },
           ]}
           onPress={(e) => e.stopPropagation()}
         >
-          <View style={styles.headerRow}>
-            <Text style={[styles.title, { color: theme.colors.text }]}>
-              Process {pendingCount} Queued Episode{pendingCount === 1 ? '' : 's'}?
-            </Text>
-            <TouchableOpacity
-              disabled={running}
-              onPress={onClose}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="Not now, keep episodes queued"
-              accessibilityState={{ disabled: running }}
-            >
-              <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
-            </TouchableOpacity>
-          </View>
-
-          <Text style={[styles.sub, { color: theme.colors.textSecondary }]}>
-            {pendingCount} episode{pendingCount === 1 ? ' is' : 's are'} waiting for notes from
-            when your balance was $0.00.
-          </Text>
-
-          {estimating ? (
-            <View style={styles.loading}>
-              <ActivityIndicator color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.textSecondary, marginTop: 8, fontSize: 13 }}>
-                Calculating your cost…
+          {/* The cost scrolls at large text; the buttons below it always stay on screen. */}
+          <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} bounces={false}>
+            <View style={styles.headerRow}>
+              <Text style={[styles.title, { color: theme.colors.text }]}>
+                Process {pendingCount} Queued Episode{pendingCount === 1 ? '' : 's'}?
               </Text>
+              <TouchableOpacity
+                disabled={running}
+                onPress={onClose}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Not now, keep episodes queued"
+                accessibilityState={{ disabled: running }}
+              >
+                <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
+              </TouchableOpacity>
             </View>
-          ) : estimate ? (
-            <View
-              style={[
-                styles.estimateCard,
-                { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-              ]}
-            >
-              <View style={styles.estimateRow}>
-                <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                  Estimated Total Charge
-                </Text>
-                <Text style={[styles.totalCost, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
-                  ~{formatUsdFromMicros(estimate.totalEstimatedMicros, { showSubCent: true })}
-                </Text>
-              </View>
-              <View style={styles.estimateRow}>
-                <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                  Episodes to process
-                </Text>
-                <Text style={{ color: theme.colors.text, fontWeight: '600', fontSize: 13 }}>
-                  {estimate.cachedCount + estimate.freshCount} episode
-                  {estimate.cachedCount + estimate.freshCount === 1 ? '' : 's'}
-                </Text>
-              </View>
-              <View style={styles.estimateRow}>
-                <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                  Your Current Balance
-                </Text>
-                <Text
-                  style={[
-                    PINE_TYPOGRAPHY.tabular,
-                    {
-                      color: needsTopup ? theme.colors.warning : theme.colors.accent,
-                      fontWeight: '700',
-                      fontSize: 13,
-                    },
-                  ]}
-                >
-                  {formatUsdFromMicros(wallet.balanceMicros)}
-                </Text>
-              </View>
-            </View>
-          ) : estimateError ? (
-            renderRetryNotice(estimateError, theme.colors.destructive)
-          ) : null}
 
-          {!estimating && estimate?.fallbackError
-            ? renderRetryNotice(ESTIMATE_FALLBACK_NOTICE, theme.colors.warning)
-            : null}
+            <Text style={[styles.sub, { color: theme.colors.textSecondary }]}>
+              {pendingCount} episode{pendingCount === 1 ? ' is' : 's are'} waiting for notes from
+              when your balance was $0.00.
+            </Text>
+
+            {estimating ? (
+              <View style={styles.loading}>
+                <ActivityIndicator color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.textSecondary, marginTop: 8, fontSize: 13 }}>
+                  Calculating your cost…
+                </Text>
+              </View>
+            ) : estimate ? (
+              <View
+                style={[
+                  styles.estimateCard,
+                  { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+                ]}
+              >
+                <View style={styles.estimateRow}>
+                  <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
+                    Estimated Total Charge
+                  </Text>
+                  <Text style={[styles.totalCost, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
+                    ~{formatUsdFromMicros(estimate.totalEstimatedMicros, { showSubCent: true })}
+                  </Text>
+                </View>
+                <View style={styles.estimateRow}>
+                  <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
+                    Episodes to process
+                  </Text>
+                  <Text style={{ color: theme.colors.text, fontWeight: '600', fontSize: 13 }}>
+                    {estimate.cachedCount + estimate.freshCount} episode
+                    {estimate.cachedCount + estimate.freshCount === 1 ? '' : 's'}
+                  </Text>
+                </View>
+                <View style={styles.estimateRow}>
+                  <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
+                    Your Current Balance
+                  </Text>
+                  <Text
+                    style={[
+                      PINE_TYPOGRAPHY.tabular,
+                      {
+                        color: needsTopup ? theme.colors.warning : theme.colors.accent,
+                        fontWeight: '700',
+                        fontSize: 13,
+                      },
+                    ]}
+                  >
+                    {formatUsdFromMicros(wallet.balanceMicros)}
+                  </Text>
+                </View>
+              </View>
+            ) : estimateError ? (
+              renderRetryNotice(estimateError, theme.colors.destructive)
+            ) : null}
+
+            {!estimating && estimate?.fallbackError
+              ? renderRetryNotice(ESTIMATE_FALLBACK_NOTICE, theme.colors.warning)
+              : null}
+          </ScrollView>
 
           {needsTopup && estimate ? (
             <TouchableOpacity
@@ -235,7 +243,7 @@ export function BackfillPrompt({
               style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
             >
               <Ionicons name="flash" size={17} color={theme.colors.accentText} />
-              <Text style={[styles.primaryText, { color: theme.colors.accentText }]}>
+              <Text chrome style={[styles.primaryText, { color: theme.colors.accentText }]}>
                 Add Credits
               </Text>
             </TouchableOpacity>
@@ -258,7 +266,7 @@ export function BackfillPrompt({
               {running ? (
                 <ActivityIndicator size="small" color={theme.colors.accentText} />
               ) : (
-                <Text style={[styles.primaryText, { color: theme.colors.accentText }]}>
+                <Text chrome style={[styles.primaryText, { color: theme.colors.accentText }]}>
                   {estimate
                     ? `Process Queued (~${formatUsdFromMicros(estimate.totalEstimatedMicros, {
                         showSubCent: true,
@@ -276,7 +284,9 @@ export function BackfillPrompt({
               onPress={onClose}
               style={styles.linkBtn}
             >
-              <Text style={{ color: theme.colors.textSecondary, fontWeight: '600' }}>Not Now</Text>
+              <Text chrome style={{ color: theme.colors.textSecondary, fontWeight: '600' }}>
+                Not Now
+              </Text>
             </TouchableOpacity>
             <TouchableOpacity
               accessibilityRole="button"
@@ -301,7 +311,7 @@ export function BackfillPrompt({
               }}
               style={styles.linkBtn}
             >
-              <Text style={{ color: theme.colors.destructive, fontWeight: '600' }}>
+              <Text chrome style={{ color: theme.colors.destructive, fontWeight: '600' }}>
                 Clear Queued
               </Text>
             </TouchableOpacity>
@@ -315,12 +325,21 @@ export function BackfillPrompt({
 const styles = StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.48)', justifyContent: 'flex-end' },
   dialog: { borderTopLeftRadius: 18, borderTopRightRadius: 18, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 18, gap: 12 },
+  scroll: { flexShrink: 1 },
+  scrollContent: { gap: 12 },
   headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
   title: { fontSize: 17, fontWeight: '700', flex: 1 },
   sub: { fontSize: 13, lineHeight: 19 },
   loading: { alignItems: 'center', paddingVertical: 18 },
   estimateCard: { padding: 12, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, gap: 8 },
-  estimateRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  // Wraps: at large text a value moves under its label instead of past the screen's edge.
+  estimateRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 8,
+  },
   totalCost: { fontSize: 18, fontWeight: '800' },
   noticeCard: { padding: 10, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, gap: 6 },
   noticeText: { fontSize: 13, lineHeight: 18 },

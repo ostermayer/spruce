@@ -265,7 +265,7 @@ export default function NotesLibraryScreen() {
         style={[styles.emptyBtn, { backgroundColor: theme.colors.accent }]}
       >
         <Ionicons name="add" size={18} color={theme.colors.accentText} />
-        <Text style={[styles.emptyBtnText, { color: theme.colors.accentText }]}>
+        <Text chrome style={[styles.emptyBtnText, { color: theme.colors.accentText }]}>
           Capture Episode
         </Text>
       </TouchableOpacity>

@@ -104,7 +104,7 @@ export function ShowPreviewSheet({
             onPress={onClose}
             style={[styles.closeBtn, { borderTopColor: theme.colors.separator }]}
           >
-            <Text style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
+            <Text chrome style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
           </TouchableOpacity>
         </Pressable>
       </Pressable>

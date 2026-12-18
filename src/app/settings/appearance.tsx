@@ -90,7 +90,7 @@ export default function AppearanceSettingsScreen() {
               {getActiveStyleLabel(currentBase, currentAccent)}
             </Text>
             <Text style={[styles.previewSub, { color: theme.colors.textSecondary }]}>
-              Updates tabs, buttons, badges, player &amp; volume slider live
+              Updates tabs, buttons, badges &amp; player live
             </Text>
           </View>
           <View
@@ -99,7 +99,7 @@ export default function AppearanceSettingsScreen() {
               { backgroundColor: theme.colors.accent },
             ]}
           >
-            <Text style={[styles.previewPillText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.previewPillText, { color: theme.colors.accentText }]}>
               Active
             </Text>
           </View>
@@ -234,6 +234,7 @@ export default function AppearanceSettingsScreen() {
                   ) : null}
                 </View>
                 <Text
+                  chrome
                   numberOfLines={1}
                   style={[
                     styles.accentChipLabel,

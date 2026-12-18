@@ -75,6 +75,7 @@ export default function PlaylistsTabScreen() {
           accessibilityRole="button"
         >
           <Text
+            chrome
             style={[
               styles.headerActionText,
               {

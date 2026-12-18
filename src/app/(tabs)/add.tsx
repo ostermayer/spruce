@@ -244,7 +244,7 @@ export default function AddTabScreen() {
                 accessibilityLabel="Back to Add Podcasts"
               >
                 <Ionicons name="chevron-back" size={22} color={theme.colors.textSecondary} />
-                <Text style={[styles.backText, { color: theme.colors.textSecondary }]}>
+                <Text chrome style={[styles.backText, { color: theme.colors.textSecondary }]}>
                   Add
                 </Text>
               </TouchableOpacity>
@@ -760,7 +760,7 @@ export default function AddTabScreen() {
             accessibilityRole="button"
             style={[styles.goBtn, { backgroundColor: theme.colors.accent }]}
           >
-            <Text style={{ color: theme.colors.accentText, fontWeight: '700', fontSize: 13 }}>
+            <Text chrome style={{ color: theme.colors.accentText, fontWeight: '700', fontSize: 13 }}>
               Search
             </Text>
           </TouchableOpacity>
@@ -803,6 +803,7 @@ export default function AddTabScreen() {
                   ]}
                 >
                   <Text
+                    chrome
                     style={{
                       color: active ? theme.colors.accentText : theme.colors.textSecondary,
                       fontSize: 12,
@@ -918,7 +919,7 @@ export default function AddTabScreen() {
             ) : (
               <Ionicons name="add-circle-outline" size={20} color={theme.colors.accentText} />
             )}
-            <Text style={[styles.bigActionText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.bigActionText, { color: theme.colors.accentText }]}>
               {addingManual ? 'Validating & Subscribing…' : 'Subscribe'}
             </Text>
           </TouchableOpacity>
@@ -993,6 +994,7 @@ export default function AddTabScreen() {
             ]}
           >
             <Text
+              chrome
               style={[
                 styles.bigActionText,
                 {
@@ -1114,6 +1116,7 @@ export default function AddTabScreen() {
               />
             )}
             <Text
+              chrome
               style={[
                 styles.bigActionText,
                 {
@@ -1169,7 +1172,7 @@ function ChartErrorState({ theme, onRetry }: { theme: PineTheme; onRetry: () => 
         accessibilityLabel="Retry loading charts"
         style={[styles.subBtn, styles.retryBtn, { backgroundColor: theme.colors.accent }]}
       >
-        <Text style={[styles.retryText, { color: theme.colors.accentText }]}>Retry</Text>
+        <Text chrome style={[styles.retryText, { color: theme.colors.accentText }]}>Retry</Text>
       </TouchableOpacity>
     </View>
   );
@@ -1238,6 +1241,7 @@ function DirectoryRow({
           />
         ) : (
           <Text
+            chrome
             style={[
               styles.subBtnText,
               { color: subscribed ? theme.colors.accent : theme.colors.accentText },
@@ -1266,12 +1270,12 @@ function DirectoryRowText({
         </Text>
         {item.hasVideo ? (
           <View style={[styles.videoBadge, { backgroundColor: theme.colors.accentSubtle }]}>
-            <Text style={[styles.videoBadgeText, { color: theme.colors.accent }]}>VIDEO</Text>
+            <Text chrome style={[styles.videoBadgeText, { color: theme.colors.accent }]}>VIDEO</Text>
           </View>
         ) : null}
         {item.valueBlock ? (
           <View style={[styles.videoBadge, { backgroundColor: 'rgba(245, 158, 11, 0.18)' }]}>
-            <Text style={[styles.videoBadgeText, { color: '#F59E0B' }]}>⚡ V4V</Text>
+            <Text chrome style={[styles.videoBadgeText, { color: '#F59E0B' }]}>⚡ V4V</Text>
           </View>
         ) : null}
       </View>

@@ -435,7 +435,7 @@ export default function SyncBackupSettingsScreen() {
               ) : (
                 <Ionicons name="add-circle-outline" size={19} color={theme.colors.accentText} />
               )}
-              <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+              <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
                 Set Up on This Device
               </Text>
             </TouchableOpacity>

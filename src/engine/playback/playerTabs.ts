@@ -96,6 +96,36 @@ export function inlineVisibility(input: {
 export const VIDEO_STAGE_PADDING_PT = 12;
 /** Room under the video: the Audio Only chip, the toast row, the chapter line and the terms link. */
 export const VIDEO_STAGE_RESERVED_PT = 136;
+/**
+ * The part of that room that is text at 100%: one line each of the Audio Only label (12 pt),
+ * the toast (14 pt), the chapter line (13 pt) and the terms link (12 pt). It grows with their
+ * chrome text scale (`chromeTextScale`, capped), so the rows never push into the video.
+ */
+export const VIDEO_STAGE_TEXT_PT = 62;
+/** The toast row under the video, at 100%: its height is kept when empty. */
+export const VIDEO_NOTICE_ROW_PT = 32;
+/** The toast line inside that row, at 100%. */
+export const VIDEO_NOTICE_TEXT_PT = 17;
+/**
+ * The player's stage (notes, chapters, queue, marks, video) keeps at least this share of the
+ * window's height, whatever the text size; the header and controls never squeeze it to 0.
+ */
+export const PLAYER_MIN_STAGE_FRACTION = 0.35;
+
+/** The stage's minimum height for a window of this height. */
+export function playerStageMinHeight(windowHeight: number): number {
+  return windowHeight > 0 ? Math.round(windowHeight * PLAYER_MIN_STAGE_FRACTION) : 0;
+}
+
+/** The room under the video at this chrome text scale (never less than at 100%). */
+export function videoStageReservedPt(textScale = 1): number {
+  return VIDEO_STAGE_RESERVED_PT + VIDEO_STAGE_TEXT_PT * (Math.max(1, textScale) - 1);
+}
+
+/** The toast row's height at this chrome text scale (never less than at 100%). */
+export function videoNoticeRowHeight(textScale = 1): number {
+  return Math.ceil(VIDEO_NOTICE_ROW_PT + VIDEO_NOTICE_TEXT_PT * (Math.max(1, textScale) - 1));
+}
 /** YouTube's Required Minimum Functionality: a player viewport of at least 200 × 200. */
 export const YOUTUBE_MIN_PLAYER_PT = 200;
 
@@ -111,10 +141,13 @@ export interface VideoFrame {
  * and no taller than the room left above the rows under it, so nothing of Spruce's ever overlaps
  * it (letterboxed on an iPad or a landscape phone). Null until the stage is measured.
  */
-export function videoFrameSize(stage: { width: number; height: number }): VideoFrame | null {
+export function videoFrameSize(
+  stage: { width: number; height: number },
+  textScale = 1
+): VideoFrame | null {
   if (!(stage.width > 0) || !(stage.height > 0)) return null;
   const roomAcross = stage.width - 2 * VIDEO_STAGE_PADDING_PT;
-  const roomAbove = stage.height - VIDEO_STAGE_RESERVED_PT;
+  const roomAbove = stage.height - videoStageReservedPt(textScale);
   const width = Math.max(0, Math.floor(Math.min(roomAcross, (roomAbove * 16) / 9)));
   const height = Math.floor((width * 9) / 16);
   return { width, height, fits: width >= YOUTUBE_MIN_PLAYER_PT && height >= YOUTUBE_MIN_PLAYER_PT };

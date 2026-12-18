@@ -698,7 +698,7 @@ export default function NoteDetailScreen() {
                 ]}
               >
                 <Ionicons name="create-outline" size={15} color={theme.colors.accent} />
-                <Text style={[styles.exportBtnText, { color: theme.colors.accent }]}>My Notes</Text>
+                <Text chrome style={[styles.exportBtnText, { color: theme.colors.accent }]}>My Notes</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 onPress={handleShareMarkdown}
@@ -710,7 +710,7 @@ export default function NoteDetailScreen() {
                 ]}
               >
                 <Ionicons name="share-outline" size={15} color={theme.colors.accent} />
-                <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>Share .md</Text>
+                <Text chrome style={[styles.exportBtnText, { color: theme.colors.text }]}>Share .md</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 onPress={handleCopyMarkdown}
@@ -726,7 +726,7 @@ export default function NoteDetailScreen() {
                   size={15}
                   color={theme.colors.accent}
                 />
-                <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
+                <Text chrome style={[styles.exportBtnText, { color: theme.colors.text }]}>
                   {copiedMd ? 'Copied' : 'Copy'}
                 </Text>
               </TouchableOpacity>
@@ -734,27 +734,32 @@ export default function NoteDetailScreen() {
           </View>
 
           <View style={styles.sectionsWrap}>
-            <View
-              style={[
-                styles.sectionCard,
-                { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-              ]}
-            >
-              <View style={styles.myNotesHeaderRow}>
-                <SectionHeading icon="create-outline" title="My Notes" theme={theme} />
-                <TouchableOpacity
-                  onPress={handleOpenMyNotes}
-                  accessibilityRole="button"
-                  accessibilityLabel="Edit My Notes"
-                  style={styles.myNotesEditBtn}
-                >
-                  <Text style={[styles.myNotesEditText, { color: theme.colors.accent }]}>Edit</Text>
-                </TouchableOpacity>
+            {/* Notes text, as in the ready note's My Notes card. */}
+            <TextArea area="notes">
+              <View
+                style={[
+                  styles.sectionCard,
+                  { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+                ]}
+              >
+                <View style={styles.myNotesHeaderRow}>
+                  <SectionHeading icon="create-outline" title="My Notes" theme={theme} />
+                  <TouchableOpacity
+                    onPress={handleOpenMyNotes}
+                    accessibilityRole="button"
+                    accessibilityLabel="Edit My Notes"
+                    style={styles.myNotesEditBtn}
+                  >
+                    <Text chrome style={[styles.myNotesEditText, { color: theme.colors.accent }]}>
+                      Edit
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+                <Text style={[styles.bodyText, { color: theme.colors.text }]}>
+                  {personalNote.markdown}
+                </Text>
               </View>
-              <Text style={[styles.bodyText, { color: theme.colors.text }]}>
-                {personalNote.markdown}
-              </Text>
-            </View>
+            </TextArea>
 
             <View
               style={[
@@ -908,7 +913,7 @@ export default function NoteDetailScreen() {
                 size={16}
                 color={theme.colors.accentText}
               />
-              <Text style={[styles.playBtnText, { color: theme.colors.accentText }]}>
+              <Text chrome style={[styles.playBtnText, { color: theme.colors.accentText }]}>
                 {isCurrentPlaying ? 'Pause' : 'Play'}
               </Text>
             </TouchableOpacity>
@@ -934,7 +939,7 @@ export default function NoteDetailScreen() {
                   color={theme.colors.accent}
                 />
               )}
-              <Text style={[styles.iconActionLabel, { color: theme.colors.text }]}>
+              <Text chrome style={[styles.iconActionLabel, { color: theme.colors.text }]}>
                 {isDownloaded ? 'Downloaded' : 'Redownload'}
               </Text>
             </TouchableOpacity>
@@ -954,7 +959,7 @@ export default function NoteDetailScreen() {
               ]}
             >
               <Ionicons name="create-outline" size={15} color={theme.colors.accent} />
-              <Text style={[styles.exportBtnText, { color: theme.colors.accent }]}>
+              <Text chrome style={[styles.exportBtnText, { color: theme.colors.accent }]}>
                 My Notes
               </Text>
             </TouchableOpacity>
@@ -974,7 +979,7 @@ export default function NoteDetailScreen() {
                   ]}
                 >
                   <Ionicons name="share-outline" size={15} color={theme.colors.accent} />
-                  <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
+                  <Text chrome style={[styles.exportBtnText, { color: theme.colors.text }]}>
                     Share .md
                   </Text>
                 </TouchableOpacity>
@@ -996,7 +1001,7 @@ export default function NoteDetailScreen() {
                     size={15}
                     color={theme.colors.accent}
                   />
-                  <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
+                  <Text chrome style={[styles.exportBtnText, { color: theme.colors.text }]}>
                     {copiedMd ? 'Copied' : 'Copy'}
                   </Text>
                 </TouchableOpacity>
@@ -1137,7 +1142,7 @@ export default function NoteDetailScreen() {
                     accessibilityLabel={personalNote?.markdown.trim() ? 'Edit My Notes' : 'Add your own notes'}
                     style={styles.myNotesEditBtn}
                   >
-                    <Text style={[styles.myNotesEditText, { color: theme.colors.accent }]}>
+                    <Text chrome style={[styles.myNotesEditText, { color: theme.colors.accent }]}>
                       {personalNote?.markdown.trim() ? 'Edit' : 'Add'}
                     </Text>
                   </TouchableOpacity>
@@ -1216,7 +1221,7 @@ export default function NoteDetailScreen() {
                           ]}
                         >
                           <Ionicons name="play" size={10} color={theme.colors.starred} />
-                          <Text style={[styles.tsPillText, { color: theme.colors.starred }]}>
+                          <Text chrome style={[styles.tsPillText, { color: theme.colors.starred }]}>
                             {formatTimestampSec(cb.positionSec)}
                           </Text>
                         </TouchableOpacity>
@@ -1346,7 +1351,7 @@ export default function NoteDetailScreen() {
                         ]}
                       >
                         <Ionicons name="play" size={10} color={theme.colors.accent} />
-                        <Text style={[styles.tsPillText, { color: theme.colors.accent }]}>
+                        <Text chrome style={[styles.tsPillText, { color: theme.colors.accent }]}>
                           {formatTimestampSec(hl.timeSec)}
                         </Text>
                       </View>
@@ -1393,6 +1398,7 @@ export default function NoteDetailScreen() {
                             ]}
                           >
                             <Text
+                              chrome
                               style={[styles.entityChipText, { color: theme.colors.accent }]}
                             >
                               {item}
@@ -1420,7 +1426,7 @@ export default function NoteDetailScreen() {
                               },
                             ]}
                           >
-                            <Text style={[styles.entityChipText, { color: theme.colors.text }]}>
+                            <Text chrome style={[styles.entityChipText, { color: theme.colors.text }]}>
                               {person}
                             </Text>
                           </View>

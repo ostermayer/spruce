@@ -395,7 +395,7 @@ export interface GlobalSettings {
   showEpisodeDescriptions: boolean;
   showTabBadges: boolean;
   showRemainingTime: boolean;
-  /** Text Size per area, in percent. This device only: never sent to other devices. */
+  /** Text Size per area, in percent. Backed up like the theme; never sent by Device Sync. */
   textSizes: TextSizes;
 
   // Refresh & Downloads

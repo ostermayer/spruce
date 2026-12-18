@@ -261,6 +261,7 @@ export default function CloudBackupScreen() {
             />
           )}
           <Text
+            chrome
             style={[
               styles.primaryBtnText,
               {

@@ -17,7 +17,7 @@ function ProcessingStatusPill({ theme }: { theme: PineTheme }) {
         size={10}
         color={theme.colors.accent}
       />
-      <Text style={[styles.text, { color: theme.colors.textSecondary }]}>
+      <Text chrome style={[styles.text, { color: theme.colors.textSecondary }]}>
         Transcribing…
       </Text>
     </View>
@@ -36,7 +36,7 @@ export const NoteStatusPill = React.memo(function NoteStatusPill({
     return (
       <View style={[styles.pill, { backgroundColor: theme.colors.accentSubtle }]}>
         <Ionicons name="checkmark-circle" size={12} color={theme.colors.accent} />
-        <Text style={[styles.text, { color: theme.colors.accent }]}>Ready</Text>
+        <Text chrome style={[styles.text, { color: theme.colors.accent }]}>Ready</Text>
       </View>
     );
   }
@@ -44,7 +44,7 @@ export const NoteStatusPill = React.memo(function NoteStatusPill({
     return (
       <View style={[styles.pill, { backgroundColor: theme.colors.surfaceHighlight }]}>
         <Ionicons name="time-outline" size={12} color={theme.colors.textSecondary} />
-        <Text style={[styles.text, { color: theme.colors.textSecondary }]}>Queued</Text>
+        <Text chrome style={[styles.text, { color: theme.colors.textSecondary }]}>Queued</Text>
       </View>
     );
   }
@@ -55,14 +55,14 @@ export const NoteStatusPill = React.memo(function NoteStatusPill({
     return (
       <View style={[styles.pill, { backgroundColor: theme.colors.surfaceHighlight }]}>
         <Ionicons name="time-outline" size={12} color={theme.colors.warning} />
-        <Text style={[styles.text, { color: theme.colors.warning }]}>Waiting for credits</Text>
+        <Text chrome style={[styles.text, { color: theme.colors.warning }]}>Waiting for credits</Text>
       </View>
     );
   }
   return (
     <View style={[styles.pill, { backgroundColor: theme.colors.destructiveSubtle }]}>
       <Ionicons name="alert-circle-outline" size={12} color={theme.colors.destructive} />
-      <Text style={[styles.text, { color: theme.colors.destructive }]}>Failed</Text>
+      <Text chrome style={[styles.text, { color: theme.colors.destructive }]}>Failed</Text>
     </View>
   );
 });

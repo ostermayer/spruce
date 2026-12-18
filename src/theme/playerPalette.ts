@@ -103,7 +103,7 @@ export interface PlayerPalette {
   /** Subtle border around solid accent action pills (`SmartSkipAdOverlay`). */
   accentButtonBorder: string;
 
-  /** Unplayed scrubber and volume slider track color (>= 3.0:1 against `chromeBg`). */
+  /** Unplayed scrubber track color (>= 3.0:1 against `chromeBg`). */
   scrubberTrack: string;
   /** Unplayed sheet slider track color (>= 3.0:1 against `headerBg` / `surfaceElevated`). */
   sheetScrubberTrack: string;

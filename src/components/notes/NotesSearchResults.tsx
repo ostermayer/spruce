@@ -64,7 +64,7 @@ function AiAnswerSummary({
             <Text style={[styles.aiHeading, { color: theme.colors.text }]}>AI Search Summary</Text>
             {hybridResult.dateRangeLabel ? (
               <View style={[styles.dateChip, { backgroundColor: theme.colors.surfaceHighlight }]}>
-                <Text style={[styles.dateChipText, { color: theme.colors.textSecondary }]}>
+                <Text chrome style={[styles.dateChipText, { color: theme.colors.textSecondary }]}>
                   {hybridResult.dateRangeLabel}
                 </Text>
               </View>
@@ -192,7 +192,7 @@ export function NotesSearchResults({
                       size={11}
                       color={theme.colors.accent}
                     />
-                    <Text numberOfLines={1} style={[styles.matchText, { color: theme.colors.text }]}>
+                    <Text chrome numberOfLines={1} style={[styles.matchText, { color: theme.colors.text }]}>
                       {item.matchReason}
                     </Text>
                   </View>
@@ -216,7 +216,7 @@ export function NotesSearchResults({
                     style={[styles.tsPill, { backgroundColor: theme.colors.surfaceHighlight }]}
                   >
                     <Ionicons name="play" size={10} color={theme.colors.accent} />
-                    <Text style={[styles.tsText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
+                    <Text chrome style={[styles.tsText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
                       {formatTimestampSec(item.bestTimestampSec)}
                     </Text>
                   </TouchableOpacity>
@@ -320,7 +320,7 @@ export function NotesSearchResults({
                 style={[styles.actionBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
               >
                 <Ionicons name="document-text-outline" size={14} color={theme.colors.accent} />
-                <Text style={[styles.actionText, { color: theme.colors.text }]}>Notes</Text>
+                <Text chrome style={[styles.actionText, { color: theme.colors.text }]}>Notes</Text>
               </TouchableOpacity>
               {hasTranscript ? (
                 <TouchableOpacity
@@ -333,7 +333,7 @@ export function NotesSearchResults({
                   style={[styles.actionBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
                 >
                   <Ionicons name="chatbox-ellipses-outline" size={14} color={theme.colors.accent} />
-                  <Text style={[styles.actionText, { color: theme.colors.text }]}>Transcript</Text>
+                  <Text chrome style={[styles.actionText, { color: theme.colors.text }]}>Transcript</Text>
                 </TouchableOpacity>
               ) : null}
               {canPlayOrDownload ? (
@@ -345,7 +345,7 @@ export function NotesSearchResults({
                     style={[styles.actionBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
                   >
                     <Ionicons name="play" size={14} color={theme.colors.accentText} />
-                    <Text style={[styles.actionText, { color: theme.colors.accentText, fontWeight: '700' }]}>Play</Text>
+                    <Text chrome style={[styles.actionText, { color: theme.colors.accentText, fontWeight: '700' }]}>Play</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => onPlayOrRedownload(note, 'download')}

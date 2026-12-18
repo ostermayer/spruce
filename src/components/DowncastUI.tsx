@@ -7,6 +7,7 @@ import {
   StyleSheet,
   Switch,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Text } from './ScaledText';
@@ -25,7 +26,7 @@ import {
   markEpisodesConfirmation,
 } from '../engine/utils/confirmationCopy';
 import { usePineStore } from '../store/usePineStore';
-import { horizontalSafePadding } from './layoutMath';
+import { bottomSheetMaxHeight, horizontalSafePadding } from './layoutMath';
 import { alertOverPlayer } from './useInlineCover';
 
 const episodeIndexCache = new WeakMap<readonly Episode[], Map<string, Episode>>();
@@ -176,6 +177,7 @@ export function CountBadge({
       ]}
     >
       <Text
+        chrome
         style={[
           styles.badgeText,
           { color: active ? theme.colors.accentText : theme.colors.textSecondary },
@@ -393,6 +395,7 @@ export function SegmentedBar<T extends string>({
             ]}
           >
             <Text
+              chrome
               style={[
                 styles.segmentedLabel,
                 {
@@ -704,6 +707,7 @@ function ActionSheetModalContent({
   theme,
 }: Omit<ActionSheetModalProps, 'visible'>) {
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   return (
     <Pressable
       accessible={false}
@@ -722,6 +726,7 @@ function ActionSheetModalContent({
             backgroundColor: theme.colors.surfaceElevated,
             borderColor: theme.colors.border,
             paddingBottom: Math.max(18, insets.bottom + 6),
+            maxHeight: bottomSheetMaxHeight(windowHeight, insets.top),
             ...horizontalSafePadding(insets),
           },
         ]}
@@ -756,7 +761,8 @@ function ActionSheetModalContent({
           </View>
         ) : null}
 
-        <ScrollView style={{ maxHeight: 420 }} bounces={false}>
+        {/* Shrinks on a short window or at large text, so Cancel stays on screen. */}
+        <ScrollView style={styles.sheetScroll} bounces={false}>
           {items.map((item, idx) => (
             <ActionSheetRow
               key={`${item.label}_${idx}`}
@@ -780,7 +786,7 @@ function ActionSheetModalContent({
             { borderTopColor: theme.colors.separator },
           ]}
         >
-          <Text style={[styles.sheetCancelText, { color: theme.colors.accent }]}>
+          <Text chrome style={[styles.sheetCancelText, { color: theme.colors.accent }]}>
             Cancel
           </Text>
         </TouchableOpacity>
@@ -823,6 +829,10 @@ export function ActionSheetModal({
 }
 
 const styles = StyleSheet.create({
+  sheetScroll: {
+    maxHeight: 420,
+    flexShrink: 1,
+  },
   badge: {
     minWidth: 24,
     minHeight: 21,

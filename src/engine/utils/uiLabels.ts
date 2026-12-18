@@ -81,12 +81,6 @@ export function playbackPositionValueText(
   return trimmedChapter ? `${base}, ${trimmedChapter}` : base;
 }
 
-/** Volume slider value: a 0–1 level as a whole percent. */
-export function percentValueText(level: number): string {
-  const clamped = Math.max(0, Math.min(1, level));
-  return `${Math.round(clamped * 100)}%`;
-}
-
 const SPEED_DECIMALS = 100;
 
 /** Speed slider value: "1.25 times", without float noise. */

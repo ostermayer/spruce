@@ -69,7 +69,7 @@ export const VideoPosterStage = React.memo(function VideoPosterStage({
           ) : (
             <Ionicons name="play" size={22} color="#FFFFFF" style={styles.playIcon} />
           )}
-          <Text style={styles.playLabel}>{busy ? 'Opening video…' : 'Watch video'}</Text>
+          <Text chrome style={styles.playLabel}>{busy ? 'Opening video…' : 'Watch video'}</Text>
         </View>
         {sourceLabel ? <Text style={styles.source}>{sourceLabel}</Text> : null}
       </View>

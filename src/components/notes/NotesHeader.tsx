@@ -1,7 +1,9 @@
 import {
   ActivityIndicator,
+  ScrollView,
   StyleSheet,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Text, TextInput } from '../ScaledText';
@@ -77,6 +79,11 @@ export function NotesHeader({
   const attentionCount = counts.processing + counts.failed;
   const processingSummary = buildProcessingSummary(counts);
   const showExportAll = canExportAll ?? counts.ready > 0;
+  const showProcessing = !isSearching && attentionCount > 0;
+  const hasDetails = showProcessing || showCreditsStrip || isSearching || showExportAll;
+  // Large text can make the rows below the search bar tall: they scroll in their own region,
+  // so the library under this header always keeps most of the screen.
+  const { height: windowHeight } = useWindowDimensions();
 
   return (
     <View style={styles.stack}>
@@ -142,6 +149,8 @@ export function NotesHeader({
           accessibilityLabel={aiPill.accessibilityLabel}
         >
           <Text
+            chrome
+            numberOfLines={1}
             style={[
               styles.aiToggleText,
               {
@@ -159,116 +168,130 @@ export function NotesHeader({
         </TouchableOpacity>
       </View>
 
-      {/* Processing / Failed summary row (replaces old status filter chips) */}
-      {!isSearching && attentionCount > 0 ? (
-        <TouchableOpacity
-          activeOpacity={0.75}
-          onPress={onOpenProcessing}
-          accessibilityRole="button"
-          accessibilityLabel={`${processingSummary}. Open processing list`}
-          style={[
-            styles.bannerRow,
-            {
-              backgroundColor: theme.colors.surface,
-              borderColor: counts.failed > 0 ? theme.colors.destructive : theme.colors.warning,
-            },
-          ]}
+      {hasDetails ? (
+        <ScrollView
+          style={{ maxHeight: windowHeight * DETAILS_MAX_HEIGHT_FRACTION }}
+          contentContainerStyle={styles.details}
+          keyboardShouldPersistTaps="handled"
+          bounces={false}
         >
-          <Ionicons
-            name={counts.failed > 0 ? 'alert-circle-outline' : 'hourglass-outline'}
-            size={16}
-            color={counts.failed > 0 ? theme.colors.destructive : theme.colors.warning}
-          />
-          <Text style={[styles.bannerText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
-            {processingSummary}
-          </Text>
-          <Ionicons name="chevron-forward" size={16} color={theme.colors.textSecondary} />
-        </TouchableOpacity>
-      ) : null}
+          {/* Processing / Failed summary row (replaces old status filter chips) */}
+          {showProcessing ? (
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={onOpenProcessing}
+              accessibilityRole="button"
+              accessibilityLabel={`${processingSummary}. Open processing list`}
+              style={[
+                styles.bannerRow,
+                {
+                  backgroundColor: theme.colors.surface,
+                  borderColor: counts.failed > 0 ? theme.colors.destructive : theme.colors.warning,
+                },
+              ]}
+            >
+              <Ionicons
+                name={counts.failed > 0 ? 'alert-circle-outline' : 'hourglass-outline'}
+                size={16}
+                color={counts.failed > 0 ? theme.colors.destructive : theme.colors.warning}
+              />
+              <Text style={[styles.bannerText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
+                {processingSummary}
+              </Text>
+              <Ionicons name="chevron-forward" size={16} color={theme.colors.textSecondary} />
+            </TouchableOpacity>
+          ) : null}
 
-      {/* Credits strip (shown only when balance is low or wallet is empty) */}
-      {showCreditsStrip ? (
-        <TouchableOpacity
-          activeOpacity={0.8}
-          onPress={onOpenCredits}
-          accessibilityRole="button"
-          accessibilityLabel={
-            hasCredits
-              ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining. Add credits`
-              : 'Add credits'
-          }
-          style={[
-            styles.creditStrip,
-            {
-              backgroundColor: hasCredits ? theme.colors.surfaceElevated : theme.colors.surface,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.creditNotice,
-              PINE_TYPOGRAPHY.tabular,
-              {
-                color: hasCredits ? theme.colors.text : theme.colors.textSecondary,
-                fontWeight: hasCredits ? '600' : '500',
-              },
-            ]}
-          >
-            {hasCredits
-              ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining${
-                  isPollingJobs ? ' · Syncing…' : ''
-                }`
-              : 'Add credits to start transcribing'}
-          </Text>
-          <View style={[styles.creditCta, { backgroundColor: theme.colors.accent }]}>
-            <Text style={[styles.creditCtaText, { color: theme.colors.accentText }]}>
-              Add Credits
-            </Text>
-          </View>
-        </TouchableOpacity>
-      ) : null}
+          {/* Credits strip (shown only when balance is low or wallet is empty) */}
+          {showCreditsStrip ? (
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={onOpenCredits}
+              accessibilityRole="button"
+              accessibilityLabel={
+                hasCredits
+                  ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining. Add credits`
+                  : 'Add credits'
+              }
+              style={[
+                styles.creditStrip,
+                {
+                  backgroundColor: hasCredits ? theme.colors.surfaceElevated : theme.colors.surface,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.creditNotice,
+                  PINE_TYPOGRAPHY.tabular,
+                  {
+                    color: hasCredits ? theme.colors.text : theme.colors.textSecondary,
+                    fontWeight: hasCredits ? '600' : '500',
+                  },
+                ]}
+              >
+                {hasCredits
+                  ? `${formatUsdFromMicros(wallet.balanceMicros)} credits remaining${
+                      isPollingJobs ? ' · Syncing…' : ''
+                    }`
+                  : 'Add credits to start transcribing'}
+              </Text>
+              <View style={[styles.creditCta, { backgroundColor: theme.colors.accent }]}>
+                <Text chrome style={[styles.creditCtaText, { color: theme.colors.accentText }]}>
+                  Add Credits
+                </Text>
+              </View>
+            </TouchableOpacity>
+          ) : null}
 
-      {/* Export all (.md) or search hit count */}
-      {isSearching ? (
-        <View style={styles.metaRow}>
-          <Text style={[styles.metaText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.textSecondary }]}>
-            {searchHitCount} matching note{searchHitCount === 1 ? '' : 's'}
-            {searchModeLabel ? ` · ${searchModeLabel}` : ''}
-          </Text>
-        </View>
-      ) : showExportAll ? (
-        <View style={styles.exportRow}>
-          <TouchableOpacity
-            hitSlop={6}
-            onPress={onExportAll}
-            disabled={exportingAll}
-            accessibilityRole="button"
-            accessibilityLabel="Export all notes as Markdown"
-            accessibilityState={{ disabled: exportingAll, busy: exportingAll }}
-            style={[
-              styles.exportBtn,
-              {
-                backgroundColor: theme.colors.surface,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            {exportingAll ? (
-              <ActivityIndicator size="small" color={theme.colors.accent} />
-            ) : (
-              <Ionicons name="download-outline" size={15} color={theme.colors.accent} />
-            )}
-            <Text style={[styles.exportBtnText, { color: theme.colors.text }]}>
-              Export All (.md)
-            </Text>
-          </TouchableOpacity>
-        </View>
+          {/* Export all (.md) or search hit count */}
+          {isSearching ? (
+            <View style={styles.metaRow}>
+              <Text style={[styles.metaText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.textSecondary }]}>
+                {searchHitCount} matching note{searchHitCount === 1 ? '' : 's'}
+                {searchModeLabel ? ` · ${searchModeLabel}` : ''}
+              </Text>
+            </View>
+          ) : showExportAll ? (
+            <View style={styles.exportRow}>
+              <TouchableOpacity
+                hitSlop={6}
+                onPress={onExportAll}
+                disabled={exportingAll}
+                accessibilityRole="button"
+                accessibilityLabel="Export all notes as Markdown"
+                accessibilityState={{ disabled: exportingAll, busy: exportingAll }}
+                style={[
+                  styles.exportBtn,
+                  {
+                    backgroundColor: theme.colors.surface,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                {exportingAll ? (
+                  <ActivityIndicator size="small" color={theme.colors.accent} />
+                ) : (
+                  <Ionicons name="download-outline" size={15} color={theme.colors.accent} />
+                )}
+                <Text chrome style={[styles.exportBtnText, { color: theme.colors.text }]}>
+                  Export All (.md)
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+        </ScrollView>
       ) : null}
     </View>
   );
 }
+
+/** The search field never gets narrower than this; the AI pill wraps first. */
+const SEARCH_INPUT_MIN_WIDTH = 100;
+/** The rows below the search bar take at most this share of the window, then scroll. */
+const DETAILS_MAX_HEIGHT_FRACTION = 0.3;
 
 const styles = StyleSheet.create({
   stack: {
@@ -277,8 +300,13 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
     gap: 10,
   },
+  details: {
+    gap: 10,
+  },
+  // Wraps: at large text the AI pill moves to a second line before the field gets too narrow.
   searchBar: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 8,
     paddingHorizontal: 12,
@@ -288,6 +316,7 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
+    minWidth: SEARCH_INPUT_MIN_WIDTH,
     fontSize: 15,
     paddingVertical: 8,
   },

@@ -332,6 +332,7 @@ export default function ToolsScreen() {
               <ActivityIndicator size="small" color={theme.colors.accentText} />
             ) : null}
             <Text
+              chrome
               style={[
                 styles.downloadUrlBtnText,
                 {

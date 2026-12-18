@@ -77,7 +77,7 @@ export function ArchiveSettingsSections({ theme, subscribedPodcasts, showCount, 
           onPress={onOpenCredits}
           rightElement={
             <View style={[styles.addCreditsBtn, { backgroundColor: theme.colors.accent }]}>
-              <Text style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>Add Credits</Text>
+              <Text chrome style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>Add Credits</Text>
             </View>
           }
           isLast

@@ -321,7 +321,7 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
               ]}
             >
               <Ionicons name={actionIcon} size={20} color="#FFFFFF" />
-              <Text style={styles.actionText} numberOfLines={2}>
+              <Text chrome style={styles.actionText} numberOfLines={2}>
                 {actionLabel}
               </Text>
             </Animated.View>

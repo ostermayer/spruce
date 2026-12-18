@@ -42,7 +42,7 @@ export function DismissUndoHud() {
         accessibilityLiveRegion="polite"
         style={[styles.hud, { backgroundColor: theme.colors.surfaceElevated }]}
       >
-        <Text numberOfLines={1} style={[styles.message, { color: theme.colors.text }]}>
+        <Text chrome numberOfLines={1} style={[styles.message, { color: theme.colors.text }]}>
           Deleted “{pending.title}”
         </Text>
         <TouchableOpacity
@@ -53,7 +53,7 @@ export function DismissUndoHud() {
           accessibilityRole="button"
           accessibilityLabel={`Undo delete of ${pending.title}`}
         >
-          <Text style={[styles.undo, { color: theme.colors.accent }]}>Undo</Text>
+          <Text chrome style={[styles.undo, { color: theme.colors.accent }]}>Undo</Text>
         </TouchableOpacity>
       </View>
     </View>
