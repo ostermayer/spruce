@@ -1,6 +1,6 @@
 # Plan: Smart Skip finds ads the server's copy never had (DAI full track), 1.0.6
 
-Date: 2026-12-17. Decision: Dan approved "Yes, plan it for 1.0.6". To become ADR-050 here and in the server repo. Builds on ADR-049 (anchors, `dai-fp-v1`, edge words, the skip rule).
+Date: 2026-12-17. Decision: Dan approved "Yes, plan it for 1.0.6". To become ADR-051 here (ADR-050 is embedded chapters) and the next free number in the server repo. Builds on ADR-049 (anchors, `dai-fp-v1`, edge words, the skip rule).
 
 ## Revision 1 (after Codex's design review, 2026-12-17) — this section overrides the rest
 
@@ -76,7 +76,7 @@ DAI only ever inserts ads. So audio in the listener's file that is not in the se
 - Server half: Codex (after embedded chapters).
 - App half: agy (after the chapter lines), or an Opus subagent.
 - Gate data script on the server: me, with Dan's OK for SSH.
-- Docs: ADR-050 in both repos, `doc/modules/playback.md`, roadmap.
+- Docs: ADR-051 here and the next free number in the server repo, `doc/modules/playback.md`, roadmap.
 
 ## Open decisions for Dan
 
