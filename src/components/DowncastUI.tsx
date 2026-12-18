@@ -485,6 +485,7 @@ export function SettingsRow({
   rightElement,
   disabled = false,
   subtitleNumberOfLines = 2,
+  valueBelow = false,
 }: {
   icon?: keyof typeof Ionicons.glyphMap;
   iconColor?: string;
@@ -504,6 +505,8 @@ export function SettingsRow({
   disabled?: boolean;
   /** Maximum lines for `subtitle` (defaults to 2; pass 0 for unrestricted wrapping). */
   subtitleNumberOfLines?: number;
+  /** Puts the value under the title and lets both wrap (rows new with Text Size decide this themselves). */
+  valueBelow?: boolean;
 }) {
   const isInteractive = Boolean(onPress);
   // While Text Size raises the text, the value moves under the title (the title gets the
@@ -512,8 +515,9 @@ export function SettingsRow({
   const contentPart = useContentAppFactor();
   const phoneScale = usePhoneFontScale();
   const raised = contentPart > 1;
-  const titleLines = raised && contentPart * phoneScale >= LARGE_TEXT_SCALE ? undefined : 1;
-  const stackValue = raised && Boolean(value || rightElement);
+  const titleLines =
+    valueBelow || (raised && contentPart * phoneScale >= LARGE_TEXT_SCALE) ? undefined : 1;
+  const stackValue = (raised || valueBelow) && Boolean(value || rightElement);
   const valueText = value ? (
     <Text
       numberOfLines={titleLines}

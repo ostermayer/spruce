@@ -20,8 +20,8 @@ import {
 } from '../../theme/theme';
 import { router } from 'expo-router';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
-import { useTextSizes } from '../../theme/textSizeContext';
-import { textSizeSummary } from '../../theme/textScale';
+import { useEffectiveFontScale, useTextSizes } from '../../theme/textSizeContext';
+import { LARGE_TEXT_SCALE, textSizeSummary } from '../../theme/textScale';
 import { AccentTintId, ThemePreference } from '../../models/types';
 import { useReadableContentStyle } from '../../components/safeLayout';
 
@@ -39,6 +39,7 @@ export default function AppearanceSettingsScreen() {
   const theme = usePineTheme();
   const readableContent = useReadableContentStyle();
   const textSizes = useTextSizes();
+  const effectiveFontScale = useEffectiveFontScale();
 
   const currentAccent: AccentTintId = settings.accentTint ?? 'slate';
   const currentBase: ThemePreference = settings.theme ?? 'system';
@@ -123,6 +124,9 @@ export default function AppearanceSettingsScreen() {
           icon="text"
           title="Text Size"
           value={textSizeSummary(textSizes)}
+          // New with Text Size: from large text on (the phone's size included), the summary
+          // goes under the title and both wrap.
+          valueBelow={effectiveFontScale >= LARGE_TEXT_SCALE}
           onPress={() => router.push('/settings/text-size')}
           isLast
           theme={theme}

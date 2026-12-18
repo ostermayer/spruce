@@ -32,7 +32,11 @@ import {
   textSizeSummary,
 } from '../../theme/textScale';
 import { DEFAULT_GLOBAL_SETTINGS } from '../../models/types';
-import { bottomSheetMaxHeight, listItemIndent } from '../../components/layoutMath';
+import {
+  bottomSheetMaxHeight,
+  labelAndControlsStack,
+  listItemIndent,
+} from '../../components/layoutMath';
 import {
   playerStageLayout,
   playerStageMinHeight,
@@ -455,9 +459,9 @@ describe('Text Size reaches every text in the app', () => {
     // Settings rows keep one line at 100%.
     const downcast = read('src/components/DowncastUI.tsx');
     assert.match(downcast, /const raised = contentPart > 1;/);
-    assert.match(downcast, /const titleLines = raised && contentPart \* phoneScale >= LARGE_TEXT_SCALE \? undefined : 1;/);
+    assert.match(downcast, /valueBelow \|\| \(raised && contentPart \* phoneScale >= LARGE_TEXT_SCALE\) \? undefined : 1;/);
     // Raised: the value moves under the title; segmented labels keep one line and shrink.
-    assert.match(downcast, /const stackValue = raised && Boolean\(value \|\| rightElement\);/);
+    assert.match(downcast, /const stackValue = \(raised \|\| valueBelow\) && Boolean\(value \|\| rightElement\);/);
     assert.match(downcast, /const fitLabels = useChromeRaise\(\) > 1;/);
     assert.match(downcast, /adjustsFontSizeToFit=\{fitLabels\}/);
     // Chapter titles keep half the row only when Text Size raises chapters.
@@ -476,6 +480,29 @@ describe('Text Size reaches every text in the app', () => {
     assert.match(showNotes, /const measure = markerScale > 1 &&/);
     // The tab badge keeps main's fixed height.
     assert.match(read('src/app/(tabs)/_layout.tsx'), /minWidth: 18,\n    height: 16,/);
+  });
+
+  it('puts a stepper under its label when both do not fit one line, the phone size included', () => {
+    const row = (rowWidth: number, textScale: number) =>
+      labelAndControlsStack({
+        rowWidth,
+        labelEm: 6.6,
+        labelFontSize: 17,
+        textScale,
+        controlsWidth: 72 + 58 * textScale,
+        gap: 12,
+      });
+    assert.equal(row(343, 1), false, 'one line at 100% on a 375 pt phone');
+    assert.equal(row(343, 2.35), true, 'stacked at phone AXL');
+    assert.equal(row(670, 2.35), false, 'a wide window keeps one line');
+    assert.equal(row(0, 3), false, 'not measured');
+    const settings = read('src/components/TextSizeSettings.tsx');
+    assert.match(settings, /stacked \? styles\.lineStacked : styles\.line/);
+    // The Appearance row is new: its summary goes under the title from large text on.
+    assert.match(read('src/app/settings/appearance.tsx'), /valueBelow=\{effectiveFontScale >= LARGE_TEXT_SCALE\}/);
+    assert.match(read('src/components/DowncastUI.tsx'), /const stackValue = \(raised \|\| valueBelow\) && Boolean\(value \|\| rightElement\);/);
+    // More's style value uses the full row once it sits under the title.
+    assert.match(read('src/app/(tabs)/more.tsx'), /styleRaised && styles\.styleSwatchRowStacked/);
   });
 
   it('gives Text Size its own screen with the steppers above the samples', () => {

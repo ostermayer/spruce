@@ -1,9 +1,11 @@
 import React from 'react';
-import { StyleSheet, TextStyle, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TextStyle, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { Text } from './ScaledText';
 import { AdjustableControl } from './AdjustableControl';
 import { GroupedSection, SettingsRow } from './DowncastUI';
+import { labelAndControlsStack, READABLE_CONTENT_MAX_WIDTH } from './layoutMath';
 import { usePineStore } from '../store/usePineStore';
 import { hapticSelection } from '../engine/utils/haptics';
 import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
@@ -34,11 +36,16 @@ const STEP_ICON_SIZE = 20;
 const STEP_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 };
 /** Room for "200%" so the buttons do not move as the value changes. */
 const VALUE_MIN_WIDTH = 58;
+const STEP_BUTTON_SIZE = 36;
+const ROW_PADDING = 16;
+const LINE_GAP = 12;
+/** The longest label ("Menus & Lists") in ems, with a little room. */
+const LABEL_WIDEST_EM = 6.6;
 
 const styles = StyleSheet.create({
   // The Reset row always follows, so every stepper has a separator.
   control: {
-    paddingHorizontal: 16,
+    paddingHorizontal: ROW_PADDING,
     paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
@@ -46,9 +53,13 @@ const styles = StyleSheet.create({
   // instead of breaking a word.
   line: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     alignItems: 'center',
-    columnGap: 12,
+    columnGap: LINE_GAP,
+  },
+  // Too wide for one line: the label gets the row, the stepper goes under it.
+  lineStacked: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
     rowGap: 6,
   },
   label: {
@@ -61,10 +72,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginLeft: 'auto',
   },
+  stepperStacked: {
+    alignSelf: 'flex-end',
+  },
   stepButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: STEP_BUTTON_SIZE,
+    height: STEP_BUTTON_SIZE,
+    borderRadius: STEP_BUTTON_SIZE / 2,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -176,8 +190,22 @@ function TextSizeStepper({
   theme: PineTheme;
 }) {
   // Label and value are chrome: they barely move as sizes change, so the stepper being
-  // tapped stays where it is.
+  // tapped stays where it is. When they do not fit one line at their scale (the phone's
+  // size included), the stepper goes under its label: no word of the label breaks.
   const valueScale = useChromeTextScale('menus');
+  const { width: windowWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const rowWidth =
+    Math.min(windowWidth - insets.left - insets.right, READABLE_CONTENT_MAX_WIDTH) -
+    ROW_PADDING * 2;
+  const stacked = labelAndControlsStack({
+    rowWidth,
+    labelEm: LABEL_WIDEST_EM,
+    labelFontSize: PINE_TYPOGRAPHY.rowTitle.fontSize,
+    textScale: valueScale,
+    controlsWidth: STEP_BUTTON_SIZE * 2 + VALUE_MIN_WIDTH * valueScale,
+    gap: LINE_GAP,
+  });
   const canDecrease = canDecreaseTextSize(percent);
   const canIncrease = canIncreaseTextSize(percent);
   const decrease = () => stepTextSize(control.key, previousTextSizeStep);
@@ -190,11 +218,11 @@ function TextSizeStepper({
         onIncrement={increase}
         onDecrement={decrease}
       >
-        <View style={styles.line}>
+        <View style={stacked ? styles.lineStacked : styles.line}>
           <Text chrome style={[styles.label, { color: theme.colors.text }]}>
             {control.label}
           </Text>
-          <View style={styles.stepper}>
+          <View style={[styles.stepper, stacked && styles.stepperStacked]}>
             <StepButton icon="remove" disabled={!canDecrease} onPress={decrease} theme={theme} />
             <Text
               chrome

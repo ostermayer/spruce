@@ -45,7 +45,7 @@ Listeners pick how large text is: one size for all text, and one each for menus 
 
 ## The Text Size screen
 
-Settings > Appearance shows a Text Size row with a short summary (`textSizeSummary`: "100%", "All 120%", "All 120%, Notes 150%" or "Custom"). It opens `settings/text-size`: the five steppers and Reset first, their labels and values chrome, then a Preview group with one sample line per control in its own area. A stepper never moves when sizes change, because the growing samples are below it. When label and stepper do not fit one line, the stepper moves under its label.
+Settings > Appearance shows a Text Size row with a short summary (`textSizeSummary`: "100%", "All 120%", "All 120%, Notes 150%" or "Custom"). It opens `settings/text-size`: the five steppers and Reset first, their labels and values chrome, then a Preview group with one sample line per control in its own area. A stepper never moves when sizes change, because the growing samples are below it. When label and stepper do not fit one line at their scale, the phone's size included (`labelAndControlsStack`), every stepper moves under its label, so no word of a label breaks. The Appearance row is new too: from large text on (the phone's size included) its summary goes under the title and both wrap (`SettingsRow` `valueBelow`).
 
 ## While Text Size raises text
 

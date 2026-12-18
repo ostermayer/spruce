@@ -8,6 +8,7 @@ import {
   View,
 } from 'react-native';
 import { Text } from '../../components/ScaledText';
+import { useContentAppFactor } from '../../theme/textSizeContext';
 import { router } from 'expo-router';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
@@ -36,6 +37,8 @@ export default function MoreTabScreen() {
   const podcasts = usePineStore((s) => s.podcasts);
   const themePref = usePineStore((s) => s.settings.theme);
   const accentTint = usePineStore((s) => s.settings.accentTint);
+  // Matches SettingsRow: while Text Size raises the text, the row's value sits under its title.
+  const styleRaised = useContentAppFactor() > 1;
   const pearSyncEnabled = usePineStore((s) => s.settings.pearSync.enabled);
   const gpodderEnabled = usePineStore((s) => s.settings.gpodder.enabled);
   const gpodderServerType = usePineStore((s) => s.settings.gpodder.serverType);
@@ -154,7 +157,8 @@ export default function MoreTabScreen() {
           onPress={() => router.push('/settings/appearance')}
           showChevron
           rightElement={
-            <View style={styles.styleSwatchRow}>
+            // Moved under the title while Text Size raises it: the label takes the full width.
+            <View style={[styles.styleSwatchRow, styleRaised && styles.styleSwatchRowStacked]}>
               <View
                 style={[
                   styles.styleMiniSwatch,
@@ -172,7 +176,7 @@ export default function MoreTabScreen() {
                 />
               </View>
               <Text
-                numberOfLines={1}
+                numberOfLines={styleRaised ? 2 : 1}
                 style={[styles.styleValueLabel, { color: theme.colors.textSecondary }]}
               >
                 {getActiveStyleLabel(themePref, accentTint)}
@@ -293,6 +297,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 7,
     maxWidth: 165,
+  },
+  styleSwatchRowStacked: {
+    maxWidth: '100%',
   },
   styleMiniSwatch: {
     width: 22,

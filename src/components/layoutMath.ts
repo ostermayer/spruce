@@ -104,3 +104,21 @@ export function listItemIndent(
   if (!(contentWidth > 0)) return wanted;
   return Math.max(0, Math.min(wanted, contentWidth * LIST_GUTTER_MAX_FRACTION - markerWidth));
 }
+
+/**
+ * Whether a label and the controls beside it need two lines: when the label's longest text
+ * (in ems, at its font size and text scale, the phone's size included) and the controls do
+ * not fit the row, the controls move under the label, so no word of the label breaks.
+ */
+export function labelAndControlsStack(input: {
+  rowWidth: number;
+  labelEm: number;
+  labelFontSize: number;
+  textScale: number;
+  controlsWidth: number;
+  gap: number;
+}): boolean {
+  if (!(input.rowWidth > 0)) return false;
+  const label = input.labelEm * input.labelFontSize * input.textScale;
+  return label + input.gap + input.controlsWidth > input.rowWidth;
+}
