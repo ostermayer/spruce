@@ -169,14 +169,13 @@ function saveRestoredDownload(episodeId: string, file: RestoredFile, now: number
 /**
  * Marks the episode unplayed from the start, and returns what that changed, for a rollback:
  * the reset it queued is the one the mark returns, never another mark's queued meanwhile.
- * Never the episode the player is on: it would jump back to the start. Nor a place an earlier
- * Mark Played took (`fromStart`): the restored copy starts at the beginning.
+ * Never the episode the player is on: it would jump back to the start.
  */
 async function markUnplayed(episodeId: string): Promise<UnplayedMark | null> {
   const store = usePineStore.getState();
   const before = store.episodes.find((e) => e.id === episodeId);
   if (!before || store.playback.currentEpisodeId === episodeId) return null;
-  const queuedReset = await store.setEpisodePlayed(episodeId, false, { fromStart: true });
+  const queuedReset = await store.setEpisodePlayed(episodeId, false);
   return { before: playbackStateOf(before), queuedReset };
 }
 

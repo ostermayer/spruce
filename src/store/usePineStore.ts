@@ -565,8 +565,6 @@ export interface PineStoreState {
   setPodcastPriorityLevel: (podcastId: string, level: PodcastPriorityLevel) => Promise<void>;
   markAllEpisodesPlayed: (podcastId: string, played: boolean) => Promise<void>;
   liveUnmark: () => LiveUnmark | undefined;
-  /** Whether Mark Unplayed would now give this episode back a place a Mark Played took (`markedPlaces.ts`). */
-  keepsMarkedPlace: (episodeId: string) => boolean;
   batchMarkEpisodesPlayed: (episodeIds: string[], played: boolean) => Promise<void>;
   batchSetEpisodesLocked: (episodeIds: string[], locked: boolean) => Promise<void>;
   batchDeleteEpisodeDownloads: (episodeIds: string[]) => Promise<number>;
@@ -588,13 +586,8 @@ export interface PineStoreState {
       trigger?: PlayedMarkTrigger;
       /** Completion runs one cleanup itself, once it knows the next episode. */
       skipRetention?: boolean;
-      /** A Mark Played from the check box: a Mark Unplayed this session may give the place back (`markedPlaces.ts`). */
-      rememberPlace?: boolean;
-      /**
-       * Mark Unplayed starts it over, whatever place a Mark Played took (an Archive copy restored
-       * in its place); that place stays remembered, for a restore taken back.
-       */
-      fromStart?: boolean;
+      /** The check box: its Mark Unplayed may give back the place its Mark Played took (`markedPlaces.ts`). */
+      fromCheckBox?: boolean;
     }
   ) => Promise<SyncEpisodeAction[]>;
   /**
@@ -1075,7 +1068,7 @@ let savedEndHold: SavedEndHold | null = null;
  * until the listener plays, moves, reloads or unmarks it (rounds 16–18, `gpodderMarkHold.ts`).
  */
 const gpodderMarkHold = new GPodderMarkHold();
-/** Places a Mark Played from the check box or a bulk edit took, for this session (`markedPlaces.ts`). */
+/** Places the check box's Mark Played took, for its Mark Unplayed this session (`markedPlaces.ts`). */
 const markedPlaces = new MarkedPlaces();
 
 /** The listener is back on this episode: its gPodder play actions report again. */
@@ -1318,32 +1311,33 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return { id: ep.id, positionMs: live.positionMs, kept };
   };
 
-  const unmarkCurrent = (kept?: KeptPlace) => {
+  const unmarkCurrent = (live?: LiveUnmark) => {
     thresholdFiredForEpisodeId = null;
-    lastPersistedPosMs = kept?.positionMs ?? 0;
+    lastPersistedPosMs = live?.kept?.positionMs ?? 0;
     moveLiveMarker(lastPersistedPosMs);
-    return kept;
+    return live?.kept;
   };
 
   /**
-   * An episode turning played: a Mark Played from the check box or a bulk edit (`remembers`)
-   * of an episode that is not the current one takes its saved place (`markedPlaces.ts`); any
-   * other mark forgets one. The current episode's place is the player's, kept by the live path.
+   * Mark Played: the check box remembers the saved place of an unplayed episode that is not the
+   * current one (`markedPlaces.ts`); any other change to played forgets a place.
    */
-  const notePlayedMark = (ep: Episode, remembers: boolean) => {
+  const markPlace = (ep: Episode, fromCheckBox: boolean) => {
     if (ep.isPlayed) return;
     const notCurrent = ep.id !== get().playback.currentEpisodeId;
-    if (remembers && notCurrent) markedPlaces.remember(ep.id, ep.positionMs);
+    if (fromCheckBox && notCurrent) markedPlaces.remember(ep.id, ep.positionMs);
     else markedPlaces.forget(ep.id);
   };
 
   /**
-   * The place Mark Unplayed gives back to `ep` (`restoredPlaceOnUnmark`, under its show's Skip
-   * Outro), or undefined: only to a played episode that is not the current one.
+   * Mark Unplayed: the check box gives the remembered place back to a played episode that is not
+   * the current one, under the live path's near-end rules (`restoredPlaceOnUnmark`, with the
+   * show's Skip Outro). Any other Mark Unplayed only forgets the place.
    */
-  const markedPlaceFor = (ep: Episode, rememberedMs: number | undefined): KeptPlace | undefined => {
+  const unmarkPlace = (ep: Episode, fromCheckBox: boolean): KeptPlace | undefined => {
+    const rememberedMs = markedPlaces.take(ep.id);
     const { podcasts, settings, playback } = get();
-    if (!ep.isPlayed || ep.id === playback.currentEpisodeId) return undefined;
+    if (!fromCheckBox || !ep.isPlayed || ep.id === playback.currentEpisodeId) return undefined;
     const show = podcasts.find((p) => p.id === ep.podcastId);
     const rules = resolveEffectivePlaybackRules(show, settings, ep.mediaType);
     return restoredPlaceOnUnmark(rememberedMs, ep.durationMs, settings.markPlayedThresholdPercent, {
@@ -1352,35 +1346,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     });
   };
 
-  /**
-   * An opposite mark, made while this one saved, queued its own gPodder actions: this one's late
-   * action must not replace them (review round 1, Astra F1).
-   */
-  const markOvertaken = (episodeId: string, played: boolean) =>
-    get().episodes.find((e) => e.id === episodeId)?.isPlayed !== played;
-
-  /** `markedPlaceFor`, using the remembered place up either way. */
-  const takeMarkedPlace = (ep: Episode) => markedPlaceFor(ep, markedPlaces.take(ep.id));
-
-  /** `takeMarkedPlace` for each episode of a bulk Mark Unplayed that gets a place back. */
-  const takeMarkedPlaces = (episodes: Episode[]): Map<string, KeptPlace> => {
-    const places = new Map<string, KeptPlace>();
-    for (const ep of episodes) {
-      const place = takeMarkedPlace(ep);
-      if (place) places.set(ep.id, place);
-    }
-    return places;
-  };
-
-  /**
-   * Where a single Mark Unplayed leaves `ep`: the current episode keeps the player's place
-   * (`planUnmark`), any other a place a Mark Played took (`takeMarkedPlace`). `fromStart` starts
-   * it over and leaves a remembered place, so an Archive restore taken back still finds it.
-   */
-  const placeOnUnmark = (ep: Episode, current: boolean, inline: boolean, fromStart = false) => {
-    if (fromStart) return current ? unmarkCurrent() : undefined;
-    const restored = takeMarkedPlace(ep);
-    return current ? unmarkCurrent(planUnmark(ep, inline)?.kept) : restored;
+  /** The place a mark of `ep` keeps: one the check box gives back on Mark Unplayed, else none. */
+  const checkBoxPlace = (ep: Episode, played: boolean, fromCheckBox = false): KeptPlace | undefined => {
+    if (!played) return unmarkPlace(ep, fromCheckBox);
+    markPlace(ep, fromCheckBox);
+    return undefined;
   };
 
   /** Where a reload of `ep` starts: the live position, a real 0 included, else the saved one. */
@@ -1869,7 +1839,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   /** Writes user-state changes that came from sync, pending states or a restore. */
   const commitSyncedEpisodeStates = async (changed: Episode[]) => {
     if (changed.length === 0) return;
-    // Another device's state, or a restored one, is newer than a place a Mark Played took here.
+    // Another device's state, or a restored one, is newer than a place the check box took here.
     markedPlaces.forgetAll(changed.map((e) => e.id));
     const previous = new Map(get().episodes.map((e) => [e.id, e]));
     const byId = new Map(changed.map((e) => [e.id, e]));
@@ -6693,30 +6663,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       return ep && planUnmark(ep, !!currentInlineTransport());
     },
 
-    keepsMarkedPlace: (episodeId) => {
-      const ep = get().episodes.find((e) => e.id === episodeId);
-      return Boolean(ep && markedPlaceFor(ep, markedPlaces.peek(episodeId)));
-    },
-
     batchMarkEpisodesPlayed: async (episodeIds, played) => {
       if (episodeIds.length === 0) return;
+      // A bulk edit gives no place back: it ends any the check box took (`markedPlaces.ts`).
+      markedPlaces.forgetAll(episodeIds);
       const targetSet = new Set(episodeIds);
       const now = Date.now();
       const isBacklogNow = (ep: Episode) =>
         isBacklogEpisode(ep, getBacklogIndex(get().podcasts, get().episodes));
       const live = played ? undefined : get().liveUnmark();
-      const targets = get().episodes.filter((ep) => targetSet.has(ep.id));
-      // Mark Played takes each place a Mark Unplayed this session may give back (`markedPlaces`).
-      if (played) targets.forEach((ep) => notePlayedMark(ep, true));
-      const restored = played ? undefined : takeMarkedPlaces(targets);
       const { changed } = applyBulkPlayedState(
         get().episodes,
         (ep) => targetSet.has(ep.id),
         played,
         now,
         isBacklogNow,
-        live,
-        restored
+        live
       );
       const affectedPodcastIds = new Set(changed.map((e) => e.podcastId));
 
@@ -6728,30 +6690,25 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const current = changed.find((ep) => ep.id === currentId);
       if (current) noteListenerAction();
       if (!played && current) get().stopInlineVideoHere();
-      const kept = !played && current ? unmarkCurrent(live?.kept) : undefined;
+      const kept = !played && current ? unmarkCurrent(live) : undefined;
       if (!played && current && !kept) {
         await seekPlayer(0);
         set((s) => ({ playback: { ...s.playback, positionMs: 0 } }));
       }
 
-      // Apply to the latest list: a download may have finished, or a restore landed, during the
-      // seek above. gPodder hears what was applied (review round 1, Astra F2).
-      let applied = changed;
-      set((s) => {
-        const edit = applyBulkPlayedState(
+      // Apply to the latest list: a download may have finished during the seek above.
+      set((s) => ({
+        episodes: applyBulkPlayedState(
           s.episodes,
           (ep) => changedIds.has(ep.id),
           played,
           now,
           isBacklogNow,
-          live,
-          restored
-        );
-        applied = edit.changed;
-        return { episodes: edit.episodes };
-      });
+          live
+        ).episodes,
+      }));
       syncAppIconBadge();
-      queuePlayedActions(applied, played);
+      queuePlayedActions(changed, played);
       await PineDatabase.upsertEpisodesBatch(get().episodes.filter((e) => changedIds.has(e.id)));
       if (played) {
         for (const podId of affectedPodcastIds) {
@@ -6855,8 +6812,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep) return;
       const isBacklog = isBacklogEpisode(ep, getBacklogIndex(get().podcasts, get().episodes));
-      const played = nextPlayedForToggle(ep, isBacklog);
-      await get().setEpisodePlayed(episodeId, played, { rememberPlace: played });
+      await get().setEpisodePlayed(episodeId, nextPlayedForToggle(ep, isBacklog), { fromCheckBox: true });
     },
 
     setEpisodePlayed: async (episodeId, played, options) => {
@@ -6895,8 +6851,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         preservePosition: Boolean(options?.preservePositionMs),
         trigger,
       });
-      if (played) notePlayedMark(ep, Boolean(options?.rememberPlace));
-      const kept = played ? undefined : placeOnUnmark(known, wasCurrent, wasInline, options?.fromStart);
+      const restored = checkBoxPlace(known, played, options?.fromCheckBox);
+      const kept = !played && wasCurrent ? unmarkCurrent(planUnmark(known, wasInline)) : restored;
       const nextPosition = played ? mark.positionMs : kept?.positionMs ?? 0;
 
       if (!played && heldEnd?.episodeId === episodeId) heldEnd = null;
@@ -6953,7 +6909,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ? Math.round(nextPosition / 1000)
           : totalSec
         : 0;
-      const queued = keptActions || markOvertaken(episodeId, played) ? null : enqueueGPodderAction(
+      const queued = keptActions ? null : enqueueGPodderAction(
         podcast,
         updated,
         played ? 'play' : 'new',
@@ -8524,7 +8480,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       activeSourceLocalGen = loadRes.playingLocal ? generation : 0;
       // A new play of a played stream is new listening: its saves follow the player again.
       if (heldEnd?.episodeId === episodeId) heldEnd = null;
-      // So is any new play: the place a Mark Played took is the player's from now on.
+      // So is any new play: a place the check box took is the player's from now on.
       markedPlaces.forget(episodeId);
       pendingLocalSwitchEpisodeId = null;
       streamCacheEpisodeId = episodeId;

@@ -57,35 +57,19 @@ export function withPlayedState(episode: Episode, played: boolean, nowMs: number
   };
 }
 
-/**
- * The place Mark Unplayed keeps for `episode`, or undefined to start it over: the live item's
- * kept point, or for a played episode the player does not hold, a place a Mark Played took
- * this session (`restored`, from `MarkedPlaces`).
- */
-function placeKeptOnUnmark(
-  episode: Episode,
-  live?: LiveUnmark,
-  restored?: ReadonlyMap<string, Pick<Episode, 'positionMs' | 'durationMs'>>
-): Pick<Episode, 'positionMs' | 'durationMs'> | undefined {
-  if (live?.id === episode.id) return live.kept;
-  return episode.isPlayed ? restored?.get(episode.id) : undefined;
-}
-
 export function applyBulkPlayedState(
   episodes: Episode[],
   isTarget: (episode: Episode) => boolean,
   played: boolean,
   nowMs: number,
   isBacklog: (episode: Episode) => boolean = () => false,
-  live?: LiveUnmark,
-  restored?: ReadonlyMap<string, Pick<Episode, 'positionMs' | 'durationMs'>>
+  live?: LiveUnmark
 ): { episodes: Episode[]; changed: Episode[] } {
   const changed: Episode[] = [];
   const next = episodes.map((ep) => {
     if (!isTarget(ep) || !needsPlayedStateChange(ep, played, isBacklog(ep), live)) return ep;
     const updated = withPlayedState(ep, played, nowMs);
-    const kept = played ? undefined : placeKeptOnUnmark(ep, live, restored);
-    if (kept) Object.assign(updated, kept);
+    if (!played && live?.id === ep.id && live.kept) Object.assign(updated, live.kept);
     changed.push(updated);
     return updated;
   });
