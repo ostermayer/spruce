@@ -7,6 +7,7 @@ import {
   View,
 } from "react-native";
 import { VideoFrame } from "../engine/playback/playerTabs";
+import { PlayerPalette } from "../theme/playerPalette";
 import {
   YOUTUBE_NOTICE_AGREE,
   YOUTUBE_NOTICE_DECLINE,
@@ -17,7 +18,7 @@ import {
 } from "../engine/playback/youtubeTerms";
 
 interface YoutubeNoticeCardProps {
-  accent: string;
+  palette: PlayerPalette;
   frame: VideoFrame | null;
   onAgree: () => void;
   onClose: () => void;
@@ -31,7 +32,7 @@ interface YoutubeNoticeCardProps {
  * YouTube until Agree; Not Now keeps the podcast, and the video can still open in YouTube.
  */
 export function YoutubeNoticeCard({
-  accent,
+  palette,
   frame,
   onAgree,
   onClose,
@@ -41,13 +42,14 @@ export function YoutubeNoticeCard({
     <View
       style={[
         styles.card,
+        { backgroundColor: palette.headerBg, borderColor: palette.divider },
         frame ? { width: frame.width, minHeight: frame.height } : null,
       ]}
     >
-      <Text accessibilityRole="header" style={styles.title}>
+      <Text accessibilityRole="header" style={[styles.title, { color: palette.text }]}>
         {YOUTUBE_NOTICE_TITLE}
       </Text>
-      <Text style={styles.text}>{YOUTUBE_NOTICE_TEXT}</Text>
+      <Text style={[styles.text, { color: palette.textMuted }]}>{YOUTUBE_NOTICE_TEXT}</Text>
       <View style={styles.links}>
         {YOUTUBE_TERMS_LINKS.map((link) => (
           <Text
@@ -55,7 +57,7 @@ export function YoutubeNoticeCard({
             accessibilityRole="link"
             accessibilityLabel={`${link.label}, opens in your browser`}
             onPress={() => Linking.openURL(link.url).catch(() => {})}
-            style={[styles.link, { color: accent }]}
+            style={[styles.link, { color: palette.accent }]}
           >
             {link.label}
           </Text>
@@ -67,25 +69,29 @@ export function YoutubeNoticeCard({
           accessibilityLabel={YOUTUBE_NOTICE_DECLINE}
           accessibilityHint="Keeps the podcast. Nothing loads from YouTube."
           onPress={onClose}
-          style={styles.secondary}
+          style={[styles.secondary, { backgroundColor: palette.bannerBg }]}
         >
-          <Text style={styles.secondaryText}>{YOUTUBE_NOTICE_DECLINE}</Text>
+          <Text style={[styles.secondaryText, { color: palette.text }]}>
+            {YOUTUBE_NOTICE_DECLINE}
+          </Text>
         </TouchableOpacity>
         <TouchableOpacity
           accessibilityRole="button"
           accessibilityLabel={YOUTUBE_NOTICE_AGREE}
           accessibilityHint="Agrees to these terms and plays the video here."
           onPress={onAgree}
-          style={[styles.primary, { backgroundColor: accent }]}
+          style={[styles.primary, { backgroundColor: palette.accent }]}
         >
-          <Text style={styles.primaryText}>{YOUTUBE_NOTICE_AGREE}</Text>
+          <Text style={[styles.primaryText, { color: palette.accentText }]}>
+            {YOUTUBE_NOTICE_AGREE}
+          </Text>
         </TouchableOpacity>
       </View>
       <Text
         accessibilityRole="link"
         accessibilityLabel={`${YOUTUBE_NOTICE_OUTSIDE}, opens the YouTube app or site`}
         onPress={onWatchOutside}
-        style={[styles.outside, { color: accent }]}
+        style={[styles.outside, { color: palette.accent }]}
       >
         {YOUTUBE_NOTICE_OUTSIDE}
       </Text>
@@ -98,17 +104,15 @@ const styles = StyleSheet.create({
     width: "100%",
     padding: 16,
     borderRadius: 10,
-    backgroundColor: "rgba(255,255,255,0.08)",
+    borderWidth: StyleSheet.hairlineWidth,
     gap: 10,
     justifyContent: "center",
   },
   title: {
-    color: "#F5F5F7",
     fontSize: 17,
     fontWeight: "600",
   },
   text: {
-    color: "#D1D1D6",
     fontSize: 14,
     lineHeight: 19,
   },
@@ -129,10 +133,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 16,
-    backgroundColor: "rgba(255,255,255,0.12)",
   },
   secondaryText: {
-    color: "#F5F5F7",
     fontSize: 15,
     fontWeight: "600",
   },
@@ -142,7 +144,6 @@ const styles = StyleSheet.create({
     borderRadius: 16,
   },
   primaryText: {
-    color: "#111113",
     fontSize: 15,
     fontWeight: "600",
   },

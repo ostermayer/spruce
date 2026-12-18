@@ -8,6 +8,8 @@
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash, webcrypto } from 'node:crypto';
+import type { Chapter } from '../../models/types';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ARCHIVE_PAYMENT_DUE_MESSAGE } from '../notes/archiveLink';
@@ -182,7 +184,7 @@ type Player = Record<string, unknown> & {
 };
 
 /** Both stores with the very player and wallet epoch they use, for driving playback. */
-function playbackRuntime() {
+function playbackRuntime(packages: Record<string, unknown> = {}) {
   const loaded = loadInOrder([
     NOTES,
     STORE,
@@ -191,8 +193,9 @@ function playbackRuntime() {
     'engine/downloads/downloadManager.ts',
     'engine/storage/database.ts',
     'engine/notes/archivePlayback.ts',
-  ]);
-  const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule, archivePlayback] =
+    'engine/parser/id3Readers.ts',
+  ], packages);
+  const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule, archivePlayback, readers] =
     loaded;
   downloadsModule.canStreamOnCurrentNetwork = async () => ({ allowed: true });
   const player = playerModule.audioController as Player;
@@ -211,6 +214,7 @@ function playbackRuntime() {
     advanceEpoch: () => (epochModule.walletEpoch as { advance: () => void }).advance(),
     database: databaseModule.PineDatabase as Record<string, unknown>,
     downloads: downloadsModule,
+    readers,
     /** The key the notes store files an episode's ad times under. */
     noteKey: archivePlayback.noteKeyForEpisode as (episode: unknown, podcast: unknown) => string,
     intentMark: storeModule.getPlayIntentMark as () => unknown,
@@ -2327,6 +2331,158 @@ describe('1.0.2 review round 2: an app seek that never lands never hides a liste
     }));
 });
 
+function chapterCacheFixture() {
+  const files = new Map<string, Uint8Array>();
+  const writes: string[] = [];
+  class Directory {
+    uri: string;
+    constructor(parent: { uri: string }, name: string) { this.uri = parent.uri + '/' + name; }
+    create() {}
+  }
+  class File {
+    uri: string;
+    constructor(dir: Directory | string, name?: string) {
+      this.uri = typeof dir === 'string' ? dir : dir.uri + '/' + name;
+    }
+    get exists() { return files.has(this.uri); }
+    get size() { return files.get(this.uri)?.length ?? 0; }
+    create() { files.set(this.uri, new Uint8Array()); }
+    delete() { files.delete(this.uri); }
+    async write(bytes: Uint8Array) { writes.push(this.uri); files.set(this.uri, bytes); }
+    async move(target: File) { files.set(target.uri, files.get(this.uri)!); this.delete(); this.uri = target.uri; }
+  }
+  const Paths = { cache: { uri: 'file:///cache' } };
+  return { files, writes, fs: { File, Directory, Paths } };
+}
+
+const downloadedAt = (id: string, at = 1) =>
+  ({ downloadStatus: 'downloaded', localFileUri: `file:///${id}.mp3`, downloadedAt: at });
+
+function chapterImageStore() {
+  const disk = chapterCacheFixture();
+  const [app, downloads, storage, readers, cache] = loadInOrder([
+    STORE, 'engine/downloads/downloadManager.ts', 'engine/storage/database.ts',
+    'engine/parser/id3Readers.ts', 'engine/storage/chapterImages.ts',
+  ], {
+    'expo-file-system': disk.fs,
+    'expo-crypto': { CryptoDigestAlgorithm: { SHA256: 'SHA-256' }, digest: webcrypto.subtle.digest.bind(webcrypto.subtle) },
+  });
+  const saved: { chapters: Chapter[]; source: unknown }[] = [];
+  downloads.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+  (storage.PineDatabase as ModuleExports).updateEpisodeChapters = async (_id: string, chapters: Chapter[], source: unknown) => {
+    saved.push({ chapters, source });
+  };
+  for (const id of ['a', 'b']) disk.files.set(`file:///${id}.mp3`, new Uint8Array(100));
+  const store = app.usePineStore as StoreLike;
+  store.setState({ episodes: [episodeFixture('a', downloadedAt('a')), episodeFixture('b', downloadedAt('b'))] });
+  const load = store.getState().loadChaptersForEpisode as (id: string) => Promise<void>;
+  const list = () => (store.getState().episodes as { chapters: Chapter[] }[])[0].chapters;
+  const missing = cache.isChapterImageMissing as (uri: string) => boolean;
+  const resolve = cache.resolveChapterImageUri as (uri: string) => string;
+  return { ...disk, saved, store, readers, load, list, missing, resolve };
+}
+
+const whole = <T>(chapters: T[]) => ({ chapters, complete: true });
+
+function illustratedChapters(extension: 'jpg' | 'png', bytes: Uint8Array) {
+  return ['one', 'two'].map((title, index) => ({
+    id: 'id3:' + title, startMs: index * 10000, title, picture: { extension, bytes },
+  }));
+}
+
+describe('embedded chapters in the playback store', () => {
+  it('stores one copy by SHA-256 across chapters and episodes under a cache marker, then restores one purged file', async () => {
+    const f = chapterImageStore();
+    const jpeg = Uint8Array.of(0, 255, 216, 255, 224, 255, 217, 0).subarray(1, 7);
+    const name = createHash('sha256').update(jpeg).digest('hex') + '.jpg';
+    const marker = 'chapter-image:' + name;
+    const uri = 'file:///cache/chapter-images/' + name;
+    f.readers.readLocalId3Chapters = async () => whole(illustratedChapters('jpg', jpeg));
+    await Promise.all([f.load('a'), f.load('b')]);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.files.get(uri), jpeg);
+    assert.equal(f.saved.length, 2);
+    for (const { chapters, source } of f.saved) {
+      assert.equal((source as { kind: string }).kind, 'file');
+      for (const c of chapters) {
+        assert.equal(c.imageUrl, marker);
+        assert.equal('picture' in c, false);
+      }
+    }
+    // No absolute path is kept: the app container can move between launches.
+    assert.equal(f.resolve(marker), uri);
+    assert.equal(f.resolve('https://example.org/p.png'), 'https://example.org/p.png');
+    assert.equal(f.missing(marker), false);
+    assert.equal(f.missing('https://example.org/chapter-images/p.png'), false);
+    f.files.delete(uri);
+    assert.equal(f.missing(marker), true);
+    await f.load('a');
+    assert.equal(f.missing(marker), false);
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.list()[0].imageUrl, marker);
+    f.files.delete(uri);
+    await f.load('a');
+    assert.equal(f.writes.length, 2);
+  });
+
+  it('replaces pictures for a new download at the same path and keeps chapter data if the cache is full', async () => {
+    const f = chapterImageStore();
+    f.readers.readLocalId3Chapters = async () => whole(illustratedChapters('jpg', Uint8Array.of(255, 216, 255)));
+    await f.load('a');
+    const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+    const marker = 'chapter-image:' + createHash('sha256').update(png).digest('hex') + '.png';
+    f.readers.readLocalId3Chapters = async () => whole(illustratedChapters('png', png));
+    const [live] = f.store.getState().episodes as Record<string, unknown>[];
+    f.store.setState({ episodes: [{ ...live, downloadedAt: 2 }] });
+    await f.load('a');
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.list()[0].imageUrl, marker);
+    f.files.clear();
+    f.files.set('file:///a.mp3', new Uint8Array(100));
+    f.fs.File.prototype.write = async () => { throw new Error('full'); };
+    f.store.setState({ episodes: [{ ...live, downloadedAt: 3 }] });
+    await f.load('a');
+    // The marker stays: the picture counts as missing, and a later read writes it again.
+    assert.deepEqual(f.list()[0], { id: 'id3:one', startMs: 0, title: 'one', imageUrl: marker });
+    assert.equal(f.list().length, 2);
+    assert.equal(f.files.size, 1);
+    assert.equal(f.missing(marker), true);
+  });
+
+  it('never reads a streamed enclosure, even while the player streams it', async () => {
+    const f = chapterImageStore();
+    let reads = 0;
+    f.readers.readLocalId3Chapters = async () => { reads++; return whole([]); };
+    const [, b] = f.store.getState().episodes as Record<string, unknown>[];
+    f.store.setState({ episodes: [episodeFixture('a'), b] });
+    await f.load('a');
+    assert.equal(reads, 0);
+    assert.deepEqual(f.saved, []);
+  });
+
+  it('a feed refresh keeps chapters read while it ran for an episode the feed no longer lists', async () => {
+    const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
+    const store = app.usePineStore as StoreLike;
+    const chapters = (startMs: number) => [{ id: 'id3:ad', title: 'Sponsor: Acme', startMs }];
+    const fresh = chapters(180_000);
+    const source = { kind: 'file', uri: 'file:///old.mp3', sizeBytes: 5, downloadedAt: 2 };
+    const old = episodeFixture('old', { chapters: chapters(120_000), chaptersSource: { kind: 'stream', mediaUrl: 'x' } });
+    // A private feed: no directory lookups follow the refresh.
+    const settings = { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' };
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://cdn.example.com/art.jpg', settings };
+    store.setState({ podcasts: [podcast], episodes: [old, episodeFixture('listed')] });
+    parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [episodeFixture('listed')] } });
+    (storage.PineDatabase as ModuleExports).upsertRefreshedEpisodesBatch = async () => {
+      const episodes = store.getState().episodes as Record<string, unknown>[];
+      store.setState({ episodes: episodes.map((e) => (e.id === 'old' ? { ...e, chapters: fresh, chaptersSource: source } : e)) });
+    };
+    await (store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+    const after = (store.getState().episodes as Record<string, unknown>[]).find((e) => e.id === 'old');
+    assert.equal(after?.chapters, fresh);
+    assert.deepEqual(after?.chaptersSource, source);
+  });
+});
+
 describe('1.0.3 review: Smart Skip trusts only the measured length of the file playing now', () => {
   const EP = 'dai-episode';
   const AD = { startSec: 120, endSec: 165, sponsor: 'AcmeVPN', confidence: 0.95, source: 'ai' };
@@ -2348,9 +2504,10 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
   /** A stream of `EP` playing, with `notesState` as the notes store; every seek is recorded. */
   async function streaming(
     notesState: (key: string) => Record<string, unknown>,
-    episodeOver: Record<string, unknown> = {}
+    episodeOver: Record<string, unknown> = {},
+    local?: { packages: Record<string, unknown> }
   ) {
-    const runtime = playbackRuntime();
+    const runtime = playbackRuntime(local?.packages);
     const { store, notes, player } = runtime;
     const episode = episodeFixture(EP, episodeOver);
     const podcast = podcastFixture('show');
@@ -2362,7 +2519,7 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
       seeks.push(ms);
       return true;
     };
-    player.loadAndPlay = async () => loadedAt(1);
+    player.loadAndPlay = async () => ({ ...loadedAt(1), playingLocal: Boolean(local) });
     await (store.getState().playEpisode as (id: string) => Promise<void>)(EP);
     seeks.length = 0;
     const tick = (pos: number, dur: number, playing = true) => player.onStatusCallback?.(status(pos, dur, playing));
@@ -2372,6 +2529,110 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
   const lookupCut = (durationSec: number) => (key: string) => ({
     adSegmentsByKey: { [key]: [AD] },
     adDurationSecByKey: { [key]: durationSec },
+  });
+
+  const chapterCut = (startMs: number) => [
+    { id: 'id3:ad', title: 'Sponsor: Zocdoc', startMs },
+    { id: 'id3:show', title: 'Back to the show', startMs: startMs + 45_000 },
+  ];
+  const fileUri = 'file:///downloads/dai-episode.mp3';
+  /** The download of `EP` playing, `sizeBytes` long on disk. */
+  const playingDownload = (chaptersSource: unknown, sizeBytes = 5000) => {
+    class File {
+      constructor(readonly uri: string) {}
+      get exists() { return true; }
+      get size() { return this.uri === fileUri ? sizeBytes : 0; }
+    }
+    const fsFake = new Proxy({}, { get: (_t, prop) => (prop === 'File' ? File : stub()) });
+    const over = { ...downloadedAt('x', 7), localFileUri: fileUri, chapters: chapterCut(120_000), chaptersSource };
+    return streaming(() => ({}), over, { packages: { 'expo-file-system': fsFake } });
+  };
+  const ownFile = { kind: 'file', uri: fileUri, sizeBytes: 5000, downloadedAt: 7 };
+
+  it('recomputes Smart Skip when downloaded chapter times move without changing the count', async () => {
+    const { store, tick, seeks } = await playingDownload(ownFile);
+    tick(119_000, 3_600_000);
+    const [episode] = store.getState().episodes as object[];
+    store.setState({ episodes: [{ ...episode, chapters: chapterCut(180_000) }] });
+    tick(125_000, 3_600_000);
+    assert.deepEqual(seeks, []);
+    tick(185_000, 3_600_000);
+    assert.deepEqual(seeks, [225_000]);
+  });
+
+  const possibleStart = (store: StoreLike) =>
+    (store.getState().playback as { activePossibleAdSegment?: { startSec: number } }).activePossibleAdSegment?.startSec;
+
+  it('auto-skips embedded sponsor chapters only on the very file they were read from', async () => {
+    const otherFiles = [
+      { ...ownFile, sizeBytes: 4999 },
+      { ...ownFile, downloadedAt: 6 },
+      { ...ownFile, uri: 'file:///downloads/old.mp3' },
+      undefined,
+    ];
+    for (const source of otherFiles) {
+      const { store, tick, seeks } = await playingDownload(source);
+      tick(125_000, 3_600_000);
+      assert.deepEqual(seeks, []);
+      // The Skip Ad button still offers it.
+      assert.equal(possibleStart(store), 120);
+    }
+    // The download was deleted and the stream plays: the list shows, with the button only.
+    const stream = await streaming(() => ({}), { chapters: chapterCut(120_000), chaptersSource: ownFile });
+    stream.tick(125_000, 3_600_000);
+    assert.deepEqual(stream.seeks, []);
+    assert.equal(possibleStart(stream.store), 120);
+    const own = await playingDownload(ownFile);
+    own.tick(125_000, 3_600_000);
+    assert.deepEqual(own.seeks, [165_000]);
+  });
+
+  it('gives Smart Skip nothing from a list a parser limit cut short, even on its own file', async () => {
+    const { store, tick, seeks } = await playingDownload({ ...ownFile, partial: true });
+    tick(125_000, 3_600_000);
+    assert.deepEqual(seeks, []);
+    assert.equal(possibleStart(store), undefined);
+  });
+
+  it('reads the download\'s chapters when the listener returns from alternate video to its file', async () => {
+    const files = new Map([[fileUri, 5000]]);
+    class File {
+      constructor(readonly uri: string) {}
+      get exists() { return files.has(this.uri); }
+      get size() { return files.get(this.uri) ?? 0; }
+    }
+    const fsFake = new Proxy({}, { get: (_t, prop) => (prop === 'File' ? File : stub()) });
+    const runtime = playbackRuntime({ 'expo-file-system': fsFake });
+    const reads: string[] = [];
+    runtime.readers.readLocalId3Chapters = async (uri: string) => {
+      reads.push(uri);
+      return { chapters: chapterCut(120_000), complete: true };
+    };
+    const ep = episodeFixture(EP, {
+      alternateMediaType: 'video', alternateMediaUrl: 'https://cdn.example.org/v.mp4', alternateMimeType: 'video/mp4',
+    });
+    runtime.store.setState({ episodes: [ep], podcasts: [podcastFixture('show')] });
+    runtime.notes.setState({ initialized: true, ensureAdTimestampsForEpisode: async () => [] });
+    let local = false;
+    let generation = 0;
+    runtime.player.loadAndPlay = async (p: { episode: { id: string } }) => {
+      generation += 1;
+      runtime.player.getActiveEpisodeId = () => p.episode.id;
+      return { ...loadedAt(generation), playingLocal: local };
+    };
+    runtime.player.getGeneration = () => generation;
+    const action = (name: string) => runtime.store.getState()[name] as (id: string) => Promise<unknown>;
+    await action('playEpisode')(EP);
+    await action('switchCurrentEpisodeMediaVariant')(EP);
+    // The download lands while the video plays: nothing is read under the video.
+    const [live] = runtime.store.getState().episodes as Record<string, unknown>[];
+    runtime.store.setState({ episodes: [{ ...live, ...downloadedAt('x', 7), localFileUri: fileUri }] });
+    await action('loadChaptersForEpisode')(EP);
+    assert.deepEqual(reads, []);
+    local = true;
+    await action('switchCurrentEpisodeMediaVariant')(EP);
+    await flush();
+    assert.deepEqual(reads, [fileUri]);
   });
 
   it('skips a fallback ad when the measured length matches the cut its times came from', async () => {

@@ -66,10 +66,19 @@ export function spokenDuration(ms: number): string {
   return parts.join(' ');
 }
 
-/** Seek bar value: the position "of" the length, or the position alone when the length is unknown. */
-export function playbackPositionValueText(positionMs: number, durationMs: number): string {
+/**
+ * Seek bar value: the position "of" the length (or position alone when unknown),
+ * followed by the active chapter title when the episode has chapters.
+ */
+export function playbackPositionValueText(
+  positionMs: number,
+  durationMs: number,
+  chapterTitle?: string | null
+): string {
   const position = spokenDuration(positionMs);
-  return durationMs > 0 ? `${position} of ${spokenDuration(durationMs)}` : position;
+  const base = durationMs > 0 ? `${position} of ${spokenDuration(durationMs)}` : position;
+  const trimmedChapter = chapterTitle?.trim();
+  return trimmedChapter ? `${base}, ${trimmedChapter}` : base;
 }
 
 /** Volume slider value: a 0–1 level as a whole percent. */

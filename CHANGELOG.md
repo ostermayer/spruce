@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Chapter marks on the progress bar**: a thin line marks where each chapter starts, and dragging the scrubber shows the chapter title.
+- **Chapters inside the audio file**: Spruce now shows chapters, and their pictures, that a show keeps inside a downloaded or imported MP3 file, as Accidental Tech Podcast does. A chapter's picture shows while that chapter plays. Smart Skip skips their sponsor chapters by itself only while that downloaded file plays.
 - **Version in Settings**: the bottom of Settings shows which version and build of Spruce is installed. You can copy it for a bug report.
 - **New-episode alerts on Android when Spruce is closed**: Android's scheduled check now runs even after Android has closed Spruce. It looks for new episodes of the shows you get alerts for and tells you, once per episode. Downloads and ad finding start when you open Spruce.
 
 ### Changed
 
+- **The player follows your theme**: in light mode the player is light, like every other screen.
 - **Smart Skip for shows that insert their own ads**: Some shows put different ads into each download. Spruce now finds the show's own audio in your downloaded file, so ads found on the server's copy are skipped in yours too. When a match is not certain, you get the Skip Ad button instead, so show content is never skipped.
 - **Feed videos start or say so**: A video version from the feed now starts at your place in the show, follows Wi-Fi Only on every way you press Play, and tells you when it cannot start within ten seconds instead of waiting silently.
 

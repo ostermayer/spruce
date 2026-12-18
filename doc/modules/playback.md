@@ -321,7 +321,9 @@ Rules, all tested: search in server order from the last match plus the content b
 ## Chapters and gestures
 
 - `chapterNavigation.ts`: `sortChaptersByStart`, `findActiveChapterIndex`, `getNextChapter`, `getPreviousChapter`, `findActiveTimestampIndex`. Pure.
-- Chapter sources: inline Podlove `psc:chapters`, show-notes timestamps, and Podcasting 2.0 JSON loaded on demand by `loadExternalChaptersForEpisode` (store) through `fetchExternalChapters`.
+- Spruce keeps chapters already parsed from Podlove or show-notes timestamps. If the list is empty, `loadChaptersForEpisode` tries the feed's Podcasting 2.0 JSON, then ID3 CHAP frames inside the episode's download or imported file (`doc/modules/feeds.md`, ADR-050). A stream shows feed chapters only. Embedded chapters carry their `ChapterSource`, and another file is read again.
+- The player thumbnail, artwork viewer and video poster use the active chapter's picture (`chapterPictureUrl`) only while that chapter plays: past its own `endMs` (`isPastChapterEnd`), and in a chapter with no picture or an evicted file, the episode artwork shows, with podcast artwork as the fallback. A primitive store selector changes only at the chapter's start and end, so playback ticks do not re-render the artwork. The lock screen, CarPlay and Android notification keep their existing artwork.
+- Smart Skip ends a sponsor chapter at its own `endMs` when valid, never past the next chapter's start, for every chapter source. `chapterSkipRule` decides for ID3 chapters: `auto` only while their own file plays on the primary audio (same place in the media folder, size and download time); `buttons` (the Skip Ad button) on a stream, another download or alternate video; `none` for a list a parser limit cut short. Feed chapters keep their rules; exact matches, aligned files and different cuts still apply.
 - `playerGestures.ts`: `resolvePlayerTapZone(x, stageWidth, edgeRatio = 0.35)` returns `'left' | 'center' | 'right'` (`PlayerTapZone`) for tap-to-skip and double-tap play/pause.
 - `src/engine/utils/playbackDisplay.ts`: `resolveScrubberDurationMs` (player scrubber) and `isUntimedTranscript` (episode screen).
 

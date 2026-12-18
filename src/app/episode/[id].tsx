@@ -14,6 +14,7 @@ import {
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
+import { useEpisodeChapters } from '../../components/useEpisodeChapters';
 import {
   confirmNotesCaptureCost,
   resumeCaptureAfterTopup,
@@ -467,9 +468,6 @@ export default function EpisodeDetailScreen() {
   const toggleEpisodePlayed = usePineStore((s) => s.toggleEpisodePlayed);
   const toggleEpisodeStarred = usePineStore((s) => s.toggleEpisodeStarred);
   const deleteBookmark = usePineStore((s) => s.deleteBookmark);
-  const loadExternalChaptersForEpisode = usePineStore(
-    (s) => s.loadExternalChaptersForEpisode
-  );
 
   const theme = usePineTheme();
   const readableContent = useReadableContentStyle();
@@ -578,11 +576,7 @@ export default function EpisodeDetailScreen() {
   const attemptedTranscriptKeyRef = useRef<string | null>(null);
   const transcriptAbortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    if (episode?.chaptersUrl && episode.chapters.length === 0) {
-      loadExternalChaptersForEpisode(episode.id).catch(() => {});
-    }
-  }, [episode?.id, episode?.chaptersUrl, episode?.chapters.length, loadExternalChaptersForEpisode]);
+  useEpisodeChapters(episode, isFocused && appActive, section === 'chapters');
 
   const loadTranscript = useCallback(
     (url: string, type?: string) => {

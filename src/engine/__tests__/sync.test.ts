@@ -2410,6 +2410,10 @@ function expoSqliteOver(sqlite: DatabaseSync): ExpoSqliteDbStub {
 interface PineDatabaseUnderTest {
   loadAll: () => Promise<{ podcasts: Podcast[]; episodes: Episode[] }>;
   upsertPodcast: (p: Podcast) => Promise<void>;
+  upsertEpisode: (episode: Episode) => Promise<void>;
+  updateEpisodeChapters: (
+    id: string, chapters: Episode['chapters'], source: Episode['chaptersSource'], previous: Episode['chapters']
+  ) => Promise<void>;
   upsertEpisodesBatch: (eps: Episode[], options?: { firstStoreOf?: string }) => Promise<void>;
   upsertRefreshedEpisodesBatch: (
     eps: Episode[],
@@ -2831,7 +2835,7 @@ describe('Android notification-only cold check', () => {
       assert.equal(f.requests.length, 0);
       assert.equal(f.writes.length, 0);
       await openPineDatabase(f.sqlite).loadAll();
-      assert.equal(userVersion(f.sqlite), 9);
+      assert.equal(userVersion(f.sqlite), 10);
       f.sqlite.exec('DROP TABLE cold_refresh');
       await f.run();
       assert.equal(f.sent.length, 1);
@@ -3216,7 +3220,7 @@ describe('Android notification-only cold check', () => {
   });
 });
 
-/** The v5 layout: rows are written, then the additions from v6 through v9 are taken away again. */
+/** The v5 layout: rows are written, then the additions from v6 through v10 are taken away again. */
 async function createV5Database(
   sqlite: DatabaseSync,
   seed: (db: PineDatabaseUnderTest) => Promise<void>
@@ -3230,6 +3234,7 @@ async function createV5Database(
     ALTER TABLE episodes DROP COLUMN content_links_json;
     ALTER TABLE podcasts DROP COLUMN peer_subscribed_at;
     ALTER TABLE podcasts DROP COLUMN awaiting_first_episodes;
+    ALTER TABLE episodes DROP COLUMN chapters_source_json;
     PRAGMA user_version = 5;
   `);
 }
@@ -3237,7 +3242,7 @@ async function createV5Database(
 const userVersion = (sqlite: DatabaseSync) =>
   Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 
-describe('Schema v6–v9: queue touch, peer subscribe time, content links and cold alerts', () => {
+describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold alerts and chapter sources', () => {
   it('a v5 database upgrades in place, keeping every row', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
@@ -3246,7 +3251,7 @@ describe('Schema v6–v9: queue touch, peer subscribe time, content links and co
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 9);
+      assert.equal(userVersion(sqlite), 10);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
       // A row from an older build is not marked, so it refreshes normally.
@@ -3255,6 +3260,7 @@ describe('Schema v6–v9: queue touch, peer subscribe time, content links and co
       assert.equal(loaded.episodes[0].updatedAt, T0 + 5);
       assert.equal(loaded.episodes[0].listenerTouchedAt, undefined);
       assert.equal(loaded.episodes[0].contentLinks, undefined);
+      assert.equal(loaded.episodes[0].chaptersSource, undefined);
     } finally {
       sqlite.close();
     }
@@ -3266,10 +3272,63 @@ describe('Schema v6–v9: queue touch, peer subscribe time, content links and co
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 9);
+      assert.equal(userVersion(sqlite), 10);
     } finally {
       sqlite.close();
     }
+  });
+
+  it('keeps embedded chapters through empty single, batch and refresh writes and prefers feed chapters', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    const embedded = [{ id: 'id3:chp0', startMs: 0, title: 'Intro' }];
+    const feed = [{ id: 'psc_0', startMs: 50, title: 'Publisher' }];
+    const ep = makeEpisode({ chapters: [] });
+    const db = openPineDatabase(sqlite);
+    const stored = async () => (await db.loadAll()).episodes[0].chapters;
+    try {
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisode(ep);
+      await db.updateEpisodeChapters(ep.id, embedded, undefined, []);
+      await db.upsertEpisode(ep);
+      assert.deepEqual(await stored(), embedded);
+      await db.upsertEpisodesBatch([ep]);
+      assert.deepEqual(await stored(), embedded);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, title: 'Edited' }]);
+      assert.deepEqual(await stored(), embedded);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, chapters: feed }]);
+      await db.updateEpisodeChapters(ep.id, embedded, undefined, []);
+      assert.deepEqual(await stored(), feed);
+    } finally { sqlite.close(); }
+  });
+
+  it('keeps the audio source with its embedded chapters and drops it when other chapters replace them', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    const embedded = [{ id: 'id3:chp0', startMs: 0, title: 'Intro' }];
+    const source = { kind: 'file' as const, uri: 'file:///d/ep.mp3', sizeBytes: 1234, downloadedAt: T0 };
+    const ep = makeEpisode({ chapters: [] });
+    const db = openPineDatabase(sqlite);
+    const stored = async () => (await db.loadAll()).episodes[0];
+    try {
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisode(ep);
+      await db.updateEpisodeChapters(ep.id, embedded, source, []);
+      assert.deepEqual((await stored()).chaptersSource, source);
+      // User-state writes of the live episode and empty feed parses keep it.
+      await db.upsertEpisode({ ...ep, chapters: embedded, isStarred: true });
+      await db.upsertEpisodesBatch([{ ...ep, chapters: embedded }]);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, title: 'Edited' }]);
+      assert.deepEqual((await stored()).chaptersSource, source);
+      const partial = { ...source, downloadedAt: T0 + 1, partial: true as const };
+      await db.updateEpisodeChapters(ep.id, embedded, partial, embedded);
+      assert.deepEqual((await stored()).chaptersSource, partial);
+      // Chapters from anywhere else say nothing of an audio source.
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, chapters: [{ id: 'psc_0', startMs: 50, title: 'Publisher' }] }]);
+      assert.equal((await stored()).chaptersSource, undefined);
+      sqlite.exec(`UPDATE episodes SET chapters_source_json = '{"kind":"file","uri":3}'`);
+      assert.equal((await stored()).chaptersSource, undefined);
+    } finally { sqlite.close(); }
   });
 
   it('content links survive every episode write and a feed refresh can change them', async () => {

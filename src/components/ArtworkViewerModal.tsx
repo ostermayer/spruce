@@ -1,5 +1,6 @@
 import React from 'react';
 import { Modal, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
 import { PodcastArtwork } from './PodcastArtwork';
 import { PineTheme } from '../theme/theme';
 
@@ -34,6 +35,7 @@ export function ArtworkViewerModal({
   const size = Math.min(MAX_ARTWORK_SIZE, width - SIDE_MARGIN * 2, height - SIDE_MARGIN * 6);
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} supportedOrientations={['portrait', 'landscape']}>
+      {visible ? <StatusBar style="light" /> : null}
       <View style={styles.backdrop} accessibilityViewIsModal onAccessibilityEscape={onClose}>
         {/* The tap-anywhere area: VoiceOver gets the Close button below instead. */}
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessible={false} importantForAccessibility="no" />

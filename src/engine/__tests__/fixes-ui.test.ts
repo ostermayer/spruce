@@ -1488,6 +1488,18 @@ describe('Y07 player sliders speak their value', () => {
       '8 minutes 0 seconds of 33 minutes 39 seconds'
     );
     assert.equal(playbackPositionValueText(480_000, 0), '8 minutes 0 seconds');
+    assert.equal(
+      playbackPositionValueText(1_390_000, 9_501_000, 'Sponsor: Zocdoc'),
+      '23 minutes 10 seconds of 2 hours 38 minutes 21 seconds, Sponsor: Zocdoc'
+    );
+    assert.equal(
+      playbackPositionValueText(480_000, 0, '  Intro  '),
+      '8 minutes 0 seconds, Intro'
+    );
+    assert.equal(
+      playbackPositionValueText(480_000, 2_019_000, '   '),
+      '8 minutes 0 seconds of 33 minutes 39 seconds'
+    );
   });
 
   it('gives volume in whole percent and speed as a multiple', () => {

@@ -37,6 +37,8 @@ import {
 } from '../playback/smartSkip';
 import {
   findActiveChapterIndex,
+  isPastChapterEnd,
+  resolveChapterArtwork,
   findActiveTimestampIndex,
   getNextChapter,
   getPreviousChapter,
@@ -3529,6 +3531,42 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       dismissedRanges
     );
     assert.equal(secondTarget?.sponsor, 'CloudHost');
+  });
+
+  it('resolves chapter artwork only for the current chapter and falls back when its file disappears', () => {
+    const first = 'file:///cache/chapter-images/' + 'a'.repeat(64) + '.jpg';
+    const last = 'https://example.org/third.png';
+    const chapters = [
+      { id: 'id3:1', title: 'One', startMs: 0, imageUrl: first },
+      { id: 'id3:2', title: 'Two', startMs: 1000 },
+      { id: 'id3:3', title: 'Three', startMs: 2000, imageUrl: last },
+    ];
+    const podcast = { artworkUrl: 'show.jpg' };
+    const cover = resolveEpisodeArtwork({ artworkUrl: 'episode.jpg' }, podcast);
+    const at = (ms: number) => chapters[findActiveChapterIndex(chapters, ms)]?.imageUrl;
+    assert.deepEqual([0, 1000, 2000, 1000, 0].map((ms) => resolveChapterArtwork(at(ms), cover, false)),
+      [first, 'episode.jpg', last, 'episode.jpg', first]);
+    assert.equal(resolveChapterArtwork(at(0), cover, true), 'episode.jpg');
+    assert.equal(resolveChapterArtwork(at(0), resolveEpisodeArtwork({}, podcast), true), 'show.jpg');
+    assert.equal(resolveChapterArtwork(undefined, cover, false), 'episode.jpg');
+  });
+
+  it('shows a chapter picture only until its own end, then the episode artwork until a new picture', () => {
+    const picture = 'chapter-image:' + 'b'.repeat(64) + '.png';
+    const chapters = [
+      { id: 'id3:1', title: 'Pictured', startMs: 0, endMs: 30_000, imageUrl: picture },
+      { id: 'id3:2', title: 'Plain', startMs: 90_000, endMs: 120_000 },
+      { id: 'id3:3', title: 'Open', startMs: 150_000, imageUrl: picture },
+    ];
+    const shown = (ms: number) => {
+      const chapter = chapters[findActiveChapterIndex(chapters, ms)];
+      return resolveChapterArtwork(isPastChapterEnd(chapter, ms) ? undefined : chapter?.imageUrl, 'episode.jpg', false);
+    };
+    assert.deepEqual([0, 29_999, 30_000, 45_000, 90_000, 130_000, 150_000, 9_000_000].map(shown),
+      [picture, picture, 'episode.jpg', 'episode.jpg', 'episode.jpg', 'episode.jpg', picture, picture]);
+    // An end at or before the start is no end at all.
+    assert.equal(isPastChapterEnd({ ...chapters[0], endMs: 0 }, 60_000), false);
+    assert.equal(isPastChapterEnd(undefined, 60_000), false);
   });
 
   it('resolves custom podcast artwork override above episode artwork and handles case-insensitive pairing links', () => {
