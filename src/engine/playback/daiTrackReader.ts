@@ -82,6 +82,7 @@ const TURN_MS = 3;
 const ABANDON_AFTER_MS = 250;
 /** Max tolerated native seek offset from requested `startSec` (covers MP3/AAC packet framing). */
 const MAX_START_DRIFT_SEC = 0.5;
+const DRIFT_LEAD_WORDS = Math.ceil(MAX_START_DRIFT_SEC / H);
 const DURATION_EPSILON_SEC = 0.05;
 // Two extra hops for the FFT, half a hop for phase one and headroom for decoder rounding.
 const PAD_HOPS = 5;
@@ -217,6 +218,8 @@ export class TrackReader {
   private readonly started: number;
   private turnStart: number;
   private nextTileId = 1;
+  private driftLead = 0;
+  private driftTrail = 0;
   fileSec = 0;
   decodedSec = 0;
   // Sparse positions stay on one grid. A missing word must never look like digital silence.
@@ -265,20 +268,20 @@ export class TrackReader {
     this.quiet = [new Uint8Array(length), new Uint8Array(length)];
   }
 
-  private async tile(at: number, n: number) {
+  private async tileOnce(reqAt: number, reqCount: number): Promise<{ actualAt: number; take: number }> {
     const ms = this.checkpoint();
-    const length = (n + PAD_HOPS) * H;
+    const length = (reqCount + PAD_HOPS) * H;
     const cost = length + DAI_DECODER_WARMUP_SEC;
     if (this.decodedSec + cost > this.input.maxDecodedSec) throw new DaiAlignStop('budget');
     this.decodedSec += cost;
-    const w = await timedDecode(this.input, at * H, length, ms);
+    const w = await timedDecode(this.input, reqAt * H, length, ms);
     this.checkpoint();
-    checkWindow(w, at, n, this.fileSec);
+    checkWindow(w, reqAt, reqCount, this.fileSec);
     if (!this.fileSec) this.allocate(w.fileDurationSec);
     const actualAt = Math.max(0, Math.min(this.ready.length, Math.round(w.startSec / H)));
     const avail = Math.min(w.phases[0].length, w.phases[1].length);
-    const take = Math.min(this.ready.length - actualAt, n, avail);
-    if (take <= 0) return;
+    const take = Math.min(this.ready.length - actualAt, reqCount, avail);
+    if (take <= 0) return { actualAt, take: 0 };
     const id = this.nextTileId++;
     for (const [p, phase] of w.phases.entries()) {
       this.phases[p].set(phase.subarray(0, take), actualAt);
@@ -287,6 +290,37 @@ export class TrackReader {
     this.ready.fill(1, actualAt, actualAt + take);
     this.tileIds.fill(id & 0xffff || 1, actualAt, actualAt + take);
     this.offsets.fill(w.startSec - actualAt * H, actualAt, actualAt + take);
+    return { actualAt, take };
+  }
+
+  /**
+   * Decodes a fresh contiguous tile covering `[at, at + n)`. Adapts lead/trail padding if the
+   * native decoder exhibits start-time seek drift (`|w.startSec - at * H| <= 0.5 s`) and retries
+   * once with full drift padding when the first drifted call leaves an uncovered edge (Carbon F1 / Neon F5).
+   */
+  private async tile(at: number, n: number) {
+    const lead = at > 0 ? Math.min(at, this.driftLead) : 0;
+    const trail = this.fileSec > 0 ? this.driftTrail : 0;
+    const reqAt = at - lead;
+    const maxWords = this.fileSec > 0 ? Math.max(0, this.ready.length - reqAt) : n + lead + trail;
+    const reqCount = Math.min(maxWords, n + lead + trail);
+    if (reqCount <= 0) return;
+    const { actualAt, take } = await this.tileOnce(reqAt, reqCount);
+    if (actualAt > reqAt) {
+      this.driftLead = Math.min(DRIFT_LEAD_WORDS, Math.max(this.driftLead, actualAt - reqAt + 1));
+    }
+    if (actualAt < reqAt) {
+      this.driftTrail = Math.min(DRIFT_LEAD_WORDS, Math.max(this.driftTrail, reqAt - actualAt + 1));
+    }
+    const targetEnd = Math.min(this.ready.length, at + n);
+    const missingStart = actualAt > at && at > 0;
+    const missingEnd = actualAt + take < targetEnd;
+    if (missingStart || missingEnd) {
+      const retryLead = at > 0 ? Math.min(at, Math.max(this.driftLead, DRIFT_LEAD_WORDS)) : 0;
+      const retryAt = at - retryLead;
+      const retryCount = Math.min(this.ready.length - retryAt, n + retryLead + DRIFT_LEAD_WORDS);
+      if (retryCount > 0) await this.tileOnce(retryAt, retryCount);
+    }
   }
 
   /** True when every word in `[from, until)` was decoded in one contiguous native tile. */

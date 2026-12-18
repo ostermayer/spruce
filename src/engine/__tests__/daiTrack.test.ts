@@ -86,7 +86,8 @@ it('no promotion from possible ads or short gaps', async () => {
 });
 
 it('handles more than one splice and keeps the player inside each ad', async () => {
-  const local = cut(a, ad(62, 55), c, ad(45, 77), b);
+  // Swapped ads within the +15 s owner-rule tolerance auto-skip cleanly inside each ad.
+  const local = cut(a, ad(40, 55), c, ad(35, 77), b);
   const result = await aligned(fixture(cut(a, ad(30), c, ad(25), b), local));
   const adSegments = actions(result).filter(g => g.action === 'auto').map(g => ({ ...g, confidence: 0.9 }));
   const player = resolveAlignedAdSegments({ adSegments, durationSec: local.durationSec });
@@ -94,6 +95,10 @@ it('handles more than one splice and keeps the player inside each ad', async () 
   player.autoSkip.forEach((s, i) => {
     assert.ok(s.startSec >= local.ads[i].startSec && s.endSec <= local.ads[i].endSec);
   });
+  // Swapped ads exceeding slot + 15 s degrade to manual buttons so extra audio cannot auto-skip (Astra F2).
+  const expanded = cut(a, ad(62, 55), c, ad(45, 77), b);
+  const expandedResult = await aligned(fixture(cut(a, ad(30), c, ad(25), b), expanded));
+  assert.deepEqual(actions(expandedResult).map(g => g.action), ['button', 'button']);
 });
 
 // Tier A rejects false continuity
@@ -171,9 +176,13 @@ it('ad evidence is opt-in and receives only the raw reliable insertion', async (
 it('keeps the last manual seconds and the last automatic seconds inside their respective ceilings', async () => {
   const local = cut(a, ad(899), b);
   assert.equal(actions(await aligned(fixture(cut(a, b), local)))[0].action, 'button');
-  const ref = cut(a, ad(28), b);
-  const shared = await aligned(fixture(ref, cut(a, ad(359, 10), b)));
+  // Within 360 s auto ceiling AND within slot + 15 s tolerance -> auto; expanded far past slot -> button (Astra F2).
+  const refNear = cut(a, ad(350), b);
+  const shared = await aligned(fixture(refNear, cut(a, ad(359, 10), b)));
   assert.equal(actions(shared)[0].action, 'auto');
+  const refSmall = cut(a, ad(28), b);
+  const expanded = await aligned(fixture(refSmall, cut(a, ad(359, 10), b)));
+  assert.equal(actions(expanded)[0].action, 'button');
 });
 
 it('orders the refined runs on both clocks, including an unsold slot', async () => {
@@ -262,7 +271,7 @@ it('joins touching confirmed labels without rewriting the reference or absorbing
   const ref = cut(a, ad(60), b);
   const [slot] = ref.ads;
   for (const island of [0, 0.3]) {
-    const input = fixture(ref, cut(a, ad(78, 80), b));
+    const input = fixture(ref, cut(a, ad(70, 80), b));
     const split = slot.startSec + 20;
     input.reference.ads = [{ ...slot, endSec: split }, { ...slot, startSec: split + island }];
     const result = await aligned(input);
@@ -636,4 +645,282 @@ it('gate-fix 4: a repeated pre-roll ad played again at mid-roll cannot hijack pr
   });
   assert.equal(res.status, 'aligned', JSON.stringify(res));
   assert.ok(res.coverage > 0.85, `expected coverage > 0.85 across both halves, got ${res.coverage}`);
+});
+
+// Round 1 cross-repo review regression tests
+
+it('Round 1 Astra F2: expanded known slot (unchanged 30 s ad + 90 s new interview) auto-skips ONLY the ad, keeps interview manual', async () => {
+  const show1 = randomFrames(framesFor(180), rng(801));
+  const show2 = randomFrames(framesFor(180), rng(802));
+  const adOrig = randomFrames(framesFor(30), rng(803));
+  const newInterview = randomFrames(framesFor(90), rng(804));
+  const concat = (arrs: Uint16Array[]) => {
+    const out = new Uint16Array(arrs.reduce((s, x) => s + x.length, 0));
+    let o = 0;
+    for (const x of arrs) { out.set(x, o); o += x.length; }
+    return out;
+  };
+  const refWords = concat([show1, adOrig, show2]);
+  const locWords = concat([show1, adOrig, newInterview, show2]);
+  const refDur = refWords.length * H;
+  const locDur = locWords.length * H;
+  const localGood = noisy(locWords, 0.05, rng(805));
+  const localOther = randomFrames(locWords.length, rng(806));
+  const res = await aligned({
+    reference: {
+      words: refWords,
+      quiet: new Uint8Array(refWords.length),
+      active: new Uint8Array(refWords.length).fill(1),
+      durationSec: refDur,
+      ads: [{ startSec: show1.length * H, endSec: (show1.length + adOrig.length) * H }],
+      possibleAds: [],
+    },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: locDur, phases, quiet: [mask, mask] };
+    },
+  });
+  const acts = actions(res);
+  const autos = acts.filter(g => g.action === 'auto');
+  const buttons = acts.filter(g => g.action === 'button');
+  assert.equal(autos.length, 1, `expected 1 auto for unchanged ad, got ${JSON.stringify(acts)}`);
+  assert.equal(buttons.length, 1, `expected 1 manual button for 90 s interview, got ${JSON.stringify(acts)}`);
+  const interviewStart = (show1.length + adOrig.length) * H;
+  assert.ok(autos[0].endSec <= interviewStart, `auto-skip ${autos[0].endSec} must never enter interview at ${interviewStart}`);
+  assert.ok(buttons[0].startSec >= interviewStart, `button ${buttons[0].startSec} covers interview after ${interviewStart}`);
+});
+
+it('Round 1 Astra F2: new 10 s cold open before unchanged 30 s pre-roll auto-skips ONLY the pre-roll', async () => {
+  const coldOpen = randomFrames(framesFor(10), rng(810));
+  const preRoll = randomFrames(framesFor(30), rng(811));
+  const showBody = randomFrames(framesFor(240), rng(812));
+  const concat = (arrs: Uint16Array[]) => {
+    const out = new Uint16Array(arrs.reduce((s, x) => s + x.length, 0));
+    let o = 0;
+    for (const x of arrs) { out.set(x, o); o += x.length; }
+    return out;
+  };
+  const refWords = concat([preRoll, showBody]);
+  const locWords = concat([coldOpen, preRoll, showBody]);
+  const refDur = refWords.length * H;
+  const locDur = locWords.length * H;
+  const localGood = noisy(locWords, 0.05, rng(813));
+  const localOther = randomFrames(locWords.length, rng(814));
+  const res = await aligned({
+    reference: {
+      words: refWords,
+      quiet: new Uint8Array(refWords.length),
+      active: new Uint8Array(refWords.length).fill(1),
+      durationSec: refDur,
+      ads: [{ startSec: 0, endSec: preRoll.length * H }],
+      possibleAds: [],
+    },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: locDur, phases, quiet: [mask, mask] };
+    },
+  });
+  const acts = actions(res);
+  const autos = acts.filter(g => g.action === 'auto');
+  assert.equal(autos.length, 1, `expected 1 auto for pre-roll only, got ${JSON.stringify(acts)}`);
+  const coldOpenEnd = coldOpen.length * H;
+  assert.ok(autos[0].startSec >= coldOpenEnd, `auto-skip start ${autos[0].startSec} must not touch cold open [0..${coldOpenEnd}]`);
+  assert.ok(autos[0].endSec <= (coldOpen.length + preRoll.length) * H);
+});
+
+it('Round 1 Astra F3: interiorVeto catches an 8 s show replay positioned between 62-word probe positions', async () => {
+  const show1 = randomFrames(framesFor(180), rng(820));
+  const show2 = randomFrames(framesFor(180), rng(821));
+  const ad12 = randomFrames(framesFor(12), rng(822));
+  const ad40 = randomFrames(framesFor(40), rng(823));
+  // 8 s replay taken from show1[48..56 s], placed after 12 s ad (offset deliberately off the 62-word grid).
+  const replay = show1.slice(framesFor(48), framesFor(56));
+  const concat = (arrs: Uint16Array[]) => {
+    const out = new Uint16Array(arrs.reduce((s, x) => s + x.length, 0));
+    let o = 0;
+    for (const x of arrs) { out.set(x, o); o += x.length; }
+    return out;
+  };
+  const refWords = concat([show1, randomFrames(framesFor(60), rng(824)), show2]);
+  const locWords = concat([show1, ad12, replay, ad40, show2]);
+  const refDur = refWords.length * H;
+  const locDur = locWords.length * H;
+  const localGood = noisy(locWords, 0.16, rng(825));
+  const localOther = randomFrames(locWords.length, rng(826));
+  const res = await aligned({
+    reference: {
+      words: refWords,
+      quiet: new Uint8Array(refWords.length),
+      active: new Uint8Array(refWords.length).fill(1),
+      durationSec: refDur,
+      ads: [{ startSec: show1.length * H, endSec: (show1.length + framesFor(60)) * H }],
+      possibleAds: [],
+    },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: locDur, phases, quiet: [mask, mask] };
+    },
+  });
+  assert.equal(actions(res).length, 0, `expected showMatch veto, got ${JSON.stringify(actions(res))}`);
+  assert.ok(res.gaps.some(g => g.withheld === 'showMatch'));
+});
+
+it('Round 1 Astra F9: suppresses relocated possibleAd when listener replaced it with a replay of earlier show', async () => {
+  const showWords = randomFrames(framesFor(460), rng(830));
+  // Reference has a possibleAd at 90..110 s; listener replaces 90..110 s with a replay of show[10..30 s].
+  const locWords = new Uint16Array(showWords);
+  locWords.set(showWords.slice(framesFor(10), framesFor(30)), framesFor(90));
+  const dur = showWords.length * H;
+  const localGood = noisy(locWords, 0.05, rng(831));
+  const localOther = randomFrames(locWords.length, rng(832));
+  const res = await aligned({
+    reference: {
+      words: showWords,
+      quiet: new Uint8Array(showWords.length),
+      active: new Uint8Array(showWords.length).fill(1),
+      durationSec: dur,
+      ads: [],
+      possibleAds: [{ startSec: 90, endSec: 110 }],
+    },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: dur, phases, quiet: [mask, mask] };
+    },
+  });
+  assert.equal(actions(res).length, 0, 'replaced possibleAd containing show replay must emit no button');
+});
+
+it('Round 1 Carbon F1 / Neon F5: positive and negative native seek start drift (up to +/-0.256 s) leaves zero unread holes', async () => {
+  for (const driftSec of [0.256, -0.256]) {
+    const base = fixture(cut(a, ad(30), b), cut(a, ad(35, 42), b));
+    const origDecode = base.decode;
+    const res = await aligned({
+      ...base,
+      decode: async (startSec, durationSec, deadlineMs) => {
+        const shiftedStart = Math.max(0, startSec + driftSec);
+        const w = await origDecode(shiftedStart, durationSec, deadlineMs);
+        return { ...w, startSec: shiftedStart };
+      },
+    });
+    const acts = actions(res);
+    assert.equal(acts.length, 1, `drift ${driftSec}: expected 1 action, got ${JSON.stringify(res.gaps)}`);
+    assert.equal(acts[0].action, 'auto');
+  }
+});
+
+it('Round 1 Carbon F2: server-only ad pod > 360 s (400 s) still aligns instead of marking low-fill listener divergent', async () => {
+  const show1 = randomFrames(framesFor(180), rng(840));
+  const show2 = randomFrames(framesFor(180), rng(841));
+  const bigServerPod = randomFrames(framesFor(400), rng(842));
+  const concat = (arrs: Uint16Array[]) => {
+    const out = new Uint16Array(arrs.reduce((s, x) => s + x.length, 0));
+    let o = 0;
+    for (const x of arrs) { out.set(x, o); o += x.length; }
+    return out;
+  };
+  const refWords = concat([show1, bigServerPod, show2]);
+  const locWords = concat([show1, show2]);
+  const refDur = refWords.length * H;
+  const locDur = locWords.length * H;
+  const localGood = noisy(locWords, 0.05, rng(843));
+  const localOther = randomFrames(locWords.length, rng(844));
+  const res = await alignDaiTrack({
+    reference: {
+      words: refWords,
+      quiet: new Uint8Array(refWords.length),
+      active: new Uint8Array(refWords.length).fill(1),
+      durationSec: refDur,
+      ads: [{ startSec: show1.length * H, endSec: (show1.length + bigServerPod.length) * H }],
+      possibleAds: [],
+    },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: locDur, phases, quiet: [mask, mask] };
+    },
+  });
+  assert.equal(res.status, 'aligned', `expected aligned for 400 s server-only pod, got ${res.status}`);
+  assert.ok(res.coverage > 0.9, `expected > 0.9 coverage, got ${res.coverage}`);
+});
+
+it('Round 1 Neon F4: unreliable edge stopping early inside show shifts known-slot button past reference slack', async () => {
+  // Server has show1 (180 s) + 60 s ad + show2 (180 s). Listener damages the last 5 s of show1
+  // (quiet/noise so left.end stops ~5 s early inside show1 with unreliable edge) before the 60 s ad.
+  const show1 = randomFrames(framesFor(180), rng(850));
+  const show2 = randomFrames(framesFor(180), rng(851));
+  const ad60 = randomFrames(framesFor(60), rng(852));
+  const damagedTail = randomFrames(framesFor(5), rng(853));
+  const concat = (arrs: Uint16Array[]) => {
+    const out = new Uint16Array(arrs.reduce((s, x) => s + x.length, 0));
+    let o = 0;
+    for (const x of arrs) { out.set(x, o); o += x.length; }
+    return out;
+  };
+  const refWords = concat([show1, ad60, show2]);
+  const show1Trunc = show1.slice(0, show1.length - damagedTail.length);
+  const locWords = concat([show1Trunc, damagedTail, ad60, show2]);
+  const refDur = refWords.length * H;
+  const locDur = locWords.length * H;
+  const localGood = noisy(locWords, 0.05, rng(854));
+  const localOther = randomFrames(locWords.length, rng(855));
+  const res = await aligned({
+    reference: {
+      words: refWords,
+      quiet: new Uint8Array(refWords.length),
+      active: new Uint8Array(refWords.length).fill(1),
+      durationSec: refDur,
+      ads: [{ startSec: show1.length * H, endSec: (show1.length + ad60.length) * H }],
+      possibleAds: [],
+    },
+    maxDecodedSec: 3000,
+    maxWallMs: 30000,
+    shouldStop: () => false,
+    now: () => 0,
+    decode: async (startSec, durSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durSec + 1e-8) / H) - 2;
+      const phases = [localGood.slice(k, k + n), localOther.slice(k, k + n)];
+      const mask = new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: locDur, phases, quiet: [mask, mask] };
+    },
+  });
+  const acts = actions(res);
+  const showEndSec = show1.length * H;
+  for (const g of acts) {
+    assert.ok(g.startSec >= showEndSec, `button/skip start ${g.startSec} must not cover show before ${showEndSec}`);
+  }
 });

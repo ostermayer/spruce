@@ -19,6 +19,13 @@ const MAX_BEST_BITS = Math.floor(MAX_BER * BITS);
 const MARGIN_BITS = Math.ceil(MIN_MARGIN * BITS);
 const MAX_RIVAL_CAP = MAX_BEST_BITS + MARGIN_BITS;
 const MAX_TOP = 16;
+/**
+ * Pigeonhole screen for `interiorVeto` (Astra F3): every 124-word (~8 s) replay at any offset
+ * contains >= 3 disjoint 31-word blocks on a 31-word grid, so at least one block has errors <=
+ * floor(MAX_BEST_BITS / 3) = 158 (<= 0.3185 BER, <1e-15 random hit rate) before exact 124-word verification.
+ */
+const VETO_SUB_WORDS = 31;
+const VETO_SUB_MAX_BITS = Math.floor(MAX_BEST_BITS / 3);
 const BRIDGE_WORDS = 16;
 const BRIDGE_BER = 0.28;
 /** Tolerate up to ~4.1 s (4 * 16 words) of matching BOTH-quiet conversational silence in `follows()`. */
@@ -214,6 +221,8 @@ export function scanAnchorReference(params: {
 }
 
 async function search(reader: TrackReader, k: number, from: number, to: number, veto = false, hintR?: number) {
+  // Never scan across unread words (guards against native start drift holes, Carbon F1 / Neon F5).
+  if (k < 0 || k + N > reader.ready.length || reader.ready.subarray(k, k + N).includes(0)) return undefined;
   if (listenerProbeQuiet(reader, k)) return undefined;
   const refWords = reader.ref.words;
   const refEligible = reader.refEligible;
@@ -278,11 +287,22 @@ async function search(reader: TrackReader, k: number, from: number, to: number, 
   return h && eligible(reader, h) ? h : undefined;
 }
 
+function remainingServerAdsSec(ads: readonly Span[], fromSec: number): number {
+  let sum = 0;
+  for (const ad of ads) {
+    if (ad.endSec > fromSec) sum += ad.endSec - Math.max(fromSec, ad.startSec);
+  }
+  return sum;
+}
+
 async function locate(reader: TrackReader, k: number, prediction: number) {
   const s = k * H - prediction;
   const near = await search(reader, k, s - NEAR_SEC, s + NEAR_SEC);
   if (near) return near;
-  return search(reader, k, s - MANUAL_SEC - NEAR_SEC, s + DAI_MAX_AUTO_AD_SEC + NEAR_SEC);
+  // Symmetric >= MANUAL_SEC upper reach (plus any remaining server ad mass) so low-ad-fill
+  // listener copies past long/multi-break server ad pods never falsely diverge (Carbon F2).
+  const upperReach = Math.max(MANUAL_SEC, DAI_MAX_AUTO_AD_SEC, remainingServerAdsSec(reader.ref.ads, s));
+  return search(reader, k, s - MANUAL_SEC - NEAR_SEC, s + upperReach + NEAR_SEC);
 }
 
 /** Do not steer later searches to a repeated clip or backward-jumping ad on the strength of one observation. */
@@ -499,15 +519,71 @@ export async function findRuns(reader: TrackReader) {
   return ordered(valid);
 }
 
-/** Missing tiles or an out-of-order replay of the show both veto a proposed gap (whole gap required). */
+function scoreSubAt(probe: Uint16Array, k: number, refWords: Uint16Array, r: number, cap: number): number {
+  let errors = 0;
+  for (let j = 0; j < VETO_SUB_WORDS; j += 1) {
+    const x = probe[k + j] ^ refWords[r + j];
+    errors += POP8[x & 0xff] + POP8[x >> 8];
+    if (errors > cap) return errors;
+  }
+  return errors;
+}
+
+/**
+ * Missing tiles or an out-of-order replay of the show both veto a proposed gap (whole gap required).
+ * Uses an exact pigeonhole 31-word screen (3 disjoint blocks inside every 124-word window) followed
+ * by exact 124-word verification so qualifying 8 s show replays are caught at every insertion offset (Astra F3).
+ */
 export async function interiorVeto(reader: TrackReader, gap: Span): Promise<'unread' | 'showMatch' | undefined> {
   const first = Math.ceil(gap.startSec / H);
   const last = Math.min(reader.lastStart, Math.floor((gap.endSec - SPAN) / H));
   if (first > last) return undefined;
   if (reader.ready.subarray(first, last + N).includes(0)) return 'unread';
-  for (let k = first; k <= last; k = Math.min(last, k + FINE)) {
-    if (await search(reader, k, 0, reader.ref.durationSec, true)) return 'showMatch';
-    if (k === last) break;
+
+  const refWords = reader.ref.words;
+  const refEligible = reader.refEligible;
+  const phases = reader.phases;
+  const maxRefSub = refWords.length - VETO_SUB_WORDS;
+  if (maxRefSub < 0) return undefined;
+
+  // Build O(R) mask of ref sub-block starts that fall inside at least one eligible 124-word anchor.
+  const maxAnchorR = refWords.length - N;
+  const subElig = new Uint8Array(maxRefSub + 1);
+  let activeWindow = 0;
+  const maxShift = N - VETO_SUB_WORDS; // 93 words
+  for (let r = 0; r <= maxRefSub; r += 1) {
+    if (r <= maxAnchorR && refEligible[r]) activeWindow += 1;
+    const leaving = r - maxShift - 1;
+    if (leaving >= 0 && leaving <= maxAnchorR && refEligible[leaving]) activeWindow -= 1;
+    if (activeWindow > 0) subElig[r] = 1;
+  }
+
+  const gapEnd = last + N;
+  for (let kb = first; kb + VETO_SUB_WORDS <= gapEnd; kb += VETO_SUB_WORDS) {
+    for (let chunkStart = 0; chunkStart <= maxRefSub; chunkStart += CHUNK) {
+      const chunkEnd = Math.min(maxRefSub, chunkStart + CHUNK - 1);
+      for (let p = 0; p < phases.length; p += 1) {
+        const probe = phases[p];
+        for (let rb = chunkStart; rb <= chunkEnd; rb += 1) {
+          if (!subElig[rb]) continue;
+          const subErr = scoreSubAt(probe, kb, refWords, rb, VETO_SUB_MAX_BITS);
+          if (subErr > VETO_SUB_MAX_BITS) continue;
+          // Candidate sub-block passed pigeonhole screen: verify every enclosing 124-word alignment.
+          const minOff = Math.max(-maxShift, first - kb, -rb);
+          const maxOff = Math.min(0, last - kb, maxAnchorR - rb);
+          for (let off = minOff; off <= maxOff; off += 1) {
+            const k0 = kb + off;
+            const r0 = rb + off;
+            if (!refEligible[r0] || listenerProbeQuiet(reader, k0)) continue;
+            const errors = scoreAt(probe, k0, refWords, r0, MAX_BEST_BITS);
+            if (errors <= MAX_BEST_BITS && eligible(reader, { k: k0, p, r: r0, errors })) {
+              return 'showMatch';
+            }
+          }
+        }
+      }
+      await reader.turn();
+    }
   }
   return undefined;
 }
