@@ -1,34 +1,55 @@
 import type { Chapter, ChapterSource } from '../../models/types';
+import { mediaPathInContainer } from '../downloads/transferPolicy';
 
 /** Ids of chapters read from the audio's own ID3 tag. Feed chapters never use it. */
 export const EMBEDDED_CHAPTER_PREFIX = 'id3:';
+/** A picture Spruce cached from a chapter's own file; never a URL a feed may name. */
+export const CHAPTER_IMAGE_MARKER = 'chapter-image:';
 
 export const isEmbeddedChapter = (chapter: Chapter) => chapter.id.startsWith(EMBEDDED_CHAPTER_PREFIX);
 
 /** The download the player plays now. */
 export type PlayingFile = { uri: string; downloadedAt?: number; sizeBytes: () => number | undefined };
 
+/** What Smart Skip may do with an episode's chapters. */
+export type ChapterSkipRule = 'auto' | 'buttons' | 'none';
+
+const sameFileUri = (a: string, b: string) => mediaPathInContainer(a) === mediaPathInContainer(b);
+
+/** The same download or import. iOS can move the app container between launches. */
 export function sameChapterSource(a: ChapterSource | undefined, b: ChapterSource | undefined): boolean {
   if (!a || !b) return false;
-  if (a.kind === 'stream') return b.kind === 'stream' && a.mediaUrl === b.mediaUrl;
-  if (b.kind === 'stream') return false;
-  return a.uri === b.uri && a.sizeBytes === b.sizeBytes && a.downloadedAt === b.downloadedAt;
+  return sameFileUri(a.uri, b.uri) && a.sizeBytes === b.sizeBytes && a.downloadedAt === b.downloadedAt;
 }
 
 /**
- * Sponsor chapters read from the audio may skip on their own only on the very file they came
- * from. Two requests to a dynamic-ad host can return two cuts, and alternate video has its own
- * timeline, so everywhere else they offer the Skip Ad button. Feed chapters keep their rule.
+ * Sponsor chapters read from a file skip by themselves only while that very file plays on the
+ * primary audio; anywhere else they offer the Skip Ad button. A list a parser limit cut short
+ * has no trustworthy last boundary, so it gives Smart Skip nothing. Feed chapters keep their rule.
  */
-export function chaptersMayAutoSkip(
+export function chapterSkipRule(
   chapters: readonly Chapter[],
   source: ChapterSource | undefined,
   playing: PlayingFile | undefined
-): boolean {
-  if (!chapters.some(isEmbeddedChapter)) return true;
-  if (source?.kind !== 'file' || !playing) return false;
-  if (source.uri !== playing.uri || source.downloadedAt !== playing.downloadedAt) return false;
-  return source.sizeBytes === playing.sizeBytes();
+): ChapterSkipRule {
+  if (!chapters.some(isEmbeddedChapter)) return 'auto';
+  if (source?.partial) return 'none';
+  if (source?.kind !== 'file' || !playing) return 'buttons';
+  if (!sameFileUri(source.uri, playing.uri) || source.downloadedAt !== playing.downloadedAt) return 'buttons';
+  return source.sizeBytes === playing.sizeBytes() ? 'auto' : 'buttons';
+}
+
+/**
+ * The picture to show for a chapter. A cache marker counts only for a chapter Spruce read from
+ * this episode's own file, and a feed's picture only as a web URL.
+ */
+export function chapterPictureUrl(chapter: Chapter | undefined, source: ChapterSource | undefined): string | undefined {
+  const url = chapter?.imageUrl;
+  if (!chapter || !url) return undefined;
+  if (isEmbeddedChapter(chapter)) {
+    return source?.kind === 'file' && url.startsWith(CHAPTER_IMAGE_MARKER) ? url : undefined;
+  }
+  return /^https?:\/\//i.test(url) ? url : undefined;
 }
 
 const isCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -38,12 +59,10 @@ export function parseChapterSource(json: string | null | undefined): ChapterSour
   if (!json) return;
   try {
     const value = JSON.parse(json) as Record<string, unknown>;
-    if (value?.kind === 'stream' && typeof value.mediaUrl === 'string') {
-      return { kind: 'stream', mediaUrl: value.mediaUrl };
-    }
     if (value?.kind !== 'file' || typeof value.uri !== 'string' || !isCount(value.sizeBytes)) return;
     const source: ChapterSource = { kind: 'file', uri: value.uri, sizeBytes: value.sizeBytes as number };
     if (isCount(value.downloadedAt)) source.downloadedAt = value.downloadedAt as number;
+    if (value.partial === true) source.partial = true;
     return source;
   } catch {
     return undefined;

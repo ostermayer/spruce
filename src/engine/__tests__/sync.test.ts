@@ -3307,9 +3307,9 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
       await db.upsertEpisodesBatch([{ ...ep, chapters: embedded }]);
       await db.upsertRefreshedEpisodesBatch([{ ...ep, title: 'Edited' }]);
       assert.deepEqual((await stored()).chaptersSource, source);
-      const stream = { kind: 'stream' as const, mediaUrl: 'https://cdn.example.com/ep.mp3' };
-      await db.updateEpisodeChapters(ep.id, embedded, stream, embedded);
-      assert.deepEqual((await stored()).chaptersSource, stream);
+      const partial = { ...source, downloadedAt: T0 + 1, partial: true as const };
+      await db.updateEpisodeChapters(ep.id, embedded, partial, embedded);
+      assert.deepEqual((await stored()).chaptersSource, partial);
       // Chapters from anywhere else say nothing of an audio source.
       await db.upsertRefreshedEpisodesBatch([{ ...ep, chapters: [{ id: 'psc_0', startMs: 50, title: 'Publisher' }] }]);
       assert.equal((await stored()).chaptersSource, undefined);

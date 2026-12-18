@@ -125,12 +125,17 @@ export interface Chapter {
 }
 
 /**
- * The audio embedded (ID3) chapters were read from. Their times belong to that cut only: a new
- * download, a deleted one or a changed enclosure may carry other ad breaks.
+ * The file embedded (ID3) chapters were read from: a download or an imported file. Their times
+ * belong to that file only, since another download may carry other ad breaks. `partial`: a
+ * parser limit cut the tag, so the list is for display only.
  */
-export type ChapterSource =
-  | { kind: 'file'; uri: string; sizeBytes: number; downloadedAt?: number }
-  | { kind: 'stream'; mediaUrl: string };
+export type ChapterSource = {
+  kind: 'file';
+  uri: string;
+  sizeBytes: number;
+  downloadedAt?: number;
+  partial?: true;
+};
 
 export interface TranscriptCue {
   startMs: number;

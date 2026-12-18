@@ -853,18 +853,18 @@ Date: 2026-12-16. The server's half (fingerprints of its own copy, `daiAnchors` 
 - Review round 1 (2026-12-16; Astra, Neon, Carbon, GLM, DeepSeek): every app finding was real and is fixed as above; the server's (Astra F1, DeepSeek F1, Carbon F5, GLM F2) are the server repo's ADR-049.
 - No new text in the app; nothing names a vendor or a model.
 
-## ADR-050: Embedded chapters belong to the audio they were read from
+## ADR-050: Embedded chapters come only from files on this device, and belong to the file they were read from
 
-Date: 2026-12-17. Review round 1 of `feat/embedded-chapters` (Astra, Neon, Carbon, GLM, DeepSeek; scratch `review-embedded-chapters`).
+Date: 2026-12-17. Review rounds 1 and 2 of `feat/embedded-chapters` (Astra, Neon, Carbon, GLM, DeepSeek; scratch `review-embedded-chapters`, `review-embedded-chapters-r2`).
 
-**Context.** ID3 CHAP times are the times of one file. A dynamic-ad host can serve another cut on every request; a download, a deleted download, a re-download at the same path or a new enclosure URL can each carry other ad breaks. The first build kept the first ID3 list it found, read a stream on merely opening an episode, and let Smart Skip auto-skip ID3 sponsor chapters on any audio.
+**Context.** ID3 CHAP times are the times of one file. A dynamic-ad host can serve another cut on every request; a download, a deleted download or a re-download at the same path can each carry other ad breaks. Round 1 tied chapters to their source and read streams by HTTP ranges; round 2 found 39 more issues, most of them in the stream reader (ad-cut splicing between two ranges, Expo's native buffering past the JavaScript cap, cancellation and resume).
 
 **Decision.**
-- Embedded chapters are saved with their `ChapterSource` (`chapters_source_json`, schema 10): a file by URI, size and download time; a stream by enclosure URL. A write that replaces the chapters from elsewhere drops the source; an empty feed parse keeps both. Feed chapters have no source and keep their rules.
-- The loader reads the audio the listener hears now: the download whenever the episode is not in the player or its file plays; the enclosure only while the player streams it in the foreground. Other audio is read again, once per source per session; until then the saved list shows, without auto-skip. A download finished mid-stream is read when the player moves to the file, so the list matches what plays.
-- ID3 sponsor chapters auto-skip only while their own file plays on the primary audio. From a stream, another file, alternate video or no source, they are the Skip Ad button.
+- 1.0.6 reads ID3 chapters only from a download or an imported file. A stream shows the feed's chapters (JSON, Podlove, show-notes) as before 1.0.6, and no ID3 chapters; Spruce makes no range requests to an enclosure. Streamed MP3 chapters need their own design (roadmap).
+- Embedded chapters are saved with their `ChapterSource` (`chapters_source_json`, schema 10): the file's place inside the media folder (iOS can move the container), its size and download time, and `partial` when a parser limit cut the tag. A write that replaces the chapters from elsewhere drops the source; an empty feed parse keeps both. Feed chapters have no source and keep their rules.
+- The loader reads the file whenever the episode is not in the player or its file plays; never under a stream, alternate video or an Archive copy, so the list matches the audio that plays. Another file is read again, once per source per session; a deleted download's list stays on display. An answer the episode moved past is not applied and stays to be read; a trigger during a pass gets one more pass. The chapters JSON stays as before 1.0.6: a failure or an empty answer is asked for again on the next trigger.
+- ID3 sponsor chapters auto-skip only while their own file plays on the primary audio. Elsewhere they are the Skip Ad button. A partial list gives Smart Skip nothing: its last boundary is not trustworthy, and the last kept chapter ends at the next indexed start, never at the file's end.
 - A sponsor chapter ends at its own end time when valid, never past the next chapter: what lies between is show. A chapter picture shows only until the chapter's own end (Dan: the episode artwork returns when it is over).
-- A stream read is complete, unreadable or interrupted; only complete answers are saved, and interrupted ones (a tail not proven to be the same file by Content-Range, total length, If-Range and ETag; a policy change; the app leaving the foreground) are retried. Requests omit cookies and send only the player's scoped authorization.
-- Pictures are saved as `chapter-image:<sha256>.<ext>` and resolved in the cache where shown.
+- Pictures are saved as `chapter-image:<sha256>.<ext>` (kept even when the write fails) and resolved in the cache where shown, only for an `id3:` chapter with a file source; feed pictures must be HTTP(S) URLs. A missing picture shows the episode artwork, and one more read of the same file per session restores it.
 
-**Consequences.** A stream never auto-skips ID3 chapters, even its own: the Skip Ad button covers them. Each download is read once per session when it first plays or shows. Pictures of deleted episodes stay in the cache until the OS clears it (roadmap).
+**Consequences.** Streaming listeners see no ID3 chapters until they download the episode. Each download is read once per session when it first plays or shows. Pictures of deleted episodes stay in the cache until the OS clears it (roadmap).

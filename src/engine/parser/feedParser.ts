@@ -528,7 +528,7 @@ function parsePodloveChapters(item: Record<string, unknown>): Chapter[] {
       startMs,
       title,
       href: feedUrlText(getAttr(ch, 'href')) || undefined,
-      imageUrl: feedUrlText(getAttr(ch, 'image')) || undefined,
+      imageUrl: webImageUrl(feedUrlText(getAttr(ch, 'image'))),
     });
   }
 
@@ -561,6 +561,14 @@ export function extractChaptersFromShowNotes(
 
   if (chapters.length < 2) return [];
   return sortAndFinalizeChapters(chapters);
+}
+
+/**
+ * A publisher's chapter picture, only as a web URL: a feed must never name a picture Spruce
+ * cached from another episode's file (`chapter-image:`) or a path on this device.
+ */
+function webImageUrl(value: unknown): string | undefined {
+  return typeof value === 'string' && /^https?:\/\//i.test(value.trim()) ? value.trim() : undefined;
 }
 
 function sortAndFinalizeChapters(chapters: Chapter[]): Chapter[] {
@@ -604,7 +612,7 @@ export function parsePodcasting20JsonChapters(jsonData: unknown): Chapter[] {
       startMs,
       title,
       href: typeof entry.url === 'string' ? entry.url : undefined,
-      imageUrl: typeof entry.img === 'string' ? entry.img : undefined,
+      imageUrl: webImageUrl(entry.img),
     });
   }
 

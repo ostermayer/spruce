@@ -42,6 +42,7 @@ import {
 } from '../store/usePineStore';
 import { isChapterImageMissing, resolveChapterImageUri } from '../engine/storage/chapterImages';
 import { useEpisodeChapters } from '../components/useEpisodeChapters';
+import { chapterPictureUrl } from '../engine/parser/chapterSource';
 import { getAccentTintOption, usePineTheme } from '../theme/theme';
 import {
   resolveEpisodeArtwork,
@@ -1947,7 +1948,7 @@ export default function PlayerScreen() {
   const pastChapterEnd =
     tapSeekTargetMs !== null ? isPastChapterEnd(activeChapter, tapSeekTargetMs) : livePastChapterEnd;
   // After an explicit end the episode's artwork returns, even before the next chapter starts.
-  const pictureUrl = pastChapterEnd ? undefined : activeChapter?.imageUrl;
+  const pictureUrl = pastChapterEnd ? undefined : chapterPictureUrl(activeChapter, episode?.chaptersSource);
   const chapterImage = useMemo(() => resolveChapterImageUri(pictureUrl), [pictureUrl]);
   // Recheck the cache on a new surface or chapter, never on playback ticks.
   const artworkSurface = !isFocused || !appActive ? null : artworkViewerVisible ? 'viewer' : viewTab;

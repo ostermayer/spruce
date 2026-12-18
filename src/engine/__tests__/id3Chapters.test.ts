@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
-import { id3TagByteLength, parseId3Chapters } from '../parser/id3Chapters';
+import { id3TagByteLength, parseId3Chapters, parseId3Tag } from '../parser/id3Chapters';
 import {
   detectSponsorChapters, findSmartSkipTarget, resolveFallbackEpisodeAdSegments,
 } from '../playback/smartSkip';
@@ -258,4 +258,36 @@ it('ID3 chapter frames — undoes each layer of v2.4 unsynchronisation its own f
   const list = parseId3Chapters(tag(body, 4));
   assert.equal(list.length, 2);
   for (const c of list) assert.deepEqual(c.picture?.bytes, new Uint8Array(stuffed));
+});
+
+it('ID3 chapter frames — a list cut at the chapter cap ends its last chapter at the next start and is incomplete', () => {
+  const many = Array.from({ length: 499 }, (_, i) => chap('c' + i, i * 1000, (i + 1) * 1000));
+  const sponsor = chap('ad', 500_000, unknown, frame('TIT2', join(bytes(0), str('Sponsor: Acme'))));
+  const show = chap('show', 530_000);
+  const cut = parseId3Tag(tag(join(...many, sponsor, show)));
+  assert.equal(cut.complete, false);
+  assert.equal(cut.chapters.length, 500);
+  const last = cut.chapters[499];
+  assert.deepEqual([last.title, last.endMs], ['Sponsor: Acme', 530_000]);
+  // Even read on its own, the sponsor never runs to the file's end.
+  assert.deepEqual(detectSponsorChapters(cut.chapters, 620).map((ad) => ad.endSec), [530]);
+  const whole = parseId3Tag(tag(join(...many.slice(1), sponsor, show)));
+  assert.equal(whole.complete, true);
+  assert.equal(whole.chapters.length, 500);
+});
+
+it('ID3 chapter frames — one frame budget bounds the whole tag, nested chapter frames included', () => {
+  const tit2 = frame('TIT2', bytes(0));
+  const crowded = join(...Array.from({ length: 2000 }, () => tit2));
+  const hostile = tag(join(...Array.from({ length: 40 }, (_, i) => chap('h' + i, i, unknown, crowded))));
+  const started = Date.now();
+  const parsed = parseId3Tag(hostile);
+  assert.equal(parsed.complete, false);
+  // 16,384 frame scans reach about the ninth chapter of 40, at 2,000 sub-frames each.
+  assert.ok(parsed.chapters.length >= 8 && parsed.chapters.length <= 9, String(parsed.chapters.length));
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(parseId3Tag(atp).complete, true);
+  // Inside a single chapter too: its own frames draw on the same budget.
+  const one = tag(chap('only', 0, unknown, join(crowded, crowded, crowded, crowded, crowded, crowded, crowded, crowded, crowded)));
+  assert.equal(parseId3Tag(one).complete, false);
 });

@@ -1,25 +1,22 @@
 import type { Chapter } from '../../models/types';
+import { latin, link, picture, title } from './id3Fields';
+import type { ChapterPicture } from './id3Fields';
 
 export const ID3_HEADER_BYTES = 10;
 export const ID3_BYTE_LIMIT = 16 * 1024 * 1024;
-const IMAGE_BYTE_LIMIT = 2 * 1024 * 1024;
-const JPEG = [0xff, 0xd8, 0xff];
-const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-// Views into the tag live only until the cache has replaced them with file URIs.
-export type ChapterPicture = { extension: 'jpg' | 'png'; bytes: Uint8Array };
+export type { ChapterPicture };
 export type Id3Chapter = Chapter & { picture?: ChapterPicture };
+/** `complete` is false when a limit cut the tag short: its list is for display only. */
+export type Id3Tag = { chapters: Id3Chapter[]; complete: boolean };
 
 const MAX_CHAPTERS = 500;
 // Budgets that bound the work a hostile 16 MiB tag can cause before anything is allocated.
-const MAX_SCANNED_FRAMES = 4096;
+// Frames scanned at every level, nested chapter frames included.
+const MAX_SCANNED_FRAMES = 16_384;
 const MAX_CHAPTER_FRAMES = 2 * MAX_CHAPTERS;
 const MAX_TABLE_ENTRIES = 2 * MAX_CHAPTERS;
 const MAX_ELEMENT_ID_BYTES = 64;
-const MAX_TITLE_CHARS = 300;
-// Four UTF-8 bytes per character, and room for a UTF-16 BOM.
-const MAX_TITLE_BYTES = MAX_TITLE_CHARS * 4 + 2;
-const MAX_URL_BYTES = 2048;
 const UNKNOWN = 0xffffffff;
 const EXTENDED_HEADER = 0x40;
 const TAG_UNSYNC = 0x80;
@@ -35,7 +32,6 @@ const V4_GROUPED = 0x40;
 const V4_UNSYNC = 0x02;
 const V4_DATA_LENGTH = 0x01;
 const CHAPTER_FIELDS = 16; // Two times and two byte offsets.
-const TEXT_CHUNK = 4096;
 
 function sizeAt(bytes: Uint8Array, offset: number, synchsafe: boolean): number {
   if (offset + SIZE_BYTES > bytes.length) return -1;
@@ -85,10 +81,16 @@ function wantedFrame(id: string, scope: 'tag' | 'chapter'): boolean {
   return id === 'TIT2' || id === 'APIC' || /^W[A-Z0-9]{3}$/.test(id);
 }
 
-function* frames(bytes: Uint8Array, v4: boolean, scope: 'tag' | 'chapter', allUnsynced = false) {
+/** One budget for the whole tag; a parse that runs out is incomplete. */
+type Work = { frames: number; cut: boolean };
+
+function* frames(bytes: Uint8Array, v4: boolean, scope: 'tag' | 'chapter', work: Work, allUnsynced = false) {
   let offset = 0;
-  for (let scanned = 0; scanned < MAX_SCANNED_FRAMES; scanned++) {
-    if (offset + FRAME_HEADER > bytes.length || !bytes[offset]) break;
+  while (offset + FRAME_HEADER <= bytes.length && bytes[offset]) {
+    if (work.frames-- <= 0) {
+      work.cut = true;
+      return;
+    }
     const id = latin(bytes.subarray(offset, offset + 4));
     const length = sizeAt(bytes, offset + 4, v4);
     const flags = bytes[offset + 9];
@@ -105,87 +107,12 @@ function* frames(bytes: Uint8Array, v4: boolean, scope: 'tag' | 'chapter', allUn
   }
 }
 
-// Only UTF-8 is needed from the native TextDecoder. Latin-1 must preserve each byte.
-function latin(bytes: Uint8Array): string {
-  let result = '';
-  for (let i = 0; i < bytes.length; i += TEXT_CHUNK) {
-    result += String.fromCharCode(...bytes.subarray(i, i + TEXT_CHUNK));
-  }
-  return result;
-}
-
-function utf16(bytes: Uint8Array, bom: boolean): string {
-  const little = bom && bytes[0] === 0xff && bytes[1] === 0xfe;
-  const skip = little || (bytes[0] === 0xfe && bytes[1] === 0xff);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-  let result = '';
-  for (let i = skip ? 2 : 0; i + 1 < bytes.length; i += 2) {
-    result += String.fromCharCode(view.getUint16(i, little));
-  }
-  return result;
-}
-
-const textStep = (encoding: number) => (encoding === 1 || encoding === 2 ? 2 : 1);
-
-// UTF-16 terminators must align with the first code unit, including any BOM.
-function terminator(data: Uint8Array, start: number): number {
-  const step = textStep(data[0]);
-  let i = start;
-  while (i < data.length && (data[i] || (step === 2 && data[i + 1]))) i += step;
-  return i;
-}
-
-function clip(text: string, limit: number): string {
-  return text.length <= limit ? text : Array.from(text).slice(0, limit).join('');
-}
-
-// A v2.4 title can hold several strings; the chapter's title is the first.
-function title(data: Uint8Array): string {
-  const head = data.subarray(0, 1 + MAX_TITLE_BYTES);
-  const bytes = head.subarray(1, terminator(head, 1));
-  let text = '';
-  switch (data[0]) {
-    case 0: text = latin(bytes); break;
-    case 1: text = utf16(bytes, true); break;
-    case 2: text = utf16(bytes, false); break;
-    case 3: text = new TextDecoder().decode(bytes); break;
-  }
-  return clip(text.trim(), MAX_TITLE_CHARS).trim();
-}
-
-function afterDescription(data: Uint8Array, start: number): Uint8Array {
-  return data.subarray(terminator(data, start) + textStep(data[0]));
-}
-
-function picture(data: Uint8Array): ChapterPicture | undefined {
-  const mimeEnd = data.indexOf(0, 1);
-  if (data[0] > 3 || mimeEnd < 0) return;
-  // Skip the MIME terminator and picture type. Encoders can mislabel the payload.
-  const bytes = afterDescription(data, mimeEnd + 2);
-  if (bytes.length > IMAGE_BYTE_LIMIT) return;
-  if (JPEG.every((b, i) => bytes[i] === b)) return { extension: 'jpg', bytes };
-  if (PNG.every((b, i) => bytes[i] === b)) return { extension: 'png', bytes };
-}
-
-function link(id: string, data: Uint8Array): string | undefined {
-  // WXXX encodes its description like TIT2, but its URL is always Latin-1.
-  if (id === 'WXXX') data = afterDescription(data, 1);
-  const end = data.subarray(0, MAX_URL_BYTES + 1).indexOf(0);
-  const raw = end < 0 ? data : data.subarray(0, end);
-  if (raw.length > MAX_URL_BYTES) return;
-  const url = latin(raw).trim();
-  if (!/^https?:\/\//i.test(url)) return;
-  try {
-    if (new URL(url).hostname) return url;
-  } catch { /* A malformed link should not hide the chapter. */ }
-}
-
-function chapter(key: string, bytes: Uint8Array, v4: boolean): Id3Chapter {
+function chapter(key: string, bytes: Uint8Array, v4: boolean, work: Work): Id3Chapter {
   const startMs = sizeAt(bytes, 0, false);
   const end = sizeAt(bytes, 4, false);
   const item: Id3Chapter = { id: 'id3:' + key, startMs, title: '' };
   if (end !== UNKNOWN && end > startMs) item.endMs = end;
-  for (const { id, data } of frames(bytes.subarray(CHAPTER_FIELDS), v4, 'chapter')) {
+  for (const { id, data } of frames(bytes.subarray(CHAPTER_FIELDS), v4, 'chapter', work)) {
     if (id === 'APIC' && !item.picture) {
       const image = picture(data);
       if (image) item.picture = image;
@@ -202,10 +129,11 @@ function elementId(bytes: Uint8Array, pos: number): string | undefined {
   return end < 0 ? undefined : latin(bytes.subarray(pos, pos + end));
 }
 
-function children(bytes: Uint8Array, budget: number): string[] | undefined {
+function children(bytes: Uint8Array, budget: number, work: Work): string[] | undefined {
   if (bytes.length < 2) return;
   const ids: string[] = [];
   let pos = 2;
+  if (bytes[1] > budget) work.cut = true;
   for (let i = 0; i < Math.min(bytes[1], budget); i++) {
     const id = elementId(bytes, pos);
     if (id === undefined) return;
@@ -216,14 +144,17 @@ function children(bytes: Uint8Array, budget: number): string[] | undefined {
 }
 
 // A table may follow its chapters. Keep slices until its membership is known.
-function indexFrames(body: Uint8Array, v4: boolean, allUnsynced: boolean) {
+function indexFrames(body: Uint8Array, v4: boolean, allUnsynced: boolean, work: Work) {
   const items = new Map<string, Uint8Array>();
   const tables = new Map<string, string[]>();
   let root: string | undefined;
   let entries = 0;
   let count = 0;
-  for (const { id, data } of frames(body, v4, 'tag', allUnsynced)) {
-    if (++count > MAX_CHAPTER_FRAMES) break;
+  for (const { id, data } of frames(body, v4, 'tag', work, allUnsynced)) {
+    if (++count > MAX_CHAPTER_FRAMES) {
+      work.cut = true;
+      break;
+    }
     const key = elementId(data, 0);
     if (!key) continue;
     const rest = data.subarray(key.length + 1);
@@ -233,7 +164,7 @@ function indexFrames(body: Uint8Array, v4: boolean, allUnsynced: boolean) {
       }
       continue;
     }
-    const ids = tables.has(key) ? undefined : children(rest, MAX_TABLE_ENTRIES - entries);
+    const ids = tables.has(key) ? undefined : children(rest, MAX_TABLE_ENTRIES - entries, work);
     if (!ids) continue;
     entries += ids.length;
     tables.set(key, ids);
@@ -259,26 +190,41 @@ function orderedIds({ items, tables, root }: ReturnType<typeof indexFrames>): It
   return result;
 }
 
-export function parseId3Chapters(tag: Uint8Array): Id3Chapter[] {
+// The last kept chapter ends where the next indexed one starts, never at the file's end.
+function chapterList(ids: string[], index: ReturnType<typeof indexFrames>, v4: boolean, work: Work) {
+  const start = (id: string) => sizeAt(index.items.get(id)!, 0, false);
+  const chapters: Id3Chapter[] = [];
+  for (const id of ids) {
+    const previous = chapters[chapters.length - 1];
+    if (chapters.length === MAX_CHAPTERS || work.frames <= 0) {
+      work.cut = true;
+      if (previous && previous.endMs === undefined) previous.endMs = start(id);
+      break;
+    }
+    const item = chapter(id, index.items.get(id)!, v4, work);
+    if (!item.title) item.title = 'Chapter ' + (chapters.length + 1);
+    if (previous && previous.endMs === undefined) previous.endMs = item.startMs;
+    chapters.push(item);
+  }
+  return chapters;
+}
+
+export function parseId3Tag(tag: Uint8Array): Id3Tag {
   try {
     const total = id3TagByteLength(tag);
-    if (!total) return [];
+    if (!total) return { chapters: [], complete: true };
     const v4 = tag[3] === 4;
-    const index = indexFrames(tagFrames(tag, total, v4), v4, Boolean(tag[5] & TAG_UNSYNC));
+    const work: Work = { frames: MAX_SCANNED_FRAMES, cut: tag.length < total };
+    const index = indexFrames(tagFrames(tag, total, v4), v4, Boolean(tag[5] & TAG_UNSYNC), work);
     const ids = Array.from(orderedIds(index));
     // A stable sort keeps table order at equal timestamps.
     const start = (id: string) => sizeAt(index.items.get(id)!, 0, false);
     ids.sort((a, b) => start(a) - start(b));
-    const chapters: Id3Chapter[] = [];
-    for (const id of ids.slice(0, MAX_CHAPTERS)) {
-      const item = chapter(id, index.items.get(id)!, v4);
-      if (!item.title) item.title = 'Chapter ' + (chapters.length + 1);
-      const previous = chapters[chapters.length - 1];
-      if (previous && previous.endMs === undefined) previous.endMs = item.startMs;
-      chapters.push(item);
-    }
-    return chapters;
+    const chapters = chapterList(ids, index, v4, work);
+    return { chapters, complete: !work.cut };
   } catch {
-    return [];
+    return { chapters: [], complete: false };
   }
 }
+
+export const parseId3Chapters = (tag: Uint8Array): Id3Chapter[] => parseId3Tag(tag).chapters;
