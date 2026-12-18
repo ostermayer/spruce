@@ -17,6 +17,7 @@
   "include": [
     "src/models/types.ts",
     "src/engine/utils/artwork.ts",
+    "src/engine/utils/appVersion.ts",
     "src/engine/utils/formatters.ts",
     "src/engine/utils/shareUrls.ts",
     "src/engine/utils/confirmationCopy.ts",
@@ -113,6 +114,7 @@
     "src/components/layoutMath.ts",
     "src/components/sheetPresentation.ts",
     "src/engine/__tests__/engine.test.ts",
+    "src/engine/__tests__/appVersion.test.ts",
     "src/engine/__tests__/v4v.test.ts",
     "src/engine/__tests__/lightningWallets.test.ts",
     "src/engine/__tests__/notes.test.ts",

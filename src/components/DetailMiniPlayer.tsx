@@ -8,6 +8,11 @@ import { detailMiniPlayerPlacement } from '../engine/navigation/miniPlayerPlacem
 import { findEpisodeById } from './DowncastUI';
 import { MiniPlayerBar } from './MiniPlayerBar';
 
+/** The bar needs a current episode that is still in the library. */
+export function useDetailMiniPlayerShown(): boolean {
+  return usePineStore((s) => Boolean(findEpisodeById(s.episodes, s.playback.currentEpisodeId)));
+}
+
 /**
  * The now-playing bar of a pushed detail screen. It renders inside the screen, so it moves with
  * the screen on push, pop and swipe-back. On the bottom edge it also fills the bottom safe area;
@@ -23,12 +28,8 @@ export function DetailMiniPlayer({
 }) {
   const insets = useSafeAreaInsets();
   const theme = usePineTheme();
-  // Same condition as MiniPlayerBar's own, so no empty safe-area strip shows without a bar.
-  const hasEpisode = usePineStore((s) =>
-    Boolean(findEpisodeById(s.episodes, s.playback.currentEpisodeId))
-  );
-
-  if (!hasEpisode) return null;
+  const shown = useDetailMiniPlayerShown();
+  if (!shown) return null;
 
   return (
     <View
