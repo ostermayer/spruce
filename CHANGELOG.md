@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- You can now see and copy your installed Spruce version and build number at the bottom of **Settings**.
 - **New-episode alerts on Android when Spruce is closed**: Android's scheduled check now runs even after Android has closed Spruce. It looks for new episodes of the shows you get alerts for and tells you, once per episode. Downloads and ad finding start when you open Spruce.
 
 ### Changed

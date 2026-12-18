@@ -1,6 +1,5 @@
 import React from 'react';
 import { Alert, Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
-import Constants from 'expo-constants';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
@@ -8,10 +7,8 @@ import { PineLogo } from '../../components/PineLogo';
 import { shareTextAsFile } from '../../engine/downloads/downloadManager';
 import { useReadableContentStyle } from '../../components/safeLayout';
 import { YOUTUBE_TERMS_LINKS } from '../../engine/playback/youtubeTerms';
+import { APP_VERSION_LABEL } from '../../engine/utils/installedAppVersion';
 import { formatSpeedRange } from '../../engine/playback/speedSteps';
-
-
-const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
 
 export default function AboutDiagnosticsScreen() {
   const logs = usePineStore((s) => s.logs);
@@ -56,7 +53,7 @@ export default function AboutDiagnosticsScreen() {
         <PineLogo size={76} rounded />
         <Text style={[styles.appName, { color: theme.colors.text }]}>Spruce</Text>
         <Text style={[styles.version, { color: theme.colors.textSecondary }]}>
-          Version {APP_VERSION} • {Platform.OS === 'ios' ? 'iOS' : 'Android'} • GPL-3.0-or-later
+          Version {APP_VERSION_LABEL} • {Platform.OS === 'ios' ? 'iOS' : 'Android'} • GPL-3.0-or-later
         </Text>
         <Text style={[styles.tagline, { color: theme.colors.textTertiary }]}>
           Open-source podcast player with smart playlists, offline downloads, and

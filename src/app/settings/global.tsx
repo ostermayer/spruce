@@ -30,6 +30,7 @@ import {
   GroupedSection,
   SettingsRow,
 } from '../../components/DowncastUI';
+import { APP_VERSION_LABEL } from '../../engine/utils/installedAppVersion';
 import { notificationsSettingsGuidance } from '../../engine/utils/confirmationCopy';
 import { SmartSpeedSheet } from '../../components/SmartSpeedSheet';
 import { useSmartSpeedSwitch } from '../../components/useSmartSpeedSwitch';
@@ -1120,11 +1121,25 @@ export default function GlobalSettingsScreen() {
         onClose={() => setSmartSpeedSheetVisible(false)}
         theme={theme}
       />
+
+      <Text
+        selectable
+        accessibilityLabel={`Spruce version ${APP_VERSION_LABEL}`}
+        style={[styles.versionText, { color: theme.colors.textTertiary }]}
+      >
+        Spruce {APP_VERSION_LABEL}
+      </Text>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
+  versionText: {
+    fontSize: 13,
+    fontVariant: ['tabular-nums'],
+    textAlign: 'center',
+    marginTop: 24,
+  },
   stepperBox: {
     flexDirection: 'row',
     alignItems: 'center',
