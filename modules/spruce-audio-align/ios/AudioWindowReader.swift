@@ -73,6 +73,9 @@ final class AudioWindowReader: @unchecked Sendable {
   private var cached: (identity: FileIdentity, asset: AVURLAsset)?
   private var hashes: [FileIdentity: String] = [:]
   private var generation = 0
+  private var cancelledJobs: Set<String> = []
+  private var cancelledOrder: [String] = []
+  private static let maxCancelledJobs = 128
 
   static func localFileURL(_ raw: String) throws -> URL {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,24 +84,57 @@ final class AudioWindowReader: @unchecked Sendable {
     throw AudioWindowError.notLocalFile
   }
 
-  /// Every read and hash in flight stops at its next buffer or chunk.
+  /// Stops one alignment job (decodes + anchor scans) and frees its track handle without
+  /// touching `fileContentHash` or other jobs.
+  func cancelJob(_ jobId: String) {
+    guard !jobId.isEmpty else { return }
+    lock.lock()
+    if cancelledJobs.insert(jobId).inserted {
+      cancelledOrder.append(jobId)
+      if cancelledOrder.count > Self.maxCancelledJobs {
+        let oldest = cancelledOrder.removeFirst()
+        cancelledJobs.remove(oldest)
+      }
+    }
+    lock.unlock()
+    TrackAnchorScanner.shared.releaseForJob(jobId)
+  }
+
+  func isJobCancelled(_ jobId: String?) -> Bool {
+    guard let jobId, !jobId.isEmpty else { return false }
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelledJobs.contains(jobId)
+  }
+
+  /// Every read, scan and hash in flight stops (used on app suspend), and all track handles free.
   func cancelAll() {
     lock.lock()
     generation += 1
     lock.unlock()
+    TrackAnchorScanner.shared.releaseAll()
   }
 
-  /// Drops the kept asset (after each job): the next job opens its file afresh.
+  /// Drops the kept asset and track handles (after each job): the next job opens its file afresh.
   func releaseCaches() {
     lock.lock()
     cached = nil
     lock.unlock()
+    TrackAnchorScanner.shared.releaseAll()
   }
 
-  private func currentGeneration() -> Int {
+  func currentGeneration() -> Int {
     lock.lock()
     defer { lock.unlock() }
     return generation
+  }
+
+  func makeStop(started: Int, jobId: String?, deadlineMs: Double) -> () -> AudioWindowError? {
+    let deadline = Date().addingTimeInterval(max(0, deadlineMs) / 1000)
+    return { () -> AudioWindowError? in
+      if self.currentGeneration() != started || self.isJobCancelled(jobId) { return .cancelled }
+      return Date() > deadline ? .timeout : nil
+    }
   }
 
   /// The file's asset, made once per file identity (the whole-file frame walk runs outside the lock).
@@ -145,13 +181,16 @@ final class AudioWindowReader: @unchecked Sendable {
     return hex
   }
 
-  func read(url: URL, startSec: Double, durationSec: Double, phases: Int, deadlineMs: Double) async throws -> FingerprintWindow {
-    let deadline = Date().addingTimeInterval(max(0, deadlineMs) / 1000)
+  func read(
+    url: URL,
+    startSec: Double,
+    durationSec: Double,
+    phases: Int,
+    deadlineMs: Double,
+    jobId: String? = nil
+  ) async throws -> FingerprintWindow {
     let started = currentGeneration()
-    let stop = { () -> AudioWindowError? in
-      if self.currentGeneration() != started { return .cancelled }
-      return Date() > deadline ? .timeout : nil
-    }
+    let stop = makeStop(started: started, jobId: jobId, deadlineMs: deadlineMs)
     let asset = try asset(for: try FileIdentity.of(url), stop: stop)
     guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw AudioWindowError.noAudioTrack }
     // The audio track's own end: a video's frames past its sound are no audio to align.

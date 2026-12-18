@@ -292,5 +292,7 @@ export async function alignDaiTrack(input: TrackInput): Promise<TrackResult> {
       status: 'failed', reason: error.reason, coverage: 0, runs: [], gaps: [],
       decodedSec: reader.decodedSec, elapsedMs: reader.elapsedMs,
     };
+  } finally {
+    reader.close();
   }
 }

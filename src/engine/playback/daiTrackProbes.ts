@@ -2,9 +2,10 @@
 import { DAI_ANCHOR_WORDS as N, DAI_ANCHOR_SPAN_SEC as SPAN } from './daiAnchors';
 import { DAI_FP_BITS_PER_FRAME, DAI_FP_HOP_SEC as H, DAI_MATCH_MIN_MARGIN, wordErrors } from './daiFingerprint';
 import { DAI_MAX_AUTO_AD_SEC } from './daiAds';
-import { Span, TrackReader } from './daiTrackReader';
+import { ReferenceTrack, Span, TrackAnchorScanHit, TrackReader } from './daiTrackReader';
 
 export const MANUAL_SEC = 900;
+export const NATIVE_SCAN_MIN_RANGE = 256;
 const NEAR_SEC = 2;
 const STRIDE = Math.floor(60 / H);
 const FINE = Math.floor(N / 2);
@@ -20,7 +21,8 @@ const MAX_RIVAL_CAP = MAX_BEST_BITS + MARGIN_BITS;
 const MAX_TOP = 16;
 const BRIDGE_WORDS = 16;
 const BRIDGE_BER = 0.28;
-const SHIFT_SLOP = 1.5 * H;
+/** Integer half-hop units matching `1.5 * H` (3 half-hops = 96 ms), immune to float drift at large k. */
+const SHIFT_SLOP_HALF_HOPS = 3;
 /**
  * Short episodes (< ~7 min of show) use a tighter coarse stride (<= 15% of show) so two equal-offset
  * coarse probes cannot silently bridge a substituted 50 s middle (verification X1).
@@ -39,7 +41,8 @@ export interface Hit {
 }
 
 export const shift = (h: Hit) => (h.k + h.p / 2 - h.r) * H;
-export const sameOffset = (a: Hit, b: Hit) => Math.abs(shift(a) - shift(b)) <= SHIFT_SLOP;
+export const sameOffset = (a: Hit, b: Hit) =>
+  Math.abs(2 * (a.k - b.k) + (a.p - b.p) - 2 * (a.r - b.r)) <= SHIFT_SLOP_HALF_HOPS;
 export const overlaps = (spans: readonly Span[], from: number, to: number) =>
   spans.some(s => s.startSec < to && s.endSec > from);
 
@@ -121,6 +124,92 @@ function scoreAt(probe: Uint16Array, k: number, refWords: Uint16Array, r: number
   return errors;
 }
 
+/**
+ * Pure synchronous TS reference implementation of the native `scanTrackAnchor` contract (A2).
+ * Used as the golden reference for JS-level parity tests against Swift/Kotlin scanner logic.
+ */
+export function scanAnchorReference(params: {
+  ref: Pick<ReferenceTrack, 'words' | 'quiet' | 'active'>;
+  refEligible: Uint8Array;
+  probePhases: readonly Uint16Array[];
+  probeQuiet: readonly Uint8Array[];
+  firstR: number;
+  lastR: number;
+  veto: boolean;
+  hintR: number;
+}): TrackAnchorScanHit | null {
+  const { ref, refEligible, probePhases, probeQuiet, veto, hintR } = params;
+  if (probePhases.length !== 2 || probeQuiet.length !== 2) return null;
+  const limit = Math.floor((1 - ACTIVE_SHARE) * N);
+  let quietCount = 0;
+  for (let i = 0; i < N; i += 1) {
+    if (probeQuiet[0][i] && probeQuiet[1][i]) {
+      quietCount += 1;
+      if (quietCount > limit) return null;
+    }
+  }
+  const first = Math.max(0, params.firstR);
+  const last = Math.min(ref.words.length - N, params.lastR);
+  if (first > last) return null;
+
+  const isEligible = (p: number, r: number): boolean => {
+    if (!refEligible[r]) return false;
+    const values = new Set<number>();
+    let active = 0;
+    const pq = probeQuiet[p];
+    for (let i = 0; i < N; i += 1) {
+      if (ref.active[r + i] !== 1 || ref.quiet[r + i] || pq[i]) continue;
+      active += 1;
+      values.add(ref.words[r + i]);
+    }
+    return active >= ACTIVE_SHARE * N && values.size >= MIN_DISTINCT;
+  };
+
+  if (veto) {
+    for (let chunkStart = first; chunkStart <= last; chunkStart += CHUNK) {
+      const chunkEnd = Math.min(last, chunkStart + CHUNK - 1);
+      for (let p = 0; p < probePhases.length; p += 1) {
+        const probe = probePhases[p];
+        for (let r = chunkStart; r <= chunkEnd; r += 1) {
+          if (!refEligible[r]) continue;
+          const errors = scoreAt(probe, 0, ref.words, r, MAX_BEST_BITS);
+          if (errors <= MAX_BEST_BITS && isEligible(p, r)) {
+            return { p, r, errors };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  const ranking = new Ranking();
+  if (hintR >= first && hintR <= last) {
+    for (let p = 0; p < probePhases.length; p += 1) {
+      const cap = ranking.cap;
+      const errors = scoreAt(probePhases[p], 0, ref.words, hintR, cap);
+      if (errors <= cap) ranking.add({ k: 0, p, r: hintR, errors });
+    }
+  }
+
+  for (let chunkStart = first; chunkStart <= last; chunkStart += CHUNK) {
+    const chunkEnd = Math.min(last, chunkStart + CHUNK - 1);
+    for (let p = 0; p < probePhases.length; p += 1) {
+      const probe = probePhases[p];
+      let cap = ranking.cap;
+      for (let r = chunkStart; r <= chunkEnd; r += 1) {
+        const errors = scoreAt(probe, 0, ref.words, r, cap);
+        if (errors <= cap) {
+          ranking.add({ k: 0, p, r, errors });
+          cap = ranking.cap;
+        }
+      }
+    }
+  }
+
+  const best = ranking.unique();
+  return best && isEligible(best.p, best.r) ? { p: best.p, r: best.r, errors: best.errors } : null;
+}
+
 async function search(reader: TrackReader, k: number, from: number, to: number, veto = false, hintR?: number) {
   if (listenerProbeQuiet(reader, k)) return undefined;
   const refWords = reader.ref.words;
@@ -129,6 +218,21 @@ async function search(reader: TrackReader, k: number, from: number, to: number, 
   const first = Math.max(0, Math.floor(from / H));
   const last = Math.min(refWords.length - N, Math.ceil(to / H));
   if (first > last) return undefined;
+
+  const minNativeRange = reader.input.nativeScanMinRange ?? NATIVE_SCAN_MIN_RANGE;
+  if (reader.scanner && last - first + 1 >= minNativeRange) {
+    const hit = await reader.scanAnchor({
+      k,
+      probePhases: [phases[0].subarray(k, k + N), phases[1].subarray(k, k + N)],
+      probeQuiet: [reader.quiet[0].subarray(k, k + N), reader.quiet[1].subarray(k, k + N)],
+      firstR: first,
+      lastR: last,
+      veto,
+      hintR: !veto && hintR !== undefined && hintR >= first && hintR <= last ? hintR : -1,
+    });
+    return hit ? { k, p: hit.p, r: hit.r, errors: hit.errors } : undefined;
+  }
+
   const ranking = new Ranking();
 
   // Seed dynamic rival cap from known provisional offset before scanning the whole reference.

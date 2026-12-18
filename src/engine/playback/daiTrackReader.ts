@@ -28,6 +28,28 @@ export interface InsertionEvidenceInput {
   trimmed: Readonly<Span>;
 }
 
+export interface TrackAnchorScanRequest {
+  k: number;
+  probePhases: readonly Uint16Array[];
+  probeQuiet: readonly Uint8Array[];
+  firstR: number;
+  lastR: number;
+  veto: boolean;
+  hintR: number;
+  deadlineMs: number;
+}
+
+export interface TrackAnchorScanHit {
+  p: number;
+  r: number;
+  errors: number;
+}
+
+export interface TrackAnchorScanner {
+  scan(req: TrackAnchorScanRequest): Promise<TrackAnchorScanHit | null>;
+  release(): void;
+}
+
 export interface TrackInput {
   reference: ReferenceTrack;
   decode: DecodeWindow;
@@ -38,6 +60,10 @@ export interface TrackInput {
   abandon?: () => void;
   /** A scheduler may yield to playback between batches of candidate starts. */
   yieldTurn?: () => Promise<void>;
+  /** Optional native Hamming scanner opened once per job (pure-TS fallback when absent). */
+  openScanner?: (ref: ReferenceTrack, refEligible: Uint8Array) => Promise<TrackAnchorScanner | null>;
+  /** Minimum scan width in words before dispatching to `openScanner` (default 256). */
+  nativeScanMinRange?: number;
   /** Legacy/test boolean hook for Tier B; receives the untrimmed reliable insertion. */
   adEvidence?: (insertion: Readonly<Span>) => boolean;
   /** Tier B async verifier: returns confirmed auto-skip sub-spans strictly inside `trimmed`. */
@@ -162,7 +188,7 @@ async function timedDecode(input: TrackInput, start: number, length: number, ms:
 }
 
 /** Precomputes which reference anchor starts are non-ad and >= 60% active (O(N), once per run). */
-function buildRefEligible(ref: ReferenceTrack): Uint8Array {
+export function buildRefEligible(ref: ReferenceTrack): Uint8Array {
   const n = ref.words.length;
   const maxStart = n - DAI_ANCHOR_WORDS;
   const out = new Uint8Array(n);
@@ -187,6 +213,7 @@ function buildRefEligible(ref: ReferenceTrack): Uint8Array {
 export class TrackReader {
   readonly ref: ReferenceTrack;
   refEligible: Uint8Array = new Uint8Array(0);
+  scanner: TrackAnchorScanner | null = null;
   private readonly started: number;
   private turnStart: number;
   private nextTileId = 1;
@@ -294,11 +321,55 @@ export class TrackReader {
     }
   }
 
+  /** Dispatches one anchor scan to the loaded native handle with deadline/cancel enforcement. */
+  async scanAnchor(req: Omit<TrackAnchorScanRequest, 'deadlineMs'>): Promise<TrackAnchorScanHit | null> {
+    if (!this.scanner) return null;
+    const ms = this.checkpoint();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const work = this.scanner.scan({ ...req, deadlineMs: ms });
+    work.catch(() => {});
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        this.input.abandon?.();
+        reject(new DaiAlignStop('timeout'));
+      }, ms + ABANDON_AFTER_MS);
+    });
+    try {
+      const hit = await Promise.race([work, expired]);
+      this.checkpoint();
+      return hit;
+    } catch (error) {
+      if (error instanceof DaiAlignStop) throw error;
+      const code = (error as { code?: string })?.code;
+      if (code === 'ERR_AUDIO_WINDOW_TIMEOUT') throw new DaiAlignStop('timeout');
+      if (code === 'ERR_AUDIO_WINDOW_CANCELLED') throw new DaiAlignStop('cancelled');
+      throw new DaiAlignStop('decode');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async open() {
     validate(this.input);
     this.ref.ads = confirmedSlots(this.ref.ads, this.ref.durationSec);
     this.ref.possibleAds = clampPossible(this.ref.possibleAds, this.ref.durationSec);
     this.refEligible = buildRefEligible(this.ref);
+    if (this.input.openScanner) {
+      this.scanner = await this.input.openScanner(this.ref, this.refEligible).catch(() => null);
+    }
     await this.read(0, DAI_ANCHOR_WORDS);
+  }
+
+  /** Frees any native reference track handle held for this run (idempotent). */
+  close() {
+    const active = this.scanner;
+    this.scanner = null;
+    if (active) {
+      try {
+        active.release();
+      } catch {
+        // Non-fatal cleanup
+      }
+    }
   }
 }

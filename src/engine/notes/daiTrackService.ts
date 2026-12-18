@@ -22,7 +22,7 @@ import {
   DaiTrackDescriptor,
   DecodedDaiTrack,
 } from '../playback/daiTrackFormat';
-import { Span } from '../playback/daiTrackReader';
+import { ReferenceTrack, Span, TrackAnchorScanner } from '../playback/daiTrackReader';
 import { DaiAlignStop, DaiFailReason, DecodedWindow } from '../playback/daiSearch';
 import { DAI_MAX_ATTEMPTS, DaiLocalFile } from './daiAlignService';
 import {
@@ -58,7 +58,13 @@ export interface DaiTrackServiceDeps {
   tierBEnabled?(): boolean;
   /** The native decoder is available in this build. */
   available(): boolean;
-  decode(fileUri: string, startSec: number, durationSec: number, deadlineMs: number): Promise<DecodedWindow>;
+  decode(
+    fileUri: string,
+    startSec: number,
+    durationSec: number,
+    deadlineMs: number,
+    jobId?: string
+  ): Promise<DecodedWindow>;
   contentHash(fileUri: string): Promise<string | null>;
   load(episodeKey: string, contentHash: string): Promise<DaiTrackAlignmentRecord | null>;
   save(record: DaiTrackAlignmentRecord): Promise<void>;
@@ -93,8 +99,10 @@ export interface DaiTrackServiceDeps {
   mayFetchNetwork(file: DaiLocalFile): boolean;
   /** Frees native decoder caches after a job finishes. */
   releaseDecoder(): void;
-  /** Cancels in-flight native decode abandoned past its deadline. */
-  abandonDecode?(): void;
+  /** Cancels in-flight native work for one job without disturbing `fileContentHash` or other jobs. */
+  abandonDecode?(jobId?: string): void;
+  /** Optional native Hamming anchor scanner opened once per job and freed in `finally`. */
+  openScanner?(jobId: string, ref: ReferenceTrack, refEligible: Uint8Array): Promise<TrackAnchorScanner | null>;
   /** Optional exclusive execution wrapper shared with v1 so native decodes never overlap. */
   runExclusive?<T>(fn: () => Promise<T>): Promise<T>;
   /** Called when v2 cannot align (disabled, unavailable, deferred, or failed) so v1 may cover the file. */
@@ -241,6 +249,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
   const unavailableTracks = new Set<string>();
   const queued = new Set<string>();
   let chain: Promise<void> = Promise.resolve();
+  let jobSeq = 0;
 
   const expectedAdLibShaFor = (edition: DaiTrackEdition): string =>
     deps.tierBEnabled?.() && edition.adLibrary ? edition.adLibrary.sha256 : '';
@@ -340,6 +349,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
 
     const maxDecodeRate = deps.maxDecodeMsPerAudioSec ?? 0;
     const minRateSampleSec = deps.minRateSampleSec ?? DEFAULT_MIN_RATE_SAMPLE_SEC;
+    const jobId = `dai-v2-${++jobSeq}`;
     let totalDecodeMs = 0;
     let totalDecodeAudioSec = 0;
     let slowCodecAbort = false;
@@ -377,7 +387,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
           decode: async (startSec, durationSec, deadlineMs) => {
             if (slowCodecAbort) throw new DaiAlignStop('budget');
             const t0 = deps.now();
-            const win = await deps.decode(file.fileUri, startSec, durationSec, deadlineMs);
+            const win = await deps.decode(file.fileUri, startSec, durationSec, deadlineMs, jobId);
             const dt = Math.max(0, deps.now() - t0);
             totalDecodeMs += dt;
             totalDecodeAudioSec += Math.max(0, durationSec);
@@ -395,7 +405,10 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
           maxWallMs: deps.maxWallMs ?? DEFAULT_MAX_WALL_MS,
           now: deps.now,
           shouldStop: () => !mayGoOn(),
-          abandon: deps.abandonDecode,
+          abandon: () => deps.abandonDecode?.(jobId),
+          ...(deps.openScanner
+            ? { openScanner: (ref, refEligible) => deps.openScanner!(jobId, ref, refEligible) }
+            : {}),
           yieldTurn: deps.yieldTurn,
           ...(verifyInsertionAds ? { verifyInsertionAds } : {}),
         });

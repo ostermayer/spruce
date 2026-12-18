@@ -13,14 +13,20 @@
 import { AppState, Platform } from 'react-native';
 import {
   cancelFingerprinting,
+  cancelJob,
   fileContentHash,
   fingerprintWindow,
   isAudioAlignAvailable,
+  isNativeAnchorScanAvailable,
+  loadTrackReference,
   releaseDecoder,
+  releaseTrackReference,
+  scanTrackAnchor,
 } from '../../../modules/spruce-audio-align';
 import { usePineStore } from '../../store/usePineStore';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 import { createInsertionAdVerifier } from '../playback/daiAdLibrary';
+import { encodeFrames, encodeQuietMask } from '../playback/daiFingerprint';
 import { DAI_SEARCH_PHASES, decodedWindowFrom } from '../playback/daiSearch';
 import { DownloadContentHash } from '../playback/smartSkip';
 import { AdTimesUpdate } from './adTimesMaps';
@@ -131,8 +137,14 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
     return next;
   };
 
-  const decodeWindow = async (fileUri: string, startSec: number, durationSec: number, deadlineMs: number) =>
-    decodedWindowFrom(await fingerprintWindow(fileUri, startSec, durationSec, DAI_SEARCH_PHASES, deadlineMs));
+  const decodeWindow = async (
+    fileUri: string,
+    startSec: number,
+    durationSec: number,
+    deadlineMs: number,
+    jobId?: string
+  ) =>
+    decodedWindowFrom(await fingerprintWindow(fileUri, startSec, durationSec, DAI_SEARCH_PHASES, deadlineMs, jobId));
 
   const service = createDaiAlignService({
     now: () => Date.now(),
@@ -196,7 +208,36 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
     mayRun,
     mayFetchNetwork: mayFetchTrackNetwork,
     releaseDecoder,
-    abandonDecode: cancelFingerprinting,
+    abandonDecode: (jobId) => {
+      if (jobId) cancelJob(jobId);
+      else cancelFingerprinting();
+    },
+    openScanner: async (jobId, ref, refEligible) => {
+      if (!isNativeAnchorScanAvailable()) return null;
+      const handleId = await loadTrackReference({
+        jobId,
+        wordsBase64: encodeFrames(ref.words),
+        quietBase64: encodeQuietMask(ref.quiet),
+        activeBase64: encodeQuietMask(ref.active),
+        eligibleBase64: encodeQuietMask(refEligible),
+        wordCount: ref.words.length,
+      });
+      return {
+        scan: (req) =>
+          scanTrackAnchor({
+            handleId,
+            jobId,
+            probePhasesBase64: req.probePhases.map(encodeFrames),
+            probeQuietBase64: req.probeQuiet.map(encodeQuietMask),
+            firstR: req.firstR,
+            lastR: req.lastR,
+            veto: req.veto,
+            hintR: req.hintR,
+            deadlineMs: req.deadlineMs,
+          }),
+        release: () => releaseTrackReference(handleId),
+      };
+    },
     runExclusive,
     onFallbackToV1: (episodeKey) => {
       const v1 = v1FallbackEditions.get(episodeKey);
