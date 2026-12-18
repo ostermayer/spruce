@@ -5,6 +5,7 @@ import { id3TagByteLength, parseId3Chapters, parseId3Tag } from '../parser/id3Ch
 import {
   detectSponsorChapters, findSmartSkipTarget, resolveFallbackEpisodeAdSegments,
 } from '../playback/smartSkip';
+import { chapterSkipRule } from '../parser/chapterSource';
 
 const atp = Buffer.from(readFileSync('src/engine/__tests__/fixtures/atp722-id3.base64', 'ascii'), 'base64');
 const bytes = (...values: number[]) => Buffer.from(values);
@@ -290,4 +291,42 @@ it('ID3 chapter frames — one frame budget bounds the whole tag, nested chapter
   // Inside a single chapter too: its own frames draw on the same budget.
   const one = tag(chap('only', 0, unknown, join(crowded, crowded, crowded, crowded, crowded, crowded, crowded, crowded, crowded)));
   assert.equal(parseId3Tag(one).complete, false);
+});
+
+it('ID3 chapter frames — a frame the parser drops or cannot read leaves the list partial, with nothing for Smart Skip', () => {
+  const titled = (text: string) => frame('TIT2', join(bytes(0), str(text)), 4);
+  const intro = chap('intro', 0, 60_000, titled('Intro'), 4);
+  const sponsor = chap('ad', 60_000, unknown, titled('Sponsor: Acme'), 4);
+  const show = chap('show', 90_000, 300_000, titled('Main Show'), 4);
+  const raw = (id: string, sizeBytes: number[], data: Buffer) => join(str(id), bytes(...sizeBytes), bytes(0, 0), data);
+  const cases = {
+    // Neon: a non-synchsafe size byte; Carbon: a length past the tag, a compressed CHAP.
+    nonSynchsafe: join(intro, sponsor, raw('TXXX', [0, 0, 1, 0x80], Buffer.alloc(200, 65)), show),
+    pastTheTag: join(intro, sponsor, raw('TXXX', [0, 0, 0x7f, 0x7f], Buffer.alloc(20, 65)), show),
+    compressed: join(intro, sponsor, chap('show', 90_000, 300_000, titled('Main Show'), 4, 0x08)),
+    trailing: join(intro, sponsor, show, str('CHA')),
+    // Carbon: an element id longer than 64 bytes, and other malformed chapters and tables.
+    longId: join(intro, sponsor, chap('x'.repeat(65), 120_000, unknown, titled('Main Discussion'), 4), show),
+    emptyId: join(intro, sponsor, frame('CHAP', join(bytes(0), size(120_000), size(unknown), Buffer.alloc(8)), 4), show),
+    shortChap: join(intro, sponsor, frame('CHAP', join(str('cut\0'), size(120_000)), 4), show),
+    duplicate: join(intro, sponsor, chap('ad', 120_000, unknown, titled('Second'), 4), show),
+    badTable: join(intro, sponsor, show, frame('CTOC', join(str('toc\0'), bytes(3, 2), str('intro\0ad')), 4)),
+  };
+  for (const [name, body] of Object.entries(cases)) {
+    const parsed = parseId3Tag(tag(body, 4));
+    assert.equal(parsed.complete, false, name);
+    const source = { kind: 'file' as const, uri: 'file:///d.mp3', sizeBytes: 9, partial: true as const };
+    const rule = chapterSkipRule(parsed.chapters, source, { uri: source.uri, sizeBytes: () => 9 });
+    assert.equal(rule, 'none', name);
+    // As the store applies it: no chapters reach Smart Skip, so no auto-skip and no button.
+    const resolved = resolveFallbackEpisodeAdSegments({
+      chapters: rule === 'none' ? [] : parsed.chapters, playingDurationSec: 300, clampDurationSec: 300,
+    });
+    assert.deepEqual([resolved.autoSkip, resolved.possible], [[], []], name);
+  }
+  // A clean tag, with padding and an unread compressed frame outside the chapters, stays complete.
+  const clean = parseId3Tag(tag(join(intro, sponsor, show, frame('APIC', Buffer.alloc(20, 1), 4, 0x08), Buffer.alloc(40)), 4));
+  assert.equal(clean.complete, true);
+  assert.equal(clean.chapters[1].endMs, 90_000);
+  assert.equal(parseId3Tag(atp).complete, true);
 });

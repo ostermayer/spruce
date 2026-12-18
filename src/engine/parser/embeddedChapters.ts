@@ -136,3 +136,25 @@ export function createChapterLoader(deps: Dependencies) {
     return job;
   };
 }
+
+/** What a screen showing an episode knows when it may ask for chapters. */
+export type ChapterScreenState = {
+  id?: string;
+  visible: boolean;
+  /** The episode's audio and chapters URL: a new one may carry other chapters. */
+  source?: string;
+  chaptersOpen: boolean;
+  missingImage?: string;
+};
+
+/**
+ * A screen asks on showing the episode, on a new source, on opening Chapters and on finding a
+ * picture missing. Never on its own save (a new chapter count), on closing or on reopening a
+ * view: every pass may ask the chapters URL again.
+ */
+export function shouldLoadChapters(previous: ChapterScreenState | undefined, next: ChapterScreenState): boolean {
+  if (!next.visible || !next.id) return false;
+  if (!previous?.visible || previous.id !== next.id || previous.source !== next.source) return true;
+  if (next.chaptersOpen && !previous.chaptersOpen) return true;
+  return Boolean(next.missingImage) && next.missingImage !== previous.missingImage;
+}

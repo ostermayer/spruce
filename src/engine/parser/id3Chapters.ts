@@ -81,7 +81,10 @@ function wantedFrame(id: string, scope: 'tag' | 'chapter'): boolean {
   return id === 'TIT2' || id === 'APIC' || /^W[A-Z0-9]{3}$/.test(id);
 }
 
-/** One budget for the whole tag; a parse that runs out is incomplete. */
+/**
+ * One budget for the whole tag. A parse that runs out, or that drops a frame it cannot read, is
+ * incomplete: a lost chapter could have ended the sponsor chapter before it.
+ */
 type Work = { frames: number; cut: boolean };
 
 function* frames(bytes: Uint8Array, v4: boolean, scope: 'tag' | 'chapter', work: Work, allUnsynced = false) {
@@ -95,16 +98,24 @@ function* frames(bytes: Uint8Array, v4: boolean, scope: 'tag' | 'chapter', work:
     const length = sizeAt(bytes, offset + 4, v4);
     const flags = bytes[offset + 9];
     offset += FRAME_HEADER;
-    if (length < 0 || length > bytes.length - offset) break;
+    if (length < 0 || length > bytes.length - offset) {
+      work.cut = true;
+      return;
+    }
     let data = bytes.subarray(offset, offset + length);
     offset += length;
-    if (flags & (v4 ? V4_COMPRESSED_OR_ENCRYPTED : V3_COMPRESSED_OR_ENCRYPTED)) continue;
     if (!wantedFrame(id, scope)) continue;
+    if (flags & (v4 ? V4_COMPRESSED_OR_ENCRYPTED : V3_COMPRESSED_OR_ENCRYPTED)) {
+      work.cut = true;
+      continue;
+    }
     if (v4 && (allUnsynced || (flags & V4_UNSYNC))) data = unsync(data);
     if (flags & (v4 ? V4_GROUPED : V3_GROUPED)) data = data.subarray(1);
     if (v4 && (flags & V4_DATA_LENGTH)) data = data.subarray(SIZE_BYTES);
     yield { id, data };
   }
+  // Only zero padding may follow the last frame; anything else is a frame we could not read.
+  if (offset < bytes.length && bytes[offset] !== 0) work.cut = true;
 }
 
 function chapter(key: string, bytes: Uint8Array, v4: boolean, work: Work): Id3Chapter {
@@ -156,16 +167,20 @@ function indexFrames(body: Uint8Array, v4: boolean, allUnsynced: boolean, work: 
       break;
     }
     const key = elementId(data, 0);
-    if (!key) continue;
-    const rest = data.subarray(key.length + 1);
+    const rest = key ? data.subarray(key.length + 1) : data;
     if (id === 'CHAP') {
-      if (!items.has(key) && rest.length >= CHAPTER_FIELDS && sizeAt(rest, 0, false) !== UNKNOWN) {
+      if (key && !items.has(key) && rest.length >= CHAPTER_FIELDS && sizeAt(rest, 0, false) !== UNKNOWN) {
         items.set(key, rest);
+      } else {
+        work.cut = true;
       }
       continue;
     }
-    const ids = tables.has(key) ? undefined : children(rest, MAX_TABLE_ENTRIES - entries, work);
-    if (!ids) continue;
+    const ids = key && !tables.has(key) ? children(rest, MAX_TABLE_ENTRIES - entries, work) : undefined;
+    if (!key || !ids) {
+      work.cut = true;
+      continue;
+    }
     entries += ids.length;
     tables.set(key, ids);
     if (rest[0] & TOP_LEVEL) root ??= key;

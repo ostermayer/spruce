@@ -4,7 +4,7 @@ import type { Chapter, ChapterSource, Episode } from '../../models/types';
 import {
   chapterPictureUrl, chapterSkipRule, parseChapterSource, sameChapterSource,
 } from '../parser/chapterSource';
-import { ChapterAudio, createChapterLoader } from '../parser/embeddedChapters';
+import { ChapterAudio, ChapterScreenState, createChapterLoader, shouldLoadChapters } from '../parser/embeddedChapters';
 import { fetchExternalChapters, parsePodcasting20JsonChapters } from '../parser/feedParser';
 import type { Id3Tag } from '../parser/id3Chapters';
 
@@ -276,4 +276,29 @@ it('chapter sources — a publisher chapters request sends no cookies', async ()
   } finally {
     globalThis.fetch = original;
   }
+});
+
+it('chapter screens — ask on showing, a new source, opening Chapters or a missing picture, never on their own save', () => {
+  const asks: string[] = [];
+  let last: ChapterScreenState | undefined;
+  const screen = (label: string, over: Partial<ChapterScreenState>) => {
+    const next = { ...(last ?? { id: 'ep', visible: true, source: 'a', chaptersOpen: false }), ...over };
+    if (shouldLoadChapters(last, next)) asks.push(label);
+    last = next;
+  };
+  screen('mount', {});
+  screen('saved: the chapter count changed', {});
+  screen('open Chapters', { chaptersOpen: true });
+  screen('close Chapters', { chaptersOpen: false });
+  screen('open Chapters again', { chaptersOpen: true });
+  screen('missing picture', { missingImage: 'chapter-image:x.jpg' });
+  screen('picture restored', { missingImage: undefined });
+  screen('download finished', { source: 'b' });
+  screen('hidden', { visible: false });
+  screen('shown again', { visible: true });
+  screen('another episode', { id: 'other' });
+  assert.deepEqual(asks, [
+    'mount', 'open Chapters', 'open Chapters again', 'missing picture', 'download finished', 'shown again', 'another episode',
+  ]);
+  assert.equal(shouldLoadChapters(undefined, { visible: true, chaptersOpen: true }), false);
 });
