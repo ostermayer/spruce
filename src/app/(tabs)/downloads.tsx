@@ -573,7 +573,9 @@ export default function DownloadsTabScreen() {
                         {ep.title}
                       </Text>
                       <View style={styles.queuedFooterRow}>
-                        <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
+                        <Text
+                          style={{ color: theme.colors.textSecondary, fontSize: 13, flexShrink: 1 }}
+                        >
                           {queueStatusLabel}
                           {ep.fileSizeBytes > 0 ? ` · ${formatFileSize(ep.fileSizeBytes)}` : ''}
                         </Text>
@@ -588,6 +590,7 @@ export default function DownloadsTabScreen() {
                             ]}
                           >
                             <Text
+                              chrome
                               style={{
                                 color: theme.colors.accent,
                                 fontSize: 12,
@@ -817,10 +820,14 @@ const styles = StyleSheet.create({
     marginTop: 4,
     fontVariant: ['tabular-nums'],
   },
+  // Wraps: at large text Download Now moves under the status instead of past the edge.
   queuedFooterRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
+    columnGap: 8,
+    rowGap: 4,
     marginTop: 6,
   },
   nowBtn: {

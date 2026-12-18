@@ -7,6 +7,7 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../ScaledText';
+import { useTextScale } from '../../theme/textSizeContext';
 import { Ionicons } from '@expo/vector-icons';
 import {
   describeAiSearchPill,
@@ -84,6 +85,8 @@ export function NotesHeader({
   // Large text can make the rows below the search bar tall: they scroll in their own region,
   // so the library under this header always keeps most of the screen.
   const { height: windowHeight } = useWindowDimensions();
+  // Only while Text Size raises this text: at 100% the header is laid out as before.
+  const raised = useTextScale() > 1;
 
   return (
     <View style={styles.stack}>
@@ -106,7 +109,11 @@ export function NotesHeader({
           accessibilityLabel="Search notes"
           returnKeyType="search"
           autoCorrect={false}
-          style={[styles.searchInput, { color: theme.colors.text }]}
+          style={[
+            styles.searchInput,
+            raised && styles.searchInputRaised,
+            { color: theme.colors.text },
+          ]}
         />
         {isAiSearching ? (
           <ActivityIndicator size="small" color={theme.colors.accent} />
@@ -170,7 +177,8 @@ export function NotesHeader({
 
       {hasDetails ? (
         <ScrollView
-          style={{ maxHeight: windowHeight * DETAILS_MAX_HEIGHT_FRACTION }}
+          style={raised ? { maxHeight: windowHeight * DETAILS_MAX_HEIGHT_FRACTION } : undefined}
+          scrollEnabled={raised}
           contentContainerStyle={styles.details}
           keyboardShouldPersistTaps="handled"
           bounces={false}
@@ -316,9 +324,11 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
-    minWidth: SEARCH_INPUT_MIN_WIDTH,
     fontSize: 15,
     paddingVertical: 8,
+  },
+  searchInputRaised: {
+    minWidth: SEARCH_INPUT_MIN_WIDTH,
   },
   aiTogglePill: {
     paddingHorizontal: 8,

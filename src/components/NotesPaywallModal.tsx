@@ -926,7 +926,7 @@ function NotesCreditsModalBody({
 
             <View style={styles.balanceBox}>
               <View style={styles.balanceHeaderRow}>
-                <Text style={styles.balanceCaption}>AVAILABLE BALANCE</Text>
+                <Text chrome style={styles.balanceCaption}>AVAILABLE BALANCE</Text>
                 <TouchableOpacity
                   onPress={() => refreshWalletBalance().catch(() => {})}
                   disabled={isRefreshingBalance}
@@ -937,7 +937,7 @@ function NotesCreditsModalBody({
                   ) : (
                     <>
                       <Ionicons name="refresh" size={13} color={HERO_CARD_SUBTEXT} />
-                      <Text style={styles.refreshMiniText}>Refresh</Text>
+                      <Text chrome style={styles.refreshMiniText}>Refresh</Text>
                     </>
                   )}
                 </TouchableOpacity>
@@ -1151,7 +1151,7 @@ function NotesCreditsModalBody({
               </View>
 
               <View style={styles.customRow}>
-                <Text style={[styles.customLabel, { color: theme.colors.textSecondary }]}>
+                <Text chrome style={[styles.customLabel, { color: theme.colors.textSecondary }]}>
                   Custom ({topupRangeLabel}):
                 </Text>
                 <TextInput

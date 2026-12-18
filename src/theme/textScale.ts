@@ -161,61 +161,63 @@ export function scaleTextStyle(
 export const LARGE_TEXT_SCALE = 1.35;
 
 /**
- * Chrome is text inside fixed-size or single-row controls: the player's rows, pills, badges,
- * chips, segmented controls, button labels, sheet and swipe buttons. Text Size may raise it
- * only to this scale in total, so the control keeps its shape; the phone's own text size is
- * never reduced. Content text (lists, notes, chapters, transcripts) scales without a cap.
+ * Chrome is text inside fixed-size or single-row controls: navigation titles and the player's
+ * rows, tab labels, pills, badges, chips, segmented controls, button labels, sheet and swipe
+ * buttons. Text Size may raise it only to this scale in total, so the control keeps its
+ * shape. The phone's own text size is never changed: at 100% every text is exactly as it
+ * was before Text Size. Content text (lists, notes, chapters, transcripts) has no cap.
  */
 export const CHROME_TEXT_MAX_SCALE = LARGE_TEXT_SCALE;
 
 /**
  * How large chrome text ends up over its authored size: phone x All x area, but Text Size
- * raises it no further than `CHROME_TEXT_MAX_SCALE` or what the phone alone gives, whichever
- * is larger. At 100% that is exactly the phone's size, as before Text Size.
+ * raises it no further than `cap` or what the phone alone gives, whichever is larger. At
+ * 100% that is exactly the phone's size.
  */
-export function chromeTextScale(appFactor: number, phoneScale: number): number {
-  return Math.min(appFactor * phoneScale, Math.max(CHROME_TEXT_MAX_SCALE, phoneScale));
-}
-
-/**
- * The app's factor for chrome text that React Native then scales by the phone's size, so the
- * product is `chromeTextScale`. Never above the setting's own factor.
- */
-export function chromeAppFactor(appFactor: number, phoneScale: number): number {
-  if (!(phoneScale > 0)) return Math.min(appFactor, CHROME_TEXT_MAX_SCALE);
-  return Math.min(appFactor, Math.max(1, CHROME_TEXT_MAX_SCALE / phoneScale));
-}
-
-/**
- * Navigation bar titles and tab bar labels are tighter, as iOS's own bars are: their whole
- * scale (phone x All x area) stops at `CHROME_TEXT_MAX_SCALE`, also for the phone alone.
- */
-export function barTextScale(appFactor: number, phoneScale: number): number {
-  return Math.min(appFactor * phoneScale, CHROME_TEXT_MAX_SCALE);
-}
-
-/**
- * A navigation bar title's font size (`barTextScale`), for titles the app's `Text` does not
- * draw. A renderer that applies the phone's text size itself (Android's native bar) gets the
- * size before it, so every bar ends at the same size.
- */
-export function barTitleFontSize(
-  baseFontSize: number,
+export function chromeTextScale(
   appFactor: number,
   phoneScale: number,
-  rendererScales: boolean
+  cap: number = CHROME_TEXT_MAX_SCALE
 ): number {
-  const scale = barTextScale(appFactor, phoneScale);
-  return baseFontSize * (rendererScales && phoneScale > 0 ? scale / phoneScale : scale);
+  return Math.min(appFactor * phoneScale, Math.max(cap, phoneScale));
+}
+
+/**
+ * The app's part of `chromeTextScale`: the factor the app applies before React Native applies
+ * the phone's size, so the product is `chromeTextScale`. Exactly 1 at 100%; never above the
+ * setting's own factor. Layouts that make room for chrome grow by this part only, so at 100%
+ * they are as before Text Size.
+ */
+export function chromeAppFactor(
+  appFactor: number,
+  phoneScale: number,
+  cap: number = CHROME_TEXT_MAX_SCALE
+): number {
+  if (!(phoneScale > 0)) return Math.min(appFactor, cap);
+  return Math.min(appFactor, Math.max(1, cap / phoneScale));
+}
+
+/**
+ * A navigation bar title's font size, for titles the app's `Text` does not draw. The app's
+ * part of the chrome rule only: each bar applies the phone's size as it always did (iOS's
+ * native bar not at all, Android's native bar and the JS header in full), so at 100% every
+ * title is exactly as before Text Size.
+ */
+export function headerTitleFontSize(
+  baseFontSize: number,
+  appFactor: number,
+  phoneScale: number
+): number {
+  return baseFontSize * chromeAppFactor(appFactor, phoneScale);
 }
 
 /** The widest tab bar label ("Downloads") in ems, with a little room. */
 export const TAB_LABEL_WIDEST_EM = 5;
 
 /**
- * Tab labels: the bar cap (`barTextScale`), lowered to where the widest label still fills its tab.
- * Android cannot shrink a label to fit (`adjustsFontSizeToFit` is iOS only), so this keeps
- * whole words there too. Never under 1: at 100% the labels are as they always were.
+ * The chrome cap for tab labels: no more than where the widest label still fills its tab, so
+ * Text Size never makes a label too wide for it (Android cannot shrink a label to fit). Never
+ * under 1, and like every chrome cap it never lowers the phone's own size.
  */
 export function tabLabelMaxScale(tabWidth: number, baseFontSize: number): number {
   if (!(tabWidth > 0) || !(baseFontSize > 0)) return CHROME_TEXT_MAX_SCALE;
@@ -231,18 +233,23 @@ export interface LimitedTextScale {
 }
 
 /**
- * Fixed-height chrome passes `maxFontSizeMultiplier` to cap how far its text may grow over
- * the authored size. Here that cap covers the app's factor and the phone's text size
- * together: the app's factor takes its share first, and the phone gets what is left.
- * Without a cap (undefined, null or 0, React Native's "no limit") nothing changes.
+ * A text with its own `maxFontSizeMultiplier` caps its whole scale there, as React Native
+ * does. With Text Size on top, the total is min(app x phone, cap): the app applies all of it
+ * and React Native the phone's size, uncapped (0), so a phone size under 100% is counted
+ * once. Without a cap (undefined, null or 0, React Native's "no limit") nothing changes.
  */
 export function limitTextScale(
   factor: number,
-  maxFontSizeMultiplier: number | null | undefined
+  maxFontSizeMultiplier: number | null | undefined,
+  phoneScale = 1
 ): LimitedTextScale {
   if (typeof maxFontSizeMultiplier !== 'number' || !(maxFontSizeMultiplier >= 1)) {
     return { factor, maxFontSizeMultiplier };
   }
-  const applied = Math.min(factor, maxFontSizeMultiplier);
-  return { factor: applied, maxFontSizeMultiplier: maxFontSizeMultiplier / applied };
+  if (!(phoneScale > 0)) {
+    const applied = Math.min(factor, maxFontSizeMultiplier);
+    return { factor: applied, maxFontSizeMultiplier: maxFontSizeMultiplier / applied };
+  }
+  const total = Math.min(factor * phoneScale, maxFontSizeMultiplier);
+  return { factor: total / phoneScale, maxFontSizeMultiplier: 0 };
 }

@@ -43,6 +43,8 @@ export interface RichNotesEditorProps {
 }
 
 const EMPTY_DOC = { type: 'doc', content: [{ type: 'paragraph' }] };
+/** A list's left padding at 100% Notes size. */
+const LIST_INDENT_PX = 22;
 // Debounce full-document Markdown serialization & WKWebView postMessage bridge calls while typing.
 const MARKDOWN_CHANGE_DEBOUNCE_MS = 300;
 
@@ -147,7 +149,7 @@ const STATIC_STYLES = `
   }
   .spruce-rich-content ul, .spruce-rich-content ol {
     margin: 0 0 10px 0;
-    padding-left: 22px;
+    padding-left: var(--spruce-list-indent, 22px);
   }
   .spruce-rich-content a {
     color: var(--spruce-accent);
@@ -421,6 +423,11 @@ export default function RichNotesEditor({
   // 16 px, or iOS zooms into the editor when it gets focus.
   const noteScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
   const bodyFontSizePx = Math.max(16, Math.round(16 * safeScale * noteScale));
+  // List markers ("10.") sit in the indent: it grows with Text Size's part of the body size,
+  // so numbers stay inside the editor; 22 px at 100%, as before.
+  const listIndentPx = Math.round(
+    (LIST_INDENT_PX * bodyFontSizePx) / Math.max(16, Math.round(16 * safeScale))
+  );
 
   const openOrRemoveLink = () => {
     if (!editor || !isHydratedRef.current) return;
@@ -492,6 +499,7 @@ export default function RichNotesEditor({
     '--spruce-muted': mutedColor,
     '--spruce-accent': accentColor,
     '--spruce-body-size': `${bodyFontSizePx}px`,
+    '--spruce-list-indent': `${listIndentPx}px`,
   } as React.CSSProperties;
 
   return (

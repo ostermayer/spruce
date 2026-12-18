@@ -10,7 +10,7 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
-import { TextArea } from '../../theme/textSizeContext';
+import { TextArea, useAreaTextScale } from '../../theme/textSizeContext';
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -73,6 +73,8 @@ import { appendShareUrl, shareableEpisodeUrl } from '../../engine/utils/shareUrl
 import { useReadableContentStyle } from '../../components/safeLayout';
 
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
+/** With Text Size raising chapters, a chapter title keeps at least this share of its row. */
+const CHAPTER_TITLE_MIN_SHARE = '50%';
 
 const EpisodeShowNotesSection = React.memo(function EpisodeShowNotesSection({
   episode,
@@ -175,6 +177,9 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
   scrollPausedUntilRef: React.MutableRefObject<number>;
 }) {
   const chapterRowOffsetsRef = useRef<Record<number, number>>({});
+  // Only when Text Size raises chapters does the title keep half the row; at 100% the row is
+  // laid out exactly as before Text Size.
+  const titleMinWidth = useAreaTextScale('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
 
   const activeChapterIdx = usePineStore((s) => {
     if (sortedChapters.length === 0) return -1;
@@ -283,7 +288,7 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
                     </Text>
                   )}
                 </View>
-                <View style={{ flex: 1, minWidth: '50%' }}>
+                <View style={{ flex: 1, minWidth: titleMinWidth }}>
                   <Text
                     style={[
                       styles.chapterTitle,

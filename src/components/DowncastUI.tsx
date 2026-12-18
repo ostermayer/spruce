@@ -11,7 +11,7 @@ import {
   View,
 } from 'react-native';
 import { Text } from './ScaledText';
-import { useEffectiveFontScale } from '../theme/textSizeContext';
+import { usePhoneFontScale, useTextScale } from '../theme/textSizeContext';
 import { LARGE_TEXT_SCALE } from '../theme/textScale';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -500,8 +500,11 @@ export function SettingsRow({
   subtitleNumberOfLines?: number;
 }) {
   const isInteractive = Boolean(onPress);
-  // Large text wraps the title and value instead of cutting them off.
-  const titleLines = useEffectiveFontScale() >= LARGE_TEXT_SCALE ? undefined : 1;
+  // When Text Size makes the text large, the title and value wrap instead of cutting off. At
+  // 100% they keep one line, as before Text Size.
+  const textScale = useTextScale();
+  const phoneScale = usePhoneFontScale();
+  const titleLines = textScale > 1 && textScale * phoneScale >= LARGE_TEXT_SCALE ? undefined : 1;
   // Only the row's contents dim: the row background stays solid, like a native table cell.
   const dimmed = disabled ? styles.settingsRowDisabled : null;
   const content = (
@@ -737,28 +740,34 @@ function ActionSheetModalContent({
         </View>
 
         {title ? (
-          <View
-            style={[
-              styles.sheetHeader,
-              { borderBottomColor: theme.colors.separator },
-            ]}
+          // Bounded: a long title at large text scrolls here, so the actions keep their room.
+          <ScrollView
+            style={[styles.sheetHeaderScroll, { maxHeight: windowHeight * SHEET_HEADER_MAX_FRACTION }]}
+            bounces={false}
           >
-            <Text
-              accessibilityRole="header"
-              numberOfLines={2}
-              style={[styles.sheetTitle, { color: theme.colors.text }]}
+            <View
+              style={[
+                styles.sheetHeader,
+                { borderBottomColor: theme.colors.separator },
+              ]}
             >
-              {title}
-            </Text>
-            {subtitle ? (
               <Text
-                numberOfLines={1}
-                style={[styles.sheetSubtitle, { color: theme.colors.textSecondary }]}
+                accessibilityRole="header"
+                numberOfLines={2}
+                style={[styles.sheetTitle, { color: theme.colors.text }]}
               >
-                {subtitle}
+                {title}
               </Text>
-            ) : null}
-          </View>
+              {subtitle ? (
+                <Text
+                  numberOfLines={1}
+                  style={[styles.sheetSubtitle, { color: theme.colors.textSecondary }]}
+                >
+                  {subtitle}
+                </Text>
+              ) : null}
+            </View>
+          </ScrollView>
         ) : null}
 
         {/* Shrinks on a short window or at large text, so Cancel stays on screen. */}
@@ -828,7 +837,14 @@ export function ActionSheetModal({
   );
 }
 
+/** An action sheet's title takes at most this share of the window, then scrolls. */
+const SHEET_HEADER_MAX_FRACTION = 0.3;
+
 const styles = StyleSheet.create({
+  sheetHeaderScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
   sheetScroll: {
     maxHeight: 420,
     flexShrink: 1,

@@ -7,7 +7,12 @@ import {
   type TextStyle,
 } from 'react-native';
 import { useIsTextChrome, usePhoneFontScale, useTextScale } from '../theme/textSizeContext';
-import { chromeAppFactor, limitTextScale, scaleTextStyle } from '../theme/textScale';
+import {
+  CHROME_TEXT_MAX_SCALE,
+  chromeAppFactor,
+  limitTextScale,
+  scaleTextStyle,
+} from '../theme/textScale';
 
 /**
  * The app's `Text` and `TextInput`: React Native's, with the listener's Text Size for the
@@ -20,10 +25,10 @@ import { chromeAppFactor, limitTextScale, scaleTextStyle } from '../theme/textSc
 interface ChromeProp {
   /**
    * Text in a fixed-size or single-row control: Text Size raises it only up to
-   * `chromeTextScale`, and never below the phone's own size. Inside a `TextChrome` subtree
-   * every text is chrome.
+   * `chromeTextScale` (a number: a tighter cap than `CHROME_TEXT_MAX_SCALE`), and never
+   * changes the phone's own size. Inside a `TextChrome` subtree every text is chrome.
    */
-  chrome?: boolean;
+  chrome?: boolean | number;
 }
 
 type TextProps = React.ComponentProps<typeof RNText> & ChromeProp;
@@ -33,7 +38,8 @@ type TextInputProps = React.ComponentProps<typeof RNTextInput> & ChromeProp;
 interface ParentText {
   /** The cap it used (0 for none), as React Native's nested texts inherit theirs. */
   cap: number;
-  chrome: boolean;
+  /** Its chrome cap, or false for content. */
+  chrome: number | false;
 }
 
 const ParentTextContext = createContext<ParentText | null>(null);
@@ -42,35 +48,42 @@ interface ScaledProps {
   style: StyleProp<TextStyle>;
   /** The whole cap this text uses (app x phone), for nested texts; undefined for none. */
   cap: number | undefined;
-  chrome: boolean;
+  chrome: number | false;
   maxFontSizeMultiplier: number | undefined;
 }
 
-/** The app's factor: content takes it all; chrome only up to the chrome rule. */
-function appFactorFor(scale: number, chrome: boolean, phoneScale: number): number {
-  return chrome ? chromeAppFactor(scale, phoneScale) : scale;
+/** The chrome cap a text uses: its own number, the chrome cap, or false for content. */
+function chromeCapOf(
+  chromeProp: boolean | number | undefined,
+  chromeHere: boolean,
+  parent: ParentText | null
+): number | false {
+  if (typeof chromeProp === 'number') return chromeProp;
+  if (chromeProp === false) return false;
+  if (chromeProp || chromeHere) return CHROME_TEXT_MAX_SCALE;
+  return parent?.chrome ?? false;
 }
 
 function useScaledProps(
   style: StyleProp<TextStyle>,
   allowFontScaling: boolean | undefined,
   ownCap: number | undefined,
-  chromeProp: boolean | undefined,
+  chromeProp: boolean | number | undefined,
   parent: ParentText | null
 ): ScaledProps {
   const scale = useTextScale();
   const chromeHere = useIsTextChrome();
   const phoneScale = usePhoneFontScale();
-  const chrome = chromeProp ?? (chromeHere || Boolean(parent?.chrome));
+  const chrome = chromeCapOf(chromeProp, chromeHere, parent);
   const given = ownCap ?? (parent?.cap || undefined);
   const capped = typeof given === 'number' && given >= 1;
-  // An explicit cap (tab labels, navigation titles) bounds the app's size and the phone's
-  // together; otherwise the phone's size is React Native's, untouched.
-  const factor = capped ? scale : appFactorFor(scale, chrome, phoneScale);
+  // An explicit cap bounds the whole scale, as React Native does; otherwise the phone's size
+  // is React Native's, untouched, and chrome gets only the app's part of the chrome rule.
+  const factor = capped || chrome === false ? scale : chromeAppFactor(scale, phoneScale, chrome);
   if (factor === 1 || allowFontScaling === false) {
     return { style, cap: given, chrome, maxFontSizeMultiplier: given };
   }
-  const limited = limitTextScale(factor, given);
+  const limited = limitTextScale(factor, given, phoneScale);
   const override = scaleTextStyle(StyleSheet.flatten(style), limited.factor, parent !== null);
   return {
     style: override ? [style, override] : style,
@@ -105,6 +118,12 @@ export function Text({ chrome, ...props }: TextProps) {
     </ParentTextContext.Provider>
   );
 }
+
+/**
+ * React Native's own `Text`, untouched by Text Size: for text sized to a box like an icon
+ * (the letter on artwork without a picture). The phone's text size applies as it always did.
+ */
+export const UnscaledText = RNText;
 
 export function TextInput({ chrome, ...props }: TextInputProps) {
   const scaled = useScaledProps(

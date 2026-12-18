@@ -304,11 +304,8 @@ export default function RootLayout() {
   const initialize = usePineStore((s) => s.initialize);
   const themePref = usePineStore((s) => s.settings.theme);
   const theme = usePineTheme(themePref);
-  // Native bars: iOS draws the title at this size, Android scales it by the phone's text size.
-  const headerTitleSize = useHeaderTitleFontSize(
-    PINE_TYPOGRAPHY.screenHeader.fontSize,
-    Platform.OS === 'android'
-  );
+  // The app's part only: each bar applies the phone's text size as it always did.
+  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize);
   const segments = useSegments();
   const segmentsRef = useRef<string[]>(segments as string[]);
   const launchRoutedRef = useRef(false);

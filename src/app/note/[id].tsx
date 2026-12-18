@@ -1270,6 +1270,7 @@ export default function NoteDetailScreen() {
                         >
                           <Ionicons name="play" size={12} color={theme.colors.accent} />
                           <Text
+                            chrome
                             style={{
                               color: theme.colors.accent,
                               fontSize: 12,
@@ -1298,6 +1299,7 @@ export default function NoteDetailScreen() {
                               color={theme.colors.text}
                             />
                             <Text
+                              chrome
                               style={{
                                 color: theme.colors.text,
                                 fontSize: 12,
@@ -1873,8 +1875,10 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontWeight: '600',
   },
+  // Wraps: at large text Jump to Transcript moves under Play instead of past the edge.
   bookmarkCorrActions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
     marginTop: 2,
   },

@@ -9,8 +9,12 @@ import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
 import { Episode } from '../../models/types';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
-import { tabLabelMaxScale } from '../../theme/textScale';
-import { useHeaderTitleFontSize } from '../../theme/textSizeContext';
+import { chromeAppFactor, tabLabelMaxScale } from '../../theme/textScale';
+import {
+  useHeaderTitleFontSize,
+  usePhoneFontScale,
+  useTextScale,
+} from '../../theme/textSizeContext';
 import { MiniPlayerBar } from '../../components/MiniPlayerBar';
 import { horizontalSafePadding } from '../../components/layoutMath';
 
@@ -107,9 +111,9 @@ export default function TabsLayout() {
   const segments = useSegments();
   const theme = usePineTheme();
   const { width: windowWidth } = useWindowDimensions();
-  // The JS header draws its title without the phone's text size (`headerTitleAllowFontScaling`),
-  // so this size is the whole chrome-capped size.
-  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize, false);
+  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize);
+  const menusFactor = useTextScale();
+  const phoneScale = usePhoneFontScale();
   const activeDownloadsCount = usePineStore((s) =>
     s.settings.showTabBadges
       ? countActiveDownloadsCached(s.episodes, s.silentStreamCacheById)
@@ -154,13 +158,15 @@ export default function TabsLayout() {
                 : theme.colors.textSecondary;
 
               const badgeCount = route.name === 'downloads' ? activeDownloadsCount : 0;
-              // Chrome, and no larger than the widest label fits its tab (Android cannot
-              // shrink a label to fit; iOS also does with `adjustsFontSizeToFit`).
+              // Chrome, raised by Text Size no further than the widest label fits its tab
+              // (Android cannot shrink a label to fit). Only then does the label keep to one
+              // line; at 100% it is exactly as before Text Size.
               const tabCount = routes.filter((r) => TAB_META[r.name]).length;
               const labelMaxScale = tabLabelMaxScale(
                 (windowWidth - insets.left - insets.right) / Math.max(1, tabCount),
                 TAB_LABEL_FONT_SIZE
               );
+              const labelRaised = chromeAppFactor(menusFactor, phoneScale, labelMaxScale) > 1;
 
               const onPress = () => {
                 const event = emitter.emit({
@@ -209,10 +215,9 @@ export default function TabsLayout() {
                     ) : null}
                   </View>
                   <Text
-                    chrome
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                    maxFontSizeMultiplier={labelMaxScale}
+                    chrome={labelMaxScale}
+                    numberOfLines={labelRaised ? 1 : undefined}
+                    adjustsFontSizeToFit={labelRaised}
                     style={[styles.tabLabel, { color }]}
                   >
                     {meta.label}
@@ -236,7 +241,6 @@ export default function TabsLayout() {
           ...PINE_TYPOGRAPHY.screenHeader,
           fontSize: headerTitleSize,
         },
-        headerTitleAllowFontScaling: false,
         headerTintColor: theme.colors.accent,
         headerShadowVisible: true,
       }}
@@ -273,7 +277,7 @@ const styles = StyleSheet.create({
     top: -4,
     right: -14,
     minWidth: 18,
-    minHeight: 16,
+    height: 16,
     borderRadius: 8,
     paddingHorizontal: 4,
     alignItems: 'center',

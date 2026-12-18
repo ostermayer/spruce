@@ -434,7 +434,7 @@ function HydratedPersonalNotesEditor({
         ]}
       >
         <View style={styles.titleRow}>
-          <Text numberOfLines={1} style={[styles.epTitle, { color: theme.colors.text }]}>
+          <Text chrome numberOfLines={1} style={[styles.epTitle, { color: theme.colors.text }]}>
             {metadata.episodeTitle}
           </Text>
           {saveStatus === 'error' ? (
@@ -479,7 +479,7 @@ function HydratedPersonalNotesEditor({
                 accessibilityState={{ selected: active }}
                 style={[styles.modeBtn, active && { backgroundColor: theme.colors.surface }]}
               >
-                <Text
+                <Text chrome
                   style={[
                     styles.modeLabel,
                     {

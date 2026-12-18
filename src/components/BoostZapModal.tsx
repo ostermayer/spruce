@@ -19,6 +19,7 @@ import {
   Share,
   StyleSheet,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Text, TextInput } from './ScaledText';
@@ -2204,14 +2205,21 @@ function PaymentCheckPrompt({
   onMarkPaid,
   theme,
 }: PaymentCheckPromptProps) {
+  const { height: windowHeight } = useWindowDimensions();
   return (
     <View style={styles.checkPrompt}>
-      <Text
-        accessibilityLiveRegion="polite"
-        style={[styles.checkPromptText, { color: theme.colors.text }]}
+      {/* A long name at large text scrolls here, so Try Again and Done stay on screen. */}
+      <ScrollView
+        style={[styles.checkPromptScroll, { maxHeight: windowHeight * CHECK_PROMPT_MAX_FRACTION }]}
+        bounces={false}
       >
-        Did the payment to {recipientName} go through?
-      </Text>
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[styles.checkPromptText, { color: theme.colors.text }]}
+        >
+          Did the payment to {recipientName} go through?
+        </Text>
+      </ScrollView>
       <View style={styles.checkPromptButtons}>
         <TouchableOpacity
           activeOpacity={0.75}
@@ -2256,7 +2264,14 @@ function PaymentCheckPrompt({
   );
 }
 
+/** The payment question takes at most this share of the window, then scrolls. */
+const CHECK_PROMPT_MAX_FRACTION = 0.25;
+
 const styles = StyleSheet.create({
+  checkPromptScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
   flex: {
     flex: 1,
   },

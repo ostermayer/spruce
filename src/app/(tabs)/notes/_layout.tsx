@@ -17,11 +17,8 @@ export const unstable_settings = {
 export default function NotesTabStackLayout() {
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
-  // Native bars: iOS draws the title at this size, Android scales it by the phone's text size.
-  const headerTitleSize = useHeaderTitleFontSize(
-    PINE_TYPOGRAPHY.screenHeader.fontSize,
-    Platform.OS === 'android'
-  );
+  // The app's part only: each bar applies the phone's text size as it always did.
+  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize);
 
   return (
     <Stack

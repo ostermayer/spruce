@@ -575,7 +575,7 @@ export default function PlaylistDetailScreen() {
           style={styles.toolbarBtn}
           accessibilityRole="button"
         >
-          <Text style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
+          <Text chrome style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
             {reorderMode ? 'Done' : 'Edit'}
           </Text>
         </TouchableOpacity>

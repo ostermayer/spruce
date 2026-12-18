@@ -62,6 +62,7 @@ function SmartSpeedSheetContent({
     onClose();
   };
 
+  const maxScrollHeight = Math.max(220, Math.min(440, windowHeight - insets.top - 220));
 
   const renderPreviewButton = (mode: SmartSpeedPreviewMode, label: string) => {
     const isPlaying = playingMode === mode;
@@ -127,8 +128,12 @@ function SmartSpeedSheetContent({
             <View style={[styles.handle, { backgroundColor: theme.colors.border }]} />
           </View>
 
-          {/* The heading scrolls with the options, so large text never pushes Done away. */}
-          <ScrollView style={styles.scroll} bounces={false}>
+          {/* Bounded: at large text the heading scrolls here, so the options keep their room
+              and Done stays on screen. As before Text Size whenever it fits. */}
+          <ScrollView
+            style={[styles.headerScroll, { maxHeight: windowHeight * HEADER_MAX_FRACTION }]}
+            bounces={false}
+          >
             <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
               <Text accessibilityRole="header" style={[styles.title, { color: theme.colors.text }]}>
                 Smart Speed Strength
@@ -142,7 +147,9 @@ function SmartSpeedSheetContent({
                 </Text>
               ) : null}
             </View>
+          </ScrollView>
 
+          <ScrollView style={{ maxHeight: maxScrollHeight }} bounces={false}>
             {/* Baseline comparison strip */}
             <View
               style={[
@@ -295,9 +302,13 @@ export function SmartSpeedSheet(props: SmartSpeedSheetProps) {
   );
 }
 
+/** The heading takes at most this share of the window, then scrolls. */
+const HEADER_MAX_FRACTION = 0.3;
+
 const styles = StyleSheet.create({
-  scroll: {
-    flexShrink: 1,
+  headerScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
   },
   backdrop: {
     flex: 1,

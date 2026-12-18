@@ -71,7 +71,7 @@ export function YoutubeNoticeCard({
           onPress={onClose}
           style={[styles.secondary, { backgroundColor: palette.bannerBg }]}
         >
-          <Text style={[styles.secondaryText, { color: palette.text }]}>
+          <Text chrome style={[styles.secondaryText, { color: palette.text }]}>
             {YOUTUBE_NOTICE_DECLINE}
           </Text>
         </TouchableOpacity>
@@ -82,7 +82,7 @@ export function YoutubeNoticeCard({
           onPress={onAgree}
           style={[styles.primary, { backgroundColor: palette.accent }]}
         >
-          <Text style={[styles.primaryText, { color: palette.accentText }]}>
+          <Text chrome style={[styles.primaryText, { color: palette.accentText }]}>
             {YOUTUBE_NOTICE_AGREE}
           </Text>
         </TouchableOpacity>
@@ -123,13 +123,16 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
   },
+  // Wraps: at large text both choices stay inside the card, Not Now included.
   buttons: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "flex-end",
     gap: 10,
     marginTop: 4,
   },
   secondary: {
+    flexShrink: 1,
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 16,
@@ -139,6 +142,7 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   primary: {
+    flexShrink: 1,
     paddingHorizontal: 18,
     paddingVertical: 8,
     borderRadius: 16,

@@ -8,7 +8,6 @@
 
 import type { InlineVisibility } from './inlineYoutube';
 import { WatchVideoPlan } from './videoLookup';
-import { CHROME_TEXT_MAX_SCALE } from '../../theme/textScale';
 
 export type PlayerViewTab = 'notes' | 'video' | 'chapters' | 'queue' | 'marks';
 
@@ -99,8 +98,9 @@ export const VIDEO_STAGE_PADDING_PT = 12;
 export const VIDEO_STAGE_RESERVED_PT = 136;
 /**
  * The part of that room that is text at 100%: one line each of the Audio Only label (12 pt),
- * the toast (14 pt), the chapter line (13 pt) and the terms link (12 pt). It grows with their
- * chrome text scale (`chromeTextScale`), so the rows never push into the video.
+ * the toast (14 pt), the chapter line (13 pt) and the terms link (12 pt). It grows with the
+ * app's part of their chrome scale (`chromeAppFactor`), so Text Size never pushes the rows
+ * into the video, and at 100% the room is as before Text Size.
  */
 export const VIDEO_STAGE_TEXT_PT = 62;
 /** The toast row under the video, at 100%: its height is kept when empty. */
@@ -114,22 +114,52 @@ export const VIDEO_NOTICE_TEXT_PT = 17;
 export const PLAYER_MIN_STAGE_FRACTION = 0.35;
 
 /**
- * The stage's minimum height. From a phone text size of `CHROME_TEXT_MAX_SCALE` up, Text Size
- * no longer grows the player's bars (`chromeTextScale`): they are exactly the phone's, so the
- * player lays out as it did before Text Size, and a minimum would only push the controls off
- * a small screen.
+ * The stage's wanted minimum height, only while Text Size raises the player's bars
+ * (`chromeAppPart`, the app's part of their chrome scale, above 1). At 100%, or once the
+ * phone's own size is at the chrome cap, the bars are as before Text Size and so is the
+ * layout: no minimum.
  */
-export function playerStageMinHeight(windowHeight: number, phoneScale = 1): number {
-  if (!(windowHeight > 0) || phoneScale >= CHROME_TEXT_MAX_SCALE) return 0;
+export function playerStageMinHeight(windowHeight: number, chromeAppPart = 1): number {
+  if (!(windowHeight > 0) || !(chromeAppPart > 1)) return 0;
   return Math.round(windowHeight * PLAYER_MIN_STAGE_FRACTION);
 }
 
-/** The room under the video at this chrome text scale (never less than at 100%). */
+export interface PlayerStageLayout {
+  /** The header shows one title line and no context strip, to give the stage its room. */
+  compact: boolean;
+  /** The stage's minimum height: never more than what the bars leave, so no control leaves the screen. */
+  stageMinHeight: number;
+}
+
+/**
+ * Fits the stage minimum to the measured player. When the full header, the bottom bars and
+ * the minimum do not all fit, the header goes compact (one title line, no context strip); the
+ * minimum is then cut to the room the bars leave, so the controls always stay on screen.
+ * `fullHeaderHeight` is the header measured while not compact; 0 until measured.
+ */
+export function playerStageLayout(input: {
+  wantedMinHeight: number;
+  availableHeight: number;
+  fullHeaderHeight: number;
+  headerHeight: number;
+  bottomHeight: number;
+}): PlayerStageLayout {
+  const { wantedMinHeight, availableHeight, fullHeaderHeight, headerHeight, bottomHeight } = input;
+  if (!(wantedMinHeight > 0) || !(availableHeight > 0) || !(fullHeaderHeight > 0)) {
+    return { compact: false, stageMinHeight: 0 };
+  }
+  const compact = fullHeaderHeight + bottomHeight + wantedMinHeight > availableHeight;
+  const header = compact ? headerHeight : fullHeaderHeight;
+  const room = Math.max(0, availableHeight - header - bottomHeight);
+  return { compact, stageMinHeight: Math.min(wantedMinHeight, room) };
+}
+
+/** The room under the video for this app's part of the chrome scale (never less than at 100%). */
 export function videoStageReservedPt(textScale = 1): number {
   return VIDEO_STAGE_RESERVED_PT + VIDEO_STAGE_TEXT_PT * (Math.max(1, textScale) - 1);
 }
 
-/** The toast row's height at this chrome text scale (never less than at 100%). */
+/** The toast row's height for this app's part of the chrome scale (never less than at 100%). */
 export function videoNoticeRowHeight(textScale = 1): number {
   return Math.ceil(VIDEO_NOTICE_ROW_PT + VIDEO_NOTICE_TEXT_PT * (Math.max(1, textScale) - 1));
 }

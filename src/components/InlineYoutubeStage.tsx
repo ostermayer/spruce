@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AccessibilityInfo, Linking, StyleSheet, TouchableOpacity, View } from 'react-native';
 import { Text } from './ScaledText';
-import { TextArea, useChromeTextScale } from '../theme/textSizeContext';
+import { TextArea, useChromeAppFactor } from '../theme/textSizeContext';
 import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 import { InlineVideoSession } from '../engine/playback/inlineYoutube';
@@ -173,10 +173,10 @@ const InlineYoutubeNoticeRow = React.memo(function InlineYoutubeNoticeRow({
   );
   const scrubTitle =
     episodeId && scrubState.episodeId === episodeId ? scrubState.title : null;
-  // The row keeps one height, empty or not (`videoFrameSize` counts on it): the toast's and
-  // the chapter preview's capped chrome size, whichever is larger.
+  // The row keeps one height, empty or not (`videoFrameSize` counts on it), grown by the app's
+  // part of the toast's and the chapter preview's chrome size: 32 pt at 100%, as before.
   const rowHeight = videoNoticeRowHeight(
-    Math.max(useChromeTextScale('menus'), useChromeTextScale('chapters'))
+    Math.max(useChromeAppFactor('menus'), useChromeAppFactor('chapters'))
   );
 
   return (

@@ -482,7 +482,7 @@ export default function SyncBackupSettingsScreen() {
                 ]}
               >
                 <Ionicons name="link-outline" size={18} color={theme.colors.accent} />
-                <Text style={{ color: theme.colors.accent, fontWeight: '700', fontSize: 14 }}>
+                <Text chrome style={{ color: theme.colors.accent, fontWeight: '700', fontSize: 14 }}>
                   Join Another Device
                 </Text>
               </TouchableOpacity>
@@ -713,7 +713,7 @@ export default function SyncBackupSettingsScreen() {
                 {testingGPodder ? (
                   <ActivityIndicator size="small" color={theme.colors.accent} />
                 ) : (
-                  <Text style={{ color: theme.colors.accent, fontWeight: '600' }}>
+                  <Text chrome style={{ color: theme.colors.accent, fontWeight: '600' }}>
                     Test Connection
                   </Text>
                 )}
@@ -727,7 +727,7 @@ export default function SyncBackupSettingsScreen() {
                 {isSyncingGPodder ? (
                   <ActivityIndicator size="small" color={theme.colors.accentText} />
                 ) : (
-                  <Text style={{ color: theme.colors.accentText, fontWeight: '700' }}>
+                  <Text chrome style={{ color: theme.colors.accentText, fontWeight: '700' }}>
                     Sync Now
                   </Text>
                 )}

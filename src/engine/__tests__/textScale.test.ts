@@ -5,12 +5,11 @@ import { describe, it } from 'node:test';
 import {
   canDecreaseTextSize,
   canIncreaseTextSize,
-  barTextScale,
-  barTitleFontSize,
   CHROME_TEXT_MAX_SCALE,
   chromeAppFactor,
   chromeTextScale,
   DEFAULT_TEXT_SIZES,
+  headerTitleFontSize,
   isDefaultTextSizes,
   LARGE_TEXT_SCALE,
   limitTextScale,
@@ -31,6 +30,7 @@ import {
 import { DEFAULT_GLOBAL_SETTINGS } from '../../models/types';
 import { bottomSheetMaxHeight, listItemIndent } from '../../components/layoutMath';
 import {
+  playerStageLayout,
   playerStageMinHeight,
   videoFrameSize,
   videoNoticeRowHeight,
@@ -135,21 +135,22 @@ describe('scaleTextStyle', () => {
   });
 });
 
-describe('limitTextScale: a cap covers the app size and the phone size together', () => {
+describe('limitTextScale: an explicit cap covers the app size and the phone size together', () => {
   it('passes through when there is no cap', () => {
     assert.deepEqual(limitTextScale(1.5, undefined), { factor: 1.5, maxFontSizeMultiplier: undefined });
     assert.deepEqual(limitTextScale(1.5, 0), { factor: 1.5, maxFontSizeMultiplier: 0 });
   });
 
-  it('gives the app its share first and the phone what is left', () => {
-    assert.deepEqual(limitTextScale(1.2, 1.5), { factor: 1.2, maxFontSizeMultiplier: 1.25 });
-    assert.deepEqual(limitTextScale(2, 1.3), { factor: 1.3, maxFontSizeMultiplier: 1 });
-    // Smaller text leaves the phone more room, up to the same total.
-    const smaller = limitTextScale(0.8, 1.2);
-    assert.equal(smaller.factor, 0.8);
-    assert.ok(Math.abs((smaller.maxFontSizeMultiplier ?? 0) - 1.5) < 1e-9);
+  it('applies min(app x phone, cap) in the app, and leaves the phone to React Native', () => {
+    assert.deepEqual(limitTextScale(1.2, 1.5), { factor: 1.2, maxFontSizeMultiplier: 0 });
+    assert.deepEqual(limitTextScale(2, 1.3), { factor: 1.3, maxFontSizeMultiplier: 0 });
+    // A phone size under 100% is counted once (round 2, Astra F18, DeepSeek F4).
+    const small = limitTextScale(2, 1.35, 0.8);
+    assert.ok(Math.abs(small.factor * 0.8 - 1.35) < 1e-9);
+    assert.equal(small.maxFontSizeMultiplier, 0);
+    const fits = limitTextScale(1.2, 1.35, 0.8);
+    assert.ok(Math.abs(fits.factor - 1.2) < 1e-9, '1.2 x 0.8 is under the cap');
   });
-
 });
 
 describe('Chrome: Text Size raises it only so far, and never below the phone', () => {
@@ -177,21 +178,24 @@ describe('Chrome: Text Size raises it only so far, and never below the phone', (
     }
     assert.equal(chromeAppFactor(2, 1), 1.35);
     assert.equal(chromeAppFactor(2, 2), 1);
+    // A tighter cap (tab labels) works the same way and still never lowers the phone.
+    assert.equal(chromeAppFactor(2, 1, 1.2), 1.2);
+    assert.equal(chromeAppFactor(2, 1.5, 1.2), 1);
+    assert.equal(chromeTextScale(2, 1.5, 1.2), 1.5);
     // The app's Text never caps the phone's size for chrome: only explicit caps do.
     const scaled = read('src/components/ScaledText.tsx');
-    assert.match(scaled, /chromeAppFactor\(scale, phoneScale\)/);
-    assert.doesNotMatch(scaled, /CHROME_TEXT_MAX_SCALE/);
+    assert.match(scaled, /chromeAppFactor\(scale, phoneScale, chrome\)/);
+    assert.doesNotMatch(scaled, /maxFontSizeMultiplier:\s*CHROME_TEXT_MAX_SCALE/);
   });
 
-  it('keeps navigation bar titles at the tighter bar cap, whoever applies the phone size', () => {
-    assert.equal(barTextScale(1, 3.1), 1.35, "iOS's own bars cap the phone too");
-    assert.equal(barTextScale(1.2, 1), 1.2);
-    // iOS native bar and the JS header (no font scaling): the whole size.
-    assert.equal(barTitleFontSize(17, 1.2, 1, false), 17 * 1.2);
-    assert.equal(barTitleFontSize(17, 2, 2, false), 17 * 1.35);
-    // Android's native bar scales by the phone itself: it gets the size before that.
-    assert.ok(Math.abs(barTitleFontSize(17, 2, 2, true) * 2 - 17 * 1.35) < 1e-9);
-    assert.equal(barTitleFontSize(17, 1, 1, true), 17);
+  it('sizes navigation bar titles by the app part only: exactly as before at 100%', () => {
+    for (const phone of [0.8, 1, 1.5, 3.1]) {
+      assert.equal(headerTitleFontSize(17, 1, phone), 17, `phone ${phone}`);
+    }
+    assert.equal(headerTitleFontSize(17, 2, 1), 17 * 1.35);
+    assert.equal(headerTitleFontSize(17, 2, 2), 17);
+    const tabs = read('src/app/(tabs)/_layout.tsx');
+    assert.doesNotMatch(tabs, /headerTitleAllowFontScaling/);
   });
 
   it('keeps tab labels inside their tab, also on Android', () => {
@@ -205,16 +209,47 @@ describe('Chrome: Text Size raises it only so far, and never below the phone', (
 });
 
 describe('Large text keeps every screen usable', () => {
-  it('keeps the player stage at least 35% of the window while Text Size grows the bars', () => {
-    assert.equal(playerStageMinHeight(852), 298);
-    assert.equal(playerStageMinHeight(852, 1.2), 298);
-    // From 135% the phone's size alone sets the bars, as before Text Size: no minimum.
-    assert.equal(playerStageMinHeight(852, 1.35), 0);
-    assert.equal(playerStageMinHeight(852, 3.1), 0);
-    assert.equal(playerStageMinHeight(0), 0);
+  it('wants a 35% player stage only while Text Size raises the bars', () => {
+    assert.equal(playerStageMinHeight(852, 1.35), 298);
+    assert.equal(playerStageMinHeight(852, 1.1), 298);
+    // At 100%, and once the phone alone reaches the cap, the app part is 1: no minimum.
+    for (const phone of [0.8, 1, 1.5, 3.1]) {
+      assert.equal(playerStageMinHeight(852, chromeAppFactor(1, phone)), 0, `phone ${phone}`);
+    }
+    assert.equal(playerStageMinHeight(852, chromeAppFactor(2, 3.1)), 0);
+    assert.equal(playerStageMinHeight(0, 1.35), 0);
   });
 
-  it('reserves room under the inline video for its chrome rows at their capped size', () => {
+  it('fits the stage minimum to the measured player: compact header first, controls on screen', () => {
+    const base = { wantedMinHeight: 233, availableHeight: 667, headerHeight: 150, bottomHeight: 250 };
+    // Everything fits: the full header and the whole minimum.
+    assert.deepEqual(playerStageLayout({ ...base, fullHeaderHeight: 150 }), {
+      compact: false,
+      stageMinHeight: 233,
+    });
+    // Too tall with the full header: compact, and the minimum fits what is left.
+    assert.deepEqual(
+      playerStageLayout({ ...base, fullHeaderHeight: 220, headerHeight: 140, bottomHeight: 300 }),
+      { compact: true, stageMinHeight: 227 }
+    );
+    // Bars alone too tall: no minimum, so it never pushes the controls further.
+    assert.deepEqual(
+      playerStageLayout({ ...base, fullHeaderHeight: 300, headerHeight: 280, bottomHeight: 420 }),
+      { compact: true, stageMinHeight: 0 }
+    );
+    // Not measured yet, or nothing wanted (Text Size at 100%): as before Text Size.
+    assert.deepEqual(playerStageLayout({ ...base, fullHeaderHeight: 0 }), { compact: false, stageMinHeight: 0 });
+    assert.deepEqual(playerStageLayout({ ...base, fullHeaderHeight: 150, wantedMinHeight: 0 }), {
+      compact: false,
+      stageMinHeight: 0,
+    });
+  });
+
+  it('reserves room under the inline video for Text Size\'s part of its rows', () => {
+    for (const phone of [0.8, 1, 1.5, 3.1]) {
+      assert.equal(videoStageReservedPt(chromeAppFactor(1, phone)), VIDEO_STAGE_RESERVED_PT);
+      assert.equal(videoNoticeRowHeight(chromeAppFactor(1, phone)), 32);
+    }
     assert.equal(videoStageReservedPt(1), VIDEO_STAGE_RESERVED_PT);
     assert.equal(videoStageReservedPt(0.8), VIDEO_STAGE_RESERVED_PT, 'never less than at 100%');
     assert.ok(Math.abs(videoStageReservedPt(1.35) - (VIDEO_STAGE_RESERVED_PT + 62 * 0.35)) < 1e-9);
@@ -356,12 +391,15 @@ describe('Text Size reaches every text in the app', () => {
     const player = read('src/app/player.tsx');
     assert.equal((player.match(/<TextChrome>/g) ?? []).length, 3, 'header, stage overlays, dock');
     assert.match(player, /minHeight: stageMinHeight/);
-    assert.match(player, /playerStageMinHeight\(windowHeight, phoneFontScale\)/);
+    assert.match(player, /wantedMinHeight: playerStageMinHeight\(windowHeight, menusChromePart\)/);
+    assert.match(player, /numberOfLines=\{compactHeader \? 1 : 2\}/);
     assert.match(player, /videoFrameSize\(stageSize, videoTextScale\)/);
     assert.match(read('src/components/InlineYoutubeStage.tsx'), /<Text chrome style=\{\[styles\.ctrlLabel/);
+    // Tab labels: the chrome cap, and one line only while Text Size raises them.
     const tabs = read('src/app/(tabs)/_layout.tsx');
-    assert.match(tabs, /headerTitleAllowFontScaling: false/);
-    assert.match(tabs, /maxFontSizeMultiplier=\{labelMaxScale\}/);
+    assert.match(tabs, /chrome=\{labelMaxScale\}/);
+    assert.match(tabs, /numberOfLines=\{labelRaised \? 1 : undefined\}/);
+    assert.match(tabs, /adjustsFontSizeToFit=\{labelRaised\}/);
     assert.match(read('src/app/_layout.tsx'), /useHeaderTitleFontSize\(/);
     // Every custom header button and title is chrome.
     for (const file of ['src/app/(tabs)/podcasts.tsx', 'src/app/playlist/editor.tsx', 'src/app/note/[id]/edit.tsx']) {
@@ -374,10 +412,37 @@ describe('Text Size reaches every text in the app', () => {
     }
   });
 
+  it('changes nothing at 100%: every round-1 layout guard waits for Text Size to raise text', () => {
+    // Artwork initials scale with the phone as before, never with Text Size.
+    const artwork = read('src/components/PodcastArtwork.tsx');
+    assert.match(artwork, /<UnscaledText/);
+    assert.doesNotMatch(artwork, /allowFontScaling/);
+    // Settings rows keep one line at 100%.
+    assert.match(read('src/components/DowncastUI.tsx'), /const titleLines = textScale > 1 && textScale \* phoneScale >= LARGE_TEXT_SCALE \? undefined : 1;/);
+    // Chapter titles keep half the row only when Text Size raises chapters.
+    for (const file of ['src/app/episode/[id].tsx', 'src/app/player.tsx']) {
+      assert.match(read(file), /useAreaTextScale\('chapters'\) > 1 \? CHAPTER_TITLE_MIN_SHARE : undefined/, file);
+    }
+    // The Notes header's bounds and the search field's minimum wait for Text Size.
+    const notesHeader = read('src/components/notes/NotesHeader.tsx');
+    assert.match(notesHeader, /style=\{raised \? \{ maxHeight: windowHeight \* DETAILS_MAX_HEIGHT_FRACTION \} : undefined\}/);
+    assert.match(notesHeader, /raised && styles\.searchInputRaised/);
+    // The Podcasts refresh line hides only when Text Size raises it.
+    assert.match(read('src/app/(tabs)/podcasts.tsx'), /headerAppPart <= 1 \|\| headerAppPart \* phoneScale <= TWO_LINE_TITLE_MAX_SCALE/);
+    // Show-notes lists grow and are bounded only by Text Size's part.
+    const showNotes = read('src/components/ShowNotesView.tsx');
+    assert.match(showNotes, /chromeAppFactor\(useTextScale\(\), usePhoneFontScale\(\)\)/);
+    assert.match(showNotes, /const measure = markerScale > 1 &&/);
+    // The tab badge keeps main's fixed height.
+    assert.match(read('src/app/(tabs)/_layout.tsx'), /minWidth: 18,\n    height: 16,/);
+  });
+
   it('sizes the rich notes editor through its CSS, not a reload', () => {
     assert.match(read('src/app/note/[id]/edit.tsx'), /textScale=\{notesTextScale\}/);
     const editor = read('src/components/notes/RichNotesEditor.tsx');
     assert.match(editor, /'--spruce-body-size': `\$\{bodyFontSizePx\}px`/);
+    // Lists grow their indent with Text Size's part of the body size: 22 px at 100%.
+    assert.match(editor, /padding-left: var\(--spruce-list-indent, 22px\)/);
     // Never under 16 px, so iOS does not zoom into the editor on focus.
     assert.match(editor, /Math\.max\(16, Math\.round\(16 \* safeScale \* noteScale\)\)/);
   });

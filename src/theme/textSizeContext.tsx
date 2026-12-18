@@ -2,9 +2,9 @@ import React, { createContext, useContext, useMemo } from 'react';
 import { useWindowDimensions } from 'react-native';
 import { usePineStore } from '../store/usePineStore';
 import {
-  barTextScale,
-  barTitleFontSize,
+  chromeAppFactor,
   chromeTextScale,
+  headerTitleFontSize,
   DEFAULT_TEXT_SIZES,
   normalizeTextSizes,
   textScaleFactor,
@@ -82,13 +82,13 @@ export function useSavedTextScale(key: TextSizeKey): number {
 }
 
 /**
- * A navigation bar title's size (`barTitleFontSize`), from the saved Menus & Lists size, so
- * it also works above the provider. `rendererScales`: the bar applies the phone's size itself.
+ * A navigation bar title's size (`headerTitleFontSize`), from the saved Menus & Lists size, so
+ * it also works above the provider. Exactly the authored size at 100%.
  */
-export function useHeaderTitleFontSize(baseFontSize: number, rendererScales: boolean): number {
+export function useHeaderTitleFontSize(baseFontSize: number): number {
   const menusFactor = useSavedTextScale('menus');
   const { fontScale } = useWindowDimensions();
-  return barTitleFontSize(baseFontSize, menusFactor, fontScale, rendererScales);
+  return headerTitleFontSize(baseFontSize, menusFactor, fontScale);
 }
 
 /** The saved sizes, snapped to steps (the settings screen). */
@@ -112,7 +112,10 @@ export function useChromeTextScale(area: TextSizeKey): number {
   return chromeTextScale(useAreaTextScale(area), usePhoneFontScale());
 }
 
-/** How large a navigation title of an area ends up (`barTextScale`, the tighter bar cap). */
-export function useBarTextScale(area: TextSizeKey): number {
-  return barTextScale(useAreaTextScale(area), usePhoneFontScale());
+/**
+ * The app's part of an area's chrome scale (`chromeAppFactor`): exactly 1 at 100%. Layouts
+ * that make room for chrome, or change only when Text Size raises it, read this.
+ */
+export function useChromeAppFactor(area: TextSizeKey): number {
+  return chromeAppFactor(useAreaTextScale(area), usePhoneFontScale());
 }
