@@ -202,6 +202,12 @@ export function rebaseMediaUri(stored: string | undefined, mediaDirUri: string):
   return `${dir}${baseName}`;
 }
 
+/** A download's place inside the media folder: the same after iOS moves the app container. */
+export function mediaPathInContainer(uri: string): string {
+  const idx = uri.lastIndexOf(MEDIA_DIR_SEGMENT);
+  return idx < 0 ? uri : uri.slice(idx);
+}
+
 export function mediaFileBaseName(episodeId: string): string {
   return episodeId.replace(/[^a-zA-Z0-9_-]/g, '_');
 }

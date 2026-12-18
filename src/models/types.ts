@@ -124,6 +124,19 @@ export interface Chapter {
   imageUrl?: string;
 }
 
+/**
+ * The file embedded (ID3) chapters were read from: a download or an imported file. Their times
+ * belong to that file only, since another download may carry other ad breaks. `partial`: a
+ * parser limit cut the tag, so the list is for display only.
+ */
+export type ChapterSource = {
+  kind: 'file';
+  uri: string;
+  sizeBytes: number;
+  downloadedAt?: number;
+  partial?: true;
+};
+
 export interface TranscriptCue {
   startMs: number;
   endMs: number;
@@ -243,6 +256,8 @@ export interface Episode {
   downloadError?: string;
   chaptersUrl?: string;
   chapters: Chapter[];
+  /** Set only for chapters read from the audio itself; feed chapters have none. */
+  chaptersSource?: ChapterSource;
   transcriptUrl?: string;
   transcriptType?: string;
   valueBlock?: ValueBlock;

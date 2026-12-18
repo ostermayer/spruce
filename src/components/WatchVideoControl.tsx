@@ -2,6 +2,7 @@ import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { PINE_TYPOGRAPHY } from '../theme/theme';
+import { PlayerPalette } from '../theme/playerPalette';
 import { formatVideoOffsetLabel, VideoNudgeDirection } from '../engine/playback/videoTimeMap';
 
 /**
@@ -11,25 +12,36 @@ import { formatVideoOffsetLabel, VideoNudgeDirection } from '../engine/playback/
 export const VideoSyncNudgeBar = React.memo(function VideoSyncNudgeBar({
   visible,
   offsetSec,
-  accentColor,
+  palette,
   onNudge,
   onReopen,
   onDismiss,
 }: {
   visible: boolean;
   offsetSec: number;
-  accentColor: string;
+  palette: PlayerPalette;
   onNudge: (direction: VideoNudgeDirection) => void;
   onReopen: () => void;
   onDismiss: () => void;
 }) {
   if (!visible) return null;
+  const pillStyle = [
+    styles.pill,
+    { backgroundColor: palette.bannerBg, borderColor: palette.border },
+  ];
   return (
-    <View style={styles.bar} accessibilityRole="toolbar" accessibilityLabel="Adjust video sync">
+    <View
+      style={[
+        styles.bar,
+        { backgroundColor: palette.headerBg, borderTopColor: palette.divider },
+      ]}
+      accessibilityRole="toolbar"
+      accessibilityLabel="Adjust video sync"
+    >
       <View style={styles.topRow}>
-        <Text style={styles.title}>
+        <Text style={[styles.title, { color: palette.text }]}>
           Video sync{' '}
-          <Text style={[PINE_TYPOGRAPHY.tabular, { color: accentColor }]}>
+          <Text style={[PINE_TYPOGRAPHY.tabular, { color: palette.accent }]}>
             ({formatVideoOffsetLabel(offsetSec)})
           </Text>
         </Text>
@@ -39,33 +51,36 @@ export const VideoSyncNudgeBar = React.memo(function VideoSyncNudgeBar({
           accessibilityRole="button"
           accessibilityLabel="Dismiss video sync bar"
         >
-          <Ionicons name="close" size={16} color="#AEAEB2" />
+          <Ionicons name="close" size={16} color={palette.textMuted} />
         </TouchableOpacity>
       </View>
       <View style={styles.btnRow}>
         <TouchableOpacity
           onPress={() => onNudge('video_ahead')}
-          style={styles.pill}
+          style={pillStyle}
           accessibilityRole="button"
           accessibilityLabel="Video was ahead, shift back 10 seconds"
         >
-          <Text style={styles.pillText}>Video ahead (-10s)</Text>
+          <Text style={[styles.pillText, { color: palette.text }]}>Video ahead (-10s)</Text>
         </TouchableOpacity>
         <TouchableOpacity
           onPress={() => onNudge('video_behind')}
-          style={styles.pill}
+          style={pillStyle}
           accessibilityRole="button"
           accessibilityLabel="Video was behind, shift forward 10 seconds"
         >
-          <Text style={styles.pillText}>Video behind (+10s)</Text>
+          <Text style={[styles.pillText, { color: palette.text }]}>Video behind (+10s)</Text>
         </TouchableOpacity>
         <TouchableOpacity
           onPress={onReopen}
-          style={[styles.pill, { borderColor: accentColor }]}
+          style={[
+            styles.pill,
+            { backgroundColor: palette.bannerBg, borderColor: palette.accentOnBanner },
+          ]}
           accessibilityRole="button"
           accessibilityLabel="Reopen video at adjusted time"
         >
-          <Text style={[styles.pillText, { color: accentColor }]}>Reopen</Text>
+          <Text style={[styles.pillText, { color: palette.accentOnBanner }]}>Reopen</Text>
         </TouchableOpacity>
       </View>
     </View>
@@ -74,9 +89,7 @@ export const VideoSyncNudgeBar = React.memo(function VideoSyncNudgeBar({
 
 const styles = StyleSheet.create({
   bar: {
-    backgroundColor: '#1B1B1E',
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#2C2C30',
     paddingHorizontal: 14,
     paddingVertical: 8,
     gap: 6,
@@ -87,7 +100,6 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   title: {
-    color: '#F5F5F7',
     fontSize: 12,
     fontWeight: '600',
   },
@@ -101,12 +113,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: 8,
-    backgroundColor: '#2A2A2E',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#3A3A3F',
   },
   pillText: {
-    color: '#F5F5F7',
     fontSize: 12,
     fontWeight: '600',
   },

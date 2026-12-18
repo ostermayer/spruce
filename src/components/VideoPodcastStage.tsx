@@ -4,7 +4,7 @@ import { isPictureInPictureSupported, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
 import { audioController } from '../engine/playback/audioController';
 import { usePineStore } from '../store/usePineStore';
-import { getAccentTintOption } from '../theme/theme';
+import { PlayerPalette } from '../theme/playerPalette';
 
 const FULLSCREEN_OPTIONS_LANDSCAPE = {
   enable: true,
@@ -17,6 +17,7 @@ const FULLSCREEN_OPTIONS_DEFAULT = {
 };
 
 interface VideoPodcastStageProps {
+  palette: PlayerPalette;
   canSwitchToAudio?: boolean;
   onSwitchToAudio?: () => void;
 }
@@ -32,6 +33,7 @@ interface VideoPodcastStageProps {
  *  - Background audio playback continues seamlessly when switching to Notes or locking screen
  */
 export const VideoPodcastStage = React.memo(function VideoPodcastStage({
+  palette,
   canSwitchToAudio = false,
   onSwitchToAudio,
 }: VideoPodcastStageProps) {
@@ -39,8 +41,6 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
   const { player } = useSyncExternalStore(audioController.subscribeVideo, audioController.getVideoSnapshot);
   const unavailable = usePineStore((s) => Boolean(s.playback.playbackError) && !s.playback.isBuffering);
   const forceLandscapeVideo = usePineStore((s) => s.settings.forceLandscapeVideo);
-  const accentTint = usePineStore((s) => s.settings.accentTint);
-  const videoAccent = getAccentTintOption(accentTint).dark.accent;
   const [contentFit, setContentFit] = useState<'contain' | 'cover'>('contain');
 
   const pipSupported = useMemo(() => isPictureInPictureSupported(), []);
@@ -78,11 +78,11 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
           onPress={() => {
             videoViewRef.current?.enterFullscreen().catch(() => {});
           }}
-          style={styles.ctrlChip}
+          style={[styles.ctrlChip, { backgroundColor: palette.bannerBg, borderColor: palette.divider }]}
           accessibilityLabel="Fullscreen Video"
         >
-          <Ionicons name="expand-outline" size={15} color="#E5E5EA" />
-          <Text style={styles.ctrlLabel}>Fullscreen</Text>
+          <Ionicons name="expand-outline" size={15} color={palette.text} />
+          <Text style={[styles.ctrlLabel, { color: palette.text }]}>Fullscreen</Text>
         </TouchableOpacity>
 
         {pipSupported ? (
@@ -90,11 +90,11 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
             onPress={() => {
               videoViewRef.current?.startPictureInPicture().catch(() => {});
             }}
-            style={styles.ctrlChip}
+            style={[styles.ctrlChip, { backgroundColor: palette.bannerBg, borderColor: palette.divider }]}
             accessibilityLabel="Picture in Picture"
           >
-            <Ionicons name="albums-outline" size={15} color="#E5E5EA" />
-            <Text style={styles.ctrlLabel}>PiP</Text>
+            <Ionicons name="albums-outline" size={15} color={palette.text} />
+            <Text style={[styles.ctrlLabel, { color: palette.text }]}>PiP</Text>
           </TouchableOpacity>
         ) : null}
 
@@ -102,11 +102,11 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
           onPress={() =>
             setContentFit((prev) => (prev === 'contain' ? 'cover' : 'contain'))
           }
-          style={styles.ctrlChip}
+          style={[styles.ctrlChip, { backgroundColor: palette.bannerBg, borderColor: palette.divider }]}
           accessibilityLabel="Toggle Video Aspect Ratio"
         >
-          <Ionicons name="crop-outline" size={15} color="#E5E5EA" />
-          <Text style={styles.ctrlLabel}>
+          <Ionicons name="crop-outline" size={15} color={palette.text} />
+          <Text style={[styles.ctrlLabel, { color: palette.text }]}>
             {contentFit === 'contain' ? 'Fit' : 'Fill'}
           </Text>
         </TouchableOpacity>
@@ -114,11 +114,14 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
         {canSwitchToAudio && onSwitchToAudio ? (
           <TouchableOpacity
             onPress={onSwitchToAudio}
-            style={[styles.ctrlChip, { borderWidth: StyleSheet.hairlineWidth, borderColor: videoAccent }]}
+            style={[
+              styles.ctrlChip,
+              { backgroundColor: palette.bannerBg, borderColor: palette.accentOnBanner },
+            ]}
             accessibilityLabel="Switch to Audio Stream"
           >
-            <Ionicons name="headset-outline" size={15} color={videoAccent} />
-            <Text style={styles.ctrlLabel}>Audio Only</Text>
+            <Ionicons name="headset-outline" size={15} color={palette.accentOnBanner} />
+            <Text style={[styles.ctrlLabel, { color: palette.text }]}>Audio Only</Text>
           </TouchableOpacity>
         ) : null}
       </View>
@@ -167,10 +170,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,
-    backgroundColor: 'rgba(255,255,255,0.1)',
+    borderWidth: StyleSheet.hairlineWidth,
   },
   ctrlLabel: {
-    color: '#F5F5F7',
     fontSize: 12,
     fontWeight: '600',
   },
