@@ -31,6 +31,18 @@ const SCRUBBER_TRACK_BY_BASE: Record<BaseThemeId, string> = {
   forest: '#3D6E54',
 };
 
+/**
+ * Unplayed slider track colors tuned per base theme to meet WCAG AA >= 3.0:1 against
+ * `surfaceElevated` inside player modal sheets (e.g. `PlayerSpeedSheet`'s `SpeedPicker`).
+ */
+const SHEET_SCRUBBER_TRACK_BY_BASE: Record<BaseThemeId, string> = {
+  light: '#8B8B91',
+  sepia: '#837460',
+  dark: '#74747D',
+  oled: '#6B6B74',
+  forest: '#559071',
+};
+
 /** Translucent tap-to-seek side overlay fill matching each theme's surface family. */
 const TAP_SEEK_BG_BY_BASE: Record<BaseThemeId, string> = {
   light: 'rgba(255, 255, 255, 0.94)',
@@ -94,6 +106,8 @@ export interface PlayerPalette {
 
   /** Unplayed scrubber and volume slider track color (>= 3.0:1 against `chromeBg`). */
   scrubberTrack: string;
+  /** Unplayed sheet slider track color (>= 3.0:1 against `headerBg` / `surfaceElevated`). */
+  sheetScrubberTrack: string;
   /** Volume slider thumb tint (>= 3.0:1 against `chromeBg`). */
   volumeThumb: string;
   /** Inner chapter marker hairline color (>= 4.5:1 against cutout, >= 3.0:1 against track). */
@@ -308,6 +322,7 @@ export function resolvePlayerPalette(theme: PineTheme): PlayerPalette {
     accentOnBanner,
     accentButtonBorder: theme.isDark ? DARK_ACCENT_BUTTON_BORDER : LIGHT_ACCENT_BUTTON_BORDER,
     scrubberTrack: SCRUBBER_TRACK_BY_BASE[theme.baseId],
+    sheetScrubberTrack: SHEET_SCRUBBER_TRACK_BY_BASE[theme.baseId],
     volumeThumb: theme.isDark ? DARK_VOLUME_THUMB : accent,
     chapterMarkLine: c.text,
     chapterMarkCutout: c.playerBackground,

@@ -29,6 +29,7 @@ import {
   IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET,
   IOS_LIQUID_GLASS_TRACK_HEIGHT,
   markerPhysicalCenterX,
+  needsScrubReleaseResync,
   sliderStepMs,
   sliderThumbCenterX,
   sliderThumbHideRadius,
@@ -282,6 +283,21 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     );
   });
 
+  it('detects when a scrub release needs a native slider resync (Carbon F1)', () => {
+    // Inline YouTube pre-roll clamp: started at 60s, dragged to 15s, seekToMs clamped back to 60s.
+    assert.equal(needsScrubReleaseResync(60_000, 15_000, 60_000, 1_200_000), true);
+    // Inline YouTube sub-second floor: started at 60s, dragged to 60.9s, floored back to 60s.
+    assert.equal(needsScrubReleaseResync(60_000, 60_900, 60_000, 1_200_000), true);
+    // Dragged from 0 to 15s and clamped back to 0.
+    assert.equal(needsScrubReleaseResync(0, 15_000, 0, 1_200_000), true);
+    // Normal seek where committed position changed: React sends setValue normally, no remount needed.
+    assert.equal(needsScrubReleaseResync(60_000, 300_000, 300_000, 1_200_000), false);
+    // Tap without moving the thumb: native thumb is already at start, no remount needed.
+    assert.equal(needsScrubReleaseResync(60_000, 60_000, 60_000, 1_200_000), false);
+    // Post-seek position exceeds duration and clamps onto start value.
+    assert.equal(needsScrubReleaseResync(1_000_000, 1_150_000, 1_150_000, 1_000_000), true);
+  });
+
   it('publishes and deduplicates episode-scoped scrub chapter titles via createScrubChapterChannel', () => {
     const channel = createScrubChapterChannel();
     let calls = 0;
@@ -391,16 +407,21 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     const sliderIdx = dockSrc.indexOf('<Slider');
     const marksIdx = dockSrc.indexOf('<ChapterScrubberMarks');
     assert.ok(sliderIdx > 0 && marksIdx > sliderIdx, 'chapter lines render over the native Slider track');
-    assert.match(dockSrc, /<Slider[\s\S]{0,120}key=\{`slider:\$\{episodeId\}`\}/);
+    assert.match(dockSrc, /<Slider[\s\S]{0,120}key=\{`slider:\$\{episodeId\}:\$\{sliderSyncSeq\}`\}/);
     assert.match(dockSrc, /<Slider[\s\S]{0,260}step=\{sliderStep\}/);
     assert.match(dockSrc, /<Slider[\s\S]{0,300}value=\{sliderValueMs\}/);
     assert.match(dockSrc, /<ChapterScrubberMarks[\s\S]{0,120}key=\{`marks:\$\{episodeId\}`\}/);
     assert.match(dockSrc, /hiddenStartIdx=\{hiddenRange\.startIdx\}/);
     assert.match(dockSrc, /hiddenEndIdx=\{hiddenRange\.endIdx\}/);
-    // Duration and native Slider `value` freeze during a drag so Android's `setMaxValue` cannot
-    // snap the thumb back on mid-drag updates or release.
+    // Duration, Android step, and native Slider `value` freeze during a drag so Android's
+    // `setMaxValue`/`setStep` cannot snap the thumb back on mid-drag updates, and release
+    // resyncs the native thumb whenever seekToMs lands back on `scrubStartValueMs`.
     assert.match(dockSrc, /setScrubStartValueMs\(/);
     assert.match(dockSrc, /setScrubDurationMs\(knownDurationMs\)/);
+    assert.match(dockSrc, /setScrubStepMs\(liveSliderStep\)/);
+    assert.match(dockSrc, /const sliderStep = isScrubbing \? scrubStepMs : liveSliderStep;/);
+    assert.match(dockSrc, /needsScrubReleaseResync\(dragStartMs, val, postSeekPosMs, knownDurationMs\)/);
+    assert.match(dockSrc, /setSliderSyncSeq\(\(seq\) => seq \+ 1\)/);
     assert.match(dockSrc, /const sliderDurationMs =\s*isScrubbing && scrubDurationMs > 0 \? scrubDurationMs : knownDurationMs;/);
     assert.match(dockSrc, /const sliderValueMs = sliderHasDuration[\s\S]{0,90}isScrubbing \? scrubStartValueMs : livePosMs/);
     assert.match(dockSrc, /sliderStepMs\(Platform\.OS, sliderDurationMs, hasChapterMarks\)/);
@@ -433,7 +454,7 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
       dockSrc,
       /const next = chapterIndexAtPosition\(chapters, val, prev\);\s*return next === prev \? prev : next;/
     );
-    assert.match(dockSrc, /onSlidingComplete=\{[\s\S]*?seekToMs\(targetMs\)[\s\S]{0,140}setIsScrubbing\(false\);\s*setScrubDurationMs\(0\);\s*setScrubStartValueMs\(0\);\s*setScrubChapterIdx\(-1\);/);
+    assert.match(dockSrc, /onSlidingComplete=\{[\s\S]*?seekToMs\(targetMs\)[\s\S]{0,360}setIsScrubbing\(false\);\s*setScrubDurationMs\(0\);\s*setScrubStartValueMs\(0\);\s*setScrubStepMs\(0\);\s*setScrubChapterIdx\(-1\);/);
   });
 
   it('resolves scrub chapter index and title identically to findActiveChapterIndex across boundaries and edge cases', () => {

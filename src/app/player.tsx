@@ -78,6 +78,7 @@ import {
   EMPTY_HIDDEN_MARKER_RANGE,
   findHiddenMarkerRange,
   hasInteriorChapter,
+  needsScrubReleaseResync,
   ScrubChapterChannel,
   sliderStepMs,
   sliderThumbCenterX,
@@ -631,9 +632,12 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   const [scrubValueMs, setScrubValueMs] = useState(0);
   const [scrubStartValueMs, setScrubStartValueMs] = useState(0);
   const [scrubDurationMs, setScrubDurationMs] = useState(0);
+  const [scrubStepMs, setScrubStepMs] = useState(0);
+  const [sliderSyncSeq, setSliderSyncSeq] = useState(0);
   const [scrubChapterIdx, setScrubChapterIdx] = useState(-1);
   const [sliderWidth, setSliderWidth] = useState(0);
   const scrubEpisodeIdRef = useRef<string | null>(null);
+  const scrubStartValueRef = useRef(0);
 
   if (episodeId !== lastEpisodeId) {
     setLastEpisodeId(episodeId);
@@ -642,6 +646,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
     setScrubValueMs(0);
     setScrubStartValueMs(0);
     setScrubDurationMs(0);
+    setScrubStepMs(0);
     setScrubChapterIdx(-1);
   } else if (chapters !== lastChapters) {
     setLastChapters(chapters);
@@ -696,10 +701,14 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
     () => sliderHasDuration && hasInteriorChapter(chapters, sliderDurationMs),
     [chapters, sliderDurationMs, sliderHasDuration]
   );
-  const sliderStep = useMemo(
+  const liveSliderStep = useMemo(
     () => sliderStepMs(Platform.OS, sliderDurationMs, hasChapterMarks),
     [sliderDurationMs, hasChapterMarks]
   );
+  // Freeze Android's slider step for the lifetime of a drag alongside `scrubDurationMs` so
+  // async external chapters arriving mid-drag cannot trigger `ReactSlider.setStep -> updateAll`
+  // and snap the thumb back to pre-drag `mValue`.
+  const sliderStep = isScrubbing ? scrubStepMs : liveSliderStep;
   const markers = useMemo(
     () =>
       hasChapterMarks && sliderWidth > 0
@@ -784,7 +793,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
             />
           ) : null}
           <Slider
-            key={`slider:${episodeId}`}
+            key={`slider:${episodeId}:${sliderSyncSeq}`}
             style={styles.edgeSlider}
             disabled={!sliderHasDuration}
             minimumValue={0}
@@ -797,9 +806,12 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
             onSlidingStart={(val) => {
               if (!hasDuration) return;
               scrubEpisodeIdRef.current = episodeId;
-              setScrubStartValueMs(Math.max(0, Math.min(livePosMs, knownDurationMs)));
+              const startVal = Math.max(0, Math.min(livePosMs, knownDurationMs));
+              scrubStartValueRef.current = startVal;
+              setScrubStartValueMs(startVal);
               setIsScrubbing(true);
               setScrubDurationMs(knownDurationMs);
+              setScrubStepMs(liveSliderStep);
               setScrubValueMs(val);
               setScrubChapterIdx(
                 chapters.length > 0 ? chapterIndexAtPosition(chapters, val) : -1
@@ -821,13 +833,21 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
               const startedForId = scrubEpisodeIdRef.current;
               if (startedForId !== episodeId) return;
               scrubEpisodeIdRef.current = null;
+              const dragStartMs = scrubStartValueRef.current;
               if (hasDuration) {
                 const targetMs = Math.max(0, Math.min(Math.round(val), knownDurationMs));
                 seekToMs(targetMs).catch(() => {});
               }
+              const postSeekPosMs = usePineStore.getState().playback.positionMs;
+              if (
+                needsScrubReleaseResync(dragStartMs, val, postSeekPosMs, knownDurationMs)
+              ) {
+                setSliderSyncSeq((seq) => seq + 1);
+              }
               setIsScrubbing(false);
               setScrubDurationMs(0);
               setScrubStartValueMs(0);
+              setScrubStepMs(0);
               setScrubChapterIdx(-1);
               onScrubEnd();
             }}
@@ -1654,16 +1674,18 @@ export default function PlayerScreen() {
   const themeStyles = useMemo(() => createPlayerThemeStyles(palette), [palette]);
   const sheetTheme = useMemo(
     () =>
-      palette.accent === theme.colors.accent
+      palette.accent === theme.colors.accent &&
+      palette.sheetScrubberTrack === theme.colors.scrubberTrack
         ? theme
         : {
             ...theme,
             colors: {
               ...theme.colors,
               accent: palette.accent,
+              scrubberTrack: palette.sheetScrubberTrack,
             },
           },
-    [palette.accent, theme]
+    [palette.accent, palette.sheetScrubberTrack, theme]
   );
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
@@ -2503,7 +2525,7 @@ export default function PlayerScreen() {
     <NotesCreditsModal
       key="notes-credits-sheet"
       visible={notesCreditsVisible}
-      theme={theme}
+      theme={sheetTheme}
       onClose={closeNotesCredits}
       onTopupCompleted={handleNotesTopupCompleted}
       onDismissed={handleNotesCreditsDismissed}

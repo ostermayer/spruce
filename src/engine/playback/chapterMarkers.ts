@@ -413,6 +413,29 @@ export function chapterTitleAtIndex(
   return trimmed ? trimmed : null;
 }
 
+/**
+ * True when releasing a scrub drag needs a forced native slider resync (`sliderSyncSeq` bump).
+ * Because `<Slider value>` stays frozen at `scrubStartValueMs` during a drag, if `seekToMs`
+ * clamps, maps (e.g. inline YouTube pre-roll), or floors the committed position back to the
+ * exact same `scrubStartValueMs` while the native thumb was released at a different position,
+ * React sees `oldProps.value === newProps.value` and skips native `setValue`.
+ */
+export function needsScrubReleaseResync(
+  scrubStartValueMs: number,
+  releasedValueMs: number,
+  committedPositionMs: number,
+  committedDurationMs: number
+): boolean {
+  const clamp = (v: number) =>
+    Number.isFinite(committedDurationMs) && committedDurationMs > 0
+      ? Math.max(0, Math.min(Number.isFinite(v) ? v : 0, committedDurationMs))
+      : 0;
+  const startVal = Number.isFinite(scrubStartValueMs) ? Math.max(0, scrubStartValueMs) : 0;
+  const releasedVal = Number.isFinite(releasedValueMs) ? Math.max(0, releasedValueMs) : 0;
+  const committedVal = clamp(committedPositionMs);
+  return releasedVal !== startVal && committedVal === startVal;
+}
+
 export interface ScrubChapterBannerState {
   episodeId: string;
   title: string | null;
