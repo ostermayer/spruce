@@ -1,10 +1,19 @@
-import React, { ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  ComponentRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   AccessibilityActionEvent,
   AccessibilityActionInfo,
   ActivityIndicator,
   AppState,
   FlatList,
+  LayoutChangeEvent,
   Linking,
   Modal,
   Platform,
@@ -19,7 +28,7 @@ import {
 } from 'react-native';
 import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar, useVerticalBarEdgeIOS } from 'expo-status-bar';
-import { router, useFocusEffect } from 'expo-router';
+import { router, useFocusEffect, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import Slider from '@react-native-community/slider';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -40,10 +49,11 @@ import {
   selectPodcastsById,
   usePineStore,
 } from '../store/usePineStore';
+import { usePineTheme } from '../theme/theme';
+import { PlayerPalette, resolvePlayerPalette } from '../theme/playerPalette';
 import { isChapterImageMissing, resolveChapterImageUri } from '../engine/storage/chapterImages';
 import { useEpisodeChapters } from '../components/useEpisodeChapters';
 import { chapterPictureUrl } from '../engine/parser/chapterSource';
-import { getAccentTintOption, usePineTheme } from '../theme/theme';
 import {
   resolveEpisodeArtwork,
   resolvePodcastArtwork,
@@ -59,6 +69,26 @@ import {
 } from '../models/types';
 import { PodcastArtwork } from '../components/PodcastArtwork';
 import { AdjustableControl } from '../components/AdjustableControl';
+import { ChapterScrubberMarks } from '../components/ChapterScrubberMarks';
+import {
+  ANDROID_THUMB_TRAVEL_INSET,
+  ANDROID_TRACK_HEIGHT,
+  ChapterMarker,
+  chapterIndexAtPosition,
+  chapterTitleAtIndex,
+  computeChapterMarkerOffsets,
+  createScrubChapterChannel,
+  EMPTY_HIDDEN_MARKER_RANGE,
+  findHiddenMarkerRange,
+  hasInteriorChapter,
+  needsScrubReleaseResync,
+  ScrubChapterChannel,
+  sliderStepMs,
+  sliderThumbCenterX,
+  sliderThumbHideRadius,
+  sliderThumbTravelInset,
+  sliderTrackHeight,
+} from '../engine/playback/chapterMarkers';
 import { useArchivePlaybackShowTitle } from '../components/useArchivePlayback';
 import {
   confirmNotesCaptureCost,
@@ -194,32 +224,37 @@ const QUEUE_ROW_A11Y_ACTIONS: AccessibilityActionInfo[] = [
 const BOOKMARK_ROW_A11Y_ACTIONS: AccessibilityActionInfo[] = [
   { name: 'delete', label: 'Delete bookmark' },
 ];
-const ACTIVE_TIMESTAMP_STYLE = {
-  backgroundColor: '#2A2A2E',
-  color: '#F5F5F7',
-  fontWeight: '700' as const,
-};
-
 function isA11yAction(event: AccessibilityActionEvent, name: string): boolean {
   return event.nativeEvent.actionName === name;
 }
 
-// Dedicated neutral dark charcoal player palette (zero green cast, high contrast)
-const DC = {
-  bg: '#141416',
-  chromeBg: '#101012',
-  headerBg: '#1B1B1E',
-  notesBg: '#1E1E21',
-  stripBg: '#17171A',
-  bannerBg: '#2A2A2E',
-  divider: '#2C2C30',
-  text: '#F5F5F7',
-  textMuted: '#AEAEB2',
-  textSubtle: '#8E8E93',
-  scrubberTrack: '#36363B',
-  hudBg: 'rgba(152, 152, 158, 0.94)',
-  hudText: '#111113',
-};
+/** Memoized color-only style overrides derived once per theme; layout stays in static `styles`. */
+function createPlayerThemeStyles(palette: PlayerPalette) {
+  return StyleSheet.create({
+    bg: { backgroundColor: palette.bg },
+    chromeBg: { backgroundColor: palette.chromeBg },
+    headerBg: { backgroundColor: palette.headerBg },
+    notesBg: { backgroundColor: palette.notesBg },
+    stripBg: { backgroundColor: palette.stripBg, borderBottomColor: palette.divider },
+    bannerCard: { backgroundColor: palette.bannerBg, borderColor: palette.divider },
+    bannerSurface: { backgroundColor: palette.bannerBg },
+    bottomDockSurface: { backgroundColor: palette.chromeBg, borderTopColor: palette.divider },
+    text: { color: palette.text },
+    textMuted: { color: palette.textMuted },
+    accentText: { color: palette.accent },
+    accentOnBannerText: { color: palette.accentOnBanner },
+    dividerBottom: { borderBottomColor: palette.divider },
+    smartSpeedBtn: { borderColor: palette.divider },
+    smartSpeedBtnActive: { backgroundColor: palette.bannerBg, borderColor: palette.accentOnBanner },
+    activeTabPill: { backgroundColor: palette.bannerBg, borderColor: palette.accentOnBanner },
+    zapBadge: { backgroundColor: palette.zapBg, borderColor: palette.zapBorder },
+    zapLabel: { color: palette.zapColor },
+    floatingPill: { backgroundColor: palette.floatingPillBg, borderColor: palette.floatingPillBorder },
+    smartSkipUndoBtnBg: { backgroundColor: palette.bannerBg },
+    hudBox: { backgroundColor: palette.hudBg },
+    hudText: { color: palette.hudText },
+  });
+}
 
 /**
  * Play/Pause from a gesture, with its HUD. While the player shows an error (a dead source,
@@ -324,10 +359,10 @@ const Skip30Icon = React.memo(function Skip30Icon({
  */
 const TapSeekOverlay = React.memo(function TapSeekOverlay({
   state,
-  playerAccent,
+  palette,
 }: {
   state: TapSeekState | null;
-  playerAccent: string;
+  palette: PlayerPalette;
 }) {
   if (!state) return null;
   const copy = formatTapSeekOverlay(state);
@@ -343,12 +378,15 @@ const TapSeekOverlay = React.memo(function TapSeekOverlay({
       <View
         style={[
           styles.tapSeekPill,
+          { backgroundColor: palette.tapSeekBg, borderColor: palette.floatingPillBorder },
           isLeft ? styles.tapSeekPillLeft : styles.tapSeekPillRight,
         ]}
       >
-        <Text style={styles.tapSeekPrimaryText}>{copy.primary}</Text>
+        <Text style={[styles.tapSeekPrimaryText, { color: palette.tapSeekText }]}>
+          {copy.primary}
+        </Text>
         {copy.hint ? (
-          <Text style={[styles.tapSeekHintText, { color: playerAccent }]}>
+          <Text style={[styles.tapSeekHintText, { color: palette.tapSeekHint }]}>
             {copy.hint}
           </Text>
         ) : null}
@@ -364,14 +402,14 @@ const TapSeekOverlay = React.memo(function TapSeekOverlay({
 const PlayerShowNotesContent = React.memo(function PlayerShowNotesContent({
   notes,
   timestamps,
-  playerAccent,
+  palette,
   tapSeekTargetMs,
   onOpenUrl,
   onTimestampPress,
 }: {
   notes: ShowNotesDocument;
   timestamps: readonly ShowNoteTimestamp[];
-  playerAccent: string;
+  palette: PlayerPalette;
   tapSeekTargetMs: number | null;
   onOpenUrl: (url: string) => void;
   onTimestampPress: (ms: number, label: string) => void;
@@ -381,23 +419,35 @@ const PlayerShowNotesContent = React.memo(function PlayerShowNotesContent({
     const posMs = tapSeekTargetMs !== null ? tapSeekTargetMs : s.playback.positionMs;
     return activeShowNoteTimestampIndex(timestamps, posMs);
   });
+  const textStyle = useMemo(
+    () => [styles.notesBody, { color: palette.text }],
+    [palette.text]
+  );
   const linkStyle = useMemo(
-    () => [styles.notesLink, { color: playerAccent }],
-    [playerAccent]
+    () => [styles.notesLink, { color: palette.accent }],
+    [palette.accent]
   );
   const timestampStyle = useMemo(
-    () => [styles.notesTimestamp, { color: playerAccent }],
-    [playerAccent]
+    () => [styles.notesTimestamp, { color: palette.accent }],
+    [palette.accent]
+  );
+  const activeTimestampStyle = useMemo(
+    () => ({
+      backgroundColor: palette.bannerBg,
+      color: palette.text,
+      fontWeight: '700' as const,
+    }),
+    [palette.bannerBg, palette.text]
   );
   return (
     <ShowNotesView
       notes={notes}
       activeTimestampIndex={activeTimestampIndex}
       selectable
-      textStyle={styles.notesBody}
+      textStyle={textStyle}
       linkStyle={linkStyle}
       timestampStyle={timestampStyle}
-      activeTimestampStyle={ACTIVE_TIMESTAMP_STYLE}
+      activeTimestampStyle={activeTimestampStyle}
       onOpenUrl={onOpenUrl}
       onTimestampPress={onTimestampPress}
     />
@@ -409,12 +459,12 @@ const PlayerShowNotesContent = React.memo(function PlayerShowNotesContent({
  */
 const AddBookmarkHeaderButton = React.memo(function AddBookmarkHeaderButton({
   episodeId,
-  playerAccent,
+  palette,
   addBookmark,
   showHud,
 }: {
   episodeId: string;
-  playerAccent: string;
+  palette: PlayerPalette;
   addBookmark: (episodeId: string, positionMs: number, note: string) => Promise<void>;
   showHud: (msg: string) => void;
 }) {
@@ -428,10 +478,10 @@ const AddBookmarkHeaderButton = React.memo(function AddBookmarkHeaderButton({
         await addBookmark(episodeId, pos, `Saved at ${formatTimeMs(pos)}`);
         showHud(`Saved mark at ${formatTimeMs(pos)}`);
       }}
-      style={[styles.addMarkBtn, { borderBottomColor: DC.divider }]}
+      style={[styles.addMarkBtn, { borderBottomColor: palette.divider }]}
     >
-      <Ionicons name="bookmark-outline" size={18} color={playerAccent} />
-      <Text style={{ color: playerAccent, fontWeight: '600', fontSize: 14 }}>
+      <Ionicons name="bookmark-outline" size={18} color={palette.accent} />
+      <Text style={{ color: palette.accent, fontWeight: '600', fontSize: 14 }}>
         Add Bookmark at {formatTimeMs(positionSec * 1000)}
       </Text>
     </TouchableOpacity>
@@ -445,14 +495,12 @@ const AddBookmarkHeaderButton = React.memo(function AddBookmarkHeaderButton({
 const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
   kind,
   segment,
-  playerAccent,
-  playerAccentText,
+  palette,
   onSkip,
 }: {
   kind: 'manual' | 'possible';
   segment: SmartSkipSegment;
-  playerAccent: string;
-  playerAccentText: string;
+  palette: PlayerPalette;
   onSkip: () => void;
 }) {
   const remainingSec = usePineStore((s) =>
@@ -466,8 +514,8 @@ const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
         style={[
           styles.manualSkipAdBtn,
           {
-            backgroundColor: playerAccent,
-            borderColor: 'rgba(255,255,255,0.22)',
+            backgroundColor: palette.accent,
+            borderColor: palette.accentButtonBorder,
           },
         ]}
         accessibilityRole="button"
@@ -477,13 +525,66 @@ const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
             : `Skip possible ad, ${remainingSec} seconds`
         }
       >
-        <Ionicons name="play-skip-forward" size={16} color={playerAccentText} />
-        <Text style={[styles.manualSkipAdText, { color: playerAccentText }]}>
+        <Ionicons name="play-skip-forward" size={16} color={palette.accentText} />
+        <Text style={[styles.manualSkipAdText, { color: palette.accentText }]}>
           {kind === 'manual'
             ? `${segment.sponsor ? `Skip ${segment.sponsor} Ad` : 'Skip Ad'} (${formatAdDurationShort(remainingSec)})`
             : 'Skip Ad'}
         </Text>
       </TouchableOpacity>
+    </View>
+  );
+});
+
+const SCRUBBER_THUMB_INSET = sliderThumbTravelInset(Platform.OS, Platform.Version);
+const SCRUBBER_TRACK_HEIGHT = sliderTrackHeight(Platform.OS, Platform.Version);
+const SCRUBBER_THUMB_HIDE_RADIUS_REST = sliderThumbHideRadius(Platform.OS, Platform.Version, false);
+const SCRUBBER_THUMB_HIDE_RADIUS_SCRUB = sliderThumbHideRadius(Platform.OS, Platform.Version, true);
+const EMPTY_CHAPTER_MARKERS: readonly ChapterMarker[] = Object.freeze([]);
+
+/**
+ * Floating single-line chapter pill rendered inside `stageArea`'s bottom stack only while
+ * dragging the scrubber. Subscribes via `useSyncExternalStore` so crossing chapter boundaries
+ * re-renders only this pill (zero `PlayerScreen` re-renders, zero layout shift, stays cleanly
+ * above Smart Skip Undo, `errorBar`, and `VideoSyncNudgeBar`, and hidden from assistive tech
+ * because `playbackPositionValueText` already announces the active chapter).
+ */
+const ScrubChapterOverlay = React.memo(function ScrubChapterOverlay({
+  episodeId,
+  channel,
+  palette,
+}: {
+  episodeId: string;
+  channel: ScrubChapterChannel;
+  palette: PlayerPalette;
+}) {
+  const state = useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
+  const title = state.episodeId === episodeId ? state.title : null;
+  if (!title) return null;
+  return (
+    <View
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={styles.scrubChapterPillWrap}
+    >
+      <View
+        style={[
+          styles.scrubChapterPill,
+          {
+            backgroundColor: palette.floatingPillBg,
+            borderColor: palette.floatingPillBorder,
+          },
+        ]}
+      >
+        <Text
+          style={[styles.scrubChapterText, { color: palette.text }]}
+          numberOfLines={1}
+          ellipsizeMode="tail"
+        >
+          {title}
+        </Text>
+      </View>
     </View>
   );
 });
@@ -496,27 +597,33 @@ const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
 const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   episodeId,
   episodeDurationMs,
+  chapters,
+  activeChapterTitle,
   playbackSpeed,
   isBuffering,
   smartSpeedEnabled,
   showRemainingTime,
-  playerAccent,
+  palette,
   tapSeekTargetMs,
   onScrubStart,
   onScrubEnd,
+  onScrubChapterTitleChange,
   onClearTapSeek,
   seekToMs,
 }: {
   episodeId: string;
   episodeDurationMs: number;
+  chapters: readonly Chapter[];
+  activeChapterTitle: string | null;
   playbackSpeed: number;
   isBuffering: boolean;
   smartSpeedEnabled: boolean;
   showRemainingTime: boolean;
-  playerAccent: string;
+  palette: PlayerPalette;
   tapSeekTargetMs: number | null;
   onScrubStart: () => void;
   onScrubEnd: () => void;
+  onScrubChapterTitleChange: (episodeId: string, title: string | null) => void;
   onClearTapSeek: () => void;
   seekToMs: (ms: number) => Promise<void>;
 }) {
@@ -525,30 +632,129 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
   const smartSpeedTrimming = usePineStore((s) => s.playback.smartSpeedTrimming);
 
   const [lastEpisodeId, setLastEpisodeId] = useState(episodeId);
+  const [lastChapters, setLastChapters] = useState(chapters);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubValueMs, setScrubValueMs] = useState(0);
+  const [scrubStartValueMs, setScrubStartValueMs] = useState(0);
+  const [scrubDurationMs, setScrubDurationMs] = useState(0);
+  const [scrubStepMs, setScrubStepMs] = useState(0);
+  const [sliderSyncSeq, setSliderSyncSeq] = useState(0);
+  const [scrubChapterIdx, setScrubChapterIdx] = useState(-1);
+  const [sliderWidth, setSliderWidth] = useState(0);
   const scrubEpisodeIdRef = useRef<string | null>(null);
+  const scrubStartValueRef = useRef(0);
 
   if (episodeId !== lastEpisodeId) {
     setLastEpisodeId(episodeId);
+    setLastChapters(chapters);
     setIsScrubbing(false);
     setScrubValueMs(0);
+    setScrubStartValueMs(0);
+    setScrubDurationMs(0);
+    setScrubStepMs(0);
+    setScrubChapterIdx(-1);
+  } else if (chapters !== lastChapters) {
+    setLastChapters(chapters);
+    setScrubChapterIdx(
+      isScrubbing ? chapterIndexAtPosition(chapters, scrubValueMs) : -1
+    );
   }
 
   useEffect(() => {
-    scrubEpisodeIdRef.current = null;
-  }, [episodeId]);
+    if (scrubEpisodeIdRef.current !== null && scrubEpisodeIdRef.current !== episodeId) {
+      scrubEpisodeIdRef.current = null;
+      onScrubEnd();
+    }
+  }, [episodeId, onScrubEnd]);
+
+  useEffect(() => {
+    return () => {
+      if (scrubEpisodeIdRef.current !== null) {
+        scrubEpisodeIdRef.current = null;
+        onScrubEnd();
+      }
+    };
+  }, [onScrubEnd]);
+
+  const handleSliderLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = event.nativeEvent.layout.width;
+    setSliderWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+  }, []);
 
   const knownDurationMs = resolveScrubberDurationMs(playbackDurationMs, episodeDurationMs);
   const hasDuration = knownDurationMs > 0;
-  const displayPosMs = isScrubbing
-    ? scrubValueMs
-    : tapSeekTargetMs !== null
-      ? tapSeekTargetMs
-      : positionMs;
-  const rawRemainingMs = hasDuration ? Math.max(0, knownDurationMs - displayPosMs) : 0;
+  // Freeze slider maximum and native `value` prop for the lifetime of a drag:
+  // 1) Keeping `maximumValue` frozen prevents Android's `ReactSlider.setMaxValue` from firing
+  //    mid-drag and snapping the thumb back to pre-drag `mValue`.
+  // 2) Keeping `<Slider value>` frozen at `scrubStartValueMs` (both platforms ignore `value`
+  //    while sliding) ensures release commits `oldProps.value !== newProps.value` so Android
+  //    always sends `setValue(targetMs)` alongside any updated `maximumValue`.
+  const sliderDurationMs =
+    isScrubbing && scrubDurationMs > 0 ? scrubDurationMs : knownDurationMs;
+  const sliderHasDuration = sliderDurationMs > 0;
+  const livePosMs = tapSeekTargetMs !== null ? tapSeekTargetMs : positionMs;
+  const displayPosMs = isScrubbing ? scrubValueMs : livePosMs;
+  const sliderValueMs = sliderHasDuration
+    ? Math.max(0, Math.min(isScrubbing ? scrubStartValueMs : livePosMs, sliderDurationMs))
+    : 0;
+  const rawRemainingMs = sliderHasDuration
+    ? Math.max(0, sliderDurationMs - displayPosMs)
+    : 0;
   const effectiveSpeed = Math.max(0.5, playbackSpeed || 1);
   const remainingMs = Math.round(rawRemainingMs / effectiveSpeed);
+  const hasChapterMarks = useMemo(
+    () => sliderHasDuration && hasInteriorChapter(chapters, sliderDurationMs),
+    [chapters, sliderDurationMs, sliderHasDuration]
+  );
+  const liveSliderStep = useMemo(
+    () => sliderStepMs(Platform.OS, sliderDurationMs, hasChapterMarks),
+    [sliderDurationMs, hasChapterMarks]
+  );
+  // Freeze Android's slider step for the lifetime of a drag alongside `scrubDurationMs` so
+  // async external chapters arriving mid-drag cannot trigger `ReactSlider.setStep -> updateAll`
+  // and snap the thumb back to pre-drag `mValue`.
+  const sliderStep = isScrubbing ? scrubStepMs : liveSliderStep;
+  const markers = useMemo(
+    () =>
+      hasChapterMarks && sliderWidth > 0
+        ? computeChapterMarkerOffsets({
+            chapters,
+            durationMs: sliderDurationMs,
+            trackWidth: sliderWidth,
+            thumbInset: SCRUBBER_THUMB_INSET,
+          })
+        : EMPTY_CHAPTER_MARKERS,
+    [chapters, hasChapterMarks, sliderDurationMs, sliderWidth]
+  );
+  const hiddenRange =
+    markers.length > 0
+      ? findHiddenMarkerRange(
+          markers,
+          sliderThumbCenterX(
+            displayPosMs,
+            sliderDurationMs,
+            sliderWidth,
+            SCRUBBER_THUMB_INSET
+          ),
+          isScrubbing ? SCRUBBER_THUMB_HIDE_RADIUS_SCRUB : SCRUBBER_THUMB_HIDE_RADIUS_REST
+        )
+      : EMPTY_HIDDEN_MARKER_RANGE;
+  const scrubChapterTitle = isScrubbing
+    ? chapterTitleAtIndex(chapters, scrubChapterIdx)
+    : null;
+  // Reuse PlayerScreen's boundary-only activeChapterTitle on playback ticks; only look up
+  // scrubChapterIdx while dragging.
+  const spokenChapterTitle = isScrubbing ? scrubChapterTitle : activeChapterTitle;
+
+  useEffect(() => {
+    onScrubChapterTitleChange(episodeId, scrubChapterTitle);
+  }, [episodeId, scrubChapterTitle, onScrubChapterTitleChange]);
+
+  useEffect(() => {
+    return () => {
+      onScrubChapterTitleChange(episodeId, null);
+    };
+  }, [episodeId, onScrubChapterTitleChange]);
 
   const seekByA11yStep = useCallback(
     (deltaMs: number) => {
@@ -563,61 +769,136 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
     <View style={styles.scrubberWrap}>
       <AdjustableControl
         label="Playback position"
-        valueText={playbackPositionValueText(displayPosMs, knownDurationMs)}
-        disabled={!hasDuration}
+        valueText={playbackPositionValueText(
+          displayPosMs,
+          sliderDurationMs,
+          spokenChapterTitle ?? undefined
+        )}
+        disabled={!sliderHasDuration}
         onIncrement={() => seekByA11yStep(SEEK_A11Y_STEP_MS)}
         onDecrement={() => seekByA11yStep(-SEEK_A11Y_STEP_MS)}
       >
-        <Slider
-          style={styles.edgeSlider}
-          disabled={!hasDuration}
-          minimumValue={0}
-          maximumValue={hasDuration ? knownDurationMs : 1}
-          value={hasDuration ? Math.min(displayPosMs, knownDurationMs) : 0}
-          minimumTrackTintColor={playerAccent}
-          maximumTrackTintColor={DC.scrubberTrack}
-          thumbTintColor={playerAccent}
-          onSlidingStart={(val) => {
-            if (!hasDuration) return;
-            scrubEpisodeIdRef.current = episodeId;
-            setIsScrubbing(true);
-            setScrubValueMs(val);
-            onScrubStart();
-          }}
-          onValueChange={(val) => {
-            if (hasDuration && scrubEpisodeIdRef.current === episodeId) {
+        <View style={styles.scrubberTrackBox} onLayout={handleSliderLayout}>
+          {/* Android's stock Material SeekBar applies `disabledAlpha` (26-30%) to its unplayed
+              background drawable before `SRC_IN` tinting, washing out `#8B8B91` to `1.29:1`.
+              A static 2 dp underlay of identical `palette.scrubberTrack` composites `0.26*C + 0.74*C = C`
+              for exact WCAG AA unplayed contrast while leaving the native played track untouched. */}
+          {Platform.OS === 'android' ? (
+            <View
+              pointerEvents="none"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+              style={[
+                styles.androidUnplayedTrack,
+                {
+                  backgroundColor: palette.scrubberTrack,
+                  opacity: sliderHasDuration ? 1 : 0.4,
+                },
+              ]}
+            />
+          ) : null}
+          <Slider
+            key={`slider:${episodeId}:${sliderSyncSeq}`}
+            style={styles.edgeSlider}
+            disabled={!sliderHasDuration}
+            minimumValue={0}
+            maximumValue={sliderHasDuration ? sliderDurationMs : 1}
+            step={sliderStep}
+            value={sliderValueMs}
+            minimumTrackTintColor={palette.accent}
+            maximumTrackTintColor={palette.scrubberTrack}
+            thumbTintColor={palette.accent}
+            onSlidingStart={(val) => {
+              if (!hasDuration) return;
+              scrubEpisodeIdRef.current = episodeId;
+              const startVal = Math.max(0, Math.min(livePosMs, knownDurationMs));
+              scrubStartValueRef.current = startVal;
+              setScrubStartValueMs(startVal);
+              setIsScrubbing(true);
+              setScrubDurationMs(knownDurationMs);
+              setScrubStepMs(liveSliderStep);
               setScrubValueMs(val);
-            }
-          }}
-          onSlidingComplete={(val) => {
-            const startedForId = scrubEpisodeIdRef.current;
-            scrubEpisodeIdRef.current = null;
-            setIsScrubbing(false);
-            onScrubEnd();
-            if (!hasDuration || startedForId !== episodeId) return;
-            seekToMs(Math.round(val)).catch(() => {});
-          }}
-        />
+              setScrubChapterIdx(
+                chapters.length > 0 ? chapterIndexAtPosition(chapters, val) : -1
+              );
+              onScrubStart();
+            }}
+            onValueChange={(val) => {
+              if (sliderHasDuration && scrubEpisodeIdRef.current === episodeId) {
+                setScrubValueMs(val);
+                if (chapters.length > 0) {
+                  setScrubChapterIdx((prev) => {
+                    const next = chapterIndexAtPosition(chapters, val, prev);
+                    return next === prev ? prev : next;
+                  });
+                }
+              }
+            }}
+            onSlidingComplete={(val) => {
+              const startedForId = scrubEpisodeIdRef.current;
+              if (startedForId !== episodeId) return;
+              scrubEpisodeIdRef.current = null;
+              const dragStartMs = scrubStartValueRef.current;
+              if (hasDuration) {
+                const targetMs = Math.max(0, Math.min(Math.round(val), knownDurationMs));
+                seekToMs(targetMs).catch(() => {});
+              }
+              const postSeekPosMs = usePineStore.getState().playback.positionMs;
+              if (
+                needsScrubReleaseResync(dragStartMs, val, postSeekPosMs, knownDurationMs)
+              ) {
+                setSliderSyncSeq((seq) => seq + 1);
+              }
+              setIsScrubbing(false);
+              setScrubDurationMs(0);
+              setScrubStartValueMs(0);
+              setScrubStepMs(0);
+              setScrubChapterIdx(-1);
+              onScrubEnd();
+            }}
+          />
+          {markers.length > 0 ? (
+            <ChapterScrubberMarks
+              key={`marks:${episodeId}`}
+              markers={markers}
+              trackHeight={SCRUBBER_TRACK_HEIGHT}
+              cutoutColor={palette.chapterMarkCutout}
+              lineColor={palette.chapterMarkLine}
+              hiddenStartIdx={hiddenRange.startIdx}
+              hiddenEndIdx={hiddenRange.endIdx}
+            />
+          ) : null}
+        </View>
       </AdjustableControl>
       <View style={styles.timeRow}>
-        <Text style={styles.timeText}>{formatTimeMs(displayPosMs)}</Text>
+        <Text style={[styles.timeText, { color: palette.text }]} numberOfLines={1}>
+          {formatTimeMs(displayPosMs)}
+        </Text>
         {isBuffering ? (
-          <Text style={[styles.centerStatusText, { color: playerAccent }]}>
+          <Text
+            style={[styles.centerStatusText, { color: palette.accent }]}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+          >
             Buffering…
           </Text>
         ) : smartSpeedEnabled && smartSpeedTrimming ? (
           <View style={styles.trimPulseBadge}>
-            <Ionicons name="flash" size={11} color={playerAccent} />
-            <Text style={[styles.centerStatusText, { color: playerAccent }]}>
+            <Ionicons name="flash" size={11} color={palette.accent} />
+            <Text
+              style={[styles.centerStatusText, { color: palette.accent }]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
               Trimming silence
             </Text>
           </View>
         ) : null}
-        <Text style={styles.timeText}>
-          {hasDuration
+        <Text style={[styles.timeText, { color: palette.text }]} numberOfLines={1}>
+          {sliderHasDuration
             ? showRemainingTime
               ? `-${formatTimeMs(remainingMs)}`
-              : formatTimeMs(knownDurationMs)
+              : formatTimeMs(sliderDurationMs)
             : '--:--'}
         </Text>
       </View>
@@ -631,11 +912,11 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
  */
 const SleepTimerUtilityButton = React.memo(function SleepTimerUtilityButton({
   sleepTimerType,
-  playerAccent,
+  palette,
   onPress,
 }: {
   sleepTimerType: SleepTimerMode['type'];
-  playerAccent: string;
+  palette: PlayerPalette;
   onPress: () => void;
 }) {
   const sleepBadgeLabel = usePineStore((s) =>
@@ -660,10 +941,10 @@ const SleepTimerUtilityButton = React.memo(function SleepTimerUtilityButton({
         <Ionicons
           name={active ? 'timer' : 'timer-outline'}
           size={23}
-          color={active ? playerAccent : DC.textMuted}
+          color={active ? palette.accent : palette.textMuted}
         />
         {sleepBadgeLabel ? (
-          <Text style={[styles.sleepInlineLabel, { color: playerAccent }]}>
+          <Text style={[styles.sleepInlineLabel, { color: palette.accent }]}>
             {sleepBadgeLabel}
           </Text>
         ) : null}
@@ -1386,6 +1667,7 @@ export default function PlayerScreen() {
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
   const insets = useSafeAreaInsets();
+  const navigation = useNavigation();
   const verticalBarEdge = useVerticalBarEdgeIOS();
   const topSafePad = fullScreenTopPadding(
     insets.top,
@@ -1393,9 +1675,23 @@ export default function PlayerScreen() {
     Platform.OS === 'ios'
   );
   const theme = usePineTheme(settings.theme);
-  const darkPlayerAccent = getAccentTintOption(settings.accentTint).dark;
-  const playerAccent = darkPlayerAccent.accent;
-  const playerAccentText = darkPlayerAccent.accentText;
+  const palette = resolvePlayerPalette(theme);
+  const themeStyles = useMemo(() => createPlayerThemeStyles(palette), [palette]);
+  const sheetTheme = useMemo(
+    () =>
+      palette.accent === theme.colors.accent &&
+      palette.sheetScrubberTrack === theme.colors.scrubberTrack
+        ? theme
+        : {
+            ...theme,
+            colors: {
+              ...theme.colors,
+              accent: palette.accent,
+              scrubberTrack: palette.sheetScrubberTrack,
+            },
+          },
+    [palette.accent, palette.sheetScrubberTrack, theme]
+  );
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
   const episodesById = useMemo(
@@ -1432,6 +1728,17 @@ export default function PlayerScreen() {
   }>({ episodeId: null, tab: null, frozenDefault: null });
   const tabFactsRef = useRef<PlayerTabFacts>({ hasVideo: false, hasNotes: false, hasChapters: false });
   const [artworkViewerVisible, setArtworkViewerVisible] = useState(false);
+
+  // On iOS, ArtworkViewerModal is a transparent UIModalPresentationOverFullScreen modal whose
+  // status bar style is still owned by this fullScreenModal's RNSScreen view controller. Flip
+  // the iOS screen option to 'light' over the black backdrop (never on Android, where setting
+  // react-native-screens statusBarStyle latches process-wide appearance overrides).
+  useEffect(() => {
+    if (Platform.OS !== 'ios') return;
+    navigation.setOptions({
+      statusBarStyle: artworkViewerVisible ? 'light' : palette.statusBarStyle,
+    });
+  }, [navigation, artworkViewerVisible, palette.statusBarStyle]);
   // The notice before a first YouTube video belongs to the episode that asked for it.
   const [youtubeNoticeVisible, setYoutubeNoticeVisible] = useState(false);
   const [termsSheetVisible, setTermsSheetVisible] = useState(false);
@@ -1455,6 +1762,7 @@ export default function PlayerScreen() {
   );
   const [lastEpisodeId, setLastEpisodeId] = useState(episodeId);
   const [isScrubbingUi, setIsScrubbingUi] = useState(false);
+  const [scrubChapterChannel] = useState(createScrubChapterChannel);
   const isScrubbingRef = useRef(false);
   const [tapSeekState, setTapSeekState] = useState<TapSeekState | null>(null);
   const tapSeekStateRef = useRef<TapSeekState | null>(null);
@@ -1943,6 +2251,7 @@ export default function PlayerScreen() {
   );
   const activeChapter =
     activeChapterIdx >= 0 ? sortedChapters[activeChapterIdx] : undefined;
+  const activeChapterTitle = chapterTitleAtIndex(sortedChapters, activeChapterIdx);
   // Primitive boolean selector: only changes when playback crosses the chapter's own end.
   const livePastChapterEnd = usePineStore((s) => isPastChapterEnd(activeChapter, s.playback.positionMs));
   const pastChapterEnd =
@@ -1967,7 +2276,7 @@ export default function PlayerScreen() {
   const videoLabels = (
     <>
       {activeChapter && !noticeShown ? (
-        <Text numberOfLines={1} style={styles.videoChapterLabel}>
+        <Text numberOfLines={1} style={[styles.videoChapterLabel, themeStyles.text]}>
           Chapter {activeChapterIdx + 1}: {activeChapter.title}
         </Text>
       ) : null}
@@ -1976,7 +2285,7 @@ export default function PlayerScreen() {
           accessibilityRole="link"
           accessibilityLabel={YOUTUBE_TERMS_INFO_LABEL}
           onPress={showYoutubeTerms}
-          style={[styles.videoTermsLink, { color: playerAccent }]}
+          style={[styles.videoTermsLink, themeStyles.accentText]}
         >
           {YOUTUBE_TERMS_INFO_LABEL}
         </Text>
@@ -2239,7 +2548,7 @@ export default function PlayerScreen() {
     <NotesCreditsModal
       key="notes-credits-sheet"
       visible={notesCreditsVisible}
-      theme={theme}
+      theme={sheetTheme}
       onClose={closeNotesCredits}
       onTopupCompleted={handleNotesTopupCompleted}
       onDismissed={handleNotesCreditsDismissed}
@@ -2249,18 +2558,16 @@ export default function PlayerScreen() {
   if (!episode) {
     return (
       <SafeAreaView
-        style={[styles.safe, { backgroundColor: DC.bg }]}
+        style={[styles.safe, themeStyles.bg]}
         edges={PLAYER_SAFE_AREA_EDGES}
       >
-        <StatusBar style="light" />
+        <StatusBar style={palette.statusBarStyle} />
         <View
           style={[
             styles.topSkipBar,
-            {
-              paddingTop: topSafePad,
-              backgroundColor: DC.chromeBg,
-              borderBottomColor: DC.divider,
-            },
+            themeStyles.headerBg,
+            themeStyles.dividerBottom,
+            { paddingTop: topSafePad },
           ]}
         >
           <TouchableOpacity
@@ -2269,14 +2576,14 @@ export default function PlayerScreen() {
             style={styles.backChevronBtn}
             accessibilityLabel="Close Player"
           >
-            <Ionicons name="chevron-back" size={26} color={DC.text} />
+            <Ionicons name="chevron-back" size={26} color={palette.text} />
           </TouchableOpacity>
-          <Text style={[styles.emptyTitle, { color: DC.text }]}>Now Playing</Text>
+          <Text style={[styles.emptyTitle, themeStyles.text]}>Now Playing</Text>
           <View style={{ width: 44 }} />
         </View>
         <View style={styles.emptyCenter}>
-          <Ionicons name="radio-outline" size={44} color={DC.textSubtle} />
-          <Text style={{ color: DC.textMuted, marginTop: 12, fontSize: 15 }}>
+          <Ionicons name="radio-outline" size={44} color={palette.textSubtle} />
+          <Text style={[themeStyles.textMuted, { marginTop: 12, fontSize: 15 }]}>
             No episode currently loaded.
           </Text>
         </View>
@@ -2321,17 +2628,18 @@ export default function PlayerScreen() {
 
   return (
     <SafeAreaView
-      style={[styles.safe, { backgroundColor: DC.chromeBg }]}
+      style={[styles.safe, themeStyles.chromeBg]}
       edges={PLAYER_SAFE_AREA_EDGES}
     >
-      <StatusBar style="light" />
+      <StatusBar style={palette.statusBarStyle} />
 
       {/* 1. Header: Close beside the titles (no separate top bar), optional Episode Actions and
           the artwork on the right. It starts under the status bar, so the notes get the room. */}
       <View
         style={[
           styles.metaHeader,
-          { backgroundColor: DC.headerBg, paddingTop: topSafePad + META_HEADER_TOP_GAP },
+          themeStyles.headerBg,
+          { paddingTop: topSafePad + META_HEADER_TOP_GAP },
         ]}
       >
         <TouchableOpacity
@@ -2341,7 +2649,7 @@ export default function PlayerScreen() {
           style={styles.metaBackBtn}
           accessibilityLabel="Close Player"
         >
-          <Ionicons name="chevron-back" size={28} color={DC.text} />
+          <Ionicons name="chevron-back" size={28} color={palette.text} />
         </TouchableOpacity>
 
         <TouchableOpacity
@@ -2355,10 +2663,10 @@ export default function PlayerScreen() {
           }}
           style={styles.metaTextCol}
         >
-          <Text numberOfLines={1} style={styles.metaPodcastTitle}>
+          <Text numberOfLines={1} style={[styles.metaPodcastTitle, themeStyles.textMuted]}>
             {showTitle}
           </Text>
-          <Text numberOfLines={2} style={styles.metaEpisodeTitle}>
+          <Text numberOfLines={2} style={[styles.metaEpisodeTitle, themeStyles.text]}>
             {episode.title}
           </Text>
         </TouchableOpacity>
@@ -2374,7 +2682,7 @@ export default function PlayerScreen() {
             style={styles.metaActionBtn}
             accessibilityLabel="Episode Actions"
           >
-            <EpisodeActionsCircleIcon size={21} color={DC.text} />
+            <EpisodeActionsCircleIcon size={21} color={palette.text} />
           </TouchableOpacity>
         ) : null}
 
@@ -2402,17 +2710,17 @@ export default function PlayerScreen() {
       </View>
 
       {/* 3. Downcast Sub-strip: playlist position on left, timestamp on right */}
-      <View style={[styles.contextStrip, { backgroundColor: DC.stripBg, borderBottomColor: DC.divider }]}>
-        <Text numberOfLines={1} style={styles.contextStripText}>
+      <View style={[styles.contextStrip, themeStyles.stripBg]}>
+        <Text numberOfLines={1} style={[styles.contextStripText, themeStyles.textMuted]}>
           {contextLabel}
         </Text>
-        <Text numberOfLines={1} style={styles.contextStripDate}>
+        <Text numberOfLines={1} style={[styles.contextStripDate, themeStyles.textMuted]}>
           {dateLabel}
         </Text>
       </View>
 
       {/* 4. Subtle Compact View Pills (Notes | Video, only with a known video | Chapters | Queue | Marks) */}
-      <View style={[styles.pillBar, { backgroundColor: DC.stripBg, borderBottomColor: DC.divider }]}>
+      <View style={[styles.pillBar, themeStyles.stripBg]}>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -2435,16 +2743,13 @@ export default function PlayerScreen() {
                 accessibilityRole="tab"
                 accessibilityLabel={`${tab.label} tab`}
                 accessibilityState={{ selected: active }}
-                style={[
-                  styles.pillBtn,
-                  active && { backgroundColor: DC.bannerBg, borderColor: playerAccent },
-                ]}
+                style={[styles.pillBtn, active && themeStyles.activeTabPill]}
               >
                 <Text
                   numberOfLines={1}
                   style={[
                     styles.pillText,
-                    { color: active ? DC.text : DC.textMuted },
+                    active ? themeStyles.text : themeStyles.textMuted,
                   ]}
                 >
                   {tab.label}
@@ -2457,7 +2762,7 @@ export default function PlayerScreen() {
 
       {/* 5. Main Stage: Scrollable Show Notes by default (+ universal center HUD overlay!) */}
       <View
-        style={[styles.stageArea, { backgroundColor: DC.notesBg }]}
+        style={[styles.stageArea, themeStyles.notesBg]}
         onLayout={(e) => {
           const { width: w, height: h } = e.nativeEvent.layout;
           if (w > 0) stageWidthRef.current = w;
@@ -2480,10 +2785,10 @@ export default function PlayerScreen() {
                     watchKnownVideo().catch(() => {});
                   }}
                   disabled={switchingVariant || videoOpening}
-                  style={[styles.switchVideoBanner, { backgroundColor: DC.bannerBg }]}
+                  style={[styles.switchVideoBanner, themeStyles.bannerSurface]}
                 >
-                  <Ionicons name="videocam-outline" size={14} color={playerAccent} />
-                  <Text style={styles.activeChapterText}>
+                  <Ionicons name="videocam-outline" size={14} color={palette.accentOnBanner} />
+                  <Text style={[styles.activeChapterText, themeStyles.text]}>
                     {switchingVariant || videoOpening ? 'Switching to Video…' : 'Watch Video'}
                   </Text>
                 </TouchableOpacity>
@@ -2496,17 +2801,14 @@ export default function PlayerScreen() {
                     markInteractivePress();
                     setViewTab('chapters');
                   }}
-                  style={[
-                    styles.activeChapterBanner,
-                    { backgroundColor: DC.bannerBg, borderColor: DC.divider },
-                  ]}
+                  style={[styles.activeChapterBanner, themeStyles.bannerCard]}
                 >
                   <Ionicons
                     name={isPlaying ? 'volume-high' : 'list'}
                     size={14}
-                    color={playerAccent}
+                    color={palette.accentOnBanner}
                   />
-                  <Text numberOfLines={1} style={styles.activeChapterText}>
+                  <Text numberOfLines={1} style={[styles.activeChapterText, themeStyles.text]}>
                     Ch {activeChapterIdx + 1}/{sortedChapters.length}: {activeChapter.title}
                   </Text>
                 </TouchableOpacity>
@@ -2514,7 +2816,7 @@ export default function PlayerScreen() {
 
               {parsedShowNotes.blocks.length === 0 ? (
                 <View style={styles.emptyNotesWrap}>
-                  <Text style={styles.emptyNotesText}>
+                  <Text style={[styles.emptyNotesText, themeStyles.textMuted]}>
                     No show notes available for this episode.
                   </Text>
                 </View>
@@ -2522,7 +2824,7 @@ export default function PlayerScreen() {
                 <PlayerShowNotesContent
                   notes={parsedShowNotes}
                   timestamps={showNoteTimestampsList}
-                  playerAccent={playerAccent}
+                  palette={palette}
                   tapSeekTargetMs={tapSeekTargetMs}
                   onOpenUrl={handleShowNotesOpenUrl}
                   onTimestampPress={handleShowNotesTimestampPress}
@@ -2536,6 +2838,7 @@ export default function PlayerScreen() {
           <View style={styles.videoContainer}>
             {videoStage === 'feed_video' ? (
               <VideoPodcastStage
+                palette={palette}
                 canSwitchToAudio={hasOppositeVariant && !switchingVariant}
                 onSwitchToAudio={handleSwitchMediaVariant}
               />
@@ -2545,7 +2848,10 @@ export default function PlayerScreen() {
                 videoId={inlineVideoId}
                 startSec={watchVideo.inline.startVideoSec}
                 notice={hudSpot === 'below_video' ? hudMessage : null}
+                episodeId={episode.id}
+                scrubChapterChannel={scrubChapterChannel}
                 frame={videoFrame}
+                palette={palette}
               />
             ) : (
               // Scrolls when the stage is short or the text is large: the poster, every notice
@@ -2553,7 +2859,7 @@ export default function PlayerScreen() {
               <ScrollView style={styles.posterScroll} contentContainerStyle={styles.posterScrollContent}>
                 {noticeShown ? (
                   <YoutubeNoticeCard
-                    accent={playerAccent}
+                    palette={palette}
                     frame={posterFrame}
                     onClose={() => setYoutubeNoticeVisible(false)}
                     onWatchOutside={() => {
@@ -2574,7 +2880,7 @@ export default function PlayerScreen() {
                     title={podcast?.title ?? episode.title}
                     theme={theme}
                     isImportedMedia={podcast?.isImportedMedia}
-                    accent={playerAccent}
+                    accent={palette.videoPosterAccent}
                     sourceLabel={knownVideoKind ? videoSourceLabel(knownVideoKind) : null}
                     busy={switchingVariant || videoOpening}
                     frame={posterFrame}
@@ -2645,8 +2951,8 @@ export default function PlayerScreen() {
             }}
             ListEmptyComponent={
               <View style={styles.emptyCenter}>
-                <Ionicons name="list-outline" size={32} color={DC.textSubtle} />
-                <Text style={{ color: DC.textMuted, marginTop: 8 }}>
+                <Ionicons name="list-outline" size={32} color={palette.textSubtle} />
+                <Text style={[themeStyles.textMuted, { marginTop: 8 }]}>
                   No chapters found for this episode.
                 </Text>
               </View>
@@ -2663,11 +2969,11 @@ export default function PlayerScreen() {
                   }}
                   style={[
                     styles.listItemRow,
+                    themeStyles.dividerBottom,
+                    isActive && themeStyles.bannerSurface,
                     {
-                      backgroundColor: isActive ? DC.bannerBg : 'transparent',
-                      borderBottomColor: DC.divider,
                       borderLeftWidth: 3,
-                      borderLeftColor: isActive ? playerAccent : 'transparent',
+                      borderLeftColor: isActive ? palette.accentOnBanner : 'transparent',
                       paddingLeft: 13,
                     },
                   ]}
@@ -2680,7 +2986,7 @@ export default function PlayerScreen() {
                       <Ionicons
                         name={isPlaying ? 'volume-high' : 'play'}
                         size={15}
-                        color={playerAccent}
+                        color={palette.accentOnBanner}
                       />
                     ) : (
                       <Text
@@ -2688,7 +2994,7 @@ export default function PlayerScreen() {
                           fontSize: 12,
                           fontWeight: '600',
                           fontVariant: ['tabular-nums'],
-                          color: DC.textSubtle,
+                          color: palette.textSubtle,
                         }}
                       >
                         {idx + 1}
@@ -2701,7 +3007,7 @@ export default function PlayerScreen() {
                       style={{
                         fontSize: 14.5,
                         fontWeight: isActive ? '700' : '500',
-                        color: DC.text,
+                        color: palette.text,
                       }}
                     >
                       {ch.title}
@@ -2716,7 +3022,11 @@ export default function PlayerScreen() {
                       >
                         <Text
                           numberOfLines={1}
-                          style={{ fontSize: 12, color: playerAccent, marginTop: 2 }}
+                          style={{
+                            fontSize: 12,
+                            color: isActive ? palette.accentOnBanner : palette.accent,
+                            marginTop: 2,
+                          }}
                         >
                           {ch.href}
                         </Text>
@@ -2728,7 +3038,7 @@ export default function PlayerScreen() {
                       fontSize: 12.5,
                       fontWeight: isActive ? '700' : '600',
                       fontVariant: ['tabular-nums'],
-                      color: isActive ? playerAccent : DC.textMuted,
+                      color: isActive ? palette.accentOnBanner : palette.textMuted,
                     }}
                   >
                     {formatTimeMs(ch.startMs)}
@@ -2751,7 +3061,7 @@ export default function PlayerScreen() {
             removeClippedSubviews={Platform.OS === 'android'}
             ListEmptyComponent={
               <View style={styles.emptyCenter}>
-                <Text style={{ color: DC.textMuted }}>Queue is empty.</Text>
+                <Text style={themeStyles.textMuted}>Queue is empty.</Text>
               </View>
             }
             renderItem={({ item: qId }) => {
@@ -2778,11 +3088,11 @@ export default function PlayerScreen() {
                   }}
                   style={[
                     styles.listItemRow,
+                    themeStyles.dividerBottom,
+                    isCur && themeStyles.bannerSurface,
                     {
-                      backgroundColor: isCur ? DC.bannerBg : 'transparent',
-                      borderBottomColor: DC.divider,
                       borderLeftWidth: 3,
-                      borderLeftColor: isCur ? playerAccent : 'transparent',
+                      borderLeftColor: isCur ? palette.accentOnBanner : 'transparent',
                       paddingLeft: 13,
                     },
                   ]}
@@ -2809,14 +3119,14 @@ export default function PlayerScreen() {
                       style={{
                         fontSize: 14,
                         fontWeight: isCur ? '700' : '500',
-                        color: DC.text,
+                        color: palette.text,
                       }}
                     >
                       {qEp.title}
                     </Text>
                     <Text
                       numberOfLines={1}
-                      style={{ fontSize: 12, color: DC.textMuted, marginTop: 1 }}
+                      style={{ fontSize: 12, color: palette.textMuted, marginTop: 1 }}
                     >
                       {qPod?.title}
                       {qEp.durationMs > 0
@@ -2834,11 +3144,11 @@ export default function PlayerScreen() {
                       <Ionicons
                         name="close-circle-outline"
                         size={20}
-                        color={DC.textSubtle}
+                        color={palette.textSubtle}
                       />
                     </TouchableOpacity>
                   ) : (
-                    <Ionicons name="volume-high" size={18} color={playerAccent} />
+                    <Ionicons name="volume-high" size={18} color={palette.accentOnBanner} />
                   )}
                 </TouchableOpacity>
               );
@@ -2859,7 +3169,7 @@ export default function PlayerScreen() {
               <View>
                 <AddBookmarkHeaderButton
                   episodeId={episode.id}
-                  playerAccent={playerAccent}
+                  palette={palette}
                   addBookmark={addBookmark}
                   showHud={showHud}
                 />
@@ -2872,25 +3182,21 @@ export default function PlayerScreen() {
                     disabled={capturingNote}
                     style={[
                       styles.bookmarksNoteBanner,
-                      {
-                        backgroundColor: DC.bannerBg,
-                        borderBottomColor: DC.divider,
-                      },
+                      themeStyles.bannerSurface,
+                      themeStyles.dividerBottom,
                     ]}
                   >
                     <Ionicons
                       name="document-text-outline"
                       size={16}
-                      color={playerAccent}
+                      color={palette.accentOnBanner}
                     />
                     <Text
                       numberOfLines={1}
-                      style={{
-                        color: DC.text,
-                        fontWeight: '600',
-                        fontSize: 13,
-                        flex: 1,
-                      }}
+                      style={[
+                        themeStyles.text,
+                        { fontWeight: '600', fontSize: 13, flex: 1 },
+                      ]}
                     >
                       {existingEpisodeNote?.status === 'ready'
                         ? 'View Bookmarks in Notes & Transcripts →'
@@ -2902,8 +3208,8 @@ export default function PlayerScreen() {
             }
             ListEmptyComponent={
               <View style={styles.emptyCenter}>
-                <Ionicons name="bookmark-outline" size={30} color={DC.textSubtle} />
-                <Text style={{ color: DC.textMuted, marginTop: 8 }}>
+                <Ionicons name="bookmark-outline" size={30} color={palette.textSubtle} />
+                <Text style={[themeStyles.textMuted, { marginTop: 8 }]}>
                   No bookmarks saved for this episode yet.
                 </Text>
               </View>
@@ -2916,7 +3222,7 @@ export default function PlayerScreen() {
                   seekToMs(bm.positionMs).catch(() => {});
                   showHud(`Jumped to ${formatTimeMs(bm.positionMs)}`);
                 }}
-                style={[styles.listItemRow, { borderBottomColor: DC.divider }]}
+                style={[styles.listItemRow, themeStyles.dividerBottom]}
                 accessibilityRole="button"
                 accessibilityHint="Jumps to this bookmark"
                 accessibilityActions={BOOKMARK_ROW_A11Y_ACTIONS}
@@ -2928,14 +3234,14 @@ export default function PlayerScreen() {
                   style={{
                     fontSize: 13,
                     fontWeight: '700',
-                    color: playerAccent,
+                    color: palette.accent,
                     fontVariant: ['tabular-nums'],
                     width: 64,
                   }}
                 >
                   {formatTimeMs(bm.positionMs)}
                 </Text>
-                <Text numberOfLines={2} style={{ flex: 1, fontSize: 14, color: DC.text }}>
+                <Text numberOfLines={2} style={{ flex: 1, fontSize: 14, color: palette.text }}>
                   {bm.note}
                 </Text>
                 <TouchableOpacity
@@ -2944,14 +3250,14 @@ export default function PlayerScreen() {
                   accessibilityRole="button"
                   accessibilityLabel={`Delete bookmark at ${formatTimeMs(bm.positionMs)}`}
                 >
-                  <Ionicons name="trash-outline" size={18} color={DC.textSubtle} />
+                  <Ionicons name="trash-outline" size={18} color={palette.textSubtle} />
                 </TouchableOpacity>
               </TouchableOpacity>
             )}
           />
         ) : null}
 
-        {/* Smart Skip Floating Controls: Manual "Skip Ad" button OR Auto "Skipped Ad · Undo" pill.
+        {/* Smart Skip Floating Controls: Manual "Skip Ad" button.
             None while YouTube plays inline: the podcast is paused, and nothing may cover the video. */}
         {hudSpot === 'below_video' ? null : effectiveRules.smartSkipMode === 'manual' &&
         activeAdSegment &&
@@ -2959,8 +3265,7 @@ export default function PlayerScreen() {
           <SmartSkipAdOverlay
             kind="manual"
             segment={activeAdSegment}
-            playerAccent={playerAccent}
-            playerAccentText={playerAccentText}
+            palette={palette}
             onSkip={handleSkipActiveAd}
           />
         ) : effectiveRules.smartSkipMode !== 'off' &&
@@ -2969,48 +3274,69 @@ export default function PlayerScreen() {
           <SmartSkipAdOverlay
             kind="possible"
             segment={activePossibleAdSegment}
-            playerAccent={playerAccent}
-            playerAccentText={playerAccentText}
+            palette={palette}
             onSkip={handleSkipActivePossibleAd}
           />
-        ) : lastSmartSkipNotice ? (
-          <View pointerEvents="box-none" style={styles.smartSkipFloatingWrap}>
-            <View style={styles.smartSkipUndoPill}>
-              <Ionicons name="play-skip-forward" size={14} color={playerAccent} />
-              <Text numberOfLines={1} style={styles.smartSkipUndoLabel}>
-                {lastSmartSkipNotice.sponsor
-                  ? `Skipped ${lastSmartSkipNotice.sponsor} Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`
-                  : `Skipped Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`}
-              </Text>
-              <TouchableOpacity
-                onPress={() => {
-                  clearTapSeekCombo();
-                  haptic();
-                  undoLastSmartSkip().catch(() => {});
-                }}
-                hitSlop={8}
-                style={styles.smartSkipUndoBtn}
-                accessibilityRole="button"
-                accessibilityLabel="Undo skipped ad"
-              >
-                <Text style={[styles.smartSkipUndoBtnText, { color: playerAccent }]}>
-                  Undo
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
         ) : null}
+
+        {/* Bottom-of-stage floating stack: keeps ScrubChapterOverlay cleanly above the Smart Skip
+            Undo pill and above `errorBar` / `VideoSyncNudgeBar` (which live below `stageArea`).
+            Hidden while YouTube plays inline (`hudSpot === 'below_video'`) so nothing covers it. */}
+        {hudSpot === 'below_video' ? null : (
+          <View pointerEvents="box-none" style={styles.stageBottomFloatingStack}>
+            <ScrubChapterOverlay
+              episodeId={episode.id}
+              channel={scrubChapterChannel}
+              palette={palette}
+            />
+            {lastSmartSkipNotice &&
+            !(
+              effectiveRules.smartSkipMode === 'manual' &&
+              activeAdSegment &&
+              !isScrubbingUi
+            ) &&
+            !(
+              effectiveRules.smartSkipMode !== 'off' &&
+              activePossibleAdSegment &&
+              !isScrubbingUi
+            ) ? (
+              <View style={[styles.smartSkipUndoPill, themeStyles.floatingPill]}>
+                <Ionicons name="play-skip-forward" size={14} color={palette.accent} />
+                <Text numberOfLines={1} style={[styles.smartSkipUndoLabel, themeStyles.text]}>
+                  {lastSmartSkipNotice.sponsor
+                    ? `Skipped ${lastSmartSkipNotice.sponsor} Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`
+                    : `Skipped Ad (${formatAdDurationShort(lastSmartSkipNotice.savedSec)})`}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    clearTapSeekCombo();
+                    haptic();
+                    undoLastSmartSkip().catch(() => {});
+                  }}
+                  hitSlop={8}
+                  style={[styles.smartSkipUndoBtn, themeStyles.smartSkipUndoBtnBg]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Undo skipped ad"
+                >
+                  <Text style={[styles.smartSkipUndoBtnText, themeStyles.accentOnBannerText]}>
+                    Undo
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
+          </View>
+        )}
 
         {/* YouTube-style Cumulative Escalating Tap-to-Seek Side Overlay */}
         {hudSpot === 'over_stage' ? (
-          <TapSeekOverlay state={activeTapSeekState} playerAccent={playerAccent} />
+          <TapSeekOverlay state={activeTapSeekState} palette={palette} />
         ) : null}
 
         {/* Center HUD toast over the stage; below the video while YouTube plays inline (hudPlacement). */}
         {hudMessage && hudSpot === 'over_stage' ? (
           <View pointerEvents="none" style={styles.hudCenterOverlay}>
-            <View style={styles.hudBox}>
-              <Text style={styles.hudBoxText}>{hudMessage}</Text>
+            <View style={[styles.hudBox, themeStyles.hudBox]}>
+              <Text style={[styles.hudBoxText, themeStyles.hudText]}>{hudMessage}</Text>
             </View>
           </View>
         ) : null}
@@ -3018,7 +3344,10 @@ export default function PlayerScreen() {
 
       {playbackError ? (
         <View style={[styles.errorBar, { backgroundColor: theme.colors.destructive }]}>
-          <Text numberOfLines={2} style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+          <Text
+            numberOfLines={2}
+            style={{ color: palette.destructiveText, fontSize: 12, fontWeight: '600' }}
+          >
             {playbackError}
           </Text>
         </View>
@@ -3027,7 +3356,7 @@ export default function PlayerScreen() {
       <VideoSyncNudgeBar
         visible={watchVideo.nudgeVisible}
         offsetSec={watchVideo.syncOffsetSec}
-        accentColor={playerAccent}
+        palette={palette}
         onNudge={watchVideo.nudgeOffset}
         onReopen={() => {
           watchVideo.reopenWithOffset().catch(() => {});
@@ -3036,18 +3365,21 @@ export default function PlayerScreen() {
       />
 
       {/* 6. Bottom Dock: Isolated Scrubber + Transport + Volume + Utilities */}
-      <View style={[styles.bottomDock, { backgroundColor: DC.chromeBg }]}>
+      <View style={[styles.bottomDock, themeStyles.bottomDockSurface]}>
         <PlayerScrubberDock
           episodeId={episode.id}
           episodeDurationMs={episode.durationMs}
+          chapters={sortedChapters}
+          activeChapterTitle={activeChapterTitle}
           playbackSpeed={playbackSpeed}
           isBuffering={isBuffering}
           smartSpeedEnabled={smartSpeed.value}
           showRemainingTime={settings.showRemainingTime}
-          playerAccent={playerAccent}
+          palette={palette}
           tapSeekTargetMs={tapSeekTargetMs}
           onScrubStart={handleScrubStart}
           onScrubEnd={handleScrubEnd}
+          onScrubChapterTitleChange={scrubChapterChannel.publish}
           onClearTapSeek={clearTapSeekCombo}
           seekToMs={seekToMs}
         />
@@ -3076,7 +3408,7 @@ export default function PlayerScreen() {
             <Ionicons
               name="repeat"
               size={25}
-              color={continuousPlayActive ? playerAccent : DC.textSubtle}
+              color={continuousPlayActive ? palette.accent : palette.textSubtle}
             />
           </TouchableOpacity>
 
@@ -3092,7 +3424,7 @@ export default function PlayerScreen() {
               style={styles.transportBtn}
               accessibilityLabel="Previous Chapter or Episode"
             >
-              <Ionicons name="play-skip-back" size={30} color={DC.text} />
+              <Ionicons name="play-skip-back" size={30} color={palette.text} />
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
@@ -3102,7 +3434,7 @@ export default function PlayerScreen() {
               style={styles.transportBtn}
               accessibilityLabel="Skip back 30 seconds"
             >
-              <Skip30Icon direction="back" size={34} color={DC.text} />
+              <Skip30Icon direction="back" size={34} color={palette.text} />
             </TouchableOpacity>
           )}
 
@@ -3122,12 +3454,12 @@ export default function PlayerScreen() {
             accessibilityLabel={shownPlaying ? 'Pause' : 'Play'}
           >
             {isBuffering && !inlinePlaying ? (
-              <ActivityIndicator size="large" color={DC.text} animating={spinnersActive} />
+              <ActivityIndicator size="large" color={palette.text} animating={spinnersActive} />
             ) : (
               <Ionicons
                 name={shownPlaying ? 'pause' : 'play'}
                 size={42}
-                color={DC.text}
+                color={palette.text}
                 style={!shownPlaying ? { marginLeft: 4 } : undefined}
               />
             )}
@@ -3145,7 +3477,7 @@ export default function PlayerScreen() {
               style={styles.transportBtn}
               accessibilityLabel="Next Chapter or Episode"
             >
-              <Ionicons name="play-skip-forward" size={30} color={DC.text} />
+              <Ionicons name="play-skip-forward" size={30} color={palette.text} />
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
@@ -3155,7 +3487,7 @@ export default function PlayerScreen() {
               style={styles.transportBtn}
               accessibilityLabel="Skip forward 30 seconds"
             >
-              <Skip30Icon direction="forward" size={34} color={DC.text} />
+              <Skip30Icon direction="forward" size={34} color={palette.text} />
             </TouchableOpacity>
           )}
 
@@ -3185,7 +3517,7 @@ export default function PlayerScreen() {
               style={styles.speedFractionBtn}
               accessibilityLabel={`Playback speed ${formatSpeedLabel(playbackSpeed)}. Tap for speed and Smart Speed controls, hold to cycle presets`}
             >
-              <Text style={[styles.speedFractionText, { color: playerAccent }]}>
+              <Text style={[styles.speedFractionText, themeStyles.accentText]}>
                 {formatSpeedFraction(playbackSpeed)}
               </Text>
             </TouchableOpacity>
@@ -3206,10 +3538,7 @@ export default function PlayerScreen() {
                 hitSlop={6}
                 style={[
                   styles.smartSpeedMiniBtn,
-                  smartSpeed.value && {
-                    backgroundColor: DC.bannerBg,
-                    borderColor: playerAccent,
-                  },
+                  smartSpeed.value ? themeStyles.smartSpeedBtnActive : themeStyles.smartSpeedBtn,
                 ]}
                 accessibilityLabel={
                   smartSpeed.value
@@ -3220,7 +3549,7 @@ export default function PlayerScreen() {
                 <Ionicons
                   name={smartSpeed.value ? 'flash' : 'flash-outline'}
                   size={13}
-                  color={smartSpeed.value ? playerAccent : DC.textSubtle}
+                  color={smartSpeed.value ? palette.accentOnBanner : palette.textSubtle}
                 />
               </TouchableOpacity>
             ) : null}
@@ -3229,13 +3558,13 @@ export default function PlayerScreen() {
 
         {/* Inline Hardware-Synced System Volume Slider (iOS MPVolumeView / Android AudioManager) */}
         <View style={styles.volumeRow}>
-          <Ionicons name="volume-low" size={16} color={DC.textSubtle} />
+          <Ionicons name="volume-low" size={16} color={palette.textSubtle} />
           {NativeSystemVolumeView ? (
             <NativeSystemVolumeView
               style={styles.volumeSlider}
-              minimumTrackTintColor={playerAccent}
-              maximumTrackTintColor={DC.scrubberTrack}
-              thumbTintColor="#FFFFFF"
+              minimumTrackTintColor={palette.accent}
+              maximumTrackTintColor={palette.scrubberTrack}
+              thumbTintColor={palette.volumeThumb}
             />
           ) : (
             <AdjustableControl
@@ -3245,50 +3574,63 @@ export default function PlayerScreen() {
               onDecrement={() => stepVolumeByA11y(-VOLUME_A11Y_STEP)}
               style={styles.volumeControl}
             >
-              {useAndroidHardwareVolume ? (
-                <Slider
-                  style={styles.volumeTrack}
-                  minimumValue={0}
-                  maximumValue={1}
-                  value={hardwareVolume}
-                  minimumTrackTintColor={playerAccent}
-                  maximumTrackTintColor={DC.scrubberTrack}
-                  thumbTintColor="#FFFFFF"
-                  onSlidingStart={() => {
-                    isDraggingVolumeRef.current = true;
-                  }}
-                  onValueChange={(val) => {
-                    setHardwareVolume(val);
-                    setSystemVolume(val);
-                  }}
-                  onSlidingComplete={(val) => {
-                    isDraggingVolumeRef.current = false;
-                    setHardwareVolume(val);
-                    setSystemVolume(val);
-                  }}
-                />
-              ) : (
-                <Slider
-                  style={styles.volumeTrack}
-                  minimumValue={0}
-                  maximumValue={1}
-                  value={volume}
-                  minimumTrackTintColor={playerAccent}
-                  maximumTrackTintColor={DC.scrubberTrack}
-                  thumbTintColor="#FFFFFF"
-                  onValueChange={(val) => setPlayerVolume(val)}
-                />
-              )}
+              <View style={styles.scrubberTrackBox}>
+                {Platform.OS === 'android' ? (
+                  <View
+                    pointerEvents="none"
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                    style={[
+                      styles.androidUnplayedTrack,
+                      { backgroundColor: palette.scrubberTrack },
+                    ]}
+                  />
+                ) : null}
+                {useAndroidHardwareVolume ? (
+                  <Slider
+                    style={styles.volumeTrack}
+                    minimumValue={0}
+                    maximumValue={1}
+                    value={hardwareVolume}
+                    minimumTrackTintColor={palette.accent}
+                    maximumTrackTintColor={palette.scrubberTrack}
+                    thumbTintColor={palette.volumeThumb}
+                    onSlidingStart={() => {
+                      isDraggingVolumeRef.current = true;
+                    }}
+                    onValueChange={(val) => {
+                      setHardwareVolume(val);
+                      setSystemVolume(val);
+                    }}
+                    onSlidingComplete={(val) => {
+                      isDraggingVolumeRef.current = false;
+                      setHardwareVolume(val);
+                      setSystemVolume(val);
+                    }}
+                  />
+                ) : (
+                  <Slider
+                    style={styles.volumeTrack}
+                    minimumValue={0}
+                    maximumValue={1}
+                    value={volume}
+                    minimumTrackTintColor={palette.accent}
+                    maximumTrackTintColor={palette.scrubberTrack}
+                    thumbTintColor={palette.volumeThumb}
+                    onValueChange={(val) => setPlayerVolume(val)}
+                  />
+                )}
+              </View>
             </AdjustableControl>
           )}
-          <Ionicons name="volume-high" size={18} color={DC.textSubtle} />
+          <Ionicons name="volume-high" size={18} color={palette.textSubtle} />
         </View>
 
         {/* Downcast Bottom Utility Icons: Sleep Timer | Bookmark | Pine Notes | Share/More | AirPlay */}
         <View style={styles.bottomUtilityRow}>
           <SleepTimerUtilityButton
             sleepTimerType={sleepTimer.type}
-            playerAccent={playerAccent}
+            palette={palette}
             onPress={openSleepSheet}
           />
 
@@ -3304,7 +3646,7 @@ export default function PlayerScreen() {
             style={styles.bottomUtilBtn}
             accessibilityLabel="Bookmark Timestamp"
           >
-            <Ionicons name="bookmark-outline" size={21} color={DC.textMuted} />
+            <Ionicons name="bookmark-outline" size={21} color={palette.textMuted} />
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -3320,7 +3662,7 @@ export default function PlayerScreen() {
             <Ionicons
               name="create-outline"
               size={22}
-              color={hasCurrentPersonalNote ? playerAccent : DC.textMuted}
+              color={hasCurrentPersonalNote ? palette.accent : palette.textMuted}
             />
           </TouchableOpacity>
 
@@ -3337,7 +3679,7 @@ export default function PlayerScreen() {
             {capturingNote ? (
               <ActivityIndicator
                 size="small"
-                color={playerAccent}
+                color={palette.accent}
                 animating={spinnersActive}
               />
             ) : (
@@ -3350,8 +3692,8 @@ export default function PlayerScreen() {
                 size={22}
                 color={
                   existingEpisodeNote?.status === 'ready'
-                    ? playerAccent
-                    : DC.textMuted
+                    ? palette.accent
+                    : palette.textMuted
                 }
               />
             )}
@@ -3364,7 +3706,7 @@ export default function PlayerScreen() {
             style={styles.bottomUtilBtn}
             accessibilityLabel="Share and Episode Options"
           >
-            <Ionicons name="share-outline" size={23} color={DC.textMuted} />
+            <Ionicons name="share-outline" size={23} color={palette.textMuted} />
           </TouchableOpacity>
 
           {effectiveValueBlock ? (
@@ -3378,9 +3720,9 @@ export default function PlayerScreen() {
               style={styles.bottomUtilBtn}
               accessibilityLabel="Zap Episode via Lightning"
             >
-              <View style={styles.zapIconBadge}>
-                <Ionicons name="flash" size={15} color="#F59E0B" />
-                <Text style={styles.zapPillLabel}>Zap</Text>
+              <View style={[styles.zapIconBadge, themeStyles.zapBadge]}>
+                <Ionicons name="flash" size={15} color={palette.zapColor} />
+                <Text style={[styles.zapPillLabel, themeStyles.zapLabel]}>Zap</Text>
               </View>
             </TouchableOpacity>
           ) : null}
@@ -3389,15 +3731,15 @@ export default function PlayerScreen() {
             {Platform.OS === 'ios' ? (
               NativeAirPlayView ? (
                 <NativeAirPlayView
-                  tint={DC.textMuted}
-                  activeTint={playerAccent}
+                  tint={palette.textMuted}
+                  activeTint={palette.accent}
                   prioritizeVideoDevices={isVideo}
                   style={{ width: 26, height: 26 }}
                 />
               ) : (
                 <VideoAirPlayButton
-                  tint={DC.textMuted}
-                  activeTint={playerAccent}
+                  tint={palette.textMuted}
+                  activeTint={palette.accent}
                   style={{ width: 26, height: 26 }}
                 />
               )
@@ -3413,7 +3755,7 @@ export default function PlayerScreen() {
                 hitSlop={8}
                 accessibilityLabel="Audio output"
               >
-                <Ionicons name="radio-outline" size={23} color={DC.textMuted} />
+                <Ionicons name="radio-outline" size={23} color={palette.textMuted} />
               </TouchableOpacity>
             )}
           </View>
@@ -3431,7 +3773,7 @@ export default function PlayerScreen() {
         effectiveSmartSkipMode={effectiveRules.smartSkipMode}
         saveSpeedPerPodcast={saveSpeedPerPodcast}
         setSaveSpeedPerPodcast={setSaveSpeedPerPodcast}
-        theme={theme}
+        theme={sheetTheme}
         insets={insets}
         onCommitSpeed={commitSpeed}
         onClose={closeSpeedSheet}
@@ -3448,7 +3790,7 @@ export default function PlayerScreen() {
         visible={sleepSheetVisible}
         sleepTimer={sleepTimer}
         hasChapters={episode.chapters.length > 0}
-        theme={theme}
+        theme={sheetTheme}
         extendSleepTimer={extendSleepTimer}
         setSleepTimer={setSleepTimer}
         showHud={showHud}
@@ -3568,14 +3910,14 @@ export default function PlayerScreen() {
           },
         ]}
         onClose={() => setMoreSheetVisible(false)}
-        theme={theme}
+        theme={sheetTheme}
       />
 
       <EpisodeActionSheet
         episodeId={episode.id}
         visible={episodeActionsVisible}
         onClose={() => setEpisodeActionsVisible(false)}
-        theme={theme}
+        theme={sheetTheme}
       />
 
       <ActionSheetModal
@@ -3590,7 +3932,7 @@ export default function PlayerScreen() {
           },
         }))}
         onClose={() => setTermsSheetVisible(false)}
-        theme={theme}
+        theme={sheetTheme}
       />
 
       <ArtworkViewerModal
@@ -3613,7 +3955,7 @@ export default function PlayerScreen() {
           episodeTitle={episode.title}
           episodeGuid={episode.guid}
           zapTarget="episode"
-          theme={theme}
+          theme={sheetTheme}
         />
       ) : null}
       {notesCreditsSheet}
@@ -3688,8 +4030,6 @@ const styles = StyleSheet.create({
     height: '72%',
     minHeight: 150,
     maxHeight: 260,
-    backgroundColor: 'rgba(16, 16, 20, 0.80)',
-    borderColor: 'rgba(255, 255, 255, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 14,
@@ -3709,7 +4049,6 @@ const styles = StyleSheet.create({
     borderLeftWidth: StyleSheet.hairlineWidth,
   },
   tapSeekPrimaryText: {
-    color: '#FFFFFF',
     fontSize: 22,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
@@ -3762,12 +4101,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   metaPodcastTitle: {
-    color: DC.textMuted,
     fontSize: 14,
     fontWeight: '400',
   },
   metaEpisodeTitle: {
-    color: DC.text,
     fontSize: 16,
     fontWeight: '600',
     marginTop: 2,
@@ -3782,13 +4119,11 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   contextStripText: {
-    color: DC.textMuted,
     fontSize: 12,
     flex: 1,
     marginRight: 10,
   },
   contextStripDate: {
-    color: DC.textMuted,
     fontSize: 12,
     fontVariant: ['tabular-nums'],
   },
@@ -3832,9 +4167,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 8,
-    backgroundColor: DC.bannerBg,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: DC.divider,
     marginBottom: 12,
   },
   switchVideoBanner: {
@@ -3844,7 +4177,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 8,
-    backgroundColor: DC.bannerBg,
     marginBottom: 10,
   },
   zapIconBadge: {
@@ -3855,17 +4187,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     height: 28,
     borderRadius: 14,
-    backgroundColor: 'rgba(245, 158, 11, 0.2)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(245, 158, 11, 0.5)',
   },
   zapPillLabel: {
-    color: '#F59E0B',
     fontSize: 12,
     fontWeight: '700',
   },
   activeChapterText: {
-    color: DC.text,
     fontSize: 12.5,
     fontWeight: '600',
     flex: 1,
@@ -3875,21 +4203,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   emptyNotesText: {
-    color: DC.textMuted,
     fontSize: 15,
   },
   notesBody: {
-    color: DC.text,
     fontSize: 17,
     lineHeight: 24,
     fontWeight: '400',
   },
   notesLink: {
-    color: DC.text,
     textDecorationLine: 'underline',
   },
   notesTimestamp: {
-    color: DC.text,
     fontWeight: '700',
   },
   videoContainer: {
@@ -3916,7 +4240,6 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   videoChapterLabel: {
-    color: DC.text,
     fontSize: 13,
     fontWeight: '600',
     textAlign: 'center',
@@ -3969,6 +4292,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     zIndex: 18,
   },
+  stageBottomFloatingStack: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 12,
+    alignItems: 'center',
+    gap: 8,
+    zIndex: 18,
+  },
   manualSkipAdBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3997,17 +4329,14 @@ const styles = StyleSheet.create({
     paddingRight: 8,
     paddingVertical: 8,
     borderRadius: 22,
-    backgroundColor: 'rgba(22, 24, 22, 0.94)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 255, 255, 0.16)',
     shadowColor: '#000',
-    shadowOpacity: 0.35,
+    shadowOpacity: 0.22,
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 4 },
     elevation: 5,
   },
   smartSkipUndoLabel: {
-    color: DC.text,
     fontSize: 13,
     fontWeight: '500',
     fontVariant: ['tabular-nums'],
@@ -4017,25 +4346,22 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 12,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
   },
   smartSkipUndoBtnText: {
     fontSize: 13,
     fontWeight: '600',
   },
   hudBox: {
-    backgroundColor: DC.hudBg,
     paddingHorizontal: 24,
     paddingVertical: 18,
     borderRadius: 14,
     maxWidth: '82%',
     shadowColor: '#000',
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.25,
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 4 },
   },
   hudBoxText: {
-    color: DC.hudText,
     fontSize: 17,
     fontWeight: '600',
     textAlign: 'center',
@@ -4050,9 +4376,39 @@ const styles = StyleSheet.create({
   bottomDock: {
     paddingTop: 2,
     paddingBottom: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    zIndex: 10,
   },
   scrubberWrap: {
+    position: 'relative',
     paddingHorizontal: 10,
+  },
+  scrubChapterPillWrap: {
+    maxWidth: '100%',
+    alignItems: 'center',
+  },
+  scrubChapterPill: {
+    maxWidth: '100%',
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    shadowColor: '#000',
+    shadowOpacity: 0.22,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 6,
+  },
+  scrubberTrackBox: {
+    position: 'relative',
+    justifyContent: 'center',
+  },
+  androidUnplayedTrack: {
+    position: 'absolute',
+    left: ANDROID_THUMB_TRAVEL_INSET,
+    right: ANDROID_THUMB_TRAVEL_INSET,
+    height: ANDROID_TRACK_HEIGHT,
+    borderRadius: ANDROID_TRACK_HEIGHT / 2,
   },
   edgeSlider: {
     width: '100%',
@@ -4062,23 +4418,31 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 6,
     paddingHorizontal: 4,
     marginTop: -4,
   },
   timeText: {
-    color: DC.text,
     fontSize: 12.5,
     fontWeight: '500',
     fontVariant: ['tabular-nums'],
+    flexShrink: 0,
+  },
+  scrubChapterText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    textAlign: 'center',
   },
   centerStatusText: {
     fontSize: 11.5,
     fontWeight: '600',
+    flexShrink: 1,
   },
   trimPulseBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
+    flexShrink: 1,
   },
   transportRow: {
     flexDirection: 'row',
@@ -4118,7 +4482,6 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   speedFractionText: {
-    color: DC.text,
     fontSize: 16.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
@@ -4128,7 +4491,6 @@ const styles = StyleSheet.create({
     height: 24,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: DC.divider,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -4165,7 +4527,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   sleepInlineLabel: {
-    color: DC.text,
     fontSize: 11.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],

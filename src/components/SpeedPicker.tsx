@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -10,6 +11,10 @@ import {
 import Slider from '@react-native-community/slider';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import {
+  ANDROID_THUMB_TRAVEL_INSET,
+  ANDROID_TRACK_HEIGHT,
+} from '../engine/playback/chapterMarkers';
 import {
   clampSpeed,
   formatSpeedLabel,
@@ -176,18 +181,31 @@ export function SpeedPicker({
         onIncrement={() => handleStep(1)}
         onDecrement={() => handleStep(-1)}
       >
-        <Slider
-          style={compact ? styles.sliderCompact : styles.slider}
-          minimumValue={limits.min}
-          maximumValue={limits.max}
-          step={SPEED_STEP}
-          value={displayed}
-          minimumTrackTintColor={theme.colors.accent}
-          maximumTrackTintColor={theme.colors.scrubberTrack}
-          thumbTintColor={theme.colors.accent}
-          onValueChange={(val) => setDraft(clampSpeed(val, media))}
-          onSlidingComplete={commit}
-        />
+        <View style={styles.sliderTrackBox}>
+          {Platform.OS === 'android' ? (
+            <View
+              pointerEvents="none"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+              style={[
+                styles.androidUnplayedTrack,
+                { backgroundColor: theme.colors.scrubberTrack },
+              ]}
+            />
+          ) : null}
+          <Slider
+            style={compact ? styles.sliderCompact : styles.slider}
+            minimumValue={limits.min}
+            maximumValue={limits.max}
+            step={SPEED_STEP}
+            value={displayed}
+            minimumTrackTintColor={theme.colors.accent}
+            maximumTrackTintColor={theme.colors.scrubberTrack}
+            thumbTintColor={theme.colors.accent}
+            onValueChange={(val) => setDraft(clampSpeed(val, media))}
+            onSlidingComplete={commit}
+          />
+        </View>
       </AdjustableControl>
 
       {/* One-tap presets */}
@@ -342,6 +360,17 @@ const styles = StyleSheet.create({
   rangeCaption: {
     fontSize: 12,
     marginTop: 1,
+  },
+  sliderTrackBox: {
+    position: 'relative',
+    justifyContent: 'center',
+  },
+  androidUnplayedTrack: {
+    position: 'absolute',
+    left: ANDROID_THUMB_TRAVEL_INSET,
+    right: ANDROID_THUMB_TRAVEL_INSET,
+    height: ANDROID_TRACK_HEIGHT,
+    borderRadius: ANDROID_TRACK_HEIGHT / 2,
   },
   slider: {
     width: '100%',
