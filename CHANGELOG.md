@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Text Size**: in Settings > Appearance you can make text bigger or smaller, from 80% to 200%. Set it for all text at once, or on its own for menus and lists, chapters, notes and transcripts. For example, keep menus as they are and read transcripts larger. A sample line shows each size as you change it. Your phone's own text size still applies, and the setting stays on this phone.
+- **Text Size**: in Settings > Appearance you can make text bigger or smaller, from 80% to 200%. Set it for all text at once, or on its own for menus and lists, chapters, notes and transcripts. For example, keep menus as they are and read transcripts larger. A sample line shows each size as you change it. Your phone's own text size still applies. Your backups keep it, but it is not synced to your other devices.
 - **Chapter marks on the progress bar**: a thin line marks where each chapter starts, and dragging the scrubber shows the chapter title.
 - **Chapters inside the audio file**: Spruce now shows chapters, and their pictures, that a show keeps inside a downloaded or imported MP3 file, as Accidental Tech Podcast does. A chapter's picture shows while that chapter plays. Smart Skip skips their sponsor chapters by itself only while that downloaded file plays.
 - **Version in Settings**: the bottom of Settings shows which version and build of Spruce is installed. You can copy it for a bug report.
