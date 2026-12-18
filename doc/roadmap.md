@@ -146,6 +146,8 @@
 
 | Area | Item |
 |---|---|
+| Client | Mark Unplayed final check (Carbon F1, HIGH by the review; predates the change on main): Mark Unplayed while YouTube plays inline hands the video's place back to the podcast with an unawaited seek, then a reset seeks to 0. A status from the first seek that arrives after the reset can put the live place back near the end. main does the same on every Mark Unplayed; the keep-place change narrows it to near-end resets. Fix: when the reset applies, stop the inline video without handing its place back, and ignore statuses older than the reset seek. |
+| Client | Mark Unplayed final check (Carbon F2, MEDIUM, rare): a pause and a Mark Unplayed that keeps the place, in the same UTC second, at the same whole-second place, while the pause's gPodder upload is in flight, give two identical `play` actions; the upload's acknowledgement deletes the newer one and leaves a lone `new`, so peers reset to 0. Fix: a local queue revision on each outbox row, so an acknowledgement never deletes a row queued after the upload began. |
 | Client | Android cold alerts (v3 round 2, Astra F1, Carbon F3). Opening the UI, hitting the deadline or losing the worker between reserving an alert and scheduling it can lose that alert. Spruce keeps the reservation to prevent duplicate delivery. |
 | Client | Archive alerts (v3 round 2, Astra F4, Carbon F6, DeepSeek F2). A cold check can announce an episode downloaded back before its feed moved from HTTP to HTTPS. Match restored copies across feed address changes. |
 | Client | Archive alerts (v3 round 2, Astra F3, Carbon F6). A restored copy in Imported Media can be announced again when the original show relists it. Check imported archive keys too. |
