@@ -2,6 +2,85 @@
 
 Date: 2026-12-17. Decision: Dan approved "Yes, plan it for 1.0.6". To become ADR-051 here (ADR-050 is embedded chapters) and the next free number in the server repo. Builds on ADR-049 (anchors, `dai-fp-v1`, edge words, the skip rule).
 
+## Revision 2 — Frozen Wire & Contract Specification (2026-12-18) — overrides earlier drafts where specific
+
+Approved after agy's codebase audit (`/Volumes/WT/scratch/spruce/dai-full-track/plan-review-agy.md`) and Dan's 2026-12-18 decisions. Both halves (`spruce` app and `spruce podcast server`) implement this exact contract.
+
+### 1. Binary track format: `dai-track-v1` (`application/octet-stream`)
+
+All multi-byte integers are **little-endian**. Bitsets are **LSB-first** (`bit k` is `(bytes[k >> 3] >> (k & 7)) & 1`), and unused trailing padding bits in the final byte MUST be `0`.
+
+- **Fixed 80-byte header:**
+  - `[0..3]` (4 B): ASCII magic `"SPRT"` (`53 50 52 54`).
+  - `[4]` (u8): format version `v = 1`.
+  - `[5]` (u8): DSP version `dspVersion = 1` (`dai-fp-v1`).
+  - `[6]` (u8): `phase = 0` (phase 0 only in v1).
+  - `[7]` (u8): `stride = 1` (full resolution only in v1).
+  - `[8..11]` (u32 LE): `sampleRate = 8000`.
+  - `[12..13]` (u16 LE): `frameSize = 1024`.
+  - `[14..15]` (u16 LE): `hopSize = 512`.
+  - `[16..23]` (u64 LE): `sampleCount` (exact decoded 8 kHz mono PCM samples read by the accumulator; `trackDurationSec = sampleCount / 8000`). Must satisfy `sampleCount <= 5 * 3600 * 8000` (`144,000,000`), non-truncated, and `wordCount === Math.floor(sampleCount / 512) - 2`.
+  - `[24..27]` (u32 LE): `measuredDurationMs` (`Math.round(measuredDurationSec * 1000)`). Must be `> 0` and within `1000 ms` (`DAI_MAX_CLOCK_GAP_SEC`) of `trackDurationSec * 1000`.
+  - `[28..31]` (u32 LE): `wordCount` (`N`; `124 <= N <= 281,250`).
+  - `[32..35]` (u32 LE): `flags` bitmask — bit 0 (`0x01`) = `HAS_QUIET_MASK` (required `1`), bit 1 (`0x02`) = `HAS_ACTIVE_MASK` (required `1`), bits 2..31 reserved (MUST be `0`).
+  - `[36..47]` (12 B): reserved header padding (MUST be all `0x00`).
+  - `[48..79]` (32 B): `timelineDigest` — raw SHA-256 bytes of UTF-8 `JSON.stringify({ v: 1, measuredDurationMs, ads, possibleAds })` where `ads` and `possibleAds` are `[startMs, endMs]` pairs (clamped to `[0, measuredDurationMs]`, rounded to ms, sorted ascending by `[startMs, endMs]`, dropping zero/negative spans).
+- **Payload (byte 80 onward):**
+  - `words`: `2 * N` bytes (LE `uint16` `dai-fp-v1` descriptors).
+  - `quietMask`: `Math.ceil(N / 8)` bytes (-70 dBFS quiet bit per word, LSB-first).
+  - `activeMask`: `Math.ceil(N / 8)` bytes (-45 dBFS active bit per word, LSB-first).
+- **Exact byte length:** `80 + 2 * N + 2 * Math.ceil(N / 8)`. Hard wire/streaming cap: `DAI_TRACK_MAX_BYTES = 700_000` bytes (5 hours = `632,888` B).
+- **Integrity:** `trackSha256` is the lowercase 64-hex SHA-256 of the entire serialized byte buffer. Clients verify exact length, header invariants, trailing mask zero-bits, `trackSha256`, and `timelineDigest` before accepting the track.
+
+### 2. Binary confirmed-ad library format: `dai-ads-v1` (`application/octet-stream`, Tier B)
+
+All multi-byte integers are **little-endian**; bitsets are **LSB-first** with zero trailing padding bits.
+
+- **Fixed 48-byte header:**
+  - `[0..3]` (4 B): ASCII magic `"SPRA"` (`53 50 52 41`).
+  - `[4]` (u8): format version `v = 1`.
+  - `[5]` (u8): DSP version `dspVersion = 1` (`dai-fp-v1`).
+  - `[6..7]` (u16 LE): `spotCount` (`0 <= spotCount <= 64`).
+  - `[8..11]` (u32 LE): `flags` (reserved; MUST be `0`).
+  - `[12..15]` (4 B): reserved padding (MUST be all `0x00`).
+  - `[16..47]` (32 B): `bucketId` raw bytes (matches the 64-hex URL `:bucketId`).
+- **Per-spot record (repeated `spotCount` times, sorted ascending by `spotId`):**
+  - `[0..15]` (16 B): `spotId` (first 16 bytes of SHA-256 of canonical spot `words || quietMask || activeMask`).
+  - `[16..17]` (u16 LE): `wordCount` (`W`; `140 <= W <= 1875`, ~9.0 s to 120.0 s).
+  - `[18]` (u8): `spotFlags` — bit 0 (`0x01`) = `CROSS_SHOW` (seen across ≥ 2 distinct shows); bits 1..7 reserved (MUST be `0`).
+  - `[19]` (u8): `episodeSightings` (`>= 2`, capped at `255`).
+  - `words`: `2 * W` bytes (LE `uint16`).
+  - `quietMask`: `Math.ceil(W / 8)` bytes (-70 dBFS, LSB-first).
+  - `activeMask`: `Math.ceil(W / 8)` bytes (-45 dBFS, LSB-first).
+- **Caps & integrity:** `DAI_AD_LIBRARY_MAX_SPOTS = 64`, `DAI_AD_LIBRARY_MAX_BYTES = 131_072` (128 KiB). `librarySha256` is the lowercase 64-hex SHA-256 of the complete serialized bytes.
+- **Tier B admission & matching rules (hardened):**
+  - Server admits candidates ONLY from uncontested two-model consensus (`matchAds().confirmed`, NEVER settled disputes) with `Math.min(confA, confB) >= 0.9` on `mediaFeedVerified === true` public episodes with freshly transcoded audio.
+  - Spots are extracted by cross-episode audio alignment across `>= 2` distinct `episodeKey`s (both phases), trimmed inward by `>= 0.5 s` on both ends, requiring `>= 60%` active words and `>= 32` distinct words, rejecting same-show-only furniture unless verified against show tracks of `>= 2` other episodes, and retroactively evicting + tombstoning any spot that ever matches non-ad show audio (`BER <= 0.30` over `>= 8 s`) in any episode copy.
+  - Device matching never auto-skips unmatched leading/trailing audio outside `[firstMatchedAd.start + 0.5, lastMatchedAd.end - 0.5]`, requires `>= 90%` full-spot match (`BER <= 0.26`, both phases, zero reference-show match), and bridges interior gaps between consecutive matched ads ONLY when `<= 2.0 s` (or quiet `<= 3.0 s`, total bridged `<= 4.0 s`); otherwise each `>= 10 s` matched ad emits separately and unmatched interiors stay unskipped/manual.
+
+### 3. Lookup & binary GET contract
+
+- **`POST /api/notes/ad-timestamps/lookup` opt-in request fields** (default `false`; sent only for downloaded public files and free-job polls, never streams or private feeds):
+  - `includeTrack?: boolean`
+  - `includeAdLibrary?: boolean`
+- **Lookup response additions** (episode-key final only: `hit: true`, `matchType: 'episodeKey'`, `partial !== true`; omitted when disabled or blob absent locally; `daiAnchors` continues to be served whenever `includeAnchors: true`):
+  - `daiTrack?: { v: 1, sha256: string, words: number, bytes: number, timelineDigest: string }`
+  - `adLibrary?: { v: 1, bucketId: string, sha256: string, spots: number, bytes: number }`
+- **Binary endpoints** (free, unauthenticated, zero wallet headers, zero IP/path logging):
+  - `GET /api/notes/dai-track/:episodeKey/:trackSha256`
+  - `GET /api/notes/dai-ads/:bucketId/:librarySha256`
+  - Validates canonical 64-hex params and binding to the current winning final / bucket before streaming.
+  - `200`: `Content-Type: application/octet-stream`, exact `Content-Length`, `ETag: "<sha256>"`, `Cache-Control: private, max-age=86400`, `X-Content-Type-Options: nosniff`.
+  - Dedicated rate, per-source byte/min, and total concurrency limits separate from `ad_lookup`. All `4xx`/`5xx` responses send `Cache-Control: no-store`. Caddy preserves upstream `Cache-Control` on `/api/notes/dai-track/*` and `/api/notes/dai-ads/*` while keeping `no-store` on all other `/api/notes/*` routes.
+
+### 4. Retention, storage & off switches
+
+- **Server retention:** disposable byte-capped local stores under `StateDirectory` (`/var/lib/pine-notes/dai-tracks/` and `/var/lib/pine-notes/dai-ads/`): 90 days after creation or last successful origin fetch (whichever is later, touches coalesced `<= 1/hour`), with hard byte caps (defaults: `2 GiB` tracks, `256 MiB` ad library) evicting oldest-first under pressure and protecting active readers. Track publication runs atomically inside `adTimestampLocks` for the winning writer only.
+- **App compatibility & privacy:** SQLite schema 12 keeps ADR-049 v1 rows intact and supersedes them only with complete, validated v2 verdicts; proven `divergent` files veto same-length episode fallback and sponsor-chapter auto-skips; temporary tracks and ad libraries live under Expo `Paths.cache` (excluded from backups); Smart Skip, private-feed, local-file, and Wi-Fi/offline checks run before every binary fetch/retry.
+- **Off switches:**
+  - Server: `NOTES_DAI_TRACK_ENABLED` (Tier A, default on), `NOTES_DAI_AD_LIBRARY_ENABLED` (Tier B, default **off** until real-cuts gate passes).
+  - App: `DAI_TRACK_V2_ENABLED` (Tier A), `DAI_TIER_B_ENABLED` (Tier B, default **off** until real-cuts gate passes).
+
 ## Revision 1 (after Codex's design review, 2026-12-17) — this section overrides the rest
 
 Review: `/Volumes/WT/scratch/spruce/dai-full-track/plan-review-codex.md` (verdict: redesign the auto-skip decision). Adopted:
