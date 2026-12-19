@@ -4,6 +4,7 @@ import { Text } from '../ScaledText';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { horizontalSafePadding } from '../layoutMath';
+import { useChromeRaise } from '../../theme/textSizeContext';
 import { PodcastArtwork } from '../PodcastArtwork';
 import { ArchiveShow } from '../../engine/notes/archiveShows';
 import { describeArchiveShow } from './ArchiveShowHeader';
@@ -24,7 +25,10 @@ interface ArchiveJumpSheetProps {
  */
 export function ArchiveJumpSheet({ visible, shows, theme, onJump, onClose }: ArchiveJumpSheetProps) {
   const insets = useSafeAreaInsets();
-  // The centered title keeps clear of Done on both sides, whatever the text size.
+  // While Text Size raises the bar (chrome, so the phone is then under the cap), the centered
+  // title keeps clear of Done on both sides. At 100% the bar is main's at every phone size: a
+  // title padded by a Done grown with the phone's largest sizes would have no room left.
+  const raised = useChromeRaise() > 1;
   const [doneWidth, setDoneWidth] = useState(0);
   return (
     <Modal
@@ -44,13 +48,17 @@ export function ArchiveJumpSheet({ visible, shows, theme, onJump, onClose }: Arc
           <Text
             chrome
             accessibilityRole="header"
-            style={[styles.barTitle, { color: theme.colors.text, paddingHorizontal: doneWidth }]}
+            style={[
+              styles.barTitle,
+              { color: theme.colors.text },
+              raised && [styles.barTitleRaised, { paddingHorizontal: doneWidth }],
+            ]}
           >
             Jump to Show
           </Text>
           <TouchableOpacity
             onPress={onClose}
-            onLayout={(e) => setDoneWidth(Math.ceil(e.nativeEvent.layout.width))}
+            onLayout={raised ? (e) => setDoneWidth(Math.ceil(e.nativeEvent.layout.width)) : undefined}
             style={styles.doneBtn}
             accessibilityRole="button"
             accessibilityLabel="Done"
@@ -101,7 +109,8 @@ const styles = StyleSheet.create({
     minHeight: 56,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  barTitle: { ...PINE_TYPOGRAPHY.screenHeader, flex: 1, textAlign: 'center' },
+  barTitle: { ...PINE_TYPOGRAPHY.screenHeader },
+  barTitleRaised: { flex: 1, textAlign: 'center' },
   doneBtn: { position: 'absolute', right: 0, paddingHorizontal: 16, minHeight: 44, justifyContent: 'center' },
   doneText: { fontSize: 17, fontWeight: '600' },
   row: {

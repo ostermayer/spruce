@@ -159,7 +159,7 @@ export default function TabsLayout() {
 
               const badgeCount = route.name === 'downloads' ? activeDownloadsCount : 0;
               // Chrome, raised by Text Size no further than the widest label fits its tab
-              // (Android cannot shrink a label to fit). Only then does the label keep to one
+              // (Android's shrink to fit has no floor). Only then does the label keep to one
               // line; at 100% it is exactly as before Text Size.
               const tabCount = routes.filter((r) => TAB_META[r.name]).length;
               const labelMaxScale = tabLabelMaxScale(

@@ -3,7 +3,6 @@ import { useWindowDimensions } from 'react-native';
 import { usePineStore } from '../store/usePineStore';
 import {
   chromeAppFactor,
-  chromeTextScale,
   contentAppFactor,
   headerTitleFontSize,
   DEFAULT_TEXT_SIZES,
@@ -122,14 +121,6 @@ export function useAreaContentAppFactor(area: TextSizeKey): number {
 /** The app's part of chrome text right here (`chromeAppFactor`): above 1 only while raised. */
 export function useChromeRaise(): number {
   return chromeAppFactor(useTextScale(), usePhoneFontScale());
-}
-
-/**
- * How large chrome text of an area ends up (`chromeTextScale`): for layouts that reserve room
- * for it, such as the rows under the inline video.
- */
-export function useChromeTextScale(area: TextSizeKey): number {
-  return chromeTextScale(useAreaTextScale(area), usePhoneFontScale());
 }
 
 /**

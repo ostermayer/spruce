@@ -13,7 +13,7 @@ import {
   View,
 } from 'react-native';
 import { Text } from '../../../components/ScaledText';
-import { useAreaContentAppFactor, useChromeRaise } from '../../../theme/textSizeContext';
+import { useAreaTextScale, useChromeRaise } from '../../../theme/textSizeContext';
 import { MIN_FIT_FONT_SCALE } from '../../../components/DowncastUI';
 import type { DOMProps } from 'expo/dom';
 import {
@@ -125,8 +125,9 @@ function HydratedPersonalNotesEditor({
     useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
   const insets = useSafeAreaInsets();
   const { fontScale } = useWindowDimensions();
-  // Text Size's part only (up to the content cap): the editor applies the phone's size itself.
-  const notesTextScale = useAreaContentAppFactor('notes');
+  // All x Notes, uncapped: the editor applies the phone's size and the content cap itself, to
+  // the same clamped phone scale, so its body never passes the cap.
+  const notesTextScale = useAreaTextScale('notes');
   // While Text Size raises them, the mode labels keep one line and shrink to fit.
   const fitModeLabels = useChromeRaise() > 1;
   const savePersonalNote = usePineNotesStore((s) => s.savePersonalNote);

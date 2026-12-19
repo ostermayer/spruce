@@ -201,6 +201,17 @@ export function chromeTextScale(
   return Math.min(appFactor * phoneScale, Math.max(cap, phoneScale));
 }
 
+/** The largest factor Text Size can give any text: All and its area both at the top step. */
+export const MAX_TEXT_SCALE_FACTOR = (MAX_STEP / PERCENT) * (MAX_STEP / PERCENT);
+
+/**
+ * The largest chrome scale any Text Size reaches at this phone size. Controls that must not
+ * move while the sizes change (the Text Size steppers) lay out for it.
+ */
+export function maxChromeTextScale(phoneScale: number): number {
+  return chromeTextScale(MAX_TEXT_SCALE_FACTOR, phoneScale > 0 ? phoneScale : 1);
+}
+
 /**
  * The app's part of `chromeTextScale`: the factor the app applies before React Native applies
  * the phone's size, so the product is `chromeTextScale`. Exactly 1 at 100%; never above the
@@ -252,8 +263,9 @@ export const TAB_LABEL_WIDEST_EM = 5;
 
 /**
  * The chrome cap for tab labels: no more than where the widest label still fills its tab, so
- * Text Size never makes a label too wide for it (Android cannot shrink a label to fit). Never
- * under 1, and like every chrome cap it never lowers the phone's own size.
+ * Text Size never makes a label too wide for it and it need not shrink (on Android a shrink
+ * has no 50% floor: `minimumFontScale` is iOS-only). Never under 1, and like every chrome cap
+ * it never lowers the phone's own size.
  */
 export function tabLabelMaxScale(tabWidth: number, baseFontSize: number): number {
   if (!(tabWidth > 0) || !(baseFontSize > 0)) return CHROME_TEXT_MAX_SCALE;

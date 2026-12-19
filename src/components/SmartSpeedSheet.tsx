@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SmartSpeedLevel } from '../models/types';
 import { PineTheme } from '../theme/theme';
+import { useContentAppFactor } from '../theme/textSizeContext';
 import { bottomSheetMaxHeight, horizontalSafePadding } from './layoutMath';
 import {
   buildSmartSpeedPreviewTimeline,
@@ -63,6 +64,7 @@ function SmartSpeedSheetContent({
   };
 
   const maxScrollHeight = Math.max(220, Math.min(440, windowHeight - insets.top - 220));
+  const headingRaised = useContentAppFactor() > 1;
 
   const renderPreviewButton = (mode: SmartSpeedPreviewMode, label: string) => {
     const isPlaying = playingMode === mode;
@@ -101,15 +103,16 @@ function SmartSpeedSheetContent({
 
   return (
     <Modal visible transparent animationType="fade" onRequestClose={handleClose}>
-      <Pressable
-        accessible={false}
-        importantForAccessibility="no"
-        style={styles.backdrop}
-        onPress={handleClose}
-      >
+      {/* The tap-to-close backdrop sits behind the sheet, not around it, so the sheet's
+          heading and options scroll on iOS and Android. */}
+      <View style={styles.backdrop}>
         <Pressable
           accessible={false}
           importantForAccessibility="no"
+          style={StyleSheet.absoluteFill}
+          onPress={handleClose}
+        />
+        <View
           accessibilityViewIsModal
           onAccessibilityEscape={handleClose}
           style={[
@@ -122,16 +125,15 @@ function SmartSpeedSheetContent({
               ...horizontalSafePadding(insets),
             },
           ]}
-          onPress={(e) => e.stopPropagation()}
         >
           <View style={styles.handleWrap}>
             <View style={[styles.handle, { backgroundColor: theme.colors.border }]} />
           </View>
 
-          {/* Bounded: at large text the heading scrolls here, so the options keep their room
-              and Done stays on screen. As before Text Size whenever it fits. */}
+          {/* While Text Size raises text the heading is bounded and scrolls, so the options
+              keep their room and Done stays on screen. At 100% it is main's heading. */}
           <ScrollView
-            style={[styles.headerScroll, { maxHeight: windowHeight * HEADER_MAX_FRACTION }]}
+            style={[styles.headerScroll, headingRaised && { maxHeight: windowHeight * HEADER_MAX_FRACTION }]}
             bounces={false}
           >
             <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
@@ -149,7 +151,8 @@ function SmartSpeedSheetContent({
             </View>
           </ScrollView>
 
-          <ScrollView style={{ maxHeight: maxScrollHeight }} bounces={false}>
+          {/* Shrinks (as a ScrollView does by default) so Done below it stays on screen. */}
+          <ScrollView style={[styles.optionsScroll, { maxHeight: maxScrollHeight }]} bounces={false}>
             {/* Baseline comparison strip */}
             <View
               style={[
@@ -279,8 +282,8 @@ function SmartSpeedSheetContent({
           >
             <Text chrome style={[styles.cancelText, { color: theme.colors.accent }]}>Done</Text>
           </TouchableOpacity>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }
@@ -302,13 +305,16 @@ export function SmartSpeedSheet(props: SmartSpeedSheetProps) {
   );
 }
 
-/** The heading takes at most this share of the window, then scrolls. */
+/** While Text Size raises text, the heading takes at most this share of the window, then scrolls. */
 const HEADER_MAX_FRACTION = 0.3;
 
 const styles = StyleSheet.create({
   headerScroll: {
     flexGrow: 0,
     flexShrink: 0,
+  },
+  optionsScroll: {
+    flexShrink: 1,
   },
   backdrop: {
     flex: 1,

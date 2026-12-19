@@ -16,6 +16,8 @@ import {
   isDefaultTextSizes,
   LARGE_TEXT_SCALE,
   limitTextScale,
+  MAX_TEXT_SCALE_FACTOR,
+  maxChromeTextScale,
   nearestTextSizeStep,
   nextTextSizeStep,
   normalizeTextSizes,
@@ -190,6 +192,22 @@ describe('Content: Text Size raises it to 200% in total, never past the phone', 
     // The app's Text applies it to every content text.
     assert.match(read('src/components/ScaledText.tsx'), /chrome === false \? CONTENT_MAX_SCALE : chrome/);
   });
+
+  it("keeps the rich editor's body within the cap at every phone size, 16 px at least", () => {
+    // The editor's formula: the phone scale clamped to 0.85..2.2, the cap applied to it.
+    const body = (phone: number, notesFactor: number) => {
+      const safe = Math.min(2.2, Math.max(0.85, phone));
+      return Math.max(16, Math.round(16 * safe * contentAppFactor(notesFactor, safe)));
+    };
+    assert.equal(body(0.823, 2.7), 32, 'Extra Small, All 200%, Notes 135%: 32 px, not 33');
+    for (const phone of [0.823, 1, 1.35, 1.8, 2]) {
+      assert.ok(body(phone, 4) <= 16 * CONTENT_MAX_SCALE, `phone ${phone}`);
+    }
+    for (const phone of [0.823, 1, 1.5, 2.35, 3.1]) {
+      assert.equal(body(phone, 1), Math.max(16, Math.round(16 * Math.min(2.2, Math.max(0.85, phone)))), 'as main at 100%');
+    }
+    assert.equal(body(1, 0.8), 16, 'never under 16 px');
+  });
 });
 
 describe('Chrome: Text Size raises it only so far, and never below the phone', () => {
@@ -235,6 +253,17 @@ describe('Chrome: Text Size raises it only so far, and never below the phone', (
     assert.equal(headerTitleFontSize(17, 2, 2), 17);
     const tabs = read('src/app/(tabs)/_layout.tsx');
     assert.doesNotMatch(tabs, /headerTitleAllowFontScaling/);
+  });
+
+  it('knows the largest chrome scale any Text Size reaches at a phone size', () => {
+    assert.equal(MAX_TEXT_SCALE_FACTOR, 4, 'All and an area both at 200%');
+    for (const phone of [0.8, 1, 1.2, 1.35, 2.35, 3.1]) {
+      assert.equal(maxChromeTextScale(phone), Math.max(CHROME_TEXT_MAX_SCALE, phone), `phone ${phone}`);
+      for (const app of [0.64, 1, 1.21, 2, 4]) {
+        assert.ok(chromeTextScale(app, phone) <= maxChromeTextScale(phone) + 1e-9, `${app} x ${phone}`);
+      }
+    }
+    assert.equal(maxChromeTextScale(0), CHROME_TEXT_MAX_SCALE, 'unknown phone size: 100%');
   });
 
   it('keeps tab labels inside their tab, also on Android', () => {
@@ -496,7 +525,16 @@ describe('Text Size reaches every text in the app', () => {
     assert.equal(row(343, 2.35), true, 'stacked at phone AXL');
     assert.equal(row(670, 2.35), false, 'a wide window keeps one line');
     assert.equal(row(0, 3), false, 'not measured');
+    // Laid out for the largest reachable scale, the decision never flips as sizes change: on a
+    // 320 pt window Menus at 110% and 120% stacked differently by the current scale.
+    assert.notEqual(row(288, 1.1), row(288, 1.2), 'the old rule flipped between two taps');
+    assert.equal(row(288, maxChromeTextScale(1)), true, 'a 320 pt window always stacks');
+    assert.equal(row(343, maxChromeTextScale(1)), false, 'a 375 pt phone never does');
     const settings = read('src/components/TextSizeSettings.tsx');
+    assert.match(settings, /const reachScale = maxChromeTextScale\(usePhoneFontScale\(\)\);/);
+    assert.match(settings, /textScale: reachScale,/);
+    assert.match(settings, /minWidth: VALUE_MIN_WIDTH \* reachScale/);
+    assert.doesNotMatch(settings, /useChromeTextScale/);
     assert.match(settings, /stacked \? styles\.lineStacked : styles\.line/);
     // Reset is new too: its title wraps rather than cutting off at the phone's largest sizes.
     assert.match(settings, /title="Reset Text Sizes"[\s\S]{0,200}?\n\s*valueBelow\n/);
@@ -515,16 +553,67 @@ describe('Text Size reaches every text in the app', () => {
   });
 
   it('keeps the speed sheets scrolling: the backdrop sits behind the sheet', () => {
-    for (const file of ['src/app/player.tsx', 'src/components/SpeedPicker.tsx']) {
+    for (const file of ['src/app/player.tsx', 'src/components/SpeedPicker.tsx', 'src/components/SmartSpeedSheet.tsx']) {
       const src = read(file);
       assert.match(src, /style=\{StyleSheet\.absoluteFill\}\s*onPress=\{(handleClose|onClose)\}\s*\/>/, file);
       assert.doesNotMatch(src, /onPress=\{\(e\) => e\.stopPropagation\(\)\}\s*>\s*(\{\/\*[^]*?\*\/\}\s*)?<ScrollView/, file);
     }
   });
 
+  it('keeps the Smart Speed sheet as main at 100%: the heading is bounded only while raised', () => {
+    const sheet = read('src/components/SmartSpeedSheet.tsx');
+    assert.match(sheet, /const headingRaised = useContentAppFactor\(\) > 1;/);
+    assert.match(sheet, /headingRaised && \{ maxHeight: windowHeight \* HEADER_MAX_FRACTION \}/);
+    // The options shrink so Done below them stays on screen.
+    assert.match(sheet, /optionsScroll: \{\n\s*flexShrink: 1,/);
+    assert.match(sheet, /style=\{\[styles\.optionsScroll, \{ maxHeight: maxScrollHeight \}\]\}/);
+  });
+
+  it("keeps main's fixed columns at 100% and grows them by Text Size's part only", () => {
+    const episode = read('src/app/episode/[id].tsx');
+    assert.match(episode, /Math\.round\(CHAPTER_NUMBER_WIDTH \* useChromeAppFactor\('chapters'\)\)/);
+    assert.equal((episode.match(/width: numberWidth,?/g) ?? []).length, 2, 'the column and the number');
+    const player = read('src/app/player.tsx');
+    assert.match(player, /Math\.round\(CHAPTER_NUMBER_WIDTH \* chaptersChromePart\)/);
+    assert.match(player, /Math\.round\(BOOKMARK_TIME_WIDTH \* useAreaContentAppFactor\('menus'\)\)/);
+    assert.match(player, /width: chapterNumberWidth,/);
+    assert.match(player, /width: bookmarkTimeWidth,/);
+    const global = read('src/app/settings/global.tsx');
+    assert.match(global, /Math\.round\(VOLUME_BOUND_WIDTH \* useContentAppFactor\(\)\)/);
+    for (const [file, src] of [['episode', episode], ['player', player], ['global', global]]) {
+      assert.doesNotMatch(src, /minWidth: (22|24|26|64)\b/, file);
+    }
+  });
+
+  it("keeps the player's full-header measurement across episodes", () => {
+    const player = read('src/app/player.tsx');
+    assert.doesNotMatch(player, /setFullHeaderHeight\(0\)/);
+    assert.match(player, /if \(!compactHeader\) setFullHeaderHeight\(h\);/);
+  });
+
+  it('changes these layouts only while Text Size raises their text', () => {
+    const jump = read('src/components/archive/ArchiveJumpSheet.tsx');
+    assert.match(jump, /const raised = useChromeRaise\(\) > 1;/);
+    assert.match(jump, /raised && \[styles\.barTitleRaised, \{ paddingHorizontal: doneWidth \}\]/);
+    assert.match(jump, /barTitle: \{ \.\.\.PINE_TYPOGRAPHY\.screenHeader \},/, "main's title at 100%");
+    const add = read('src/app/(tabs)/add.tsx');
+    assert.match(add, /const badgesWrap = useContentAppFactor\(\) > 1;/);
+    assert.match(add, /\[styles\.dirTitleRow, badgesWrap && styles\.dirTitleRowWrap\]/);
+    const search = read('src/components/notes/NotesSearchResults.tsx');
+    assert.match(search, /const actionsWrap = useChromeRaise\(\) > 1;/);
+    assert.match(search, /\[styles\.actionsRow, actionsWrap && styles\.actionsRowWrap\]/);
+    assert.equal((search.match(/style=\{\[actionBtnStyle, /g) ?? []).length, 3);
+    // The episode page's Play / Resume label is a button label: chrome.
+    assert.match(read('src/app/episode/[id].tsx'), /<Text\s+chrome\s+numberOfLines=\{1\}\s+style=\{\[styles\.playPrimaryText/);
+  });
+
   it('sizes the rich notes editor through its CSS, not a reload', () => {
-    assert.match(read('src/app/note/[id]/edit.tsx'), /textScale=\{notesTextScale\}/);
+    const edit = read('src/app/note/[id]/edit.tsx');
+    assert.match(edit, /textScale=\{notesTextScale\}/);
+    assert.match(edit, /const notesTextScale = useAreaTextScale\('notes'\);/);
     const editor = read('src/components/notes/RichNotesEditor.tsx');
+    // The content cap is applied to the clamped phone scale the editor uses.
+    assert.match(editor, /const noteScale = contentAppFactor\(notesFactor, safeScale\);/);
     assert.match(editor, /'--spruce-body-size': `\$\{bodyFontSizePx\}px`/);
     // Lists grow their indent with Text Size's part of the body size: 22 px at 100%.
     assert.match(editor, /padding-left: var\(--spruce-list-indent, 22px\)/);

@@ -9,12 +9,13 @@ import { labelAndControlsStack, READABLE_CONTENT_MAX_WIDTH } from './layoutMath'
 import { usePineStore } from '../store/usePineStore';
 import { hapticSelection } from '../engine/utils/haptics';
 import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
-import { TextArea, useChromeTextScale, useTextSizes } from '../theme/textSizeContext';
+import { TextArea, usePhoneFontScale, useTextSizes } from '../theme/textSizeContext';
 import {
   canDecreaseTextSize,
   canIncreaseTextSize,
   DEFAULT_TEXT_SIZES,
   isDefaultTextSizes,
+  maxChromeTextScale,
   nextTextSizeStep,
   normalizeTextSizes,
   previousTextSizeStep,
@@ -41,6 +42,9 @@ const ROW_PADDING = 16;
 const LINE_GAP = 12;
 /** The longest label ("Menus & Lists") in ems, with a little room. */
 const LABEL_WIDEST_EM = 6.6;
+const LABEL_FONT_SIZE = PINE_TYPOGRAPHY.rowTitle.fontSize;
+/** One label line's height in ems, with a little room. */
+const LABEL_LINE_EM = 1.3;
 
 const styles = StyleSheet.create({
   // The Reset row always follows, so every stepper has a separator.
@@ -189,10 +193,11 @@ function TextSizeStepper({
   percent: number;
   theme: PineTheme;
 }) {
-  // Label and value are chrome: they barely move as sizes change, so the stepper being
-  // tapped stays where it is. When they do not fit one line at their scale (the phone's
-  // size included), the stepper goes under its label: no word of the label breaks.
-  const valueScale = useChromeTextScale('menus');
+  // Label and value are chrome. The row is laid out for the largest chrome scale any Text Size
+  // reaches at this phone size, not the current one, so a tap never moves the steppers: the
+  // stack decision, the value's width and a stacked label's line stay put as sizes change.
+  // When label and stepper do not fit one line at that scale, the stepper goes under its label.
+  const reachScale = maxChromeTextScale(usePhoneFontScale());
   const { width: windowWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const rowWidth =
@@ -201,11 +206,12 @@ function TextSizeStepper({
   const stacked = labelAndControlsStack({
     rowWidth,
     labelEm: LABEL_WIDEST_EM,
-    labelFontSize: PINE_TYPOGRAPHY.rowTitle.fontSize,
-    textScale: valueScale,
-    controlsWidth: STEP_BUTTON_SIZE * 2 + VALUE_MIN_WIDTH * valueScale,
+    labelFontSize: LABEL_FONT_SIZE,
+    textScale: reachScale,
+    controlsWidth: STEP_BUTTON_SIZE * 2 + VALUE_MIN_WIDTH * reachScale,
     gap: LINE_GAP,
   });
+  const labelLine = stacked ? { minHeight: Math.ceil(LABEL_FONT_SIZE * LABEL_LINE_EM * reachScale) } : null;
   const canDecrease = canDecreaseTextSize(percent);
   const canIncrease = canIncreaseTextSize(percent);
   const decrease = () => stepTextSize(control.key, previousTextSizeStep);
@@ -219,7 +225,7 @@ function TextSizeStepper({
         onDecrement={decrease}
       >
         <View style={stacked ? styles.lineStacked : styles.line}>
-          <Text chrome style={[styles.label, { color: theme.colors.text }]}>
+          <Text chrome style={[styles.label, labelLine, { color: theme.colors.text }]}>
             {control.label}
           </Text>
           <View style={[styles.stepper, stacked && styles.stepperStacked]}>
@@ -229,7 +235,7 @@ function TextSizeStepper({
               numberOfLines={1}
               style={[
                 styles.value,
-                { color: theme.colors.text, minWidth: VALUE_MIN_WIDTH * valueScale },
+                { color: theme.colors.text, minWidth: VALUE_MIN_WIDTH * reachScale },
               ]}
             >
               {textSizeLabel(percent)}

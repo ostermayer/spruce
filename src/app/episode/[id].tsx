@@ -10,7 +10,11 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
-import { TextArea, useAreaContentAppFactor } from '../../theme/textSizeContext';
+import {
+  TextArea,
+  useAreaContentAppFactor,
+  useChromeAppFactor,
+} from '../../theme/textSizeContext';
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -75,6 +79,8 @@ import { useReadableContentStyle } from '../../components/safeLayout';
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
 /** With Text Size raising chapters, a chapter title keeps at least this share of its row. */
 const CHAPTER_TITLE_MIN_SHARE = '50%';
+/** The chapter number's column at 100%. */
+const CHAPTER_NUMBER_WIDTH = 22;
 
 const EpisodeShowNotesSection = React.memo(function EpisodeShowNotesSection({
   episode,
@@ -180,6 +186,9 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
   // Only when Text Size raises chapters does the title keep half the row; at 100% the row is
   // laid out exactly as before Text Size.
   const titleMinWidth = useAreaContentAppFactor('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
+  // The number is chrome: its column grows by Text Size's part of it only, so at 100% it is
+  // main's fixed column at every phone size.
+  const numberWidth = Math.round(CHAPTER_NUMBER_WIDTH * useChromeAppFactor('chapters'));
 
   const activeChapterIdx = usePineStore((s) => {
     if (sortedChapters.length === 0) return -1;
@@ -266,7 +275,7 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
                 accessibilityRole="button"
                 accessibilityState={{ selected: isActive }}
               >
-                <View style={{ minWidth: 22, alignItems: 'center', justifyContent: 'center' }}>
+                <View style={{ width: numberWidth, alignItems: 'center', justifyContent: 'center' }}>
                   {isActive ? (
                     <Ionicons
                       name={isCurrent && isPlaying ? 'volume-high' : 'play'}
@@ -279,6 +288,7 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
                       style={[
                         styles.chapterNum,
                         {
+                          width: numberWidth,
                           color: theme.colors.textTertiary,
                           fontVariant: ['tabular-nums'],
                         },
@@ -844,6 +854,7 @@ export default function EpisodeDetailScreen() {
               color={theme.colors.accentText}
             />
             <Text
+              chrome
               numberOfLines={1}
               style={[styles.playPrimaryText, { color: theme.colors.accentText }]}
             >
@@ -1283,7 +1294,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
-  chapterNum: { minWidth: 22, fontSize: 12, fontWeight: '600', textAlign: 'center' },
+  chapterNum: { fontSize: 12, fontWeight: '600', textAlign: 'center' },
   chapterTitle: { fontSize: 16, fontWeight: '500' },
   chapterTime: { fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
   cueRow: {

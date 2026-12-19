@@ -16,6 +16,7 @@ import {
 import { StarterKit } from '@tiptap/starter-kit';
 import { Markdown } from '@tiptap/markdown';
 import { isSafeNoteLinkUri } from '../../engine/notes/personalNotes';
+import { contentAppFactor } from '../../theme/textScale';
 
 export interface RichNotesEditorHandle extends DOMImperativeFactory {
   requestFlush: () => void;
@@ -35,7 +36,10 @@ export interface RichNotesEditorProps {
   borderColor: string;
   destructiveColor: string;
   fontScale: number;
-  /** Text Size for notes (All x Notes); scales the note text only, not the toolbar. */
+  /**
+   * Text Size for notes (All x Notes), uncapped: the editor applies the content cap to its own
+   * phone scale. Scales the note text only, not the toolbar.
+   */
   textScale: number;
   onChange: (md: string) => Promise<void>;
   onBlur?: () => Promise<void>;
@@ -420,8 +424,10 @@ export default function RichNotesEditor({
 
   const safeScale = Math.min(2.2, Math.max(0.85, fontScale || 1));
   // A new Text Size only changes this CSS variable: no reload, the caret stays. Never under
-  // 16 px, or iOS zooms into the editor when it gets focus.
-  const noteScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
+  // 16 px, or iOS zooms into the editor when it gets focus. The content cap is applied to the
+  // phone scale this editor uses (clamped), so the body never passes the cap.
+  const notesFactor = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
+  const noteScale = contentAppFactor(notesFactor, safeScale);
   const bodyFontSizePx = Math.max(16, Math.round(16 * safeScale * noteScale));
   // List markers ("10.") sit in the indent: it grows with Text Size's part of the body size,
   // so numbers stay inside the editor; 22 px at 100%, as before.

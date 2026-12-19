@@ -14,6 +14,7 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
+import { useContentAppFactor } from '../../theme/textSizeContext';
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
@@ -1262,9 +1263,11 @@ function DirectoryRowText({
   item: IdentifiedDirectoryPodcast;
   theme: PineTheme;
 }) {
+  // While Text Size raises the row, the badges wrap under a title that needs the width.
+  const badgesWrap = useContentAppFactor() > 1;
   return (
     <View style={styles.dirText}>
-      <View style={styles.dirTitleRow}>
+      <View style={[styles.dirTitleRow, badgesWrap && styles.dirTitleRowWrap]}>
         <Text numberOfLines={1} style={[styles.dirTitle, { color: theme.colors.text }]}>
           {item.title}
         </Text>
@@ -1362,6 +1365,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
   },
+  dirTitleRowWrap: { flexWrap: 'wrap', rowGap: 2 },
   dirTitle: { fontSize: 15, fontWeight: '600', flexShrink: 1 },
   videoBadge: {
     paddingHorizontal: 5,

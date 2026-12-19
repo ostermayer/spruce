@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { Text } from '../../components/ScaledText';
+import { useContentAppFactor } from '../../theme/textSizeContext';
 import { router } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Slider from '@react-native-community/slider';
@@ -142,6 +143,8 @@ const REGION_OPTIONS = [
 
 const SKIP_TRIM_STEP_SECONDS = 15;
 const SKIP_TRIM_MAX_SECONDS = 600;
+/** The Volume Adjustment slider's bound labels ("-3", "0") at 100%. */
+const VOLUME_BOUND_WIDTH = 24;
 
 function StepperControl({
   settingName,
@@ -307,6 +310,8 @@ export default function GlobalSettingsScreen() {
   };
   // Older saves may hold +1..+3, which play exactly like 0.
   const displayedVolume = clampVolumeAdjustment(volumeDraft ?? settings.volumeAdjustment);
+  // The slider's bound labels keep main's fixed column, grown by Text Size's part only.
+  const volumeBoundWidth = Math.round(VOLUME_BOUND_WIDTH * useContentAppFactor());
 
   /** A retention value deletes downloads as soon as it is saved, so say how many first. */
   const saveRetentionSetting = (
@@ -965,7 +970,7 @@ export default function GlobalSettingsScreen() {
       <GroupedSection title="Volume Adjustment" theme={theme}>
         <View style={styles.volumeWrap}>
           <View style={styles.volumeRow}>
-            <Text style={[styles.volumeBound, { color: theme.colors.textSecondary }]}>
+            <Text style={[styles.volumeBound, { width: volumeBoundWidth, color: theme.colors.textSecondary }]}>
               {VOLUME_ADJUSTMENT_MIN}
             </Text>
             <Slider
@@ -985,7 +990,7 @@ export default function GlobalSettingsScreen() {
                 );
               }}
             />
-            <Text style={[styles.volumeBound, { color: theme.colors.textSecondary }]}>
+            <Text style={[styles.volumeBound, { width: volumeBoundWidth, color: theme.colors.textSecondary }]}>
               {VOLUME_ADJUSTMENT_MAX}
             </Text>
           </View>
@@ -1179,7 +1184,6 @@ const styles = StyleSheet.create({
   volumeBound: {
     fontSize: 15,
     fontVariant: ['tabular-nums'],
-    minWidth: 24,
     textAlign: 'center',
   },
   volumeValue: {

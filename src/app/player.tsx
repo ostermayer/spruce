@@ -201,6 +201,10 @@ const PLAYER_TAB_LABELS: Record<PlayerViewTab, string> = {
 
 /** With Text Size raising chapters, a chapter title keeps at least this share of its row. */
 const CHAPTER_TITLE_MIN_SHARE = '50%';
+/** The Chapters tab's number column at 100%. */
+const CHAPTER_NUMBER_WIDTH = 26;
+/** The Marks tab's timestamp column at 100%. */
+const BOOKMARK_TIME_WIDTH = 64;
 // One VoiceOver swipe up or down on the seek slider.
 const SEEK_A11Y_STEP_MS = 30_000;
 // The player draws its own top bar, so only these edges come from the safe area. The sides
@@ -1850,6 +1854,10 @@ export default function PlayerScreen() {
   // Only when Text Size raises chapters does a chapter title keep half its row.
   const chapterTitleMinWidth =
     useAreaContentAppFactor('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
+  // Fixed columns grow by Text Size's part of their text only: main's widths at 100%. The
+  // chapter number is chrome; the bookmark time is menus content.
+  const chapterNumberWidth = Math.round(CHAPTER_NUMBER_WIDTH * chaptersChromePart);
+  const bookmarkTimeWidth = Math.round(BOOKMARK_TIME_WIDTH * useAreaContentAppFactor('menus'));
   const videoFrame = useMemo(
     () => videoFrameSize(stageSize, videoTextScale),
     [stageSize, videoTextScale]
@@ -1871,6 +1879,9 @@ export default function PlayerScreen() {
   });
   const stageMinHeight = stageLayout.stageMinHeight;
   const compactHeader = stageLayout.compact;
+  // The full header's last measurement is kept across episodes: clearing it would draw the full
+  // header for a frame on every track change, and an unchanged frame sends no new layout event,
+  // so it could stay unmeasured. A full header whose frame changes measures itself again.
   const handleHeaderLayout = useCallback(
     (e: LayoutChangeEvent) => {
       const h = e.nativeEvent.layout.height;
@@ -1879,12 +1890,6 @@ export default function PlayerScreen() {
     },
     [compactHeader]
   );
-  // A new episode's titles: measure the full header again before deciding on compact.
-  const [headerEpisodeId, setHeaderEpisodeId] = useState(currentEpisodeId);
-  if (headerEpisodeId !== currentEpisodeId) {
-    setHeaderEpisodeId(currentEpisodeId);
-    setFullHeaderHeight(0);
-  }
   const posterFrame = useMemo(() => posterFrameSize(videoFrame), [videoFrame]);
   const isScreenFocusedRef = useRef(false);
   useFocusEffect(
@@ -3007,7 +3012,7 @@ export default function PlayerScreen() {
                     accessibilityState={{ selected: isActive }}
                     accessibilityLabel={`Chapter ${idx + 1}: ${ch.title}, starts at ${formatTimeMs(ch.startMs)}${isActive ? ', currently playing' : ''}`}
                   >
-                    <View style={{ minWidth: 26, alignItems: 'flex-start', justifyContent: 'center' }}>
+                    <View style={{ width: chapterNumberWidth, alignItems: 'flex-start', justifyContent: 'center' }}>
                       {isActive ? (
                         <Ionicons
                           name={isPlaying ? 'volume-high' : 'play'}
@@ -3265,7 +3270,7 @@ export default function PlayerScreen() {
                     fontWeight: '700',
                     color: palette.accent,
                     fontVariant: ['tabular-nums'],
-                    minWidth: 64,
+                    width: bookmarkTimeWidth,
                   }}
                 >
                   {formatTimeMs(bm.positionMs)}

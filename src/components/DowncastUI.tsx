@@ -861,7 +861,10 @@ export function ActionSheetModal({
   );
 }
 
-/** A label shrunk to fit keeps at least this share of its size. */
+/**
+ * A label shrunk to fit keeps at least this share of its size on iOS. `minimumFontScale` is
+ * iOS-only: Android shrinks the label too (`adjustsFontSizeToFit`), with a 4 dp floor instead.
+ */
 export const MIN_FIT_FONT_SCALE = 0.5;
 
 /** An action sheet's title takes at most this share of the window, then scrolls. */
