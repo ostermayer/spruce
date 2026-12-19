@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, View } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 import { GroupedSection } from '../../components/DowncastUI';

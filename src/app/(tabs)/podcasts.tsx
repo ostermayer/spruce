@@ -4,13 +4,15 @@ import {
   Alert,
   Platform,
   RefreshControl,
+  ScrollView,
   SectionList,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
+import { usePhoneFontScale, useTextScale } from '../../theme/textSizeContext';
+import { chromeAppFactor } from '../../theme/textScale';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -43,6 +45,13 @@ import {
   priorityLevelOf,
 } from '../../engine/library/podcastPriority';
 import { PriorityStepControls } from '../../components/PriorityStepControls';
+
+/**
+ * The title and the "Refreshed" line fill the 44 pt navigation bar at about this text scale.
+ * When Text Size raises them past it, only the title shows (it then also speaks the refresh
+ * time). The phone's own size alone never hides the line, as before Text Size.
+ */
+const TWO_LINE_TITLE_MAX_SCALE = 1.2;
 
 const searchLibraryShows = createSearcher((p: Podcast) => ({ title: p.title, author: p.author }));
 
@@ -269,16 +278,32 @@ export default function PodcastsTabScreen() {
   }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder]);
 
   const refreshSpinnerAnimating = isRefreshingAll && isFocused && appActive;
+  // Read from the screen's numeric menus factor, so other areas' sizes do not re-render it.
+  const menusFactor = useTextScale();
+  const phoneScale = usePhoneFontScale();
+  const headerAppPart = chromeAppFactor(menusFactor, phoneScale);
+  const showRefreshLine =
+    headerAppPart <= 1 || headerAppPart * phoneScale <= TWO_LINE_TITLE_MAX_SCALE;
 
   useLayoutEffect(() => {
     navigation.setOptions({
       headerTitle: () => (
         <View style={styles.headerTitleWrap}>
-          <Text style={[styles.headerTitleMain, { color: theme.colors.text }]}>
+          <Text
+            chrome
+            accessibilityLabel={
+              podcasts.length > 0 && !showRefreshLine ? `Podcasts, ${refreshedText}` : undefined
+            }
+            style={[styles.headerTitleMain, { color: theme.colors.text }]}
+          >
             Podcasts
           </Text>
-          {podcasts.length > 0 ? (
-            <Text numberOfLines={1} style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}>
+          {podcasts.length > 0 && showRefreshLine ? (
+            <Text
+              chrome
+              numberOfLines={1}
+              style={[styles.headerTitleSub, { color: theme.colors.textSecondary }]}
+            >
               {refreshedText}
             </Text>
           ) : null}
@@ -292,6 +317,7 @@ export default function PodcastsTabScreen() {
             accessibilityRole="button"
           >
             <Text
+              chrome
               style={[
                 styles.headerActionText,
                 {
@@ -313,7 +339,7 @@ export default function PodcastsTabScreen() {
               accessibilityRole="button"
               accessibilityLabel="Sort podcasts"
             >
-              <Text style={[styles.headerActionText, { color: theme.colors.textSecondary }]}>
+              <Text chrome style={[styles.headerActionText, { color: theme.colors.textSecondary }]}>
                 Sort
               </Text>
             </TouchableOpacity>
@@ -349,6 +375,7 @@ export default function PodcastsTabScreen() {
     isRefreshingAll,
     refreshSpinnerAnimating,
     refreshAllPodcasts,
+    showRefreshLine,
   ]);
 
   const handleConfirmDeleteImportedMedia = (podcast: Podcast) => {
@@ -423,13 +450,12 @@ export default function PodcastsTabScreen() {
   };
 
   if (podcasts.length === 0) {
+    // Centered while it fits; at large text it scrolls, so both buttons stay reachable.
     return (
-      <View
-        style={[
-          styles.emptyContainer,
-          { backgroundColor: theme.colors.groupedBackground },
-          emptyStatePadding,
-        ]}
+      <ScrollView
+        style={[styles.emptyScroll, { backgroundColor: theme.colors.groupedBackground }]}
+        contentContainerStyle={[styles.emptyContainer, emptyStatePadding]}
+        bounces={false}
       >
         {/* A readable column: on a wide window the text and buttons stop spanning it. */}
         <View style={[READABLE_COLUMN, styles.emptyContent]}>
@@ -449,7 +475,7 @@ export default function PodcastsTabScreen() {
             style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
           >
             <Ionicons name="search" size={18} color={theme.colors.accentText} />
-            <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
               Add Podcasts or Import OPML
             </Text>
           </TouchableOpacity>
@@ -477,14 +503,14 @@ export default function PodcastsTabScreen() {
             ) : (
               <Ionicons name="sparkles-outline" size={18} color={theme.colors.accent} />
             )}
-            <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+            <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
               {addingStarters
                 ? 'Subscribing to Starter Shows…'
                 : 'Quick Start: Add 4 Popular Podcasts'}
             </Text>
           </TouchableOpacity>
         </View>
-      </View>
+      </ScrollView>
     );
   }
 
@@ -724,7 +750,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: 10,
     paddingHorizontal: 10,
-    height: 36,
+    minHeight: 36,
     gap: 6,
   },
   searchInput: {
@@ -769,8 +795,9 @@ const styles = StyleSheet.create({
     marginTop: 5,
     fontVariant: ['tabular-nums'],
   },
+  emptyScroll: { flex: 1 },
   emptyContainer: {
-    flex: 1,
+    flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },

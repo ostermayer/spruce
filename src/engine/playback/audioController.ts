@@ -11,7 +11,7 @@
  *  - Pending `seekTo` applied cleanly when `isLoaded === true`, and `pause()` cancels `pendingAutoPlay`
  *  - Origin-scoped Basic Auth (`buildScopedBasicAuthHeader`)
  *  - Lock-screen artwork & remote skip options across BOTH audio and video backends
- *  - Inline Player volume slider + Settings Volume Adjustment (`volumeFromAdjustment`)
+ *  - Settings Volume Adjustment (`volumeFromAdjustment`); the phone's buttons set the volume
  */
 
 import { AppState, PermissionsAndroid, Platform } from 'react-native';
@@ -1754,16 +1754,6 @@ class PinePlaybackController {
   setVolumeAdjustment(adjustment: number): void {
     this.baseVolume = volumeFromAdjustment(adjustment);
     this.setVolume(this.baseVolume);
-  }
-
-  setUserVolume(volume: number): void {
-    const clamped = Math.min(1, Math.max(0, volume));
-    this.baseVolume = clamped;
-    this.setVolume(clamped);
-  }
-
-  getBaseVolume(): number {
-    return this.baseVolume;
   }
 
   restoreBaseVolume(): void {

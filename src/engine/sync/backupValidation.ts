@@ -15,6 +15,7 @@ import {
   Podcast,
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
+import { normalizeTextSizes, type TextSizes } from '../../theme/textScale';
 import { DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
 import { normalizeFeedUrl, stableId } from '../utils/formatters';
 
@@ -91,13 +92,21 @@ export function normalizeDefaultOpenScreen(raw: unknown): DefaultOpenScreen {
   return { ...DEFAULT_OPEN_SCREEN };
 }
 
-export function normalizeBackupSettings(incoming: unknown): GlobalSettings {
+/**
+ * Settings read from a backup. `textSizes` is there only when the backup has it: a backup
+ * from before Text Size leaves this device's sizes as they are (`patchedTextSizes`).
+ */
+export type RestoredSettings = Omit<GlobalSettings, 'textSizes'> & { textSizes?: TextSizes };
+
+export function normalizeBackupSettings(incoming: unknown): RestoredSettings {
   const normalized = normalizeAgainstDefaults(DEFAULT_GLOBAL_SETTINGS, incoming);
   const rawDefaultOpenScreen = isRecord(incoming) ? incoming.defaultOpenScreen : undefined;
+  const rawTextSizes = isRecord(incoming) ? incoming.textSizes : undefined;
   return {
     ...normalized,
     defaultOpenScreen: normalizeDefaultOpenScreen(rawDefaultOpenScreen),
     smartSpeedLevel: normalizeSmartSpeedLevel(normalized.smartSpeedLevel),
+    textSizes: rawTextSizes === undefined ? undefined : normalizeTextSizes(rawTextSizes),
     showSkipButtonsOnPlayer:
       typeof normalized.showSkipButtonsOnPlayer === 'boolean'
         ? normalized.showSkipButtonsOnPlayer

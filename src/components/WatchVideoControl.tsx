@@ -1,5 +1,6 @@
 import React from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { PINE_TYPOGRAPHY } from '../theme/theme';
 import { PlayerPalette } from '../theme/playerPalette';
@@ -61,7 +62,7 @@ export const VideoSyncNudgeBar = React.memo(function VideoSyncNudgeBar({
           accessibilityRole="button"
           accessibilityLabel="Video was ahead, shift back 10 seconds"
         >
-          <Text style={[styles.pillText, { color: palette.text }]}>Video ahead (-10s)</Text>
+          <Text chrome style={[styles.pillText, { color: palette.text }]}>Video ahead (-10s)</Text>
         </TouchableOpacity>
         <TouchableOpacity
           onPress={() => onNudge('video_behind')}
@@ -69,7 +70,7 @@ export const VideoSyncNudgeBar = React.memo(function VideoSyncNudgeBar({
           accessibilityRole="button"
           accessibilityLabel="Video was behind, shift forward 10 seconds"
         >
-          <Text style={[styles.pillText, { color: palette.text }]}>Video behind (+10s)</Text>
+          <Text chrome style={[styles.pillText, { color: palette.text }]}>Video behind (+10s)</Text>
         </TouchableOpacity>
         <TouchableOpacity
           onPress={onReopen}
@@ -80,7 +81,7 @@ export const VideoSyncNudgeBar = React.memo(function VideoSyncNudgeBar({
           accessibilityRole="button"
           accessibilityLabel="Reopen video at adjusted time"
         >
-          <Text style={[styles.pillText, { color: palette.accentOnBanner }]}>Reopen</Text>
+          <Text chrome style={[styles.pillText, { color: palette.accentOnBanner }]}>Reopen</Text>
         </TouchableOpacity>
       </View>
     </View>

@@ -6,11 +6,11 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DirectoryPodcast } from '../models/types';
 import { PineTheme } from '../theme/theme';
@@ -104,7 +104,7 @@ export function ShowPreviewSheet({
             onPress={onClose}
             style={[styles.closeBtn, { borderTopColor: theme.colors.separator }]}
           >
-            <Text style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
+            <Text chrome style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
           </TouchableOpacity>
         </Pressable>
       </Pressable>

@@ -2,10 +2,10 @@ import React from 'react';
 import {
   ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../../store/usePineStore';
@@ -18,7 +18,10 @@ import {
   STYLE_COMBO_PRESETS,
   usePineTheme,
 } from '../../theme/theme';
-import { GroupedSection } from '../../components/DowncastUI';
+import { router } from 'expo-router';
+import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { useEffectiveFontScale, useTextSizes } from '../../theme/textSizeContext';
+import { LARGE_TEXT_SCALE, textSizeSummary } from '../../theme/textScale';
 import { AccentTintId, ThemePreference } from '../../models/types';
 import { useReadableContentStyle } from '../../components/safeLayout';
 
@@ -28,12 +31,15 @@ import { useReadableContentStyle } from '../../components/safeLayout';
  *    Nordic Slate, Warm Sepia, Crisp Light)
  *  - Independent Base Surface Theme selector (System, Light, Dark, OLED Black, Pine Forest, Sepia)
  *  - Independent Accent Tint swatches (8 curated colors) updating every screen & player live!
+ *  - A Text Size row opening the Text Size screen (all text, menus, chapters, notes, transcripts)
  */
 export default function AppearanceSettingsScreen() {
   const settings = usePineStore((s) => s.settings);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const theme = usePineTheme();
   const readableContent = useReadableContentStyle();
+  const textSizes = useTextSizes();
+  const effectiveFontScale = useEffectiveFontScale();
 
   const currentAccent: AccentTintId = settings.accentTint ?? 'slate';
   const currentBase: ThemePreference = settings.theme ?? 'system';
@@ -88,7 +94,7 @@ export default function AppearanceSettingsScreen() {
               {getActiveStyleLabel(currentBase, currentAccent)}
             </Text>
             <Text style={[styles.previewSub, { color: theme.colors.textSecondary }]}>
-              Updates tabs, buttons, badges, player &amp; volume slider live
+              Updates tabs, buttons, badges &amp; player live
             </Text>
           </View>
           <View
@@ -97,7 +103,7 @@ export default function AppearanceSettingsScreen() {
               { backgroundColor: theme.colors.accent },
             ]}
           >
-            <Text style={[styles.previewPillText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.previewPillText, { color: theme.colors.accentText }]}>
               Active
             </Text>
           </View>
@@ -111,6 +117,21 @@ export default function AppearanceSettingsScreen() {
           />
         </View>
       </View>
+
+      {/* Text Size: its own screen, so its steppers stay put while the text grows. */}
+      <GroupedSection theme={theme}>
+        <SettingsRow
+          icon="text"
+          title="Text Size"
+          value={textSizeSummary(textSizes)}
+          // New with Text Size: from large text on (the phone's size included), the summary
+          // goes under the title and both wrap.
+          valueBelow={effectiveFontScale >= LARGE_TEXT_SCALE}
+          onPress={() => router.push('/settings/text-size')}
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
 
       {/* 1. Curated One-Tap Style Combos */}
       <GroupedSection
@@ -232,6 +253,7 @@ export default function AppearanceSettingsScreen() {
                   ) : null}
                 </View>
                 <Text
+                  chrome
                   numberOfLines={1}
                   style={[
                     styles.accentChipLabel,

@@ -4,6 +4,7 @@ import { Stack } from 'expo-router';
 import { usePineStore } from '../../../store/usePineStore';
 import { screenStatusBarOptions } from '../../../theme/screenStatusBar';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../../theme/theme';
+import { useHeaderTitleFontSize } from '../../../theme/textSizeContext';
 
 export const unstable_settings = {
   anchor: 'index',
@@ -16,6 +17,8 @@ export const unstable_settings = {
 export default function NotesTabStackLayout() {
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
+  // The app's part only: each bar applies the phone's text size as it always did.
+  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize);
 
   return (
     <Stack
@@ -26,6 +29,7 @@ export default function NotesTabStackLayout() {
         headerTitleStyle: {
           color: theme.colors.text,
           ...PINE_TYPOGRAPHY.screenHeader,
+          fontSize: headerTitleSize,
         },
         headerTintColor: theme.colors.accent,
         headerBackButtonDisplayMode: 'minimal',

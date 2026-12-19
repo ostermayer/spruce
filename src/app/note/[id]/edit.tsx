@@ -8,11 +8,13 @@ import {
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
-  Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from '../../../components/ScaledText';
+import { useAreaTextScale, useChromeRaise } from '../../../theme/textSizeContext';
+import { MIN_FIT_FONT_SCALE } from '../../../components/DowncastUI';
 import type { DOMProps } from 'expo/dom';
 import {
   type NativeStackNavigationProp,
@@ -63,6 +65,7 @@ interface RichEditorHostProps {
   borderColor: string;
   destructiveColor: string;
   fontScale: number;
+  textScale: number;
   onChange: (md: string) => Promise<void>;
   onBlur: () => Promise<void>;
   onFlushComplete: (md: string | null) => Promise<void>;
@@ -122,6 +125,11 @@ function HydratedPersonalNotesEditor({
     useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
   const insets = useSafeAreaInsets();
   const { fontScale } = useWindowDimensions();
+  // All x Notes, uncapped: the editor applies the phone's size and the content cap itself, to
+  // the same clamped phone scale, so its body never passes the cap.
+  const notesTextScale = useAreaTextScale('notes');
+  // While Text Size raises them, the mode labels keep one line and shrink to fit.
+  const fitModeLabels = useChromeRaise() > 1;
   const savePersonalNote = usePineNotesStore((s) => s.savePersonalNote);
 
   const [mode, setMode] = useState<NotesEditorMode>(() =>
@@ -389,7 +397,7 @@ function HydratedPersonalNotesEditor({
           accessibilityLabel="Done editing notes"
           style={styles.doneBtn}
         >
-          <Text style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
+          <Text chrome style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
         </TouchableOpacity>
       ),
     });
@@ -431,7 +439,7 @@ function HydratedPersonalNotesEditor({
         ]}
       >
         <View style={styles.titleRow}>
-          <Text numberOfLines={1} style={[styles.epTitle, { color: theme.colors.text }]}>
+          <Text chrome numberOfLines={1} style={[styles.epTitle, { color: theme.colors.text }]}>
             {metadata.episodeTitle}
           </Text>
           {saveStatus === 'error' ? (
@@ -442,12 +450,12 @@ function HydratedPersonalNotesEditor({
               }}
               hitSlop={8}
             >
-              <Text style={[styles.statusText, { color: theme.colors.destructive }]}>
+              <Text chrome style={[styles.statusText, { color: theme.colors.destructive }]}>
                 Not saved · Retry
               </Text>
             </TouchableOpacity>
           ) : saveStatus !== 'idle' ? (
-            <Text style={[styles.statusText, { color: theme.colors.textSecondary }]}>
+            <Text chrome style={[styles.statusText, { color: theme.colors.textSecondary }]}>
               {saveStatus === 'saving' ? 'Saving…' : 'Saved'}
             </Text>
           ) : null}
@@ -477,6 +485,10 @@ function HydratedPersonalNotesEditor({
                 style={[styles.modeBtn, active && { backgroundColor: theme.colors.surface }]}
               >
                 <Text
+                  chrome
+                  numberOfLines={fitModeLabels ? 1 : undefined}
+                  adjustsFontSizeToFit={fitModeLabels}
+                  minimumFontScale={fitModeLabels ? MIN_FIT_FONT_SCALE : undefined}
                   style={[
                     styles.modeLabel,
                     {
@@ -509,6 +521,7 @@ function HydratedPersonalNotesEditor({
             borderColor={theme.colors.separator}
             destructiveColor={theme.colors.destructive}
             fontScale={fontScale}
+            textScale={notesTextScale}
             onChange={handleRichChange}
             onBlur={handleRichBlur}
             onFlushComplete={handleRichFlushComplete}

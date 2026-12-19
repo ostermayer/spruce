@@ -1,5 +1,6 @@
 import React from 'react';
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text, TextInput } from '../ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../DowncastUI';
@@ -98,7 +99,7 @@ function HeadingButton({ label, a11yLabel, onPress, theme }: {
 }) {
   return (
     <TouchableOpacity onPress={onPress} style={styles.headingBtn} accessibilityRole="button" accessibilityLabel={a11yLabel}>
-      <Text style={[styles.headingBtnText, { color: theme.colors.accent }]}>{label}</Text>
+      <Text chrome style={[styles.headingBtnText, { color: theme.colors.accent }]}>{label}</Text>
     </TouchableOpacity>
   );
 }

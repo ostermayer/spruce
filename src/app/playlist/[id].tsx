@@ -6,10 +6,10 @@ import {
   RefreshControl,
   Share,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -224,7 +224,7 @@ export default function PlaylistDetailScreen() {
           accessibilityLabel="Sort episodes"
           style={{ paddingHorizontal: 10, paddingVertical: 6 }}
         >
-          <Text style={{ color: theme.colors.textSecondary, fontSize: 16 }}>Sort</Text>
+          <Text chrome style={{ color: theme.colors.textSecondary, fontSize: 16 }}>Sort</Text>
         </TouchableOpacity>
       ),
     });
@@ -575,7 +575,7 @@ export default function PlaylistDetailScreen() {
           style={styles.toolbarBtn}
           accessibilityRole="button"
         >
-          <Text style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
+          <Text chrome style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
             {reorderMode ? 'Done' : 'Edit'}
           </Text>
         </TouchableOpacity>

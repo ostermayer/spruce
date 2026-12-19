@@ -13,6 +13,7 @@ import type {
   ValueSplitAllocation,
 } from '../engine/v4v/value4value';
 import { DEFAULT_PRIORITY_VALUE } from '../engine/library/podcastPriority';
+import { DEFAULT_TEXT_SIZES, type TextSizes } from '../theme/textScale';
 
 export type {
   ValueBlock,
@@ -394,6 +395,8 @@ export interface GlobalSettings {
   showEpisodeDescriptions: boolean;
   showTabBadges: boolean;
   showRemainingTime: boolean;
+  /** Text Size per area, in percent. Backed up like the theme; never sent by Device Sync. */
+  textSizes: TextSizes;
 
   // Refresh & Downloads
   autoRefreshIntervalMinutes: number; // 0 = manual, 15, 30, 60, 120, 180, 360, 720, 1440
@@ -517,6 +520,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   showEpisodeDescriptions: true,
   showTabBadges: false,
   showRemainingTime: true,
+  textSizes: DEFAULT_TEXT_SIZES,
 
   autoRefreshIntervalMinutes: 30,
   wifiOnlyRefresh: false,

@@ -11,7 +11,7 @@ Expo module `PineSystemVolume` for iOS and Android (`expo-module.config.json`). 
 | Export (`index.ts`) | iOS | Android |
 |---|---|---|
 | `hasNativeSystemVolumeModule`, `isNativeVolumeViewAvailable` | Yes | `isNativeVolumeViewAvailable` is always false |
-| `getNativeSystemVolumeView()` (`PineSystemVolumeViewProps`) | `MPVolumeView` slider | Returns `null`; `player.tsx` uses a JS slider with `setSystemVolume` |
+| `getNativeSystemVolumeView()` (`PineSystemVolumeViewProps`) | `MPVolumeView` slider | Returns `null`. Unused since 1.0.6: the player has no volume slider |
 | `getNativeAirPlayRoutePickerView()` | `AVRoutePickerView` | Returns `null` |
 | `getSystemVolume`, `setSystemVolume`, `addSystemVolumeListener` | System volume | `AudioManager.STREAM_MUSIC` |
 | `isNativeVoiceBoostSupported` | True only when the patched `PineVoiceBoostTap` class is compiled into expo-audio | True while the target player's session has the effect attached (and before JS names a player) |

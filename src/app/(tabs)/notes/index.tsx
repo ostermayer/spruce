@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from '../../../components/ScaledText';
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -264,7 +265,7 @@ export default function NotesLibraryScreen() {
         style={[styles.emptyBtn, { backgroundColor: theme.colors.accent }]}
       >
         <Ionicons name="add" size={18} color={theme.colors.accentText} />
-        <Text style={[styles.emptyBtnText, { color: theme.colors.accentText }]}>
+        <Text chrome style={[styles.emptyBtnText, { color: theme.colors.accentText }]}>
           Capture Episode
         </Text>
       </TouchableOpacity>

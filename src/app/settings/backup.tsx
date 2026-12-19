@@ -6,10 +6,10 @@ import {
   ScrollView,
   StyleSheet,
   Switch,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -261,6 +261,7 @@ export default function CloudBackupScreen() {
             />
           )}
           <Text
+            chrome
             style={[
               styles.primaryBtnText,
               {
@@ -421,7 +422,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    height: 44,
+    minHeight: 44,
+    paddingVertical: 8,
     borderRadius: 10,
   },
   primaryBtnText: {

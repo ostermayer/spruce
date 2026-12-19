@@ -1,8 +1,10 @@
-import React from 'react';
-import { FlatList, Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import React, { useState } from 'react';
+import { FlatList, Modal, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from '../ScaledText';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { horizontalSafePadding } from '../layoutMath';
+import { useChromeRaise } from '../../theme/textSizeContext';
 import { PodcastArtwork } from '../PodcastArtwork';
 import { ArchiveShow } from '../../engine/notes/archiveShows';
 import { describeArchiveShow } from './ArchiveShowHeader';
@@ -23,6 +25,11 @@ interface ArchiveJumpSheetProps {
  */
 export function ArchiveJumpSheet({ visible, shows, theme, onJump, onClose }: ArchiveJumpSheetProps) {
   const insets = useSafeAreaInsets();
+  // While Text Size raises the bar (chrome, so the phone is then under the cap), the centered
+  // title keeps clear of Done on both sides. At 100% the bar is main's at every phone size: a
+  // title padded by a Done grown with the phone's largest sizes would have no room left.
+  const raised = useChromeRaise() > 1;
+  const [doneWidth, setDoneWidth] = useState(0);
   return (
     <Modal
       visible={visible}
@@ -38,17 +45,26 @@ export function ArchiveJumpSheet({ visible, shows, theme, onJump, onClose }: Arc
         ]}
       >
         <View style={[styles.bar, { borderBottomColor: theme.colors.separator }]}>
-          <Text accessibilityRole="header" style={[styles.barTitle, { color: theme.colors.text }]}>
+          <Text
+            chrome
+            accessibilityRole="header"
+            style={[
+              styles.barTitle,
+              { color: theme.colors.text },
+              raised && [styles.barTitleRaised, { paddingHorizontal: doneWidth }],
+            ]}
+          >
             Jump to Show
           </Text>
           <TouchableOpacity
             onPress={onClose}
+            onLayout={raised ? (e) => setDoneWidth(Math.ceil(e.nativeEvent.layout.width)) : undefined}
             style={styles.doneBtn}
             accessibilityRole="button"
             accessibilityLabel="Done"
             accessibilityHint="Closes Jump to Show"
           >
-            <Text style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
+            <Text chrome style={[styles.doneText, { color: theme.colors.accent }]}>Done</Text>
           </TouchableOpacity>
         </View>
         <FlatList
@@ -94,6 +110,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   barTitle: { ...PINE_TYPOGRAPHY.screenHeader },
+  barTitleRaised: { flex: 1, textAlign: 'center' },
   doneBtn: { position: 'absolute', right: 0, paddingHorizontal: 16, minHeight: 44, justifyContent: 'center' },
   doneText: { fontSize: 17, fontWeight: '600' },
   row: {

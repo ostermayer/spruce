@@ -102,7 +102,6 @@ describe('playerPalette: full player follows the active app theme', () => {
             contrastRatio(compositeColorHex(`${p.sheetScrubberTrack}42`, p.sheetScrubberTrack) ?? '', p.headerBg),
             WCAG_AA_UI_RATIO,
           ],
-          ['volumeThumb on chromeBg', contrastRatio(p.volumeThumb, p.chromeBg), WCAG_AA_UI_RATIO],
           ['chapterMarkLine on cutout', contrastRatio(p.chapterMarkLine, p.chapterMarkCutout), WCAG_AA_TEXT_RATIO],
           ['chapterMarkLine on scrubberTrack', contrastRatio(p.chapterMarkLine, p.scrubberTrack), WCAG_AA_UI_RATIO],
           ['chapterMarkCutout on played accent', contrastRatio(p.chapterMarkCutout, p.accent), WCAG_AA_TEXT_RATIO],
@@ -124,7 +123,7 @@ describe('playerPalette: full player follows the active app theme', () => {
         }
       }
     }
-    assert.equal(checked, 5 * 9 * 33);
+    assert.equal(checked, 5 * 9 * 32);
   });
 
   it('fails closed on unparseable colors and parses 4-digit/8-digit hex alpha accurately', () => {
@@ -198,8 +197,10 @@ describe('playerPalette: full player follows the active app theme', () => {
     assert.match(playerSrc, /<PlayerSpeedSheet[\s\S]{0,420}theme=\{sheetTheme\}/);
     assert.match(playerSrc, /<EpisodeActionSheet[\s\S]{0,160}theme=\{sheetTheme\}/);
     assert.match(playerSrc, /<NotesCreditsModal[\s\S]{0,160}theme=\{sheetTheme\}/);
-    // Android unplayed track underlay fixes stock SeekBar disabledAlpha contrast on scrubber, volume, and speed sliders.
-    assert.equal((playerSrc.match(/styles\.androidUnplayedTrack/g) ?? []).length, 2);
+    // Android unplayed track underlay fixes stock SeekBar disabledAlpha contrast on the scrubber and speed sliders.
+    // The player has no volume slider (1.0.6): the phone's buttons set the volume.
+    assert.equal((playerSrc.match(/styles\.androidUnplayedTrack/g) ?? []).length, 1);
+    assert.doesNotMatch(playerSrc, /NativeSystemVolumeView|setSystemVolume/);
     assert.match(speedPickerSrc, /styles\.androidUnplayedTrack/);
 
     // Chapter marks receive themed lineColor and cutoutColor without positionMs.

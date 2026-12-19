@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { wantsPlayback } from '../engine/playback/playbackGuards';
@@ -142,7 +143,7 @@ const MiniPlayerSubtitle = React.memo(function MiniPlayerSubtitle({
   const subtitleText = usePineStore((s) => selectSubtitle(s, active, showTitle));
 
   return (
-    <Text numberOfLines={1} style={[styles.epSub, { color }]}>
+    <Text chrome numberOfLines={1} style={[styles.epSub, { color }]}>
       {subtitleText}
     </Text>
   );
@@ -228,6 +229,7 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
 
           <View style={styles.textCol}>
             <Text
+              chrome
               numberOfLines={1}
               style={[styles.epTitle, { color: theme.colors.text }]}
             >

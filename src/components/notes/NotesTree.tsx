@@ -4,11 +4,11 @@ import {
   Platform,
   RefreshControl,
   StyleSheet,
-  Text,
   TouchableOpacity,
-  useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from '../ScaledText';
+import { useEffectiveFontScale } from '../../theme/textSizeContext';
 import { Ionicons } from '@expo/vector-icons';
 import { LibraryDocument, LibraryShow } from '../../engine/notes/notesLibrary';
 import { EpisodeNote } from '../../engine/notes/notesModel';
@@ -52,7 +52,7 @@ export function NotesTree({
   ListHeaderComponent,
   ListEmptyComponent,
 }: NotesTreeProps) {
-  const { fontScale } = useWindowDimensions();
+  const fontScale = useEffectiveFontScale();
 
   const rows = useMemo<TreeRowItem[]>(() => {
     const out: TreeRowItem[] = [];
@@ -145,6 +145,7 @@ export function NotesTree({
               ]}
             >
               <Text
+                chrome
                 style={[
                   styles.countText,
                   PINE_TYPOGRAPHY.tabular,

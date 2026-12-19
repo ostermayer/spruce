@@ -10,11 +10,11 @@ import {
   ScrollView,
   ScrollViewProps,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
+import { useContentAppFactor } from '../../theme/textSizeContext';
 import { router, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
@@ -245,7 +245,7 @@ export default function AddTabScreen() {
                 accessibilityLabel="Back to Add Podcasts"
               >
                 <Ionicons name="chevron-back" size={22} color={theme.colors.textSecondary} />
-                <Text style={[styles.backText, { color: theme.colors.textSecondary }]}>
+                <Text chrome style={[styles.backText, { color: theme.colors.textSecondary }]}>
                   Add
                 </Text>
               </TouchableOpacity>
@@ -761,7 +761,7 @@ export default function AddTabScreen() {
             accessibilityRole="button"
             style={[styles.goBtn, { backgroundColor: theme.colors.accent }]}
           >
-            <Text style={{ color: theme.colors.accentText, fontWeight: '700', fontSize: 13 }}>
+            <Text chrome style={{ color: theme.colors.accentText, fontWeight: '700', fontSize: 13 }}>
               Search
             </Text>
           </TouchableOpacity>
@@ -804,6 +804,7 @@ export default function AddTabScreen() {
                   ]}
                 >
                   <Text
+                    chrome
                     style={{
                       color: active ? theme.colors.accentText : theme.colors.textSecondary,
                       fontSize: 12,
@@ -919,7 +920,7 @@ export default function AddTabScreen() {
             ) : (
               <Ionicons name="add-circle-outline" size={20} color={theme.colors.accentText} />
             )}
-            <Text style={[styles.bigActionText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.bigActionText, { color: theme.colors.accentText }]}>
               {addingManual ? 'Validating & Subscribing…' : 'Subscribe'}
             </Text>
           </TouchableOpacity>
@@ -994,6 +995,7 @@ export default function AddTabScreen() {
             ]}
           >
             <Text
+              chrome
               style={[
                 styles.bigActionText,
                 {
@@ -1115,6 +1117,7 @@ export default function AddTabScreen() {
               />
             )}
             <Text
+              chrome
               style={[
                 styles.bigActionText,
                 {
@@ -1170,7 +1173,7 @@ function ChartErrorState({ theme, onRetry }: { theme: PineTheme; onRetry: () => 
         accessibilityLabel="Retry loading charts"
         style={[styles.subBtn, styles.retryBtn, { backgroundColor: theme.colors.accent }]}
       >
-        <Text style={[styles.retryText, { color: theme.colors.accentText }]}>Retry</Text>
+        <Text chrome style={[styles.retryText, { color: theme.colors.accentText }]}>Retry</Text>
       </TouchableOpacity>
     </View>
   );
@@ -1239,6 +1242,7 @@ function DirectoryRow({
           />
         ) : (
           <Text
+            chrome
             style={[
               styles.subBtnText,
               { color: subscribed ? theme.colors.accent : theme.colors.accentText },
@@ -1259,20 +1263,22 @@ function DirectoryRowText({
   item: IdentifiedDirectoryPodcast;
   theme: PineTheme;
 }) {
+  // While Text Size raises the row, the badges wrap under a title that needs the width.
+  const badgesWrap = useContentAppFactor() > 1;
   return (
     <View style={styles.dirText}>
-      <View style={styles.dirTitleRow}>
+      <View style={[styles.dirTitleRow, badgesWrap && styles.dirTitleRowWrap]}>
         <Text numberOfLines={1} style={[styles.dirTitle, { color: theme.colors.text }]}>
           {item.title}
         </Text>
         {item.hasVideo ? (
           <View style={[styles.videoBadge, { backgroundColor: theme.colors.accentSubtle }]}>
-            <Text style={[styles.videoBadgeText, { color: theme.colors.accent }]}>VIDEO</Text>
+            <Text chrome style={[styles.videoBadgeText, { color: theme.colors.accent }]}>VIDEO</Text>
           </View>
         ) : null}
         {item.valueBlock ? (
           <View style={[styles.videoBadge, { backgroundColor: 'rgba(245, 158, 11, 0.18)' }]}>
-            <Text style={[styles.videoBadgeText, { color: '#F59E0B' }]}>⚡ V4V</Text>
+            <Text chrome style={[styles.videoBadgeText, { color: '#F59E0B' }]}>⚡ V4V</Text>
           </View>
         ) : null}
       </View>
@@ -1311,12 +1317,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: 9,
     paddingHorizontal: 10,
-    height: 36,
+    minHeight: 36,
     gap: 6,
   },
   searchInput: { flex: 1, fontSize: 15, paddingVertical: 0 },
   goBtn: {
-    height: 36,
+    minHeight: 36,
+    paddingVertical: 6,
     paddingHorizontal: 14,
     borderRadius: 9,
     alignItems: 'center',
@@ -1358,6 +1365,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
   },
+  dirTitleRowWrap: { flexWrap: 'wrap', rowGap: 2 },
   dirTitle: { fontSize: 15, fontWeight: '600', flexShrink: 1 },
   videoBadge: {
     paddingHorizontal: 5,
@@ -1393,7 +1401,8 @@ const styles = StyleSheet.create({
   dirGenre: { fontSize: 11.5, marginTop: 2 },
   subBtn: {
     minWidth: 74,
-    height: 31,
+    minHeight: 31,
+    paddingVertical: 4,
     paddingHorizontal: 12,
     borderRadius: 8,
     alignItems: 'center',
@@ -1412,7 +1421,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    height: 44,
+    minHeight: 44,
+    paddingVertical: 8,
     borderRadius: 10,
   },
   bigActionText: { fontSize: 15, fontWeight: '700' },
@@ -1424,7 +1434,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   urlFieldInput: {
-    height: 40,
+    minHeight: 40,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,

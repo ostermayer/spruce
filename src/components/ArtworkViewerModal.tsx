@@ -1,5 +1,6 @@
 import React from 'react';
-import { Modal, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Text } from './ScaledText';
 import { StatusBar } from 'expo-status-bar';
 import { PodcastArtwork } from './PodcastArtwork';
 import { PineTheme } from '../theme/theme';
@@ -51,7 +52,7 @@ export function ArtworkViewerModal({
           />
         </View>
         <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel="Close artwork" hitSlop={12} style={styles.close}>
-          <Text style={styles.closeText}>Close</Text>
+          <Text chrome style={styles.closeText}>Close</Text>
         </Pressable>
       </View>
     </Modal>

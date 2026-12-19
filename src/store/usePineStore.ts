@@ -172,6 +172,7 @@ import {
   sanitizeQueueEdits,
 } from '../engine/playback/queueEdits';
 import { normalizeSmartSpeedLevel } from '../engine/playback/smartSpeedProfiles';
+import { patchedTextSizes } from '../theme/textScale';
 import {
   APP_SEEK_LANDING_LIMIT_MS,
   AppSeekMarker,
@@ -429,7 +430,6 @@ export interface PlaybackState {
   positionMs: number;
   durationMs: number;
   playbackSpeed: number;
-  volume: number;
   smartSpeedTrimming: boolean;
   sleepTimer: SleepTimerMode;
   sleepRemainingMs: number | null;
@@ -781,7 +781,6 @@ export interface PineStoreState {
   skipActivePossibleAdSegment: () => Promise<void>;
   undoLastSmartSkip: () => Promise<void>;
   dismissSmartSkipNotice: () => void;
-  setPlayerVolume: (volume: number) => void;
   toggleContinuousPlayForActiveContext: () => Promise<boolean>;
   setSleepTimer: (mode: SleepTimerMode) => void;
   extendSleepTimer: (minutes: number) => void;
@@ -1612,14 +1611,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           (cb.playlists.enabled && !cb.playlists.lastBackedUpAt);
 
         if (options?.updateSettingsState || missingInitialTimestamp) {
+          // Read again after the await: a setting changed meanwhile (a Text Size step, a theme)
+          // must not be put back by this older copy. Only the backup times come from here.
+          const latest = get().settings;
+          const lcb = latest.cloudBackup;
           const nextCloudBackup: CloudBackupConfig = {
-            settings: { ...cb.settings, lastBackedUpAt: nextMeta.settings },
-            episodes: { ...cb.episodes, lastBackedUpAt: nextMeta.episodes },
-            podcasts: { ...cb.podcasts, lastBackedUpAt: nextMeta.podcasts },
-            playlists: { ...cb.playlists, lastBackedUpAt: nextMeta.playlists },
+            settings: { ...lcb.settings, lastBackedUpAt: nextMeta.settings },
+            episodes: { ...lcb.episodes, lastBackedUpAt: nextMeta.episodes },
+            podcasts: { ...lcb.podcasts, lastBackedUpAt: nextMeta.podcasts },
+            playlists: { ...lcb.playlists, lastBackedUpAt: nextMeta.playlists },
           };
           const nextSettings: GlobalSettings = {
-            ...cur,
+            ...latest,
             smartSpeedSavedSeconds: get().smartSpeedSavedSeconds,
             cloudBackup: nextCloudBackup,
           };
@@ -5210,7 +5213,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       positionMs: 0,
       durationMs: 0,
       playbackSpeed: DEFAULT_GLOBAL_SETTINGS.defaultPlaybackSpeed,
-      volume: 1.0,
       smartSpeedTrimming: false,
       sleepTimer: { type: 'off' },
       sleepRemainingMs: null,
@@ -5506,7 +5508,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               positionMs: initialPosMs,
               durationMs: initialDurMs,
               playbackSpeed: effectiveRules.playbackSpeed,
-              volume: audioController.getBaseVolume(),
             },
           });
           // After the library, so identities of shows no longer in it are dropped, none other.
@@ -8594,7 +8595,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           positionMs: startPos,
           durationMs: episode.durationMs,
           playbackSpeed: effectiveRate,
-          volume: audioController.getBaseVolume(),
           smartSpeedTrimming: false,
           isPlaying: !startPaused,
           isBuffering: !startPaused && !isLocal,
@@ -9407,14 +9407,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     },
 
-    setPlayerVolume: (volume) => {
-      const clamped = Math.max(0, Math.min(1, volume));
-      audioController.setUserVolume(clamped);
-      set((s) => ({
-        playback: { ...s.playback, volume: clamped },
-      }));
-    },
-
     toggleContinuousPlayForActiveContext: async () => {
       const { playback, playlists, settings } = get();
       const activePlaylist = playback.activePlaylistId
@@ -10060,6 +10052,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         smartSpeedSavedSeconds: nextSavedSec,
         // A cloud restore passes its stored settings through here unchecked.
         smartSpeedLevel: normalizeSmartSpeedLevel(patch.smartSpeedLevel ?? prev.smartSpeedLevel),
+        // A restore without sizes (an older backup) keeps them; a broken value snaps to steps.
+        textSizes: patchedTextSizes(patch.textSizes, prev.textSizes),
         cloudBackup: patch.cloudBackup
           ? {
               settings: {
@@ -10156,9 +10150,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (patch.volumeAdjustment !== undefined) {
         audioController.setVolumeAdjustment(next.volumeAdjustment);
-        set((s) => ({
-          playback: { ...s.playback, volume: audioController.getBaseVolume() },
-        }));
       }
 
       if (patch.smartSpeed !== undefined) {

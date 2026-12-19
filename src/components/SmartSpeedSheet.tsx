@@ -4,16 +4,17 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SmartSpeedLevel } from '../models/types';
 import { PineTheme } from '../theme/theme';
-import { horizontalSafePadding } from './layoutMath';
+import { useTextScale } from '../theme/textSizeContext';
+import { bottomSheetMaxHeight, horizontalSafePadding } from './layoutMath';
 import {
   buildSmartSpeedPreviewTimeline,
   formatPreviewSeconds,
@@ -63,6 +64,9 @@ function SmartSpeedSheetContent({
   };
 
   const maxScrollHeight = Math.max(220, Math.min(440, windowHeight - insets.top - 220));
+  // The app's own setting, not the capped content part: at the phone's largest sizes the cap
+  // leaves no content raise, yet a raised setting still needs the bounded heading.
+  const headingRaised = useTextScale() > 1;
 
   const renderPreviewButton = (mode: SmartSpeedPreviewMode, label: string) => {
     const isPlaying = playingMode === mode;
@@ -87,6 +91,7 @@ function SmartSpeedSheetContent({
           color={isPlaying ? theme.colors.accentText : theme.colors.text}
         />
         <Text
+          chrome
           style={[
             styles.previewBtnText,
             { color: isPlaying ? theme.colors.accentText : theme.colors.text },
@@ -100,15 +105,16 @@ function SmartSpeedSheetContent({
 
   return (
     <Modal visible transparent animationType="fade" onRequestClose={handleClose}>
-      <Pressable
-        accessible={false}
-        importantForAccessibility="no"
-        style={styles.backdrop}
-        onPress={handleClose}
-      >
+      {/* The tap-to-close backdrop sits behind the sheet, not around it, so the sheet's
+          heading and options scroll on iOS and Android. */}
+      <View style={styles.backdrop}>
         <Pressable
           accessible={false}
           importantForAccessibility="no"
+          style={StyleSheet.absoluteFill}
+          onPress={handleClose}
+        />
+        <View
           accessibilityViewIsModal
           onAccessibilityEscape={handleClose}
           style={[
@@ -116,32 +122,39 @@ function SmartSpeedSheetContent({
             {
               backgroundColor: theme.colors.surfaceElevated,
               borderColor: theme.colors.border,
-              maxHeight: windowHeight - insets.top - 16,
+              maxHeight: bottomSheetMaxHeight(windowHeight, insets.top),
               paddingBottom: Math.max(18, insets.bottom + 6),
               ...horizontalSafePadding(insets),
             },
           ]}
-          onPress={(e) => e.stopPropagation()}
         >
           <View style={styles.handleWrap}>
             <View style={[styles.handle, { backgroundColor: theme.colors.border }]} />
           </View>
 
-          <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
-            <Text accessibilityRole="header" style={[styles.title, { color: theme.colors.text }]}>
-              Smart Speed Strength
-            </Text>
-            <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
-              Only speeds up pauses, never voices. Tap Hear for a short pacing example.
-            </Text>
-            {previewError ? (
-              <Text style={[styles.errorText, { color: theme.colors.destructive }]}>
-                {previewError}
+          {/* While Text Size raises text the heading is bounded and scrolls, so the options
+              keep their room and Done stays on screen. At 100% it is main's heading. */}
+          <ScrollView
+            style={[styles.headerScroll, headingRaised && { maxHeight: windowHeight * HEADER_MAX_FRACTION }]}
+            bounces={false}
+          >
+            <View style={[styles.header, { borderBottomColor: theme.colors.separator }]}>
+              <Text accessibilityRole="header" style={[styles.title, { color: theme.colors.text }]}>
+                Smart Speed Strength
               </Text>
-            ) : null}
-          </View>
+              <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
+                Only speeds up pauses, never voices. Tap Hear for a short pacing example.
+              </Text>
+              {previewError ? (
+                <Text style={[styles.errorText, { color: theme.colors.destructive }]}>
+                  {previewError}
+                </Text>
+              ) : null}
+            </View>
+          </ScrollView>
 
-          <ScrollView style={{ maxHeight: maxScrollHeight }} bounces={false}>
+          {/* Shrinks (as a ScrollView does by default) so Done below it stays on screen. */}
+          <ScrollView style={[styles.optionsScroll, { maxHeight: maxScrollHeight }]} bounces={false}>
             {/* Baseline comparison strip */}
             <View
               style={[
@@ -269,10 +282,10 @@ function SmartSpeedSheetContent({
             onPress={handleClose}
             style={[styles.cancelBtn, { borderTopColor: theme.colors.separator }]}
           >
-            <Text style={[styles.cancelText, { color: theme.colors.accent }]}>Done</Text>
+            <Text chrome style={[styles.cancelText, { color: theme.colors.accent }]}>Done</Text>
           </TouchableOpacity>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }
@@ -294,7 +307,17 @@ export function SmartSpeedSheet(props: SmartSpeedSheetProps) {
   );
 }
 
+/** While Text Size raises text, the heading takes at most this share of the window, then scrolls. */
+const HEADER_MAX_FRACTION = 0.3;
+
 const styles = StyleSheet.create({
+  headerScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
+  optionsScroll: {
+    flexShrink: 1,
+  },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.45)',

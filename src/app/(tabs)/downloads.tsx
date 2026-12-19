@@ -4,10 +4,10 @@ import {
   FlatList,
   ListRenderItemInfo,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../../components/ScaledText';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
@@ -252,6 +252,7 @@ export default function DownloadsTabScreen() {
           style={styles.headerBtnLeft}
         >
           <Text
+            chrome
             style={[
               styles.headerActionText,
               {
@@ -572,7 +573,9 @@ export default function DownloadsTabScreen() {
                         {ep.title}
                       </Text>
                       <View style={styles.queuedFooterRow}>
-                        <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
+                        <Text
+                          style={{ color: theme.colors.textSecondary, fontSize: 13, flexShrink: 1 }}
+                        >
                           {queueStatusLabel}
                           {ep.fileSizeBytes > 0 ? ` · ${formatFileSize(ep.fileSizeBytes)}` : ''}
                         </Text>
@@ -587,6 +590,7 @@ export default function DownloadsTabScreen() {
                             ]}
                           >
                             <Text
+                              chrome
                               style={{
                                 color: theme.colors.accent,
                                 fontSize: 12,
@@ -705,7 +709,7 @@ export default function DownloadsTabScreen() {
               hitSlop={8}
               accessibilityRole="button"
             >
-              <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: '600' }}>
+              <Text chrome style={{ color: theme.colors.accent, fontSize: 13, fontWeight: '600' }}>
                 Manage Storage
               </Text>
             </TouchableOpacity>
@@ -816,10 +820,14 @@ const styles = StyleSheet.create({
     marginTop: 4,
     fontVariant: ['tabular-nums'],
   },
+  // Wraps: at large text Download Now moves under the status instead of past the edge.
   queuedFooterRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
+    columnGap: 8,
+    rowGap: 4,
     marginTop: 6,
   },
   nowBtn: {
@@ -833,15 +841,20 @@ const styles = StyleSheet.create({
     marginTop: 22,
     fontVariant: ['tabular-nums'],
   },
+  // Wraps: at large text Manage Storage moves under the heading instead of off the screen.
   downloadedHeaderRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
+    columnGap: 8,
+    rowGap: 4,
     paddingHorizontal: 16,
     marginBottom: 6,
   },
   downloadedHeaderTitle: {
     ...PINE_TYPOGRAPHY.sectionHeading,
     fontVariant: ['tabular-nums'],
+    flexShrink: 1,
   },
 });

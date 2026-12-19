@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Text Size**: in Settings > Appearance > Text Size you can make text bigger or smaller, from 80% to 200%. Set it for all text at once, or on its own for menus and lists, chapters, notes and transcripts. For example, keep menus as they are and read transcripts larger. Sample lines below the controls show each size as you change it. Reading text grows to twice its size at most, and buttons and small labels only a little, so words and controls keep fitting the screen. Your phone's own text size still applies. Your backups keep it, but it is not synced to your other devices.
 - **Chapter marks on the progress bar**: a thin line marks where each chapter starts, and dragging the scrubber shows the chapter title.
 - **Chapters inside the audio file**: Spruce now shows chapters, and their pictures, that a show keeps inside a downloaded or imported MP3 file, as Accidental Tech Podcast does. A chapter's picture shows while that chapter plays. Smart Skip skips their sponsor chapters by itself only while that downloaded file plays.
 - **Version in Settings**: the bottom of Settings shows which version and build of Spruce is installed. You can copy it for a bug report.
@@ -16,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **No volume slider in the player**: the phone's own volume buttons set the volume, so the player's slider and its two speaker icons are gone. The notes, chapters and queue above get the room.
 - **The player follows your theme**: in light mode the player is light, like every other screen.
 - **Easier-to-read chapter names**: chapter names in the player's and the episode page's chapter lists are larger.
 - **Smart Skip for shows that insert their own ads**: Some shows put different ads into each download. Spruce now finds the show's own audio in your downloaded file, so ads found on the server's copy are skipped in yours too. When a match is not certain, you get the Skip Ad button instead, so show content is never skipped.

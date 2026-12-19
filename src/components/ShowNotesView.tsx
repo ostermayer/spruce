@@ -1,11 +1,15 @@
-import React from 'react';
-import { StyleProp, StyleSheet, Text, TextStyle, View } from 'react-native';
+import React, { useState } from 'react';
+import { StyleProp, StyleSheet, TextStyle, View } from 'react-native';
+import { Text } from './ScaledText';
 import {
   ShowNoteBlock,
   ShowNoteSegment,
   ShowNotesDocument,
 } from '../engine/utils/showNotesDocument';
 import { PINE_TYPOGRAPHY } from '../theme/themeModel';
+import { usePhoneFontScale, useTextScale } from '../theme/textSizeContext';
+import { chromeAppFactor } from '../theme/textScale';
+import { listItemIndent } from './layoutMath';
 
 /** Indent per list level. Equal to the bullet column, so a nested bullet sits under its parent's text. */
 const LIST_INDENT = 20;
@@ -34,21 +38,34 @@ export interface ShowNotesViewProps {
 
 interface BlockProps extends ShowNotesViewProps {
   block: ShowNoteBlock;
+  /** The authored body size; `Text` applies the Text Size to it. */
   fontSize: number;
+  /**
+   * The app's part of the list markers' chrome scale (`chromeAppFactor`): their column and
+   * indent grow by it, so at 100% the lists are laid out as before Text Size.
+   */
+  markerScale: number;
+  /** The view's measured width while Text Size raises the markers, else 0 (no bound). */
+  contentWidth: number;
 }
 
 /** Show notes as paragraphs, headings and nested lists with hanging indents. */
 export const ShowNotesView = React.memo(function ShowNotesView(props: ShowNotesViewProps) {
   const fontSize = StyleSheet.flatten(props.textStyle)?.fontSize ?? FALLBACK_FONT_SIZE;
+  const markerScale = chromeAppFactor(useTextScale(), usePhoneFontScale());
+  const [measuredWidth, setMeasuredWidth] = useState(0);
   const { blocks } = props.notes;
+  // Only raised lists are bounded by the width, so only then is it measured (one less render).
+  const measure = markerScale > 1 && blocks.some((block) => block.kind === 'listItem');
+  const layout = { fontSize, markerScale, contentWidth: measure ? measuredWidth : 0 };
   return (
-    <View>
+    <View onLayout={measure ? (e) => setMeasuredWidth(e.nativeEvent.layout.width) : undefined}>
       {blocks.map((block, i) => (
         <View key={i} style={{ marginTop: gapBefore(blocks[i - 1], block) }}>
           {block.kind === 'listItem' ? (
-            <ListItemRow {...props} block={block} fontSize={fontSize} />
+            <ListItemRow {...props} {...layout} block={block} />
           ) : (
-            <BlockText {...props} block={block} fontSize={fontSize} />
+            <BlockText {...props} {...layout} block={block} />
           )}
         </View>
       ))}
@@ -62,15 +79,20 @@ function gapBefore(previous: ShowNoteBlock | undefined, block: ShowNoteBlock): n
 }
 
 function ListItemRow(props: BlockProps) {
-  const { block, fontSize } = props;
+  const { block, fontSize, markerScale, contentWidth } = props;
   const ordered = block.ordered === true;
   // A bullet is decoration; a number carries meaning, so screen readers keep it.
   const readMarker = ordered && block.marker !== undefined;
-  // Every block of an ordered list uses the number column, so an item's later blocks stay aligned.
-  const markerWidth = ordered ? Math.round(fontSize * NUMBER_COLUMN_EM) : BULLET_COLUMN_WIDTH;
+  // Every block of an ordered list uses the number column, so an item's later blocks stay
+  // aligned. The marker is chrome; its column and indent grow by Text Size's part of it.
+  const markerWidth = Math.round(
+    (ordered ? fontSize * NUMBER_COLUMN_EM : BULLET_COLUMN_WIDTH) * markerScale
+  );
+  const marginLeft = listItemIndent(block.depth, LIST_INDENT * markerScale, markerWidth, contentWidth);
   return (
-    <View style={[styles.itemRow, { marginLeft: block.depth * LIST_INDENT }]}>
+    <View style={[styles.itemRow, { marginLeft }]}>
       <Text
+        chrome
         accessibilityElementsHidden={!readMarker}
         importantForAccessibility={readMarker ? 'auto' : 'no-hide-descendants'}
         style={[props.textStyle, { width: markerWidth }, ordered && styles.number]}

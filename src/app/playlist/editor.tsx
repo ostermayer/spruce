@@ -3,11 +3,10 @@ import {
   Alert,
   ScrollView,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
@@ -212,7 +211,7 @@ export default function PlaylistEditorScreen() {
       title: existing ? 'Edit Playlist' : 'New Playlist',
       headerLeft: () => (
         <TouchableOpacity onPress={() => router.back()} style={{ paddingHorizontal: 10 }}>
-          <Text style={{ color: theme.colors.textSecondary, fontSize: 16 }}>Cancel</Text>
+          <Text chrome style={{ color: theme.colors.textSecondary, fontSize: 16 }}>Cancel</Text>
         </TouchableOpacity>
       ),
       headerRight: () => (
@@ -224,7 +223,7 @@ export default function PlaylistEditorScreen() {
           accessibilityLabel="Save playlist"
           accessibilityState={{ disabled: saving }}
         >
-          <Text style={{ color: theme.colors.accent, fontSize: 16, fontWeight: '700' }}>
+          <Text chrome style={{ color: theme.colors.accent, fontSize: 16, fontWeight: '700' }}>
             Save
           </Text>
         </TouchableOpacity>

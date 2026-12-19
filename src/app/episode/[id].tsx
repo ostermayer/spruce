@@ -6,11 +6,15 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
+import {
+  TextArea,
+  useAreaContentAppFactor,
+  useChromeAppFactor,
+} from '../../theme/textSizeContext';
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
@@ -73,6 +77,10 @@ import { appendShareUrl, shareableEpisodeUrl } from '../../engine/utils/shareUrl
 import { useReadableContentStyle } from '../../components/safeLayout';
 
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
+/** With Text Size raising chapters, a chapter title keeps at least this share of its row. */
+const CHAPTER_TITLE_MIN_SHARE = '50%';
+/** The chapter number's column at 100%. */
+const CHAPTER_NUMBER_WIDTH = 22;
 
 const EpisodeShowNotesSection = React.memo(function EpisodeShowNotesSection({
   episode,
@@ -134,16 +142,18 @@ const EpisodeShowNotesSection = React.memo(function EpisodeShowNotesSection({
           No show notes available for this episode.
         </Text>
       ) : (
-        <ShowNotesView
-          notes={notes}
-          activeTimestampIndex={activeTimestampIndex}
-          textStyle={textStyle}
-          linkStyle={linkStyle}
-          timestampStyle={timestampStyle}
-          activeTimestampStyle={activeTimestampStyle}
-          onOpenUrl={handleOpenUrl}
-          onTimestampPress={handleTimestampPress}
-        />
+        <TextArea area="notes">
+          <ShowNotesView
+            notes={notes}
+            activeTimestampIndex={activeTimestampIndex}
+            textStyle={textStyle}
+            linkStyle={linkStyle}
+            timestampStyle={timestampStyle}
+            activeTimestampStyle={activeTimestampStyle}
+            onOpenUrl={handleOpenUrl}
+            onTimestampPress={handleTimestampPress}
+          />
+        </TextArea>
       )}
     </View>
   );
@@ -173,6 +183,12 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
   scrollPausedUntilRef: React.MutableRefObject<number>;
 }) {
   const chapterRowOffsetsRef = useRef<Record<number, number>>({});
+  // Only when Text Size raises chapters does the title keep half the row; at 100% the row is
+  // laid out exactly as before Text Size.
+  const titleMinWidth = useAreaContentAppFactor('chapters') > 1 ? CHAPTER_TITLE_MIN_SHARE : undefined;
+  // The number is chrome: its column grows by Text Size's part of it only, so at 100% it is
+  // main's fixed column at every phone size.
+  const numberWidth = Math.round(CHAPTER_NUMBER_WIDTH * useChromeAppFactor('chapters'));
 
   const activeChapterIdx = usePineStore((s) => {
     if (sortedChapters.length === 0) return -1;
@@ -234,99 +250,104 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
           </Text>
         </View>
       ) : (
-        sortedChapters.map((ch, idx) => {
-          const isActive = idx === activeChapterIdx;
-          return (
-            <TouchableOpacity
-              key={`${ch.id}_${idx}`}
-              onLayout={(e) => {
-                chapterRowOffsetsRef.current[idx] = e.nativeEvent.layout.y;
-              }}
-              onPress={() => onJumpToTimestamp(ch.startMs)}
-              style={[
-                styles.chapterRow,
-                {
-                  borderBottomColor: theme.colors.separator,
-                  backgroundColor: isActive
-                    ? theme.colors.surfaceHighlight
-                    : 'transparent',
-                  borderLeftWidth: 3,
-                  borderLeftColor: isActive ? theme.colors.accent : 'transparent',
-                  paddingLeft: 13,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityState={{ selected: isActive }}
-            >
-              <View style={{ width: 22, alignItems: 'center', justifyContent: 'center' }}>
-                {isActive ? (
-                  <Ionicons
-                    name={isCurrent && isPlaying ? 'volume-high' : 'play'}
-                    size={15}
-                    color={theme.colors.accent}
-                  />
-                ) : (
+        <TextArea area="chapters">
+          {sortedChapters.map((ch, idx) => {
+            const isActive = idx === activeChapterIdx;
+            return (
+              <TouchableOpacity
+                key={`${ch.id}_${idx}`}
+                onLayout={(e) => {
+                  chapterRowOffsetsRef.current[idx] = e.nativeEvent.layout.y;
+                }}
+                onPress={() => onJumpToTimestamp(ch.startMs)}
+                style={[
+                  styles.chapterRow,
+                  {
+                    borderBottomColor: theme.colors.separator,
+                    backgroundColor: isActive
+                      ? theme.colors.surfaceHighlight
+                      : 'transparent',
+                    borderLeftWidth: 3,
+                    borderLeftColor: isActive ? theme.colors.accent : 'transparent',
+                    paddingLeft: 13,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: isActive }}
+              >
+                <View style={{ width: numberWidth, alignItems: 'center', justifyContent: 'center' }}>
+                  {isActive ? (
+                    <Ionicons
+                      name={isCurrent && isPlaying ? 'volume-high' : 'play'}
+                      size={15}
+                      color={theme.colors.accent}
+                    />
+                  ) : (
+                    <Text
+                      chrome
+                      style={[
+                        styles.chapterNum,
+                        {
+                          width: numberWidth,
+                          color: theme.colors.textTertiary,
+                          fontVariant: ['tabular-nums'],
+                        },
+                      ]}
+                    >
+                      {idx + 1}
+                    </Text>
+                  )}
+                </View>
+                <View style={{ flex: 1, minWidth: titleMinWidth }}>
                   <Text
                     style={[
-                      styles.chapterNum,
+                      styles.chapterTitle,
                       {
-                        color: theme.colors.textTertiary,
-                        fontVariant: ['tabular-nums'],
+                        color: theme.colors.text,
+                        fontWeight: isActive ? '700' : '500',
                       },
                     ]}
                   >
-                    {idx + 1}
+                    {ch.title}
                   </Text>
-                )}
-              </View>
-              <View style={{ flex: 1 }}>
+                  {ch.href ? (
+                    <TouchableOpacity
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        Linking.openURL(ch.href!).catch(() => {});
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: theme.colors.accent,
+                          fontSize: 12,
+                          marginTop: 2,
+                          textDecorationLine: 'underline',
+                        }}
+                      >
+                        {ch.href}
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
                 <Text
+                  chrome
                   style={[
-                    styles.chapterTitle,
+                    styles.chapterTime,
                     {
-                      color: theme.colors.text,
-                      fontWeight: isActive ? '700' : '500',
+                      color: isActive
+                        ? theme.colors.accent
+                        : theme.colors.textSecondary,
                     },
                   ]}
                 >
-                  {ch.title}
+                  {formatTimeMs(ch.startMs)}
                 </Text>
-                {ch.href ? (
-                  <TouchableOpacity
-                    onPress={(e) => {
-                      e.stopPropagation();
-                      Linking.openURL(ch.href!).catch(() => {});
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        color: theme.colors.accent,
-                        fontSize: 12,
-                        marginTop: 2,
-                        textDecorationLine: 'underline',
-                      }}
-                    >
-                      {ch.href}
-                    </Text>
-                  </TouchableOpacity>
-                ) : null}
-              </View>
-              <Text
-                style={[
-                  styles.chapterTime,
-                  {
-                    color: isActive
-                      ? theme.colors.accent
-                      : theme.colors.textSecondary,
-                  },
-                ]}
-              >
-                {formatTimeMs(ch.startMs)}
-              </Text>
-            </TouchableOpacity>
-          );
-        })
+              </TouchableOpacity>
+            );
+          })}
+        </TextArea>
       )}
     </View>
   );
@@ -423,7 +444,7 @@ const EpisodeBookmarkComposer = React.memo(function EpisodeBookmarkComposer({
         onPress={handleAddBookmark}
         style={[styles.bookmarkAddBtn, { backgroundColor: theme.colors.accent }]}
       >
-        <Text style={{ color: theme.colors.accentText, fontWeight: '700' }}>
+        <Text chrome style={{ color: theme.colors.accentText, fontWeight: '700' }}>
           Save
         </Text>
       </TouchableOpacity>
@@ -833,6 +854,7 @@ export default function EpisodeDetailScreen() {
               color={theme.colors.accentText}
             />
             <Text
+              chrome
               numberOfLines={1}
               style={[styles.playPrimaryText, { color: theme.colors.accentText }]}
             >
@@ -904,7 +926,7 @@ export default function EpisodeDetailScreen() {
                 accessibilityLabel="Episode Zap via Lightning"
               >
                 <Ionicons name="flash" size={16} color="#F59E0B" />
-                <Text numberOfLines={1} style={styles.zapPillText}>
+                <Text chrome numberOfLines={1} style={styles.zapPillText}>
                   Zap
                 </Text>
               </TouchableOpacity>
@@ -1076,15 +1098,19 @@ export default function EpisodeDetailScreen() {
               </TouchableOpacity>
             </View>
           ) : transcriptCues && isUntimedTranscript(transcriptCues) ? (
-            <Text selectable style={[styles.untimedTranscript, { color: theme.colors.text }]}>
-              {transcriptCues.map((cue) => cue.text).join('\n\n')}
-            </Text>
+            <TextArea area="transcripts">
+              <Text selectable style={[styles.untimedTranscript, { color: theme.colors.text }]}>
+                {transcriptCues.map((cue) => cue.text).join('\n\n')}
+              </Text>
+            </TextArea>
           ) : (
-            <EpisodeTranscriptList
-              cues={transcriptCues ?? []}
-              theme={theme}
-              onJumpToTimestamp={jumpToTimestamp}
-            />
+            <TextArea area="transcripts">
+              <EpisodeTranscriptList
+                cues={transcriptCues ?? []}
+                theme={theme}
+                onJumpToTimestamp={jumpToTimestamp}
+              />
+            </TextArea>
           )}
         </View>
       ) : null}
@@ -1153,7 +1179,7 @@ export default function EpisodeDetailScreen() {
                   onPress={() => jumpToTimestamp(bm.positionMs)}
                   style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}
                 >
-                  <Text style={[styles.chapterTime, { color: theme.colors.accent }]}>
+                  <Text chrome style={[styles.chapterTime, { color: theme.colors.accent }]}>
                     {formatTimeMs(bm.positionMs)}
                   </Text>
                   <Text style={{ color: theme.colors.text, flex: 1, fontSize: 14 }}>
@@ -1268,14 +1294,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
-  chapterNum: { width: 22, fontSize: 12, fontWeight: '600', textAlign: 'center' },
+  chapterNum: { fontSize: 12, fontWeight: '600', textAlign: 'center' },
   chapterTitle: { fontSize: 16, fontWeight: '500' },
   chapterTime: { fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
   cueRow: {
     paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  cueHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 3 },
+  cueHeader: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 3 },
   untimedTranscript: { fontSize: 14, lineHeight: 20 },
   bookmarkComposer: { flexDirection: 'row', gap: 8, marginBottom: 12 },
   bookmarkInput: {

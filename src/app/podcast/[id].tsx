@@ -10,11 +10,10 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
 import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -597,7 +596,7 @@ export default function PodcastDetailScreen() {
                       accessibilityLabel="Zap Podcast via Lightning"
                     >
                       <Ionicons name="flash" size={14} color="#F59E0B" />
-                      <Text style={[styles.chipBtnText, { color: '#F59E0B', fontWeight: '700' }]}>
+                      <Text chrome style={[styles.chipBtnText, { color: '#F59E0B', fontWeight: '700' }]}>
                         Zap
                       </Text>
                     </TouchableOpacity>
@@ -616,7 +615,7 @@ export default function PodcastDetailScreen() {
                       size={14}
                       color={theme.colors.accent}
                     />
-                    <Text style={[styles.chipBtnText, { color: theme.colors.text }]}>
+                    <Text chrome style={[styles.chipBtnText, { color: theme.colors.text }]}>
                       Show Info
                     </Text>
                   </TouchableOpacity>
@@ -642,7 +641,7 @@ export default function PodcastDetailScreen() {
                       ) : (
                         <Ionicons name="refresh" size={13} color={theme.colors.accent} />
                       )}
-                      <Text style={[styles.chipBtnText, { color: theme.colors.text }]}>
+                      <Text chrome style={[styles.chipBtnText, { color: theme.colors.text }]}>
                         Refresh
                       </Text>
                     </TouchableOpacity>
@@ -738,7 +737,7 @@ export default function PodcastDetailScreen() {
           accessibilityRole="button"
           accessibilityLabel="Sort episodes"
         >
-          <Text style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
+          <Text chrome style={[styles.toolbarEditText, { color: theme.colors.textSecondary }]}>
             Sort
           </Text>
         </TouchableOpacity>
@@ -969,14 +968,14 @@ export default function PodcastDetailScreen() {
               },
             ]}
           >
-            <Text style={[styles.modalTitle, { color: theme.colors.text }]}>
+            <Text chrome style={[styles.modalTitle, { color: theme.colors.text }]}>
               Podcast Information
             </Text>
             <TouchableOpacity
               onPress={() => setInfoModalVisible(false)}
               accessibilityRole="button"
             >
-              <Text style={{ color: theme.colors.accent, fontSize: 16, fontWeight: '600' }}>
+              <Text chrome style={{ color: theme.colors.accent, fontSize: 16, fontWeight: '600' }}>
                 Done
               </Text>
             </TouchableOpacity>
@@ -1106,7 +1105,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderRadius: 8,
     paddingHorizontal: 10,
-    height: 32,
+    minHeight: 32,
     gap: 6,
   },
   searchInput: { flex: 1, fontSize: 13.5, paddingVertical: 0 },
@@ -1128,11 +1127,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 12,
     paddingHorizontal: 18,
     paddingVertical: 14,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  modalTitle: { fontSize: 17, fontWeight: '700' },
+  // Takes the room Done leaves, and wraps: Done always stays on screen.
+  modalTitle: { fontSize: 17, fontWeight: '700', flex: 1 },
   infoTitle: { fontSize: 19, fontWeight: '700' },
   linkBtn: {
     flexDirection: 'row',

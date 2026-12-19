@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
 import { isPictureInPictureSupported, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
 import { audioController } from '../engine/playback/audioController';
@@ -82,7 +83,7 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
           accessibilityLabel="Fullscreen Video"
         >
           <Ionicons name="expand-outline" size={15} color={palette.text} />
-          <Text style={[styles.ctrlLabel, { color: palette.text }]}>Fullscreen</Text>
+          <Text chrome style={[styles.ctrlLabel, { color: palette.text }]}>Fullscreen</Text>
         </TouchableOpacity>
 
         {pipSupported ? (
@@ -94,7 +95,7 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
             accessibilityLabel="Picture in Picture"
           >
             <Ionicons name="albums-outline" size={15} color={palette.text} />
-            <Text style={[styles.ctrlLabel, { color: palette.text }]}>PiP</Text>
+            <Text chrome style={[styles.ctrlLabel, { color: palette.text }]}>PiP</Text>
           </TouchableOpacity>
         ) : null}
 
@@ -106,7 +107,7 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
           accessibilityLabel="Toggle Video Aspect Ratio"
         >
           <Ionicons name="crop-outline" size={15} color={palette.text} />
-          <Text style={[styles.ctrlLabel, { color: palette.text }]}>
+          <Text chrome style={[styles.ctrlLabel, { color: palette.text }]}>
             {contentFit === 'contain' ? 'Fit' : 'Fill'}
           </Text>
         </TouchableOpacity>
@@ -121,7 +122,7 @@ export const VideoPodcastStage = React.memo(function VideoPodcastStage({
             accessibilityLabel="Switch to Audio Stream"
           >
             <Ionicons name="headset-outline" size={15} color={palette.accentOnBanner} />
-            <Text style={[styles.ctrlLabel, { color: palette.text }]}>Audio Only</Text>
+            <Text chrome style={[styles.ctrlLabel, { color: palette.text }]}>Audio Only</Text>
           </TouchableOpacity>
         ) : null}
       </View>

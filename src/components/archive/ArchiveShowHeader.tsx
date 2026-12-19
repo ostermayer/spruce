@@ -1,5 +1,6 @@
 import React from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from '../ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../PodcastArtwork';

@@ -4,10 +4,10 @@ import {
   FlatList,
   Platform,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../ScaledText';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import {
@@ -27,6 +27,7 @@ import { noteRowLabel } from '../../engine/utils/uiLabels';
 import { PINE_TYPOGRAPHY, PineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../PodcastArtwork';
 import { READABLE_COLUMN } from '../layoutMath';
+import { useChromeRaise } from '../../theme/textSizeContext';
 
 export interface NotesSearchResultsProps {
   hits: NoteSearchHit[];
@@ -64,7 +65,7 @@ function AiAnswerSummary({
             <Text style={[styles.aiHeading, { color: theme.colors.text }]}>AI Search Summary</Text>
             {hybridResult.dateRangeLabel ? (
               <View style={[styles.dateChip, { backgroundColor: theme.colors.surfaceHighlight }]}>
-                <Text style={[styles.dateChipText, { color: theme.colors.textSecondary }]}>
+                <Text chrome style={[styles.dateChipText, { color: theme.colors.textSecondary }]}>
                   {hybridResult.dateRangeLabel}
                 </Text>
               </View>
@@ -119,11 +120,15 @@ export function NotesSearchResults({
     () => new Set(archivedEpisodes.map((item) => item.episodeKey)),
     [archivedEpisodes]
   );
+  // While Text Size raises the action labels (chrome), each button takes its label's width and
+  // the row wraps, so no label runs past its button. At 100% the buttons share the row as before.
+  const actionsWrap = useChromeRaise() > 1;
+  const actionBtnStyle = [styles.actionBtn, actionsWrap ? styles.actionBtnWrap : styles.actionBtnFill];
 
   return (
     <FlatList
       data={hits}
-      extraData={{ notesByKey, archivedKeys, episodes, podcasts }}
+      extraData={{ notesByKey, archivedKeys, episodes, podcasts, actionsWrap }}
       keyExtractor={(item) => item.note.episodeKey}
       windowSize={7}
       maxToRenderPerBatch={8}
@@ -192,7 +197,7 @@ export function NotesSearchResults({
                       size={11}
                       color={theme.colors.accent}
                     />
-                    <Text numberOfLines={1} style={[styles.matchText, { color: theme.colors.text }]}>
+                    <Text chrome numberOfLines={1} style={[styles.matchText, { color: theme.colors.text }]}>
                       {item.matchReason}
                     </Text>
                   </View>
@@ -216,7 +221,7 @@ export function NotesSearchResults({
                     style={[styles.tsPill, { backgroundColor: theme.colors.surfaceHighlight }]}
                   >
                     <Ionicons name="play" size={10} color={theme.colors.accent} />
-                    <Text style={[styles.tsText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
+                    <Text chrome style={[styles.tsText, PINE_TYPOGRAPHY.tabular, { color: theme.colors.text }]}>
                       {formatTimestampSec(item.bestTimestampSec)}
                     </Text>
                   </TouchableOpacity>
@@ -312,15 +317,15 @@ export function NotesSearchResults({
               </View>
             ) : null}
 
-            <View style={styles.actionsRow}>
+            <View style={[styles.actionsRow, actionsWrap && styles.actionsRowWrap]}>
               <TouchableOpacity
                 accessibilityRole="button"
                 accessibilityLabel={`Open notes for ${note.episodeTitle}`}
                 onPress={() => router.push(`/note/${encodeURIComponent(note.id)}`)}
-                style={[styles.actionBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
+                style={[actionBtnStyle, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
               >
                 <Ionicons name="document-text-outline" size={14} color={theme.colors.accent} />
-                <Text style={[styles.actionText, { color: theme.colors.text }]}>Notes</Text>
+                <Text chrome style={[styles.actionText, { color: theme.colors.text }]}>Notes</Text>
               </TouchableOpacity>
               {hasTranscript ? (
                 <TouchableOpacity
@@ -330,10 +335,10 @@ export function NotesSearchResults({
                     const tParam = item.bestTimestampSec !== undefined ? `&t=${item.bestTimestampSec}` : '';
                     router.push(`/note/${encodeURIComponent(note.id)}?tab=transcript${tParam}`);
                   }}
-                  style={[styles.actionBtn, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
+                  style={[actionBtnStyle, { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border }]}
                 >
                   <Ionicons name="chatbox-ellipses-outline" size={14} color={theme.colors.accent} />
-                  <Text style={[styles.actionText, { color: theme.colors.text }]}>Transcript</Text>
+                  <Text chrome style={[styles.actionText, { color: theme.colors.text }]}>Transcript</Text>
                 </TouchableOpacity>
               ) : null}
               {canPlayOrDownload ? (
@@ -342,10 +347,10 @@ export function NotesSearchResults({
                     accessibilityRole="button"
                     accessibilityLabel={`Play ${note.episodeTitle}`}
                     onPress={() => onPlayOrRedownload(note, 'play', item.bestTimestampSec)}
-                    style={[styles.actionBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
+                    style={[actionBtnStyle, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
                   >
                     <Ionicons name="play" size={14} color={theme.colors.accentText} />
-                    <Text style={[styles.actionText, { color: theme.colors.accentText, fontWeight: '700' }]}>Play</Text>
+                    <Text chrome style={[styles.actionText, { color: theme.colors.accentText, fontWeight: '700' }]}>Play</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => onPlayOrRedownload(note, 'download')}
@@ -400,7 +405,12 @@ const styles = StyleSheet.create({
   clipShareText: { fontSize: 12, fontWeight: '600' },
   clipQuote: { fontSize: 12, lineHeight: 17 },
   actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  actionBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, minHeight: 42, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
+  actionsRowWrap: { flexWrap: 'wrap' },
+  actionBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, minHeight: 42, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
+  actionBtnFill: { flex: 1 },
+  // No `flex` here: Yoga turns `flex: 1` into a zero basis even beside `flexBasis: 'auto'`, so
+  // the buttons would never take their label's width and wrap.
+  actionBtnWrap: { flexGrow: 1, flexShrink: 1, flexBasis: 'auto', paddingHorizontal: 10 },
   actionText: { fontSize: 13, fontWeight: '600' },
   iconBtn: { width: 42, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
   empty: { alignItems: 'center', paddingVertical: 48, paddingHorizontal: 24, gap: 8 },

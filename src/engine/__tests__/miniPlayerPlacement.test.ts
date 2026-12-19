@@ -27,6 +27,7 @@ const EXPECTED_PLACEMENT: Record<string, DetailMiniPlayerPlacement> = {
   credits: 'wrapper',
   'settings/about': 'wrapper',
   'settings/appearance': 'wrapper',
+  'settings/text-size': 'wrapper',
   'settings/archive': 'wrapper',
   'settings/backup': 'wrapper',
   'settings/global': 'wrapper',

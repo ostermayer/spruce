@@ -68,7 +68,6 @@ const LIGHT_ACCENT_BUTTON_BORDER = 'rgba(0, 0, 0, 0.12)';
 const DARK_ACCENT_BUTTON_BORDER = 'rgba(255, 255, 255, 0.22)';
 const DARK_DESTRUCTIVE_TEXT = '#1A0505';
 const LIGHT_DESTRUCTIVE_TEXT = '#FFFFFF';
-const DARK_VOLUME_THUMB = '#FFFFFF';
 
 export interface PlayerPalette {
   /** Base screen background (matches Episode screen `theme.colors.background`). */
@@ -104,12 +103,10 @@ export interface PlayerPalette {
   /** Subtle border around solid accent action pills (`SmartSkipAdOverlay`). */
   accentButtonBorder: string;
 
-  /** Unplayed scrubber and volume slider track color (>= 3.0:1 against `chromeBg`). */
+  /** Unplayed scrubber track color (>= 3.0:1 against `chromeBg`). */
   scrubberTrack: string;
   /** Unplayed sheet slider track color (>= 3.0:1 against `headerBg` / `surfaceElevated`). */
   sheetScrubberTrack: string;
-  /** Volume slider thumb tint (>= 3.0:1 against `chromeBg`). */
-  volumeThumb: string;
   /** Inner chapter marker hairline color (>= 4.5:1 against cutout, >= 3.0:1 against track). */
   chapterMarkLine: string;
   /** Outer chapter marker cutout matching `chromeBg`. */
@@ -323,7 +320,6 @@ export function resolvePlayerPalette(theme: PineTheme): PlayerPalette {
     accentButtonBorder: theme.isDark ? DARK_ACCENT_BUTTON_BORDER : LIGHT_ACCENT_BUTTON_BORDER,
     scrubberTrack: SCRUBBER_TRACK_BY_BASE[theme.baseId],
     sheetScrubberTrack: SHEET_SCRUBBER_TRACK_BY_BASE[theme.baseId],
-    volumeThumb: theme.isDark ? DARK_VOLUME_THUMB : accent,
     chapterMarkLine: c.text,
     chapterMarkCutout: c.playerBackground,
     hudBg: theme.isDark ? DARK_HUD_BG : LIGHT_HUD_BG,

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AccessibilityInfo, Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { AccessibilityInfo, Linking, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Text } from './ScaledText';
+import { TextArea, useChromeAppFactor } from '../theme/textSizeContext';
 import { WebView, WebViewMessageEvent, WebViewProps } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 import { InlineVideoSession } from '../engine/playback/inlineYoutube';
@@ -12,11 +14,9 @@ import {
   parseInlinePlayerMessage,
 } from '../engine/playback/inlineYoutubePage';
 import { ScrubChapterChannel } from '../engine/playback/chapterMarkers';
-import { VideoFrame } from '../engine/playback/playerTabs';
+import { VideoFrame, videoNoticeRowHeight } from '../engine/playback/playerTabs';
 import { PlayerPalette } from '../theme/playerPalette';
 
-/** Room for one toast line under the video. */
-const NOTICE_ROW_HEIGHT = 32;
 // The package types its class as `WebView<P = undefined>`, whose props TypeScript reads as none.
 const EmbedWebView = WebView as unknown as new (props: WebViewProps) => WebView<object>;
 
@@ -135,7 +135,7 @@ export const InlineYoutubeStage = React.memo(function InlineYoutubeStage({
           accessibilityLabel="Switch to Audio Stream"
         >
           <Ionicons name="headset-outline" size={15} color={palette.accentOnBanner} />
-          <Text style={[styles.ctrlLabel, { color: palette.text }]}>Audio Only</Text>
+          <Text chrome style={[styles.ctrlLabel, { color: palette.text }]}>Audio Only</Text>
         </TouchableOpacity>
       </View>
       {/* Its height is kept when empty, so a toast or scrub chapter preview never moves the video. */}
@@ -173,10 +173,15 @@ const InlineYoutubeNoticeRow = React.memo(function InlineYoutubeNoticeRow({
   );
   const scrubTitle =
     episodeId && scrubState.episodeId === episodeId ? scrubState.title : null;
+  // The row keeps one height, empty or not (`videoFrameSize` counts on it), grown by the app's
+  // part of the toast's and the chapter preview's chrome size: 32 pt at 100%, as before.
+  const rowHeight = videoNoticeRowHeight(
+    Math.max(useChromeAppFactor('menus'), useChromeAppFactor('chapters'))
+  );
 
   return (
     <View
-      style={styles.noticeRow}
+      style={[styles.noticeRow, { height: rowHeight }]}
       pointerEvents="none"
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
@@ -191,17 +196,24 @@ const InlineYoutubeNoticeRow = React.memo(function InlineYoutubeNoticeRow({
             },
           ]}
         >
-          <Text
-            numberOfLines={1}
-            ellipsizeMode="tail"
-            style={[styles.scrubChapterText, { color: palette.text }]}
-          >
-            {scrubTitle}
-          </Text>
+          <TextArea area="chapters">
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              chrome
+              style={[styles.scrubChapterText, { color: palette.text }]}
+            >
+              {scrubTitle}
+            </Text>
+          </TextArea>
         </View>
       ) : notice ? (
         <View style={[styles.noticeBox, { backgroundColor: palette.hudBg }]}>
-          <Text numberOfLines={1} style={[styles.noticeText, { color: palette.hudText }]}>
+          <Text
+            numberOfLines={1}
+            chrome
+            style={[styles.noticeText, { color: palette.hudText }]}
+          >
             {notice}
           </Text>
         </View>
@@ -248,7 +260,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   noticeRow: {
-    height: NOTICE_ROW_HEIGHT,
     marginTop: 8,
     alignItems: 'center',
     justifyContent: 'center',

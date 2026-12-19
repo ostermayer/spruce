@@ -33,6 +33,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | CarPlay | `src/engine/carplay/*`, `modules/spruce-carplay/` | Apple CarPlay Audio bridge | [modules/carplay.md](modules/carplay.md) |
 | Native | `modules/`, `plugins/`, `scripts/patch-*`, `scripts/lib/anchoredPatch.js` | Native modules, config plugins, anchored postinstall patches | [modules/native-modules.md](modules/native-modules.md) |
 | Theme | `src/theme/theme.ts`, `src/theme/themeModel.ts` | Colors, style combos, `PINE_TYPOGRAPHY` | [decisions.md](decisions.md) |
+| Text Size | `src/theme/textScale.ts`, `src/theme/textSizeContext.tsx`, `src/components/ScaledText.tsx`, `src/components/TextSizeSettings.tsx` | Text Size per area (All x area), the app's `Text` and `TextInput` | [modules/text-size.md](modules/text-size.md) |
 | Backend | Notes API | App requests, responses and offline behavior | [modules/backend.md](modules/backend.md) |
 
 ## App startup
@@ -155,6 +156,10 @@ A new feature that sends a feed or media URL anywhere must call one of these.
 
 The window can change size while the app runs (iPhone Duo, iPad windows, iPhone Mirroring), and on iPhone Duo's outer display the camera and status bar sit on the side. Every screen pads its outermost background container with the side safe-area insets (`useHorizontalSafeArea`), text-heavy screens use a 700 pt centered column (`READABLE_COLUMN`), and sizes come from `useWindowDimensions()` or `onLayout`, never from the device, its orientation or a one-time read. See [modules/layout.md](modules/layout.md) and ADR-022.
 
+## Cross-cutting rule: text goes through ScaledText
+
+Every text in `src/` uses `Text` and `TextInput` from `src/components/ScaledText.tsx`, never React Native's (a test enforces it). They apply the listener's Text Size: All x the nearest `TextArea` (menus outside any), with the phone's text size on top. Reading text marks its area with `<TextArea area="chapters" | "notes" | "transcripts">`. Containers that hold text use `minHeight`, not `height`. See [modules/text-size.md](modules/text-size.md) and ADR-053.
+
 ## Data flow: Notes & Transcripts
 
 ```
@@ -227,7 +232,7 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | Library | `backlog.ts`, `libraryEdits.ts`, `podcastPriority.ts` | Store mark and dismiss actions, `syncAppIconBadge`, `evaluatePlaylist`, auto-download, CarPlay snapshot, Podcasts tab, `EpisodeRow` |
 | Discovery | `topChart.ts`, `appleDirectory.ts`, `feedPrivacy.ts`, `showIdentity.ts`, `savedShowIdentities.ts` | `fetchTopPodcastsChart`, `isPrivateFeedUrl`, Notes privacy, share sheets, Add tab "Added" |
 | Downloads | `transferPolicy.ts`, `downloadSlots.ts` | `downloadManager`, `downloadEpisode`, network listener in `initialize`, `refreshPodcast` |
-| Playback | `queueSelection.ts`, `queueEdits.ts`, `playlistQueue.ts`, `showContinuation.ts`, `showQueue.ts`, `pendingPlays.ts`, `startPosition.ts`, `gpodderMarkHold.ts`, `advanceTarget.ts`, `playbackTransitions.ts`, `clipWindow.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings volume slider |
+| Playback | `queueSelection.ts`, `queueEdits.ts`, `playlistQueue.ts`, `showContinuation.ts`, `showQueue.ts`, `pendingPlays.ts`, `startPosition.ts`, `gpodderMarkHold.ts`, `advanceTarget.ts`, `playbackTransitions.ts`, `clipWindow.ts`, `playbackGuards.ts`, `volumeAdjustment.ts` | `playEpisode`, `resolveNextEpisodeSelection`, `togglePlayPause`, the status listener, `audioController`, Settings Volume Adjustment |
 | Notes | `noteCapture.ts`, `captureKeys.ts`, `captureArchiveMatch.ts`, `storedNoteCapture.ts`, `captureServerStep.ts`, `notesSchema.ts`, `noteRows.ts`, `reportedFinishes.ts`, `archivePlayback.ts`, `notesLibrary.ts`, `noteFilePaths.ts`, `hybridSearchScheduler.ts`, `pendingTopups.ts`, `topupAmount.ts`, `notesListModel.ts`, `noteSharing.ts`, `adTimesAsk.ts`, `adTimesPolling.ts`, `adTimesMaps.ts`, `adTimesService.ts` | `notesService`, Notes tab Stack (`src/app/(tabs)/notes/*`, `src/components/notes/*`), Archive view, stream error recovery, credits modal |
 | Sync | `pearApply.ts`, `libraryState.ts`, `pendingEpisodeStates.ts`, `gpodderCredentials.ts`, `backupValidation.ts` | `applyRemotePearSnapshot`, `unsubscribeFromPodcast`, refresh and subscribe, `syncWithGPodder`, backup restore |
 | Utils | `shareUrls.ts`, `confirmationCopy.ts`, `playbackDisplay.ts`, `uiLabels.ts`, `showNotesDocument.ts`, `showNotesBuilder.ts`, `htmlTokenizer.ts` | Share sheets, confirm dialogs, player scrubber, transcript view, settings steppers, `ShowNotesView` (player and episode Notes) |

@@ -3,11 +3,13 @@ import {
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
 import Slider from '@react-native-community/slider';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -28,6 +30,7 @@ import {
 import { hapticSelection } from '../engine/utils/haptics';
 import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
 import { AdjustableControl } from './AdjustableControl';
+import { bottomSheetMaxHeight } from './layoutMath';
 
 export interface SpeedPickerProps {
   speed: number;
@@ -235,6 +238,7 @@ export function SpeedPicker({
               ]}
             >
               <Text
+                chrome
                 style={[
                   styles.presetChipText,
                   PINE_TYPOGRAPHY.tabular,
@@ -266,6 +270,7 @@ export function SpeedPickerModal({
   ...pickerProps
 }: SpeedPickerModalProps) {
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   return (
     <Modal
       visible={visible}
@@ -273,41 +278,45 @@ export function SpeedPickerModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <Pressable
-        accessible={false}
-        importantForAccessibility="no"
-        style={styles.backdrop}
-        onPress={onClose}
-      >
+      {/* The tap-to-close backdrop sits behind the sheet, not around it, so the sheet's
+          body scrolls on iOS and Android. */}
+      <View style={styles.backdrop}>
         <Pressable
           accessible={false}
           importantForAccessibility="no"
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+        />
+        <View
           accessibilityViewIsModal
           onAccessibilityEscape={onClose}
-          onPress={(e) => e.stopPropagation()}
           style={[
             styles.sheet,
             {
               backgroundColor: theme.colors.surfaceElevated,
               borderColor: theme.colors.border,
               paddingBottom: Math.max(20, insets.bottom + 12),
+              maxHeight: bottomSheetMaxHeight(windowHeight, insets.top),
             },
           ]}
         >
-          <Text style={[styles.modalTitle, { color: theme.colors.text }]}>{title}</Text>
-          <SpeedPicker theme={theme} {...pickerProps} />
+          {/* Scrolls at large text; Done stays on screen below it. */}
+          <ScrollView style={styles.sheetScroll} contentContainerStyle={styles.sheetContent} bounces={false}>
+            <Text style={[styles.modalTitle, { color: theme.colors.text }]}>{title}</Text>
+            <SpeedPicker theme={theme} {...pickerProps} />
+          </ScrollView>
           <TouchableOpacity
             activeOpacity={0.8}
             accessibilityRole="button"
             onPress={onClose}
             style={[styles.doneBtn, { backgroundColor: theme.colors.accent }]}
           >
-            <Text style={[styles.doneBtnText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.doneBtnText, { color: theme.colors.accentText }]}>
               Done
             </Text>
           </TouchableOpacity>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }
@@ -420,6 +429,12 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 20,
     paddingTop: 18,
+    gap: 14,
+  },
+  sheetScroll: {
+    flexShrink: 1,
+  },
+  sheetContent: {
     gap: 14,
   },
   modalTitle: {

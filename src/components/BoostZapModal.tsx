@@ -18,11 +18,11 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { Text, TextInput } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { NotificationFeedbackType, ImpactFeedbackStyle } from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -1156,6 +1156,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                       ]}
                     >
                       <Text
+                        chrome
                         style={[
                           styles.presetChipText,
                           {
@@ -1309,6 +1310,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                         }
                       />
                       <Text
+                        chrome
                         style={[
                           styles.walletChipText,
                           {
@@ -1429,6 +1431,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                 ]}
                               >
                                 <Text
+                                  chrome
                                   style={[
                                     styles.miniTagText,
                                     { color: theme.colors.badgeText },
@@ -1450,6 +1453,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                 ]}
                               >
                                 <Text
+                                  chrome
                                   style={[
                                     styles.miniTagText,
                                     { color: theme.colors.warning },
@@ -1468,6 +1472,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                 ]}
                               >
                                 <Text
+                                  chrome
                                   style={[
                                     styles.miniTagText,
                                     { color: theme.colors.accent },
@@ -1518,6 +1523,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                 color={theme.colors.accent}
                               />
                               <Text
+                                chrome
                                 style={[
                                   styles.paidPillText,
                                   { color: theme.colors.accent },
@@ -1632,6 +1638,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                     color={theme.colors.accent}
                                   />
                                   <Text
+                                    chrome
                                     style={[
                                       styles.smallActionText,
                                       { color: theme.colors.accent },
@@ -1948,6 +1955,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                       />
                     )}
                     <Text
+                      chrome
                       numberOfLines={1}
                       style={[
                         styles.primaryBtnText,
@@ -1987,6 +1995,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                         color={theme.colors.accent}
                       />
                       <Text
+                        chrome
                         numberOfLines={1}
                         style={[
                           styles.secondaryBtnText,
@@ -2108,6 +2117,7 @@ function KeysendAmountPrompt({
               color={amountCopied ? theme.colors.accent : theme.colors.text}
             />
             <Text
+              chrome
               accessibilityLiveRegion="polite"
               style={[
                 styles.zeusCopyBtnText,
@@ -2144,6 +2154,7 @@ function KeysendAmountPrompt({
             style={{ marginRight: 6 }}
           />
           <Text
+            chrome
             style={[styles.primaryBtnText, { color: theme.colors.accentText }]}
           >
             {openWalletLabel}
@@ -2164,6 +2175,7 @@ function KeysendAmountPrompt({
           ]}
         >
           <Text
+            chrome
             style={[
               styles.secondaryBtnText,
               { color: theme.colors.textSecondary },
@@ -2193,14 +2205,21 @@ function PaymentCheckPrompt({
   onMarkPaid,
   theme,
 }: PaymentCheckPromptProps) {
+  const { height: windowHeight } = useWindowDimensions();
   return (
     <View style={styles.checkPrompt}>
-      <Text
-        accessibilityLiveRegion="polite"
-        style={[styles.checkPromptText, { color: theme.colors.text }]}
+      {/* A long name at large text scrolls here, so Try Again and Done stay on screen. */}
+      <ScrollView
+        style={[styles.checkPromptScroll, { maxHeight: windowHeight * CHECK_PROMPT_MAX_FRACTION }]}
+        bounces={false}
       >
-        Did the payment to {recipientName} go through?
-      </Text>
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[styles.checkPromptText, { color: theme.colors.text }]}
+        >
+          Did the payment to {recipientName} go through?
+        </Text>
+      </ScrollView>
       <View style={styles.checkPromptButtons}>
         <TouchableOpacity
           activeOpacity={0.75}
@@ -2215,7 +2234,7 @@ function PaymentCheckPrompt({
           ]}
         >
           <Ionicons name="refresh" size={15} color={theme.colors.accent} />
-          <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+          <Text chrome style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
             Try Again
           </Text>
         </TouchableOpacity>
@@ -2236,7 +2255,7 @@ function PaymentCheckPrompt({
             color={theme.colors.accentText}
             style={{ marginRight: 6 }}
           />
-          <Text style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
+          <Text chrome style={[styles.primaryBtnText, { color: theme.colors.accentText }]}>
             Done
           </Text>
         </TouchableOpacity>
@@ -2245,7 +2264,14 @@ function PaymentCheckPrompt({
   );
 }
 
+/** The payment question takes at most this share of the window, then scrolls. */
+const CHECK_PROMPT_MAX_FRACTION = 0.25;
+
 const styles = StyleSheet.create({
+  checkPromptScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
   flex: {
     flex: 1,
   },

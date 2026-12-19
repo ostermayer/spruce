@@ -6,10 +6,13 @@ import {
   ScrollView,
   StyleSheet,
   Switch,
-  Text,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
+import { useChromeRaise, useContentAppFactor, usePhoneFontScale } from '../theme/textSizeContext';
+import { LARGE_TEXT_SCALE } from '../theme/textScale';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
@@ -23,7 +26,7 @@ import {
   markEpisodesConfirmation,
 } from '../engine/utils/confirmationCopy';
 import { usePineStore } from '../store/usePineStore';
-import { horizontalSafePadding } from './layoutMath';
+import { bottomSheetMaxHeight, horizontalSafePadding } from './layoutMath';
 import { alertOverPlayer } from './useInlineCover';
 
 const episodeIndexCache = new WeakMap<readonly Episode[], Map<string, Episode>>();
@@ -174,6 +177,7 @@ export function CountBadge({
       ]}
     >
       <Text
+        chrome
         style={[
           styles.badgeText,
           { color: active ? theme.colors.accentText : theme.colors.textSecondary },
@@ -357,6 +361,9 @@ export function SegmentedBar<T extends string>({
   /** Segments share the width by the length of their labels, not equally (UIKit's apportioning). */
   sizeToLabels?: boolean;
 }) {
+  // While Text Size raises the labels, each keeps one line and shrinks to fit its segment,
+  // so a word never breaks; at 100% they are exactly as before Text Size.
+  const fitLabels = useChromeRaise() > 1;
   return (
     <View
       accessibilityRole="tablist"
@@ -391,6 +398,10 @@ export function SegmentedBar<T extends string>({
             ]}
           >
             <Text
+              chrome
+              numberOfLines={fitLabels ? 1 : undefined}
+              adjustsFontSizeToFit={fitLabels}
+              minimumFontScale={fitLabels ? MIN_FIT_FONT_SCALE : undefined}
               style={[
                 styles.segmentedLabel,
                 {
@@ -474,6 +485,7 @@ export function SettingsRow({
   rightElement,
   disabled = false,
   subtitleNumberOfLines = 2,
+  valueBelow = false,
 }: {
   icon?: keyof typeof Ionicons.glyphMap;
   iconColor?: string;
@@ -493,8 +505,31 @@ export function SettingsRow({
   disabled?: boolean;
   /** Maximum lines for `subtitle` (defaults to 2; pass 0 for unrestricted wrapping). */
   subtitleNumberOfLines?: number;
+  /** Puts the value under the title and lets both wrap (rows new with Text Size decide this themselves). */
+  valueBelow?: boolean;
 }) {
   const isInteractive = Boolean(onPress);
+  // While Text Size raises the text, the value moves under the title (the title gets the
+  // row's width), and from large sizes both wrap instead of cutting off. At 100% the row is
+  // exactly as before Text Size.
+  const contentPart = useContentAppFactor();
+  const phoneScale = usePhoneFontScale();
+  const raised = contentPart > 1;
+  const titleLines =
+    valueBelow || (raised && contentPart * phoneScale >= LARGE_TEXT_SCALE) ? undefined : 1;
+  const stackValue = (raised || valueBelow) && Boolean(value || rightElement);
+  const valueText = value ? (
+    <Text
+      numberOfLines={titleLines}
+      style={[
+        styles.settingsValue,
+        stackValue && styles.settingsValueStacked,
+        { color: theme.colors.textSecondary },
+      ]}
+    >
+      {value}
+    </Text>
+  ) : null;
   // Only the row's contents dim: the row background stays solid, like a native table cell.
   const dimmed = disabled ? styles.settingsRowDisabled : null;
   const content = (
@@ -538,7 +573,7 @@ export function SettingsRow({
 
       <View style={[styles.settingsTextCol, dimmed]}>
         <Text
-          numberOfLines={1}
+          numberOfLines={titleLines}
           style={[
             styles.settingsTitle,
             { color: destructive ? theme.colors.destructive : theme.colors.text },
@@ -554,21 +589,20 @@ export function SettingsRow({
             {subtitle}
           </Text>
         ) : null}
+        {stackValue ? (
+          <View style={styles.settingsStackedValue}>
+            {valueText}
+            {rightElement}
+          </View>
+        ) : null}
       </View>
 
       <View style={[styles.settingsRight, dimmed]}>
-        {value ? (
-          <Text
-            numberOfLines={1}
-            style={[styles.settingsValue, { color: theme.colors.textSecondary }]}
-          >
-            {value}
-          </Text>
-        ) : null}
+        {stackValue ? null : valueText}
         {badge !== undefined && badge > 0 ? (
           <CountBadge count={badge} theme={theme} />
         ) : null}
-        {rightElement}
+        {stackValue ? null : rightElement}
         {onSwitchChange !== undefined ? (
           <Switch
             accessibilityLabel={title}
@@ -700,6 +734,7 @@ function ActionSheetModalContent({
   theme,
 }: Omit<ActionSheetModalProps, 'visible'>) {
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   return (
     <Pressable
       accessible={false}
@@ -718,6 +753,7 @@ function ActionSheetModalContent({
             backgroundColor: theme.colors.surfaceElevated,
             borderColor: theme.colors.border,
             paddingBottom: Math.max(18, insets.bottom + 6),
+            maxHeight: bottomSheetMaxHeight(windowHeight, insets.top),
             ...horizontalSafePadding(insets),
           },
         ]}
@@ -728,31 +764,38 @@ function ActionSheetModalContent({
         </View>
 
         {title ? (
-          <View
-            style={[
-              styles.sheetHeader,
-              { borderBottomColor: theme.colors.separator },
-            ]}
+          // Bounded: a long title at large text scrolls here, so the actions keep their room.
+          <ScrollView
+            style={[styles.sheetHeaderScroll, { maxHeight: windowHeight * SHEET_HEADER_MAX_FRACTION }]}
+            bounces={false}
           >
-            <Text
-              accessibilityRole="header"
-              numberOfLines={2}
-              style={[styles.sheetTitle, { color: theme.colors.text }]}
+            <View
+              style={[
+                styles.sheetHeader,
+                { borderBottomColor: theme.colors.separator },
+              ]}
             >
-              {title}
-            </Text>
-            {subtitle ? (
               <Text
-                numberOfLines={1}
-                style={[styles.sheetSubtitle, { color: theme.colors.textSecondary }]}
+                accessibilityRole="header"
+                numberOfLines={2}
+                style={[styles.sheetTitle, { color: theme.colors.text }]}
               >
-                {subtitle}
+                {title}
               </Text>
-            ) : null}
-          </View>
+              {subtitle ? (
+                <Text
+                  numberOfLines={1}
+                  style={[styles.sheetSubtitle, { color: theme.colors.textSecondary }]}
+                >
+                  {subtitle}
+                </Text>
+              ) : null}
+            </View>
+          </ScrollView>
         ) : null}
 
-        <ScrollView style={{ maxHeight: 420 }} bounces={false}>
+        {/* Shrinks on a short window or at large text, so Cancel stays on screen. */}
+        <ScrollView style={styles.sheetScroll} bounces={false}>
           {items.map((item, idx) => (
             <ActionSheetRow
               key={`${item.label}_${idx}`}
@@ -776,7 +819,7 @@ function ActionSheetModalContent({
             { borderTopColor: theme.colors.separator },
           ]}
         >
-          <Text style={[styles.sheetCancelText, { color: theme.colors.accent }]}>
+          <Text chrome style={[styles.sheetCancelText, { color: theme.colors.accent }]}>
             Cancel
           </Text>
         </TouchableOpacity>
@@ -818,10 +861,28 @@ export function ActionSheetModal({
   );
 }
 
+/**
+ * A label shrunk to fit keeps at least this share of its size on iOS. `minimumFontScale` is
+ * iOS-only: Android shrinks the label too (`adjustsFontSizeToFit`), with a 4 dp floor instead.
+ */
+export const MIN_FIT_FONT_SCALE = 0.5;
+
+/** An action sheet's title takes at most this share of the window, then scrolls. */
+const SHEET_HEADER_MAX_FRACTION = 0.3;
+
 const styles = StyleSheet.create({
+  sheetHeaderScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
+  sheetScroll: {
+    maxHeight: 420,
+    flexShrink: 1,
+  },
   badge: {
     minWidth: 24,
-    height: 21,
+    minHeight: 21,
+    paddingVertical: 2,
     borderRadius: 11,
     paddingHorizontal: 7,
     alignItems: 'center',
@@ -924,6 +985,16 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '400',
     maxWidth: 145,
+  },
+  settingsValueStacked: {
+    maxWidth: '100%',
+  },
+  settingsStackedValue: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
   },
   sheetBackdrop: {
     flex: 1,

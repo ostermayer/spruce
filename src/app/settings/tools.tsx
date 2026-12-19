@@ -4,11 +4,10 @@ import {
   Alert,
   ScrollView,
   StyleSheet,
-  Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text, TextInput } from '../../components/ScaledText';
 import { router } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
 import { usePineStore } from '../../store/usePineStore';
@@ -333,6 +332,7 @@ export default function ToolsScreen() {
               <ActivityIndicator size="small" color={theme.colors.accentText} />
             ) : null}
             <Text
+              chrome
               style={[
                 styles.downloadUrlBtnText,
                 {
@@ -485,7 +485,7 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   urlInput: {
-    height: 40,
+    minHeight: 40,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 11,
@@ -503,7 +503,8 @@ const styles = StyleSheet.create({
   },
   downloadUrlBtn: {
     marginTop: 10,
-    height: 42,
+    minHeight: 42,
+    paddingVertical: 8,
     borderRadius: 9,
     flexDirection: 'row',
     alignItems: 'center',

@@ -5,11 +5,11 @@ import {
   type LayoutChangeEvent,
   Pressable,
   StyleSheet,
-  Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Text } from './ScaledText';
 import {
   GestureDetector,
   type PanGestureConfig,
@@ -321,7 +321,7 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
               ]}
             >
               <Ionicons name={actionIcon} size={20} color="#FFFFFF" />
-              <Text style={styles.actionText} numberOfLines={2}>
+              <Text chrome style={styles.actionText} numberOfLines={2}>
                 {actionLabel}
               </Text>
             </Animated.View>

@@ -3,10 +3,10 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
-  Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Text } from '../components/ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
 import { usePineStore } from '../store/usePineStore';
@@ -209,7 +209,7 @@ export default function CreditsSpendingScreen() {
             style={[styles.addCreditsBtn, { backgroundColor: theme.colors.accent }]}
           >
             <Ionicons name="add-circle-outline" size={18} color={theme.colors.accentText} />
-            <Text style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>
+            <Text chrome style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>
               Add Credits
             </Text>
           </TouchableOpacity>

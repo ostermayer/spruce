@@ -1,5 +1,6 @@
 import React, { useCallback } from 'react';
-import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
+import { Text } from '../ScaledText';
 import { Podcast } from '../../models/types';
 import { PineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../DowncastUI';
@@ -76,7 +77,7 @@ export function ArchiveSettingsSections({ theme, subscribedPodcasts, showCount, 
           onPress={onOpenCredits}
           rightElement={
             <View style={[styles.addCreditsBtn, { backgroundColor: theme.colors.accent }]}>
-              <Text style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>Add Credits</Text>
+              <Text chrome style={[styles.addCreditsBtnText, { color: theme.colors.accentText }]}>Add Credits</Text>
             </View>
           }
           isLast

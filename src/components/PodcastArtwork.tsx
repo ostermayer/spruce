@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Image, StyleSheet, Text, View } from 'react-native';
+import { Image, StyleSheet, View } from 'react-native';
+import { UnscaledText } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { PineLogo } from './PineLogo';
 import { PineTheme } from '../theme/theme';
@@ -144,7 +145,9 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
         </View>
       ) : (
         <View style={styles.fallbackCenter}>
-          <Text
+          {/* Part of the artwork, sized to its box like an icon: Text Size leaves it alone, and
+              the phone's text size applies as it always did. */}
+          <UnscaledText
             style={[
               styles.initialText,
               {
@@ -154,7 +157,7 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
             ]}
           >
             {initial}
-          </Text>
+          </UnscaledText>
         </View>
       )}
 
