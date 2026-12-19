@@ -498,6 +498,8 @@ describe('Text Size reaches every text in the app', () => {
     assert.equal(row(0, 3), false, 'not measured');
     const settings = read('src/components/TextSizeSettings.tsx');
     assert.match(settings, /stacked \? styles\.lineStacked : styles\.line/);
+    // Reset is new too: its title wraps rather than cutting off at the phone's largest sizes.
+    assert.match(settings, /title="Reset Text Sizes"[\s\S]{0,200}?\n\s*valueBelow\n/);
     // The Appearance row is new: its summary goes under the title from large text on.
     assert.match(read('src/app/settings/appearance.tsx'), /valueBelow=\{effectiveFontScale >= LARGE_TEXT_SCALE\}/);
     assert.match(read('src/components/DowncastUI.tsx'), /const stackValue = \(raised \|\| valueBelow\) && Boolean\(value \|\| rightElement\);/);

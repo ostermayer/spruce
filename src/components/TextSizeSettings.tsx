@@ -263,6 +263,8 @@ export function TextSizeControls({ theme }: { theme: PineTheme }) {
       <SettingsRow
         title="Reset Text Sizes"
         icon="refresh"
+        // New with Text Size: the title wraps at large phone sizes instead of cutting off.
+        valueBelow
         disabled={allDefault}
         showChevron={false}
         onPress={() => {
