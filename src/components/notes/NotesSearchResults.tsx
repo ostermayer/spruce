@@ -123,7 +123,7 @@ export function NotesSearchResults({
   // While Text Size raises the action labels (chrome), each button takes its label's width and
   // the row wraps, so no label runs past its button. At 100% the buttons share the row as before.
   const actionsWrap = useChromeRaise() > 1;
-  const actionBtnStyle = [styles.actionBtn, actionsWrap && styles.actionBtnWrap];
+  const actionBtnStyle = [styles.actionBtn, actionsWrap ? styles.actionBtnWrap : styles.actionBtnFill];
 
   return (
     <FlatList
@@ -406,8 +406,11 @@ const styles = StyleSheet.create({
   clipQuote: { fontSize: 12, lineHeight: 17 },
   actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   actionsRowWrap: { flexWrap: 'wrap' },
-  actionBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, minHeight: 42, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
-  actionBtnWrap: { flexBasis: 'auto', flexShrink: 1, paddingHorizontal: 10 },
+  actionBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, minHeight: 42, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
+  actionBtnFill: { flex: 1 },
+  // No `flex` here: Yoga turns `flex: 1` into a zero basis even beside `flexBasis: 'auto'`, so
+  // the buttons would never take their label's width and wrap.
+  actionBtnWrap: { flexGrow: 1, flexShrink: 1, flexBasis: 'auto', paddingHorizontal: 10 },
   actionText: { fontSize: 13, fontWeight: '600' },
   iconBtn: { width: 42, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
   empty: { alignItems: 'center', paddingVertical: 48, paddingHorizontal: 24, gap: 8 },

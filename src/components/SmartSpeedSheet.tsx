@@ -13,7 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SmartSpeedLevel } from '../models/types';
 import { PineTheme } from '../theme/theme';
-import { useContentAppFactor } from '../theme/textSizeContext';
+import { useTextScale } from '../theme/textSizeContext';
 import { bottomSheetMaxHeight, horizontalSafePadding } from './layoutMath';
 import {
   buildSmartSpeedPreviewTimeline,
@@ -64,7 +64,9 @@ function SmartSpeedSheetContent({
   };
 
   const maxScrollHeight = Math.max(220, Math.min(440, windowHeight - insets.top - 220));
-  const headingRaised = useContentAppFactor() > 1;
+  // The app's own setting, not the capped content part: at the phone's largest sizes the cap
+  // leaves no content raise, yet a raised setting still needs the bounded heading.
+  const headingRaised = useTextScale() > 1;
 
   const renderPreviewButton = (mode: SmartSpeedPreviewMode, label: string) => {
     const isPlaying = playingMode === mode;

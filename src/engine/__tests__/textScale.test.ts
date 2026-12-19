@@ -562,7 +562,7 @@ describe('Text Size reaches every text in the app', () => {
 
   it('keeps the Smart Speed sheet as main at 100%: the heading is bounded only while raised', () => {
     const sheet = read('src/components/SmartSpeedSheet.tsx');
-    assert.match(sheet, /const headingRaised = useContentAppFactor\(\) > 1;/);
+    assert.match(sheet, /const headingRaised = useTextScale\(\) > 1;/);
     assert.match(sheet, /headingRaised && \{ maxHeight: windowHeight \* HEADER_MAX_FRACTION \}/);
     // The options shrink so Done below them stays on screen.
     assert.match(sheet, /optionsScroll: \{\n\s*flexShrink: 1,/);
@@ -603,6 +603,11 @@ describe('Text Size reaches every text in the app', () => {
     assert.match(search, /const actionsWrap = useChromeRaise\(\) > 1;/);
     assert.match(search, /\[styles\.actionsRow, actionsWrap && styles\.actionsRowWrap\]/);
     assert.equal((search.match(/style=\{\[actionBtnStyle, /g) ?? []).length, 3);
+    // Raised buttons size to their labels: no `flex` (a zero basis in Yoga) on the wrapping style.
+    assert.match(search, /actionsWrap \? styles\.actionBtnWrap : styles\.actionBtnFill/);
+    assert.match(search, /actionBtnFill: \{ flex: 1 \},/);
+    assert.doesNotMatch(search.match(/actionBtnWrap: \{[^}]*\}/)?.[0] ?? 'missing', /\bflex:/);
+    assert.doesNotMatch(search.match(/  actionBtn: \{[^}]*\}/)?.[0] ?? 'missing', /\bflex:/);
     // The episode page's Play / Resume label is a button label: chrome.
     assert.match(read('src/app/episode/[id].tsx'), /<Text\s+chrome\s+numberOfLines=\{1\}\s+style=\{\[styles\.playPrimaryText/);
   });
