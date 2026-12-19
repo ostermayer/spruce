@@ -42,7 +42,7 @@ import {
   SimpleNetworkState,
 } from './networkPolicy';
 import { DownloadSlotGate } from './downloadSlots';
-import { isKnownByteCount, readFreeDiskBytes } from './diskSpace';
+import { CoalescedSignal, isKnownByteCount, readFreeDiskBytes } from './diskSpace';
 import {
   mediaFileBaseName,
   partFileName,
@@ -113,32 +113,27 @@ const slotGate = new DownloadSlotGate();
 /** Partial files of URL imports in flight; the startup sweep must not touch them. */
 const activeImportPartNames = new Set<string>();
 let nextTransferToken = 1;
-const transferSettledListeners = new Set<() => void>();
+/**
+ * Long enough to take in a burst (a bulk delete, or a settle and the caller's rollback delete
+ * right after it), short enough that the free-space row still feels immediate.
+ */
+const STORAGE_CHANGE_COALESCE_MS = 250;
+const storageChanges = new CoalescedSignal(STORAGE_CHANGE_COALESCE_MS);
 
 export function setMaxConcurrentDownloads(limit: number): void {
   slotGate.setLimit(limit);
 }
 
 /**
- * Calls `listener` each time a transfer settles (finished, failed, cancelled or paused), after
- * its partial file was moved, deleted or kept: the moment free space has really changed.
- * Returns the unsubscribe.
+ * Calls `listener` shortly after Spruce's files change the space they take: a transfer or URL
+ * import settled (its partial file moved, deleted or kept), or this module deleted a file (a
+ * download, a partial file, a sweep). Callers never announce their own deletes: some change
+ * no status a screen sees (a Cancel with no transfer running, a rollback right after a
+ * settle). A burst gives one call, after the burst (`CoalescedSignal`). Returns the
+ * unsubscribe.
  */
-export function onTransferSettled(listener: () => void): () => void {
-  transferSettledListeners.add(listener);
-  return () => {
-    transferSettledListeners.delete(listener);
-  };
-}
-
-function announceTransferSettled(): void {
-  for (const listener of [...transferSettledListeners]) {
-    try {
-      listener();
-    } catch {
-      // A listener never breaks a transfer.
-    }
-  }
+export function onStorageChanged(listener: () => void): () => void {
+  return storageChanges.subscribe(listener);
 }
 
 export function getActiveDownloadCount(): number {
@@ -286,9 +281,12 @@ export interface DownloadMediaOptions {
 
 const STALL_ERROR_MESSAGE = 'Download timed out (no data received for 3 minutes).';
 
+/** Every file this module deletes goes through here, so each delete that frees space is told. */
 function safeDeleteFile(file: File): void {
   try {
-    if (file.exists) file.delete();
+    if (!file.exists) return;
+    file.delete();
+    storageChanges.schedule();
   } catch {
     // ignore cleanup errors
   }
@@ -534,7 +532,8 @@ export async function downloadEpisodeMedia(
     cancelledTokens.delete(entry.token);
     pausedTokens.delete(entry.token);
     markSettled();
-    announceTransferSettled();
+    // A paused or finished transfer deletes nothing, yet its file grew while it ran.
+    storageChanges.schedule();
   }
 }
 
@@ -623,12 +622,9 @@ export function sweepOrphanArchiveTransfers(referencedUris: Iterable<string | un
 export function deleteLocalMediaFile(localFileUri?: string): void {
   if (!localFileUri) return;
   try {
-    const file = new File(localFileUri);
-    if (file.exists) {
-      file.delete();
-    }
+    safeDeleteFile(new File(localFileUri));
   } catch {
-    // ignore
+    // A malformed URI names no file to delete.
   }
 }
 
@@ -829,7 +825,7 @@ export async function downloadDirectMediaToLibrary(params: {
     } catch {
       // ignore
     }
-    announceTransferSettled();
+    storageChanges.schedule();
   }
 }
 

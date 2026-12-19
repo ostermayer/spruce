@@ -93,3 +93,50 @@ export class FreeSpaceReadings {
     for (const listener of [...this.listeners]) listener();
   }
 }
+
+/** Starts a one-shot timer; injectable so tests run without real time. */
+export type StartTimer = (run: () => void, delayMs: number) => void;
+
+const startRealTimer: StartTimer = (run, delayMs) => {
+  setTimeout(run, delayMs);
+};
+
+/**
+ * Collapses a burst of signals into one call, `delayMs` after the first: a bulk delete reads
+ * free space once, and a caller's rollback delete right after a transfer settles is already on
+ * disk when the call comes. A signal after the call starts a new burst, so no change is lost.
+ */
+export class CoalescedSignal {
+  private pending = false;
+  private readonly listeners = new Set<Listener>();
+
+  constructor(
+    private readonly delayMs: number,
+    private readonly startTimer: StartTimer = startRealTimer
+  ) {}
+
+  readonly subscribe = (listener: Listener): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  schedule(): void {
+    // Nobody watching: the next screen to gain focus reads on its own.
+    if (this.pending || this.listeners.size === 0) return;
+    this.pending = true;
+    this.startTimer(() => this.fire(), this.delayMs);
+  }
+
+  private fire(): void {
+    this.pending = false;
+    for (const listener of [...this.listeners]) {
+      try {
+        listener();
+      } catch {
+        // One listener's failure never stops the others, nor the delete that signalled.
+      }
+    }
+  }
+}

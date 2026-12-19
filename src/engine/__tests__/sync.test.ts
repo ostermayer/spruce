@@ -3756,6 +3756,172 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
   });
 });
 
+describe('Free space: downloadManager announces every change to its files (free-space final review)', () => {
+  const COALESCE_MS = 250;
+  const MEDIA_DIR = 'file:///doc/pine_media';
+  const DOWNLOADED_BYTES = 40_000_000;
+
+  interface StorageWatchingDownloadManager {
+    onStorageChanged: (listener: () => void) => () => void;
+    cancelEpisodeDownload: (episodeId: string) => void;
+    deleteLocalMediaFile: (localFileUri?: string) => void;
+    downloadEpisodeMedia: (
+      episode: Record<string, unknown>,
+      podcast: undefined,
+      feedPassword: undefined,
+      callbacks: { onProgress: () => void }
+    ) => Promise<{ cancelled: boolean; localFileUri?: string }>;
+  }
+
+  /** A fresh downloadManager on an in-memory disk: file URI to size in bytes. */
+  function loadOnFakeDisk() {
+    const disk = new Map<string, number>();
+    const uriOf = (parent: unknown, name?: string): string => {
+      const base = typeof parent === 'string' ? parent : (parent as { uri: string }).uri;
+      return name === undefined ? base : `${base}/${name}`;
+    };
+    class FakeDirectory {
+      readonly uri: string;
+      readonly exists = true;
+      constructor(parent: unknown, name: string) {
+        this.uri = uriOf(parent, name);
+      }
+      create() {}
+    }
+    class FakeFile {
+      readonly uri: string;
+      constructor(parent: unknown, name?: string) {
+        this.uri = uriOf(parent, name);
+      }
+      get exists() {
+        return disk.has(this.uri);
+      }
+      get size() {
+        return disk.get(this.uri) ?? 0;
+      }
+      delete() {
+        disk.delete(this.uri);
+      }
+      async move(to: FakeFile) {
+        disk.set(to.uri, this.size);
+        disk.delete(this.uri);
+      }
+    }
+    class FakeDownloadTask {
+      constructor(
+        readonly url: string,
+        private readonly file: FakeFile
+      ) {}
+      async downloadAsync() {
+        disk.set(this.file.uri, DOWNLOADED_BYTES);
+        return this.file;
+      }
+      release() {}
+    }
+    const dm = loadRuntimeTsModule('src/engine/downloads/downloadManager.ts', {
+      'expo-file-system': {
+        Directory: FakeDirectory,
+        File: FakeFile,
+        DownloadTask: FakeDownloadTask,
+        Paths: { document: 'file:///doc', cache: 'file:///cache' },
+      },
+      'expo-file-system/legacy': { getFreeDiskStorageAsync: async () => 0 },
+      'expo-network': {
+        getNetworkStateAsync: async () => ({ isConnected: true, isInternetReachable: true }),
+        addNetworkStateListener: () => ({ remove: () => {} }),
+      },
+      'expo-sharing': { isAvailableAsync: async () => false, shareAsync: async () => {} },
+    }) as unknown as StorageWatchingDownloadManager;
+    return { dm, disk };
+  }
+
+  const episode = (id: string) => ({
+    id,
+    mediaUrl: `https://cdn.example.com/${id}.mp3`,
+    mimeType: 'audio/mpeg',
+    mediaType: 'audio',
+    fileSizeBytes: DOWNLOADED_BYTES,
+  });
+
+  it('a Cancel with no transfer running announces the partial file it deleted (Astra F1)', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { dm, disk } = loadOnFakeDisk();
+    disk.set(`${MEDIA_DIR}/ep_1.part`, DOWNLOADED_BYTES);
+    let calls = 0;
+    dm.onStorageChanged(() => {
+      calls += 1;
+    });
+    dm.cancelEpisodeDownload('ep_1');
+    assert.equal(disk.has(`${MEDIA_DIR}/ep_1.part`), false);
+    t.mock.timers.tick(COALESCE_MS - 1);
+    assert.equal(calls, 0, 'not before the burst is over');
+    t.mock.timers.tick(1);
+    assert.equal(calls, 1);
+    dm.cancelEpisodeDownload('ep_1');
+    t.mock.timers.tick(COALESCE_MS);
+    assert.equal(calls, 1, 'nothing deleted, nothing announced');
+  });
+
+  it('deleting downloads announces once per burst, and a missing file or no URI announces nothing', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { dm, disk } = loadOnFakeDisk();
+    disk.set(`${MEDIA_DIR}/ep_a.mp3`, DOWNLOADED_BYTES);
+    disk.set(`${MEDIA_DIR}/ep_b.mp3`, DOWNLOADED_BYTES);
+    let calls = 0;
+    dm.onStorageChanged(() => {
+      calls += 1;
+    });
+    dm.deleteLocalMediaFile(`${MEDIA_DIR}/ep_a.mp3`);
+    dm.deleteLocalMediaFile(`${MEDIA_DIR}/ep_b.mp3`);
+    dm.deleteLocalMediaFile(`${MEDIA_DIR}/missing.mp3`);
+    dm.deleteLocalMediaFile(undefined);
+    assert.equal(disk.size, 0);
+    t.mock.timers.tick(COALESCE_MS);
+    assert.equal(calls, 1, 'a bulk delete reads once');
+    dm.deleteLocalMediaFile(`${MEDIA_DIR}/missing.mp3`);
+    t.mock.timers.tick(COALESCE_MS);
+    assert.equal(calls, 1);
+  });
+
+  it('a settled transfer announces even when it deletes nothing (its file grew)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { dm, disk } = loadOnFakeDisk();
+    let calls = 0;
+    dm.onStorageChanged(() => {
+      calls += 1;
+    });
+    const outcome = await dm.downloadEpisodeMedia(episode('ep_1'), undefined, undefined, { onProgress: () => {} });
+    assert.equal(outcome.localFileUri, `${MEDIA_DIR}/ep_1.mp3`);
+    assert.equal(disk.get(`${MEDIA_DIR}/ep_1.mp3`), DOWNLOADED_BYTES);
+    t.mock.timers.tick(COALESCE_MS);
+    assert.equal(calls, 1);
+  });
+
+  it("a settle then the caller's rollback delete reads once, after the delete (Astra F2, DeepSeek F1)", async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { dm, disk } = loadOnFakeDisk();
+    const finalUri = `${MEDIA_DIR}/ep_1.mp3`;
+    const fileThereAtRead: boolean[] = [];
+    dm.onStorageChanged(() => {
+      fileThereAtRead.push(disk.has(finalUri));
+    });
+    const outcome = await dm.downloadEpisodeMedia(episode('ep_1'), undefined, undefined, { onProgress: () => {} });
+    assert.equal(outcome.localFileUri, finalUri);
+    assert.deepEqual(fileThereAtRead, [], 'the settle reads nothing yet, while the file is still there');
+    // As usePineStore.downloadEpisode does when the token is gone or the enclosure changed.
+    dm.deleteLocalMediaFile(outcome.localFileUri);
+    t.mock.timers.tick(COALESCE_MS);
+    assert.deepEqual(fileThereAtRead, [false]);
+  });
+
+  it('the free-space hook watches onStorageChanged and starts from the current app state (Astra F3)', () => {
+    const repoRoot = path.resolve(__dirname, '../../..');
+    const hook = fs.readFileSync(path.join(repoRoot, 'src/components/useDeviceFreeSpace.ts'), 'utf8');
+    assert.ok(hook.includes("let wasInBackground = AppState.currentState === 'background';"));
+    assert.ok(hook.includes('onStorageChanged(refreshFreeSpace)'));
+  });
+});
+
 describe('Store wiring: moved shows and saved show identities', () => {
   const repoRoot = path.resolve(__dirname, '../../..');
   const storeSrc = fs.readFileSync(path.join(repoRoot, 'src/store/usePineStore.ts'), 'utf8');

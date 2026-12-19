@@ -17,7 +17,7 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 | `cancelEpisodeDownload(id)` | The user's Cancel or Delete: stops the transfer and deletes its partial file and resume state. |
 | `pauseEpisodeDownload(id)` | Network block or queue pause: stops the transfer but keeps the partial file and resume state, so the next attempt resumes. |
 | `isDownloadActive(id)`, `getActiveDownloadCount()` | Transfer state. |
-| `onTransferSettled(listener)` | Calls `listener` each time an episode transfer or URL import settles (finished, failed, cancelled or paused), after its partial file was moved, deleted or kept. Returns the unsubscribe. The free-space row rereads on it. |
+| `onStorageChanged(listener)` | Calls `listener` shortly after Spruce's files change the space they take: an episode transfer or URL import settled (finished, failed, cancelled or paused: its partial file moved, deleted or kept), or this module deleted a file (`deleteLocalMediaFile`, a Cancel's partial file, a sweep; every delete goes through `safeDeleteFile`). A burst gives one call, `STORAGE_CHANGE_COALESCE_MS` (250 ms) after its first change (`CoalescedSignal`), so a caller's rollback delete right after a settle is on disk when it comes. Returns the unsubscribe. The free-space row rereads on it. |
 | `setMaxConcurrentDownloads(n)` | Slot count, from `settings.concurrentDownloads` (1 to 3). Default 2. |
 | `sweepStalePartFiles(resumableEpisodeIds)` | Deletes `.part` and `.resume.json` files of killed or abandoned transfers; keeps those of still-queued episodes. Runs from `initialize()`. |
 | `getMediaDirectoryUri()` | Current `pine_media/` URI, used to rebase stored paths. |
@@ -54,7 +54,7 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 
 ### `diskSpace.ts` (pure)
 
-`readFreeDiskBytes({ readSettingsFreeBytes, readStrictFreeBytes })`, `chooseFreeDiskBytes(settings, strict)`, `isKnownByteCount(n)`, `FreeSpaceReadings`.
+`readFreeDiskBytes({ readSettingsFreeBytes, readStrictFreeBytes })`, `chooseFreeDiskBytes(settings, strict)`, `isKnownByteCount(n)`, `FreeSpaceReadings`, `CoalescedSignal`.
 
 Free space comes from the legacy `getFreeDiskStorageAsync()` (`expo-file-system/legacy`). On iOS that is `volumeAvailableCapacityForImportantUsage`, the figure Settings shows, which counts space iOS frees on demand (purgeable caches, offloadable iCloud files). On Android it is `StatFs` on the data partition: the space free right now, without the app cache Android clears when space runs low. Android's Settings adds that cache (`StorageStatsManager.getFreeBytes`), so on Android Spruce can show less than Settings; matching it needs a native module (roadmap, Known limitations). `Paths.availableDiskSpace` (iOS `systemFreeSize`) leaves the purgeable space out and can read 11 GB where Settings reads 59 GB, so it is only the fallback: used when the legacy read throws, or returns 0, a negative or a non-finite number. Both invalid gives 0, and the screens hide the row. Sizes show in decimal units (`formatFileSize`, `formatKilobytes` in `formatters.ts`: 1 KB is 1,000 bytes, up to TB), as the phone's Settings and Files do, so the figure reads the same in both. `formatFileSize` rounds the byte count once, half up, to whole display steps (tenths of a MB, hundredths of a GB or TB) and picks the unit after rounding: 1,150,000 bytes reads "1.2 MB" (dividing into MB first gives 1.1499... and "1.1 MB"), and 999,500 bytes reads "1.0 MB", never "1000 KB".
 
@@ -64,10 +64,10 @@ Free space comes from the legacy `getFreeDiskStorageAsync()` (`expo-file-system/
 
 - when it gains focus;
 - when its downloads change: a finished or deleted download, or a cancel of a paused or failed one (its partial file is deleted before the status changes);
-- when Spruce returns from the background (`AppState` `background` then `active`), for space freed in another app;
-- after each transfer settles (`onTransferSettled`): a cancelled active download or a failed one deletes its partial file only then, and a paused one keeps it, so a read at the status change alone would be early.
+- when Spruce returns from the background (`AppState` `background` then `active`), for space freed in another app; a screen that gains focus while Spruce is already in the background starts from `AppState.currentState`, so its first return still reads;
+- when Spruce's files change (`onStorageChanged`): a transfer settles (a cancelled active download or a failed one deletes its partial file only then, and a paused one keeps the bytes it wrote), or a file is deleted that no status change shows: a Cancel of a paused download during a feed refresh that keeps it queued, the store's or an Archive restore's rollback delete of a just-settled final file.
 
-No polling. A finished download can read twice (settle, then the status change); both reads are cheap and the shared store shows one figure.
+No polling. `CoalescedSignal` collapses a burst (a bulk delete, a settle and its rollback delete) into one read, made after the burst, so that read sees every delete in it; a delete after the read starts another. A finished download can read twice (the status change, then the settle's delayed read); both reads are cheap and the shared store shows one figure.
 
 ### `networkPolicy.ts` (pure)
 
@@ -135,6 +135,6 @@ Rule: with Wi-Fi-only on, block only `CELLULAR` and offline. `UNKNOWN` and `VPN`
 
 - `src/engine/__tests__/playback.test.ts`: "transfers: network changes and queue pause", "transfers: refreshed enclosure URLs", "transfers: partial files, container moves, payload checks", "transfers: concurrency gate", "retention (E36, UI-16)".
 - `src/engine/__tests__/engine.test.ts`: "Downcast Auto-Download, Smart Playlist Auto-Download & Retention Rules", network policy cases, and URL import helpers.
-- `src/engine/__tests__/diskSpace.test.ts`: the free-space choice and its fallback for invalid, rejected and thrown readings; `FreeSpaceReadings` ordering (late older reads dropped), no blink in flight, unknown clears only from the newest read (a superseded failure never clears), subscribers.
+- `src/engine/__tests__/diskSpace.test.ts`: the free-space choice and its fallback for invalid, rejected and thrown readings; `FreeSpaceReadings` ordering (late older reads dropped), no blink in flight, unknown clears only from the newest read (a superseded failure never clears), subscribers; `CoalescedSignal` (one call per burst after the delay, a new burst after it, no timer without listeners, listener isolation).
 - `src/engine/__tests__/fileSize.test.ts`: decimal units, unit after rounding at every boundary, midpoints rounded half up in every unit, TB.
-- `downloadManager.ts` has no automated tests.
+- `src/engine/__tests__/sync.test.ts`: "Free space: downloadManager announces every change to its files" loads `downloadManager.ts` on an in-memory disk: a Cancel with no transfer announces its deleted partial file, a bulk delete announces once, a missing file nothing, a settle announces, and a settle followed by a rollback delete reads once, after the delete. The stall-watchdog test is in the same file. The rest of `downloadManager.ts` has no automated tests.

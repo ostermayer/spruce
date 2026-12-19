@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   chooseFreeDiskBytes,
+  CoalescedSignal,
   FreeSpaceReadings,
   FreeSpaceSources,
   isKnownByteCount,
@@ -242,5 +243,87 @@ describe('FreeSpaceReadings', () => {
     stopMore();
     await readings.refresh(async () => STRICT_FREE);
     assert.deepEqual([more, storage], [1, 2]);
+  });
+});
+
+const COALESCE_MS = 250;
+
+/** A signal on a hand-driven clock: `fire()` runs the timers started so far. */
+function manualSignal() {
+  const pending: (() => void)[] = [];
+  const delays: number[] = [];
+  const signal = new CoalescedSignal(COALESCE_MS, (run, delayMs) => {
+    pending.push(run);
+    delays.push(delayMs);
+  });
+  const fire = () => pending.splice(0).forEach((run) => run());
+  return { signal, delays, fire };
+}
+
+describe('CoalescedSignal', () => {
+  it('collapses a burst into one call, after the delay', () => {
+    const { signal, delays, fire } = manualSignal();
+    let calls = 0;
+    signal.subscribe(() => {
+      calls += 1;
+    });
+    signal.schedule();
+    signal.schedule();
+    signal.schedule();
+    assert.equal(calls, 0, 'nothing before the delay');
+    assert.deepEqual(delays, [COALESCE_MS], 'one timer for the burst');
+    fire();
+    assert.equal(calls, 1);
+  });
+
+  it('a signal after the call starts a new burst', () => {
+    const { signal, delays, fire } = manualSignal();
+    let calls = 0;
+    signal.subscribe(() => {
+      calls += 1;
+    });
+    signal.schedule();
+    fire();
+    signal.schedule();
+    fire();
+    assert.equal(calls, 2);
+    assert.equal(delays.length, 2);
+  });
+
+  it('starts no timer while nobody listens', () => {
+    const { signal, delays } = manualSignal();
+    signal.schedule();
+    assert.deepEqual(delays, []);
+    const stop = signal.subscribe(() => {});
+    stop();
+    signal.schedule();
+    assert.deepEqual(delays, []);
+  });
+
+  it('a throwing listener never stops the others', () => {
+    const { signal, fire } = manualSignal();
+    let calls = 0;
+    signal.subscribe(() => {
+      throw new Error('listener failed');
+    });
+    signal.subscribe(() => {
+      calls += 1;
+    });
+    signal.schedule();
+    assert.doesNotThrow(fire);
+    assert.equal(calls, 1);
+  });
+
+  it('calls no listener that unsubscribed during the burst', () => {
+    const { signal, fire } = manualSignal();
+    let calls = 0;
+    const stop = signal.subscribe(() => {
+      calls += 1;
+    });
+    signal.subscribe(() => {});
+    signal.schedule();
+    stop();
+    fire();
+    assert.equal(calls, 0);
   });
 });

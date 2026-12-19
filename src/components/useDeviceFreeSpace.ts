@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 import { useIsFocused } from 'expo-router';
-import { getDeviceDiskInfo, onTransferSettled } from '../engine/downloads/downloadManager';
+import { getDeviceDiskInfo, onStorageChanged } from '../engine/downloads/downloadManager';
 import { FreeSpaceReadings } from '../engine/downloads/diskSpace';
 
 /** What a screen knows about its downloads; a change in any of them moves free space. */
@@ -23,21 +23,23 @@ const refreshFreeSpace = (): void => {
 
 /**
  * While a screen is focused, reads again when Spruce comes back from the background (space
- * freed in another app) and after each transfer settles (a cancelled, failed or paused
- * download's partial file is handled only then). Returns the cleanup.
+ * freed in another app) and when Spruce's own files change: a transfer settles, or a download
+ * or partial file is deleted, even one no status change shows (`onStorageChanged`). Returns
+ * the cleanup.
  */
 function watchWhileFocused(): () => void {
-  let wasInBackground = false;
+  // Focus can land while Spruce is already in the background (a transition that finishes late).
+  let wasInBackground = AppState.currentState === 'background';
   const appState = AppState.addEventListener('change', (next) => {
     if (next === 'background') wasInBackground = true;
     if (next !== 'active' || !wasInBackground) return;
     wasInBackground = false;
     refreshFreeSpace();
   });
-  const stopSettled = onTransferSettled(refreshFreeSpace);
+  const stopStorage = onStorageChanged(refreshFreeSpace);
   return () => {
     appState.remove();
-    stopSettled();
+    stopStorage();
   };
 }
 
@@ -45,7 +47,8 @@ function watchWhileFocused(): () => void {
  * Free device space in bytes, as the phone's Settings shows it; 0 while unknown, and the row
  * hides. One shared reading for every screen (`FreeSpaceReadings`). Only the focused screen
  * reads: when it gains focus, when its downloads change, when Spruce returns from the
- * background, and after a transfer settles. A mounted screen behind another reads nothing.
+ * background, and when Spruce's files change on disk. A mounted screen behind another reads
+ * nothing.
  */
 export function useDeviceFreeSpace({
   downloadedCount,
