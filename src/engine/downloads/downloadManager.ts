@@ -126,11 +126,11 @@ export function setMaxConcurrentDownloads(limit: number): void {
 
 /**
  * Calls `listener` shortly after Spruce's files change the space they take: a transfer or URL
- * import settled (its partial file moved, deleted or kept), or this module deleted a file (a
- * download, a partial file, a sweep). Callers never announce their own deletes: some change
- * no status a screen sees (a Cancel with no transfer running, a rollback right after a
- * settle). A burst gives one call, after the burst (`CoalescedSignal`). Returns the
- * unsubscribe.
+ * import settled (its partial file moved, deleted or kept), a local import was copied, or this
+ * module deleted a file or folder (a download, a partial file, a sweep, the Pear store).
+ * Callers never announce their own changes: some change no status a screen sees (a Cancel with
+ * no transfer running, a rollback right after a settle or a failed import save). A burst gives
+ * one call, after the burst (`CoalescedSignal`). Returns the unsubscribe.
  */
 export function onStorageChanged(listener: () => void): () => void {
   return storageChanges.subscribe(listener);
@@ -649,7 +649,14 @@ export async function copyImportedMediaFile(
   const destFile = new File(mediaDir, `imported_${episodeId}${ext}`);
   safeDeleteFile(destFile);
   const sourceFile = new File(sourceUri);
-  await sourceFile.copy(destFile);
+  try {
+    await sourceFile.copy(destFile);
+  } catch (err) {
+    // A copy that stops midway can leave part of the file, and no sweep looks for imports.
+    safeDeleteFile(destFile);
+    throw err;
+  }
+  storageChanges.schedule();
   return {
     localFileUri: destFile.uri,
     fileSizeBytes: destFile.size || 0,
@@ -866,6 +873,7 @@ export function deletePearStorageDirectory(): void {
     const dir = new Directory(Paths.document, PEAR_DIR_NAME);
     if (dir.exists) {
       dir.delete();
+      storageChanges.schedule();
     }
   } catch {
     // ignore cleanup failures

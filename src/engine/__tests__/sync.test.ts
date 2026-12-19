@@ -3771,22 +3771,41 @@ describe('Free space: downloadManager announces every change to its files (free-
       feedPassword: undefined,
       callbacks: { onProgress: () => void }
     ) => Promise<{ cancelled: boolean; localFileUri?: string }>;
+    copyImportedMediaFile: (
+      sourceUri: string,
+      originalName: string,
+      episodeId: string
+    ) => Promise<{ localFileUri: string; fileSizeBytes: number }>;
+    deletePearStorageDirectory: () => void;
   }
 
-  /** A fresh downloadManager on an in-memory disk: file URI to size in bytes. */
+  /**
+   * A fresh downloadManager on an in-memory disk: file URI to size in bytes. Every folder
+   * exists until deleted. A copy from a URI in `failingCopies` writes part of the file, then
+   * throws.
+   */
   function loadOnFakeDisk() {
     const disk = new Map<string, number>();
+    const deletedDirs = new Set<string>();
+    const failingCopies = new Set<string>();
     const uriOf = (parent: unknown, name?: string): string => {
       const base = typeof parent === 'string' ? parent : (parent as { uri: string }).uri;
       return name === undefined ? base : `${base}/${name}`;
     };
     class FakeDirectory {
       readonly uri: string;
-      readonly exists = true;
       constructor(parent: unknown, name: string) {
         this.uri = uriOf(parent, name);
       }
-      create() {}
+      get exists() {
+        return !deletedDirs.has(this.uri);
+      }
+      create() {
+        deletedDirs.delete(this.uri);
+      }
+      delete() {
+        deletedDirs.add(this.uri);
+      }
     }
     class FakeFile {
       readonly uri: string;
@@ -3805,6 +3824,14 @@ describe('Free space: downloadManager announces every change to its files (free-
       async move(to: FakeFile) {
         disk.set(to.uri, this.size);
         disk.delete(this.uri);
+      }
+      copy(to: FakeFile) {
+        if (!failingCopies.has(this.uri)) {
+          disk.set(to.uri, this.size);
+          return;
+        }
+        disk.set(to.uri, Math.floor(this.size / 2));
+        throw new Error('copy failed');
       }
     }
     class FakeDownloadTask {
@@ -3832,7 +3859,7 @@ describe('Free space: downloadManager announces every change to its files (free-
       },
       'expo-sharing': { isAvailableAsync: async () => false, shareAsync: async () => {} },
     }) as unknown as StorageWatchingDownloadManager;
-    return { dm, disk };
+    return { dm, disk, deletedDirs, failingCopies };
   }
 
   const episode = (id: string) => ({
@@ -3912,6 +3939,47 @@ describe('Free space: downloadManager announces every change to its files (free-
     dm.deleteLocalMediaFile(outcome.localFileUri);
     t.mock.timers.tick(COALESCE_MS);
     assert.deepEqual(fileThereAtRead, [false]);
+  });
+
+  it('a completed local import copy announces the space it took (Astra follow-up F1)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { dm, disk } = loadOnFakeDisk();
+    const source = 'file:///inbox/talk.mp3';
+    disk.set(source, DOWNLOADED_BYTES);
+    let calls = 0;
+    dm.onStorageChanged(() => {
+      calls += 1;
+    });
+    const copied = await dm.copyImportedMediaFile(source, 'talk.mp3', 'imp_1');
+    assert.deepEqual(copied, { localFileUri: `${MEDIA_DIR}/imported_imp_1.mp3`, fileSizeBytes: DOWNLOADED_BYTES });
+    t.mock.timers.tick(COALESCE_MS);
+    assert.equal(calls, 1);
+  });
+
+  it('a local import copy that fails midway deletes what it wrote and rethrows (Astra follow-up F1)', async () => {
+    const { dm, disk, failingCopies } = loadOnFakeDisk();
+    const source = 'file:///inbox/talk.mp3';
+    disk.set(source, DOWNLOADED_BYTES);
+    failingCopies.add(source);
+    await assert.rejects(dm.copyImportedMediaFile(source, 'talk.mp3', 'imp_1'), /copy failed/);
+    assert.equal(disk.has(`${MEDIA_DIR}/imported_imp_1.mp3`), false);
+    assert.deepEqual([...disk.keys()], [source], 'the source stays');
+  });
+
+  it('deleting the Pear store folder announces it, and a missing folder announces nothing (Astra follow-up F2)', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { dm, deletedDirs } = loadOnFakeDisk();
+    let calls = 0;
+    dm.onStorageChanged(() => {
+      calls += 1;
+    });
+    dm.deletePearStorageDirectory();
+    assert.ok(deletedDirs.has('file:///doc/pine_pear_store'));
+    t.mock.timers.tick(COALESCE_MS);
+    assert.equal(calls, 1);
+    dm.deletePearStorageDirectory();
+    t.mock.timers.tick(COALESCE_MS);
+    assert.equal(calls, 1);
   });
 
   it('the free-space hook watches onStorageChanged and starts from the current app state (Astra F3)', () => {

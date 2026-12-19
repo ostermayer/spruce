@@ -1247,6 +1247,17 @@ function buildPodcastsMap(podcasts: Podcast[]): Record<string, Podcast> {
   return map;
 }
 
+/**
+ * For an import's database writes: on failure the imported file goes too, then the error goes
+ * on. No episode would point to the file, and no sweep looks for imports.
+ */
+function discardImportedFile(localFileUri: string): (err: unknown) => never {
+  return (err) => {
+    deleteLocalMediaFile(localFileUri);
+    throw err;
+  };
+}
+
 export const usePineStore = create<PineStoreState>((set, get) => {
   registerHapticsEnabledGetter(() => get().settings.hapticFeedback);
 
@@ -8001,7 +8012,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         addedAt: now,
       };
 
-      await PineDatabase.upsertEpisode(episode);
+      await PineDatabase.upsertEpisode(episode).catch(discardImportedFile(copied.localFileUri));
       set((s) => ({ episodes: [episode, ...s.episodes] }));
       get().loadChaptersForEpisode(episode.id).catch(() => {});
       syncAppIconBadge();
@@ -8036,7 +8047,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           subscribedAt: now,
           settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'off' },
         };
-        await PineDatabase.upsertPodcast(container);
+        await PineDatabase.upsertPodcast(container).catch(discardImportedFile(downloaded.localFileUri));
         set((s) => ({
           podcasts: s.podcasts.some((p) => p.id === IMPORTED_MEDIA_PODCAST_ID)
             ? s.podcasts
@@ -8069,7 +8080,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         addedAt: now,
       };
 
-      await PineDatabase.upsertEpisode(episode);
+      await PineDatabase.upsertEpisode(episode).catch(discardImportedFile(downloaded.localFileUri));
       set((s) => ({ episodes: [episode, ...s.episodes] }));
       get().loadChaptersForEpisode(episode.id).catch(() => {});
       syncAppIconBadge();
