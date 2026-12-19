@@ -1,7 +1,7 @@
 /**
  * AntennaPod & Downcast-inspired Offline Download & Local Media File Manager.
- * Uses Expo SDK 58 `expo-file-system` (`Paths`, `Directory`, `File`, `DownloadTask`)
- * and `expo-network` with:
+ * Uses Expo SDK 58 `expo-file-system` (`Paths`, `Directory`, `File`, `DownloadTask`; the legacy
+ * `getFreeDiskStorageAsync` for free space) and `expo-network` with:
  *  - Coalesced, cached network state (never stampedes iOS NWPathMonitor)
  *  - Configurable bounded download concurrency (`1..3`) with episode-keyed cancellable waiters
  *  - Slot-leak-proof try/finally around every post-acquire operation
@@ -21,6 +21,7 @@ import {
   File,
   Paths,
 } from 'expo-file-system';
+import { getFreeDiskStorageAsync } from 'expo-file-system/legacy';
 import * as Network from 'expo-network';
 import * as Sharing from 'expo-sharing';
 import { Episode, MediaType, Podcast } from '../../models/types';
@@ -41,6 +42,7 @@ import {
   SimpleNetworkState,
 } from './networkPolicy';
 import { DownloadSlotGate } from './downloadSlots';
+import { CoalescedSignal, isKnownByteCount, readFreeDiskBytes } from './diskSpace';
 import {
   mediaFileBaseName,
   partFileName,
@@ -111,9 +113,27 @@ const slotGate = new DownloadSlotGate();
 /** Partial files of URL imports in flight; the startup sweep must not touch them. */
 const activeImportPartNames = new Set<string>();
 let nextTransferToken = 1;
+/**
+ * Long enough to take in a burst (a bulk delete, or a settle and the caller's rollback delete
+ * right after it), short enough that the free-space row still feels immediate.
+ */
+const STORAGE_CHANGE_COALESCE_MS = 250;
+const storageChanges = new CoalescedSignal(STORAGE_CHANGE_COALESCE_MS);
 
 export function setMaxConcurrentDownloads(limit: number): void {
   slotGate.setLimit(limit);
+}
+
+/**
+ * Calls `listener` shortly after Spruce's files change the space they take: a transfer or URL
+ * import settled (its partial file moved, deleted or kept), a local import was copied, or this
+ * module deleted a file or folder (a download, a partial file, a sweep, the Pear store).
+ * Callers never announce their own changes: some change no status a screen sees (a Cancel with
+ * no transfer running, a rollback right after a settle or a failed import save). A burst gives
+ * one call, after the burst (`CoalescedSignal`). Returns the unsubscribe.
+ */
+export function onStorageChanged(listener: () => void): () => void {
+  return storageChanges.subscribe(listener);
 }
 
 export function getActiveDownloadCount(): number {
@@ -261,9 +281,12 @@ export interface DownloadMediaOptions {
 
 const STALL_ERROR_MESSAGE = 'Download timed out (no data received for 3 minutes).';
 
+/** Every file this module deletes goes through here, so each delete that frees space is told. */
 function safeDeleteFile(file: File): void {
   try {
-    if (file.exists) file.delete();
+    if (!file.exists) return;
+    file.delete();
+    storageChanges.schedule();
   } catch {
     // ignore cleanup errors
   }
@@ -509,6 +532,8 @@ export async function downloadEpisodeMedia(
     cancelledTokens.delete(entry.token);
     pausedTokens.delete(entry.token);
     markSettled();
+    // A paused or finished transfer deletes nothing, yet its file grew while it ran.
+    storageChanges.schedule();
   }
 }
 
@@ -597,12 +622,9 @@ export function sweepOrphanArchiveTransfers(referencedUris: Iterable<string | un
 export function deleteLocalMediaFile(localFileUri?: string): void {
   if (!localFileUri) return;
   try {
-    const file = new File(localFileUri);
-    if (file.exists) {
-      file.delete();
-    }
+    safeDeleteFile(new File(localFileUri));
   } catch {
-    // ignore
+    // A malformed URI names no file to delete.
   }
 }
 
@@ -627,7 +649,14 @@ export async function copyImportedMediaFile(
   const destFile = new File(mediaDir, `imported_${episodeId}${ext}`);
   safeDeleteFile(destFile);
   const sourceFile = new File(sourceUri);
-  await sourceFile.copy(destFile);
+  try {
+    await sourceFile.copy(destFile);
+  } catch (err) {
+    // A copy that stops midway can leave part of the file, and no sweep looks for imports.
+    safeDeleteFile(destFile);
+    throw err;
+  }
+  storageChanges.schedule();
   return {
     localFileUri: destFile.uri,
     fileSizeBytes: destFile.size || 0,
@@ -803,22 +832,32 @@ export async function downloadDirectMediaToLibrary(params: {
     } catch {
       // ignore
     }
+    storageChanges.schedule();
   }
 }
 
-export function getDeviceDiskInfo(): {
+export interface DeviceDiskInfo {
+  /** Free space as the phone's Settings shows it (`diskSpace.ts`); 0 when unknown. */
   availableDiskBytes: number;
+  /** 0 when unknown. */
   totalDiskBytes: number;
-} {
-  let availableDiskBytes = 0;
-  let totalDiskBytes = 0;
+}
+
+export async function getDeviceDiskInfo(): Promise<DeviceDiskInfo> {
+  const availableDiskBytes = await readFreeDiskBytes({
+    readSettingsFreeBytes: getFreeDiskStorageAsync,
+    readStrictFreeBytes: () => Paths.availableDiskSpace,
+  });
+  return { availableDiskBytes, totalDiskBytes: readTotalDiskBytes() };
+}
+
+function readTotalDiskBytes(): number {
   try {
-    availableDiskBytes = Paths.availableDiskSpace;
-    totalDiskBytes = Paths.totalDiskSpace;
+    const total = Paths.totalDiskSpace;
+    return isKnownByteCount(total) ? total : 0;
   } catch {
-    // ignore
+    return 0;
   }
-  return { availableDiskBytes, totalDiskBytes };
 }
 
 export function getPearStoragePath(): string {
@@ -834,6 +873,7 @@ export function deletePearStorageDirectory(): void {
     const dir = new Directory(Paths.document, PEAR_DIR_NAME);
     if (dir.exists) {
       dir.delete();
+      storageChanges.schedule();
     }
   } catch {
     // ignore cleanup failures

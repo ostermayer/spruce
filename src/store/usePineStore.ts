@@ -403,6 +403,7 @@ import { pearSyncClient, PearSwarmStatus } from '../engine/sync/pearSyncClient';
 import { registerHapticsEnabledGetter } from '../engine/utils/haptics';
 import {
   extractCredentialsFromUrl,
+  formatKilobytes,
   generateUid,
   IMPORTED_MEDIA_FEED_URL,
   normalizeFeedUrl,
@@ -1244,6 +1245,17 @@ function buildPodcastsMap(podcasts: Podcast[]): Record<string, Podcast> {
   const map: Record<string, Podcast> = {};
   for (const p of podcasts) map[p.id] = p;
   return map;
+}
+
+/**
+ * For an import's database writes: on failure the imported file goes too, then the error goes
+ * on. No episode would point to the file, and no sweep looks for imports.
+ */
+function discardImportedFile(localFileUri: string): (err: unknown) => never {
+  return (err) => {
+    deleteLocalMediaFile(localFileUri);
+    throw err;
+  };
 }
 
 export const usePineStore = create<PineStoreState>((set, get) => {
@@ -8000,7 +8012,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         addedAt: now,
       };
 
-      await PineDatabase.upsertEpisode(episode);
+      await PineDatabase.upsertEpisode(episode).catch(discardImportedFile(copied.localFileUri));
       set((s) => ({ episodes: [episode, ...s.episodes] }));
       get().loadChaptersForEpisode(episode.id).catch(() => {});
       syncAppIconBadge();
@@ -8035,7 +8047,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           subscribedAt: now,
           settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'off' },
         };
-        await PineDatabase.upsertPodcast(container);
+        await PineDatabase.upsertPodcast(container).catch(discardImportedFile(downloaded.localFileUri));
         set((s) => ({
           podcasts: s.podcasts.some((p) => p.id === IMPORTED_MEDIA_PODCAST_ID)
             ? s.podcasts
@@ -8068,7 +8080,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         addedAt: now,
       };
 
-      await PineDatabase.upsertEpisode(episode);
+      await PineDatabase.upsertEpisode(episode).catch(discardImportedFile(downloaded.localFileUri));
       set((s) => ({ episodes: [episode, ...s.episodes] }));
       get().loadChaptersForEpisode(episode.id).catch(() => {});
       syncAppIconBadge();
@@ -9631,7 +9643,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         'info',
         'CloudBackup',
         res.written
-          ? `Updated OS cloud recovery snapshot (${Math.max(1, Math.round(res.sizeBytes / 1024))} KB).`
+          ? `Updated OS cloud recovery snapshot (${formatKilobytes(res.sizeBytes)}).`
           : 'All cloud backup categories are disabled.'
       );
       return res;

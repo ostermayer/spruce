@@ -109,15 +109,56 @@ export function formatRemainingCompact(
   return `${formatDurationCompact(remaining)} left`;
 }
 
+/** Decimal units, as iOS and Android Settings and Files show sizes: 1 KB is 1,000 bytes. */
+const BYTES_PER_KB = 1000;
+
+interface SizeUnit {
+  label: string;
+  bytes: number;
+  decimals: number;
+}
+
+const SIZE_UNITS: readonly SizeUnit[] = [
+  { label: 'B', bytes: 1, decimals: 0 },
+  { label: 'KB', bytes: BYTES_PER_KB, decimals: 0 },
+  { label: 'MB', bytes: BYTES_PER_KB ** 2, decimals: 1 },
+  { label: 'GB', bytes: BYTES_PER_KB ** 3, decimals: 2 },
+  { label: 'TB', bytes: BYTES_PER_KB ** 4, decimals: 2 },
+];
+const LARGEST_SIZE_UNIT = SIZE_UNITS[SIZE_UNITS.length - 1];
+
+/**
+ * `bytes` in whole display steps of `unit` (tenths of a MB, hundredths of a GB), rounded half
+ * up once on the byte count. Dividing by a power of ten keeps midpoints exact, so 1,150,000
+ * bytes is 12 tenths (1.2 MB), where dividing into MB first gives 1.1499... and "1.1 MB".
+ */
+function displaySteps(bytes: number, unit: SizeUnit): number {
+  return Math.round(bytes / (unit.bytes / 10 ** unit.decimals));
+}
+
+/** The first unit in which the rounded size stays below 1,000, so never "1000 KB". */
+function sizeUnitFor(bytes: number): SizeUnit {
+  return (
+    SIZE_UNITS.find(
+      (unit) =>
+        unit !== LARGEST_SIZE_UNIT &&
+        displaySteps(bytes, unit) < BYTES_PER_KB * 10 ** unit.decimals
+    ) ?? LARGEST_SIZE_UNIT
+  );
+}
+
+/** "999 B", "12 KB", "1.5 MB", "59.00 GB", "1.20 TB"; empty for 0 or an invalid size. */
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(0)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  const gb = mb / 1024;
-  return `${gb.toFixed(2)} GB`;
+  const unit = sizeUnitFor(bytes);
+  const value = displaySteps(bytes, unit) / 10 ** unit.decimals;
+  return `${value.toFixed(unit.decimals)} ${unit.label}`;
+}
+
+/** Whole kilobytes, at least 1 KB, for small files such as the backup snapshot ("12 KB"). */
+export function formatKilobytes(bytes: number): string {
+  const kb = Number.isFinite(bytes) ? Math.round(bytes / BYTES_PER_KB) : 0;
+  return `${Math.max(1, kb)} KB`;
 }
 
 export function formatRelativeDate(timestampMs: number, nowMs = Date.now()): string {

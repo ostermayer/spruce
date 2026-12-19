@@ -277,6 +277,7 @@ Tier B confirmed-ad library matching ships switched OFF (`DAI_TIER_B_ENABLED = f
 | Listed token feeds | A feed whose path only looks like a token is public once the app finds directory evidence (a saved directory row, or a title search) and the server's copy of Podcast Index's catalog lists it at that exact address (ADR-047). A show whose title search misses its exact address stays private. The app's answers are up to a week old; new keys for a feed delisted meanwhile are refused by the server until the next answer. Before the server's first list build after deploy, every token-shaped feed stays private. |
 | Video | Smart Speed and the JS Voice Boost fallback run on the audio backend only. |
 | HLS | `.m3u8` episodes stream only; `downloadEpisodeMedia` refuses them. |
+| Android free space | More and Storage show `StatFs` free space (expo-file-system's `getFreeDiskStorageAsync`), which leaves out the app cache Android clears when space runs low. Android's Settings adds that cache (`StorageStatsManager.getFreeBytes`), so Spruce can show less free space than Settings on Android. Matching it needs a small native Android module (API 26+) with the `StatFs` figure as fallback (fix/free-space review round 1, Astra F1). |
 | Speed | Audio is capped at 2.0x (`AUDIO_MAX_SPEED`), video at 3.0x. |
 | Volume | Volume Adjustment offers -3 to 0 only; native output cannot go above 1.0. |
 | Android Voice Boost | Attaches only to the playing player's audio session. Without a known session, or after an attach failure, the JS leveler runs instead. |

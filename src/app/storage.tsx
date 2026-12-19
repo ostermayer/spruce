@@ -13,7 +13,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../store/usePineStore';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
 import { Episode } from '../models/types';
-import { getDeviceDiskInfo } from '../engine/downloads/downloadManager';
 import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRules';
 import {
   resolveEpisodeArtwork,
@@ -34,6 +33,7 @@ import {
   SwipeToDeleteRow,
 } from '../components/SwipeToDeleteRow';
 import { useHorizontalSafeArea } from '../components/safeLayout';
+import { useDeviceFreeSpace } from '../components/useDeviceFreeSpace';
 
 const CLEANUP_FAILED_TITLE = 'Cleanup Failed';
 const CLEANUP_FAILED_MESSAGE = 'Some downloads may not have been deleted. Try again.';
@@ -117,10 +117,11 @@ export default function OfflineStorageScreen() {
     return { totalBytes, breakdown };
   }, [downloadedEpisodes, podcastsById, playback.currentEpisodeId]);
 
-  const diskInfo = useMemo(
-    () => getDeviceDiskInfo(),
-    [downloadedEpisodes.length, storageByPodcast.totalBytes]
-  );
+  const availableDiskBytes = useDeviceFreeSpace({
+    downloadedCount: downloadedEpisodes.length,
+    downloadedBytes: storageByPodcast.totalBytes,
+    unfinishedCount: activeDownloads.length + queuedDownloads.length + failedDownloads.length,
+  });
 
   const deletableDownloadedCount = useMemo(
     () =>
@@ -239,11 +240,11 @@ export default function OfflineStorageScreen() {
           value={`${downloadedEpisodes.length} (${formatFileSize(storageByPodcast.totalBytes) || '0 MB'})`}
           theme={theme}
         />
-        {diskInfo.availableDiskBytes > 0 ? (
+        {availableDiskBytes > 0 ? (
           <SettingsRow
             icon="phone-portrait-outline"
             title="Available Device Space"
-            value={formatFileSize(diskInfo.availableDiskBytes)}
+            value={formatFileSize(availableDiskBytes)}
             theme={theme}
           />
         ) : null}

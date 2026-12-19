@@ -3414,6 +3414,67 @@ describe('Inline YouTube final check: stopping the video keeps its place for the
   });
 });
 
+describe('Free-space final check: a failed import save deletes the imported file (Astra follow-up F1)', () => {
+  const COPY = 'file:///doc/pine_media/imported_x.mp3';
+  const URL_DOWNLOAD = 'file:///doc/pine_media/impurl_x.mp3';
+  const LOCAL_FILE = { uri: 'file:///inbox/talk.mp3', name: 'talk.mp3', mimeType: 'audio/mpeg', size: 10 };
+  const MEDIA_URL = { url: 'https://cdn.example.com/talk.mp3' };
+  const diskFull = async () => {
+    throw new Error('disk full');
+  };
+
+  /** The real store; the file steps succeed, every database write succeeds unless a test fails one. */
+  function importRuntime() {
+    const r = playbackRuntime();
+    const deleted: string[] = [];
+    r.downloads.deleteLocalMediaFile = (uri: string) => deleted.push(uri);
+    r.downloads.copyImportedMediaFile = async () => ({ localFileUri: COPY, fileSizeBytes: 10 });
+    r.downloads.downloadDirectMediaToLibrary = async () => ({
+      normalizedUrl: MEDIA_URL.url,
+      localFileUri: URL_DOWNLOAD,
+      fileSizeBytes: 10,
+      title: 'Talk',
+      filename: 'talk.mp3',
+      mimeType: 'audio/mpeg',
+      mediaType: 'audio',
+    });
+    r.database.upsertPodcast = async () => {};
+    r.database.upsertEpisode = async () => {};
+    r.store.setState({ episodes: [], podcasts: [], loadChaptersForEpisode: async () => {} });
+    const importLocal = () =>
+      (r.store.getState().importLocalMediaFile as (file: typeof LOCAL_FILE) => Promise<unknown>)(LOCAL_FILE);
+    const importUrl = () =>
+      (r.store.getState().importMediaFromUrl as (params: typeof MEDIA_URL) => Promise<unknown>)(MEDIA_URL);
+    const episodeCount = () => (r.store.getState().episodes as unknown[]).length;
+    return { database: r.database, deleted, importLocal, importUrl, episodeCount };
+  }
+
+  it('a local import whose episode write fails deletes its copy and rethrows', async () => {
+    const r = importRuntime();
+    r.database.upsertEpisode = diskFull;
+    await assert.rejects(r.importLocal(), /disk full/);
+    assert.deepEqual(r.deleted, [COPY]);
+    assert.equal(r.episodeCount(), 0);
+  });
+
+  it('a saved local import keeps its copy', async () => {
+    const r = importRuntime();
+    await r.importLocal();
+    assert.deepEqual(r.deleted, []);
+    assert.equal(r.episodeCount(), 1);
+  });
+
+  it('a URL import whose show or episode write fails deletes its download and rethrows', async () => {
+    for (const write of ['upsertPodcast', 'upsertEpisode']) {
+      const r = importRuntime();
+      r.database[write] = diskFull;
+      await assert.rejects(r.importUrl(), /disk full/, write);
+      assert.deepEqual(r.deleted, [URL_DOWNLOAD], write);
+      assert.equal(r.episodeCount(), 0, write);
+    }
+  });
+});
+
 describe('The store harness reaches no server and leaves nothing running', () => {
   const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
 
