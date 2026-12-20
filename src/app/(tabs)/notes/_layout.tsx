@@ -17,8 +17,11 @@ export const unstable_settings = {
 export default function NotesTabStackLayout() {
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
-  // The app's part only: each bar applies the phone's text size as it always did.
-  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize);
+  // Native stack header: iOS does not apply Dynamic Type to UINavigationBar titles, so pass
+  // `nativeStack: true` so raised Text Size scales monotonically on iOS too.
+  const headerTitleSize = useHeaderTitleFontSize(PINE_TYPOGRAPHY.screenHeader.fontSize, {
+    nativeStack: true,
+  });
 
   return (
     <Stack

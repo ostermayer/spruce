@@ -125,18 +125,29 @@ export function BackfillPrompt({
 
   const needsTopup = Boolean(estimate && wallet.balanceMicros < estimate.totalEstimatedMicros);
   const { height: windowHeight } = useWindowDimensions();
+  const handleClose = () => {
+    if (!running) onClose();
+  };
 
   return (
     <Modal
       visible={visible}
       transparent
       animationType="fade"
-      onRequestClose={() => {
-        if (!running) onClose();
-      }}
+      onRequestClose={handleClose}
     >
-      <Pressable style={styles.backdrop} onPress={() => !running && onClose()}>
+      {/* The tap-to-close backdrop sits behind the sheet, not around it, so the cost
+          scroll view works on iOS and Android at large text. */}
+      <View style={styles.backdrop}>
         <Pressable
+          accessible={false}
+          importantForAccessibility="no"
+          style={StyleSheet.absoluteFill}
+          onPress={handleClose}
+        />
+        <View
+          accessibilityViewIsModal
+          onAccessibilityEscape={handleClose}
           style={[
             styles.dialog,
             {
@@ -147,7 +158,6 @@ export function BackfillPrompt({
               maxHeight: bottomSheetMaxHeight(windowHeight, insets.top),
             },
           ]}
-          onPress={(e) => e.stopPropagation()}
         >
           {/* The cost scrolls at large text; the buttons below it always stay on screen. */}
           <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} bounces={false}>
@@ -316,8 +326,8 @@ export function BackfillPrompt({
               </Text>
             </TouchableOpacity>
           </View>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }

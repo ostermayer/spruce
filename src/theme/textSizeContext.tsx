@@ -1,9 +1,10 @@
 import React, { createContext, useContext, useMemo } from 'react';
-import { useWindowDimensions } from 'react-native';
+import { Platform, useWindowDimensions } from 'react-native';
 import { usePineStore } from '../store/usePineStore';
 import {
   chromeAppFactor,
   contentAppFactor,
+  headerBarScalesWithPhone,
   headerTitleFontSize,
   DEFAULT_TEXT_SIZES,
   normalizeTextSizes,
@@ -83,12 +84,18 @@ export function useSavedTextScale(key: TextSizeKey): number {
 
 /**
  * A navigation bar title's size (`headerTitleFontSize`), from the saved Menus & Lists size, so
- * it also works above the provider. Exactly the authored size at 100%.
+ * it also works above the provider. Pass `{ nativeStack: true }` for native `<Stack>` headers
+ * so iOS (whose native bar does not scale with Dynamic Type) still raises titles with Text Size.
+ * Exactly the authored size at 100%.
  */
-export function useHeaderTitleFontSize(baseFontSize: number): number {
+export function useHeaderTitleFontSize(
+  baseFontSize: number,
+  options?: { nativeStack?: boolean }
+): number {
   const menusFactor = useSavedTextScale('menus');
   const { fontScale } = useWindowDimensions();
-  return headerTitleFontSize(baseFontSize, menusFactor, fontScale);
+  const scalesWithPhone = headerBarScalesWithPhone(Platform.OS, Boolean(options?.nativeStack));
+  return headerTitleFontSize(baseFontSize, menusFactor, fontScale, scalesWithPhone);
 }
 
 /** The saved sizes, snapped to steps (the settings screen). */
