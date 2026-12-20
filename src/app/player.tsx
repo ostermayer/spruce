@@ -486,7 +486,10 @@ const AddBookmarkHeaderButton = React.memo(function AddBookmarkHeaderButton({
       style={[styles.addMarkBtn, { borderBottomColor: palette.divider }]}
     >
       <Ionicons name="bookmark-outline" size={18} color={palette.accent} />
-      <Text style={{ color: palette.accent, fontWeight: '600', fontSize: 14 }}>
+      <Text
+        chrome
+        style={{ color: palette.accent, fontWeight: '600', fontSize: 14, flexShrink: 1 }}
+      >
         Add Bookmark at {formatTimeMs(positionSec * 1000)}
       </Text>
     </TouchableOpacity>
@@ -1543,6 +1546,7 @@ function PlayerSpeedSheetBody({
                       ]}
                     >
                       <Text
+                        chrome
                         style={{
                           fontSize: 12,
                           fontWeight: '600',
@@ -4230,6 +4234,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
+    paddingHorizontal: 16,
     paddingVertical: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },

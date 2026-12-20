@@ -12,6 +12,7 @@ import {
   contentAppFactor,
   contentTextScale,
   DEFAULT_TEXT_SIZES,
+  headerBarScalesWithPhone,
   headerTitleFontSize,
   isDefaultTextSizes,
   LARGE_TEXT_SCALE,
@@ -248,11 +249,27 @@ describe('Chrome: Text Size raises it only so far, and never below the phone', (
   it('sizes navigation bar titles by the app part only: exactly as before at 100%', () => {
     for (const phone of [0.8, 1, 1.5, 3.1]) {
       assert.equal(headerTitleFontSize(17, 1, phone), 17, `phone ${phone}`);
+      assert.equal(headerTitleFontSize(17, 1, phone, false), 17, `iOS native stack phone ${phone}`);
     }
     assert.equal(headerTitleFontSize(17, 2, 1), 17 * 1.35);
     assert.equal(headerTitleFontSize(17, 2, 2), 17);
+    // iOS native Stack headers (react-native-screens) ignore Dynamic Type, so raised Text Size
+    // scales against phoneScale 1 across all Dynamic Type sizes instead of shrinking at >= 135%.
+    assert.equal(headerBarScalesWithPhone('ios', true), false);
+    assert.equal(headerBarScalesWithPhone('android', true), true);
+    assert.equal(headerBarScalesWithPhone('ios', false), true);
+    assert.equal(headerBarScalesWithPhone('android', false), true);
+    for (const phone of [0.8, 1, 1.35, 2, 3.1]) {
+      assert.equal(headerTitleFontSize(17, 0.8, phone, false), 17 * 0.8, `80% phone ${phone}`);
+      assert.equal(headerTitleFontSize(17, 1.2, phone, false), 17 * 1.2, `120% phone ${phone}`);
+      assert.equal(headerTitleFontSize(17, 1.5, phone, false), 17 * 1.35, `150% phone ${phone}`);
+      assert.equal(headerTitleFontSize(17, 2, phone, false), 17 * 1.35, `200% phone ${phone}`);
+    }
     const tabs = read('src/app/(tabs)/_layout.tsx');
     assert.doesNotMatch(tabs, /headerTitleAllowFontScaling/);
+    assert.doesNotMatch(tabs, /nativeStack:\s*true/);
+    assert.match(read('src/app/_layout.tsx'), /useHeaderTitleFontSize\([^)]*\{\s*nativeStack:\s*true,?\s*\}\)/);
+    assert.match(read('src/app/(tabs)/notes/_layout.tsx'), /useHeaderTitleFontSize\([^)]*\{\s*nativeStack:\s*true,?\s*\}\)/);
   });
 
   it('knows the largest chrome scale any Text Size reaches at a phone size', () => {
@@ -552,12 +569,48 @@ describe('Text Size reaches every text in the app', () => {
     assert.match(read('src/app/_layout.tsx'), /name="settings\/text-size"/);
   });
 
-  it('keeps the speed sheets scrolling: the backdrop sits behind the sheet', () => {
-    for (const file of ['src/app/player.tsx', 'src/components/SpeedPicker.tsx', 'src/components/SmartSpeedSheet.tsx']) {
+  it('keeps bottom sheets scrolling: the backdrop sits behind the sheet', () => {
+    for (const file of [
+      'src/app/player.tsx',
+      'src/components/SpeedPicker.tsx',
+      'src/components/SmartSpeedSheet.tsx',
+      'src/components/notes/BackfillPrompt.tsx',
+      'src/components/DowncastUI.tsx',
+      'src/components/BoostZapModal.tsx',
+    ]) {
       const src = read(file);
       assert.match(src, /style=\{StyleSheet\.absoluteFill\}\s*onPress=\{(handleClose|onClose)\}\s*\/>/, file);
       assert.doesNotMatch(src, /onPress=\{\(e\) => e\.stopPropagation\(\)\}\s*>\s*(\{\/\*[^]*?\*\/\}\s*)?<ScrollView/, file);
     }
+  });
+
+  it('keeps EpisodeRow meta, bookmark button, Smart Skip chips and rich-editor list indents bounded', () => {
+    const episodeRow = read('src/components/EpisodeRow.tsx');
+    const rightMetaBlock = episodeRow.slice(
+      episodeRow.indexOf('rightMeta: {'),
+      episodeRow.indexOf('reorderActions: {')
+    );
+    assert.match(rightMetaBlock, /flexShrink:\s*1,/);
+    assert.match(rightMetaBlock, /minWidth:\s*0,/);
+    const player = read('src/app/player.tsx');
+    assert.match(player, /Add Bookmark at \{formatTimeMs/);
+    assert.match(
+      player.slice(player.indexOf('const AddBookmarkHeaderButton'), player.indexOf('const SmartSkipAdOverlay')),
+      /<Text\s+chrome\s+style=\{\{[^}]*flexShrink:\s*1\s*\}\}/
+    );
+    assert.match(player, /addMarkBtn:\s*\{[^}]*paddingHorizontal:\s*16,/);
+    // Smart Skip chips in PlayerSpeedSheet and Global Settings are chrome like Smart Speed chips.
+    assert.match(
+      player.slice(player.indexOf("setSmartSkipMode(opt.id"), player.indexOf("Done\n            </Text>")),
+      /<Text\s+chrome\s+style=\{\{/
+    );
+    const global = read('src/app/settings/global.tsx');
+    assert.match(
+      global.slice(global.indexOf('styles.smartSkipSegBtn'), global.indexOf('title="Resume-Back on Unpause"')),
+      /<Text\s+chrome\s+style=\{\[\s*styles\.smartSkipSegText/
+    );
+    const editor = read('src/components/notes/RichNotesEditor.tsx');
+    assert.match(editor, /const listIndentPx = Math\.max\(\s*LIST_INDENT_PX,/);
   });
 
   it('keeps the Smart Speed sheet as main at 100%: the heading is bounded only while raised', () => {

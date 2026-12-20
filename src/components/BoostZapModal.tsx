@@ -989,8 +989,18 @@ function BoostZapModalContent(props: BoostZapModalProps) {
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <Pressable style={styles.backdrop} onPress={handleClose}>
+        {/* The tap-to-close backdrop sits behind the sheet, not around it, so the main,
+            keysend, and payment-check scroll views work on iOS and Android at large text. */}
+        <View style={styles.backdrop}>
           <Pressable
+            accessible={false}
+            importantForAccessibility="no"
+            style={StyleSheet.absoluteFill}
+            onPress={handleClose}
+          />
+          <View
+            accessibilityViewIsModal
+            onAccessibilityEscape={pendingZeusEntry ? handleCancelPendingZeus : handleClose}
             style={[
               styles.sheet,
               {
@@ -1000,7 +1010,6 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                 ...horizontalSafePadding(insets),
               },
             ]}
-            onPress={(e) => e.stopPropagation()}
           >
             {/* Grabber handle */}
             <View style={styles.handleWrap}>
@@ -2011,8 +2020,8 @@ function BoostZapModalContent(props: BoostZapModalProps) {
             </View>
               </>
             )}
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </KeyboardAvoidingView>
     </Modal>
   );

@@ -841,6 +841,7 @@ export default function GlobalSettingsScreen() {
                   accessibilityLabel={`Smart Skip ${opt.label}`}
                 >
                   <Text
+                    chrome
                     style={[
                       styles.smartSkipSegText,
                       {

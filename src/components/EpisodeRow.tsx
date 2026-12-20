@@ -576,6 +576,9 @@ const styles = StyleSheet.create({
   rightMeta: {
     fontSize: 13,
     fontVariant: ['tabular-nums'],
+    // Allows numberOfLines={1} to truncate instead of overflowing bottomRow at large text.
+    flexShrink: 1,
+    minWidth: 0,
   },
   reorderActions: {
     flexDirection: 'row',

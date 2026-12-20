@@ -736,15 +736,16 @@ function ActionSheetModalContent({
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   return (
-    <Pressable
-      accessible={false}
-      importantForAccessibility="no"
-      style={styles.sheetBackdrop}
-      onPress={onClose}
-    >
+    /* The tap-to-close backdrop sits behind the sheet, not around it, so the header and
+       action list scroll views work on iOS and Android at large text. */
+    <View style={styles.sheetBackdrop}>
       <Pressable
         accessible={false}
         importantForAccessibility="no"
+        style={StyleSheet.absoluteFill}
+        onPress={onClose}
+      />
+      <View
         accessibilityViewIsModal
         onAccessibilityEscape={onClose}
         style={[
@@ -757,7 +758,6 @@ function ActionSheetModalContent({
             ...horizontalSafePadding(insets),
           },
         ]}
-        onPress={(e) => e.stopPropagation()}
       >
         <View style={styles.sheetHandleWrap}>
           <View style={[styles.sheetHandle, { backgroundColor: theme.colors.border }]} />
@@ -823,15 +823,16 @@ function ActionSheetModalContent({
             Cancel
           </Text>
         </TouchableOpacity>
-      </Pressable>
-    </Pressable>
+      </View>
+    </View>
   );
 }
 
 /**
  * Clean native-styled bottom sheet modal for Downcast context menus & pickers.
- * The backdrop and sheet are not accessibility elements (an accessible Pressable would merge
- * every row into one label); the sheet is modal for VoiceOver and the escape gesture closes it.
+ * The tap-to-close backdrop sits behind the plain sheet container (not around it) so the
+ * sheet's scroll views work at large text and rows stay individual accessibility elements;
+ * the sheet is modal for VoiceOver and the escape gesture closes it.
  * Heavy inner content and safe-area hooks only mount while `visible` is true.
  */
 export function ActionSheetModal({
