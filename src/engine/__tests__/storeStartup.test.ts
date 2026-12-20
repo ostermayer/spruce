@@ -9,7 +9,8 @@ import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash, webcrypto } from 'node:crypto';
-import type { Chapter } from '../../models/types';
+import type { Chapter, Episode, Podcast } from '../../models/types';
+import { buildBacklogIndex, countsAsUnplayed, isBacklogEpisode } from '../library/backlog';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ARCHIVE_PAYMENT_DUE_MESSAGE } from '../notes/archiveLink';
@@ -1303,6 +1304,124 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       const bulk = storeSrc.slice(storeSrc.indexOf('batchMarkEpisodesPlayed: async'));
       assert.match(bulk.slice(0, 300), /markedPlaces\.forgetAll\(episodeIds\);/);
       assert.doesNotMatch(storeSrc, /markOvertaken|keepsMarkedPlace|takeMarkedPlaces/);
+    });
+  });
+
+  describe('Starting playback marks a back-catalogue episode touched right away', () => {
+    const DAY = 86_400_000;
+    const SUBSCRIBED_AT = 1_700_000_000_000;
+
+    function backlogRuntime() {
+      const r = recordingRuntime();
+      const touchedWrites: [string, number][] = [];
+      r.database.markEpisodeListenerTouched = async (id: string, at: number) => {
+        touchedWrites.push([id, at]);
+      };
+      const show = { ...podcastFixture('show'), subscribedAt: SUBSCRIBED_AT };
+      const newest = episodeFixture('newest', {
+        pubDate: SUBSCRIBED_AT - DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+      });
+      const older = episodeFixture('older', {
+        pubDate: SUBSCRIBED_AT - 2 * DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+      });
+      const played = episodeFixture('played', {
+        pubDate: SUBSCRIBED_AT - 3 * DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        isPlayed: true,
+        updatedAt: 0,
+      });
+      const alreadyTouched = episodeFixture('touched', {
+        pubDate: SUBSCRIBED_AT - 4 * DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+        listenerTouchedAt: SUBSCRIBED_AT + 123,
+      });
+      r.store.setState({
+        podcasts: [show],
+        episodes: [newest, older, played, alreadyTouched],
+        syncActions: [],
+      });
+      const backlog = () =>
+        buildBacklogIndex(
+          r.state().podcasts as Podcast[],
+          r.state().episodes as Episode[]
+        );
+      return { ...r, touchedWrites, backlog };
+    }
+
+    it('marks an untouched back-catalogue episode at play start without syncing or repeating on status ticks', async () => {
+      const r = backlogRuntime();
+      const before = r.saved('older') as unknown as Episode;
+      assert.equal(before.positionMs, 0);
+      assert.equal(isBacklogEpisode(before, r.backlog()), true);
+      assert.equal(countsAsUnplayed(before, r.backlog()), false);
+
+      r.player.loadAndPlay = async () => loadedAt(1);
+      await r.playEpisode('older');
+
+      const during = r.saved('older') as unknown as Episode;
+      assert.equal(typeof during.listenerTouchedAt, 'number');
+      assert.ok((during.listenerTouchedAt ?? 0) > 0);
+      assert.equal(during.updatedAt, 0, 'sync revision stays untouched');
+      assert.equal(during.positionMs, 0, 'live position is not altered');
+      assert.equal(during.isPlayed, false);
+      assert.equal(isBacklogEpisode(during, r.backlog()), false);
+      assert.equal(countsAsUnplayed(during, r.backlog()), true);
+      assert.deepEqual(r.state().syncActions, []);
+      assert.deepEqual(r.touchedWrites, [['older', during.listenerTouchedAt!]]);
+
+      // Continuous playback status ticks must not rewrite or alter listenerTouchedAt.
+      r.player.onStatusCallback?.(statusOf('older', 5_000));
+      r.player.onStatusCallback?.(statusOf('older', 15_000));
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, during.listenerTouchedAt);
+      assert.equal(r.touchedWrites.length, 1);
+    });
+
+    it('leaves played and already-touched episodes unchanged when started', async () => {
+      const r = backlogRuntime();
+      r.player.loadAndPlay = async () => loadedAt(1);
+      await r.playEpisode('played');
+      assert.equal((r.saved('played') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.equal((r.saved('played') as unknown as Episode).isPlayed, true);
+      assert.deepEqual(r.touchedWrites, []);
+
+      r.player.loadAndPlay = async () => loadedAt(2);
+      await r.playEpisode('touched');
+      assert.equal((r.saved('touched') as unknown as Episode).listenerTouchedAt, SUBSCRIBED_AT + 123);
+      assert.deepEqual(r.touchedWrites, []);
+    });
+
+    it('does not touch on a failed or paused-during-load start, and touches once playback resumes', async () => {
+      const r = backlogRuntime();
+      r.player.loadAndPlay = async () => {
+        throw new Error('offline');
+      };
+      await assert.rejects(r.playEpisode('older'), /offline/);
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.deepEqual(r.touchedWrites, []);
+
+      // Pause during load commits paused without touching until playback actually starts.
+      r.player.loadAndPlay = async () => ({ ...loadedAt(1), paused: true });
+      await r.playEpisode('older');
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.deepEqual(r.touchedWrites, []);
+
+      // Resuming the loaded episode starts playback and touches it immediately.
+      r.player.getGeneration = () => 1;
+      r.player.getActiveEpisodeId = () => 'older';
+      await r.action<[]>('togglePlayPause')();
+      const resumed = r.saved('older') as unknown as Episode;
+      assert.ok((resumed.listenerTouchedAt ?? 0) > 0);
+      assert.equal(countsAsUnplayed(resumed, r.backlog()), true);
+      assert.equal(r.touchedWrites.length, 1);
     });
   });
 

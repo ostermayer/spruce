@@ -36,6 +36,7 @@ import {
   countsAsUnplayed,
   isBacklogEpisode,
   nextPlayedForToggle,
+  withPlayTouch,
   withQueueTouch,
 } from '../library/backlog';
 import { applyBulkPlayedState } from '../library/libraryEdits';
@@ -599,6 +600,32 @@ describe('X07 Newest only: a new subscription counts only its newest episode as 
   it('Mark on a queued back-catalogue episode marks it played', () => {
     const queued = withQueueTouch(older, SUBSCRIBED_AT + DAY_MS);
     assert.equal(nextPlayedForToggle(queued, isBacklogEpisode(queued, index)), true);
+  });
+
+  it('counts a back-catalogue episode with positionMs 0 as unplayed immediately when playback starts, without a sync revision', () => {
+    assert.equal(older.positionMs, 0);
+    assert.equal(isBacklogEpisode(older, index), true);
+    assert.equal(countsAsUnplayed(older, index), false);
+    const playing = withPlayTouch(older, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(playing.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(playing.updatedAt, older.updatedAt);
+    assert.equal(playing.positionMs, 0);
+    assert.equal(playing.isPlayed, false);
+    assert.equal(isBacklogEpisode(playing, index), false);
+    assert.equal(countsAsUnplayed(playing, index), true);
+    assert.equal(nextPlayedForToggle(playing, isBacklogEpisode(playing, index)), true);
+  });
+
+  it('marks a started episode once, keeps an existing listenerTouchedAt, and never marks a played one', () => {
+    const played = { ...older, isPlayed: true };
+    assert.equal(withPlayTouch(played, SUBSCRIBED_AT + DAY_MS), played);
+    const queued = withQueueTouch(older, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(withPlayTouch(queued, SUBSCRIBED_AT + 2 * DAY_MS), queued);
+    assert.equal(queued.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+    // A download can be deleted while playing, so a downloaded episode still takes the lasting mark.
+    const downloaded = { ...older, downloadStatus: 'downloaded' as const };
+    const playingDownload = withPlayTouch(downloaded, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(playingDownload.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
   });
 
   it('counts back-catalogue episodes in the Mark Unplayed confirmation', () => {

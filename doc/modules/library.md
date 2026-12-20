@@ -22,8 +22,9 @@ Product rule (ADR-011): when the listener subscribes to a show, only its newest 
 | `nextPlayedForToggle(episode, isBacklog)` | The Mark toggle on a backlog episode adds it to Unplayed (`false`); any other episode flips. |
 | `anchoredSubscribeTimes(subscribedAt, anchor, episodes)` | A gPodder add whose backlog starts at an earlier `anchor`: `{ subscribedAt: anchor, peerSubscribedAt: subscribedAt }`, so membership stays at the subscribe time. Only when every episode has a real `pubDate` and one is at or before the anchor; otherwise `{ subscribedAt }`. An undated episode lists at its fetch time, after any anchor, so it would count as new; with no episode at or before the anchor, none would mark the line. Used by `subscribeToFeed` (`backlogAnchor`). |
 | `withQueueTouch(episode, nowMs)` | Play Next and Add to Queue: sets `listenerTouchedAt`. Returns the episode itself when it is played or already marked. A downloaded episode is still marked, because a download can be deleted. `updatedAt` stays as it is (ADR-040). |
+| `withPlayTouch(episode, nowMs)` | Starting playback: sets `listenerTouchedAt` with the same local-only rule as `withQueueTouch` (`updatedAt` stays untouched), so a back-catalogue episode counts as unplayed right away while playing, before pause or seek commits a live position. |
 
-"Touched" (`hasListenerTouch`): `positionMs > 0`, starred, `downloadStatus !== 'not_downloaded'`, a bookmark, `updatedAt > 0` (any user edit; schema v5 keeps `updatedAt = 0` for untouched rows, see [storage.md](storage.md)), or `listenerTouchedAt > 0` (queued on this device; schema v6, never synced).
+"Touched" (`hasListenerTouch`): `positionMs > 0`, starred, `downloadStatus !== 'not_downloaded'`, a bookmark, `updatedAt > 0` (any user edit; schema v5 keeps `updatedAt = 0` for untouched rows, see [storage.md](storage.md)), or `listenerTouchedAt > 0` (queued or started playing on this device; schema v6, never synced).
 
 The line is this device's own `subscribedAt`. A Pear peer's later re-subscribe goes to `peerSubscribedAt`, which only membership reads (ADR-040, [sync.md](sync.md)).
 
@@ -39,6 +40,7 @@ Where the rule applies:
 | Row status dot | `EpisodeRow` hides the unplayed dot for a backlog episode |
 | Mark actions | `toggleEpisodePlayed`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed` |
 | Queue touch | `playNextInQueue`, `addToQueueEnd` call `touchQueuedEpisode` (`withQueueTouch`, `markEpisodeListenerTouched`, badge) |
+| Play start touch | `playEpisode` (and in-place resume/clip play of a paused-at-load item) marks `listenerTouchedAt` once when playback actually starts (`withPlayTouch`, `markEpisodeListenerTouched`, badge), leaving `updatedAt` and sync alone |
 | CarPlay Unplayed tab | `buildCarPlayLibrarySnapshot` |
 | Show queue | `buildShowQueueIds` (`playback/showQueue.ts`) leaves backlog episodes out unless the started episode is in the back catalogue (see [playback.md](playback.md)) |
 

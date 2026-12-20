@@ -1659,9 +1659,9 @@ export const PineDatabase = {
   },
 
   /**
-   * Local-only touch (queuing). Leaves `updated_at` alone: it is the sync revision, and a
-   * stamped one would beat a peer's played state. No upsert writes this column, so a
-   * refresh or a user-state write keeps it.
+   * Local-only touch (queuing or starting playback). Leaves `updated_at` alone: it is the
+   * sync revision, and a stamped one would beat a peer's played state. No upsert writes this
+   * column, so a refresh or a user-state write keeps it.
    */
   async markEpisodeListenerTouched(episodeId: string, touchedAt: number): Promise<void> {
     await runSerialized(async () => {

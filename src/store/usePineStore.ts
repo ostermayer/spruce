@@ -289,6 +289,7 @@ import {
   getBacklogIndex,
   isBacklogEpisode,
   nextPlayedForToggle,
+  withPlayTouch,
   withQueueTouch,
 } from '../engine/library/backlog';
 import {
@@ -3901,19 +3902,37 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   });
 
   /**
-   * Queuing a back-catalogue episode counts as a touch, so it stays in Unplayed after it
-   * leaves Up Next. On this device only: the sync revision is not stamped.
+   * Local-only listener touch (queuing or starting playback). Sets `listenerTouchedAt` in
+   * memory and SQLite without touching `updatedAt` (the sync revision) and refreshes the badge.
    */
-  const touchQueuedEpisode = (episodeId: string) => {
+  const applyLocalListenerTouch = (
+    episodeId: string,
+    touch: (episode: Episode, nowMs: number) => Episode
+  ) => {
     const live = get().episodes.find((e) => e.id === episodeId);
+    if (!live || isArchivePlaybackEpisode(live)) return;
     const nowMs = Date.now();
-    if (!live || withQueueTouch(live, nowMs) === live) return;
+    if (touch(live, nowMs) === live) return;
     set((s) => ({
-      episodes: s.episodes.map((e) => (e.id === episodeId ? withQueueTouch(e, nowMs) : e)),
+      episodes: s.episodes.map((e) => (e.id === episodeId ? touch(e, nowMs) : e)),
     }));
     PineDatabase.markEpisodeListenerTouched(episodeId, nowMs).catch(() => {});
     syncAppIconBadge();
   };
+
+  /**
+   * Queuing a back-catalogue episode counts as a touch, so it stays in Unplayed after it
+   * leaves Up Next. On this device only: the sync revision is not stamped.
+   */
+  const touchQueuedEpisode = (episodeId: string) =>
+    applyLocalListenerTouch(episodeId, withQueueTouch);
+
+  /**
+   * Starting playback counts as a touch right away, while the episode plays and before pause
+   * or seek commits a live position. On this device only: the sync revision is not stamped.
+   */
+  const touchPlayedEpisode = (episodeId: string) =>
+    applyLocalListenerTouch(episodeId, withPlayTouch);
 
   // Play Next and the user's queue order win; Priority Play only orders app-picked episodes.
   // A show that runs out moves on to an Unplayed snapshot before Loop Lists repeats it (ADR-041).
@@ -4414,6 +4433,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       pausedAtMs = null;
       return;
     }
+    touchPlayedEpisode(ep.id);
     const target = resolveResumeBackTargetMs({
       pausedAtMs,
       nowMs: Date.now(),
@@ -8578,8 +8598,22 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // The load resolved at its start: a status at or past the clip end now is real.
       clipEndArmed = true;
       const replacedId = get().playback.currentEpisodeId;
+      const liveAtCommit = get().episodes.find((e) => e.id === episodeId);
+      const touchNowMs = Date.now();
+      const shouldTouchOnStart =
+        !startPaused &&
+        liveAtCommit !== undefined &&
+        !isArchivePlaybackEpisode(liveAtCommit) &&
+        withPlayTouch(liveAtCommit, touchNowMs) !== liveAtCommit;
 
       set((s) => ({
+        ...(shouldTouchOnStart
+          ? {
+              episodes: s.episodes.map((e) =>
+                e.id === episodeId ? withPlayTouch(e, touchNowMs) : e
+              ),
+            }
+          : {}),
         playback: {
           ...s.playback,
           currentEpisodeId: episodeId,
@@ -8608,6 +8642,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           playbackError: null,
         },
       }));
+      if (shouldTouchOnStart) {
+        PineDatabase.markEpisodeListenerTouched(episodeId, touchNowMs).catch(() => {});
+        syncAppIconBadge();
+      }
       // Up Next shows what Next plays, after any start, tap, Previous, advance or wrap (R1).
       commitRefreshedQueue();
 
@@ -8690,6 +8728,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             isPlaying: true,
           },
         }));
+        touchPlayedEpisode(episodeId);
         audioController.play();
         return;
       }
@@ -8929,12 +8968,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const switchResult = await trySwitchCurrentToLocalFile(targetResumePosMs, true);
         if (switchResult === 'switched') {
           noteListenerAction();
-          if (
-            options?.warmVideoLookup &&
-            get().playback.isPlaying &&
-            get().playback.currentEpisodeId === epId
-          ) {
-            scheduleVideoLookupWarm(epId);
+          if (get().playback.isPlaying && get().playback.currentEpisodeId === epId) {
+            touchPlayedEpisode(epId);
+            if (options?.warmVideoLookup) {
+              scheduleVideoLookupWarm(epId);
+            }
           }
         }
         if (switchResult !== 'fallback') return;
@@ -8973,6 +9011,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           clipEndMs: resumeClipEndMs(s.playback.clipEndMs, targetResumePosMs),
         },
       }));
+      touchPlayedEpisode(epId);
       if (options?.warmVideoLookup) {
         scheduleVideoLookupWarm(epId);
       }
