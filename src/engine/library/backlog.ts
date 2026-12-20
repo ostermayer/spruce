@@ -152,6 +152,46 @@ export function withPlayTouch(episode: Episode, nowMs: number): Episode {
   return withLocalTouch(episode, nowMs);
 }
 
+/**
+ * Whether a player status confirms real playback for the active generation: loaded, playing,
+ * not buffering, without error/finish/start-seek/pause-echo, and advancing past the generation's
+ * start position. Used to mark a back-catalogue episode touched once per generation.
+ */
+export function isConfirmedPlaybackStart(
+  status: {
+    generation: number;
+    isLoaded: boolean;
+    isPlaying: boolean;
+    isBuffering: boolean;
+    didJustFinish?: boolean;
+    error?: string | null;
+    positionMs: number;
+  },
+  context: {
+    activeGeneration: number;
+    touchedGeneration: number;
+    startPositionMs: number;
+    startPending: boolean;
+    selfPauseEcho: boolean;
+    clipStopEcho?: boolean;
+  }
+): boolean {
+  return (
+    context.activeGeneration > 0 &&
+    status.generation === context.activeGeneration &&
+    status.generation !== context.touchedGeneration &&
+    status.isLoaded &&
+    status.isPlaying &&
+    !status.isBuffering &&
+    !status.didJustFinish &&
+    !status.error &&
+    !context.startPending &&
+    !context.selfPauseEcho &&
+    !context.clipStopEcho &&
+    status.positionMs > context.startPositionMs
+  );
+}
+
 /** Older than the show's newest episode at subscribe time, whether touched or not. */
 export function isBackCatalogueEpisode(episode: Episode, index: BacklogIndex): boolean {
   const newest = index.newestAtSubscribeByPodcastId.get(episode.podcastId);

@@ -97,14 +97,34 @@ export async function notifyNewEpisodes(
   }
 }
 
-export async function setAppBadgeCount(count: number): Promise<void> {
+let badgeRequestSeq = 0;
+let badgeWriteChain: Promise<void> = Promise.resolve();
+
+/**
+ * Updates the OS app icon badge, serialized and guarded by request sequence so an older request
+ * awaiting permission never overwrites a newer count (including a clear to 0), and a clear to 0
+ * is never blocked waiting on an earlier permission check.
+ */
+export async function setAppBadgeCount(count: number, isCurrent?: () => boolean): Promise<void> {
+  const seq = ++badgeRequestSeq;
+  const stillCurrent = () => seq === badgeRequestSeq && (!isCurrent || isCurrent());
   try {
     const next = Math.max(0, Math.round(count));
     if (next > 0) {
       const perms = await Notifications.getPermissionsAsync();
-      if (!isBadgePermissionGranted(perms, Platform.OS)) return;
+      if (!stillCurrent() || !isBadgePermissionGranted(perms, Platform.OS)) return;
     }
-    await Notifications.setBadgeCountAsync(next);
+    if (!stillCurrent()) return;
+    const write = async () => {
+      if (!stillCurrent()) return;
+      try {
+        await Notifications.setBadgeCountAsync(next);
+      } catch {
+        // Ignore in unsupported/test runtimes
+      }
+    };
+    badgeWriteChain = badgeWriteChain.then(write, write);
+    await badgeWriteChain;
   } catch {
     // Ignore in unsupported/test runtimes
   }

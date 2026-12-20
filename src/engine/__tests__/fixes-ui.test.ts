@@ -35,6 +35,7 @@ import {
   buildBacklogIndex,
   countsAsUnplayed,
   isBacklogEpisode,
+  isConfirmedPlaybackStart,
   nextPlayedForToggle,
   withPlayTouch,
   withQueueTouch,
@@ -626,6 +627,39 @@ describe('X07 Newest only: a new subscription counts only its newest episode as 
     const downloaded = { ...older, downloadStatus: 'downloaded' as const };
     const playingDownload = withPlayTouch(downloaded, SUBSCRIBED_AT + DAY_MS);
     assert.equal(playingDownload.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+  });
+
+  it('confirms playback start only on a loaded, playing, non-buffering advancing status once per generation', () => {
+    const baseStatus = {
+      generation: 2,
+      isLoaded: true,
+      isPlaying: true,
+      isBuffering: false,
+      didJustFinish: false,
+      error: null as string | null,
+      positionMs: 500,
+    };
+    const baseCtx = {
+      activeGeneration: 2,
+      touchedGeneration: 0,
+      startPositionMs: 0,
+      startPending: false,
+      selfPauseEcho: false,
+      clipStopEcho: false,
+    };
+    assert.equal(isConfirmedPlaybackStart(baseStatus, baseCtx), true);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, positionMs: 0 }, baseCtx), false, 'not advancing past start');
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, isLoaded: false }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, isPlaying: false }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, isBuffering: true }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, didJustFinish: true }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, error: 'timeout' }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, activeGeneration: 0 }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, activeGeneration: 3 }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, touchedGeneration: 2 }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, startPending: true }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, selfPauseEcho: true }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, clipStopEcho: true }), false);
   });
 
   it('counts back-catalogue episodes in the Mark Unplayed confirmation', () => {

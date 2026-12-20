@@ -1307,7 +1307,7 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     });
   });
 
-  describe('Starting playback marks a back-catalogue episode touched right away', () => {
+  describe('Confirmed playback marks a back-catalogue episode touched once per generation', () => {
     const DAY = 86_400_000;
     const SUBSCRIBED_AT = 1_700_000_000_000;
 
@@ -1354,21 +1354,56 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
           r.state().podcasts as Podcast[],
           r.state().episodes as Episode[]
         );
-      return { ...r, touchedWrites, backlog };
+      return { ...r, show, older, touchedWrites, backlog };
     }
 
-    it('marks an untouched back-catalogue episode at play start without syncing or repeating on status ticks', async () => {
+    it('(a) leaves the episode untouched when a load rejects or errors before playback advances', async () => {
       const r = backlogRuntime();
-      const before = r.saved('older') as unknown as Episode;
-      assert.equal(before.positionMs, 0);
-      assert.equal(isBacklogEpisode(before, r.backlog()), true);
-      assert.equal(countsAsUnplayed(before, r.backlog()), false);
+      r.player.loadAndPlay = async () => {
+        throw new Error('offline');
+      };
+      await assert.rejects(r.playEpisode('older'), /offline/);
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.deepEqual(r.touchedWrites, []);
 
+      // Resolved load that times out / errors before any loaded advancing playing status.
       r.player.loadAndPlay = async () => loadedAt(1);
       await r.playEpisode('older');
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      r.player.onStatusCallback?.(
+        statusOf('older', 0, { generation: 1, isLoaded: false, isPlaying: false, error: 'Stream timed out' })
+      );
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.equal(isBacklogEpisode(r.saved('older') as unknown as Episode, r.backlog()), true);
+      assert.deepEqual(r.touchedWrites, []);
+    });
 
+    it('(b) leaves the episode untouched when paused mid-flight before advancing', async () => {
+      const r = backlogRuntime();
+      r.player.loadAndPlay = async () => ({ ...loadedAt(1), paused: true });
+      await r.playEpisode('older');
+      // Even an initial playing echo at position 0 before pause lands must not touch.
+      r.player.onStatusCallback?.(statusOf('older', 0, { generation: 1, isLoaded: true, isPlaying: true }));
+      r.player.onStatusCallback?.(statusOf('older', 0, { generation: 1, isLoaded: true, isPlaying: false }));
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.equal(isBacklogEpisode(r.saved('older') as unknown as Episode, r.backlog()), true);
+      assert.deepEqual(r.touchedWrites, []);
+    });
+
+    it('(c) touches exactly once on the first loaded, playing, advancing status and keeps played/touched rows unchanged', async () => {
+      const r = backlogRuntime();
+      r.player.loadAndPlay = async () => loadedAt(1);
+      await r.playEpisode('older');
+      // Request commit alone does not touch; unloaded, buffering, and position-0 ticks do not touch.
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      r.player.onStatusCallback?.(statusOf('older', 0, { generation: 1, isLoaded: false, isPlaying: true, isBuffering: true }));
+      r.player.onStatusCallback?.(statusOf('older', 250, { generation: 1, isLoaded: true, isPlaying: true, isBuffering: true }));
+      r.player.onStatusCallback?.(statusOf('older', 0, { generation: 1, isLoaded: true, isPlaying: true, isBuffering: false }));
+      assert.deepEqual(r.touchedWrites, []);
+
+      // First confirmed advancing tick marks it touched once without changing updatedAt/positionMs/sync.
+      r.player.onStatusCallback?.(statusOf('older', 500, { generation: 1, isLoaded: true, isPlaying: true, isBuffering: false }));
       const during = r.saved('older') as unknown as Episode;
-      assert.equal(typeof during.listenerTouchedAt, 'number');
       assert.ok((during.listenerTouchedAt ?? 0) > 0);
       assert.equal(during.updatedAt, 0, 'sync revision stays untouched');
       assert.equal(during.positionMs, 0, 'live position is not altered');
@@ -1378,50 +1413,219 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       assert.deepEqual(r.state().syncActions, []);
       assert.deepEqual(r.touchedWrites, [['older', during.listenerTouchedAt!]]);
 
-      // Continuous playback status ticks must not rewrite or alter listenerTouchedAt.
-      r.player.onStatusCallback?.(statusOf('older', 5_000));
-      r.player.onStatusCallback?.(statusOf('older', 15_000));
+      // Later playing ticks do not write again or change listenerTouchedAt.
+      r.player.onStatusCallback?.(statusOf('older', 5_000, { generation: 1 }));
+      r.player.onStatusCallback?.(statusOf('older', 15_000, { generation: 1 }));
       assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, during.listenerTouchedAt);
       assert.equal(r.touchedWrites.length, 1);
-    });
 
-    it('leaves played and already-touched episodes unchanged when started', async () => {
-      const r = backlogRuntime();
-      r.player.loadAndPlay = async () => loadedAt(1);
+      // Played and already-touched episodes stay unchanged even on confirmed playing status.
+      r.player.loadAndPlay = async () => loadedAt(2);
       await r.playEpisode('played');
+      r.player.onStatusCallback?.(statusOf('played', 1_000, { generation: 2 }));
       assert.equal((r.saved('played') as unknown as Episode).listenerTouchedAt, undefined);
       assert.equal((r.saved('played') as unknown as Episode).isPlayed, true);
-      assert.deepEqual(r.touchedWrites, []);
 
-      r.player.loadAndPlay = async () => loadedAt(2);
+      r.player.loadAndPlay = async () => loadedAt(3);
       await r.playEpisode('touched');
+      r.player.onStatusCallback?.(statusOf('touched', 1_000, { generation: 3 }));
       assert.equal((r.saved('touched') as unknown as Episode).listenerTouchedAt, SUBSCRIBED_AT + 123);
-      assert.deepEqual(r.touchedWrites, []);
+      assert.equal(r.touchedWrites.length, 1);
     });
 
-    it('does not touch on a failed or paused-during-load start, and touches once playback resumes', async () => {
+    it('(d) external resume of a paused-at-load episode touches on its first confirmed status even after an unloaded playing status', async () => {
       const r = backlogRuntime();
-      r.player.loadAndPlay = async () => {
-        throw new Error('offline');
-      };
-      await assert.rejects(r.playEpisode('older'), /offline/);
-      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
-      assert.deepEqual(r.touchedWrites, []);
-
-      // Pause during load commits paused without touching until playback actually starts.
       r.player.loadAndPlay = async () => ({ ...loadedAt(1), paused: true });
       await r.playEpisode('older');
+      assert.equal((r.state().playback as Record<string, unknown>).isPlaying, false);
+
+      // Native video/audio external resume emits an unloaded playing status first, setting playback.isPlaying = true.
+      r.player.onStatusCallback?.(
+        statusOf('older', 0, { generation: 1, mediaType: 'video', isLoaded: false, isPlaying: true, isBuffering: true })
+      );
+      assert.equal((r.state().playback as Record<string, unknown>).isPlaying, true);
       assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
       assert.deepEqual(r.touchedWrites, []);
 
-      // Resuming the loaded episode starts playback and touches it immediately.
-      r.player.getGeneration = () => 1;
-      r.player.getActiveEpisodeId = () => 'older';
-      await r.action<[]>('togglePlayPause')();
-      const resumed = r.saved('older') as unknown as Episode;
-      assert.ok((resumed.listenerTouchedAt ?? 0) > 0);
-      assert.equal(countsAsUnplayed(resumed, r.backlog()), true);
+      // Once loaded and advancing, confirmed playback touches once.
+      r.player.onStatusCallback?.(
+        statusOf('older', 750, { generation: 1, mediaType: 'video', isLoaded: true, isPlaying: true, isBuffering: false })
+      );
+      const touched = r.saved('older') as unknown as Episode;
+      assert.ok((touched.listenerTouchedAt ?? 0) > 0);
+      assert.equal(countsAsUnplayed(touched, r.backlog()), true);
       assert.equal(r.touchedWrites.length, 1);
+    });
+
+    it('(e) Archive recovery that autoplays a paused library episode touches on its first confirmed status', async () => {
+      const r = backlogRuntime();
+      const key = r.noteKey(r.older, r.show);
+      r.notes.setState({ archivedEpisodes: [{ episodeKey: key, status: 'active' }] });
+      r.linkIs('https://archive.example.com/older.mp3');
+
+      let loads = 0;
+      r.player.loadAndPlay = async () => {
+        loads += 1;
+        return loads === 1 ? { ...loadedAt(1), paused: true } : loadedAt(2);
+      };
+      await r.playEpisode('older');
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+
+      // Dead publisher URL emits error -> Archive recovery autoplays generation 2.
+      r.player.onStatusCallback?.(
+        statusOf('older', 0, { generation: 1, isLoaded: false, isPlaying: false, error: 'HTTP 404' })
+      );
+      await settle();
+      assert.equal(loads, 2);
+      assert.equal((r.state().playback as Record<string, unknown>).isPlaying, true);
+      assert.equal((r.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+
+      // First confirmed status on generation 2 marks it touched once.
+      r.player.onStatusCallback?.(statusOf('older', 1_000, { generation: 2, isLoaded: true, isPlaying: true, isBuffering: false }));
+      const recovered = r.saved('older') as unknown as Episode;
+      assert.ok((recovered.listenerTouchedAt ?? 0) > 0);
+      assert.equal(countsAsUnplayed(recovered, r.backlog()), true);
+      assert.equal(r.touchedWrites.length, 1);
+    });
+
+    it('(f) badge race: an older permission-awaiting badge request never overwrites a newer clear to 0 (Astra F5)', async () => {
+      let releasePermission!: (perms: { granted: boolean }) => void;
+      const badgeWrites: number[] = [];
+      const mockNotifications = {
+        setNotificationHandler: () => {},
+        getPermissionsAsync: () =>
+          new Promise<{ granted: boolean }>((resolve) => {
+            releasePermission = resolve;
+          }),
+        setBadgeCountAsync: async (n: number) => {
+          badgeWrites.push(n);
+        },
+      };
+      const [bg, storeMod] = loadInOrder(
+        ['engine/refresh/backgroundTask.ts', STORE, NOTES],
+        {
+          'expo-notifications': mockNotifications,
+          'react-native': { Platform: { OS: 'ios' }, AppState: { currentState: 'active', addEventListener: () => ({ remove: () => {} }) } },
+        }
+      );
+      const store = storeMod.usePineStore as StoreLike;
+      const show = { ...podcastFixture('show'), subscribedAt: SUBSCRIBED_AT };
+      const ep = episodeFixture('ep', {
+        pubDate: SUBSCRIBED_AT - DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+      });
+      store.setState({
+        podcasts: [show],
+        episodes: [ep],
+        settings: { ...(store.getState().settings as object), showTabBadges: true },
+      });
+      const refreshBadge = store.getState().refreshAppIconBadge as () => void;
+
+      // Request 1 asks for badge 1 and suspends on getPermissionsAsync().
+      refreshBadge();
+      await flush();
+      assert.deepEqual(badgeWrites, []);
+
+      // Episode becomes played -> Request 2 clears badge to 0 right away.
+      store.setState({ episodes: [{ ...ep, isPlayed: true }] });
+      refreshBadge();
+      await settle();
+      assert.deepEqual(badgeWrites, [0]);
+
+      // Request 1's permission resolves late -> must NOT overwrite 0 with 1.
+      releasePermission({ granted: true });
+      await settle();
+      assert.deepEqual(badgeWrites, [0]);
+      // Direct setAppBadgeCount call still works after the race.
+      await (bg.setAppBadgeCount as (n: number) => Promise<void>)(0);
+      assert.deepEqual(badgeWrites, [0, 0]);
+    });
+
+    it('(g) inline YouTube touches once per playing session on showInlineVideoPosition, even at position 0 (Carbon F4)', async () => {
+      const [transportMod, storeMod, databaseMod] = loadInOrder([
+        'engine/playback/inlineYoutubeTransport.ts',
+        STORE,
+        'engine/storage/database.ts',
+        NOTES,
+      ]);
+      const inlineTransport = transportMod as typeof import('../playback/inlineYoutubeTransport');
+      const store = storeMod.usePineStore as StoreLike;
+      const database = databaseMod.PineDatabase as Record<string, unknown>;
+      const touchedWrites: [string, number][] = [];
+      database.markEpisodeListenerTouched = async (id: string, at: number) => {
+        touchedWrites.push([id, at]);
+      };
+
+      const show = { ...podcastFixture('show'), subscribedAt: SUBSCRIBED_AT };
+      const newest = episodeFixture('newest', {
+        pubDate: SUBSCRIBED_AT - DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+      });
+      const older = episodeFixture('older', {
+        pubDate: SUBSCRIBED_AT - 2 * DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+      });
+      store.setState({
+        podcasts: [show],
+        episodes: [newest, older],
+        playback: {
+          ...(store.getState().playback as object),
+          currentEpisodeId: 'older',
+          isPlaying: false,
+          positionMs: 0,
+        },
+      });
+
+      let playing = false;
+      const transport = {
+        isPlaying: () => playing,
+        togglePlay: () => {},
+        pause: () => {},
+        seekToAudioMs: () => {},
+        handBack: async () => {},
+        stop: () => {},
+        startedAt: () => 42_000,
+      };
+      inlineTransport.takeInlineTransport(transport);
+      const showPos = store.getState().showInlineVideoPosition as (id: string, ms: number) => void;
+      const savedOlder = () =>
+        (store.getState().episodes as Episode[]).find((e) => e.id === 'older')!;
+      const backlog = () =>
+        buildBacklogIndex(
+          store.getState().podcasts as Podcast[],
+          store.getState().episodes as Episode[]
+        );
+
+      try {
+        // Paused inline reports do not touch.
+        showPos('older', 0);
+        assert.equal(savedOlder().listenerTouchedAt, undefined);
+        assert.deepEqual(touchedWrites, []);
+
+        // Playing inline report at 0 ms touches once immediately.
+        playing = true;
+        showPos('older', 0);
+        const firstTouch = savedOlder().listenerTouchedAt;
+        assert.ok((firstTouch ?? 0) > 0);
+        assert.equal(savedOlder().updatedAt, 0);
+        assert.equal(countsAsUnplayed(savedOlder(), backlog()), true);
+        assert.equal(isBacklogEpisode(savedOlder(), backlog()), false);
+        assert.deepEqual(touchedWrites, [['older', firstTouch!]]);
+
+        // Repeated inline ticks in the same session do not touch again.
+        showPos('older', 1_000);
+        showPos('older', 2_000);
+        assert.equal(savedOlder().listenerTouchedAt, firstTouch);
+        assert.equal(touchedWrites.length, 1);
+      } finally {
+        inlineTransport.releaseInlineTransport(transport);
+      }
     });
   });
 

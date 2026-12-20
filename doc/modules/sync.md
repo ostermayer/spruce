@@ -11,7 +11,7 @@ Keep several devices of one user in step without a Spruce server (Pear / Holepun
 
 Every synced record carries a revision (`updatedAt`, wall-clock ms). Untouched records keep revision 0, so they never beat another device's real edits: schema v5 stores `updatedAt = 0` for episodes the listener never touched, and untouched podcast settings also stay at 0 (see [storage.md](storage.md)). A subscription's membership revision is `max(settings revision, membershipSubscribedAt)`; its settings follow their own revision (`settingsUpdatedAt`). `membershipSubscribedAt` is the later of this device's `subscribedAt` (the "Newest only" backlog line) and `peerSubscribedAt` (a peer's later re-subscribe, or the add time of a gPodder show whose backlog starts earlier; schema v7). Only membership reads `peerSubscribedAt` (ADR-040). Backup exports carry it, and a restore keeps a valid value (`restoredPeerSubscribedAt`).
 
-Local only, never synced: an episode's `listenerTouchedAt` (queued on this device, schema v6). An episode touched only that way stays out of Pear snapshots, gPodder actions and backups.
+Local only, never synced: an episode's `listenerTouchedAt` (queued or started playing on this device, schema v6). An episode touched only that way stays out of Pear snapshots, gPodder actions and backups.
 
 ## Pear P2P sync
 
