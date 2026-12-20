@@ -35,7 +35,9 @@ import {
   buildBacklogIndex,
   countsAsUnplayed,
   isBacklogEpisode,
+  isConfirmedPlaybackStart,
   nextPlayedForToggle,
+  withPlayTouch,
   withQueueTouch,
 } from '../library/backlog';
 import { applyBulkPlayedState } from '../library/libraryEdits';
@@ -599,6 +601,79 @@ describe('X07 Newest only: a new subscription counts only its newest episode as 
   it('Mark on a queued back-catalogue episode marks it played', () => {
     const queued = withQueueTouch(older, SUBSCRIBED_AT + DAY_MS);
     assert.equal(nextPlayedForToggle(queued, isBacklogEpisode(queued, index)), true);
+  });
+
+  it('counts a back-catalogue episode with positionMs 0 as unplayed immediately when playback starts, without a sync revision', () => {
+    assert.equal(older.positionMs, 0);
+    assert.equal(isBacklogEpisode(older, index), true);
+    assert.equal(countsAsUnplayed(older, index), false);
+    const playing = withPlayTouch(older, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(playing.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(playing.updatedAt, older.updatedAt);
+    assert.equal(playing.positionMs, 0);
+    assert.equal(playing.isPlayed, false);
+    assert.equal(isBacklogEpisode(playing, index), false);
+    assert.equal(countsAsUnplayed(playing, index), true);
+    assert.equal(nextPlayedForToggle(playing, isBacklogEpisode(playing, index)), true);
+  });
+
+  it('marks a started episode once, keeps an existing listenerTouchedAt, and never marks a played one', () => {
+    const played = { ...older, isPlayed: true };
+    assert.equal(withPlayTouch(played, SUBSCRIBED_AT + DAY_MS), played);
+    const queued = withQueueTouch(older, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(withPlayTouch(queued, SUBSCRIBED_AT + 2 * DAY_MS), queued);
+    assert.equal(queued.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+    // A download can be deleted while playing, so a downloaded episode still takes the lasting mark.
+    const downloaded = { ...older, downloadStatus: 'downloaded' as const };
+    const playingDownload = withPlayTouch(downloaded, SUBSCRIBED_AT + DAY_MS);
+    assert.equal(playingDownload.listenerTouchedAt, SUBSCRIBED_AT + DAY_MS);
+  });
+
+  it('confirms playback start only on observed advancement past baseline or sustained feed-video start, once per generation', () => {
+    const baseStatus = {
+      generation: 2,
+      isLoaded: true,
+      isPlaying: true,
+      isBuffering: false,
+      didJustFinish: false,
+      error: null as string | null,
+      positionMs: 500,
+    };
+    const baseCtx = {
+      activeGeneration: 2,
+      touchedGeneration: 0,
+      baselinePositionMs: 0 as number | null,
+      startPending: false,
+      selfPauseEcho: false,
+      clipStopEcho: false,
+      videoConfirmed: false,
+    };
+    assert.equal(isConfirmedPlaybackStart(baseStatus, baseCtx), true);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, baselinePositionMs: null }), false, 'needs observed loaded baseline');
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, positionMs: 0 }, baseCtx), false, 'not advancing past baseline');
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, isLoaded: false }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, isPlaying: false }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, isBuffering: true }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, didJustFinish: true }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...baseStatus, error: 'timeout' }, baseCtx), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, activeGeneration: 0 }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, activeGeneration: 3 }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, touchedGeneration: 2 }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, startPending: true }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, selfPauseEcho: true }), false);
+    assert.equal(isConfirmedPlaybackStart(baseStatus, { ...baseCtx, clipStopEcho: true }), false);
+
+    // Sustained iOS feed-video metadata-start confirms even while unloaded/buffering, but keeps all stop/error/gen guards.
+    const metaVideo = { ...baseStatus, isLoaded: false, isBuffering: true };
+    const metaCtx = { ...baseCtx, baselinePositionMs: null, startPending: true, videoConfirmed: true };
+    assert.equal(isConfirmedPlaybackStart(metaVideo, metaCtx), true);
+    assert.equal(isConfirmedPlaybackStart({ ...metaVideo, isPlaying: false }, metaCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...metaVideo, error: 'failed' }, metaCtx), false);
+    assert.equal(isConfirmedPlaybackStart({ ...metaVideo, didJustFinish: true }, metaCtx), false);
+    assert.equal(isConfirmedPlaybackStart(metaVideo, { ...metaCtx, touchedGeneration: 2 }), false);
+    assert.equal(isConfirmedPlaybackStart(metaVideo, { ...metaCtx, activeGeneration: 3 }), false);
+    assert.equal(isConfirmedPlaybackStart(metaVideo, { ...metaCtx, selfPauseEcho: true }), false);
+    assert.equal(isConfirmedPlaybackStart(metaVideo, { ...metaCtx, clipStopEcho: true }), false);
   });
 
   it('counts back-catalogue episodes in the Mark Unplayed confirmation', () => {

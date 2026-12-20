@@ -426,6 +426,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios', options: HarnessOp
       setAppInBackground: (inBackground: boolean) => void;
       loadAndPlay: (params: Record<string, unknown>) => Promise<{ generation: number; superseded: boolean; paused?: boolean }>;
       needsVideoReload: () => boolean;
+      hasConfirmedVideoStart: (gen: number) => boolean;
       setNativePlayPolicy: (check: () => Promise<boolean>) => void;
       subscribeVideo: (fn: () => void) => () => void;
       getVideoSnapshot: () => { version: number; player: FakeVideoPlayer | null };
@@ -574,6 +575,43 @@ describe('feed video startup', () => {
     vp.status = 'readyToPlay';
     vp.emit('statusChange', { status: vp.status });
     assert.equal(vp.currentTime, 894);
+    h.controller.dispose();
+  });
+
+  it('exposes sustained iOS metadata-start video confirmation via hasConfirmedVideoStart (Astra F3)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const h = createHarness('ios', { videoStatus: 'loading' });
+    const seen: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((s) => seen.push(s));
+    const res = await h.controller.loadAndPlay(load());
+    const vp = h.getVideoPlayer()!;
+    vp.emit('sourceChange', { source: { uri: hls } });
+    vp.emit('sourceLoad', { videoSource: { uri: hls }, duration: 1800 });
+    assert.equal(h.controller.hasConfirmedVideoStart(res.generation), false);
+
+    // First advancing tick is not yet sustained (< 2 s).
+    h.clock.nowMs += 1000;
+    vp.currentTime = 901;
+    vp.emit('timeUpdate');
+    assert.equal(h.controller.hasConfirmedVideoStart(res.generation), false);
+    assert.equal(seen.at(-1)?.isLoaded, false);
+    assert.equal(seen.at(-1)?.isBuffering, true);
+
+    // Sustained advancing ticks prove video start even while vp.status stays 'loading'.
+    for (const at of [902, 903, 904]) {
+      h.clock.nowMs += 1000;
+      vp.currentTime = at;
+      vp.emit('timeUpdate');
+    }
+    assert.equal(seen.at(-1)?.isLoaded, false);
+    assert.equal(seen.at(-1)?.isBuffering, true);
+    assert.equal(seen.at(-1)?.isPlaying, true);
+    assert.equal(h.controller.hasConfirmedVideoStart(res.generation), true);
+    assert.equal(h.controller.hasConfirmedVideoStart(res.generation + 1), false);
+
+    // Error clears sustained confirmation.
+    vp.emit('statusChange', { status: 'error', error: { message: 'stream failed' } });
+    assert.equal(h.controller.hasConfirmedVideoStart(res.generation), false);
     h.controller.dispose();
   });
 

@@ -126,6 +126,10 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
   let playing = false;
   /** The main video itself plays: only then does its clock run between reports. */
   let mainPlaying = false;
+  /** The target main video is visibly playing (not an ad, not covered). */
+  let visibleMainPlaying = false;
+  /** Synthetic seek position update in flight: must not count as confirmed playback. */
+  let seekingAudioPosition = false;
   /** The main video has reported: its second is the episode's place from now on. */
   let started = false;
   /** A seek the listener made before the main video started: the place to hand back to. */
@@ -170,11 +174,17 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     if (!started) seekedBeforeStart = true;
     lastVideoSec = videoSec;
     lastAt = deps.now();
-    deps.showAudioPosition(target.episodeId, audioSecAt(videoSec));
+    seekingAudioPosition = true;
+    try {
+      deps.showAudioPosition(target.episodeId, audioSecAt(videoSec));
+    } finally {
+      seekingAudioPosition = false;
+    }
   }
 
   const transport: InlineTransport = {
     isPlaying: () => playing,
+    isMainPlaying: () => visibleMainPlaying && !seekingAudioPosition,
     togglePlay: () => {
       if (playing || wantsPlay) {
         wantsPlay = false;
@@ -204,6 +214,7 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     phase = 'idle';
     playing = false;
     mainPlaying = false;
+    visibleMainPlaying = false;
     started = false;
     seekedBeforeStart = false;
     ready = false;
@@ -284,6 +295,8 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
     const listenerPaused =
       isMain && event.type === 'state' && event.state === YT_STATE.PAUSED && wasPlaying && !cancelUncover;
     if (visibility === 'visible' && (playing || listenerPaused)) wantsPlay = false;
+    const nextVisibleMainPlaying =
+      isMain && event.state === YT_STATE.PLAYING && visibility === 'visible';
     if (isMain && (playing || event.state === YT_STATE.PAUSED)) {
       if (!started) {
         started = true;
@@ -292,11 +305,15 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
       }
       lastVideoSec = event.time;
       lastAt = deps.now();
+      visibleMainPlaying = nextVisibleMainPlaying;
       deps.showAudioPosition(current.episodeId, audioSecAt(event.time));
-    } else if (mainPlaying) {
-      // The main video stopped (an ad, buffering): its clock holds where it was.
-      lastVideoSec = videoNowSec();
-      lastAt = deps.now();
+    } else {
+      visibleMainPlaying = nextVisibleMainPlaying;
+      if (mainPlaying) {
+        // The main video stopped (an ad, buffering): its clock holds where it was.
+        lastVideoSec = videoNowSec();
+        lastAt = deps.now();
+      }
     }
     mainPlaying = isMain && playing;
     // A pre-roll ad playing means the player is up: the load wait starts again after it.
@@ -329,6 +346,7 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
       started = true;
       lastVideoSec = event.time;
       mainPlaying = false;
+      visibleMainPlaying = false;
       backToAudio('ended').catch(() => {});
       return;
     }
@@ -350,6 +368,7 @@ export function createInlineVideoSession(deps: InlineVideoDeps) {
       return;
     }
     if (next === 'covered') {
+      visibleMainPlaying = false;
       if (playing) {
         wantsPlay = true;
         bridge?.pause();

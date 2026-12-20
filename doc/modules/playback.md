@@ -23,7 +23,7 @@ Play audio and video episodes through one controller, pick the next episode, cho
 | `setVolumeAdjustment(adj)`, `restoreBaseVolume()`, `setFadeFactor(f)`, `setVolume(v)` | Volume. `volumeFromAdjustment` (`formatters.ts`) maps -3, -2, -1, 0 to 0.4, 0.6, 0.8, 1.0. `setFadeFactor` is the sleep-timer fade. |
 | `updateLockScreenOptions(...)` | Lock-screen artwork and remote skip intervals for both backends. |
 | `setStatusListener(cb)`, `setSmartSpeedListener(cb)` | The store registers one listener each. |
-| `getActiveVideoPlayer()`, `getGeneration()`, `getActiveEpisodeId()`, `ensureAudioMode()`, `dispose()` | Helpers. `getActiveEpisodeId()` is the episode the player holds now; a load in flight owns it already (round 9). |
+| `getActiveVideoPlayer()`, `getGeneration()`, `getActiveEpisodeId()`, `hasConfirmedVideoStart(gen)`, `ensureAudioMode()`, `dispose()` | Helpers. `getActiveEpisodeId()` is the episode the player holds now; a load in flight owns it already (round 9). `hasConfirmedVideoStart(gen)` reports whether feed video has proven sustained playback (`FeedVideoStart.started`) for the active generation, including the iOS metadata-start path. |
 
 Re-exports from `chapterNavigation.ts`: `findActiveChapterIndex` (also as `getActiveChapterIndex`), `findActiveTimestampIndex`, `getNextChapter`, `getPreviousChapter`, `sortChaptersByStart`.
 
