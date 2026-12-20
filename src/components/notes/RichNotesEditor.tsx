@@ -430,11 +430,9 @@ export default function RichNotesEditor({
   const noteScale = contentAppFactor(notesFactor, safeScale);
   const bodyFontSizePx = Math.max(16, Math.round(16 * safeScale * noteScale));
   // List markers ("10.") sit in the indent: it grows with Text Size's part of the body size,
-  // so numbers stay inside the editor; clamped at LIST_INDENT_PX (22 px) so Text Size under 100%
-  // on large phone text never clips two-digit markers. 22 px at 100%, as before.
-  const listIndentPx = Math.max(
-    LIST_INDENT_PX,
-    Math.round((LIST_INDENT_PX * bodyFontSizePx) / Math.max(16, Math.round(16 * safeScale)))
+  // so numbers stay inside the editor; 22 px at 100%, as before.
+  const listIndentPx = Math.round(
+    (LIST_INDENT_PX * bodyFontSizePx) / Math.max(16, Math.round(16 * safeScale))
   );
 
   const openOrRemoveLink = () => {

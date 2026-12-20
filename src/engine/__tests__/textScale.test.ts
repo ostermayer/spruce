@@ -577,31 +577,52 @@ describe('Text Size reaches every text in the app', () => {
       'src/components/notes/BackfillPrompt.tsx',
       'src/components/DowncastUI.tsx',
       'src/components/BoostZapModal.tsx',
+      'src/components/ShowPreviewSheet.tsx',
     ]) {
       const src = read(file);
       assert.match(src, /style=\{StyleSheet\.absoluteFill\}\s*onPress=\{(handleClose|onClose)\}\s*\/>/, file);
       assert.doesNotMatch(src, /onPress=\{\(e\) => e\.stopPropagation\(\)\}\s*>\s*(\{\/\*[^]*?\*\/\}\s*)?<ScrollView/, file);
     }
+    const preview = read('src/components/ShowPreviewSheet.tsx');
+    assert.match(preview.slice(preview.indexOf('function AddShowButton')), /<Text\s+chrome\s+style=\{\[/);
   });
 
-  it('keeps EpisodeRow meta, bookmark button, Smart Skip chips and rich-editor list indents bounded', () => {
+  it('gates EpisodeRow, Add Bookmark, BoostZapModal and Smart Skip guards on Text Size raises', () => {
     const episodeRow = read('src/components/EpisodeRow.tsx');
+    assert.match(episodeRow, /const metaRaised = useContentAppFactor\(\) > 1;/);
+    assert.match(episodeRow, /metaRaised && styles\.rightMetaRaised,/);
     const rightMetaBlock = episodeRow.slice(
       episodeRow.indexOf('rightMeta: {'),
+      episodeRow.indexOf('rightMetaRaised: {')
+    );
+    assert.doesNotMatch(rightMetaBlock, /flexShrink|minWidth/, '100% rightMeta stays identical to main');
+    const rightMetaRaisedBlock = episodeRow.slice(
+      episodeRow.indexOf('rightMetaRaised: {'),
       episodeRow.indexOf('reorderActions: {')
     );
-    assert.match(rightMetaBlock, /flexShrink:\s*1,/);
-    assert.match(rightMetaBlock, /minWidth:\s*0,/);
+    assert.match(rightMetaRaisedBlock, /flexShrink:\s*1,/);
+    assert.match(rightMetaRaisedBlock, /minWidth:\s*0,/);
+
     const player = read('src/app/player.tsx');
-    assert.match(player, /Add Bookmark at \{formatTimeMs/);
-    assert.match(
-      player.slice(player.indexOf('const AddBookmarkHeaderButton'), player.indexOf('const SmartSkipAdOverlay')),
-      /<Text\s+chrome\s+style=\{\{[^}]*flexShrink:\s*1\s*\}\}/
+    const addBookmarkBlock = player.slice(
+      player.indexOf('const AddBookmarkHeaderButton'),
+      player.indexOf('const SmartSkipAdOverlay')
     );
-    assert.match(player, /addMarkBtn:\s*\{[^}]*paddingHorizontal:\s*16,/);
+    assert.match(addBookmarkBlock, /const chromeRaised = useChromeRaise\(\) > 1;/);
+    assert.match(addBookmarkBlock, /chromeRaised && styles\.addMarkBtnRaised,/);
+    assert.match(addBookmarkBlock, /<Text\s+chrome\s+style=\{\[/);
+    assert.match(addBookmarkBlock, /chromeRaised && styles\.addMarkLabelRaised,/);
+    const addMarkBtnBlock = player.slice(
+      player.indexOf('addMarkBtn: {'),
+      player.indexOf('addMarkBtnRaised: {')
+    );
+    assert.doesNotMatch(addMarkBtnBlock, /paddingHorizontal/, '100% addMarkBtn stays identical to main');
+    assert.match(player, /addMarkBtnRaised:\s*\{\s*paddingHorizontal:\s*16,/);
+    assert.match(player, /addMarkLabelRaised:\s*\{\s*flexShrink:\s*1,/);
+
     // Smart Skip chips in PlayerSpeedSheet and Global Settings are chrome like Smart Speed chips.
     assert.match(
-      player.slice(player.indexOf("setSmartSkipMode(opt.id"), player.indexOf("Done\n            </Text>")),
+      player.slice(player.indexOf('setSmartSkipMode(opt.id'), player.indexOf('Done\n            </Text>')),
       /<Text\s+chrome\s+style=\{\{/
     );
     const global = read('src/app/settings/global.tsx');
@@ -609,8 +630,32 @@ describe('Text Size reaches every text in the app', () => {
       global.slice(global.indexOf('styles.smartSkipSegBtn'), global.indexOf('title="Resume-Back on Unpause"')),
       /<Text\s+chrome\s+style=\{\[\s*styles\.smartSkipSegText/
     );
-    const editor = read('src/components/notes/RichNotesEditor.tsx');
-    assert.match(editor, /const listIndentPx = Math\.max\(\s*LIST_INDENT_PX,/);
+
+    // BoostZapModal: Suggested and all 6 smallActionBtn labels are chrome; shrink/wrap gated on raise.
+    const boost = read('src/components/BoostZapModal.tsx');
+    assert.match(boost, /const chromeRaised = useChromeRaise\(\) > 1;/);
+    assert.match(boost, /const headerRaised = useContentAppFactor\(\) > 1 \|\| chromeRaised;/);
+    assert.match(boost, /<Text\s+chrome\s+style=\{\[\s*styles\.suggestedHint,/);
+    assert.equal(
+      (boost.match(/<Text\s+chrome\s+style=\{\[\s*styles\.smallActionText,\s*chromeRaised && styles\.smallActionTextRaised,/g) ?? []).length,
+      6,
+      'all 6 recipient smallActionBtn labels are chrome and shrink only when raised'
+    );
+    assert.equal(
+      (boost.match(/headerRaised && styles\.sectionHeaderRowWrap/g) ?? []).length,
+      2,
+      'both sectionHeaderRows wrap only when raised'
+    );
+    assert.doesNotMatch(
+      boost.slice(boost.indexOf('smallActionText: {'), boost.indexOf('smallActionTextRaised: {')),
+      /flexShrink/,
+      '100% smallActionText stays identical to main'
+    );
+    assert.doesNotMatch(
+      boost.slice(boost.indexOf('sectionHeaderRow: {'), boost.indexOf('sectionHeaderRowWrap: {')),
+      /flexWrap/,
+      '100% sectionHeaderRow stays identical to main'
+    );
   });
 
   it('keeps the Smart Speed sheet as main at 100%: the heading is bounded only while raised', () => {

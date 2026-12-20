@@ -17,6 +17,7 @@ import {
   RowDensity,
 } from '../models/types';
 import { PineTheme } from '../theme/theme';
+import { useContentAppFactor } from '../theme/textSizeContext';
 import { DownloadProgressRing, PlayStatusDot } from './DowncastUI';
 import { PodcastArtwork } from './PodcastArtwork';
 import { SwipeToDeleteRow } from './SwipeToDeleteRow';
@@ -119,6 +120,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes))
   );
   const isArchivedCopy = useIsArchivedCopy(episode, podcast);
+  const metaRaised = useContentAppFactor() > 1;
   const downloadProgress =
     liveProgress !== undefined ? liveProgress : episode.downloadProgress;
 
@@ -514,7 +516,11 @@ export const EpisodeRow = React.memo(function EpisodeRow({
 
         <Text
           numberOfLines={1}
-          style={[styles.rightMeta, { color: theme.colors.textSecondary }]}
+          style={[
+            styles.rightMeta,
+            metaRaised && styles.rightMetaRaised,
+            { color: theme.colors.textSecondary },
+          ]}
         >
           {rightMetaParts.join(' · ')}
         </Text>
@@ -576,7 +582,9 @@ const styles = StyleSheet.create({
   rightMeta: {
     fontSize: 13,
     fontVariant: ['tabular-nums'],
-    // Allows numberOfLines={1} to truncate instead of overflowing bottomRow at large text.
+  },
+  // Applied only while Text Size raises menus text so 100% stays identical to main.
+  rightMetaRaised: {
     flexShrink: 1,
     minWidth: 0,
   },

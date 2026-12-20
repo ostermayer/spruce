@@ -27,6 +27,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { NotificationFeedbackType, ImpactFeedbackStyle } from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PineTheme } from '../theme/theme';
+import { useChromeRaise, useContentAppFactor } from '../theme/textSizeContext';
 import { usePineStore } from '../store/usePineStore';
 import { horizontalSafePadding } from './layoutMath';
 import {
@@ -977,6 +978,8 @@ function BoostZapModalContent(props: BoostZapModalProps) {
   const isBusy = resolvingKey !== null;
   const primaryDisabled =
     isBusy || nextIsVerifying || effectiveSats <= 0 || allocations.length === 0 || nothingPayable;
+  const chromeRaised = useChromeRaise() > 1;
+  const headerRaised = useContentAppFactor() > 1 || chromeRaised;
 
   return (
     <Modal
@@ -1118,7 +1121,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
               ) : null}
 
               {/* Amount selector */}
-              <View style={styles.sectionHeaderRow}>
+              <View style={[styles.sectionHeaderRow, headerRaised && styles.sectionHeaderRowWrap]}>
                 <Text
                   style={[
                     styles.sectionLabel,
@@ -1133,6 +1136,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                     onPress={() => handleSelectPreset(suggestedSats)}
                   >
                     <Text
+                      chrome
                       style={[
                         styles.suggestedHint,
                         { color: theme.colors.accent },
@@ -1349,7 +1353,13 @@ function BoostZapModalContent(props: BoostZapModalProps) {
               ) : null}
 
               {/* Creator Split Breakdown */}
-              <View style={[styles.sectionHeaderRow, styles.sectionSpacing]}>
+              <View
+                style={[
+                  styles.sectionHeaderRow,
+                  headerRaised && styles.sectionHeaderRowWrap,
+                  styles.sectionSpacing,
+                ]}
+              >
                 <Text
                   style={[
                     styles.sectionLabel,
@@ -1608,6 +1618,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                   accessibilityLabel={`Try paying ${recipientName} again`}
                                   style={[
                                     styles.smallActionBtn,
+                                    chromeRaised && styles.smallActionBtnRaised,
                                     {
                                       backgroundColor: theme.colors.surfaceElevated,
                                       borderColor: theme.colors.border,
@@ -1620,8 +1631,10 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                     color={theme.colors.textSecondary}
                                   />
                                   <Text
+                                    chrome
                                     style={[
                                       styles.smallActionText,
+                                      chromeRaised && styles.smallActionTextRaised,
                                       { color: theme.colors.text },
                                     ]}
                                   >
@@ -1635,6 +1648,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                   accessibilityLabel={`Done paying ${recipientName}`}
                                   style={[
                                     styles.smallActionBtn,
+                                    chromeRaised && styles.smallActionBtnRaised,
                                     {
                                       backgroundColor: theme.colors.accentSubtle,
                                       borderColor: theme.colors.accent,
@@ -1650,6 +1664,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                     chrome
                                     style={[
                                       styles.smallActionText,
+                                      chromeRaised && styles.smallActionTextRaised,
                                       { color: theme.colors.accent },
                                     ]}
                                   >
@@ -1678,6 +1693,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                     accessibilityLabel={`Open wallet to pay ${recipientName}`}
                                     style={[
                                       styles.smallActionBtn,
+                                      chromeRaised && styles.smallActionBtnRaised,
                                       {
                                         backgroundColor: theme.colors.accentSubtle,
                                         borderColor: theme.colors.accent,
@@ -1690,8 +1706,10 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                       color={theme.colors.accent}
                                     />
                                     <Text
+                                      chrome
                                       style={[
                                         styles.smallActionText,
+                                        chromeRaised && styles.smallActionTextRaised,
                                         { color: theme.colors.accent },
                                       ]}
                                     >
@@ -1707,6 +1725,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                   accessibilityLabel={`Copy node and Boostagram for ${recipientName}`}
                                   style={[
                                     styles.smallActionBtn,
+                                    chromeRaised && styles.smallActionBtnRaised,
                                     {
                                       backgroundColor: theme.colors.surfaceElevated,
                                       borderColor: theme.colors.border,
@@ -1719,8 +1738,10 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                     color={theme.colors.textSecondary}
                                   />
                                   <Text
+                                    chrome
                                     style={[
                                       styles.smallActionText,
+                                      chromeRaised && styles.smallActionTextRaised,
                                       { color: theme.colors.text },
                                     ]}
                                   >
@@ -1743,6 +1764,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                     }
                                     style={[
                                       styles.smallActionBtn,
+                                      chromeRaised && styles.smallActionBtnRaised,
                                       {
                                         backgroundColor: isPaid
                                           ? theme.colors.surfaceElevated
@@ -1763,8 +1785,10 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                       }
                                     />
                                     <Text
+                                      chrome
                                       style={[
                                         styles.smallActionText,
+                                        chromeRaised && styles.smallActionTextRaised,
                                         {
                                           color: isPaid
                                             ? theme.colors.textSecondary
@@ -1785,6 +1809,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                   accessibilityLabel={`Copy BOLT11 invoice for ${recipientName}`}
                                   style={[
                                     styles.smallActionBtn,
+                                    chromeRaised && styles.smallActionBtnRaised,
                                     {
                                       backgroundColor: theme.colors.surfaceElevated,
                                       borderColor: theme.colors.border,
@@ -1797,8 +1822,10 @@ function BoostZapModalContent(props: BoostZapModalProps) {
                                     color={theme.colors.textSecondary}
                                   />
                                   <Text
+                                    chrome
                                     style={[
                                       styles.smallActionText,
+                                      chromeRaised && styles.smallActionTextRaised,
                                       { color: theme.colors.text },
                                     ]}
                                   >
@@ -2348,6 +2375,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 8,
   },
+  // Wraps only while Text Size raises section headers so 100% stays identical to main.
+  sectionHeaderRowWrap: {
+    flexWrap: 'wrap',
+    columnGap: 8,
+    rowGap: 4,
+  },
   sectionLabel: {
     fontSize: 11,
     fontWeight: '700',
@@ -2527,9 +2560,16 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  // Applied only while Text Size raises chrome so 100% stays identical to main.
+  smallActionBtnRaised: {
+    maxWidth: '100%',
+  },
   smallActionText: {
     fontSize: 12,
     fontWeight: '600',
+  },
+  smallActionTextRaised: {
+    flexShrink: 1,
   },
   infoBox: {
     flexDirection: 'row',

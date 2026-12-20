@@ -57,7 +57,7 @@ Settings > Appearance shows a Text Size row with a short summary (`textSizeSumma
 
 ## Sheets
 
-Bottom sheets that scroll their body (`PlayerSpeedSheet`, `SpeedPickerModal`, `SmartSpeedSheet`, `BackfillPrompt`, `ActionSheetModal` in `DowncastUI.tsx`, and `BoostZapModal`) keep their tap-to-close backdrop behind the sheet as a sibling (`StyleSheet.absoluteFill` inside a plain container `View`), not wrapping a `ScrollView` inside a `stopPropagation` `Pressable`: no touch handler sits above the scroll view, so the sheet body scrolls on iOS and Android at large text.
+Bottom sheets that scroll their body (`PlayerSpeedSheet`, `SpeedPickerModal`, `SmartSpeedSheet`, `BackfillPrompt`, `ActionSheetModal` in `DowncastUI.tsx`, `BoostZapModal`, and `ShowPreviewSheet`) keep their tap-to-close backdrop behind the sheet as a sibling (`StyleSheet.absoluteFill` inside a plain container `View`), not wrapping a `ScrollView` inside a `stopPropagation` `Pressable`: no touch handler sits above the scroll view, so the sheet body scrolls on iOS and Android at large text.
 
 ## Where each area is wired
 
