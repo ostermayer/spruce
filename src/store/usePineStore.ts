@@ -1413,6 +1413,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
     const marker = { gen: activePlaybackGen, positionMs, atMs: Date.now(), handback };
     lastAppSeek = marker;
+    if (!handback && playTouchGen === generation && touchedPlaybackGen !== generation) {
+      playTouchBaselineMs = null;
+    }
     unappliedStart = pendingStartAfterSeek(
       unappliedStart,
       activePlaybackGen,
@@ -1426,9 +1429,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return audioController.seekToMs(positionMs, generation).then(
       (accepted) => {
         if (!accepted || handback) dropMarker();
-        else if (playTouchGen === generation && touchedPlaybackGen !== generation) {
-          playTouchBaselineMs = null;
-        }
       },
       (err: unknown) => {
         dropMarker();
@@ -4580,6 +4580,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // Skip Outro's own pause still pending for this item: a playing status is its echo (I42).
     const selfPausePending = selfPauseGen !== 0 && selfPauseGen === status.generation;
     const selfPauseEcho = selfPausePending && status.isPlaying;
+    const seekBefore = lastAppSeek;
+    let appSeekMs: number | null = null;
     // Before a jump below saves the new place, so that save sees this status's saved-end hold.
     savedEndHold = holdAfterStatus(savedEndHold, { ...status, selfPauseEcho });
     // Read before this status updates it: a start or a resume plays a marked episode again.
@@ -4598,6 +4600,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
       const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now, last);
       lastAppSeek = seekCheck.next;
+      appSeekMs = seekCheck.appSeekMs;
       rewoundOutside = rewoundOutsideApp(status.positionMs, last, seekCheck.appSeekMs);
       heldEnd = heldEndAfterStatus(held, status, last, now, seekCheck.appSeekMs);
       lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
@@ -4773,16 +4776,21 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     }
 
-    // Establish the observed loaded position (after start seek, forward keyframe snap, or paused
-    // native seek) as the baseline before confirming playback advancement beyond it.
+    // Establish the observed loaded position (after start seek, app seek, forward keyframe snap,
+    // or paused native seek) as the baseline before confirming playback advancement beyond it.
+    const trackedAppSeek = seekBefore && !seekBefore.handback && appSeekMs !== null;
+    const appSeekPending = Boolean(trackedAppSeek && lastAppSeek === seekBefore);
+    const appSeekLanded = Boolean(trackedAppSeek && lastAppSeek === null);
     if (
       rawStatus.isLoaded &&
       !rawStatus.error &&
       !startPending &&
+      !appSeekPending &&
       status.positionMs === rawStatus.positionMs &&
       playTouchGen === status.generation &&
       touchedPlaybackGen !== status.generation &&
       (playTouchBaselineMs === null ||
+        appSeekLanded ||
         !status.isPlaying ||
         status.isBuffering ||
         status.positionMs < playTouchBaselineMs)
@@ -4797,7 +4805,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         activeGeneration: activePlaybackGen,
         touchedGeneration: touchedPlaybackGen,
         baselinePositionMs: playTouchBaselineMs,
-        startPending,
+        startPending: startPending || appSeekPending,
         selfPauseEcho,
         clipStopEcho: echoesClipStop(clipStoppedAt, {
           generation: status.generation,

@@ -1732,6 +1732,81 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       );
       assert.equal(r.touchedWrites.length, 1);
     });
+
+    it('(j) Smart Skip seek clears the touch baseline synchronously before the seek promise resolves (Neon F1, Carbon F2, Astra F2)', async () => {
+      const setup = async () => {
+        const r = backlogRuntime();
+        const key = r.noteKey(r.older, r.show);
+        r.store.setState({
+          settings: { ...(r.state().settings as object), smartSkipMode: 'auto' },
+        });
+        r.notes.setState({
+          initialized: true,
+          ensureAdTimestampsForEpisode: async () => [],
+          adSegmentsByKey: {
+            [key]: [{ startSec: 0, endSec: 45, sponsor: 'Acme', confidence: 0.95, source: 'ai' }],
+          },
+          adDurationSecByKey: { [key]: 3600 },
+        });
+        const seeks: number[] = [];
+        let resolveSeek!: (accepted: boolean) => void;
+        r.player.seekToMs = (ms: number) => {
+          seeks.push(ms);
+          return new Promise<boolean>((resolve) => {
+            resolveSeek = resolve;
+          });
+        };
+        r.player.loadAndPlay = async () => loadedAt(1);
+        await r.playEpisode('older');
+        return { r, seeks, finishSeek: (accepted: boolean) => resolveSeek(accepted) };
+      };
+
+      // Case 1: Smart Skip seeks 0 -> 45 s; a queued pre-seek tick and the 45 s landing status
+      // arrive before the seek promise resolves -> no touch; late resolve preserves the 45 s
+      // baseline, and later movement past 45 s touches once.
+      const { r: r1, seeks: seeks1, finishSeek: finishSeek1 } = await setup();
+      r1.player.onStatusCallback?.(statusOf('older', 0, { generation: 1 }));
+      assert.deepEqual(seeks1, [45_000]);
+      assert.equal((r1.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+
+      // Queued pre-seek tick while the app seek is in flight does not touch or re-latch 0.
+      r1.player.onStatusCallback?.(statusOf('older', 500, { generation: 1 }));
+      assert.equal((r1.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.deepEqual(r1.touchedWrites, []);
+
+      // Playing status at 45 s lands BEFORE seekToMs resolves -> sets new baseline, does NOT touch.
+      r1.player.onStatusCallback?.(statusOf('older', 45_000, { generation: 1 }));
+      assert.equal((r1.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.deepEqual(r1.touchedWrites, []);
+
+      // Late seek promise resolution must not wipe the landed 45 s baseline.
+      finishSeek1(true);
+      await flush();
+      assert.equal((r1.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+
+      // Subsequent playback past 45 s confirms and touches once.
+      r1.player.onStatusCallback?.(statusOf('older', 45_500, { generation: 1 }));
+      const touched = r1.saved('older') as unknown as Episode;
+      assert.ok((touched.listenerTouchedAt ?? 0) > 0);
+      assert.equal(touched.updatedAt, 0);
+      assert.equal(countsAsUnplayed(touched, r1.backlog()), true);
+      assert.equal(r1.touchedWrites.length, 1);
+
+      // Case 2: If the stream fails right after the 45 s landing (before resolving or advancing),
+      // the episode stays untouched.
+      const { r: r2, seeks: seeks2, finishSeek: finishSeek2 } = await setup();
+      r2.player.onStatusCallback?.(statusOf('older', 0, { generation: 1 }));
+      assert.deepEqual(seeks2, [45_000]);
+      r2.player.onStatusCallback?.(statusOf('older', 45_000, { generation: 1 }));
+      r2.player.onStatusCallback?.(
+        statusOf('older', 45_000, { generation: 1, isLoaded: false, isPlaying: false, error: 'Stream failed' })
+      );
+      finishSeek2(true);
+      await flush();
+      assert.equal((r2.saved('older') as unknown as Episode).listenerTouchedAt, undefined);
+      assert.equal(isBacklogEpisode(r2.saved('older') as unknown as Episode, r2.backlog()), true);
+      assert.deepEqual(r2.touchedWrites, []);
+    });
   });
 
   async function feedVideoRuntime() {
