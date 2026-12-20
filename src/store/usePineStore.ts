@@ -1101,7 +1101,7 @@ function clearPlaybackGeneration(): void {
   savedEndHold = holdForClearedLoad(savedEndHold, live);
   activePlaybackGen = 0;
   playTouchGen = 0;
-  playTouchStartMs = 0;
+  playTouchBaselineMs = null;
   touchedPlaybackGen = 0;
 }
 
@@ -1203,9 +1203,9 @@ let lastAppSeek: (AppSeekMarker & { handback?: boolean }) | null = null;
 let lastStatus: (LastStatus & { episodeId: string; gen: number }) | null = null;
 /** The newest player generation that has reported a loaded status. */
 let loadedGen = 0;
-/** Confirmed playback touch tracking: once per generation, once position advances past load start. */
+/** Confirmed playback touch tracking: once per generation, advancing past the observed loaded baseline. */
 let playTouchGen = 0;
-let playTouchStartMs = 0;
+let playTouchBaselineMs: number | null = null;
 let touchedPlaybackGen = 0;
 /** Inline YouTube session already play-touched, so repeated position ticks touch once per session. */
 let touchedInlineSession: { transport: InlineTransport; episodeId: string; startedAt: number } | null = null;
@@ -1391,7 +1391,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const beginLoadAt = (gen: number, startMs: number, correction = false) => {
     unappliedStart = pendingStartOf(gen, startMs);
     playTouchGen = gen;
-    playTouchStartMs = startMs;
+    playTouchBaselineMs = null;
     if (!correction) touchedPlaybackGen = 0;
   };
 
@@ -1427,7 +1427,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       (accepted) => {
         if (!accepted || handback) dropMarker();
         else if (playTouchGen === generation && touchedPlaybackGen !== generation) {
-          playTouchStartMs = positionMs;
+          playTouchBaselineMs = null;
         }
       },
       (err: unknown) => {
@@ -4773,21 +4773,30 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
     }
 
+    // Establish the observed loaded position (after start seek, forward keyframe snap, or paused
+    // native seek) as the baseline before confirming playback advancement beyond it.
     if (
       rawStatus.isLoaded &&
       !rawStatus.error &&
       !startPending &&
+      status.positionMs === rawStatus.positionMs &&
       playTouchGen === status.generation &&
       touchedPlaybackGen !== status.generation &&
-      status.positionMs < playTouchStartMs
+      (playTouchBaselineMs === null ||
+        !status.isPlaying ||
+        status.isBuffering ||
+        status.positionMs < playTouchBaselineMs)
     ) {
-      playTouchStartMs = status.positionMs;
+      playTouchBaselineMs = status.positionMs;
     }
+    const videoConfirmed =
+      status.mediaType === 'video' &&
+      Boolean(audioController.hasConfirmedVideoStart?.(status.generation));
     if (
       isConfirmedPlaybackStart(status, {
         activeGeneration: activePlaybackGen,
         touchedGeneration: touchedPlaybackGen,
-        startPositionMs: playTouchStartMs,
+        baselinePositionMs: playTouchBaselineMs,
         startPending,
         selfPauseEcho,
         clipStopEcho: echoesClipStop(clipStoppedAt, {
@@ -4795,6 +4804,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           listenerAction: listenerActionCounter,
           positionMs: status.positionMs,
         }),
+        videoConfirmed,
       })
     ) {
       touchedPlaybackGen = status.generation;
@@ -9062,10 +9072,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const clamped = Math.max(0, positionMs);
       if (latestPlaybackEpisodeId === episodeId) moveLiveMarker(clamped);
       set((s) => ({ playback: { ...s.playback, positionMs: clamped } }));
-      // Inline YouTube playback counts as a touch once per playing session, even at position 0.
+      // Inline YouTube playback counts as a touch once per visible main-video playing session
+      // (never on ads, covered starts, or synthetic seek updates), even at position 0.
       const inline = currentInlineTransport();
       if (
-        inline?.isPlaying() &&
+        inline?.isMainPlaying() &&
         (touchedInlineSession?.transport !== inline ||
           touchedInlineSession.episodeId !== episodeId ||
           touchedInlineSession.startedAt !== inline.startedAt())

@@ -153,9 +153,11 @@ export function withPlayTouch(episode: Episode, nowMs: number): Episode {
 }
 
 /**
- * Whether a player status confirms real playback for the active generation: loaded, playing,
- * not buffering, without error/finish/start-seek/pause-echo, and advancing past the generation's
- * start position. Used to mark a back-catalogue episode touched once per generation.
+ * Whether a player status confirms real playback for the active generation: either the feed
+ * video controller has proven sustained playback (`videoConfirmed`, covering the iOS
+ * metadata-start path where `readyToPlay` stays absent), or a loaded, playing, non-buffering
+ * status has advanced past the generation's observed loaded baseline position (`baselinePositionMs`).
+ * Always enforces active generation, once-per-generation, playing, no error/finish, and no pause/clip echo.
  */
 export function isConfirmedPlaybackStart(
   status: {
@@ -170,25 +172,32 @@ export function isConfirmedPlaybackStart(
   context: {
     activeGeneration: number;
     touchedGeneration: number;
-    startPositionMs: number;
+    baselinePositionMs: number | null;
     startPending: boolean;
     selfPauseEcho: boolean;
     clipStopEcho?: boolean;
+    videoConfirmed?: boolean;
   }
 ): boolean {
+  if (
+    context.activeGeneration <= 0 ||
+    status.generation !== context.activeGeneration ||
+    status.generation === context.touchedGeneration ||
+    !status.isPlaying ||
+    status.didJustFinish ||
+    Boolean(status.error) ||
+    context.selfPauseEcho ||
+    context.clipStopEcho
+  ) {
+    return false;
+  }
+  if (context.videoConfirmed) return true;
   return (
-    context.activeGeneration > 0 &&
-    status.generation === context.activeGeneration &&
-    status.generation !== context.touchedGeneration &&
     status.isLoaded &&
-    status.isPlaying &&
     !status.isBuffering &&
-    !status.didJustFinish &&
-    !status.error &&
     !context.startPending &&
-    !context.selfPauseEcho &&
-    !context.clipStopEcho &&
-    status.positionMs > context.startPositionMs
+    context.baselinePositionMs !== null &&
+    status.positionMs > context.baselinePositionMs
   );
 }
 

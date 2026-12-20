@@ -8,6 +8,8 @@
 /** The transport the store hands play, pause and seek to while a video plays inline. */
 export interface InlineTransport {
   isPlaying(): boolean;
+  /** True only while the target main video itself is visibly playing (not ads, covered, or synthetic seeks). */
+  isMainPlaying(): boolean;
   togglePlay(): void;
   pause(): void;
   seekToAudioMs(positionMs: number): void;
