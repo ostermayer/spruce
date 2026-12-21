@@ -2539,6 +2539,16 @@ describe('Android notification-only cold check', () => {
     };
   }
 
+  it('skips hidden shows on a cold wake', async () => {
+    const f = await fixture();
+    try {
+      await f.db.upsertPodcast({ ...f.show, id: 'hidden', feedUrl: 'https://hidden.example/rss', notSubscribed: true });
+      await f.run();
+      assert.equal(f.requests.length, 1);
+      assert.equal(f.sent.length, 1);
+    } finally { f.close(); }
+  });
+
   it('keeps validators and GUID hashes across wakes and filters only those IDs in the UI', async () => {
     const f = await fixture();
     try {
@@ -4108,4 +4118,22 @@ describe('Hidden show storage', () => {
       assert.equal(show.subscribedAt, T0 + 1);
     } finally { sqlite.close(); }
   });
+});
+
+it('hidden shows and local episode references stay out of cloud backups', () => {
+  const show = makePodcast({ id: 'hidden', feedUrl: 'https://hidden.example/rss', notSubscribed: true });
+  const ep = makeEpisode({ id: 'hidden-ep', podcastId: show.id, guid: 'hidden', isStarred: true });
+  const backup = buildCloudBackupSnapshot({
+    deviceId: 'd', settings: DEFAULT_GLOBAL_SETTINGS, podcasts: [makePodcast(), show],
+    episodes: [makeEpisode({ isStarred: true }), ep],
+    playlists: [makePlaylist({ manualEpisodeIds: [ep.id, 'ep_1'] })],
+  });
+  assert.deepEqual(backup.podcasts?.map(p => p.id), ['pod_1']);
+  assert.deepEqual(backup.episodeStates?.map(s => s.guid), ['g1']);
+  assert.deepEqual(backup.playlists?.[0].manualEpisodeIds, ['ep_1']);
+});
+
+it('hidden show flags from backup files are discarded', () => {
+  const restored = normalizeBackupPodcast({ ...makePodcast(), notSubscribed: true });
+  assert.ok(restored && !('notSubscribed' in restored));
 });

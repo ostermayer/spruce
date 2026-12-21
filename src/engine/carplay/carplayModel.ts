@@ -5,6 +5,7 @@
  * Matches `modules/spruce-carplay/ios/SpruceCarPlayManager.swift` Codable structs 1:1.
  */
 
+import { subscribedShows } from '../library/hiddenShows';
 import {
   Episode,
   GlobalSettings,
@@ -350,7 +351,7 @@ export function buildCarPlayLibrarySnapshot(params: {
     else episodesByPodcast.set(ep.podcastId, [ep]);
   }
 
-  const orderedPodcasts = [...podcasts]
+  const orderedPodcasts = subscribedShows(podcasts)
     .sort((a, b) => a.title.localeCompare(b.title))
     .slice(0, MAX_CARPLAY_PODCASTS);
 

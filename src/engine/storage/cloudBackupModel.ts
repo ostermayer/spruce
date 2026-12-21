@@ -7,6 +7,7 @@
  * Zero native/Expo imports so this module compiles and tests cleanly in Node.
  */
 
+import { shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   CloudBackupCategory,
   CloudBackupConfig,
@@ -105,7 +106,7 @@ export function buildCloudBackupSnapshot(params: {
   // Imported files are local to this device: no backup carries their states.
   const feedUrlByPodcastId = new Map<string, string>();
   for (const p of params.podcasts) {
-    if (p.isImportedMedia || isImportedMediaFeedUrl(p.feedUrl)) continue;
+    if (!syncsAsSubscription(p) || isImportedMediaFeedUrl(p.feedUrl)) continue;
     feedUrlByPodcastId.set(p.id, normalizeFeedUrl(p.feedUrl));
   }
 
@@ -143,7 +144,7 @@ export function buildCloudBackupSnapshot(params: {
     : undefined;
 
   const sanitizedPodcasts: Podcast[] | undefined = cfg.podcasts.enabled
-    ? params.podcasts.filter((p) => !p.isImportedMedia).map(backupPodcastRecord)
+    ? params.podcasts.filter(syncsAsSubscription).map(backupPodcastRecord)
     : undefined;
 
   const liveEpisodeStates: CloudBackupEpisodeState[] | undefined = cfg.episodes.enabled
@@ -167,7 +168,7 @@ export function buildCloudBackupSnapshot(params: {
     : undefined;
 
   const playlists: Playlist[] | undefined = cfg.playlists.enabled
-    ? params.playlists
+    ? shareablePlaylists(params.playlists, params.podcasts, params.episodes)
     : undefined;
 
   return {

@@ -26,7 +26,7 @@ type JsonRecord = Record<string, unknown>;
  * no local-only field. `awaitingFirstEpisodes` describes this device's rows only.
  */
 export function backupPodcastRecord(podcast: Podcast): Podcast {
-  const { awaitingFirstEpisodes, ...shared } = podcast;
+  const { awaitingFirstEpisodes, notSubscribed, ...shared } = podcast;
   return {
     ...shared,
     feedUrl: normalizeFeedUrl(podcast.feedUrl),
@@ -166,8 +166,9 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
   const feedUrl = raw.feedUrl;
   if (!normalizeFeedUrl(feedUrl)) return null;
   const subscribedAt = numberOr(raw.subscribedAt, 0);
+  const { notSubscribed, ...shared } = raw;
   return {
-    ...(raw as unknown as Podcast),
+    ...(shared as unknown as Podcast),
     id: listedPodcastId(raw) ?? stableId('pod', normalizeFeedUrl(feedUrl)),
     feedUrl,
     title: raw.title,

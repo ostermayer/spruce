@@ -1,4 +1,4 @@
-import type { Episode, Podcast } from '../../models/types';
+import type { Episode, Playlist, Podcast } from '../../models/types';
 
 /** Imported Media stays visible in the local library. */
 export function isSubscribedShow(p: Pick<Podcast, 'notSubscribed'>): boolean {
@@ -47,4 +47,18 @@ export function hiddenShowRows(
     podcast: { ...parsed.podcast, notSubscribed: true, subscribedAt: nowMs, awaitingFirstEpisodes: undefined },
     episode,
   };
+}
+
+/** A playlist can travel to another device. Its local preview episodes cannot. */
+export function shareablePlaylists(
+  playlists: Playlist[], podcasts: readonly Podcast[], episodes: readonly Episode[]
+): Playlist[] {
+  const hidden = new Set(podcasts.filter(p => !isSubscribedShow(p)).map(p => p.id));
+  if (!hidden.size) return playlists;
+  const local = new Set(episodes.filter(ep => hidden.has(ep.podcastId)).map(ep => ep.id));
+  return playlists.map(pl => ({
+    ...pl,
+    manualEpisodeIds: pl.manualEpisodeIds.filter(id => !local.has(id)),
+    ...(pl.rules && { rules: { ...pl.rules, podcastIds: pl.rules.podcastIds.filter(id => !hidden.has(id)) } }),
+  }));
 }

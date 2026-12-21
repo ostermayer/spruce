@@ -3728,3 +3728,38 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     assert.deepEqual(snap.nowPlaying.upNextEpisodeIds, ['cp_ep_2']);
   });
 });
+
+describe('Hidden show exclusions', () => {
+  const normal = makePodcast({ settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'latest_1' } });
+  const hidden = { ...normal, id: 'hidden', feedUrl: 'https://hidden.example/rss', notSubscribed: true };
+  const shows = [normal, hidden];
+  const eps = shows.map(p => makeEpisode({ id: p.id, podcastId: p.id, positionMs: 1 }));
+  it('schedules subscriptions only', () => {
+    assert.deepEqual(selectDuePodcasts(shows, 60), [normal]);
+  });
+  it('exports only subscribed outlines', () => {
+    assert.deepEqual(parseOpml(exportOpml(shows)).map(p => p.title), [normal.title]);
+  });
+  it('disables new episode downloads for hidden shows even when touched', () => {
+    assert.deepEqual(shows.flatMap((p, i) => selectEpisodesForAutoDownload(p, [eps[i]], DEFAULT_GLOBAL_SETTINGS)), [normal.id]);
+  });
+  it('excludes hidden episodes from smart downloads before the playlist limit', () => {
+    const pl: Playlist = {
+      id: 'auto', name: 'All', icon: 'list', isSmart: true, sortOrder: 'newest_first', continuousPlay: true,
+      rules: { ...DEFAULT_SMART_RULES, maxEpisodes: 1, autoDownloadMatching: true },
+      manualEpisodeIds: [], displayOrder: 0, createdAt: 1, updatedAt: 1,
+    };
+    const rows = [eps[0], { ...eps[1], pubDate: eps[0].pubDate + 1 }];
+    assert.deepEqual(selectSmartPlaylistAutoDownloadIds([pl], rows, { [normal.id]: normal, hidden }), [normal.id]);
+  });
+  it('omits hidden CarPlay shows but keeps current, queued and downloaded episodes', () => {
+    const snap = buildCarPlayLibrarySnapshot({
+      podcasts: shows, episodes: eps.map(e => ({ ...e, downloadStatus: 'downloaded' })), playlists: [],
+      settings: DEFAULT_GLOBAL_SETTINGS, playback: { currentEpisodeId: normal.id, queueEpisodeIds: ['hidden'],
+        isPlaying: true, positionMs: 1, durationMs: 100, playbackSpeed: 1 },
+    });
+    assert.deepEqual(snap.podcasts.map(p => p.id), [normal.id]);
+    assert.equal(snap.episodes.hidden.podcastId, 'hidden');
+    assert.ok(snap.downloadedEpisodeIds.includes('hidden'));
+  });
+});
