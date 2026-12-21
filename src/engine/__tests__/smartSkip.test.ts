@@ -719,3 +719,54 @@ describe('smartSkip fallback episode-level duration gate (dynamic ads)', () => {
     );
   });
 });
+
+describe('smartSkip chapter gaps (roadmap: chapters inside the audio file, F16)', () => {
+  // Two sponsor chapters around a 450 ms show chapter, the Astra round 2 F16 example.
+  const GAPPED = [
+    { id: 'ad-1', startMs: 0, endMs: 12_000, title: 'Sponsor: Acme' },
+    { id: 'show', startMs: 12_000, endMs: 12_450, title: 'Show content' },
+    { id: 'ad-2', startMs: 12_450, endMs: 24_950, title: 'Ad Break' },
+  ];
+
+  it('two sponsor chapters around a 450 ms show chapter give two skips, not one', () => {
+    const resolved = resolveEpisodeAdSegments({ chapters: GAPPED, durationSec: 1800 });
+    assert.deepEqual(
+      resolved.autoSkip.map((s) => [s.startSec, s.endSec]),
+      [
+        [0, 12],
+        [12.45, 24.95],
+      ],
+      'the merge must never bridge a gap that holds a show chapter'
+    );
+  });
+
+  it('a sponsor chapter keeps its exact millisecond start, so the skip never begins early', () => {
+    const resolved = resolveEpisodeAdSegments({
+      chapters: [{ id: 'ad-1', startMs: 12_345, endMs: 23_450, title: 'Sponsor: Acme' }],
+      durationSec: 1800,
+    });
+    assert.deepEqual(
+      resolved.autoSkip.map((s) => [s.startSec, s.endSec]),
+      [[12.345, 23.45]],
+      'chapter bounds stay at millisecond precision'
+    );
+  });
+
+  it('buttons-only sponsor chapters around a show chapter stay separate buttons', () => {
+    const resolved = resolveFallbackEpisodeAdSegments({
+      playingDurationSec: 1800,
+      clampDurationSec: 1800,
+      chapters: GAPPED,
+      chaptersExactToFile: false,
+      daiStatePending: true,
+    });
+    assert.deepEqual(
+      resolved.possible.map((s) => [s.startSec, s.endSec]),
+      [
+        [0, 12],
+        [12.45, 24.95],
+      ],
+      'one button must not span the show chapter between two sponsor chapters'
+    );
+  });
+});

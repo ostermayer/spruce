@@ -144,7 +144,8 @@ function clampSegmentBounds(
   endSec: number,
   durationSec: number,
   minDur = MIN_AD_SEC,
-  maxDur = MAX_AD_SEC
+  maxDur = MAX_AD_SEC,
+  quantumSec = 0.1
 ): { startSec: number; endSec: number } | null {
   if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) return null;
   const maxBound = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : Number.POSITIVE_INFINITY;
@@ -152,10 +153,18 @@ function clampSegmentBounds(
   const e = Math.max(0, Math.min(maxBound, endSec));
   const dur = e - s;
   if (dur < minDur || dur > maxDur) return null;
+  // Chapter bounds are the file's own milliseconds; rounding to 0.1 s could start a skip up to
+  // 50 ms before a chapter's exact start.
+  const quantum = Math.round(1 / quantumSec);
   return {
-    startSec: Math.round(s * 10) / 10,
-    endSec: Math.round(e * 10) / 10,
+    startSec: Math.round(s * quantum) / quantum,
+    endSec: Math.round(e * quantum) / quantum,
   };
+}
+
+/** Chapter segments keep millisecond bounds; every other source stays on the 0.1 s grid. */
+function boundsQuantumSec(source: SmartSkipSource | undefined): number {
+  return source === 'chapter' ? 0.001 : 0.1;
 }
 
 /**
@@ -191,7 +200,7 @@ export function detectSponsorChapters(
     const endSec =
       sponsorChapterEndSec(ch, nextStartSec) ?? (durationSec > startSec ? durationSec : startSec + 60);
 
-    const bounds = clampSegmentBounds(startSec, endSec, durationSec);
+    const bounds = clampSegmentBounds(startSec, endSec, durationSec, MIN_AD_SEC, MAX_AD_SEC, 0.001);
     if (!bounds) continue;
 
     const sponsor = cleanSponsorName(title);
@@ -365,6 +374,26 @@ function segmentsOverlap(
   return a.startSec < b.endSec && b.startSec < a.endSec;
 }
 
+/**
+ * Show (non-ad) chapters as spans the adjacent-ad merges must never bridge: a gap between two ad
+ * segments that holds one is show the listener should hear, so the segments stay separate.
+ */
+function chapterShowRuns(chapters: Chapter[] | undefined, openEndSec: number): SmartSkipShowRun[] {
+  if (!Array.isArray(chapters) || chapters.length === 0) return [];
+  const sorted = [...chapters].sort((a, b) => a.startMs - b.startMs);
+  const runs: SmartSkipShowRun[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const ch = sorted[i];
+    if (classifySponsorChapterTitle((ch.title || '').trim()) !== null) continue;
+    const nextStartSec = i + 1 < sorted.length ? sorted[i + 1].startMs / 1000 : undefined;
+    runs.push({
+      startSec: ch.startMs / 1000,
+      endSec: sponsorChapterEndSec(ch, nextStartSec) ?? openEndSec,
+    });
+  }
+  return runs;
+}
+
 /** True when a positive gap between adjacent segments contains verified show content that must not be bridged. */
 function gapCrossesProtectedShow(
   prevEndSec: number,
@@ -386,9 +415,16 @@ function normalizePossibleSegments(
   for (const seg of possibleAiSegments) {
     const conf = typeof seg.confidence === 'number' ? seg.confidence : WEAK_CHAPTER_CONFIDENCE;
     if (!Number.isFinite(conf) || conf <= 0) continue;
-    const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec, MIN_AD_SEC, MAX_POSSIBLE_AD_SEC);
-    if (!bounds) continue;
     const source: SmartSkipSource = seg.source ?? 'ai';
+    const bounds = clampSegmentBounds(
+      seg.startSec,
+      seg.endSec,
+      durationSec,
+      MIN_AD_SEC,
+      MAX_POSSIBLE_AD_SEC,
+      boundsQuantumSec(source)
+    );
+    if (!bounds) continue;
     candidates.push({
       key: makeSmartSkipSegmentKey(bounds.startSec, bounds.endSec),
       startSec: bounds.startSec,
@@ -453,10 +489,12 @@ function subtractConfirmedSegments(
   }
 
   const out: SmartSkipSegment[] = [];
+  // A chapter span keeps its millisecond bounds through the carving; other sources stay on the 0.1 s grid.
+  const quantum = Math.round(1 / boundsQuantumSec(span.source));
   for (const piece of pieces) {
-    const startSec = Math.round(piece.startSec * 10) / 10;
-    const endSec = Math.round(piece.endSec * 10) / 10;
-    if (Math.round(endSec * 10) - Math.round(startSec * 10) < MIN_AD_SEC * 10) continue;
+    const startSec = Math.round(piece.startSec * quantum) / quantum;
+    const endSec = Math.round(piece.endSec * quantum) / quantum;
+    if (Math.round(endSec * quantum) - Math.round(startSec * quantum) < MIN_AD_SEC * quantum) continue;
     out.push({
       key: makeSmartSkipSegmentKey(startSec, endSec),
       startSec,
@@ -497,7 +535,13 @@ export function resolveEpisodeAdSegments(params: {
   const maxSegments = params.maxSegments ?? MAX_SEGMENTS;
   const mergeGapSec = params.mergeGapSec ?? AD_MERGE_GAP_SEC;
   const chapterEndSec = params.chapterEndSec ?? durationSec;
-  const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec, protectedShowRuns, mergeGapSec);
+  // Verified show runs (DAI v2) plus the feed's own non-ad chapters: a merge gap that holds either
+  // is show audio, never one break.
+  const protectedRuns: readonly SmartSkipShowRun[] = [
+    ...(protectedShowRuns ?? []),
+    ...chapterShowRuns(chapters, chapterEndSec),
+  ];
+  const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec, protectedRuns, mergeGapSec);
   const candidates: SmartSkipSegment[] = [];
 
   if (Array.isArray(aiSegments)) {
@@ -547,7 +591,7 @@ export function resolveEpisodeAdSegments(params: {
         !prev ||
         seg.startSec > prev.endSec + mergeGapSec ||
         splitsAutoSkipRange(prev, seg) ||
-        gapCrossesProtectedShow(prev.endSec, seg.startSec, protectedShowRuns)
+        gapCrossesProtectedShow(prev.endSec, seg.startSec, protectedRuns)
       ) {
         merged.push({ ...seg });
         continue;
@@ -1008,6 +1052,11 @@ export function resolveFallbackEpisodeAdSegments(
     aiSegments: out.autoAi.length > 0 ? out.autoAi : undefined,
     possibleAiSegments: out.manualPossible.length > 0 ? out.manualPossible : undefined,
     chapters: chaptersManual ? undefined : params.chapters,
+    // When the chapters are buttons only they arrive through `possibleAiSegments`, so their own
+    // show chapters must arrive as the runs that stop the merge.
+    protectedShowRuns: chaptersManual
+      ? chapterShowRuns(params.chapters, params.chapterEndSec ?? params.clampDurationSec)
+      : undefined,
     transcript: noteMatches ? params.transcript : undefined,
     durationSec: params.clampDurationSec,
     chapterEndSec: params.chapterEndSec,
