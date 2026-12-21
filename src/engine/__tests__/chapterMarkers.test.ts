@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  ANDROID_SCRUB_THUMB_HIDE_RADIUS,
   ANDROID_SLIDER_MAX_STEPS,
   ANDROID_SLIDER_MIN_STEPS,
   ANDROID_SLIDER_TARGET_STEP_MS,
+  ANDROID_THUMB_HIDE_RADIUS,
   ANDROID_THUMB_TRAVEL_INSET,
   ANDROID_TRACK_HEIGHT,
   CHAPTER_MARKER_MAX_COUNT,
@@ -23,8 +25,10 @@ import {
   IOS_LIQUID_GLASS_TRACK_HEIGHT,
   markerPhysicalCenterX,
   needsScrubReleaseResync,
+  SCRUBBER_KNOB_DRAG_CLEARANCE,
   SCRUBBER_KNOB_MARK_CLEARANCE,
   SCRUBBER_KNOB_SIZE,
+  scrubberKnobSize,
   sliderStepMs,
   sliderThumbCenterX,
   sliderTrackHeight,
@@ -148,25 +152,29 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     );
   });
 
-  it('draws the scrubber knob as a small 12 pt/dp dot', () => {
+  it('draws a 12 pt dot on iOS and keeps Android\'s stock thumb', () => {
     assert.equal(SCRUBBER_KNOB_SIZE, 12);
+    assert.equal(scrubberKnobSize('ios'), 12);
+    assert.equal(scrubberKnobSize('android'), undefined);
   });
 
   it('resolves the knob travel inset, track height, and knob hide radius per platform', () => {
-    // iOS lays a custom knob flush with the track ends: its center travels half the knob width.
-    assert.equal(knobTravelInset('ios', SCRUBBER_KNOB_SIZE), 6);
-    assert.equal(knobTravelInset('ios', 20), 10);
-    // Android centers any thumb drawable on the SeekBar's padded track.
-    assert.equal(knobTravelInset('android', SCRUBBER_KNOB_SIZE), ANDROID_THUMB_TRAVEL_INSET);
+    // iOS lays the dot flush with the track ends: its center travels half the dot's width.
+    assert.equal(knobTravelInset('ios'), 6);
+    // Android centers its stock thumb on the SeekBar's padded track.
+    assert.equal(knobTravelInset('android'), ANDROID_THUMB_TRAVEL_INSET);
 
     assert.equal(sliderTrackHeight('ios', '18.4'), DEFAULT_TRACK_HEIGHT);
     assert.equal(sliderTrackHeight('ios', '27.2'), IOS_LIQUID_GLASS_TRACK_HEIGHT);
     assert.equal(sliderTrackHeight('android', 36), ANDROID_TRACK_HEIGHT);
     assert.equal(sliderTrackHeight('web'), DEFAULT_TRACK_HEIGHT);
 
-    // The knob keeps its size while scrubbing, so one radius serves rest and drag.
-    assert.equal(knobHideRadius(SCRUBBER_KNOB_SIZE), 6 + SCRUBBER_KNOB_MARK_CLEARANCE);
-    assert.equal(SCRUBBER_KNOB_MARK_CLEARANCE, 4);
+    // At rest lines clear the dot by 4 pt; a drag gets 10 pt for the overlay's render lag.
+    assert.equal(knobHideRadius('ios', false), 6 + SCRUBBER_KNOB_MARK_CLEARANCE);
+    assert.equal(knobHideRadius('ios', true), 6 + SCRUBBER_KNOB_DRAG_CLEARANCE);
+    assert.ok(knobHideRadius('ios', true) > knobHideRadius('ios', false));
+    assert.equal(knobHideRadius('android', false), ANDROID_THUMB_HIDE_RADIUS);
+    assert.equal(knobHideRadius('android', true), ANDROID_SCRUB_THUMB_HIDE_RADIUS);
   });
 
   it('hides exactly the markers within the thumb hide radius in O(log N)', () => {
@@ -320,7 +328,7 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
   it('mirrors physical x coordinates cleanly in RTL while keeping start-edge hide distance invariant', () => {
     const durationMs = 1_000_000;
     const trackWidth = 382;
-    const thumbInset = knobTravelInset('ios', SCRUBBER_KNOB_SIZE);
+    const thumbInset = knobTravelInset('ios');
     const markers = computeChapterMarkerOffsets({
       chapters: [{ startMs: 0 }, { startMs: 200_000 }, { startMs: 750_000 }],
       durationMs,

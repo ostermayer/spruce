@@ -86,8 +86,8 @@ import {
   knobHideRadius,
   knobTravelInset,
   needsScrubReleaseResync,
-  SCRUBBER_KNOB_SIZE,
   ScrubChapterChannel,
+  scrubberKnobSize,
   sliderStepMs,
   sliderThumbCenterX,
   sliderTrackHeight,
@@ -554,9 +554,11 @@ const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
   );
 });
 
-const SCRUBBER_THUMB_INSET = knobTravelInset(Platform.OS, SCRUBBER_KNOB_SIZE);
+const SCRUBBER_KNOB_SIZE = scrubberKnobSize(Platform.OS);
+const SCRUBBER_THUMB_INSET = knobTravelInset(Platform.OS);
 const SCRUBBER_TRACK_HEIGHT = sliderTrackHeight(Platform.OS, Platform.Version);
-const SCRUBBER_THUMB_HIDE_RADIUS = knobHideRadius(SCRUBBER_KNOB_SIZE);
+const SCRUBBER_THUMB_HIDE_RADIUS_REST = knobHideRadius(Platform.OS, false);
+const SCRUBBER_THUMB_HIDE_RADIUS_SCRUB = knobHideRadius(Platform.OS, true);
 const EMPTY_CHAPTER_MARKERS: readonly ChapterMarker[] = Object.freeze([]);
 
 /**
@@ -756,7 +758,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
             sliderWidth,
             SCRUBBER_THUMB_INSET
           ),
-          SCRUBBER_THUMB_HIDE_RADIUS
+          isScrubbing ? SCRUBBER_THUMB_HIDE_RADIUS_SCRUB : SCRUBBER_THUMB_HIDE_RADIUS_REST
         )
       : EMPTY_HIDDEN_MARKER_RANGE;
   const scrubChapterTitle = isScrubbing

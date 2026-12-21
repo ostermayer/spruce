@@ -13,17 +13,27 @@ export const CHAPTER_MARKER_MIN_GAP_PX = 6;
 export const CHAPTER_MARKER_MAX_COUNT = 80;
 
 /**
- * The player scrubber's knob: a small round dot (Dan, 2026-12-21: "small and round like Spotify's"),
- * drawn by the native slider's `thumbSize` in the accent color in place of the iOS 26+ 38 pt Liquid
- * Glass capsule and Android's Material thumb.
+ * The player scrubber's knob on iOS: a small round dot (Dan, 2026-12-21: "small and round like
+ * Spotify's"), drawn by the native slider's `thumbSize` in the accent color in place of the
+ * iOS 26+ 38 pt Liquid Glass capsule (RNCSlider draws it for every iOS version and touch state).
+ * Android keeps its stock Material thumb, already a small circle: AbsSeekBar treats a touch within
+ * half the thumb's width as a grab, not a seek, so a smaller drawable would turn near-misses into
+ * seeks (review round 1, Astra F1).
  */
 export const SCRUBBER_KNOB_SIZE = 12;
 
-/** Gap (pt/dp) between the knob's edge and the nearest chapter line left visible beside it. */
+/** Gap (pt) between the resting knob's edge and the nearest chapter line left visible beside it. */
 export const SCRUBBER_KNOB_MARK_CLEARANCE = 4;
+
+/** Extra gap (pt) while dragging: the native knob moves before the chapter overlay's next render. */
+export const SCRUBBER_KNOB_DRAG_CLEARANCE = 10;
 
 /** Android `Widget.Material.SeekBar` `paddingStart`/`paddingEnd` (`16dip` in AOSP `styles_material.xml`). */
 export const ANDROID_THUMB_TRAVEL_INSET = 16;
+
+/** Chapter-line clearance (dp) around Android's stock thumb, which grows while pressed. */
+export const ANDROID_THUMB_HIDE_RADIUS = 14;
+export const ANDROID_SCRUB_THUMB_HIDE_RADIUS = 20;
 
 /** iOS major version whose UISlider draws the Liquid Glass track. */
 export const IOS_LIQUID_GLASS_MAJOR_VERSION = 26;
@@ -81,15 +91,21 @@ function parseIosMajorVersion(platformVersion?: string | number): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+/** The `thumbSize` the player slider passes: the iOS dot, or none for Android's stock thumb. */
+export function scrubberKnobSize(platformOs: string): number | undefined {
+  return platformOs === 'android' ? undefined : SCRUBBER_KNOB_SIZE;
+}
+
 /**
- * Returns the horizontal inset (pt/dp) from each edge of the native slider bounds to the center of a
- * round knob of `knobSize` at 0% and 100%.
- * - iOS: UISlider lays a thumb image flush with the track ends, so its center travels half the knob
- *   width from each edge (the stock 31 pt and 38 pt thumbs measured 15.5 and 19 the same way).
- * - Android: the SeekBar padding; `AbsSeekBar` centers any thumb drawable on the padded track.
+ * Returns the horizontal inset (pt/dp) from each edge of the native slider bounds to the knob's
+ * center at 0% and 100%.
+ * - iOS: UISlider lays a thumb image flush with the track ends, so the dot's center travels half
+ *   its width from each edge (the stock 31 pt and 38 pt thumbs measured 15.5 and 19 the same way;
+ *   6 pt measured on iOS 27.2).
+ * - Android: the SeekBar padding; `AbsSeekBar` centers its thumb on the padded track.
  */
-export function knobTravelInset(platformOs: string, knobSize: number): number {
-  return platformOs === 'android' ? ANDROID_THUMB_TRAVEL_INSET : knobSize / 2;
+export function knobTravelInset(platformOs: string): number {
+  return platformOs === 'android' ? ANDROID_THUMB_TRAVEL_INSET : SCRUBBER_KNOB_SIZE / 2;
 }
 
 /** Returns the visual track height (pt/dp) matching the platform's native slider track. */
@@ -106,10 +122,14 @@ export function sliderTrackHeight(
 
 /**
  * Returns the horizontal clearance radius (pt/dp) from the knob center within which overlaid
- * chapter lines hide so no line paints on top of the knob. The knob keeps its size while scrubbing.
+ * chapter lines hide so no line paints on top of the knob, at rest and (wider) while dragging.
  */
-export function knobHideRadius(knobSize: number): number {
-  return knobSize / 2 + SCRUBBER_KNOB_MARK_CLEARANCE;
+export function knobHideRadius(platformOs: string, isScrubbing = false): number {
+  if (platformOs === 'android') {
+    return isScrubbing ? ANDROID_SCRUB_THUMB_HIDE_RADIUS : ANDROID_THUMB_HIDE_RADIUS;
+  }
+  const clearance = isScrubbing ? SCRUBBER_KNOB_DRAG_CLEARANCE : SCRUBBER_KNOB_MARK_CLEARANCE;
+  return SCRUBBER_KNOB_SIZE / 2 + clearance;
 }
 
 /**
