@@ -8506,3 +8506,40 @@ describe('Caching fixes Round 1 — A4: Notes AI search guard, AbortSignal, loca
     assert.ok(src.includes('abortActiveSearch()'));
   });
 });
+
+describe('Caching fixes Round 1 — A5: buildRerankCandidates omits duplicated summary/highlights from excerpt', () => {
+  it('leaves Summary: and Highlights: out of excerpt when sent as their own fields, keeping Match: and Mentions:', () => {
+    const note = makeSampleNote({
+      summary: 'Deep dive into Japanese chef knives and whetstones.',
+      highlights: [
+        { timeSec: 120, text: 'Carbon steel vs stainless steel edge retention.' },
+        { timeSec: 340, text: 'Choosing a 1000-grit sharpening stone.' },
+      ],
+      booksAndTools: ['Shapton Pro 1000'],
+      peopleAndOrgs: ['Kenji'],
+    });
+    const hits = searchNotesLocally([note], 'knives', { nowMs: FIXED_NOW_MS });
+    const [cand] = buildRerankCandidates(hits);
+    assert.ok(cand);
+    assert.equal(cand.summary, note.summary);
+    assert.equal(cand.highlights?.length, 2);
+    assert.equal(cand.excerpt.includes('Summary:'), false, 'summary must not be duplicated in excerpt');
+    assert.equal(cand.excerpt.includes('Highlights:'), false, 'highlights must not be duplicated in excerpt');
+    assert.ok(cand.excerpt.includes('Match:'), 'keeps Match: in excerpt');
+    assert.ok(cand.excerpt.includes('Mentions: Shapton Pro 1000, Kenji'), 'keeps Mentions: in excerpt');
+
+    // When neither matchedQuote nor Mentions exist, excerpt is cleanly empty while summary/highlights carry the content.
+    const bare = makeSampleNote({
+      summary: 'Summary only content.',
+      highlights: [{ timeSec: 10, text: 'Key point.' }],
+      booksAndTools: [],
+      peopleAndOrgs: [],
+    });
+    const [bareCand] = buildRerankCandidates([
+      { note: bare, score: 1, matchReason: 'Matched', source: 'local' },
+    ]);
+    assert.equal(bareCand.excerpt, '');
+    assert.equal(bareCand.summary, 'Summary only content.');
+    assert.equal(bareCand.highlights?.length, 1);
+  });
+});

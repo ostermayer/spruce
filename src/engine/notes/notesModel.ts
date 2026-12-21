@@ -3092,24 +3092,25 @@ export function buildRerankCandidates(
 ): SearchRerankCandidate[] {
   return hits.slice(0, maxCandidates).map((hit) => {
     const n = hit.note;
+    const boundedSummary = n.summary ? n.summary.slice(0, 400) : undefined;
+    const boundedHighlights =
+      n.highlights.length > 0
+        ? n.highlights.slice(0, 6).map((h) => ({
+            timeSec: Math.max(0, Math.floor(h.timeSec)),
+            text: h.text.slice(0, 160),
+          }))
+        : undefined;
+
     const parts: string[] = [];
     // Privacy invariant: NEVER send user bookmark labels/notes to the server!
+    // `summary` and `highlights` are sent as their own structured fields below, so omit them
+    // from `excerpt` to avoid duplicating ~3k input tokens on every `/search-rerank` call.
     if (hit.matchedQuote && !hit.quoteFromBookmark) {
       const tsPrefix =
         hit.bestTimestampSec !== undefined
           ? `[${formatTimestampSec(hit.bestTimestampSec)}] `
           : '';
       parts.push(`Match: ${tsPrefix}${hit.matchedQuote}`);
-    }
-    if (n.summary) {
-      parts.push(`Summary: ${n.summary}`);
-    }
-    if (n.highlights.length > 0) {
-      const topHl = n.highlights
-        .slice(0, 4)
-        .map((h) => `[${formatTimestampSec(h.timeSec)}] ${h.text}`)
-        .join(' | ');
-      parts.push(`Highlights: ${topHl}`);
     }
     if (n.booksAndTools.length > 0 || n.peopleAndOrgs.length > 0) {
       parts.push(
@@ -3121,15 +3122,6 @@ export function buildRerankCandidates(
       rawExcerpt.length > maxExcerptChars
         ? `${rawExcerpt.slice(0, maxExcerptChars - 1)}…`
         : rawExcerpt;
-
-    const boundedSummary = n.summary ? n.summary.slice(0, 400) : undefined;
-    const boundedHighlights =
-      n.highlights.length > 0
-        ? n.highlights.slice(0, 6).map((h) => ({
-            timeSec: Math.max(0, Math.floor(h.timeSec)),
-            text: h.text.slice(0, 160),
-          }))
-        : undefined;
 
     let transcriptSlices: NoteTranscriptSlice[] | undefined;
     if (sliceTopicTerms && sliceTopicTerms.length > 0) {
