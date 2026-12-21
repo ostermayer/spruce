@@ -57,7 +57,7 @@ const DB_NAME = 'pine_podcasts.db';
  */
 const KEEP_CHAPTERS = `chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
           chapters_source_json = CASE WHEN excluded.chapters_json IN ('[]', episodes.chapters_json) THEN episodes.chapters_source_json END,`;
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -140,6 +140,7 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
         categories_json TEXT NOT NULL,
         explicit INTEGER NOT NULL DEFAULT 0,
         is_imported_media INTEGER NOT NULL DEFAULT 0,
+        not_subscribed INTEGER NOT NULL DEFAULT 0,
         last_refreshed_at INTEGER NOT NULL,
         artwork_updated_at INTEGER,
         next_refresh_at INTEGER,
@@ -357,6 +358,12 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 10;
   }
 
+  if (version < 11) {
+    await tryAlter('ALTER TABLE podcasts ADD COLUMN not_subscribed INTEGER NOT NULL DEFAULT 0');
+    await db.execAsync('PRAGMA user_version = 11;');
+    version = 11;
+  }
+
   // Recreate the optional cache even when the library is already current.
   if (version <= SCHEMA_VERSION) await db.execAsync(CREATE_COLD_REFRESH);
   if (version < SCHEMA_VERSION) {
@@ -432,6 +439,7 @@ interface PodcastRow {
   categories_json: string;
   explicit: number;
   is_imported_media: number;
+  not_subscribed?: number;
   last_refreshed_at: number;
   artwork_updated_at: number | null;
   next_refresh_at: number | null;
@@ -626,7 +634,7 @@ interface PlaylistRow {
   updated_at: number;
 }
 
-function mapPodcastRow(row: PodcastRow): Podcast {
+export function mapPodcastRow(row: PodcastRow): Podcast {
   const parsedSettings = safeJsonParse<Record<string, unknown>>(row.settings_json, {});
   // Strip any legacy plaintext password field if migrating from v1
   delete parsedSettings.password;
@@ -642,6 +650,7 @@ function mapPodcastRow(row: PodcastRow): Podcast {
     categories: safeJsonParse(row.categories_json, []),
     explicit: Boolean(row.explicit),
     isImportedMedia: Boolean(row.is_imported_media),
+    notSubscribed: row.not_subscribed === 1 || undefined,
     lastRefreshedAt: row.last_refreshed_at,
     artworkUpdatedAt: row.artwork_updated_at ?? undefined,
     nextRefreshAt: row.next_refresh_at ?? undefined,
@@ -1148,7 +1157,7 @@ export const PineDatabase = {
    * CRITICAL FIX: Uses `ON CONFLICT(id) DO UPDATE SET ...` instead of `INSERT OR REPLACE`
    * so updating podcast settings, priorities, or refresh timestamps NEVER triggers
    * `ON DELETE CASCADE` on child `episodes`!
-   * `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with
+   * `not_subscribed`, `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with
    * a new row: a stale record can never move them. A peer raise goes through
    * `patchPodcastPeerSubscribedAt`; the episode write that first stores episodes clears the mark.
    */
@@ -1158,11 +1167,11 @@ export const PineDatabase = {
       await db.runAsync(
         `INSERT INTO podcasts (
           id, feed_url, title, author, description, artwork_url, link, language,
-          categories_json, explicit, is_imported_media, last_refreshed_at, artwork_updated_at,
+          categories_json, explicit, is_imported_media, not_subscribed, last_refreshed_at, artwork_updated_at,
           next_refresh_at, consecutive_errors, estimated_cadence_ms,
           subscribed_at, peer_subscribed_at, awaiting_first_episodes, updated_at, etag,
           last_modified, funding_url, funding_label, value_json, settings_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           feed_url = excluded.feed_url,
           title = excluded.title,
@@ -1198,6 +1207,7 @@ export const PineDatabase = {
           JSON.stringify(podcast.categories),
           podcast.explicit ? 1 : 0,
           podcast.isImportedMedia ? 1 : 0,
+          podcast.notSubscribed ? 1 : 0,
           podcast.lastRefreshedAt,
           podcast.artworkUpdatedAt ?? null,
           podcast.nextRefreshAt ?? null,
@@ -2006,6 +2016,16 @@ export const PineDatabase = {
         'UPDATE podcasts SET feed_url = ?, etag = NULL, last_modified = NULL WHERE id = ?',
         [feedUrl, podcastId]
       );
+    });
+  },
+
+  /** Only an explicit Add can promote a show. A stale refresh cannot undo it. */
+  async patchPodcastSubscribed(podcastId: string, subscribedAt: number): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('UPDATE podcasts SET not_subscribed = 0, subscribed_at = ? WHERE id = ?', [
+        Math.round(subscribedAt), podcastId,
+      ]);
     });
   },
 

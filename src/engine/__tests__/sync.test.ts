@@ -2421,6 +2421,7 @@ interface PineDatabaseUnderTest {
   ) => Promise<void>;
   updateEpisodeUserStatesBatch: (eps: Episode[]) => Promise<void>;
   markEpisodeListenerTouched: (id: string, at: number) => Promise<void>;
+  patchPodcastSubscribed: (id: string, at: number) => Promise<void>;
   patchPodcastPeerSubscribedAt: (id: string, at: number) => Promise<void>;
   loadGPodderPendingAdds: (identity: string) => Promise<unknown[]>;
   saveGPodderPendingAdds: (identity: string, adds: unknown[]) => Promise<void>;
@@ -2835,7 +2836,7 @@ describe('Android notification-only cold check', () => {
       assert.equal(f.requests.length, 0);
       assert.equal(f.writes.length, 0);
       await openPineDatabase(f.sqlite).loadAll();
-      assert.equal(userVersion(f.sqlite), 10);
+      assert.equal(userVersion(f.sqlite), 11);
       f.sqlite.exec('DROP TABLE cold_refresh');
       await f.run();
       assert.equal(f.sent.length, 1);
@@ -3220,7 +3221,7 @@ describe('Android notification-only cold check', () => {
   });
 });
 
-/** The v5 layout: rows are written, then the additions from v6 through v10 are taken away again. */
+/** The v5 layout: rows are written, then the additions from v6 through v11 are taken away again. */
 async function createV5Database(
   sqlite: DatabaseSync,
   seed: (db: PineDatabaseUnderTest) => Promise<void>
@@ -3235,6 +3236,7 @@ async function createV5Database(
     ALTER TABLE podcasts DROP COLUMN peer_subscribed_at;
     ALTER TABLE podcasts DROP COLUMN awaiting_first_episodes;
     ALTER TABLE episodes DROP COLUMN chapters_source_json;
+    ALTER TABLE podcasts DROP COLUMN not_subscribed;
     PRAGMA user_version = 5;
   `);
 }
@@ -3242,7 +3244,7 @@ async function createV5Database(
 const userVersion = (sqlite: DatabaseSync) =>
   Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 
-describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold alerts and chapter sources', () => {
+describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold alerts and chapter sources', () => {
   it('a v5 database upgrades in place, keeping every row', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
@@ -3251,7 +3253,7 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 10);
+      assert.equal(userVersion(sqlite), 11);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
       // A row from an older build is not marked, so it refreshes normally.
@@ -3272,7 +3274,7 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 10);
+      assert.equal(userVersion(sqlite), 11);
     } finally {
       sqlite.close();
     }
@@ -4079,5 +4081,31 @@ describe('Store wiring: moved shows and saved show identities', () => {
   it('a followed feed move drops the old address from the show\'s saved aliases', () => {
     const adopt = sliceFrom('const adoptMovedFeedUrl = async', 1200);
     assert.ok(adopt.indexOf('forgetOldFeedAddress(podcastId, podcast.feedUrl);') > adopt.indexOf('patchPodcastFeedUrl'));
+  });
+});
+
+describe('Hidden show storage', () => {
+  it('mapPodcastRow reads not_subscribed', () => {
+    const { mapPodcastRow } = loadRuntimeTsModule('src/engine/storage/database.ts', {
+      'expo-sqlite': {}, 'suffix:modules/pine-system-volume': {},
+    }) as { mapPodcastRow: (row: { not_subscribed?: number }) => Podcast };
+    assert.equal(mapPodcastRow({ not_subscribed: 1 }).notSubscribed, true);
+    assert.equal(mapPodcastRow({ not_subscribed: 0 }).notSubscribed, undefined);
+    assert.equal(mapPodcastRow({}).notSubscribed, undefined);
+  });
+
+  it('promotes once and a stale upsert cannot hide the show again', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      const hidden = makePodcast({ notSubscribed: true });
+      await db.upsertPodcast(hidden);
+      assert.equal((await db.loadAll()).podcasts[0].notSubscribed, true);
+      await db.patchPodcastSubscribed(hidden.id, T0 + 1);
+      await db.upsertPodcast(hidden);
+      const [show] = (await db.loadAll()).podcasts;
+      assert.equal(show.notSubscribed, undefined);
+      assert.equal(show.subscribedAt, T0 + 1);
+    } finally { sqlite.close(); }
   });
 });
