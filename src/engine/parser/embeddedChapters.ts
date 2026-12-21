@@ -1,4 +1,4 @@
-import type { Chapter, ChapterSource, Episode } from '../../models/types';
+import type { Chapter, ChapterSource, Episode, FileChapterSource } from '../../models/types';
 import { isEmbeddedChapter, sameChapterSource } from './chapterSource';
 import type { Id3Chapter, Id3Tag } from './id3Chapters';
 
@@ -25,7 +25,7 @@ type Dependencies = {
 };
 type Job =
   | { kind: 'json'; url: string; key: string }
-  | { kind: 'file'; source: ChapterSource; key: string };
+  | { kind: 'file'; source: FileChapterSource; key: string };
 /** `done`: read in this pass. `picturesMissing`: checked once a pass, before a read restores them. */
 type Pass = { tried: Set<string>; done: Set<string>; picturesMissing?: boolean };
 /** `final`: the source answered, so it is not read again this session. */
@@ -34,7 +34,7 @@ type Outcome = { chapters?: Chapter[]; source?: ChapterSource; final: boolean };
 const LOCAL_URI = /^(?:file:\/\/|content:\/\/|\/)/i;
 
 /** The download or imported file the listener hears now, or would hear next. */
-function currentFile(ep: ChapterEpisode, deps: Dependencies): ChapterSource | undefined {
+function currentFile(ep: ChapterEpisode, deps: Dependencies): FileChapterSource | undefined {
   if (ep.mediaType !== 'audio' || deps.audio(ep.id) === 'other') return;
   const uri = ep.downloadStatus === 'downloaded' && ep.localFileUri ? ep.localFileUri : ep.mediaUrl;
   const sizeBytes = LOCAL_URI.test(uri) ? deps.fileSize(uri) : undefined;
@@ -84,7 +84,7 @@ async function apply(deps: Dependencies, id: string, job: Job, outcome: Outcome)
   const chapters = outcome.chapters;
   if (!live || !chapters) return;
   if (job.kind === 'json') {
-    if (chapters.length) await deps.save(id, chapters, undefined, live.chapters);
+    if (chapters.length) await deps.save(id, chapters, { kind: 'json' }, live.chapters);
   } else if (chapters.length || live.chapters.length) {
     // The list must match the file, also when the file has no chapters.
     await deps.save(id, chapters, chapters.length ? outcome.source : undefined, live.chapters);

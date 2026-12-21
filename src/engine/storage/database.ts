@@ -28,6 +28,7 @@ import {
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { parseChapterSource } from '../parser/chapterSource';
+import { keepLegacyChapters } from '../parser/refreshedEpisode';
 import { parseStoredArchiveProgress, StoredArchiveProgress } from '../notes/archiveProgress';
 import type { DirectoryShowIdentity } from '../discovery/showIdentity';
 import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
@@ -52,7 +53,7 @@ import { generateUid, normalizeFeedUrl } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
 /**
- * An empty feed list keeps the saved chapters and their source. A write that replaces them
+ * Outside feed refresh, an empty list keeps the saved chapters. A write that replaces them
  * says nothing of where the new ones came from, so the old source goes with them.
  */
 const KEEP_CHAPTERS = `chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
@@ -485,6 +486,7 @@ interface RefreshedEpisodeSnapshotRow extends DownloadStateRow {
   explicit: number;
   chapters_url: string | null;
   chapters_json: string;
+  chapters_source_json: string | null;
   transcript_url: string | null;
   transcript_type: string | null;
   value_json: string | null;
@@ -494,7 +496,7 @@ const REFRESHED_EPISODE_COMPARE_COLUMNS =
   `id, title, description, description_html, pub_date, duration_ms, media_url, media_type,
    mime_type, file_size_bytes, alternate_media_url, alternate_media_type, alternate_mime_type,
    content_links_json, artwork_url, link, season, episode_number, episode_type, explicit,
-   chapters_url, chapters_json, transcript_url, transcript_type, value_json, ${DOWNLOAD_STATE_COLUMNS}`;
+   chapters_url, chapters_json, chapters_source_json, transcript_url, transcript_type, value_json, ${DOWNLOAD_STATE_COLUMNS}`;
 
 /**
  * Returns true if any feed-owned column on `existing` would change under
@@ -504,7 +506,8 @@ export function hasRefreshedEpisodeMetadataChanged(
   existing: RefreshedEpisodeSnapshotRow,
   ep: Episode,
   chaptersJson: string,
-  valueJson: string | null
+  valueJson: string | null,
+  sourceJson: string | null
 ): boolean {
   const sameSource = existing.media_url === ep.mediaUrl && existing.media_type === ep.mediaType;
   if (!sameSource) return true;
@@ -519,7 +522,6 @@ export function hasRefreshedEpisodeMetadataChanged(
     ep.contentLinks && ep.contentLinks.length > 0 ? JSON.stringify(ep.contentLinks) : null;
   const nextArtwork =
     ep.artworkUrl && ep.artworkUrl.length > 0 ? ep.artworkUrl : existing.artwork_url;
-  const nextChaptersJson = chaptersJson !== '[]' ? chaptersJson : existing.chapters_json;
 
   return (
     existing.title !== ep.title ||
@@ -540,7 +542,8 @@ export function hasRefreshedEpisodeMetadataChanged(
     existing.episode_type !== (ep.episodeType ?? null) ||
     existing.explicit !== (ep.explicit ? 1 : 0) ||
     existing.chapters_url !== (ep.chaptersUrl ?? null) ||
-    existing.chapters_json !== nextChaptersJson ||
+    existing.chapters_json !== chaptersJson ||
+    (existing.chapters_source_json ?? null) !== sourceJson ||
     existing.transcript_url !== (ep.transcriptUrl ?? null) ||
     existing.transcript_type !== (ep.transcriptType ?? null) ||
     existing.value_json !== valueJson
@@ -1244,8 +1247,8 @@ export const PineDatabase = {
           is_played, played_at, is_starred, download_status, download_progress,
           downloaded_automatically, local_file_uri, downloaded_at, download_error,
           chapters_url, chapters_json, transcript_url, transcript_type, value_json,
-          bookmarks_json, is_archived, updated_at, added_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          bookmarks_json, is_archived, updated_at, added_at, chapters_source_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           description = excluded.description,
@@ -1326,6 +1329,7 @@ export const PineDatabase = {
           ep.isArchived ? 1 : 0,
           ep.updatedAt ?? 0,
           ep.addedAt,
+          ep.chaptersSource ? JSON.stringify(ep.chaptersSource) : null,
         ]
       );
     });
@@ -1366,19 +1370,35 @@ export const PineDatabase = {
       const toWrite: {
         ep: Episode;
         chaptersJson: string;
+        sourceJson: string | null;
         valueJson: string | null;
         keptDownload: DownloadStateRow | null;
       }[] = [];
       for (const ep of episodes) {
-        const chaptersJson = JSON.stringify(ep.chapters);
-        const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
+        // Reads and writes run on the same serialized queue. Compare exactly what we
+        // will write, even when the only change is removal of the last inline chapter.
         const existing = existingById.get(ep.id);
-        if (existing && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson)) {
+        let chaptersJson = JSON.stringify(ep.chapters);
+        let sourceJson: string | null = null;
+        if (existing && !ep.chapters.length && existing.chapters_json !== '[]') {
+          // Reuse the stored bytes. Only untagged legacy lists need decoding.
+          const source = parseChapterSource(existing.chapters_source_json);
+          if (source || keepLegacyChapters(
+            safeJsonParse<Chapter[]>(existing.chapters_json, [])?.[0]?.id,
+            existing.chapters_url ?? undefined, ep.chaptersUrl
+          )) {
+            chaptersJson = existing.chapters_json;
+            sourceJson = source ? existing.chapters_source_json : null;
+          }
+        }
+        const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
+        if (existing && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson, sourceJson)) {
           continue;
         }
         toWrite.push({
           ep,
           chaptersJson,
+          sourceJson,
           valueJson,
           keptDownload: keepIds?.has(ep.id) ? (existing ?? null) : null,
         });
@@ -1391,7 +1411,7 @@ export const PineDatabase = {
 
       await db.withExclusiveTransactionAsync(async (txn) => {
         if (firstStoreOf) await txn.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
-        for (const { ep, chaptersJson, valueJson, keptDownload } of toWrite) {
+        for (const { ep, chaptersJson, sourceJson, valueJson, keptDownload } of toWrite) {
           await txn.runAsync(
             `INSERT INTO episodes (
               id, podcast_id, guid, title, description, description_html, pub_date,
@@ -1401,8 +1421,8 @@ export const PineDatabase = {
               is_played, played_at, is_starred, download_status, download_progress,
               downloaded_automatically, local_file_uri, downloaded_at, download_error,
               chapters_url, chapters_json, transcript_url, transcript_type, value_json,
-              bookmarks_json, is_archived, updated_at, added_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              bookmarks_json, is_archived, updated_at, added_at, chapters_source_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
               description = excluded.description,
@@ -1434,7 +1454,8 @@ export const PineDatabase = {
               downloaded_at = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_at ELSE NULL END,
               download_error = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_error ELSE NULL END,
               chapters_url = excluded.chapters_url,
-              ${KEEP_CHAPTERS}
+              chapters_json = excluded.chapters_json,
+              chapters_source_json = excluded.chapters_source_json,
               transcript_url = excluded.transcript_url,
               transcript_type = excluded.transcript_type,
               value_json = excluded.value_json`,
@@ -1482,6 +1503,7 @@ export const PineDatabase = {
               ep.isArchived ? 1 : 0,
               ep.updatedAt ?? 0,
               ep.addedAt,
+              sourceJson,
             ]
           );
           if (keptDownload) {
@@ -1529,8 +1551,8 @@ export const PineDatabase = {
               is_played, played_at, is_starred, download_status, download_progress,
               downloaded_automatically, local_file_uri, downloaded_at, download_error,
               chapters_url, chapters_json, transcript_url, transcript_type, value_json,
-              bookmarks_json, is_archived, updated_at, added_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              bookmarks_json, is_archived, updated_at, added_at, chapters_source_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
               description = excluded.description,
@@ -1613,6 +1635,7 @@ export const PineDatabase = {
               ep.isArchived ? 1 : 0,
               ep.updatedAt ?? 0,
               ep.addedAt,
+              ep.chaptersSource ? JSON.stringify(ep.chaptersSource) : null,
             ]
           );
         }

@@ -3156,6 +3156,35 @@ describe('embedded chapters in the playback store', () => {
     assert.deepEqual(f.saved, []);
   });
 
+  it('a feed refresh clears dropped inline chapters only for listed episodes and keeps a late JSON read', async () => {
+    const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
+    const store = app.usePineStore as StoreLike;
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    const old = [{ id: 'note_0_0', title: 'Old', startMs: 0 }];
+    const fresh = [{ id: 'p20_0_0', title: 'New', startMs: 0 }];
+    store.setState({ podcasts: [podcast], episodes: [
+      episodeFixture('listed', { chapters: old }), episodeFixture('gone', { chapters: old }), episodeFixture('json'),
+    ] });
+    parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [
+      episodeFixture('listed'), episodeFixture('json'),
+    ] } });
+    Object.assign(storage.PineDatabase as object, {
+      upsertPodcast: async () => {},
+      upsertRefreshedEpisodesBatch: async () => {
+        const episodes = store.getState().episodes as Episode[];
+        store.setState({ episodes: episodes.map(e => e.id === 'json'
+          ? { ...e, chapters: fresh, chaptersSource: { kind: 'json' } } : e) });
+      },
+    });
+    await (store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+    const episode = (id: string) => (store.getState().episodes as Episode[]).find(e => e.id === id)!;
+    assert.deepEqual(episode('listed').chapters, []);
+    assert.deepEqual(episode('gone').chapters, old);
+    assert.deepEqual(episode('json').chapters, fresh);
+    assert.deepEqual(episode('json').chaptersSource, { kind: 'json' });
+  });
+
   it('a feed refresh keeps chapters read while it ran for an episode the feed no longer lists', async () => {
     const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
     const store = app.usePineStore as StoreLike;

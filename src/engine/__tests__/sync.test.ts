@@ -3278,6 +3278,79 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
     }
   });
 
+  for (const id of ['psc_0_0', 'note_0_0', 'p20_0_0']) {
+    it('clears dropped publisher chapters in SQLite and memory for ' + id, async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const db = openPineDatabase(sqlite);
+        await db.upsertPodcast(makePodcast());
+        const saved = makeEpisode({ chapters: [{ id, title: 'Old', startMs: 0 }] });
+        const fresh = makeEpisode();
+        await db.upsertEpisode(saved);
+        await db.upsertRefreshedEpisodesBatch([fresh]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+        assert.deepEqual(refreshedFeedFields(saved, fresh).chapters, []);
+        await db.upsertRefreshedEpisodesBatch([saved]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, saved.chapters);
+      } finally { sqlite.close(); }
+    });
+  }
+
+  it('keeps untagged JSON chapters only while the feed advertises the same URL', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const saved = makeEpisode({
+        chaptersUrl: 'https://example.org/chapters.json',
+        chapters: [{ id: 'p20_1_0', title: 'Legacy', startMs: 0 }],
+      });
+      await db.upsertEpisode(saved);
+      for (const chaptersUrl of [saved.chaptersUrl, 'https://example.org/replacement.json']) {
+        const fresh = makeEpisode({ chaptersUrl });
+        const expected = chaptersUrl === saved.chaptersUrl ? saved.chapters : [];
+        await db.upsertRefreshedEpisodesBatch([fresh]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, expected);
+        assert.deepEqual(refreshedFeedFields(saved, fresh).chapters, expected);
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('retains fetched JSON chapters through a refresh and gives a new inline list ownership', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode();
+      const chapters = [{ id: 'p20_0_0', title: 'External', startMs: 0 }];
+      const source = { kind: 'json' } as const;
+      await db.upsertEpisode(ep);
+      await db.updateEpisodeChapters(ep.id, chapters, source, []);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, title: 'New' }]);
+      const saved = (await db.loadAll()).episodes[0];
+      assert.deepEqual(saved.chapters, chapters);
+      assert.deepEqual(saved.chaptersSource, source);
+      assert.deepEqual(refreshedFeedFields(saved, ep).chapters, chapters);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, chapters: [{ ...chapters[0], id: 'psc_0_0' }] }]);
+      assert.equal((await db.loadAll()).episodes[0].chaptersSource, undefined);
+      await db.upsertRefreshedEpisodesBatch([ep]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+    } finally { sqlite.close(); }
+  });
+
+  it('keeps the chapter source on the first full insert and across an empty refresh', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode({ chapters: [{ id: 'id3:1', startMs: 0, title: 'Embedded' }],
+        chaptersSource: { kind: 'file', uri: 'file:///chapter.mp3', sizeBytes: 42 } });
+      await db.upsertEpisodesBatch([ep]);
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ title: 'Edited' })]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chaptersSource, ep.chaptersSource);
+    } finally { sqlite.close(); }
+  });
+
   it('keeps embedded chapters through empty single, batch and refresh writes and prefers feed chapters', async () => {
     const sqlite = new DatabaseSync(':memory:');
     const embedded = [{ id: 'id3:chp0', startMs: 0, title: 'Intro' }];

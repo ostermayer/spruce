@@ -150,7 +150,7 @@ import {
   shouldStopTransfersOnNetworkChange,
   TransferStopReason,
 } from '../engine/downloads/transferPolicy';
-import { refreshedFeedFields } from '../engine/parser/refreshedEpisode';
+import { refreshedChapters, refreshedFeedFields } from '../engine/parser/refreshedEpisode';
 import {
   appendQueueEditLog,
   applyQueueEdit,
@@ -6128,11 +6128,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const downloadResetIds = new Set<string>();
           /** Downloads kept although the enclosure URL changed (same media, or protected). */
           const downloadKeptIds = new Set<string>();
-          // Only chapters this feed response carries replace the live ones; an episode it omits
-          // keeps whatever was read meanwhile.
-          const feedChapterIds = new Set(
-            res.parsed.episodes.filter((e) => e.chapters.length > 0).map((e) => e.id)
-          );
+          // A missing episode says nothing about its chapters. A listed one may withdraw them.
+          const listedIds = new Set(res.parsed.episodes.map(e => e.id));
 
           for (const incoming of res.parsed.episodes) {
             const existing = latestById.get(incoming.id);
@@ -6155,8 +6152,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               const merged: Episode = {
                 ...incoming,
                 ...refreshedFeedFields(existing, incoming),
-                // An empty parse lets SQLite and the live merge each keep the latest read.
+                // Give SQLite the raw feed. It and the live merge consult their latest source.
                 chapters: incoming.chapters,
+                chaptersSource: undefined,
                 positionMs: existing.positionMs,
                 isPlayed: existing.isPlayed,
                 playedAt: existing.playedAt,
@@ -6304,8 +6302,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   : live.positionMs,
                 durationMs:
                   live.durationMs > 0 && !sourceChanged ? live.durationMs : ep.durationMs,
-                chapters: feedChapterIds.has(ep.id) ? ep.chapters : live.chapters,
-                chaptersSource: feedChapterIds.has(ep.id) ? undefined : live.chaptersSource,
+                ...(listedIds.has(ep.id) ? refreshedChapters(live, ep)
+                  : { chapters: live.chapters, chaptersSource: live.chaptersSource }),
                 isPlayed: live.isPlayed,
                 playedAt: live.playedAt,
                 isStarred: live.isStarred,

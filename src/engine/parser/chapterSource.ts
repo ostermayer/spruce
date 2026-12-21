@@ -19,7 +19,7 @@ const sameFileUri = (a: string, b: string) => mediaPathInContainer(a) === mediaP
 
 /** The same download or import. iOS can move the app container between launches. */
 export function sameChapterSource(a: ChapterSource | undefined, b: ChapterSource | undefined): boolean {
-  if (!a || !b) return false;
+  if (a?.kind !== 'file' || b?.kind !== 'file') return false;
   return sameFileUri(a.uri, b.uri) && a.sizeBytes === b.sizeBytes && a.downloadedAt === b.downloadedAt;
 }
 
@@ -34,7 +34,7 @@ export function chapterSkipRule(
   playing: PlayingFile | undefined
 ): ChapterSkipRule {
   if (!chapters.some(isEmbeddedChapter)) return 'auto';
-  if (source?.partial) return 'none';
+  if (source?.kind === 'file' && source.partial) return 'none';
   if (source?.kind !== 'file' || !playing) return 'buttons';
   if (!sameFileUri(source.uri, playing.uri) || source.downloadedAt !== playing.downloadedAt) return 'buttons';
   return source.sizeBytes === playing.sizeBytes() ? 'auto' : 'buttons';
@@ -61,6 +61,7 @@ export function parseChapterSource(json: string | null | undefined): ChapterSour
   if (!json) return;
   try {
     const value = JSON.parse(json) as Record<string, unknown>;
+    if (value?.kind === 'json') return { kind: 'json' };
     if (value?.kind !== 'file' || typeof value.uri !== 'string' || !isCount(value.sizeBytes)) return;
     const source: ChapterSource = { kind: 'file', uri: value.uri, sizeBytes: value.sizeBytes as number };
     if (isCount(value.downloadedAt)) source.downloadedAt = value.downloadedAt as number;

@@ -63,7 +63,7 @@ it('episode chapter loading — gives JSON the first chance, including when a sa
   await f.run();
   assert.deepEqual(f.calls, [feed]);
   assert.deepEqual(f.saved, [json]);
-  assert.equal(f.episode.chaptersSource, undefined);
+  assert.deepEqual(f.episode.chaptersSource, { kind: 'json' });
 });
 
 it('episode chapter loading — never reads an enclosure, only a download or an import', async () => {
@@ -175,7 +175,8 @@ it('episode chapter loading — a trigger during a pass gets one more pass after
   release();
   await reading;
   assert.deepEqual(f.episode.chapters, downloaded);
-  assert.equal(f.episode.chaptersSource?.downloadedAt, 2);
+  assert.equal(f.episode.chaptersSource?.kind, 'file');
+  assert.equal(f.episode.chaptersSource.downloadedAt, 2);
   // The second pass asked the empty chapters URL again, as every trigger does.
   assert.deepEqual(f.calls, [feed, local, local, feed]);
 });
