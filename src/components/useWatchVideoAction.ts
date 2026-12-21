@@ -225,6 +225,8 @@ export function useWatchVideoAction(params: {
   ]);
 
   const siblings = useMemo(() => {
+    // Re-read siblings when the show refreshes (new episodes or updated show notes).
+    void podcastRefreshedAt;
     if (!epIdForVideo || !epPodcastId) return EMPTY_SIBLINGS;
     if (extractVideoLinksFromShowNotes(epDescriptionHtml, epDescription).length === 0) {
       return EMPTY_SIBLINGS;

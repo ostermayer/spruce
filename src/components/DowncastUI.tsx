@@ -18,7 +18,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
 import { PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
 import { switchColors } from '../theme/switchColors';
-import { Episode, EpisodeListSize, PlayStatus, Podcast } from '../models/types';
+import { Episode, EpisodeListSize, PlayStatus } from '../models/types';
 import {
   alreadyMarkedNotice,
   ConfirmationCopy,

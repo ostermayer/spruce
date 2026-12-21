@@ -1832,7 +1832,6 @@ export default function PlayerScreen() {
   // Subscribe ONLY to non-tick playback primitives so 2-7 Hz positionMs/smartSpeedTrimming
   // updates never re-render PlayerScreen, ShowNotesView, VideoPodcastStage, or modals.
   const {
-    currentEpisodeId,
     queueEpisodeIds,
     activePlaylistId,
     activeMediaType,
@@ -1846,7 +1845,6 @@ export default function PlayerScreen() {
     playbackError,
   } = usePineStore(
     useShallow((s) => ({
-      currentEpisodeId: s.playback.currentEpisodeId,
       queueEpisodeIds: s.playback.queueEpisodeIds,
       activePlaylistId: s.playback.activePlaylistId,
       activeMediaType: s.playback.activeMediaType,

@@ -396,7 +396,9 @@ export default function PodcastsTabScreen() {
   }, [podcasts, episodes]);
 
   const allCountsRef = useRef(allCountsByPodcastId);
-  allCountsRef.current = allCountsByPodcastId;
+  useEffect(() => {
+    allCountsRef.current = allCountsByPodcastId;
+  }, [allCountsByPodcastId]);
 
   const sections = useMemo(() => {
     const toListItem = (p: Podcast): PodcastListItem =>

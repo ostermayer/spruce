@@ -113,14 +113,16 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
   onAction,
   children,
 }: SwipeableRowInnerProps) {
-  const baseOffsetX = useRef(new Animated.Value(0)).current;
-  const dragX = useRef(new Animated.Value(0)).current;
+  const [baseOffsetX] = useState(() => new Animated.Value(0));
+  const [dragX] = useState(() => new Animated.Value(0));
   const baseOffsetRef = useRef(0);
   const didDeactivateRef = useRef(false);
   const [isOpen, setIsOpen] = useState(false);
 
   const onActionRef = useRef(onAction);
-  onActionRef.current = onAction;
+  useEffect(() => {
+    onActionRef.current = onAction;
+  }, [onAction]);
 
   // The window resizes (iPhone Duo, iPad), so the limits follow the row's measured width.
   // Until the first layout the window width stands in: list rows span it, so on a phone the
@@ -160,9 +162,11 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
     [baseOffsetX]
   );
 
+  const closeRowRef = useRef<((velocityX?: number) => void) | null>(null);
+
   const closeRow = useCallback(
     (velocityX = 0) => {
-      if (activeCloseRowFn === closeRow) {
+      if (activeCloseRowFn === closeRowRef.current) {
         activeCloseRowFn = null;
       }
       baseOffsetRef.current = 0;
@@ -172,6 +176,10 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
     },
     [dragX, springTo]
   );
+
+  useEffect(() => {
+    closeRowRef.current = closeRow;
+  }, [closeRow]);
 
   const openRow = useCallback(
     (velocityX = 0) => {
