@@ -192,6 +192,10 @@ export class SuperSearchClient {
 
     const key = cacheKey(query);
     let entry = this.inFlight.get(key);
+    if (entry && entry.controller.signal.aborted) {
+      this.inFlight.delete(key);
+      entry = undefined;
+    }
     if (!entry) {
       const controller = new AbortController();
       const created = {
@@ -203,6 +207,7 @@ export class SuperSearchClient {
         .fetchTerms(query, controller.signal)
         .catch(() => FAILED)
         .then((outcome) => {
+          if (controller.signal.aborted) return null;
           if (outcome.kind === 'unavailable') this.pausedUntilMs = this.now() + outcome.retryAfterMs;
           if (outcome.kind !== 'terms') return null;
           this.remember(query, outcome.terms);
@@ -227,6 +232,9 @@ export class SuperSearchClient {
         signal.removeEventListener('abort', onAbort);
         activeEntry.waiters -= 1;
         if (abortIfEmpty && activeEntry.waiters <= 0) {
+          if (this.inFlight.get(key) === activeEntry) {
+            this.inFlight.delete(key);
+          }
           activeEntry.controller.abort();
         }
       };

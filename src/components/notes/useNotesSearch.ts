@@ -6,7 +6,6 @@ import {
   hasUsableCredits,
   HybridSearchResult,
   NoteSearchHit,
-  searchNotesLocally,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { HybridSearchScheduler } from '../../engine/notes/hybridSearchScheduler';
@@ -17,7 +16,7 @@ import {
 } from '../../engine/notes/personalNotes';
 import { appendRelated } from '../../engine/search/localSearch';
 import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
-import { superSearchNoteHits } from '../../engine/search/superSearchNotes';
+import { selectLocalNoteHits, superSearchNoteHits } from '../../engine/search/superSearchNotes';
 import { useSuperSearchTerms } from '../useSuperSearch';
 
 /** Merges local `My Notes` matches alongside Spruce/AI hits without duplicating episode keys. */
@@ -93,14 +92,14 @@ export function useNotesSearch(notes: EpisodeNote[]) {
     });
   }, [personalNotes, notesByKey, query]);
 
-  const spruceLocalHits = useMemo<NoteSearchHit[]>(() => {
-    const trimmed = query.trim();
-    if (!trimmed) return [];
-    return searchNotesLocally(readyNotes, trimmed, {
-      limit: 30,
-      bookmarksByEpisodeKey: bookmarksMap,
-    });
-  }, [readyNotes, query, bookmarksMap]);
+  const { displayHits: spruceLocalHits, totalDirectMatches: directSpruceMatchCount } = useMemo(
+    () =>
+      selectLocalNoteHits(readyNotes, query, {
+        limit: 30,
+        bookmarksByEpisodeKey: bookmarksMap,
+      }),
+    [readyNotes, query, bookmarksMap]
+  );
 
   const instantLocalHits = useMemo<NoteSearchHit[]>(
     () => mergePersonalSearchHits(spruceLocalHits, personalLocalHits, 30),
@@ -110,7 +109,7 @@ export function useNotesSearch(notes: EpisodeNote[]) {
   const superSearchTerms = useSuperSearchTerms(
     query,
     !(preferences.aiSearchEnabled && hasCredits) &&
-      canSuperSearchAddMatches(readyNotes.length, spruceLocalHits.length)
+      canSuperSearchAddMatches(readyNotes.length, directSpruceMatchCount)
   );
   const superSearchHits = useMemo(
     () =>

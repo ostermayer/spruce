@@ -51,6 +51,9 @@ export const VIDEO_SHOW_MISS_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
 export const MAX_CACHED_SHOW_MISS_ENTRIES = 500;
 const MAX_SERVER_ITEMS = 80;
 const MAX_CHAPTER_TITLE_CHARS = 160;
+/** Server-enforced input length ceilings for `/video/align` (Astra F14). */
+export const MAX_ALIGN_GUID_CHARS = 1024;
+export const MAX_ALIGN_FEED_URL_CHARS = 2048;
 const EPISODE_KEY_RE = /^[a-f0-9]{64}$/;
 // The server refuses a feed or guid it cannot read as the episode's: no point retrying.
 const BAD_REQUEST_STATUS = 400;
@@ -79,6 +82,8 @@ export interface VideoAlignmentResult {
   transientFailure?: boolean;
   /** The proposed video is the show's, not the episode's: the feed's other items link it too. */
   shared?: boolean;
+  /** The request itself was rejected (invalid params or HTTP 400): never counts as a show discovery miss. */
+  rejected?: boolean;
 }
 
 export interface CachedVideoAlignmentEntry {
@@ -247,6 +252,7 @@ function readAlignmentAnswer(body: Record<string, unknown>, proposedVideoId?: st
 
 function isValidAlignRequest(request: VideoAlignRequest): boolean {
   if (!EPISODE_KEY_RE.test(request.episodeKey) || !request.feedUrl || !request.guid) return false;
+  if (request.guid.length > MAX_ALIGN_GUID_CHARS || request.feedUrl.length > MAX_ALIGN_FEED_URL_CHARS) return false;
   return request.videoId === undefined || isValidYoutubeVideoId(request.videoId);
 }
 
@@ -255,7 +261,7 @@ export async function fetchVideoAlignment(
   params: VideoAlignRequest & { apiBaseUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number }
 ): Promise<VideoAlignmentResult> {
   const { episodeKey, feedUrl, guid, videoId, discoverOnly } = params;
-  if (!isValidAlignRequest(params)) return NO_ALIGNMENT;
+  if (!isValidAlignRequest(params)) return { ...NO_ALIGNMENT, rejected: true };
   const doFetch = params.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? VIDEO_ALIGN_TIMEOUT_MS);
@@ -272,7 +278,7 @@ export async function fetchVideoAlignment(
       }),
       signal: controller.signal,
     });
-    if (res.status === BAD_REQUEST_STATUS) return NO_ALIGNMENT;
+    if (res.status === BAD_REQUEST_STATUS) return { ...NO_ALIGNMENT, rejected: true };
     if (!res.ok) return { ...NO_ALIGNMENT, transientFailure: true };
     return readAlignmentAnswer((await res.json()) as Record<string, unknown>, videoId);
   } catch {

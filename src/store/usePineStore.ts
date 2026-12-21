@@ -72,7 +72,7 @@ import {
   requireArchiveLink,
 } from '../engine/notes/archiveLink';
 import { walletEpoch } from '../engine/notes/walletEpoch';
-import { restoredCopyArchiveKey } from '../engine/notes/archiveIdentity';
+import { captureEpisodeKey, restoredCopyArchiveKey } from '../engine/notes/archiveIdentity';
 import {
   adTimesEpisodeFor,
   buildCaptureInputFromStoreEpisode,
@@ -8708,6 +8708,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Every load, also one committed paused: a downloaded file's own chapters may be new.
       loadChapters(episodeId).catch(() => {});
       adTimesAskedOnPlayEpisodeId = null;
+      if (notesNotifiedEpisodeIds.has(episodeId)) {
+        const epKey = captureEpisodeKey(buildCaptureInputFromStoreEpisode(episode, podcast));
+        if (usePineNotesStore.getState().hasDeferredAutoCapture(epKey)) {
+          notesNotifiedEpisodeIds.delete(episodeId);
+        }
+      }
       if (startPaused) return;
 
       if (options?.warmVideoLookup === true && !options?.automatic) {

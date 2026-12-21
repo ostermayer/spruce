@@ -34,6 +34,7 @@ import {
   DEFAULT_NOTES_API_URL,
   DEFAULT_NOTES_PREFERENCES,
   DEFAULT_NOTES_PRICING,
+  DEFERRED_AUTO_CAPTURES_KV_KEY,
   EMPTY_NOTES_WALLET,
   EpisodeNote,
   estimateBackfillApi,
@@ -50,14 +51,17 @@ import {
   isPodcastExcludedFromNotes,
   isPrivateEpisodeForNotes,
   isSameFeedSubscription,
+  isTransientAutoCaptureError,
   isValidAudioHash,
   isValidCreditKey,
   isValidEpisodeKey,
   lookupAdTimestampsApi,
   lookupEpisodeNoteApi,
   matchesTermInText,
+  MAX_DEFERRED_AUTO_CAPTURES,
   MICROS_PER_USD,
   normalizeAdSegments,
+  normalizeDeferredAutoCaptures,
   normalizeExcludedFeedUrls,
   normalizeServerNotePayload,
   NotesApiError,
@@ -3957,10 +3961,15 @@ interface NotesRuntimeHarness {
   appState: { currentState: string };
   /** The player store stub: network state, and how often archive progress was cleared. */
   pineStoreState: {
+    initialized?: boolean;
     networkBlockKind: 'none' | 'offline' | 'wifi_only';
     archiveProgressClears: number;
-    /** The library's episodes as the player store holds them (DAI alignment reads downloads). */
-    episodes?: { id: string; downloadStatus: string; localFileUri?: string; downloadedAt?: number }[];
+    /** The library's episodes as the player store holds them (DAI alignment / deferred capture read live state). */
+    episodes?: Record<string, unknown>[];
+    /** The library's podcasts as the player store holds them. */
+    podcasts?: Record<string, unknown>[];
+    /** Fires subscribed `usePineStore` listeners (e.g. `watchNetworkRecovery`) with a previous snapshot. */
+    emitChange?: (prev: Record<string, unknown>) => void;
     /** The native DAI decoder: absent unless a test sets one. */
     fingerprintWindow?: (fileUri: string, startSec: number, durationSec: number, phases: number, deadlineMs: number) => Promise<unknown>;
     /** Calls to the native module's cancel and release; `hashFails`: the next hashes fail. */
@@ -3974,6 +3983,7 @@ interface NotesRuntimeHarness {
       loadPendingTopups: () => Promise<unknown[]>;
       loadTopups: () => Promise<{ id: string; amountMicros: number }[]>;
       loadStoredPreferences: () => Promise<unknown>;
+      savePreferences: (prefs: unknown) => Promise<void>;
       hasPendingTopupsHint: () => boolean | null;
       upsertPendingTopup: (rec: Record<string, unknown>) => Promise<void>;
       removePendingTopup: (invoiceId: string) => Promise<void>;
@@ -4092,9 +4102,28 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
   const sqliteDb = new DatabaseSync(':memory:');
   const execStatements: string[] = [];
   const appState = { currentState: 'active' };
+  const pineStoreListeners = new Set<(next: Record<string, unknown>, prev: Record<string, unknown>) => void>();
+  const getPineStoreSnapshot = () => ({
+    initialized: pineStoreState.initialized ?? true,
+    episodes: pineStoreState.episodes ?? [],
+    podcasts: pineStoreState.podcasts ?? [],
+    playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
+    networkBlockKind: pineStoreState.networkBlockKind,
+    clearArchiveProgress: async () => {
+      pineStoreState.archiveProgressClears += 1;
+    },
+    setArchiveProgressWallet: () => {},
+    archiveListChanged: () => {},
+  });
   const pineStoreState: NotesRuntimeHarness['pineStoreState'] = {
+    initialized: true,
     networkBlockKind: 'none',
     archiveProgressClears: 0,
+    emitChange: (prev) => {
+      const next = getPineStoreSnapshot();
+      const prevSnapshot = { ...next, ...prev };
+      for (const listener of pineStoreListeners) listener(next, prevSnapshot);
+    },
   };
   let beforeMoveHook: ((srcPath: string, destPath: string) => void) | null = null;
   let beforeWriteHook: ((filePath: string) => void) | null = null;
@@ -4322,18 +4351,13 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       if (spec.endsWith('store/usePineStore')) {
         return {
           usePineStore: {
-            getState: () => ({
-              episodes: pineStoreState.episodes ?? [],
-              podcasts: [],
-              playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
-              networkBlockKind: pineStoreState.networkBlockKind,
-              clearArchiveProgress: async () => {
-                pineStoreState.archiveProgressClears += 1;
-              },
-              setArchiveProgressWallet: () => {},
-              archiveListChanged: () => {},
-            }),
-            subscribe: () => () => {},
+            getState: getPineStoreSnapshot,
+            subscribe: (listener: (next: Record<string, unknown>, prev: Record<string, unknown>) => void) => {
+              pineStoreListeners.add(listener);
+              return () => {
+                pineStoreListeners.delete(listener);
+              };
+            },
           },
           nextEpisodeIdToPlay: () => null,
         };
@@ -8094,6 +8118,546 @@ describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
       const saved = (store.getState() as unknown as { notesByKey: Record<string, EpisodeNote> }).notesByKey[ep2Key];
       assert.equal(saved?.status, 'pending_backfill', 'manual caller joining auto capture still gets pending_backfill on 402');
     } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A1 Astra F5 + DeepSeek F1: offline or transient 5xx/429 error during automatic capture does NOT save failed and resumes once back online (even across restart)', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let offline = true;
+    let lookupCalls = 0;
+    let queueCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupCalls += 1;
+        if (offline) throw new TypeError('Network request failed');
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-online-${queueCalls}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const pod = {
+      id: 'pod-plane',
+      title: 'Plane Show',
+      feedUrl: 'https://feeds.example.com/plane.xml',
+      isImportedMedia: false,
+      settings: {},
+    };
+    const epRecord = {
+      id: 'ep-plane-1',
+      podcastId: pod.id,
+      title: 'Offline Flight Ep',
+      guid: 'guid-plane-1',
+      mediaUrl: 'https://cdn.example.com/plane-1.mp3',
+      durationMs: 1800_000,
+      downloadStatus: 'downloaded',
+      isArchived: false,
+    };
+    const captureInput = {
+      episodeId: epRecord.id,
+      podcastId: pod.id,
+      podcastTitle: pod.title,
+      episodeTitle: epRecord.title,
+      feedUrl: pod.feedUrl,
+      episodeGuid: epRecord.guid,
+      mediaUrl: epRecord.mediaUrl,
+      durationSec: 1800,
+      listenedAt: FIXED_NOW_MS,
+    };
+    const epKey = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: epRecord.guid });
+
+    try {
+      h.pineStoreState.podcasts = [pod];
+      h.pineStoreState.episodes = [epRecord];
+      h.pineStoreState.networkBlockKind = 'offline';
+      await h.notesStorage.NotesStorage.saveWalletState(fundedWallet);
+      await h.notesStorage.NotesStorage.savePreferences(autoPrefs);
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().initializeNotes();
+
+      const api = store.getState() as unknown as {
+        onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+        pauseJobPolling: () => void;
+      };
+
+      // 1. Listen while offline (NETWORK failure): must NOT save a `failed` note!
+      const offlineRes = await api.onEpisodeListened(captureInput);
+      assert.equal(offlineRes, null, 'offline auto capture does not create a failed note');
+      assert.equal(store.getState().notesByKey[epKey], undefined, 'no failed note stored after offline play');
+      assert.equal(await h.notesStorage.NotesStorage.getNoteById(epKey), null, 'no failed note persisted to SQLite');
+
+      // 2. Also verify transient 503/500/429 during online automatic capture does NOT write `failed`.
+      offline = false;
+      h.pineStoreState.networkBlockKind = 'none';
+      for (const status of [503, 500, 429]) {
+        const prevFetch = globalThis.fetch;
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({ error: 'TRANSIENT' }), {
+            status,
+            headers: { 'content-type': 'application/json' },
+          })) as typeof fetch;
+        try {
+          const transientEp = {
+            ...captureInput,
+            episodeId: `ep-transient-${status}`,
+            episodeGuid: `guid-transient-${status}`,
+            mediaUrl: `https://cdn.example.com/transient-${status}.mp3`,
+          };
+          const transientKey = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: transientEp.episodeGuid });
+          const res = await api.onEpisodeListened(transientEp);
+          assert.equal(res, null, `HTTP ${status} must not persist a failed note`);
+          assert.equal(store.getState().notesByKey[transientKey], undefined, `HTTP ${status} leaves no failed note`);
+        } finally {
+          globalThis.fetch = prevFetch;
+        }
+      }
+
+      // 3. Reconnect (`offline` -> `none`): watchNetworkRecovery resumes deferred offline capture automatically!
+      h.pineStoreState.networkBlockKind = 'none';
+      h.pineStoreState.emitChange?.({ networkBlockKind: 'offline' });
+      for (let i = 0; i < 60 && store.getState().notesByKey[epKey]?.status !== 'queued'; i += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(
+        store.getState().notesByKey[epKey]?.status,
+        'queued',
+        'reconnecting resumes deferred offline Automatic Notes capture'
+      );
+      assert.ok(lookupCalls >= 1 && queueCalls >= 1);
+    } finally {
+      (h.notesService.usePineNotesStore.getState() as unknown as { pauseJobPolling?: () => void }).pauseJobPolling?.();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A2 Astra F1: manual capture for a different subscription or wallet never joins/upgrades an in-flight auto capture and serializes separately', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releasePublicLookup: (() => void) | null = null;
+    const queuedBodies: Record<string, unknown>[] = [];
+    const lookupKeys: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupKeys.push(String(body.episodeKey ?? ''));
+        if (lookupKeys.length === 1) {
+          await new Promise<void>((resolve) => {
+            releasePublicLookup = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queuedBodies.push(body);
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-${queuedBodies.length}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+
+    const publicEp = {
+      episodeId: 'ep-f1-pub',
+      podcastId: 'pod-pub',
+      podcastTitle: 'Show',
+      episodeTitle: 'Episode 1',
+      feedUrl: 'https://feeds.example.com/feed',
+      episodeGuid: 'shared-guid-f1',
+      mediaUrl: 'https://cdn.example.com/public-preview.mp3',
+      durationSec: 1800,
+    };
+    const memberEp = {
+      episodeId: 'ep-f1-mem',
+      podcastId: 'pod-mem',
+      podcastTitle: 'Show (Members)',
+      episodeTitle: 'Episode 1',
+      feedUrl: 'https://feeds.example.com/feed?token=member',
+      episodeGuid: 'shared-guid-f1',
+      mediaUrl: 'https://cdn.example.com/member-full.mp3',
+      durationSec: 3600,
+    };
+
+    try {
+      // 1. Public automatic capture starts lookup.
+      const autoPublicP = api.captureEpisodeNow(publicEp, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releasePublicLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releasePublicLookup, 'public lookup started');
+
+      // 2. Listener turns off Automatic Notes and manually requests the subscriber edition (same local episodeKey).
+      store.setState({ preferences: { ...autoPrefs, autoCaptureListened: false } });
+      const manualMemberP = api.captureEpisodeNow(memberEp);
+
+      // 3. Release public lookup: autoPublicP MUST abort without queueing public audio!
+      releasePublicLookup!();
+      const [, memRes] = await Promise.all([autoPublicP, manualMemberP]);
+
+      assert.equal(queuedBodies.length, 1, 'only the subscriber edition should be queued');
+      assert.equal(
+        queuedBodies[0].mediaUrl,
+        memberEp.mediaUrl,
+        'manual subscriber capture must queue member audio, never public preview audio'
+      );
+      assert.ok(queuedBodies[0].sourceHash, 'queued under private v2 sourceHash identity');
+      assert.equal(queuedBodies[0].feedUrl, undefined, 'private feed URL must never be sent');
+      assert.equal(memRes.status, 'queued');
+      assert.equal(memRes.isPrivateFeed, true);
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A1 Astra F5 + DeepSeek F1: deferred offline capture persists privacy-safely across restart and honors live eligibility, exclusions, prefs, and wallet switches', async () => {
+    // Pure helper checks: transient error classification & 200-entry cap.
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('NETWORK', 'offline')), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('RATE_LIMITED', '429', { statusCode: 429 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '500', { statusCode: 500 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '503', { statusCode: 503 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '504', { statusCode: 504 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '408', { statusCode: 408 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('INVALID_INPUT', '400', { statusCode: 400 })), false);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('NOT_CONFIGURED', '503', { statusCode: 503 })), false);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '422', { statusCode: 422 })), false);
+    assert.equal(MAX_DEFERRED_AUTO_CAPTURES, 200);
+    const overCap = Array.from({ length: 205 }, (_, i) => ({
+      episodeKey: `${String(i).padStart(4, '0')}${'b'.repeat(60)}`,
+      listenedAt: 1000 + i,
+      deferredAt: 2000 + i,
+      walletTag: 'tag-1',
+    }));
+    const bounded = normalizeDeferredAutoCaptures(overCap);
+    assert.equal(bounded.length, 200, 'bounded to 200 newest deferred captures');
+    assert.equal(bounded.some((r) => r.deferredAt === 2000), false, 'oldest evicted');
+    assert.equal(bounded.some((r) => r.deferredAt === 2204), true, 'newest kept');
+
+    // Persistence across restart + privacy-safe KV storage (no URLs or raw credit keys).
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let queueCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-relaunch-${queueCalls}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/health')) {
+        return new Response(JSON.stringify({ balanceMicros: 500_000, balanceUsd: 0.5, ready: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const privateFeed = 'https://members.example.com/feed.xml?token=supersecret';
+    const pod = {
+      id: 'pod-priv-plane',
+      title: 'Members Plane Show',
+      feedUrl: privateFeed,
+      isImportedMedia: false,
+      settings: {},
+    };
+    const ep1 = {
+      id: 'ep-priv-1',
+      podcastId: pod.id,
+      title: 'Episode 1',
+      guid: 'guid-priv-1',
+      mediaUrl: 'https://cdn.example.com/priv-1.mp3?sig=secret',
+      durationMs: 1800_000,
+      downloadStatus: 'downloaded',
+      isArchived: false,
+    };
+    const ep2 = {
+      ...ep1,
+      id: 'ep-priv-2',
+      title: 'Episode 2',
+      guid: 'guid-priv-2',
+      mediaUrl: 'https://cdn.example.com/priv-2.mp3?sig=secret',
+    };
+    const ep1Key = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: ep1.guid });
+    const ep2Key = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: ep2.guid });
+
+    let api1Ref: { pauseJobPolling: () => void } | null = null;
+    let api2Ref: { pauseJobPolling: () => void } | null = null;
+    try {
+      h.pineStoreState.podcasts = [pod];
+      h.pineStoreState.episodes = [ep1, ep2];
+      h.pineStoreState.networkBlockKind = 'offline';
+      await h.notesStorage.NotesStorage.saveWalletState(fundedWallet);
+      await h.notesStorage.NotesStorage.savePreferences(autoPrefs);
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+
+      const api1 = h.notesService.usePineNotesStore.getState() as unknown as {
+        onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+        hasDeferredAutoCapture: (key: string) => boolean;
+        pauseJobPolling: () => void;
+      };
+      api1Ref = api1;
+      await api1.onEpisodeListened({
+        episodeId: ep1.id,
+        podcastId: pod.id,
+        podcastTitle: pod.title,
+        episodeTitle: ep1.title,
+        feedUrl: pod.feedUrl,
+        episodeGuid: ep1.guid,
+        mediaUrl: ep1.mediaUrl,
+        durationSec: 1800,
+        listenedAt: FIXED_NOW_MS,
+      });
+      await api1.onEpisodeListened({
+        episodeId: ep2.id,
+        podcastId: pod.id,
+        podcastTitle: pod.title,
+        episodeTitle: ep2.title,
+        feedUrl: pod.feedUrl,
+        episodeGuid: ep2.guid,
+        mediaUrl: ep2.mediaUrl,
+        durationSec: 1800,
+        listenedAt: FIXED_NOW_MS,
+      });
+      assert.equal(api1.hasDeferredAutoCapture(ep1Key), true);
+      assert.equal(queueCalls, 0);
+
+      // Privacy invariant: persisted KV stores NO feed URLs, media URLs, tokens, or raw credit key!
+      const rawKv = h.readKv(DEFERRED_AUTO_CAPTURES_KV_KEY) ?? '';
+      assert.ok(rawKv.includes(ep1Key));
+      assert.equal(rawKv.includes('supersecret'), false, 'never persist private feed URL/token');
+      assert.equal(rawKv.includes(SAMPLE_CREDIT_KEY), false, 'never persist raw credit key');
+
+      // Remove ep2 from library while still offline; relaunch online -> ep1 captures, ep2 dropped!
+      h.pineStoreState.episodes = [ep1];
+      h.pineStoreState.networkBlockKind = 'none';
+      const relaunched = h.relaunch();
+      await relaunched.notesService.usePineNotesStore.getState().initializeNotes();
+      for (
+        let i = 0;
+        i < 80 && relaunched.notesService.usePineNotesStore.getState().notesByKey[ep1Key]?.status !== 'queued';
+        i += 1
+      ) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(
+        relaunched.notesService.usePineNotesStore.getState().notesByKey[ep1Key]?.status,
+        'queued',
+        'deferred offline capture resumes cleanly after relaunching online'
+      );
+      assert.equal(
+        relaunched.notesService.usePineNotesStore.getState().notesByKey[ep2Key],
+        undefined,
+        'deleted library episode is pruned instead of captured'
+      );
+      assert.equal(queueCalls, 1);
+
+      // Disabling autoCaptureListened or switching credit key clears deferred captures (never bills another key).
+      h.pineStoreState.episodes = [ep2];
+      h.pineStoreState.networkBlockKind = 'offline';
+      const api2 = relaunched.notesService.usePineNotesStore.getState() as unknown as {
+        onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+        updatePreferences: (patch: Record<string, unknown>) => Promise<void>;
+        setPodcastExcluded: (feedUrl: string, excluded: boolean) => Promise<void>;
+        disconnectCreditKey: () => Promise<void>;
+        flushDeferredAutoCaptures: () => Promise<number>;
+        hasDeferredAutoCapture: (key: string) => boolean;
+        pauseJobPolling: () => void;
+      };
+      api2Ref = api2;
+      await api2.onEpisodeListened({
+        episodeId: ep2.id,
+        podcastId: pod.id,
+        podcastTitle: pod.title,
+        episodeTitle: ep2.title,
+        feedUrl: pod.feedUrl,
+        episodeGuid: ep2.guid,
+        mediaUrl: ep2.mediaUrl,
+        durationSec: 1800,
+      });
+      assert.equal(api2.hasDeferredAutoCapture(ep2Key), true);
+      await api2.updatePreferences({ autoCaptureListened: false });
+      assert.equal(api2.hasDeferredAutoCapture(ep2Key), false, 'disabling Automatic Notes prunes deferred entry');
+      h.pineStoreState.networkBlockKind = 'none';
+      assert.equal(await api2.flushDeferredAutoCaptures(), 0);
+      assert.equal(queueCalls, 1, 'disabling Automatic Notes clears deferred captures');
+
+      // Re-enable, defer offline again, then exclude podcast -> pruned before reconnect.
+      await api2.updatePreferences({ autoCaptureListened: true });
+      h.pineStoreState.networkBlockKind = 'offline';
+      await api2.onEpisodeListened({
+        episodeId: ep2.id,
+        podcastId: pod.id,
+        podcastTitle: pod.title,
+        episodeTitle: ep2.title,
+        feedUrl: pod.feedUrl,
+        episodeGuid: ep2.guid,
+        mediaUrl: ep2.mediaUrl,
+        durationSec: 1800,
+      });
+      assert.equal(api2.hasDeferredAutoCapture(ep2Key), true);
+      await api2.setPodcastExcluded(pod.feedUrl, true);
+      assert.equal(api2.hasDeferredAutoCapture(ep2Key), false, 'excluding show prunes deferred entry');
+      h.pineStoreState.networkBlockKind = 'none';
+      assert.equal(await api2.flushDeferredAutoCaptures(), 0);
+      assert.equal(queueCalls, 1);
+
+      // Unexclude, defer offline again, then disconnectCreditKey -> pruned and never billed.
+      await api2.setPodcastExcluded(pod.feedUrl, false);
+      h.pineStoreState.networkBlockKind = 'offline';
+      await api2.onEpisodeListened({
+        episodeId: ep2.id,
+        podcastId: pod.id,
+        podcastTitle: pod.title,
+        episodeTitle: ep2.title,
+        feedUrl: pod.feedUrl,
+        episodeGuid: ep2.guid,
+        mediaUrl: ep2.mediaUrl,
+        durationSec: 1800,
+      });
+      assert.equal(api2.hasDeferredAutoCapture(ep2Key), true);
+      await api2.disconnectCreditKey();
+      assert.equal(api2.hasDeferredAutoCapture(ep2Key), false, 'disconnectCreditKey clears deferred entries');
+      h.pineStoreState.networkBlockKind = 'none';
+      assert.equal(await api2.flushDeferredAutoCaptures(), 0);
+      assert.equal(queueCalls, 1);
+    } finally {
+      api1Ref?.pauseJobPolling();
+      api2Ref?.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A2 Astra F1: wallet switch and blocked callers never join or upgrade an in-flight capture', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const keyA = SAMPLE_CREDIT_KEY;
+    const keyB = `pine_${'f'.repeat(64)}`;
+    let releaseFirstLookup: (() => void) | null = null;
+    const queuedAuthKeys: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/wallet')) {
+        return new Response(JSON.stringify({ balanceMicros: 500_000, balanceUsd: 0.5 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/archive/list')) {
+        return new Response(JSON.stringify({ items: [], totalBytes: 0, estimatedMonthlyMicros: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        if (!releaseFirstLookup) {
+          await new Promise<void>((resolve) => {
+            releaseFirstLookup = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queuedAuthKeys.push(auth);
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-wallet-${queuedAuthKeys.length}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({
+      initialized: true,
+      wallet: { ...fundedWallet, creditKey: keyA },
+      preferences: { ...autoPrefs, skipPrivateFeeds: true },
+    });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      restoreCreditKey: (k: string) => Promise<NotesWalletState>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-wallet-f1',
+      podcastId: 'pod-w',
+      podcastTitle: 'Show',
+      episodeTitle: 'Wallet Switch Ep',
+      feedUrl: 'https://feeds.example.com/wallet-f1.xml',
+      episodeGuid: 'guid-wallet-f1',
+      mediaUrl: 'https://cdn.example.com/wallet-f1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      // Start auto capture under wallet A.
+      const autoA = api.captureEpisodeNow(ep, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releaseFirstLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseFirstLookup);
+
+      // A blocked private-feed caller on the same local key must fail immediately without upgrading autoA!
+      await assert.rejects(
+        () => api.captureEpisodeNow({ ...ep, feedUrl: `${ep.feedUrl}?token=priv` }),
+        (err: unknown) =>
+          typeof err === 'object' && err !== null && (err as { code?: string }).code === 'INVALID_INPUT'
+      );
+
+      // Switch to wallet B and manually request capture on the same episode.
+      await api.restoreCreditKey(keyB);
+      const manualB = api.captureEpisodeNow(ep);
+
+      // Release wallet A's lookup: autoA sees walletEpoch changed and aborts WITHOUT billing wallet A!
+      releaseFirstLookup!();
+      const [, resB] = await Promise.all([autoA, manualB]);
+      assert.equal(resB.status, 'queued');
+      assert.deepEqual(
+        queuedAuthKeys,
+        [`Bearer ${keyB}`],
+        'only wallet B is billed; wallet A auto capture aborts cleanly without joining'
+      );
+    } finally {
+      if (releaseFirstLookup) (releaseFirstLookup as () => void)();
       api.pauseJobPolling();
       globalThis.fetch = origFetch;
       h.cleanup();

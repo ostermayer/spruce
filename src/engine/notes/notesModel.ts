@@ -795,6 +795,88 @@ export function isRetryableNotesError(err: unknown): boolean {
   );
 }
 
+/**
+ * Whether an Automatic Notes capture failure is transient (offline/network/timeout, HTTP 429,
+ * HTTP 408, or HTTP 5xx except NOT_CONFIGURED) and should defer capture rather than persisting
+ * a terminal `failed` note (Astra F5, DeepSeek F1).
+ */
+export function isTransientAutoCaptureError(err: unknown): boolean {
+  if (isRetryableNotesError(err)) return true;
+  if (!(err instanceof NotesApiError)) return false;
+  if (err.code === 'NOT_CONFIGURED') return false;
+  if (err.statusCode === 408) return true;
+  if (err.code === 'SERVER_ERROR') {
+    return err.statusCode === undefined || err.statusCode >= 500;
+  }
+  return false;
+}
+
+export const DEFERRED_AUTO_CAPTURES_KV_KEY = 'pine_notes_deferred_auto_v1';
+export const MAX_DEFERRED_AUTO_CAPTURES = 200;
+
+/**
+ * Privacy-safe record of an eligible Automatic Notes capture deferred by offline state or a
+ * transient server/network failure (ADR-056 A1). Keeps NO feed URLs, media URLs, titles, or
+ * raw credit keys: reconnection resolves live episode/podcast details from the library and
+ * re-checks current wallet, preferences, and eligibility before capturing.
+ */
+export interface DeferredAutoCaptureRecord {
+  episodeKey: string;
+  episodeId?: string;
+  podcastId?: string;
+  listenedAt: number;
+  deferredAt: number;
+  /** SHA-256 tag of the credit key active when listened (`archiveWalletTag`). */
+  walletTag: string;
+}
+
+/** Validates, deduplicates by `episodeKey`, and bounds persisted deferred auto-capture records. */
+export function normalizeDeferredAutoCaptures(
+  raw: unknown,
+  maxEntries = MAX_DEFERRED_AUTO_CAPTURES
+): DeferredAutoCaptureRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const byKey = new Map<string, DeferredAutoCaptureRecord>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Record<string, unknown>;
+    const episodeKey = typeof o.episodeKey === 'string' ? o.episodeKey.trim() : '';
+    const walletTag = typeof o.walletTag === 'string' ? o.walletTag.trim() : '';
+    const listenedAt =
+      typeof o.listenedAt === 'number' && Number.isFinite(o.listenedAt) && o.listenedAt >= 0
+        ? Math.floor(o.listenedAt)
+        : 0;
+    const deferredAt =
+      typeof o.deferredAt === 'number' && Number.isFinite(o.deferredAt) && o.deferredAt >= 0
+        ? Math.floor(o.deferredAt)
+        : 0;
+    if (!isValidEpisodeKey(episodeKey) || !walletTag || deferredAt <= 0) continue;
+    const episodeId =
+      typeof o.episodeId === 'string' && o.episodeId.trim() ? o.episodeId.trim() : undefined;
+    const podcastId =
+      typeof o.podcastId === 'string' && o.podcastId.trim() ? o.podcastId.trim() : undefined;
+    const next: DeferredAutoCaptureRecord = {
+      episodeKey,
+      ...(episodeId ? { episodeId } : {}),
+      ...(podcastId ? { podcastId } : {}),
+      listenedAt,
+      deferredAt,
+      walletTag,
+    };
+    const prev = byKey.get(episodeKey);
+    if (!prev || next.deferredAt >= prev.deferredAt) {
+      byKey.set(episodeKey, {
+        ...next,
+        listenedAt: prev ? Math.max(prev.listenedAt, next.listenedAt) : next.listenedAt,
+      });
+    }
+  }
+  const active = [...byKey.values()];
+  if (active.length <= maxEntries) return active;
+  active.sort((a, b) => b.deferredAt - a.deferredAt);
+  return active.slice(0, maxEntries);
+}
+
 export type NotesFetchLike = (
   input: string,
   init?: {

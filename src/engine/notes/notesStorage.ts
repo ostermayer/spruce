@@ -33,6 +33,8 @@ import {
   DEFAULT_ARCHIVE_PREFERENCES,
   DEFAULT_NOTES_PREFERENCES,
   DEFAULT_NOTES_PRICING,
+  DEFERRED_AUTO_CAPTURES_KV_KEY,
+  DeferredAutoCaptureRecord,
   EMPTY_NOTES_WALLET,
   EpisodeNote,
   isPrivateNoteSource,
@@ -43,6 +45,7 @@ import {
   normalizeArchivedEpisodeItem,
   normalizeArchivePreferences,
   normalizeCreditKey,
+  normalizeDeferredAutoCaptures,
   normalizeExcludedFeedUrls,
   NOTES_CREDIT_KEY_STORAGE_KEY,
   NOTES_PREFS_KEY,
@@ -1240,6 +1243,52 @@ export const NotesStorage = {
     await runSerialized(async () => {
       const db = await getNotesDb();
       await db.runAsync(UPSERT_KV_SQL, [NOTES_APP_STORE_FINISHED_KEY, JSON.stringify(ids)]);
+    });
+  },
+
+  /** Eligible Automatic Notes captures deferred by offline state or transient errors (ADR-056 A1). */
+  async loadDeferredAutoCaptures(): Promise<DeferredAutoCaptureRecord[]> {
+    const db = await getNotesDb();
+    const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
+      DEFERRED_AUTO_CAPTURES_KV_KEY,
+    ]);
+    return normalizeDeferredAutoCaptures(safeJsonParse<unknown>(row?.value, []));
+  },
+
+  async upsertDeferredAutoCapture(record: DeferredAutoCaptureRecord): Promise<DeferredAutoCaptureRecord[]> {
+    return runSerialized(async () => {
+      const db = await getNotesDb();
+      const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
+        DEFERRED_AUTO_CAPTURES_KV_KEY,
+      ]);
+      const existing = normalizeDeferredAutoCaptures(safeJsonParse<unknown>(row?.value, []));
+      const next = normalizeDeferredAutoCaptures([...existing, record]);
+      await db.runAsync(UPSERT_KV_SQL, [DEFERRED_AUTO_CAPTURES_KV_KEY, JSON.stringify(next)]);
+      return next;
+    });
+  },
+
+  async removeDeferredAutoCaptures(episodeKeys: readonly string[]): Promise<DeferredAutoCaptureRecord[]> {
+    const drop = new Set(episodeKeys);
+    if (drop.size === 0) return this.loadDeferredAutoCaptures();
+    return runSerialized(async () => {
+      const db = await getNotesDb();
+      const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM notes_kv WHERE key = ?', [
+        DEFERRED_AUTO_CAPTURES_KV_KEY,
+      ]);
+      const existing = normalizeDeferredAutoCaptures(safeJsonParse<unknown>(row?.value, []));
+      const next = existing.filter((item) => !drop.has(item.episodeKey));
+      if (next.length !== existing.length) {
+        await db.runAsync(UPSERT_KV_SQL, [DEFERRED_AUTO_CAPTURES_KV_KEY, JSON.stringify(next)]);
+      }
+      return next;
+    });
+  },
+
+  async clearDeferredAutoCaptures(): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getNotesDb();
+      await db.runAsync('DELETE FROM notes_kv WHERE key = ?', [DEFERRED_AUTO_CAPTURES_KV_KEY]);
     });
   },
 

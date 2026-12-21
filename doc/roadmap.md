@@ -99,7 +99,7 @@
   - Protect active-episode shared-video refusals and alignment offsets during 200-entry cache pruning so unrelated lookups cannot drop them (Astra F7).
   - Share identical in-flight explicit Watch Video alignment requests (done in ADR-056 A7); keep fresh alignments over unaligned answers on concurrent taps (Astra F8, GLM F1).
   - Include derived feed-URL Podcasting 2.0 GUIDs in `directoryRowsMatchShow` so concurrent adds of moved-feed search rows deduplicate before subscribing (Astra F10, Neon F3, Carbon F1).
-  - Clear `named` unconditionally when a newer kept `:auto` answer is stored so a previously evicted `:auto` video id cannot resurface after expiry (Neon F4, Carbon F3).
+  - Clear `named` unconditionally when a newer kept `:auto` answer is stored so a previously evicted `:auto` video id cannot resurface after expiry (done in ADR-056 A7; Neon F4, Carbon F3).
   - Consider opting remaining secondary in-app Play/Resume surfaces (such as Archive library rows, dictation/preview resumes) into play-time video warm-up if needed (GLM F3).
 
 ### Archive & Library

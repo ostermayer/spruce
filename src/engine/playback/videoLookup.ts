@@ -423,6 +423,14 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     now: number
   ): VideoAlignCacheMap {
     const merged: VideoAlignCacheMap = { ...disk };
+    for (const [entryKey, diskEntry] of Object.entries(disk)) {
+      if (!diskEntry.discoveredOnly || !entryKey.endsWith(':auto') || entryKey in inMemory) continue;
+      const episodeKey = entryKey.slice(0, -':auto'.length);
+      const recent = named.get(episodeKey);
+      if (recent && recent.at >= diskEntry.cachedAt && recent.videoId !== diskEntry.videoId) {
+        delete merged[entryKey];
+      }
+    }
     for (const [entryKey, memEntry] of Object.entries(inMemory)) {
       const diskEntry = disk[entryKey];
       if (diskEntry?.available && isFreshAlignEntry(diskEntry, now) && !memEntry.available) {
@@ -722,13 +730,23 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     let changed = false;
     if (kept) {
       remember(key, result, cache ?? current, discoveredOnly);
-      if (!request.videoId && (!result.videoId || result.shared)) {
+      if (!request.videoId) {
         named.delete(request.episodeKey);
       }
       changed = true;
     }
     // A kept answer outranks this memory (`knownVideoId`); a busy server's empty answer forgets none.
+    // When a newer authoritative (even pending) response names a different video, invalidate any
+    // older `discoveredOnly` entry so the stale discovery cannot shadow it (Astra F13).
     if (!superseded && !protectExistingAligned && !kept && result.videoId && !request.videoId) {
+      const currentCache = cache ?? current;
+      const existingEntry = currentCache[key];
+      if (existingEntry?.discoveredOnly && existingEntry.videoId !== result.videoId) {
+        const nextCache = { ...currentCache };
+        delete nextCache[key];
+        cache = nextCache;
+        if (loadedFromDisk) deps.saveCache(cache).catch(() => {});
+      }
       named.set(request.episodeKey, {
         videoId: result.videoId,
         at: deps.now(),
@@ -739,7 +757,12 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     if (!superseded && !protectExistingAligned) {
       if (result.videoId || result.available) {
         clearShowDiscoverMiss(request.feedUrl);
-      } else if (request.discoverOnly && !request.videoId && isCacheableAlignment(result)) {
+      } else if (
+        request.discoverOnly &&
+        !request.videoId &&
+        isCacheableAlignment(result) &&
+        !result.rejected
+      ) {
         recordShowDiscoverMiss(request.feedUrl, request.episodeKey, deps.now());
       }
     }

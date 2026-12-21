@@ -1755,4 +1755,180 @@ describe('Watch Video A7: explicit-tap dedupe, persisted discoverOnly hits, 90d/
     assert.equal(missSaves, 1);
     assert.equal(diskMisses[showKey]?.missEpisodeKeys.length, 1);
   });
+
+  it('Astra F13: explicit pending response naming a different video invalidates older discoveredOnly entry and kept auto answer clears superseded named fallback', async () => {
+    let clock = baseNow;
+    let savedCache: VideoAlignCacheMap = {};
+    const answers: VideoAlignmentResult[] = [
+      // 1. Background discovery persists video A (`discoveredOnly: true`).
+      { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] },
+      // 2. Five days later, explicit tap returns video B with `pending: true`.
+      { available: false, videoId: YT_ID_2, pending: true, offsets: [], youtubeChapters: [] },
+    ];
+    let fetches = 0;
+    const makeLookup = () =>
+      createVideoLookup({
+        loadCache: async () => parseStoredVideoAlignCache(JSON.parse(JSON.stringify(savedCache))),
+        saveCache: async (next) => {
+          savedCache = JSON.parse(JSON.stringify(next));
+        },
+        fetchAlignment: async () => answers[Math.min(fetches++, answers.length - 1)],
+        now: () => clock,
+      });
+
+    const req = makeRequest('ep-f13-superseded');
+    const lookup1 = makeLookup();
+    await lookup1.lookup({ ...req, discoverOnly: true });
+    assert.equal(lookup1.knownVideoId(req.episodeKey), YT_ID);
+    assert.equal(savedCache[`${req.episodeKey}:auto`]?.discoveredOnly, true);
+
+    clock += 5 * DAY_MS;
+    const explicit = await lookup1.lookup(req);
+    assert.equal(explicit.videoId, YT_ID_2);
+    assert.equal(
+      lookup1.knownVideoId(req.episodeKey),
+      YT_ID_2,
+      'newer authoritative pending video B must immediately supersede older discoveredOnly video A'
+    );
+    assert.equal(
+      savedCache[`${req.episodeKey}:auto`],
+      undefined,
+      'stale discoveredOnly video A must be removed from persisted cache'
+    );
+
+    // Relaunching offline must NOT resurrect video A.
+    const lookupAfterRestart = makeLookup();
+    await lookupAfterRestart.load();
+    assert.equal(lookupAfterRestart.knownVideoId(req.episodeKey), null);
+
+    // Part (b): replacing a persistent :auto entry clears any superseded fallback in `named`
+    // so video A cannot resurface after a 24h explicit unaligned entry for video B expires.
+    const answers2: VideoAlignmentResult[] = [
+      { available: false, videoId: YT_ID, pending: true, offsets: [], youtubeChapters: [] },
+      { available: false, videoId: YT_ID_2, offsets: [], youtubeChapters: [] },
+    ];
+    let f2 = 0;
+    const lookup2 = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: async () => answers2[Math.min(f2++, answers2.length - 1)],
+      now: () => clock,
+    });
+    const req2 = makeRequest('ep-f13-named-clear');
+    // Seed `named` with YT_ID via pending answer at t0.
+    await lookup2.lookup(req2);
+    assert.equal(lookup2.knownVideoId(req2.episodeKey), YT_ID);
+    // 10 minutes later, kept explicit unaligned answer names YT_ID_2 (24h TTL).
+    clock += 10 * 60 * 1000;
+    await lookup2.lookup(req2);
+    assert.equal(lookup2.knownVideoId(req2.episodeKey), YT_ID_2);
+    // Wait until YT_ID's original 24h TTL has NOT expired yet relative to t0? Wait: advance past YT_ID_2's
+    // 24h TTL ONLY if named had a longer TTL (e.g. from retainEvictedVideos 90-day TTL).
+    // Test the eviction scenario directly: discoverOnly YT_ID is evicted into `named` (90-day TTL),
+    // then kept unaligned YT_ID_2 (24h TTL) is stored; after 2 days YT_ID_2 expires and YT_ID must NOT resurface!
+    const oldCache: VideoAlignCacheMap = {};
+    for (let i = 0; i < MAX_CACHED_ALIGN_ENTRIES; i += 1) {
+      const k = computeEpisodeKey({ feedUrl: publicPod.feedUrl, guid: `pad-${i}` });
+      oldCache[`${k}:auto`] = {
+        available: true,
+        videoId: YT_ID,
+        offsets,
+        youtubeChapters: [],
+        cachedAt: clock - (MAX_CACHED_ALIGN_ENTRIES - i),
+      };
+    }
+    // Make req2 the oldest entry in cache so adding one unrelated entry evicts it into `named` with 90-day TTL.
+    const reqEvict = makeRequest('ep-f13-evict');
+    const oldestKey = Object.keys(oldCache)[0];
+    delete oldCache[oldestKey];
+    oldCache[`${reqEvict.episodeKey}:auto`] = {
+      available: false,
+      videoId: YT_ID,
+      discoveredOnly: true,
+      offsets: [],
+      youtubeChapters: [],
+      cachedAt: clock - 5000,
+    };
+    let nextEvictAnswer: VideoAlignmentResult = { available: false, offsets: [], youtubeChapters: [] };
+    const lookupEvict = createVideoLookup({
+      loadCache: async () => oldCache,
+      saveCache: async () => {},
+      fetchAlignment: async () => nextEvictAnswer,
+      now: () => clock,
+    });
+    // Trigger eviction of reqEvict into `named` (90-day TTL for YT_ID) by caching a brand-new episode.
+    await lookupEvict.lookup({ ...makeRequest('ep-trigger-evict'), discoverOnly: true });
+    assert.equal(lookupEvict.knownVideoId(reqEvict.episodeKey), YT_ID, 'evicted discoveredOnly preserved in named');
+    // Now explicit tap for reqEvict stores a kept unaligned answer naming YT_ID_2 (24h TTL).
+    nextEvictAnswer = { available: false, videoId: YT_ID_2, offsets: [], youtubeChapters: [] };
+    await lookupEvict.lookup(reqEvict);
+    assert.equal(lookupEvict.knownVideoId(reqEvict.episodeKey), YT_ID_2);
+    // Advance 2 days: YT_ID_2's 24h entry expires; superseded YT_ID from `named` must NOT resurface!
+    clock += 2 * DAY_MS;
+    assert.equal(lookupEvict.knownVideoId(reqEvict.episodeKey), null, 'superseded fallback YT_ID must not resurface');
+  });
+
+  it('Astra F14: HTTP 400 / rejected video requests never count toward the 3-miss show cooldown', async () => {
+    const show = 'https://feeds.example.com/long-guid-show.xml';
+    let serverCalls = 0;
+    const fetchImpl = (async () => {
+      serverCalls += 1;
+      return new Response(JSON.stringify({ error: 'INVALID_GUID' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    // 1. Server HTTP 400 on 3 valid-length episodes must return rejected: true and NEVER cool down the show.
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: (req) => fetchVideoAlignment({ ...req, fetchImpl }),
+      now: () => baseNow,
+    });
+    for (let i = 1; i <= 3; i += 1) {
+      await lookup.lookup({ ...makeRequest(`bad-400-${i}`, show), discoverOnly: true });
+    }
+    assert.equal(serverCalls, 3);
+    assert.equal(
+      lookup.isShowBackgroundCooledDown(show),
+      false,
+      'HTTP 400 rejected requests must NOT trigger the 14-day show cooldown'
+    );
+
+    // 2. Client-side 1,025-char GUIDs also return rejected: true (0 server calls, no show cooldown).
+    let longGuidCalls = 0;
+    const lookupLong = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: (req) =>
+        fetchVideoAlignment({
+          ...req,
+          fetchImpl: (async () => {
+            longGuidCalls += 1;
+            return new Response(JSON.stringify({ error: 'INVALID_GUID' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }) as unknown as typeof fetch,
+        }),
+      now: () => baseNow,
+    });
+    for (let i = 1; i <= 3; i += 1) {
+      const longGuid = `g${i}-${'x'.repeat(1025)}`;
+      await lookupLong.lookup({ ...makeRequest(longGuid, show), discoverOnly: true });
+    }
+    assert.equal(longGuidCalls, 0, 'GUIDs > 1024 chars rejected before sending HTTP 400');
+    assert.equal(
+      lookupLong.isShowBackgroundCooledDown(show),
+      false,
+      'oversized GUID rejections must NOT cool down valid episodes of the same show'
+    );
+    const validEp = makeRequest('valid-ep-4', show);
+    assert.equal(
+      shouldAskInBackground({ plan: { kind: 'none' }, request: { ...validEp, discoverOnly: true }, playingVideo: false }, lookupLong),
+      true,
+      '4th valid episode still runs background discovery'
+    );
+  });
 });
