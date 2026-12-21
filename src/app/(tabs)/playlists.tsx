@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   Alert,
   ScrollView,
@@ -7,15 +7,23 @@ import {
   View,
 } from 'react-native';
 import { Text } from '../../components/ScaledText';
-import { router, useNavigation } from 'expo-router';
+import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { PINE_TYPOGRAPHY, PineTheme, usePineTheme } from '../../theme/theme';
 import { Playlist } from '../../models/types';
 import { evaluatePlaylist } from '../../engine/playlists/smartPlaylistEngine';
+import {
+  isInitialLaunchPushPending,
+  subscribeInitialLaunchPushPending,
+} from '../../engine/navigation/launchRoute';
 import { formatDurationCompact } from '../../engine/utils/formatters';
 import { emptyPlaylistsToggleLabel } from '../../engine/utils/uiLabels';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
+
+const EMPTY_PLAYLIST_STATS = new Map<string, { count: number; totalRemainingMs: number }>();
+const EMPTY_PLAYLISTS: Playlist[] = [];
 
 /**
  * Exact Downcast `Playlists` Tab:
@@ -26,9 +34,15 @@ import { useHorizontalSafeArea } from '../../components/safeLayout';
  */
 export default function PlaylistsTabScreen() {
   const navigation = useNavigation();
-  const playlists = usePineStore((s) => s.playlists);
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const isFocused = useIsFocused();
+  const launchPushPending = useSyncExternalStore(
+    subscribeInitialLaunchPushPending,
+    isInitialLaunchPushPending,
+    isInitialLaunchPushPending
+  );
+  const playlists = useFocusGatedStore(isFocused, (s) => s.playlists);
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const deletePlaylist = usePineStore((s) => s.deletePlaylist);
   const reorderPlaylists = usePineStore((s) => s.reorderPlaylists);
 
@@ -36,6 +50,13 @@ export default function PlaylistsTabScreen() {
   const sidePadding = useHorizontalSafeArea();
   const [editMode, setEditMode] = useState(false);
   const [showEmpty, setShowEmpty] = useState(false);
+  // Skip the first all-playlists scan while cold-launch routing is about to cover this tab
+  // with the default playlist screen; once focused for real, keep the list populated on blur.
+  const [hasEvaluated, setHasEvaluated] = useState(() => !isInitialLaunchPushPending());
+  const shouldEvaluate = !launchPushPending && (isFocused || hasEvaluated);
+  if (!hasEvaluated && shouldEvaluate) {
+    setHasEvaluated(true);
+  }
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
@@ -45,6 +66,13 @@ export default function PlaylistsTabScreen() {
   );
 
   const { playable, empty, statsById } = useMemo(() => {
+    if (!shouldEvaluate) {
+      return {
+        playable: EMPTY_PLAYLISTS,
+        empty: EMPTY_PLAYLISTS,
+        statsById: EMPTY_PLAYLIST_STATS,
+      };
+    }
     const map = new Map<string, { count: number; totalRemainingMs: number }>();
     const playList: Playlist[] = [];
     const emptyList: Playlist[] = [];
@@ -63,7 +91,7 @@ export default function PlaylistsTabScreen() {
       }
     }
     return { playable: playList, empty: emptyList, statsById: map };
-  }, [orderedPlaylists, episodes, podcastsById]);
+  }, [shouldEvaluate, orderedPlaylists, episodes, podcastsById]);
 
   useLayoutEffect(() => {
     navigation.setOptions({

@@ -14,6 +14,7 @@ import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { PineTheme, usePineTheme } from '../../theme/theme';
 import {
   Episode,
@@ -175,9 +176,11 @@ export default function PlaylistDetailScreen() {
   const listSidePadding = useHorizontalSafeArea();
   const isFocused = useIsFocused();
 
-  const playlist = usePineStore((s) => s.playlists.find((p) => p.id === playlistId));
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const playlist = useFocusGatedStore(isFocused, (s) =>
+    s.playlists.find((p) => p.id === playlistId)
+  );
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
   const isPlaying = usePineStore((s) => s.playback.isPlaying);
   const defaultPlaybackSpeed = usePineStore((s) => s.settings.defaultPlaybackSpeed);

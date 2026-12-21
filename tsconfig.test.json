@@ -16,6 +16,7 @@
   },
   "include": [
     "src/models/types.ts",
+    "src/engine/utils/activeGatedSelector.ts",
     "src/engine/utils/artwork.ts",
     "src/engine/utils/appVersion.ts",
     "src/engine/utils/formatters.ts",

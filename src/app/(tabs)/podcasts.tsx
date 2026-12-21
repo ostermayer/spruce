@@ -16,6 +16,7 @@ import { chromeAppFactor } from '../../theme/textScale';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { usePineTheme } from '../../theme/theme';
 import { Podcast, PodcastSortOrder } from '../../models/types';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
@@ -109,8 +110,8 @@ export default function PodcastsTabScreen() {
   const navigation = useNavigation();
   const isFocused = useIsFocused();
   const appActive = useAppActive();
-  const podcasts = usePineStore((s) => s.podcasts);
-  const episodes = usePineStore((s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
   const sortOrder = usePineStore((s) => s.settings.podcastsSortOrder);
   const isRefreshingAll = usePineStore((s) => s.isRefreshingAll);
   const refreshAllPodcasts = usePineStore((s) => s.refreshAllPodcasts);

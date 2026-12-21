@@ -18,6 +18,7 @@ import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { PineTheme, usePineTheme } from '../../theme/theme';
 import {
   Episode,
@@ -157,9 +158,11 @@ export default function PodcastDetailScreen() {
   const isFocused = useIsFocused();
   const appActive = useAppActive();
 
-  const podcast = usePineStore((s) => findPodcastById(s.podcasts, podcastId));
-  const episodes = usePineStore((s) => s.episodes);
-  const backlog: BacklogIndex = usePineStore((s) => getBacklogIndex(s.podcasts, s.episodes));
+  const podcast = useFocusGatedStore(isFocused, (s) => findPodcastById(s.podcasts, podcastId));
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const backlog: BacklogIndex = useFocusGatedStore(isFocused, (s) =>
+    getBacklogIndex(s.podcasts, s.episodes)
+  );
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
   const isPlaying = usePineStore((s) => s.playback.isPlaying);
   const localEpisodesSort = usePineStore((s) => s.settings.localEpisodesSort);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { usePineStore } from '../../store/usePineStore';
+import { useFocusGatedNotesStore, useFocusGatedStore } from '../focusGatedStore';
 import {
   collectEpisodeBookmarksMap,
   EpisodeNote,
@@ -41,13 +41,13 @@ export function mergePersonalSearchHits(
 }
 
 /** Encapsulates instant local search, Super Search, and paid AI hybrid search for Notes. */
-export function useNotesSearch(notes: EpisodeNote[]) {
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
+export function useNotesSearch(notes: EpisodeNote[], isFocused = true) {
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const wallet = usePineNotesStore((s) => s.wallet);
   const preferences = usePineNotesStore((s) => s.preferences);
-  const personalNotes = usePineNotesStore((s) => s.personalNotes);
-  const notesByKey = usePineNotesStore((s) => s.notesByKey);
+  const personalNotes = useFocusGatedNotesStore(isFocused, (s) => s.personalNotes);
+  const notesByKey = useFocusGatedNotesStore(isFocused, (s) => s.notesByKey);
   const searchNotes = usePineNotesStore((s) => s.searchNotes);
 
   const [query, setQuery] = useState('');

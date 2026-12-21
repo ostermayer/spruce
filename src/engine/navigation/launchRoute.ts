@@ -16,10 +16,46 @@ import { UNPLAYED_PLAYLIST_ID } from '../playlists/smartPlaylistEngine';
 export { UNPLAYED_PLAYLIST_ID };
 
 let initialLaunchRouteCompleted = false;
+let initialLaunchPushPending = false;
+const launchPushListeners = new Set<() => void>();
+
+function notifyLaunchPushListeners(): void {
+  for (const listener of launchPushListeners) {
+    listener();
+  }
+}
+
+/**
+ * Tracks whether cold-launch routing is about to immediately push a playlist on top of
+ * `/(tabs)/playlists`, so `PlaylistsTabScreen` can skip its first all-playlists scan while
+ * covered behind the splash screen.
+ */
+export function setInitialLaunchPushPending(pending: boolean): void {
+  if (initialLaunchPushPending === pending) return;
+  initialLaunchPushPending = pending;
+  notifyLaunchPushListeners();
+}
+
+/** Returns true while cold-launch routing is pushing a default playlist above `PlaylistsTabScreen`. */
+export function isInitialLaunchPushPending(): boolean {
+  return initialLaunchPushPending;
+}
+
+/** Subscribes to `initialLaunchPushPending` transitions (compatible with `useSyncExternalStore`). */
+export function subscribeInitialLaunchPushPending(listener: () => void): () => void {
+  launchPushListeners.add(listener);
+  return () => {
+    launchPushListeners.delete(listener);
+  };
+}
 
 /** Marks one-time cold-launch routing as finished so `/` fallback never races `RootLayout`. */
 export function markInitialLaunchRouteCompleted(): void {
   initialLaunchRouteCompleted = true;
+  if (initialLaunchPushPending) {
+    initialLaunchPushPending = false;
+    notifyLaunchPushListeners();
+  }
 }
 
 /** Returns true once `RootLayout`'s cold-launch routing effect has settled. */
@@ -30,6 +66,8 @@ export function isInitialLaunchRouteCompleted(): boolean {
 /** Test-only helper to reset the cold-launch completion flag between test cases. */
 export function resetInitialLaunchRouteCompletedForTests(): void {
   initialLaunchRouteCompleted = false;
+  initialLaunchPushPending = false;
+  launchPushListeners.clear();
 }
 
 export interface LaunchPlaybackSnapshot {

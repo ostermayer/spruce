@@ -42,6 +42,7 @@ import {
   isDeepLinkLaunchUrl,
   markInitialLaunchRouteCompleted,
   resolveInitialLaunchRoutes,
+  setInitialLaunchPushPending,
 } from '../engine/navigation/launchRoute';
 import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
 import { wantsPlayback } from '../engine/playback/playbackGuards';
@@ -432,10 +433,14 @@ export default function RootLayout() {
           hasLibraryContent: state.podcasts.length > 0 || state.episodes.length > 0,
         });
 
-        router.replace(launch.baseTab);
-
         const pushPlaylist =
           launch.baseTab === '/(tabs)/playlists' && Boolean(launch.playlistId);
+
+        if (pushPlaylist) {
+          setInitialLaunchPushPending(true);
+        }
+
+        router.replace(launch.baseTab);
 
         if (pushPlaylist && launch.playlistId) {
           const targetPlaylistId = launch.playlistId;
