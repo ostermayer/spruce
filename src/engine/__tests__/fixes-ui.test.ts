@@ -130,6 +130,7 @@ import {
 } from '../../components/layoutMath';
 import {
   clampSwipeTranslation,
+  nextMeasuredRowWidth,
   resolveSwipeOutcome,
   swipeDragLimits,
 } from '../../components/swipeMath';
@@ -1859,6 +1860,27 @@ describe('DUO swipe limits follow the row width', () => {
   it('stops just past the button when full swipe is off, whatever the width', () => {
     assert.equal(swipeDragLimits(390, ACTION, false).maxLeftDrag, ACTION + 28);
     assert.equal(swipeDragLimits(1024, ACTION, false).maxLeftDrag, ACTION + 28);
+  });
+
+  it('skips post-mount rowWidth state churn when measured width matches windowWidth', () => {
+    // Full-width phone row: prev=0 (meaning "use windowWidth") stays 0 on matching layout
+    assert.equal(nextMeasuredRowWidth(0, 390, 390), 0);
+    assert.equal(nextMeasuredRowWidth(0, 390.33, 390), 0);
+    assert.equal(nextMeasuredRowWidth(0, 389.6, 390), 0);
+
+    // Narrower iPad READABLE_COLUMN row: updates once from 0 -> 680, then stays stable
+    assert.equal(nextMeasuredRowWidth(0, 680, 1024), 680);
+    assert.equal(nextMeasuredRowWidth(680, 680.2, 1024), 680);
+    assert.equal(nextMeasuredRowWidth(680, 679.7, 1024), 680);
+
+    // Resizing back to full window width resets to 0 so future window resizes track automatically
+    assert.equal(nextMeasuredRowWidth(680, 375, 375), 0);
+    assert.equal(nextMeasuredRowWidth(680, 375.2, 375), 0);
+
+    // Invalid or zero measurements never clobber previous state
+    assert.equal(nextMeasuredRowWidth(0, 0, 390), 0);
+    assert.equal(nextMeasuredRowWidth(680, 0, 1024), 680);
+    assert.equal(nextMeasuredRowWidth(680, Number.NaN, 1024), 680);
   });
 });
 
