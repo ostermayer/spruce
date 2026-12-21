@@ -83,12 +83,13 @@ import {
   EMPTY_HIDDEN_MARKER_RANGE,
   findHiddenMarkerRange,
   hasInteriorChapter,
+  knobHideRadius,
+  knobTravelInset,
   needsScrubReleaseResync,
+  SCRUBBER_KNOB_SIZE,
   ScrubChapterChannel,
   sliderStepMs,
   sliderThumbCenterX,
-  sliderThumbHideRadius,
-  sliderThumbTravelInset,
   sliderTrackHeight,
 } from '../engine/playback/chapterMarkers';
 import { useArchivePlaybackShowTitle } from '../components/useArchivePlayback';
@@ -553,10 +554,9 @@ const SmartSkipAdOverlay = React.memo(function SmartSkipAdOverlay({
   );
 });
 
-const SCRUBBER_THUMB_INSET = sliderThumbTravelInset(Platform.OS, Platform.Version);
+const SCRUBBER_THUMB_INSET = knobTravelInset(Platform.OS, SCRUBBER_KNOB_SIZE);
 const SCRUBBER_TRACK_HEIGHT = sliderTrackHeight(Platform.OS, Platform.Version);
-const SCRUBBER_THUMB_HIDE_RADIUS_REST = sliderThumbHideRadius(Platform.OS, Platform.Version, false);
-const SCRUBBER_THUMB_HIDE_RADIUS_SCRUB = sliderThumbHideRadius(Platform.OS, Platform.Version, true);
+const SCRUBBER_THUMB_HIDE_RADIUS = knobHideRadius(SCRUBBER_KNOB_SIZE);
 const EMPTY_CHAPTER_MARKERS: readonly ChapterMarker[] = Object.freeze([]);
 
 /**
@@ -756,7 +756,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
             sliderWidth,
             SCRUBBER_THUMB_INSET
           ),
-          isScrubbing ? SCRUBBER_THUMB_HIDE_RADIUS_SCRUB : SCRUBBER_THUMB_HIDE_RADIUS_REST
+          SCRUBBER_THUMB_HIDE_RADIUS
         )
       : EMPTY_HIDDEN_MARKER_RANGE;
   const scrubChapterTitle = isScrubbing
@@ -828,6 +828,7 @@ const PlayerScrubberDock = React.memo(function PlayerScrubberDock({
             minimumTrackTintColor={palette.accent}
             maximumTrackTintColor={palette.scrubberTrack}
             thumbTintColor={palette.accent}
+            thumbSize={SCRUBBER_KNOB_SIZE}
             onSlidingStart={(val) => {
               if (!hasDuration) return;
               scrubEpisodeIdRef.current = episodeId;

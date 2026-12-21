@@ -3,11 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
-  ANDROID_SCRUB_THUMB_HIDE_RADIUS,
   ANDROID_SLIDER_MAX_STEPS,
   ANDROID_SLIDER_MIN_STEPS,
   ANDROID_SLIDER_TARGET_STEP_MS,
-  ANDROID_THUMB_HIDE_RADIUS,
   ANDROID_THUMB_TRAVEL_INSET,
   ANDROID_TRACK_HEIGHT,
   CHAPTER_MARKER_MAX_COUNT,
@@ -16,24 +14,19 @@ import {
   chapterTitleAtIndex,
   computeChapterMarkerOffsets,
   createScrubChapterChannel,
-  DEFAULT_THUMB_HIDE_RADIUS,
-  DEFAULT_THUMB_TRAVEL_INSET,
   DEFAULT_TRACK_HEIGHT,
   EMPTY_HIDDEN_MARKER_RANGE,
   findHiddenMarkerRange,
   hasInteriorChapter,
-  IOS_CLASSIC_THUMB_HIDE_RADIUS,
-  IOS_CLASSIC_THUMB_TRAVEL_INSET,
-  IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS,
-  IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS,
-  IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET,
+  knobHideRadius,
+  knobTravelInset,
   IOS_LIQUID_GLASS_TRACK_HEIGHT,
   markerPhysicalCenterX,
   needsScrubReleaseResync,
+  SCRUBBER_KNOB_MARK_CLEARANCE,
+  SCRUBBER_KNOB_SIZE,
   sliderStepMs,
   sliderThumbCenterX,
-  sliderThumbHideRadius,
-  sliderThumbTravelInset,
   sliderTrackHeight,
 } from '../playback/chapterMarkers';
 import { findActiveChapterIndex, sortChaptersByStart } from '../playback/chapterNavigation';
@@ -43,7 +36,7 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
   it('maps interior chapter starts onto exact thumb-aligned x offsets', () => {
     const durationMs = 1_000_000;
     const trackWidth = 382;
-    const thumbInset = IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET;
+    const thumbInset = 19; // any inset: the expected offsets below are computed for 19
     const markers = computeChapterMarkerOffsets({
       chapters: [
         { startMs: 0 },
@@ -155,25 +148,25 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
     );
   });
 
-  it('resolves platform-specific thumb travel inset, track height, and thumb hide radius', () => {
-    assert.equal(sliderThumbTravelInset('ios', '18.4'), IOS_CLASSIC_THUMB_TRAVEL_INSET);
-    assert.equal(sliderThumbTravelInset('ios', '26.0'), IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET);
-    assert.equal(sliderThumbTravelInset('ios', '27.2'), IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET);
-    assert.equal(sliderThumbTravelInset('android', 36), ANDROID_THUMB_TRAVEL_INSET);
-    assert.equal(sliderThumbTravelInset('web'), DEFAULT_THUMB_TRAVEL_INSET);
+  it('draws the scrubber knob as a small 12 pt/dp dot', () => {
+    assert.equal(SCRUBBER_KNOB_SIZE, 12);
+  });
+
+  it('resolves the knob travel inset, track height, and knob hide radius per platform', () => {
+    // iOS lays a custom knob flush with the track ends: its center travels half the knob width.
+    assert.equal(knobTravelInset('ios', SCRUBBER_KNOB_SIZE), 6);
+    assert.equal(knobTravelInset('ios', 20), 10);
+    // Android centers any thumb drawable on the SeekBar's padded track.
+    assert.equal(knobTravelInset('android', SCRUBBER_KNOB_SIZE), ANDROID_THUMB_TRAVEL_INSET);
 
     assert.equal(sliderTrackHeight('ios', '18.4'), DEFAULT_TRACK_HEIGHT);
     assert.equal(sliderTrackHeight('ios', '27.2'), IOS_LIQUID_GLASS_TRACK_HEIGHT);
     assert.equal(sliderTrackHeight('android', 36), ANDROID_TRACK_HEIGHT);
     assert.equal(sliderTrackHeight('web'), DEFAULT_TRACK_HEIGHT);
 
-    assert.equal(sliderThumbHideRadius('ios', '18.4', false), IOS_CLASSIC_THUMB_HIDE_RADIUS);
-    assert.equal(sliderThumbHideRadius('ios', '18.4', true), IOS_CLASSIC_THUMB_HIDE_RADIUS);
-    assert.equal(sliderThumbHideRadius('ios', '27.2', false), IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS);
-    assert.equal(sliderThumbHideRadius('ios', '27.2', true), IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS);
-    assert.equal(sliderThumbHideRadius('android', 36, false), ANDROID_THUMB_HIDE_RADIUS);
-    assert.equal(sliderThumbHideRadius('android', 36, true), ANDROID_SCRUB_THUMB_HIDE_RADIUS);
-    assert.equal(sliderThumbHideRadius('web'), DEFAULT_THUMB_HIDE_RADIUS);
+    // The knob keeps its size while scrubbing, so one radius serves rest and drag.
+    assert.equal(knobHideRadius(SCRUBBER_KNOB_SIZE), 6 + SCRUBBER_KNOB_MARK_CLEARANCE);
+    assert.equal(SCRUBBER_KNOB_MARK_CLEARANCE, 4);
   });
 
   it('hides exactly the markers within the thumb hide radius in O(log N)', () => {
@@ -327,7 +320,7 @@ describe('chapterMarkers: scrubber chapter line geometry', () => {
   it('mirrors physical x coordinates cleanly in RTL while keeping start-edge hide distance invariant', () => {
     const durationMs = 1_000_000;
     const trackWidth = 382;
-    const thumbInset = IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET;
+    const thumbInset = knobTravelInset('ios', SCRUBBER_KNOB_SIZE);
     const markers = computeChapterMarkerOffsets({
       chapters: [{ startMs: 0 }, { startMs: 200_000 }, { startMs: 750_000 }],
       durationMs,
