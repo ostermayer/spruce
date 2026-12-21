@@ -338,3 +338,109 @@ export function shouldAutoRestoreCloudBackup(params: {
 
   return hasPodcasts || hasCustomPlaylists || hasSettings || hasEpisodes || hasNotesCreditKey;
 }
+
+/**
+ * Fast-path helper for populated-library cold start: checks whether a backup file carries a
+ * `notesCreditKey` without `JSON.parse`-ing tens of thousands of episode states when absent.
+ * Returns `{ valid: false }` for truncated/corrupt files so callers fall through to `.bak`/`.tmp`.
+ */
+export function extractNotesCreditKeyFromBackupText(raw: string): {
+  valid: boolean;
+  creditKey: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+    return { valid: false, creditKey: null };
+  }
+  if (!trimmed.includes('"notesCreditKey"')) {
+    return { valid: true, creditKey: null };
+  }
+  try {
+    const parsed = parseCloudBackupSnapshot(trimmed);
+    return { valid: true, creditKey: parsed.notesCreditKey ?? null };
+  } catch {
+    return { valid: false, creditKey: null };
+  }
+}
+
+/**
+ * Determines whether a `GlobalSettings` patch actually changes user settings that belong in
+ * Cloud Backup, skipping pure sync timestamps/cursors (gPodder/Pear `lastSyncedAt` & cursors,
+ * secret flags stripped by `buildCloudBackupSnapshot`, and no-op writes).
+ */
+export function shouldScheduleCloudBackupForSettingsChange(
+  prev: GlobalSettings,
+  next: GlobalSettings,
+  patch: Partial<GlobalSettings>
+): boolean {
+  if (patch.cloudBackup !== undefined) return false;
+
+  const keys = Object.keys(patch) as (keyof GlobalSettings)[];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (patch[key] === undefined || key === 'cloudBackup') continue;
+
+    if (key === 'pearSync') {
+      if (
+        prev.pearSync.deviceId !== next.pearSync.deviceId ||
+        prev.pearSync.deviceName !== next.pearSync.deviceName
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'gpodder') {
+      if (
+        prev.gpodder.enabled !== next.gpodder.enabled ||
+        prev.gpodder.serverType !== next.gpodder.serverType ||
+        prev.gpodder.serverUrl !== next.gpodder.serverUrl ||
+        prev.gpodder.username !== next.gpodder.username ||
+        prev.gpodder.deviceId !== next.gpodder.deviceId
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'textSizes') {
+      if (
+        prev.textSizes.menus !== next.textSizes.menus ||
+        prev.textSizes.chapters !== next.textSizes.chapters ||
+        prev.textSizes.notes !== next.textSizes.notes ||
+        prev.textSizes.transcripts !== next.textSizes.transcripts
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'defaultOpenScreen') {
+      const a = prev.defaultOpenScreen;
+      const b = next.defaultOpenScreen;
+      if (
+        a.type !== b.type ||
+        (a.type === 'playlist' && b.type === 'playlist' && a.playlistId !== b.playlistId)
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'speedCyclePresets') {
+      if (
+        prev.speedCyclePresets.length !== next.speedCyclePresets.length ||
+        prev.speedCyclePresets.some((v, idx) => v !== next.speedCyclePresets[idx])
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (!Object.is(prev[key], next[key])) {
+      return true;
+    }
+  }
+
+  return false;
+}

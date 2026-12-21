@@ -1549,6 +1549,65 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
       assert.deepEqual(badgeWrites, [0, 0]);
     });
 
+    it('(f2) syncAppIconBadge coalesces bursts, flushes immediately on handleAppBackground, and skips backlog work when showTabBadges is off (Item 12)', async () => {
+      const badgeWrites: number[] = [];
+      const mockNotifications = {
+        getPermissionsAsync: async () => ({ granted: true }),
+        setBadgeCountAsync: async (n: number) => {
+          badgeWrites.push(n);
+        },
+      };
+      const [, storeMod] = loadInOrder(
+        ['engine/refresh/backgroundTask.ts', STORE, NOTES],
+        {
+          'expo-notifications': mockNotifications,
+          'react-native': {
+            Platform: { OS: 'ios' },
+            AppState: { currentState: 'active', addEventListener: () => ({ remove: () => {} }) },
+          },
+        }
+      );
+      const store = storeMod.usePineStore as StoreLike;
+      const show = { ...podcastFixture('show'), subscribedAt: SUBSCRIBED_AT };
+      const ep1 = episodeFixture('ep1', {
+        pubDate: SUBSCRIBED_AT - DAY,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+      });
+      const ep2 = episodeFixture('ep2', {
+        pubDate: SUBSCRIBED_AT - DAY + 1000,
+        addedAt: SUBSCRIBED_AT,
+        downloadStatus: 'not_downloaded',
+        updatedAt: 0,
+      });
+      store.setState({
+        podcasts: [show],
+        episodes: [ep1, ep2],
+        settings: { ...(store.getState().settings as object), showTabBadges: true },
+      });
+
+      const toggleStar = store.getState().toggleEpisodeStarred as (id: string) => Promise<void>;
+      const handleBackground = store.getState().handleAppBackground as () => void;
+
+      // Rapid star toggles coalesce instead of firing synchronous badge writes on each tap
+      await toggleStar('ep1');
+      await toggleStar('ep2');
+      await flush();
+      assert.deepEqual(badgeWrites, []);
+
+      // Background exit flushes immediately (cancelling the coalesced timer) with the latest count
+      handleBackground();
+      await settle();
+      assert.deepEqual(badgeWrites, [2]);
+
+      // Turning badges off writes 0 immediately
+      const updateSettings = store.getState().updateGlobalSettings as (p: Record<string, unknown>) => Promise<void>;
+      await updateSettings({ showTabBadges: false });
+      await settle();
+      assert.deepEqual(badgeWrites, [2, 0]);
+    });
+
     it('(g) inline YouTube touches only on visible main-video playing reports, never on ads, covered starts, or synthetic seeks (Astra F4, Carbon F1)', async () => {
       const [inlineMod, storeMod, databaseMod] = loadInOrder([
         'engine/playback/inlineYoutube.ts',

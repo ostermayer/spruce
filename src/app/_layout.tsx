@@ -762,7 +762,8 @@ export default function RootLayout() {
         state.resumeOrStartPearSync().catch(() => {});
 
         if (state.settings.autoRefreshIntervalMinutes > 0) {
-          state.refreshDuePodcasts().catch(() => {});
+          // Listings run once below (regardless of wifiOnlyRefresh / autoRefreshIntervalMinutes).
+          state.refreshDuePodcasts({ skipFeedListings: true }).catch(() => {});
         }
         state.drainQueuedDownloads().catch(() => {});
         usePineNotesStore.getState().resumeAdTimesPolling();

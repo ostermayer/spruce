@@ -20,6 +20,10 @@ import {
   shouldAskInBackground,
   WatchVideoPlan,
 } from '../engine/playback/videoLookup';
+import {
+  EpisodeVideoSourceInput,
+  extractVideoLinksFromShowNotes,
+} from '../engine/playback/videoSources';
 import { sharedVideoLookup as videoLookup } from '../engine/playback/videoLookupService';
 import {
   createInlineVideoSession,
@@ -131,6 +135,8 @@ function scheduleNotice(show: () => void, delayMs: number): () => void {
   return () => clearTimeout(timer);
 }
 
+const EMPTY_SIBLINGS: readonly Episode[] = [];
+
 /**
  * Thin player hook for "Watch Video": the RSS video stream, YouTube/Spotify handoff at the
  * aligned time, and sync nudges. The item shows only for a known video: one the feed declares,
@@ -176,10 +182,57 @@ export function useWatchVideoAction(params: {
     return { episodeKey: eligibility.episodeKey, feedUrl: eligibility.feedUrl, guid: eligibility.guid };
   }, [eligibility]);
   // The feed's other stored episodes: a show-notes video their notes name too is no episode's.
+  // Keyed on episode/show identity + show-notes fields + feed refresh timestamp (NOT the full
+  // `episode` object) so position/star/bookmark/download updates never rescan 40k episodes or
+  // invalidate `siblingCounts`, and short-circuited when the episode's notes carry no video links.
+  const epIdForVideo = episode?.id;
+  const epPodcastId = episode?.podcastId;
+  const epMediaType = episode?.mediaType;
+  const epMediaUrl = episode?.mediaUrl;
+  const epAlternateMediaUrl = episode?.alternateMediaUrl;
+  const epAlternateMediaType = episode?.alternateMediaType;
+  const epAlternateMimeType = episode?.alternateMimeType;
+  const epContentLinks = episode?.contentLinks;
+  const epLink = episode?.link;
+  const epDescriptionHtml = episode?.descriptionHtml;
+  const epDescription = episode?.description;
+  const podcastRefreshedAt = podcast?.lastRefreshedAt;
+
+  const videoEpisodeInput = useMemo<EpisodeVideoSourceInput | undefined>(() => {
+    if (!epIdForVideo) return undefined;
+    return {
+      mediaType: epMediaType!,
+      mediaUrl: epMediaUrl!,
+      alternateMediaUrl: epAlternateMediaUrl,
+      alternateMediaType: epAlternateMediaType,
+      alternateMimeType: epAlternateMimeType,
+      contentLinks: epContentLinks,
+      link: epLink,
+      descriptionHtml: epDescriptionHtml,
+      description: epDescription,
+    };
+  }, [
+    epIdForVideo,
+    epMediaType,
+    epMediaUrl,
+    epAlternateMediaUrl,
+    epAlternateMediaType,
+    epAlternateMimeType,
+    epContentLinks,
+    epLink,
+    epDescriptionHtml,
+    epDescription,
+  ]);
+
   const siblings = useMemo(() => {
-    if (!episode) return [];
-    return usePineStore.getState().episodes.filter((e) => e.podcastId === episode.podcastId && e.id !== episode.id);
-  }, [episode]);
+    if (!epIdForVideo || !epPodcastId) return EMPTY_SIBLINGS;
+    if (extractVideoLinksFromShowNotes(epDescriptionHtml, epDescription).length === 0) {
+      return EMPTY_SIBLINGS;
+    }
+    return usePineStore
+      .getState()
+      .episodes.filter((e) => e.podcastId === epPodcastId && e.id !== epIdForVideo);
+  }, [epIdForVideo, epPodcastId, epDescriptionHtml, epDescription, podcastRefreshedAt]);
   // Subscribed to the shared lookup store so answers fetched on Play are read synchronously on
   // open, and any in-flight lookup settling after open updates the tabs without switching them.
   const lookupVersion = useSyncExternalStore(videoLookup.subscribe, videoLookup.getVersion);
@@ -196,14 +249,14 @@ export function useWatchVideoAction(params: {
   const plan = useMemo(
     () =>
       planEpisodeWatchVideo({
-        episode,
+        episode: videoEpisodeInput,
         siblings,
         isVideo,
         canAskServer: eligibility.allowed,
         serverVideoId,
         refusedVideoIds: refused ? refused.split(',') : [],
       }),
-    [episode, siblings, isVideo, eligibility.allowed, serverVideoId, refused]
+    [videoEpisodeInput, siblings, isVideo, eligibility.allowed, serverVideoId, refused]
   );
 
   const offsetsRef = useRef<ShowVideoOffsetsMap | null>(null);

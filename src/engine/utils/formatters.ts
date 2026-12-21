@@ -161,32 +161,82 @@ export function formatKilobytes(bytes: number): string {
   return `${Math.max(1, kb)} KB`;
 }
 
+const LOCALE_CACHE_TTL_MS = 60_000;
+let cachedDateFormatterKey: string | null = null;
+let lastLocaleCheckAt = 0;
+let cachedWeekdayFmt: Intl.DateTimeFormat | null = null;
+let cachedMonthDayFmt: Intl.DateTimeFormat | null = null;
+let cachedMonthDayYearFmt: Intl.DateTimeFormat | null = null;
+
+function ensureDateFormatters(): boolean {
+  if (typeof Intl === 'undefined' || typeof Intl.DateTimeFormat !== 'function') {
+    return false;
+  }
+  const nowWall = Date.now();
+  if (cachedDateFormatterKey !== null && nowWall - lastLocaleCheckAt < LOCALE_CACHE_TTL_MS) {
+    return true;
+  }
+  lastLocaleCheckAt = nowWall;
+  const resolved = new Intl.DateTimeFormat().resolvedOptions();
+  const nextKey = `${resolved.locale ?? ''}|${resolved.timeZone ?? ''}`;
+  if (nextKey !== cachedDateFormatterKey) {
+    cachedDateFormatterKey = nextKey;
+    cachedWeekdayFmt = null;
+    cachedMonthDayFmt = null;
+    cachedMonthDayYearFmt = null;
+  }
+  return true;
+}
+
 export function formatRelativeDate(timestampMs: number, nowMs = Date.now()): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '';
   const diffMs = nowMs - timestampMs;
   const date = new Date(timestampMs);
   const now = new Date(nowMs);
 
+  const dateYear = date.getFullYear();
+  const nowYear = now.getFullYear();
   const sameDay =
-    date.getFullYear() === now.getFullYear() &&
+    dateYear === nowYear &&
     date.getMonth() === now.getMonth() &&
     date.getDate() === now.getDate();
   if (sameDay) return 'Today';
 
   const yesterday = new Date(nowMs - 86400000);
   const isYesterday =
-    date.getFullYear() === yesterday.getFullYear() &&
+    dateYear === yesterday.getFullYear() &&
     date.getMonth() === yesterday.getMonth() &&
     date.getDate() === yesterday.getDate();
   if (isYesterday) return 'Yesterday';
 
   const daysAgo = Math.floor(diffMs / 86400000);
+  const hasIntl = ensureDateFormatters();
   if (daysAgo > 0 && daysAgo < 7) {
+    if (hasIntl) {
+      cachedWeekdayFmt ??= new Intl.DateTimeFormat(undefined, { weekday: 'short' });
+      return cachedWeekdayFmt.format(date);
+    }
     return date.toLocaleDateString(undefined, { weekday: 'short' });
   }
 
-  if (date.getFullYear() === now.getFullYear()) {
+  if (dateYear === nowYear) {
+    if (hasIntl) {
+      cachedMonthDayFmt ??= new Intl.DateTimeFormat(undefined, {
+        month: 'short',
+        day: 'numeric',
+      });
+      return cachedMonthDayFmt.format(date);
+    }
     return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  if (hasIntl) {
+    cachedMonthDayYearFmt ??= new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+    return cachedMonthDayYearFmt.format(date);
   }
   return date.toLocaleDateString(undefined, {
     month: 'short',

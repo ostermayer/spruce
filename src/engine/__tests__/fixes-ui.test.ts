@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseTranscript } from '../parser/feedParser';
+import { ArtworkReloadTracker } from '../utils/artwork';
+import { formatRelativeDate } from '../utils/formatters';
+import {
+  extractNotesCreditKeyFromBackupText,
+  shouldScheduleCloudBackupForSettingsChange,
+} from '../storage/cloudBackupModel';
+import { showNotesVideosSharedInFeed } from '../playback/videoSources';
 import { createIncomingUrlBus } from '../utils/incomingFileBus';
 import { isUntimedTranscript, resolveScrubberDurationMs } from '../utils/playbackDisplay';
 import { posterFrameSize, videoFrameSize } from '../playback/playerTabs';
@@ -2232,5 +2239,204 @@ describe('lookupIndex WeakMap caches (buildPodcastsMap, findEpisodeById, findPod
     const eps2 = [...eps1, makeEp('e3', 'p1', 'video')];
     assert.equal(podcastHasVideoEpisodes(eps2, 'p1'), true);
     assert.equal(findEpisodeById(eps2, 'e3')?.id, 'e3');
+  });
+});
+
+describe('Item 12 quick wins: Cloud Backup gating, ArtworkReloadTracker, cached date formatters, videoSources WeakMap', () => {
+  it('extractNotesCreditKeyFromBackupText skips JSON.parse when absent, catches truncation, and parses valid keys', () => {
+    const key = `pine_${'a'.repeat(32)}`;
+    // Valid JSON envelope without notesCreditKey -> valid=true, creditKey=null (no parse needed)
+    assert.deepEqual(
+      extractNotesCreditKeyFromBackupText('{"schemaVersion":1,"app":"Spruce","categories":{}}'),
+      { valid: true, creditKey: null }
+    );
+    // Truncated primary file -> valid=false so caller falls through to .bak/.tmp
+    assert.deepEqual(
+      extractNotesCreditKeyFromBackupText('{"schemaVersion":1,"app":"Spruce","episodes":['),
+      { valid: false, creditKey: null }
+    );
+    // Complete JSON with valid notesCreditKey
+    const withKey = JSON.stringify({
+      schemaVersion: 1,
+      app: 'Spruce',
+      updatedAt: 1,
+      deviceId: 'dev1',
+      categories: {},
+      notesCreditKey: key,
+    });
+    assert.deepEqual(extractNotesCreditKeyFromBackupText(withKey), { valid: true, creditKey: key });
+    // Corrupt JSON containing the substring -> valid=false
+    assert.deepEqual(
+      extractNotesCreditKeyFromBackupText(`{"notesCreditKey":"${key}", invalid}`),
+      { valid: false, creditKey: null }
+    );
+  });
+
+  it('shouldScheduleCloudBackupForSettingsChange skips sync timestamps/cursors & no-ops while catching real setting edits', () => {
+    const prev = DEFAULT_GLOBAL_SETTINGS;
+
+    // Pure gPodder sync cursor/timestamp updates -> false
+    const gpodderTick = {
+      ...prev,
+      gpodder: {
+        ...prev.gpodder,
+        lastSyncedAt: 123456,
+        lastSubscriptionsTimestamp: 100,
+        lastActionsTimestamp: 200,
+        hasPassword: true,
+      },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, gpodderTick, { gpodder: gpodderTick.gpodder }),
+      false
+    );
+
+    // Pure Pear sync timestamp/runtime updates -> false
+    const pearTick = {
+      ...prev,
+      pearSync: { ...prev.pearSync, enabled: true, hasSyncKey: true, lastSyncedAt: 999999 },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, pearTick, { pearSync: pearTick.pearSync }),
+      false
+    );
+
+    // Cloud backup category toggle -> false (handled separately)
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, prev, { cloudBackup: prev.cloudBackup }),
+      false
+    );
+
+    // No-op write -> false
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, prev, { theme: prev.theme }),
+      false
+    );
+
+    // Real gPodder config edit -> true
+    const gpodderServer = {
+      ...prev,
+      gpodder: { ...prev.gpodder, enabled: true, serverUrl: 'https://gpodder.example.test' },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, gpodderServer, {
+        gpodder: gpodderServer.gpodder,
+      }),
+      true
+    );
+
+    // Real Pear deviceName edit -> true
+    const pearName = {
+      ...prev,
+      pearSync: { ...prev.pearSync, deviceName: 'iPad Pro' },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, pearName, { pearSync: pearName.pearSync }),
+      true
+    );
+
+    // Real preference edits -> true
+    const nextTheme = { ...prev, theme: 'dark' as const };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, nextTheme, { theme: 'dark' }),
+      true
+    );
+    const nextTextSizes = { ...prev, textSizes: { ...prev.textSizes, notes: 120 } };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, nextTextSizes, {
+        textSizes: nextTextSizes.textSizes,
+      }),
+      true
+    );
+  });
+
+  it('ArtworkReloadTracker evicts FIFO without wiping mid-scroll and resets cleanly on epoch bump', () => {
+    const tracker = new ArtworkReloadTracker(3);
+    // Epoch 0 never bypasses cache
+    assert.equal(tracker.hasReloaded('https://a.test/1.jpg', 0), true);
+
+    assert.equal(tracker.hasReloaded('https://a.test/1.jpg', 1), false);
+    tracker.markReloaded('https://a.test/1.jpg', 1);
+    tracker.markReloaded('https://a.test/2.jpg', 1);
+    tracker.markReloaded('https://a.test/3.jpg', 1);
+    assert.equal(tracker.size, 3);
+
+    // 4th URL evicts ONLY the oldest (#1), keeping #2 and #3 (never .clear()!)
+    tracker.markReloaded('https://a.test/4.jpg', 1);
+    assert.equal(tracker.size, 3);
+    assert.equal(tracker.hasReloaded('https://a.test/1.jpg', 1), false);
+    assert.equal(tracker.hasReloaded('https://a.test/2.jpg', 1), true);
+    assert.equal(tracker.hasReloaded('https://a.test/3.jpg', 1), true);
+    assert.equal(tracker.hasReloaded('https://a.test/4.jpg', 1), true);
+
+    // Epoch bump resets tracked URLs; stale epoch-1 mark is ignored
+    assert.equal(tracker.hasReloaded('https://a.test/4.jpg', 2), false);
+    tracker.markReloaded('https://a.test/5.jpg', 2);
+    tracker.markReloaded('https://a.test/stale.jpg', 1);
+    assert.equal(tracker.size, 1);
+    assert.equal(tracker.hasReloaded('https://a.test/5.jpg', 2), true);
+    assert.equal(tracker.hasReloaded('https://a.test/stale.jpg', 2), false);
+  });
+
+  it('formatRelativeDate cached Intl.DateTimeFormat matches Date.toLocaleDateString across all ranges', () => {
+    const now = new Date(2026, 6, 15, 14, 0, 0).getTime(); // Wed Jul 15, 2026
+    const dayMs = 86_400_000;
+
+    assert.equal(formatRelativeDate(0, now), '');
+    assert.equal(formatRelativeDate(Number.NaN, now), '');
+    assert.equal(formatRelativeDate(now - 1000, now), 'Today');
+    assert.equal(formatRelativeDate(now - dayMs, now), 'Yesterday');
+
+    const threeDaysAgo = now - 3 * dayMs;
+    assert.equal(
+      formatRelativeDate(threeDaysAgo, now),
+      new Date(threeDaysAgo).toLocaleDateString(undefined, { weekday: 'short' })
+    );
+
+    const sameYearOlder = new Date(2026, 2, 10, 12, 0, 0).getTime();
+    assert.equal(
+      formatRelativeDate(sameYearOlder, now),
+      new Date(sameYearOlder).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+    );
+
+    const priorYear = new Date(2024, 10, 5, 12, 0, 0).getTime();
+    assert.equal(
+      formatRelativeDate(priorYear, now),
+      new Date(priorYear).toLocaleDateString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      })
+    );
+  });
+
+  it('showNotesVideosSharedInFeed caches per Episode past 32 siblings and updates if notes mutate', () => {
+    const sharedId = 'dQw4w9WgXcQ';
+    const ownId = 'abcdefghijk';
+    const target = {
+      mediaType: 'audio' as const,
+      mediaUrl: 'https://cdn.example.test/target.mp3',
+      descriptionHtml: `<p>Promo https://youtu.be/${sharedId} and clip https://youtu.be/${ownId}</p>`,
+      description: '',
+    };
+    const siblings = Array.from({ length: 50 }, (_, i) => ({
+      mediaType: 'audio' as const,
+      mediaUrl: `https://cdn.example.test/ep${i}.mp3`,
+      descriptionHtml:
+        i === 49
+          ? `<p>Watch https://youtu.be/${sharedId}</p>`
+          : `<p>Percent https://youtu.be/other%30%31%32%33%34%35%36</p>`,
+      description: '',
+    }));
+
+    const first = showNotesVideosSharedInFeed(target, siblings);
+    assert.deepEqual([...first], [`yt:${sharedId}`]);
+    const second = showNotesVideosSharedInFeed(target, siblings);
+    assert.deepEqual([...second], [`yt:${sharedId}`]);
+
+    // If an object's descriptionHtml changes in-place, WeakMap cache verifies text equality
+    target.descriptionHtml = `<p>Only https://youtu.be/${ownId}</p>`;
+    const afterMutation = showNotesVideosSharedInFeed(target, [...siblings]);
+    assert.deepEqual([...afterMutation], []);
   });
 });
