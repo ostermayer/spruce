@@ -1384,3 +1384,186 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
     assert.ok(foreground.includes('resumeAdTimesPolling()'));
   });
 });
+
+describe('ad times audience short-circuit and lazy nextEpisodeIdToPlay (perf Item 5)', () => {
+  it('computes lazy nextEpisodeId at most once and skips it when backgrounded, playing, downloading, or ineligible', () => {
+    let nextCalls = 0;
+    const nextThunk = () => {
+      nextCalls += 1;
+      return 'ep-next';
+    };
+
+    // Backgrounded: never evaluates nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-next']), {
+        currentEpisodeId: 'ep-other',
+        isPlaying: true,
+        nextEpisodeId: nextThunk,
+        appInBackground: true,
+        episode: () => ({ eligible: true, downloading: false }),
+      }),
+      false
+    );
+    assert.equal(nextCalls, 0);
+
+    // Currently playing episode: returns true without evaluating nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-cur']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: true,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: true, downloading: false }),
+      }),
+      true
+    );
+    assert.equal(nextCalls, 0);
+
+    // Actively downloading episode: returns true without evaluating nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-dl']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: false,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: true, downloading: true }),
+      }),
+      true
+    );
+    assert.equal(nextCalls, 0);
+
+    // Ineligible episode: returns false without evaluating nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-off']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: false,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: false, downloading: false }),
+      }),
+      false
+    );
+    assert.equal(nextCalls, 0);
+
+    // Multiple foreground paused non-downloading eligible candidates: evaluates thunk ONCE and matches ep-next
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-a', 'ep-b', 'ep-next']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: false,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: true, downloading: false }),
+      }),
+      true
+    );
+    assert.equal(nextCalls, 1);
+  });
+
+  it('short-circuits refresh() with zero isAudience calls when idle or settled, while starting/stopping polls identically', async () => {
+    const clock = fakeClock();
+    let audienceCalls = 0;
+    let isHeard = false;
+    let lookupAnswer: AdTimestampsLookupResult = {
+      hit: false,
+      adSegments: [],
+      pending: true,
+      retryAfterSec: 5,
+    };
+
+    const service = createAdTimesService({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      request: async () => ({
+        status: 'pending',
+        partial: false,
+        adSegments: [],
+        possibleAdSegments: [],
+        retryAfterSec: 5,
+      }),
+      lookup: async () => ({ result: lookupAnswer }),
+      resolve: (episodeId) => publicEpisode({ episodeId }),
+      holdsFinal: () => false,
+      apply: () => {},
+      isAudience: () => {
+        audienceCalls += 1;
+        return isHeard;
+      },
+    });
+
+    // Completely idle: refresh() never invokes isAudience
+    service.refresh();
+    service.refresh();
+    assert.equal(audienceCalls, 0);
+
+    // Ask produces a pending job while unheard -> not polling yet
+    await service.ask(publicEpisode({ episodeId: 'ep-201' }));
+    assert.equal(service.isPending(KEY), true);
+    assert.equal(service.isPolling(KEY), false);
+
+    // Audience becomes true -> refresh() starts polling identically
+    isHeard = true;
+    service.refresh();
+    assert.equal(service.isPolling(KEY), true);
+
+    // Audience leaves -> refresh() stops polling identically
+    isHeard = false;
+    service.refresh();
+    assert.equal(service.isPolling(KEY), false);
+
+    // Audience returns -> refresh() restarts polling, poll returns final -> settles & prunes askers
+    isHeard = true;
+    service.refresh();
+    assert.equal(service.isPolling(KEY), true);
+    lookupAnswer = { hit: true, matchType: 'episodeKey', adSegments: [ad(10, 40)], partial: false };
+    await clock.advance(6_000);
+    assert.equal(service.isPolling(KEY), false);
+    assert.equal(service.isPending(KEY), false);
+
+    // After settling to ready, refresh() short-circuits with ZERO isAudience calls
+    audienceCalls = 0;
+    service.refresh();
+    service.refresh();
+    assert.equal(audienceCalls, 0);
+  });
+
+  it('adAudienceChanged compares store slices directly without allocating intermediate snapshot objects', () => {
+    const episodes = ['e1'];
+    const podcasts = ['p1'];
+    const settings = { smartSkip: true };
+    const playlists = ['pl1'];
+    const queue = ['e1', 'e2'];
+    const base = {
+      playback: { currentEpisodeId: 'e1', isPlaying: true, queueEpisodeIds: queue },
+      episodes,
+      podcasts,
+      settings,
+      playlists,
+    };
+    // Position-only playback tick (same currentEpisodeId, isPlaying, queueEpisodeIds) does not trigger
+    assert.equal(
+      adAudienceChanged(base, {
+        ...base,
+        playback: { currentEpisodeId: 'e1', isPlaying: true, queueEpisodeIds: queue },
+      }),
+      false
+    );
+    // Changing any of the 7 watched fields triggers
+    assert.equal(
+      adAudienceChanged(base, {
+        ...base,
+        playback: { currentEpisodeId: 'e2', isPlaying: true, queueEpisodeIds: queue },
+      }),
+      true
+    );
+    assert.equal(
+      adAudienceChanged(base, {
+        ...base,
+        playback: { currentEpisodeId: 'e1', isPlaying: false, queueEpisodeIds: queue },
+      }),
+      true
+    );
+    assert.equal(adAudienceChanged(base, { ...base, episodes: [...episodes] }), true);
+    assert.equal(adAudienceChanged(base, { ...base, playlists: [...playlists] }), true);
+  });
+});

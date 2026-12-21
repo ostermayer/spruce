@@ -91,6 +91,8 @@ function pollResult(reading: LookupReading): AdPollOutcome['result'] {
 
 export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const records = new Map<string, AdAskRecord>();
+  /** Keys currently in `kind === 'pending'` so `refresh()`/`resume()` skip idle/settled keys in O(1). */
+  const pendingKeys = new Set<string>();
   /** The episodes that asked for each key: polls and retries read them as they are now. */
   const askers = new Map<string, Set<string>>();
   const lastAskAt = new Map<string, number>();
@@ -116,8 +118,25 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (retryAfterSec && retryAfterSec > 0) notBeforeMs.set(episodeKey, deps.now() + retryAfterSec * MS_PER_SECOND);
   };
 
+  const setRecord = (episodeKey: string, record: AdAskRecord) => {
+    records.set(episodeKey, record);
+    if (record.kind === 'pending') {
+      pendingKeys.add(episodeKey);
+    } else {
+      pendingKeys.delete(episodeKey);
+      if (record.kind === 'ready' && !retries.isScheduled(episodeKey)) {
+        askers.delete(episodeKey);
+      }
+    }
+  };
+
+  const deleteRecord = (episodeKey: string) => {
+    records.delete(episodeKey);
+    pendingKeys.delete(episodeKey);
+  };
+
   const holdRecord = (episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number) => {
-    records.set(episodeKey, { kind: 'held', untilMs: unavailableUntilMs(reason, deps.now(), retryAfterSec) });
+    setRecord(episodeKey, { kind: 'held', untilMs: unavailableUntilMs(reason, deps.now(), retryAfterSec) });
   };
 
   const pollOnce = async (episodeKey: string): Promise<AdPollOutcome> => {
@@ -134,11 +153,11 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const takeReading = (episodeKey: string, reading: LookupReading) => {
     if (reading.update) deps.apply(reading.update);
     noteWait(episodeKey, reading.retryAfterSec);
-    if (reading.job === 'final') records.set(episodeKey, { kind: 'ready' });
+    if (reading.job === 'final') setRecord(episodeKey, { kind: 'ready' });
     if (reading.job === 'unavailable') holdRecord(episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
     if (reading.job === 'none') {
       // The job is gone: free to ask again, a minute after the last ask at most.
-      records.delete(episodeKey);
+      deleteRecord(episodeKey);
       retries.schedule(episodeKey, Math.max(deps.now(), (lastAskAt.get(episodeKey) ?? 0) + AD_ASK_ERROR_RETRY_MS));
     }
   };
@@ -170,7 +189,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (outcome.result.kind === 'error') rechecked.delete(episodeKey);
     outcome.apply?.();
     if (outcome.result.kind !== 'partial' && outcome.result.kind !== 'none') return;
-    records.set(episodeKey, { kind: 'pending', sinceMs: deps.now() });
+    setRecord(episodeKey, { kind: 'pending', sinceMs: deps.now() });
     rechecked.delete(episodeKey);
     pollPending(episodeKey, episodeId);
   };
@@ -186,7 +205,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   };
 
   const takeAnswer = (episodeKey: string, episodeId: string, answer: AdTimesRequestAnswer) => {
-    records.set(episodeKey, recordForAdTimesAnswer(answer, deps.now()));
+    setRecord(episodeKey, recordForAdTimesAnswer(answer, deps.now()));
     rechecked.delete(episodeKey);
     const update = requestUpdate(episodeKey, answer);
     if (update) deps.apply(update);
@@ -236,8 +255,8 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
   const takeError = (episodeKey: string, err: unknown) => {
     const failure = recordForAdTimesError(err, deps.now());
-    if (failure.record) records.set(episodeKey, failure.record);
-    else records.delete(episodeKey);
+    if (failure.record) setRecord(episodeKey, failure.record);
+    else deleteRecord(episodeKey);
     if (failure.holdAllUntilMs) holdAllUntilMs = Math.max(holdAllUntilMs, failure.holdAllUntilMs);
     if (failure.comeBackLater) comeBackLater(episodeKey, (failure.retryAtMs ?? deps.now()) - deps.now());
     else if (failure.retryAtMs !== undefined) retries.schedule(episodeKey, failure.retryAtMs);
@@ -259,7 +278,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     const counted = asksCounted.get(episodeKey) ?? 0;
     if (counted >= AD_ASK_MAX_PER_EPISODE) return;
     asksCounted.set(episodeKey, counted + 1);
-    records.set(episodeKey, { kind: 'asking' });
+    setRecord(episodeKey, { kind: 'asking' });
     lastAskAt.set(episodeKey, deps.now());
     try {
       takeAnswer(episodeKey, episode.episodeId, await deps.request(plan.payload));
@@ -286,8 +305,11 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   });
 
   const resume = () => {
-    for (const [episodeKey, ids] of askers) resumeKey(episodeKey, ids);
-    retries.wake();
+    for (const episodeKey of [...pendingKeys]) {
+      const ids = askers.get(episodeKey);
+      if (ids && ids.size > 0) resumeKey(episodeKey, ids);
+    }
+    if (retries.hasPending()) retries.wake();
   };
 
   return {
@@ -298,7 +320,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
       remember(episodeKey, episodeId);
       noteWait(episodeKey, retryAfterSec);
       if (!isPendingJob(records.get(episodeKey), deps.now())) {
-        records.set(episodeKey, { kind: 'pending', sinceMs: deps.now() });
+        setRecord(episodeKey, { kind: 'pending', sinceMs: deps.now() });
         rechecked.delete(episodeKey);
       }
       pollPending(episodeKey, episodeId);
@@ -321,6 +343,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     },
     resume,
     refresh: () => {
+      if (!pollers.hasActive() && !retries.hasPending() && pendingKeys.size === 0) return;
       pollers.stopUnheard();
       retries.parkUnheard();
       resume();

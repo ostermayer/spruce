@@ -3616,17 +3616,8 @@ let adTimesAudienceWatched = false;
 function watchAdTimesAudience(): void {
   if (adTimesAudienceWatched) return;
   adTimesAudienceWatched = true;
-  const snapshot = (st: ReturnType<typeof usePineStore.getState>) => ({
-    currentEpisodeId: st.playback.currentEpisodeId,
-    isPlaying: st.playback.isPlaying,
-    queueEpisodeIds: st.playback.queueEpisodeIds,
-    episodes: st.episodes,
-    podcasts: st.podcasts,
-    settings: st.settings,
-    playlists: st.playlists,
-  });
   usePineStore.subscribe((next, prev) => {
-    if (adAudienceChanged(snapshot(prev), snapshot(next))) usePineNotesStore.getState().refreshAdTimesAudience();
+    if (adAudienceChanged(prev, next)) usePineNotesStore.getState().refreshAdTimesAudience();
   });
 }
 
