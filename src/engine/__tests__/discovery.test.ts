@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { DirectoryPodcast } from '../../models/types';
+import { DirectoryPodcast, Episode, Podcast } from '../../models/types';
+import { setPreviewHandoff, takePreviewHandoff } from '../discovery/previewHandoff';
+import { previewEpisodes, previewTarget, previewContent, hiddenFeedLookup, showRoute, previewHeader } from '../discovery/previewModel';
 import { mapITunesSearchItem } from '../discovery/appleDirectory';
 import {
   APPLE_CHART_PATIENCE_MS,
@@ -1519,15 +1521,15 @@ describe('Battery audit: V4V directory lookup 30-day negative caching', () => {
 
 it('search results handle the first tap with the keyboard up and dismiss it on drag, preview or navigation', () => {
   const add = fs.readFileSync(path.resolve(__dirname, '../../../src/app/(tabs)/add.tsx'), 'utf8');
-  const preview = fs.readFileSync(path.resolve(__dirname, '../../../src/components/ShowPreviewSheet.tsx'), 'utf8');
   const lists = add.match(/<FlatList\b[^>]*?data=\{results\}[^>]*?>/g) ?? [];
   assert.equal(lists.length, 1, 'search and charts share the results list');
   assert.match(lists[0], /keyboardShouldPersistTaps="handled"/);
   assert.match(lists[0], /keyboardDismissMode="on-drag"/);
-  assert.match(add, /onPreview=\{\(\) => \{\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(item\);\s*\}\}/);
-  assert.match(add, /if \(existingId\) \{\s*\/\/[^\n]*\n\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(null\);\s*router\.push\(/);
+  assert.match(add, /onPreview=\{\(\) => openPreview\(item\)\}/);
+  assert.match(add, /const openPreview = [^{]*\{\s*Keyboard\.dismiss\(\);/);
+  assert.match(add, /if \(target.kind === 'podcast'\) \{\s*Keyboard\.dismiss\(\);\s*router\.push\(/);
+  assert.match(add, /setPreviewHandoff\(item, target.feedUrl\);\s*router\.push\(\{ pathname: '\/show\/preview'/);
   assert.doesNotMatch(add, /navigatingShowIdRef/, 'GLM F2: lock only in-flight subscribe, never throttle re-opening an added show');
-  assert.match(preview, /if \(show !== null\) Keyboard\.dismiss\(\);/);
 });
 
 it('item 11 (Carbon F2): search uses a synchronous in-flight lock matching alternate feed URLs and strong show IDs', () => {
@@ -1568,4 +1570,64 @@ it('item 11 (Carbon F2): search uses a synchronous in-flight lock matching alter
   const setPos = add.indexOf('inFlightDirectoryOpsRef.current = [...inFlightDirectoryOpsRef.current, item]');
   const awaitPos = add.indexOf('await ensureDirectoryIdentitiesLoaded()');
   assert.ok(lockPos > 0 && setPos > lockPos && awaitPos > setPos, 'synchronous lock is checked and acquired before first await');
+});
+
+describe('Show preview', () => {
+  const row: IdentifiedDirectoryPodcast = {
+    id: 'chart', feedUrl: 'https://example.org/rss', title: 'Radio', author: 'Host',
+    genres: ['Arts'], artworkUrl: 'https://example.org/image', itunesId: '12345',
+  };
+  const hidden = { ...row, id: 'local', feedUrl: 'https://other.org/rss', notSubscribed: true,
+    title: 'Saved', categories: ['Music'], description: 'Description' } as unknown as Podcast;
+  const first = { id: 'one', podcastId: hidden.id, pubDate: 2 } as Episode;
+  const second = { id: 'two', podcastId: hidden.id, pubDate: 0, addedAt: 3 } as Episode;
+  const saved = { ...first, positionMs: 1234, downloadStatus: 'downloaded' as const };
+  it('uses the subscription first, then the hidden feed identity, then the directory address', () => {
+    const match = hiddenFeedLookup([hidden], { local: { itunesId: row.itunesId } });
+    assert.deepEqual(previewTarget(row, buildSubscribedShowIndex([row]), match), { kind: 'podcast', id: row.id });
+    assert.deepEqual(previewTarget(row, buildSubscribedShowIndex([]), match), { kind: 'preview', feedUrl: hidden.feedUrl });
+    assert.deepEqual(previewTarget(row, buildSubscribedShowIndex([]), () => undefined), { kind: 'preview', feedUrl: row.feedUrl });
+  });
+
+  it('opens the preview from a saved episode until the show is added', () => {
+    assert.deepEqual(showRoute(hidden), { pathname: '/show/preview', params: { feedUrl: hidden.feedUrl } });
+    assert.equal(showRoute({ ...hidden, notSubscribed: false }), '/podcast/local');
+  });
+
+  it('sorts newest first, preferring saved progress and downloads', () => {
+    assert.deepEqual(previewEpisodes([first, second], new Map([[first.id, saved]])), [second, saved]);
+  });
+
+  it('keeps the saved header and only its episodes on failure, then replaces the list on success', () => {
+    const local = [saved, { ...second, podcastId: 'other' }];
+    const fallback = previewContent(undefined, hidden, local);
+    assert.equal(fallback?.podcast.title, 'Saved');
+    assert.deepEqual(fallback?.episodes, [saved]);
+    assert.equal(previewContent(undefined, undefined, local), undefined);
+    const live = { podcast: { ...hidden, title: 'Live' }, episodes: [first, second] };
+    assert.deepEqual(previewContent(live, hidden, local)?.episodes, [second, saved]);
+    assert.equal(previewContent(live, hidden, local)?.podcast.title, 'Live');
+  });
+
+  it('uses the saved header offline and keeps directory artwork if the live feed has none', () => {
+    assert.equal(previewHeader(row, undefined, false), row);
+    const offline = previewContent(undefined, hidden, [saved]);
+    assert.equal(previewHeader(row, offline, false)?.title, hidden.title);
+    assert.equal(previewHeader(row, offline, false)?.episodeCount, undefined);
+    const podcast = { ...hidden, artworkUrl: '' };
+    const live = previewContent({ podcast, episodes: [first, second] }, undefined, [], row);
+    assert.equal(live?.podcast.artworkUrl, row.artworkUrl);
+    assert.equal(previewHeader(row, live, true)?.episodeCount, 2);
+    assert.equal(podcast.artworkUrl, '');
+  });
+
+  it('hands a row over once by normalized URL and keeps the newest twenty', () => {
+    setPreviewHandoff(row);
+    assert.equal(takePreviewHandoff('https://EXAMPLE.ORG/rss'), row);
+    assert.equal(takePreviewHandoff(row.feedUrl), undefined);
+    const key = (i: number) => row.feedUrl + i;
+    for (let i = 0; i < 21; i++) setPreviewHandoff({ ...row, feedUrl: key(i) });
+    assert.equal(takePreviewHandoff(key(0)), undefined);
+    for (let i = 1; i < 21; i++) assert.equal(takePreviewHandoff(key(i))?.feedUrl, key(i));
+  });
 });

@@ -843,6 +843,10 @@ export default function RootLayout() {
                 }}
               />
               <Stack.Screen
+                name="show/preview"
+                options={{ title: 'Show Preview', headerBackTitle: 'Back' }}
+              />
+              <Stack.Screen
                 name="podcast/[id]"
                 options={{ title: 'Podcast', headerBackTitle: 'Podcasts' }}
               />

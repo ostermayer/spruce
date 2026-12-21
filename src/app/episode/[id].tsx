@@ -1,3 +1,4 @@
+import { showRoute } from '../../engine/discovery/previewModel';
 import React, { ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -818,7 +819,7 @@ export default function EpisodeDetailScreen() {
           <View style={styles.headerMetaCol}>
             {podcast ? (
               <TouchableOpacity
-                onPress={() => router.push(`/podcast/${encodeURIComponent(podcast.id)}`)}
+                onPress={() => router.push(showRoute(podcast))}
               >
                 <Text style={[styles.showLink, { color: theme.colors.accent }]}>
                   {podcast.title}

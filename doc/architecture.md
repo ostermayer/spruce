@@ -120,6 +120,8 @@ Archive playback: a tap in the Archive view plays the library episode when it is
 
 The Add tab (`src/app/(tabs)/add.tsx`) calls `searchPodcastsDirectory()` for search and `fetchTopPodcastsChart()` for "Top Podcasts" and the "Browse by Category" genre charts. Results are `DirectoryPodcast` rows, one per show (`mergeDirectoryResults` always joins rows at one feed address, and joins rows at other feeds by Podcasting 2.0 GUID or iTunes id unless their Apple ids differ). The Add tab marks a row "Added" with `findSubscribedPodcastId` (`showIdentity.ts`), using the identities saved for shows added from a directory (`savedShowIdentities.ts`). Tapping Subscribe calls `subscribeToFeed(feedUrl)`. Without a build-time Podcast Index key, Podcast Index calls go through the notes server proxy (`/api/notes/directory/*`). See [modules/discovery.md](modules/discovery.md).
 
+Directory rows open a subscription or `show/preview` through `previewTarget`. The preview keeps its parsed feed in memory. Play and Download save individual episodes under a hidden podcast in the store, then use the normal playback and download paths. Add subscribes through `subscribeToFeed`. See [ADR-054](decisions.md#adr-054-keep-a-hidden-show-for-individual-episodes-saved-from-a-preview).
+
 ### Top Podcasts
 
 ```

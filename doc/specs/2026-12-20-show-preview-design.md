@@ -188,6 +188,12 @@ by episode and audio fingerprint and do not keep a show.
   newer remote edit of the same playlist may drop them on this device; that is accepted, and
   cleanup may then remove the show.
 
+- **Offline or failed preview (Claude's call, 2026-12-21).** For a hidden show, use the stored
+  Podcast for the header and show its saved episodes below the message and Retry. This also
+  applies when opening from Downloads, the player or an episode. A successful fetch replaces
+  that list with the full feed, keeping saved episode state. A directory result without a
+  saved row keeps the four states above.
+
 ### Product rules that apply
 
 - `Text` and `TextInput` only from `src/components/ScaledText`; buttons and badges are chrome;

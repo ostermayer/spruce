@@ -56,6 +56,8 @@ interface EpisodeRowProps {
   isPlaying: boolean;
   effectiveSpeed?: number;
   showPodcastInfo?: boolean;
+  /** On the preview, tapping the row toggles details and Play has its own button. */
+  previewExpanded?: boolean;
   showDescription?: boolean;
   showRemainingTime?: boolean;
   density?: RowDensity;
@@ -91,6 +93,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   isPlaying,
   effectiveSpeed = 1.0,
   showPodcastInfo = false,
+  previewExpanded,
   showDescription = true,
   showRemainingTime = true,
   density = 'compact',
@@ -209,6 +212,8 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     onPressDownloadAction,
   ]);
 
+  const preview = previewExpanded !== undefined;
+  const playLabel = isCurrentEpisode && isPlaying ? 'Pause' : 'Play';
   const downloadActionLabel = describeDownloadAction(episode, isSilentStreamCache);
   // VoiceOver and TalkBack treat the row as one button, so its inner buttons are row actions.
   const accessibilityActions = useMemo<AccessibilityActionInfo[]>(
@@ -220,11 +225,11 @@ export const EpisodeRow = React.memo(function EpisodeRow({
             { name: 'remove', label: 'Remove' },
           ]
         : [
-            { name: 'info', label: 'Episode information' },
+            preview ? { name: 'play', label: playLabel } : { name: 'info', label: 'Episode information' },
             { name: 'download', label: downloadActionLabel },
             { name: 'longpress', label: 'More actions' },
           ],
-    [reorderControls, downloadActionLabel]
+    [reorderControls, downloadActionLabel, preview, playLabel]
   );
 
   const handleAccessibilityAction = useCallback(
@@ -239,6 +244,9 @@ export const EpisodeRow = React.memo(function EpisodeRow({
         case 'remove':
           reorderControls?.onRemove();
           break;
+        case 'play':
+          onPressPlay();
+          break;
         case 'info':
           onPressDetails();
           break;
@@ -250,7 +258,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
           break;
       }
     },
-    [reorderControls, onPressDetails, handleDownloadGlyphPress, onOpenMenu]
+    [reorderControls, onPressDetails, handleDownloadGlyphPress, onOpenMenu, onPressPlay]
   );
 
   const playStatus = getEpisodePlayStatus(episode);
@@ -285,7 +293,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
 
   return (
     <SwipeToDeleteRow
-      enabled={swipeConfig.enabled}
+      enabled={!preview && swipeConfig.enabled}
       actionLabel={swipeConfig.label}
       actionIcon={swipeConfig.icon}
       actionWidth={swipeConfig.actionWidth}
@@ -303,15 +311,17 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     >
       <TouchableOpacity
         activeOpacity={0.7}
-        onPress={onPressPlay}
+        onPress={preview ? onPressDetails : onPressPlay}
         onLongPress={onOpenMenu}
         accessibilityRole="button"
         accessibilityLabel={describeRow(
-          episode.title,
+          previewExpanded ? [episode.title, episode.description].join('. ') : episode.title,
           isCurrentEpisode && isPlaying,
           isArchivedCopy
         )}
-        accessibilityHint={isCurrentEpisode && isPlaying ? 'Pauses the episode' : 'Plays the episode'}
+        accessibilityState={preview ? { expanded: previewExpanded } : undefined}
+        accessibilityHint={preview ? 'Toggles the episode description' :
+          isCurrentEpisode && isPlaying ? 'Pauses the episode' : 'Plays the episode'}
         accessibilityActions={accessibilityActions}
         onAccessibilityAction={handleAccessibilityAction}
         style={[
@@ -416,6 +426,15 @@ export const EpisodeRow = React.memo(function EpisodeRow({
               <Ionicons name="trash-outline" size={17} color={theme.colors.destructive} />
             </TouchableOpacity>
           </View>
+        ) : preview ? (
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={playLabel}
+            onPress={(e) => { e.stopPropagation(); onPressPlay(); }}
+            style={[styles.previewPlay, { backgroundColor: theme.colors.accentSubtle }]}
+          >
+            <Text chrome style={{ color: theme.colors.accent, fontWeight: '600' }}>{playLabel}</Text>
+          </TouchableOpacity>
         ) : (
           <TouchableOpacity
             onPress={(e) => {
@@ -437,9 +456,9 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       </View>
 
       {/* Middle Row: Dynamic Description Snippet controlled by Downcast 4-dot List Size */}
-      {descLines > 0 ? (
+      {previewExpanded || descLines > 0 ? (
         <Text
-          numberOfLines={descLines}
+          numberOfLines={previewExpanded ? undefined : descLines}
           style={[
             styles.desc,
             {
@@ -476,7 +495,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
               handleDownloadGlyphPress();
             }}
             hitSlop={8}
-            style={styles.dlGlyphBtn}
+            style={[styles.dlGlyphBtn, preview && styles.previewDownload]}
             accessibilityRole="button"
             accessibilityLabel={downloadActionLabel}
           >
@@ -499,8 +518,8 @@ export const EpisodeRow = React.memo(function EpisodeRow({
             ) : (
               <Ionicons
                 name="cloud-download-outline"
-                size={16}
-                color={theme.colors.textTertiary}
+                size={preview ? 24 : 16}
+                color={preview ? theme.colors.accent : theme.colors.textTertiary}
               />
             )}
           </TouchableOpacity>
@@ -518,6 +537,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
           numberOfLines={1}
           style={[
             styles.rightMeta,
+            preview && styles.rightMetaRaised,
             metaRaised && styles.rightMetaRaised,
             { color: theme.colors.textSecondary },
           ]}
@@ -550,6 +570,13 @@ const styles = StyleSheet.create({
     fontSize: 17,
     lineHeight: 22,
   },
+  previewPlay: {
+    minHeight: 44,
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    borderRadius: 12,
+  },
+  previewDownload: { minWidth: 32, minHeight: 32 },
   infoBtn: {
     paddingLeft: 4,
     paddingTop: 2,

@@ -1,3 +1,5 @@
+import { isSubscribedShow } from '../engine/library/hiddenShows';
+import { showRoute } from '../engine/discovery/previewModel';
 import React, {
   ComponentRef,
   useCallback,
@@ -2690,7 +2692,7 @@ export default function PlayerScreen() {
               onPress={() => {
                 if (podcast) {
                   dismissPlayer();
-                  router.push(`/podcast/${encodeURIComponent(podcast.id)}`);
+                  router.push(showRoute(podcast));
                 }
               }}
               style={styles.metaTextCol}
@@ -3855,7 +3857,7 @@ export default function PlayerScreen() {
               router.push(`/episode/${encodeURIComponent(episode.id)}`);
             },
           },
-          ...(podcast
+          ...(podcast && isSubscribedShow(podcast)
             ? [
                 {
                   label: 'Per-Podcast Settings',

@@ -949,3 +949,13 @@ Date: 2026-12-18. Owner request: "some people will want bigger menu text, vs cha
 - `textSizes` is a `GlobalSettings` field, normalized to steps on load, restore and update. It is backed up with the theme. Device Sync never carries global settings, so other devices keep their own sizes. A backup without sizes (before 1.0.6) keeps this device's; cloud and file restores normalize a broken value the same way (`patchedTextSizes`).
 
 **Consequences.** New screens must import `Text` from `ScaledText` (the test enforces it) and mark reading text with `TextArea`. A container that holds text uses `minHeight`, not `height`. Native-drawn text (alerts, back titles) does not follow Text Size. A global `Text.defaultProps` patch was rejected: React Native 0.88 function components ignore `defaultProps`, and a patch would scale icons too.
+
+## ADR-054: Keep a hidden show for individual episodes saved from a preview
+
+Date: 2026-12-21. See the [show preview design](specs/2026-12-20-show-preview-design.md).
+
+**Context.** Playing and downloading need a local episode and its parent podcast. The listener can now do either before adding a show. Browsing must leave the library untouched.
+
+**Decision.** The preview parses a feed in memory. The first Play or Download saves one episode under its real show and sets `Podcast.notSubscribed`. This keeps the feed identity, artwork and episode ids used by playback, Downloads and a later Add. SQLite schema 11 defaults `podcasts.not_subscribed` to zero. Ordinary upserts set it only on insert. Only an explicit promotion through `subscribeToFeed` clears it and sets the new subscription time after a successful fetch. A late refresh cannot reverse the promotion.
+
+**Consequences.** Membership checks go through `isSubscribedShow` or `syncsAsSubscription`. Hidden episodes stay on this device. Local cleanup removes an unused show without a sync event. Enabled automatic Notes and Archive still apply and can use credits. Adding later keeps any surviving local progress and downloads.

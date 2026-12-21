@@ -120,7 +120,8 @@ The Add tab uses these to show "Added" and to avoid a second subscription to the
 - A failed read never erases the saved map. Until a read succeeds, nothing is saved: new identities wait in memory. `ensureDirectoryIdentitiesLoaded` reads again; the Add tab calls it when rows arrive and before it matches a tapped row, and `rememberDirectoryIdentity` calls it before it saves. A show unsubscribed before that read is remembered, and its saved entry is dropped when the read succeeds; so is the old address of a show whose feed moved. The merged map is saved right after a recovered read. If the read fails again, all of this keeps waiting.
 - When `adoptMovedFeedUrl` follows a feed move, the old address leaves the show's saved aliases, with a GUID derived from it (`identitiesAfterFeedMove`), so a new show there reads "+ Add".
 - A failed read, a damaged saved map included, is logged once a session.
-- An "Added" row, or Add in the preview for a show already added, closes the preview before it opens the show.
+- Tapping an added show opens its podcast page. Other rows open `show/preview`. `previewTarget` matches subscriptions first, then checks a separate index of hidden shows for the feed that already holds the listener’s episodes. The row and the preview share `addDirectoryShow`.
+- `previewHandoff` passes the directory row once and holds at most 20 recent rows. `previewContent` overlays saved progress and files on a live feed. When offline or when the feed fails, the preview shows any saved episodes below Retry. Saving an episode remembers the directory identity too.
 - The map stays on this device. It is not synced and not in any backup; the podcasts database is excluded from OS device backups on both platforms. It never holds a feed login. A lost map only costs the "Added" match for a row under another feed URL.
 
 ## Top Podcasts

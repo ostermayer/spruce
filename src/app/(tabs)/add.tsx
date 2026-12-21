@@ -33,12 +33,13 @@ import {
   findSubscribedPodcastId,
   IdentifiedDirectoryPodcast,
 } from '../../engine/discovery/showIdentity';
-import { directoryIdentityOf } from '../../engine/discovery/savedShowIdentities';
+import { hiddenFeedLookup, previewTarget } from '../../engine/discovery/previewModel';
+import { setPreviewHandoff } from '../../engine/discovery/previewHandoff';
 import { readTextFileFromUri } from '../../engine/downloads/downloadManager';
 import { directoryRowLabel, subscribeButtonLabel } from '../../engine/utils/uiLabels';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
-import { ShowPreviewSheet } from '../../components/ShowPreviewSheet';
+import { addDirectoryShow } from '../../components/addDirectoryShow';
 import { VoiceSearchButton } from '../../components/VoiceSearchButton';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 import { SuperSearchDivider } from '../../components/SuperSearchDivider';
@@ -129,7 +130,6 @@ export default function AddTabScreen() {
   // The library keeps only feed URLs; shows added here also remember their iTunes id and
   // GUID across launches, so a chart row under another feed URL still reads "Added".
   const directoryIdentities = usePineStore((s) => s.directoryIdentities);
-  const rememberDirectoryIdentity = usePineStore((s) => s.rememberDirectoryIdentity);
   const ensureDirectoryIdentitiesLoaded = usePineStore((s) => s.ensureDirectoryIdentitiesLoaded);
   const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
@@ -146,7 +146,6 @@ export default function AddTabScreen() {
   const [chartReloadKey, setChartReloadKey] = useState(0);
   const [inFlightShows, setInFlightShows] = useState<IdentifiedDirectoryPodcast[]>([]);
   const inFlightDirectoryOpsRef = useRef<IdentifiedDirectoryPodcast[]>([]);
-  const [previewShow, setPreviewShow] = useState<IdentifiedDirectoryPodcast | null>(null);
   // Search only: why results are local, and where Super Search rows start.
   const [searchNotice, setSearchNotice] = useState<string | null>(null);
   const [superSearchFrom, setSuperSearchFrom] = useState<number | null>(null);
@@ -185,7 +184,6 @@ export default function AddTabScreen() {
     searchSeqRef.current += 1;
     // A chart shows its spinner from the first frame, never the previous list.
     setLoadingDirectory(isChartView(nextView));
-    setPreviewShow(null);
     setSearchNotice(null);
     setSuperSearchFrom(null);
     setView(nextView);
@@ -399,26 +397,15 @@ export default function AddTabScreen() {
         // Match against the saved identities, read again first if launch could not read them.
         await ensureDirectoryIdentitiesLoaded();
         const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
-        const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(subscribedShows(library), saved));
-        if (existingId) {
-          // An added show opens its page; dismiss the keyboard and close the preview first.
+        const target = previewTarget(
+          item, buildSubscribedShowIndex(subscribedShows(library), saved), hiddenFeedLookup(library, saved)
+        );
+        if (target.kind === 'podcast') {
           Keyboard.dismiss();
-          setPreviewShow(null);
-          router.push(`/podcast/${encodeURIComponent(existingId)}`);
+          router.push(`/podcast/${encodeURIComponent(target.id)}`);
           return;
         }
-
-        const pod = await subscribeToFeed(item.feedUrl, undefined, {
-          fallbackArtworkUrl: item.artworkUrl,
-          fallbackValueBlock: item.valueBlock,
-          // The row lists this exact address: evidence for its listing before its first download.
-          directoryIdentity: directoryIdentityOf(item),
-        });
-        // Only the "Added" match is lost if the save fails; the show is subscribed either way.
-        rememberDirectoryIdentity(pod.id, directoryIdentityOf(item)).catch(() => {});
-        // The row's "Added ✓" confirms it on screen; VoiceOver keeps focus on the button,
-        // so say it aloud too instead of a blocking alert.
-        AccessibilityInfo.announceForAccessibility(subscribeButtonLabel(item.title, true));
+        await addDirectoryShow(target.feedUrl, item);
       } catch (err) {
         Alert.alert(
           'Subscription Failed',
@@ -431,11 +418,22 @@ export default function AddTabScreen() {
         setInFlightShows(inFlightDirectoryOpsRef.current);
       }
     },
-    [ensureDirectoryIdentitiesLoaded, subscribeToFeed, rememberDirectoryIdentity]
+    [ensureDirectoryIdentitiesLoaded]
   );
 
-  const handlePreviewAdd = () => {
-    if (previewShow) handleSubscribeDirectory(previewShow).catch(() => {});
+  const hiddenFeed = useMemo(
+    () => hiddenFeedLookup(allPodcasts, directoryIdentities), [allPodcasts, directoryIdentities]
+  );
+
+  const openPreview = (item: IdentifiedDirectoryPodcast) => {
+    Keyboard.dismiss();
+    const target = previewTarget(item, subscribedShowIndex, hiddenFeed);
+    if (target.kind === 'podcast') {
+      router.push(`/podcast/${encodeURIComponent(target.id)}`);
+      return;
+    }
+    setPreviewHandoff(item, target.feedUrl);
+    router.push({ pathname: '/show/preview', params: { feedUrl: target.feedUrl } });
   };
 
   const handleSubscribeManual = async () => {
@@ -635,10 +633,7 @@ export default function AddTabScreen() {
                 item={item}
                 subscribed={findSubscribedPodcastId(item, subscribedShowIndex) !== undefined}
                 busy={inFlightShows.some((active) => directoryRowsMatchShow(active, item))}
-                onPreview={() => {
-                  Keyboard.dismiss();
-                  setPreviewShow(item);
-                }}
+                onPreview={() => openPreview(item)}
                 onSubscribe={() => handleSubscribeDirectory(item)}
                 theme={theme}
               />
@@ -646,20 +641,6 @@ export default function AddTabScreen() {
           )}
         />
       )}
-      <ShowPreviewSheet
-        show={previewShow}
-        subscribed={
-          previewShow !== null &&
-          findSubscribedPodcastId(previewShow, subscribedShowIndex) !== undefined
-        }
-        busy={
-          previewShow !== null &&
-          inFlightShows.some((active) => directoryRowsMatchShow(active, previewShow))
-        }
-        onAdd={handlePreviewAdd}
-        onClose={() => setPreviewShow(null)}
-        theme={theme}
-      />
     </>
   );
 
@@ -1212,7 +1193,7 @@ function DirectoryRow({
         onPress={onPreview}
         accessibilityRole="button"
         accessibilityLabel={directoryRowLabel(item.title, item.author, item.hasVideo)}
-        accessibilityHint="Opens a preview"
+        accessibilityHint={subscribed ? 'Opens the show' : 'Opens a preview'}
         style={styles.dirPreviewArea}
       >
         <PodcastArtwork
