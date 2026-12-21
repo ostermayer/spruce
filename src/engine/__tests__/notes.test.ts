@@ -40,6 +40,7 @@ import {
   estimateBackfillLocally,
   extractMatchingTranscriptSlices,
   extractNoteTopicsCovered,
+  formatLocalMidnightIso,
   formatTimestampSec,
   formatUsdFromMicros,
   generateBulkMarkdownDigest,
@@ -112,7 +113,10 @@ import {
   NoteAdSegment,
   nextNotesJobPollDelayMs,
   resolveTopupBounds,
+  SEARCH_EXPAND_CACHE_MAX_ENTRIES,
+  SearchExpandCache,
   searchExpandApi,
+  searchRerankApi,
 } from '../notes/notesModel';
 import { keyReplacementRisk } from '../notes/creditsDisplay';
 import { HybridSearchScheduler, SchedulerClock } from '../notes/hybridSearchScheduler';
@@ -8143,5 +8147,362 @@ describe('Caching fixes Round 1 — A3: persisted ad-free finals, holds, and ens
       globalThis.fetch = origFetch;
       h.cleanup();
     }
+  });
+});
+
+describe('Caching fixes Round 1 — A4: Notes AI search guard, AbortSignal, local-day nowIso, RAM expand LRU', () => {
+  it('skips /search-expand and /search-rerank when there are 0 ready notes', async () => {
+    let calls = 0;
+    const mockFetch: NotesFetchLike = async () => {
+      calls += 1;
+      throw new Error('should not be called with 0 ready notes');
+    };
+    const emptyRes = await searchNotesHybridPure({
+      notes: [],
+      query: 'cutting knives',
+      nowMs: FIXED_NOW_MS,
+      useAi: true,
+      creditKey: SAMPLE_CREDIT_KEY,
+      hasCredits: true,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(emptyRes.mode, 'local');
+    assert.equal(calls, 0);
+
+    const nonReadyRes = await searchNotesHybridPure({
+      notes: [makeSampleNote({ status: 'queued' }), makeSampleNote({ status: 'failed' })],
+      query: 'cutting knives',
+      nowMs: FIXED_NOW_MS,
+      useAi: true,
+      creditKey: SAMPLE_CREDIT_KEY,
+      hasCredits: true,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(nonReadyRes.mode, 'local');
+    assert.equal(calls, 0);
+  });
+
+  it('formats local-midnight ISO strings with UTC offset across timezones and preserves local date', () => {
+    // 2026-12-21T03:30:00Z is still 2026-12-20 in PST (UTC-8, getTimezoneOffset = +480)
+    const pst = formatLocalMidnightIso(Date.UTC(2026, 11, 21, 3, 30, 0), 480);
+    assert.equal(pst, '2026-12-20T00:00:00-08:00');
+    assert.ok(Number.isFinite(Date.parse(pst)));
+
+    // 2026-12-21T20:00:00Z is already 2026-12-22 in IST (UTC+5:30, getTimezoneOffset = -330)
+    const ist = formatLocalMidnightIso(Date.UTC(2026, 11, 21, 20, 0, 0), -330);
+    assert.equal(ist, '2026-12-22T00:00:00+05:30');
+    assert.ok(Number.isFinite(Date.parse(ist)));
+
+    const utc = formatLocalMidnightIso(Date.UTC(2026, 11, 21, 14, 15, 30), 0);
+    assert.equal(utc, '2026-12-21T00:00:00Z');
+    assert.ok(Number.isFinite(Date.parse(utc)));
+
+    // Same local day at two different times produces identical string
+    assert.equal(
+      formatLocalMidnightIso(Date.UTC(2026, 11, 21, 10, 0, 0), 480),
+      formatLocalMidnightIso(Date.UTC(2026, 11, 21, 23, 59, 59), 480)
+    );
+  });
+
+  it('threads AbortSignal through searchExpandApi, searchRerankApi, and searchNotesHybridPure to stop superseded queries before billing', async () => {
+    const note = makeSampleNote();
+    const preAborted = new AbortController();
+    preAborted.abort();
+
+    let called = 0;
+    const neverFetch: NotesFetchLike = async () => {
+      called += 1;
+      throw new Error('should not fetch when already aborted');
+    };
+
+    const abortedHybrid = await searchNotesHybridPure({
+      notes: [note],
+      query: 'cutting knives',
+      nowMs: FIXED_NOW_MS,
+      useAi: true,
+      creditKey: SAMPLE_CREDIT_KEY,
+      hasCredits: true,
+      signal: preAborted.signal,
+      fetchImpl: neverFetch,
+    });
+    assert.equal(abortedHybrid.mode, 'local');
+    assert.equal(abortedHybrid.degradedReason, undefined);
+    assert.equal(called, 0);
+
+    await assert.rejects(
+      () =>
+        searchExpandApi({
+          query: 'cutting knives',
+          nowIso: '2026-12-21T00:00:00Z',
+          creditKey: SAMPLE_CREDIT_KEY,
+          signal: preAborted.signal,
+          fetchImpl: neverFetch,
+        }),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError'
+    );
+    await assert.rejects(
+      () =>
+        searchRerankApi({
+          query: 'cutting knives',
+          candidates: buildRerankCandidates(searchNotesLocally([note], 'cutting knives')),
+          creditKey: SAMPLE_CREDIT_KEY,
+          signal: preAborted.signal,
+          fetchImpl: neverFetch,
+        }),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError'
+    );
+
+    // Abort mid-expand: underlying fetch signal aborts and /search-rerank NEVER runs.
+    const midController = new AbortController();
+    let expandSignalAborted = false;
+    let rerankCalled = false;
+    const midFetch: NotesFetchLike = async (url, init) => {
+      if (url.endsWith('/search-rerank')) {
+        rerankCalled = true;
+        throw new Error('rerank must not run after abort');
+      }
+      return await new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          expandSignalAborted = true;
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+        midController.abort();
+      });
+    };
+    const midRes = await searchNotesHybridPure({
+      notes: [note],
+      query: 'cutting knives',
+      nowMs: FIXED_NOW_MS,
+      useAi: true,
+      creditKey: SAMPLE_CREDIT_KEY,
+      hasCredits: true,
+      signal: midController.signal,
+      fetchImpl: midFetch,
+    });
+    assert.equal(expandSignalAborted, true);
+    assert.equal(rerankCalled, false);
+    assert.equal(midRes.mode, 'local');
+    assert.equal(midRes.degradedReason, undefined);
+
+    // Abort right as /search-expand finishes: stops BEFORE /search-rerank!
+    const betweenController = new AbortController();
+    let rerankAfterExpandCalled = false;
+    const betweenFetch: NotesFetchLike = async (url) => {
+      if (url.endsWith('/search-rerank')) {
+        rerankAfterExpandCalled = true;
+        throw new Error('rerank must not run after abort');
+      }
+      betweenController.abort();
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () =>
+          JSON.stringify({
+            keywords: ['knives'],
+            synonyms: [],
+            entities: [],
+            costMicros: 200,
+            balanceMicros: 999_800,
+          }),
+      };
+    };
+    const betweenRes = await searchNotesHybridPure({
+      notes: [note],
+      query: 'cutting knives',
+      nowMs: FIXED_NOW_MS,
+      useAi: true,
+      creditKey: SAMPLE_CREDIT_KEY,
+      hasCredits: true,
+      signal: betweenController.signal,
+      fetchImpl: betweenFetch,
+    });
+    assert.equal(rerankAfterExpandCalled, false);
+    assert.equal(betweenRes.mode, 'local');
+  });
+
+  it('caches /search-expand in a 100-entry RAM LRU keyed by query + local day and shares in-flight requests safely', async () => {
+    assert.equal(SEARCH_EXPAND_CACHE_MAX_ENTRIES, 100);
+    const cache = new SearchExpandCache(3);
+    const day1 = '2026-12-21T00:00:00-08:00';
+    const day2 = '2026-12-22T00:00:00-08:00';
+    let loads = 0;
+
+    // Concurrent calls for the same (query, day) share one in-flight request; aborting one waiter does not abort the other.
+    let releaseFirst: (() => void) | null = null;
+    let upstreamAborted = false;
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const loadShared = (signal: AbortSignal) =>
+      new Promise<{ keywords: string[]; synonyms: string[]; entities: string[]; costMicros: number; balanceMicros: number }>(
+        (resolve, reject) => {
+          loads += 1;
+          signal.addEventListener('abort', () => {
+            upstreamAborted = true;
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          });
+          releaseFirst = () =>
+            resolve({
+              keywords: ['lightning'],
+              synonyms: ['lnd'],
+              entities: [],
+              costMicros: 300,
+              balanceMicros: 999_700,
+            });
+        }
+      );
+
+    const p1 = cache.getOrLoad({ query: 'Bitcoin  Lightning', nowIso: day1, signal: c1.signal, load: loadShared });
+    const p2 = cache.getOrLoad({ query: 'bitcoin lightning', nowIso: day1, signal: c2.signal, load: loadShared });
+    assert.equal(loads, 1, 'concurrent callers share one in-flight request');
+
+    c1.abort();
+    await assert.rejects(() => p1, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+    assert.equal(upstreamAborted, false, 'remaining waiter keeps upstream fetch alive');
+
+    releaseFirst!();
+    const r2 = await p2;
+    assert.deepEqual(r2.keywords, ['lightning']);
+    assert.equal(r2.costMicros, undefined, 'joined waiter does not double-count billing');
+
+    // Subsequent call on same local day hits LRU with 0 network calls and stripped billing.
+    const cachedHit = await cache.getOrLoad({
+      query: 'BITCOIN LIGHTNING',
+      nowIso: day1,
+      load: async () => {
+        loads += 1;
+        throw new Error('should hit RAM LRU');
+      },
+    });
+    assert.equal(loads, 1);
+    assert.deepEqual(cachedHit.keywords, ['lightning']);
+    assert.equal(cachedHit.costMicros, undefined);
+    assert.equal(cachedHit.balanceMicros, undefined);
+
+    // Different local day misses cleanly.
+    await cache.getOrLoad({
+      query: 'bitcoin lightning',
+      nowIso: day2,
+      load: async () => {
+        loads += 1;
+        return { keywords: ['day2'], synonyms: [], entities: [] };
+      },
+    });
+    assert.equal(loads, 2);
+
+    // LRU eviction past maxEntries (3): touch 'bitcoin lightning'|day1 so day2 stays MRU after adding q3 & q4.
+    cache.get('bitcoin lightning', day1);
+    await cache.getOrLoad({ query: 'q3', nowIso: day1, load: async () => ({ keywords: ['3'], synonyms: [], entities: [] }) });
+    await cache.getOrLoad({ query: 'q4', nowIso: day1, load: async () => ({ keywords: ['4'], synonyms: [], entities: [] }) });
+    assert.equal(cache.size, 3);
+    assert.ok(cache.get('bitcoin lightning', day1), 'touched entry kept');
+    assert.equal(cache.get('bitcoin lightning', day2), undefined, 'LRU entry evicted');
+
+    // If the sole waiter aborts, upstream controller aborts immediately.
+    const soleController = new AbortController();
+    let soleUpstreamAborted = false;
+    const solePromise = cache.getOrLoad({
+      query: 'sole-abort',
+      nowIso: day1,
+      signal: soleController.signal,
+      load: (sig) =>
+        new Promise((_res, rej) => {
+          sig.addEventListener('abort', () => {
+            soleUpstreamAborted = true;
+            rej(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          });
+          soleController.abort();
+        }),
+    });
+    await assert.rejects(() => solePromise, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+    assert.equal(soleUpstreamAborted, true);
+  });
+
+  it('notesService.searchNotes uses local-day nowIso, reuses RAM expansion LRU, and never persists search data to disk', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const sentNowIsos: string[] = [];
+    let expandCalls = 0;
+    let rerankCalls = 0;
+    const note = makeSampleNote();
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/search-expand')) {
+        expandCalls += 1;
+        sentNowIsos.push(String(body.nowIso ?? ''));
+        return new Response(
+          JSON.stringify({
+            keywords: ['knives', 'kitchen'],
+            synonyms: ['chef'],
+            entities: [],
+            costMicros: 200,
+            balanceMicros: 499_800,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/search-rerank')) {
+        rerankCalls += 1;
+        return new Response(
+          JSON.stringify({
+            answer: 'Discussed cutting knives.',
+            ranked: [{ episodeKey: note.episodeKey, relevanceScore: 0.9, matchReason: 'Direct match' }],
+            costMicros: 300,
+            balanceMicros: 499_500,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const store = h.notesService.usePineNotesStore;
+      store.setState({
+        initialized: true,
+        notes: [note],
+        notesByKey: { [note.episodeKey]: note },
+        wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 500_000, balanceUsd: 0.5 },
+        preferences: { ...DEFAULT_NOTES_PREFERENCES, aiSearchEnabled: true },
+      });
+      const api = store.getState() as unknown as {
+        searchNotes: (q: string, opts?: { nowMs?: number; signal?: AbortSignal }) => Promise<{ mode: string; totalCostMicros?: number }>;
+      };
+
+      const morning = new Date(2026, 11, 21, 9, 15, 0).getTime();
+      const evening = new Date(2026, 11, 21, 22, 45, 0).getTime();
+      const r1 = await api.searchNotes('cutting knives', { nowMs: morning });
+      const r2 = await api.searchNotes('Cutting   Knives', { nowMs: evening });
+      assert.equal(r1.mode, 'ai_enhanced');
+      assert.equal(r2.mode, 'ai_enhanced');
+      assert.equal(expandCalls, 1, 'second search on same local day reuses RAM expansion LRU');
+      assert.equal(rerankCalls, 2);
+      assert.equal(sentNowIsos[0], formatLocalMidnightIso(morning));
+      assert.match(sentNowIsos[0], /^\d{4}-\d{2}-\d{2}T00:00:00(?:Z|[+-]\d{2}:\d{2})$/);
+      assert.equal(r1.totalCostMicros, 500);
+      assert.equal(r2.totalCostMicros, 300, 'cached expand adds 0 costMicros');
+
+      // Privacy guarantee: never persist search queries, expansions, candidates, or rerank answers to pine_notes.db.
+      const kvRows = h.readKv('pine_notes_search_cache_v1');
+      assert.equal(kvRows, null);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('useNotesSearch threads AbortController.signal to searchNotes and aborts superseded queries', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/components/notes/useNotesSearch.ts'),
+      'utf8'
+    );
+    assert.ok(src.includes('abortControllerRef'));
+    assert.ok(src.includes('new AbortController()'));
+    assert.ok(src.includes('signal: controller.signal'));
+    assert.ok(src.includes('abortActiveSearch()'));
   });
 });

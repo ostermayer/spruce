@@ -111,6 +111,8 @@ import {
   pollTopupInvoiceStatusApi,
   queueEpisodeNoteApi,
   removeArchivedEpisodeApi,
+  SEARCH_EXPAND_CACHE_MAX_ENTRIES,
+  SearchExpandCache,
   searchNotesHybridPure,
   ServerNoteContent,
   resolveStoredNotesPreferences,
@@ -1341,7 +1343,7 @@ export interface PineNotesStoreState {
 
   searchNotes: (
     query: string,
-    options?: { forceLocalOnly?: boolean; nowMs?: number }
+    options?: { forceLocalOnly?: boolean; nowMs?: number; signal?: AbortSignal }
   ) => Promise<HybridSearchResult>;
 }
 
@@ -1463,6 +1465,7 @@ const MAX_AD_LOOKUP_MISS_ENTRIES = 500;
 const adLookupMissTimestampByKey = new Map<string, number>();
 const adLookupInFlight = new Set<string>();
 const captureInFlightByKey = new Map<string, Promise<EpisodeNote>>();
+const searchExpandCache = new SearchExpandCache(SEARCH_EXPAND_CACHE_MAX_ENTRIES);
 const noteDeleteGenByKey = new Map<string, number>();
 
 function hasFreshAdLookupMiss(key: string): boolean {
@@ -2313,6 +2316,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async disconnectCreditKey() {
       // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
+      searchExpandCache.clear();
       await appStoreCredits.afterCredits(async () => {
         walletMutationSeq += 1;
         const nextWallet: NotesWalletState = {
@@ -3546,6 +3550,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         creditKey: requestCreditKey,
         hasCredits: hasUsableCredits(state.wallet),
         bookmarksByEpisodeKey,
+        signal: options?.signal,
+        expandCache: searchExpandCache,
       });
 
       if (res.updatedBalanceMicros !== undefined) {
