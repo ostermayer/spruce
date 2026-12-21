@@ -77,6 +77,10 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     self.everConnected = seenBefore
     if seenBefore {
       self.snapshot = CarPlaySnapshotCache.shared.load()
+    } else {
+      // Drop any pre-flag disk cache written by older versions while disconnected so removed
+      // subscriptions can never appear on the first CarPlay connection after upgrading.
+      CarPlaySnapshotCache.shared.clear()
     }
   }
 
@@ -104,9 +108,10 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
   public func connect(interfaceController: CPInterfaceController) {
     DispatchQueue.main.async {
       self.interfaceController = interfaceController
+      let hadConnectedBefore = self.hasEverConnected
       self.markEverConnected()
       self.setConnected(true)
-      if self.snapshot == nil {
+      if hadConnectedBefore && self.snapshot == nil {
         self.snapshot = CarPlaySnapshotCache.shared.load()
       }
       CarPlayArtworkCache.shared.updateDisplayScale(

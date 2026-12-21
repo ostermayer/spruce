@@ -168,19 +168,47 @@ function matchesDownloadStatus(
   return true;
 }
 
+const AGE_WINDOW_MS: Partial<Record<SmartPlaylistRules['age'], number>> = {
+  '24h': 86_400_000,
+  '7d': 7 * 86_400_000,
+  '30d': 30 * 86_400_000,
+  '90d': 90 * 86_400_000,
+};
+
 function matchesAge(
   episode: Episode,
   filter: SmartPlaylistRules['age'],
   nowMs: number
 ): boolean {
-  if (filter === 'any') return true;
-  const dayMs = 86400000;
-  const ageMs = nowMs - episode.pubDate;
-  if (filter === '24h') return ageMs <= dayMs;
-  if (filter === '7d') return ageMs <= 7 * dayMs;
-  if (filter === '30d') return ageMs <= 30 * dayMs;
-  if (filter === '90d') return ageMs <= 90 * dayMs;
-  return true;
+  const windowMs = AGE_WINDOW_MS[filter];
+  if (!windowMs) return true;
+  return nowMs - episode.pubDate <= windowMs;
+}
+
+/**
+ * Returns the earliest epoch timestamp (`> nowMs`) at which any non-archived episode currently
+ * inside `rules.age` crosses the age boundary and expires, or `null` when `rules.age === 'any'`
+ * or no episode is currently inside the age window.
+ */
+export function nextSmartRulesAgeExpiryMs(
+  episodes: readonly Pick<Episode, 'isArchived' | 'pubDate'>[],
+  rules: Pick<SmartPlaylistRules, 'age'>,
+  nowMs = Date.now()
+): number | null {
+  const windowMs = AGE_WINDOW_MS[rules.age];
+  if (!windowMs) return null;
+  let earliest: number | null = null;
+  for (let i = 0; i < episodes.length; i++) {
+    const ep = episodes[i];
+    if (ep.isArchived) continue;
+    if (nowMs - ep.pubDate <= windowMs) {
+      const expiresAt = ep.pubDate + windowMs + 1;
+      if (expiresAt > nowMs && (earliest === null || expiresAt < earliest)) {
+        earliest = expiresAt;
+      }
+    }
+  }
+  return earliest;
 }
 
 function matchesDuration(
@@ -523,7 +551,15 @@ export function countPlaylistMatches(params: {
 
   const rules = params.rules ?? DEFAULT_SMART_RULES;
   const nowMs = params.nowMs ?? Date.now();
-  const maxEpisodes = rules.maxEpisodes && rules.maxEpisodes > 0 ? rules.maxEpisodes : 0;
+  let maxEpisodes = 0;
+  if (rules.maxEpisodes && rules.maxEpisodes > 0) {
+    // Match `Array.prototype.slice(0, rules.maxEpisodes)` integer truncation (e.g. 0.5 -> 0, 1.5 -> 1).
+    const truncated = Number.isFinite(rules.maxEpisodes)
+      ? Math.trunc(rules.maxEpisodes)
+      : Number.POSITIVE_INFINITY;
+    if (truncated <= 0) return 0;
+    maxEpisodes = truncated;
+  }
   const backlog =
     rules.playStatus === 'any' ? undefined : getBacklogIndex(podcastsById, episodes);
   const scopeSet = buildScopeSet(rules);

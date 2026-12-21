@@ -421,4 +421,38 @@ describe('CarPlay bridge battery gating', () => {
 
     stop();
   });
+
+  it('invalidates pre-flag disk cache before first CarPlay connection after upgrade (F5)', () => {
+    const managerSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'modules', 'spruce-carplay', 'ios', 'SpruceCarPlayManager.swift'),
+      'utf8'
+    );
+    const cacheSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'modules', 'spruce-carplay', 'ios', 'CarPlaySnapshotCache.swift'),
+      'utf8'
+    );
+
+    assert.ok(cacheSrc.includes('func clear()'), 'CarPlaySnapshotCache must expose clear()');
+    assert.ok(
+      managerSrc.includes('CarPlaySnapshotCache.shared.clear()'),
+      'SpruceCarPlayManager.init must clear any pre-flag disk cache when !seenBefore'
+    );
+
+    const connectStart = managerSrc.indexOf('public func connect(');
+    const connectEnd = managerSrc.indexOf('public func disconnect(', connectStart);
+    assert.ok(connectStart > 0 && connectEnd > connectStart);
+    const connectBody = managerSrc.slice(connectStart, connectEnd);
+
+    const hadConnectedIdx = connectBody.indexOf('let hadConnectedBefore = self.hasEverConnected');
+    const markIdx = connectBody.indexOf('self.markEverConnected()');
+    const loadIdx = connectBody.indexOf('CarPlaySnapshotCache.shared.load()');
+    assert.ok(
+      hadConnectedIdx >= 0 && markIdx > hadConnectedIdx,
+      'connect() must sample hasEverConnected before markEverConnected()'
+    );
+    assert.ok(
+      connectBody.includes('if hadConnectedBefore && self.snapshot == nil') && loadIdx > markIdx,
+      'connect() must skip loading pre-flag disk cache on first connection'
+    );
+  });
 });

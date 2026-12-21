@@ -32,7 +32,7 @@ import {
 } from '../../components/SwipeToDeleteRow';
 import { STARTER_PODCASTS } from '../../engine/discovery/directoryService';
 import { resolvePodcastArtwork } from '../../engine/utils/artwork';
-import { formatRelativeDate } from '../../engine/utils/formatters';
+import { formatRelativeDate, localCalendarDayKey } from '../../engine/utils/formatters';
 import { countsAsUnplayed, getBacklogIndex } from '../../engine/library/backlog';
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
 import {
@@ -82,7 +82,8 @@ interface PodcastSection {
   data: PodcastListItem[];
 }
 
-function formatShowSubline(item: PodcastListItem): string {
+function formatShowSubline(item: PodcastListItem, dayKey?: number): string {
+  void dayKey;
   const datePart = formatRelativeDate(item.latestEpisodeDate);
   const statusParts: string[] = [];
   if (item.unplayedCount > 0) {
@@ -102,6 +103,7 @@ function formatShowSubline(item: PodcastListItem): string {
 
 interface PodcastShowRowProps {
   item: PodcastListItem;
+  dayKey: number;
   muted: boolean;
   editMode: boolean;
   editingPriority: boolean;
@@ -113,6 +115,7 @@ interface PodcastShowRowProps {
 
 const PodcastShowRow = React.memo(function PodcastShowRow({
   item,
+  dayKey,
   muted,
   editMode,
   editingPriority,
@@ -226,7 +229,7 @@ const PodcastShowRow = React.memo(function PodcastShowRow({
           >
             {editingPriority
               ? `Priority: ${priorityLabelOf(priorityLevel)}`
-              : formatShowSubline(item)}
+              : formatShowSubline(item, dayKey)}
           </Text>
         </View>
 
@@ -328,6 +331,20 @@ export default function PodcastsTabScreen() {
     setLastRefreshedInputs({ lastRefreshedMs, isRefreshingAll });
     setRefreshedText(formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll));
   }
+
+  const [dayKey, setDayKey] = useState(() => localCalendarDayKey());
+
+  // Invalidate memoized show rows when local calendar day rolls over across midnight or on foreground return.
+  useEffect(() => {
+    if (!isFocused || !appActive) return;
+    const syncDay = () => {
+      const next = localCalendarDayKey();
+      setDayKey((prev) => (prev === next ? prev : next));
+    };
+    syncDay();
+    const id = setInterval(syncDay, 60_000);
+    return () => clearInterval(id);
+  }, [isFocused, appActive]);
 
   // Only tick relative-time labels while this tab is visible and the app is active,
   // and skip state updates when the formatted string has not changed.
@@ -636,6 +653,7 @@ export default function PodcastsTabScreen() {
     ({ item, section }: { item: PodcastListItem; section: PodcastSection }) => (
       <PodcastShowRow
         item={item}
+        dayKey={dayKey}
         muted={section.isPlayedSection}
         editMode={editMode}
         editingPriority={editingPriority}
@@ -646,6 +664,7 @@ export default function PodcastsTabScreen() {
       />
     ),
     [
+      dayKey,
       editMode,
       editingPriority,
       theme,

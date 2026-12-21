@@ -435,14 +435,15 @@ describe('transfers: partial files, container moves, payload checks (E29, E33, E
         { id: 'ep_queued', downloadStatus: 'queued', localFileUri: undefined },
         { id: 'ep_arch_kept', downloadStatus: 'downloaded', localFileUri: `${mediaDir}archive-transfer_keep_1.mp3` },
       ],
-      checkExternalFileExists: (uri) => {
+      checkFileExists: (uri) => {
         externalChecked.push(uri);
         return uri === 'file:///external/ok.mp3' || uri === `${mediaDir}my%20file.mp3`;
       },
     });
 
-    // Only external and percent-encoded URIs hit checkExternalFileExists; pine_media ASCII files use O(1) Set
+    // Present pine_media files use O(1) Set without stat(); listing misses, external, and percent-encoded URIs confirm via checkFileExists.
     assert.deepEqual(externalChecked, [
+      `${mediaDir}ep_missing.mp3`,
       'file:///external/ok.mp3',
       'file:///external/gone.mp3',
       `${mediaDir}my%20file.mp3`,
@@ -450,6 +451,59 @@ describe('transfers: partial files, container moves, payload checks (E29, E33, E
     assert.deepEqual(plan.missingEpisodeIds, ['ep_missing', 'ep_no_uri', 'ep_ext_missing']);
     assert.deepEqual(plan.stalePartFileNames, ['ep_abandoned.part', 'ep_abandoned.resume.json']);
     assert.deepEqual(plan.orphanArchiveFileNames, ['archive-transfer_orphan_2.mp3']);
+  });
+
+  it('confirms directory-list misses with individual existence checks so empty/partial listings never clear downloads (F4)', () => {
+    const mediaDir = 'file:///data/user/0/app/files/pine_media/';
+    const existingUris = new Set([
+      `${mediaDir}ep_1.mp3`,
+      `${mediaDir}ep_2.mp3`,
+    ]);
+    const checkedOnEmpty: string[] = [];
+    // Android File.listFiles() returning null becomes [] in expo-file-system.
+    const emptyListPlan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: [],
+      activeTransferEpisodeIds: [],
+      activeImportPartNames: new Set(),
+      episodes: [
+        { id: 'ep_1', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_1.mp3` },
+        { id: 'ep_2', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_2.mp3` },
+        { id: 'ep_gone', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_gone.mp3` },
+      ],
+      checkFileExists: (uri) => {
+        checkedOnEmpty.push(uri);
+        return existingUris.has(uri);
+      },
+    });
+    assert.deepEqual(checkedOnEmpty, [
+      `${mediaDir}ep_1.mp3`,
+      `${mediaDir}ep_2.mp3`,
+      `${mediaDir}ep_gone.mp3`,
+    ]);
+    assert.deepEqual(emptyListPlan.missingEpisodeIds, ['ep_gone']);
+    assert.deepEqual(emptyListPlan.stalePartFileNames, []);
+    assert.deepEqual(emptyListPlan.orphanArchiveFileNames, []);
+
+    // Partial listing: present files still skip individual checks; misses are confirmed.
+    const checkedOnPartial: string[] = [];
+    const partialPlan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: ['ep_1.mp3'],
+      activeTransferEpisodeIds: [],
+      activeImportPartNames: new Set(),
+      episodes: [
+        { id: 'ep_1', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_1.mp3` },
+        { id: 'ep_2', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_2.mp3` },
+        { id: 'ep_gone', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_gone.mp3` },
+      ],
+      checkFileExists: (uri) => {
+        checkedOnPartial.push(uri);
+        return existingUris.has(uri);
+      },
+    });
+    assert.deepEqual(checkedOnPartial, [`${mediaDir}ep_2.mp3`, `${mediaDir}ep_gone.mp3`]);
+    assert.deepEqual(partialPlan.missingEpisodeIds, ['ep_gone']);
   });
 
   it('rebases a stored media path onto the current app container', () => {
@@ -718,7 +772,7 @@ describe('retention (E36, UI-16)', () => {
     );
   });
 
-  it('store runRetentionCleanupAll runs single-pass and 304 Not Modified skips retention cleanup', () => {
+  it('store runRetentionCleanupAll runs single-pass and 304 Not Modified preserves scoped retention cleanup (F7)', () => {
     const storeSrc = fs.readFileSync(
       path.resolve(__dirname, '../../../src/store/usePineStore.ts'),
       'utf8'
@@ -739,9 +793,9 @@ describe('retention (E36, UI-16)', () => {
     assert.ok(notModEnd > notModIdx);
     const notModBody = storeSrc.slice(notModIdx, notModEnd);
     assert.equal(
-      notModBody.includes('runRetentionCleanupForPodcast'),
-      false,
-      '304 Not Modified branch must not run retention cleanup'
+      notModBody.includes('runRetentionCleanupForPodcast(podcastId)'),
+      true,
+      '304 Not Modified branch must run scoped retention cleanup for time-based deletions'
     );
   });
 });

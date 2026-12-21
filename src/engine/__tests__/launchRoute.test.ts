@@ -329,6 +329,11 @@ describe('Cold-launch route resolution: initialLaunchRouteCompleted state', () =
     assert.equal(isInitialLaunchRouteCompleted(), true);
     assert.equal(notifications, 2);
 
+    // F6: a late Linking.getInitialURL() callback after launch routing finished must never re-arm pending
+    setInitialLaunchPushPending(true);
+    assert.equal(isInitialLaunchPushPending(), false);
+    assert.equal(notifications, 2);
+
     unsub();
     resetInitialLaunchRouteCompletedForTests();
   });

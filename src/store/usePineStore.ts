@@ -43,9 +43,7 @@ import {
 import { PineDatabase } from '../engine/storage/database';
 import { SecureSecrets } from '../engine/storage/secureSecrets';
 import {
-  getCloudBackupSnapshotInfo,
   isAnyCloudBackupEnabled,
-  readCloudBackupNotesCreditKey,
   readCloudBackupSnapshot,
   shouldAutoRestoreCloudBackup,
   shouldScheduleCloudBackupForSettingsChange,
@@ -751,6 +749,8 @@ export interface PineStoreState {
   archiveListChanged: (episodeKeys: readonly string[]) => void;
   /** Recounts the icon badge; touching an older episode (star, download, play) can change it. */
   refreshAppIconBadge: () => void;
+  /** Flushes any coalesced badge timer and awaits completion of the latest OS badge write. */
+  flushAppIconBadge: () => Promise<void>;
   /**
    * Takes queued gPodder actions back before they are sent, when the change they report was
    * undone. One already sent is gone from the queue: nothing to take back.
@@ -1221,6 +1221,7 @@ let touchedInlineSession: { transport: InlineTransport; episodeId: string; start
 /** Monotonic badge sync sequence so a stale permission await cannot overwrite a newer badge count. */
 let badgeSyncSeq = 0;
 let badgeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let badgeSyncInFlight: Promise<void> = Promise.resolve();
 const BADGE_SYNC_COALESCE_MS = 100;
 /** An Archive row played this episode: recovery and renewal use that row's copy, not a twin. */
 let preferredArchiveCopy: { episodeId: string; episodeKey: string } | null = null;
@@ -1888,6 +1889,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     syncLoadedPlayerToEpisodes(previous, changed);
     syncAppIconBadge();
     await PineDatabase.updateEpisodeUserStatesBatch(changed);
+    scheduleCloudBackupSnapshot();
   };
 
   const addPendingEpisodeStates = async (added: PendingEpisodeState[]) => {
@@ -1897,9 +1899,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const next = prunePendingStates([...kept, ...added], Date.now());
     const nextKeys = new Set(next.map((p) => p.key));
     const dropped = [...kept, ...added].filter((p) => !nextKeys.has(p.key)).map((p) => p.key);
+    const keptAdded = added.filter((p) => nextKeys.has(p.key));
     pendingEpisodeStates = next;
-    await PineDatabase.upsertPendingEpisodeStates(added.filter((p) => nextKeys.has(p.key)));
+    await PineDatabase.upsertPendingEpisodeStates(keptAdded);
     await PineDatabase.deletePendingEpisodeStates(dropped);
+    if (keptAdded.length > 0) {
+      scheduleCloudBackupSnapshot();
+    }
   };
 
   /** Loads waiting states at startup and expires the old ones. */
@@ -2308,7 +2314,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     ).catch(() => {});
   };
 
-  const runAppIconBadgeSync = () => {
+  const runAppIconBadgeSync = (): Promise<void> => {
     if (badgeSyncTimer !== null) {
       clearTimeout(badgeSyncTimer);
       badgeSyncTimer = null;
@@ -2326,7 +2332,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
       }
     }
-    setAppBadgeCount(unplayed, () => seq === badgeSyncSeq).catch(() => {});
+    const promise = setAppBadgeCount(unplayed, () => seq === badgeSyncSeq).catch(() => {});
+    badgeSyncInFlight = promise;
+    return promise;
   };
 
   /**
@@ -2336,16 +2344,28 @@ export const usePineStore = create<PineStoreState>((set, get) => {
    */
   const syncAppIconBadge = (immediate = false) => {
     if (immediate) {
-      runAppIconBadgeSync();
+      void runAppIconBadgeSync();
       return;
     }
     if (badgeSyncTimer !== null) return;
     const timer = setTimeout(() => {
       badgeSyncTimer = null;
-      runAppIconBadgeSync();
+      void runAppIconBadgeSync();
     }, BADGE_SYNC_COALESCE_MS);
     (timer as unknown as { unref?: () => void })?.unref?.();
     badgeSyncTimer = timer;
+  };
+
+  const flushAppIconBadge = async (): Promise<void> => {
+    while (true) {
+      if (badgeSyncTimer !== null) {
+        await runAppIconBadgeSync();
+        continue;
+      }
+      const pending = badgeSyncInFlight;
+      await pending;
+      if (badgeSyncTimer === null && badgeSyncInFlight === pending) return;
+    }
   };
 
   /**
@@ -2898,6 +2918,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     forgetOldFeedAddress(podcastId, podcast.feedUrl);
     await movePendingStates(podcast.feedUrl, newFeedUrl);
     await recordFeedMoveDeltas(podcast.feedUrl, newFeedUrl);
+    scheduleCloudBackupSnapshot();
     recordLog('info', 'Refresh', `"${podcast.title}" moved to a new feed address.`);
   };
 
@@ -2915,14 +2936,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const applicable = (live: Playlist | undefined, incoming: Playlist) =>
       !live ||
       isMergeWinnerApplicable(live.updatedAt, local.playlists[incoming.id]?.updatedAt, incoming.updatedAt);
+    let applied = false;
     for (const pl of merged.playlistsToUpsert) {
       if (applicable(get().playlists.find((p) => p.id === pl.id), pl)) {
         await PineDatabase.upsertPlaylist(pl);
+        applied = true;
       }
     }
     for (const delId of merged.playlistIdsToDelete) {
-      if (get().playlists.find((p) => p.id === delId)?.isBuiltIn) continue;
+      const existing = get().playlists.find((p) => p.id === delId);
+      if (existing?.isBuiltIn) continue;
       await PineDatabase.deletePlaylist(delId);
+      if (existing) applied = true;
     }
     if (merged.playlistsToUpsert.length === 0 && merged.playlistIdsToDelete.length === 0) return;
     const delSet = new Set(merged.playlistIdsToDelete);
@@ -2939,6 +2964,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
       return { playlists: kept.sort((a, b) => a.displayOrder - b.displayOrder) };
     });
+    if (applied) {
+      scheduleCloudBackupSnapshot();
+    }
   };
 
   const findPodcastByFeedUrl = (feedUrl: string): Podcast | undefined => {
@@ -3000,6 +3028,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     } finally {
       // A failed write stops the loop; the raises saved before it are still sent.
       if (raised) schedulePearSnapshotPush();
+      if (raised) scheduleCloudBackupSnapshot();
     }
   };
 
@@ -5423,28 +5452,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             PineDatabase.clearDownloadsBatch(missingIds).catch(() => {});
           }
 
-          // Auto-restore from OS-restored iCloud / Google Cloud Backup snapshot on replacement phone!
-          // On populated libraries where a backup file already exists, avoid reading & JSON-parsing
-          // multi-MB episode states on every cold launch (still preserving Notes key recovery).
+          // Auto-restore from OS-restored iCloud / Google Cloud Backup snapshot on replacement phone,
+          // recover a missing Notes credit key from primary/.bak/.tmp, and repair corrupt snapshots.
           (async () => {
-            const cur = get();
-            const localPodcastCount = cur.podcasts.filter((p) => !p.isImportedMedia).length;
-            const localCustomPlaylistCount = cur.playlists.filter((pl) => !pl.isBuiltIn).length;
-            const hasLocalLibrary = localPodcastCount > 0 || localCustomPlaylistCount > 0;
-            const snapshotInfo = getCloudBackupSnapshotInfo();
-
-            if (hasLocalLibrary && snapshotInfo.exists && snapshotInfo.sizeBytes > 0) {
-              const hasLocalNotesKey =
-                Boolean(usePineNotesStore.getState().wallet.creditKey) ||
-                Boolean(await loadPersistedCreditKey());
-              if (hasLocalNotesKey) return;
-              const backupCreditKey = await readCloudBackupNotesCreditKey();
-              if (backupCreditKey) {
-                await restoreNotesCreditKeyFromSnapshot(backupCreditKey);
-              }
-              return;
-            }
-
             const snap = await readCloudBackupSnapshot();
             const latest = get();
             const latestPodcastCount = latest.podcasts.filter((p) => !p.isImportedMedia).length;
@@ -5652,6 +5662,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             await get().initialize({ headless: true });
             await get().refreshDuePodcasts({ headless: true });
             await get().drainQueuedDownloads();
+            await get().flushAppIconBadge();
           });
           syncBackgroundRefreshRegistration(
             data.settings.autoRefreshIntervalMinutes
@@ -6141,6 +6152,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 { headless }
               );
             }
+            await get().runRetentionCleanupForPodcast(podcastId);
             return { newCount: 0 };
           }
 
@@ -6800,8 +6812,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (!options?.fromRemote) {
         schedulePearSnapshotPush();
-        scheduleCloudBackupSnapshot();
       }
+      scheduleCloudBackupSnapshot();
     },
 
     // A settings edit like any other, so Pear sync and backups carry it.
@@ -9010,6 +9022,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       archiveProgress.setWallet(creditKey ? archiveWalletTag(creditKey) : null),
 
     refreshAppIconBadge: () => syncAppIconBadge(true),
+    flushAppIconBadge: () => flushAppIconBadge(),
 
     // Removed as an upload's acknowledgement removes them: exactly these rows, never a newer one.
     withdrawSyncActions: (actions) => acknowledgeGPodderUploads([...actions]),

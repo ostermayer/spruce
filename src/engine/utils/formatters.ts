@@ -49,6 +49,7 @@ export function formatSpeedFraction(rate: number): string {
 export function formatDateTimeShort(timestampMs: number): string {
   if (!timestampMs || !Number.isFinite(timestampMs)) return '';
   const d = new Date(timestampMs);
+  if (!Number.isFinite(d.getTime())) return '';
   const now = new Date();
   const timeStr = d.toLocaleTimeString(undefined, {
     hour: 'numeric',
@@ -188,11 +189,19 @@ function ensureDateFormatters(): boolean {
   return true;
 }
 
+/** Local calendar day key (YYYYMMDD) for invalidating relative-date UI across midnight. */
+export function localCalendarDayKey(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  if (!Number.isFinite(d.getTime())) return 0;
+  return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+}
+
 export function formatRelativeDate(timestampMs: number, nowMs = Date.now()): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '';
-  const diffMs = nowMs - timestampMs;
   const date = new Date(timestampMs);
   const now = new Date(nowMs);
+  if (!Number.isFinite(date.getTime()) || !Number.isFinite(now.getTime())) return '';
+  const diffMs = nowMs - timestampMs;
 
   const dateYear = date.getFullYear();
   const nowYear = now.getFullYear();

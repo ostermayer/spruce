@@ -159,6 +159,7 @@ try {
                 initialize: (options?: { headless?: boolean }) => Promise<void>;
                 refreshDuePodcasts: (options?: { headless?: boolean }) => Promise<unknown>;
                 drainQueuedDownloads: () => Promise<void>;
+                flushAppIconBadge: () => Promise<void>;
               };
             };
           };
@@ -166,6 +167,7 @@ try {
           await store.initialize({ headless: true });
           await store.refreshDuePodcasts({ headless: true });
           await store.drainQueuedDownloads();
+          await store.flushAppIconBadge();
         }
         return BackgroundTask.BackgroundTaskResult.Success;
       } catch {

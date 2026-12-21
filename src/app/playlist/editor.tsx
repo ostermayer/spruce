@@ -1,4 +1,4 @@
-import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -19,6 +19,7 @@ import {
 import {
   countPlaylistMatches,
   DEFAULT_SMART_RULES,
+  nextSmartRulesAgeExpiryMs,
 } from '../../engine/playlists/smartPlaylistEngine';
 import {
   ActionSheetItem,
@@ -26,6 +27,7 @@ import {
   GroupedSection,
   SegmentedBar,
   SettingsRow,
+  useAppActive,
 } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { safeDecodeParam } from '../../engine/utils/formatters';
@@ -108,6 +110,8 @@ const LABELS = {
   sortOrder: PLAYLIST_SORT_LABELS,
 } as const;
 
+const MAX_AGE_TIMEOUT_MS = 2_147_483_647;
+
 /**
  * Downcast's full Smart Playlist & Manual Playlist Rule Builder
  * with live matching episode count preview.
@@ -128,6 +132,7 @@ export default function PlaylistEditorScreen() {
   const deletePlaylist = usePineStore((s) => s.deletePlaylist);
   const theme = usePineTheme(settings.theme);
   const sidePadding = useHorizontalSafeArea();
+  const appActive = useAppActive();
 
   const [name, setName] = useState(existing?.name ?? '');
   const [isSmart, setIsSmart] = useState<boolean>(existing ? existing.isSmart : true);
@@ -150,6 +155,24 @@ export default function PlaylistEditorScreen() {
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
   const selectedPodcastIdSet = useMemo(() => new Set(rules.podcastIds), [rules.podcastIds]);
   const manualEpisodeIds = existing?.manualEpisodeIds;
+  const [ageClockMs, setAgeClockMs] = useState(() => Date.now());
+
+  // Refresh time-dependent preview counts when returning to foreground or enabling an age rule.
+  useEffect(() => {
+    if (!appActive || !isSmart || rules.age === 'any') return;
+    const syncAgeClock = () => setAgeClockMs(Date.now());
+    syncAgeClock();
+  }, [appActive, isSmart, rules.age]);
+
+  // Schedule a single wake-up at the earliest episode age boundary while an age filter is active.
+  useEffect(() => {
+    if (!appActive || !isSmart || rules.age === 'any') return;
+    const nextExpiry = nextSmartRulesAgeExpiryMs(episodes, { age: rules.age }, ageClockMs);
+    if (nextExpiry === null) return;
+    const delayMs = Math.min(Math.max(1, nextExpiry - Date.now()), MAX_AGE_TIMEOUT_MS);
+    const timer = setTimeout(() => setAgeClockMs(Date.now()), delayMs);
+    return () => clearTimeout(timer);
+  }, [appActive, isSmart, rules.age, episodes, ageClockMs]);
 
   // Live preview count of episodes matching current criteria (independent of name/icon/sortOrder/continuousPlay)
   const previewCount = useMemo(
@@ -160,8 +183,9 @@ export default function PlaylistEditorScreen() {
         manualEpisodeIds,
         episodes,
         podcastsById,
+        nowMs: rules.age === 'any' ? undefined : ageClockMs,
       }),
-    [isSmart, rules, manualEpisodeIds, episodes, podcastsById]
+    [isSmart, rules, manualEpisodeIds, episodes, podcastsById, ageClockMs]
   );
 
   const handleSave = useCallback(async () => {

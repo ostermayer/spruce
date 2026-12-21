@@ -4038,6 +4038,768 @@ describe('Free-space final check: a failed import save deletes the imported file
   });
 });
 
+describe('Perf quick wins R1: Cloud Backup remote sync & startup validation (F1, F2, F3)', () => {
+  const flushTimers = () => new Promise<void>((r) => setTimeout(r, 320));
+
+  function makeFakeFs(files: Record<string, string>) {
+    class FakeFile {
+      uri: string;
+      name: string;
+      constructor(base: { uri?: string } | string, name?: string) {
+        this.name = name ?? String(base).split('/').pop() ?? '';
+        this.uri = name ? `${typeof base === 'string' ? base : base.uri}/${name}` : String(base);
+      }
+      get exists() {
+        return Object.prototype.hasOwnProperty.call(files, this.name);
+      }
+      get size() {
+        return files[this.name]?.length ?? 0;
+      }
+      async text() {
+        if (!this.exists) throw new Error('ENOENT');
+        return files[this.name];
+      }
+      create() {}
+      async write(content: string) {
+        files[this.name] = content;
+      }
+      move(dest: FakeFile) {
+        files[dest.name] = files[this.name];
+        delete files[this.name];
+      }
+      delete() {
+        delete files[this.name];
+      }
+    }
+    class FakeDirectory {
+      uri: string;
+      constructor(base: { uri?: string } | string, name?: string) {
+        this.uri = name ? `${typeof base === 'string' ? base : base.uri}/${name}` : String(base);
+      }
+      get exists() {
+        return true;
+      }
+      create() {}
+      list() {
+        return [];
+      }
+    }
+    return {
+      File: FakeFile,
+      Directory: FakeDirectory,
+      Paths: { document: { uri: 'file:///doc' }, cache: { uri: 'file:///cache' } },
+    };
+  }
+
+  it('F1: Pear remote playlist delete/edit, episode state, podcast settings, and gPodder remote actions schedule Cloud Backup while cursor-only syncs stay skipped', async () => {
+    const [cloudBackup, storeModule, , databaseModule, gpodderModule, secretsModule] = loadInOrder([
+      'engine/storage/cloudBackup.ts',
+      STORE,
+      NOTES,
+      'engine/storage/database.ts',
+      'engine/sync/gpodderSync.ts',
+      'engine/storage/secureSecrets.ts',
+    ]);
+    const store = storeModule.usePineStore as StoreLike;
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    database.saveSettings = async () => {};
+    database.saveSyncTombstones = async () => {};
+    database.upsertPlaylist = async () => {};
+    database.deletePlaylist = async () => {};
+    database.updatePodcastSettings = async () => {};
+    database.updateEpisodeUserStatesBatch = async () => {};
+    database.upsertPendingEpisodeStates = async () => {};
+    database.deletePendingEpisodeStates = async () => {};
+    database.loadGPodderPendingAdds = async () => [];
+    database.saveGPodderPendingAdds = async () => {};
+    database.markSyncActionsSynced = async () => {};
+    database.clearSubscriptionDeltas = async () => {};
+
+    let backupWrites = 0;
+    cloudBackup.writeCloudBackupSnapshot = async () => {
+      backupWrites++;
+      return { backedUpAt: Date.now(), sizeBytes: 128, written: true };
+    };
+
+    const show = {
+      ...podcastFixture('pod_1'),
+      feedUrl: 'https://feeds.example.com/show.xml',
+      subscribedAt: 1000,
+      updatedAt: 1000,
+    };
+    const ep = episodeFixture('ep_1', {
+      podcastId: 'pod_1',
+      guid: 'g1',
+      isPlayed: false,
+      positionMs: 0,
+      updatedAt: 1000,
+    });
+    const customPl = {
+      id: 'pl_custom',
+      name: 'Commute',
+      icon: 'car',
+      isSmart: false,
+      isBuiltIn: false,
+      sortOrder: 'manual',
+      continuousPlay: true,
+      manualEpisodeIds: ['ep_1'],
+      displayOrder: 5,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const baseSettings = store.getState().settings as Record<string, unknown>;
+    const gpodderCfg = {
+      ...(baseSettings.gpodder as Record<string, unknown>),
+      enabled: true,
+      serverUrl: 'https://gpodder.example.test',
+      username: 'alice',
+      deviceId: 'dev-a',
+      hasPassword: true,
+      lastSyncedAt: 1000,
+      lastSubscriptionsTimestamp: 10,
+      lastActionsTimestamp: 10,
+    };
+    store.setState({
+      initialized: true,
+      podcasts: [show],
+      episodes: [ep],
+      playlists: [customPl],
+      settings: {
+        ...baseSettings,
+        gpodder: gpodderCfg,
+        cloudBackup: {
+          settings: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          episodes: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          podcasts: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          playlists: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+        },
+      },
+    });
+    (secretsModule.SecureSecrets as Record<string, unknown>).getGPodderPassword = async () => 'secret';
+
+    // 1. gPodder cursor-only sync (no remote changes) must NOT schedule Cloud Backup.
+    gpodderModule.performGPodderSync = async () => ({
+      addedFeedUrls: [],
+      removedFeedUrls: [],
+      remoteActions: [],
+      actionsUploaded: [],
+      subscriptionsPushed: false,
+      subscriptionsTimestamp: 11,
+      actionsTimestamp: 11,
+    });
+    await (store.getState().syncWithGPodder as () => Promise<unknown>)();
+    (store.getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(backupWrites, 0, 'cursor-only gPodder sync should not schedule Cloud Backup');
+
+    // 2. gPodder remote action marking ep_1 played MUST schedule Cloud Backup.
+    gpodderModule.performGPodderSync = async () => ({
+      addedFeedUrls: [],
+      removedFeedUrls: [],
+      remoteActions: [
+        {
+          podcast: 'https://feeds.example.com/show.xml',
+          episode: 'https://cdn.example.com/ep_1.mp3',
+          guid: 'g1',
+          action: 'play',
+          timestamp: '2026-12-20T00:00:00Z',
+          position: 3600,
+          total: 3600,
+        },
+      ],
+      actionsUploaded: [],
+      subscriptionsPushed: false,
+      subscriptionsTimestamp: 12,
+      actionsTimestamp: 12,
+    });
+    await (store.getState().syncWithGPodder as () => Promise<unknown>)();
+    (store.getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(backupWrites, 1, 'gPodder remote episode state change must schedule Cloud Backup');
+
+    // 3. gPodder unmatched remote action adding a pending episode state MUST schedule Cloud Backup.
+    gpodderModule.performGPodderSync = async () => ({
+      addedFeedUrls: [],
+      removedFeedUrls: [],
+      remoteActions: [
+        {
+          podcast: 'https://feeds.example.com/show.xml',
+          episode: 'https://cdn.example.com/unfetched_ep.mp3',
+          guid: 'g-unfetched',
+          action: 'play',
+          timestamp: '2026-12-20T00:01:00Z',
+          position: 1200,
+          total: 3600,
+        },
+      ],
+      actionsUploaded: [],
+      subscriptionsPushed: false,
+      subscriptionsTimestamp: 13,
+      actionsTimestamp: 13,
+    });
+    await (store.getState().syncWithGPodder as () => Promise<unknown>)();
+    (store.getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(backupWrites, 2, 'gPodder unmatched remote action (pending state) must schedule Cloud Backup');
+
+    // 4. Remote podcast settings edit (fromRemote: true, as Pear applyPeerSettings calls) MUST schedule Cloud Backup.
+    await (
+      store.getState().updatePodcastSettings as (
+        id: string,
+        patch: Record<string, unknown>,
+        pw?: string,
+        opts?: { fromRemote?: boolean; remoteUpdatedAt?: number }
+      ) => Promise<void>
+    )('pod_1', { playbackSpeed: 1.5 }, undefined, { fromRemote: true, remoteUpdatedAt: 2000 });
+    (store.getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(backupWrites, 3, 'remote podcast settings update must schedule Cloud Backup');
+  });
+
+  it('F1 (Pear): peer deleting a custom playlist or updating episode state schedules Cloud Backup', async () => {
+    let onRemoteSnapshot: ((snap: unknown) => void) | undefined;
+    const registry = new Map<string, { exports: ModuleExports }>();
+    const loadShared = (rel: string): ModuleExports => {
+      const full = path.join(SRC, rel);
+      const load = (file: string): ModuleExports => {
+        const cached = registry.get(file);
+        if (cached) return cached.exports;
+        const mod = { exports: {} as ModuleExports };
+        registry.set(file, mod);
+        if (file.endsWith('.json')) {
+          mod.exports = JSON.parse(fs.readFileSync(file, 'utf8'));
+          return mod.exports;
+        }
+        const requireFn = (spec: string): unknown => {
+          if (spec.startsWith('.')) return load(resolveRelative(file, spec));
+          return REAL_PACKAGES.test(spec) ? requireFromRoot(spec) : stub();
+        };
+        const timerNames = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] as const;
+        const run = new Function('require', 'module', 'exports', ...timerNames, compile(file));
+        run(requireFn, mod, mod.exports, ...timerNames.map((name) => appTimers[name]));
+        return mod.exports;
+      };
+      return load(full);
+    };
+
+    const pearMod = loadShared('engine/sync/pearSyncClient.ts');
+    const pearInst = pearMod.pearSyncClient as {
+      setListeners: (l: { onRemoteSnapshot?: (snap: unknown) => void }) => void;
+    };
+    const origSet = pearInst.setListeners.bind(pearInst);
+    pearInst.setListeners = (l) => {
+      onRemoteSnapshot = l.onRemoteSnapshot;
+      origSet(l);
+    };
+    const cbMod = loadShared('engine/storage/cloudBackup.ts');
+    const dbMod = loadShared('engine/storage/database.ts');
+    loadShared(NOTES);
+    const stMod = loadShared(STORE);
+
+    const database = dbMod.PineDatabase as Record<string, unknown>;
+    database.saveSettings = async () => {};
+    database.saveSyncTombstones = async () => {};
+    database.upsertPlaylist = async () => {};
+    database.deletePlaylist = async () => {};
+    database.updateEpisodeUserStatesBatch = async () => {};
+
+    let writes = 0;
+    cbMod.writeCloudBackupSnapshot = async () => {
+      writes++;
+      return { backedUpAt: Date.now(), sizeBytes: 128, written: true };
+    };
+
+    const store = stMod.usePineStore as StoreLike;
+    const show = {
+      ...podcastFixture('pod_1'),
+      feedUrl: 'https://feeds.example.com/show.xml',
+      subscribedAt: 1000,
+    };
+    const ep = episodeFixture('ep_1', { podcastId: 'pod_1', guid: 'g1', isPlayed: false, updatedAt: 1000 });
+    const customPl = {
+      id: 'pl_custom',
+      name: 'Commute',
+      icon: 'car',
+      isSmart: false,
+      isBuiltIn: false,
+      sortOrder: 'manual',
+      continuousPlay: true,
+      manualEpisodeIds: [],
+      displayOrder: 5,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const baseSettings = store.getState().settings as Record<string, unknown>;
+    store.setState({
+      initialized: true,
+      podcasts: [show],
+      episodes: [ep],
+      playlists: [customPl],
+      settings: {
+        ...baseSettings,
+        cloudBackup: {
+          settings: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          episodes: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          podcasts: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          playlists: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+        },
+      },
+    });
+    assert.ok(onRemoteSnapshot, 'Pear listener must be registered');
+
+    // Peer deletes custom playlist -> must schedule Cloud Backup.
+    (onRemoteSnapshot as (snap: unknown) => void)({
+      version: 1,
+      deviceId: 'peer-device',
+      generatedAt: 5000,
+      subscriptions: {
+        'https://feeds.example.com/show.xml': {
+          feedUrl: 'https://feeds.example.com/show.xml',
+          title: 'show',
+          subscribedAt: 1000,
+          updatedAt: 1000,
+          settings: DEFAULT_PODCAST_SETTINGS,
+          settingsUpdatedAt: 1000,
+          deleted: false,
+        },
+      },
+      episodes: {},
+      playlists: {
+        pl_custom: {
+          id: 'pl_custom',
+          deleted: true,
+          updatedAt: 5000,
+        },
+      },
+      deletedBookmarks: {},
+    });
+    await flush();
+    await flush();
+    (store.getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(writes, 1, 'Pear remote playlist deletion must schedule Cloud Backup');
+
+    // Peer marks episode played -> must schedule Cloud Backup.
+    (onRemoteSnapshot as (snap: unknown) => void)({
+      version: 1,
+      deviceId: 'peer-device',
+      generatedAt: 6000,
+      subscriptions: {
+        'https://feeds.example.com/show.xml': {
+          feedUrl: 'https://feeds.example.com/show.xml',
+          title: 'show',
+          subscribedAt: 1000,
+          updatedAt: 1000,
+          settings: DEFAULT_PODCAST_SETTINGS,
+          settingsUpdatedAt: 1000,
+          deleted: false,
+        },
+      },
+      episodes: {
+        'https://feeds.example.com/show.xml::g1': {
+          podcastFeedUrl: 'https://feeds.example.com/show.xml',
+          guid: 'g1',
+          positionMs: 3_600_000,
+          isPlayed: true,
+          playedAt: 6000,
+          isStarred: false,
+          bookmarks: [],
+          updatedAt: 6000,
+        },
+      },
+      playlists: {
+        pl_custom: {
+          id: 'pl_custom',
+          deleted: true,
+          updatedAt: 5000,
+        },
+      },
+      deletedBookmarks: {},
+    });
+    await flush();
+    await flush();
+    (store.getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(writes, 2, 'Pear remote episode played state must schedule Cloud Backup');
+
+    // Zero-diff Pear snapshot (only deletedBookmarks tombstone for unknown bookmark) must NOT schedule Cloud Backup.
+    (onRemoteSnapshot as (snap: unknown) => void)({
+      version: 1,
+      deviceId: 'peer-device',
+      generatedAt: 7000,
+      subscriptions: {
+        'https://feeds.example.com/show.xml': {
+          feedUrl: 'https://feeds.example.com/show.xml',
+          title: 'show',
+          subscribedAt: 1000,
+          updatedAt: 1000,
+          settings: DEFAULT_PODCAST_SETTINGS,
+          settingsUpdatedAt: 1000,
+          deleted: false,
+        },
+      },
+      episodes: {},
+      playlists: {},
+      deletedBookmarks: { bm_unknown: 7000 },
+    });
+    await flush();
+    await flush();
+    (store.getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(writes, 2, 'tombstone-only Pear merge must not schedule Cloud Backup');
+  });
+
+  it('F2: truncated primary backup ending in } still falls through to .bak and restores Notes credit key', async () => {
+    const recoveryKey = `pine_${'b'.repeat(64)}`;
+    const validBak = JSON.stringify({
+      schemaVersion: 1,
+      app: 'Spruce',
+      updatedAt: 1000,
+      deviceId: 'old-device',
+      categories: {
+        settings: { included: true, backedUpAt: 1000 },
+        episodes: { included: true, backedUpAt: 1000 },
+        podcasts: { included: true, backedUpAt: 1000 },
+        playlists: { included: true, backedUpAt: 1000 },
+      },
+      notesCreditKey: recoveryKey,
+    });
+    const fakeFs = makeFakeFs({
+      // Truncated right after inner object `categories: {}` — starts with `{`, ends with `}`, no `"notesCreditKey"`!
+      'pine_cloud_backup.json': '{"schemaVersion":1,"app":"Spruce","categories":{}',
+      'pine_cloud_backup.json.bak': validBak,
+    });
+    const [cloudBackup, notesStorage, storeModule, notesModule, databaseModule] = loadInOrder(
+      [
+        'engine/storage/cloudBackup.ts',
+        'engine/notes/notesStorage.ts',
+        STORE,
+        NOTES,
+        'engine/storage/database.ts',
+      ],
+      { 'expo-file-system': fakeFs }
+    );
+    void cloudBackup;
+    notesStorage.loadPersistedCreditKey = async () => null;
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    const show = { ...podcastFixture('pod_1'), feedUrl: 'https://feeds.example.com/show.xml' };
+    const baseSettings = (storeModule.usePineStore as StoreLike).getState().settings as Record<string, unknown>;
+    database.loadAll = async () => ({
+      podcasts: [show],
+      episodes: [],
+      playlists: [],
+      settings: { ...baseSettings, autoRefreshIntervalMinutes: 0 },
+      syncActions: [],
+      subscriptionDeltas: [],
+      tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} },
+      v4vCheckCache: { feedCheckedAt: {}, dirNegativeAt: {} },
+      stats: {},
+      lastEpisodeId: null,
+      lastQueueIds: [],
+      lastPlaylistId: null,
+      lastQueueEdits: null,
+      lastPassedIds: null,
+      lastFallbackIds: null,
+      lastQueueWrapped: false,
+      logs: [],
+      smartSpeedSavedSeconds: 0,
+    });
+    database.loadFeedListings = async () => ({});
+    database.loadArchivePlaybackProgress = async () => ({});
+    database.loadPendingEpisodeStates = async () => [];
+    database.deletePendingEpisodeStates = async () => {};
+    database.loadDirectoryIdentities = async () => ({});
+    database.saveDirectoryIdentities = async () => {};
+    database.saveSettings = async () => {};
+    database.upsertPodcast = async () => {};
+
+    const adopted: string[] = [];
+    (notesModule.usePineNotesStore as StoreLike).setState({
+      initialized: true,
+      initializeNotes: async () => {},
+      wallet: { ...((notesModule.usePineNotesStore as StoreLike).getState().wallet as object), creditKey: null },
+      adoptBackupCreditKey: async (key: string) => {
+        adopted.push(key);
+        return 'verified';
+      },
+    });
+
+    await ((storeModule.usePineStore as StoreLike).getState().initialize as () => Promise<void>)();
+    await flushTimers();
+    await flush();
+    assert.deepEqual(adopted, [recoveryKey], 'must fall through truncated primary to .bak and recover credit key');
+  });
+
+  it('F3: populated library with local Notes key still repairs a nonempty corrupt primary backup on startup', async () => {
+    const fakeFs = makeFakeFs({
+      'pine_cloud_backup.json': '{"schemaVersion":1,"app":"Spruce","corrupt":',
+    });
+    const [cloudBackup, notesStorage, storeModule, notesModule, databaseModule] = loadInOrder(
+      [
+        'engine/storage/cloudBackup.ts',
+        'engine/notes/notesStorage.ts',
+        STORE,
+        NOTES,
+        'engine/storage/database.ts',
+      ],
+      { 'expo-file-system': fakeFs }
+    );
+    notesStorage.loadPersistedCreditKey = async () => `pine_${'a'.repeat(40)}`;
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    const show = { ...podcastFixture('pod_1'), feedUrl: 'https://feeds.example.com/show.xml' };
+    const baseSettings = (storeModule.usePineStore as StoreLike).getState().settings as Record<string, unknown>;
+    database.loadAll = async () => ({
+      podcasts: [show],
+      episodes: [],
+      playlists: [],
+      settings: {
+        ...baseSettings,
+        autoRefreshIntervalMinutes: 0,
+        cloudBackup: {
+          settings: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          episodes: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          podcasts: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+          playlists: { enabled: true, lastBackedUpAt: null, lastRestoredAt: null },
+        },
+      },
+      syncActions: [],
+      subscriptionDeltas: [],
+      tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} },
+      v4vCheckCache: { feedCheckedAt: {}, dirNegativeAt: {} },
+      stats: {},
+      lastEpisodeId: null,
+      lastQueueIds: [],
+      lastPlaylistId: null,
+      lastQueueEdits: null,
+      lastPassedIds: null,
+      lastFallbackIds: null,
+      lastQueueWrapped: false,
+      logs: [],
+      smartSpeedSavedSeconds: 0,
+    });
+    database.loadFeedListings = async () => ({});
+    database.loadArchivePlaybackProgress = async () => ({});
+    database.loadPendingEpisodeStates = async () => [];
+    database.deletePendingEpisodeStates = async () => {};
+    database.loadDirectoryIdentities = async () => ({});
+    database.saveDirectoryIdentities = async () => {};
+    database.saveSettings = async () => {};
+
+    let repaired = 0;
+    cloudBackup.writeCloudBackupSnapshot = async () => {
+      repaired++;
+      return { backedUpAt: Date.now(), sizeBytes: 128, written: true };
+    };
+    (notesModule.usePineNotesStore as StoreLike).setState({
+      initialized: true,
+      wallet: {
+        ...((notesModule.usePineNotesStore as StoreLike).getState().wallet as object),
+        creditKey: `pine_${'a'.repeat(40)}`,
+      },
+    });
+
+    await ((storeModule.usePineStore as StoreLike).getState().initialize as () => Promise<void>)();
+    await flushTimers();
+    await flush();
+    ((storeModule.usePineStore as StoreLike).getState().handleAppBackground as () => void)();
+    await flush();
+    assert.equal(repaired, 1, 'corrupt primary backup must be repaired on startup');
+  });
+
+  it('F7: HTTP 304 feed refresh still runs scoped retention cleanup for time-expired played downloads', async () => {
+    const [feedParser, storeModule, , databaseModule, downloads] = loadInOrder([
+      'engine/parser/feedParser.ts',
+      STORE,
+      NOTES,
+      'engine/storage/database.ts',
+      'engine/downloads/downloadManager.ts',
+    ]);
+    const deletedUris: string[] = [];
+    const clearedIds: string[][] = [];
+    downloads.deleteLocalMediaFile = (uri: string | undefined) => {
+      if (uri) deletedUris.push(uri);
+    };
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    database.upsertPodcast = async () => {};
+    database.clearDownloadsBatch = async (ids: string[]) => {
+      clearedIds.push([...ids]);
+    };
+    feedParser.fetchAndParseFeed = async () => ({
+      notModified: true,
+      parsed: null,
+      etag: '"v1"',
+      lastModified: null,
+      finalUrl: 'https://feeds.example.com/show.xml',
+    });
+
+    const store = storeModule.usePineStore as StoreLike;
+    const now = Date.now();
+    const show = {
+      ...podcastFixture('pod_304'),
+      feedUrl: 'https://feeds.example.com/show.xml',
+      artworkUrl: 'https://cdn.example.com/art.jpg',
+      valueBlock: { type: 'lightning', method: 'keysend', recipients: [] },
+      settings: {
+        ...DEFAULT_PODCAST_SETTINGS,
+        autoDeletePlayed: 'after_24h',
+        episodesToKeep: 'all',
+      },
+    };
+    const expiredEp = episodeFixture('ep_expired', {
+      podcastId: 'pod_304',
+      isPlayed: true,
+      playedAt: now - 25 * 3_600_000,
+      isStarred: false,
+      downloadStatus: 'downloaded',
+      localFileUri: 'file:///doc/pine_media/ep_expired.mp3',
+    });
+    store.setState({
+      initialized: true,
+      podcasts: [show],
+      episodes: [expiredEp],
+    });
+
+    await (store.getState().refreshPodcast as (id: string) => Promise<unknown>)('pod_304');
+    assert.deepEqual(deletedUris, ['file:///doc/pine_media/ep_expired.mp3'], '304 must delete expired download');
+    assert.deepEqual(clearedIds, [['ep_expired']]);
+  });
+
+  it('F8: headless background refresh awaits updated badge submission before returning', async () => {
+    let registeredExec: (() => Promise<void>) | null = null;
+    const badgeCalls: number[] = [];
+    let releaseBadgeWrite!: () => void;
+    const badgeGate = new Promise<void>((r) => {
+      releaseBadgeWrite = r;
+    });
+    const fakeNotifications = {
+      getPermissionsAsync: async () => ({
+        granted: true,
+        status: 'granted',
+        ios: { allowsBadge: true },
+      }),
+      setBadgeCountAsync: async (n: number) => {
+        if (n > 0) await badgeGate;
+        badgeCalls.push(n);
+      },
+    };
+    const [bgTask, feedParser, storeModule, , databaseModule, downloads] = loadInOrder(
+      [
+        'engine/refresh/backgroundTask.ts',
+        'engine/parser/feedParser.ts',
+        STORE,
+        NOTES,
+        'engine/storage/database.ts',
+        'engine/downloads/downloadManager.ts',
+      ],
+      {
+        'expo-notifications': fakeNotifications,
+        'react-native': {
+          Platform: { OS: 'ios' },
+          AppState: { currentState: 'background', addEventListener: () => ({ remove: () => {} }) },
+        },
+      }
+    );
+    const origSetExec = bgTask.setBackgroundRefreshExecutor as (fn: () => Promise<void>) => void;
+    bgTask.setBackgroundRefreshExecutor = (fn: () => Promise<void>) => {
+      registeredExec = fn;
+      origSetExec(fn);
+    };
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true, offline: false });
+
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    const show = {
+      ...podcastFixture('pod_bg'),
+      feedUrl: 'https://feeds.example.com/bg.xml',
+      artworkUrl: 'https://cdn.example.com/art.jpg',
+      valueBlock: { type: 'lightning', method: 'keysend', recipients: [] },
+      subscribedAt: 1000,
+      lastRefreshedAt: 1000,
+      nextRefreshAt: 1000,
+    };
+    const baseSettings = (storeModule.usePineStore as StoreLike).getState().settings as Record<string, unknown>;
+    database.loadAll = async () => ({
+      podcasts: [show],
+      episodes: [],
+      playlists: [],
+      settings: {
+        ...baseSettings,
+        showTabBadges: true,
+        autoRefreshIntervalMinutes: 15,
+        wifiOnlyRefresh: false,
+      },
+      syncActions: [],
+      subscriptionDeltas: [],
+      tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} },
+      v4vCheckCache: { feedCheckedAt: {}, dirNegativeAt: {} },
+      stats: {},
+      lastEpisodeId: null,
+      lastQueueIds: [],
+      lastPlaylistId: null,
+      lastQueueEdits: null,
+      lastPassedIds: null,
+      lastFallbackIds: null,
+      lastQueueWrapped: false,
+      logs: [],
+      smartSpeedSavedSeconds: 0,
+    });
+    database.loadFeedListings = async () => ({});
+    database.loadArchivePlaybackProgress = async () => ({});
+    database.loadPendingEpisodeStates = async () => [];
+    database.deletePendingEpisodeStates = async () => {};
+    database.loadDirectoryIdentities = async () => ({});
+    database.saveDirectoryIdentities = async () => {};
+    database.upsertPodcast = async () => {};
+    database.upsertRefreshedEpisodesBatch = async () => {};
+    database.upsertEpisodesBatch = async () => {};
+
+    const now = Date.now();
+    feedParser.fetchAndParseFeed = async () => ({
+      notModified: false,
+      etag: '"v2"',
+      lastModified: null,
+      finalUrl: show.feedUrl,
+      parsed: {
+        podcast: {
+          title: 'BG Show',
+          author: 'Author',
+          description: '',
+          artworkUrl: 'https://cdn.example.com/art.jpg',
+          categories: [],
+          explicit: false,
+        },
+        episodes: [
+          episodeFixture('ep_bg_new', {
+            podcastId: 'pod_bg',
+            guid: 'bg-new-1',
+            pubDate: now,
+            addedAt: now,
+            isPlayed: false,
+          }),
+        ],
+        fallbackGuids: new Set<string>(),
+      },
+    });
+
+    // First initialize registers the background refresh executor; let initial badge write pass after exec starts.
+    const store = storeModule.usePineStore as StoreLike;
+    await (store.getState().initialize as (opts?: { headless?: boolean }) => Promise<void>)({ headless: true });
+    assert.ok(registeredExec, 'background refresh executor must be registered');
+
+    let execDone = false;
+    const execPromise = (registeredExec as () => Promise<void>)().then(() => {
+      execDone = true;
+    });
+
+    // Wait briefly (less than 100ms coalesce delay) while badgeGate blocks native setBadgeCountAsync.
+    await new Promise<void>((r) => setTimeout(r, 30));
+    assert.equal(execDone, false, 'headless refresh must not complete before badge write finishes');
+    releaseBadgeWrite();
+    await execPromise;
+    assert.equal(execDone, true);
+    assert.equal(badgeCalls.at(-1), 1, 'latest unplayed badge count (1) must be submitted before returning');
+  });
+});
+
 describe('The store harness reaches no server and leaves nothing running', () => {
   const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
 

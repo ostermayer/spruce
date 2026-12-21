@@ -241,8 +241,9 @@ export interface StartupMediaReconciliationPlan {
 
 /**
  * Pure single-pass startup reconciliation plan computed from one `Directory.list()` snapshot:
- *  - Detects downloaded episodes whose local file is missing (O(1) Set lookup for `pine_media/`,
- *    falling back to `checkExternalFileExists` for external or percent-encoded URIs).
+ *  - Detects downloaded episodes whose local file is missing (O(1) Set fast path for files present
+ *    in `pine_media/`, always confirming directory-list misses and checking external or
+ *    percent-encoded URIs with `checkFileExists` so empty/partial listings never clear downloads).
  *  - Selects stale `.part`/`.resume.json` files while keeping queued episodes, live transfers,
  *    and active URL imports.
  *  - Selects orphan Archive restore files while keeping every episode-referenced file and live
@@ -254,7 +255,7 @@ export function planStartupMediaReconciliation(params: {
   mediaFileNames: readonly string[];
   activeTransferEpisodeIds: Iterable<string>;
   activeImportPartNames: ReadonlySet<string>;
-  checkExternalFileExists: (localFileUri: string) => boolean;
+  checkFileExists: (localFileUri: string) => boolean;
 }): StartupMediaReconciliationPlan {
   const presentFiles = new Set<string>(params.mediaFileNames);
   const activeTransferIds = Array.from(params.activeTransferEpisodeIds);
@@ -275,11 +276,9 @@ export function planStartupMediaReconciliation(params: {
         missingEpisodeIds.push(ep.id);
       } else {
         const directName = mediaDirFileName(uri, params.mediaDirUri);
-        if (directName !== null) {
-          if (!presentFiles.has(directName)) {
-            missingEpisodeIds.push(ep.id);
-          }
-        } else if (!params.checkExternalFileExists(uri)) {
+        if (directName !== null && presentFiles.has(directName)) {
+          // Fast path: file is present in the Directory.list() snapshot.
+        } else if (!params.checkFileExists(uri)) {
           missingEpisodeIds.push(ep.id);
         }
       }

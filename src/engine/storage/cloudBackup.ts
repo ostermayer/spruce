@@ -17,7 +17,6 @@ import {
   CLOUD_BACKUP_READ_ORDER,
   CloudBackupEpisodeState,
   CloudBackupSnapshot,
-  extractNotesCreditKeyFromBackupText,
   isAnyCloudBackupEnabled,
   parseCloudBackupSnapshot,
   pickFirstValidSnapshot,
@@ -147,20 +146,6 @@ export async function readCloudBackupSnapshot(): Promise<CloudBackupSnapshot | n
     } catch {
       // Fall through to .bak / .tmp if this file was truncated or damaged.
     }
-  }
-  return null;
-}
-
-/**
- * Checks whether any valid cloud backup file holds a `notesCreditKey` without `JSON.parse`-ing
- * large episode arrays on populated libraries that have no backed-up Notes key.
- */
-export async function readCloudBackupNotesCreditKey(): Promise<string | null> {
-  for (const name of CLOUD_BACKUP_READ_ORDER) {
-    const raw = await readTextIfPresent(name);
-    if (!raw) continue;
-    const inspected = extractNotesCreditKeyFromBackupText(raw);
-    if (inspected.valid) return inspected.creditKey;
   }
   return null;
 }

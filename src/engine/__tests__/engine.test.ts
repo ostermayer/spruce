@@ -19,6 +19,7 @@ import {
   evaluatePlaylist,
   evaluatePlaylistSummary,
   matchesSmartRulesApartFromPlayStatus,
+  nextSmartRulesAgeExpiryMs,
   sortEpisodesForPlaylist,
 } from '../playlists/smartPlaylistEngine';
 import {
@@ -4157,5 +4158,67 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
       ['Intro', 'Deep Dive']
     );
     assert.deepEqual(snap.nowPlaying.upNextEpisodeIds, ['cp_ep_2']);
+  });
+});
+
+describe('Perf quick wins R1: fractional maxEpisodes truncation (F16)', () => {
+  it('countPlaylistMatches truncates fractional maxEpisodes identically to evaluatePlaylist slice', () => {
+    const pod = makePodcast({ id: 'pod_frac', subscribedAt: 0 });
+    const eps = [
+      makeEpisode({ id: 'e1', podcastId: 'pod_frac', pubDate: 2000, isPlayed: false }),
+      makeEpisode({ id: 'e2', podcastId: 'pod_frac', pubDate: 1000, isPlayed: false }),
+    ];
+    const podcastsById = { [pod.id]: pod };
+    for (const maxEpisodes of [0.5, 1.5, 2.9]) {
+      const rules = { ...DEFAULT_SMART_RULES, playStatus: 'any' as const, maxEpisodes };
+      const playlist: Playlist = {
+        id: 'pl_frac',
+        name: 'Frac',
+        icon: 'list',
+        isSmart: true,
+        isBuiltIn: false,
+        sortOrder: 'newest_first',
+        continuousPlay: true,
+        rules,
+        manualEpisodeIds: [],
+        displayOrder: 0,
+        createdAt: 0,
+        updatedAt: 0,
+      };
+      const expected = evaluatePlaylist(playlist, eps, podcastsById, 3000).length;
+      const actual = countPlaylistMatches({
+        isSmart: true,
+        rules,
+        episodes: eps,
+        podcastsById,
+        nowMs: 3000,
+      });
+      assert.equal(actual, expected, `maxEpisodes=${maxEpisodes}`);
+    }
+  });
+
+  it('nextSmartRulesAgeExpiryMs finds exact earliest expiry boundary and ignores archived or already-expired episodes (F15)', () => {
+    const DAY = 86_400_000;
+    const now = 100 * DAY;
+    const episodes = [
+      makeEpisode({ id: 'expired', pubDate: now - DAY - 5000, isArchived: false }),
+      makeEpisode({ id: 'archived', pubDate: now - DAY + 500, isArchived: true }),
+      makeEpisode({ id: 'soon', pubDate: now - DAY + 1000, isArchived: false }),
+      makeEpisode({ id: 'later', pubDate: now - DAY + 10_000, isArchived: false }),
+    ];
+    assert.equal(nextSmartRulesAgeExpiryMs(episodes, { age: 'any' }, now), null);
+    const nextExpiry = nextSmartRulesAgeExpiryMs(episodes, { age: '24h' }, now);
+    assert.equal(nextExpiry, now + 1001);
+
+    const pod = makePodcast({ id: episodes[0].podcastId, subscribedAt: 0 });
+    const rules = { ...DEFAULT_SMART_RULES, playStatus: 'any' as const, age: '24h' as const };
+    assert.equal(
+      countPlaylistMatches({ isSmart: true, rules, episodes, podcastsById: { [pod.id]: pod }, nowMs: now }),
+      2
+    );
+    assert.equal(
+      countPlaylistMatches({ isSmart: true, rules, episodes, podcastsById: { [pod.id]: pod }, nowMs: nextExpiry! }),
+      1
+    );
   });
 });

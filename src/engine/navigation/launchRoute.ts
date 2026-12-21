@@ -31,6 +31,7 @@ function notifyLaunchPushListeners(): void {
  * covered behind the splash screen.
  */
 export function setInitialLaunchPushPending(pending: boolean): void {
+  if (pending && initialLaunchRouteCompleted) return;
   if (initialLaunchPushPending === pending) return;
   initialLaunchPushPending = pending;
   notifyLaunchPushListeners();

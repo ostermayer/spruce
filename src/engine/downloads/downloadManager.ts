@@ -578,8 +578,9 @@ export function isDownloadActive(episodeId: string): boolean {
 /**
  * Reconciles downloaded episode files, stale `.part`/`.resume.json` files, and orphan Archive
  * transfer files in a single `Directory.list()` pass instead of N synchronous `File.exists`
- * `stat()` calls plus two separate directory listings. External URIs fall back to `localFileExists`,
- * and live `transfers` + `activeImportPartNames` are preserved.
+ * `stat()` calls plus two separate directory listings. Files present in the listing take the
+ * O(1) fast path; every listing miss and external/percent-encoded URI is confirmed via
+ * `localFileExists` so a transient or empty directory listing never clears download records.
  */
 export function reconcileMediaDirectoryOnStartup(
   episodes: readonly Pick<Episode, 'id' | 'downloadStatus' | 'localFileUri'>[]
@@ -589,12 +590,18 @@ export function reconcileMediaDirectoryOnStartup(
   deletedOrphanCount: number;
 } {
   let mediaDir: Directory;
-  let files: File[];
+  const fileByName = new Map<string, File>();
+  const mediaFileNames: string[] = [];
   try {
     mediaDir = getMediaDirectory();
-    files = mediaDir
+    const files = mediaDir
       .list()
       .filter((entry): entry is File => entry instanceof File);
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      fileByName.set(file.name, file);
+      mediaFileNames.push(file.name);
+    }
   } catch {
     // If listing fails, fall back safely to per-episode existence checks and skip sweeps.
     const missingEpisodeIds: string[] = [];
@@ -607,21 +614,13 @@ export function reconcileMediaDirectoryOnStartup(
     return { missingEpisodeIds, deletedPartCount: 0, deletedOrphanCount: 0 };
   }
 
-  const fileByName = new Map<string, File>();
-  const mediaFileNames: string[] = [];
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    fileByName.set(file.name, file);
-    mediaFileNames.push(file.name);
-  }
-
   const plan = planStartupMediaReconciliation({
     episodes,
     mediaDirUri: mediaDir.uri,
     mediaFileNames,
     activeTransferEpisodeIds: transfers.keys(),
     activeImportPartNames,
-    checkExternalFileExists: localFileExists,
+    checkFileExists: localFileExists,
   });
 
   for (let i = 0; i < plan.stalePartFileNames.length; i++) {

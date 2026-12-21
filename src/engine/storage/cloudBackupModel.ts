@@ -341,30 +341,6 @@ export function shouldAutoRestoreCloudBackup(params: {
 }
 
 /**
- * Fast-path helper for populated-library cold start: checks whether a backup file carries a
- * `notesCreditKey` without `JSON.parse`-ing tens of thousands of episode states when absent.
- * Returns `{ valid: false }` for truncated/corrupt files so callers fall through to `.bak`/`.tmp`.
- */
-export function extractNotesCreditKeyFromBackupText(raw: string): {
-  valid: boolean;
-  creditKey: string | null;
-} {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
-    return { valid: false, creditKey: null };
-  }
-  if (!trimmed.includes('"notesCreditKey"')) {
-    return { valid: true, creditKey: null };
-  }
-  try {
-    const parsed = parseCloudBackupSnapshot(trimmed);
-    return { valid: true, creditKey: parsed.notesCreditKey ?? null };
-  } catch {
-    return { valid: false, creditKey: null };
-  }
-}
-
-/**
  * Determines whether a `GlobalSettings` patch actually changes user settings that belong in
  * Cloud Backup, skipping pure sync timestamps/cursors (gPodder/Pear `lastSyncedAt` & cursors,
  * secret flags stripped by `buildCloudBackupSnapshot`, and no-op writes).

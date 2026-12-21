@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseTranscript } from '../parser/feedParser';
 import { ArtworkReloadTracker } from '../utils/artwork';
-import { formatRelativeDate } from '../utils/formatters';
+import { formatDateTimeShort, formatRelativeDate, localCalendarDayKey } from '../utils/formatters';
+import { normalizeBackupEpisodeState, normalizeBackupPlaylist, normalizeBackupPodcast } from '../sync/backupValidation';
 import {
-  extractNotesCreditKeyFromBackupText,
   shouldScheduleCloudBackupForSettingsChange,
 } from '../storage/cloudBackupModel';
 import { showNotesVideosSharedInFeed } from '../playback/videoSources';
@@ -2243,35 +2243,6 @@ describe('lookupIndex WeakMap caches (buildPodcastsMap, findEpisodeById, findPod
 });
 
 describe('Item 12 quick wins: Cloud Backup gating, ArtworkReloadTracker, cached date formatters, videoSources WeakMap', () => {
-  it('extractNotesCreditKeyFromBackupText skips JSON.parse when absent, catches truncation, and parses valid keys', () => {
-    const key = `pine_${'a'.repeat(32)}`;
-    // Valid JSON envelope without notesCreditKey -> valid=true, creditKey=null (no parse needed)
-    assert.deepEqual(
-      extractNotesCreditKeyFromBackupText('{"schemaVersion":1,"app":"Spruce","categories":{}}'),
-      { valid: true, creditKey: null }
-    );
-    // Truncated primary file -> valid=false so caller falls through to .bak/.tmp
-    assert.deepEqual(
-      extractNotesCreditKeyFromBackupText('{"schemaVersion":1,"app":"Spruce","episodes":['),
-      { valid: false, creditKey: null }
-    );
-    // Complete JSON with valid notesCreditKey
-    const withKey = JSON.stringify({
-      schemaVersion: 1,
-      app: 'Spruce',
-      updatedAt: 1,
-      deviceId: 'dev1',
-      categories: {},
-      notesCreditKey: key,
-    });
-    assert.deepEqual(extractNotesCreditKeyFromBackupText(withKey), { valid: true, creditKey: key });
-    // Corrupt JSON containing the substring -> valid=false
-    assert.deepEqual(
-      extractNotesCreditKeyFromBackupText(`{"notesCreditKey":"${key}", invalid}`),
-      { valid: false, creditKey: null }
-    );
-  });
-
   it('shouldScheduleCloudBackupForSettingsChange skips sync timestamps/cursors & no-ops while catching real setting edits', () => {
     const prev = DEFAULT_GLOBAL_SETTINGS;
 
@@ -2421,6 +2392,49 @@ describe('Item 12 quick wins: Cloud Backup gating, ArtworkReloadTracker, cached 
         year: 'numeric',
       })
     );
+
+    // F12: finite but out-of-range Date timestamps must not throw in Intl.DateTimeFormat
+    assert.equal(formatRelativeDate(9_000_000_000_000_000, now), '');
+    assert.equal(formatRelativeDate(priorYear, 9_000_000_000_000_000), '');
+    assert.equal(formatDateTimeShort(9_000_000_000_000_000), '');
+    const pod = normalizeBackupPodcast({
+      feedUrl: 'https://feeds.example.test/show.xml',
+      title: 'Out of Range',
+      subscribedAt: 9_000_000_000_000_000,
+      lastRefreshedAt: 9_000_000_000_000_000,
+      updatedAt: -50,
+    });
+    assert.ok(pod);
+    assert.equal(pod.subscribedAt, 0);
+    assert.equal(pod.lastRefreshedAt, 0);
+    assert.equal(pod.updatedAt, 0);
+    const pl = normalizeBackupPlaylist(
+      { id: 'pl_1', name: 'Test', createdAt: 9_000_000_000_000_000, updatedAt: 9_000_000_000_000_000 },
+      0
+    );
+    assert.ok(pl);
+    assert.equal(pl.createdAt, 0);
+    assert.equal(pl.updatedAt, 0);
+    const epState = normalizeBackupEpisodeState({
+      podcastFeedUrl: 'https://feeds.example.test/show.xml',
+      guid: 'g1',
+      positionMs: 1000,
+      isPlayed: true,
+      playedAt: 9_000_000_000_000_000,
+      isStarred: false,
+      bookmarks: [{ id: 'b1', episodeId: 'e1', positionMs: 500, note: 'hi', createdAt: 9_000_000_000_000_000 }],
+    });
+    assert.ok(epState);
+    assert.equal(epState.playedAt, undefined);
+    assert.equal(epState.bookmarks[0]?.createdAt, 0);
+
+    // F14: localCalendarDayKey changes cleanly across local midnight for row invalidation
+    const beforeMidnight = new Date(2026, 5, 14, 23, 59, 59).getTime();
+    const afterMidnight = new Date(2026, 5, 15, 0, 0, 1).getTime();
+    assert.equal(localCalendarDayKey(beforeMidnight), 20260614);
+    assert.equal(localCalendarDayKey(afterMidnight), 20260615);
+    assert.notEqual(localCalendarDayKey(beforeMidnight), localCalendarDayKey(afterMidnight));
+    assert.equal(localCalendarDayKey(9_000_000_000_000_000), 0);
   });
 
   it('showNotesVideosSharedInFeed caches per Episode past 32 siblings and updates if notes mutate', () => {

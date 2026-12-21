@@ -386,6 +386,7 @@ export default function RootLayout() {
     let cancelled = false;
     let finished = false;
     const finishLaunchRouting = () => {
+      setInitialLaunchPushPending(false);
       if (finished) return;
       finished = true;
       clearTimeout(splashFallbackTimer);
@@ -412,6 +413,9 @@ export default function RootLayout() {
         }
         const onIndexRoute =
           segmentsRef.current.length === 0 || segmentsRef.current[0] === 'index';
+        if (finished && !onIndexRoute) {
+          return;
+        }
 
         if (isDeepLinkLaunchUrl(initialUrl)) {
           if (onIndexRoute) {
@@ -436,7 +440,7 @@ export default function RootLayout() {
         const pushPlaylist =
           launch.baseTab === '/(tabs)/playlists' && Boolean(launch.playlistId);
 
-        if (pushPlaylist) {
+        if (pushPlaylist && !finished) {
           setInitialLaunchPushPending(true);
         }
 
