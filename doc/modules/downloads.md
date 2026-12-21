@@ -19,7 +19,8 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 | `isDownloadActive(id)`, `getActiveDownloadCount()` | Transfer state. |
 | `onStorageChanged(listener)` | Calls `listener` shortly after Spruce's files change the space they take: an episode transfer or URL import settled (finished, failed, cancelled or paused: its partial file moved, deleted or kept), a local import was copied (`copyImportedMediaFile`), or this module deleted a file or folder (`deleteLocalMediaFile`, a Cancel's partial file, a sweep, `deletePearStorageDirectory`; every file delete goes through `safeDeleteFile`). A burst gives one call, `STORAGE_CHANGE_COALESCE_MS` (250 ms) after its first change (`CoalescedSignal`), so a caller's rollback delete right after a settle is on disk when it comes. Returns the unsubscribe. The free-space row rereads on it. |
 | `setMaxConcurrentDownloads(n)` | Slot count, from `settings.concurrentDownloads` (1 to 3). Default 2. |
-| `sweepStalePartFiles(resumableEpisodeIds)` | Deletes `.part` and `.resume.json` files of killed or abandoned transfers; keeps those of still-queued episodes. Runs from `initialize()`. |
+| `sweepStalePartFiles(resumableEpisodeIds)` | Deletes `.part` and `.resume.json` files of killed or abandoned transfers; keeps those of still-queued episodes. |
+| `reconcileMediaDirectoryOnStartup(episodes)` | Consolidates cold-start missing-file detection, stale `.part`/`.resume.json` sweeps, and orphan Archive restore sweeps into one `Directory.list()` pass (`planStartupMediaReconciliation`), keeping `localFileExists` fallbacks for external or `%`-encoded URIs and preserving live transfers. Runs from `initialize()`. |
 | `getMediaDirectoryUri()` | Current `pine_media/` URI, used to rebase stored paths. |
 | `canDownloadOnCurrentNetwork(wifiOnly)`, `canStreamOnCurrentNetwork(wifiOnly)`, `getCachedNetworkDownloadBlock(wifiOnly)`, `subscribeToNetworkState(cb)` | Network checks. State is cached for 2.5 s (`NETWORK_CACHE_TTL_MS`). |
 | `deleteLocalMediaFile(uri)`, `localFileExists(uri)` | File helpers. |
@@ -49,7 +50,7 @@ Download episode media to the device, respect the Wi-Fi-only policy, choose what
 | `planRefreshedDownload(existing, incoming, isCurrent)` | What a feed refresh does when the enclosure URL changes: `unchanged`, `keep` (rotated token or tracking prefix; or the current, starred or in-progress episode), `requeue` (unplayed, real change) or `reset`. Deletes the old file only for `requeue` or `reset` of a downloaded file. |
 | `refreshedDownloadFields(existing, plan)` | Download columns after that plan. |
 | `rebaseMediaUri(stored, mediaDirUri)` | Rebuilds a `pine_media/` path when iOS moves the app container on update or restore. |
-| `mediaFileBaseName`, `partFileName`, `resumeStateFileName`, `selectStalePartFiles` | File naming and the stale-partial rule. |
+| `mediaFileBaseName`, `mediaDirFileName`, `partFileName`, `resumeStateFileName`, `selectStalePartFiles`, `planStartupMediaReconciliation` | File naming, stale-partial rules, and single-listing startup media reconciliation. |
 | `HTML_SNIFF_MAX_BYTES` (512 KB), `shouldSniffDownloadForHtml`, `validateDownloadedPayload` | Captive portals answer 200 with a small HTML page; such bodies and empty bodies fail with a plain message. |
 
 ### `diskSpace.ts` (pure)
@@ -85,7 +86,7 @@ Rule: with Wi-Fi-only on, block only `CELLULAR` and offline. `UNKNOWN` and `VPN`
 | `selectInitialSubscribeDownloads(podcast, episodes, settings, nowMs?)` | The first downloads of a new subscription (the store's `startInitialSubscribeDownloads`, used by `subscribeToFeed` and, after the backup's episode states apply, by the cloud restore for the shows it newly subscribed): as above with `isInitialSubscribe`, but with backlog as of `max(subscribedAt, now)`, so an anchored gPodder or restored line never widens the set (ADR-040). `refreshPodcast` uses it too for the first episode store of a row saved without its episodes (`awaitingFirstEpisodes`). Both callers pass the show's episodes as stored after the pending states apply. |
 | `selectSmartPlaylistAutoDownloadIds(playlists, episodes, podcastsById, nowMs)` | Unplayed, not-downloaded episodes from smart playlists with `autoDownloadMatching`. |
 | `selectEpisodesForRetentionCleanup(podcast, episodes, settings, currentId, nowMs)` | Files to delete. See protections below. |
-| `planLibraryRetentionCleanup({ podcasts, episodes, settings, currentlyPlayingEpisodeId, nowMs })` | Dry run across the library, so a settings screen can say "Delete N downloads now?" before a rule change. |
+| `planLibraryRetentionCleanup({ podcasts, episodes, settings, currentlyPlayingEpisodeId, nowMs })` | Scoped retention planning (single-podcast fast path without building a full-library map; multi-show path skips imported/ineligible shows and non-downloaded episodes). Used both for dry-run previews and single-pass `runRetentionCleanupAll`. HTTP `304 Not Modified` feed refreshes skip retention cleanup since no new downloads landed. |
 | `RetentionShield`, `retentionShieldIds(shield, playbackDefault)` | What a store cleanup keeps (`runRetentionCleanupForPodcast(podcastId, shield?)`): one id, a list, `null` for none, or `undefined` for the playback default (the current episode and any episode still loading). After an episode ends, the next episode is shielded too (see [playback.md](playback.md)). |
 | `clampSpeedForMediaType`, `normalizeSmartSkipMode` | Helpers. `normalizeSmartSkipMode` maps the old boolean `smartSkip` to a mode. |
 
