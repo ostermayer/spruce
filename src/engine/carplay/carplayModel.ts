@@ -12,6 +12,7 @@ import {
   Podcast,
 } from '../../models/types';
 import { countsAsUnplayed, getBacklogIndex } from '../library/backlog';
+import { buildPodcastsMap, getEpisodesByIdMap } from '../library/lookupIndex';
 import { evaluatePlaylist } from '../playlists/smartPlaylistEngine';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 import {
@@ -215,10 +216,7 @@ export function buildCarPlayNowPlayingPayload(params: {
   playback: CarPlayPlaybackInput;
 }): CarPlayNowPlayingPayload {
   const { episodes, podcastsById, playback } = params;
-  const episodesById = new Map<string, Episode>();
-  for (const ep of episodes) {
-    episodesById.set(ep.id, ep);
-  }
+  const episodesById = getEpisodesByIdMap(episodes);
 
   const currentEp = playback.currentEpisodeId
     ? episodesById.get(playback.currentEpisodeId)
@@ -269,15 +267,8 @@ export function buildCarPlayLibrarySnapshot(params: {
   settings: GlobalSettings;
 }): CarPlayLibrarySnapshot {
   const { podcasts, episodes, playlists, playback, settings } = params;
-  const podcastsById: Record<string, Podcast> = {};
-  for (const pod of podcasts) {
-    podcastsById[pod.id] = pod;
-  }
-
-  const episodesById = new Map<string, Episode>();
-  for (const ep of episodes) {
-    episodesById.set(ep.id, ep);
-  }
+  const podcastsById = buildPodcastsMap(podcasts);
+  const episodesById = getEpisodesByIdMap(episodes);
   // "Newest only": a new subscription's older episodes are not unplayed, as on the phone.
   const backlog = getBacklogIndex(podcastsById, episodes);
   const isUnplayed = (ep: Episode) => countsAsUnplayed(ep, backlog);

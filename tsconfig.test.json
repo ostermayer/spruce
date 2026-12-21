@@ -62,6 +62,7 @@
     "src/engine/playback/volumeAdjustment.ts",
     "src/engine/library/libraryEdits.ts",
     "src/engine/library/backlog.ts",
+    "src/engine/library/lookupIndex.ts",
     "src/engine/library/podcastPriority.ts",
     "src/engine/notes/archivePlayback.ts",
     "src/engine/notes/archiveCopyIndex.ts",

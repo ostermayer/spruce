@@ -110,6 +110,11 @@ import {
   fetchExternalChapters,
 } from '../engine/parser/feedParser';
 import {
+  buildPodcastsMap,
+  findEpisodeById,
+  findPodcastById,
+} from '../engine/library/lookupIndex';
+import {
   createBuiltInPlaylists,
   DEFAULT_SMART_RULES,
   evaluatePlaylist,
@@ -1253,12 +1258,6 @@ let lastStatusPlayingGen = 0;
 let pendingDismissTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDismissSnapshot: DismissSnapshot | null = null;
 
-function buildPodcastsMap(podcasts: Podcast[]): Record<string, Podcast> {
-  const map: Record<string, Podcast> = {};
-  for (const p of podcasts) map[p.id] = p;
-  return map;
-}
-
 /**
  * For an import's database writes: on failure the imported file goes too, then the error goes
  * on. No episode would point to the file, and no sweep looks for imports.
@@ -2276,7 +2275,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     livePositionMs: number,
     liveDurationMs: number
   ) => {
-    const ep = get().episodes.find((e) => e.id === episodeId);
+    const ep = findEpisodeById(get().episodes, episodeId);
     if (!ep) return;
     // The saved end holds, and never a position past its duration (the live one, else saved).
     const known = liveDurationMs > 0 ? liveDurationMs : ep.durationMs;
@@ -3517,9 +3516,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     let nextActiveAdSegment: SmartSkipSegment | null = null;
     let nextActivePossibleAdSegment: SmartSkipSegment | null = null;
     if (playback.currentEpisodeId) {
-      const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
+      const curEp = findEpisodeById(episodes, playback.currentEpisodeId);
       if (curEp) {
-        const curPod = podcasts.find((p) => p.id === curEp.podcastId);
+        const curPod = findPodcastById(podcasts, curEp.podcastId);
         const effectiveDur = livePos.durationMs || curEp.durationMs;
         const segments = getSmartSkipSegmentsForEpisode(curEp, curPod, effectiveDur);
         if (clamped < prevPosMs) markRewoundAd(clamped / 1000, segments);
@@ -3570,7 +3569,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     if (playback.currentEpisodeId) {
       const position = switchedToLocal ? get().playback.positionMs : clamped;
-      const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
+      const curEp = findEpisodeById(episodes, playback.currentEpisodeId);
       if (curEp && curEp.chapters.length > 0) {
         const chIdx = getActiveChapterIndex(curEp.chapters, position);
         lastChapterIdxForSleep = chIdx;
@@ -4565,9 +4564,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // Thresholds wait for a real position: the resume point is not listening.
     const startPending = isStartSeekPending(status.generation);
 
-    const ep = state.episodes.find((e) => e.id === status.episodeId);
+    const ep = findEpisodeById(state.episodes, status.episodeId);
     if (!ep) return;
-    const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
+    const podcast = findPodcastById(state.podcasts, ep.podcastId);
     const effectiveDuration =
       status.durationMs > 0 ? status.durationMs : ep.durationMs;
     recordMeasuredDuration(rawStatus);
@@ -5230,7 +5229,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       lastPersistedPosMs = periodic.positionMs;
       lastPosDbWriteAt = now;
       // The threshold above may have marked it played in this tick: save the store's state.
-      const latest = get().episodes.find((e) => e.id === ep.id) ?? ep;
+      const latest = findEpisodeById(get().episodes, ep.id) ?? ep;
       persistEpisodePosition(
         latest,
         periodic.positionMs,
@@ -8937,7 +8936,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const epId = state.playback.currentEpisodeId;
       if (!epId) return;
 
-      const ep = state.episodes.find((e) => e.id === epId);
+      const ep = findEpisodeById(state.episodes, epId);
       if (!ep) return;
       if (wantsPlayback(state.playback)) {
         noteListenerAction();
@@ -8957,7 +8956,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           livePos.positionMs,
           livePos.durationMs
         );
-        const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
+        const podcast = findPodcastById(state.podcasts, ep.podcastId);
         enqueueGPodderPlay(podcast, ep, livePos.positionMs, livePos.durationMs || ep.durationMs);
         schedulePearSnapshotPush();
         schedulePlaybackCloudBackup();
@@ -9131,7 +9130,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       pausedAtMs = Date.now();
       flushSmartSpeedSaved(true);
       if (state.playback.currentEpisodeId) {
-        const ep = state.episodes.find((e) => e.id === state.playback.currentEpisodeId);
+        const ep = findEpisodeById(state.episodes, state.playback.currentEpisodeId);
         if (ep) {
           flushListeningStats(ep.podcastId, true);
           const saved = positionForSave(ep.id, livePos.positionMs, livePos.durationMs);

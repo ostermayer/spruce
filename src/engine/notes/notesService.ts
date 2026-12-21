@@ -31,6 +31,7 @@ import {
   usePineStore,
 } from '../../store/usePineStore';
 import { isPrivateFeedUrl } from '../discovery/directoryService';
+import { findEpisodeById, findPodcastById } from '../library/lookupIndex';
 import { currentEpisodeTap } from '../playback/pendingPlays';
 import { keptQueueFor } from '../playback/queueSelection';
 import { resolveEpisodeArtwork } from '../utils/artwork';
@@ -224,9 +225,9 @@ export function buildCaptureInputFromStoreEpisode(
  */
 export function adTimesEpisodeFor(episodeId: string): (EpisodeCaptureInput & AdTimesEpisode) | null {
   const st = usePineStore.getState();
-  const episode = st.episodes.find((e) => e.id === episodeId);
+  const episode = findEpisodeById(st.episodes, episodeId);
   if (!episode || isArchivePlaybackEpisode(episode)) return null;
-  const podcast = st.podcasts.find((p) => p.id === episode.podcastId);
+  const podcast = findPodcastById(st.podcasts, episode.podcastId);
   const { smartSkipMode } = resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType);
   return {
     ...buildCaptureInputFromStoreEpisode(episode, podcast),

@@ -34,12 +34,20 @@ import {
 import {
   buildBacklogIndex,
   countsAsUnplayed,
+  getBacklogIndex,
   isBacklogEpisode,
   isConfirmedPlaybackStart,
   nextPlayedForToggle,
   withPlayTouch,
   withQueueTouch,
 } from '../library/backlog';
+import {
+  buildPodcastsMap,
+  findEpisodeById,
+  findPodcastById,
+  getEpisodesByIdMap,
+  podcastHasVideoEpisodes,
+} from '../library/lookupIndex';
 import { applyBulkPlayedState } from '../library/libraryEdits';
 import { createBuiltInPlaylists, evaluatePlaylist } from '../playlists/smartPlaylistEngine';
 import { selectEpisodesForAutoDownload } from '../downloads/retentionRules';
@@ -2148,5 +2156,81 @@ describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor 
     );
     assert.equal(paywall.includes('0.028'), false);
     assert.ok(paywall.includes('DEFAULT_NOTES_PRICING.estPerHourAudioUsd'));
+  });
+});
+
+describe('lookupIndex WeakMap caches (buildPodcastsMap, findEpisodeById, findPodcastById, videoPodcastIds)', () => {
+  const makePod = (id: string, title: string): Podcast => ({
+    id,
+    feedUrl: `https://example.com/${id}.xml`,
+    title,
+    author: 'Author',
+    description: '',
+    artworkUrl: '',
+    categories: [],
+    explicit: false,
+    subscribedAt: 1_000,
+    lastRefreshedAt: 1_000,
+    settings: { ...DEFAULT_PODCAST_SETTINGS },
+  });
+
+  const makeEp = (id: string, podcastId: string, mediaType: 'audio' | 'video' = 'audio'): Episode => ({
+    id,
+    podcastId,
+    guid: id,
+    title: id,
+    description: '',
+    pubDate: 2_000,
+    durationMs: 600_000,
+    mediaUrl: `https://example.com/${id}.mp3`,
+    mediaType,
+    mimeType: mediaType === 'video' ? 'video/mp4' : 'audio/mpeg',
+    fileSizeBytes: 0,
+    isPlayed: false,
+    positionMs: 0,
+    isStarred: false,
+    isArchived: false,
+    downloadStatus: 'not_downloaded',
+    downloadProgress: 0,
+    chapters: [],
+    bookmarks: [],
+    addedAt: 2_000,
+  });
+
+  it('memoizes buildPodcastsMap per podcasts array so getBacklogIndex shares its WeakMap entry', () => {
+    const podsA = [makePod('p1', 'Show 1'), makePod('p2', 'Show 2')];
+    const eps = [makeEp('e1', 'p1'), makeEp('e2', 'p2')];
+    const map1 = buildPodcastsMap(podsA);
+    const map2 = buildPodcastsMap(podsA);
+    assert.equal(map1, map2);
+    assert.equal(map1.p1?.title, 'Show 1');
+    assert.equal(getBacklogIndex(map1, eps), getBacklogIndex(map2, eps));
+
+    const podsB = [...podsA, makePod('p3', 'Show 3')];
+    const map3 = buildPodcastsMap(podsB);
+    assert.notEqual(map3, map1);
+    assert.equal(map3.p3?.title, 'Show 3');
+  });
+
+  it('provides O(1) WeakMap lookups for episodes, podcasts, and videoPodcastIds', () => {
+    const pods = [makePod('p1', 'Audio Show'), makePod('p2', 'Video Show')];
+    const eps1 = [makeEp('e1', 'p1', 'audio'), makeEp('e2', 'p2', 'video')];
+
+    assert.equal(findPodcastById(pods, 'p2')?.title, 'Video Show');
+    assert.equal(findPodcastById(pods, 'missing'), undefined);
+    assert.equal(findPodcastById(pods, null), undefined);
+
+    assert.equal(findEpisodeById(eps1, 'e2')?.id, 'e2');
+    assert.equal(findEpisodeById(eps1, 'missing'), undefined);
+    assert.equal(getEpisodesByIdMap(eps1), getEpisodesByIdMap(eps1));
+
+    assert.equal(podcastHasVideoEpisodes(eps1, 'p1'), false);
+    assert.equal(podcastHasVideoEpisodes(eps1, 'p2'), true);
+    assert.equal(podcastHasVideoEpisodes(eps1, null), false);
+
+    // Updating the episodes array invalidates the WeakMap cache cleanly
+    const eps2 = [...eps1, makeEp('e3', 'p1', 'video')];
+    assert.equal(podcastHasVideoEpisodes(eps2, 'p1'), true);
+    assert.equal(findEpisodeById(eps2, 'e3')?.id, 'e3');
   });
 });

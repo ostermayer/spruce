@@ -28,50 +28,14 @@ import {
 import { usePineStore } from '../store/usePineStore';
 import { bottomSheetMaxHeight, horizontalSafePadding } from './layoutMath';
 import { alertOverPlayer } from './useInlineCover';
+import {
+  findEpisodeById,
+  findPodcastById,
+  getEpisodesByIdMap,
+  getPodcastsByIdMap,
+} from '../engine/library/lookupIndex';
 
-const episodeIndexCache = new WeakMap<readonly Episode[], Map<string, Episode>>();
-const podcastIndexCache = new WeakMap<readonly Podcast[], Map<string, Podcast>>();
-
-/**
- * O(1) WeakMap-backed lookup for Episode by id, keyed by the immutable Zustand array reference.
- * Prevents repeated O(N) scans inside Zustand selectors across mounted rows and screens.
- */
-export function findEpisodeById(
-  episodes: readonly Episode[],
-  id: string | null | undefined
-): Episode | undefined {
-  if (!id) return undefined;
-  let index = episodeIndexCache.get(episodes);
-  if (!index) {
-    index = new Map<string, Episode>();
-    for (let i = 0; i < episodes.length; i++) {
-      const ep = episodes[i];
-      index.set(ep.id, ep);
-    }
-    episodeIndexCache.set(episodes, index);
-  }
-  return index.get(id);
-}
-
-/**
- * O(1) WeakMap-backed lookup for Podcast by id, keyed by the immutable Zustand array reference.
- */
-export function findPodcastById(
-  podcasts: readonly Podcast[],
-  id: string | null | undefined
-): Podcast | undefined {
-  if (!id) return undefined;
-  let index = podcastIndexCache.get(podcasts);
-  if (!index) {
-    index = new Map<string, Podcast>();
-    for (let i = 0; i < podcasts.length; i++) {
-      const pod = podcasts[i];
-      index.set(pod.id, pod);
-    }
-    podcastIndexCache.set(podcasts, index);
-  }
-  return index.get(id);
-}
+export { findEpisodeById, findPodcastById, getEpisodesByIdMap, getPodcastsByIdMap };
 
 let sharedAppActive = AppState.currentState === 'active';
 const appActiveListeners = new Set<() => void>();
