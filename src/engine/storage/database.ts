@@ -57,7 +57,9 @@ const DB_NAME = 'pine_podcasts.db';
  */
 const KEEP_CHAPTERS = `chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
           chapters_source_json = CASE WHEN excluded.chapters_json IN ('[]', episodes.chapters_json) THEN episodes.chapters_source_json END,`;
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
+const EMPTY_CHAPTERS: readonly Chapter[] = Object.freeze([]);
+const EMPTY_BOOKMARKS: readonly EpisodeBookmark[] = Object.freeze([]);
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -201,7 +203,7 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
       );
 
       CREATE INDEX IF NOT EXISTS idx_episodes_podcast_pub
-        ON episodes(podcast_id, pub_date DESC);
+        ON episodes(podcast_id, pub_date DESC, added_at DESC);
 
       CREATE TABLE IF NOT EXISTS playlists (
         id TEXT PRIMARY KEY NOT NULL,
@@ -355,6 +357,27 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     await tryAlter('ALTER TABLE episodes ADD COLUMN chapters_source_json TEXT');
     await db.execAsync('PRAGMA user_version = 10;');
     version = 10;
+  }
+
+  if (version < 11) {
+    // v11: add missing indexes for startup loadAll sort, cold-refresh per-podcast episode order,
+    // pending episode state feed lookups, unsynced sync action scans, and diagnostic log pruning.
+    // Drop & rebuild idx_episodes_podcast_pub so v1..v10 databases widen it to include added_at DESC.
+    await db.execAsync(`
+      DROP INDEX IF EXISTS idx_episodes_podcast_pub;
+      CREATE INDEX IF NOT EXISTS idx_episodes_podcast_pub
+        ON episodes(podcast_id, pub_date DESC, added_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_episodes_pub_added
+        ON episodes(pub_date DESC, added_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pending_episode_states_feed_url
+        ON pending_episode_states(feed_url);
+      CREATE INDEX IF NOT EXISTS idx_sync_actions_synced_ts
+        ON sync_actions(synced, timestamp ASC);
+      CREATE INDEX IF NOT EXISTS idx_diagnostic_logs_ts
+        ON diagnostic_logs(timestamp DESC);
+      PRAGMA user_version = 11;
+    `);
+    version = 11;
   }
 
   // Recreate the optional cache even when the library is already current.
@@ -711,14 +734,20 @@ function mapEpisodeRow(row: EpisodeRow): Episode {
     downloadedAt: row.downloaded_at ?? undefined,
     downloadError: row.download_error ?? undefined,
     chaptersUrl: row.chapters_url ?? undefined,
-    chapters: safeJsonParse(row.chapters_json, []),
+    chapters:
+      !row.chapters_json || row.chapters_json === '[]'
+        ? (EMPTY_CHAPTERS as Chapter[])
+        : safeJsonParse(row.chapters_json, EMPTY_CHAPTERS as Chapter[]),
     chaptersSource: parseChapterSource(row.chapters_source_json),
     transcriptUrl: row.transcript_url ?? undefined,
     transcriptType: row.transcript_type ?? undefined,
     valueBlock: row.value_json
       ? safeJsonParse<Episode['valueBlock']>(row.value_json, undefined)
       : undefined,
-    bookmarks: safeJsonParse(row.bookmarks_json, []),
+    bookmarks:
+      !row.bookmarks_json || row.bookmarks_json === '[]'
+        ? (EMPTY_BOOKMARKS as EpisodeBookmark[])
+        : safeJsonParse(row.bookmarks_json, EMPTY_BOOKMARKS as EpisodeBookmark[]),
     isArchived: Boolean(row.is_archived),
     updatedAt: row.updated_at,
     listenerTouchedAt: row.listener_touched_at || undefined,

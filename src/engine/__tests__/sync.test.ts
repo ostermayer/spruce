@@ -2835,7 +2835,7 @@ describe('Android notification-only cold check', () => {
       assert.equal(f.requests.length, 0);
       assert.equal(f.writes.length, 0);
       await openPineDatabase(f.sqlite).loadAll();
-      assert.equal(userVersion(f.sqlite), 10);
+      assert.equal(userVersion(f.sqlite), 11);
       f.sqlite.exec('DROP TABLE cold_refresh');
       await f.run();
       assert.equal(f.sent.length, 1);
@@ -3251,7 +3251,7 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 10);
+      assert.equal(userVersion(sqlite), 11);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
       // A row from an older build is not marked, so it refreshes normally.
@@ -3272,7 +3272,92 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 10);
+      assert.equal(userVersion(sqlite), 11);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('v11 migration adds missing indexes, widens idx_episodes_podcast_pub, and mapEpisodeRow fast-paths empty JSON arrays', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([
+        makeEpisode({ id: 'ep_empty', chapters: [], bookmarks: [] }),
+        makeEpisode({
+          id: 'ep_rich',
+          chapters: [{ id: 'ch_1', startMs: 0, title: 'Intro' }],
+          bookmarks: [{ id: 'bm_1', episodeId: 'ep_rich', positionMs: 5000, note: 'Note', createdAt: T0 }],
+        }),
+      ]);
+
+      // Simulate an existing v10 database (old 2-column idx_episodes_podcast_pub, no v11 indexes)
+      sqlite.exec(`
+        DROP INDEX IF EXISTS idx_episodes_podcast_pub;
+        DROP INDEX IF EXISTS idx_episodes_pub_added;
+        DROP INDEX IF EXISTS idx_pending_episode_states_feed_url;
+        DROP INDEX IF EXISTS idx_sync_actions_synced_ts;
+        DROP INDEX IF EXISTS idx_diagnostic_logs_ts;
+        CREATE INDEX idx_episodes_podcast_pub ON episodes(podcast_id, pub_date DESC);
+        PRAGMA user_version = 10;
+      `);
+
+      // Re-open to trigger v10 -> v11 migration
+      const upgraded = await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 11);
+
+      const indexNames = (
+        sqlite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(indexNames.includes('idx_episodes_podcast_pub'));
+      assert.ok(indexNames.includes('idx_episodes_pub_added'));
+      assert.ok(indexNames.includes('idx_pending_episode_states_feed_url'));
+      assert.ok(indexNames.includes('idx_sync_actions_synced_ts'));
+      assert.ok(indexNames.includes('idx_diagnostic_logs_ts'));
+
+      const podPubCols = (
+        sqlite.prepare('PRAGMA index_info(idx_episodes_podcast_pub)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(podPubCols, ['podcast_id', 'pub_date', 'added_at']);
+
+      const plan = (sql: string) =>
+        (sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[])
+          .map((r) => r.detail)
+          .join(' | ');
+      assert.match(
+        plan('SELECT * FROM episodes ORDER BY pub_date DESC, added_at DESC'),
+        /idx_episodes_pub_added/
+      );
+      assert.match(
+        plan('SELECT id, guid, media_url FROM episodes WHERE podcast_id = ? ORDER BY pub_date DESC, added_at DESC'),
+        /idx_episodes_podcast_pub/
+      );
+      assert.match(
+        plan('SELECT 1 FROM pending_episode_states WHERE feed_url = ? LIMIT 1'),
+        /idx_pending_episode_states_feed_url/
+      );
+      assert.match(
+        plan('SELECT * FROM sync_actions WHERE synced = 0 ORDER BY timestamp ASC, rowid ASC'),
+        /idx_sync_actions_synced_ts/
+      );
+      assert.match(
+        plan('SELECT * FROM diagnostic_logs ORDER BY timestamp DESC LIMIT 200'),
+        /idx_diagnostic_logs_ts/
+      );
+
+      // Verify empty vs non-empty chapters/bookmarks load identically
+      const emptyEp = upgraded.episodes.find((e) => e.id === 'ep_empty')!;
+      const richEp = upgraded.episodes.find((e) => e.id === 'ep_rich')!;
+      assert.deepEqual(emptyEp.chapters, []);
+      assert.deepEqual(emptyEp.bookmarks, []);
+      assert.equal(richEp.chapters.length, 1);
+      assert.equal(richEp.chapters[0].title, 'Intro');
+      assert.equal(richEp.bookmarks.length, 1);
+      assert.equal(richEp.bookmarks[0].note, 'Note');
     } finally {
       sqlite.close();
     }

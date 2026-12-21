@@ -2940,10 +2940,18 @@ export function searchNotesLocally(
           )
         : [];
 
-  const hits: NoteSearchHit[] = [];
+  const primaryTokenSet = new Set(primaryTokens);
+  interface ScoredNoteCandidate {
+    doc: (typeof fieldDocs)[number];
+    score: number;
+    matchedFields: Set<string>;
+    matchedDateRange?: boolean;
+  }
+  const scoredCandidates: ScoredNoteCandidate[] = [];
 
   for (let i = 0; i < fieldDocs.length; i++) {
-    const { note, fields } = fieldDocs[i];
+    const doc = fieldDocs[i];
+    const { note, fields } = doc;
     const { len: docLen } = docTokenCounts[i];
 
     let score = 0;
@@ -2952,7 +2960,7 @@ export function searchNotesLocally(
 
     // Score each query token across weighted fields with BM25 TF saturation + IDF
     for (const token of allQueryTokens) {
-      const isPrimary = primaryTokens.includes(token);
+      const isPrimary = primaryTokenSet.has(token);
       const tokenWeight = isPrimary ? 1.0 : 0.48;
       const docFreq = df.get(token) ?? 0;
       const idf = Math.log(1 + (docCount - docFreq + 0.5) / (docFreq + 0.5));
@@ -3023,11 +3031,29 @@ export function searchNotesLocally(
       }
     }
 
+    scoredCandidates.push({ doc, score, matchedFields, matchedDateRange });
+  }
+
+  scoredCandidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return (
+      (b.doc.note.listenedAt || b.doc.note.publishedAt) -
+      (a.doc.note.listenedAt || a.doc.note.publishedAt)
+    );
+  });
+
+  // Extract snippets, transcript slices, and topics ONLY for the winning top-K hits.
+  const winners = scoredCandidates.slice(0, options?.limit ?? 30);
+  const hits: NoteSearchHit[] = [];
+
+  for (let i = 0; i < winners.length; i++) {
+    const { doc, score, matchedFields, matchedDateRange } = winners[i];
+    const { note, bookmarks } = doc;
     const snippet = findBestSnippetAndTimestamp(
       note,
       allQueryTokens,
       phraseLower,
-      fieldDocs[i].bookmarks
+      bookmarks
     );
     const localExtracted =
       wantsClips || topicFilters.length > 0
@@ -3067,12 +3093,7 @@ export function searchNotesLocally(
     });
   }
 
-  hits.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return (b.note.listenedAt || b.note.publishedAt) - (a.note.listenedAt || a.note.publishedAt);
-  });
-
-  return hits.slice(0, options?.limit ?? 30);
+  return hits;
 }
 
 /**

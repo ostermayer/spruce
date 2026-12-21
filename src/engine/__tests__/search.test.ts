@@ -588,6 +588,65 @@ describe('Super Search for notes', () => {
       ['r1']
     );
   });
+
+  it('defers snippet and transcript work until after slicing to limit while keeping identical top hits (Item 11)', () => {
+    const transcriptReads = new Map<string, number>();
+    const notes: EpisodeNote[] = Array.from({ length: 50 }, (_, i) => {
+      const base = readyNote(
+        `n${i}`,
+        i < 10 ? `Quantum computing deep dive ${i}` : `Episode ${i}`,
+        i < 10
+          ? 'Quantum computing algorithms and quantum error correction'
+          : 'Brief mention of quantum physics'
+      );
+      base.listenedAt = 1_700_000_000_000 + i * 1000;
+      const segments = [
+        { startSec: 12, endSec: 20, text: `Discussing quantum mechanics in episode ${i}` },
+      ];
+      Object.defineProperty(base, 'transcript', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          transcriptReads.set(base.id, (transcriptReads.get(base.id) ?? 0) + 1);
+          return segments;
+        },
+      });
+      return base;
+    });
+
+    // Warm prepareNoteForSearch cache once
+    const fullTop = searchNotesLocally(notes, 'quantum', { limit: 50 });
+    assert.equal(fullTop.length, 50);
+
+    // Clear read counts and run with limit=5 on warm cache: non-winners must skip snippet extraction
+    transcriptReads.clear();
+    const limited = searchNotesLocally(notes, 'quantum', { limit: 5 });
+    assert.equal(limited.length, 5);
+    assert.deepEqual(
+      limited.map((h) => ({
+        id: h.note.id,
+        score: h.score,
+        matchReason: h.matchReason,
+        matchedQuote: h.matchedQuote,
+        bestTimestampSec: h.bestTimestampSec,
+        topicsCovered: h.topicsCovered,
+      })),
+      fullTop.slice(0, 5).map((h) => ({
+        id: h.note.id,
+        score: h.score,
+        matchReason: h.matchReason,
+        matchedQuote: h.matchedQuote,
+        bestTimestampSec: h.bestTimestampSec,
+        topicsCovered: h.topicsCovered,
+      }))
+    );
+
+    // Only the 5 winning notes should have had their transcript touched for snippet extraction
+    assert.ok(
+      transcriptReads.size <= 5,
+      `expected at most 5 notes to extract transcript snippets, got ${transcriptReads.size}`
+    );
+  });
 });
 
 function archivedItem(key: string, podcastTitle: string, episodeTitle: string): ArchivedEpisodeItem {
