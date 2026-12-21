@@ -7,6 +7,7 @@
  * Zero React Native / Expo imports so the rule stays unit-testable in Node.
  */
 
+import { isSubscribedShow } from './hiddenShows';
 import { Episode, Podcast } from '../../models/types';
 
 /** The one episode per show that stays unplayed when the listener subscribes. */
@@ -16,6 +17,7 @@ interface NewestAtSubscribe {
 }
 
 export interface BacklogIndex {
+  readonly hiddenIds: ReadonlySet<string>;
   /** Per show: its newest episode at subscribe time. Others dated at or before it are backlog. */
   readonly newestAtSubscribeByPodcastId: ReadonlyMap<string, NewestAtSubscribe>;
 }
@@ -27,12 +29,16 @@ export function episodeListDate(episode: Pick<Episode, 'pubDate' | 'addedAt'>): 
   return episode.pubDate || episode.addedAt;
 }
 
-function subscribedAtByPodcastId(podcasts: PodcastsInput): Map<string, number> {
+function subscribedAtByPodcastId(podcasts: PodcastsInput, hiddenIds: Set<string>): Map<string, number> {
   const list: readonly Podcast[] = Array.isArray(podcasts)
     ? podcasts
     : Object.values(podcasts);
   const out = new Map<string, number>();
   for (const podcast of list) {
+    if (!isSubscribedShow(podcast)) {
+      hiddenIds.add(podcast.id);
+      continue;
+    }
     // A show without a subscribe time keeps its old behaviour: every episode counts.
     if (podcast.isImportedMedia || !(podcast.subscribedAt > 0)) continue;
     out.set(podcast.id, podcast.subscribedAt);
@@ -58,7 +64,8 @@ export function buildBacklogIndex(
   podcasts: PodcastsInput,
   episodes: readonly Episode[]
 ): BacklogIndex {
-  const subscribedAt = subscribedAtByPodcastId(podcasts);
+  const hiddenIds = new Set<string>();
+  const subscribedAt = subscribedAtByPodcastId(podcasts, hiddenIds);
   const newest = new Map<string, Episode>();
   for (const episode of episodes) {
     const since = subscribedAt.get(episode.podcastId);
@@ -72,7 +79,7 @@ export function buildBacklogIndex(
   for (const [podcastId, episode] of newest) {
     out.set(podcastId, { listDate: episodeListDate(episode), episodeId: episode.id });
   }
-  return { newestAtSubscribeByPodcastId: out };
+  return { newestAtSubscribeByPodcastId: out, hiddenIds };
 }
 
 /**
@@ -210,7 +217,7 @@ export function isBackCatalogueEpisode(episode: Episode, index: BacklogIndex): b
 
 export function isBacklogEpisode(episode: Episode, index: BacklogIndex): boolean {
   if (episode.isPlayed || hasListenerTouch(episode)) return false;
-  return isBackCatalogueEpisode(episode, index);
+  return index.hiddenIds.has(episode.podcastId) || isBackCatalogueEpisode(episode, index);
 }
 
 /** Unplayed for counts, the Unplayed playlist, the icon badge and auto-download. */
