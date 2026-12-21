@@ -136,7 +136,6 @@ import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
 import { isFinalUnpaidTopup, mayStopPolling } from './pendingTopups';
-import { isTransientAdFailure } from './adTimesAsk';
 import { classifyLookup, isLookupFinalHit } from './adTimesMaps';
 import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
@@ -1660,8 +1659,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     // The episode's times (or none) are a miss for this exact file, kept for 15 minutes.
     recordAdLookupMiss(ctx.attemptKey);
     if (!update) return { hit: false, adSegments: [] };
-    // An ad-free final keeps nothing in the ad maps, yet it is final: counts as a hit so no
-    // download-time Notes capture follows.
+    // An ad-free final keeps nothing in the ad maps, yet it is final and counts as a hit.
     const adSegments = await adTimes.put(update, res.updatedAt);
     return { hit: isLookupFinalHit(reading), adSegments };
   };
@@ -2830,7 +2828,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         hasPassword: input.hasPassword,
         isImportedMedia: input.isImportedMedia,
       });
-      if (isPrivate && get().preferences.skipPrivateFeeds) {
+      // Free ad-timestamps lookup and DAI alignment run ONLY for public feeds when Smart Skip is enabled.
+      // A download never starts a paid Notes job: Automatic Notes runs only through `onEpisodeListened`
+      // (ADR-056, amending ADR-012).
+      if (isPrivate || skipAdLookup) {
         return { adSegments: [], queued: false };
       }
 
@@ -2841,96 +2842,42 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
       }
 
-      // Step 1: Free global hashed ad-timestamps DB lookup (ONLY for public feeds when Smart Skip is enabled!)
-      let hit = false;
-      let lookupDeferred = false;
       let adSegments: NoteAdSegment[] = [];
-      if (!skipAdLookup && !isPrivate) {
-        const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath);
-        if (hashedFile) {
-          void daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath });
-        }
-        const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
-        if (
-          resolvedAudioHash &&
-          Object.prototype.hasOwnProperty.call(
-            get().exactAdSegmentsByAudioHash,
-            resolvedAudioHash
-          )
-        ) {
-          hit = true;
-          adSegments = get().exactAdSegmentsByAudioHash[resolvedAudioHash];
-          if (hashedFile) adTimes.service.fetchAnchorsOnce(episodeKey);
-        } else if (adLookupInFlight.has(attemptKey)) {
-          // Another lookup for this exact file/episode is already running; do not treat it as a miss.
-          lookupDeferred = true;
-        } else {
-          adLookupInFlight.add(attemptKey);
-          try {
-            const lookup = await lookupAdTimestampsApi({
-              audioHash: resolvedAudioHash,
-              episodeKey,
-              includeAnchors: hashedFile,
-              ...(hashedFile && DAI_TRACK_V2_ENABLED ? { includeTrack: true } : {}),
-              ...(hashedFile && DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {}),
-            });
-            ({ hit, adSegments } = await takeLookupAnswer(lookup, {
-              episodeKey,
-              audioHash: resolvedAudioHash,
-              attemptKey,
-              episodeId: input.episodeId,
-              includeAnchors: hashedFile,
-            }));
-          } catch (err) {
-            // Non-fatal: continue offline cleanly without poisoning miss cache.
-            // A transient failure (429, 503, network) means "ask again later", not a miss.
-            if (isTransientAdFailure(err)) {
-              lookupDeferred = true;
-            }
-          } finally {
-            adLookupInFlight.delete(attemptKey);
-          }
-        }
-        if (adTimes.holdsEpisodeFinal(episodeKey) || adTimes.service.isRetrying(episodeKey)) {
-          hit = true;
-        }
+      const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath);
+      if (hashedFile) {
+        void daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath });
       }
-
-      // Step 2: On miss + auto-transcribe ON + credits > $0 + eligible & not excluded -> queue at download time!
-      // A free ad job still running counts as a hit: Notes then wait for listening, so the
-      // episode is not transcribed twice at once.
-      if (adTimes.service.isPending(episodeKey)) hit = true;
-      const existing = get().notesByKey[episodeKey];
-      const decision = shouldAutoQueueEpisodeForNotes({
-        wallet: get().wallet,
-        preferences: get().preferences,
-        feedUrl: input.feedUrl,
-        mediaUrl: input.mediaUrl,
-        username: input.username,
-        hasPassword: input.hasPassword,
-        isImportedMedia: input.isImportedMedia,
-        existingNoteStatus: existing?.status,
-      });
-
-      if (!hit && !lookupDeferred && decision.action === 'queue_now') {
+      const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
+      if (
+        resolvedAudioHash &&
+        Object.prototype.hasOwnProperty.call(
+          get().exactAdSegmentsByAudioHash,
+          resolvedAudioHash
+        )
+      ) {
+        adSegments = get().exactAdSegmentsByAudioHash[resolvedAudioHash];
+        if (hashedFile) adTimes.service.fetchAnchorsOnce(episodeKey);
+      } else if (!adLookupInFlight.has(attemptKey)) {
+        adLookupInFlight.add(attemptKey);
         try {
-          const captured = await get().captureEpisodeNow(
-            {
-              ...input,
-              audioHash: resolvedAudioHash,
-            },
-            { isAutoCapture: true }
-          );
-          if (captured.adSegments && captured.adSegments.length > 0) {
-            adSegments = captured.adSegments;
-          }
-          return {
+          const lookup = await lookupAdTimestampsApi({
             audioHash: resolvedAudioHash,
-            adSegments,
-            queued: captured.status === 'queued' || captured.status === 'processing',
-          };
+            episodeKey,
+            includeAnchors: hashedFile,
+            ...(hashedFile && DAI_TRACK_V2_ENABLED ? { includeTrack: true } : {}),
+            ...(hashedFile && DAI_TIER_B_ENABLED ? { includeAdLibrary: true } : {}),
+          });
+          ({ adSegments } = await takeLookupAnswer(lookup, {
+            episodeKey,
+            audioHash: resolvedAudioHash,
+            attemptKey,
+            episodeId: input.episodeId,
+            includeAnchors: hashedFile,
+          }));
         } catch {
-          return { audioHash: resolvedAudioHash, adSegments, queued: false };
+          // Non-fatal: continue offline cleanly without poisoning miss cache.
+        } finally {
+          adLookupInFlight.delete(attemptKey);
         }
       }
 

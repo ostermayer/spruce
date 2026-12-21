@@ -141,7 +141,6 @@
 | D03 | Does a wallet pay again for an episode it already received, and for how long is re-delivery free? |
 | D04 | Should a feed that cannot be verified (entry past the 64 MB read cap or over 2 MB (ADR-035), item dropped, datacenter-blocked) fall back to a media-keyed job? Better coverage, weaker defense against feed-key poisoning. |
 | D05 | Should URL-caused failures (bad media, drip feeds, out-of-range clips) keep a small fee? |
-| D06 | Download-time Automatic Notes Step 2 (`onEpisodeDownloaded`, ADR-056 A1): should `autoCaptureListened` ever queue paid Notes when a download finishes (including Smart Skip off and private feeds), or should Automatic Notes run only after 2 minutes of real listening (`onEpisodeListened`)? |
 | EAS | There is no `eas.json` and no EAS project id in `app.json`. Run `npx eas-cli@latest build:configure` before the first EAS build. |
 | NAT-26 | Is CarPlay in the first App Store release? If yes, get Apple's approval and set the entitlement in a production build profile. If no, consider turning the bridge off until then. |
 

@@ -5830,7 +5830,7 @@ describe('free ad times for every download: the notes store (phase B)', () => {
     }
   });
 
-  it('leaves paid Notes to listening while a free ad job runs, so one episode is not transcribed twice', async () => {
+  it('never starts paid Notes on download whether or not a free ad job runs (ADR-056, amends ADR-012)', async () => {
     const run = async (askFirst: boolean) => {
       const h = createNotesRuntimeHarness();
       const server = serve((url) =>
@@ -5849,14 +5849,13 @@ describe('free ad times for every download: the notes store (phase B)', () => {
         });
         if (askFirst) await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
         await state(h).onEpisodeDownloaded(input);
-        // A paid capture starts with the note lookup, then the queue.
         return server.seen.some((r) => r.url.endsWith('/notes/lookup') || r.url.endsWith('/notes/queue'));
       } finally {
         server.restore();
         h.cleanup();
       }
     };
-    assert.equal(await run(false), true);
+    assert.equal(await run(false), false);
     assert.equal(await run(true), false);
   });
 
@@ -5907,9 +5906,9 @@ describe('free ad times for every download: the notes store (phase B)', () => {
         wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 5_000_000, balanceUsd: 5 },
         preferences: { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true },
       });
-      // No job runs behind it: a download's paid Notes go ahead, and the lookup is no miss.
+      // Downloads never start paid Notes (ADR-056), and a partial with no running job is no miss.
       await state(h).onEpisodeDownloaded(input);
-      assert.equal(server.seen.some((r) => r.url.endsWith('/notes/lookup')), true);
+      assert.equal(server.seen.some((r) => r.url.endsWith('/notes/lookup') || r.url.endsWith('/notes/queue')), false);
       const lookups = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/lookup')).length;
       const before = lookups();
       await state(h).ensureAdTimestampsForEpisode(input);
@@ -7585,6 +7584,7 @@ describe('Caching fixes Round 1 — A1: download-time ad lookup hit & transient 
       input: Record<string, unknown>,
       options?: { skipAdLookup?: boolean }
     ) => Promise<{ audioHash?: string; adSegments: NoteAdSegment[]; queued: boolean }>;
+    onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
     askForAdTimes: (input: Record<string, unknown>) => Promise<void>;
     pauseAdTimesPolling: () => void;
     pauseJobPolling: () => void;
@@ -7711,7 +7711,7 @@ describe('Caching fixes Round 1 — A1: download-time ad lookup hit & transient 
     }
   });
 
-  it('keeps Step 2 on clean miss, Smart Skip off, and private feeds', async () => {
+  it('never starts a paid Notes job on download (clean miss, Smart Skip off, or private feed), while onEpisodeListened still auto-captures (ADR-056, amends ADR-012)', async () => {
     for (const scenario of ['clean_miss', 'smart_skip_off', 'private_feed'] as const) {
       const h = createNotesRuntimeHarness();
       const origFetch = globalThis.fetch;
@@ -7746,8 +7746,26 @@ describe('Caching fixes Round 1 — A1: download-time ad lookup hit & transient 
             ? sampleDownloadInput(scenario, { feedUrl: 'https://members.example.com/feed.xml?token=secret' })
             : sampleDownloadInput(scenario, { skipAdLookup: scenario === 'smart_skip_off' });
         const res = await store.onEpisodeDownloaded(ep);
-        assert.equal(res.queued, true, scenario);
-        assert.equal(urls.some((u) => u.endsWith('/api/notes/queue')), true, scenario);
+        assert.equal(res.queued, false, `${scenario}: download must never start paid Notes`);
+        assert.equal(urls.some(isPaidNotesUrl), false, `${scenario}: no /notes/lookup or /notes/queue on download`);
+        if (scenario === 'clean_miss') {
+          assert.equal(
+            urls.filter((u) => u.endsWith('/ad-timestamps/lookup')).length,
+            1,
+            'free ad-timestamps lookup still runs on public Smart-Skip downloads'
+          );
+        } else {
+          assert.equal(
+            urls.filter((u) => u.endsWith('/ad-timestamps/lookup')).length,
+            0,
+            `${scenario}: no public ad-timestamps lookup when Smart Skip is off or feed is private`
+          );
+        }
+
+        // Listening still triggers Automatic Notes capture via onEpisodeListened.
+        const listened = await store.onEpisodeListened(ep);
+        assert.equal(listened?.status, 'queued', `${scenario}: onEpisodeListened still auto-queues`);
+        assert.equal(urls.some((u) => u.endsWith('/api/notes/queue')), true, `${scenario}: /queue runs on listen`);
       } finally {
         store.pauseJobPolling();
         globalThis.fetch = origFetch;
