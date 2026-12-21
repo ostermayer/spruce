@@ -12,13 +12,20 @@ import {
   FOUND_ALIGN_TTL_MS,
   isCacheableAlignment,
   isFreshAlignEntry,
+  isShowMissCooldownActive,
   NEGATIVE_ALIGN_TTL_MS,
   pruneVideoAlignCache,
+  pruneVideoShowMisses,
+  VIDEO_SHOW_MISS_COOLDOWN_MS,
+  VIDEO_SHOW_MISS_THRESHOLD,
   VideoAlignCacheMap,
   VideoAlignEligibilityInput,
   VideoAlignmentResult,
   VideoAlignRequest,
   videoAlignCacheKey,
+  videoShowMissKey,
+  VideoShowMissEntry,
+  VideoShowMissMap,
 } from './videoAlignClient';
 import {
   EpisodeVideoSource,
@@ -158,13 +165,14 @@ export function planEpisodeWatchVideo(input: {
 export function shouldAskInBackground(
   input: { plan: WatchVideoPlan; request: VideoAlignRequest | null; playingVideo: boolean },
   lookup: Pick<VideoLookup, 'hasFreshMiss' | 'knownVideoId' | 'askedRecently'> &
-    Partial<Pick<VideoLookup, 'isAsking'>>
+    Partial<Pick<VideoLookup, 'isAsking' | 'isShowBackgroundCooledDown'>>
 ): boolean {
   const { plan, request, playingVideo } = input;
   if (plan.kind !== 'none' || !request || playingVideo) return false;
   const key = request.episodeKey;
   // Rejoin an already in-flight lookup for this episode so the player receives its answer.
   if (lookup.isAsking?.(key)) return true;
+  if (lookup.isShowBackgroundCooledDown?.(request.feedUrl)) return false;
   return !lookup.hasFreshMiss(key) && !lookup.knownVideoId(key) && !lookup.askedRecently(key);
 }
 
@@ -215,6 +223,7 @@ export async function requestBackgroundVideoLookup(
   if (
     lookup.isLoaded() &&
     (lookup.isAsking(beforeKey) ||
+      lookup.isShowBackgroundCooledDown(before.request.feedUrl) ||
       lookup.hasFreshMiss(beforeKey) ||
       lookup.knownVideoId(beforeKey) !== null ||
       lookup.askedRecently(beforeKey) ||
@@ -231,6 +240,7 @@ export async function requestBackgroundVideoLookup(
   const key = request.episodeKey;
   if (
     lookup.isAsking(key) ||
+    lookup.isShowBackgroundCooledDown(request.feedUrl) ||
     lookup.hasFreshMiss(key) ||
     lookup.knownVideoId(key) !== null ||
     lookup.askedRecently(key) ||
@@ -281,6 +291,8 @@ export function chapterOffsetsFor(
 export interface VideoLookupDeps {
   loadCache: () => Promise<VideoAlignCacheMap>;
   saveCache: (cache: VideoAlignCacheMap) => Promise<void>;
+  loadShowMisses?: () => Promise<VideoShowMissMap>;
+  saveShowMisses?: (misses: VideoShowMissMap) => Promise<void>;
   fetchAlignment: (request: VideoAlignRequest) => Promise<VideoAlignmentResult>;
   now: () => number;
 }
@@ -308,11 +320,17 @@ function answerFrom(result: CachedVideoAlignmentEntry | VideoAlignmentResult, re
   };
 }
 
-function entryFrom(result: VideoAlignmentResult, cachedAt: number): CachedVideoAlignmentEntry {
+function entryFrom(
+  result: VideoAlignmentResult,
+  cachedAt: number,
+  discoveredOnly = false
+): CachedVideoAlignmentEntry {
+  const isDiscoveredOnly = Boolean(discoveredOnly && !result.available && !result.shared && result.videoId);
   return {
     available: result.available,
     ...(result.videoId ? { videoId: result.videoId } : {}),
     ...(result.shared ? { shared: true } : {}),
+    ...(isDiscoveredOnly ? { discoveredOnly: true } : {}),
     offsets: result.offsets,
     youtubeChapters: result.youtubeChapters,
     cachedAt,
@@ -320,24 +338,29 @@ function entryFrom(result: VideoAlignmentResult, cachedAt: number): CachedVideoA
 }
 
 /**
- * Whether an answer is kept as the episode's: never a pending or failed one, and never one a
- * background question got that names a video unaligned, since a tap may still buy its alignment.
+ * Whether an answer is kept on disk: never a pending or failed one; background hits that name
+ * an unaligned video are persisted with `discoveredOnly: true` so restarts keep the Video tab
+ * while an explicit tap still asks the server to align.
  */
-function isKeptAnswer(request: VideoAlignRequest, result: VideoAlignmentResult): boolean {
-  if (!isCacheableAlignment(result)) return false;
-  return !(request.discoverOnly && result.videoId && !result.available);
+function isKeptAnswer(result: VideoAlignmentResult): boolean {
+  return isCacheableAlignment(result);
 }
 
 /**
- * The server lookup behind the device cache. An alignment is kept; a miss is kept for a day;
- * a pending or failed answer is never kept, so the next tap asks again. A video an answer named
- * that is not kept (pending, or found in the background) stays known in memory for a day, and
- * a background question left unanswered waits `BACKGROUND_RETRY_MS` before it is asked again.
+ * The server lookup behind the device cache. Alignments and background-discovered videos are kept
+ * on disk; definite misses are kept for a day; pending or failed answers are never kept, so the
+ * next tap asks again. A pending answer that still names a video stays known in memory for a day,
+ * and a background question left unanswered waits `BACKGROUND_RETRY_MS` before it is asked again.
+ * After `VIDEO_SHOW_MISS_THRESHOLD` consecutive definite `discoverOnly` misses for distinct
+ * episodes of a show, background checks pause for `VIDEO_SHOW_MISS_COOLDOWN_MS` (explicit taps
+ * and local video links always check).
  */
 export function createVideoLookup(deps: VideoLookupDeps) {
   let cache: VideoAlignCacheMap | null = null;
+  let showMisses: VideoShowMissMap | null = null;
   /** True only after `loadCache()` succeeded; until then `remember()` never saves over disk (Carbon F3, Astra F10). */
   let loadedFromDisk = false;
+  let showMissesLoadedFromDisk = !deps.loadShowMisses;
   let loading: Promise<VideoAlignCacheMap> | null = null;
   let version = 0;
   let nextAskSeq = 0;
@@ -346,6 +369,7 @@ export function createVideoLookup(deps: VideoLookupDeps) {
   const unanswered = new Map<string, number>();
   /** Per-episode play-time retry cooldown (same `BACKGROUND_RETRY_MS`, separate from open-time `unanswered`). */
   const playTimeUnanswered = new Map<string, number>();
+  const clearedShowMissKeys = new Set<string>();
   const latestSeqByKey = new Map<string, number>();
   const latestExplicitSeqByKey = new Map<string, number>();
   const explicitInFlightByKey = new Map<string, number>();
@@ -367,7 +391,7 @@ export function createVideoLookup(deps: VideoLookupDeps) {
   }
 
   function isLoaded(): boolean {
-    return loadedFromDisk;
+    return loadedFromDisk && showMissesLoadedFromDisk;
   }
 
   /**
@@ -383,7 +407,7 @@ export function createVideoLookup(deps: VideoLookupDeps) {
         named.set(episodeKey, {
           videoId: entry.videoId,
           at: entry.cachedAt,
-          ttlMs: entry.available ? FOUND_ALIGN_TTL_MS : NEGATIVE_ALIGN_TTL_MS,
+          ttlMs: entry.available || entry.discoveredOnly ? FOUND_ALIGN_TTL_MS : NEGATIVE_ALIGN_TTL_MS,
         });
       }
     }
@@ -409,37 +433,154 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     return merged;
   }
 
+  function mergeRecoveredShowMisses(
+    disk: VideoShowMissMap,
+    inMemory: VideoShowMissMap,
+    cleared: ReadonlySet<string>,
+    now: number
+  ): VideoShowMissMap {
+    const merged: VideoShowMissMap = { ...pruneVideoShowMisses(disk, now) };
+    for (const showKey of cleared) {
+      delete merged[showKey];
+    }
+    for (const [showKey, memEntry] of Object.entries(pruneVideoShowMisses(inMemory, now))) {
+      const diskEntry = merged[showKey];
+      if (!diskEntry) {
+        merged[showKey] = memEntry;
+        continue;
+      }
+      if (isShowMissCooldownActive(memEntry, now) || isShowMissCooldownActive(diskEntry, now)) {
+        merged[showKey] =
+          memEntry.cooledUntilMs >= diskEntry.cooledUntilMs ? memEntry : diskEntry;
+        continue;
+      }
+      const combinedKeys = [...diskEntry.missEpisodeKeys];
+      for (const epKey of memEntry.missEpisodeKeys) {
+        if (!combinedKeys.includes(epKey)) combinedKeys.push(epKey);
+      }
+      const trimmedKeys = combinedKeys.slice(-VIDEO_SHOW_MISS_THRESHOLD);
+      const updatedAt = Math.max(diskEntry.updatedAt, memEntry.updatedAt);
+      merged[showKey] = {
+        missEpisodeKeys: trimmedKeys,
+        cooledUntilMs:
+          trimmedKeys.length >= VIDEO_SHOW_MISS_THRESHOLD ? updatedAt + VIDEO_SHOW_MISS_COOLDOWN_MS : 0,
+        updatedAt,
+      };
+    }
+    return merged;
+  }
+
   async function load(): Promise<VideoAlignCacheMap> {
-    if (loadedFromDisk && cache) return cache;
+    if (loadedFromDisk && showMissesLoadedFromDisk && cache) return cache;
     if (!loading) {
-      loading = deps
-        .loadCache()
-        .then((loaded) => {
+      loading = (async (): Promise<VideoAlignCacheMap> => {
+        const cachePromise =
+          loadedFromDisk && cache
+            ? Promise.resolve({ ok: true as const, value: cache })
+            : deps
+                .loadCache()
+                .then((value) => ({ ok: true as const, value }))
+                .catch(() => ({ ok: false as const }));
+        const missPromise =
+          showMissesLoadedFromDisk || !deps.loadShowMisses
+            ? Promise.resolve({ ok: true as const, value: showMisses ?? {} })
+            : deps
+                .loadShowMisses()
+                .then((value) => ({ ok: true as const, value }))
+                .catch(() => ({ ok: false as const }));
+        const [cacheRes, missRes] = await Promise.all([cachePromise, missPromise]);
+        let didNotify = false;
+        if (cacheRes.ok && !loadedFromDisk) {
           const hadUnsaved = cache !== null;
-          const merged = cache ? mergeRecoveredCache(loaded, cache, deps.now()) : loaded;
-          const pruned = cache ? pruneVideoAlignCache(merged) : loaded;
+          const merged = cache ? mergeRecoveredCache(cacheRes.value, cache, deps.now()) : cacheRes.value;
+          const pruned = cache ? pruneVideoAlignCache(merged) : cacheRes.value;
           if (cache) retainEvictedVideos(merged, pruned);
           cache = pruned;
           loadedFromDisk = true;
           // Persist answers learned in memory while disk was unavailable (Carbon F2).
           if (hadUnsaved) deps.saveCache(pruned).catch(() => {});
-          notify();
-          return pruned;
-        })
-        .catch((): VideoAlignCacheMap => cache ?? {})
-        .finally(() => {
-          loading = null;
-        });
+          didNotify = true;
+        }
+        if (missRes.ok && !showMissesLoadedFromDisk) {
+          const hadUnsavedMisses = showMisses !== null || clearedShowMissKeys.size > 0;
+          const mergedMisses = mergeRecoveredShowMisses(
+            missRes.value,
+            showMisses ?? {},
+            clearedShowMissKeys,
+            deps.now()
+          );
+          const prunedMisses = pruneVideoShowMisses(mergedMisses, deps.now());
+          showMisses = prunedMisses;
+          clearedShowMissKeys.clear();
+          showMissesLoadedFromDisk = true;
+          if (hadUnsavedMisses) deps.saveShowMisses?.(prunedMisses).catch(() => {});
+          didNotify = true;
+        }
+        if (didNotify) notify();
+        return cache ?? {};
+      })().finally(() => {
+        loading = null;
+      });
     }
     return loading;
   }
 
-  function remember(key: string, result: VideoAlignmentResult, current: VideoAlignCacheMap): void {
-    const merged = { ...(cache ?? current), [key]: entryFrom(result, deps.now()) };
+  function remember(
+    key: string,
+    result: VideoAlignmentResult,
+    current: VideoAlignCacheMap,
+    discoveredOnly = false
+  ): void {
+    const merged = { ...(cache ?? current), [key]: entryFrom(result, deps.now(), discoveredOnly) };
     const pruned = pruneVideoAlignCache(merged);
     retainEvictedVideos(merged, pruned);
     cache = pruned;
     if (loadedFromDisk) deps.saveCache(cache).catch(() => {});
+  }
+
+  function isShowBackgroundCooledDown(feedUrl: string): boolean {
+    const showKey = videoShowMissKey(feedUrl);
+    if (!showKey) return false;
+    return isShowMissCooldownActive(showMisses?.[showKey], deps.now());
+  }
+
+  function recordShowDiscoverMiss(feedUrl: string, episodeKey: string, now: number): void {
+    const showKey = videoShowMissKey(feedUrl);
+    if (!showKey) return;
+    const currentMisses = showMisses ?? {};
+    const prev = currentMisses[showKey];
+    let nextEntry: VideoShowMissEntry;
+    if (
+      !prev ||
+      prev.updatedAt > now ||
+      (prev.cooledUntilMs > 0 && now >= prev.cooledUntilMs) ||
+      (prev.cooledUntilMs === 0 && now - prev.updatedAt >= VIDEO_SHOW_MISS_COOLDOWN_MS)
+    ) {
+      nextEntry = { missEpisodeKeys: [episodeKey], cooledUntilMs: 0, updatedAt: now };
+    } else if (isShowMissCooldownActive(prev, now)) {
+      return;
+    } else {
+      const missEpisodeKeys = prev.missEpisodeKeys.includes(episodeKey)
+        ? prev.missEpisodeKeys
+        : [...prev.missEpisodeKeys, episodeKey].slice(-VIDEO_SHOW_MISS_THRESHOLD);
+      const cooledUntilMs =
+        missEpisodeKeys.length >= VIDEO_SHOW_MISS_THRESHOLD ? now + VIDEO_SHOW_MISS_COOLDOWN_MS : 0;
+      nextEntry = { missEpisodeKeys, cooledUntilMs, updatedAt: now };
+    }
+    showMisses = pruneVideoShowMisses({ ...currentMisses, [showKey]: nextEntry }, now);
+    if (showMissesLoadedFromDisk) deps.saveShowMisses?.(showMisses).catch(() => {});
+  }
+
+  function clearShowDiscoverMiss(feedUrl: string): void {
+    const showKey = videoShowMissKey(feedUrl);
+    if (!showKey) return;
+    if (!showMissesLoadedFromDisk) clearedShowMissKeys.add(showKey);
+    if (showMisses && showKey in showMisses) {
+      const next = { ...showMisses };
+      delete next[showKey];
+      showMisses = next;
+      if (showMissesLoadedFromDisk) deps.saveShowMisses?.(showMisses).catch(() => {});
+    }
   }
 
   /** Background questions in flight, by episode: a second one waits for the first (review F21). */
@@ -454,6 +595,15 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     }
   >();
 
+  /** Explicit Watch Video tap requests in flight, keyed by `(episodeKey, videoId)` (A7). */
+  const explicitAsking = new Map<
+    string,
+    {
+      promise: Promise<VideoLookupAnswer>;
+      beforeFetchers: (((() => boolean) | undefined))[];
+    }
+  >();
+
   function isAsking(episodeKey: string): boolean {
     return asking.has(episodeKey);
   }
@@ -464,7 +614,25 @@ export function createVideoLookup(deps: VideoLookupDeps) {
   ): Promise<VideoLookupAnswer> {
     const reserveRetry = options?.reserveRetry ?? true;
     const beforeFetch = options?.beforeFetch;
-    if (!request.discoverOnly) return ask(request, () => false, beforeFetch);
+    if (!request.discoverOnly) {
+      const key = videoAlignCacheKey(request.episodeKey, request.videoId);
+      const inFlight = explicitAsking.get(key);
+      if (inFlight) {
+        inFlight.beforeFetchers.push(beforeFetch);
+        return inFlight.promise;
+      }
+      const entry = {
+        promise: null as unknown as Promise<VideoLookupAnswer>,
+        beforeFetchers: [beforeFetch] as (((() => boolean) | undefined))[],
+      };
+      entry.promise = ask(
+        request,
+        () => false,
+        () => entry.beforeFetchers.some((check) => !check || check())
+      ).finally(() => explicitAsking.delete(key));
+      explicitAsking.set(key, entry);
+      return entry.promise;
+    }
     const inFlight = asking.get(request.episodeKey);
     if (inFlight) {
       inFlight.beforeFetchers.push(beforeFetch);
@@ -510,7 +678,14 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     const current = await load();
     const key = videoAlignCacheKey(request.episodeKey, request.videoId);
     const hit = current[key];
-    if (hit && isFreshAlignEntry(hit, deps.now())) return answerFrom(hit, false);
+    if (hit && isFreshAlignEntry(hit, deps.now()) && !(hit.discoveredOnly && !request.discoverOnly)) {
+      return answerFrom(hit, false);
+    }
+    // Skip background discovery while the show is in 14-day miss cooldown; explicit taps and local links always check.
+    if (request.discoverOnly && !request.videoId && isShowBackgroundCooledDown(request.feedUrl)) {
+      onAbortedBeforeFetch?.();
+      return { offsets: [], youtubeChapters: [], retryLater: false };
+    }
     // Final live foreground & eligibility check immediately before hitting the server (Astra F1, Neon F1).
     if (beforeFetch && !beforeFetch()) {
       onAbortedBeforeFetch?.();
@@ -542,10 +717,11 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     const protectExistingAligned = Boolean(
       request.discoverOnly && existing?.available && isFreshAlignEntry(existing, deps.now())
     );
-    const kept = !superseded && !protectExistingAligned && isKeptAnswer(request, result);
+    const kept = !superseded && !protectExistingAligned && isKeptAnswer(result);
+    const discoveredOnly = Boolean(request.discoverOnly && !result.available && !result.shared && result.videoId);
     let changed = false;
     if (kept) {
-      remember(key, result, cache ?? current);
+      remember(key, result, cache ?? current, discoveredOnly);
       if (!request.videoId && (!result.videoId || result.shared)) {
         named.delete(request.episodeKey);
       }
@@ -559,6 +735,13 @@ export function createVideoLookup(deps: VideoLookupDeps) {
         ttlMs: NEGATIVE_ALIGN_TTL_MS,
       });
       changed = true;
+    }
+    if (!superseded && !protectExistingAligned) {
+      if (result.videoId || result.available) {
+        clearShowDiscoverMiss(request.feedUrl);
+      } else if (request.discoverOnly && !request.videoId && isCacheableAlignment(result)) {
+        recordShowDiscoverMiss(request.feedUrl, request.episodeKey, deps.now());
+      }
     }
     if (request.discoverOnly && !isCacheableAlignment(result)) {
       if (shouldReserveRetry()) {
@@ -614,6 +797,7 @@ export function createVideoLookup(deps: VideoLookupDeps) {
     load,
     isLoaded,
     isAsking,
+    isShowBackgroundCooledDown,
     subscribe,
     getVersion,
     lookup,

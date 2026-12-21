@@ -11,7 +11,12 @@ import { FeedAuthSettings } from '../discovery/feedPrivacy';
 import { isRestoredCopy } from '../notes/archiveIdentity';
 import { isArchivePlaybackEpisode } from '../notes/archivePlayback';
 import { isDerivedGuid } from '../notes/adTimesAsk';
-import { computeEpisodeKey, getNotesApiUrl, isPrivateEpisodeForNotes } from '../notes/notesModel';
+import {
+  computeEpisodeKey,
+  feedSubscriptionIdentity,
+  getNotesApiUrl,
+  isPrivateEpisodeForNotes,
+} from '../notes/notesModel';
 import { isFeedEpisodeGuid } from '../parser/episodeGuid';
 import { decodeHtmlEntities } from '../utils/formatters';
 import { identifierCarriesToken, isPublicWebMediaUrl } from '../utils/mediaAccess';
@@ -26,17 +31,24 @@ import {
 } from './videoTimeMap';
 
 export const VIDEO_ALIGN_TIMEOUT_MS = 3_500;
-export const MAX_CACHED_ALIGN_ENTRIES = 200;
+export const MAX_CACHED_ALIGN_ENTRIES = 1_000;
 /**
  * How long the device keeps a miss (no video found, or no alignment yet) before asking
  * again: the server may find the video, or align it once a transcript exists, later.
  */
 export const NEGATIVE_ALIGN_TTL_MS = 24 * 60 * 60 * 1000;
 /**
- * How long the device keeps an answer that found and aligned a video. A match can be wrong (a
- * feed fixed later, a better match on the server), so after this the next tap asks again.
+ * How long the device keeps an answer that found a video (aligned or background-discovered).
+ * A match can be wrong (a feed fixed later, a better match on the server), so after this the
+ * next check asks again.
  */
-export const FOUND_ALIGN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const FOUND_ALIGN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+/** Consecutive definite background misses for distinct episodes of a show before cooling down. */
+export const VIDEO_SHOW_MISS_THRESHOLD = 3;
+/** How long background checks pause for a show after `VIDEO_SHOW_MISS_THRESHOLD` consecutive misses. */
+export const VIDEO_SHOW_MISS_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
+/** Cap on stored per-show miss cooldown records in SQLite. */
+export const MAX_CACHED_SHOW_MISS_ENTRIES = 500;
 const MAX_SERVER_ITEMS = 80;
 const MAX_CHAPTER_TITLE_CHARS = 160;
 const EPISODE_KEY_RE = /^[a-f0-9]{64}$/;
@@ -73,6 +85,12 @@ export interface CachedVideoAlignmentEntry {
   available: boolean;
   videoId?: string;
   shared?: boolean;
+  /**
+   * Saved from a background `discoverOnly` hit that named an unaligned video: keeps the
+   * Video tab available across restarts without re-querying background, while an explicit
+   * Watch Video tap still asks the server to align.
+   */
+  discoveredOnly?: boolean;
   offsets: VideoChapterOffset[];
   youtubeChapters: YoutubeChapterLike[];
   cachedAt: number;
@@ -80,6 +98,16 @@ export interface CachedVideoAlignmentEntry {
 
 export type VideoAlignCacheMap = Record<string, CachedVideoAlignmentEntry>;
 export type ShowVideoOffsetsMap = Record<string, number>;
+
+export interface VideoShowMissEntry {
+  /** Distinct episode keys that got consecutive definite `discoverOnly` misses. */
+  missEpisodeKeys: string[];
+  /** Cooldown expiry timestamp (ms) once `VIDEO_SHOW_MISS_THRESHOLD` is reached; 0 otherwise. */
+  cooledUntilMs: number;
+  updatedAt: number;
+}
+
+export type VideoShowMissMap = Record<string, VideoShowMissEntry>;
 
 export interface VideoAlignEligibilityInput {
   episode?:
@@ -260,12 +288,14 @@ export function isCacheableAlignment(result: VideoAlignmentResult): boolean {
 }
 
 /**
- * An alignment is kept for `FOUND_ALIGN_TTL_MS`, a miss (or a video not aligned yet) for
- * `NEGATIVE_ALIGN_TTL_MS`; never an entry from the future, nor one stored with no time.
+ * A found video (aligned or background-discovered) is kept for `FOUND_ALIGN_TTL_MS`, a miss
+ * (or an explicit unaligned attempt) for `NEGATIVE_ALIGN_TTL_MS`; never an entry from the
+ * future, nor one stored with no time.
  */
 export function isFreshAlignEntry(entry: CachedVideoAlignmentEntry, now: number): boolean {
   const age = now - entry.cachedAt;
-  return age >= 0 && age < (entry.available ? FOUND_ALIGN_TTL_MS : NEGATIVE_ALIGN_TTL_MS);
+  const ttlMs = entry.available || entry.discoveredOnly ? FOUND_ALIGN_TTL_MS : NEGATIVE_ALIGN_TTL_MS;
+  return age >= 0 && age < ttlMs;
 }
 
 export function parseStoredShowVideoOffsets(raw: unknown): ShowVideoOffsetsMap {
@@ -283,10 +313,14 @@ export function parseStoredShowVideoOffsets(raw: unknown): ShowVideoOffsetsMap {
 function parseStoredEntry(obj: Record<string, unknown>): CachedVideoAlignmentEntry {
   const offsets = sanitizeServerOffsets(obj.offsets);
   const videoId = validVideoIdOrUndefined(obj.videoId);
+  const available = obj.available === true && offsets.length >= 2;
+  const shared = obj.shared === true;
+  const discoveredOnly = !available && !shared && Boolean(videoId) && obj.discoveredOnly === true;
   return {
-    available: obj.available === true && offsets.length >= 2,
+    available,
     ...(videoId ? { videoId } : {}),
-    ...(obj.shared === true ? { shared: true } : {}),
+    ...(shared ? { shared: true } : {}),
+    ...(discoveredOnly ? { discoveredOnly: true } : {}),
     offsets,
     youtubeChapters: sanitizeYoutubeChapters(obj.youtubeChapters),
     cachedAt: typeof obj.cachedAt === 'number' && Number.isFinite(obj.cachedAt) ? obj.cachedAt : 0,
@@ -309,4 +343,79 @@ export function pruneVideoAlignCache(cache: VideoAlignCacheMap): VideoAlignCache
   if (entries.length <= MAX_CACHED_ALIGN_ENTRIES) return cache;
   entries.sort((a, b) => b[1].cachedAt - a[1].cachedAt);
   return Object.fromEntries(entries.slice(0, MAX_CACHED_ALIGN_ENTRIES));
+}
+
+/** Canonical per-show key for Watch Video background miss cooldowns (never sent on the wire). */
+export function videoShowMissKey(feedUrl: string): string {
+  return feedSubscriptionIdentity(feedUrl);
+}
+
+export function isShowMissCooldownActive(entry: VideoShowMissEntry | undefined, now: number): boolean {
+  if (!entry || entry.cooledUntilMs <= 0) return false;
+  return (
+    now >= entry.updatedAt &&
+    now < entry.cooledUntilMs &&
+    entry.cooledUntilMs - entry.updatedAt <= VIDEO_SHOW_MISS_COOLDOWN_MS
+  );
+}
+
+function parseStoredShowMissEntry(raw: unknown): VideoShowMissEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
+      ? obj.updatedAt
+      : 0;
+  const rawCooled =
+    typeof obj.cooledUntilMs === 'number' && Number.isFinite(obj.cooledUntilMs) && obj.cooledUntilMs > 0
+      ? obj.cooledUntilMs
+      : 0;
+  const cooledUntilMs =
+    rawCooled > updatedAt && rawCooled - updatedAt <= VIDEO_SHOW_MISS_COOLDOWN_MS ? rawCooled : 0;
+  const missEpisodeKeys: string[] = [];
+  if (Array.isArray(obj.missEpisodeKeys)) {
+    for (const item of obj.missEpisodeKeys) {
+      if (typeof item === 'string' && EPISODE_KEY_RE.test(item) && !missEpisodeKeys.includes(item)) {
+        missEpisodeKeys.push(item);
+        if (missEpisodeKeys.length >= VIDEO_SHOW_MISS_THRESHOLD) break;
+      }
+    }
+  }
+  if (missEpisodeKeys.length === 0 && cooledUntilMs === 0) return null;
+  return { missEpisodeKeys, cooledUntilMs, updatedAt };
+}
+
+function boundVideoShowMisses(misses: VideoShowMissMap): VideoShowMissMap {
+  const entries = Object.entries(misses);
+  if (entries.length <= MAX_CACHED_SHOW_MISS_ENTRIES) return misses;
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  return Object.fromEntries(entries.slice(0, MAX_CACHED_SHOW_MISS_ENTRIES));
+}
+
+export function parseStoredVideoShowMisses(raw: unknown): VideoShowMissMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: VideoShowMissMap = {};
+  for (const [showKey, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!showKey) continue;
+    const parsed = parseStoredShowMissEntry(val);
+    if (parsed) out[showKey] = parsed;
+  }
+  return boundVideoShowMisses(out);
+}
+
+/** Drops expired/stale show-miss entries and keeps the newest `MAX_CACHED_SHOW_MISS_ENTRIES`. */
+export function pruneVideoShowMisses(misses: VideoShowMissMap, now: number): VideoShowMissMap {
+  const kept: VideoShowMissMap = {};
+  for (const [showKey, entry] of Object.entries(misses)) {
+    if (entry.updatedAt > now) continue;
+    if (entry.cooledUntilMs > 0) {
+      if (now >= entry.cooledUntilMs || entry.cooledUntilMs - entry.updatedAt > VIDEO_SHOW_MISS_COOLDOWN_MS) {
+        continue;
+      }
+    } else if (now - entry.updatedAt >= VIDEO_SHOW_MISS_COOLDOWN_MS) {
+      continue;
+    }
+    kept[showKey] = entry;
+  }
+  return boundVideoShowMisses(kept);
 }

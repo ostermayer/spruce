@@ -16,9 +16,11 @@ import {
   MAX_CACHED_ALIGN_ENTRIES,
   NEGATIVE_ALIGN_TTL_MS,
   parseStoredVideoAlignCache,
+  VIDEO_SHOW_MISS_COOLDOWN_MS,
   VideoAlignCacheMap,
   VideoAlignmentResult,
   VideoAlignRequest,
+  VideoShowMissMap,
 } from '../playback/videoAlignClient';
 import {
   BACKGROUND_RETRY_MS,
@@ -499,15 +501,18 @@ describe('Watch Video: review of fix/video-notes, app side (2026-12-16)', () => 
     assert.deepEqual(seen, [{ ...request, discoverOnly: true }, request]);
   });
 
-  it('DeepSeek F3: a background answer that names a video unaligned is not kept, so a tap still asks to align', async () => {
+  it('DeepSeek F3 / A7: a background answer that names a video unaligned persists as discoveredOnly, and a tap still asks to align', async () => {
     const { state, lookup } = lookupWith([{ ...none, videoId: YT_ID }, { available: true, videoId: YT_ID, offsets, youtubeChapters: [] }]);
     const request = allowedRequest();
     await lookup.lookup({ ...request, discoverOnly: true });
     assert.equal(lookup.knownVideoId(request.episodeKey), YT_ID, 'a known video');
-    assert.deepEqual(state.saved, {}, 'not kept as the episode\'s answer');
+    assert.equal(state.saved[`${request.episodeKey}:auto`]?.videoId, YT_ID, 'persisted across restarts');
+    assert.equal(state.saved[`${request.episodeKey}:auto`]?.discoveredOnly, true, 'marked discoveredOnly');
     const tap = await lookup.lookup(request);
-    assert.equal(state.fetches, 2, 'the tap asks the server, which may align');
+    assert.equal(state.fetches, 2, 'the tap still asks the server to align');
     assert.equal(tap.offsets.length, 2);
+    assert.equal(state.saved[`${request.episodeKey}:auto`]?.available, true);
+    assert.equal(state.saved[`${request.episodeKey}:auto`]?.discoveredOnly, undefined);
   });
 
   it('DeepSeek F3: a background miss and a background alignment are kept as any answer', async () => {
@@ -1433,5 +1438,321 @@ describe('Watch Video v2: review round 2 fixes', () => {
     await Promise.all([p1, p2]);
     assert.equal(fetches, 1, 'no fetch when every joined caller declines');
     assert.equal(lookup.askedRecently(req2.episodeKey), false, 'aborted joined call rolls back retry reservation');
+  });
+});
+
+describe('Watch Video A7: explicit-tap dedupe, persisted discoverOnly hits, 90d/1000 cache, and 14d show miss cooldown', () => {
+  const baseNow = Date.UTC(2026, 11, 20);
+  const offsets = [
+    { audioStartSec: 340, videoStartSec: 300 },
+    { audioStartSec: 1245, videoStartSec: 1200 },
+  ];
+  const makeRequest = (guid: string, feedUrl = publicPod.feedUrl, videoId?: string): VideoAlignRequest => ({
+    episodeKey: computeEpisodeKey({ feedUrl, guid }),
+    feedUrl,
+    guid,
+    ...(videoId ? { videoId } : {}),
+  });
+
+  it('shares an explicit tap\'s in-flight request per (episodeKey, videoId) and keeps dispatch alive when tap 2 supersedes tap 1\'s beforeFetch', async () => {
+    let fetches = 0;
+    let releaseLoad: (cache: VideoAlignCacheMap) => void = () => {};
+    let releaseFetch: (value: VideoAlignmentResult) => void = () => {};
+    const lookup = createVideoLookup({
+      loadCache: () =>
+        new Promise<VideoAlignCacheMap>((resolve) => {
+          releaseLoad = resolve;
+        }),
+      saveCache: async () => {},
+      fetchAlignment: () => {
+        fetches += 1;
+        return new Promise<VideoAlignmentResult>((resolve) => {
+          releaseFetch = resolve;
+        });
+      },
+      now: () => baseNow,
+    });
+    const req = makeRequest('ep-double-tap', publicPod.feedUrl, YT_ID);
+
+    // Double-tap while cache load is pending: tap 2 invalidates tap 1's claim beforeFetch.
+    let tap1Holds = true;
+    const tap1 = lookup.lookup(req, { beforeFetch: () => tap1Holds });
+    tap1Holds = false;
+    const tap2 = lookup.lookup(req, { beforeFetch: () => true });
+
+    releaseLoad({});
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fetches, 1, 'overlapping explicit taps share one HTTP request');
+
+    // A third tap while fetch is already in flight joins the same promise.
+    const tap3 = lookup.lookup(req, { beforeFetch: () => true });
+    assert.equal(fetches, 1);
+
+    releaseFetch({ available: true, videoId: YT_ID, offsets, youtubeChapters: [] });
+    const [a1, a2, a3] = await Promise.all([tap1, tap2, tap3]);
+    assert.equal(a1.offsets.length, 2);
+    assert.equal(a2.offsets.length, 2);
+    assert.equal(a3.offsets.length, 2);
+    assert.equal(fetches, 1);
+
+    // Different videoId for the same episode does NOT share the in-flight slot of another videoId.
+    const reqOther = makeRequest('ep-other-vid', publicPod.feedUrl, YT_ID_2);
+    const reqAuto = makeRequest('ep-other-vid', publicPod.feedUrl);
+    let otherFetches = 0;
+    const resolvers: ((v: VideoAlignmentResult) => void)[] = [];
+    const lookup2 = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      fetchAlignment: () => {
+        otherFetches += 1;
+        return new Promise<VideoAlignmentResult>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      now: () => baseNow,
+    });
+    const pOther = lookup2.lookup(reqOther);
+    const pAuto = lookup2.lookup(reqAuto);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(otherFetches, 2, 'distinct (episodeKey, videoId) keys run independently');
+    resolvers.forEach((r) => r({ available: false, offsets: [], youtubeChapters: [] }));
+    await Promise.all([pOther, pAuto]);
+  });
+
+  it('persists discoverOnly hits to SQLite across restarts without re-querying background, while explicit tap upgrades to alignment', async () => {
+    let clock = baseNow;
+    let fetches = 0;
+    let savedCache: VideoAlignCacheMap = {};
+    const answers: VideoAlignmentResult[] = [
+      { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] },
+      { available: true, videoId: YT_ID, offsets, youtubeChapters: [] },
+    ];
+    const makeLookup = () =>
+      createVideoLookup({
+        loadCache: async () => parseStoredVideoAlignCache(JSON.parse(JSON.stringify(savedCache))),
+        saveCache: async (next) => {
+          savedCache = JSON.parse(JSON.stringify(next));
+        },
+        fetchAlignment: async () => answers[Math.min(fetches++, answers.length - 1)],
+        now: () => clock,
+      });
+
+    const req = makeRequest('ep-discover-persist');
+    const firstSession = makeLookup();
+    await firstSession.lookup({ ...req, discoverOnly: true });
+    assert.equal(fetches, 1);
+    assert.equal(savedCache[`${req.episodeKey}:auto`]?.discoveredOnly, true);
+
+    // Relaunch 10 days later: knownVideoId is restored from SQLite with zero server calls.
+    clock += 10 * DAY_MS;
+    const secondSession = makeLookup();
+    await secondSession.load();
+    assert.equal(secondSession.knownVideoId(req.episodeKey), YT_ID);
+    assert.equal(
+      shouldAskInBackground({ plan: { kind: 'none' }, request: { ...req, discoverOnly: true }, playingVideo: false }, secondSession),
+      false
+    );
+    const bgAgain = await secondSession.lookup({ ...req, discoverOnly: true });
+    assert.equal(bgAgain.videoId, YT_ID);
+    assert.equal(fetches, 1, 'background check after restart hits persisted discoveredOnly entry');
+
+    // Explicit Watch Video tap still bypasses discoveredOnly to align and upgrades persisted cache.
+    const explicit = await secondSession.lookup(req);
+    assert.equal(fetches, 2, 'explicit tap upgrades discoveredOnly to full alignment');
+    assert.equal(explicit.offsets.length, 2);
+    assert.equal(savedCache[`${req.episodeKey}:auto`]?.available, true);
+    assert.equal(savedCache[`${req.episodeKey}:auto`]?.discoveredOnly, undefined);
+
+    // 89 days after alignment: still cached (90-day FOUND_ALIGN_TTL_MS).
+    clock += 89 * DAY_MS;
+    const thirdSession = makeLookup();
+    const stillAligned = await thirdSession.lookup(req);
+    assert.equal(stillAligned.offsets.length, 2);
+    assert.equal(fetches, 2, 'found alignment stays cached for 90 days');
+  });
+
+  it('skips a show\'s background checks for 14 days after 3 consecutive discoverOnly misses, while explicit taps and local links always check', async () => {
+    let clock = baseNow;
+    let fetches = 0;
+    let savedCache: VideoAlignCacheMap = {};
+    let savedShowMisses: VideoShowMissMap = {};
+    let nextAnswer: VideoAlignmentResult = { available: false, offsets: [], youtubeChapters: [] };
+    const makeLookup = () =>
+      createVideoLookup({
+        loadCache: async () => JSON.parse(JSON.stringify(savedCache)),
+        saveCache: async (next) => {
+          savedCache = JSON.parse(JSON.stringify(next));
+        },
+        loadShowMisses: async () => JSON.parse(JSON.stringify(savedShowMisses)),
+        saveShowMisses: async (next) => {
+          savedShowMisses = JSON.parse(JSON.stringify(next));
+        },
+        fetchAlignment: async () => {
+          fetches += 1;
+          return nextAnswer;
+        },
+        now: () => clock,
+      });
+
+    const showA = 'https://feeds.example.com/audio-only-show.xml';
+    const showB = 'https://feeds.example.com/other-show.xml';
+    const ep1 = makeRequest('ep-1', showA);
+    const ep2 = makeRequest('ep-2', showA);
+    const ep3 = makeRequest('ep-3', showA);
+    const ep4 = makeRequest('ep-4', showA);
+    const ep5 = makeRequest('ep-5', showA);
+    const epB1 = makeRequest('ep-b1', showB);
+
+    const lookup1 = makeLookup();
+    // Miss #1 on ep1
+    await lookup1.lookup({ ...ep1, discoverOnly: true });
+    assert.equal(fetches, 1);
+    assert.equal(lookup1.isShowBackgroundCooledDown(showA), false);
+
+    // Transient failure / pending on ep2 must NOT advance the show miss count
+    nextAnswer = { available: false, offsets: [], youtubeChapters: [], transientFailure: true };
+    await lookup1.lookup({ ...ep2, discoverOnly: true });
+    nextAnswer = { available: false, offsets: [], youtubeChapters: [], pending: true };
+    await lookup1.lookup({ ...ep2, discoverOnly: true });
+    assert.equal(lookup1.isShowBackgroundCooledDown(showA), false);
+
+    // Repeating ep1 after 24h miss expiry must NOT count as a second distinct episode
+    nextAnswer = { available: false, offsets: [], youtubeChapters: [] };
+    clock += NEGATIVE_ALIGN_TTL_MS + 1;
+    await lookup1.lookup({ ...ep1, discoverOnly: true });
+    assert.equal(lookup1.isShowBackgroundCooledDown(showA), false);
+
+    // Definite misses on ep2 and ep3 complete 3 distinct consecutive misses -> 14-day cooldown
+    await lookup1.lookup({ ...ep2, discoverOnly: true });
+    assert.equal(lookup1.isShowBackgroundCooledDown(showA), false);
+    await lookup1.lookup({ ...ep3, discoverOnly: true });
+    assert.equal(lookup1.isShowBackgroundCooledDown(showA), true);
+    const fetchesAtCooldown = fetches;
+
+    // Cooldown survives app restart!
+    const lookup2 = makeLookup();
+    await lookup2.load();
+    assert.equal(lookup2.isShowBackgroundCooledDown(showA), true);
+    assert.equal(
+      shouldAskInBackground({ plan: { kind: 'none' }, request: { ...ep4, discoverOnly: true }, playingVideo: false }, lookup2),
+      false,
+      'cooled-down show skips player background check'
+    );
+    const startedBg = await requestBackgroundVideoLookup(
+      {
+        readCurrent: () => ({
+          episode: {
+            ...publicEp,
+            id: 'ep-4-id',
+            guid: 'ep-4',
+            mediaType: 'audio',
+            descriptionHtml: 'No links.',
+          },
+          podcast: { ...publicPod, feedUrl: showA },
+          isVideo: false,
+        }),
+        isForeground: () => true,
+      },
+      lookup2
+    );
+    assert.equal(startedBg, false, 'cooled-down show skips play-time background lookup');
+    await lookup2.lookup({ ...ep4, discoverOnly: true });
+    assert.equal(fetches, fetchesAtCooldown, 'direct discoverOnly lookup also respects cooldown');
+
+    // Another show is NOT affected by showA's cooldown.
+    assert.equal(lookup2.isShowBackgroundCooledDown(showB), false);
+    await lookup2.lookup({ ...epB1, discoverOnly: true });
+    assert.equal(fetches, fetchesAtCooldown + 1);
+
+    // Local video link in feed/show notes still produces a local plan and its explicit tap ALWAYS checks!
+    const linkedPlan = planEpisodeWatchVideo({
+      episode: { mediaType: 'audio', description: `Watch https://youtu.be/${YT_ID}` },
+      isVideo: false,
+      canAskServer: true,
+    });
+    assert.equal(linkedPlan.kind, 'youtube');
+    nextAnswer = { available: true, videoId: YT_ID, offsets, youtubeChapters: [] };
+    const explicitLinked = await lookup2.lookup({ ...ep4, videoId: YT_ID });
+    assert.equal(fetches, fetchesAtCooldown + 2, 'explicit tap with local link always checks even during cooldown');
+    assert.equal(explicitLinked.offsets.length, 2);
+    // Finding a video resets the show cooldown immediately!
+    assert.equal(lookup2.isShowBackgroundCooledDown(showA), false);
+
+    // Re-trigger 3 misses, then verify cooldown expires after 14 days AND explicit tap without videoId always checks during cooldown.
+    nextAnswer = { available: false, offsets: [], youtubeChapters: [] };
+    for (const g of ['ep-r1', 'ep-r2', 'ep-r3']) {
+      await lookup2.lookup({ ...makeRequest(g, showA), discoverOnly: true });
+    }
+    assert.equal(lookup2.isShowBackgroundCooledDown(showA), true);
+    const fetchesBeforeExplicit = fetches;
+    await lookup2.lookup(ep5);
+    assert.equal(fetches, fetchesBeforeExplicit + 1, 'explicit tap without videoId always checks during cooldown');
+
+    // 14 days later: cooldown expires and background check is allowed again.
+    clock += VIDEO_SHOW_MISS_COOLDOWN_MS;
+    assert.equal(lookup2.isShowBackgroundCooledDown(showA), false);
+    assert.equal(
+      shouldAskInBackground({ plan: { kind: 'none' }, request: { ...makeRequest('ep-after-14d', showA), discoverOnly: true }, playingVideo: false }, lookup2),
+      true
+    );
+
+    // Non-consecutive streak: 2 misses -> 1 hit -> 1 miss must NOT cool down the show.
+    const showC = 'https://feeds.example.com/mixed-show.xml';
+    nextAnswer = { available: false, offsets: [], youtubeChapters: [] };
+    await lookup2.lookup({ ...makeRequest('c-1', showC), discoverOnly: true });
+    await lookup2.lookup({ ...makeRequest('c-2', showC), discoverOnly: true });
+    nextAnswer = { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+    await lookup2.lookup({ ...makeRequest('c-3', showC), discoverOnly: true });
+    nextAnswer = { available: false, offsets: [], youtubeChapters: [] };
+    await lookup2.lookup({ ...makeRequest('c-4', showC), discoverOnly: true });
+    assert.equal(lookup2.isShowBackgroundCooledDown(showC), false, 'a video hit resets the consecutive miss streak');
+  });
+
+  it('keeps show-miss clear intact across transient loadShowMisses outage recovery', async () => {
+    const show = 'https://feeds.example.com/recover-show.xml';
+    const showKey = 'feeds.example.com/recover-show.xml';
+    let failMissLoad = true;
+    let missSaves = 0;
+    let diskMisses: VideoShowMissMap = {
+      [showKey]: {
+        missEpisodeKeys: [
+          computeEpisodeKey({ feedUrl: show, guid: 'd-1' }),
+          computeEpisodeKey({ feedUrl: show, guid: 'd-2' }),
+        ],
+        cooledUntilMs: 0,
+        updatedAt: baseNow - 1000,
+      },
+    };
+    let nextAnswer: VideoAlignmentResult = { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+    const lookup = createVideoLookup({
+      loadCache: async () => ({}),
+      saveCache: async () => {},
+      loadShowMisses: async () => {
+        if (failMissLoad) throw new Error('SQLite busy');
+        return JSON.parse(JSON.stringify(diskMisses));
+      },
+      saveShowMisses: async (next) => {
+        missSaves += 1;
+        diskMisses = JSON.parse(JSON.stringify(next));
+      },
+      fetchAlignment: async () => nextAnswer,
+      now: () => baseNow,
+    });
+
+    await lookup.load();
+    assert.equal(lookup.isLoaded(), false, 'failed show-miss load keeps isLoaded false');
+    // While disk is unread: ep3 hits (clearing prior streak), then ep4 misses (count = 1).
+    await lookup.lookup({ ...makeRequest('d-3', show), discoverOnly: true });
+    nextAnswer = { available: false, offsets: [], youtubeChapters: [] };
+    await lookup.lookup({ ...makeRequest('d-4', show), discoverOnly: true });
+    assert.equal(missSaves, 0, 'never writes show misses before a clean disk read');
+
+    // Disk recovers: old [d-1, d-2] stays cleared, only [d-4] survives (NOT 3 misses / cooldown).
+    failMissLoad = false;
+    await lookup.load();
+    assert.equal(lookup.isLoaded(), true);
+    assert.equal(lookup.isShowBackgroundCooledDown(show), false);
+    assert.equal(missSaves, 1);
+    assert.equal(diskMisses[showKey]?.missEpisodeKeys.length, 1);
   });
 });
