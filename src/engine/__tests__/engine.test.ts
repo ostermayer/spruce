@@ -9,11 +9,16 @@ import {
   parseTranscript,
 } from '../parser/feedParser';
 import { exportOpml, parseOpml } from '../parser/opml';
-import { priorityValueOf } from '../library/podcastPriority';
+import { priorityRank, priorityValueOf } from '../library/podcastPriority';
+import { getBacklogIndex, isBacklogEpisode } from '../library/backlog';
 import {
+  countPlaylistMatches,
   createBuiltInPlaylists,
   DEFAULT_SMART_RULES,
+  episodeMatchesSmartRules,
   evaluatePlaylist,
+  evaluatePlaylistSummary,
+  matchesSmartRulesApartFromPlayStatus,
   sortEpisodesForPlaylist,
 } from '../playlists/smartPlaylistEngine';
 import {
@@ -158,7 +163,9 @@ import {
   Episode,
   getEpisodePlayStatus,
   Playlist,
+  PlaylistSortOrder,
   Podcast,
+  SmartPlaylistRules,
   SmartSpeedLevel,
 } from '../../models/types';
 
@@ -529,6 +536,430 @@ describe('Downcast Smart Playlist Engine', () => {
       evaluatePlaylist(manual, episodes, podcastsById, now).map((e) => e.id),
       ['e3', 'e1']
     );
+  });
+
+  it('property test: optimized evaluatePlaylist & rule matchers are bit-identical to legacy reference over random libraries and rules', () => {
+    const createRng = (seed: number) => {
+      let a = seed >>> 0;
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const pick = <T,>(rng: () => number, arr: readonly T[]): T =>
+      arr[Math.floor(rng() * arr.length)];
+
+    // Verbatim legacy reference implementation for equivalence verification
+    const legacyMatchesPlayStatus = (ep: Episode, filter: SmartPlaylistRules['playStatus']) => {
+      if (filter === 'any') return true;
+      const st = getEpisodePlayStatus(ep);
+      if (filter === 'unplayed') return st === 'unplayed';
+      if (filter === 'in_progress') return st === 'in_progress';
+      if (filter === 'played') return st === 'played';
+      if (filter === 'unplayed_or_in_progress') return st === 'unplayed' || st === 'in_progress';
+      return true;
+    };
+    const legacyChecksApart = (ep: Episode, rules: SmartPlaylistRules, nowMs: number) => {
+      const checks: boolean[] = [];
+      if (rules.downloadStatus !== 'any') {
+        checks.push(
+          rules.downloadStatus === 'downloaded'
+            ? ep.downloadStatus === 'downloaded'
+            : ep.downloadStatus !== 'downloaded'
+        );
+      }
+      if (rules.mediaType !== 'any') checks.push(ep.mediaType === rules.mediaType);
+      if (rules.starred !== 'any') {
+        checks.push(rules.starred === 'starred' ? ep.isStarred : !ep.isStarred);
+      }
+      if (rules.age !== 'any') {
+        const ageMs = nowMs - ep.pubDate;
+        const d = 86_400_000;
+        checks.push(
+          rules.age === '24h'
+            ? ageMs <= d
+            : rules.age === '7d'
+              ? ageMs <= 7 * d
+              : rules.age === '30d'
+                ? ageMs <= 30 * d
+                : rules.age === '90d'
+                  ? ageMs <= 90 * d
+                  : true
+        );
+      }
+      if (rules.duration !== 'any') {
+        if (ep.durationMs <= 0) {
+          checks.push(false);
+        } else {
+          const mins = ep.durationMs / 60_000;
+          checks.push(
+            rules.duration === 'under_15m'
+              ? mins < 15
+              : rules.duration === 'under_30m'
+                ? mins < 30
+                : rules.duration === 'under_60m'
+                  ? mins < 60
+                  : rules.duration === 'over_60m'
+                    ? mins >= 60
+                    : true
+          );
+        }
+      }
+      return checks;
+    };
+    const legacyCombine = (checks: boolean[], mode: SmartPlaylistRules['matchMode']) =>
+      checks.length === 0 ? true : mode === 'all' ? checks.every(Boolean) : checks.some(Boolean);
+    const legacyInScope = (ep: Episode, rules: SmartPlaylistRules) => {
+      if (rules.podcastScope === 'include') return rules.podcastIds.includes(ep.podcastId);
+      if (rules.podcastScope === 'exclude') return !rules.podcastIds.includes(ep.podcastId);
+      return true;
+    };
+    const legacyMatchesSmart = (
+      ep: Episode,
+      rules: SmartPlaylistRules,
+      nowMs: number,
+      backlog?: ReturnType<typeof getBacklogIndex>
+    ) => {
+      if (!legacyInScope(ep, rules)) return false;
+      const checks = legacyChecksApart(ep, rules, nowMs);
+      if (rules.playStatus !== 'any') {
+        const isBacklog = backlog !== undefined && isBacklogEpisode(ep, backlog);
+        checks.push(!isBacklog && legacyMatchesPlayStatus(ep, rules.playStatus));
+      }
+      return legacyCombine(checks, rules.matchMode);
+    };
+    const legacyMatchesApart = (ep: Episode, rules: SmartPlaylistRules, nowMs: number) => {
+      if (!legacyInScope(ep, rules)) return false;
+      const checks = legacyChecksApart(ep, rules, nowMs);
+      if (rules.playStatus !== 'any') checks.push(true);
+      return legacyCombine(checks, rules.matchMode);
+    };
+    const legacyEvaluate = (
+      playlist: Playlist,
+      allEpisodes: Episode[],
+      podsById: Record<string, Podcast>,
+      nowMs: number
+    ): Episode[] => {
+      const epDate = (e: Episode) => e.pubDate || e.addedAt;
+      const byIdCmp = (a: Episode, b: Episode) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      const newest = (a: Episode, b: Episode) => epDate(b) - epDate(a) || byIdCmp(a, b);
+      const oldest = (a: Episode, b: Episode) => epDate(a) - epDate(b) || byIdCmp(a, b);
+      const sortEps = (eps: Episode[], order: PlaylistSortOrder) => {
+        const title = (e: Episode) => podsById[e.podcastId]?.title ?? '';
+        const copy = [...eps];
+        switch (order) {
+          case 'newest_first':
+            return copy.sort(newest);
+          case 'oldest_first':
+            return copy.sort(oldest);
+          case 'priority_then_newest':
+            return copy.sort(
+              (a, b) =>
+                priorityRank(podsById[a.podcastId]) - priorityRank(podsById[b.podcastId]) ||
+                newest(a, b)
+            );
+          case 'priority_then_oldest':
+            return copy.sort(
+              (a, b) =>
+                priorityRank(podsById[a.podcastId]) - priorityRank(podsById[b.podcastId]) ||
+                oldest(a, b)
+            );
+          case 'shortest_first':
+            return copy.sort(
+              (a, b) =>
+                (a.durationMs || Number.MAX_SAFE_INTEGER) -
+                  (b.durationMs || Number.MAX_SAFE_INTEGER) || newest(a, b)
+            );
+          case 'longest_first':
+            return copy.sort((a, b) => b.durationMs - a.durationMs || newest(a, b));
+          case 'podcast_title':
+            return copy.sort(
+              (a, b) => title(a).localeCompare(title(b)) || newest(a, b)
+            );
+          case 'manual':
+          default:
+            return copy;
+        }
+      };
+
+      if (!playlist.isSmart) {
+        const byId = new Map<string, Episode>();
+        for (const ep of allEpisodes) byId.set(ep.id, ep);
+        const list: Episode[] = [];
+        for (const id of playlist.manualEpisodeIds) {
+          const ep = byId.get(id);
+          if (ep) list.push(ep);
+        }
+        if (playlist.sortOrder === 'manual') return list;
+        return sortEps(list, playlist.sortOrder);
+      }
+      const rules = playlist.rules ?? DEFAULT_SMART_RULES;
+      const backlog =
+        rules.playStatus === 'any' ? undefined : getBacklogIndex(podsById, allEpisodes);
+      const matched = allEpisodes.filter(
+        (ep) => !ep.isArchived && legacyMatchesSmart(ep, rules, nowMs, backlog)
+      );
+      const sorted = sortEps(matched, playlist.sortOrder);
+      if (rules.maxEpisodes && rules.maxEpisodes > 0) return sorted.slice(0, rules.maxEpisodes);
+      return sorted;
+    };
+
+    const titles = [
+      '',
+      'Alpha',
+      'alpha',
+      'Beta',
+      'Café',
+      'Cafe\u0301',
+      'News',
+      'News',
+      'Über',
+      'Ångström',
+      '100 Stories',
+      'Zebra',
+    ];
+    const priorities = [
+      priorityValueOf('top'),
+      priorityValueOf('high'),
+      priorityValueOf('medium_high'),
+      priorityValueOf('medium'),
+      priorityValueOf('normal'),
+      priorityValueOf('low'),
+      priorityValueOf('last'),
+      100,
+      99,
+      -5,
+    ];
+    const matchModes: SmartPlaylistRules['matchMode'][] = ['all', 'any'];
+    const scopes: SmartPlaylistRules['podcastScope'][] = ['all', 'include', 'exclude'];
+    const playStatuses: SmartPlaylistRules['playStatus'][] = [
+      'any',
+      'unplayed',
+      'in_progress',
+      'played',
+      'unplayed_or_in_progress',
+    ];
+    const dlStatuses: SmartPlaylistRules['downloadStatus'][] = [
+      'any',
+      'downloaded',
+      'not_downloaded',
+    ];
+    const mediaTypes: SmartPlaylistRules['mediaType'][] = ['any', 'audio', 'video'];
+    const starredOpts: SmartPlaylistRules['starred'][] = ['any', 'starred', 'unstarred'];
+    const ageOpts: SmartPlaylistRules['age'][] = ['any', '24h', '7d', '30d', '90d'];
+    const durOpts: SmartPlaylistRules['duration'][] = [
+      'any',
+      'under_15m',
+      'under_30m',
+      'under_60m',
+      'over_60m',
+    ];
+    const sortOrders: PlaylistSortOrder[] = [
+      'newest_first',
+      'oldest_first',
+      'priority_then_newest',
+      'priority_then_oldest',
+      'shortest_first',
+      'longest_first',
+      'podcast_title',
+      'manual',
+    ];
+    const maxEpOpts: (number | null)[] = [null, 0, 1, 5, 15];
+    const epDlValues: Episode['downloadStatus'][] = [
+      'downloaded',
+      'not_downloaded',
+      'queued',
+      'downloading',
+      'failed',
+    ];
+
+    const rng = createRng(0x5eeda11);
+    const nowMs = 1_800_000_000_000;
+
+    for (let libIdx = 0; libIdx < 25; libIdx++) {
+      const podCount = 6 + Math.floor(rng() * 8);
+      const podsById: Record<string, Podcast> = {};
+      const podIds: string[] = [];
+      for (let p = 0; p < podCount; p++) {
+        const id = `pod_${libIdx}_${p}`;
+        podIds.push(id);
+        podsById[id] = makePodcast({
+          id,
+          feedUrl: `https://example.test/${id}.xml`,
+          title: pick(rng, titles),
+          isImportedMedia: rng() < 0.1,
+          subscribedAt: rng() < 0.3 ? 0 : nowMs - Math.floor(rng() * 45) * day,
+          settings: {
+            ...DEFAULT_PODCAST_SETTINGS,
+            priority: pick(rng, priorities),
+          },
+        });
+      }
+
+      const epCount = 30 + Math.floor(rng() * 35);
+      const libEps: Episode[] = [];
+      const agePool = [
+        -3_600_000,
+        0,
+        12 * 3_600_000,
+        day,
+        day + 1,
+        5 * day,
+        7 * day,
+        20 * day,
+        30 * day + 1000,
+        60 * day,
+        120 * day,
+      ];
+      const durPool = [
+        0,
+        5 * 60_000,
+        15 * 60_000,
+        25 * 60_000,
+        30 * 60_000,
+        59 * 60_000,
+        60 * 60_000,
+        90 * 60_000,
+      ];
+
+      for (let e = 0; e < epCount; e++) {
+        const podId = rng() < 0.08 ? 'pod_orphan' : pick(rng, podIds);
+        const pubOffset = pick(rng, agePool);
+        const pubDate = rng() < 0.1 ? 0 : nowMs - pubOffset;
+        const durationMs = pick(rng, durPool);
+        const isPlayed = rng() < 0.3;
+        const positionMs = isPlayed
+          ? durationMs
+          : rng() < 0.35
+            ? Math.max(1000, Math.floor((durationMs || 600_000) * rng()))
+            : 0;
+        libEps.push(
+          makeEpisode({
+            id: `ep_${libIdx}_${String(e).padStart(3, '0')}`,
+            podcastId: podId,
+            pubDate,
+            addedAt: nowMs - Math.floor(rng() * 100) * day,
+            durationMs,
+            positionMs,
+            isPlayed,
+            isStarred: rng() < 0.25,
+            isArchived: rng() < 0.12,
+            mediaType: rng() < 0.2 ? 'video' : 'audio',
+            downloadStatus: pick(rng, epDlValues),
+            listenerTouchedAt: rng() < 0.15 ? nowMs - 1000 : undefined,
+          })
+        );
+      }
+
+      const backlog = getBacklogIndex(podsById, libEps);
+
+      for (let plIdx = 0; plIdx < 25; plIdx++) {
+        const isSmart = plIdx < 20;
+        const subsetIds = podIds.filter(() => rng() < 0.45);
+        const rules: SmartPlaylistRules =
+          plIdx === 0 || plIdx === 1
+            ? {
+                ...DEFAULT_SMART_RULES,
+                matchMode: plIdx === 0 ? 'all' : 'any',
+                podcastScope: 'all',
+                podcastIds: [],
+                playStatus: 'any',
+                downloadStatus: 'any',
+                mediaType: 'any',
+                starred: 'any',
+                age: 'any',
+                duration: 'any',
+                maxEpisodes: null,
+              }
+            : {
+                matchMode: pick(rng, matchModes),
+                podcastScope: pick(rng, scopes),
+                podcastIds: subsetIds,
+                playStatus: pick(rng, playStatuses),
+                downloadStatus: pick(rng, dlStatuses),
+                mediaType: pick(rng, mediaTypes),
+                starred: pick(rng, starredOpts),
+                age: pick(rng, ageOpts),
+                duration: pick(rng, durOpts),
+                maxEpisodes: pick(rng, maxEpOpts),
+                autoDownloadMatching: false,
+              };
+
+        const manualIds =
+          plIdx === 20
+            ? []
+            : Array.from({ length: Math.floor(rng() * 12) }, () =>
+                rng() < 0.15 ? 'missing_ep' : pick(rng, libEps).id
+              );
+
+        const playlist: Playlist = {
+          id: `pl_${libIdx}_${plIdx}`,
+          name: `Playlist ${plIdx}`,
+          icon: 'list',
+          isSmart,
+          isBuiltIn: false,
+          sortOrder: pick(rng, sortOrders),
+          continuousPlay: true,
+          rules: isSmart ? rules : undefined,
+          manualEpisodeIds: isSmart ? [] : manualIds,
+          displayOrder: plIdx,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+
+        const expected = legacyEvaluate(playlist, libEps, podsById, nowMs);
+        const actual = evaluatePlaylist(playlist, libEps, podsById, nowMs);
+        assert.deepEqual(
+          actual.map((ep) => ep.id),
+          expected.map((ep) => ep.id),
+          `evaluatePlaylist mismatch lib=${libIdx} pl=${plIdx}`
+        );
+
+        assert.equal(
+          countPlaylistMatches({
+            isSmart,
+            rules: playlist.rules,
+            manualEpisodeIds: playlist.manualEpisodeIds,
+            episodes: libEps,
+            podcastsById: podsById,
+            nowMs,
+          }),
+          expected.length,
+          `countPlaylistMatches mismatch lib=${libIdx} pl=${plIdx}`
+        );
+
+        const expectedRemainingMs = expected.reduce(
+          (acc, ep) =>
+            ep.durationMs <= 0
+              ? acc
+              : acc + Math.max(0, ep.durationMs - (ep.isPlayed ? 0 : ep.positionMs)),
+          0
+        );
+        assert.deepEqual(
+          evaluatePlaylistSummary(playlist, libEps, podsById, nowMs),
+          { count: expected.length, totalRemainingMs: expectedRemainingMs },
+          `evaluatePlaylistSummary mismatch lib=${libIdx} pl=${plIdx}`
+        );
+
+        if (isSmart) {
+          for (let i = 0; i < Math.min(10, libEps.length); i++) {
+            const ep = libEps[i];
+            assert.equal(
+              episodeMatchesSmartRules(ep, rules, nowMs, backlog),
+              legacyMatchesSmart(ep, rules, nowMs, backlog),
+              `episodeMatchesSmartRules mismatch lib=${libIdx} pl=${plIdx} ep=${ep.id}`
+            );
+            assert.equal(
+              matchesSmartRulesApartFromPlayStatus(ep, rules, nowMs),
+              legacyMatchesApart(ep, rules, nowMs),
+              `matchesSmartRulesApartFromPlayStatus mismatch lib=${libIdx} pl=${plIdx} ep=${ep.id}`
+            );
+          }
+        }
+      }
+    }
   });
 });
 

@@ -13,7 +13,7 @@ import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
 import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { PINE_TYPOGRAPHY, PineTheme, usePineTheme } from '../../theme/theme';
 import { Playlist } from '../../models/types';
-import { evaluatePlaylist } from '../../engine/playlists/smartPlaylistEngine';
+import { evaluatePlaylistSummary } from '../../engine/playlists/smartPlaylistEngine';
 import {
   isInitialLaunchPushPending,
   subscribeInitialLaunchPushPending,
@@ -78,13 +78,9 @@ export default function PlaylistsTabScreen() {
     const emptyList: Playlist[] = [];
 
     for (const pl of orderedPlaylists) {
-      const matched = evaluatePlaylist(pl, episodes, podcastsById);
-      const totalRemainingMs = matched.reduce((acc, ep) => {
-        if (ep.durationMs <= 0) return acc;
-        return acc + Math.max(0, ep.durationMs - (ep.isPlayed ? 0 : ep.positionMs));
-      }, 0);
-      map.set(pl.id, { count: matched.length, totalRemainingMs });
-      if (matched.length > 0) {
+      const summary = evaluatePlaylistSummary(pl, episodes, podcastsById);
+      map.set(pl.id, summary);
+      if (summary.count > 0) {
         playList.push(pl);
       } else {
         emptyList.push(pl);
