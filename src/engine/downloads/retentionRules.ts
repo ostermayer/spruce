@@ -60,7 +60,17 @@ export function normalizeSmartSkipMode(
 
 export function resolveEffectivePlaybackRules(
   podcast: Podcast | undefined,
-  globalSettings: GlobalSettings,
+  globalSettings: Pick<
+    GlobalSettings,
+    | 'defaultPlaybackSpeed'
+    | 'voiceBoost'
+    | 'smartSkipMode'
+    | 'smartSkip'
+    | 'defaultSkipIntroSeconds'
+    | 'defaultSkipOutroSeconds'
+    | 'skipBackwardSeconds'
+    | 'skipForwardSeconds'
+  >,
   mediaType: MediaType = 'audio'
 ): EffectivePodcastPlaybackRules {
   const s = podcast?.settings;

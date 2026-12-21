@@ -23,6 +23,7 @@ import {
   validateDownloadedPayload,
 } from '../downloads/transferPolicy';
 import { DownloadSlotGate } from '../downloads/downloadSlots';
+import { buildStableQueueEntries } from '../playback/playerTabs';
 import { createBuiltInPlaylists, DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
 import { ARCHIVE_PLAYBACK_PODCAST_ID } from '../notes/archivePlayback';
 import {
@@ -686,6 +687,34 @@ describe('retention (E36, UI-16)', () => {
       notModBody.includes('runRetentionCleanupForPodcast'),
       false,
       '304 Not Modified branch must not run retention cleanup'
+    );
+  });
+});
+
+describe('buildStableQueueEntries (stable Queue FlatList keys)', () => {
+  it('uses episodeId as key for unique items and keeps later keys stable after an earlier removal', () => {
+    const before = buildStableQueueEntries(['ep1', 'ep2', 'ep3', 'ep4']);
+    assert.deepEqual(
+      before.map((e) => e.key),
+      ['ep1', 'ep2', 'ep3', 'ep4']
+    );
+    const after = buildStableQueueEntries(['ep2', 'ep3', 'ep4']);
+    assert.deepEqual(
+      after.map((e) => e.key),
+      ['ep2', 'ep3', 'ep4']
+    );
+  });
+
+  it('disambiguates duplicate episode IDs per-ID without shifting unrelated rows', () => {
+    const entries = buildStableQueueEntries(['ep1', 'ep2', 'ep1', 'ep3', 'ep1']);
+    assert.deepEqual(
+      entries.map((e) => e.key),
+      ['ep1', 'ep2', 'ep1#2', 'ep3', 'ep1#3']
+    );
+    const afterRemovingEp2 = buildStableQueueEntries(['ep1', 'ep1', 'ep3', 'ep1']);
+    assert.deepEqual(
+      afterRemovingEp2.map((e) => e.key),
+      ['ep1', 'ep1#2', 'ep3', 'ep1#3']
     );
   });
 });
