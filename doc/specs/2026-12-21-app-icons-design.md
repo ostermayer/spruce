@@ -101,6 +101,8 @@ The operating system remembers the icon. The app keeps no copy: no SQLite, no se
 - Light images only on iOS: the system makes the dark and tinted home-screen looks. If the drafts look poor in dark or tinted mode, add those images per picture later.
 - Android themed icons use one monochrome layer per picture (the tree's silhouette), shared by its six colors.
 - The picker applies a choice only on **Use This Icon**, so iOS shows its alert once per change.
+- The default icon keeps today's files (`assets/icon.png`, `assets/android-icon-*.png`); they are not regenerated. The Classic template in Forest is drawn for the in-app previews only, and a test checks it against today's art.
+- Android aliases carry only the launcher filter. `app.json`'s OPML "Open with" filters and the `spruce://` / `pine://` deep links stay on MainActivity alone: the library copies the app's intent filters onto every alias, which would list Spruce twice in "Open with". A small config plugin, run after the library's, removes the copies (`plugins/withAppIconAliases.js`, with a test like `plugins/__tests__/withCarPlay.test.js`).
 
 ## Left to the builder
 
