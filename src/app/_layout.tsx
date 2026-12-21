@@ -478,6 +478,7 @@ export default function RootLayout() {
       cancelled = true;
       clearTimeout(splashFallbackTimer);
       for (const id of rafHandles) cancelAnimationFrame(id);
+      setInitialLaunchPushPending(false);
     };
   }, [initialized, hideSplashOnce]);
 

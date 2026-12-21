@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { SectionList, StyleSheet, TouchableOpacity, View } from 'react-native';
 import { Text } from '../../../components/ScaledText';
 import { Ionicons } from '@expo/vector-icons';
+import { useIsFocused } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../../store/usePineStore';
 import { usePineTheme } from '../../../theme/theme';
@@ -23,11 +24,12 @@ interface ProcessingSection {
 
 /** Shows all notes that are transcribing, queued, waiting for credits, or failed. */
 export default function NotesProcessingScreen() {
+  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
 
-  const { notes, counts } = useNotesLibrary();
+  const { notes, counts } = useNotesLibrary(isFocused);
   const [creditsVisible, setCreditsVisible] = useState(false);
   const [creditsSuggestedUsd, setCreditsSuggestedUsd] = useState<number | undefined>(undefined);
   const [backfillVisible, setBackfillVisible] = useState(false);
