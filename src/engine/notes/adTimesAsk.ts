@@ -193,3 +193,17 @@ export function recordForAdTimesError(err: unknown, nowMs: number): AdAskFailure
   const retryAtMs = nowMs + (err instanceof NotesApiError ? waitMs(err, AD_ASK_ERROR_RETRY_MS) : AD_ASK_ERROR_RETRY_MS);
   return { record: { kind: 'held', untilMs: retryAtMs }, retryAtMs };
 }
+
+/**
+ * Whether an ad-lookup or ad-ask failure is transient (`429`, `503`, `5xx`, network/timeout)
+ * and should be treated as "ask again later" rather than a definite miss.
+ */
+export function isTransientAdFailure(err: unknown): boolean {
+  if (err instanceof NotesApiError) {
+    if (err.code === 'NETWORK' || err.code === 'RATE_LIMITED' || err.code === 'SERVER_ERROR') return true;
+    if (err.statusCode === 429) return true;
+    if (err.statusCode !== undefined && err.statusCode >= 500 && err.code !== 'NOT_CONFIGURED') return true;
+    return false;
+  }
+  return true;
+}

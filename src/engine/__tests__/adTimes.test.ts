@@ -14,6 +14,7 @@ import {
   AD_ASK_RECHECK_HOLD_MS,
   AD_ASK_ROUTE_MISSING_HOLD_MS,
   AdTimesAskInput,
+  isTransientAdFailure,
   mayAskForAdTimes,
   nextUtcMidnightMs,
   planAdTimesAsk,
@@ -25,6 +26,7 @@ import {
   AdTimesUpdate,
   classifyLookup,
   holdsFinalAdTimes,
+  isLookupFinalHit,
   lookupUpdate,
   planAdTimesUpdate,
   requestUpdate,
@@ -1281,6 +1283,51 @@ describe('the ad times service', () => {
     h.clock.skip(AD_POLL_WINDOW_MS);
     h.service.resume();
     assert.equal(h.service.isPolling(KEY), false);
+  });
+
+  it('classifies transient ad-lookup/ask failures apart from permanent refusals (A1)', () => {
+    assert.equal(isTransientAdFailure(new NotesApiError('RATE_LIMITED', '429', { statusCode: 429, retryAfterSec: 30 })), true);
+    assert.equal(isTransientAdFailure(new NotesApiError('SERVER_ERROR', 'busy', { statusCode: 503, serverCode: 'AD_JOBS_BUSY' })), true);
+    assert.equal(isTransientAdFailure(new NotesApiError('SERVER_ERROR', 'down', { statusCode: 503 })), true);
+    assert.equal(isTransientAdFailure(new NotesApiError('NETWORK', 'offline')), true);
+    assert.equal(isTransientAdFailure(new Error('socket reset')), true);
+    assert.equal(isTransientAdFailure(new NotesApiError('INVALID_INPUT', 'bad', { statusCode: 400, serverCode: 'PUBLIC_FEED_REQUIRED' })), false);
+    assert.equal(isTransientAdFailure(new NotesApiError('NOT_CONFIGURED', 'off', { statusCode: 503 })), false);
+  });
+
+  it('counts an ad-free episodeKey final as a settled hit in isLookupFinalHit (A1)', () => {
+    const adFreeFinal = classifyLookup(KEY, { hit: true, matchType: 'episodeKey', adSegments: [], possibleAdSegments: [] });
+    assert.equal(isLookupFinalHit(adFreeFinal), true);
+    const adsFinal = classifyLookup(KEY, { hit: true, matchType: 'episodeKey', adSegments: [ad(10, 50)] });
+    assert.equal(isLookupFinalHit(adsFinal), true);
+    const miss = classifyLookup(KEY, { hit: false, adSegments: [] });
+    assert.equal(isLookupFinalHit(miss), false);
+    const partial = classifyLookup(KEY, { hit: true, matchType: 'episodeKey', partial: true, adSegments: [ad(10, 50)] });
+    assert.equal(isLookupFinalHit(partial), false);
+    const unavailable = classifyLookup(KEY, { hit: false, adSegments: [], unavailable: true, unavailableReason: 'failed' });
+    assert.equal(isLookupFinalHit(unavailable), false);
+  });
+
+  it('reports isRetrying after transient 429/503/network ask failures until settled (A1)', async () => {
+    for (const err of [
+      new NotesApiError('RATE_LIMITED', '429', { statusCode: 429, retryAfterSec: 30 }),
+      new NotesApiError('SERVER_ERROR', 'busy', { statusCode: 503, serverCode: 'AD_JOBS_BUSY', retryAfterSec: 15 }),
+      new NotesApiError('SERVER_ERROR', '503', { statusCode: 503 }),
+      new NotesApiError('NETWORK', 'offline'),
+    ]) {
+      const h = serviceHarness({ answers: [err, { status: 'ready', adSegments: [], possibleAdSegments: [] }] });
+      assert.equal(h.service.isRetrying(KEY), false);
+      await h.service.ask(publicEpisode());
+      assert.equal(h.service.isRetrying(KEY), true, err.message);
+      await h.clock.advance(60_000);
+      assert.equal(h.service.isRetrying(KEY), false, `${err.message} cleared after ready`);
+    }
+    // Permanent 400 refusal is NOT a transient retry.
+    const refused = serviceHarness({
+      answers: [new NotesApiError('INVALID_INPUT', 'private', { statusCode: 400, serverCode: 'PUBLIC_FEED_REQUIRED' })],
+    });
+    await refused.service.ask(publicEpisode());
+    assert.equal(refused.service.isRetrying(KEY), false);
   });
 });
 

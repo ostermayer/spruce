@@ -34,6 +34,8 @@ export interface AdTimesStore {
   put(update: AdTimesUpdate, updatedAt?: number): Promise<NoteAdSegment[]>;
   /** Whether the episode's own entry holds a partial (the first minutes only). */
   holdsPartial(episodeKey: string): boolean;
+  /** Whether this episode already has a settled episode-key final (including an ad-free final). */
+  holdsEpisodeFinal(episodeKey: string): boolean;
 }
 
 /** Resolves a library episode as it is now (settings, privacy, subscription), or null when it is gone. */
@@ -153,5 +155,8 @@ export function createAdTimesStore(
     isAudience: (episodeIds) => isAudienceNow(episodeIds, resolve),
   });
 
-  return { service, put, holdsPartial: (episodeKey) => partialKeys.has(episodeKey) };
+  const holdsEpisodeFinal = (episodeKey: string): boolean =>
+    finalKeys.has(episodeKey) || (!partialKeys.has(episodeKey) && holdsEpisodeAdTimes(get(), episodeKey));
+
+  return { service, put, holdsPartial: (episodeKey) => partialKeys.has(episodeKey), holdsEpisodeFinal };
 }

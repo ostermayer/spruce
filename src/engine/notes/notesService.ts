@@ -134,7 +134,8 @@ import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
 import { isFinalUnpaidTopup, mayStopPolling } from './pendingTopups';
-import { classifyLookup } from './adTimesMaps';
+import { isTransientAdFailure } from './adTimesAsk';
+import { classifyLookup, isLookupFinalHit } from './adTimesMaps';
 import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
@@ -1644,9 +1645,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     // The episode's times (or none) are a miss for this exact file, kept for 15 minutes.
     recordAdLookupMiss(ctx.attemptKey);
     if (!update) return { hit: false, adSegments: [] };
-    // An ad-free final keeps nothing, yet it is final: no ask follows.
+    // An ad-free final keeps nothing in the ad maps, yet it is final: counts as a hit so no
+    // download-time Notes capture follows.
     const adSegments = await adTimes.put(update, res.updatedAt);
-    return { hit: update.adSegments.length > 0 || update.possibleAdSegments.length > 0, adSegments };
+    return { hit: isLookupFinalHit(reading), adSegments };
   };
 
   const isNotesPollingEnvironmentActive = (): boolean => {
@@ -2775,6 +2777,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
       // Step 1: Free global hashed ad-timestamps DB lookup (ONLY for public feeds when Smart Skip is enabled!)
       let hit = false;
+      let lookupDeferred = false;
       let adSegments: NoteAdSegment[] = [];
       if (!skipAdLookup && !isPrivate) {
         const hashedFile = !isValidAudioHash(input.audioHash) && Boolean(input.localFilePath);
@@ -2792,7 +2795,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           hit = true;
           adSegments = get().exactAdSegmentsByAudioHash[resolvedAudioHash];
           if (hashedFile) adTimes.service.fetchAnchorsOnce(episodeKey);
-        } else if (!adLookupInFlight.has(attemptKey)) {
+        } else if (adLookupInFlight.has(attemptKey)) {
+          // Another lookup for this exact file/episode is already running; do not treat it as a miss.
+          lookupDeferred = true;
+        } else {
           adLookupInFlight.add(attemptKey);
           try {
             const lookup = await lookupAdTimestampsApi({
@@ -2809,11 +2815,18 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               episodeId: input.episodeId,
               includeAnchors: hashedFile,
             }));
-          } catch {
-            // Non-fatal: continue offline cleanly without poisoning miss cache
+          } catch (err) {
+            // Non-fatal: continue offline cleanly without poisoning miss cache.
+            // A transient failure (429, 503, network) means "ask again later", not a miss.
+            if (isTransientAdFailure(err)) {
+              lookupDeferred = true;
+            }
           } finally {
             adLookupInFlight.delete(attemptKey);
           }
+        }
+        if (adTimes.holdsEpisodeFinal(episodeKey) || adTimes.service.isRetrying(episodeKey)) {
+          hit = true;
         }
       }
 
@@ -2833,7 +2846,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         existingNoteStatus: existing?.status,
       });
 
-      if (!hit && decision.action === 'queue_now') {
+      if (!hit && !lookupDeferred && decision.action === 'queue_now') {
         try {
           const captured = await get().captureEpisodeNow(
             {

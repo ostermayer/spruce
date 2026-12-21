@@ -7565,3 +7565,190 @@ describe("1.0.2 review round 3: the key's Documents copy moves the old one aside
       assert.ok(KEY_FILES.every((n) => keyInFile(h, n) !== KEY_B), 'B left on disk');
     }));
 });
+
+describe('Caching fixes Round 1 — A1: download-time ad lookup hit & transient failure', () => {
+  const autoPrefs = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true, skipPrivateFeeds: false };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 500_000,
+    balanceUsd: 0.5,
+  };
+
+  type DownloadStore = {
+    initializeNotes: () => Promise<void>;
+    onEpisodeDownloaded: (
+      input: Record<string, unknown>,
+      options?: { skipAdLookup?: boolean }
+    ) => Promise<{ audioHash?: string; adSegments: NoteAdSegment[]; queued: boolean }>;
+    askForAdTimes: (input: Record<string, unknown>) => Promise<void>;
+    pauseAdTimesPolling: () => void;
+    pauseJobPolling: () => void;
+  };
+
+  function setupAutoDownloadStore(h: NotesRuntimeHarness): DownloadStore {
+    const store = h.notesService.usePineNotesStore;
+    store.setState({
+      initialized: true,
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+    });
+    return store.getState() as unknown as DownloadStore;
+  }
+
+  function sampleDownloadInput(suffix: string, overrides: Record<string, unknown> = {}) {
+    return {
+      episodeId: `ep-${suffix}`,
+      podcastId: 'pod-1',
+      podcastTitle: 'Daily Show',
+      episodeTitle: `Episode ${suffix}`,
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      episodeGuid: `guid-${suffix}`,
+      mediaUrl: `https://cdn.example.com/daily-${suffix}.mp3`,
+      durationSec: 1800,
+      ...overrides,
+    };
+  }
+
+  const isPaidNotesUrl = (u: string) => u.endsWith('/api/notes/lookup') || u.endsWith('/api/notes/queue');
+
+  it('does not queue a paid Notes job when /ad-timestamps/lookup returns an ad-free final', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      urls.push(url);
+      if (url.endsWith('/ad-timestamps/lookup')) {
+        return new Response(
+          JSON.stringify({ hit: true, matchType: 'episodeKey', adSegments: [], possibleAdSegments: [], durationSec: 1800 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected paid call: ${url}`);
+    }) as typeof fetch;
+    try {
+      const store = setupAutoDownloadStore(h);
+      const res = await store.onEpisodeDownloaded(sampleDownloadInput('adfree-1'));
+      assert.equal(res.queued, false);
+      assert.deepEqual(res.adSegments, []);
+      assert.equal(urls.filter((u) => u.endsWith('/ad-timestamps/lookup')).length, 1);
+      assert.equal(urls.some(isPaidNotesUrl), false);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('does not queue a paid Notes job on transient 429, 503, or network failure of download-time ad lookup', async () => {
+    for (const mode of ['429', '503', 'network'] as const) {
+      const h = createNotesRuntimeHarness();
+      const origFetch = globalThis.fetch;
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        urls.push(url);
+        if (url.endsWith('/ad-timestamps/lookup')) {
+          if (mode === 'network') throw new Error('offline');
+          return new Response(JSON.stringify({ error: mode === '429' ? 'RATE_LIMITED' : 'AD_JOBS_BUSY' }), {
+            status: mode === '429' ? 429 : 503,
+            headers: { 'content-type': 'application/json', 'retry-after': '30' },
+          });
+        }
+        throw new Error(`Unexpected paid call on ${mode}: ${url}`);
+      }) as typeof fetch;
+      try {
+        const store = setupAutoDownloadStore(h);
+        const res = await store.onEpisodeDownloaded(sampleDownloadInput(`transient-${mode}`));
+        assert.equal(res.queued, false, mode);
+        assert.equal(urls.some(isPaidNotesUrl), false, mode);
+      } finally {
+        globalThis.fetch = origFetch;
+        h.cleanup();
+      }
+    }
+  });
+
+  it('does not queue a paid Notes job when download-start ad ask failed transiently (429/503/network)', async () => {
+    for (const mode of ['429', '503', 'network'] as const) {
+      const h = createNotesRuntimeHarness();
+      const origFetch = globalThis.fetch;
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        urls.push(url);
+        if (url.endsWith('/ad-timestamps/request')) {
+          if (mode === 'network') throw new Error('offline');
+          return new Response(JSON.stringify({ error: mode === '429' ? 'RATE_LIMITED' : 'AD_JOBS_BUSY' }), {
+            status: mode === '429' ? 429 : 503,
+            headers: { 'content-type': 'application/json', 'retry-after': '30' },
+          });
+        }
+        if (url.endsWith('/ad-timestamps/lookup')) {
+          return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected paid call after ask ${mode}: ${url}`);
+      }) as typeof fetch;
+      const store = setupAutoDownloadStore(h);
+      try {
+        const ep = sampleDownloadInput(`ask-transient-${mode}`);
+        await store.askForAdTimes({ ...ep, smartSkipMode: 'auto' });
+        const res = await store.onEpisodeDownloaded(ep);
+        assert.equal(res.queued, false, mode);
+        assert.equal(urls.some(isPaidNotesUrl), false, mode);
+      } finally {
+        store.pauseAdTimesPolling();
+        globalThis.fetch = origFetch;
+        h.cleanup();
+      }
+    }
+  });
+
+  it('keeps Step 2 on clean miss, Smart Skip off, and private feeds', async () => {
+    for (const scenario of ['clean_miss', 'smart_skip_off', 'private_feed'] as const) {
+      const h = createNotesRuntimeHarness();
+      const origFetch = globalThis.fetch;
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        urls.push(url);
+        if (url.endsWith('/ad-timestamps/lookup')) {
+          return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/notes/lookup')) {
+          return new Response(JSON.stringify({ status: 'miss' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/notes/queue')) {
+          return new Response(JSON.stringify({ status: 'queued', jobId: `job-${scenario}` }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch;
+      const store = setupAutoDownloadStore(h);
+      try {
+        const ep =
+          scenario === 'private_feed'
+            ? sampleDownloadInput(scenario, { feedUrl: 'https://members.example.com/feed.xml?token=secret' })
+            : sampleDownloadInput(scenario, { skipAdLookup: scenario === 'smart_skip_off' });
+        const res = await store.onEpisodeDownloaded(ep);
+        assert.equal(res.queued, true, scenario);
+        assert.equal(urls.some((u) => u.endsWith('/api/notes/queue')), true, scenario);
+      } finally {
+        store.pauseJobPolling();
+        globalThis.fetch = origFetch;
+        h.cleanup();
+      }
+    }
+  });
+});
