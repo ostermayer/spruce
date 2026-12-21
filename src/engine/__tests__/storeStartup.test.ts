@@ -8,6 +8,8 @@
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { expoSqliteOver } from './sqliteFixture';
 import { createHash, webcrypto } from 'node:crypto';
 import type { Chapter, Episode, Podcast } from '../../models/types';
 import { buildBacklogIndex, countsAsUnplayed, isBacklogEpisode } from '../library/backlog';
@@ -1037,7 +1039,7 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     it('bulk resets a pending start above threshold even when the row is still at zero', async () => {
       const r = recordingRuntime();
       r.store.setState({ episodes: [episodeFixture('A')] });
-      r.database.upsertEpisodesBatch = async () => {};
+      r.database.updateEpisodeUserStatesBatch = async () => {};
       r.player.loadAndPlay = async () => loadedAt(1);
       await r.playEpisode('A', { startPositionMs: HOUR - 60_000 });
       r.player.getGeneration = () => 1;
@@ -1090,7 +1092,7 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
         r.database.enqueueSyncAction = async () => {};
         let written: unknown[] = [];
         r.database.updateEpisodePlaybackPosition = async (...args: unknown[]) => { written = args.slice(1, 4); };
-        r.database.upsertEpisodesBatch = async ([row]: typeof ep[]) => {
+        r.database.updateEpisodeUserStatesBatch = async ([row]: typeof ep[]) => {
           written = [row.positionMs, row.durationMs, row.isPlayed];
         };
         if (kind === 'cold' || kind === 'coldBatch') {
@@ -1146,7 +1148,7 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
         settings: { ...settings, gpodder: { ...settings.gpodder, enabled: true }, ...over },
       });
       r.database.enqueueSyncAction = async () => {};
-      r.database.upsertEpisodesBatch = async () => {};
+      r.database.updateEpisodeUserStatesBatch = async () => {};
       r.database.updateEpisodePlaybackPosition = async () => {};
       r.player.loadAndPlay = async () => loadedAt(1);
       await r.playEpisode('A');
@@ -3085,6 +3087,43 @@ function illustratedChapters(extension: 'jpg' | 'png', bytes: Uint8Array) {
     id: 'id3:' + title, startMs: index * 10000, title, picture: { extension, bytes },
   }));
 }
+
+describe('bulk edits during feed refresh', () => {
+  for (const [action, column] of [
+    ['batchMarkEpisodesPlayed', 'is_played'],
+    ['batchSetEpisodesLocked', 'is_starred'],
+  ] as const) {
+    it(action + ' keeps newer chapters already committed to SQLite', async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const [app, storage] = loadInOrder([STORE, 'engine/storage/database.ts'], {
+          'expo-sqlite': { openDatabaseAsync: async () => expoSqliteOver(sqlite) },
+        });
+        const store = app.usePineStore as StoreLike;
+        const db = storage.PineDatabase as {
+          upsertPodcast(podcast: object): Promise<void>;
+          upsertEpisode(episode: object): Promise<void>;
+          upsertRefreshedEpisodesBatch(episodes: object[]): Promise<void>;
+        };
+        const show = podcastFixture('show');
+        const old = episodeFixture('episode', { chapters: [{ id: 'psc_0_0', startMs: 0, title: 'Old' }] });
+        await db.upsertPodcast(show);
+        await db.upsertEpisode(old);
+        store.setState({ podcasts: [show], episodes: [old], runRetentionCleanupForPodcast: async () => {} });
+
+        // The refresh has committed, but its live merge is still waiting.
+        const chapters = [{ id: 'psc_0_400', startMs: 400, title: 'Revised' }];
+        await db.upsertRefreshedEpisodesBatch([{ ...old, chapters, title: 'Revised episode' }]);
+        const edit = store.getState()[action] as (ids: string[], value: boolean) => Promise<void>;
+        await edit(['episode'], true);
+        const row = sqlite.prepare('SELECT * FROM episodes WHERE id = ?').get('episode');
+        assert.equal(row?.[column], 1);
+        assert.equal(row?.chapters_json, JSON.stringify(chapters));
+        assert.equal(row?.title, 'Revised episode');
+      } finally { sqlite.close(); }
+    });
+  }
+});
 
 describe('embedded chapters in the playback store', () => {
   it('stores one copy by SHA-256 across chapters and episodes under a cache marker, then restores one purged file', async () => {

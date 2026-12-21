@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { expoSqliteOver, type SqlParam } from './sqliteFixture';
 import * as vm from 'node:vm';
 import ts from 'typescript';
 
@@ -2370,42 +2371,6 @@ describe('Battery audit: SQLite WAL, refresh diff-skip, log batch prune & kv met
     }
   });
 });
-
-type SqlParam = string | number | null;
-
-interface ExpoSqliteDbStub {
-  execAsync: (sql: string) => Promise<void>;
-  runAsync: (sql: string, params?: SqlParam[]) => Promise<{ changes: number }>;
-  getFirstAsync: (sql: string, params?: SqlParam[]) => Promise<unknown>;
-  getAllAsync: (sql: string, params?: SqlParam[]) => Promise<unknown[]>;
-  withExclusiveTransactionAsync: (fn: (txn: ExpoSqliteDbStub) => Promise<void>) => Promise<void>;
-}
-
-/** expo-sqlite's async calls over node:sqlite: enough to run PineDatabase in Node. */
-function expoSqliteOver(sqlite: DatabaseSync): ExpoSqliteDbStub {
-  const db: ExpoSqliteDbStub = {
-    execAsync: async (sql: string) => {
-      sqlite.exec(sql);
-    },
-    runAsync: async (sql: string, params: SqlParam[] = []) => ({
-      changes: Number(sqlite.prepare(sql).run(...params).changes),
-    }),
-    getFirstAsync: async (sql: string, params: SqlParam[] = []) =>
-      sqlite.prepare(sql).get(...params) ?? null,
-    getAllAsync: async (sql: string, params: SqlParam[] = []) => sqlite.prepare(sql).all(...params),
-    withExclusiveTransactionAsync: async (fn) => {
-      sqlite.exec('BEGIN');
-      try {
-        await fn(db);
-        sqlite.exec('COMMIT');
-      } catch (err) {
-        sqlite.exec('ROLLBACK');
-        throw err;
-      }
-    },
-  };
-  return db;
-}
 
 interface PineDatabaseUnderTest {
   loadAll: () => Promise<{ podcasts: Podcast[]; episodes: Episode[] }>;

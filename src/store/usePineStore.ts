@@ -6830,7 +6830,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
       syncAppIconBadge();
       queuePlayedActions(changed, played);
-      await PineDatabase.upsertEpisodesBatch(get().episodes.filter((e) => changedIds.has(e.id)));
+      await PineDatabase.updateEpisodeUserStatesBatch(get().episodes.filter((e) => changedIds.has(e.id)));
       if (played) {
         for (const podId of affectedPodcastIds) {
           await get().runRetentionCleanupForPodcast(podId);
@@ -6855,7 +6855,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (changed.length === 0) return;
       set({ episodes: nextEpisodes });
-      await PineDatabase.upsertEpisodesBatch(changed);
+      await PineDatabase.updateEpisodeUserStatesBatch(changed);
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
     },
