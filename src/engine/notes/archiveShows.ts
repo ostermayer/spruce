@@ -7,6 +7,7 @@
  * Zero React Native / Expo imports so the rules stay unit-testable in Node.
  */
 
+import { isSubscribedShow } from '../library/hiddenShows';
 import { Podcast } from '../../models/types';
 import { resolvePodcastArtwork } from '../utils/artwork';
 import { normalizeSearchText } from '../search/localSearch';
@@ -126,7 +127,7 @@ function buildShow(key: string, items: ArchivedEpisodeItem[], podcast?: Podcast)
     key,
     title: podcast?.title.trim() || titled?.podcastTitle || UNKNOWN_SHOW_TITLE,
     artworkUrl: resolvePodcastArtwork(podcast) ?? pictured?.artworkUrl,
-    podcastId: podcast?.id,
+    podcastId: podcast && isSubscribedShow(podcast) ? podcast.id : undefined,
     feedUrl: podcast?.feedUrl || episodes.find((it) => it.feedUrl)?.feedUrl,
     episodes,
     totalBytes: episodes.reduce((sum, it) => sum + it.bytes, 0),

@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
   ScrollView,
@@ -38,7 +39,8 @@ function describeAutoNotes(enabled: boolean, hasCredits: boolean, perHourUsd: nu
 export default function NotesSettingsScreen() {
   const navigation = useNavigation();
   const settings = usePineStore((s) => s.settings);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const theme = usePineTheme(settings.theme);
   const sidePadding = useHorizontalSafeArea();
 

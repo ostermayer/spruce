@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useMemo } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Text } from '../../components/ScaledText';
@@ -14,7 +15,8 @@ import { useReadableContentStyle } from '../../components/safeLayout';
  */
 export default function ListeningStatsScreen() {
   const stats = usePineStore((s) => s.stats);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const episodes = usePineStore((s) => s.episodes);
   const themePref = usePineStore((s) => s.settings.theme);
   const smartSpeedSavedSeconds = usePineStore((s) => s.smartSpeedSavedSeconds);
@@ -32,7 +34,7 @@ export default function ListeningStatsScreen() {
     return formatDurationCompact(s * 1000);
   }, [smartSpeedSavedSeconds]);
 
-  const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
+  const podcastsById = useMemo(() => selectPodcastsById(allPodcasts), [allPodcasts]);
 
   const summary = useMemo(() => {
     const entries = Object.values(stats);

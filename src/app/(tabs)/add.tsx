@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
@@ -117,7 +118,8 @@ function reportMediaImport({ imported, failures }: MediaImportOutcome) {
  */
 export default function AddTabScreen() {
   const navigation = useNavigation();
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const discoveryRegion = usePineStore((s) => s.settings.discoveryRegion);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const importOpmlXml = usePineStore((s) => s.importOpmlXml);
@@ -397,7 +399,7 @@ export default function AddTabScreen() {
         // Match against the saved identities, read again first if launch could not read them.
         await ensureDirectoryIdentitiesLoaded();
         const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
-        const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(library, saved));
+        const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(subscribedShows(library), saved));
         if (existingId) {
           // An added show opens its page; dismiss the keyboard and close the preview first.
           Keyboard.dismiss();

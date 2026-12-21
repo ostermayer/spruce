@@ -28,7 +28,7 @@ function formatRatePerGb(usd: number): string {
 }
 
 function archiveFooter(configured: boolean, standardUsd: number): string {
-  const intro = `We store every podcast episode you’ve ever downloaded from all your shows on your Archive List—unlike ${CLOUD_BACKUP_NAME}, which only keeps the podcasts currently in your player.`;
+  const intro = `Your Archive List keeps episodes you download, including episodes from shows you haven’t added. This differs from ${CLOUD_BACKUP_NAME}, which only keeps the podcasts currently in your player.`;
   if (!configured) return `${intro} Archiving is almost ready.`;
   return `${intro} Even after you delete downloads or a show goes offline, your archived episodes stay playable.\n\n$${standardUsd.toFixed(
     2
@@ -89,7 +89,7 @@ export function ArchiveSettingsSections({ theme, subscribedPodcasts, showCount, 
         <SettingsRow
           icon="archive-outline"
           title="Archive Podcasts"
-          subtitle="Keep every episode you download from your shows"
+          subtitle="Keep episodes you download, even from shows you haven’t added"
           switchValue={enabled}
           onSwitchChange={toggleArchive}
           isLast

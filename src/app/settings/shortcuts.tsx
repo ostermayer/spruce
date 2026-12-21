@@ -1,4 +1,5 @@
-import React from 'react';
+import { subscribedShows } from '../../engine/library/hiddenShows';
+import React, { useMemo } from 'react';
 import {
   Alert,
   Linking,
@@ -38,7 +39,8 @@ const AVAILABLE_SHORTCUTS: Array<{ label: string; url: string }> = [
  */
 export default function ShortcutsSettingsScreen() {
   const playlists = usePineStore((s) => s.playlists);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
   const readableContent = useReadableContentStyle();

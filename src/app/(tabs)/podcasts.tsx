@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -109,7 +110,8 @@ export default function PodcastsTabScreen() {
   const navigation = useNavigation();
   const isFocused = useIsFocused();
   const appActive = useAppActive();
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const episodes = usePineStore((s) => s.episodes);
   const sortOrder = usePineStore((s) => s.settings.podcastsSortOrder);
   const isRefreshingAll = usePineStore((s) => s.isRefreshingAll);
