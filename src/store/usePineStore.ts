@@ -6103,7 +6103,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 { headless }
               );
             }
-            await get().runRetentionCleanupForPodcast(podcastId);
             return { newCount: 0 };
           }
 
@@ -7992,17 +7991,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     runRetentionCleanupForPodcast: async (podcastId, shield) => {
       const state = get();
-      const podcast = state.podcasts.find((p) => p.id === podcastId);
+      const podcast = findPodcastById(state.podcasts, podcastId);
       if (!podcast || podcast.isImportedMedia) return 0;
-      const podcastEps = state.episodes.filter((e) => e.podcastId === podcastId);
       const shieldIds = retentionShieldIds(shield, playbackShield());
       const idsToDelete = planRetentionCleanup([podcast], state.settings, shieldIds[0] ?? null)
         .filter((id) => !shieldIds.includes(id));
       if (idsToDelete.length === 0) return 0;
 
       const idSet = new Set(idsToDelete);
-      for (const ep of podcastEps) {
-        if (idSet.has(ep.id)) {
+      for (let i = 0; i < idsToDelete.length; i++) {
+        const ep = findEpisodeById(state.episodes, idsToDelete[i]);
+        if (ep) {
           deleteLocalMediaFile(ep.localFileUri);
         }
       }
@@ -8030,12 +8029,47 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     runRetentionCleanupAll: async () => {
-      let total = 0;
-      for (const pod of get().podcasts) {
-        if (pod.isImportedMedia) continue;
-        total += await get().runRetentionCleanupForPodcast(pod.id);
+      const state = get();
+      const eligiblePodcasts = state.podcasts.filter((p) => !p.isImportedMedia);
+      if (eligiblePodcasts.length === 0) return 0;
+      const shieldIds = retentionShieldIds(undefined, playbackShield());
+      const idsToDelete = planRetentionCleanup(
+        eligiblePodcasts,
+        state.settings,
+        shieldIds[0] ?? null
+      ).filter((id) => !shieldIds.includes(id));
+      if (idsToDelete.length === 0) return 0;
+
+      const idSet = new Set(idsToDelete);
+      const touchedPodcastIds = new Set<string>();
+      for (let i = 0; i < idsToDelete.length; i++) {
+        const ep = findEpisodeById(state.episodes, idsToDelete[i]);
+        if (ep) {
+          touchedPodcastIds.add(ep.podcastId);
+          deleteLocalMediaFile(ep.localFileUri);
+        }
       }
-      return total;
+      set((s) => ({
+        episodes: s.episodes.map((e) =>
+          idSet.has(e.id)
+            ? {
+                ...e,
+                downloadStatus: 'not_downloaded',
+                downloadProgress: 0,
+                downloadedAutomatically: false,
+                localFileUri: undefined,
+                downloadedAt: undefined,
+              }
+            : e
+        ),
+      }));
+      await PineDatabase.clearDownloadsBatch(idsToDelete);
+      recordLog(
+        'info',
+        'Retention',
+        `Cleaned up ${idsToDelete.length} downloaded episode(s) across ${touchedPodcastIds.size} podcast(s).`
+      );
+      return idsToDelete.length;
     },
 
     importLocalMediaFile: async ({ uri, name, mimeType, size }) => {

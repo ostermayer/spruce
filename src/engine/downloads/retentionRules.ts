@@ -180,6 +180,16 @@ export function selectSmartPlaylistAutoDownloadIds(
   podcastsById: Record<string, Podcast>,
   nowMs = Date.now()
 ): string[] {
+  let hasAutoDownloadPlaylist = false;
+  for (let i = 0; i < playlists.length; i++) {
+    const pl = playlists[i];
+    if (pl.isSmart && pl.rules?.autoDownloadMatching) {
+      hasAutoDownloadPlaylist = true;
+      break;
+    }
+  }
+  if (!hasAutoDownloadPlaylist) return [];
+
   const selected = new Set<string>();
   for (const pl of playlists) {
     if (!pl.isSmart || !pl.rules?.autoDownloadMatching) continue;
@@ -288,19 +298,51 @@ export function planLibraryRetentionCleanup(params: {
   currentlyPlayingEpisodeId: string | null;
   nowMs?: number;
 }): string[] {
+  const eligiblePodcasts = params.podcasts.filter((p) => !p.isImportedMedia);
+  if (eligiblePodcasts.length === 0) return [];
+
+  // Single-podcast fast path: avoid building a library-wide Map over all 300 shows.
+  if (eligiblePodcasts.length === 1) {
+    const podcast = eligiblePodcasts[0];
+    const targetId = podcast.id;
+    const downloadedForShow: Episode[] = [];
+    for (let i = 0; i < params.episodes.length; i++) {
+      const ep = params.episodes[i];
+      if (ep.podcastId === targetId && ep.downloadStatus === 'downloaded') {
+        downloadedForShow.push(ep);
+      }
+    }
+    return selectEpisodesForRetentionCleanup(
+      podcast,
+      downloadedForShow,
+      params.settings,
+      params.currentlyPlayingEpisodeId,
+      params.nowMs
+    );
+  }
+
+  const eligibleIds = new Set<string>();
+  for (let i = 0; i < eligiblePodcasts.length; i++) {
+    eligibleIds.add(eligiblePodcasts[i].id);
+  }
+
   const byPodcast = new Map<string, Episode[]>();
-  for (const ep of params.episodes) {
+  for (let i = 0; i < params.episodes.length; i++) {
+    const ep = params.episodes[i];
+    if (ep.downloadStatus !== 'downloaded' || !eligibleIds.has(ep.podcastId)) continue;
     const list = byPodcast.get(ep.podcastId);
     if (list) list.push(ep);
     else byPodcast.set(ep.podcastId, [ep]);
   }
   const ids: string[] = [];
-  for (const podcast of params.podcasts) {
-    if (podcast.isImportedMedia) continue;
+  for (let i = 0; i < eligiblePodcasts.length; i++) {
+    const podcast = eligiblePodcasts[i];
+    const showDownloaded = byPodcast.get(podcast.id);
+    if (!showDownloaded || showDownloaded.length === 0) continue;
     ids.push(
       ...selectEpisodesForRetentionCleanup(
         podcast,
-        byPodcast.get(podcast.id) ?? [],
+        showDownloaded,
         params.settings,
         params.currentlyPlayingEpisodeId,
         params.nowMs
