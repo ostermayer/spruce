@@ -4009,7 +4009,7 @@ describe('The store harness reaches no server and leaves nothing running', () =>
 });
 
 describe('Hidden show remote membership', () => {
-  for (const action of ['remove', 'add']) {
+  for (const action of ['remove', 'add', 'remove after Add']) {
     it('a remote gPodder ' + action + ' treats a hidden show as absent', async () => {
       const [app, sync, credentials, storage] = loadInOrder([
         STORE, 'engine/sync/gpodderSync.ts', 'engine/sync/gpodderCredentials.ts', 'engine/storage/database.ts',
@@ -4023,11 +4023,14 @@ describe('Hidden show remote membership', () => {
         addLog: async () => {},
       });
       credentials.unlockGPodderSecret = () => 'fixture';
-      sync.performGPodderSync = async () => ({
-        addedFeedUrls: action === 'add' ? [show.feedUrl] : [],
-        removedFeedUrls: action === 'remove' ? [show.feedUrl] : [],
-        remoteActions: [], actionsUploaded: [], subscriptionsPushed: false,
-      });
+      sync.performGPodderSync = async () => {
+        if (action === 'remove after Add') store.setState({ podcasts: [{ ...show, notSubscribed: undefined, subscribedAt: 99 }] });
+        return {
+          addedFeedUrls: action === 'add' ? [show.feedUrl] : [],
+          removedFeedUrls: action.startsWith('remove') ? [show.feedUrl] : [],
+          remoteActions: [], actionsUploaded: [], subscriptionsPushed: false,
+        };
+      };
       store.setState({
         podcasts: [show], episodes: [ep], updateGlobalSettings: async () => {},
         unsubscribeFromPodcast: async () => calls.push('remove'),
@@ -4042,7 +4045,12 @@ describe('Hidden show remote membership', () => {
 
 describe('Hidden shows in the store', () => {
   function fixture() {
-    const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
+    const [app, parser, storage, cloud, directory] = loadInOrder([
+      STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts', 'engine/storage/cloudBackup.ts',
+      'engine/discovery/directoryService.ts',
+    ]);
+    directory.searchDirectoryFeedUrls = async () => [];
+    directory.askFeedListings = async () => [];
     const store = app.usePineStore as StoreLike;
     const db = storage.PineDatabase as Record<string, unknown>;
     const podcast = { ...podcastFixture('show'), subscribedAt: 123, artworkUrl: 'https://example.org/art',
@@ -4052,7 +4060,7 @@ describe('Hidden shows in the store', () => {
     const saved: string[] = [];
     const writes = (kind: string) => async () => { saved.push(kind); };
     Object.assign(db, {
-      loadPodcastFeedUrl: async () => null, upsertPodcast: writes('show'), patchPodcastSubscribed: writes('promote'),
+      loadPodcastFeedUrl: async () => null, upsertPodcast: writes('show'), promoteHiddenPodcast: writes('promote'),
       upsertEpisode: writes('episode'), upsertEpisodesBatch: writes('batch'),
       upsertRefreshedEpisodesBatch: writes('refresh'), deletePodcast: writes('delete'),
       recordSubscriptionDelta: writes('delta'), saveSyncTombstones: writes('tombstones'),
@@ -4071,8 +4079,142 @@ describe('Hidden shows in the store', () => {
     const hidden = { ...podcast, notSubscribed: true };
     const kept = { ...episodes[0], positionMs: 42, isStarred: true, downloadStatus: 'downloaded', localFileUri: 'file:///one' };
     const seed = () => store.setState({ podcasts: [hidden], episodes: [kept] });
-    return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden };
+    return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden, cloud, directory };
   }
+
+  it('preserves listener settings and revision when Add exposes a manual playlist member', async () => {
+    const f = fixture();
+    f.hidden.settings = { ...f.hidden.settings, playbackSpeed: 1.75 };
+    f.hidden.updatedAt = 91;
+    const revision = Date.now() + 1000;
+    f.seed();
+    f.store.setState({ playlists: [{ id: 'mine', isSmart: false, manualEpisodeIds: ['one'], updatedAt: revision }] });
+    await f.subscribe();
+    const show = f.state().podcasts[0];
+    assert.equal(show.settings.playbackSpeed, 1.75);
+    assert.equal(show.updatedAt, 91);
+    assert.ok((f.store.getState().playlists as { updatedAt: number }[])[0].updatedAt > revision);
+  });
+
+  it('uses fresh enclosure metadata for a saved episode on selection and on Add', async () => {
+    const f = fixture();
+    f.seed();
+    const ep = f.parsed.episodes[0];
+    ep.mediaUrl += '?token=live';
+    await f.state().saveHiddenEpisode(f.parsed, ep.id);
+    assert.equal(f.state().episodes[0].mediaUrl, ep.mediaUrl);
+    assert.ok(f.saved.includes('refresh'));
+    ep.mediaUrl += '2';
+    await f.subscribe();
+    const current = f.state().episodes.find(e => e.id === ep.id)!;
+    assert.equal(current.mediaUrl, ep.mediaUrl);
+    assert.equal(current.positionMs, 42);
+    assert.equal(current.localFileUri, 'file:///one');
+  });
+
+  it('reuses the stored id and enclosure GUIDs on Add after a feed move and title edit', async () => {
+    const f = fixture();
+    f.seed();
+    let options: { existingPodcastId?: string; guidByMediaUrl?: Map<string, string> } = {};
+    f.parser.fetchAndParseFeed = async (_url: string, opts: typeof options) => {
+      options = opts;
+      return { parsed: structuredClone(f.parsed) };
+    };
+    await f.subscribe();
+    assert.equal(options.guidByMediaUrl?.get(f.kept.mediaUrl), f.kept.guid);
+    assert.equal(options.existingPodcastId, f.hidden.id);
+  });
+
+  it('a forced hidden refresh stops before applying a feed move or sending deltas', async () => {
+    const f = fixture();
+    f.seed();
+    const newFeedUrl = 'https://feeds.example.com/new.xml';
+    f.db.patchPodcastFeedUrl = async () => {};
+    f.parser.fetchAndParseFeed = async () => ({ parsed: { ...structuredClone(f.parsed), newFeedUrl } });
+    await f.state().refreshPodcast('show', true);
+    assert.equal(f.state().podcasts[0].feedUrl, f.hidden.feedUrl);
+    assert.deepEqual(f.state().subscriptionDeltas, []);
+  });
+
+  it('keeps a verified Apple id when a later save has only a feed address', async () => {
+    const f = fixture();
+    f.seed();
+    f.store.setState({ directoryIdentities: { show: { itunesId: '123456', alternateFeedUrls: ['https://feeds.example.com/old'] } } });
+    f.db.loadDirectoryIdentities = async () => ({});
+    f.db.saveDirectoryIdentities = async () => {};
+    await f.state().saveHiddenEpisode(f.parsed, 'two', { alternateFeedUrls: [f.hidden.feedUrl] });
+    const ids = (f.store.getState().directoryIdentities as Record<string, { itunesId?: string; alternateFeedUrls: string[] }>).show;
+    assert.equal(ids.itunesId, '123456');
+    assert.ok(ids.alternateFeedUrls.includes('https://feeds.example.com/old'));
+  });
+
+  it('checks listing after identity and a failed identity write still permits the action', async () => {
+    const f = fixture();
+    f.parsed.podcast.feedUrl = 'https://feeds.example.com/' + 'a'.repeat(48);
+    const events: string[] = [];
+    f.store.setState({ rememberDirectoryIdentity: async (_: string, identity: object) => {
+      f.store.setState({ directoryIdentities: { show: identity } });
+      events.push('identity');
+      throw new Error('busy');
+    } });
+    f.directory.askFeedListings = async () => { events.push('ask'); return ['listed']; };
+    f.db.saveFeedListings = async () => {};
+    f.db.loadFeedListings = async () => { events.push('listing'); return {}; };
+    const identity = { itunesId: '123456', alternateFeedUrls: [f.parsed.podcast.feedUrl] };
+    assert.equal(await f.state().saveHiddenEpisode(f.parsed, 'one', identity), 'one');
+    assert.deepEqual(events, ['identity', 'listing', 'ask']);
+  });
+
+  it('a sweep during swipe Undo preserves a streamed episode and its position', async () => {
+    const f = fixture();
+    const live = { ...f.kept, isStarred: false, downloadStatus: 'not_downloaded', localFileUri: undefined };
+    f.store.setState({ podcasts: [f.hidden], episodes: [live],
+      setEpisodePlayed: async () => f.store.setState({ episodes: [{ ...live, isPlayed: true, positionMs: 0 }] }) });
+    await (f.store.getState().dismissEpisode as (id: string) => Promise<void>)('one');
+    await f.state().sweepHiddenShows();
+    assert.equal(f.state().episodes.length, 1);
+    f.db.updateEpisodeUserStatesBatch = async () => {};
+    await (f.store.getState().undoDismissEpisode as () => Promise<void>)();
+    assert.equal(f.state().episodes[0].positionMs, 42);
+  });
+
+  it('deleting a hidden bookmark stays local', async () => {
+    const f = fixture();
+    f.seed();
+    f.db.updateEpisodeBookmarks = async () => {};
+    await (f.store.getState().deleteBookmark as (id: string, bookmark: string) => Promise<void>)('one', 'b');
+    assert.ok(!(f.store.getState().tombstones as { deletedBookmarks?: Record<string, number> }).deletedBookmarks?.b);
+    assert.ok(!f.saved.includes('tombstones'));
+  });
+
+  it('preserves a backed-up subscription for retry when hidden promotion is offline', async () => {
+    const f = fixture();
+    f.seed();
+    f.parser.fetchAndParseFeed = async () => { throw new Error('offline'); };
+    const backup = structuredClone(f.parsed.podcast);
+    backup.settings.playbackSpeed = 1.25;
+    f.cloud.readCloudBackupSnapshot = async () => ({ categories: { podcasts: { included: true } }, podcasts: [backup] });
+    f.db.saveSettings = async () => {};
+    let pending: Podcast[] = [];
+    f.db.saveDeferredSubscriptions = async (shows: Podcast[]) => { pending = shows; };
+    let writes = 0;
+    f.cloud.writeCloudBackupSnapshot = async (params: { deferredSubscriptions: Podcast[] }) => {
+      assert.deepEqual(params.deferredSubscriptions, [backup]);
+      writes++;
+      return { written: false };
+    };
+    const restored = await (f.store.getState().restoreFromCloudBackupSnapshot as () => Promise<{ podcastsDeferred: number }>)();
+    assert.equal(restored.podcastsDeferred, 1);
+    assert.equal(writes, 0);
+    assert.deepEqual(pending, [backup]);
+    assert.equal(f.state().podcasts[0].notSubscribed, true);
+    await (f.store.getState().runCloudBackupNow as () => Promise<unknown>)();
+    assert.equal(writes, 1);
+    f.parser.fetchAndParseFeed = async () => ({ parsed: structuredClone(f.parsed) });
+    await f.subscribe();
+    assert.equal(f.state().podcasts[0].settings.playbackSpeed, 1.25);
+    assert.deepEqual(pending, []);
+  });
 
   it('serializes duplicate taps and distinct episodes by feed with no subscription effects', async () => {
     const { state, parsed, store, saved } = fixture();
@@ -4091,7 +4233,10 @@ describe('Hidden shows in the store', () => {
     await f.subscribe();
     assert.equal(f.state().podcasts[0].notSubscribed, undefined);
     assert.equal(f.state().episodes.length, 2);
-    assert.deepEqual(f.state().episodes.find(e => e.id === 'one'), f.kept);
+    const saved = f.state().episodes.find(e => e.id === 'one')!;
+    for (const key of Object.keys(f.kept) as (keyof typeof f.kept)[]) {
+      assert.deepEqual(saved[key], f.kept[key], key);
+    }
     assert.ok(f.saved.includes('promote'));
     assert.deepEqual(f.state().subscriptionDeltas.map(d => d.op), ['add']);
   });
@@ -4153,5 +4298,82 @@ describe('Hidden shows in the store', () => {
     assert.deepEqual(f.saved, ['delete']);
     assert.equal(f.state().episodes.length, 0);
     assert.equal(f.state().podcasts.length, 0);
+  });
+});
+
+describe('Preview actions', () => {
+  const show = podcastFixture('show');
+  const ep = episodeFixture('one');
+  type Act = (action: 'play' | 'download', episode: object, content: object) => Promise<void>;
+
+  it('does not pass payment recipients from a different directory address', async () => {
+    const [app, directory] = loadInOrder([STORE, 'components/addDirectoryShow.ts']);
+    const store = app.usePineStore as StoreLike;
+    const valueBlock = { type: 'lightning' };
+    const blocks: unknown[] = [];
+    store.setState({
+      subscribeToFeed: async (_: string, __: unknown, options: { fallbackValueBlock?: unknown }) => {
+        blocks.push(options.fallbackValueBlock);
+        return show;
+      },
+      rememberDirectoryIdentity: async () => {},
+    });
+    const add = directory.addDirectoryShow as (url: unknown, row: object) => Promise<void>;
+    await add(show.feedUrl, { ...show, valueBlock, feedUrl: 'https://different.org/feed' });
+    await add(show.feedUrl, { ...show, valueBlock });
+    assert.deepEqual(blocks, [undefined, valueBlock]);
+  });
+
+  it('a different feed holding the same episode id cannot receive preview actions', async () => {
+    const [app, actions, storage] = loadInOrder([STORE, 'components/previewEpisodeAction.ts', 'engine/storage/database.ts']);
+    Object.assign(storage.PineDatabase as object, { loadPodcastFeedUrl: async () => 'https://new.org/rss' });
+    const store = app.usePineStore as StoreLike;
+    const requests: string[] = [];
+    store.setState({ podcasts: [{ ...show, feedUrl: 'https://new.org/rss' }], episodes: [ep],
+      playEpisode: async () => requests.push('play'), downloadEpisode: async () => requests.push('download') });
+    for (const kind of ['play', 'download'] as const) {
+      await (actions.actOnEpisode as Act)(kind, ep, { podcast: show, episodes: [ep] });
+    }
+    assert.deepEqual(requests, []);
+  });
+
+  it('a newer listener tap wins while a preview save waits for Add', async () => {
+    const [app, actions] = loadInOrder([STORE, 'components/previewEpisodeAction.ts']);
+    const store = app.usePineStore as StoreLike;
+    const requests: string[] = [];
+    let release!: (id: string) => void;
+    const held = new Promise<string>(resolve => { release = resolve; });
+    store.setState({ podcasts: [show], episodes: [], saveHiddenEpisode: () => held,
+      playEpisode: async (id: string) => requests.push(id) });
+    const pending = (actions.actOnEpisode as Act)('play', ep, { podcast: show, episodes: [ep] });
+    const later = (app.beginListenerTap as () => { release(): void })();
+    later.release();
+    store.setState({ episodes: [ep] });
+    release('one');
+    await pending;
+    assert.deepEqual(requests, []);
+    assert.equal((app.isPlayLoading as () => boolean)(), false);
+    await (actions.actOnEpisode as Act)('play', ep, { podcast: show, episodes: [ep] });
+    assert.deepEqual(requests, ['one']);
+  });
+
+  it('Notes re-adds a hidden show only for a missing episode', async () => {
+    const [app, notes] = loadInOrder([STORE, NOTES]);
+    const store = app.usePineStore as StoreLike;
+    const missing = episodeFixture('other');
+    const calls: string[] = [];
+    store.setState({ podcasts: [{ ...show, notSubscribed: true }], episodes: [ep],
+      refreshPodcast: async () => calls.push('refresh'),
+      subscribeToFeed: async () => { calls.push('add'); store.setState({ podcasts: [show], episodes: [ep, missing] }); },
+      downloadEpisode: async (id: string) => calls.push(id) });
+    const download = (episode: Record<string, unknown>, allowResubscribe = false) =>
+      (notes.playOrRedownloadFromNote as (note: object, options: object) => Promise<{ action: string }>)({
+        feedUrl: show.feedUrl, episodeGuid: episode.guid, mediaUrl: episode.mediaUrl,
+        episodeKey: 'note', podcastTitle: 'show',
+      }, { mode: 'download', allowResubscribe });
+    assert.equal((await download(ep)).action, 'downloaded');
+    assert.equal((await download(missing)).action, 'needs_resubscribe');
+    assert.equal((await download(missing, true)).action, 'downloaded');
+    assert.deepEqual(calls, ['one', 'add', 'other']);
   });
 });

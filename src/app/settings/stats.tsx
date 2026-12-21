@@ -34,7 +34,7 @@ export default function ListeningStatsScreen() {
     return formatDurationCompact(s * 1000);
   }, [smartSpeedSavedSeconds]);
 
-  const podcastsById = useMemo(() => selectPodcastsById(allPodcasts), [allPodcasts]);
+  const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
   const summary = useMemo(() => {
     const entries = Object.values(stats);
@@ -42,7 +42,7 @@ export default function ListeningStatsScreen() {
     const totalCompleted = entries.reduce((sum, e) => sum + e.episodesCompleted, 0);
     const playedEpisodes = episodes.filter((e) => e.isPlayed).length;
     const sorted = [...entries]
-      .filter((e) => e.totalListenedSeconds > 0 || e.episodesCompleted > 0)
+      .filter((e) => podcastsById[e.podcastId] && (e.totalListenedSeconds > 0 || e.episodesCompleted > 0))
       .sort((a, b) => b.totalListenedSeconds - a.totalListenedSeconds);
     const maxSec = sorted[0]?.totalListenedSeconds || 1;
 
@@ -52,7 +52,7 @@ export default function ListeningStatsScreen() {
       sorted,
       maxSec,
     };
-  }, [stats, episodes]);
+  }, [stats, episodes, podcastsById]);
 
   return (
     <ScrollView

@@ -80,6 +80,7 @@ import {
 } from '../playback/voiceBoost';
 import {
   buildCarPlayLibrarySnapshot,
+  buildCarPlayNowPlayingPayload,
   formatCarPlayEpisodeSubtitle,
   getNextCarPlaySpeed,
 } from '../carplay/carplayModel';
@@ -3752,14 +3753,34 @@ describe('Hidden show exclusions', () => {
     const rows = [eps[0], { ...eps[1], pubDate: eps[0].pubDate + 1 }];
     assert.deepEqual(selectSmartPlaylistAutoDownloadIds([pl], rows, { [normal.id]: normal, hidden }), [normal.id]);
   });
-  it('omits hidden CarPlay shows but keeps current, queued and downloaded episodes', () => {
+  it('omits hidden rows before manual and smart playlist sorting and limits', () => {
+    const pl: Playlist = {
+      id: 'list', name: 'List', icon: 'list', isSmart: false, sortOrder: 'manual', continuousPlay: true,
+      rules: { ...DEFAULT_SMART_RULES, maxEpisodes: 1 }, manualEpisodeIds: ['hidden', normal.id],
+      displayOrder: 0, createdAt: 1, updatedAt: 1,
+    };
+    const pods = { hidden, [normal.id]: normal };
+    assert.deepEqual(evaluatePlaylist(pl, eps, pods), [eps[0]]);
+    assert.deepEqual(evaluatePlaylist({ ...pl, isSmart: true, sortOrder: 'newest_first' },
+      [{ ...eps[1], pubDate: eps[0].pubDate + 1 }, eps[0]], pods), [eps[0]]);
+  });
+  it('omits hidden CarPlay shows, queued and downloaded episodes', () => {
     const snap = buildCarPlayLibrarySnapshot({
       podcasts: shows, episodes: eps.map(e => ({ ...e, downloadStatus: 'downloaded' })), playlists: [],
       settings: DEFAULT_GLOBAL_SETTINGS, playback: { currentEpisodeId: normal.id, queueEpisodeIds: ['hidden'],
         isPlaying: true, positionMs: 1, durationMs: 100, playbackSpeed: 1 },
     });
     assert.deepEqual(snap.podcasts.map(p => p.id), [normal.id]);
-    assert.equal(snap.episodes.hidden.podcastId, 'hidden');
-    assert.ok(snap.downloadedEpisodeIds.includes('hidden'));
+    assert.ok(!JSON.stringify(snap).includes('hidden'));
+  });
+  it('hides the current episode even in standalone CarPlay updates', () => {
+    const now = buildCarPlayNowPlayingPayload({
+      episodes: eps, podcastsById: { hidden, [normal.id]: normal },
+      playback: { currentEpisodeId: 'hidden', queueEpisodeIds: ['hidden', normal.id],
+        isPlaying: true, positionMs: 1, durationMs: 100, playbackSpeed: 1 },
+    });
+    assert.equal(now.episodeId, null);
+    assert.equal(now.isPlaying, false);
+    assert.deepEqual(now.upNextEpisodeIds, [normal.id]);
   });
 });

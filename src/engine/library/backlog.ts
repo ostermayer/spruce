@@ -222,7 +222,8 @@ export function isBacklogEpisode(episode: Episode, index: BacklogIndex): boolean
 
 /** Unplayed for counts, the Unplayed playlist, the icon badge and auto-download. */
 export function countsAsUnplayed(episode: Episode, index: BacklogIndex): boolean {
-  return !episode.isPlayed && !isBacklogEpisode(episode, index);
+  // A local download can be marked played normally, but only subscriptions count.
+  return !index.hiddenIds.has(episode.podcastId) && !episode.isPlayed && !isBacklogEpisode(episode, index);
 }
 
 /** The Mark toggle adds a backlog episode to Unplayed; any other episode flips. */

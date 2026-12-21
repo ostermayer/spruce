@@ -97,6 +97,7 @@ export function buildCloudBackupSnapshot(params: {
   playlists: Playlist[];
   /** Restored states whose episode is not in the library yet; kept so a rewrite never drops them. */
   pendingEpisodeStates?: CloudBackupEpisodeState[];
+  deferredSubscriptions?: Podcast[];
   notesCreditKey?: string | null;
   nowMs?: number;
 }): CloudBackupSnapshot {
@@ -144,7 +145,9 @@ export function buildCloudBackupSnapshot(params: {
     : undefined;
 
   const sanitizedPodcasts: Podcast[] | undefined = cfg.podcasts.enabled
-    ? params.podcasts.filter(syncsAsSubscription).map(backupPodcastRecord)
+    // Only carry the original backup record. It must never make the local episode or
+    // playlist membership shareable, so it stays out of the live feed index above.
+    ? [...params.podcasts, ...(params.deferredSubscriptions ?? [])].filter(syncsAsSubscription).map(backupPodcastRecord)
     : undefined;
 
   const liveEpisodeStates: CloudBackupEpisodeState[] | undefined = cfg.episodes.enabled

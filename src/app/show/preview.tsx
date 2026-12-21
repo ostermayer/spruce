@@ -5,17 +5,17 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Text } from '../../components/ScaledText';
 import { useReadableContentStyle } from '../../components/safeLayout';
 import { addDirectoryShow } from '../../components/addDirectoryShow';
-import { requestDownloadNow } from '../../components/downloadNow';
-import { findEpisodeById } from '../../components/DowncastUI';
+import { actOnEpisode } from '../../components/previewEpisodeAction';
 import { EpisodeActionSheet } from '../../components/EpisodeActionSheet';
 import { EpisodeRow } from '../../components/EpisodeRow';
 import { AddShowButton, ShowPreviewHeader } from '../../components/ShowPreviewHeader';
 import { useDeviceOffline } from '../../components/useSuperSearch';
 import { takePreviewHandoff } from '../../engine/discovery/previewHandoff';
-import { previewContent, previewHeader, showRoute, type PreviewContent } from '../../engine/discovery/previewModel';
-import { directoryIdentityOf } from '../../engine/discovery/savedShowIdentities';
+import {
+  canLoadPreviewFeed, previewFeedUrl, previewContent, previewHeader, savedPreviewEpisode, showRoute, type PreviewContent,
+} from '../../engine/discovery/previewModel';
 import type { IdentifiedDirectoryPodcast } from '../../engine/discovery/showIdentity';
-import { isSubscribedShow } from '../../engine/library/hiddenShows';
+import { isSubscribedShow, savedFeedParseOptions } from '../../engine/library/hiddenShows';
 import { fetchAndParseFeed } from '../../engine/parser/feedParser';
 import { normalizeFeedUrl } from '../../engine/utils/formatters';
 import { showPreviewDescription } from '../../engine/utils/uiLabels';
@@ -23,23 +23,30 @@ import type { DirectoryPodcast, Episode, Podcast } from '../../models/types';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 
-function usePreviewFeed(feedUrl: string) {
+function usePreviewFeed(feedUrl: string, fromDirectory: boolean) {
   const offline = useDeviceOffline();
   const [attempt, setAttempt] = useState(0);
   const [live, setLive] = useState<PreviewContent>();
   const [failed, setFailed] = useState(false);
   useFocusEffect(useCallback(() => {
     if (live || (offline && !attempt)) return;
+    const { podcasts, episodes } = usePineStore.getState();
+    const stored = podcasts.find(p => normalizeFeedUrl(p.feedUrl) === normalizeFeedUrl(feedUrl));
+    // A listener can retry a saved HTTP feed explicitly. A link alone cannot start the request.
+    if (!canLoadPreviewFeed(feedUrl, fromDirectory || (!!stored && attempt > 0))) {
+      setFailed(true);
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     setFailed(false);
-    fetchAndParseFeed(feedUrl, { signal }).then(({ parsed }) => {
+    fetchAndParseFeed(feedUrl, { signal, ...savedFeedParseOptions(stored, episodes) }).then(({ parsed }) => {
       if (signal.aborted) return;
       if (parsed) setLive(parsed);
       else setFailed(true);
     }).catch(() => { if (!signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [attempt, feedUrl, live, offline]));
+  }, [attempt, feedUrl, fromDirectory, live, offline]));
   const state = live ? 'loaded' : offline ? 'offline' : failed ? 'failed' : 'loading';
   return { live, state, retry: () => setAttempt(n => n + 1) };
 }
@@ -78,29 +85,6 @@ function useAddShow(feedUrl: string, row?: IdentifiedDirectoryPodcast, subscribe
   return { busy, add };
 }
 
-async function actOnEpisode(
-  action: 'play' | 'download', episode: Episode, content: PreviewContent,
-  row?: IdentifiedDirectoryPodcast
-) {
-  const store = usePineStore.getState();
-  const saved = findEpisodeById(store.episodes, episode.id);
-  try {
-    const id = saved?.id ?? await store.saveHiddenEpisode(content, episode.id, row && directoryIdentityOf(row));
-    if (!id) throw new Error('This episode is no longer available.');
-    const current = usePineStore.getState();
-    if (action === 'play') {
-      if (id === current.playback.currentEpisodeId) await current.togglePlayPause({ warmVideoLookup: true });
-      else await current.playEpisode(id, { warmVideoLookup: true });
-    } else if (saved?.downloadStatus === 'downloading' || saved?.downloadStatus === 'queued') {
-      current.cancelDownload(id);
-    } else {
-      requestDownloadNow(id);
-    }
-  } catch (err) {
-    Alert.alert(action === 'play' ? 'Playback Error' : 'Download Error', err instanceof Error ? err.message : String(err));
-  }
-}
-
 function PreviewEpisode({ item, content, row, onMenu }: {
   item: Episode;
   content: PreviewContent;
@@ -109,10 +93,11 @@ function PreviewEpisode({ item, content, row, onMenu }: {
 }) {
   const theme = usePineTheme();
   const [expanded, setExpanded] = useState(false);
-  const current = usePineStore(s => s.playback.currentEpisodeId === item.id);
+  const current = usePineStore(s => s.playback.currentEpisodeId === item.id &&
+    !!savedPreviewEpisode(s, content.podcast, item));
   const playing = usePineStore(s => current && s.playback.isPlaying);
   const details = () => setExpanded(value => !value);
-  const menu = () => findEpisodeById(usePineStore.getState().episodes, item.id) ? onMenu(item.id) : details();
+  const menu = () => savedPreviewEpisode(usePineStore.getState(), content.podcast, item) ? onMenu(item.id) : details();
   return (
     <EpisodeRow
       episode={item}
@@ -172,7 +157,7 @@ function ShowPreview({ feedUrl }: { feedUrl: string }) {
   const column = useReadableContentStyle();
   const [row] = useState(() => takePreviewHandoff(feedUrl));
   const [menu, setMenu] = useState<string | null>(null);
-  const { live, state, retry } = usePreviewFeed(feedUrl);
+  const { live, state, retry } = usePreviewFeed(feedUrl, !!row);
   const { content, subscribed } = usePreviewContent(feedUrl, live, row);
   const button = useAddShow(feedUrl, row, subscribed);
   const show = previewHeader(row, content, !!live);
@@ -200,7 +185,7 @@ function ShowPreview({ feedUrl }: { feedUrl: string }) {
 
 export default function ShowPreviewScreen() {
   const { feedUrl } = useLocalSearchParams<{ feedUrl: string }>();
-  const url = typeof feedUrl === 'string' ? normalizeFeedUrl(feedUrl) : '';
+  const url = previewFeedUrl(feedUrl);
   return <ShowPreview key={url} feedUrl={url} />;
 }
 

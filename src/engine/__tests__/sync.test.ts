@@ -1,3 +1,4 @@
+import { promotionPlaylistRevisions } from '../library/hiddenShows';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -2437,7 +2438,8 @@ interface PineDatabaseUnderTest {
   ) => Promise<void>;
   updateEpisodeUserStatesBatch: (eps: Episode[]) => Promise<void>;
   markEpisodeListenerTouched: (id: string, at: number) => Promise<void>;
-  patchPodcastSubscribed: (id: string, at: number) => Promise<void>;
+  promoteHiddenPodcast: (params: object) => Promise<void>;
+  upsertPlaylist: (playlist: Playlist) => Promise<void>;
   patchPodcastPeerSubscribedAt: (id: string, at: number) => Promise<void>;
   loadGPodderPendingAdds: (identity: string) => Promise<unknown[]>;
   saveGPodderPendingAdds: (identity: string, adds: unknown[]) => Promise<void>;
@@ -4033,7 +4035,7 @@ describe('Store wiring: moved shows and saved show identities', () => {
     // A feed move updates memory before its queued database write runs, so memory comes first.
     assert.ok(helper.includes('[liveFeedUrl, savedFeedUrl].find('));
     assert.ok(helper.includes('isReusedFeedAddress(url, feedUrl)'));
-    const work = sliceFrom('subscribeToFeed: async', 6500);
+    const work = storeSrc.slice(storeSrc.indexOf('subscribeToFeed: async'), storeSrc.indexOf('unsubscribeFromPodcast: async'));
     const fetch = work.indexOf('await fetchAndParseFeed(cleanUrl');
     // The id the parse will derive, so the refusal names the moved show's id too.
     assert.ok(work.includes("const expectedId = stableId('pod', normalizeFeedUrl(cleanUrl));"));
@@ -4044,7 +4046,7 @@ describe('Store wiring: moved shows and saved show identities', () => {
     const after = work.indexOf('const movedShowFeedUrl = await movedShowHoldingId(podcast.id, podcast.feedUrl);');
     assert.ok(after > fetch, 'checked again: a refresh can move a show while the request runs');
     assert.ok(work.indexOf('if (movedShowFeedUrl) throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);') > after);
-    for (const write of ['SecureSecrets.setPodcastPassword(podcast.id', 'PineDatabase.upsertPodcast({ ...podcast']) {
+    for (const write of ['SecureSecrets.setPodcastPassword(podcast.id', 'PineDatabase.upsertPodcast({ ...podcast', 'PineDatabase.promoteHiddenPodcast(']) {
       assert.ok(work.indexOf(write) > after, `${write} comes after the check`);
     }
     assert.ok(!work.includes('existingPodcastId'), 'a new subscription keeps the derived id');
@@ -4061,7 +4063,8 @@ describe('Store wiring: moved shows and saved show identities', () => {
 
   it('both restores skip a refused show without writing its record, and count it', () => {
     for (const marker of ['restoreFromCloudBackupSnapshot: async', 'importFullBackupJson: async']) {
-      const restore = sliceFrom(marker, 12000);
+      const start = storeSrc.indexOf(marker);
+      const restore = storeSrc.slice(start, storeSrc.indexOf('\n    },', start));
       const skip = restore.indexOf('if (isReusedFeedAddressError(error)) {');
       assert.ok(skip !== -1, `${marker} matches the refusal`);
       assert.ok(skip < restore.indexOf('const fallbackPod: Podcast'), 'before the offline fallback');
@@ -4075,7 +4078,7 @@ describe('Store wiring: moved shows and saved show identities', () => {
       assert.ok(restore.includes(listed), `${marker} reads the listed id`);
       const read = restore.indexOf('const backupFeedUrls = feedUrlsOfRestoredShows(');
       assert.ok(read !== -1 && read < skip, `${marker} reads the backup's feeds once`);
-      assert.ok(restore.includes('podcastsSkipped, playlistsRestored'), 'the summary returns the count');
+      assert.match(restore, /return \{ podcastsRestored, podcastsSkipped, (?:podcastsDeferred, )?playlistsRestored/, 'the summary returns the count');
       // Its episode states go to the moved show, or are dropped.
       assert.ok(/applyRestoredEpisodeStates\([^)]*, skippedShows\)/.test(restore), `${marker} passes the skipped shows`);
     }
@@ -4120,6 +4123,37 @@ describe('Hidden show storage', () => {
     assert.equal(mapPodcastRow({}).notSubscribed, undefined);
   });
 
+  it('rolls back the whole Add on delta failure, then advances the playlist revision on success', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      const hidden = makePodcast({ notSubscribed: true });
+      const saved = makeEpisode({ positionMs: 101, isStarred: true });
+      await db.upsertPodcast(hidden);
+      await db.upsertEpisode(saved);
+      await db.upsertPlaylist(makePlaylist({ manualEpisodeIds: [saved.id], updatedAt: T0 }));
+      sqlite.exec("CREATE TRIGGER reject_delta BEFORE INSERT ON subscription_deltas BEGIN SELECT RAISE(ABORT,'delta failed'); END");
+      const promote = async () => db.promoteHiddenPodcast({
+        podcast: makePodcast({ title: 'Live' }),
+        episodes: [makeEpisode({ mediaUrl: 'https://cdn.example.com/new' }), makeEpisode({ id: 'two', guid: 'two' })],
+        delta: { feedUrl: FEED, op: 'add', timestamp: T0 }, tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} },
+        playlistRevisions: new Map([['pl_1', T0 + 1]]),
+      });
+      await assert.rejects(promote(), /delta failed/);
+      const before = await db.loadAll();
+      assert.equal(before.podcasts[0].notSubscribed, true);
+      assert.equal(before.podcasts[0].title, hidden.title);
+      assert.deepEqual(before.episodes.map(e => e.mediaUrl), [saved.mediaUrl]);
+      sqlite.exec('DROP TRIGGER reject_delta');
+      await promote();
+      const after = await db.loadAll();
+      assert.equal(after.podcasts[0].notSubscribed, undefined);
+      assert.equal(after.episodes.length, 2);
+      assert.equal(after.episodes.find(e => e.id === saved.id)?.positionMs, 101);
+      assert.equal(sqlite.prepare("SELECT updated_at FROM playlists WHERE id='pl_1'").get()?.updated_at, T0 + 1);
+    } finally { sqlite.close(); }
+  });
+
   it('promotes once and a stale upsert cannot hide the show again', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
@@ -4127,7 +4161,10 @@ describe('Hidden show storage', () => {
       const hidden = makePodcast({ notSubscribed: true });
       await db.upsertPodcast(hidden);
       assert.equal((await db.loadAll()).podcasts[0].notSubscribed, true);
-      await db.patchPodcastSubscribed(hidden.id, T0 + 1);
+      await db.promoteHiddenPodcast({
+        podcast: makePodcast({ subscribedAt: T0 + 1 }), episodes: [], delta: null,
+        tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} }, playlistRevisions: new Map(),
+      });
       await db.upsertPodcast(hidden);
       const [show] = (await db.loadAll()).podcasts;
       assert.equal(show.notSubscribed, undefined);
@@ -4166,6 +4203,28 @@ describe('Hidden show sync', () => {
     assert.equal(Object.keys(snap.subscriptions).length, 1);
     assert.deepEqual(Object.values(snap.episodes).map(s => s.guid), ['g1']);
     assert.deepEqual(snap.playlists.pl_1.playlist?.manualEpisodeIds, ['ep_1']);
+  });
+
+  it('a peer with the unchanged local-only playlist cannot erase the newly shareable entry', () => {
+    const list = makePlaylist({ manualEpisodeIds: ['local'] });
+    const remote = snapshot('peer', { podcasts, episodes, playlists: [list] });
+    assert.deepEqual(remote.playlists[list.id].playlist?.manualEpisodeIds, []);
+    const revision = promotionPlaylistRevisions([list], [episodes[1]], T0).get(list.id)!;
+    const local = snapshot('here', { podcasts: [podcasts[0], { ...hidden, notSubscribed: false }],
+      episodes, playlists: [{ ...list, updatedAt: revision }] });
+    assert.deepEqual(mergePearSnapshots(local, remote).playlistsToUpsert, []);
+    assert.deepEqual(mergePearSnapshots(remote, local).playlistsToUpsert[0].manualEpisodeIds, ['local']);
+  });
+
+  it('carries a pending subscription without copying hidden state into the next backup', () => {
+    const original = makePodcast({ id: hidden.id, feedUrl: hidden.feedUrl, title: 'From backup' });
+    const backup = buildCloudBackupSnapshot({
+      deviceId: 'd', settings: DEFAULT_GLOBAL_SETTINGS, podcasts, episodes, playlists,
+      deferredSubscriptions: [original],
+    });
+    assert.equal(backup.podcasts?.find(p => p.id === hidden.id)?.title, 'From backup');
+    assert.deepEqual(backup.episodeStates?.map(s => s.guid), ['g1']);
+    assert.deepEqual(backup.playlists?.[0].manualEpisodeIds, ['ep_1']);
   });
 
   it('queues played actions only for subscriptions', () => {

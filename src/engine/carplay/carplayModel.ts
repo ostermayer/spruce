@@ -218,7 +218,7 @@ export function buildCarPlayNowPlayingPayload(params: {
   const { episodes, podcastsById, playback } = params;
   const episodesById = new Map<string, Episode>();
   for (const ep of episodes) {
-    episodesById.set(ep.id, ep);
+    if (!podcastsById[ep.podcastId]?.notSubscribed) episodesById.set(ep.id, ep);
   }
 
   const currentEp = playback.currentEpisodeId
@@ -269,11 +269,12 @@ export function buildCarPlayLibrarySnapshot(params: {
   playback: CarPlayPlaybackInput;
   settings: GlobalSettings;
 }): CarPlayLibrarySnapshot {
-  const { podcasts, episodes, playlists, playback, settings } = params;
+  const { podcasts, playlists, playback, settings } = params;
   const podcastsById: Record<string, Podcast> = {};
   for (const pod of podcasts) {
     podcastsById[pod.id] = pod;
   }
+  const episodes = params.episodes.filter(ep => !podcastsById[ep.podcastId]?.notSubscribed);
 
   const episodesById = new Map<string, Episode>();
   for (const ep of episodes) {

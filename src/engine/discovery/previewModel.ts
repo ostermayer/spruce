@@ -1,15 +1,37 @@
+import { isPublicHostname } from '../utils/publicHost';
+import { normalizeFeedUrl } from '../utils/formatters';
 import type { DirectoryPodcast, Episode, Podcast } from '../../models/types';
 import { episodeListDate } from '../library/backlog';
-import { isSubscribedShow } from '../library/hiddenShows';
+import { isSubscribedShow, mergePreviewEpisode, subscribedShows } from '../library/hiddenShows';
 import {
   buildSubscribedShowIndex, findSubscribedPodcastId,
   type IdentifiedDirectoryPodcast, type SubscribedShowIndex,
 } from './showIdentity';
 
+// Router decodes query values a second time. Keep percent escapes opaque until then.
+export function previewRoute(feedUrl: string) {
+  return { pathname: '/show/preview' as const, params: { feedUrl: feedUrl.replace(/~/g, '~~').replace(/%/g, '~p') } };
+}
+
+export function previewFeedUrl(value: unknown) {
+  return typeof value === 'string' ? value.replace(/~[p~]/g, part => part === '~p' ? '%' : '~') : '';
+}
+
+export function canLoadPreviewFeed(feedUrl: string, trusted: boolean) {
+  try {
+    const url = new URL(feedUrl);
+    if (url.username || url.password) return false;
+    if (trusted) return url.protocol === 'http:' || url.protocol === 'https:';
+    return url.protocol === 'https:' && isPublicHostname(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function showRoute(podcast: Podcast) {
   return isSubscribedShow(podcast)
     ? `/podcast/${encodeURIComponent(podcast.id)}` as const
-    : { pathname: '/show/preview' as const, params: { feedUrl: podcast.feedUrl } };
+    : previewRoute(podcast.feedUrl);
 }
 
 export function hiddenFeedLookup(podcasts: readonly Podcast[], identities: SubscribedShowIndex['saved']) {
@@ -32,8 +54,30 @@ export function previewTarget(
   return { kind: 'preview', feedUrl: hiddenFeedByIdentity(row) ?? row.feedUrl };
 }
 
+export async function resolvePreviewTarget(row: IdentifiedDirectoryPodcast, read: () => {
+  ensureDirectoryIdentitiesLoaded(): Promise<boolean>;
+  podcasts: Podcast[];
+  directoryIdentities: SubscribedShowIndex['saved'];
+}) {
+  await read().ensureDirectoryIdentitiesLoaded();
+  const { podcasts, directoryIdentities } = read();
+  return previewTarget(row, buildSubscribedShowIndex(subscribedShows(podcasts), directoryIdentities),
+    hiddenFeedLookup(podcasts, directoryIdentities));
+}
+
+export function savedPreviewEpisode(
+  state: { podcasts: Podcast[]; episodes: Episode[] }, podcast: Podcast, episode: Episode
+) {
+  const owner = state.podcasts.find(p => p.id === episode.podcastId);
+  if (!owner || normalizeFeedUrl(owner.feedUrl) !== normalizeFeedUrl(podcast.feedUrl)) return undefined;
+  return state.episodes.find(e => e.id === episode.id && e.podcastId === owner.id && e.guid === episode.guid);
+}
+
 export function previewEpisodes(parsed: Episode[], saved: ReadonlyMap<string, Episode>): Episode[] {
-  return parsed.map(e => saved.get(e.id) ?? e).sort((a, b) => episodeListDate(b) - episodeListDate(a));
+  return parsed.map(e => {
+    const local = saved.get(e.id);
+    return local ? mergePreviewEpisode(local, e) : e;
+  }).sort((a, b) => episodeListDate(b) - episodeListDate(a));
 }
 
 export interface PreviewContent {

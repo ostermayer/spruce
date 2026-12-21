@@ -29,7 +29,7 @@ it('keeps a hidden show until the last local use ends, including Up Next after d
       { ...show, id: 'local', isImportedMedia: true }], [{ ...episode, ...patch }], {
       playingId: null, playlistEpisodeIds: new Set(), upNextIds: new Set(), queuedDownloadIds: new Set(), ...keep,
     });
-  for (const downloadStatus of ['downloaded', 'downloading', 'queued'] as const) {
+  for (const downloadStatus of ['downloaded', 'downloading', 'queued', 'failed'] as const) {
     assert.deepEqual(remove({ downloadStatus }), []);
   }
   assert.deepEqual(remove({ downloadStatus: 'not_downloaded' }, { upNextIds: ids }), []);
@@ -53,10 +53,11 @@ it('saves just the chosen episode and clears the first-store flag', () => {
   assert.equal(hiddenShowRows(feed, 'unknown', 15), null);
 });
 
-it('untouched hidden episodes are backlog even after the save date', () => {
+it('hidden downloads and touched episodes never reach Unplayed or the badge', () => {
   const saved = { ...episode, id: 'saved', downloadStatus: 'downloaded' as const };
   const backlog = buildBacklogIndex([show], [episode, saved]);
   assert.equal(isBacklogEpisode(episode, backlog), true);
   assert.equal(countsAsUnplayed(episode, backlog), false);
-  assert.equal(countsAsUnplayed(saved, backlog), true);
+  assert.equal(countsAsUnplayed(saved, backlog), false);
+  assert.equal(countsAsUnplayed({ ...episode, positionMs: 100 }, backlog), false);
 });

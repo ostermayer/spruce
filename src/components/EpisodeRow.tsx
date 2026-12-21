@@ -196,7 +196,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
   const handleDownloadGlyphPress = useCallback(() => {
     if (episode.downloadStatus === 'downloaded') {
       onOpenMenu();
-    } else if (isSilentStreamCache) {
+    } else if (isSilentStreamCache && previewExpanded === undefined) {
       usePineStore
         .getState()
         .downloadEpisode(episode.id, { automatic: false })
@@ -208,6 +208,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     episode.downloadStatus,
     episode.id,
     isSilentStreamCache,
+    previewExpanded,
     onOpenMenu,
     onPressDownloadAction,
   ]);

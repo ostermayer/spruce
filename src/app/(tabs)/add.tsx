@@ -33,7 +33,7 @@ import {
   findSubscribedPodcastId,
   IdentifiedDirectoryPodcast,
 } from '../../engine/discovery/showIdentity';
-import { hiddenFeedLookup, previewTarget } from '../../engine/discovery/previewModel';
+import { previewRoute, resolvePreviewTarget } from '../../engine/discovery/previewModel';
 import { setPreviewHandoff } from '../../engine/discovery/previewHandoff';
 import { readTextFileFromUri } from '../../engine/downloads/downloadManager';
 import { directoryRowLabel, subscribeButtonLabel } from '../../engine/utils/uiLabels';
@@ -394,12 +394,7 @@ export default function AddTabScreen() {
       inFlightDirectoryOpsRef.current = [...inFlightDirectoryOpsRef.current, item];
       setInFlightShows(inFlightDirectoryOpsRef.current);
       try {
-        // Match against the saved identities, read again first if launch could not read them.
-        await ensureDirectoryIdentitiesLoaded();
-        const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
-        const target = previewTarget(
-          item, buildSubscribedShowIndex(subscribedShows(library), saved), hiddenFeedLookup(library, saved)
-        );
+        const target = await resolvePreviewTarget(item, usePineStore.getState);
         if (target.kind === 'podcast') {
           Keyboard.dismiss();
           router.push(`/podcast/${encodeURIComponent(target.id)}`);
@@ -418,22 +413,18 @@ export default function AddTabScreen() {
         setInFlightShows(inFlightDirectoryOpsRef.current);
       }
     },
-    [ensureDirectoryIdentitiesLoaded]
+    []
   );
 
-  const hiddenFeed = useMemo(
-    () => hiddenFeedLookup(allPodcasts, directoryIdentities), [allPodcasts, directoryIdentities]
-  );
-
-  const openPreview = (item: IdentifiedDirectoryPodcast) => {
+  const openPreview = async (item: IdentifiedDirectoryPodcast) => {
     Keyboard.dismiss();
-    const target = previewTarget(item, subscribedShowIndex, hiddenFeed);
+    const target = await resolvePreviewTarget(item, usePineStore.getState);
     if (target.kind === 'podcast') {
       router.push(`/podcast/${encodeURIComponent(target.id)}`);
       return;
     }
     setPreviewHandoff(item, target.feedUrl);
-    router.push({ pathname: '/show/preview', params: { feedUrl: target.feedUrl } });
+    router.push(previewRoute(target.feedUrl));
   };
 
   const handleSubscribeManual = async () => {

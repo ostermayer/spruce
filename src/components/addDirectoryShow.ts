@@ -1,3 +1,4 @@
+import { normalizeFeedUrl } from '../engine/utils/formatters';
 import { AccessibilityInfo } from 'react-native';
 import { directoryIdentityOf } from '../engine/discovery/savedShowIdentities';
 import type { IdentifiedDirectoryPodcast } from '../engine/discovery/showIdentity';
@@ -10,7 +11,9 @@ export async function addDirectoryShow(feedUrl: string, row?: IdentifiedDirector
   const directoryIdentity = row && directoryIdentityOf(row);
   const podcast = await store.subscribeToFeed(feedUrl, undefined, {
     fallbackArtworkUrl: row?.artworkUrl,
-    fallbackValueBlock: row?.valueBlock,
+    // Directory identities can alias other feeds. Recipients must belong to this address.
+    fallbackValueBlock: row && normalizeFeedUrl(row.feedUrl) === normalizeFeedUrl(feedUrl)
+      ? row.valueBlock : undefined,
     directoryIdentity,
   });
   if (directoryIdentity) {

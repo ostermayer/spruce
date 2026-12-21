@@ -79,13 +79,17 @@ want to 'add' which is a full subscription."
   episode count, description, value block, directory identity) is handed over in memory through a
   small module (`src/engine/discovery/previewHandoff.ts`, keyed by feed URL), so the header draws
   at once before the feed loads. Without a handoff (process restart), the header fills from the
-  parsed feed.
+  parsed feed. Escape percent signs and tildes for the route so a second URL decode cannot
+  change a signed feed address. Without the directory handoff, load only a public HTTPS feed
+  automatically. An explicit Retry can load a saved HTTP feed.
 - Loads with `fetchAndParseFeed` (`engine/parser/feedParser.ts`), aborted on leave. States:
   loading (header plus spinner), loaded, failed (message plus Retry), offline (message plus
   Retry). A password-protected or broken feed shows the failed state.
 - Episodes in a virtualized `FlatList`, newest first, each an `EpisodeRow` with Play and the
   download action. Rows show the episode's saved state when the episode already exists in the
-  store (downloaded, progress, played), because the ids match.
+  store (downloaded, progress, played). Reuse the stored show id and the enclosure-to-GUID
+  map from refresh. Keep fresh feed metadata, including rotating media URLs. Verify the
+  owning feed before opening a menu or acting on an id.
 - Header button: "+ Add" when not subscribed (hidden or absent), "Added ✓" when subscribed; a tap
   on "Added ✓" opens `podcast/<id>` like the row does today. Adding stays on the preview and the
   button changes to "Added ✓".
@@ -109,6 +113,9 @@ want to 'add' which is a full subscription."
     it if missing) and return its id.
   - Otherwise insert the podcast with `notSubscribed: true` (no tombstone, no sync delta, no
     initial downloads, no Pear push, no backup) and insert only this episode.
+  - Save directory evidence without erasing a verified id when a later result lacks it. Wait
+    for the same bounded public listing check as Add. An identity write failure is nonfatal.
+  - Start a Play intent before saving. A later listener action wins while the save waits.
   - Then `downloadEpisode(id)` or `playEpisode(id)` run unchanged (both require the episode in
     `state.episodes` and its row in SQLite).
 - A hidden show's row keeps only episodes the listener touched (downloaded, played, queued,
@@ -121,6 +128,11 @@ Add a promotion branch for a hidden row. First fetch the feed, as Add does today
 succeeds: patch `not_subscribed = 0`, set `subscribedAt = now`, record the `add` delta (unless
 `suppressSyncDelta`), clear the tombstone, store the full episode list, run
 `startInitialSubscribeDownloads`, push to Pear and cloud backup.
+Commit the podcast, episodes, membership, delta, tombstones and affected manual playlist
+revisions together before updating the store. Keep the listener's settings, revision and
+download state. Use payment recipients from a directory result only for its exact feed URL.
+An offline cloud restore keeps the original subscription and settings pending until another
+Restore or Add succeeds. Count these separately and keep the original records in later backups.
 Every Add path goes through `subscribeToFeed`, so all of these promote: Add tab, preview, Pear
 remote subscribe (`applyMergedSubscriptions`), gPodder remote add (`applyGPodderRemoteAdds` must
 not skip a hidden row), OPML import (`existingUrls` must not count hidden rows), cloud and JSON
@@ -131,16 +143,19 @@ restore (a hidden row counts as newly subscribed), archive resubscribe and share
 The full list of places is in the recon below. In short:
 
 - **Lists and counts:** Podcasts tab, More tab counts, stats show count, settings pickers
-  (global, notes, archive, shortcuts), playlist show picker, CarPlay Podcasts list.
-- **Backlog, badge and Unplayed:** `engine/library/backlog.ts` treats an untouched episode of a
-  hidden show as backlog (never Unplayed, never in the badge).
+  (global, notes, archive, shortcuts), playlist show picker, Top Shows, Storage by Podcast
+  and every CarPlay payload including Now Playing and Up Next. Listening and storage totals
+  still include individual episodes.
+- **Playlists, badge and Unplayed.** Exclude hidden episodes even when downloaded or touched.
+  Filter before sorting and limiting playlists. Keep the local manual membership until Add.
 - **Refresh:** background, due, cold, refresh-all and artwork refresh skip hidden shows. A forced
   `refreshPodcast` on a hidden show (notes, the episode page) updates the podcast row and the
   already-saved episodes only: it inserts no new episodes, sends no notification and starts no
   auto-download.
 - **Sync:** Pear snapshot, gPodder subscription deltas, gPodder episode actions and gPodder JSON
   export skip hidden shows. A gPodder remote remove skips a hidden row (it must not delete the
-  show and its downloads).
+  show and its downloads). Ignore removals for memberships created or replaced during the
+  exchange. Deleting a local bookmark produces no Pear tombstone.
 - **Backup and OPML:** cloud backup and OPML export skip hidden shows; backup validation ignores
   the flag in a file; the auto-restore gate does not count hidden shows.
 - **Auto-download:** new-episode and smart-playlist auto-download skip hidden shows;
@@ -150,9 +165,9 @@ The full list of places is in the recon below. In short:
 ### Cleanup
 
 A hidden show is removed, with no tombstone and no sync delta, when none of its episodes is
-downloaded or downloading, queued for download, in Up Next, playing, in progress, starred,
-bookmarked or in a manual playlist. The sweep runs at launch and after a download is deleted or
-an episode finishes. Removal deletes the row (episodes cascade). Notes and Archive items are keyed
+downloaded or downloading, queued for download, waiting for Retry or Undo, in Up Next, playing,
+in progress, starred, bookmarked or in a manual playlist. The sweep runs at launch, after a
+download is deleted, when an episode finishes and when a swipe Undo expires. Removal deletes the row (episodes cascade). Notes and Archive items are keyed
 by episode and audio fingerprint and do not keep a show.
 
 ### Elsewhere in the app
@@ -162,7 +177,8 @@ by episode and audio fingerprint and do not keep a show.
 - A link from an episode to its show (episode page, player, Downloads) opens the **preview** for
   a hidden show, not `podcast/<id>`.
 - Notes and Archive keep resolving a hidden show's episodes by id; `archiveShows.ts` may match a
-  hidden show for artwork but must not call it subscribed.
+  hidden show for artwork but must not call it subscribed. For an unsaved episode, Notes offers
+  to add the show again before recovering the episode.
 
 ### Builder-check answers (2026-12-20)
 
@@ -185,8 +201,8 @@ by episode and audio fingerprint and do not keep a show.
 - **Played state after cleanup (my call):** not kept. Once cleanup removes a hidden show, a later
   Add starts with that episode unplayed. No separate history.
 - **Hidden episodes in a synced manual playlist (my call):** hidden episodes are device-local. A
-  newer remote edit of the same playlist may drop them on this device; that is accepted, and
-  cleanup may then remove the show.
+  newer remote edit of the same playlist may drop them on this device. Promotion advances
+  the revision of each affected list so an unchanged peer cannot erase the newly visible ids.
 
 - **Offline or failed preview (Claude's call, 2026-12-21).** For a hidden show, use the stored
   Podcast for the header and show its saved episodes below the message and Retry. This also
