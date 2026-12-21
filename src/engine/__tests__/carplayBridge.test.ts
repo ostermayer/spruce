@@ -35,8 +35,15 @@ interface FakeStoreState {
   setPlaybackSpeed: (speed: number, preservePerShow: boolean) => Promise<void>;
 }
 
-function createCarPlayHarness(options: { nativeAvailable?: boolean; initiallyConnected?: boolean } = {}) {
+function createCarPlayHarness(
+  options: {
+    nativeAvailable?: boolean;
+    initiallyConnected?: boolean;
+    everConnected?: boolean;
+  } = {}
+) {
   let connected = options.initiallyConnected ?? false;
+  let everConnected = options.everConnected ?? connected;
   const nativeAvailable = options.nativeAvailable ?? true;
   let currentAppState = 'active';
   const appStateListeners = new Set<(next: string) => void>();
@@ -149,6 +156,7 @@ function createCarPlayHarness(options: { nativeAvailable?: boolean; initiallyCon
 
   const setConnected = (next: boolean) => {
     connected = next;
+    if (next) everConnected = true;
     connectionListeners.forEach((fn) => fn({ connected: next }));
   };
 
@@ -187,6 +195,7 @@ function createCarPlayHarness(options: { nativeAvailable?: boolean; initiallyCon
         return {
           hasNativeCarPlayModule: () => nativeAvailable,
           isCarPlayConnected: () => connected,
+          hasEverConnectedCarPlay: () => everConnected,
           showCarPlayNowPlaying: () => connected,
           subscribeCarPlayConnection: (cb: (evt: { connected: boolean }) => void) => {
             connectionListeners.add(cb);
@@ -259,8 +268,12 @@ function createCarPlayHarness(options: { nativeAvailable?: boolean; initiallyCon
 }
 
 describe('CarPlay bridge battery gating', () => {
-  it('skips live library & now-playing updates while disconnected and flushes cold-launch cache once on background', async () => {
-    const h = createCarPlayHarness({ nativeAvailable: true, initiallyConnected: false });
+  it('skips live library & now-playing updates while disconnected and flushes cold-launch cache once on background when previously connected', async () => {
+    const h = createCarPlayHarness({
+      nativeAvailable: true,
+      initiallyConnected: false,
+      everConnected: true,
+    });
     const stop = h.startCarPlayBridge();
 
     // Disconnected startup does zero snapshot writes
@@ -288,6 +301,40 @@ describe('CarPlay bridge battery gating', () => {
     h.setAppState('active');
     h.setAppState('background');
     assert.equal(h.libraryUpdates.length, 1);
+
+    stop();
+  });
+
+  it('skips disconnected background snapshots on devices that never connected, then sends a full snapshot on first connection', async () => {
+    const h = createCarPlayHarness({
+      nativeAvailable: true,
+      initiallyConnected: false,
+      everConnected: false,
+    });
+    const stop = h.startCarPlayBridge();
+
+    // Library mutations + background transition on a never-connected device do ZERO snapshot writes
+    h.mutateStore({
+      episodes: h.getStoreState().episodes.map((e) => ({ ...e, title: 'Never Connected Edit' })),
+    });
+    h.setAppState('background');
+    assert.equal(h.libraryUpdates.length, 0);
+    assert.equal(h.nowPlayingUpdates.length, 0);
+
+    // First-ever CarPlay connection immediately delivers a full snapshot
+    h.setAppState('active');
+    h.setConnected(true);
+    assert.equal(h.libraryUpdates.length, 1);
+    const firstSnap = JSON.parse(h.libraryUpdates[0]);
+    assert.equal(firstSnap.episodes.ep_1.title, 'Never Connected Edit');
+
+    // After disconnecting, future background transitions with dirty state DO flush the warm disk cache
+    h.setConnected(false);
+    h.mutateStore({
+      episodes: h.getStoreState().episodes.map((e) => ({ ...e, title: 'After First Connect' })),
+    });
+    h.setAppState('background');
+    assert.equal(h.libraryUpdates.length, 2);
 
     stop();
   });
