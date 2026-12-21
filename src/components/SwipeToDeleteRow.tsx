@@ -227,11 +227,17 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
 
   useEffect(() => {
     return () => {
-      if (activeCloseRowFn === closeRow) {
-        activeCloseRowFn = null;
+      if (activeCloseRowFn === closeRow || baseOffsetRef.current !== 0) {
+        if (activeCloseRowFn === closeRow) {
+          activeCloseRowFn = null;
+        }
+        baseOffsetRef.current = 0;
+        dragX.setValue(0);
+        baseOffsetX.setValue(0);
+        setIsOpen(false);
       }
     };
-  }, [closeRow]);
+  }, [closeRow, baseOffsetX, dragX]);
 
   // Native-driven event: runs strictly on UIKit / Android UI thread at 120 FPS (zero JS bridge ticks!)
   const nativeOnUpdate = useMemo(

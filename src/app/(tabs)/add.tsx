@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -176,23 +176,19 @@ export default function AddTabScreen() {
 
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchSeqRef = useRef(0);
+  const pendingSearchRef = useRef<{ text: string; filter: MediaFilter } | null>(null);
 
   const navigateToView = useCallback((nextView: AddView) => {
     searchAbortRef.current?.abort();
     searchAbortRef.current = null;
     searchSeqRef.current += 1;
+    pendingSearchRef.current = null;
     // A chart shows its spinner from the first frame, never the previous list.
     setLoadingDirectory(isChartView(nextView));
     setPreviewShow(null);
     setSearchNotice(null);
     setSuperSearchFrom(null);
     setView(nextView);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      searchAbortRef.current?.abort();
-    };
   }, []);
 
   useEffect(() => {
@@ -272,6 +268,7 @@ export default function AddTabScreen() {
   // Fetch the Top Podcasts or genre chart whenever opened or retried
   useEffect(() => {
     if (!isChartView(view)) return;
+    pendingSearchRef.current = null;
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
@@ -349,7 +346,11 @@ export default function AddTabScreen() {
     setHasSearched(true);
     setSearchNotice(null);
     setSuperSearchFrom(null);
-    if (deviceOffline) return showOfflineResults(trimmed, filter, OFFLINE_SEARCH_NOTICE);
+    if (deviceOffline) {
+      pendingSearchRef.current = null;
+      return showOfflineResults(trimmed, filter, OFFLINE_SEARCH_NOTICE);
+    }
+    pendingSearchRef.current = { text: trimmed, filter };
     setLoadingDirectory(true);
     try {
       const found = await searchPodcastsDirectory(
@@ -370,9 +371,33 @@ export default function AddTabScreen() {
     } catch {
       if (isCurrent()) showOfflineResults(trimmed, filter, UNREACHABLE_SEARCH_NOTICE);
     } finally {
-      if (isCurrent()) setLoadingDirectory(false);
+      if (isCurrent()) {
+        pendingSearchRef.current = null;
+        setLoadingDirectory(false);
+      }
     }
   };
+
+  const resumePendingSearch = useEffectEvent((text: string, filter: MediaFilter) => {
+    if (view.kind === 'search') {
+      executeSearch(text, filter).catch(() => {});
+    } else {
+      pendingSearchRef.current = null;
+      setLoadingDirectory(false);
+    }
+  });
+
+  // Under <Tabs activityEnabled>, switching tabs aborts any in-flight directory search while
+  // preserving React state; resume it automatically when the Add tab becomes active again.
+  useEffect(() => {
+    const pending = pendingSearchRef.current;
+    if (pending) {
+      resumePendingSearch(pending.text, pending.filter);
+    }
+    return () => {
+      searchAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleSearchSubmit = () => {
     executeSearch(query, mediaFilter).catch(() => {});

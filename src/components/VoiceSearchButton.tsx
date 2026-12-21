@@ -44,6 +44,7 @@ export function VoiceSearchButton({
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
   const ownsSessionRef = useRef(false);
+  const sessionGenRef = useRef(0);
   // Set only when dictation paused the audio, so playback the user paused stays paused.
   const pausedPlaybackRef = useRef(false);
   // Native results always reach the latest `onTranscript` without re-subscribing.
@@ -127,11 +128,16 @@ export function VoiceSearchButton({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      sessionGenRef.current += 1;
       resultSub?.remove();
       stateSub?.remove();
       errorSub?.remove();
-      if (ownsSessionRef.current) {
-        ownsSessionRef.current = false;
+      const hadSession = ownsSessionRef.current || listeningRef.current;
+      ownsSessionRef.current = false;
+      startingRef.current = false;
+      listeningRef.current = false;
+      setListening(false);
+      if (hadSession) {
         stopVoiceRecognition();
       }
       resumePlaybackAfterDictation();
@@ -146,6 +152,9 @@ export function VoiceSearchButton({
     }
 
     if (listeningRef.current) {
+      ownsSessionRef.current = false;
+      listeningRef.current = false;
+      setListening(false);
       stopVoiceRecognition();
       resumePlaybackAfterDictation();
       return;
@@ -157,16 +166,20 @@ export function VoiceSearchButton({
       pausedPlaybackRef.current = true;
     }
 
+    const myGen = ++sessionGenRef.current;
     startingRef.current = true;
     ownsSessionRef.current = true;
     try {
       const res = await startVoiceRecognition();
       // Voice search may have just been allowed the microphone, which Smart Speed reads with.
       audioController.refreshAudioAccess();
-      if (!mountedRef.current) {
-        ownsSessionRef.current = false;
-        if (res.started) stopVoiceRecognition();
-        resumePlaybackAfterDictation();
+      if (!mountedRef.current || sessionGenRef.current !== myGen) {
+        if (res.started && !ownsSessionRef.current) {
+          stopVoiceRecognition();
+        }
+        if (!ownsSessionRef.current) {
+          resumePlaybackAfterDictation();
+        }
         return;
       }
       if (!res.started) {
@@ -191,7 +204,9 @@ export function VoiceSearchButton({
         }
       }
     } finally {
-      startingRef.current = false;
+      if (sessionGenRef.current === myGen) {
+        startingRef.current = false;
+      }
     }
   };
 

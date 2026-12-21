@@ -616,6 +616,9 @@ export default function EpisodeDetailScreen() {
           );
         })
         .finally(() => {
+          if (transcriptAbortRef.current === controller) {
+            transcriptAbortRef.current = null;
+          }
           if (!controller.signal.aborted) {
             setLoadingTranscript(false);
           }
@@ -636,7 +639,14 @@ export default function EpisodeDetailScreen() {
 
   useEffect(() => {
     return () => {
-      transcriptAbortRef.current?.abort();
+      if (transcriptAbortRef.current) {
+        transcriptAbortRef.current.abort();
+        transcriptAbortRef.current = null;
+        // Under Stack activityEnabled, hiding a screen 2+ levels deep aborts an in-flight
+        // fetch while preserving refs/state; clear both so returning restarts the fetch cleanly.
+        attemptedTranscriptKeyRef.current = null;
+        setLoadingTranscript(false);
+      }
     };
   }, []);
 

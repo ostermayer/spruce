@@ -289,11 +289,12 @@ export default function PodcastDetailScreen() {
     if (!podcast || podcast.isImportedMedia || effectiveShowValueBlock) return;
     if (autoRefreshIntervalMinutes <= 0) return;
     if (v4vCheckedPodcastIdRef.current === podcast.id) return;
-    v4vCheckedPodcastIdRef.current = podcast.id;
     let cancelled = false;
     canDownloadOnCurrentNetwork(wifiOnlyRefresh)
       .then((net) => {
-        if (!cancelled && net.allowed) {
+        if (cancelled) return;
+        v4vCheckedPodcastIdRef.current = podcast.id;
+        if (net.allowed) {
           refreshPodcast(podcast.id, false).catch(() => {});
         }
       })
