@@ -833,11 +833,7 @@ export default function RootLayout() {
                 `activityEnabled` (Expo SDK 58's React 19 `<Activity>` replacement for deprecated
                 `freezeOnBlur`) uses Stack's default threshold 2 so the screen 1 level below stays
                 visible for iOS swipe-back and Android predictive back, while deeper screens hide. */}
-            <Stack
-              activityEnabled
-              screenOptions={headerOpts}
-              screenLayout={renderDetailScreenLayout}
-            >
+            <Stack screenOptions={headerOpts} activityEnabled screenLayout={renderDetailScreenLayout}>
               <Stack.Screen
                 name="index"
                 options={{ headerShown: false, animation: 'none' }}
