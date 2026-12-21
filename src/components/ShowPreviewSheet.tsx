@@ -53,15 +53,16 @@ export function ShowPreviewSheet({
   }, [show]);
   return (
     <Modal visible={show !== null} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable
-        accessible={false}
-        importantForAccessibility="no"
-        style={styles.backdrop}
-        onPress={onClose}
-      >
+      {/* The tap-to-close backdrop sits behind the sheet, not around it, so the preview
+          scroll view works on iOS and Android at large text. */}
+      <View style={styles.backdrop}>
         <Pressable
           accessible={false}
           importantForAccessibility="no"
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+        />
+        <View
           accessibilityViewIsModal
           onAccessibilityEscape={onClose}
           style={[
@@ -74,7 +75,6 @@ export function ShowPreviewSheet({
               ...horizontalSafePadding(insets),
             },
           ]}
-          onPress={(e) => e.stopPropagation()}
         >
           {show ? (
             <>
@@ -106,8 +106,8 @@ export function ShowPreviewSheet({
           >
             <Text chrome style={[styles.closeText, { color: theme.colors.accent }]}>Close</Text>
           </TouchableOpacity>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }
@@ -180,6 +180,7 @@ function AddShowButton({
         />
       ) : (
         <Text
+          chrome
           style={[
             styles.addText,
             { color: subscribed ? theme.colors.accent : theme.colors.accentText },

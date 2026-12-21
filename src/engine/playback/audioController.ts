@@ -292,6 +292,18 @@ class PinePlaybackController {
     return this.videoStart?.failed === true;
   }
 
+  /** Whether feed video has proven sustained playback for `generation` (e.g. iOS metadata-start). */
+  hasConfirmedVideoStart(generation: number): boolean {
+    const session = this.videoStart;
+    return Boolean(
+      session &&
+      this.isCurrentVideo(session) &&
+      !session.failed &&
+      session.generation === generation &&
+      session.started
+    );
+  }
+
   private isCurrentVideo(session: FeedVideoStart): boolean {
     return this.videoStart === session && session.generation === this.generation && !session.signal.aborted;
   }

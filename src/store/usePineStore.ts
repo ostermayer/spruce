@@ -288,7 +288,9 @@ import {
   countsAsUnplayed,
   getBacklogIndex,
   isBacklogEpisode,
+  isConfirmedPlaybackStart,
   nextPlayedForToggle,
+  withPlayTouch,
   withQueueTouch,
 } from '../engine/library/backlog';
 import {
@@ -1098,6 +1100,9 @@ function clearPlaybackGeneration(): void {
   const live = { episodeId: latestPlaybackEpisodeId, generation: activePlaybackGen };
   savedEndHold = holdForClearedLoad(savedEndHold, live);
   activePlaybackGen = 0;
+  playTouchGen = 0;
+  playTouchBaselineMs = null;
+  touchedPlaybackGen = 0;
 }
 
 /**
@@ -1198,6 +1203,14 @@ let lastAppSeek: (AppSeekMarker & { handback?: boolean }) | null = null;
 let lastStatus: (LastStatus & { episodeId: string; gen: number }) | null = null;
 /** The newest player generation that has reported a loaded status. */
 let loadedGen = 0;
+/** Confirmed playback touch tracking: once per generation, advancing past the observed loaded baseline. */
+let playTouchGen = 0;
+let playTouchBaselineMs: number | null = null;
+let touchedPlaybackGen = 0;
+/** Inline YouTube session already play-touched, so repeated position ticks touch once per session. */
+let touchedInlineSession: { transport: InlineTransport; episodeId: string; startedAt: number } | null = null;
+/** Monotonic badge sync sequence so a stale permission await cannot overwrite a newer badge count. */
+let badgeSyncSeq = 0;
 /** An Archive row played this episode: recovery and renewal use that row's copy, not a twin. */
 let preferredArchiveCopy: { episodeId: string; episodeKey: string } | null = null;
 let pearPushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1375,15 +1388,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const isStartSeekPending = (gen: number): boolean => unappliedStart?.gen === gen;
 
   /** Every load that commits a generation says where it starts, so its early 0 is never saved. */
-  const beginLoadAt = (gen: number, startMs: number) => {
+  const beginLoadAt = (gen: number, startMs: number, correction = false) => {
     unappliedStart = pendingStartOf(gen, startMs);
+    playTouchGen = gen;
+    playTouchBaselineMs = null;
+    if (!correction) touchedPlaybackGen = 0;
   };
 
   /** The player moved a start past the real end back (`startCheckFor`): protect that start instead. */
   const takeStartCorrection = (gen: number) => {
     const startMs = audioController.takeStartCorrection(gen);
     if (startMs === undefined) return;
-    beginLoadAt(gen, startMs);
+    beginLoadAt(gen, startMs, true);
     moveLiveMarker(startMs);
   };
 
@@ -1397,6 +1413,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (deadArchiveSource?.gen === activePlaybackGen) deadArchiveSource = { ...deadArchiveSource, resumeMs: positionMs };
     const marker = { gen: activePlaybackGen, positionMs, atMs: Date.now(), handback };
     lastAppSeek = marker;
+    if (!handback && playTouchGen === generation && touchedPlaybackGen !== generation) {
+      playTouchBaselineMs = null;
+    }
     unappliedStart = pendingStartAfterSeek(
       unappliedStart,
       activePlaybackGen,
@@ -2285,12 +2304,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   };
 
   const syncAppIconBadge = () => {
+    const seq = ++badgeSyncSeq;
     const s = get();
     const backlog = getBacklogIndex(s.podcasts, s.episodes);
     const unplayed = s.settings.showTabBadges
       ? s.episodes.filter((e) => !e.isArchived && countsAsUnplayed(e, backlog)).length
       : 0;
-    setAppBadgeCount(unplayed).catch(() => {});
+    setAppBadgeCount(unplayed, () => seq === badgeSyncSeq).catch(() => {});
   };
 
   /**
@@ -3901,19 +3921,37 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   });
 
   /**
-   * Queuing a back-catalogue episode counts as a touch, so it stays in Unplayed after it
-   * leaves Up Next. On this device only: the sync revision is not stamped.
+   * Local-only listener touch (queuing or starting playback). Sets `listenerTouchedAt` in
+   * memory and SQLite without touching `updatedAt` (the sync revision) and refreshes the badge.
    */
-  const touchQueuedEpisode = (episodeId: string) => {
+  const applyLocalListenerTouch = (
+    episodeId: string,
+    touch: (episode: Episode, nowMs: number) => Episode
+  ) => {
     const live = get().episodes.find((e) => e.id === episodeId);
+    if (!live || isArchivePlaybackEpisode(live)) return;
     const nowMs = Date.now();
-    if (!live || withQueueTouch(live, nowMs) === live) return;
+    if (touch(live, nowMs) === live) return;
     set((s) => ({
-      episodes: s.episodes.map((e) => (e.id === episodeId ? withQueueTouch(e, nowMs) : e)),
+      episodes: s.episodes.map((e) => (e.id === episodeId ? touch(e, nowMs) : e)),
     }));
     PineDatabase.markEpisodeListenerTouched(episodeId, nowMs).catch(() => {});
     syncAppIconBadge();
   };
+
+  /**
+   * Queuing a back-catalogue episode counts as a touch, so it stays in Unplayed after it
+   * leaves Up Next. On this device only: the sync revision is not stamped.
+   */
+  const touchQueuedEpisode = (episodeId: string) =>
+    applyLocalListenerTouch(episodeId, withQueueTouch);
+
+  /**
+   * Starting playback counts as a touch right away, while the episode plays and before pause
+   * or seek commits a live position. On this device only: the sync revision is not stamped.
+   */
+  const touchPlayedEpisode = (episodeId: string) =>
+    applyLocalListenerTouch(episodeId, withPlayTouch);
 
   // Play Next and the user's queue order win; Priority Play only orders app-picked episodes.
   // A show that runs out moves on to an Unplayed snapshot before Loop Lists repeats it (ADR-041).
@@ -4542,6 +4580,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // Skip Outro's own pause still pending for this item: a playing status is its echo (I42).
     const selfPausePending = selfPauseGen !== 0 && selfPauseGen === status.generation;
     const selfPauseEcho = selfPausePending && status.isPlaying;
+    const seekBefore = lastAppSeek;
+    let appSeekMs: number | null = null;
     // Before a jump below saves the new place, so that save sees this status's saved-end hold.
     savedEndHold = holdAfterStatus(savedEndHold, { ...status, selfPauseEcho });
     // Read before this status updates it: a start or a resume plays a marked episode again.
@@ -4560,6 +4600,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const last = lastStatus?.episodeId === ep.id && lastStatus.gen === status.generation ? lastStatus : null;
       const seekCheck = consumeAppSeekForStatus(lastAppSeek, status, now, last);
       lastAppSeek = seekCheck.next;
+      appSeekMs = seekCheck.appSeekMs;
       rewoundOutside = rewoundOutsideApp(status.positionMs, last, seekCheck.appSeekMs);
       heldEnd = heldEndAfterStatus(held, status, last, now, seekCheck.appSeekMs);
       lastStatus = { episodeId: ep.id, gen: status.generation, positionMs: status.positionMs, atMs: now };
@@ -4733,6 +4774,49 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             : {}),
         },
       }));
+    }
+
+    // Establish the observed loaded position (after start seek, app seek, forward keyframe snap,
+    // or paused native seek) as the baseline before confirming playback advancement beyond it.
+    const trackedAppSeek = seekBefore && !seekBefore.handback && appSeekMs !== null;
+    const appSeekPending = Boolean(trackedAppSeek && lastAppSeek === seekBefore);
+    const appSeekLanded = Boolean(trackedAppSeek && lastAppSeek === null);
+    if (
+      rawStatus.isLoaded &&
+      !rawStatus.error &&
+      !startPending &&
+      !appSeekPending &&
+      status.positionMs === rawStatus.positionMs &&
+      playTouchGen === status.generation &&
+      touchedPlaybackGen !== status.generation &&
+      (playTouchBaselineMs === null ||
+        appSeekLanded ||
+        !status.isPlaying ||
+        status.isBuffering ||
+        status.positionMs < playTouchBaselineMs)
+    ) {
+      playTouchBaselineMs = status.positionMs;
+    }
+    const videoConfirmed =
+      status.mediaType === 'video' &&
+      Boolean(audioController.hasConfirmedVideoStart?.(status.generation));
+    if (
+      isConfirmedPlaybackStart(status, {
+        activeGeneration: activePlaybackGen,
+        touchedGeneration: touchedPlaybackGen,
+        baselinePositionMs: playTouchBaselineMs,
+        startPending: startPending || appSeekPending,
+        selfPauseEcho,
+        clipStopEcho: echoesClipStop(clipStoppedAt, {
+          generation: status.generation,
+          listenerAction: listenerActionCounter,
+          positionMs: status.positionMs,
+        }),
+        videoConfirmed,
+      })
+    ) {
+      touchedPlaybackGen = status.generation;
+      touchPlayedEpisode(ep.id);
     }
 
     // 3a. If streaming a public episode hits a playback error (e.g., dead CDN 404/410),
@@ -8980,6 +9064,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     stopInlineVideoHere: () => {
       if (!currentInlineTransport()) return false;
+      touchedInlineSession = null;
       stopInlineVideo();
       const pb = get().playback;
       if (!pb.currentEpisodeId) return false;
@@ -8995,6 +9080,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const clamped = Math.max(0, positionMs);
       if (latestPlaybackEpisodeId === episodeId) moveLiveMarker(clamped);
       set((s) => ({ playback: { ...s.playback, positionMs: clamped } }));
+      // Inline YouTube playback counts as a touch once per visible main-video playing session
+      // (never on ads, covered starts, or synthetic seek updates), even at position 0.
+      const inline = currentInlineTransport();
+      if (
+        inline?.isMainPlaying() &&
+        (touchedInlineSession?.transport !== inline ||
+          touchedInlineSession.episodeId !== episodeId ||
+          touchedInlineSession.startedAt !== inline.startedAt())
+      ) {
+        touchedInlineSession = { transport: inline, episodeId, startedAt: inline.startedAt() };
+        touchPlayedEpisode(episodeId);
+      }
       // Watched progress is saved as it goes, as a playing podcast's is, so a crash or a swipe
       // from the app switcher keeps it.
       const now = Date.now();

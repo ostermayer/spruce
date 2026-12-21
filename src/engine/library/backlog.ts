@@ -128,15 +128,77 @@ function hasListenerTouch(episode: Episode): boolean {
   );
 }
 
+function withLocalTouch(episode: Episode, nowMs: number): Episode {
+  if (episode.isPlayed || (episode.listenerTouchedAt ?? 0) > 0) return episode;
+  return { ...episode, listenerTouchedAt: nowMs };
+}
+
 /**
  * Queuing an episode keeps it in Unplayed after it leaves Up Next, like a star. The mark is
  * local; the sync revision stays as it is, so the queue never beats a peer's played state.
- * Only a played or already queue-marked episode comes back as is: a download can be deleted
- * and Undo can restore an old revision, so those touches do not last.
+ * Only a played or already marked episode comes back as is: a download can be deleted and
+ * Undo can restore an old revision, so those touches do not last.
  */
 export function withQueueTouch(episode: Episode, nowMs: number): Episode {
-  if (episode.isPlayed || (episode.listenerTouchedAt ?? 0) > 0) return episode;
-  return { ...episode, listenerTouchedAt: nowMs };
+  return withLocalTouch(episode, nowMs);
+}
+
+/**
+ * Starting playback counts as a touch right away, while the episode plays and before pause or
+ * seek commits a live position to the episode list. Uses the same local-only mark as
+ * `withQueueTouch` (`listenerTouchedAt`, never `updatedAt`), so sync revisions stay untouched.
+ */
+export function withPlayTouch(episode: Episode, nowMs: number): Episode {
+  return withLocalTouch(episode, nowMs);
+}
+
+/**
+ * Whether a player status confirms real playback for the active generation: either the feed
+ * video controller has proven sustained playback (`videoConfirmed`, covering the iOS
+ * metadata-start path where `readyToPlay` stays absent), or a loaded, playing, non-buffering
+ * status has advanced past the generation's observed loaded baseline position (`baselinePositionMs`).
+ * Always enforces active generation, once-per-generation, playing, no error/finish, and no pause/clip echo.
+ */
+export function isConfirmedPlaybackStart(
+  status: {
+    generation: number;
+    isLoaded: boolean;
+    isPlaying: boolean;
+    isBuffering: boolean;
+    didJustFinish?: boolean;
+    error?: string | null;
+    positionMs: number;
+  },
+  context: {
+    activeGeneration: number;
+    touchedGeneration: number;
+    baselinePositionMs: number | null;
+    startPending: boolean;
+    selfPauseEcho: boolean;
+    clipStopEcho?: boolean;
+    videoConfirmed?: boolean;
+  }
+): boolean {
+  if (
+    context.activeGeneration <= 0 ||
+    status.generation !== context.activeGeneration ||
+    status.generation === context.touchedGeneration ||
+    !status.isPlaying ||
+    status.didJustFinish ||
+    Boolean(status.error) ||
+    context.selfPauseEcho ||
+    context.clipStopEcho
+  ) {
+    return false;
+  }
+  if (context.videoConfirmed) return true;
+  return (
+    status.isLoaded &&
+    !status.isBuffering &&
+    !context.startPending &&
+    context.baselinePositionMs !== null &&
+    status.positionMs > context.baselinePositionMs
+  );
 }
 
 /** Older than the show's newest episode at subscribe time, whether touched or not. */

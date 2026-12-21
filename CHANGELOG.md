@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Playing an older episode counts in Unplayed right away**: starting playback on an older back-catalogue episode now marks it touched immediately (instead of waiting until you pause or seek), so it appears in Unplayed, smart playlists, and the app badge as soon as it starts playing.
+- **Scrolling and text sizing at large Text Size**: action sheets, the Zap sheet, show previews, and the queued-notes prompt now scroll reliably when text is enlarged; iOS navigation titles stay enlarged across phone text sizes; and episode duration metadata, bookmark buttons, Zap action buttons, and Smart Skip buttons fit cleanly on screen.
 - **Free space and sizes match your phone**: More and Storage showed much less free space than an iPhone has, for example 11 GB when Settings showed 59 GB. They now count the space iOS frees by itself when needed, as Settings does, and update when you open them, come back to Spruce, or a download finishes or stops. All sizes in Spruce (free space, downloads, backups) now use the phone's units (1 GB is 1,000 MB).
 - **Mark Unplayed keeps your place**: marking the episode you are listening to as unplayed no longer restarts it, unless you were already near its end. The same goes for another episode you marked played by mistake with its check box: tap the check box again before you close Spruce, and it keeps its place instead of starting over.
 - **Status bar on light themes**: with a light Spruce theme on a phone set to dark mode (or a dark theme on a light phone), the time and battery at the top of the screen were hard to read on every screen except the player. They now follow your Spruce theme everywhere.

@@ -245,17 +245,29 @@ export function contentAppFactor(appFactor: number, phoneScale: number): number 
 }
 
 /**
- * A navigation bar title's font size, for titles the app's `Text` does not draw. The app's
- * part of the chrome rule only: each bar applies the phone's size as it always did (iOS's
- * native bar not at all, Android's native bar and the JS header in full), so at 100% every
- * title is exactly as before Text Size.
+ * Whether a navigation bar multiplies `headerTitleStyle.fontSize` by the phone's text size.
+ * Android's native stack bar and React Navigation's JS `Header` do; iOS's native `Stack`
+ * (`react-native-screens` `RNSScreenStackHeaderConfig`) does not.
+ */
+export function headerBarScalesWithPhone(platformOs: string, nativeStack: boolean): boolean {
+  return !(nativeStack && platformOs === 'ios');
+}
+
+/**
+ * A navigation bar title's font size, for titles the app's `Text` does not draw. When the bar
+ * applies the phone's text size itself (`scalesWithPhone = true`, Android native stacks and
+ * React Navigation's JS header), we return the app's part of the chrome rule at `phoneScale`.
+ * When the bar ignores the phone's text size (`scalesWithPhone = false`, iOS native `<Stack>`
+ * headers), we evaluate at phone scale 1 so raised Text Size scales monotonically up to
+ * `base * CHROME_TEXT_MAX_SCALE` across all Dynamic Type sizes while 100% stays at `base`.
  */
 export function headerTitleFontSize(
   baseFontSize: number,
   appFactor: number,
-  phoneScale: number
+  phoneScale: number,
+  scalesWithPhone = true
 ): number {
-  return baseFontSize * chromeAppFactor(appFactor, phoneScale);
+  return baseFontSize * chromeAppFactor(appFactor, scalesWithPhone ? phoneScale : 1);
 }
 
 /** The widest tab bar label ("Downloads") in ems, with a little room. */

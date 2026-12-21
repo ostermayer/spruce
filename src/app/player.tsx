@@ -32,6 +32,7 @@ import {
   TextChrome,
   useAreaContentAppFactor,
   useChromeAppFactor,
+  useChromeRaise,
 } from '../theme/textSizeContext';
 import { type Edge, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar, useVerticalBarEdgeIOS } from 'expo-status-bar';
@@ -474,6 +475,7 @@ const AddBookmarkHeaderButton = React.memo(function AddBookmarkHeaderButton({
   showHud: (msg: string) => void;
 }) {
   const positionSec = usePineStore((s) => Math.floor(s.playback.positionMs / 1000));
+  const chromeRaised = useChromeRaise() > 1;
   return (
     <TouchableOpacity
       accessibilityRole="button"
@@ -483,10 +485,20 @@ const AddBookmarkHeaderButton = React.memo(function AddBookmarkHeaderButton({
         await addBookmark(episodeId, pos, `Saved at ${formatTimeMs(pos)}`);
         showHud(`Saved mark at ${formatTimeMs(pos)}`);
       }}
-      style={[styles.addMarkBtn, { borderBottomColor: palette.divider }]}
+      style={[
+        styles.addMarkBtn,
+        chromeRaised && styles.addMarkBtnRaised,
+        { borderBottomColor: palette.divider },
+      ]}
     >
       <Ionicons name="bookmark-outline" size={18} color={palette.accent} />
-      <Text style={{ color: palette.accent, fontWeight: '600', fontSize: 14 }}>
+      <Text
+        chrome
+        style={[
+          { color: palette.accent, fontWeight: '600', fontSize: 14 },
+          chromeRaised && styles.addMarkLabelRaised,
+        ]}
+      >
         Add Bookmark at {formatTimeMs(positionSec * 1000)}
       </Text>
     </TouchableOpacity>
@@ -1543,6 +1555,7 @@ function PlayerSpeedSheetBody({
                       ]}
                     >
                       <Text
+                        chrome
                         style={{
                           fontSize: 12,
                           fontWeight: '600',
@@ -4232,6 +4245,13 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingVertical: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  // Applied only while Text Size raises chrome so 100% stays identical to main on narrow phones.
+  addMarkBtnRaised: {
+    paddingHorizontal: 16,
+  },
+  addMarkLabelRaised: {
+    flexShrink: 1,
   },
   bookmarksNoteBanner: {
     flexDirection: 'row',

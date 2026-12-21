@@ -22,8 +22,10 @@ Product rule (ADR-011): when the listener subscribes to a show, only its newest 
 | `nextPlayedForToggle(episode, isBacklog)` | The Mark toggle on a backlog episode adds it to Unplayed (`false`); any other episode flips. |
 | `anchoredSubscribeTimes(subscribedAt, anchor, episodes)` | A gPodder add whose backlog starts at an earlier `anchor`: `{ subscribedAt: anchor, peerSubscribedAt: subscribedAt }`, so membership stays at the subscribe time. Only when every episode has a real `pubDate` and one is at or before the anchor; otherwise `{ subscribedAt }`. An undated episode lists at its fetch time, after any anchor, so it would count as new; with no episode at or before the anchor, none would mark the line. Used by `subscribeToFeed` (`backlogAnchor`). |
 | `withQueueTouch(episode, nowMs)` | Play Next and Add to Queue: sets `listenerTouchedAt`. Returns the episode itself when it is played or already marked. A downloaded episode is still marked, because a download can be deleted. `updatedAt` stays as it is (ADR-040). |
+| `withPlayTouch(episode, nowMs)` | Confirmed playback start: sets `listenerTouchedAt` with the same local-only rule as `withQueueTouch` (`updatedAt` stays untouched), so a back-catalogue episode counts as unplayed right away while playing, before pause or seek commits a live position. |
+| `isConfirmedPlaybackStart(status, context)` | True once per player generation either on sustained feed-video confirmation (`audioController.hasConfirmedVideoStart`, covering iOS metadata-start where `readyToPlay` stays absent) or on a loaded, playing, non-buffering status without error/finish/start-seek/app-seek/pause-echo whose position advances past the generation's observed loaded baseline (cleared synchronously on app-initiated `seekPlayer` seeks and seeded on the landing status, start seek, forward keyframe snap, or paused native seek). |
 
-"Touched" (`hasListenerTouch`): `positionMs > 0`, starred, `downloadStatus !== 'not_downloaded'`, a bookmark, `updatedAt > 0` (any user edit; schema v5 keeps `updatedAt = 0` for untouched rows, see [storage.md](storage.md)), or `listenerTouchedAt > 0` (queued on this device; schema v6, never synced).
+"Touched" (`hasListenerTouch`): `positionMs > 0`, starred, `downloadStatus !== 'not_downloaded'`, a bookmark, `updatedAt > 0` (any user edit; schema v5 keeps `updatedAt = 0` for untouched rows, see [storage.md](storage.md)), or `listenerTouchedAt > 0` (queued or started playing on this device; schema v6, never synced).
 
 The line is this device's own `subscribedAt`. A Pear peer's later re-subscribe goes to `peerSubscribedAt`, which only membership reads (ADR-040, [sync.md](sync.md)).
 
@@ -39,8 +41,11 @@ Where the rule applies:
 | Row status dot | `EpisodeRow` hides the unplayed dot for a backlog episode |
 | Mark actions | `toggleEpisodePlayed`, `markAllEpisodesPlayed`, `batchMarkEpisodesPlayed` |
 | Queue touch | `playNextInQueue`, `addToQueueEnd` call `touchQueuedEpisode` (`withQueueTouch`, `markEpisodeListenerTouched`, badge) |
+| Play start touch | `audioController.setStatusListener` calls `touchPlayedEpisode` once per generation on confirmed playback (`isConfirmedPlaybackStart`, `withPlayTouch`, `markEpisodeListenerTouched`, sequenced badge — including sustained iOS feed-video metadata-start via `hasConfirmedVideoStart`), and `showInlineVideoPosition` touches once per visible main-video playing inline YouTube session (`InlineTransport.isMainPlaying()`, never ads, covered starts, or synthetic seeks); leaves `updatedAt` and sync alone. Note (accepted, GLM F1): the SQLite touch write is fire-and-forget on `runSerialized`, so a force-kill before it lands loses the touch until the 12 s periodic position save persists position soon after. |
 | CarPlay Unplayed tab | `buildCarPlayLibrarySnapshot` |
 | Show queue | `buildShowQueueIds` (`playback/showQueue.ts`) leaves backlog episodes out unless the started episode is in the back catalogue (see [playback.md](playback.md)) |
+
+Accepted play-touch trade-offs: a native scrub while paused (feed video sends no paused `timeUpdate`, so the first Play status reports the scrubbed position) and a short initial seek that lands inside the landing tolerance can count as a play touch when Play follows and the stream then fails without advancing; the only effect is that an episode the listener started shows in Unplayed (`updatedAt` and sync stay untouched).
 
 ## `libraryEdits.ts`
 
