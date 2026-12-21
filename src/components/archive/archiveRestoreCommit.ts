@@ -9,6 +9,7 @@ import { restoredEpisodeGuid } from '../../engine/notes/archiveIdentity';
 import { ArchiveShow } from '../../engine/notes/archiveShows';
 import {
   buildRestoredEpisode,
+  carryLiveChapters,
   importedRestoreDescription,
   RESTORED_IN_SHOW_DESCRIPTION,
   RestoredFile,
@@ -277,8 +278,14 @@ async function commitImported(
     }));
     throw new ArchiveKeyChangedError();
   }
+  // A chapter read the import started may finish while the restore is between steps: keep what it
+  // put on the live import row instead of committing the import's empty list (Carbon F8).
+  const liveImport = usePineStore
+    .getState()
+    .episodes.find((e) => e.id === imported.id);
   const restored: Episode = {
     ...imported,
+    ...carryLiveChapters(imported, liveImport),
     guid: restoredEpisodeGuid(item.episodeKey),
     title: item.episodeTitle?.trim() || imported.title,
     description: importedRestoreDescription(show.title),
@@ -301,8 +308,11 @@ async function commitImported(
     await usePineStore.getState().deleteImportedEpisode(imported.id).catch(() => {});
     throw new ArchiveKeyChangedError();
   }
+  // Same rule at the swap-in: a read that landed after the upsert is already on `e`.
   usePineStore.setState((s) => ({
-    episodes: s.episodes.map((e) => (e.id === restored.id ? restored : e)),
+    episodes: s.episodes.map((e) =>
+      e.id === restored.id ? { ...restored, ...carryLiveChapters(restored, e) } : e
+    ),
   }));
 }
 

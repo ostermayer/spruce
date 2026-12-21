@@ -96,6 +96,20 @@ export function buildRestoredEpisode(params: {
   };
 }
 
+/**
+ * Chapters a concurrent chapter read applied to the episode while the restore was between its
+ * steps (Carbon F8): the commit must keep them, never write the plain import row's empty list.
+ * The source follows whichever chapter list is kept.
+ */
+export function carryLiveChapters(
+  previous: Pick<Episode, 'chapters' | 'chaptersSource'>,
+  live: Pick<Episode, 'chapters' | 'chaptersSource'> | undefined
+): Pick<Episode, 'chapters' | 'chaptersSource'> {
+  return live && live.chapters.length > 0
+    ? { chapters: live.chapters, chaptersSource: live.chaptersSource }
+    : { chapters: previous.chapters, chaptersSource: previous.chaptersSource };
+}
+
 /** A library episode with the archived file attached. The store then marks it unplayed. */
 export function withRestoredDownload(episode: Episode, file: RestoredFile, nowMs: number): Episode {
   return {
