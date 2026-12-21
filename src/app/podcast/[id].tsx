@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -195,6 +195,7 @@ export default function PodcastDetailScreen() {
 
   const [filterTab, setFilterTab] = useState<EpisodeFilterTab>('unplayed');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [actionsModalVisible, setActionsModalVisible] = useState(false);
   const [sortSheetVisible, setSortSheetVisible] = useState(false);
@@ -251,12 +252,23 @@ export default function PodcastDetailScreen() {
       if (filterTab === 'downloaded' && ep.downloadStatus !== 'downloaded') return false;
       return true;
     });
-    if (!searchQuery.trim()) return { direct: inTab, related: [] as Episode[] };
+    if (!deferredSearchQuery.trim()) return { direct: inTab, related: [] as Episode[] };
     return splitHits(
-      searchShowEpisodes(inTab, searchQuery, { extraTerms: superSearchTerms, order: 'original' })
+      searchShowEpisodes(inTab, deferredSearchQuery, {
+        extraTerms: superSearchTerms,
+        order: 'original',
+      })
     );
-  }, [sortedPodcastEpisodes, filterTab, searchQuery, superSearchTerms, backlog]);
+  }, [sortedPodcastEpisodes, filterTab, deferredSearchQuery, superSearchTerms, backlog]);
   const filteredEpisodes: Episode[] = episodeMatches.direct;
+  const hasDownloadable = useMemo(
+    () =>
+      !podcast?.isImportedMedia &&
+      filteredEpisodes.some(
+        (e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed'
+      ),
+    [podcast?.isImportedMedia, filteredEpisodes]
+  );
   const listedEpisodes = useMemo(
     () => [...episodeMatches.direct, ...episodeMatches.related],
     [episodeMatches]
@@ -466,19 +478,12 @@ export default function PodcastDetailScreen() {
   };
 
   const isBacklog = (ep: Episode) => isBacklogEpisode(ep, backlog);
-  const visibleIds = filteredEpisodes.map((e) => e.id);
-  const downloadableIds = podcast.isImportedMedia
-    ? []
-    : filteredEpisodes
-        .filter((e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
-        .map((e) => e.id);
-  const hasDownloadable = downloadableIds.length > 0;
 
   const confirmMarkVisible = (played: boolean) => {
     confirmMarkEpisodes(
       filteredEpisodes,
       played,
-      () => batchMarkEpisodesPlayed(visibleIds, played),
+      () => batchMarkEpisodesPlayed(filteredEpisodes.map((e) => e.id), played),
       isBacklog
     );
   };
@@ -926,19 +931,38 @@ export default function PodcastDetailScreen() {
           {
             label: 'Star All',
             icon: 'star',
-            onPress: () => batchSetEpisodesLocked(visibleIds, true).catch(() => {}),
+            onPress: () =>
+              batchSetEpisodesLocked(
+                filteredEpisodes.map((e) => e.id),
+                true
+              ).catch(() => {}),
           },
           {
             label: 'Unstar All',
             icon: 'star-outline',
-            onPress: () => batchSetEpisodesLocked(visibleIds, false).catch(() => {}),
+            onPress: () =>
+              batchSetEpisodesLocked(
+                filteredEpisodes.map((e) => e.id),
+                false
+              ).catch(() => {}),
           },
           ...(hasDownloadable
             ? [
                 {
                   label: 'Download All',
                   icon: 'cloud-download-outline' as const,
-                  onPress: () => batchDownloadEpisodes(downloadableIds, false).catch(() => {}),
+                  onPress: () => {
+                    const downloadableIds = podcast.isImportedMedia
+                      ? []
+                      : filteredEpisodes
+                          .filter(
+                            (e) =>
+                              e.downloadStatus === 'not_downloaded' ||
+                              e.downloadStatus === 'failed'
+                          )
+                          .map((e) => e.id);
+                    batchDownloadEpisodes(downloadableIds, false).catch(() => {});
+                  },
                 },
               ]
             : []),

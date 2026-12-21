@@ -17,8 +17,8 @@ import {
   SmartPlaylistRules,
 } from '../../models/types';
 import {
+  countPlaylistMatches,
   DEFAULT_SMART_RULES,
-  evaluatePlaylist,
 } from '../../engine/playlists/smartPlaylistEngine';
 import {
   ActionSheetItem,
@@ -148,24 +148,21 @@ export default function PlaylistEditorScreen() {
   const savingRef = useRef(false);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
+  const selectedPodcastIdSet = useMemo(() => new Set(rules.podcastIds), [rules.podcastIds]);
+  const manualEpisodeIds = existing?.manualEpisodeIds;
 
-  // Live preview count of episodes matching current criteria
-  const previewCount = useMemo(() => {
-    const draft: Playlist = {
-      id: existing?.id ?? 'preview',
-      name: name || 'Preview',
-      icon,
-      isSmart,
-      sortOrder,
-      continuousPlay,
-      rules: isSmart ? rules : undefined,
-      manualEpisodeIds: existing?.manualEpisodeIds ?? [],
-      displayOrder: 0,
-      createdAt: 0,
-      updatedAt: 0,
-    };
-    return evaluatePlaylist(draft, episodes, podcastsById).length;
-  }, [existing, name, icon, isSmart, sortOrder, continuousPlay, rules, episodes, podcastsById]);
+  // Live preview count of episodes matching current criteria (independent of name/icon/sortOrder/continuousPlay)
+  const previewCount = useMemo(
+    () =>
+      countPlaylistMatches({
+        isSmart,
+        rules,
+        manualEpisodeIds,
+        episodes,
+        podcastsById,
+      }),
+    [isSmart, rules, manualEpisodeIds, episodes, podcastsById]
+  );
 
   const handleSave = useCallback(async () => {
     if (savingRef.current) return;
@@ -536,7 +533,7 @@ export default function PlaylistEditorScreen() {
                 />
               ) : (
                 podcasts.map((pod, idx) => {
-                  const checked = rules.podcastIds.includes(pod.id);
+                  const checked = selectedPodcastIdSet.has(pod.id);
                   const artUri = pod.settings.customArtworkUrl || pod.artworkUrl;
                   return (
                     <SettingsRow

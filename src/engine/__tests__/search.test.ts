@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   appendRelated,
+  createContextualSearcher,
   createSearcher,
   foldCharacters,
   MAX_BODY_SEARCH_CHARS,
@@ -25,7 +26,13 @@ import {
   SuperSearchScheduler,
 } from '../search/superSearch';
 import type { SchedulerClock } from '../notes/hybridSearchScheduler';
-import { Podcast } from '../../models/types';
+import { Episode, Playlist, Podcast, SmartPlaylistRules } from '../../models/types';
+import {
+  countPlaylistMatches,
+  DEFAULT_SMART_RULES,
+  evaluatePlaylist,
+} from '../playlists/smartPlaylistEngine';
+import { selectTopCaptureEpisodes } from '../notes/capturePickerModel';
 import { IdentifiedDirectoryPodcast } from '../discovery/showIdentity';
 import {
   ArchivedEpisodeItem,
@@ -622,5 +629,213 @@ describe('Super Search for the Archive', () => {
   it('is the plain Archive search without terms or without a query', () => {
     assert.deepEqual(searchArchiveWithSuperSearch(shows, 'roses', []).relatedEpisodeKeys.size, 0);
     assert.equal(searchArchiveWithSuperSearch(shows, '  ', ['roses']).matches.length, shows.length);
+  });
+});
+
+function pickerPodcast(id: string, title: string, isImportedMedia = false): Podcast {
+  return libraryShow(id, title, {
+    author: 'Host',
+    lastRefreshedAt: 1000,
+    subscribedAt: 1000,
+    isImportedMedia,
+  });
+}
+
+function pickerEpisode(overrides: Partial<Episode> & { id: string; podcastId: string }): Episode {
+  const { id, podcastId, ...rest } = overrides;
+  return {
+    id,
+    podcastId,
+    guid: id,
+    title: `Episode ${id}`,
+    description: '',
+    descriptionHtml: '',
+    mediaUrl: `https://cdn.example.test/${id}.mp3`,
+    mediaType: 'audio',
+    mimeType: 'audio/mpeg',
+    fileSizeBytes: 0,
+    pubDate: 10_000,
+    durationMs: 1_800_000,
+    positionMs: 0,
+    isPlayed: false,
+    isStarred: false,
+    isArchived: false,
+    downloadStatus: 'not_downloaded',
+    downloadProgress: 0,
+    addedAt: 10_000,
+    updatedAt: 10_000,
+    chapters: [],
+    bookmarks: [],
+    ...rest,
+  };
+}
+
+describe('createContextualSearcher & CaptureEpisodePicker top-K selection (Item 9)', () => {
+  it('reuses cached fields when context key is unchanged and refreshes when it changes', () => {
+    let calls = 0;
+    const search = createContextualSearcher<{ id: string; title: string; pid: string }, Record<string, string>>(
+      (item, names) => names[item.pid] ?? '',
+      (item, names) => {
+        calls += 1;
+        return { title: item.title, author: names[item.pid] };
+      }
+    );
+    const items = [
+      { id: 'e1', title: 'Alpha', pid: 'p1' },
+      { id: 'e2', title: 'Beta', pid: 'p2' },
+    ];
+    assert.deepEqual(
+      search(items, { p1: 'Science Hour', p2: 'History Daily' }, 'science').map((h) => h.item.id),
+      ['e1']
+    );
+    assert.equal(calls, 2);
+
+    // Different map reference, same context string per item -> zero re-normalizations.
+    assert.deepEqual(
+      search(items, { p1: 'Science Hour', p2: 'History Daily' }, 'history').map((h) => h.item.id),
+      ['e2']
+    );
+    assert.equal(calls, 2);
+
+    // Renamed show for p1 -> only e1 re-normalizes.
+    assert.deepEqual(
+      search(items, { p1: 'Astronomy Now', p2: 'History Daily' }, 'astronomy').map((h) => h.item.id),
+      ['e1']
+    );
+    assert.equal(calls, 3);
+  });
+
+  it('matches legacy full-sort slice(0, 60) identically including tie stability and exclusions', () => {
+    const p1 = pickerPodcast('p1', 'Tech Talks');
+    const p2 = pickerPodcast('p2', 'Deep History');
+    const pImp = pickerPodcast('p_imp', 'Imported Media', true);
+    const podcastsById: Record<string, Podcast> = { p1, p2, p_imp: pImp };
+
+    const episodes: Episode[] = [];
+    for (let i = 0; i < 150; i++) {
+      const pid = i % 15 === 0 ? 'p_imp' : i % 2 === 0 ? 'p1' : 'p2';
+      episodes.push(
+        pickerEpisode({
+          id: `ep_${i}`,
+          podcastId: pid,
+          title: i % 3 === 0 ? `Special Quantum ${i}` : `Episode ${i}`,
+          isArchived: i % 11 === 0,
+          playedAt: i % 7 === 0 ? 500_000 + (i % 5) * 1000 : undefined,
+          positionMs: i % 5 === 0 ? 12_000 : 0,
+          updatedAt: 200_000 + (i % 4) * 500,
+          pubDate: 100_000 + (i % 9) * 1000,
+          addedAt: 90_000 + i,
+        })
+      );
+    }
+
+    const legacySelect = (query: string, limit = 60): Episode[] => {
+      const eligible = episodes.filter(
+        (ep) => !ep.isArchived && !podcastsById[ep.podcastId]?.isImportedMedia
+      );
+      const q = query.trim();
+      const matching = q
+        ? createSearcher((ep: Episode) => ({
+            title: ep.title,
+            author: podcastsById[ep.podcastId]?.title,
+          }))(eligible, q, { order: 'original' }).map((h) => h.item)
+        : eligible;
+      return [...matching]
+        .sort((a, b) => {
+          const aRecent = a.playedAt || (a.positionMs > 0 ? a.updatedAt || a.addedAt : 0);
+          const bRecent = b.playedAt || (b.positionMs > 0 ? b.updatedAt || b.addedAt : 0);
+          if (aRecent !== bRecent) return bRecent - aRecent;
+          return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
+        })
+        .slice(0, limit);
+    };
+
+    for (const q of ['', '   ', 'quantum', 'tech', 'deep history', '!!!']) {
+      assert.deepEqual(
+        selectTopCaptureEpisodes(episodes, podcastsById, q, 60).map((e) => e.id),
+        legacySelect(q, 60).map((e) => e.id),
+        `mismatch for query ${JSON.stringify(q)}`
+      );
+    }
+  });
+});
+
+describe('countPlaylistMatches equivalence with evaluatePlaylist (Item 9)', () => {
+  const nowMs = 1_700_000_000_000;
+  const p1 = pickerPodcast('p1', 'Show A');
+  const p2 = pickerPodcast('p2', 'Show B');
+  p2.subscribedAt = nowMs - 2 * 86_400_000;
+  const podcastsById: Record<string, Podcast> = { p1, p2 };
+
+  const episodes: Episode[] = [
+    pickerEpisode({ id: 'e1', podcastId: 'p1', pubDate: nowMs - 3_600_000, isStarred: true, downloadStatus: 'downloaded' }),
+    pickerEpisode({ id: 'e2', podcastId: 'p1', pubDate: nowMs - 86_400_000 * 3, positionMs: 5000 }),
+    pickerEpisode({ id: 'e3', podcastId: 'p1', pubDate: nowMs - 86_400_000 * 10, isPlayed: true }),
+    pickerEpisode({ id: 'e4', podcastId: 'p2', pubDate: nowMs - 86_400_000 * 5, isPlayed: false }), // backlog of p2
+    pickerEpisode({ id: 'e5', podcastId: 'p2', pubDate: nowMs - 3_600_000, mediaType: 'video', durationMs: 4_000_000 }),
+    pickerEpisode({ id: 'e6', podcastId: 'p2', pubDate: nowMs - 1_800_000, isArchived: true }),
+  ];
+
+  const ruleCases: SmartPlaylistRules[] = [
+    { ...DEFAULT_SMART_RULES },
+    { ...DEFAULT_SMART_RULES, maxEpisodes: 2 },
+    { ...DEFAULT_SMART_RULES, matchMode: 'any', playStatus: 'played', starred: 'starred' },
+    { ...DEFAULT_SMART_RULES, podcastScope: 'include', podcastIds: ['p2'], playStatus: 'any' },
+    { ...DEFAULT_SMART_RULES, podcastScope: 'exclude', podcastIds: ['p1'], mediaType: 'video' },
+    { ...DEFAULT_SMART_RULES, downloadStatus: 'downloaded', playStatus: 'any' },
+    { ...DEFAULT_SMART_RULES, duration: 'over_60m', playStatus: 'any' },
+  ];
+
+  it('returns the exact same count as evaluatePlaylist for every smart and manual case', () => {
+    for (const rules of ruleCases) {
+      const playlist: Playlist = {
+        id: 'pl_test',
+        name: 'Test',
+        icon: 'list',
+        isSmart: true,
+        isBuiltIn: false,
+        sortOrder: 'newest_first',
+        continuousPlay: true,
+        rules,
+        manualEpisodeIds: [],
+        displayOrder: 0,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      };
+      const expected = evaluatePlaylist(playlist, episodes, podcastsById, nowMs).length;
+      const actual = countPlaylistMatches({
+        isSmart: true,
+        rules,
+        episodes,
+        podcastsById,
+        nowMs,
+      });
+      assert.equal(actual, expected);
+    }
+
+    const manualPlaylist: Playlist = {
+      id: 'pl_manual',
+      name: 'Manual',
+      icon: 'list',
+      isSmart: false,
+      isBuiltIn: false,
+      sortOrder: 'manual',
+      continuousPlay: true,
+      rules: undefined,
+      manualEpisodeIds: ['e1', 'missing_id', 'e6', 'e5'],
+      displayOrder: 1,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+    assert.equal(
+      countPlaylistMatches({
+        isSmart: false,
+        manualEpisodeIds: manualPlaylist.manualEpisodeIds,
+        episodes,
+        podcastsById,
+        nowMs,
+      }),
+      evaluatePlaylist(manualPlaylist, episodes, podcastsById, nowMs).length
+    );
   });
 });

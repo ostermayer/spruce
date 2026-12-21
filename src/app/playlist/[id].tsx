@@ -378,6 +378,16 @@ export default function PlaylistDetailScreen() {
     ]
   );
 
+  const hasDownloadable = useMemo(
+    () =>
+      matchedEpisodes.some(
+        (e) =>
+          !podcastsById[e.podcastId]?.isImportedMedia &&
+          (e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
+      ),
+    [matchedEpisodes, podcastsById]
+  );
+
   if (!playlist) {
     return (
       <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
@@ -388,8 +398,6 @@ export default function PlaylistDetailScreen() {
       </View>
     );
   }
-
-  const matchedIds = matchedEpisodes.map((e) => e.id);
 
   const runDeleteAll = () => {
     const deletableIds = matchedEpisodes
@@ -425,7 +433,8 @@ export default function PlaylistDetailScreen() {
   };
 
   const runMarkAll = (played: boolean) => {
-    if (matchedIds.length === 0) return;
+    if (matchedEpisodes.length === 0) return;
+    const matchedIds = matchedEpisodes.map((e) => e.id);
     const backlog = getBacklogIndex(podcasts, episodes);
     confirmMarkEpisodes(
       matchedEpisodes,
@@ -445,20 +454,21 @@ export default function PlaylistDetailScreen() {
   };
 
   const runLockAll = (locked: boolean) => {
-    if (matchedIds.length === 0) return;
-    batchSetEpisodesLocked(matchedIds, locked).catch(() => {});
+    if (matchedEpisodes.length === 0) return;
+    batchSetEpisodesLocked(
+      matchedEpisodes.map((e) => e.id),
+      locked
+    ).catch(() => {});
   };
 
-  const downloadableIds = matchedEpisodes
-    .filter(
-      (e) =>
-        !podcastsById[e.podcastId]?.isImportedMedia &&
-        (e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
-    )
-    .map((e) => e.id);
-  const hasDownloadable = downloadableIds.length > 0;
-
   const runDownloadAll = async () => {
+    const downloadableIds = matchedEpisodes
+      .filter(
+        (e) =>
+          !podcastsById[e.podcastId]?.isImportedMedia &&
+          (e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
+      )
+      .map((e) => e.id);
     const started = await batchDownloadEpisodes(downloadableIds, false);
     if (started === 0) {
       Alert.alert('Nothing to Download', 'All downloadable episodes in this list are already downloaded or queued.');

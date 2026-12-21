@@ -217,7 +217,12 @@ function searchPrepared<T>(
       scored.push({ item, score: direct, related: false, index });
       return;
     }
-    const best = Math.max(0, ...related.map((termTokens) => scoreTokens(fields, termTokens)));
+    if (related.length === 0) return;
+    let best = 0;
+    for (let r = 0; r < related.length; r++) {
+      const score = scoreTokens(fields, related[r]);
+      if (score > best) best = score;
+    }
     if (best > 0) scored.push({ item, score: best, related: true, index });
   });
   scored.sort(compareHits<T>(options.order ?? 'rank'));
@@ -247,6 +252,29 @@ export function createSearcher<T extends object>(fieldsOf: (item: T) => SearchFi
     return fields;
   };
   return (items, query, options) => searchPrepared(items, prepared, query, options);
+}
+
+/**
+ * Builds a module-scoped searcher whose items depend on external context (such as an Episode
+ * paired with its Podcast title). Caches prepared fields per item while `contextKeyOf(item, ctx)`
+ * stays equal, surviving unrelated context object clones.
+ */
+export function createContextualSearcher<T extends object, Ctx>(
+  contextKeyOf: (item: T, ctx: Ctx) => string,
+  fieldsOf: (item: T, ctx: Ctx) => SearchFields
+): (items: readonly T[], ctx: Ctx, query: string, options?: SearchOptions) => SearchHit<T>[] {
+  const cache = new WeakMap<T, { key: string; fields: PreparedFields }>();
+  return (items, ctx, query, options) => {
+    const prepared = (item: T): PreparedFields => {
+      const key = contextKeyOf(item, ctx);
+      const entry = cache.get(item);
+      if (entry && entry.key === key) return entry.fields;
+      const fields = prepareFields(fieldsOf(item, ctx));
+      cache.set(item, { key, fields });
+      return fields;
+    };
+    return searchPrepared(items, prepared, query, options);
+  };
 }
 
 /** Items of each tier, in hit order. */

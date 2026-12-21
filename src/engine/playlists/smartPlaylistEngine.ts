@@ -14,6 +14,7 @@ import {
   SmartPlaylistRules,
 } from '../../models/types';
 import { BacklogIndex, getBacklogIndex, isBacklogEpisode } from '../library/backlog';
+import { getEpisodesByIdMap } from '../library/lookupIndex';
 import { priorityRank } from '../library/podcastPriority';
 
 /** Built-in Unplayed playlist: the default open screen and the show → Unplayed fallback. */
@@ -349,6 +350,49 @@ export function sortByPriorityKeepingOrder(
     }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map(({ episode }) => episode);
+}
+
+/**
+ * Counts how many episodes match a playlist's criteria without sorting the matched list.
+ * Respects `rules.maxEpisodes` so live preview counts stay identical to `evaluatePlaylist(...).length`.
+ */
+export function countPlaylistMatches(params: {
+  isSmart: boolean;
+  rules?: SmartPlaylistRules;
+  manualEpisodeIds?: readonly string[];
+  episodes: readonly Episode[];
+  podcastsById: Record<string, Podcast>;
+  nowMs?: number;
+}): number {
+  const { isSmart, episodes, podcastsById } = params;
+  if (!isSmart) {
+    const manualIds = params.manualEpisodeIds;
+    if (!manualIds || manualIds.length === 0) return 0;
+    const byId = getEpisodesByIdMap(episodes);
+    let count = 0;
+    for (let i = 0; i < manualIds.length; i++) {
+      if (byId.has(manualIds[i])) count++;
+    }
+    return count;
+  }
+
+  const rules = params.rules ?? DEFAULT_SMART_RULES;
+  const nowMs = params.nowMs ?? Date.now();
+  const maxEpisodes = rules.maxEpisodes && rules.maxEpisodes > 0 ? rules.maxEpisodes : 0;
+  const backlog =
+    rules.playStatus === 'any' ? undefined : getBacklogIndex(podcastsById, episodes);
+
+  let count = 0;
+  for (let i = 0; i < episodes.length; i++) {
+    const ep = episodes[i];
+    if (!ep.isArchived && episodeMatchesSmartRules(ep, rules, nowMs, backlog)) {
+      count++;
+      if (maxEpisodes > 0 && count >= maxEpisodes) {
+        return maxEpisodes;
+      }
+    }
+  }
+  return count;
 }
 
 /**

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -74,6 +74,174 @@ interface PodcastListItem {
   downloadedCount: number;
   latestEpisodeDate: number;
 }
+
+interface PodcastSection {
+  title: string;
+  isPlayedSection: boolean;
+  isSuperSearch?: boolean;
+  data: PodcastListItem[];
+}
+
+function formatShowSubline(item: PodcastListItem): string {
+  const datePart = formatRelativeDate(item.latestEpisodeDate);
+  const statusParts: string[] = [];
+  if (item.unplayedCount > 0) {
+    statusParts.push(`${item.unplayedCount} unplayed`);
+  }
+  if (item.partiallyPlayedCount > 0) {
+    statusParts.push(`${item.partiallyPlayedCount} partially played`);
+  }
+  const statusStr =
+    statusParts.length > 0
+      ? statusParts.join(', ')
+      : item.totalCount > 0
+        ? 'All played'
+        : 'No Episodes';
+  return datePart ? `${datePart} · ${statusStr}` : statusStr;
+}
+
+interface PodcastShowRowProps {
+  item: PodcastListItem;
+  muted: boolean;
+  editMode: boolean;
+  editingPriority: boolean;
+  theme: ReturnType<typeof usePineTheme>;
+  onOpenPodcast: (podcastId: string) => void;
+  onUnsubscribe: (podcast: Podcast) => void;
+  onStepPriority: (podcast: Podcast, level: PodcastPriorityLevel) => void;
+}
+
+const PodcastShowRow = React.memo(function PodcastShowRow({
+  item,
+  muted,
+  editMode,
+  editingPriority,
+  theme,
+  onOpenPodcast,
+  onUnsubscribe,
+  onStepPriority,
+}: PodcastShowRowProps) {
+  const { podcast } = item;
+  const artUri = resolvePodcastArtwork(podcast);
+  const priorityLevel = priorityLevelOf(podcast.settings.priority);
+  const swipeLabel = podcast.isImportedMedia ? 'Delete All' : 'Unsubscribe';
+
+  const handleUnsubscribe = useCallback(() => {
+    onUnsubscribe(podcast);
+  }, [onUnsubscribe, podcast]);
+
+  const handlePress = useCallback(() => {
+    if (!editMode) {
+      closeAllOpenSwipeRows();
+      onOpenPodcast(podcast.id);
+    }
+  }, [editMode, onOpenPodcast, podcast.id]);
+
+  const handleStep = useCallback(
+    (next: PodcastPriorityLevel) => {
+      onStepPriority(podcast, next);
+    },
+    [onStepPriority, podcast]
+  );
+
+  return (
+    <SwipeToDeleteRow
+      enabled={!editMode}
+      actionLabel={swipeLabel}
+      actionIcon="trash-outline"
+      actionWidth={104}
+      allowFullSwipe
+      accessibilityLabel={
+        podcast.isImportedMedia
+          ? 'Delete all imported media'
+          : `Unsubscribe from ${podcast.title}`
+      }
+      onAction={handleUnsubscribe}
+    >
+      <TouchableOpacity
+        activeOpacity={editMode ? 1 : 0.65}
+        // In edit mode the row has no action, so VoiceOver must reach its nested buttons.
+        accessible={!editMode}
+        accessibilityRole="button"
+        onPress={handlePress}
+        style={[
+          styles.listRow,
+          {
+            backgroundColor: theme.colors.surface,
+            borderBottomColor: theme.colors.separator,
+          },
+        ]}
+      >
+        {editMode ? (
+          <TouchableOpacity
+            onPress={handleUnsubscribe}
+            hitSlop={6}
+            style={styles.deleteCircleBtn}
+            accessibilityRole="button"
+            accessibilityLabel={
+              podcast.isImportedMedia
+                ? 'Delete all imported media'
+                : `Unsubscribe from ${podcast.title}`
+            }
+          >
+            <Ionicons
+              name="remove-circle"
+              size={24}
+              color={theme.colors.destructive}
+            />
+          </TouchableOpacity>
+        ) : null}
+
+        <PodcastArtwork
+          uri={artUri}
+          title={podcast.title}
+          size={72}
+          radius={8}
+          theme={theme}
+          isImportedMedia={podcast.isImportedMedia}
+        />
+
+        <View style={styles.rowTextCol}>
+          <Text
+            numberOfLines={2}
+            style={[
+              styles.podcastTitle,
+              {
+                color: muted ? theme.colors.textSecondary : theme.colors.text,
+              },
+            ]}
+          >
+            {podcast.title}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.podcastSub,
+              {
+                color: muted
+                  ? theme.colors.textTertiary
+                  : theme.colors.textSecondary,
+              },
+            ]}
+          >
+            {editingPriority
+              ? `Priority: ${priorityLabelOf(priorityLevel)}`
+              : formatShowSubline(item)}
+          </Text>
+        </View>
+
+        {editingPriority ? (
+          <PriorityStepControls
+            title={podcast.title}
+            level={priorityLevel}
+            onStep={handleStep}
+            theme={theme}
+          />
+        ) : null}
+      </TouchableOpacity>
+    </SwipeToDeleteRow>
+  );
+});
 
 const EMPTY_STATE_SIDE_PADDING = 28;
 
@@ -173,7 +341,9 @@ export default function PodcastsTabScreen() {
     const id = setInterval(syncLabel, 60_000);
     return () => clearInterval(id);
   }, [isFocused, appActive, isRefreshingAll, lastRefreshedMs]);
-  const sections = useMemo(() => {
+  // Split the O(episodes) aggregation pass from the O(podcasts) filter/sort pass so typing in
+  // Search, receiving Super Search terms, or switching sort order never rescans 40k episodes.
+  const { itemsById, allCountsByPodcastId } = useMemo(() => {
     const map = new Map<
       string,
       {
@@ -184,9 +354,11 @@ export default function PodcastsTabScreen() {
         latestDate: number;
       }
     >();
+    const allCounts = new Map<string, number>();
 
     const backlog = getBacklogIndex(podcasts, episodes);
     for (const ep of episodes) {
+      allCounts.set(ep.podcastId, (allCounts.get(ep.podcastId) ?? 0) + 1);
       if (ep.isArchived) continue;
       let agg = map.get(ep.podcastId);
       if (!agg) {
@@ -208,17 +380,34 @@ export default function PodcastsTabScreen() {
       }
     }
 
-    const toListItem = (p: Podcast): PodcastListItem => {
+    const items = new Map<string, PodcastListItem>();
+    for (const p of podcasts) {
       const agg = map.get(p.id);
-      return {
+      items.set(p.id, {
         podcast: p,
         totalCount: agg?.total ?? 0,
         unplayedCount: agg?.unplayed ?? 0,
         partiallyPlayedCount: agg?.partial ?? 0,
         downloadedCount: agg?.downloaded ?? 0,
         latestEpisodeDate: agg?.latestDate ?? p.subscribedAt,
+      });
+    }
+    return { itemsById: items, allCountsByPodcastId: allCounts };
+  }, [podcasts, episodes]);
+
+  const allCountsRef = useRef(allCountsByPodcastId);
+  allCountsRef.current = allCountsByPodcastId;
+
+  const sections = useMemo(() => {
+    const toListItem = (p: Podcast): PodcastListItem =>
+      itemsById.get(p.id) ?? {
+        podcast: p,
+        totalCount: 0,
+        unplayedCount: 0,
+        partiallyPlayedCount: 0,
+        downloadedCount: 0,
+        latestEpisodeDate: p.subscribedAt,
       };
-    };
     const matches = matchLibraryShows(podcasts, filterQuery, superSearchTerms);
     const list = matches.direct.map(toListItem);
 
@@ -251,12 +440,7 @@ export default function PodcastsTabScreen() {
       list.filter((i) => i.unplayedCount === 0 && i.partiallyPlayedCount === 0)
     );
 
-    const out: {
-      title: string;
-      isPlayedSection: boolean;
-      isSuperSearch?: boolean;
-      data: PodcastListItem[];
-    }[] = [];
+    const out: PodcastSection[] = [];
     if (unplayedShows.length > 0) {
       out.push({ title: 'Unplayed', isPlayedSection: false, data: unplayedShows });
     }
@@ -276,7 +460,7 @@ export default function PodcastsTabScreen() {
       });
     }
     return out;
-  }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder]);
+  }, [podcasts, itemsById, filterQuery, superSearchTerms, sortOrder]);
 
   const refreshSpinnerAnimating = isRefreshingAll && isFocused && appActive;
   // Read from the screen's numeric menus factor, so other areas' sizes do not re-render it.
@@ -379,22 +563,32 @@ export default function PodcastsTabScreen() {
     showRefreshLine,
   ]);
 
-  const handleConfirmDeleteImportedMedia = (podcast: Podcast) => {
-    const fileCount = episodes.filter((e) => e.podcastId === podcast.id).length;
-    confirmAction(deleteImportedMediaConfirmation(fileCount), () => {
-      unsubscribeFromPodcast(podcast.id).catch(() => {});
-    });
-  };
+  const handleConfirmDeleteImportedMedia = useCallback(
+    (podcast: Podcast) => {
+      const fileCount = allCountsRef.current.get(podcast.id) ?? 0;
+      confirmAction(deleteImportedMediaConfirmation(fileCount), () => {
+        unsubscribeFromPodcast(podcast.id).catch(() => {});
+      });
+    },
+    [unsubscribeFromPodcast]
+  );
 
-  const handleConfirmUnsubscribe = (podcast: Podcast) => {
-    if (podcast.isImportedMedia) {
-      handleConfirmDeleteImportedMedia(podcast);
-      return;
-    }
-    confirmAction(unsubscribePodcastConfirmation(podcast.title), () => {
-      unsubscribeFromPodcast(podcast.id).catch(() => {});
-    });
-  };
+  const handleConfirmUnsubscribe = useCallback(
+    (podcast: Podcast) => {
+      if (podcast.isImportedMedia) {
+        handleConfirmDeleteImportedMedia(podcast);
+        return;
+      }
+      confirmAction(unsubscribePodcastConfirmation(podcast.title), () => {
+        unsubscribeFromPodcast(podcast.id).catch(() => {});
+      });
+    },
+    [handleConfirmDeleteImportedMedia, unsubscribeFromPodcast]
+  );
+
+  const handleOpenPodcast = useCallback((podcastId: string) => {
+    router.push(`/podcast/${encodeURIComponent(podcastId)}`);
+  }, []);
 
   const handlePullRefresh = async () => {
     setPullRefreshing(true);
@@ -405,9 +599,59 @@ export default function PodcastsTabScreen() {
     }
   };
 
-  const handleStepPriority = (podcast: Podcast, level: PodcastPriorityLevel) => {
-    setPodcastPriorityLevel(podcast.id, level).catch(() => {});
-  };
+  const handleStepPriority = useCallback(
+    (podcast: Podcast, level: PodcastPriorityLevel) => {
+      setPodcastPriorityLevel(podcast.id, level).catch(() => {});
+    },
+    [setPodcastPriorityLevel]
+  );
+
+  const keyExtractor = useCallback((item: PodcastListItem) => item.podcast.id, []);
+
+  const renderSectionHeader = useCallback(
+    ({ section }: { section: PodcastSection }) =>
+      section.isSuperSearch ? (
+        <SuperSearchDivider theme={theme} />
+      ) : (
+        <View
+          style={[
+            styles.sectionHeader,
+            {
+              backgroundColor: theme.colors.surface,
+              borderBottomColor: theme.colors.separator,
+            },
+          ]}
+        >
+          <Text style={[styles.sectionHeaderText, { color: theme.colors.accent }]}>
+            {section.title}
+          </Text>
+        </View>
+      ),
+    [theme]
+  );
+
+  const renderPodcastItem = useCallback(
+    ({ item, section }: { item: PodcastListItem; section: PodcastSection }) => (
+      <PodcastShowRow
+        item={item}
+        muted={section.isPlayedSection}
+        editMode={editMode}
+        editingPriority={editingPriority}
+        theme={theme}
+        onOpenPodcast={handleOpenPodcast}
+        onUnsubscribe={handleConfirmUnsubscribe}
+        onStepPriority={handleStepPriority}
+      />
+    ),
+    [
+      editMode,
+      editingPriority,
+      theme,
+      handleOpenPodcast,
+      handleConfirmUnsubscribe,
+      handleStepPriority,
+    ]
+  );
 
   const handleAddStarterPodcasts = async () => {
     setAddingStarters(true);
@@ -430,24 +674,6 @@ export default function PodcastsTabScreen() {
     } finally {
       setAddingStarters(false);
     }
-  };
-
-  const formatShowSubline = (item: PodcastListItem) => {
-    const datePart = formatRelativeDate(item.latestEpisodeDate);
-    const statusParts: string[] = [];
-    if (item.unplayedCount > 0) {
-      statusParts.push(`${item.unplayedCount} unplayed`);
-    }
-    if (item.partiallyPlayedCount > 0) {
-      statusParts.push(`${item.partiallyPlayedCount} partially played`);
-    }
-    const statusStr =
-      statusParts.length > 0
-        ? statusParts.join(', ')
-        : item.totalCount > 0
-          ? 'All played'
-          : 'No Episodes';
-    return datePart ? `${datePart} · ${statusStr}` : statusStr;
   };
 
   if (podcasts.length === 0) {
@@ -553,7 +779,7 @@ export default function PodcastsTabScreen() {
 
       <SectionList
         sections={sections}
-        keyExtractor={(item) => item.podcast.id}
+        keyExtractor={keyExtractor}
         windowSize={7}
         maxToRenderPerBatch={8}
         initialNumToRender={10}
@@ -587,135 +813,8 @@ export default function PodcastsTabScreen() {
             tintColor={theme.colors.accent}
           />
         }
-        renderSectionHeader={({ section }) =>
-          section.isSuperSearch ? (
-            <SuperSearchDivider theme={theme} />
-          ) : (
-            <View
-              style={[
-                styles.sectionHeader,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderBottomColor: theme.colors.separator,
-                },
-              ]}
-            >
-              <Text style={[styles.sectionHeaderText, { color: theme.colors.accent }]}>
-                {section.title}
-              </Text>
-            </View>
-          )
-        }
-        renderItem={({ item, section }) => {
-          const { podcast } = item;
-          const artUri = resolvePodcastArtwork(podcast);
-          const muted = section.isPlayedSection;
-          const priorityLevel = priorityLevelOf(podcast.settings.priority);
-          const swipeLabel = podcast.isImportedMedia ? 'Delete All' : 'Unsubscribe';
-
-          return (
-            <SwipeToDeleteRow
-              enabled={!editMode}
-              actionLabel={swipeLabel}
-              actionIcon="trash-outline"
-              actionWidth={104}
-              allowFullSwipe
-              accessibilityLabel={
-                podcast.isImportedMedia
-                  ? 'Delete all imported media'
-                  : `Unsubscribe from ${podcast.title}`
-              }
-              onAction={() => handleConfirmUnsubscribe(podcast)}
-            >
-              <TouchableOpacity
-                activeOpacity={editMode ? 1 : 0.65}
-                // In edit mode the row has no action, so VoiceOver must reach its nested buttons.
-                accessible={!editMode}
-                accessibilityRole="button"
-                onPress={() => {
-                  if (!editMode) {
-                    closeAllOpenSwipeRows();
-                    router.push(`/podcast/${encodeURIComponent(podcast.id)}`);
-                  }
-                }}
-                style={[
-                  styles.listRow,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderBottomColor: theme.colors.separator,
-                  },
-                ]}
-              >
-              {editMode ? (
-                <TouchableOpacity
-                  onPress={() => handleConfirmUnsubscribe(podcast)}
-                  hitSlop={6}
-                  style={styles.deleteCircleBtn}
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    podcast.isImportedMedia
-                      ? 'Delete all imported media'
-                      : `Unsubscribe from ${podcast.title}`
-                  }
-                >
-                  <Ionicons
-                    name="remove-circle"
-                    size={24}
-                    color={theme.colors.destructive}
-                  />
-                </TouchableOpacity>
-              ) : null}
-
-              <PodcastArtwork
-                uri={artUri}
-                title={podcast.title}
-                size={72}
-                radius={8}
-                theme={theme}
-                isImportedMedia={podcast.isImportedMedia}
-              />
-
-              <View style={styles.rowTextCol}>
-                <Text
-                  numberOfLines={2}
-                  style={[
-                    styles.podcastTitle,
-                    {
-                      color: muted ? theme.colors.textSecondary : theme.colors.text,
-                    },
-                  ]}
-                >
-                  {podcast.title}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.podcastSub,
-                    {
-                      color: muted
-                        ? theme.colors.textTertiary
-                        : theme.colors.textSecondary,
-                    },
-                  ]}
-                >
-                  {editingPriority
-                    ? `Priority: ${priorityLabelOf(priorityLevel)}`
-                    : formatShowSubline(item)}
-                </Text>
-              </View>
-
-              {editingPriority ? (
-                <PriorityStepControls
-                  title={podcast.title}
-                  level={priorityLevel}
-                  onStep={(next) => handleStepPriority(podcast, next)}
-                  theme={theme}
-                />
-              ) : null}
-              </TouchableOpacity>
-            </SwipeToDeleteRow>
-          );
-        }}
+        renderSectionHeader={renderSectionHeader}
+        renderItem={renderPodcastItem}
       />
 
       <ActionSheetModal
