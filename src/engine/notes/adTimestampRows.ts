@@ -15,8 +15,6 @@ export interface CachedAdTimestamps {
   possibleByAudioHash: Record<string, NoteAdSegment[]>;
   /** For an episode's ad times: the length the server measured on the cut they came from. */
   durationSecByEpisodeKey: Record<string, number>;
-  /** Every episodeKey that holds a persisted final row (including ad-free `[]` finals). */
-  finalEpisodeKeys: string[];
 }
 
 export interface AdTimestampsRow {
@@ -78,7 +76,6 @@ function addRow(out: CachedAdTimestamps, row: StoredAdTimestampsRow): void {
     out.byAudioHash[row.cache_key] = parsed;
     out.possibleByAudioHash[row.cache_key] = parsedPossible;
   } else if (row.key_type === 'episodeKey' && isValidEpisodeKey(row.cache_key)) {
-    out.finalEpisodeKeys.push(row.cache_key);
     if (parsed.length > 0) out.byEpisodeKey[row.cache_key] = parsed;
     if (parsedPossible.length > 0) out.possibleByEpisodeKey[row.cache_key] = parsedPossible;
     const ownLength = row.duration_updated_at === row.updated_at;
@@ -98,7 +95,6 @@ export async function selectCachedAdTimestamps(db: NotesDatabase): Promise<Cache
     possibleByEpisodeKey: {},
     possibleByAudioHash: {},
     durationSecByEpisodeKey: {},
-    finalEpisodeKeys: [],
   };
   for (const row of rows) addRow(out, row);
   return out;

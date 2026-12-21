@@ -208,8 +208,3 @@ export function classifyLookup(episodeKey: string, result: AdTimestampsLookupRes
   if (result.pending) return { update, job: 'pending', ...wait };
   return { update, job: 'none' };
 }
-
-/** Whether a classified lookup settled the episode with a final answer (including an ad-free final). */
-export function isLookupFinalHit(reading: LookupReading): boolean {
-  return reading.job === 'final' && reading.update !== null && !reading.update.partial;
-}

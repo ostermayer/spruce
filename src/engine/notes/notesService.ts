@@ -111,8 +111,6 @@ import {
   pollTopupInvoiceStatusApi,
   queueEpisodeNoteApi,
   removeArchivedEpisodeApi,
-  SEARCH_EXPAND_CACHE_MAX_ENTRIES,
-  SearchExpandCache,
   searchNotesHybridPure,
   ServerNoteContent,
   resolveStoredNotesPreferences,
@@ -136,20 +134,14 @@ import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
 import { isFinalUnpaidTopup, mayStopPolling } from './pendingTopups';
-import { classifyLookup, isLookupFinalHit } from './adTimesMaps';
+import { classifyLookup } from './adTimesMaps';
 import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
 import { createAdTimesStore } from './adTimesStore';
 import { createDaiAlignStore } from './daiAlignStore';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
-import {
-  AnyDaiAlignmentRecord,
-  DaiShowRunSpan,
-  DaiTrackTier,
-  hasSettledDaiAlignmentForPolicy,
-  withAlignedRecords,
-} from './daiAlignmentRows';
-import { alignedFileKey, DownloadContentHash, resolveAlignedContentHash } from '../playback/smartSkip';
+import { AnyDaiAlignmentRecord, DaiShowRunSpan, withAlignedRecords } from './daiAlignmentRows';
+import type { DownloadContentHash } from '../playback/smartSkip';
 import { isArchivePlaybackEpisode } from './archivePlayback';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
 
@@ -1147,8 +1139,6 @@ export interface PineNotesStoreState {
   alignedShowRunsByFile: Record<string, DaiShowRunSpan[]>;
   /** Highest settled alignment version applied for each file key (1 or 2). */
   alignedVersionByFile: Record<string, number>;
-  /** Highest settled v2 tier applied for each file key (`'A'` or `'B'`; absent on v1 rows). */
-  alignedTierByFile: Record<string, DaiTrackTier>;
   /**
    * True only after startup SQLite hydration of settled DAI alignment rows (`dai_alignments` and
    * `dai_track_alignments`) succeeded. While false (pre-hydration or after a transient v2 query
@@ -1342,7 +1332,7 @@ export interface PineNotesStoreState {
 
   searchNotes: (
     query: string,
-    options?: { forceLocalOnly?: boolean; nowMs?: number; signal?: AbortSignal }
+    options?: { forceLocalOnly?: boolean; nowMs?: number }
   ) => Promise<HybridSearchResult>;
 }
 
@@ -1467,7 +1457,6 @@ const captureInFlightByKey = new Map<
   string,
   { promise: Promise<EpisodeNote>; manualJoined: boolean; allowPrivateOverride: boolean }
 >();
-const searchExpandCache = new SearchExpandCache(SEARCH_EXPAND_CACHE_MAX_ENTRIES);
 const noteDeleteGenByKey = new Map<string, number>();
 
 function hasFreshAdLookupMiss(key: string): boolean {
@@ -1659,9 +1648,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     // The episode's times (or none) are a miss for this exact file, kept for 15 minutes.
     recordAdLookupMiss(ctx.attemptKey);
     if (!update) return { hit: false, adSegments: [] };
-    // An ad-free final keeps nothing in the ad maps, yet it is final and counts as a hit.
+    // An ad-free final keeps nothing, yet it is final: no ask follows.
     const adSegments = await adTimes.put(update, res.updatedAt);
-    return { hit: isLookupFinalHit(reading), adSegments };
+    return { hit: update.adSegments.length > 0 || update.possibleAdSegments.length > 0, adSegments };
   };
 
   const isNotesPollingEnvironmentActive = (): boolean => {
@@ -1951,7 +1940,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     divergentFiles: {},
     alignedShowRunsByFile: {},
     alignedVersionByFile: {},
-    alignedTierByFile: {},
     daiAlignmentsLoaded: false,
     episodeContentHashById: {},
     adSegmentsByKey: {},
@@ -1988,7 +1976,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             archivePreferences,
             storedArchive,
             cachedSplit,
-            adAskHolds,
             alignedRecords,
           ] = await Promise.all([
             NotesStorage.loadAllNotes(),
@@ -2006,9 +1993,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               possibleByEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
               durationSecByEpisodeKey: {} as Record<string, number>,
-              finalEpisodeKeys: [] as string[],
             })),
-            NotesStorage.loadAdAskHolds().catch(() => []),
             // Kept alignments of downloaded files, before the store counts as ready (no
             // alignment runs at launch): a play right after launch finds them. Track load
             // failure explicitly so a failed v2 query never authorizes unsafe fallback skips (Astra F7).
@@ -2017,8 +2002,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               () => ({ ok: false as const, records: [] as AnyDaiAlignmentRecord[] })
             ),
           ]);
-          adTimes.hydrateFinals(cachedSplit.finalEpisodeKeys);
-          adTimes.hydrateHolds(adAskHolds);
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
           const archivedCache = itemsForWallet(storedArchive, wallet.creditKey);
           const personalNotesLoadFailed = personalNotesList === null;
@@ -2317,7 +2300,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async disconnectCreditKey() {
       // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
-      searchExpandCache.clear();
       await appStoreCredits.afterCredits(async () => {
         walletMutationSeq += 1;
         const nextWallet: NotesWalletState = {
@@ -2659,44 +2641,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         isImportedMedia: input.isImportedMedia,
       });
 
-      const findSettledDaiFileKey = (s: PineNotesStoreState): string | undefined => {
-        if (!input.episodeId || !s.daiAlignmentsLoaded) return undefined;
-        const liveDownloadedAt = usePineStore
-          .getState()
-          .episodes.find((e) => e.id === input.episodeId)?.downloadedAt;
-        const contentHash = resolveAlignedContentHash({
-          noted: s.episodeContentHashById[input.episodeId],
-          downloadedAt: liveDownloadedAt,
-          playingLocalFile: true,
-        });
-        if (!contentHash) return undefined;
-        const fileKey = alignedFileKey(episodeKey, contentHash);
-        return hasSettledDaiAlignmentForPolicy(s, fileKey) ? fileKey : undefined;
-      };
-
-      if (input.localFilePath && !isPrivate) {
-        const warmSettledKey = findSettledDaiFileKey(get());
-        if (warmSettledKey) {
-          // Already settled for this download (`downloadedAt` matches): re-hash in background to
-          // preserve same-URI replacement detection without blocking warm play on full-file SHA-256.
-          if (hashedFile) {
-            void daiAlign.noteLocalFile({
-              episodeKey,
-              episodeId: input.episodeId,
-              localFilePath: input.localFilePath,
-            });
-          }
-          return get().alignedAdSegmentsByFile[warmSettledKey] ?? [];
-        }
-        if (hashedFile) {
-          await daiAlign
-            .noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath })
-            .catch(() => {});
-        }
-        const coldSettledKey = findSettledDaiFileKey(get());
-        if (coldSettledKey) {
-          return get().alignedAdSegmentsByFile[coldSettledKey] ?? [];
-        }
+      if (hashedFile && !isPrivate) {
+        void daiAlign.noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath });
       }
 
       const state = get();
@@ -2721,12 +2667,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
       // Respect privacy: never query public ad-timestamps DB for private/authenticated/local feeds
       if (isPrivate) {
-        return localFallback;
-      }
-
-      // A stream whose episode key already has a final (including persisted ad-free finals)
-      // needs no further `/ad-timestamps/lookup` call.
-      if (!hashedFile && !resolvedAudioHash && adTimes.holdsEpisodeFinal(episodeKey)) {
         return localFallback;
       }
 
@@ -3528,8 +3468,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         creditKey: requestCreditKey,
         hasCredits: hasUsableCredits(state.wallet),
         bookmarksByEpisodeKey,
-        signal: options?.signal,
-        expandCache: searchExpandCache,
       });
 
       if (res.updatedBalanceMicros !== undefined) {

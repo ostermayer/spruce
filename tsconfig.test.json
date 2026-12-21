@@ -113,7 +113,6 @@
     "src/engine/v4v/zapProgress.ts",
     "src/engine/v4v/lightningPayment.ts",
     "src/engine/notes/notesModel.ts",
-    "src/engine/notes/adAskHolds.ts",
     "src/engine/notes/appStorePurchases.ts",
     "src/theme/themeModel.ts",
     "src/theme/playerPalette.ts",

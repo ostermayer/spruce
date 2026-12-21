@@ -3092,25 +3092,24 @@ export function buildRerankCandidates(
 ): SearchRerankCandidate[] {
   return hits.slice(0, maxCandidates).map((hit) => {
     const n = hit.note;
-    const boundedSummary = n.summary ? n.summary.slice(0, 400) : undefined;
-    const boundedHighlights =
-      n.highlights.length > 0
-        ? n.highlights.slice(0, 6).map((h) => ({
-            timeSec: Math.max(0, Math.floor(h.timeSec)),
-            text: h.text.slice(0, 160),
-          }))
-        : undefined;
-
     const parts: string[] = [];
     // Privacy invariant: NEVER send user bookmark labels/notes to the server!
-    // `summary` and `highlights` are sent as their own structured fields below, so omit them
-    // from `excerpt` to avoid duplicating ~3k input tokens on every `/search-rerank` call.
     if (hit.matchedQuote && !hit.quoteFromBookmark) {
       const tsPrefix =
         hit.bestTimestampSec !== undefined
           ? `[${formatTimestampSec(hit.bestTimestampSec)}] `
           : '';
       parts.push(`Match: ${tsPrefix}${hit.matchedQuote}`);
+    }
+    if (n.summary) {
+      parts.push(`Summary: ${n.summary}`);
+    }
+    if (n.highlights.length > 0) {
+      const topHl = n.highlights
+        .slice(0, 4)
+        .map((h) => `[${formatTimestampSec(h.timeSec)}] ${h.text}`)
+        .join(' | ');
+      parts.push(`Highlights: ${topHl}`);
     }
     if (n.booksAndTools.length > 0 || n.peopleAndOrgs.length > 0) {
       parts.push(
@@ -3122,6 +3121,15 @@ export function buildRerankCandidates(
       rawExcerpt.length > maxExcerptChars
         ? `${rawExcerpt.slice(0, maxExcerptChars - 1)}…`
         : rawExcerpt;
+
+    const boundedSummary = n.summary ? n.summary.slice(0, 400) : undefined;
+    const boundedHighlights =
+      n.highlights.length > 0
+        ? n.highlights.slice(0, 6).map((h) => ({
+            timeSec: Math.max(0, Math.floor(h.timeSec)),
+            text: h.text.slice(0, 160),
+          }))
+        : undefined;
 
     let transcriptSlices: NoteTranscriptSlice[] | undefined;
     if (sliceTopicTerms && sliceTopicTerms.length > 0) {
@@ -3690,16 +3698,6 @@ export function normalizeServerNotePayload(
   };
 }
 
-function createAbortError(): Error {
-  const err = new Error('The operation was aborted.');
-  err.name = 'AbortError';
-  return err;
-}
-
-function isAbortError(err: unknown): boolean {
-  return err instanceof Error && err.name === 'AbortError';
-}
-
 async function fetchNotesJson(
   url: string,
   init: {
@@ -3708,7 +3706,6 @@ async function fetchNotesJson(
     headers?: Record<string, string>;
     creditKey?: string | null;
     timeoutMs?: number;
-    signal?: AbortSignal;
   },
   fetchImpl?: NotesFetchLike
 ): Promise<{
@@ -3717,17 +3714,12 @@ async function fetchNotesJson(
   json: Record<string, unknown> | null;
   retryAfterSec?: number;
 }> {
-  if (init.signal?.aborted) {
-    throw createAbortError();
-  }
   const fn: NotesFetchLike = fetchImpl ?? (globalThis.fetch as unknown as NotesFetchLike);
   if (typeof fn !== 'function') {
     throw new NotesApiError('NETWORK', 'Network fetch is unavailable.');
   }
 
   const controller = new AbortController();
-  const onCallerAbort = () => controller.abort();
-  init.signal?.addEventListener('abort', onCallerAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? NOTES_FETCH_TIMEOUT_MS);
 
   try {
@@ -3744,14 +3736,8 @@ async function fetchNotesJson(
       body: init.body,
       signal: controller.signal,
     });
-    if (init.signal?.aborted) {
-      throw createAbortError();
-    }
 
     const text = await res.text();
-    if (init.signal?.aborted) {
-      throw createAbortError();
-    }
     let json: Record<string, unknown> | null = null;
     if (text.trim()) {
       try {
@@ -3775,7 +3761,6 @@ async function fetchNotesJson(
         retryAfterSec && Number.isFinite(retryAfterSec) ? retryAfterSec : undefined,
     };
   } catch (err) {
-    if (init.signal?.aborted) throw createAbortError();
     if (err instanceof NotesApiError) throw err;
     const isAbort =
       err instanceof Error &&
@@ -3788,7 +3773,6 @@ async function fetchNotesJson(
     );
   } finally {
     clearTimeout(timer);
-    init.signal?.removeEventListener('abort', onCallerAbort);
   }
 }
 
@@ -4697,209 +4681,12 @@ export async function pollNoteJobApi(params: {
   };
 }
 
-/**
- * Formats `nowMs` at local-day precision: local midnight with the device's UTC offset
- * (`YYYY-MM-DDT00:00:00±HH:MM`, or `YYYY-MM-DDT00:00:00Z` when UTC+0). Keeps "today" and
- * "yesterday" accurate in every time zone while enabling same-day expansion caching.
- */
-export function formatLocalMidnightIso(nowMs: number, tzOffsetMinOverride?: number): string {
-  const d = new Date(nowMs);
-  const offsetMin =
-    tzOffsetMinOverride !== undefined ? Math.trunc(tzOffsetMinOverride) : d.getTimezoneOffset();
-  const localWall =
-    tzOffsetMinOverride !== undefined ? new Date(nowMs - offsetMin * 60_000) : d;
-  const year = tzOffsetMinOverride !== undefined ? localWall.getUTCFullYear() : localWall.getFullYear();
-  const month = (tzOffsetMinOverride !== undefined ? localWall.getUTCMonth() : localWall.getMonth()) + 1;
-  const day = tzOffsetMinOverride !== undefined ? localWall.getUTCDate() : localWall.getDate();
-  const pad2 = (n: number) => String(n).padStart(2, '0');
-  const datePart = `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}T00:00:00`;
-  if (offsetMin === 0) return `${datePart}Z`;
-  const sign = offsetMin < 0 ? '+' : '-';
-  const absMin = Math.abs(offsetMin);
-  const hh = pad2(Math.floor(absMin / 60));
-  const mm = pad2(absMin % 60);
-  return `${datePart}${sign}${hh}:${mm}`;
-}
-
-export const SEARCH_EXPAND_CACHE_MAX_ENTRIES = 100;
-
-export function searchExpandCacheKey(query: string, nowIso: string): string {
-  return `${query.trim().toLowerCase().replace(/\s+/g, ' ')}|${nowIso}`;
-}
-
-function stripBillingFromExpand(result: SearchExpandResult): SearchExpandResult {
-  const { costMicros: _cost, balanceMicros: _balMicros, balanceUsd: _balUsd, ...rest } = result;
-  return {
-    ...rest,
-    keywords: [...rest.keywords],
-    synonyms: [...rest.synonyms],
-    entities: [...rest.entities],
-    ...(rest.guestFilters ? { guestFilters: [...rest.guestFilters] } : {}),
-    ...(rest.topicFilters ? { topicFilters: [...rest.topicFilters] } : {}),
-    ...(rest.dateRange ? { dateRange: { ...rest.dateRange } } : {}),
-  };
-}
-
-function awaitWithSignal<T>(
-  promise: Promise<T>,
-  signal: AbortSignal | undefined,
-  onCancel: () => void
-): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    onCancel();
-    return Promise.reject(createAbortError());
-  }
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      onCancel();
-      reject(createAbortError());
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (val) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve(val);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      }
-    );
-  });
-}
-
-/**
- * In-memory (RAM-only) LRU cache + in-flight sharing for `/search-expand`, keyed by
- * normalized query + local-day ISO string. Never writes to disk.
- */
-export class SearchExpandCache {
-  private readonly cache = new Map<string, SearchExpandResult>();
-  private readonly inFlight = new Map<
-    string,
-    { controller: AbortController; waiters: number; promise: Promise<SearchExpandResult> }
-  >();
-  private readonly maxEntries: number;
-
-  constructor(maxEntries = SEARCH_EXPAND_CACHE_MAX_ENTRIES) {
-    this.maxEntries = Math.max(1, maxEntries);
-  }
-
-  get size(): number {
-    return this.cache.size;
-  }
-
-  clear(): void {
-    this.cache.clear();
-  }
-
-  get(query: string, nowIso: string): SearchExpandResult | undefined {
-    const key = searchExpandCacheKey(query, nowIso);
-    const hit = this.cache.get(key);
-    if (!hit) return undefined;
-    this.cache.delete(key);
-    this.cache.set(key, hit);
-    return stripBillingFromExpand(hit);
-  }
-
-  async getOrLoad(params: {
-    query: string;
-    nowIso: string;
-    signal?: AbortSignal;
-    load: (signal: AbortSignal) => Promise<SearchExpandResult>;
-  }): Promise<SearchExpandResult> {
-    if (params.signal?.aborted) throw createAbortError();
-    const cached = this.get(params.query, params.nowIso);
-    if (cached) return cached;
-
-    const key = searchExpandCacheKey(params.query, params.nowIso);
-    const existing = this.inFlight.get(key);
-    if (existing) {
-      existing.waiters += 1;
-      let decremented = false;
-      const releaseWaiter = (abortIfEmpty: boolean) => {
-        if (decremented) return;
-        decremented = true;
-        existing.waiters -= 1;
-        if (abortIfEmpty && existing.waiters <= 0) {
-          existing.controller.abort();
-        }
-      };
-      try {
-        const res = await awaitWithSignal(existing.promise, params.signal, () => releaseWaiter(true));
-        releaseWaiter(false);
-        return stripBillingFromExpand(res);
-      } catch (err) {
-        releaseWaiter(false);
-        throw err;
-      }
-    }
-
-    const controller = new AbortController();
-    const entry = {
-      controller,
-      waiters: 1,
-      promise: null as unknown as Promise<SearchExpandResult>,
-    };
-    entry.promise = params
-      .load(controller.signal)
-      .then((res) => {
-        this.remember(key, res);
-        return res;
-      })
-      .finally(() => {
-        if (this.inFlight.get(key) === entry) {
-          this.inFlight.delete(key);
-        }
-      });
-    // Prevent unhandled rejection when every waiter aborts and cancels `controller`.
-    entry.promise.catch(() => {});
-    this.inFlight.set(key, entry);
-
-    let decremented = false;
-    const releaseWaiter = (abortIfEmpty: boolean) => {
-      if (decremented) return;
-      decremented = true;
-      entry.waiters -= 1;
-      if (abortIfEmpty && entry.waiters <= 0) {
-        entry.controller.abort();
-      }
-    };
-    try {
-      const res = await awaitWithSignal(entry.promise, params.signal, () => releaseWaiter(true));
-      releaseWaiter(false);
-      return res;
-    } catch (err) {
-      releaseWaiter(false);
-      throw err;
-    }
-  }
-
-  private remember(key: string, result: SearchExpandResult): void {
-    this.cache.delete(key);
-    this.cache.set(key, stripBillingFromExpand(result));
-    while (this.cache.size > this.maxEntries) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest === undefined) break;
-      this.cache.delete(oldest);
-    }
-  }
-}
-
 export async function searchExpandApi(params: {
   query: string;
   nowIso: string;
   creditKey: string;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
-  signal?: AbortSignal;
 }): Promise<SearchExpandResult> {
   const base = getNotesApiUrl(params.apiBaseUrl);
   const res = await fetchNotesJson(
@@ -4912,7 +4699,6 @@ export async function searchExpandApi(params: {
         nowIso: params.nowIso,
       }),
       timeoutMs: NOTES_SEARCH_TIMEOUT_MS,
-      signal: params.signal,
     },
     params.fetchImpl
   );
@@ -4961,7 +4747,6 @@ export async function searchRerankApi(params: {
   creditKey: string;
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
-  signal?: AbortSignal;
 }): Promise<SearchRerankResponse> {
   const base = getNotesApiUrl(params.apiBaseUrl);
   const capped = params.candidates.slice(0, MAX_RERANK_CANDIDATES).map((c) => ({
@@ -5003,7 +4788,6 @@ export async function searchRerankApi(params: {
         candidates: capped,
       }),
       timeoutMs: NOTES_SEARCH_TIMEOUT_MS,
-      signal: params.signal,
     },
     params.fetchImpl
   );
@@ -5097,8 +4881,6 @@ export async function searchNotesHybridPure(params: {
   apiBaseUrl?: string;
   fetchImpl?: NotesFetchLike;
   bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>;
-  signal?: AbortSignal;
-  expandCache?: SearchExpandCache;
 }): Promise<HybridSearchResult> {
   const nowMs = params.nowMs ?? Date.now();
   const trimmed = params.query.trim();
@@ -5112,14 +4894,7 @@ export async function searchNotesHybridPure(params: {
   const localAllTopics = aggregateTopicsFromHits(localHits);
   const hasReadyNotes = params.notes.some((n) => n.status === 'ready');
 
-  if (
-    !trimmed ||
-    !hasReadyNotes ||
-    !params.useAi ||
-    !params.creditKey ||
-    !params.hasCredits ||
-    params.signal?.aborted
-  ) {
+  if (!trimmed || !hasReadyNotes || !params.useAi || !params.creditKey || !params.hasCredits) {
     return {
       query: trimmed,
       mode: 'local',
@@ -5135,45 +4910,21 @@ export async function searchNotesHybridPure(params: {
   let updatedBalanceMicros: number | undefined;
   let updatedBalanceUsd: number | undefined;
 
-  const localDayIso = formatLocalMidnightIso(nowMs);
-  const creditKey = params.creditKey;
-
   let expanded: SearchExpandResult | undefined;
   try {
-    const loadExpand = (signal?: AbortSignal) =>
-      searchExpandApi({
-        query: trimmed,
-        nowIso: localDayIso,
-        creditKey,
-        apiBaseUrl: params.apiBaseUrl,
-        fetchImpl: params.fetchImpl,
-        signal,
-      });
-    expanded = params.expandCache
-      ? await params.expandCache.getOrLoad({
-          query: trimmed,
-          nowIso: localDayIso,
-          signal: params.signal,
-          load: loadExpand,
-        })
-      : await loadExpand(params.signal);
+    expanded = await searchExpandApi({
+      query: trimmed,
+      nowIso: new Date(nowMs).toISOString(),
+      creditKey: params.creditKey,
+      apiBaseUrl: params.apiBaseUrl,
+      fetchImpl: params.fetchImpl,
+    });
     if (expanded.costMicros) totalCostMicros += expanded.costMicros;
     if (expanded.balanceMicros !== undefined) {
       updatedBalanceMicros = expanded.balanceMicros;
       updatedBalanceUsd = expanded.balanceUsd ?? microsToUsd(expanded.balanceMicros);
     }
   } catch (err) {
-    if (params.signal?.aborted || isAbortError(err)) {
-      return {
-        query: trimmed,
-        mode: 'local',
-        allTopicsCovered: localAllTopics.length > 0 ? localAllTopics : undefined,
-        wantsClips: localIntent.wantsClips,
-        wantsTopics: localIntent.wantsTopics,
-        dateRangeLabel: localIntent.dateRange?.label,
-        hits: localHits,
-      };
-    }
     if (err instanceof NotesApiError && err.balanceMicros !== undefined) {
       updatedBalanceMicros = err.balanceMicros;
       updatedBalanceUsd = microsToUsd(err.balanceMicros);
@@ -5188,22 +4939,6 @@ export async function searchNotesHybridPure(params: {
       hits: localHits,
       degradedReason:
         err instanceof Error ? err.message : 'Offline — showing instant on-device results.',
-      updatedBalanceMicros,
-      updatedBalanceUsd,
-    };
-  }
-
-  // Stop before billing `/search-rerank` if the query was superseded during `/search-expand`.
-  if (params.signal?.aborted) {
-    return {
-      query: trimmed,
-      mode: 'local',
-      allTopicsCovered: localAllTopics.length > 0 ? localAllTopics : undefined,
-      wantsClips: localIntent.wantsClips,
-      wantsTopics: localIntent.wantsTopics,
-      dateRangeLabel: localIntent.dateRange?.label,
-      hits: localHits,
-      ...(totalCostMicros > 0 ? { totalCostMicros } : {}),
       updatedBalanceMicros,
       updatedBalanceUsd,
     };
@@ -5253,10 +4988,9 @@ export async function searchNotesHybridPure(params: {
     const reranked = await searchRerankApi({
       query: trimmed,
       candidates,
-      creditKey,
+      creditKey: params.creditKey,
       apiBaseUrl: params.apiBaseUrl,
       fetchImpl: params.fetchImpl,
-      signal: params.signal,
     });
 
     if (reranked.costMicros) totalCostMicros += reranked.costMicros;
@@ -5326,20 +5060,6 @@ export async function searchNotesHybridPure(params: {
       updatedBalanceUsd,
     };
   } catch (err) {
-    if (params.signal?.aborted || isAbortError(err)) {
-      return {
-        query: trimmed,
-        mode: 'ai_expanded_local',
-        allTopicsCovered: expandedAllTopics.length > 0 ? expandedAllTopics : undefined,
-        wantsClips,
-        wantsTopics,
-        dateRangeLabel: resolvedDateLabel,
-        hits: expandedHits,
-        totalCostMicros,
-        updatedBalanceMicros,
-        updatedBalanceUsd,
-      };
-    }
     if (err instanceof NotesApiError && err.balanceMicros !== undefined) {
       updatedBalanceMicros = err.balanceMicros;
       updatedBalanceUsd = microsToUsd(err.balanceMicros);

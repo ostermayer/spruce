@@ -60,12 +60,6 @@ import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
 import { CachedAdTimestamps, selectCachedAdTimestamps, upsertAdTimestampsRow } from './adTimestampRows';
 import {
-  deleteAdAskHoldRow,
-  PersistedAdAskHold,
-  selectAdAskHolds,
-  upsertAdAskHoldRow,
-} from './adAskHolds';
-import {
   AnyDaiAlignmentRecord,
   DaiAlignmentRecord,
   DaiTrackAlignmentRecord,
@@ -1258,22 +1252,6 @@ export const NotesStorage = {
     return selectCachedAdTimestamps(await getNotesDb());
   },
 
-  async loadAdAskHolds(nowMs?: number): Promise<PersistedAdAskHold[]> {
-    return selectAdAskHolds(await getNotesDb(), nowMs);
-  },
-
-  async saveAdAskHold(hold: PersistedAdAskHold, nowMs?: number): Promise<void> {
-    await runSerialized(async () => {
-      await upsertAdAskHoldRow(await getNotesDb(), hold, nowMs);
-    });
-  },
-
-  async deleteAdAskHold(episodeKey: string, nowMs?: number): Promise<void> {
-    await runSerialized(async () => {
-      await deleteAdAskHoldRow(await getNotesDb(), episodeKey, nowMs);
-    });
-  },
-
   async saveCachedAdSegments(params: {
     episodeKey?: string;
     audioHash?: string;
@@ -1292,8 +1270,11 @@ export const NotesStorage = {
       if (isValidAudioHash(params.audioHash)) {
         entries.push({ key: params.audioHash, type: 'audioHash' });
       }
-    } else if (isValidEpisodeKey(params.episodeKey)) {
-      // Episode-level final (including ad-free finals `[]`): NEVER store under `audioHash`!
+    } else if (
+      isValidEpisodeKey(params.episodeKey) &&
+      (normalized.length > 0 || normalizedPossible.length > 0)
+    ) {
+      // Episode-level fallback or canonical note ads: NEVER store under `audioHash`!
       entries.push({ key: params.episodeKey, type: 'episodeKey' });
     }
     if (entries.length === 0) return;

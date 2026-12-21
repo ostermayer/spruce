@@ -56,11 +56,6 @@ export function useNotesSearch(notes: EpisodeNote[]) {
   const [isAiSearching, setIsAiSearching] = useState(false);
 
   const searchSeqRef = useRef(0);
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const abortActiveSearch = useCallback(() => {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
-  }, []);
   const searchScheduler = useMemo(
     () =>
       new HybridSearchScheduler({
@@ -72,13 +67,7 @@ export function useNotesSearch(notes: EpisodeNote[]) {
     []
   );
 
-  useEffect(
-    () => () => {
-      abortActiveSearch();
-      searchScheduler.dispose();
-    },
-    [abortActiveSearch, searchScheduler]
-  );
+  useEffect(() => () => searchScheduler.dispose(), [searchScheduler]);
 
   const hasCredits = hasUsableCredits(wallet);
   const readyNotes = useMemo(() => notes.filter((n) => n.status === 'ready'), [notes]);
@@ -137,32 +126,19 @@ export function useNotesSearch(notes: EpisodeNote[]) {
 
   const runHybridSearch = useCallback(
     async (trimmed: string, paid: boolean, requestId: number) => {
-      abortActiveSearch();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
       const seq = ++searchSeqRef.current;
       if (paid) setIsAiSearching(true);
       try {
-        const res = await searchNotes(trimmed, {
-          forceLocalOnly: !paid,
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) {
-          searchScheduler.settled(requestId, false);
-          return;
-        }
+        const res = await searchNotes(trimmed, { forceLocalOnly: !paid });
         searchScheduler.settled(requestId, res.mode !== 'local');
         if (searchSeqRef.current === seq) setHybridResult(res);
       } catch {
         searchScheduler.settled(requestId, false);
       } finally {
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
-        }
         if (searchSeqRef.current === seq) setIsAiSearching(false);
       }
     },
-    [abortActiveSearch, searchNotes, searchScheduler]
+    [searchNotes, searchScheduler]
   );
 
   const startHybridSearch = useCallback(
@@ -192,12 +168,11 @@ export function useNotesSearch(notes: EpisodeNote[]) {
   useEffect(() => {
     const trimmed = query.trim();
     if (searchScheduler.queryChanged(trimmed, startHybridSearch) === 'keep') return;
-    abortActiveSearch();
     searchSeqRef.current += 1;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- scheduler owns query timers
     setIsAiSearching(false);
     setHybridResult((prev) => (trimmed && prev?.query === trimmed ? prev : null));
-  }, [query, preferences.aiSearchEnabled, hasCredits, searchScheduler, startHybridSearch, abortActiveSearch]);
+  }, [query, preferences.aiSearchEnabled, hasCredits, searchScheduler, startHybridSearch]);
 
   const isSearching = query.trim().length > 0;
   const activeHybridResult = useMemo<HybridSearchResult | null>(() => {
