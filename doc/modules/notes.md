@@ -161,7 +161,7 @@ More > Archive and Settings > Archive open `settings/archive.tsx`: one virtualiz
 - **Search**: `searchArchive`, on the device, as you type, with the shared search fold (`normalizeSearchText` in `search/localSearch.ts`). When Super Search is on and the device is online, `searchArchiveWithSuperSearch` adds episodes that match a related term below each show's direct matches, under a "Super Search" marker; shows found only that way come after every direct show. Only the typed words leave the device. Offline or with Super Search off, it is the plain local search.
 - **Bottom**: Credits, the Archive Podcasts switch, Your Archive totals, the Archive List (per-podcast switches, Select All / Select None, search), Archive Latest Unplayed Episodes, and Delete Entire Archive.
 
-When a download restores an episode into Imported Media, the final Archive commit keeps any chapters and their source that the import read in the meantime. The store checks again after the database write.
+When a download restores an episode into Imported Media, the final Archive commit keeps any chapters and their source that the import read in the meantime. It reads the live chapters after deleting the temporary row, just before inserting its replacement. The store checks again after the database write.
 
 Each episode row (`ArchivedEpisodeRow`) has three controls (ADR-013 for play):
 

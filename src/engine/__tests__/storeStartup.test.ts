@@ -3088,6 +3088,45 @@ function illustratedChapters(extension: 'jpg' | 'png', bytes: Uint8Array) {
   }));
 }
 
+it('Archive keeps chapters read while replacing the temporary import in SQLite', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const [app, storage, archive, downloads, epoch] = loadInOrder([
+      STORE, 'engine/storage/database.ts', 'components/archive/archiveRestoreCommit.ts',
+      'engine/downloads/downloadManager.ts', 'engine/notes/walletEpoch.ts',
+    ], { 'expo-sqlite': { openDatabaseAsync: async () => expoSqliteOver(sqlite) } });
+    downloads.deleteLocalMediaFile = () => {};
+    const store = app.usePineStore as StoreLike;
+    const db = storage.PineDatabase as {
+      upsertPodcast(show: object): Promise<void>;
+      upsertEpisode(episode: object): Promise<void>;
+      deleteEpisode(id: string): Promise<void>;
+      updateEpisodeChapters(id: string, chapters: Chapter[], source: object, previous: Chapter[]): Promise<void>;
+    };
+    const imported = episodeFixture('copy');
+    const chapters = [{ id: 'id3:1', title: 'Opening', startMs: 0 }];
+    const source = { kind: 'file', uri: 'file:///copy.mp3', sizeBytes: 50 };
+    await db.upsertPodcast(podcastFixture('show'));
+    await db.upsertEpisode(imported);
+    store.setState({ episodes: [imported], importLocalMediaFile: async () => imported });
+    const remove = db.deleteEpisode;
+    db.deleteEpisode = async id => {
+      await remove(id);
+      // A completed chapter read publishes first, then patches a row currently absent.
+      store.setState({ episodes: [{ ...imported, chapters, chaptersSource: source }] });
+      await db.updateEpisodeChapters(id, chapters, source, []);
+    };
+    const restore = archive.commitRestore as (...args: unknown[]) => Promise<void>;
+    await restore({ episodeKey: 'item', archivedAtMs: 10 }, { title: 'Show' }, { kind: 'imported' },
+      { localFileUri: 'file:///incoming.mp3', fileSizeBytes: 50 },
+      (epoch.walletEpoch as { current(): number }).current());
+    const row = sqlite.prepare('SELECT * FROM episodes WHERE id = ?').get('copy');
+    assert.equal(row?.chapters_json, JSON.stringify(chapters));
+    assert.equal(row?.chapters_source_json, JSON.stringify(source));
+    assert.deepEqual((store.getState().episodes as Episode[])[0].chapters, chapters);
+  } finally { sqlite.close(); }
+});
+
 describe('bulk edits during feed refresh', () => {
   for (const [action, column] of [
     ['batchMarkEpisodesPlayed', 'is_played'],

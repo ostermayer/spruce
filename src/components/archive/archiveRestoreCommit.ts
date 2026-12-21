@@ -278,14 +278,8 @@ async function commitImported(
     }));
     throw new ArchiveKeyChangedError();
   }
-  // A chapter read the import started may finish while the restore is between steps: keep what it
-  // put on the live import row instead of committing the import's empty list (Carbon F8).
-  const liveImport = usePineStore
-    .getState()
-    .episodes.find((e) => e.id === imported.id);
   const restored: Episode = {
     ...imported,
-    ...carryLiveChapters(imported, liveImport),
     guid: restoredEpisodeGuid(item.episodeKey),
     title: item.episodeTitle?.trim() || imported.title,
     description: importedRestoreDescription(show.title),
@@ -298,7 +292,10 @@ async function commitImported(
   try {
     // The upsert's update leaves guid alone, so the plain import row is replaced, not updated.
     await PineDatabase.deleteEpisode(imported.id);
-    await PineDatabase.upsertEpisode(restored);
+    // Read after deletion. A chapter patch queued behind it may have found no row,
+    // but the loader always publishes to the store before queuing that patch.
+    const liveImport = usePineStore.getState().episodes.find((e) => e.id === imported.id);
+    await PineDatabase.upsertEpisode({ ...restored, ...carryLiveChapters(restored, liveImport) });
   } catch (err) {
     // Without its archive identity the import would be a stray copy; a retry makes a clean one.
     await usePineStore.getState().deleteImportedEpisode(imported.id).catch(() => {});
