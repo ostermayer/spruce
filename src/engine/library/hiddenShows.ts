@@ -62,3 +62,9 @@ export function shareablePlaylists(
     ...(pl.rules && { rules: { ...pl.rules, podcastIds: pl.rules.podcastIds.filter(id => !hidden.has(id)) } }),
   }));
 }
+
+/** Preserve all live state and any saved episodes that have since rolled off the feed. */
+export function includeNewEpisodes(current: Episode[], incoming: Episode[]): Episode[] {
+  const known = new Set(current.map(ep => ep.id));
+  return [...incoming.filter(ep => !known.has(ep.id)), ...current];
+}

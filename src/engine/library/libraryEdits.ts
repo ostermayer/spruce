@@ -167,6 +167,7 @@ export function withPodcastSettingsPatch(
  */
 export function withLiveShowSettings(refreshed: Podcast, live: Podcast): Podcast {
   const unchanged =
+    refreshed.notSubscribed === live.notSubscribed &&
     refreshed.settings === live.settings &&
     refreshed.updatedAt === live.updatedAt &&
     refreshed.subscribedAt === live.subscribedAt &&
@@ -175,6 +176,7 @@ export function withLiveShowSettings(refreshed: Podcast, live: Podcast): Podcast
   return {
     ...refreshed,
     settings: live.settings,
+    notSubscribed: live.notSubscribed,
     updatedAt: live.updatedAt,
     subscribedAt: live.subscribedAt,
     peerSubscribedAt: live.peerSubscribedAt,

@@ -1049,7 +1049,7 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
       storeSrc.indexOf('// Stamp lastRestoredAt on all restored categories')
     );
     assert.ok(cloud.includes('skipAutoDownload: true,'));
-    assert.ok(cloud.includes('if (!existingPod) newlySubscribedIds.add(subscribed.id);'));
+    assert.ok(cloud.includes('if (!existingPod || !isSubscribedShow(existingPod)) newlySubscribedIds.add(subscribed.id);'));
     const states = cloud.indexOf('await applyRestoredEpisodeStates(snap.episodeStates, skippedShows);');
     const pick = cloud.indexOf('for (const podcastId of newlySubscribedIds) startInitialSubscribeDownloads(podcastId);');
     assert.ok(states !== -1 && pick > states);

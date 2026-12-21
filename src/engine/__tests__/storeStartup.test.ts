@@ -4039,3 +4039,119 @@ describe('Hidden show remote membership', () => {
     });
   }
 });
+
+describe('Hidden shows in the store', () => {
+  function fixture() {
+    const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
+    const store = app.usePineStore as StoreLike;
+    const db = storage.PineDatabase as Record<string, unknown>;
+    const podcast = { ...podcastFixture('show'), subscribedAt: 123, artworkUrl: 'https://example.org/art',
+      valueBlock: { type: 'lightning' } } as unknown as Podcast;
+    const episodes = ['one', 'two'].map(id => episodeFixture(id, { downloadStatus: 'not_downloaded' }) as unknown as Episode);
+    const parsed = { podcast, episodes };
+    const saved: string[] = [];
+    const writes = (kind: string) => async () => { saved.push(kind); };
+    Object.assign(db, {
+      loadPodcastFeedUrl: async () => null, upsertPodcast: writes('show'), patchPodcastSubscribed: writes('promote'),
+      upsertEpisode: writes('episode'), upsertEpisodesBatch: writes('batch'),
+      upsertRefreshedEpisodesBatch: writes('refresh'), deletePodcast: writes('delete'),
+      recordSubscriptionDelta: writes('delta'), saveSyncTombstones: writes('tombstones'),
+      addLog: async () => {}, loadFeedListings: async () => ({}), updateEpisodeDownloadState: async () => {},
+    });
+    parser.fetchAndParseFeed = async () => ({ parsed: structuredClone(parsed) });
+    type State = {
+      podcasts: Podcast[]; episodes: Episode[]; subscriptionDeltas: { op: string }[];
+      saveHiddenEpisode(feed: typeof parsed, id: string, identity?: object): Promise<string | null>;
+      subscribeToFeed(url: string, credentials?: undefined, options?: object): Promise<Podcast>;
+      refreshPodcast(id: string, force?: boolean): Promise<{ newCount: number }>;
+      sweepHiddenShows(): Promise<void>; deleteDownload(id: string): Promise<void>;
+    };
+    const state = () => store.getState() as unknown as State;
+    const subscribe = () => state().subscribeToFeed(podcast.feedUrl, undefined, { deferListing: true });
+    const hidden = { ...podcast, notSubscribed: true };
+    const kept = { ...episodes[0], positionMs: 42, isStarred: true, downloadStatus: 'downloaded', localFileUri: 'file:///one' };
+    const seed = () => store.setState({ podcasts: [hidden], episodes: [kept] });
+    return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden };
+  }
+
+  it('serializes duplicate taps and distinct episodes by feed with no subscription effects', async () => {
+    const { state, parsed, store, saved } = fixture();
+    store.setState({ rememberDirectoryIdentity: async () => { saved.push('identity'); } });
+    const save = state().saveHiddenEpisode;
+    assert.deepEqual(await Promise.all([save(parsed, 'one', {}), save(parsed, 'one'), save(parsed, 'two')]), ['one', 'one', 'two']);
+    assert.deepEqual(saved, ['show', 'episode', 'identity', 'episode']);
+    assert.deepEqual(state().podcasts.map(p => p.notSubscribed), [true]);
+    assert.equal(state().episodes.length, 2);
+    assert.deepEqual(state().subscriptionDeltas, []);
+  });
+
+  it('adds a hidden show after fetching and preserves the downloaded episode', async () => {
+    const f = fixture();
+    f.seed();
+    await f.subscribe();
+    assert.equal(f.state().podcasts[0].notSubscribed, undefined);
+    assert.equal(f.state().episodes.length, 2);
+    assert.deepEqual(f.state().episodes.find(e => e.id === 'one'), f.kept);
+    assert.ok(f.saved.includes('promote'));
+    assert.deepEqual(f.state().subscriptionDeltas.map(d => d.op), ['add']);
+  });
+
+  it('leaves a hidden download and membership untouched on offline Add', async () => {
+    const f = fixture();
+    f.seed();
+    f.parser.fetchAndParseFeed = async () => { throw new Error('offline'); };
+    await assert.rejects(f.subscribe(), /offline/);
+    assert.deepEqual(f.saved, []);
+    assert.equal(f.state().podcasts[0], f.hidden);
+    assert.equal(f.state().episodes[0], f.kept);
+  });
+
+  it('ignores background refresh and a forced refresh touches only saved episodes', async () => {
+    const f = fixture();
+    f.seed();
+    await f.state().refreshPodcast('show');
+    assert.deepEqual(f.saved, []);
+    const changed: string[] = [];
+    f.db.upsertRefreshedEpisodesBatch = async (eps: Episode[]) => { changed.push(...eps.map(e => e.id)); };
+    const res = await f.state().refreshPodcast('show', true);
+    assert.deepEqual(changed, ['one']);
+    assert.equal(res.newCount, 0);
+    assert.equal(f.state().podcasts[0].notSubscribed, true);
+    assert.equal(f.state().episodes.length, 1);
+  });
+
+  it('a late forced refresh cannot undo promotion', async () => {
+    const f = fixture();
+    f.seed();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let announce!: () => void;
+    const wrote = new Promise<void>(resolve => { announce = resolve; });
+    let once = true;
+    f.db.upsertPodcast = async () => { if (once) { once = false; announce(); await held; } };
+    const refresh = f.state().refreshPodcast('show', true);
+    await wrote;
+    await f.subscribe();
+    release();
+    await refresh;
+    assert.equal(f.state().podcasts[0].notSubscribed, undefined);
+    assert.ok(f.saved.includes('promote'));
+    assert.equal(f.state().episodes.length, 2);
+    assert.equal(f.state().episodes.find(e => e.id === 'one')?.positionMs, 42);
+  });
+
+  it('keeps an Up Next show after deletion, then sweeps the unused row locally', async () => {
+    const f = fixture();
+    const playback = f.store.getState().playback as object;
+    f.store.setState({ podcasts: [f.hidden], episodes: [{ ...f.kept, isStarred: false, positionMs: 0 }],
+      playback: { ...playback, queueEpisodeIds: ['one'] } });
+    await f.state().deleteDownload('one');
+    await f.state().sweepHiddenShows();
+    assert.equal(f.state().podcasts.length, 1);
+    f.store.setState({ playback });
+    await f.state().sweepHiddenShows();
+    assert.deepEqual(f.saved, ['delete']);
+    assert.equal(f.state().episodes.length, 0);
+    assert.equal(f.state().podcasts.length, 0);
+  });
+});
